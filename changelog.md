@@ -13,6 +13,8 @@
 ### Changed
 - Reuse up to 64 released 15 KiB TCP receive buffers per worker for large
   HTTP uploads. Other buffer sizes and large-object reclamation are unchanged.
+- Batch up to 128 nonempty buffers per Linux `Net.sendMany` write to reduce
+  separate sends for large responses. Other platforms keep batches of 16.
 - Local cell reuse skips incompatible known field counts and selects nearby
   matching constructions while retaining death-point releases and runtime layout checks.
 - Private temporary data cells can be removed after ownership insertion while
