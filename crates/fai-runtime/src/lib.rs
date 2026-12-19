@@ -2700,6 +2700,65 @@ unsafe fn array_compare(a: Value, b: Value) -> std::cmp::Ordering {
 /// null), meaning "no cell to reuse — allocate fresh."
 const NO_REUSE: Value = 0;
 
+/// Consume an entire small data cell after loading its fields. A sole local
+/// owner transfers all child references to the caller; no child scan is needed.
+///
+/// # Safety
+/// `value` is an owned compact data cell with one or two uniform slots. The
+/// caller has loaded each slot exactly once, in order, without consuming it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_take_fields(value: Value) {
+    // SAFETY: the caller transfers the complete cell as required by consume_fields.
+    unsafe { consume_fields::<false>(value) };
+}
+
+/// Consume an entire small cell, retaining its storage as a reuse token when
+/// unique. The ordinary reset contract applies to the returned token.
+///
+/// # Safety
+/// The caller must meet the field-loading requirements of [`fai_take_fields`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_reset_fields(value: Value) -> Value {
+    // SAFETY: both entries transfer the same fields and parent reference.
+    unsafe { consume_fields::<true>(value) }
+}
+
+/// # Safety
+/// The caller owns one parent reference and has loaded all of its one or two
+/// compact uniform fields in order. The returned token owns only the storage.
+#[inline(always)]
+unsafe fn consume_fields<const RESET: bool>(value: Value) -> Value {
+    let p = as_obj(value);
+    // SAFETY: the owned reference protects both the header and all fields.
+    unsafe {
+        let header = header_word(p);
+        let fields = ((header >> COMPACT_FIELDS_SHIFT) & 15) as usize;
+        debug_assert!(header & COMPACT_DATA != 0 && (1..=2).contains(&fields));
+        debug_assert_eq!((header >> COMPACT_SCALARS_SHIFT) & 255, 0);
+        if header & RC_STATE_MASK == 1 {
+            // Only the shell is dead. A reset token retains the metadata, but
+            // no operation may scan its former fields before reconstruction.
+            if RESET {
+                write_u64(p, RC_OFFSET, header & !RC_STATE_MASK);
+                return value;
+            }
+            free_storage(p, COMPACT_FIELDS_OFFSET + fields * 8);
+        } else {
+            // Acquire the children before relinquishing our parent reference:
+            // another task can release its own alias during the operation.
+            fai_dup(read_i64(p, COMPACT_FIELDS_OFFSET));
+            if fields == 2 {
+                fai_dup(read_i64(p, COMPACT_FIELDS_OFFSET + 8));
+            }
+            if RESET {
+                return fai_drop_reuse(value);
+            }
+            fai_drop(value);
+        }
+        NO_REUSE
+    }
+}
+
 /// Releases `v` for reuse. If `v` is the unique owner of a boxed object, releases
 /// its reference-counted children (iteratively, like [`fai_drop`]) and returns the
 /// object's raw memory as a reuse token **without freeing or untracking it**;

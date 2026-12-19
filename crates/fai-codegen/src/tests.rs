@@ -364,6 +364,26 @@ fn concurrent_literal_readers_need_no_reference_count_calls() {
     assert_eq!(call_count(&ir), 1, "permanent literals need no concurrent drop:\n{ir}");
 }
 
+fn concurrent_unpack_ir(src: &str) -> String {
+    function_ir_options("M.fai", src, "unpack", fai_db::SourceOrigin::User, false, true).remove(0)
+}
+
+#[test]
+fn concurrent_single_field_consumption_needs_one_call() {
+    let ir = concurrent_unpack_ir(
+        "module M\npublic unpack : { text : String } -> String\nlet unpack value = value.text\n",
+    );
+    assert_eq!(call_count(&ir), 1, "transfer the field and release the wrapper together:\n{ir}");
+}
+
+#[test]
+fn concurrent_pair_consumption_needs_one_release_before_the_callback() {
+    let ir = concurrent_unpack_ir(
+        "module M\npublic unpack : (String -> String -> String) -> (String * String) -> String\nlet unpack f pair = match pair with | (x, y) -> f x y\n",
+    );
+    assert_eq!(call_count(&ir), 2, "one transfer and one callback:\n{ir}");
+}
+
 #[test]
 fn merging_literals_with_owned_text_keeps_the_dynamic_release() {
     assert_eq!(

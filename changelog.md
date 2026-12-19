@@ -11,6 +11,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Reduce reference counting in concurrent programs when a match extracts every
+  field of a small data value and immediately releases or reuses its storage.
 - Reuse up to 64 released 15 KiB TCP receive buffers per worker for large
   HTTP uploads. Other buffer sizes and large-object reclamation are unchanged.
 - Batch up to 128 nonempty buffers per Linux `Net.sendMany` write to reduce

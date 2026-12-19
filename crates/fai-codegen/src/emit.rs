@@ -2805,6 +2805,9 @@ impl<M: Module> Translator<'_, M> {
     }
 
     fn expr(&mut self, e: &CExpr) -> Value {
+        if let Some(body) = self.take_fields(e) {
+            return self.expr(body);
+        }
         match &e.kind {
             ExprKind::Lit(lit) => self.literal(lit, &e.ty),
             ExprKind::Local(local) => {
@@ -3559,6 +3562,77 @@ impl<M: Module> Translator<'_, M> {
         // Match desugaring takes a raw tag; an erased consumer retains the
         // uniform immediate representation.
         if matches!(result_ty, Ty::Con(Con::Int)) { self.mark_raw(raw) } else { self.tag_int(raw) }
+    }
+
+    /// Fuse a complete run of owned, representation-preserving projections
+    /// with the parent release. Concurrent code otherwise calls the runtime
+    /// separately for each acquisition and again to drop the parent.
+    fn take_fields<'b>(&mut self, e: &'b CExpr) -> Option<&'b CExpr> {
+        if !self.concurrent {
+            return None;
+        }
+        let ExprKind::Let { value, .. } = &e.kind else { return None };
+        let ExprKind::DataField { base, .. } = &value.kind else { return None };
+        let ExprKind::Local(root) = base.kind else { return None };
+        let shape = self.local_data_shape(root)?;
+        if !(1..=2).contains(&shape.max_fields)
+            || shape.scalars != 0
+            || rt::compact_data_metadata(shape.max_tag, shape.max_fields as usize, 0).is_none()
+            || self.niche_local(root).is_some()
+            || self.borrowed_cursors.contains(&root)
+        {
+            return None;
+        }
+        // A valid projection of the highest possible slot proves that this
+        // constructor has exactly max_fields, even in a mixed-arity union.
+        let mut tail = e;
+        let mut bindings = [None; 2];
+        for index in 0..shape.max_fields {
+            let ExprKind::Let { local, value, body } = &tail.kind else { return None };
+            let ExprKind::DataField {
+                base,
+                index: FieldIndex::Const(field),
+                scalar: false,
+                niche: None,
+            } = &value.kind
+            else {
+                return None;
+            };
+            if !matches!(base.kind, ExprKind::Local(owner) if owner == root)
+                || *field != index
+                || !self.takeable_fields.contains(&(root, index))
+                || self.borrowed_projections.contains(&(root, index))
+                || self.niche_local(*local).is_some()
+                || self.is_int_local(*local)
+                || self.is_f64_local(*local)
+                || matches!(value.ty, Ty::Con(Con::Int | Con::Float) | Ty::Error)
+            {
+                return None;
+            }
+            bindings[index as usize] = Some((*local, value.as_ref()));
+            tail = body;
+        }
+        let (token, body) = match &tail.kind {
+            ExprKind::Drop { local, body } if *local == root => (None, body),
+            ExprKind::Reset { value, token, body } if matches!(value.kind, ExprKind::Local(id) if id == root) => {
+                (Some(*token), body)
+            }
+            _ => return None,
+        };
+        let cell = self.use_var(root);
+        for (index, (local, value)) in bindings.into_iter().flatten().enumerate() {
+            let field = self.load_slot(cell, rt::COMPACT_FIELDS_OFFSET / 8 + index);
+            self.define_var(local, field);
+            self.bce_transfer(local, value);
+        }
+        if let Some(token) = token {
+            let reset = self.call1("fai_reset_fields", cell);
+            self.define_var(token, reset);
+        } else {
+            let take = self.runtime("fai_take_fields", 1, false);
+            self.builder.ins().call(take, &[cell]);
+        }
+        Some(body)
     }
 
     /// Borrows a constant or evidence-indexed physical slot and returns an owned
@@ -5560,6 +5634,10 @@ impl<M: Module> Translator<'_, M> {
     /// Emit a Boolean expression directly to shared true/false destinations.
     /// Each branch retains its own fact scope and its original ownership actions.
     fn boolean_branch(&mut self, expression: &CExpr, yes: Block, no: Block) {
+        if let Some(body) = self.take_fields(expression) {
+            self.boolean_branch(body, yes, no);
+            return;
+        }
         match &expression.kind {
             ExprKind::Lit(Lit::Bool(value)) => {
                 self.builder.ins().jump(if *value { yes } else { no }, &[]);
@@ -7238,6 +7316,10 @@ impl<M: Module> Translator<'_, M> {
     /// components multi-value at every tail. A tail `if` returns from each branch
     /// directly (no merge); binders are emitted with their continuation recursed.
     fn spread_return_body(&mut self, e: &CExpr, n: usize) {
+        if let Some(body) = self.take_fields(e) {
+            self.spread_return_body(body, n);
+            return;
+        }
         match &e.kind {
             ExprKind::Spread { components } => {
                 let vals: Vec<Value> = components.iter().map(|c| self.expr_component(c)).collect();
@@ -7415,6 +7497,9 @@ impl<M: Module> Translator<'_, M> {
     /// Evaluates a local multi-value expression without constructing a data cell.
     /// Each branch transfers the same component representations and ownership.
     fn local_components(&mut self, e: &CExpr, component_tys: &[Ty]) -> Vec<Value> {
+        if let Some(body) = self.take_fields(e) {
+            return self.local_components(body, component_tys);
+        }
         match &e.kind {
             ExprKind::Spread { components } => {
                 components.iter().map(|component| self.expr_component(component)).collect()
@@ -8408,6 +8493,10 @@ impl<M: Module> Translator<'_, M> {
     /// exit with the loop's result, control flow recurses in tail position, and
     /// binders are emitted with their continuation recursed.
     fn expr_tail(&mut self, e: &CExpr) {
+        if let Some(body) = self.take_fields(e) {
+            self.expr_tail(body);
+            return;
+        }
         match &e.kind {
             ExprKind::If { cond, then, els } => {
                 if self.select_recur(cond, then, els) {

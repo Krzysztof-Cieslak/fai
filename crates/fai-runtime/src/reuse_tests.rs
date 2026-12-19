@@ -55,6 +55,134 @@ fn discard_token(token: Value, nfields: i64) {
     fai_drop(v);
 }
 
+/// Load the complete contents in the same order as the native projections.
+fn load_fields<const N: usize>(cell: Value) -> [Value; N] {
+    // SAFETY: these tests construct compact, uniform data of the specified arity.
+    unsafe {
+        let p = as_obj(cell);
+        assert_eq!(data_len(p), N);
+        std::array::from_fn(|i| read_i64(p, COMPACT_FIELDS_OFFSET + 8 * i))
+    }
+}
+
+fn take<const N: usize>(cell: Value) -> [Value; N] {
+    let fields = load_fields(cell);
+    // SAFETY: we have just loaded all N uniform fields of the owned compact cell.
+    unsafe { fai_take_fields(cell) };
+    fields
+}
+
+#[test]
+fn a_sole_wrapper_transfers_its_child_and_releases_its_storage() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    let child = big();
+    let cell = data(2047, &[child]);
+    let [value] = take(cell);
+    assert_eq!(value, child);
+    assert_eq!(rc_of(value), 1);
+    assert_eq!(live_count(), base.0 + 1);
+    fai_drop(value);
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn both_slots_may_own_the_same_child() {
+    let _guard = lock();
+    let base = live_count();
+    let child = big();
+    let [a, b] = take(data(0, &[child, fai_dup(child)]));
+    assert_eq!(a, b);
+    assert_eq!(rc_of(a), 2);
+    fai_drop(a);
+    assert_eq!(unbox_int(b), BIG);
+    fai_drop(b);
+    assert_eq!(live_count(), base);
+}
+
+#[test]
+fn an_alias_keeps_the_original_pair_after_extracted_children_are_released() {
+    let _guard = lock();
+    let base = live_count();
+    let cell = data(1, &[big(), imm_int(-12)]);
+    let [a, b] = take(fai_dup(cell));
+    assert_eq!(rc_of(a), 2);
+    fai_drop(a);
+    fai_drop(b);
+    assert_eq!((field_int(cell, 0), field_int(cell, 1)), (BIG, -12));
+    fai_drop(cell);
+    assert_eq!(live_count(), base);
+}
+
+#[test]
+fn transferred_children_survive_a_concurrent_last_parent_release() {
+    let _guard = lock();
+    let base = live_count();
+    let cell = fai_mark_shared(data(0, &[big(), big()]));
+    let other = fai_dup(cell);
+    let task = std::thread::spawn(move || fai_drop(other));
+    let [a, b] = take(cell);
+    task.join().unwrap();
+    assert_eq!((unbox_int(a), unbox_int(b)), (BIG, BIG));
+    assert_eq!((rc_of(a), rc_of(b)), (MT_FLAG | 1, MT_FLAG | 1));
+    fai_drop(a);
+    fai_drop(b);
+    assert_eq!(live_count(), base);
+}
+
+#[test]
+fn a_transferred_pair_rebuilds_in_the_original_cell() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    let cell = data(1, &[big(), imm_int(42)]);
+    let before = allocations();
+    let [a, b] = load_fields(cell);
+    // SAFETY: both uniform fields were loaded; their references move into the
+    // two fields of the reconstruction. The token is consumed exactly once.
+    let swapped = unsafe {
+        let token = fai_reset_fields(cell);
+        assert_eq!(token, cell);
+        assert_eq!(rc_of(token), 0);
+        fai_reuse(token, 0, 2, [b, a].as_ptr())
+    };
+    assert_eq!(swapped, cell);
+    assert_eq!(allocations(), before);
+    assert_eq!((field_int(swapped, 0), field_int(swapped, 1)), (42, BIG));
+    fai_drop(swapped);
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn discarding_a_transferred_token_does_not_release_its_former_child() {
+    let _guard = lock();
+    let base = live_count();
+    let cell = data(0, &[big()]);
+    let [a] = load_fields(cell);
+    // SAFETY: the sole field has been loaded and the reset consumes the parent.
+    let token = unsafe { fai_reset_fields(cell) };
+    fai_free_reuse(token);
+    assert_eq!(rc_of(a), 1);
+    fai_drop(a);
+    assert_eq!(live_count(), base);
+}
+
+#[test]
+fn shared_reset_preserves_the_snapshot_and_returns_no_token() {
+    let _guard = lock();
+    let base = live_count();
+    let cell = fai_mark_shared(data(1, &[big(), big()]));
+    let retained = fai_dup(cell);
+    let [a, b] = load_fields(cell);
+    // SAFETY: both fields have been loaded under our owned cell reference.
+    assert_eq!(unsafe { fai_reset_fields(cell) }, NO_REUSE);
+    fai_drop(a);
+    fai_drop(b);
+    assert_eq!(field_int(retained, 0), BIG);
+    assert_eq!(field_int(retained, 1), BIG);
+    fai_drop(retained);
+    assert_eq!(live_count(), base);
+}
+
 // ===========================================================================
 // fai_drop_reuse: reset a dead cell to a token, or fall back to a plain drop.
 // ===========================================================================
