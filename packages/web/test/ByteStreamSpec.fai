@@ -1,0 +1,125 @@
+module ByteStreamSpec
+
+let chunks = [Bytes.fromList [0, 255], Bytes.empty, Bytes.fromList [1, 128, 0]]
+
+let preserved _ =
+  match Web.mockContext Http.POST "/" with
+  | Err error -> Expect.fail error
+  | Ok ctx ->
+    let handler = Web.chain [
+      Web.setHeader "CONTENT-LENGTH" "999",
+      Web.setHeader "content-type" "old",
+      Web.addHeader "Set-Cookie" "a=1",
+      Web.addHeader "Set-Cookie" "b=2",
+      Web.setHeader "Transfer-Encoding" "chunked",
+      Web.byteStream (Stream.fromList chunks)
+    ]
+    match handler ctx with
+    | Web.Halt done ->
+      let response = done.response
+      Expect.all [
+        Expect.equal Test.int.show 200 response.status,
+        Expect.equal identity "OK" response.reason,
+        Expect.equal (Test.list (Test.tuple2 Test.string Test.string)).show [
+          ("Set-Cookie", "a=1"),
+          ("Set-Cookie", "b=2"),
+          ("Transfer-Encoding", "chunked"),
+          ("Content-Type", "application/octet-stream")
+        ] (Headers.toList response.headers),
+        Expect.isTrue "original binary chunks and empty chunks" (Stream.toList response.body = Ok chunks)
+      ]
+    | _ -> Expect.fail "expected a terminal response"
+
+let deferredFailure _ =
+  match Web.mockContext Http.GET "/" with
+  | Err error -> Expect.fail error
+  | Ok ctx ->
+    match Web.byteStream (Stream.cons Bytes.empty (Stream.failed "read failed")) ctx with
+    | Web.Halt done ->
+      Expect.isTrue "the body reports the original failure" (Stream.toList done.response.body = Err "read failed")
+    | _ -> Expect.fail "body failure must be deferred"
+
+echo : Web.HttpHandler 'e
+let echo ctx = Web.byteStream ctx.request.body ctx
+
+serve : Runtime -> Listener -> Bool -> List Bytes -> Nursery -> Test.Check / { Concurrency, Net, Tls }
+let serve runtime listener chunked input nursery =
+  let app = if chunked then Web.chain [Web.setHeader "Transfer-Encoding" "chunked", echo] else echo
+  let task = runtime.concurrency.spawn nursery (fun _ -> Web.serveListener runtime listener app)
+  let url = "http://127.0.0.1:" ++ Int.toString (runtime.net.localPort listener) ++ "/"
+  let expected = Bytes.concatMany input
+  let fields =
+    if chunked then Headers.fromList [("Transfer-Encoding", "chunked")] else Headers.empty
+  let result =
+    match Http.post runtime url fields (Stream.fromList input) with
+    | Err error -> Expect.fail error
+    | Ok response ->
+      let length = if chunked then None else Some (Int.toString (Bytes.length expected))
+      Expect.all [
+        Expect.equal (Test.option Test.string).show length (Headers.get "Content-Length" response.headers),
+        Expect.equal (Test.option Test.string).show (Headers.get "Transfer-Encoding" fields) (Headers.get "Transfer-Encoding" response.headers),
+        Expect.isTrue "binary payload round trip" (Http.bodyBytes response.body = Ok expected)
+      ]
+  let stopped = runtime.concurrency.cancel task
+  result
+
+roundTrip : Bool -> List Bytes -> Test.Context -> Test.Check / { Concurrency, Net, Tls }
+let roundTrip chunked input ctx =
+  match ctx.runtime.net.listen 0 with
+  | Err error -> Expect.fail error
+  | Ok listener -> ctx.runtime.concurrency.scope (serve ctx.runtime listener chunked input)
+
+let largeBody ctx =
+  let block = Bytes.fromString (String.padStart 4096 "a" "z")
+  roundTrip false (List.map (fun _ -> block) (List.range 0 80)) ctx
+
+pull : Concurrency -> Channel Unit -> Unit -> Stream Bytes { Concurrency } / { Concurrency }
+let pull c observed _ =
+  let sent = c.send observed ()
+  Stream.singleton (Bytes.fromString "body")
+
+probe : Runtime -> Listener -> Http.Method -> Nursery -> Test.Check / { Concurrency, Net, Tls }
+let probe runtime listener method nursery =
+  let c = runtime.concurrency
+  let observed = c.channel 2
+  let app = Web.byteStream (Stream.defer (pull c observed))
+  let task = c.spawn nursery (fun _ -> Web.serveListener runtime listener app)
+  let target = "http://127.0.0.1:" ++ Int.toString (runtime.net.localPort listener) ++ "/"
+  let actual =
+    match Web.mockContext method target with
+    | Err error -> Err error
+    | Ok ctx ->
+      match Http.requestOnce runtime None ctx.request with
+      | Err error -> Err error
+      | Ok response -> Http.bodyText response.body
+  let stopped = c.cancel task
+  let closed = c.close observed
+  let first = c.recv observed
+  let second = c.recv observed
+  Expect.all [
+    Expect.equal (Test.result Test.string Test.string).show (Ok (if method = Http.HEAD then
+      ""
+    else
+      "body")) actual,
+    Expect.isTrue "only GET pulls the source, once" (first = (if method = Http.HEAD then
+      None
+    else
+      Some ()) && second = None)
+  ]
+
+effects : Http.Method -> Test.Context -> Test.Check / { Concurrency, Net, Tls }
+let effects method ctx =
+  match ctx.runtime.net.listen 0 with
+  | Err error -> Expect.fail error
+  | Ok listener -> ctx.runtime.concurrency.scope (probe ctx.runtime listener method)
+
+tests : Test.Suite Test.Context { Concurrency, Net, Tls }
+let tests = Test.describe "Web.byteStream" [
+  Test.test "preserve chunks and middleware fields, replace stale body metadata" preserved,
+  Test.test "leave errors to the consumer" deferredFailure,
+  Test.test "empty body uses zero content length" (roundTrip false []),
+  Test.test "chunked binary request and response" (roundTrip true chunks),
+  Test.test "large body crosses multiple read and write batches" largeBody,
+  Test.test "GET executes source effects once" (effects Http.GET),
+  Test.test "HEAD never executes source effects" (effects Http.HEAD)
+]

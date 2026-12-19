@@ -393,14 +393,21 @@ let lastEventId ctx = Headers.get "Last-Event-ID" ctx.request.headers
 public html : String -> HttpHandler 'e
 let html body ctx = finishResponse (typedResponse 200 "text/html; charset=utf-8" body) ctx
 
+/// Respond `200 OK` with `application/octet-stream`, leaving the chunks and
+/// their effects for HTTP to consume. By default HTTP collects the chunks to
+/// compute Content-Length. Set Transfer-Encoding to chunked for progressive output.
+public byteStream : Stream Bytes 'e -> HttpHandler 'e
+let byteStream body ctx =
+  finishResponse {
+    body = body,
+    headers = Headers.fromList [("Content-Type", "application/octet-stream")],
+    reason = "OK",
+    status = 200
+  } ctx
+
 /// Respond `200 OK` with a raw `application/octet-stream` body.
 public bytes : Bytes -> HttpHandler 'e
-let bytes payload ctx =
-  let base = Http.response 200 (Http.bytesBody payload)
-  finishResponse { base with
-    headers = Headers.set "Content-Type" "application/octet-stream" base.headers,
-    reason = "OK"
-  } ctx
+let bytes payload ctx = byteStream (Http.bytesBody payload) ctx
 
 /// Respond `201 Created` with a plain-text body.
 public created : String -> HttpHandler 'e
