@@ -125,6 +125,36 @@ fn sparse_boxed_values_survive_immediate_only_batches() {
     assert_eq!((live_count(), live_bytes()), baseline);
 }
 
+#[test]
+fn skipping_immediate_suffixes_preserves_boxed_release_order_across_batches() {
+    let _guard = lock();
+    let baseline = (live_count(), live_bytes());
+    let first = fai_box_int(i64::MAX);
+    let middle = fai_box_int(i64::MIN);
+    let last = fai_box_int(i64::MAX - 1);
+    let values = array((0..6 * DROP_INLINE).map(|i| {
+        if i == 1 {
+            first
+        } else if i == 2 * DROP_INLINE {
+            middle
+        } else if i == 4 * DROP_INLINE - 1 {
+            last
+        } else {
+            imm_int(i as i64)
+        }
+    }));
+    let alias = fai_dup(values);
+    fai_drop(values);
+    assert_eq!(read_int(fai_array_length_borrowed(alias)), (6 * DROP_INLINE) as i64);
+    assert_eq!(drop_queued(alias), 0);
+    let rebuilt = [fai_box_int(i64::MIN), fai_box_int(i64::MIN), fai_box_int(i64::MIN)];
+    assert_eq!(rebuilt, [first, middle, last]);
+    for value in rebuilt {
+        fai_drop(value);
+    }
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
+
 mod proptests {
     use super::*;
     use proptest::prelude::*;

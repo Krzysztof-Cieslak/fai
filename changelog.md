@@ -11,6 +11,9 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Skip destruction worklists for inline strings, byte buffers, boxed numbers,
+  arrays and closures without boxed children, and nonbranching compact cells.
+  Compact reuse resets release children directly in reverse field order.
 - Pass one- and two-field compact data values directly to runtime constructors
   in concurrent code, avoiding temporary field arrays for fresh and reused cells.
 - Reduce reference counting in concurrent programs when a match extracts every

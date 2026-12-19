@@ -1512,7 +1512,7 @@ unsafe fn release_dead(p: *mut u8) {
 /// Keeps worklist storage out of the small linear-release frame.
 ///
 /// # Safety
-/// `p` is a live allocation with a zero reference count.
+/// `p` is the pending dead cell returned by `release_linear`.
 #[inline(never)]
 unsafe fn release_branching(p: *mut u8) {
     // SAFETY: children are collected before the dead parent is recycled.
@@ -1525,11 +1525,51 @@ unsafe fn release_branching(p: *mut u8) {
     }
 }
 
-/// Frees a compact chain, returning its first branching or descriptor-based cell.
+enum Children {
+    Empty,
+    One(Value),
+    Branch,
+}
+
+/// Inspect a compact cell up to its second boxed child. No references change
+/// during classification, so a branch can use the ordinary LIFO traversal.
+///
+/// # Safety
+/// `p` owns the initialized slots described by the compact `header`.
+#[inline]
+unsafe fn compact_children(p: *mut u8, header: u64) -> Children {
+    let count = ((header >> COMPACT_FIELDS_SHIFT) & 15) as usize;
+    let scalars = (header >> COMPACT_SCALARS_SHIFT) & 255;
+    if count == 2 && scalars == 0 {
+        // SAFETY: both slots of this compact pair are initialized uniform words.
+        let (a, b) =
+            unsafe { (read_i64(p, COMPACT_FIELDS_OFFSET), read_i64(p, COMPACT_FIELDS_OFFSET + 8)) };
+        return match (is_boxed(a), is_boxed(b)) {
+            (false, false) => Children::Empty,
+            (true, false) => Children::One(a),
+            (false, true) => Children::One(b),
+            (true, true) => Children::Branch,
+        };
+    }
+    let mut child = None;
+    for index in 0..count {
+        if scalars & (1 << index) == 0 {
+            // SAFETY: this is a uniform slot within the compact field count.
+            let value = unsafe { read_i64(p, COMPACT_FIELDS_OFFSET + index * 8) };
+            if is_boxed(value) && child.replace(value).is_some() {
+                return Children::Branch;
+            }
+        }
+    }
+    child.map_or(Children::Empty, Children::One)
+}
+
+/// Frees a compact chain and any terminal leaf. Returns the first cell needing
+/// the general scan.
 ///
 /// # Safety
 /// `p` is a live allocation whose reference count has reached zero.
-#[inline]
+#[inline(always)]
 unsafe fn release_linear(mut p: *mut u8) -> Option<*mut u8> {
     // SAFETY: each iteration owns a dead cell. Its sole child is loaded before
     // recycling the parent, and is followed only after its final reference drops.
@@ -1537,36 +1577,81 @@ unsafe fn release_linear(mut p: *mut u8) -> Option<*mut u8> {
         loop {
             let header = header_word(p);
             if header & COMPACT_DATA == 0 {
-                break;
+                return if release_leaf(p) { None } else { Some(p) };
+            }
+            let children = compact_children(p, header);
+            if matches!(children, Children::Branch) {
+                return Some(p);
             }
             let count = ((header >> COMPACT_FIELDS_SHIFT) & 15) as usize;
-            if count > 2 {
-                break;
-            }
-            let scalars = (header >> COMPACT_SCALARS_SHIFT) & 255;
-            let mut child = None;
-            let mut branching = false;
-            for index in 0..count {
-                if scalars & (1 << index) == 0 {
-                    let value = read_i64(p, COMPACT_FIELDS_OFFSET + index * 8);
-                    if is_boxed(value) && child.replace(value).is_some() {
-                        branching = true;
-                    }
-                }
-            }
-            if branching {
-                break;
-            }
             let size = COMPACT_FIELDS_OFFSET + count * 8;
             pool_push(size / SIZE_STEP, p);
             note_free(size);
-            let child = child?;
+            let Children::One(child) = children else { return None };
             p = as_obj(child);
             if !rc_dec_is_dead(p) {
                 return None;
             }
         }
-        Some(p)
+    }
+}
+
+/// Release a descriptor-based leaf without initializing a destruction worklist.
+/// String views own a base, and native handles retain their own finalizers.
+///
+/// # Safety
+/// `p` is a dead, descriptor-based object. A true result completes its release.
+/// A false result leaves all child references intact; a uniform array may have
+/// its trailing immediate slots removed from the initialized prefix.
+#[inline(always)]
+unsafe fn release_leaf(p: *mut u8) -> bool {
+    // SAFETY: the descriptor identifies the layout before any kind-specific
+    // read. Empty arrays have no initialized children; raw floats never own any.
+    unsafe {
+        let desc = obj_descriptor(p);
+        let kind = desc_kind(desc);
+        match kind {
+            KIND_BYTES if std::ptr::eq(desc, &receive_cache::DESCRIPTOR) => {
+                receive_cache::recycle(p);
+                return true;
+            }
+            KIND_INT | KIND_FLOAT | KIND_STRING | KIND_BYTES => {}
+            KIND_ARRAY => {
+                if desc_scalar_bitmap(desc) == 0 {
+                    // Skip a suffix of immediates before deciding whether the
+                    // dead buffer needs a worklist. Never inspect spare slots.
+                    let len = read_u64(p, ARRAY_LEN_OFFSET) as usize;
+                    for index in (0..len).rev() {
+                        if is_boxed(read_i64(p, ARRAY_ELEMS_OFFSET + index * 8)) {
+                            if index + 1 < len {
+                                write_u64(p, ARRAY_LEN_OFFSET, (index + 1) as u64);
+                            }
+                            return false;
+                        }
+                    }
+                }
+            }
+            KIND_CLOSURE | KIND_STACK_CLOSURE => {
+                let count = read_u64(p, CLOSURE_ENV_COUNT_OFFSET) as usize;
+                for i in 0..count {
+                    if is_boxed(read_i64(p, CLOSURE_ENV_OFFSET + i * 8)) {
+                        return false;
+                    }
+                }
+                if kind == KIND_STACK_CLOSURE {
+                    return true;
+                }
+            }
+            KIND_DATA | KIND_PAP | KIND_STACK_PAP | KIND_STRING_SLICE | KIND_TEXT_PAIRS => {
+                return false;
+            }
+            _ => {
+                free_obj(p);
+                return true;
+            }
+        }
+        free_storage(p, read_u64(p, SIZE_OFFSET) as usize);
+        true
     }
 }
 
@@ -1603,29 +1688,19 @@ unsafe fn release_compact(p: *mut u8, work: &mut DropWork) -> bool {
 /// Keeps the variable-size release paths outside the compact-data drain loop.
 ///
 /// # Safety
-/// `p` is a dead, descriptor-based allocation.
+/// `p` is a dead descriptor-based allocation for which `release_leaf` returned false.
 #[inline(never)]
 unsafe fn release_other(p: *mut u8, work: &mut DropWork) {
-    // SAFETY: the descriptor identifies initialized fields, and native
-    // resources retain their finalization through free_obj.
+    // SAFETY: release_linear handled leaves and native resources. Scan the
+    // remaining objects before freeing any heap-resident backing storage.
     unsafe {
-        let desc = obj_descriptor(p);
-        match desc_kind(desc) {
-            KIND_ARRAY => release_array(p, work),
-            KIND_BYTES if std::ptr::eq(desc, &receive_cache::DESCRIPTOR) => {
-                receive_cache::recycle(p);
-            }
-            KIND_INT | KIND_FLOAT | KIND_STRING | KIND_BYTES => {
-                free_storage(p, read_u64(p, SIZE_OFFSET) as usize);
-            }
-            KIND_DATA | KIND_CLOSURE | KIND_PAP | KIND_STRING_SLICE | KIND_TEXT_PAIRS => {
-                scan_push(p, work);
-                free_storage(p, read_u64(p, SIZE_OFFSET) as usize);
-            }
-            KIND_STACK_CLOSURE | KIND_STACK_PAP => {
-                scan_push(p, work);
-            }
-            _ => free_obj(p),
+        if desc_kind(obj_descriptor(p)) == KIND_ARRAY {
+            release_array(p, work);
+            return;
+        }
+        let kind = scan_push(p, work);
+        if !matches!(kind, KIND_STACK_CLOSURE | KIND_STACK_PAP) {
+            free_storage(p, read_u64(p, SIZE_OFFSET) as usize);
         }
     }
 }
@@ -1633,47 +1708,34 @@ unsafe fn release_other(p: *mut u8, work: &mut DropWork) {
 /// Releases a dead array in bounded suffix batches, preserving reverse child order.
 ///
 /// # Safety
-/// `p` is an array with no external owners. A scheduled continuation owns only
-/// the remaining prefix; the allocation size and descriptor remain unchanged.
+/// `p` is a dead uniform array ending in a boxed element. A continuation owns
+/// only the remaining prefix; the allocation size and descriptor are unchanged.
 unsafe fn release_array(p: *mut u8, work: &mut DropWork) {
     const BATCH: usize = DROP_INLINE - 1;
     // SAFETY: every read stays in the live prefix. Once the count reaches zero,
     // only this worklist can reach the buffer, so its length can track progress.
     unsafe {
         let size = read_u64(p, SIZE_OFFSET) as usize;
-        if array_obj_is_float(p) {
+        debug_assert!(!array_obj_is_float(p));
+        let len = read_u64(p, ARRAY_LEN_OFFSET) as usize;
+        debug_assert!(len > 0 && is_boxed(read_i64(p, ARRAY_ELEMS_OFFSET + (len - 1) * 8)));
+        let start = len.saturating_sub(BATCH);
+        if start > 0 {
+            // Only the worklist owns this continuation, even when the array
+            // was previously shared. It runs after the suffix has drained.
+            write_u64(p, ARRAY_LEN_OFFSET, start as u64);
+            write_u64(p, RC_OFFSET, 1);
+            work.push(from_obj(p));
+        }
+        for index in start..len {
+            let value = read_i64(p, ARRAY_ELEMS_OFFSET + index * 8);
+            if is_boxed(value) {
+                work.push(value);
+            }
+        }
+        if start == 0 {
             free_storage(p, size);
-            return;
         }
-        let mut remaining = read_u64(p, ARRAY_LEN_OFFSET) as usize;
-        while remaining > 0 {
-            let start = remaining.saturating_sub(BATCH);
-            let mut suspended = false;
-            for index in start..remaining {
-                let value = read_i64(p, ARRAY_ELEMS_OFFSET + index * 8);
-                if is_boxed(value) {
-                    if !suspended {
-                        if start > 0 {
-                            write_u64(p, ARRAY_LEN_OFFSET, start as u64);
-                            // Only the worklist owns this continuation, even
-                            // when the array was previously shared across tasks.
-                            write_u64(p, RC_OFFSET, 1);
-                            work.push(from_obj(p));
-                        }
-                        suspended = true;
-                    }
-                    work.push(value);
-                }
-            }
-            remaining = start;
-            if suspended {
-                if remaining == 0 {
-                    free_storage(p, size);
-                }
-                return;
-            }
-        }
-        free_storage(p, size);
     }
 }
 
@@ -1714,6 +1776,8 @@ const DROP_INLINE: usize = 32;
 
 impl DropWork {
     fn new() -> Self {
+        #[cfg(test)]
+        drop_work_tests::note_initialization();
         Self { len: 0, spill: Vec::new(), inline: [MaybeUninit::uninit(); DROP_INLINE] }
     }
 
@@ -2848,13 +2912,39 @@ pub extern "C" fn fai_drop_reuse(v: Value) -> Value {
             // `fai_reuse` rebuilds into it (resetting its count to a plain `1`, so a
             // recycled shared cell becomes single-threaded again — sound, since the
             // last reference means no other task can reach it).
-            let mut work = DropWork::new();
-            scan_push(p, &mut work);
-            drain(&mut work);
+            let header = header_word(p);
+            if header & COMPACT_DATA != 0 {
+                // The reset cell stays live throughout this bounded scan.
+                // Child drops are iterative and never reset their descendants.
+                let count = ((header >> COMPACT_FIELDS_SHIFT) & 15) as usize;
+                let scalars = (header >> COMPACT_SCALARS_SHIFT) & 255;
+                for index in (0..count).rev() {
+                    if scalars & (1 << index) == 0 {
+                        let value = read_i64(p, COMPACT_FIELDS_OFFSET + index * 8);
+                        if is_boxed(value) {
+                            fai_drop(value);
+                        }
+                    }
+                }
+            } else {
+                release_reset_children(p);
+            }
             return from_obj(p);
         }
     }
     NO_REUSE
+}
+
+/// Keep worklist storage outside the compact reset path.
+///
+/// # Safety
+/// The dead parent retains its initialized fields until this scan finishes.
+#[inline(never)]
+unsafe fn release_reset_children(p: *mut u8) {
+    let mut work = DropWork::new();
+    // SAFETY: the reset owns the dead parent until reconstruction or discard.
+    unsafe { scan_push(p, &mut work) };
+    drain(&mut work);
 }
 
 /// Consume a token, returning compatible storage or releasing a size mismatch.

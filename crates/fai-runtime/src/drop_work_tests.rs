@@ -1,6 +1,144 @@
-//! Initialized-prefix and LIFO invariants of the iterative destruction worklist.
+//! Direct release, initialized-prefix and LIFO invariants of the destruction worklist.
 
 use super::{DROP_INLINE, DropWork};
+use std::cell::Cell;
+
+thread_local! {
+    static INITIALIZATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn note_initialization() {
+    INITIALIZATIONS.set(INITIALIZATIONS.get() + 1);
+}
+
+/// Exclude initialization during construction or publication from the count.
+#[track_caller]
+fn assert_direct(make: impl FnOnce() -> crate::Value) {
+    let _guard = crate::tests::lock();
+    let before = (crate::live_count(), crate::live_bytes());
+    let value = make();
+    assert!(crate::is_boxed(value));
+    let initializations = INITIALIZATIONS.get();
+    crate::fai_drop(value);
+    assert_eq!((crate::live_count(), crate::live_bytes()), before);
+    assert_eq!(INITIALIZATIONS.get(), initializations, "unexpected destruction worklist");
+}
+
+#[test]
+fn inline_string_needs_no_worklist() {
+    assert_direct(|| crate::make_str("hello"));
+}
+
+#[test]
+fn unicode_string_needs_no_worklist() {
+    assert_direct(|| crate::make_str("世界"));
+}
+
+#[test]
+fn mapped_bytes_need_no_worklist() {
+    assert_direct(|| crate::make_bytes(&vec![0xff; 64 * 1024]));
+}
+
+#[test]
+fn boxed_integer_needs_no_worklist() {
+    assert_direct(|| crate::fai_box_int(i64::MAX));
+}
+
+#[test]
+fn boxed_float_needs_no_worklist() {
+    assert_direct(|| crate::fai_box_float(0));
+}
+
+#[test]
+fn raw_float_array_needs_no_worklist() {
+    assert_direct(|| crate::fai_array_repeat(crate::imm_int(256), crate::fai_box_float(0)));
+}
+
+#[test]
+fn empty_array_does_not_visit_spare_capacity() {
+    assert_direct(|| crate::fai_array_with_capacity(crate::imm_int(256)));
+}
+
+#[test]
+fn immediate_array_needs_no_worklist_even_after_publication() {
+    assert_direct(|| {
+        crate::fai_mark_shared(crate::fai_array_repeat(crate::imm_int(1024), crate::imm_int(-1)))
+    });
+}
+
+#[test]
+fn a_closure_with_only_immediate_captures_needs_no_worklist() {
+    unsafe extern "C" fn body(_: *const i64, _: *const i64) -> crate::Value {
+        crate::FAI_UNIT
+    }
+    assert_direct(|| {
+        let captures = [crate::FAI_UNIT, crate::imm_int(42)];
+        // SAFETY: the captures are initialized immediate slots and body has the closure ABI.
+        unsafe { crate::fai_make_closure(body as *const u8, 1, 2, captures.as_ptr()) }
+    });
+}
+
+#[test]
+fn a_string_view_still_releases_its_base() {
+    let _guard = crate::tests::lock();
+    let before = (crate::live_count(), crate::live_bytes());
+    let base = crate::make_str(&"a".repeat(128));
+    let slice = crate::fai_string_take(crate::imm_int(64), crate::fai_dup(base));
+    // SAFETY: take returned a live String whose base is still retained.
+    assert!(unsafe { crate::is_string_slice(slice) });
+    crate::fai_drop(slice);
+    assert_eq!(crate::read_string(base), vec![b'a'; 128]);
+    crate::fai_drop(base);
+    assert_eq!((crate::live_count(), crate::live_bytes()), before);
+}
+
+#[test]
+fn a_full_width_compact_cell_follows_its_last_uniform_child() {
+    assert_direct(|| {
+        let mut fields = [crate::FAI_UNIT; 15];
+        fields[7] = 0;
+        fields[14] = crate::make_str("last");
+        let desc = crate::intern_data_descriptor(1 << 7);
+        // SAFETY: the raw zero is a Float, and the last uniform slot owns the string.
+        unsafe { crate::fai_make_data_scalar(desc, 2047, 15, fields.as_ptr()) }
+    });
+}
+
+#[test]
+fn a_compact_reset_releases_uniform_children_in_reverse_without_a_worklist() {
+    let _guard = crate::tests::lock();
+    let before = (crate::live_count(), crate::live_bytes());
+    let first = crate::fai_box_int(i64::MIN);
+    let last = crate::fai_box_int(i64::MAX);
+    let fields = [first, 0, crate::FAI_UNIT, last];
+    let desc = crate::intern_data_descriptor(2);
+    // SAFETY: the second slot is raw Float zero, the others transfer uniform values.
+    let parent = unsafe { crate::fai_make_data_scalar(desc, 1, 4, fields.as_ptr()) };
+    let initializations = INITIALIZATIONS.get();
+    let token = crate::fai_drop_reuse(parent);
+    assert_eq!(token, parent);
+    assert_eq!(INITIALIZATIONS.get(), initializations);
+    // The LIFO free list exposes the order in which these equal-sized cells died.
+    let a = crate::fai_box_int(i64::MIN);
+    let b = crate::fai_box_int(i64::MAX);
+    assert_eq!((a, b), (first, last));
+    crate::fai_free_reuse(token);
+    crate::fai_drop(a);
+    crate::fai_drop(b);
+    assert_eq!((crate::live_count(), crate::live_bytes()), before);
+}
+
+#[test]
+fn a_compact_chain_ending_in_bytes_needs_no_worklist() {
+    assert_direct(|| {
+        let mut child = crate::make_bytes(b"last");
+        for _ in 0..2048 {
+            // SAFETY: the sole owned child transfers to this wrapper.
+            child = unsafe { crate::fai_make_data(0, 1, [child].as_ptr()) };
+        }
+        child
+    });
+}
 
 #[test]
 fn empty_worklist_reads_no_slot() {
@@ -67,6 +205,50 @@ mod proptests {
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn compact_release_respects_scalar_slots_and_aliases(
+            words in prop::collection::vec(any::<i64>(), 1..=15),
+            bitmap in any::<u8>(),
+            published in any::<bool>(),
+            reset in any::<bool>(),
+        ) {
+            let _guard = crate::tests::lock();
+            let before = (crate::live_count(), crate::live_bytes());
+            let scalars = u64::from(bitmap);
+            let mut fields = Vec::new();
+            let mut retained = Vec::new();
+            for (i, &word) in words.iter().enumerate() {
+                if scalars & (1 << i) != 0 {
+                    fields.push(word);
+                } else {
+                    let v = crate::fai_box_int(word);
+                    fields.push(v);
+                    retained.push((crate::fai_dup(v), word));
+                }
+            }
+            let desc = crate::intern_data_descriptor(scalars);
+            // SAFETY: the bitmap exactly identifies raw slots. Every other slot
+            // transfers one owned integer in its uniform representation.
+            let cell = unsafe {
+                crate::fai_make_data_scalar(desc, 0, fields.len() as i64, fields.as_ptr())
+            };
+            if published {
+                crate::fai_mark_shared(cell);
+            }
+            if reset {
+                let token = crate::fai_drop_reuse(cell);
+                prop_assert_eq!(token, cell);
+                crate::fai_free_reuse(token);
+            } else {
+                crate::fai_drop(cell);
+            }
+            for (v, word) in retained {
+                prop_assert_eq!(crate::read_int(v), word);
+                crate::fai_drop(v);
+            }
+            prop_assert_eq!((crate::live_count(), crate::live_bytes()), before);
+        }
+
         #[test]
         fn arbitrary_push_pop_matches_vec(ops in prop::collection::vec(prop::option::of(any::<i64>()), 0..256)) {
             let mut work = super::DropWork::new();

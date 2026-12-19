@@ -1319,6 +1319,23 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_in_a_compact_chain_finalizes_only_after_its_last_owner() {
+        let _guard = crate::tests::lock();
+        let base = crate::live_count();
+        let channel = channel(1);
+        let weak = Arc::downgrade(&channel);
+        let handle = channel_handle_value(channel);
+        let retained = crate::fai_dup(handle);
+        // SAFETY: the wrapper owns one transferred reference to the channel.
+        let wrapper = unsafe { crate::fai_make_data(0, 1, [handle].as_ptr()) };
+        crate::fai_drop(wrapper);
+        assert!(weak.upgrade().is_some());
+        crate::fai_drop(retained);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(crate::live_count(), base);
+    }
+
+    #[test]
     fn resource_wrappers_share_equality_ordering_and_hash_identity() {
         let _guard = crate::tests::lock();
         let base = crate::live_count();
