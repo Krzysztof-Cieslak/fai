@@ -1609,8 +1609,12 @@ unsafe fn release_other(p: *mut u8, work: &mut DropWork) {
     // SAFETY: the descriptor identifies initialized fields, and native
     // resources retain their finalization through free_obj.
     unsafe {
-        match desc_kind(obj_descriptor(p)) {
+        let desc = obj_descriptor(p);
+        match desc_kind(desc) {
             KIND_ARRAY => release_array(p, work),
+            KIND_BYTES if std::ptr::eq(desc, &receive_cache::DESCRIPTOR) => {
+                receive_cache::recycle(p);
+            }
             KIND_INT | KIND_FLOAT | KIND_STRING | KIND_BYTES => {
                 free_storage(p, read_u64(p, SIZE_OFFSET) as usize);
             }
@@ -5513,6 +5517,7 @@ mod slab;
 
 /// The network I/O reactor (readiness-driven non-blocking sockets over `mio`).
 mod reactor;
+mod receive_cache;
 
 pub mod compression;
 /// File-handle capabilities (progressive reading/writing over the blocking pool).

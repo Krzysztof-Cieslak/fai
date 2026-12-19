@@ -944,7 +944,11 @@ impl ReceiveBuffer {
     fn new(capacity: usize) -> Self {
         let size = crate::checked_buffer_size(crate::STRING_BYTES_OFFSET, capacity, 1)
             .unwrap_or_else(|| crate::fai_allocation_size_panic());
-        let pointer = crate::alloc_obj(size, &crate::FAI_BYTES_DESC);
+        let pointer = if capacity == crate::receive_cache::CAPACITY {
+            crate::receive_cache::allocate()
+        } else {
+            crate::alloc_obj(size, &crate::FAI_BYTES_DESC)
+        };
         // SAFETY: the private allocation holds capacity bytes. Read's initialized
         // buffer contract is satisfied before passing its payload to the socket.
         unsafe {
@@ -1208,6 +1212,9 @@ mod connect_tests;
 #[cfg(all(test, unix))]
 #[path = "send_signal_tests.rs"]
 mod send_signal_tests;
+
+#[cfg(test)]
+mod receive_tests;
 
 #[cfg(test)]
 mod tests {

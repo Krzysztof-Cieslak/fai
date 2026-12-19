@@ -15,7 +15,7 @@ pub struct Storage {
     pub slab_bytes: i64,
     /// Requested large-object mappings, including the alignment prefix.
     pub mapped_bytes: i64,
-    /// Requested unpooled system allocations below the mapping threshold.
+    /// System allocations below the mapping threshold, including cached TCP buffers.
     pub system_bytes: i64,
 }
 
