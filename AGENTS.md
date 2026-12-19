@@ -698,11 +698,12 @@ owner's consecutive cleanup chain, while native-resource finalization stays orde
 
 A runtime function value that is an immortal closure and is exactly saturated
 can use a guarded indirect call to its uniform entry, avoiding `apply_n` dispatch.
-Arguments and results still use the same boxed ABI. Capturing, partial,
-over-applied, and concurrent cases retain the runtime path.
+Arguments and results still use the same boxed ABI. Capturing, partial and
+over-applied cases retain the runtime path.
 A bounded loop whose callback parameter never changes can test that entry once
-and reuse it. The proven immortal branch also skips duplicate-count work; changing
-callbacks and inconsistent application arities keep their ordinary dispatch.
+and reuse it, including in concurrent programs with an atomic header check.
+The proven immortal branch also skips duplicate-count work; changing callbacks,
+inconsistent application arities and other concurrent calls keep ordinary dispatch.
 Noncapturing uniform callbacks that perform one Int addition or subtraction can
 keep their once-used inputs tagged. One combined immediate check and a checked
 tagged operation replace separate unbox/rebox steps; full-width values retain
@@ -833,6 +834,10 @@ hashing is unchanged. Hash-container iteration stays deterministic but its
 unspecified order can differ between compiler versions.
 Generic local drops test the uniform immediate tag before calling the runtime,
 so discarding an immediate value in shared generic code needs no call.
+Concurrent local and slot reference-count operations skip tagged immediates and
+check for immortality with an atomic header load when the type permits it.
+Shared counts still change only in the runtime. Niche Option payload projections
+retain a separate identity from their wrapper-free source.
 Proven permanent String literals and capture-free closures skip native dup/drop
 operations entirely. Dynamic values, unknown merges and loop parameters retain
 their normal ownership paths.

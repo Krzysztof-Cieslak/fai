@@ -364,6 +364,72 @@ fn concurrent_literal_readers_need_no_reference_count_calls() {
     assert_eq!(call_count(&ir), 1, "permanent literals need no concurrent drop:\n{ir}");
 }
 
+fn concurrent_entry(src: &str) -> String {
+    function_ir_options("M.fai", src, "run", fai_db::SourceOrigin::User, false, true).remove(0)
+}
+
+#[test]
+fn concurrent_generic_dup_skips_immediates_before_reading_the_header() {
+    let ir = concurrent_entry("module M\npublic run : 'a -> 'a * 'a\nlet run x = (x, x)\n");
+    let (test, boxed) = ir.split_once("atomic_load").unwrap_or_else(|| panic!("{ir}"));
+    assert!(test.contains("band_imm") && test.contains("brif"), "{ir}");
+    assert!(boxed.contains("brif") && call_count(&ir) == 2, "{ir}");
+}
+
+#[test]
+fn concurrent_generic_drop_guards_both_discarded_alternatives() {
+    let ir = concurrent_entry(
+        "module M\npublic run : Bool -> 'a -> 'a -> 'a\nlet run c x y = if c then x else y\n",
+    );
+    assert_eq!(ir.matches("atomic_load").count(), 2, "{ir}");
+    assert_eq!(ir.matches("brif").count(), 5, "{ir}");
+    assert_eq!(call_count(&ir), 2, "{ir}");
+}
+
+#[test]
+fn concurrent_string_dup_checks_only_immortality() {
+    let ir =
+        concurrent_entry("module M\npublic run : String -> String * String\nlet run x = (x, x)\n");
+    assert_eq!(ir.matches("atomic_load").count(), 1, "{ir}");
+    assert_eq!(ir.matches("brif").count(), 1, "{ir}");
+    assert_eq!(call_count(&ir), 2, "{ir}");
+}
+
+#[test]
+fn concurrent_array_dup_keeps_the_unconditional_runtime_call() {
+    let ir = concurrent_entry(
+        "module M\npublic run : Array Int -> Array Int * Array Int\nlet run x = (x, x)\n",
+    );
+    assert!(!ir.contains("atomic_load") && !ir.contains("brif"), "{ir}");
+    assert_eq!(call_count(&ir), 2, "{ir}");
+}
+
+#[test]
+fn concurrent_loop_checks_the_unchanged_callbacks_header_atomically() {
+    let ir = concurrent_entry(
+        "module M\npublic run : (Int -> Int) -> Int -> Int -> Int\nlet run f n x = if n <= 0 then x else run f (n - 1) (f x)\n",
+    );
+    assert!(ir.contains("atomic_load") && ir.contains("call_indirect"), "{ir}");
+}
+
+#[test]
+fn concurrent_match_fallthrough_keeps_the_trap_without_release_guards() {
+    let ir = concurrent_entry(
+        "module M\npublic run : Bool -> 'a -> 'a -> 'a\nlet run b a c = match b with | true -> a | false -> c\n",
+    );
+    assert!(ir.contains("trap user1"), "{ir}");
+    assert_eq!(call_count(&ir), 2, "only the two reachable drops remain:\n{ir}");
+}
+
+#[test]
+fn concurrent_boxed_union_dup_needs_no_header_or_tag_guard() {
+    let ir = concurrent_entry(
+        "module M\npublic type Pair = | Left String | Right String\npublic run : Pair -> Pair * Pair\nlet run x = (x, x)\n",
+    );
+    assert!(!ir.contains("atomic_load") && !ir.contains("brif"), "{ir}");
+    assert_eq!(call_count(&ir), 2, "{ir}");
+}
+
 fn concurrent_unpack_ir(src: &str) -> String {
     function_ir_options("M.fai", src, "unpack", fai_db::SourceOrigin::User, false, true).remove(0)
 }
