@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+- `Web.byteStream` responds with binary chunks without joining them into one
+  `Bytes` value. It preserves middleware headers and defers source effects to HTTP.
+
 ### Changed
 - `Web.query` scans for the first matching key without building a list of all
   query pairs or decoding unrelated values. Escaping and duplicate-key behavior

@@ -77,12 +77,29 @@ your own module, alias it locally: `let (>=>) = Web.compose`.
 
 ### Responses
 
-`text`, `html`, `bytes`, `respond status body`, `created`, `noContent`,
+`text`, `html`, `bytes`, `byteStream`, `respond status body`, `created`, `noContent`,
 `badRequest`, `unauthorized`, `forbidden`, `notFound`, `serverError`, `redirect`
 all finish the response and `Halt`, preserving unrelated headers accumulated by
 middleware. The responder supplies its status and content type (or removes the
 type for an empty response); an old `Content-Length` is cleared so HTTP framing
 can compute the new body's length. Redirects replace `Location`.
+
+Use `Web.bytes` for a single buffer and `Web.byteStream` for a `Stream Bytes 'e`.
+Both return `200 OK` with `application/octet-stream`. For example, an echo
+handler can pass the decoded request chunks directly to HTTP:
+
+```fai
+echo : Web.HttpHandler 'e
+let echo ctx = Web.byteStream ctx.request.body ctx
+```
+
+HTTP reads the request before running the handler. For ordinary responses it
+collects the output chunks to compute `Content-Length`; plain HTTP can write
+those chunks together without joining them into one buffer. For progressive
+output use `Web.chain [Web.setHeader "Transfer-Encoding" "chunked", Web.byteStream body]`.
+The stream is pulled during sending, so a HEAD response skips its effects. A
+source error stops the send and closes the connection. With chunked framing
+the peer may already have received a prefix.
 
 `setStatus`, `setHeader`, and `addHeader` modify the accumulated response and
 `Continue`. `setHeader` replaces all same-name fields case-insensitively;
@@ -283,6 +300,5 @@ including one-, two-, and four-worker scheduler pools.
 ## Status
 
 Implemented: the handler core, the router, response/request helpers, and the
-serve adapters (HTTP and HTTPS), and typed JSON requests/responses. Not yet built: typed path-segment
-combinators, and `chunked`/streaming response helpers beyond what `Http`
-provides directly.
+serve adapters (HTTP and HTTPS), binary streams, SSE, and typed JSON
+requests/responses. Typed path-segment combinators remain future work.
