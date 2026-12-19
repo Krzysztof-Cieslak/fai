@@ -68,6 +68,12 @@ retired; IDs are not reused).
   completion flush preceding output. Cancellation may abandon pending bytes and
   joins the writer. Response validation and rendering still happen per response;
   no response-head cache is introduced.
+  One flushing transport belongs to the request loop. Queue state holds the
+  reversed bytes, the number of reserved credits and an optional final flush
+  acknowledgement. The connection's sole producer waits for each flush before
+  continuing. The writer consumes the byte list directly and retains just
+  completion metadata across the send. A failure reports to either an in-flight
+  or a pending flush, and closes admission before releasing waiting callers.
 
 - On x86-64 System V and AArch64 a monomorphic direct call may return two
   independently owned uniform tuple fields. Eligible fields are strings, bytes,
@@ -4831,9 +4837,15 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   The internal peek operation and removed balancing drops are checked by the
   ownership verifier, which tracks the parent required by each borrowed local.
   A value becomes shared via **`fai_mark_shared`**, which flips it and its reachable
-  boxed subgraph (iteratively, reusing the drop worklist, so a deep structure never
-  overflows the stack) when it crosses a task boundary — a spawned thunk's captures,
-  a channel send, a task result. The acyclic heap bounds the walk; the spawn/channel
+  boxed subgraph iteratively, using the drop worklist. Spawned thunks and
+  repeatably awaited results always use full publication. A channel send consumes
+  its message, and the channel mutex transfers it to exactly one receiver or
+  discard path. A compact root whose state is exactly one local owner can
+  therefore move with its count unchanged. Every boxed child is still published
+  transitively: the sender can retain aliases to those children. No shared
+  object becomes local through this check, even at count one. Only the bounded
+  compact root can be rescanned on a repeated move; other layouts retain full
+  publication. The acyclic heap bounds the walk; the spawn/channel
   hand-off is the happens-before edge that publishes the marks. Marking is the Lean-4
   model. A shared cell with an atomic count of 1 is still exclusively owned (no other
   task can hold a reference), so **in-place reuse/update still applies** to it via an

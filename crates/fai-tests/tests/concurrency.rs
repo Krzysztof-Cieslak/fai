@@ -286,6 +286,39 @@ fn string_bearing_reuse_entry_reachable_under_concurrency_compiles() {
 }
 
 #[test]
+fn compact_messages_cross_tasks_without_losing_retained_children() {
+    let src = indoc! {r#"
+        module Prog
+
+        send : Concurrency -> Channel (String * Int) -> String -> Int -> Unit / { Concurrency }
+        let send c ch text n =
+          if n <= 0 then c.close ch
+          else
+            let _ = c.send ch (text, n)
+            send c ch text (n - 1)
+
+        collect : Concurrency -> Channel (String * Int) -> Int -> Int / { Concurrency }
+        let collect c ch sum =
+          match c.recv ch with
+          | None -> sum
+          | Some (text, n) -> collect c ch (sum + n + String.length text)
+
+        body : Concurrency -> Nursery -> String / { Concurrency }
+        let body c nursery =
+          let ch = c.channel 1
+          let worker = c.spawn nursery (fun _ -> collect c ch 0)
+          let text = Int.toString 42
+          let _ = send c ch text 1000
+          let n = c.await worker
+          text ++ ":" ++ Int.toString n
+
+        public main : Runtime -> Unit / { Concurrency, Console }
+        let main r = r.console.writeLine (r.concurrency.scope (body r.concurrency))
+    "#};
+    assert_eq!(run(src), ("42:502500\n".into(), 0));
+}
+
+#[test]
 fn channel_producer_consumer_sums() {
     // A producer (a spawned task) sends integers over a bounded channel and closes
     // it; the consumer (the scope body) sums until the channel drains. The channel

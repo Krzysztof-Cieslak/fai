@@ -317,6 +317,42 @@ fn pipelined_requests_preserve_order_and_buffered_bytes() {
 }
 
 #[test]
+fn multiple_batches_preserve_distinct_replies_across_flushes() {
+    server(HANDLER, false, |socket| {
+        // Fill more than two credit windows, then force a read with the last
+        // request incomplete. The peer must receive every earlier reply first.
+        let mut requests = String::new();
+        for i in 0..37 {
+            requests.push_str(&format!("GET /{i} HTTP/1.1\r\nHost: x\r\n\r\n"));
+        }
+        requests.push_str("POST /tail HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nab");
+        send(socket, requests.as_bytes());
+        for i in 0..37 {
+            assert_eq!(response(socket, false).body, format!("/{i}:").as_bytes());
+        }
+        send(socket, b"cGET /again HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(response(socket, false).body, b"/tail:abc");
+        assert_eq!(response(socket, false).body, b"/again:");
+    });
+}
+
+#[test]
+fn large_and_streaming_responses_flush_small_batches_in_order() {
+    server(HANDLER, false, |socket| {
+        let body = "b".repeat(8192);
+        let requests = format!(
+            "GET /first HTTP/1.1\r\nHost: x\r\n\r\nPOST /large HTTP/1.1\r\nHost: x\r\nContent-Length: 8192\r\n\r\n{body}GET /small HTTP/1.1\r\nHost: x\r\n\r\nGET /chunked HTTP/1.1\r\nHost: x\r\n\r\nGET /last HTTP/1.1\r\nHost: x\r\n\r\n"
+        );
+        send(socket, requests.as_bytes());
+        assert_eq!(response(socket, false).body, b"/first:");
+        assert_eq!(response(socket, false).body, format!("/large:{body}").as_bytes());
+        assert_eq!(response(socket, false).body, b"/small:");
+        assert_eq!(response(socket, false).body, b"onetwo");
+        assert_eq!(response(socket, false).body, b"/last:");
+    });
+}
+
+#[test]
 fn long_pipeline_repeatedly_releases_bounded_output_capacity() {
     server(HANDLER, false, |socket| {
         let requests = b"GET /one HTTP/1.1\r\nHost: localhost\r\n\r\n".repeat(40);
@@ -773,13 +809,8 @@ let controlledNet r trigger = {{ Net with
     controller.join().unwrap();
 }
 
-#[test]
-fn repeated_request_decoding_keeps_bounded_live_storage() {
+fn compile_http_probe(source: &str) -> fai_driver::CompiledProgram {
     use fai_db::Setter;
-    use fai_runtime as runtime;
-    use fai_syntax::Symbol;
-
-    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut db = fai_db::FaiDatabase::new();
     let ids = fai_types::std_lib::load_std(&mut db);
     let file = ids
@@ -787,12 +818,113 @@ fn repeated_request_decoding_keeps_bounded_live_storage() {
         .filter_map(|id| db.source_file(id))
         .find(|file| file.path(&db).ends_with("/Http.fai"))
         .unwrap();
-    let source = format!(
-        r#"{}
+    let text = format!("{}\n{source}", file.text(&db));
+    file.set_text(&mut db).to(text);
+    fai_driver::jit_compile(&db, file).unwrap()
+}
+
+fn run_output_probe(function: i64, argument: i64) -> i64 {
+    let (cancel, cancelled) = std::sync::mpsc::channel();
+    let (done, finished) = std::sync::mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        if finished.recv_timeout(Duration::from_secs(15)).is_err() {
+            let _ = cancel.send(());
+            panic!("output probe stalled");
+        }
+    });
+    let result = fai_runtime::block_on_cancellable(
+        Box::new(move || fai_runtime::apply(function, &[argument])),
+        Some(cancelled),
+    );
+    let _ = done.send(());
+    watchdog.join().unwrap();
+    result
+}
+
+#[test]
+fn pipelined_requests_share_one_flushing_transport() {
+    use fai_runtime as rt;
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = compile_http_probe(
+        r#"
+probeTransport : Transport { Net, Tls }
+let probeTransport = { Transport with close _ = (), recv _ = Ok Bytes.empty, send _ = Ok () }
+probeHandler : Request {} -> Result (ServerResponse {}) String
+let probeHandler _ = Ok (Ready (response 204 emptyBody))
+public testBatch : String -> Bool / { Concurrency, Net, Tls }
+let testBatch input =
+  let t = probeTransport
+  serveBatchDetect (bufferedChunkSender t) stdConcurrency t (Bytes.fromString input) probeHandler = Ok ()
+public main : Runtime -> Unit / { Concurrency, Net, Tls }
+let main _ =
+  let _ = testBatch ""
+  ()
+"#,
+    );
+    let function = program.function(fai_syntax::Symbol::intern("testBatch")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    let measure = |count| {
+        let request = rt::make_str(&"GET / HTTP/1.1\r\nHost: x\r\n\r\n".repeat(count));
+        rt::reset_allocations();
+        let result = run_output_probe(function, request);
+        assert_eq!(result, 3, "the complete request batch should succeed");
+        assert_eq!((rt::live_count(), rt::live_bytes()), before);
+        rt::closure_allocations()
+    };
+    let short = measure(4);
+    let long = measure(68);
+    // Each additional request may allocate its own body suspension, but
+    // the three closures implementing the transport belong to the connection.
+    assert!(long <= short + 64, "per-request closures: {short} → {long}");
+}
+
+#[test]
+fn failed_output_reports_the_flush_error_and_stops_admission() {
+    use fai_runtime as rt;
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = compile_http_probe(
+        r#"
+failingTransport : Transport { Net, Tls }
+let failingTransport = { Transport with close _ = (), recv _ = Err "unexpected read", send _ = Err "failed send" }
+public testFailure : Unit -> Bool / { Concurrency, Net, Tls }
+let testFailure _ =
+  let c = stdConcurrency
+  let queue = { credits = c.channel 2, ready = c.channel 1, state = c.channel 1 }
+  let reply = c.channel 1
+  let _ = outputCredits c queue.credits 2
+  let _ = c.send queue.state (PendingOutput 0 [] None)
+  let _ = outputPut c queue (Bytes.fromString "first") None
+  let _ = outputPut c queue Bytes.empty (Some reply)
+  let _ = c.close queue.ready
+  let _ = outputWorker c queue failingTransport
+  let _ = c.close reply
+  let reported = c.recv reply
+  let rejected = outputPut c queue Bytes.empty None
+  reported = Some (Err "failed send") && Result.isErr rejected
+public main : Runtime -> Unit / { Concurrency, Net, Tls }
+let main _ =
+  let _ = testFailure ()
+  ()
+"#,
+    );
+    let function = program.function(fai_syntax::Symbol::intern("testFailure")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    assert_eq!(run_output_probe(function, rt::FAI_UNIT), 3);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
+}
+
+#[test]
+fn repeated_request_decoding_keeps_bounded_live_storage() {
+    use fai_runtime as runtime;
+    use fai_syntax::Symbol;
+
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = compile_http_probe(
+        r#"
 testDecodeLoop : Int -> Int -> Int
 let testDecodeLoop count total =
   if count = 0 then total else
-    let transport = {{ Transport with close _ = (), recv _ = Err "unexpected read", send _ = Ok () }}
+    let transport = { Transport with close _ = (), recv _ = Err "unexpected read", send _ = Ok () }
     match parseRequestAfter transport (Bytes.fromString "POST /one HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\nX-End: yes\r\n\r\n") with
     | Ok (Some (request, false, rest)) ->
       match bodyText request.body with
@@ -804,10 +936,7 @@ let testDecodeMany count = testDecodeLoop count 0
 public main : Runtime -> Unit
 let main _ = ()
 "#,
-        file.text(&db)
     );
-    file.set_text(&mut db).to(source);
-    let mut program = fai_driver::jit_compile(&db, file).unwrap();
     let function = program.function(Symbol::intern("testDecodeMany")).unwrap();
     let baseline = (runtime::live_count(), runtime::live_bytes());
     let measure = |count| {

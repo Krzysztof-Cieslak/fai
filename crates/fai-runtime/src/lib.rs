@@ -696,7 +696,8 @@ unsafe fn rc_atomic<'a>(p: *mut u8) -> &'a AtomicU64 {
 ///
 /// # Safety
 /// `p` is live, with a reference keeping it allocated. A local count is confined
-/// to its owning thread until `fai_mark_shared` and the synchronized hand-off.
+/// to its owning task. A synchronized channel hand-off can transfer that
+/// exclusive ownership to a different task.
 #[inline]
 unsafe fn rc_load(p: *mut u8) -> u64 {
     // SAFETY: the live count is aligned; shared writes are atomic and local writes
@@ -1918,8 +1919,8 @@ pub unsafe extern "C" fn fai_free(v: Value) {
 
 /// Marks `v` and its reachable boxed subgraph as **shared across tasks**, so every
 /// subsequent reference-count operation on them is atomic. Called when a value
-/// crosses a task boundary — a spawned thunk's captures, a value sent on a channel,
-/// a task's result. Returns `v` for chaining; the count is unchanged (only the
+/// can be observed by multiple tasks, including spawned thunks and task
+/// results. Returns `v` for chaining; the count is unchanged (only the
 /// representation flips). No-op for an immediate.
 ///
 /// Idempotent: an already-shared or immortal object is left untouched, and its
@@ -1931,32 +1932,51 @@ pub unsafe extern "C" fn fai_free(v: Value) {
 /// edge that publishes the marks.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_mark_shared(v: Value) -> Value {
-    if is_boxed(v) {
-        let mut work = DropWork::new();
-        // SAFETY: a boxed value is a live object pointer.
-        unsafe { mark_shared_one(as_obj(v), &mut work) };
-        while let Some(w) = work.pop() {
-            // SAFETY: only boxed children are pushed onto the worklist.
-            unsafe { mark_shared_one(as_obj(w), &mut work) };
-        }
-    }
+    publish(v, Publication::Shared);
     v
 }
 
-/// Flips one single-threaded object to shared (preserving its count) and enqueues
-/// its boxed children for the same treatment. An already-shared or immortal object
-/// is left alone and its children are not enqueued.
+enum Publication {
+    Shared,
+    ChannelMove,
+}
+
+/// A channel consumes its message and hands it to exactly one receiver (or
+/// drops it). The channel lock orders that transfer. Only an already-local,
+/// uniquely owned compact root can keep its local count. Even that root may
+/// contain aliases retained by the sender, so publish all children normally.
+/// Limiting the exception to compact roots bounds rescanning on repeated sends
+/// to at most fifteen fields, even for a large graph.
+fn publish(v: Value, publication: Publication) {
+    if is_boxed(v) {
+        let mut work = DropWork::new();
+        // SAFETY: a boxed value is a live object pointer.
+        unsafe { mark_shared_one(as_obj(v), &mut work, publication) };
+        while let Some(w) = work.pop() {
+            // SAFETY: only boxed children are pushed onto the worklist.
+            unsafe { mark_shared_one(as_obj(w), &mut work, Publication::Shared) };
+        }
+    }
+}
+
+/// Publish one local object and enqueue its boxed children. Never demote a
+/// shared count, even if the current snapshot shows a single remaining owner.
 ///
 /// # Safety
-/// `p` is a live object pointer.
-unsafe fn mark_shared_one(p: *mut u8, work: &mut DropWork) {
+/// `p` is live. `ChannelMove` is valid only for the consumed message root.
+#[inline]
+unsafe fn mark_shared_one(p: *mut u8, work: &mut DropWork, publication: Publication) {
     // SAFETY: `p` is live; its count word and children are in bounds.
     unsafe {
-        let rc = rc_load(p);
+        let header = header_word(p);
+        let rc = header & RC_STATE_MASK;
         if rc < IMMORTAL_RC {
-            // Single-threaded → shared: set the marker, keep the count in the low
-            // bits. `scan_push` enqueues the boxed children to mark them too.
-            write_u64(p, RC_OFFSET, header_word(p) | MT_FLAG);
+            let moved = matches!(publication, Publication::ChannelMove)
+                && rc == 1
+                && header & COMPACT_DATA != 0;
+            if !moved {
+                write_u64(p, RC_OFFSET, header | MT_FLAG);
+            }
             scan_push(p, work);
         }
         // Already shared (`MT_FLAG` set ⇒ `rc ≥ MT_FLAG > IMMORTAL_RC`) or immortal

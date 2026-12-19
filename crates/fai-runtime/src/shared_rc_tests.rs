@@ -5,6 +5,174 @@ use std::sync::Barrier;
 use super::*;
 use crate::tests::lock;
 
+fn message(fields: &[Value]) -> Value {
+    // SAFETY: all slots are initialized and transfer one owned word apiece.
+    unsafe { fai_make_data(1, fields.len() as i64, fields.as_ptr()) }
+}
+
+fn state(value: Value) -> u64 {
+    // SAFETY: the caller holds an owner of this boxed value.
+    unsafe { rc_load(as_obj(value)) }
+}
+
+fn receive(channel: Value) -> Value {
+    let received = scheduler::fai_recv(channel);
+    assert!(is_boxed(received));
+    let value = fai_data_field(received, 0);
+    fai_drop(received);
+    value
+}
+
+#[test]
+fn channel_moves_a_unique_compact_root_but_shares_every_descendant() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let channel = fai_mark_shared(scheduler::fai_channel(make_int(1)));
+    let receiver = fai_dup(channel);
+    let retained = make_str("retained");
+    let nested = message(&[fai_dup(retained)]);
+    let root = message(&[nested, make_int(9)]);
+    let start = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            let owned = receive(receiver);
+            assert_eq!(state(owned), 1);
+            let child = fai_data_field(owned, 0);
+            assert_eq!(state(child), MT_FLAG | 2);
+            fai_drop(owned);
+            let text = fai_data_field(child, 0);
+            assert_ne!(state(text) & MT_FLAG, 0);
+            fai_drop(child);
+            assert_eq!(read_string(text), b"retained");
+            fai_drop(text);
+        });
+        scheduler::fai_send(channel, root);
+        start.wait();
+        for _ in 0..16 {
+            fai_drop(fai_dup(retained));
+        }
+        fai_drop(retained);
+    });
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn channel_marks_a_retained_root_and_preserves_the_sender_snapshot() {
+    let _guard = lock();
+    let before = live_count();
+    let channel = scheduler::fai_channel(make_int(1));
+    let root = message(&[make_str("old")]);
+    scheduler::fai_send(fai_dup(channel), fai_dup(root));
+    assert_eq!(state(root), MT_FLAG | 2);
+    let other = receive(channel);
+    assert_eq!(other, root);
+    fai_drop(other);
+    assert_eq!(state(root), MT_FLAG | 1);
+    let field = fai_data_field(root, 0);
+    assert_eq!(state(field), MT_FLAG | 2);
+    assert_eq!(read_string(field), b"old");
+    fai_drop(field);
+    fai_drop(root);
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn channel_never_demotes_an_already_shared_sole_owner() {
+    let _guard = lock();
+    let before = live_count();
+    let channel = scheduler::fai_channel(make_int(1));
+    scheduler::fai_send(fai_dup(channel), fai_mark_shared(message(&[make_str("old")])));
+    let received = receive(channel);
+    assert_eq!(state(received), MT_FLAG | 1);
+    fai_drop(received);
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn moved_compact_message_can_be_republished_with_a_live_alias() {
+    let _guard = lock();
+    let before = live_count();
+    let channel = scheduler::fai_channel(make_int(1));
+    scheduler::fai_send(fai_dup(channel), message(&[fai_box_int(i64::MAX)]));
+    let received = receive(fai_dup(channel));
+    assert_eq!(state(received), 1);
+    scheduler::fai_send(fai_dup(channel), fai_dup(received));
+    assert_eq!(state(received), MT_FLAG | 2);
+    let again = receive(channel);
+    fai_drop(received);
+    let field = fai_data_field(again, 0);
+    assert_eq!(read_int(field), i64::MAX);
+    fai_drop(again);
+    fai_drop(field);
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn moving_a_message_preserves_raw_slots_and_aliased_fields() {
+    let _guard = lock();
+    let before = live_count();
+    let channel = scheduler::fai_channel(make_int(1));
+    let text = make_str("twice");
+    let fields = [0, text, fai_dup(text)];
+    // SAFETY: raw Float zero is in slot zero; the other two slots each own text.
+    let root = unsafe { fai_make_data_scalar(intern_data_descriptor(1), 2047, 3, fields.as_ptr()) };
+    scheduler::fai_send(fai_dup(channel), root);
+    let received = receive(channel);
+    assert_eq!(state(received), 1);
+    assert_eq!(read_int(fai_data_tag(received)), 2047);
+    let raw = fai_data_field(received, 0);
+    assert_eq!(read_float(raw).to_bits(), 0);
+    fai_drop(raw);
+    let alias = fai_data_field(received, 2);
+    assert_eq!(state(alias), MT_FLAG | 3);
+    fai_drop(received);
+    assert_eq!(state(alias), MT_FLAG | 1);
+    fai_drop(alias);
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn an_extended_message_keeps_the_shared_publication_path() {
+    let _guard = lock();
+    let before = live_count();
+    let channel = scheduler::fai_channel(make_int(1));
+    let child = make_str("last");
+    let mut fields = [FAI_UNIT; 16];
+    fields[15] = child;
+    scheduler::fai_send(fai_dup(channel), message(&fields));
+    let received = receive(channel);
+    assert_eq!(state(received), MT_FLAG | 1);
+    assert_eq!(state(child), MT_FLAG | 1);
+    fai_drop(received);
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn a_closed_channel_discards_the_moved_root_and_its_owned_reference() {
+    let _guard = lock();
+    let before = live_count();
+    let channel = scheduler::fai_channel(make_int(1));
+    scheduler::fai_close(fai_dup(channel));
+    let child = make_str("still live");
+    scheduler::fai_send(channel, message(&[fai_dup(child)]));
+    assert_eq!(state(child), MT_FLAG | 1);
+    assert_eq!(read_string(child), b"still live");
+    fai_drop(child);
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn a_channel_releases_a_buffered_move_on_another_thread() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let channel = scheduler::fai_channel(make_int(1));
+    scheduler::fai_send(fai_dup(channel), message(&[make_str("pending")]));
+    let owned = fai_mark_shared(channel);
+    std::thread::spawn(move || fai_drop(owned)).join().unwrap();
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
 /// Keeps an owning reference on each thread while count changes race with an
 /// inspection. The caller's reference survives the joined threads.
 fn churn(value: Value, inspect: impl Fn(Value) + Sync) {
