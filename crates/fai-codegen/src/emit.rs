@@ -1330,7 +1330,9 @@ fn build_fn<M: Module>(
         // heap cell (each tail of an `if` returns independently — no merge).
         if let Some(reprs) = abi.spread_return().filter(|_| register_entry) {
             let n = reprs.len();
-            let header = if (!tr.concurrent || abi.tagged_result().is_some())
+            let header = if (!tr.concurrent
+                || abi.tagged_result().is_some()
+                || matches!(reprs, [Repr::Uniform, Repr::Uniform]))
                 && core_fn.params == lowered.entry().params
                 && has_spread_self_tail(
                     &core_fn.body,
@@ -1349,7 +1351,7 @@ fn build_fn<M: Module>(
             } else {
                 None
             };
-            tr.spread_return_body(&core_fn.body, n);
+            tr.spread_return_body(&core_fn.body, reprs);
             if let Some(header) = header {
                 tr.builder.seal_block(header);
             }
@@ -7395,14 +7397,30 @@ impl<M: Module> Translator<'_, M> {
     /// Translates the body of a spread-result function, returning its N typed
     /// components multi-value at every tail. A tail `if` returns from each branch
     /// directly (no merge); binders are emitted with their continuation recursed.
-    fn spread_return_body(&mut self, e: &CExpr, n: usize) {
+    fn spread_return_body(&mut self, e: &CExpr, reprs: &[Repr]) {
         if let Some(body) = self.ownership_prefix(e) {
-            self.spread_return_body(body, n);
+            self.spread_return_body(body, reprs);
             return;
         }
         match &e.kind {
             ExprKind::Spread { components } => {
-                let vals: Vec<Value> = components.iter().map(|c| self.expr_component(c)).collect();
+                // A field forwarded from a tagged payload can still have a
+                // uniform marker type. The destination ABI determines whether
+                // to consume its box and return a raw scalar.
+                debug_assert_eq!(components.len(), reprs.len());
+                let vals: Vec<Value> = components
+                    .iter()
+                    .zip(reprs)
+                    .map(|(component, repr)| match repr {
+                        Repr::ScalarFloat => self.expr_f64(component),
+                        Repr::ScalarInt => {
+                            let value = self.expr(component);
+                            self.as_raw_int(value)
+                        }
+                        Repr::Uniform => self.expr_boxed(component),
+                        _ => unreachable!("invalid spread result component"),
+                    })
+                    .collect();
                 self.builder.ins().return_(&vals);
             }
             ExprKind::If { cond, then, els } => {
@@ -7415,62 +7433,60 @@ impl<M: Module> Translator<'_, M> {
                 self.builder.seal_block(then_b);
                 self.bounds.refine(cond, true);
                 self.refine_tag(cond, true);
-                self.spread_return_body(then, n);
+                self.spread_return_body(then, reprs);
                 self.builder.switch_to_block(else_b);
                 self.builder.seal_block(else_b);
                 self.bounds = saved_bounds;
                 self.known_tags = saved_tags.clone();
                 self.bounds.refine(cond, false);
                 self.refine_tag(cond, false);
-                self.spread_return_body(els, n);
+                self.spread_return_body(els, reprs);
                 self.known_tags = saved_tags;
             }
             ExprKind::Let { local, value, body } => {
                 if let Some(next) = self.fold_callback_comparison(*local, value, body) {
-                    self.spread_return_body(next, n);
+                    self.spread_return_body(next, reprs);
                     return;
                 }
                 if self.forward_boolean(*local, value, body) {
-                    self.spread_return_body(body, n);
+                    self.spread_return_body(body, reprs);
                     return;
                 }
                 let v = self.expr(value);
                 self.define_var(*local, v);
                 self.bce_transfer(*local, value);
-                self.spread_return_body(body, n);
+                self.spread_return_body(body, reprs);
             }
             ExprKind::LetMany { locals, value, body } => {
-                if self.spread_self_tail(locals, value, body, n) {
+                if self.spread_self_tail(locals, value, body, reprs.len()) {
                     return;
                 }
                 self.bind_letmany(locals, value);
-                self.spread_return_body(body, n);
+                self.spread_return_body(body, reprs);
             }
             ExprKind::Reset { value, token, body } => {
                 let tok = self.reset_data(value);
                 self.define_var(*token, tok);
-                self.spread_return_body(body, n);
+                self.spread_return_body(body, reprs);
             }
             ExprKind::FreeReuse { token, body } => {
                 let tok = self.use_var(*token);
                 let f = self.runtime("fai_free_reuse", 1, false);
                 self.builder.ins().call(f, &[tok]);
-                self.spread_return_body(body, n);
+                self.spread_return_body(body, reprs);
             }
             ExprKind::Dup { local, body } => {
                 self.dup_local(*local);
-                self.spread_return_body(body, n);
+                self.spread_return_body(body, reprs);
             }
             ExprKind::Drop { local, body } => {
                 self.drop_local(*local);
-                self.spread_return_body(body, n);
+                self.spread_return_body(body, reprs);
             }
             // A boxed FFA value as the tail (defensive: SROA usually emits a
             // `Spread`): explode it into its scalar components and return them.
             _ => {
                 let base = self.expr(e);
-                let abi = (self.signature_of)(self.lowered.def);
-                let reprs = abi.spread_return().expect("spread result");
                 let vals: Vec<_> = reprs
                     .iter()
                     .enumerate()

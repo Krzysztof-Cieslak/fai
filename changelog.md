@@ -11,6 +11,10 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Return eligible pairs and `Result` record fields in registers at direct
+  calls, avoiding temporary cells while preserving ownership of unused
+  fields and the boxed representation at first-class boundaries. Forwarded
+  `Result` fields now convert to the destination's raw `Int` convention.
 - Skip unnecessary reference-count calls for immediate and immortal values in
   concurrent programs. Loops can also reuse an unchanged, exactly saturated
   static callback after checking its header atomically.

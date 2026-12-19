@@ -675,9 +675,8 @@ impl Rc<'_> {
                 };
                 self.operands_rc(args, &borrows, live, rebuilt)
             }
-            // A spread aggregate's components are scalar floats (no reference
-            // count): consumed into the multi-value result/argument, their dup/drop
-            // are runtime no-ops, but the consume discipline is kept uniform.
+            // A multi-value return consumes each component, transferring any
+            // owned uniform words independently. Scalars carry no count.
             K::Spread { components } => {
                 let borrows = vec![false; components.len()];
                 let rebuilt = move |components| CExpr::new(K::Spread { components }, ty.clone());
