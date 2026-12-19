@@ -2012,6 +2012,37 @@ pub unsafe extern "C" fn fai_make_compact2(header: u64, first: Value, second: Va
     unsafe { make_compact(NO_REUSE, header, [first, second]) }
 }
 
+/// Build a compact three-field value without a spilled field array.
+///
+/// # Safety
+/// `header` is the initial compact header for three owned uniform fields.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_make_compact3(
+    header: u64,
+    first: Value,
+    second: Value,
+    third: Value,
+) -> Value {
+    // SAFETY: the three owned slots match the supplied header.
+    unsafe { make_compact(NO_REUSE, header, [first, second, third]) }
+}
+
+/// Build a compact four-field value without a spilled field array.
+///
+/// # Safety
+/// `header` is the initial compact header for four owned uniform fields.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_make_compact4(
+    header: u64,
+    first: Value,
+    second: Value,
+    third: Value,
+    fourth: Value,
+) -> Value {
+    // SAFETY: the four owned slots match the supplied header.
+    unsafe { make_compact(NO_REUSE, header, [first, second, third, fourth]) }
+}
+
 /// Rebuild a compact one-field value, allocating if the token cannot be used.
 ///
 /// # Safety
@@ -2037,6 +2068,41 @@ pub unsafe extern "C" fn fai_reuse_compact2(
 ) -> Value {
     // SAFETY: the caller supplies the token, header and both matching slots.
     unsafe { make_compact(token, header, [first, second]) }
+}
+
+/// Rebuild a compact three-field value, allocating if the token cannot be used.
+///
+/// # Safety
+/// `token` is null or an owned reset cell. `header` is the initial compact
+/// header for three owned uniform fields.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_reuse_compact3(
+    token: Value,
+    header: u64,
+    first: Value,
+    second: Value,
+    third: Value,
+) -> Value {
+    // SAFETY: the caller transfers the token and all three matching slots.
+    unsafe { make_compact(token, header, [first, second, third]) }
+}
+
+/// Rebuild a compact four-field value, allocating if the token cannot be used.
+///
+/// # Safety
+/// `token` is null or an owned reset cell. `header` is the initial compact
+/// header for four owned uniform fields.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_reuse_compact4(
+    token: Value,
+    header: u64,
+    first: Value,
+    second: Value,
+    third: Value,
+    fourth: Value,
+) -> Value {
+    // SAFETY: the caller transfers the token and all four matching slots.
+    unsafe { make_compact(token, header, [first, second, third, fourth]) }
 }
 
 /// Allocates a data value `{ tag, fields… }` (rc = 1), copying `nfields` owned

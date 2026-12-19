@@ -3963,12 +3963,15 @@ Editor integration:
     Fresh non-niche data constructions of up to eight fields use the same exposed
     pool heads as array allocation, writing the header and fields inline on a hit.
     Empty pools, wider shapes and concurrent code retain runtime construction.
-    For concurrent construction of compact cells with one or two uniform fields,
+    For concurrent construction of compact cells with up to four uniform fields,
     generated code passes a precomputed initial header and the owned slot words
     in registers after evaluating the fields in source order. A reuse entry also
-    receives the token. The runtime checks the original physical allocation size
-    before reuse and otherwise allocates on the current worker. Larger shapes,
-    scalar bitmaps and extended headers retain the general field-array ABI.
+    receives the token. Windows x64 has four argument registers, so only three
+    fresh fields or two with a token fit. The six arguments of four-field reuse
+    fit on x86-64 System V and AArch64. The runtime checks the original physical
+    allocation size before reuse and otherwise allocates on the current worker.
+    Calls exceeding the register budget, larger shapes, scalar bitmaps and
+    extended headers retain the general field-array ABI.
     Tail loops cache the pool base; a non-looping branch fetches it at allocation
     so recursive leaf calls do not pay a lookup. Debug counters remain balanced.
     Native SSA values known to be permanent String literals or capture-free

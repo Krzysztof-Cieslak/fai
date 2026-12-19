@@ -504,11 +504,69 @@ fn concurrent_float_slot_keeps_the_descriptor_constructor() {
 }
 
 #[test]
-fn concurrent_three_field_construction_keeps_the_general_entry() {
+fn concurrent_three_field_construction_uses_four_arguments() {
     let ir = concurrent_constructor_ir(
         "module M\npublic build : String -> Bytes -> Bool -> (String * Bytes * Bool)\nlet build a b c = (a, b, c)\n",
     );
-    assert_eq!(ir.matches("stack_store").count(), 3, "{ir}");
+    assert_eq!(call_count(&ir), 1, "{ir}");
+    assert!(!ir.contains("stack_store"), "{ir}");
+    assert!(ir.contains("= (i64, i64, i64, i64) -> i64"), "{ir}");
+}
+
+#[test]
+fn concurrent_four_field_construction_respects_the_argument_register_budget() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic build : String -> Bytes -> Bool -> Char -> (String * Bytes * Bool * Char)\nlet build a b c d = (a, b, c, d)\n",
+    );
+    assert_eq!(call_count(&ir), 1, "{ir}");
+    if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
+        assert_eq!(ir.matches("stack_store").count(), 4, "{ir}");
+    } else {
+        assert!(!ir.contains("stack_store"), "{ir}");
+        assert!(ir.contains("= (i64, i64, i64, i64, i64) -> i64"), "{ir}");
+    }
+}
+
+#[test]
+fn concurrent_three_field_reuse_counts_the_token_as_an_argument() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic build : (String * String * String) -> (String * String * String)\nlet build t = match t with | (a, b, c) -> (c, a, b)\n",
+    );
+    if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
+        assert_eq!(ir.matches("stack_store").count(), 3, "{ir}");
+    } else {
+        assert!(!ir.contains("stack_store"), "{ir}");
+        assert!(ir.contains("= (i64, i64, i64, i64, i64) -> i64"), "{ir}");
+    }
+}
+
+#[test]
+fn concurrent_four_field_reuse_counts_the_token_as_an_argument() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic build : (String * String * String * String) -> (String * String * String * String)\nlet build t = match t with | (a, b, c, d) -> (d, a, b, c)\n",
+    );
+    if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
+        assert_eq!(ir.matches("stack_store").count(), 4, "{ir}");
+    } else {
+        assert!(!ir.contains("stack_store"), "{ir}");
+        assert!(ir.contains("= (i64, i64, i64, i64, i64, i64) -> i64"), "{ir}");
+    }
+}
+
+#[test]
+fn concurrent_five_field_construction_keeps_the_general_entry() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic build : String -> Bytes -> Bool -> Char -> String -> (String * Bytes * Bool * Char * String)\nlet build a b c d e = (a, b, c, d, e)\n",
+    );
+    assert_eq!(ir.matches("stack_store").count(), 5, "{ir}");
+}
+
+#[test]
+fn concurrent_raw_float_in_the_fourth_slot_keeps_the_descriptor() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic build : String -> Bytes -> Bool -> Float -> (String * Bytes * Bool * Float)\nlet build a b c d = (a, b, c, d)\n",
+    );
+    assert_eq!(ir.matches("stack_store").count(), 4, "{ir}");
 }
 
 #[test]
