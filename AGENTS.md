@@ -597,6 +597,10 @@ shared cells, incompatible tokens, and concurrent execution use runtime fallback
 Small fresh data constructions also pop pooled cells and write their headers and
 fields inline. Tail loops cache the pool base once; branch-only recursive
 allocations fetch it at the construction, keeping leaf calls free of that work.
+Concurrent code passes the initial header and owned slots of compact one- and
+two-field uniform cells directly to the runtime after evaluating every field.
+Fresh and reuse entries share the same size check and allocation accounting
+as ordinary constructors. Scalar slots and extended headers keep the array ABI.
 Reconstruction with a null reuse token also takes the inline pool path; its pool
 lookup stays on that fallback when the function otherwise needs no fresh cells.
 Reuse selection includes typed parameters and follows local aliases. A projected

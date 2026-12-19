@@ -73,6 +73,8 @@ fn register_runtime(builder: &mut JITBuilder) {
     sym!("fai_equal", rt::fai_equal);
     sym!("fai_equal_borrowed", rt::fai_equal_borrowed);
     sym!("fai_make_data", rt::fai_make_data);
+    sym!("fai_make_compact1", rt::fai_make_compact1);
+    sym!("fai_make_compact2", rt::fai_make_compact2);
     sym!("fai_make_data_scalar", rt::fai_make_data_scalar);
     sym!("fai_niche_a_to_std", rt::fai_niche_a_to_std);
     sym!("fai_std_to_niche_a", rt::fai_std_to_niche_a);
@@ -82,6 +84,8 @@ fn register_runtime(builder: &mut JITBuilder) {
     sym!("fai_take_fields", rt::fai_take_fields);
     sym!("fai_reset_fields", rt::fai_reset_fields);
     sym!("fai_reuse", rt::fai_reuse);
+    sym!("fai_reuse_compact1", rt::fai_reuse_compact1);
+    sym!("fai_reuse_compact2", rt::fai_reuse_compact2);
     sym!("fai_reuse_scalar", rt::fai_reuse_scalar);
     sym!("fai_free_reuse", rt::fai_free_reuse);
     sym!("fai_data_tag", rt::fai_data_tag);

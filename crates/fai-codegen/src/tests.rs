@@ -384,6 +384,53 @@ fn concurrent_pair_consumption_needs_one_release_before_the_callback() {
     assert_eq!(call_count(&ir), 2, "one transfer and one callback:\n{ir}");
 }
 
+fn concurrent_constructor_ir(src: &str) -> String {
+    function_ir_options("M.fai", src, "build", fai_db::SourceOrigin::User, false, true).remove(0)
+}
+
+#[test]
+fn concurrent_one_field_construction_passes_the_payload_in_a_register() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic type Box 'a = | Box 'a\npublic build : 'a -> Box 'a\nlet build x = Box x\n",
+    );
+    assert_eq!(call_count(&ir), 1, "{ir}");
+    assert!(!ir.contains("stack_store"), "unexpected constructor spill:\n{ir}");
+}
+
+#[test]
+fn concurrent_pair_construction_passes_both_fields_in_registers() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic build : String -> Bytes -> (String * Bytes)\nlet build a b = (a, b)\n",
+    );
+    assert_eq!(call_count(&ir), 1, "{ir}");
+    assert!(!ir.contains("stack_store"), "unexpected constructor spill:\n{ir}");
+}
+
+#[test]
+fn concurrent_pair_reconstruction_passes_the_token_and_fields_in_registers() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic build : (String * String) -> (String * String)\nlet build pair = match pair with | (a, b) -> (b, a)\n",
+    );
+    assert_eq!(call_count(&ir), 2, "one reset and one reuse:\n{ir}");
+    assert!(!ir.contains("stack_store"), "unexpected reuse spill:\n{ir}");
+}
+
+#[test]
+fn concurrent_float_slot_keeps_the_descriptor_constructor() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic build : Float -> String -> (Float * String)\nlet build a b = (a, b)\n",
+    );
+    assert!(ir.contains("stack_store"), "missing scalar-slot constructor:\n{ir}");
+}
+
+#[test]
+fn concurrent_three_field_construction_keeps_the_general_entry() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic build : String -> Bytes -> Bool -> (String * Bytes * Bool)\nlet build a b c = (a, b, c)\n",
+    );
+    assert_eq!(ir.matches("stack_store").count(), 3, "{ir}");
+}
+
 #[test]
 fn merging_literals_with_owned_text_keeps_the_dynamic_release() {
     assert_eq!(
