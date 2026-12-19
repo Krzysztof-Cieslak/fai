@@ -809,14 +809,17 @@ buffer allocation as well as in-place reuse.
 Compact data headers reduce a two-field cell from 48 to 24 bytes. Non-data buffer
 and handle layouts remain descriptor-based, and compact/extended data values
 interoperate through the same structural and ownership operations.
-Iterative destruction scans and recycles compact data through one inline path,
-decoding its shape once. Child order and extended/resource finalization paths
-remain the same.
-Small compact cells with at most one boxed child release as a direct iterative
-chain. General worklist storage is created only when a branching or extended
-shape needs it; shared children stop the chain without changing their contents.
-Dead arrays release their elements in bounded suffix batches, keeping the
-remaining prefix as an internal continuation. The destruction worklist therefore
+Iterative destruction classifies compact data using its header and stops
+at the second boxed child. Branching cells retain reverse field release order.
+Compact cells with at most one boxed child release as a direct iterative
+chain. Shared children stop the chain without changing their contents.
+Inline strings, Bytes, boxed numbers, arrays and closures without boxed
+children bypass the destruction worklist. String views still release their
+base; cached TCP buffers and native handles keep their own cleanup paths.
+Compact resets retain the parent and drop uniform children in reverse order.
+Dead arrays skip trailing immediates and release their elements in bounded
+suffix batches, keeping the remaining prefix as an internal continuation.
+The destruction worklist therefore
 depends on nesting depth rather than array width; shared arrays retain their
 contents until the last owner releases them, and raw Float arrays remain leaves.
 Structural equality, ordering and hashing likewise share one shape snapshot per
