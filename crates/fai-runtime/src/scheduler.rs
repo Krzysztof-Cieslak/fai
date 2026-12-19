@@ -1223,11 +1223,12 @@ pub extern "C" fn fai_channel(capacity: Value) -> Value {
     channel_handle_value(channel(capacity))
 }
 
-/// Sends a value on a channel, parking while full. The value's graph is marked
-/// shared (it crosses to the receiver). Consumes both operands; returns `Unit`.
+/// Sends a value on a channel, parking while full. Publication transfers the
+/// message to one receiver or to the channel's discard path. Consumes both
+/// operands; returns `Unit`.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_send(chan: Value, v: Value) -> Value {
-    crate::fai_mark_shared(v);
+    crate::publish(v, crate::Publication::ChannelMove);
     chan_send(&chan_of(chan), v);
     crate::fai_drop(chan);
     crate::FAI_UNIT
