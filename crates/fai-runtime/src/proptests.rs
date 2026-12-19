@@ -27,6 +27,47 @@ where
 const TRUE: Value = 3;
 const FALSE: Value = 1;
 
+#[test]
+fn prop_transferred_pair_matches_ordinary_ownership() {
+    check(
+        (any::<i64>(), any::<i64>(), any::<bool>(), any::<bool>(), any::<bool>()),
+        |(x, y, shared, retain, reset)| {
+            let base = (live_count(), live_bytes());
+            let fields = [fai_box_int(x), fai_box_int(y)];
+            // SAFETY: two owned words are transferred into a compact uniform pair.
+            let pair = unsafe { fai_make_data(0, 2, fields.as_ptr()) };
+            if shared {
+                fai_mark_shared(pair);
+            }
+            let snapshot = retain.then(|| fai_dup(pair));
+            // SAFETY: `fields` holds both original slot words, still protected
+            // by `pair`. Only after consumption do they own their references.
+            unsafe {
+                if reset {
+                    let token = fai_reset_fields(pair);
+                    prop_assert_eq!(token != NO_REUSE, !retain);
+                    fai_free_reuse(token);
+                } else {
+                    fai_take_fields(pair);
+                }
+            }
+            prop_assert_eq!((unbox_int(fields[0]), unbox_int(fields[1])), (x, y));
+            fai_drop(fields[0]);
+            fai_drop(fields[1]);
+            if let Some(snapshot) = snapshot {
+                let a = fai_data_field(snapshot, 0);
+                let b = fai_data_field(snapshot, 1);
+                prop_assert_eq!((unbox_int(a), unbox_int(b)), (x, y));
+                fai_drop(a);
+                fai_drop(b);
+                fai_drop(snapshot);
+            }
+            prop_assert_eq!((live_count(), live_bytes()), base);
+            Ok(())
+        },
+    );
+}
+
 unsafe extern "C" fn code_add(_env: *const i64, args: *const i64) -> Value {
     // SAFETY: two owned arguments; `fai_int_add` consumes both.
     unsafe { fai_int_add(*args, *args.add(1)) }

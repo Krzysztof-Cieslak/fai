@@ -3220,8 +3220,13 @@ Editor integration:
     Consecutive distinct uniform-field projections ending at their owner's drop
     or reset may transfer the fields when the cell is uniquely owned. The field
     slots are cleared before the ordinary owner release, preserving each child
-    reference. Shared and borrowed owners, concurrent execution, scalar conversions
-    and uncertain layouts retain ordinary projections. Alternative branches may
+    reference. In concurrent execution, complete in-order extraction of a compact
+    one- or two-field cell with uniform slots combines with the adjacent drop
+    or reset. After loading all fields, one runtime operation transfers their
+    ownership and frees the sole local parent or retains its empty reuse token.
+    Shared, immortal and multiply owned parents use ordinary acquisitions before
+    release. No thread-local pointer crosses a suspension. Borrowed owners,
+    scalar conversions and uncertain layouts retain ordinary projections. Alternative branches may
     transfer the same field only when every read belongs to a valid death-point
     group. A repeated or earlier read outside such a group keeps that field's
     ordinary projection at all sites. Release points are unchanged.

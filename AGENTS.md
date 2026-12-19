@@ -634,8 +634,12 @@ its original tagged or boxed word instead of unboxing and reboxing. It acquires 
 reference before the original parent releases; arithmetic consumers stay raw.
 Distinct consecutive uniform-field extractions immediately followed by their
 owner's release can move fields out of a unique cell. Cleared slots prevent the
-owner from releasing the transferred references. Shared, borrowed, concurrent,
-scalar-converting and uncertain projections retain ordinary ownership.
+owner from releasing the transferred references. In concurrent code, complete
+in-order extraction of a compact one- or two-field uniform cell can instead
+consume the parent in one runtime call. A sole local owner transfers the fields
+and frees or resets the cell without scanning them. Shared and multiply owned
+cells acquire the children before releasing the parent. Borrowed, scalar-converting
+and uncertain projections retain ordinary ownership.
 Mutually exclusive branches may each transfer the same fields when every read
 belongs to such a death-point group. A read outside a group keeps that field's
 ordinary projection, so earlier inspections and surviving owners remain intact.
