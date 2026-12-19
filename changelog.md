@@ -11,6 +11,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Pass one- and two-field compact data values directly to runtime constructors
+  in concurrent code, avoiding temporary field arrays for fresh and reused cells.
 - Reduce reference counting in concurrent programs when a match extracts every
   field of a small data value and immediately releases or reuses its storage.
 - Reuse up to 64 released 15 KiB TCP receive buffers per worker for large

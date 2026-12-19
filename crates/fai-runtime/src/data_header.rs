@@ -255,6 +255,145 @@ mod tests {
         number
     }
 
+    fn uniform_header(tag: u32, fields: usize) -> u64 {
+        compact_data_metadata(tag, fields, 0).unwrap() | 1
+    }
+
+    #[test]
+    fn register_wrapper_preserves_the_maximum_tag_and_full_width_payload() {
+        let _guard = lock();
+        let before = (live_count(), live_bytes());
+        let child = fai_box_int(i64::MIN);
+        let bytes = live_bytes();
+        let allocated = allocations();
+        // SAFETY: one owned boxed integer and its one-field compact header.
+        let cell = unsafe { fai_make_compact1(uniform_header(2047, 1), child) };
+        assert_eq!(allocations(), allocated + 1);
+        assert_eq!(live_bytes() - bytes, 16);
+        let expected = data(2047, &[fai_dup(child)]);
+        assert!(values_equal(cell, expected));
+        assert_eq!(fai_hash_borrowed(cell), fai_hash_borrowed(expected));
+        fai_drop(expected);
+        fai_drop(cell);
+        assert_eq!((live_count(), live_bytes()), before);
+    }
+
+    #[test]
+    fn register_pair_transfers_two_references_to_the_same_child() {
+        let _guard = lock();
+        let before = (live_count(), live_bytes());
+        let child = make_str("alias");
+        let bytes = live_bytes();
+        // SAFETY: both slots receive their own reference to the string.
+        let cell = unsafe { fai_make_compact2(uniform_header(0, 2), child, fai_dup(child)) };
+        assert_eq!(live_bytes() - bytes, 24);
+        let alias = fai_dup(cell);
+        let first = fai_data_field(cell, 0);
+        fai_drop(cell);
+        let second = fai_data_field(alias, 1);
+        fai_drop(alias);
+        assert_eq!(first, second);
+        fai_drop(first);
+        assert_eq!(read_string(second), b"alias");
+        fai_drop(second);
+        assert_eq!((live_count(), live_bytes()), before);
+    }
+
+    #[test]
+    fn register_constructed_cells_can_be_released_by_another_worker() {
+        let _guard = lock();
+        let before = (live_count(), live_bytes());
+        let payload = make_str("sent");
+        // SAFETY: both fields are owned and the metadata marks them as uniform.
+        let pair = unsafe { fai_make_compact2(uniform_header(1, 2), imm_int(5), payload) };
+        let shared = fai_mark_shared(pair);
+        std::thread::spawn(move || {
+            let field = fai_data_field(shared, 1);
+            fai_drop(shared);
+            assert_eq!(read_string(field), b"sent");
+            fai_drop(field);
+        })
+        .join()
+        .unwrap();
+        assert_eq!((live_count(), live_bytes()), before);
+    }
+
+    #[test]
+    fn register_rebuild_replaces_the_scalar_bitmap_and_tag() {
+        let _guard = lock();
+        let before = (live_count(), live_bytes());
+        let scalar = intern_data_descriptor(1);
+        let bits = [f64::NAN.to_bits() as i64, imm_int(4)];
+        // SAFETY: slot zero is a raw Float and slot one is an immediate.
+        let old = unsafe { fai_make_data_scalar(scalar, 1, 2, bits.as_ptr()) };
+        let token = fai_drop_reuse(old);
+        let child = make_str("transferred");
+        let allocated = allocations();
+        // SAFETY: the reset token and both uniform fields transfer to the pair.
+        let rebuilt =
+            unsafe { fai_reuse_compact2(token, uniform_header(2047, 2), child, FAI_UNIT) };
+        assert_eq!(rebuilt, old);
+        assert_eq!(allocations(), allocated);
+        // SAFETY: the new pair remains owned and its header is initialized.
+        unsafe {
+            assert_eq!(data_scalars(as_obj(rebuilt)), 0);
+            assert_eq!(data_tag(as_obj(rebuilt)), 2047);
+            assert_eq!(rc_load(as_obj(rebuilt)), 1);
+        }
+        fai_drop(rebuilt);
+        assert_eq!((live_count(), live_bytes()), before);
+    }
+
+    #[test]
+    fn register_rebuild_rejects_extended_storage_with_the_same_arity() {
+        let _guard = lock();
+        let before = (live_count(), live_bytes());
+        let old = data(2048, &[FAI_UNIT]);
+        let token = fai_drop_reuse(old);
+        let allocated = allocations();
+        // SAFETY: one owned reset token, one immediate and its matching header.
+        let next = unsafe { fai_reuse_compact1(token, uniform_header(0, 1), FAI_UNIT) };
+        assert_eq!(allocations(), allocated + 1);
+        assert_eq!(live_bytes() - before.1, 16);
+        fai_drop(next);
+        assert_eq!((live_count(), live_bytes()), before);
+    }
+
+    #[test]
+    fn register_rebuild_with_a_shared_snapshot_allocates_a_new_pair() {
+        let _guard = lock();
+        let before = (live_count(), live_bytes());
+        let old = data(1, &[imm_int(1), imm_int(2)]);
+        let token = fai_drop_reuse(fai_dup(old));
+        assert_eq!(token, NO_REUSE);
+        let allocated = allocations();
+        // SAFETY: null token, two immediates and their matching compact header.
+        let next =
+            unsafe { fai_reuse_compact2(token, uniform_header(1, 2), imm_int(3), imm_int(4)) };
+        assert_ne!(old, next);
+        assert_eq!(allocations(), allocated + 1);
+        assert_eq!(fai_data_field(old, 0), imm_int(1));
+        assert_eq!(fai_data_field(next, 0), imm_int(3));
+        fai_drop(old);
+        fai_drop(next);
+        assert_eq!((live_count(), live_bytes()), before);
+    }
+
+    #[test]
+    fn register_rebuild_resets_transferred_ownership_to_local() {
+        let _guard = lock();
+        let before = (live_count(), live_bytes());
+        let old = fai_mark_shared(data(1, &[make_str("old")]));
+        let token = fai_drop_reuse(old);
+        // SAFETY: the reset owns the old wrapper. The new field is an immediate.
+        let next = unsafe { fai_reuse_compact1(token, uniform_header(0, 1), FAI_UNIT) };
+        assert_eq!(old, next);
+        // SAFETY: next owns a live initialized wrapper.
+        assert_eq!(unsafe { rc_load(as_obj(next)) }, 1);
+        fai_drop(next);
+        assert_eq!((live_count(), live_bytes()), before);
+    }
+
     #[test]
     fn two_field_cell_occupies_three_words() {
         let _guard = lock();

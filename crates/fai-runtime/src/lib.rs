@@ -1920,6 +1920,77 @@ unsafe fn mark_shared_one(p: *mut u8, work: &mut DropWork) {
 // Data values (constructors, records, tuples).
 // ---------------------------------------------------------------------------
 
+/// Construct an all-uniform compact cell using the compiler's precomputed
+/// header. Constant arity fixes both the allocation class and the slot stores.
+///
+/// # Safety
+/// `header` describes exactly `N` uniform fields with one local owner. Every
+/// field transfers one owned reference or is an immediate. `token` must be
+/// null or an owned reset cell.
+#[inline(always)]
+unsafe fn make_compact<const N: usize>(token: Value, header: u64, fields: [Value; N]) -> Value {
+    let tag = ((header >> COMPACT_TAG_SHIFT) & 2047) as u32;
+    debug_assert_eq!(compact_data_metadata(tag, N, 0).map(|m| m | 1), Some(header));
+    let size = COMPACT_FIELDS_OFFSET + N * 8;
+    // SAFETY: a non-null token owns a reset cell, including its size metadata.
+    let p = unsafe { take_reuse_storage(token, size) }.unwrap_or_else(|| alloc_raw(size));
+    // SAFETY: the allocation holds the compact header and all N owned words.
+    unsafe {
+        write_u64(p, RC_OFFSET, header);
+        for (i, field) in fields.into_iter().enumerate() {
+            write_i64(p, COMPACT_FIELDS_OFFSET + i * 8, field);
+        }
+    }
+    from_obj(p)
+}
+
+/// Build a compact one-field value without a spilled field array.
+///
+/// # Safety
+/// `header` is the initial compact header for one owned uniform field.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_make_compact1(header: u64, field: Value) -> Value {
+    // SAFETY: the caller supplies the complete header and its owned payload.
+    unsafe { make_compact(NO_REUSE, header, [field]) }
+}
+
+/// Build a compact two-field value without a spilled field array.
+///
+/// # Safety
+/// `header` is the initial compact header for two owned uniform fields.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_make_compact2(header: u64, first: Value, second: Value) -> Value {
+    // SAFETY: the caller supplies the complete header and both owned slots.
+    unsafe { make_compact(NO_REUSE, header, [first, second]) }
+}
+
+/// Rebuild a compact one-field value, allocating if the token cannot be used.
+///
+/// # Safety
+/// `token` is null or an owned reset cell. `header` is the initial compact
+/// header for one owned uniform field.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_reuse_compact1(token: Value, header: u64, field: Value) -> Value {
+    // SAFETY: the caller supplies the token, header and matching payload.
+    unsafe { make_compact(token, header, [field]) }
+}
+
+/// Rebuild a compact two-field value, allocating if the token cannot be used.
+///
+/// # Safety
+/// `token` is null or an owned reset cell. `header` is the initial compact
+/// header for two owned uniform fields.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_reuse_compact2(
+    token: Value,
+    header: u64,
+    first: Value,
+    second: Value,
+) -> Value {
+    // SAFETY: the caller supplies the token, header and both matching slots.
+    unsafe { make_compact(token, header, [first, second]) }
+}
+
 /// Allocates a data value `{ tag, fields… }` (rc = 1), copying `nfields` owned
 /// values from `fields` (ownership transfers in). Nullary constructors never
 /// reach here — codegen represents them as tagged immediates.
@@ -2786,6 +2857,27 @@ pub extern "C" fn fai_drop_reuse(v: Value) -> Value {
     NO_REUSE
 }
 
+/// Consume a token, returning compatible storage or releasing a size mismatch.
+/// Compare physical bytes, since the old and new header layouts may differ.
+///
+/// # Safety
+/// A non-null token must exclusively own a reset cell with its metadata intact.
+#[inline]
+unsafe fn take_reuse_storage(token: Value, size: usize) -> Option<*mut u8> {
+    if token == NO_REUSE {
+        return None;
+    }
+    let p = as_obj(token);
+    // SAFETY: the reset preserved the old header and released all children.
+    unsafe {
+        if object_size(p) == size {
+            return Some(p);
+        }
+        free_obj(p);
+    }
+    None
+}
+
 /// Builds a data value `{ tag, fields… }`, reusing `token`'s memory in place when
 /// it is a non-null token of exactly the right size, otherwise allocating a fresh
 /// object (and freeing a wrong-sized token). Ownership of the `fields` transfers
@@ -2825,24 +2917,16 @@ pub unsafe extern "C" fn fai_reuse_scalar(
     let n = usize::try_from(nfields).unwrap_or_else(|_| fai_allocation_size_panic());
     // SAFETY: the caller guarantees a valid data descriptor.
     let layout = DataLayout::new(tag, n, unsafe { desc_scalar_bitmap(desc) });
-    if token != NO_REUSE {
-        let p = token as usize as *mut u8;
-        // SAFETY: `token` is a reset object's memory; its size header is valid.
-        let cell_size = unsafe { object_size(p) };
-        if cell_size == layout.size {
-            // SAFETY: `p` has room for the header, tag, and `n` fields; its children
-            // were already released by `fai_drop_reuse` (per the old descriptor).
-            unsafe {
-                layout.initialize(p, desc, tag);
-                for i in 0..n {
-                    write_i64(p, layout.fields_offset + i * 8, *fields.add(i));
-                }
+    // SAFETY: the caller supplies a null token or a reset object.
+    if let Some(p) = unsafe { take_reuse_storage(token, layout.size) } {
+        // SAFETY: the matching allocation holds the header and all `n` fields.
+        unsafe {
+            layout.initialize(p, desc, tag);
+            for i in 0..n {
+                write_i64(p, layout.fields_offset + i * 8, *fields.add(i));
             }
-            return from_obj(p);
         }
-        // Wrong size: the token's children are gone, so just reclaim its memory.
-        // SAFETY: `p` is a reset object's memory.
-        unsafe { free_obj(p) };
+        return from_obj(p);
     }
     // SAFETY: `fields` points to `n` words (owned unless scalar).
     unsafe { fai_make_data_scalar(desc, tag, nfields, fields) }

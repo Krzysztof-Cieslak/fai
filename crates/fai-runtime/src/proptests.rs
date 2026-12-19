@@ -28,6 +28,50 @@ const TRUE: Value = 3;
 const FALSE: Value = 1;
 
 #[test]
+fn prop_compact_register_entries_agree_with_uniform_construction() {
+    check(
+        (0u32..2048, any::<i64>(), any::<i64>(), any::<bool>(), 0usize..4),
+        |(tag, x, y, pair, old_width)| {
+            let before = (live_count(), live_bytes());
+            let n = if pair { 2 } else { 1 };
+            let header = compact_data_metadata(tag, n, 0).unwrap() | 1;
+            let first = fai_box_int(x);
+            let second = if pair { fai_box_int(y) } else { FAI_UNIT };
+            let originals = [first, second];
+            // SAFETY: each cell gets its own references. The generated compact
+            // header matches the selected arity and all fields use uniform slots.
+            let (expected, fresh, rebuilt) = unsafe {
+                let expected = fai_make_data(i64::from(tag), n as i64, originals.as_ptr());
+                let fresh = if pair {
+                    fai_make_compact2(header, fai_dup(first), fai_dup(second))
+                } else {
+                    fai_make_compact1(header, fai_dup(first))
+                };
+                let token = if old_width == 0 {
+                    NO_REUSE
+                } else {
+                    fai_drop_reuse(fai_make_data(0, old_width as i64, [FAI_UNIT; 3].as_ptr()))
+                };
+                let rebuilt = if pair {
+                    fai_reuse_compact2(token, header, fai_dup(first), fai_dup(second))
+                } else {
+                    fai_reuse_compact1(token, header, fai_dup(first))
+                };
+                (expected, fresh, rebuilt)
+            };
+            prop_assert!(values_equal(expected, fresh));
+            prop_assert!(values_equal(expected, rebuilt));
+            prop_assert_eq!(fai_hash_borrowed(expected), fai_hash_borrowed(rebuilt));
+            fai_drop(expected);
+            fai_drop(fresh);
+            fai_drop(rebuilt);
+            prop_assert_eq!((live_count(), live_bytes()), before);
+            Ok(())
+        },
+    );
+}
+
+#[test]
 fn prop_transferred_pair_matches_ordinary_ownership() {
     check(
         (any::<i64>(), any::<i64>(), any::<bool>(), any::<bool>(), any::<bool>()),
