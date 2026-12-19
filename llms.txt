@@ -1131,6 +1131,8 @@ before network activity. Zero requests an ephemeral port for listen/bind.
 
 HTTP accepts bracketed IPv6 URLs such as `http://[::1]:8080/`; brackets remain
 in URL/Host rendering and are removed for socket and TLS address handling.
+`Url.requestTarget` keeps an explicitly empty query and omits the fragment:
+`Result.map Url.requestTarget (Url.parse "/items?#tab") = Ok "/items?"`.
 
 HTTPS adds the `Tls` capability. Its low-level `writePlaintext session bytes`
 returns the count accepted, not necessarily the full length: drain ciphertext
@@ -2004,6 +2006,8 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
   literal dot-segment normalization; escaped dots/slashes stay encoded. Empty
   paths inherit the base query unless explicitly replaced. `parse` accepts
   nonempty URI references, with nonempty authority hosts and ports in 0..65535.
+  Only the first `?` before `#` starts a query. Empty query and fragment
+  components are `Some ""`; missing ones are `None`.
 - **`Headers`** (opaque) — case-insensitive, order- and duplicate-preserving:
   `empty`/`fromList`/`toList`/`get`/`getAll`/`add`/`set`/`remove`/`contains`.
   Received headers retain validated text ranges; `get`/`getAll` materialize

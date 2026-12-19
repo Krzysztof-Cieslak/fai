@@ -83,3 +83,5 @@ example: Result.map (fun base ->
   Result.map Url.toString (Url.resolve base "../next")) (Url.parse "https://a.test/dir/page?q=1") = Ok (Ok "https://a.test/next")
 example: Result.map (fun base ->
   Result.map Url.toString (Url.resolve base "#part")) (Url.parse "https://a.test/dir/page?q=1") = Ok (Ok "https://a.test/dir/page?q=1#part")
+// An empty query stays on the request target. The fragment stays local.
+example: Result.map Url.requestTarget (Url.parse "//example.org/café?#details?x") = Ok "/café?"

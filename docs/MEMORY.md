@@ -5367,6 +5367,14 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     URL. Literal dot segments normalize without decoding percent escapes or
     collapsing repeated slashes. Authorities reject empty/malformed hosts and
     invalid decimal ports; bracketed host spelling is preserved for rendering.
+    Parsing locates the first `?` and `#` in the original reference. Only a `?`
+    before the fragment introduces a query; a present empty component remains
+    `Some ""`. A validated authority carries its mandatory host directly until
+    construction of the final component record, retaining the path's leading
+    slash. The scheme, query and fragment are available at that construction.
+    Single-byte delimiter search uses `memchr` because ASCII bytes never occur
+    inside multibyte UTF-8 scalars. Non-ASCII inputs still convert the match
+    position to a scalar index before slicing.
     HTTP removes IPv6 authority brackets at the socket/TLS handoff, shared by
     one-shot and pooled connections, while retaining them in the Host header.
   - TCP reads up to 4 KiB use bounded scratch storage in their coroutine frame,

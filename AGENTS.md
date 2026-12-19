@@ -969,6 +969,10 @@ Unsupported widths and unterminated literals return `None`.
 references, normalizing literal dot segments while preserving escaped separators.
 An empty path inherits the base query unless replaced. URL authorities require
 nonempty hosts, balanced bracket syntax, and unsigned decimal ports in 0..65535.
+`Url.parse` locates query and fragment delimiters in the original string and
+builds one complete component record. The first `#` ends any query, and empty
+components remain distinct from absent ones. Single-byte `String.splitOnce`
+searches scan for the ASCII byte and still report Unicode-scalar coordinates.
 HTTP keeps IPv6 brackets in URLs and Host headers, but passes the unbracketed
 address to TCP connection and TLS server-name construction, including pooled requests.
 
