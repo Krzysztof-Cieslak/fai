@@ -3895,11 +3895,16 @@ pub extern "C" fn fai_string_contains_borrowed(s: Value, needle: Value) -> Value
 /// operands are borrowed; finding an empty needle yields index zero.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_string_find_borrowed(needle: Value, s: Value) -> Value {
-    // SAFETY: both operands are live String values; find returns a UTF-8 boundary.
+    // SAFETY: both operands are live Strings. A single-byte UTF-8 needle
+    // is ASCII, so its first byte match is always a scalar boundary.
     let index = unsafe {
         let text = string_str(s);
-        text.find(string_str(needle))
-            .map(|offset| if string_is_ascii(s) { offset } else { text[..offset].chars().count() })
+        let pattern = string_str(needle);
+        let offset = match pattern.as_bytes() {
+            [byte] => memchr::memchr(*byte, text.as_bytes()),
+            _ => text.find(pattern),
+        };
+        offset.map(|i| if string_is_ascii(s) { i } else { text[..i].chars().count() })
     };
     make_int(index.map_or(-1, |value| value as i64))
 }

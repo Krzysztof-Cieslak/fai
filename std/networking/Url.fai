@@ -20,15 +20,15 @@ let fields url =
   match url with
   | MkUrl r -> r
 
-// The empty component record (an origin-form URL with just an empty path).
-emptyFields : { fragment : Option String, host : Option String, path : String, port : Option Int, query : Option String, scheme : Option String, userinfo : Option String }
-let emptyFields = {
-  fragment = None,
+// A relative path or a scheme without an authority.
+withoutAuthority : Option String -> String -> Option String -> Option String -> Url
+let withoutAuthority scheme path query fragment = MkUrl {
+  fragment = fragment,
   host = None,
-  path = "",
+  path = path,
   port = None,
-  query = None,
-  scheme = None,
+  query = query,
+  scheme = scheme,
   userinfo = None
 }
 
@@ -44,38 +44,40 @@ let isSome opt =
 splitFirst : String -> String -> Option (String * String)
 let splitFirst sep s = String.splitOnce sep s
 
-// Parse `host[:port]` (or `[ipv6][:port]`) into a host and optional port.
-parseHostPort : String -> Result (Option String * Option Int) String
-let parseHostPort hp =
-  if String.take 1 hp = "[" then
-    parseBracketHost hp
+// A valid authority always has a host. It becomes optional at the URL boundary.
+type Authority = Option String * String * Option Int
+
+// Complete the authority with `host[:port]` or `[ipv6][:port]`.
+parseHostPort : Option String -> String -> Result Authority String
+let parseHostPort ui hp =
+  if Prim.stringFind "[" hp = 0 then
+    parseBracketHost ui hp
   else
     match splitFirst ":" hp with
-    | None -> if validHost hp then Ok (Some hp, None) else Err "invalid URL host"
-    | Some (h, p) ->
-      if validHost h then
-        Result.map (fun port -> (Some h, Some port)) (parsePort p)
-      else
-        Err "invalid URL host"
+    | None -> if validHost hp then Ok (ui, hp, None) else Err "invalid URL host"
+    | Some (h, p) -> if validHost h then hostWithPort ui h p else Err "invalid URL host"
 
 // Parse a bracketed IPv6 authority `[....](:port)?`.
-parseBracketHost : String -> Result (Option String * Option Int) String
-let parseBracketHost hp =
+parseBracketHost : Option String -> String -> Result Authority String
+let parseBracketHost ui hp =
   match splitFirst "]" hp with
   | None -> Err "unterminated bracketed URL host"
   | Some (inside, after) ->
     let host = inside ++ "]"
     if not (validHost (String.drop 1 inside)) then
       Err "invalid bracketed URL host"
+    else if after = "" then
+      Ok (ui, host, None)
+    else if String.take 1 after = ":" then
+      hostWithPort ui host (String.drop 1 after)
     else
-      let port =
-        if after = "" then
-          Ok None
-        else if String.take 1 after = ":" then
-          Result.map (fun value -> Some value) (parsePort (String.drop 1 after))
-        else
-          Err "invalid text after bracketed URL host"
-      Result.map (fun port -> (Some host, port)) port
+      Err "invalid text after bracketed URL host"
+
+hostWithPort : Option String -> String -> String -> Result Authority String
+let hostWithPort ui host text =
+  match parsePort text with
+  | Err e -> Err e
+  | Ok port -> Ok (ui, host, Some port)
 
 validAuthorityBytes : Bytes -> Int -> Bool
 let validAuthorityBytes bytes i =
@@ -108,48 +110,62 @@ let parsePort text =
 someNonEmpty : String -> Option String
 let someNonEmpty s = if s = "" then None else Some s
 
-// Parse an authority `[userinfo@]host[:port]` into its parts.
-parseAuthority : String -> Result (Option String * Option String * Option Int) String
+// Validate optional userinfo before reading the host.
+parseAuthority : String -> Result Authority String
 let parseAuthority authority =
   match splitFirst "@" authority with
-  | None ->
-    match parseHostPort authority with
-    | Err e -> Err e
-    | Ok (host, port) -> Ok (None, host, port)
+  | None -> parseHostPort None authority
   | Some (ui, hostport) ->
     if not (validAuthorityBytes (Bytes.fromString ui) 0) then
       Err "invalid URL userinfo"
     else
-      match parseHostPort hostport with
-      | Err e -> Err e
-      | Ok (host, port) -> Ok (someNonEmpty ui, host, port)
+      parseHostPort (someNonEmpty ui) hostport
 
-// Parse `authority[/path]` after an explicit `//` marker.
-parseAuthorityPath : String -> Result Url String
-let parseAuthorityPath remainder =
-  let (authority, path) =
-    match splitFirst "/" remainder with
-    | None -> (remainder, "/")
-    | Some (authority, rest) -> (authority, "/" ++ rest)
+// Keep the first slash as part of the path. Build the complete URL only
+// after validating the authority, including its optional host port.
+parseAuthorityPath : Option String -> String -> Option String -> Option String -> Result Url String
+let parseAuthorityPath scheme remainder query fragment =
+  let slash = Prim.stringFind "/" remainder
+  let authority = if slash < 0 then remainder else String.take slash remainder
   match parseAuthority authority with
   | Err e -> Err e
   | Ok (ui, host, port) ->
-    Ok (MkUrl { emptyFields with host = host, path = path, port = port, userinfo = ui })
+    let path = if slash < 0 then "/" else String.drop slash remainder
+    Ok (MkUrl {
+      fragment = fragment,
+      host = Some host,
+      path = path,
+      port = port,
+      query = query,
+      scheme = scheme,
+      userinfo = ui
+    })
 
 /// Parse a nonempty URL or URI reference: an absolute scheme, a `//host/path`
 /// network-path reference, or a relative/origin-form path. Schemes are lower-cased;
-/// authorities require a nonempty host and decimal ports in 0..65535.
+/// authorities require a nonempty host and decimal ports in 0..65535. An empty
+/// query or fragment is distinct from an absent one.
 public parse : String -> Result Url String
 let parse input = if input = "" then Err "empty URL" else parseReference input
 example: Result.map path (parse "https://example.com/p") = Ok "/p"
+example: Result.map query (parse "/café?#part") = Ok (Some "")
+example: Result.map fragment (parse "//a.test/p#one?two") = Ok (Some "one?two")
 
 // Unlike a standalone URL, an empty reference is meaningful during resolution.
 parseReference : String -> Result Url String
 let parseReference input =
-  match splitTrailing (splitFirst "#" input) input with
-  | (beforeFrag, fragment) ->
-    match splitTrailing (splitFirst "?" beforeFrag) beforeFrag with
-    | (beforeQuery, query) -> assemble beforeQuery query fragment
+  // All offsets count Unicode scalars in the original input. A question mark
+  // after the first hash belongs to the fragment.
+  let hash = Prim.stringFind "#" input
+  let question = Prim.stringFind "?" input
+  let fragment = if hash < 0 then None else Some (String.drop (hash + 1) input)
+  if question >= 0 && (hash < 0 || question < hash) then
+    let start = question + 1
+    let query =
+      if hash < 0 then String.drop start input else String.substring start (hash - start) input
+    assemble (String.take question input) (Some query) fragment
+  else
+    assemble (if hash < 0 then input else String.take hash input) None fragment
 
 isAlphaCode : Int -> Bool
 let isAlphaCode code = (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
@@ -176,14 +192,6 @@ let splitScheme text =
       else
         Err "invalid URL scheme"
 
-// Apply a `splitFirst` result as `(head, Some tail)`, or `(whole, None)` when the
-// separator was absent.
-splitTrailing : Option (String * String) -> String -> (String * Option String)
-let splitTrailing split whole =
-  match split with
-  | None -> (whole, None)
-  | Some (head, tail) -> (head, Some tail)
-
 // Assemble the scheme/authority/path part with an already-extracted query and
 // fragment.
 assemble : String -> Option String -> Option String -> Result Url String
@@ -192,18 +200,9 @@ let assemble rest query fragment =
   | Err e -> Err e
   | Ok (scheme, path) ->
     if String.take 2 path = "//" then
-      match parseAuthorityPath (String.drop 2 path) with
-      | Err e -> Err e
-      | Ok url ->
-        let base = fields url
-        Ok (MkUrl { base with fragment = fragment, query = query, scheme = scheme })
+      parseAuthorityPath scheme (String.drop 2 path) query fragment
     else
-      Ok (MkUrl { emptyFields with
-        fragment = fragment,
-        path = path,
-        query = query,
-        scheme = scheme
-      })
+      Ok (withoutAuthority scheme path query fragment)
 
 /// The scheme (lower-cased), e.g. `Some "https"`; `None` for an origin-form target.
 public scheme : Url -> Option String
@@ -245,7 +244,7 @@ orEmpty : Result Url String -> Url
 let orEmpty r =
   match r with
   | Ok u -> u
-  | Err e -> MkUrl emptyFields
+  | Err e -> withoutAuthority None "" None None
 
 /// The effective port: the explicit port, else the scheme default (80 for `http`,
 /// 443 for `https`), else `None`.
@@ -290,6 +289,7 @@ let toString url =
     | None -> ""
   renderAuthority r ++ r.path ++ q ++ f
 example: toString (orEmpty (parse "https://a.test:8/p?x=1#h")) = "https://a.test:8/p?x=1#h"
+forall tail: Result.map toString (parse ("/items/" ++ tail)) = Ok ("/items/" ++ tail)
 
 // Render independent scheme/authority prefixes (both absent for origin-form).
 renderAuthority : { fragment : Option String, host : Option String, path : String, port : Option Int, query : Option String, scheme : Option String, userinfo : Option String } -> String

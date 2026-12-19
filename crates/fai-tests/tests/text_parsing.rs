@@ -97,6 +97,81 @@ fn url_parsing_preserves_additional_query_and_fragment_delimiters() {
     );
 }
 
+#[track_caller]
+fn url_allocations(input: &str, limit: i64) {
+    let guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut db = FaiDatabase::new();
+    fai_types::std_lib::load_std(&mut db);
+    let id = db.add_source("Main.fai".into(), "module Main\npublic parse : String -> Result Url String\nlet parse s = Url.parse s\npublic main : Runtime -> Unit\nlet main _ = ()\n".into());
+    let mut compiled = fai_driver::jit_compile(&db, db.source_file(id).unwrap()).unwrap();
+    let parse = compiled.function(fai_syntax::Symbol::intern("parse")).unwrap();
+    let before = (fai_runtime::live_count(), fai_runtime::live_bytes());
+    let text = fai_runtime::make_str(input);
+    fai_runtime::reset_allocations();
+    let result = fai_runtime::apply(parse, &[fai_runtime::fai_dup(text)]);
+    let allocated = fai_runtime::allocations();
+    let tag = fai_runtime::read_int(fai_runtime::fai_data_tag(result));
+    fai_runtime::fai_drop(result);
+    let retained = fai_runtime::read_string(text);
+    fai_runtime::fai_drop(text);
+    assert_eq!((fai_runtime::live_count(), fai_runtime::live_bytes()), before);
+    drop(guard);
+    assert_eq!(tag, 0, "expected a successfully parsed URL");
+    assert_eq!(retained, input.as_bytes());
+    assert!(
+        allocated <= limit,
+        "parsed {input:?} in {allocated} allocations, expected at most {limit}"
+    );
+}
+
+#[test]
+fn an_origin_path_needs_no_query_or_fragment_pairs() {
+    url_allocations("/pipeline", 4);
+}
+
+#[test]
+fn a_query_needs_only_its_pieces_and_optional_value() {
+    url_allocations("/baseline11?a=23&b=32", 7);
+}
+
+#[test]
+fn a_network_path_builds_one_complete_url() {
+    // Include authority validation, the nonempty optional fields and all
+    // component strings in the budget, in addition to the public result.
+    url_allocations("//example.test/path?q#f", 15);
+}
+
+#[test]
+fn an_absolute_url_preserves_all_components() {
+    check(
+        r#"Result.map (fun u -> (Url.scheme u, Url.userinfo u, Url.host u, Url.port u, Url.path u, Url.query u, Url.fragment u)) (Url.parse "HtTp://u:p@[::1]:65535/é//b?x=?#😀#z") = Ok (Some "http", Some "u:p", Some "[::1]", Some 65535, "/é//b", Some "x=?", Some "😀#z")"#,
+    );
+}
+
+#[test]
+fn an_empty_query_overrides_the_base_query_during_resolution() {
+    check(
+        r#"Result.map (fun base -> Result.map Url.toString (Url.resolve base "?#")) (Url.parse "https://a.test/x?q#old") = Ok (Ok "https://a.test/x?#")"#,
+    );
+}
+
+#[test]
+fn a_fragment_question_mark_does_not_create_a_query() {
+    check(
+        r#"Result.map (fun u -> (Url.path u, Url.query u, Url.fragment u)) (Url.parse "dir/a:b#x?y") = Ok ("dir/a:b", None, Some "x?y")"#,
+    );
+}
+
+#[test]
+fn a_network_path_without_a_slash_keeps_the_default_path() {
+    check(r#"Result.map Url.toString (Url.parse "//example.org:0?#") = Ok "//example.org:0/?#""#);
+}
+
+#[test]
+fn an_invalid_authority_still_reports_the_port_error() {
+    check(r#"Url.parse "https://host:65536/path?x#f" = Err "invalid URL port""#);
+}
+
 const BOUNDARY_SOURCE: &str = "module Main\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let split = List.map (String.splitOnce \"😀\") [\"é😀x😀\", \"none\"]\n  let number = Int.fromString \"-18446744073709551617\"\n  r.console.writeLine (if split = [Some (\"é\", \"x😀\"), None] && number = Some (0 - 1) then \"ok\" else \"wrong\")\n";
 
 #[test]
