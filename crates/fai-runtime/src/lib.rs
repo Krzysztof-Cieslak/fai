@@ -1485,26 +1485,27 @@ pub extern "C" fn fai_drop(v: Value) {
     unsafe {
         if rc_dec_is_dead(p) {
             // Dead: release its reference-counted children and reclaim its memory.
-            release_dead(p);
+            fai_drop_dead(v);
         }
     }
 }
 
-/// Releases the reference-counted children of a dead object `p` and reclaims its
-/// memory. Shared by [`fai_drop`]'s dead branch and [`fai_drop_dead`]. The
-/// children (and their descendants) are drained iteratively with an explicit
-/// worklist, so freeing an arbitrarily deep structure never overflows the native
-/// stack. Child pointers are gathered before their parent storage is freed;
-/// a wide array retains its remaining prefix as a worklist continuation. The
-/// heap is acyclic, so a child release can never reach its dead parent.
+/// Releases the children of a dead object and reclaims its memory. Generated
+/// code and [`fai_drop`] share this entry, keeping the destruction frame off
+/// the immediate and still-owned paths. Child pointers are gathered before
+/// recycling the parent; a wide array retains its remaining prefix as a
+/// worklist continuation. All descendant walks are iterative.
 ///
 /// # Safety
-/// `p` is a live object pointer whose reference count has reached zero.
-unsafe fn release_dead(p: *mut u8) {
-    // SAFETY: `p` is a dead live object; its descriptor and fields are in bounds,
-    // and `free_obj` matches the original allocation.
+/// `v` is a boxed allocation whose count has reached zero. It must not be
+/// used afterward.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn fai_drop_dead(v: Value) {
+    // SAFETY: the caller owns a dead allocation. Only a cell left pending by
+    // the linear walk is handed to the general worklist.
     unsafe {
-        let Some(p) = release_linear(p) else { return };
+        let Some(p) = release_linear(as_obj(v)) else { return };
         release_branching(p);
     }
 }
@@ -1737,23 +1738,6 @@ unsafe fn release_array(p: *mut u8, work: &mut DropWork) {
             free_storage(p, size);
         }
     }
-}
-
-/// Releases a dead object's reference-counted children and reclaims its memory —
-/// the out-of-line dead path generated code calls once its inlined decrement has
-/// driven the reference count to zero. The variable-shape counterpart of
-/// [`fai_free`] (which assumes the object has no reference-counted children): the
-/// children to release are recovered from the object's descriptor, and every
-/// descendant that reaches zero is freed too, iteratively.
-///
-/// # Safety
-/// `v` must be a boxed object whose reference count has already reached zero (as
-/// the inlined drop guarantees); it must not be used afterward.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn fai_drop_dead(v: Value) {
-    // SAFETY: the caller guarantees `v` is a boxed, dead object, so its descriptor
-    // and size header are valid and its memory matches the original allocation.
-    unsafe { release_dead(as_obj(v)) };
 }
 
 /// A drop worklist: boxed values whose reference count is still to be decremented.
