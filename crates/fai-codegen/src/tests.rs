@@ -392,7 +392,7 @@ fn concurrent_string_dup_checks_only_immortality() {
         concurrent_entry("module M\npublic run : String -> String * String\nlet run x = (x, x)\n");
     assert_eq!(ir.matches("atomic_load").count(), 1, "{ir}");
     assert_eq!(ir.matches("brif").count(), 1, "{ir}");
-    assert_eq!(call_count(&ir), 2, "{ir}");
+    assert_eq!(call_count(&ir), 1 + usize::from(!owned_pair_registers()), "{ir}");
 }
 
 #[test]
@@ -401,7 +401,7 @@ fn concurrent_array_dup_keeps_the_unconditional_runtime_call() {
         "module M\npublic run : Array Int -> Array Int * Array Int\nlet run x = (x, x)\n",
     );
     assert!(!ir.contains("atomic_load") && !ir.contains("brif"), "{ir}");
-    assert_eq!(call_count(&ir), 2, "{ir}");
+    assert_eq!(call_count(&ir), 1 + usize::from(!owned_pair_registers()), "{ir}");
 }
 
 #[test]
@@ -464,11 +464,25 @@ fn concurrent_one_field_construction_passes_the_payload_in_a_register() {
 }
 
 #[test]
-fn concurrent_pair_construction_passes_both_fields_in_registers() {
+fn concurrent_generic_pair_construction_passes_both_fields_in_registers() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic build : String -> 'a -> (String * 'a)\nlet build a b = (a, b)\n",
+    );
+    assert_eq!(call_count(&ir), 1, "{ir}");
+    assert!(!ir.contains("stack_store"), "unexpected constructor spill:\n{ir}");
+}
+
+fn owned_pair_registers() -> bool {
+    cfg!(any(target_arch = "aarch64", all(target_arch = "x86_64", not(target_os = "windows"))))
+}
+
+#[test]
+fn concurrent_owned_pair_returns_its_fields_directly_when_supported() {
     let ir = concurrent_constructor_ir(
         "module M\npublic build : String -> Bytes -> (String * Bytes)\nlet build a b = (a, b)\n",
     );
-    assert_eq!(call_count(&ir), 1, "{ir}");
+    assert_eq!(call_count(&ir), usize::from(!owned_pair_registers()), "{ir}");
+    assert_eq!(ir.contains("-> i64, i64"), owned_pair_registers(), "{ir}");
     assert!(!ir.contains("stack_store"), "unexpected constructor spill:\n{ir}");
 }
 

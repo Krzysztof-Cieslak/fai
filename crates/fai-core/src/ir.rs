@@ -220,12 +220,13 @@ pub enum Repr {
     /// `f64` registers, a result is returned as an N-value (multi-result)
     /// signature. The inner vector is the per-component representation. Parameters
     /// contain only [`Repr::ScalarFloat`]; a supported `(Int, state)` result uses
-    /// [`Repr::ScalarInt`] and [`Repr::Uniform`] components. Register ABI only —
+    /// [`Repr::ScalarInt`] and [`Repr::Uniform`] components, and an owned pair
+    /// uses two [`Repr::Uniform`] components. Register ABI only —
     /// a uniform entry (reached via `apply_n`) keeps the boxed cell, bridged by
     /// the wrapper. See [`ffa_arity`] and [`crate::sroa`].
     Spread(Vec<Repr>),
     /// A Result tag followed by uniform payload words. A zero width denotes one
-    /// intact payload; a nonzero width denotes a flattened tuple payload.
+    /// intact payload; a nonzero width denotes a flattened tuple or record.
     TaggedResult([u8; 2]),
 }
 
@@ -391,7 +392,7 @@ impl FnAbi {
         }
     }
 
-    /// Tuple widths for the tag-plus-payload Result return convention.
+    /// Aggregate widths for the tag-plus-payload Result return convention.
     #[must_use]
     pub fn tagged_result(&self) -> Option<[u8; 2]> {
         match self.ret {

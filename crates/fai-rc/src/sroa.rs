@@ -9,8 +9,9 @@
 //! A supported `(Int, uniform state)` result likewise returns two components,
 //! carrying a raw integer and one owned uniform value. Its parameters stay boxed;
 //! normal reference counting retains and releases its state component.
+//! A resource-free pair can also carry two independently owned uniform values.
 //! Eligible Result returns carry a raw tag and uniform payload words. Small
-//! resource-free tuples may occupy several words; other payloads remain intact.
+//! resource-free tuples and records may occupy several words; other payloads remain intact.
 //! The uniform words use marker types internally so inactive Unit slots and
 //! active boxed values share the same conservative ownership protocol.
 //!
@@ -42,6 +43,7 @@
 
 use std::sync::Arc;
 
+use fai_core::abi::result_aggregate_width;
 use fai_core::abi_of;
 use fai_core::ir::{CExpr, ExprKind as K, FieldIndex, FnAbi, Lit, Prim, ffa_arity};
 use fai_db::Db;
@@ -84,7 +86,8 @@ pub fn sroa_fn(
     for (p, &param) in params.iter().enumerate() {
         if let Some(reprs) = abi.spread_param(p) {
             let locals: Vec<LocalId> = (0..reprs.len()).map(|_| cx.fresh()).collect();
-            cx.comps.insert(param, locals.iter().map(|&l| local_f64(l)).collect());
+            let atoms = locals.iter().map(|&l| local_f64(l)).collect();
+            cx.comps.insert(param, Parts { ty: Ty::Tuple(vec![float_ty(); locals.len()]), atoms });
             spread_params[p] = Some(locals);
         }
     }
@@ -97,8 +100,8 @@ pub fn sroa_fn(
 
 struct Sroa<'a> {
     db: &'a dyn Db,
-    /// Decomposed FFA locals (no boxed cell exists) → their component atoms.
-    comps: FxHashMap<LocalId, Vec<CExpr>>,
+    /// Decomposed aggregate locals and their physical field order.
+    comps: FxHashMap<LocalId, Parts>,
     /// Cache-one materialization within the current straight-line scope: a
     /// decomposed FFA local → the boxed local it was reassembled into.
     boxed: FxHashMap<LocalId, LocalId>,
@@ -107,6 +110,14 @@ struct Sroa<'a> {
     /// The current entry's Result return convention, absent in uniform lambdas.
     result_layout: Option<[u8; 2]>,
     next: &'a mut usize,
+}
+
+#[derive(Clone)]
+struct Parts {
+    // A tagged return uses uniform marker types for its transport slots. Keep
+    // the logical record or tuple type for any later materialization.
+    ty: Ty,
+    atoms: Vec<CExpr>,
 }
 
 #[derive(Clone)]
@@ -140,8 +151,14 @@ impl Sroa<'_> {
                     let body = self.rewrite(*body, want);
                     return wrap(binds, body);
                 }
+                // Only extend splitting to records and niche-bearing tuples
+                // when entering or leaving a flattened Result payload.
+                let payload = matches!(value.ty, Ty::Record(_) | Ty::Tuple(_))
+                    && (matches!(&value.kind, K::DataField { base, .. }
+                        if matches!(base.kind, K::Local(v) if self.tagged.contains_key(&v)))
+                        || self.wraps_in_result(local, &body));
                 let value = self.rewrite_op(*value, &mut binds);
-                self.classify(local, value, &mut binds);
+                self.classify(local, value, payload, &mut binds);
                 let body = self.rewrite(*body, want);
                 wrap(binds, body)
             }
@@ -177,17 +194,28 @@ impl Sroa<'_> {
         out
     }
 
+    fn wraps_in_result(&self, local: LocalId, body: &CExpr) -> bool {
+        let next = match &body.kind {
+            K::Let { value, .. } => value.as_ref(),
+            _ => body,
+        };
+        matches!(&next.kind, K::MakeData { tag: 0 | 1, args, .. }
+            if matches!(args.as_slice(), [CExpr { kind: K::Local(id), .. }] if *id == local)
+                && fai_core::abi::tagged_result_layout(self.db, &next.ty).is_some())
+    }
+
     /// Records a binding `let local = value` (already operand-rewritten): an FFA
     /// construction is decomposed (the cell elided), a spread-returning call binds
     /// its components, an alias of a decomposed FFA inherits its components, and
     /// anything else keeps its `let`.
-    fn classify(&mut self, local: LocalId, value: CExpr, binds: &mut Vec<Bind>) {
+    fn classify(&mut self, local: LocalId, value: CExpr, payload: bool, binds: &mut Vec<Bind>) {
         // An FFA construction: track its component atoms, drop the cell.
         if let K::MakeData { args, reuse: None, .. } = &value.kind
-            && (ffa_arity(&value.ty).is_some() || fai_core::abi::result_tuple(&value.ty))
+            && (ffa_arity(&value.ty).is_some()
+                || fai_core::abi::result_tuple(&value.ty)
+                || (payload && result_aggregate_width(self.db, &value.ty).is_some()))
         {
-            let components = args.clone();
-            self.comps.insert(local, components);
+            self.comps.insert(local, Parts { ty: value.ty, atoms: args.clone() });
             return;
         }
         // A saturated spread-returning call: bind its result components.
@@ -202,7 +230,8 @@ impl Sroa<'_> {
                 binds.push(Bind::Many(locals, value));
                 return;
             }
-            self.comps.insert(local, typed_components(&locals, &value.ty));
+            let atoms = typed_components(&locals, &value.ty);
+            self.comps.insert(local, Parts { ty: value.ty.clone(), atoms });
             binds.push(Bind::Many(locals.clone(), value));
             return;
         }
@@ -263,7 +292,7 @@ impl Sroa<'_> {
                 if let (K::Local(v), FieldIndex::Const(i)) = (&base.kind, index)
                     && let Some(cs) = self.comps.get(v)
                 {
-                    return cs[i as usize].clone();
+                    return cs.atoms[i as usize].clone();
                 }
                 let base = Box::new(self.rewrite_atom(*base, binds));
                 CExpr::new(K::DataField { base, index, scalar, niche }, ty)
@@ -377,18 +406,15 @@ impl Sroa<'_> {
         if let K::MakeData { args, reuse: None, .. } = &e.kind
             && (ffa_arity(&e.ty).is_some()
                 || fai_core::ir::integer_state_pair(&e.ty)
-                || fai_core::abi::result_tuple(&e.ty))
+                || result_aggregate_width(self.db, &e.ty).is_some())
         {
-            if fai_core::ir::integer_state_pair(&e.ty) {
-                return args.iter().cloned().map(|arg| self.rewrite_atom(arg, binds)).collect();
-            }
-            return args.clone();
+            return args.iter().cloned().map(|arg| self.rewrite_atom(arg, binds)).collect();
         }
         // A decomposed FFA local: its tracked components.
         if let K::Local(v) = &e.kind
             && let Some(cs) = self.comps.get(v)
         {
-            return cs.clone();
+            return cs.atoms.clone();
         }
         // A saturated spread-returning call: marshal its arguments (a spread
         // argument becomes a `Spread` of components — without this its operands stay
@@ -407,6 +433,7 @@ impl Sroa<'_> {
         // keeps its **real** type (so reference counting drops it through the
         // correct, descriptor-aware path — not a fabricated tuple shape).
         let base_ty = e.ty.clone();
+        let e = self.rewrite_op(e, binds);
         let base = self.bind(e, binds);
         let fields = fai_core::ir::aggregate_field_types(&base_ty)
             .filter(|fields| fields.len() == n)
@@ -498,13 +525,10 @@ impl Sroa<'_> {
             self.boxed.insert(v, b);
             return b;
         }
-        let components = self.comps[&v].clone();
-        let fields: Vec<_> = components.iter().map(|component| component.ty.clone()).collect();
-        let scalars = fai_core::ir::scalar_field_mask(fields.iter());
-        let cell = CExpr::new(
-            K::MakeData { tag: 0, args: components, reuse: None, scalars, niche: None },
-            fai_types::Ty::Tuple(fields),
-        );
+        let Parts { ty, atoms } = self.comps[&v].clone();
+        let scalars = fai_core::ir::scalar_field_mask(atoms.iter().map(|atom| &atom.ty));
+        let cell =
+            CExpr::new(K::MakeData { tag: 0, args: atoms, reuse: None, scalars, niche: None }, ty);
         let b = self.fresh();
         binds.push(Bind::Let(b, cell));
         self.boxed.insert(v, b);

@@ -69,11 +69,27 @@ retired; IDs are not reused).
   joins the writer. Response validation and rendering still happen per response;
   no response-head cache is introduced.
 
+- On x86-64 System V and AArch64 a monomorphic direct call may return two
+  independently owned uniform tuple fields. Eligible fields are strings, bytes,
+  lists, arrays, Prelude options and nested structural aggregates whose contents
+  have no observable resource finalization. A matching pair parameter preserves
+  the existing boxed return, allowing transfer or in-place reconstruction.
+  Scalar conventions are unchanged. Direct callers own each result and release
+  unused components. First-class wrappers rebuild a standard tuple. An exactly
+  returned self-call can carry both owners through a loop under the scheduler.
+
 - Direct calls may return monomorphic, resource-free `Result` values as a tag
   and uniform payload components. This extends aggregate scalar replacement
-  across call boundaries without depending on callee bodies. Small tuple payloads
-  can be flattened within an eight-word native return budget; uniform and
-  first-class boundaries reconstruct ordinary Result/tuple cells. Resource-bearing
+  across call boundaries without depending on callee bodies. Tuple and closed
+  record payloads of two through seven uniform fields fit the eight-word native
+  return budget. Record fields use canonical label order. A Prelude `Option`
+  qualifies only when its payload qualifies; the transport word has the
+  standard slot representation. Forwarding a uniform field into another
+  return convention uses the destination's representation, including
+  unboxing a full-width `Int` and releasing its transport box.
+  Ordinary record updates and unrelated local
+  niche conversions retain their existing ownership boundaries. Uniform and
+  first-class boundaries reconstruct ordinary Result and aggregate cells. Resource-bearing
   results stay boxed: splitting a tag from its payload could otherwise release a
   resource before a later tag-only use. Generic and direct-Float payloads retain
   their established representation. Native foreign entries keep their original

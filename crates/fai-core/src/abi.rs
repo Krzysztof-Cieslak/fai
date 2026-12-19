@@ -52,13 +52,12 @@ pub fn abi(db: &dyn Db, file: SourceFile, name: Symbol) -> Arc<FnAbi> {
             result = next;
         }
     }
-    if abi.register_abi
-        && !foreign
-        && scheme.vars.is_empty()
-        && scheme.row_vars.is_empty()
-        && let Some(widths) = tagged_result_layout(db, result)
-    {
-        abi.ret = Repr::TaggedResult(widths);
+    if abi.register_abi && !foreign && scheme.vars.is_empty() && scheme.row_vars.is_empty() {
+        if let Some(widths) = tagged_result_layout(db, result) {
+            abi.ret = Repr::TaggedResult(widths);
+        } else if owned_pair(db, result, &scheme.ty, arity) {
+            abi.ret = Repr::Spread(vec![Repr::Uniform; 2]);
+        }
     }
     Arc::new(controlled(db, abi))
 }
@@ -86,19 +85,83 @@ pub fn result_payloads(db: &dyn Db, ty: &fai_types::Ty) -> Option<[fai_types::Ty
         .then(|| [(**value).clone(), (**error).clone()])
 }
 
-/// Small tuples with no resource-finalization order to preserve when split.
+/// A pair of independently owned uniform words. Keep scalar and generic
+/// conventions separate, including the existing raw Int/state convention.
+fn owned_pair(
+    db: &dyn Db,
+    ty: &fai_types::Ty,
+    mut signature: &fai_types::Ty,
+    arity: usize,
+) -> bool {
+    use fai_types::{Con, Ty};
+    if !cfg!(any(target_arch = "aarch64", all(target_arch = "x86_64", not(target_os = "windows"))))
+    {
+        return false;
+    }
+    let Ty::Tuple(fields) = ty else { return false };
+    if fields.len() != 2
+        || !fields.iter().all(|field| {
+            matches!(
+                field,
+                Ty::Con(Con::String | Con::Bytes) | Ty::App(..) | Ty::Tuple(_) | Ty::Record(_)
+            )
+        })
+    {
+        return false;
+    }
+    // A matching input can be transferred intact or rebuilt in its own
+    // storage. Splitting it would forfeit reuse at a uniform return boundary.
+    for _ in 0..arity {
+        let Ty::Arrow(input, next, _) = signature else { return false };
+        if input.as_ref() == ty {
+            return false;
+        }
+        signature = next;
+    }
+    plain_result_value(Some(db), ty)
+}
+
+/// Local tuples can be split without crossing a call boundary. Keep niche
+/// field conversions explicit unless a return layout supplies the transport.
 #[must_use]
 pub fn result_tuple(ty: &fai_types::Ty) -> bool {
-    use fai_types::{Con, Ty};
-    matches!(ty, Ty::Tuple(fields) if (2..=7).contains(&fields.len())
-        && fields.iter().all(|t| *t != Ty::Con(Con::Float) && plain_result_value(t)))
+    matches!(ty, fai_types::Ty::Tuple(_))
+        && aggregate_width(ty).is_some()
+        && plain_result_value(None, ty)
+}
+
+/// Width of a flat, resource-free Result payload.
+#[must_use]
+pub fn result_aggregate_width(db: &dyn Db, ty: &fai_types::Ty) -> Option<u8> {
+    aggregate_width(ty).filter(|_| plain_result_value(Some(db), ty))
+}
+
+/// Width of a flat Result payload. Record fields are already
+/// sorted in physical order. A raw Float slot cannot travel as an owned word.
+fn aggregate_width(ty: &fai_types::Ty) -> Option<u8> {
+    use fai_types::{Con, RowEnd, Ty};
+    let uniform = |field: &Ty| *field != Ty::Con(Con::Float);
+    let n = match ty {
+        Ty::Tuple(fields) if (2..=7).contains(&fields.len()) && fields.iter().all(uniform) => {
+            fields.len()
+        }
+        Ty::Record(row)
+            if row.tail == RowEnd::Closed
+                && (2..=7).contains(&row.fields.len())
+                && row.fields.iter().all(|(_, field)| uniform(field)) =>
+        {
+            row.fields.len()
+        }
+        _ => return None,
+    };
+    Some(n as u8)
 }
 
 // Separating a tag from its payload can release the payload before a later
 // tag-only observation. Admit only values with no observable finalization.
-fn plain_result_value(ty: &fai_types::Ty) -> bool {
+fn plain_result_value(db: Option<&dyn Db>, ty: &fai_types::Ty) -> bool {
     use fai_types::{Con, RowEnd, Ty};
-    fn visit(ty: &Ty, remaining: &mut usize) -> bool {
+    fn visit(db: Option<&dyn Db>, ty: &Ty, remaining: &mut usize) -> bool {
         if *remaining == 0 {
             return false;
         }
@@ -108,17 +171,25 @@ fn plain_result_value(ty: &fai_types::Ty) -> bool {
             | Ty::Con(Con::Int | Con::Float | Con::Bool | Con::Char | Con::String | Con::Bytes) => {
                 true
             }
-            Ty::App(head, value) if matches!(head.as_ref(), Ty::Con(Con::List | Con::Array)) => {
-                visit(value, remaining)
+            Ty::App(head, value) => {
+                let container = match head.as_ref() {
+                    Ty::Con(Con::List | Con::Array) => true,
+                    Ty::Adt(adt) => {
+                        adt.name.as_str() == "Option"
+                            && Some(adt.file) == db.and_then(fai_resolve::prelude_source)
+                    }
+                    _ => false,
+                };
+                container && visit(db, value, remaining)
             }
-            Ty::Tuple(fields) => fields.iter().all(|field| visit(field, remaining)),
+            Ty::Tuple(fields) => fields.iter().all(|field| visit(db, field, remaining)),
             Ty::Record(row) if row.tail == RowEnd::Closed => {
-                row.fields.iter().all(|(_, field)| visit(field, remaining))
+                row.fields.iter().all(|(_, field)| visit(db, field, remaining))
             }
             _ => false,
         }
     }
-    visit(ty, &mut 256)
+    visit(db, ty, &mut 256)
 }
 
 /// A bounded Result return layout. Float payloads retain their scalar-slot box.
@@ -129,21 +200,13 @@ pub fn tagged_result_layout(db: &dyn Db, ty: &fai_types::Ty) -> Option<[u8; 2]> 
         return None;
     }
     let payloads = result_payloads(db, ty)?;
-    if !payloads.iter().all(plain_result_value) {
+    if !payloads.iter().all(|ty| plain_result_value(Some(db), ty)) {
         return None;
     }
     if payloads.iter().any(|t| matches!(t, Ty::Con(Con::Float) | Ty::Var(_) | Ty::Error)) {
         return None;
     }
-    Some(payloads.map(|ty| {
-        if result_tuple(&ty)
-            && let Ty::Tuple(fields) = ty
-        {
-            fields.len() as u8
-        } else {
-            0
-        }
-    }))
+    Some(payloads.map(|ty| aggregate_width(&ty).unwrap_or(0)))
 }
 
 /// `name`'s ABI located by [`DefId`], or the default (uniform) ABI for a
@@ -197,15 +260,105 @@ mod tests {
     use fai_types::{Scheme, Ty, TyVarId};
 
     fn source_result_shape(source: &str) -> Option<[u8; 2]> {
+        source_abi(source).tagged_result()
+    }
+
+    fn source_abi(source: &str) -> Arc<FnAbi> {
         let mut db = fai_db::FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), source.into());
-        abi(&db, db.source_file(id).unwrap(), Symbol::intern("make")).tagged_result()
+        abi(&db, db.source_file(id).unwrap(), Symbol::intern("make"))
+    }
+
+    #[test]
+    fn an_owned_pair_can_return_two_uniform_words() {
+        let pair = source_abi(
+            "module M\npublic make : String -> String * Option String\nlet make s = (s, Some s)\n",
+        );
+        let supported = cfg!(any(
+            target_arch = "aarch64",
+            all(target_arch = "x86_64", not(target_os = "windows"))
+        ));
+        let expected = if supported { Repr::Spread(vec![Repr::Uniform; 2]) } else { Repr::Uniform };
+        assert_eq!(pair.ret, expected);
+        assert_eq!(pair.params, [Repr::Uniform]);
+    }
+
+    #[test]
+    fn an_owned_pair_must_not_split_a_resource_inside_an_option() {
+        let pair = source_abi(
+            "module M\npublic make : Reader -> String * Option Reader\nlet make r = (\"file\", Some r)\n",
+        );
+        assert_eq!(pair.ret, Repr::Uniform);
+    }
+
+    #[test]
+    fn generic_pairs_keep_the_uniform_boundary() {
+        let pair = source_abi(
+            "module M\npublic make : 'a -> String * List 'a\nlet make x = (\"value\", [x])\n",
+        );
+        assert_eq!(pair.ret, Repr::Uniform);
+    }
+
+    #[test]
+    fn an_input_pair_can_still_supply_the_return_cell() {
+        let pair = source_abi(
+            "module M\npublic make : Bool -> String * String -> String * String\nlet make b pair = if b then pair else (\"x\", \"y\")\n",
+        );
+        assert_eq!(pair.ret, Repr::Uniform);
+    }
+
+    #[test]
+    fn a_user_option_is_not_evidence_of_resource_freedom() {
+        let pair = source_abi(
+            "module M\ntype Option 'a = | Stored 'a Reader\nlet make r = (\"file\", Stored 1 r)\n",
+        );
+        assert_eq!(pair.ret, Repr::Uniform);
+    }
+
+    #[test]
+    fn both_arms_can_return_closed_record_fields() {
+        assert_eq!(
+            source_result_shape(
+                "module M\ntype A = { x : Int, y : String, z : Bytes }\ntype B = { code : Int, text : String }\nmake : A -> Result A B\nlet make r = Ok r\n"
+            ),
+            Some([3, 2])
+        );
+    }
+
+    #[test]
+    fn option_fields_in_a_result_tuple_use_owned_uniform_slots() {
+        assert_eq!(
+            source_result_shape(
+                "module M\npublic make : String -> Result (Option String * String) String\nlet make s = Ok (Some s, s)\n"
+            ),
+            Some([2, 0])
+        );
+    }
+
+    #[test]
+    fn a_record_with_a_raw_float_slot_stays_intact() {
+        assert_eq!(
+            source_result_shape(
+                "module M\ntype R = { x : Float, y : String }\nmake : R -> Result R String\nlet make r = Ok r\n"
+            ),
+            Some([0, 0])
+        );
+    }
+
+    #[test]
+    fn an_optional_record_resource_keeps_the_whole_result_boxed() {
+        assert_eq!(
+            source_result_shape(
+                "module M\ntype R = { owner : Option Reader, y : String }\nmake : R -> Result R String\nlet make r = Ok r\n"
+            ),
+            None
+        );
     }
 
     #[test]
     fn large_resource_free_types_have_bounded_eligibility_work() {
-        assert!(!plain_result_value(&Ty::Tuple(vec![Ty::int(); 256])));
+        assert!(!plain_result_value(None, &Ty::Tuple(vec![Ty::int(); 256])));
     }
 
     #[test]
