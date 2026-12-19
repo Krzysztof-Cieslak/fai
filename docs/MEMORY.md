@@ -5385,8 +5385,9 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     thread (under 1 MiB of backing storage, charged to system bytes through thread
     exit). Reuse resets sharing, length and payload. Other sizes, ordinary Bytes,
     retagged Strings and page mappings retain normal reclamation.
-    `Net.sendMany` retains ordered chunks across bounded
-    vectored writes; managed plain HTTP uses it after buffering the complete body.
+    `Net.sendMany` retains ordered chunks across bounded vectored writes. Linux
+    batches up to 128 nonempty buffers to reduce split writes; other platforms
+    keep 16. Managed plain HTTP uses it after buffering the complete body.
     TLS and arbitrary Transport values retain the contiguous send fallback.
     Unix vectored writes use per-call SIGPIPE suppression so a disconnected
     peer becomes an ordinary send error, including in native executables with

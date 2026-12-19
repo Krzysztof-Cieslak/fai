@@ -2168,8 +2168,9 @@ TCP reads up to 4 KiB use bounded coroutine-stack scratch storage. The stack
 remains owned across suspension; only an independent Bytes value is returned.
 Larger TCP reads own their final byte buffer during suspension, publishing only
 the initialized prefix and compacting reads below one quarter of its capacity.
-`Net.sendMany` writes ordered chunks in bounded vectors, retaining their owners
-through partial writes. Managed plain-HTTP buffered responses use it after the
+`Net.sendMany` writes ordered chunks in bounded vectors (up to 128 nonempty
+buffers on Linux, 16 elsewhere), retaining their owners through partial writes.
+Managed plain-HTTP buffered responses use it after the
 body has completed. Custom Net instances supply the new method, optionally by
 concatenating chunks and forwarding to their existing send operation.
 Unix vectored sends suppress SIGPIPE per operation. A disconnected peer returns

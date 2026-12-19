@@ -774,13 +774,18 @@ pub extern "C" fn fai_net_send_many(conn: Value, chunks: Value) -> Value {
     }
 }
 
+// Linux supports 1024 iovecs. Use a bounded fraction to keep large responses
+// together without growing the batch with the body or allocating a Vec.
+// Other targets keep the portable vector count.
+const GATHER_BATCH: usize = if cfg!(target_os = "linux") { 128 } else { 16 };
+
 // Suppress SIGPIPE per operation: native executables may retain the default
 // signal disposition, and a disconnected peer must be an ordinary send error.
 #[cfg(unix)]
 fn send_vectored(socket: &mut TcpStream, buffers: &[io::IoSlice<'_>]) -> io::Result<usize> {
     use std::os::fd::AsRawFd;
 
-    debug_assert!(buffers.len() <= 16);
+    debug_assert!(buffers.len() <= GATHER_BATCH);
     let message = libc::msghdr {
         msg_name: std::ptr::null_mut(),
         msg_namelen: 0,
@@ -824,8 +829,8 @@ fn send_many_chunks(
 ) -> Result<(), String> {
     let mut cursor = chunks;
     let mut offset = 0;
+    let mut batch = [io::IoSlice::new(&[]); GATHER_BATCH];
     while crate::is_boxed(cursor) {
-        let mut batch = [io::IoSlice::new(&[]); 16];
         let mut used = 0;
         let mut next = cursor;
         let mut skip = offset;
@@ -1267,17 +1272,45 @@ mod tests {
     #[test]
     fn gather_write_bounds_each_vector_batch() {
         let _guard = crate::tests::lock();
-        let values: Vec<_> = (0u8..65).map(|byte| crate::make_bytes(&[byte])).collect();
+        let values: Vec<_> = (0u8..193).map(|byte| crate::make_bytes(&[byte])).collect();
         let chunks = crate::cons_list(&values);
         let mut output = Vec::new();
+        let mut batches = Vec::new();
         send_many_chunks(chunks, |batch| {
-            assert!(batch.len() <= 16);
+            batches.push(batch.len());
             let part: Vec<u8> = batch.iter().flat_map(|bytes| bytes.iter().copied()).collect();
             output.extend_from_slice(&part);
             Ok(part.len())
         })
         .unwrap();
-        assert_eq!(output, (0u8..65).collect::<Vec<_>>());
+        if cfg!(target_os = "linux") {
+            assert_eq!(batches, [128, 65]);
+        } else {
+            assert_eq!(batches, [16; 12].into_iter().chain([1]).collect::<Vec<_>>());
+        }
+        assert_eq!(output, (0u8..193).collect::<Vec<_>>());
+        crate::fai_drop(chunks);
+    }
+
+    #[test]
+    fn gather_write_resumes_inside_a_chunk_across_batches_and_retries() {
+        let _guard = crate::tests::lock();
+        let values: Vec<_> =
+            (0u8..193).flat_map(|i| [crate::make_bytes(&[i, i]), crate::make_bytes(&[])]).collect();
+        let chunks = crate::cons_list(&values);
+        let mut output = Vec::new();
+        let mut calls = 0;
+        send_many_chunks(chunks, |batch| {
+            calls += 1;
+            if calls == 2 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let start = output.len();
+            output.extend(batch.iter().flat_map(|s| s.iter().copied()).take(31));
+            Ok(output.len() - start)
+        })
+        .unwrap();
+        assert_eq!(output, (0u8..193).flat_map(|i| [i, i]).collect::<Vec<_>>());
         crate::fai_drop(chunks);
     }
 
