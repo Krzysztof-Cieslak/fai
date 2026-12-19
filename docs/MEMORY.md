@@ -1361,8 +1361,16 @@ Reuse & in-place update:
     through the field walk. Compact metadata uses one atomic header read; extended
     cells retain their descriptor-backed layout. Hash values are unchanged.
     Generic local drops share array-slot releases' immediate-tag guard, skipping
-    the runtime call for immediate values. Boxed values keep the ordinary runtime
-    release; raw scalar locals and concurrent ownership paths retain their ABI.
+    the runtime call for immediate values. Concurrent duplicate and release
+    sites guard uniform locals and slots according to their representation.
+    The tag test precedes any atomic header read. The immortal bit is disjoint
+    from shared counts and compact metadata; a counted value still uses the
+    runtime's full sharing, overflow and final-release protocol. Niche options
+    can carry immediates, the permanent sentinel or a boxed payload; projecting
+    a payload gives it a separate standard SSA identity even when no call runs.
+    Known boxed data skips both guards. To limit code growth, concurrent
+    emission omits adjacent release-only sequences immediately before the
+    unreachable match fallthrough trap. Reachable releases keep their order.
     After borrow inference, representation-preserving local data aliases are
     coalesced before ownership insertion. Equal observed types are required and
     niche/scalar conversion bindings stay explicit. Removed bindings transfer
@@ -4301,12 +4309,14 @@ Editor integration:
     conservative fallbacks. This changes local code shape, not the uniform ABI.
   - **Saturated immortal closures** use a guarded uniform-entry indirect call.
     Runtime kind, immortal state and arity are checked after evaluating operands;
-    capturing/partial/over-applied/concurrent cases keep `apply_n`. This retains
+    capturing, partial and over-applied cases keep `apply_n`. This retains
     the boxed calling convention and generic code sharing while avoiding the
     dispatcher for common noncapturing callbacks.
     A bounded loop may cache this guarded entry for one callback parameter proven
     unchanged at every back-edge and used at one application arity. A nonnull
-    cached entry also proves callback duplication is a no-op. Capturing, partial,
+    cached entry also proves callback duplication is a no-op. Concurrent loops
+    use this same plan with an atomic header read; other dynamic concurrent
+    applications keep the runtime path. Capturing, partial,
     over-applied or changing callbacks retain ordinary dispatch; argument and
     result conversions keep the same uniform ABI and effect order.
     A noncapturing, single-operation Int callback may keep once-used arguments

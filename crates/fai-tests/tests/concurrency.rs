@@ -34,6 +34,152 @@ fn run(src: &str) -> (String, i32) {
 }
 
 #[test]
+fn generic_ownership_keeps_shared_boxes_and_skips_immediate_and_static_values() {
+    let src = indoc! {r#"
+        module Prog
+
+        public twice : 'a -> 'a * 'a
+        let twice x = (x, x)
+
+        public choose : Bool -> 'a -> 'a -> 'a
+        let choose c x y = if c then x else y
+
+        let read x =
+          let (a, b) = twice x
+          choose true a b
+
+        public main : Runtime -> Unit / { Concurrency, Console }
+        let main r =
+          let heap = Int.toString 42
+          let words = [| "literal", heap |]
+          let wide = 9223372036854775807
+          let (a, b) = Async.parallel2 r.concurrency
+            (fun _ -> read (Array.unsafeGet 1 words) ++ read (Array.unsafeGet 0 words))
+            (fun _ -> read wide + read 1)
+          r.console.writeLine (a ++ ":" ++ Int.toString b ++ ":" ++ heap)
+    "#};
+    assert_eq!(run(src), ("42literal:-9223372036854775808:42\n".into(), 0));
+}
+
+#[test]
+fn concurrent_niche_projection_preserves_the_option_and_standard_payload() {
+    let src = indoc! {r#"
+        module Prog
+
+        public extract : 'a -> Option 'a -> 'a * Option 'a
+        let extract fallback opt =
+          match opt with
+          | None -> (fallback, opt)
+          | Some x -> (x, opt)
+
+        public main : Runtime -> Unit / { Concurrency, Console }
+        let main r =
+          let wide = 9223372036854775807
+          let (a, b) = Async.parallel2 r.concurrency
+            (fun _ -> extract 0 (Some wide))
+            (fun _ -> extract 7 None)
+          let ok = a = (wide, Some wide) && b = (7, None) && extract 0 (Some 5) = (5, Some 5)
+          r.console.writeLine (if ok then "ok" else "wrong")
+    "#};
+    assert_eq!(run(src), ("ok\n".into(), 0));
+}
+
+#[test]
+fn shared_capturing_and_partial_callbacks_keep_their_environments() {
+    let src = indoc! {r#"
+        module Prog
+
+        public loop : (String -> String) -> Int -> String -> String
+        let loop f n s = if n <= 0 then s else loop f (n - 1) (f s)
+
+        let prepend prefix text = prefix ++ text
+
+        public main : Runtime -> Unit / { Concurrency, Console }
+        let main r =
+          let suffix = Int.toString 7
+          let append = fun s -> s ++ suffix
+          let partial = prepend suffix
+          let (a, b) = Async.parallel2 r.concurrency
+            (fun _ -> loop append 3 "a")
+            (fun _ -> loop partial 3 "b")
+          r.console.writeLine (a ++ ":" ++ b ++ ":" ++ append (partial "c"))
+    "#};
+    assert_eq!(run(src), ("a777:777b:7c7\n".into(), 0));
+}
+
+#[test]
+fn concurrent_immortal_comparator_preserves_wrapping_and_boxed_inputs() {
+    let src = indoc! {r#"
+        module Prog
+
+        public count : (Int -> Int -> Int) -> Int -> List Int -> Int
+        let count cmp n xs =
+          match xs with
+          | [] -> n
+          | x :: tail ->
+            if cmp x 1 <= 0 then count cmp (n + 1) tail else count cmp n tail
+
+        public main : Runtime -> Unit / { Concurrency, Console }
+        let main r =
+          let xs = [-9223372036854775808, -5, 1, 2, 9223372036854775807]
+          let (a, b) = Async.parallel2 r.concurrency
+            (fun _ -> count (fun x y -> x - y) 0 xs)
+            (fun _ -> count (fun x y -> y - x) 0 xs)
+          r.console.writeLine (Int.toString a ++ ":" ++ Int.toString b)
+    "#};
+    assert_eq!(run(src), ("2:4\n".into(), 0));
+}
+
+#[test]
+fn native_static_callback_preserves_effect_order_across_suspensions() {
+    let src = indoc! {r#"
+        module Prog
+
+        let step x =
+          let _ = stdClock.sleep 1
+          let _ = stdConsole.writeLine (Int.toString x)
+          x + 1
+
+        public loop : (Int -> Int / 'e) -> Int -> Int -> Int / 'e
+        let loop f n x = if n <= 0 then x else loop f (n - 1) (f x)
+
+        public main : Runtime -> Unit / { Concurrency, Console, Clock }
+        let main r =
+          let result = r.concurrency.scope (fun _ -> loop step 3 0)
+          r.console.writeLine (Int.toString result)
+    "#};
+    let mut db = fai_db::FaiDatabase::new();
+    fai_types::std_lib::load_std(&mut db);
+    let id = db.add_source("Prog.fai".into(), src.to_owned());
+    let directory = tempfile::tempdir().unwrap();
+    let path = camino::Utf8PathBuf::from_path_buf(directory.path().join("callback")).unwrap();
+    let built = fai_driver::build_native(&db, db.source_file(id).unwrap(), &path);
+    assert!(built.ok, "{:?}", built.diagnostics);
+    let result = std::process::Command::new(built.artifact.unwrap())
+        .env("FAI_WORKERS", "2")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(result.stdout, b"0\n1\n2\n3\n");
+}
+
+#[test]
+fn overapplied_static_callback_still_applies_the_remaining_argument() {
+    let src = indoc! {r#"
+        module Prog
+
+        let curried x = fun y -> x + y
+        let loop f n x = if n <= 0 then x else loop f (n - 1) (f x 2)
+
+        public main : Runtime -> Unit / { Concurrency, Console }
+        let main r =
+          let result = r.concurrency.scope (fun _ -> loop curried 3 1)
+          r.console.writeLine (Int.toString result)
+    "#};
+    assert_eq!(run(src), ("7\n".into(), 0));
+}
+
+#[test]
 fn fan_out_await_combines_immediate_results() {
     // Two tasks compute immediates; the scope joins them. Nothing boxed is shared,
     // exercising the scheduler + root-task entry + the gated (but here trivial) RC.

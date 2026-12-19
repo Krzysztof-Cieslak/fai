@@ -11,6 +11,9 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Skip unnecessary reference-count calls for immediate and immortal values in
+  concurrent programs. Loops can also reuse an unchanged, exactly saturated
+  static callback after checking its header atomically.
 - Skip destruction worklists for inline strings, byte buffers, boxed numbers,
   arrays and closures without boxed children, and nonbranching compact cells.
   Compact reuse resets release children directly in reverse field order.

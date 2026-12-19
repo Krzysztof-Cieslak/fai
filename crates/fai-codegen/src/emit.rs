@@ -1239,9 +1239,7 @@ fn build_fn<M: Module>(
             }
         }
 
-        if !tr.concurrent
-            && let Some((local, arity)) = crate::callback_plan::invariant(core_fn, &tr.var_tys)
-        {
+        if let Some((local, arity)) = crate::callback_plan::invariant(core_fn, &tr.var_tys) {
             let value = tr.use_var(local);
             let code = tr.callback_entry(value, arity);
             tr.invariant_callback = Some((local, arity, code));
@@ -2357,18 +2355,60 @@ impl<M: Module> Translator<'_, M> {
         self.builder.ins().call(f, &[value]);
     }
 
-    /// Releases an unknown uniform value; immediates have no runtime work.
-    fn call_drop_if_boxed(&mut self, value: Value) {
+    fn call_dup(&mut self, value: Value) {
+        self.call1("fai_dup", value);
+    }
+
+    /// Skip runtime calls for uniform words without a mutable count. Test the
+    /// tag before inspecting any header. The immortal bit is disjoint from
+    /// shared counts and compact metadata; only the runtime changes a count.
+    fn counted_call(
+        &mut self,
+        value: Value,
+        tag_check: bool,
+        immortal_check: bool,
+        call: fn(&mut Self, Value),
+    ) {
+        if self.immortal_values.contains(&value) {
+            return;
+        }
+        if !tag_check && !immortal_check {
+            return call(self, value);
+        }
         let cont = self.builder.create_block();
-        let drop = self.builder.create_block();
-        let bit = self.builder.ins().band_imm(value, 1);
-        self.builder.ins().brif(bit, cont, &[], drop, &[]);
-        self.builder.switch_to_block(drop);
-        self.builder.seal_block(drop);
-        self.call_drop(value);
+        if tag_check {
+            let boxed = self.builder.create_block();
+            let bit = self.builder.ins().band_imm(value, 1);
+            self.builder.ins().brif(bit, cont, &[], boxed, &[]);
+            self.builder.switch_to_block(boxed);
+            self.builder.seal_block(boxed);
+        }
+        if immortal_check {
+            let counted = self.builder.create_block();
+            let header = self.builder.ins().atomic_load(types::I64, MemFlags::trusted(), value);
+            let immortal = self.builder.ins().band_imm(header, rt::IMMORTAL_RC as i64);
+            self.builder.ins().brif(immortal, cont, &[], counted, &[]);
+            self.builder.switch_to_block(counted);
+            self.builder.seal_block(counted);
+        }
+        call(self, value);
         self.builder.ins().jump(cont, &[]);
         self.builder.switch_to_block(cont);
         self.builder.seal_block(cont);
+    }
+
+    /// Both operations skip the same scalar locals. A niche Option may be
+    /// an immediate, an immortal sentinel, or the payload itself.
+    fn concurrent_local_rc(&mut self, local: LocalId, call: fn(&mut Self, Value)) {
+        if let DupPlan::Incr { tag_check } = self.dup_plan(local) {
+            let value = self.use_var(local);
+            let niche = self.niche_local(local).is_some();
+            if !niche && self.local_data_shape(local).is_some_and(|shape| shape.always_boxed) {
+                return call(self, value);
+            }
+            let immortal = niche || self.var_ty(local).is_none_or(may_be_immortal);
+            self.counted_call(value, tag_check || niche, immortal, call);
+        }
     }
 
     /// Calls a runtime fault known not to return, retaining its diagnostic before
@@ -2414,16 +2454,8 @@ impl<M: Module> Translator<'_, M> {
         if self.borrowed_cursors.contains(&local) {
             return;
         }
-        // In a concurrent program a value may be shared across tasks, so the inlined
-        // non-atomic increment is unsound: route to the branchful runtime `fai_dup`
-        // (atomic for a shared value, a no-op for an immortal one). A
-        // statically-immediate local carries no count and is still skipped; a niche
-        // `Option`'s sentinel/immediate cases are skipped by `fai_dup` itself.
         if self.concurrent {
-            if !matches!(self.dup_plan(local), DupPlan::NoOp) {
-                let v = self.use_var(local);
-                self.call1("fai_dup", v);
-            }
+            self.concurrent_local_rc(local, Self::call_dup);
             return;
         }
         // A niche Scheme-B `Option`'s `None` is the immortal sentinel, which carries
@@ -2447,16 +2479,8 @@ impl<M: Module> Translator<'_, M> {
         if self.borrowed_cursors.contains(&local) {
             return;
         }
-        // In a concurrent program a value may be shared across tasks, so the inlined
-        // non-atomic decrement (and the inlined child-release) is unsound: route to
-        // the branchful runtime `fai_drop`, which atomically releases a shared value
-        // (and is a no-op for an immortal one and an immediate). A
-        // statically-immediate local is still skipped.
         if self.concurrent {
-            if !matches!(self.drop_plan(local), DropPlan::NoOp) {
-                let v = self.use_var(local);
-                self.call_drop(v);
-            }
+            self.concurrent_local_rc(local, Self::call_drop);
             return;
         }
         // A niche Scheme-B `Option`'s `None` is the immortal sentinel, which carries
@@ -2488,7 +2512,7 @@ impl<M: Module> Translator<'_, M> {
             }
             DropPlan::Runtime => {
                 let v = self.use_var(local);
-                self.call_drop_if_boxed(v);
+                self.counted_call(v, true, false, Self::call_drop);
             }
         }
     }
@@ -2757,7 +2781,7 @@ impl<M: Module> Translator<'_, M> {
             DupPlan::Incr { tag_check } => {
                 // Concurrent: route to the branchful runtime dup (see `dup_local`).
                 if self.concurrent {
-                    self.call1("fai_dup", v);
+                    self.counted_call(v, tag_check, may_be_immortal(ty), Self::call_dup);
                 } else {
                     self.emit_rc_incr_value(v, tag_check);
                 }
@@ -2774,10 +2798,8 @@ impl<M: Module> Translator<'_, M> {
     /// an `Int` behind a type variable in a generic `set` — skips the call).
     fn drop_value(&mut self, v: Value, ty: &Ty) {
         let plan = uniform_drop_class(ty);
-        // Concurrent: route any non-immediate release to the branchful runtime drop
-        // (see `drop_local`); `fai_drop` tag-checks, so an immediate is still free.
         if self.concurrent && !matches!(plan, DropPlan::NoOp) {
-            self.call_drop(v);
+            self.counted_call(v, !is_always_boxed_ty(ty), may_be_immortal(ty), Self::call_drop);
             return;
         }
         match plan {
@@ -2799,13 +2821,13 @@ impl<M: Module> Translator<'_, M> {
                 // An unknown type: guard the runtime drop with an immediate
                 // tag-check so a generic immediate element (an `Int` behind a type
                 // variable in a generic `set`) skips the call entirely.
-                self.call_drop_if_boxed(v);
+                self.counted_call(v, true, false, Self::call_drop);
             }
         }
     }
 
     fn expr(&mut self, e: &CExpr) -> Value {
-        if let Some(body) = self.take_fields(e) {
+        if let Some(body) = self.ownership_prefix(e) {
             return self.expr(body);
         }
         match &e.kind {
@@ -3593,13 +3615,32 @@ impl<M: Module> Translator<'_, M> {
         if matches!(result_ty, Ty::Con(Con::Int)) { self.mark_raw(raw) } else { self.tag_int(raw) }
     }
 
+    /// Avoid emitting duplicate ownership checks on impossible match paths
+    /// and on complete field transfers in concurrent code.
+    fn ownership_prefix<'b>(&mut self, e: &'b CExpr) -> Option<&'b CExpr> {
+        if !self.concurrent {
+            return None;
+        }
+        // A checked match can only reach Error through its impossible
+        // fallthrough. Retain the trap, skipping only adjacent cleanup. Bound
+        // lookahead so long chains of ordinary releases stay linear to emit.
+        if matches!(e.kind, ExprKind::Drop { .. } | ExprKind::FreeReuse { .. }) {
+            let mut tail = e;
+            for _ in 0..32 {
+                tail = match &tail.kind {
+                    ExprKind::Drop { body, .. } | ExprKind::FreeReuse { body, .. } => body,
+                    _ => break,
+                };
+            }
+            return matches!(tail.kind, ExprKind::Error).then_some(tail);
+        }
+        self.take_fields(e)
+    }
+
     /// Fuse a complete run of owned, representation-preserving projections
     /// with the parent release. Concurrent code otherwise calls the runtime
     /// separately for each acquisition and again to drop the parent.
     fn take_fields<'b>(&mut self, e: &'b CExpr) -> Option<&'b CExpr> {
-        if !self.concurrent {
-            return None;
-        }
         let ExprKind::Let { value, .. } = &e.kind else { return None };
         let ExprKind::DataField { base, .. } = &value.kind else { return None };
         let ExprKind::Local(root) = base.kind else { return None };
@@ -3748,6 +3789,11 @@ impl<M: Module> Translator<'_, M> {
             if k == NicheKind::B && matches!(result_ty, Ty::Con(Con::Int)) {
                 let raw = self.borrow_unbox_int_to_raw(v);
                 return self.mark_raw(raw);
+            }
+            if self.concurrent {
+                self.counted_call(v, true, true, Self::call_dup);
+                // The payload is a standard word, distinct from its niche alias.
+                return self.builder.ins().iadd_imm(v, 0);
             }
             return self.call1("fai_dup", v);
         }
@@ -5663,7 +5709,7 @@ impl<M: Module> Translator<'_, M> {
     /// Emit a Boolean expression directly to shared true/false destinations.
     /// Each branch retains its own fact scope and its original ownership actions.
     fn boolean_branch(&mut self, expression: &CExpr, yes: Block, no: Block) {
-        if let Some(body) = self.take_fields(expression) {
+        if let Some(body) = self.ownership_prefix(expression) {
             self.boolean_branch(body, yes, no);
             return;
         }
@@ -6936,8 +6982,13 @@ impl<M: Module> Translator<'_, M> {
         self.builder.ins().brif(immediate, slow, &[], inspect, &[]);
         self.builder.switch_to_block(inspect);
         self.builder.seal_block(inspect);
-        let rc =
-            self.builder.ins().load(types::I64, MemFlags::trusted(), callee, rt::RC_OFFSET as i32);
+        // An invariant callback may be a shared closure. Its header can change
+        // concurrently even though its identity is fixed for the entire loop.
+        let rc = if self.concurrent {
+            self.builder.ins().atomic_load(types::I64, MemFlags::trusted(), callee)
+        } else {
+            self.builder.ins().load(types::I64, MemFlags::trusted(), callee, rt::RC_OFFSET as i32)
+        };
         let compact = self.builder.ins().icmp_imm(IntCC::SignedLessThan, rc, 0);
         self.builder.ins().brif(compact, slow, &[], classify, &[]);
         self.builder.switch_to_block(classify);
@@ -7345,7 +7396,7 @@ impl<M: Module> Translator<'_, M> {
     /// components multi-value at every tail. A tail `if` returns from each branch
     /// directly (no merge); binders are emitted with their continuation recursed.
     fn spread_return_body(&mut self, e: &CExpr, n: usize) {
-        if let Some(body) = self.take_fields(e) {
+        if let Some(body) = self.ownership_prefix(e) {
             self.spread_return_body(body, n);
             return;
         }
@@ -7526,7 +7577,7 @@ impl<M: Module> Translator<'_, M> {
     /// Evaluates a local multi-value expression without constructing a data cell.
     /// Each branch transfers the same component representations and ownership.
     fn local_components(&mut self, e: &CExpr, component_tys: &[Ty]) -> Vec<Value> {
-        if let Some(body) = self.take_fields(e) {
+        if let Some(body) = self.ownership_prefix(e) {
             return self.local_components(body, component_tys);
         }
         match &e.kind {
@@ -8522,7 +8573,7 @@ impl<M: Module> Translator<'_, M> {
     /// exit with the loop's result, control flow recurses in tail position, and
     /// binders are emitted with their continuation recursed.
     fn expr_tail(&mut self, e: &CExpr) {
-        if let Some(body) = self.take_fields(e) {
+        if let Some(body) = self.ownership_prefix(e) {
             self.expr_tail(body);
             return;
         }
