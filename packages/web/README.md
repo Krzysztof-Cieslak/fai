@@ -174,7 +174,10 @@ fai run -C packages web/examples/SseExample.fai
 ### Reading the request
 
 `path`, `method`, `param "id"` (a captured route parameter), `intParam "id"`,
-`query "q"` (a query-string value), and `header "Accept"`.
+`query "q"` (a query-string value), and `header "Accept"`. `query` returns
+the first value whose decoded key matches exactly. A bare key gives `Some ""`;
+a missing key gives `None`. As in `Url.queryPairs`, `+` stays literal and only
+the first `=` separates a key from its value.
 
 ## Routing
 

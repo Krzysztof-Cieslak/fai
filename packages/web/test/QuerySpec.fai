@@ -1,0 +1,45 @@
+module QuerySpec
+
+let check name target expected =
+  match Web.mockContext Http.GET target with
+  | Err error -> Expect.fail error
+  | Ok ctx -> Expect.equal (Test.option Test.string).show expected (Web.query name ctx)
+
+let first name pairs =
+  match pairs with
+  | [] -> None
+  | (key, value) :: rest -> if name = key then Some value else first name rest
+
+let agrees input =
+  let (name, value, extra) = input
+  let target =
+    "/?" ++ extra ++ "=%FF&" ++ Url.encodeComponent name ++ "=" ++ Url.encodeComponent value ++ "&" ++ name ++ "=second"
+  match Web.mockContext Http.GET target with
+  | Err error -> Expect.fail error
+  | Ok ctx ->
+    let expected = first name (Url.queryPairs ctx.request.url)
+    Expect.equal (Test.option Test.string).show expected (Web.query name ctx)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Web.query" [
+  Test.test "no query has no empty key" (fun _ -> check "" "/" None),
+  Test.test "an empty query contains an empty key" (fun _ -> check "" "/?" (Some "")),
+  Test.test "a trailing separator starts an empty key" (fun _ -> check "" "/?a=1&" (Some "")),
+  Test.test "a bare key wins over a later value" (fun _ -> check "x" "/?x&x=2" (Some "")),
+  Test.test "an empty value wins over a later value" (fun _ -> check "x" "/?x=&x=2" (Some "")),
+  Test.test "an empty name can have a value" (fun _ -> check "" "/?x=1&=2" (Some "2")),
+  Test.test "keys are case sensitive" (fun _ -> check "x" "/?X=1&xx=2" None),
+  Test.test "the first decoded key wins" (fun _ ->
+    check "x" "/?a=1&%78=first&x=last" (Some "first")),
+  Test.test "only literal separators split fields" (fun _ ->
+    check "a&b=c" "/?a%26b%3Dc=x=y%26z#fragment" (Some "x=y&z")),
+  Test.test "plus stays literal" (fun _ -> check "a+b" "/?a+b=x+y" (Some "x+y")),
+  Test.test "raw and encoded Unicode mix" (fun _ -> check "☃" "/?é=1&%E2%98%83=雪%20😀" (Some "雪 😀")),
+  Test.test "malformed escapes and invalid UTF-8 keep their spelling" (fun _ ->
+    check "%GG" "/?%GG=%41%FF" (Some "%41%FF")),
+  Test.test "invalid UTF-8 in the key keeps even valid escapes" (fun _ ->
+    check "%41%FF" "/?%41%FF=1" (Some "1")),
+  Test.test "a late match follows many empty fields" (fun _ ->
+    check "last" ("/?" ++ String.padStart 10000 "&" "last=yes") (Some "yes")),
+  Test.property "lookup agrees with the first pair in Url.queryPairs" (Test.tuple3 Test.string Test.string Test.string) agrees
+]

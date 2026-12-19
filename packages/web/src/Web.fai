@@ -118,9 +118,55 @@ let intParam name ctx =
   | None -> None
   | Some s -> Int.fromString s
 
-/// A query-string value, e.g. `query "q"` for `/search?q=fai`.
+/// The first value for a decoded, case-sensitive query key, e.g. `query "q"`
+/// for `/search?q=fai`. A key without `=` has the empty string as its value.
 public query : String -> HttpContext 'e -> Option String
-let query name ctx = assoc name (Url.queryPairs ctx.request.url)
+let query name ctx =
+  match Url.query ctx.request.url with
+  | None -> None
+  | Some raw ->
+    let bytes = Bytes.fromString raw
+    findQuery (Bytes.fromString name) bytes (Bytes.length bytes) 0
+
+// Literal '&' (38) and '=' (61) delimit UTF-8 components before decoding.
+// Only escaped keys and the first matching value need to become strings.
+queryComponent : Bytes -> Int -> Int -> String
+let queryComponent bytes start end =
+  Url.decodeComponent (Option.withDefault "" (Bytes.toString (Bytes.slice start end bytes)))
+
+queryKeyEnd : Bytes -> Int -> Int -> Int
+let queryKeyEnd bytes n i =
+  if i >= n then
+    n
+  else
+    let b = Bytes.unsafeGet i bytes
+    if b = 38 || b = 61 then i else queryKeyEnd bytes n (i + 1)
+
+queryValueEnd : Bytes -> Int -> Int -> Int
+let queryValueEnd bytes n i =
+  if i >= n || Bytes.unsafeGet i bytes = 38 then i else queryValueEnd bytes n (i + 1)
+
+queryKeyMatches : Bytes -> Bytes -> Int -> Int -> Int -> Bool
+let queryKeyMatches name bytes start end i =
+  if i = end then
+    i - start = Bytes.length name
+  else
+    let b = Bytes.unsafeGet i bytes
+    if b = 37 then
+      // A '%' may start an escape. Decode the whole key: invalid UTF-8 makes
+      // Url.decodeComponent return the original spelling, including its prefix.
+      Bytes.fromString (queryComponent bytes start end) = name
+    else
+      i - start < Bytes.length name && b = Bytes.unsafeGet (i - start) name && queryKeyMatches name bytes start end (i + 1)
+
+findQuery : Bytes -> Bytes -> Int -> Int -> Option String
+let findQuery name bytes n start =
+  let keyEnd = queryKeyEnd bytes n start
+  let valueStart = if keyEnd < n && Bytes.unsafeGet keyEnd bytes = 61 then keyEnd + 1 else keyEnd
+  let end = queryValueEnd bytes n valueStart
+  if queryKeyMatches name bytes start keyEnd start then
+    Some (queryComponent bytes valueStart end)
+  else if end < n then findQuery name bytes n (end + 1) else None
 
 /// A request header value (case-insensitive name), if present.
 public header : String -> HttpContext 'e -> Option String

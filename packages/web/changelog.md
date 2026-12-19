@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Changed
+- `Web.query` scans for the first matching key without building a list of all
+  query pairs or decoding unrelated values. Escaping and duplicate-key behavior
+  are unchanged.
 - Finish responses with one pass over middleware headers and reuse a simple
   terminal header set directly when no middleware fields survive.
 - Construct the immutable initial 404 response once per server handler and reuse
