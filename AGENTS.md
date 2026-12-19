@@ -2064,6 +2064,9 @@ Buffered Content-Length request bodies use reads of at most 15 KiB, further
 bounded by their remaining length. Transient receive buffers stay below the
 page-mapped allocation class; final large bodies retain normal reclamation.
 No per-connection receive buffer is retained.
+Each thread can recycle up to 64 dead 15 KiB TCP receive buffers. They stay
+charged as system storage until thread exit. Other sizes, ordinary Bytes and
+buffers retagged as Strings use their existing release paths.
 Incomplete header and framing-line reads retain their searched byte offset.
 Only the possible cross-chunk delimiter prefix is examined again after appending.
 HEAD, 204, and 304 responses have no body regardless of length metadata. Clients

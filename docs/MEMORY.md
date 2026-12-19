@@ -5380,7 +5380,12 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     survive buffer growth, preserving the first terminator and buffered surplus.
     Large native TCP receives fill their final Bytes allocation directly and
     compact a short result below one quarter capacity. A scoped owner frees the
-    private buffer on failure. `Net.sendMany` retains ordered chunks across bounded
+    private buffer on failure. Full 15 KiB TCP receive allocations have a distinct
+    Bytes descriptor. At final release, up to 64 can be recycled on the releasing
+    thread (under 1 MiB of backing storage, charged to system bytes through thread
+    exit). Reuse resets sharing, length and payload. Other sizes, ordinary Bytes,
+    retagged Strings and page mappings retain normal reclamation.
+    `Net.sendMany` retains ordered chunks across bounded
     vectored writes; managed plain HTTP uses it after buffering the complete body.
     TLS and arbitrary Transport values retain the contiguous send fallback.
     Unix vectored writes use per-call SIGPIPE suppression so a disconnected

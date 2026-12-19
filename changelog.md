@@ -11,6 +11,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Reuse up to 64 released 15 KiB TCP receive buffers per worker for large
+  HTTP uploads. Other buffer sizes and large-object reclamation are unchanged.
 - Local cell reuse skips incompatible known field counts and selects nearby
   matching constructions while retaining death-point releases and runtime layout checks.
 - Private temporary data cells can be removed after ownership insertion while
