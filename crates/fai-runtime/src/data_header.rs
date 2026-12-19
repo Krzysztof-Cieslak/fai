@@ -300,6 +300,87 @@ mod tests {
     }
 
     #[test]
+    fn register_triple_reuses_a_shared_reset_with_raw_slots() {
+        let _guard = lock();
+        let before = (live_count(), live_bytes());
+        let fields = [0, imm_int(1), f64::NAN.to_bits() as i64];
+        // SAFETY: slots zero and two hold raw floats; the middle slot is uniform.
+        let old = unsafe { fai_make_data_scalar(intern_data_descriptor(5), 1, 3, fields.as_ptr()) };
+        let token = fai_drop_reuse(fai_mark_shared(old));
+        let wide = fai_box_int(i64::MAX);
+        let text = make_str("last");
+        let allocated = allocations();
+        // SAFETY: this reset token and three owned words match the compact header.
+        let next =
+            unsafe { fai_reuse_compact3(token, uniform_header(2047, 3), wide, FAI_UNIT, text) };
+        assert_eq!(next, old);
+        assert_eq!(allocations(), allocated);
+        // SAFETY: next is a live three-field cell with its new header initialized.
+        assert_eq!(unsafe { header_word(as_obj(next)) }, uniform_header(2047, 3));
+        let expected = data(2047, &[fai_dup(wide), FAI_UNIT, fai_dup(text)]);
+        assert!(values_equal(next, expected));
+        fai_drop(expected);
+        fai_drop(next);
+        assert_eq!((live_count(), live_bytes()), before);
+    }
+
+    #[test]
+    fn register_quad_preserves_aliased_children_across_worker_transfer() {
+        let _guard = lock();
+        let before = (live_count(), live_bytes());
+        let child = make_str("kept");
+        let wide = fai_box_int(i64::MIN);
+        let bytes = live_bytes();
+        // SAFETY: both occurrences of child transfer independent references.
+        let cell = unsafe {
+            fai_make_compact4(uniform_header(2047, 4), child, wide, imm_int(7), fai_dup(child))
+        };
+        assert_eq!(live_bytes() - bytes, 40);
+        let shared = fai_mark_shared(cell);
+        std::thread::spawn(move || {
+            let first = fai_data_field(shared, 0);
+            let last = fai_data_field(shared, 3);
+            let number = fai_data_field(shared, 1);
+            fai_drop(shared);
+            assert_eq!(first, last);
+            fai_drop(first);
+            assert_eq!(read_string(last), b"kept");
+            assert_eq!(read_int(number), i64::MIN);
+            fai_drop(last);
+            fai_drop(number);
+        })
+        .join()
+        .unwrap();
+        assert_eq!((live_count(), live_bytes()), before);
+    }
+
+    #[test]
+    fn register_quad_discards_a_wrong_sized_triple_token() {
+        let _guard = lock();
+        let before = (live_count(), live_bytes());
+        // SAFETY: three owned immediates and their initial header.
+        let old = unsafe { fai_make_compact3(uniform_header(0, 3), FAI_UNIT, FAI_UNIT, FAI_UNIT) };
+        let token = fai_drop_reuse(old);
+        let allocated = allocations();
+        // SAFETY: one owned reset token and four immediate fields.
+        let next = unsafe {
+            fai_reuse_compact4(
+                token,
+                uniform_header(1, 4),
+                FAI_UNIT,
+                imm_int(2),
+                imm_int(3),
+                imm_int(4),
+            )
+        };
+        assert_eq!(allocations(), allocated + 1);
+        assert_eq!(live_bytes() - before.1, 40);
+        assert_eq!(fai_data_field(next, 3), imm_int(4));
+        fai_drop(next);
+        assert_eq!((live_count(), live_bytes()), before);
+    }
+
+    #[test]
     fn register_constructed_cells_can_be_released_by_another_worker() {
         let _guard = lock();
         let before = (live_count(), live_bytes());

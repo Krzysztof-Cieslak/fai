@@ -21,8 +21,9 @@
 - Skip destruction worklists for inline strings, byte buffers, boxed numbers,
   arrays and closures without boxed children, and nonbranching compact cells.
   Compact reuse resets release children directly in reverse field order.
-- Pass one- and two-field compact data values directly to runtime constructors
-  in concurrent code, avoiding temporary field arrays for fresh and reused cells.
+- Pass up to four uniform fields directly to runtime constructors in concurrent
+  code, avoiding temporary arrays when the fields, header and optional reuse
+  token fit in argument registers.
 - Reduce reference counting in concurrent programs when a match extracts every
   field of a small data value and immediately releases or reuses its storage.
 - Reuse up to 64 released 15 KiB TCP receive buffers per worker for large

@@ -30,33 +30,49 @@ const FALSE: Value = 1;
 #[test]
 fn prop_compact_register_entries_agree_with_uniform_construction() {
     check(
-        (0u32..2048, any::<i64>(), any::<i64>(), any::<bool>(), 0usize..4),
-        |(tag, x, y, pair, old_width)| {
+        (0u32..2048, prop::collection::vec(any::<i64>(), 1..=4), 0usize..=5),
+        |(tag, words, old_width)| {
             let before = (live_count(), live_bytes());
-            let n = if pair { 2 } else { 1 };
+            let n = words.len();
             let header = compact_data_metadata(tag, n, 0).unwrap() | 1;
-            let first = fai_box_int(x);
-            let second = if pair { fai_box_int(y) } else { FAI_UNIT };
-            let originals = [first, second];
+            let originals: Vec<_> = words.into_iter().map(|word| fai_box_int(word)).collect();
             // SAFETY: each cell gets its own references. The generated compact
             // header matches the selected arity and all fields use uniform slots.
             let (expected, fresh, rebuilt) = unsafe {
                 let expected = fai_make_data(i64::from(tag), n as i64, originals.as_ptr());
-                let fresh = if pair {
-                    fai_make_compact2(header, fai_dup(first), fai_dup(second))
-                } else {
-                    fai_make_compact1(header, fai_dup(first))
+                let fresh = match *originals.as_slice() {
+                    [a] => fai_make_compact1(header, fai_dup(a)),
+                    [a, b] => fai_make_compact2(header, fai_dup(a), fai_dup(b)),
+                    [a, b, c] => fai_make_compact3(header, fai_dup(a), fai_dup(b), fai_dup(c)),
+                    [a, b, c, d] => {
+                        fai_make_compact4(header, fai_dup(a), fai_dup(b), fai_dup(c), fai_dup(d))
+                    }
+                    _ => unreachable!(),
                 };
                 let token = if old_width == 0 {
                     NO_REUSE
                 } else {
-                    fai_drop_reuse(fai_make_data(0, old_width as i64, [FAI_UNIT; 3].as_ptr()))
+                    fai_drop_reuse(fai_make_data(0, old_width as i64, [FAI_UNIT; 5].as_ptr()))
                 };
-                let rebuilt = if pair {
-                    fai_reuse_compact2(token, header, fai_dup(first), fai_dup(second))
-                } else {
-                    fai_reuse_compact1(token, header, fai_dup(first))
+                let rebuilt = match *originals.as_slice() {
+                    [a] => fai_reuse_compact1(token, header, fai_dup(a)),
+                    [a, b] => fai_reuse_compact2(token, header, fai_dup(a), fai_dup(b)),
+                    [a, b, c] => {
+                        fai_reuse_compact3(token, header, fai_dup(a), fai_dup(b), fai_dup(c))
+                    }
+                    [a, b, c, d] => fai_reuse_compact4(
+                        token,
+                        header,
+                        fai_dup(a),
+                        fai_dup(b),
+                        fai_dup(c),
+                        fai_dup(d),
+                    ),
+                    _ => unreachable!(),
                 };
+                if n == old_width {
+                    prop_assert_eq!(rebuilt, token);
+                }
                 (expected, fresh, rebuilt)
             };
             prop_assert!(values_equal(expected, fresh));

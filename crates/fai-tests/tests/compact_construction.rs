@@ -22,6 +22,18 @@ public rewrap : Box String -> Box String
 let rewrap value = match value with | Box s -> Box (s ++ "!")
 public optional : String -> Option String
 let optional s = Some s
+public type Packet 'a = | Empty | Triple 'a String Int
+public triple : 'a -> String -> Int -> Packet 'a
+let triple value label count = Triple value label count
+public rotate : String * String * String -> String * String * String
+let rotate t = match t with | (a, b, c) -> (c, a, b)
+public type Row = { a : String, b : String, c : String, d : String }
+public four : (Int -> String / 'e) -> Row / 'e
+let four f = { a = f 1, b = f 2, c = f 3, d = f 4 }
+public replace : Row -> String -> Row
+let replace row text = { row with d = text }
+public raw : Float -> String -> Int -> Char -> (Float * String * Int * Char)
+let raw f s n c = (f, s, n, c)
 "#;
 
 const MAIN: &str = r#"module Main
@@ -31,6 +43,23 @@ let mark c clock events n =
   let sent = c.send events n
   let delay = clock.sleep 1
   Int.toString n
+checkWide : Concurrency -> Clock -> Bool / { Concurrency, Clock }
+let checkWide c clock =
+  let events = c.channel 4
+  let row = Factory.four (mark c clock events)
+  let order = [c.recv events, c.recv events, c.recv events, c.recv events]
+  let nan = Float.fromBits 9221120237041090626
+  let packet = Factory.triple nan row.d (-9223372036854775808)
+  let (changed, shared) = Async.parallel2 c (fun _ -> Factory.replace row row.a) (fun _ -> packet)
+  let ordered = order = [Some 1, Some 2, Some 3, Some 4]
+  let unique = Factory.replace changed "new"
+  let aliased = row.d = "4" && changed.d = "1" && unique = { a = "1", b = "2", c = "3", d = "new" }
+  let rotated = Factory.rotate (row.a, row.b, row.a) = ("1", "1", "2")
+  let (raw, text, count, letter) = Factory.raw nan row.c 9223372036854775807 'd'
+  let scalar = Float.toBits raw = Float.toBits nan && text = "3" && count = 9223372036854775807 && letter = 'd'
+  match shared with
+  | Factory.Empty -> false
+  | Factory.Triple f s n -> ordered && aliased && rotated && scalar && Float.toBits f = Float.toBits nan && s = "4" && n = -9223372036854775808
 public main : Runtime -> Unit / { Concurrency, Clock, Console }
 let main r =
   let c = r.concurrency
@@ -49,7 +78,8 @@ let main r =
   let wide = read (Factory.wrap 9223372036854775807)
   let list = Factory.cons wide (Factory.cons (-9223372036854775808) [])
   let values = list = [9223372036854775807, -9223372036854775808] && Factory.optional a = Some "1"
-  r.console.writeLine (if ordered && shared && changed && floats && values then "ok" else "wrong")
+  let wider = checkWide c r.clock
+  r.console.writeLine (if ordered && shared && changed && floats && values && wider then "ok" else "wrong")
 "#;
 
 fn program() -> (FaiDatabase, fai_db::SourceFile) {
@@ -89,6 +119,57 @@ fn a_rebuilt_wrapper_passes_the_reuse_token_directly() {
 #[test]
 fn a_rebuilt_tuple_passes_the_reuse_token_directly() {
     assert!(has_symbol(FACTORY, "swap", true, "fai_reuse_compact2"));
+}
+
+#[test]
+fn a_generic_three_field_constructor_uses_uniform_words() {
+    assert!(has_symbol(FACTORY, "triple", true, "fai_make_compact3"));
+}
+
+#[test]
+fn rebuilding_a_triple_uses_the_available_argument_registers() {
+    let symbol = if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
+        "fai_reuse"
+    } else {
+        "fai_reuse_compact3"
+    };
+    assert!(has_symbol(FACTORY, "rotate", true, symbol));
+}
+
+#[test]
+fn constructing_a_four_field_record_uses_the_available_argument_registers() {
+    let symbol = if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
+        "fai_make_data"
+    } else {
+        "fai_make_compact4"
+    };
+    assert!(has_symbol(FACTORY, "four", true, symbol));
+}
+
+#[test]
+fn updating_a_four_field_record_uses_the_available_argument_registers() {
+    let symbol = if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
+        "fai_reuse"
+    } else {
+        "fai_reuse_compact4"
+    };
+    assert!(has_symbol(FACTORY, "replace", true, symbol));
+}
+
+#[test]
+fn a_four_field_value_with_raw_float_storage_keeps_its_descriptor() {
+    assert!(has_symbol(FACTORY, "raw", true, "fai_make_data_scalar"));
+}
+
+#[test]
+fn single_threaded_triples_keep_inline_allocation() {
+    assert!(!has_symbol(FACTORY, "triple", false, "fai_make_compact3"));
+}
+
+#[test]
+fn a_fifth_slot_keeps_the_general_constructor() {
+    let source = "module Factory\npublic build : String -> String -> String -> String -> String -> String * String * String * String * String\nlet build a b c d e = (a, b, c, d, e)\n";
+    assert!(has_symbol(source, "build", true, "fai_make_data"));
 }
 
 #[test]
@@ -156,6 +237,26 @@ fn changing_a_uniform_slot_to_a_float_matches_clean_compilation() {
                 db,
                 db.source_file(files[0]).unwrap(),
                 Symbol::intern("pair"),
+                true,
+            ))
+            .clone()
+        },
+    );
+}
+
+#[test]
+fn changing_a_four_field_layout_matches_clean_compilation() {
+    let before = "module M\npublic row : String -> String -> String -> String -> String * String * String * String\nlet row a b c d = (a, b, c, d)\n";
+    let after = before
+        .replace("String -> String *", "Float -> String *")
+        .replace("* String\n", "* Float\n");
+    fai_tests::assert_incremental_with_std_matches_clean(
+        &[&[("M.fai", before)], &[("M.fai", &after)], &[("M.fai", before)]],
+        |db, files| {
+            (*fai_driver::object_code(
+                db,
+                db.source_file(files[0]).unwrap(),
+                Symbol::intern("row"),
                 true,
             ))
             .clone()

@@ -603,8 +603,11 @@ shared cells, incompatible tokens, and concurrent execution use runtime fallback
 Small fresh data constructions also pop pooled cells and write their headers and
 fields inline. Tail loops cache the pool base once; branch-only recursive
 allocations fetch it at the construction, keeping leaf calls free of that work.
-Concurrent code passes the initial header and owned slots of compact one- and
-two-field uniform cells directly to the runtime after evaluating every field.
+Concurrent code passes the initial header and owned slots of compact uniform
+cells with one through four fields directly to the runtime after evaluating
+every field, provided all arguments fit the native integer registers. Windows
+x64 fits three fresh fields or two with a reuse token; x86-64 System V and
+AArch64 fit all four in either case.
 Fresh and reuse entries share the same size check and allocation accounting
 as ordinary constructors. Scalar slots and extended headers keep the array ABI.
 Reconstruction with a null reuse token also takes the inline pool path; its pool

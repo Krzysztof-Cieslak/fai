@@ -3057,26 +3057,23 @@ impl<M: Module> Translator<'_, M> {
         // payloads directly to the runtime, without an argument array.
         if self.concurrent
             && scalars == 0
-            && count <= 2
+            && let Some(entry) = compact_constructor(count, reuse.is_some())
             && let Some(metadata) = rt::compact_data_metadata(tag, count, 0)
         {
             let header = self.builder.ins().iconst(types::I64, (metadata | 1) as i64);
-            let call = if let Some(token) = reuse {
-                let tok = self.use_var(token);
-                if count == 1 {
-                    let f = self.runtime("fai_reuse_compact1", 3, true);
-                    self.builder.ins().call(f, &[tok, header, vals[0]])
-                } else {
-                    let f = self.runtime("fai_reuse_compact2", 4, true);
-                    self.builder.ins().call(f, &[tok, header, vals[0], vals[1]])
-                }
-            } else if count == 1 {
-                let f = self.runtime("fai_make_compact1", 2, true);
-                self.builder.ins().call(f, &[header, vals[0]])
+            // Compiler-side scratch only: the native call receives individual
+            // SSA operands in the order [optional token, header, fields...].
+            let mut args = [header; 6];
+            args[2..2 + count].copy_from_slice(&vals);
+            let first = if let Some(token) = reuse {
+                args[0] = self.use_var(token);
+                0
             } else {
-                let f = self.runtime("fai_make_compact2", 3, true);
-                self.builder.ins().call(f, &[header, vals[0], vals[1]])
+                1
             };
+            let args = &args[first..2 + count];
+            let f = self.runtime(entry, args.len(), true);
+            let call = self.builder.ins().call(f, args);
             let result = self.builder.inst_results(call)[0];
             self.record_data_layout(result, tag, count, scalars);
             return result;
@@ -9338,6 +9335,28 @@ fn body_uses_array_alloc(e: &CExpr) -> bool {
         | ExprKind::HoleStart { body, .. } => body_uses_array_alloc(body),
         ExprKind::HoleFill { cell, .. } => body_uses_array_alloc(cell),
         ExprKind::HoleClose { base, .. } => body_uses_array_alloc(base),
+    }
+}
+
+/// The header and optional reuse token share the argument register budget
+/// with the fields. Windows x64 has four slots; System V x64 and AArch64
+/// have at least six.
+fn compact_constructor(fields: usize, reuse: bool) -> Option<&'static str> {
+    if cfg!(all(target_arch = "x86_64", target_os = "windows"))
+        && fields + 1 + usize::from(reuse) > 4
+    {
+        return None;
+    }
+    match (fields, reuse) {
+        (1, false) => Some("fai_make_compact1"),
+        (2, false) => Some("fai_make_compact2"),
+        (3, false) => Some("fai_make_compact3"),
+        (4, false) => Some("fai_make_compact4"),
+        (1, true) => Some("fai_reuse_compact1"),
+        (2, true) => Some("fai_reuse_compact2"),
+        (3, true) => Some("fai_reuse_compact3"),
+        (4, true) => Some("fai_reuse_compact4"),
+        _ => None,
     }
 }
 
