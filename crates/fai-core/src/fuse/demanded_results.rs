@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::helper_inline::{build_inline, node_count};
-use rustc_hash::FxHashSet;
+use crate::resources::resource_free;
 
 pub(super) fn expand(db: &dyn Db, base: Arc<LoweredDef>) -> Arc<LoweredDef> {
     let mut candidate = false;
@@ -123,12 +123,7 @@ impl Expander<'_> {
         let Ty::Tuple(fields) = payload.as_ref() else { return };
         if !(2..=4).contains(&fields.len())
             || crate::niche::niche_scheme(self.db, &value.ty) != Some(crate::niche::NicheKind::A)
-            || !local_constructors::resource_free(
-                self.db,
-                payload,
-                &mut FxHashSet::default(),
-                &mut 128,
-            )
+            || !resource_free(self.db, payload, 128)
         {
             return;
         }
@@ -151,15 +146,7 @@ impl Expander<'_> {
         let mut result = &scheme.ty;
         for arg in args {
             let Ty::Arrow(input, output, effect) = result else { return };
-            if !effect.is_pure()
-                || **input != arg.ty
-                || !local_constructors::resource_free(
-                    self.db,
-                    input,
-                    &mut FxHashSet::default(),
-                    &mut 128,
-                )
-            {
+            if !effect.is_pure() || **input != arg.ty || !resource_free(self.db, input, 128) {
                 return;
             }
             result = output;

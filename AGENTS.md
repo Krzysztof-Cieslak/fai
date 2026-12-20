@@ -531,6 +531,10 @@ small resource-free tuples and closed records can lose both their aggregate
 and Result cells. Records keep canonical label order. Prelude `Option` is
 recognized by declaration identity and its payload must also be resource-free.
 Unused words are initialized to Unit and released through ordinary ownership.
+Concrete nonparameterized unions can travel as owned uniform words in direct
+`Result` returns. A bounded type walk checks every constructor, including
+alternatives outside a recursive cycle. Opaque unions, functions, handles and
+unknown payloads keep their original ownership and release positions.
 First-class boundaries reconstruct the normal values. Resource-bearing results
 stay boxed so later tag-only observations retain the original resource lifetime.
 The signature-derived layout preserves the cross-module body-edit firewall.

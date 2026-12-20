@@ -11,6 +11,9 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Return `Result` values containing concrete unions without a wrapper when
+  every variant is free of observable cleanup. Preserve the ordinary layout
+  for opaque representations and resource-bearing variants.
 - Keep eligible `Result` values in registers when a branch selects a direct
   call or constructor and the next operation matches or returns the result.
 - Let a busy single worker serve other tasks before reading from a TCP

@@ -124,7 +124,15 @@ retired; IDs are not reused).
   unboxing a full-width `Int` and releasing its transport box.
   Ordinary record updates and unrelated local
   niche conversions retain their existing ownership boundaries. Uniform and
-  first-class boundaries reconstruct ordinary Result and aggregate cells. Resource-bearing
+  first-class boundaries reconstruct ordinary Result and aggregate cells.
+  A concrete union stays intact as one owned word in this transport. The
+  proof checks all constructors of every reachable nonparameterized union,
+  charging both types and variants to a finite budget. An active recursive
+  edge reuses the enclosing obligation; the remaining fields and alternatives
+  still have to pass. Opaque, generic and incomplete declarations provide no
+  evidence. Local constructor reduction and borrowing use the same traversal,
+  with Prelude option support confined to the existing return conventions.
+  Resource-bearing
   results stay boxed: splitting a tag from its payload could otherwise release a
   resource before a later tag-only use. Generic and direct-Float payloads retain
   their established representation. Native foreign entries keep their original

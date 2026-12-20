@@ -1,7 +1,7 @@
 //! Unrolls directly consumed literal-list spines while keeping strict evaluation.
 
 use super::*;
-use rustc_hash::FxHashSet;
+use crate::resources::resource_free;
 
 /// A bounded same-file producer whose result is a complete literal after its
 /// straight-line bindings. A rejected body is a stable early-cutoff result.
@@ -44,12 +44,7 @@ impl Fuser<'_> {
         };
         let [callback, initial, source] = args else { return None };
         let element_type = seq_elem(&source.ty)?;
-        if !local_constructors::resource_free(
-            self.db,
-            &element_type,
-            &mut FxHashSet::default(),
-            &mut 128,
-        ) {
+        if !resource_free(self.db, &element_type, 128) {
             return None;
         }
         // Keep the existing pure-literal path, which can inline its element lambda.
@@ -64,14 +59,7 @@ impl Fuser<'_> {
         let mut expanded = source.clone();
         if let Some((producer, arguments)) = call_target(source) {
             if producer.file != self.source
-                || !arguments.iter().all(|argument| {
-                    local_constructors::resource_free(
-                        self.db,
-                        &argument.ty,
-                        &mut FxHashSet::default(),
-                        &mut 128,
-                    )
-                })
+                || !arguments.iter().all(|argument| resource_free(self.db, &argument.ty, 128))
             {
                 return None;
             }
