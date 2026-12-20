@@ -885,6 +885,8 @@ buffer allocation as well as in-place reuse.
 Compact data headers reduce a two-field cell from 48 to 24 bytes. Non-data buffer
 and handle layouts remain descriptor-based, and compact/extended data values
 interoperate through the same structural and ownership operations.
+Small native results with known tags and uniform fields use the same compact
+constructor as generated code. Their payloads transfer exactly once.
 Iterative destruction processes compact fields in reverse order. Surviving
 children need no worklist entries. When a child dies, only earlier unprocessed
 siblings need to be queued; the dead child is visited directly. Compact chains

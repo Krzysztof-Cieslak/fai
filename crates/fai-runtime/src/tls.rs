@@ -23,7 +23,7 @@ use rustls::{
     ClientConfig, ClientConnection, Connection, RootCertStore, ServerConfig, ServerConnection,
 };
 
-use crate::Value;
+use crate::{Value, err_result, ok_result};
 
 /// State-flag bits returned by [`fai_tls_state`], read by the Fai pump loop.
 const STATE_HANDSHAKING: i64 = 1;
@@ -226,19 +226,6 @@ fn tls_of(v: Value) -> ManuallyDrop<Arc<TlsObject>> {
     ManuallyDrop::new(unsafe { Arc::from_raw(raw as usize as *const TlsObject) })
 }
 
-/// Builds `Ok v` (tag 0).
-fn ok_result(v: Value) -> Value {
-    // SAFETY: one owned field moves into the `Ok` cell.
-    unsafe { crate::fai_make_data(0, 1, [v].as_ptr()) }
-}
-
-/// Builds `Err <message>` (tag 1).
-fn err_result(msg: &str) -> Value {
-    let s = crate::make_string(msg.as_bytes());
-    // SAFETY: one owned field moves into the `Err` cell.
-    unsafe { crate::fai_make_data(1, 1, [s].as_ptr()) }
-}
-
 /// `Tls.client`: start a client session verifying `hostname` against the bundled
 /// roots. Returns `Result Tls String`. Consumes `hostname`.
 #[unsafe(no_mangle)]
@@ -337,11 +324,7 @@ pub extern "C" fn fai_tls_read_plaintext(tls: Value, max: Value) -> Value {
     crate::fai_drop(tls);
     crate::fai_drop(max);
     match result {
-        Ok(Some(buf)) => {
-            let value = crate::make_bytes(&buf);
-            // SAFETY: one owned byte-buffer field moves into the Some cell.
-            ok_result(unsafe { crate::fai_make_data(1, 1, [value].as_ptr()) })
-        }
+        Ok(Some(buf)) => ok_result(crate::some_value(crate::make_bytes(&buf))),
         Ok(None) => ok_result(1),
         Err(e) => err_result(&e),
     }

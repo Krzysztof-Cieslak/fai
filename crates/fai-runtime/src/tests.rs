@@ -802,6 +802,53 @@ fn compare_orders_ints_strings_floats_and_data() {
 // --- Composite construction and projection ---------------------------------
 
 #[test]
+fn a_native_success_can_own_a_present_full_width_integer() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let result = ok_result(some_value(fai_box_int(i64::MIN)));
+    let option = fai_data_field(result, 0);
+    assert_eq!(fai_data_tag(result), imm_int(0));
+    fai_drop(result);
+    assert_eq!(fai_data_tag(option), imm_int(1));
+    let value = fai_data_field(option, 0);
+    fai_drop(option);
+    assert_eq!(unbox_int(value), i64::MIN);
+    fai_drop(value);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn native_error_text_survives_its_published_wrapper() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let result = fai_mark_shared(err_result("é\0🙂"));
+    assert_eq!(fai_data_tag(result), imm_int(1));
+    let message = fai_data_field(result, 0);
+    fai_drop(result);
+    assert_eq!(read_string(message), "é\0🙂".as_bytes());
+    fai_drop(message);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn a_native_triple_matches_uniform_aggregate_storage() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let bytes = make_bytes(&[0, 255]);
+    let address = make_str("::1");
+    let port = imm_int(65535);
+    let triple = compact_value::<0, 3>([bytes, address, port]);
+    let fields = [fai_dup(bytes), fai_dup(address), port];
+    // SAFETY: three owned uniform values transfer to the ordinary tuple.
+    let expected = unsafe { fai_make_data(0, 3, fields.as_ptr()) };
+    assert_eq!(fai_hash_borrowed(triple), fai_hash_borrowed(expected));
+    assert!(values_equal(triple, expected));
+    fai_drop(triple);
+    fai_drop(expected);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
 fn make_data_tag_and_field_projection() {
     let _g = lock();
     let base = live_count();

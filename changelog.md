@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Build small native results with precomputed data layouts. Socket, channel,
+  TLS, console and environment operations keep the same values and ownership.
 - Transfer up to eight uniform fields from a consumed compact value in one
   operation under the scheduler, including full-width integers.
   Scalar-only reads keep integer boxes with the parent until its release.

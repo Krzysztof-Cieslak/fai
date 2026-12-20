@@ -8,7 +8,7 @@ fn check(parts: &[&str], separator: &str, array: bool) {
     let _guard = lock();
     let baseline = (live_count(), live_bytes());
     let values: Vec<_> = parts.iter().map(|part| make_str(part)).collect();
-    let collection = if array { array_of_strings(&values) } else { list_of_strings(&values) };
+    let collection = if array { array_of_strings(&values) } else { cons_list(&values) };
     let sep = make_str(separator);
     reset_allocations();
     let result = if array {
@@ -66,7 +66,7 @@ fn list_join_borrows_sliced_parts_and_separator() {
     let base = make_str(&text);
     let part = fai_string_take(imm_int(32), fai_dup(base));
     let sep = fai_string_drop(imm_int(32), fai_dup(base));
-    let list = list_of_strings(&[part, fai_dup(part)]);
+    let list = cons_list(&[part, fai_dup(part)]);
     let expected = format!("{}{}{}", "λ🙂".repeat(16), "λ🙂".repeat(16), "λ🙂".repeat(16));
     reset_allocations();
     let result = fai_string_join_borrowed(sep, list);

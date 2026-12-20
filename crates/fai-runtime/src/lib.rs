@@ -2037,6 +2037,28 @@ unsafe fn make_compact<const N: usize>(token: Value, header: u64, fields: [Value
     from_obj(p)
 }
 
+/// Native hosts know the exact tag and field count of their small results.
+/// Each uniform word transfers one owned value, just as in generated code.
+#[inline]
+fn compact_value<const TAG: u32, const N: usize>(fields: [Value; N]) -> Value {
+    let header = const { compact_data_metadata(TAG, N, 0).expect("compact host value") | 1 };
+    // SAFETY: the constant header describes exactly the N supplied uniform
+    // words with one local owner. No storage is being reused.
+    unsafe { make_compact(NO_REUSE, header, fields) }
+}
+
+fn ok_result(value: Value) -> Value {
+    compact_value::<0, 1>([value])
+}
+
+fn err_result(message: &str) -> Value {
+    compact_value::<1, 1>([make_string(message.as_bytes())])
+}
+
+fn some_value(value: Value) -> Value {
+    compact_value::<1, 1>([value])
+}
+
 /// Build a compact one-field value without a spilled field array.
 ///
 /// # Safety
@@ -2202,8 +2224,7 @@ pub extern "C" fn fai_niche_a_to_std(v: Value) -> Value {
     if !is_boxed(v) {
         return v;
     }
-    // SAFETY: one owned payload is transferred to a Some cell.
-    unsafe { fai_make_data(1, 1, &v) }
+    some_value(v)
 }
 
 /// Converts a standard boxed `Option` to the niche Scheme-A representation,
@@ -2252,8 +2273,7 @@ pub extern "C" fn fai_niche_b_to_std(v: Value) -> Value {
         // nothing.
         return 1;
     }
-    // SAFETY: one owned payload is transferred to a Some cell.
-    unsafe { fai_make_data(1, 1, &v) }
+    some_value(v)
 }
 
 /// Converts a standard boxed `Option` to the niche Scheme-B representation,
@@ -4123,17 +4143,6 @@ pub extern "C" fn fai_string_find(needle: Value, s: Value) -> Value {
     result
 }
 
-/// Builds a Fai `List` value from owned string pieces (Nil is the immediate tag).
-fn list_of_strings(pieces: &[Value]) -> Value {
-    let mut list = imm_int(NIL_TAG);
-    for &piece in pieces.iter().rev() {
-        let fields = [piece, list];
-        // SAFETY: the owned head and tail are transferred into the cons cell.
-        list = unsafe { fai_make_data(CONS_TAG, 2, fields.as_ptr()) };
-    }
-    list
-}
-
 /// Builds a Fai `Array` value from owned string pieces, packed contiguously.
 fn array_of_strings(pieces: &[Value]) -> Value {
     let n = pieces.len();
@@ -4191,7 +4200,7 @@ pub extern "C" fn fai_string_split(sep: Value, s: Value) -> Value {
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_string_split_borrowed(sep: Value, s: Value) -> Value {
     // SAFETY: both are boxed string-like values.
-    list_of_strings(&unsafe { split_pieces(sep, s) })
+    cons_list(&unsafe { split_pieces(sep, s) })
 }
 
 /// Splits `s` on the separator `sep` into an `Array String` (both consumed).
@@ -4315,9 +4324,7 @@ const CONS_TAG: i64 = 1;
 fn cons_list(elems: &[Value]) -> Value {
     let mut list = imm_int(NIL_TAG);
     for &e in elems.iter().rev() {
-        let fields = [e, list];
-        // SAFETY: the owned head and tail are transferred into the cons cell.
-        list = unsafe { fai_make_data(CONS_TAG, 2, fields.as_ptr()) };
+        list = compact_value::<{ CONS_TAG as u32 }, 2>([e, list]);
     }
     list
 }
@@ -5547,9 +5554,7 @@ pub extern "C" fn fai_console_write_error(s: Value) -> Value {
 /// message as the payload. The Fai wrapper turns it into
 /// `Result (Option String) String`. Consumes `payload`.
 fn status_string_pair(status: i64, payload: Value) -> Value {
-    let fields = [fai_box_int(status), payload];
-    // SAFETY: `fields` holds two owned values, moved into the new tuple.
-    unsafe { fai_make_data(0, 2, fields.as_ptr()) }
+    compact_value::<0, 2>([fai_box_int(status), payload])
 }
 
 /// Reads one line from stdin (without its trailing newline), `None` at end of
@@ -5644,9 +5649,7 @@ pub extern "C" fn fai_random_next_int(n: Value) -> Value {
 /// a payload string), which the standard library unwraps into `Result`/`Option`.
 /// Consumes `payload`.
 fn ok_string_pair(ok: bool, payload: Value) -> Value {
-    let fields = [from_bool(ok), payload];
-    // SAFETY: `fields` holds two owned values, moved into the new tuple.
-    unsafe { fai_make_data(0, 2, fields.as_ptr()) }
+    compact_value::<0, 2>([from_bool(ok), payload])
 }
 
 /// `Env.get`: looks up environment variable `name`, returning `(true, value)` or
@@ -5714,7 +5717,7 @@ pub extern "C" fn fai_env_args(unit: Value) -> Value {
     let supplied = PROGRAM_ARGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let args = supplied.unwrap_or_else(|| std::env::args().skip(1).collect());
     let args: Vec<Value> = args.iter().map(|a| make_string(a.as_bytes())).collect();
-    list_of_strings(&args)
+    cons_list(&args)
 }
 
 // ---------------------------------------------------------------------------
