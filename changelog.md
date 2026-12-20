@@ -13,6 +13,9 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Keep buffered HTTP request fields and chunks together until dispatch.
+  Collect byte streams directly and use the stored length of a single chunk
+  when sending a buffered message.
 - Reduce work in runtime reference counting by testing the sharing and
   immortality flags directly and checking the updated local count for zero.
 - Reuse small private field indexes as header tables when there is space,

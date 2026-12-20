@@ -386,6 +386,14 @@ let toList s =
   | Materialized xs -> Ok xs
   | MkStream _ -> toListLoop s []
 
+// A concrete byte consumer can return the owned list and status directly.
+// A suspended tail still runs through the same strict collector as toList.
+internal byteChunks : Stream Bytes 'e -> Result (List Bytes) String / 'e
+let byteChunks body =
+  match body with
+  | Materialized chunks -> Ok chunks
+  | MkStream _ -> toListLoop body []
+
 /// Collects every element into an array.
 public toArray : Stream 'a 'e -> Result (Array 'a) String / 'e
 let toArray s =

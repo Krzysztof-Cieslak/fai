@@ -63,6 +63,8 @@ example: Result.map Url.query (Url.parse "/search") = Ok None
 example: (match Url.parse "/?q=caf%C3%A9&q=second" with
 | Ok url -> Url.queryValue "q" url
 | Err _ -> None) = Some "café"
+example: Http.bodyText (Stream.fromList [Bytes.fromString "ca", Bytes.fromString "fé"]) = Ok "café"
+example: Http.bodyBytes (Stream.cons Bytes.empty (Stream.failed "interrupted")) = Err "interrupted"
 
 // The request handler: echo the requested path back as plain text. A handler
 // returns `Ok response`; an `Err` becomes a 500.
