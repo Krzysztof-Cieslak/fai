@@ -1171,6 +1171,7 @@ a drained pipeline can use the direct send path again.
 Request-body chunk boundaries are unspecified; use `Http.bodyBytes`/`bodyText`
 to combine them when needed. Chunked messages use the same buffered cursor as
 request heads. Each returned chunk is independent of later reads.
+A clean EOF between requests ends the loop. A partial head or body is an error.
 HTTP/1.0 closes after its response. Cancel the serving task to terminate idle
 connections as well; there is no implicit idle timeout.
 Ordinary response headers are validated and classified once during each send;
