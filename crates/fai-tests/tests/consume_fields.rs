@@ -22,6 +22,27 @@ public intPair : (Int -> String -> String) -> (Int * String) -> String
 let intPair f value = match value with | (a, b) -> f a b
 public triple : (String -> String -> String -> String) -> (String * String * String) -> String
 let triple f value = match value with | (a, b, c) -> f a b c
+public mixed : (Int * String * Int) -> String
+let mixed value = match value with | (a, b, c) -> if a + c = -1 then b else ""
+public borrowed : (Int * String * Int) -> String
+let borrowed value = match value with | (a, b, c) -> b ++ Int.toString (a + c)
+public rotate : (Int * String * Int) -> (Int * String * Int)
+let rotate value = match value with | (a, b, c) -> (c, b, a)
+public eight : (String * String * String * String * String * String * String * String) -> String
+let eight value = match value with | (a, b, c, d, e, f, g, h) -> if a = "" then h else a ++ b ++ c ++ d ++ e ++ f ++ g ++ h
+public nine : (String * String * String * String * String * String * String * String * String) -> String
+let nine value = match value with | (a, b, c, d, e, f, g, h, i) -> if a = "" then i else a ++ b ++ c ++ d ++ e ++ f ++ g ++ h ++ i
+public partialTriple : (String * String * String) -> String
+let partialTriple value = match value with | (a, _, c) -> if a = "" then a else c
+public finalFloat : (String * Int * Float) -> String
+let finalFloat value = match value with | (a, b, c) -> if b = Float.toBits c then a else ""
+public type Row = | Empty | Small Int String | Complete Int String Int
+public readRow : Row -> String
+let readRow value =
+  match value with
+  | Empty -> ""
+  | Small n label -> if n > 0 then label else ""
+  | Complete a label b -> if a + b < 0 then label else ""
 public keep : (String -> String -> String) -> (String * String) -> (String * String)
 let keep f value =
   let (a, b) = value
@@ -50,7 +71,18 @@ let main runtime =
   let raw = Float.toBits f = Float.toBits nan && Float.toBits g = Float.toBits nan && int = 9223372036854775807
   let ordinary = Helpers.partial original = left && Helpers.scalar (nan, "kept") = "kept" && Helpers.unwrap (Some left) = left && Helpers.unwrap None = "empty"
   let retained = Helpers.keep (fun _ _ -> "keep") original = original
-  runtime.console.writeLine (if strings && raw && ordinary && retained && received = Some 42 then "ok" else "wrong")
+  let hi = 9223372036854775807
+  let lo = 0x8000000000000000
+  let entry = (hi, left, lo)
+  let (printed, rotated) = Async.parallel2 c (fun _ -> Helpers.mixed entry) (fun _ -> Helpers.rotate entry)
+  let full = printed = left && rotated = (lo, left, hi) && entry = (hi, left, lo) && Helpers.borrowed entry = left ++ "-1"
+  let unique = Helpers.rotate (lo, "n", 23) = (23, "n", lo)
+  let wide = Helpers.eight ("a", "b", "c", left, "e", "f", "g", left) = "abc" ++ left ++ "efg" ++ left
+  let bigger = Helpers.nine ("1", "2", "3", "4", "5", "6", "7", "8", "9") = "123456789"
+  let rows = Helpers.readRow (Helpers.Small hi "v") = "v" && Helpers.readRow (Helpers.Complete hi "w" lo) = "w"
+  let fallback = Helpers.partialTriple ("a", left, "c") = "c" && Helpers.finalFloat (left, Float.toBits nan, nan) = left
+  let passed = strings && raw && ordinary && retained && received = Some 42 && full && unique && wide && bigger && rows && fallback
+  runtime.console.writeLine (if passed then "ok" else "wrong")
 "#;
 
 fn program() -> (FaiDatabase, fai_db::SourceFile) {
@@ -107,13 +139,53 @@ fn a_generic_structural_field_can_be_a_raw_float() {
 }
 
 #[test]
-fn a_raw_integer_binding_keeps_its_conversion() {
-    assert!(!uses_take("intPair", true));
+fn a_retained_integer_field_transfers_as_a_uniform_word() {
+    assert!(uses_take("intPair", true));
 }
 
 #[test]
-fn three_fields_are_outside_the_compact_transfer_limit() {
-    assert!(!uses_take("triple", true));
+fn three_uniform_fields_can_transfer() {
+    assert!(uses_take("triple", true));
+}
+
+#[test]
+fn a_mixed_triple_transfers_its_integer_boxes() {
+    assert!(uses_take("mixed", true));
+}
+
+#[test]
+fn a_borrowed_triple_cannot_transfer_its_integer_boxes() {
+    assert!(!uses_take("borrowed", true));
+}
+
+#[test]
+fn reconstruction_gets_the_transferred_triple_token() {
+    assert!(uses_entry("rotate", true, "fai_reset_fields"));
+}
+
+#[test]
+fn eight_uniform_fields_can_transfer() {
+    assert!(uses_take("eight", true));
+}
+
+#[test]
+fn nine_uniform_fields_keep_ordinary_projections() {
+    assert!(!uses_take("nine", true));
+}
+
+#[test]
+fn skipping_a_middle_field_prevents_whole_parent_transfer() {
+    assert!(!uses_take("partialTriple", true));
+}
+
+#[test]
+fn a_final_float_slot_keeps_the_entire_group_ordinary() {
+    assert!(!uses_take("finalFloat", true));
+}
+
+#[test]
+fn a_mixed_arity_union_has_a_complete_transfer_on_its_widest_arm() {
+    assert!(uses_take("readRow", true));
 }
 
 #[test]

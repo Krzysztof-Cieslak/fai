@@ -2930,12 +2930,16 @@ unsafe fn array_compare(a: Value, b: Value) -> std::cmp::Ordering {
 /// null), meaning "no cell to reuse — allocate fresh."
 const NO_REUSE: Value = 0;
 
+/// Maximum complete group of uniform slots that can transfer in one call.
+pub const MAX_TRANSFER_FIELDS: usize = 8;
+
 /// Consume an entire small data cell after loading its fields. A sole local
 /// owner transfers all child references to the caller; no child scan is needed.
 ///
 /// # Safety
-/// `value` is an owned compact data cell with one or two uniform slots. The
-/// caller has loaded each slot exactly once, in order, without consuming it.
+/// `value` is an owned compact data cell with one to [`MAX_TRANSFER_FIELDS`]
+/// uniform slots. The caller loaded every slot exactly once in order and must
+/// not consume any of them until the transfer completes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fai_take_fields(value: Value) {
     // SAFETY: the caller transfers the complete cell as required by consume_fields.
@@ -2954,8 +2958,8 @@ pub unsafe extern "C" fn fai_reset_fields(value: Value) -> Value {
 }
 
 /// # Safety
-/// The caller owns one parent reference and has loaded all of its one or two
-/// compact uniform fields in order. The returned token owns only the storage.
+/// The caller owns one parent reference and has loaded all of its compact
+/// uniform fields as in [`fai_take_fields`]. A token owns only the storage.
 #[inline(always)]
 unsafe fn consume_fields<const RESET: bool>(value: Value) -> Value {
     let p = as_obj(value);
@@ -2963,7 +2967,7 @@ unsafe fn consume_fields<const RESET: bool>(value: Value) -> Value {
     unsafe {
         let header = header_word(p);
         let fields = ((header >> COMPACT_FIELDS_SHIFT) & 15) as usize;
-        debug_assert!(header & COMPACT_DATA != 0 && (1..=2).contains(&fields));
+        debug_assert!(header & COMPACT_DATA != 0 && (1..=MAX_TRANSFER_FIELDS).contains(&fields));
         debug_assert_eq!((header >> COMPACT_SCALARS_SHIFT) & 255, 0);
         if header & RC_STATE_MASK == 1 {
             // Only the shell is dead. A reset token retains the metadata, but
@@ -2976,9 +2980,15 @@ unsafe fn consume_fields<const RESET: bool>(value: Value) -> Value {
         } else if header & IMMORTAL_RC == 0 {
             // Acquire the children before relinquishing our parent reference:
             // another task can release its own alias during the operation.
-            fai_dup(read_i64(p, COMPACT_FIELDS_OFFSET));
-            if fields == 2 {
-                fai_dup(read_i64(p, COMPACT_FIELDS_OFFSET + 8));
+            if fields <= 2 {
+                fai_dup(read_i64(p, COMPACT_FIELDS_OFFSET));
+                if fields == 2 {
+                    fai_dup(read_i64(p, COMPACT_FIELDS_OFFSET + 8));
+                }
+            } else {
+                for index in 0..fields {
+                    fai_dup(read_i64(p, COMPACT_FIELDS_OFFSET + index * 8));
+                }
             }
             if RESET {
                 return fai_drop_reuse(value);

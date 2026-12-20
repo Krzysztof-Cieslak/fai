@@ -3356,12 +3356,14 @@ Editor integration:
     or reset may transfer the fields when the cell is uniquely owned. The field
     slots are cleared before the ordinary owner release, preserving each child
     reference. In concurrent execution, complete in-order extraction of a compact
-    one- or two-field cell with uniform slots combines with the adjacent drop
+    cell of up to eight uniform fields combines with the adjacent drop
     or reset. After loading all fields, one runtime operation transfers their
     ownership and frees the sole local parent or retains its empty reuse token.
-    Shared, immortal and multiply owned parents use ordinary acquisitions before
-    release. No thread-local pointer crosses a suspension. Borrowed owners,
-    scalar conversions and uncertain layouts retain ordinary projections. Alternative branches may
+    Shared and multiply owned parents acquire children before release; fields
+    of permanent data need no count changes. Each loaded word becomes owned
+    before a raw Int local can consume its full-width box. No thread-local
+    pointer crosses a suspension. Borrowed owners, raw Float slots, niche
+    conversions and uncertain layouts retain ordinary projections. Alternative branches may
     transfer the same field only when every read belongs to a valid death-point
     group. A repeated or earlier read outside such a group keeps that field's
     ordinary projection at all sites. Release points are unchanged.
