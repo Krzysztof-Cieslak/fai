@@ -2,6 +2,40 @@
 
 use super::*;
 
+#[test]
+fn a_nested_tag_and_its_projection_retain_the_constructor_shape() {
+    let (db, file) = sources(
+        AllocationControl::Enabled,
+        "module Producer\npublic type Token = | End | Item Int\npublic make : Int -> Result Token String\nlet make n = if n < 0 then Err \"negative\" else Ok (Item n)\n",
+        "module Main\npublic read : Int -> Int\nlet read n = match Producer.make n with | Ok (Producer.Item x) -> x | _ -> 0\n",
+    );
+    check_nested_shape(&db, file, 1);
+}
+
+#[test]
+fn a_nested_list_keeps_its_cons_layout_across_a_split_result() {
+    let (db, file) = sources(
+        AllocationControl::Enabled,
+        "module Producer\npublic make : Int -> Result (List Int) String\nlet make n = Ok [n]\n",
+        "module Main\npublic read : Int -> Int\nlet read n = match Producer.make n with | Ok (x :: _) -> x | _ -> 0\n",
+    );
+    check_nested_shape(&db, file, 2);
+}
+
+#[track_caller]
+fn check_nested_shape(db: &FaiDatabase, file: fai_db::SourceFile, width: u32) {
+    let ir = fai_rc::rc_emit(db, file, Symbol::intern("read"));
+    let body = fai_core::pretty_def(&ir);
+    // A single successful pattern can use the same alias for both reads.
+    let (local, shape) = ir.data_shapes[0]
+        .iter()
+        .find(|(_, shape)| shape.immediate_tag == Some(0) && shape.boxed_tag == Some(1))
+        .unwrap_or_else(|| panic!("missing nested shape: {body}"));
+    assert_eq!(shape.max_fields, width);
+    assert!(body.contains(&format!("(tag %{})", local.index())), "{body}");
+    assert!(body.contains(&format!("(field 0 %{})", local.index())), "{body}");
+}
+
 const VALUES: &str = r#"module Producer
 public type Wide =
   { a : Int, b : Int, c : Int, d : Int, e : Int, f : Int, g : Int, h : Int,

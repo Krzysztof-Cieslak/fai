@@ -11,6 +11,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Keep constructor and list layout information on nested pattern tests and
+  field reads, including when a `Result` payload travels in a register.
 - Avoid a temporary reference-count increment and release when a nested
   pattern borrows a value solely to inspect its constructor tag.
 - Preserve constant stack use for tail calls returning several registers

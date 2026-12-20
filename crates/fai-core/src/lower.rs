@@ -1445,7 +1445,9 @@ impl Lowerer<'_> {
                 // both the per-slot scalar-ness and the sub-pattern types.
                 let elem_tys = tuple_elem_tys(value_ty, elems.len());
                 let scalars = crate::ir::scalar_field_mask(elem_tys.iter());
-                self.compile_fields(value_local, &elems, &elem_tys, scalars, None, success, &fail)
+                // Keep a wide structural type on the scrutinee binding only.
+                let base = CExpr::new(K::Local(value_local), Ty::Error);
+                self.compile_fields(base, &elems, &elem_tys, scalars, None, success, &fail)
             }
             PatKind::List(elems) => {
                 // Once the spine has been checked, only project through the
@@ -1467,8 +1469,8 @@ impl Lowerer<'_> {
                 let elem = list_elem_ty(value_ty);
                 let fields = [*head, *tail];
                 let tys = [elem, value_ty.clone()];
-                let bind = self.compile_fields(value_local, &fields, &tys, 0, None, success, &fail);
-                self.test_tag(value_local, CONS_TAG, None, bind, fail)
+                let bind = self.compile_fields(value(), &fields, &tys, 0, None, success, &fail);
+                self.test_tag(value_local, value_ty, CONS_TAG, None, bind, fail)
             }
             PatKind::Constructor { args, .. } => {
                 let (tag, scalars) = match self.resolved.pat_res(pat) {
@@ -1488,8 +1490,8 @@ impl Lowerer<'_> {
                     .map(|&a| self.types.pat_type(a).cloned().unwrap_or(Ty::Error))
                     .collect();
                 let bind =
-                    self.compile_fields(value_local, &args, &tys, scalars, niche, success, &fail);
-                self.test_tag(value_local, tag, niche, bind, fail)
+                    self.compile_fields(value(), &args, &tys, scalars, niche, success, &fail);
+                self.test_tag(value_local, value_ty, tag, niche, bind, fail)
             }
             PatKind::Or(alts) => {
                 let success = match self.resolved.or_binders.get(&pat) {
@@ -1617,6 +1619,7 @@ impl Lowerer<'_> {
     fn test_tag(
         &mut self,
         value_local: LocalId,
+        value_ty: &Ty,
         tag: u32,
         niche: Option<crate::niche::NicheKind>,
         success: CExpr,
@@ -1631,10 +1634,11 @@ impl Lowerer<'_> {
             observed.niche = niche;
             CExpr::new(K::Local(observed.local), Ty::int())
         } else {
-            CExpr::new(
-                K::DataTag { base: Box::new(CExpr::new(K::Local(value_local), Ty::Error)), niche },
-                Ty::int(),
-            )
+            // A nested pattern can read a register returned by either arm
+            // of a Result. Its binding then describes only the uniform word.
+            // Keep the selected arm's type on this inspection.
+            let base = Box::new(CExpr::new(K::Local(value_local), value_ty.clone()));
+            CExpr::new(K::DataTag { base, niche }, Ty::int())
         };
         let tag_lit = CExpr::new(K::Lit(Lit::Int(i64::from(tag))), Ty::int());
         let cond = CExpr::new(K::Prim { op: Prim::Eq, args: vec![read, tag_lit] }, Ty::bool());
@@ -1651,7 +1655,7 @@ impl Lowerer<'_> {
     #[allow(clippy::too_many_arguments)]
     fn compile_fields(
         &mut self,
-        value_local: LocalId,
+        base: CExpr,
         fields: &[PatId],
         field_tys: &[Ty],
         scalars: u64,
@@ -1680,7 +1684,7 @@ impl Lowerer<'_> {
             let projection = || {
                 CExpr::new(
                     K::DataField {
-                        base: Box::new(CExpr::new(K::Local(value_local), Ty::Error)),
+                        base: Box::new(base.clone()),
                         index: FieldIndex::Const(index),
                         scalar,
                         niche,
@@ -1723,11 +1727,12 @@ impl Lowerer<'_> {
     ) -> CExpr {
         let Some((&head, rest)) = elems.split_first() else {
             // `[]` matches the `Nil` tag.
-            return self.test_tag(value_local, NIL_TAG, None, success, fail);
+            return self.test_tag(value_local, value_ty, NIL_TAG, None, success, fail);
         };
+        let base = CExpr::new(K::Local(value_local), value_ty.clone());
         if matches!(fail, OnMiss::Bind) && rest.is_empty() {
             let elem = list_elem_ty(value_ty);
-            return self.compile_fields(value_local, &[head], &[elem], 0, None, success, &fail);
+            return self.compile_fields(base, &[head], &[elem], 0, None, success, &fail);
         }
         // A `Cons` cell: head = field 0, tail matches the rest of the list.
         let tail_local = self.fresh_local();
@@ -1739,7 +1744,7 @@ impl Lowerer<'_> {
                 local: tail_local,
                 value: Box::new(CExpr::new(
                     K::DataField {
-                        base: Box::new(CExpr::new(K::Local(value_local), Ty::Error)),
+                        base: Box::new(base.clone()),
                         index: FieldIndex::Const(1),
                         scalar: false,
                         niche: None,
@@ -1752,9 +1757,8 @@ impl Lowerer<'_> {
         );
         // A list element (`'a`) is never a scalar slot; its concrete type threads on.
         let elem = list_elem_ty(value_ty);
-        let head_bind =
-            self.compile_fields(value_local, &[head], &[elem], 0, None, tail_bind, &fail);
-        self.test_tag(value_local, CONS_TAG, None, head_bind, fail)
+        let head_bind = self.compile_fields(base, &[head], &[elem], 0, None, tail_bind, &fail);
+        self.test_tag(value_local, value_ty, CONS_TAG, None, head_bind, fail)
     }
 
     fn lower_block(&mut self, stmts: &[fai_syntax::ast::LetStmt], tail: ExprId) -> CExpr {
