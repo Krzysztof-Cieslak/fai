@@ -864,6 +864,53 @@ mod inline {
     }
 
     #[test]
+    fn two_swaps_restore_source_operand_order() {
+        let src = "module M\nlet read xs i = Array.unsafeGet i xs\n";
+        assert_eq!(
+            wrapper(src, "read"),
+            Some(PrimWrapper { op: Prim::ArrayGet, slots: vec![0, 1] })
+        );
+    }
+
+    #[test]
+    fn a_forwarded_array_read_keeps_the_inner_permutation() {
+        let src = "module M\nlet read i xs = Array.unsafeGet i xs\n";
+        assert_eq!(
+            wrapper(src, "read"),
+            Some(PrimWrapper { op: Prim::ArrayGet, slots: vec![1, 0] })
+        );
+    }
+
+    #[test]
+    fn public_header_enumeration_reaches_the_underlying_primitive() {
+        let src = "module M\nlet read headers = Headers.toList headers\n";
+        assert_eq!(inlined(src, "read"), "fn0(%0) = (textPairsToList %0)\n");
+    }
+
+    #[test]
+    fn forwarding_does_not_follow_an_ordinary_user_body() {
+        let src = "module M\nlet add x y = x + y\nlet call a b = add a b\n";
+        assert_eq!(wrapper(src, "call"), None);
+    }
+
+    #[test]
+    fn partial_standard_calls_keep_the_function_value() {
+        assert_eq!(wrapper("module M\nlet first i = Array.unsafeGet i\n", "first"), None);
+    }
+
+    #[test]
+    fn a_duplicated_forwarding_operand_does_not_replace_an_unused_input() {
+        let src = "module M\nlet check x y = String.contains x x\n";
+        assert_eq!(wrapper(src, "check"), None);
+    }
+
+    #[test]
+    fn a_forwarder_cannot_discard_computation_inside_an_operand() {
+        let src = "module M\nlet read i xs = Array.unsafeGet (i + 1) xs\n";
+        assert_eq!(wrapper(src, "read"), None);
+    }
+
+    #[test]
     fn rejects_partial_arity_wrapper() {
         // One parameter, a two-operand primitive (a literal fills the other slot):
         // not an eta-expansion of the primitive over its parameters.

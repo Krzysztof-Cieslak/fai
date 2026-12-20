@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Inline a saturated call through one forwarding function to a standard
+  primitive, preserving operand evaluation order and first-class functions.
 - Borrow the source of `Bytes.slice` across direct calls. Small windows
   still own independent storage and full ranges retain the original buffer.
 - Reduce the cost of encoding ordered text pairs by specializing iterator

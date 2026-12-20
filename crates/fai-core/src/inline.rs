@@ -39,12 +39,12 @@ pub struct PrimWrapper {
     pub slots: Vec<usize>,
 }
 
-/// Whether `name`'s definition in `file` is a strict-bijection eta-prim-wrapper.
+/// Recognizes a primitive wrapper or a single forwarding call to a standard
+/// library primitive wrapper. Both argument lists must be permutations.
 ///
-/// `Some` iff the lowered definition is a single function (no lifted lambdas) with
-/// no captures whose body is exactly `Prim { op, operands }`, where the operands
-/// are a permutation of the parameters (each used exactly once) and `op.arity()`
-/// equals the parameter count. This rejects a nullary constant wrapper
+/// Each lowered definition must contain one function with no captures, whose
+/// operands are the parameters (each used exactly once) and whose parameter
+/// count equals `op.arity()`. This rejects a nullary constant wrapper
 /// (`Array.empty = Prim.arrayWithCapacity 0`, whose operand is a literal), a
 /// wrapper with a nested body (`Array.isEmpty xs = Prim.arrayLength xs = 0`), and
 /// any row-polymorphic wrapper (whose leading offset-evidence parameters never
@@ -53,10 +53,19 @@ pub struct PrimWrapper {
 /// The result is a tiny, body-derived value, so editing a wrapper's body ripples
 /// to its callers (through [`core_inlined`]) only when the recognized primitive or
 /// permutation actually changes (salsa early cutoff). Reads the non-inlined
-/// [`core`] — a wrapper body is already a bare primitive, and reading the raw form
-/// keeps this independent of [`core_inlined`] (no query cycle).
+/// [`core`] at both levels. Only embedded callees are inspected through a
+/// forwarder, keeping ordinary cross-module body dependencies one edge deep.
 #[salsa::tracked]
 pub fn prim_wrapper(db: &dyn Db, file: SourceFile, name: Symbol) -> Option<PrimWrapper> {
+    recognize_primitive(db, file, name, true)
+}
+
+fn recognize_primitive(
+    db: &dyn Db,
+    file: SourceFile,
+    name: Symbol,
+    allow_forward: bool,
+) -> Option<PrimWrapper> {
     fai_resolve::module_defs(db, file).get(name)?;
     let lowered = core(db, file, name);
     if lowered.fns.len() != 1 {
@@ -66,12 +75,32 @@ pub fn prim_wrapper(db: &dyn Db, file: SourceFile, name: Symbol) -> Option<PrimW
     if !entry.captures.is_empty() {
         return None;
     }
-    let K::Prim { op, args } = &entry.body.kind else {
-        return None;
-    };
-    let op = *op;
-    // Saturated and arity-exact: one operand per parameter.
-    if args.len() != op.arity() || entry.params.len() != op.arity() {
+    match &entry.body.kind {
+        K::Prim { op, args } if args.len() == op.arity() => {
+            Some(PrimWrapper { op: *op, slots: permutation(entry, args)? })
+        }
+        K::App { func, args, .. } if allow_forward => {
+            let K::Global(def) = func.kind else { return None };
+            let target = db.source_file(def.file)?;
+            if !target.is_std(db) || args.len() != entry.params.len() {
+                return None;
+            }
+            let inner = recognize_primitive(db, target, def.name, false)?;
+            if inner.slots.len() != args.len() {
+                return None;
+            }
+            // Each inner operand selects an outer argument, which in turn
+            // selects a caller argument. Bind nontrivial operands only once.
+            let outer = permutation(entry, args)?;
+            let slots = inner.slots.into_iter().map(|i| outer[i]).collect();
+            Some(PrimWrapper { op: inner.op, slots })
+        }
+        _ => None,
+    }
+}
+
+fn permutation(entry: &CoreFn, args: &[CExpr]) -> Option<Vec<usize>> {
+    if args.len() != entry.params.len() {
         return None;
     }
     let mut slots = Vec::with_capacity(args.len());
@@ -87,7 +116,7 @@ pub fn prim_wrapper(db: &dyn Db, file: SourceFile, name: Symbol) -> Option<PrimW
         used[pos] = true;
         slots.push(pos);
     }
-    Some(PrimWrapper { op, slots })
+    Some(slots)
 }
 
 /// A definition that is exactly an eta-expanded foreign call: a body of the form
@@ -124,22 +153,7 @@ pub fn foreign_wrapper(db: &dyn Db, file: SourceFile, name: Symbol) -> Option<Fo
     };
     let symbol = *symbol;
     let marshalled = *marshalled;
-    if args.len() != entry.params.len() {
-        return None;
-    }
-    let mut slots = Vec::with_capacity(args.len());
-    let mut used = vec![false; entry.params.len()];
-    for a in args {
-        let K::Local(l) = &a.kind else {
-            return None;
-        };
-        let pos = entry.params.iter().position(|p| p == l)?;
-        if used[pos] {
-            return None; // a parameter used twice — not a bijection
-        }
-        used[pos] = true;
-        slots.push(pos);
-    }
+    let slots = permutation(entry, args)?;
     Some(ForeignWrapper { symbol, slots, marshalled })
 }
 
