@@ -1157,7 +1157,8 @@ The server batches small complete replies in wire order and flushes them before
 reading more data or starting a streaming response. An isolated request after
 a drained pipeline can use the direct send path again.
 Request-body chunk boundaries are unspecified; use `Http.bodyBytes`/`bodyText`
-to combine them when needed.
+to combine them when needed. Chunked messages use the same buffered cursor as
+request heads. Each returned chunk is independent of later reads.
 HTTP/1.0 closes after its response. Cancel the serving task to terminate idle
 connections as well; there is no implicit idle timeout.
 Ordinary response headers are validated and classified once during each send;
@@ -2134,7 +2135,8 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
    repeated/comma-joined lengths must agree, and only an unambiguous `chunked`
    transfer coding is supported. Chunk data CRLFs and all trailers are consumed
    before pool reuse. Framing lines and metadata are bounded; large wire chunks
-   are delivered in pieces of at most 16 KiB.
+   are delivered in pieces of at most 16 KiB. A lazy read returns available data
+   before validating the following terminator on the next pull.
 
 ```
 // GET (needs { net : Net, tls : Tls }; the URL scheme decides http vs https)

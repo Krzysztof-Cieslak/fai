@@ -7,6 +7,8 @@ module HttpDemo
 // After flushing a pipeline the same connection can send isolated replies directly.
 // A handler may retain the decoded request body independently of later reads.
 // Fragmented header reads retain their search position across receives.
+// The chunk decoder also advances through buffered data and trailers by byte
+// offset. Collect a lazy body to observe any error following its last data chunk.
 // Request-body reads use bounded 15 KiB batches; response bodies remain lazy streams.
 // get/getWith follow 307/308 with their known-empty body. General request streams
 // return those redirects instead of dropping or replaying their original content.

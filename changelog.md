@@ -11,6 +11,9 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Decode buffered HTTP chunks and trailers by byte offset, avoiding repeated
+  copies of following chunks and messages. Scan plain hex sizes in place
+  and handle single decimal lengths without splitting a header list.
 - Share HTTP response preparation between direct and pipelined sends. Reuse
   exact standard status lines and avoid temporary field lists for simple
   buffered responses while preserving custom reasons and validation order.
