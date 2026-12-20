@@ -10,6 +10,12 @@ static LOCK: Mutex<()> = Mutex::new(());
 
 const SOURCE: &str = r#"module Main
 public type Row = | Gap | Entry String Int (List Int) Bool Char Unit
+public interface Increment =
+  apply : Int -> Int
+
+public dictionary : Unit -> Increment
+let dictionary _ = { Increment with apply n = n + 1 }
+
 public build : Unit -> Row
 let build _ = Entry "λ" 9223372036854775807 [2, 5, 8] true '€' ()
 
@@ -63,6 +69,26 @@ fn program() -> (FaiDatabase, fai_db::SourceFile) {
     let id = db.add_source("Main.fai".into(), SOURCE.into());
     let file = db.source_file(id).unwrap();
     (db, file)
+}
+
+#[test]
+fn capture_free_dictionary_methods_keep_their_permanent_identity() {
+    let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, file) = program();
+    let mut program = fai_driver::jit_compile(&db, file).unwrap();
+    let build = program.function(Symbol::intern("dictionary")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    rt::reset_allocations();
+    let first = rt::apply(build, &[rt::FAI_UNIT]);
+    rt::fai_mark_shared(first);
+    let second = rt::apply(build, &[rt::FAI_UNIT]);
+    assert_eq!(rt::allocations(), 0);
+    assert_eq!(first, second);
+    let method = rt::fai_data_field(first, 0);
+    assert_eq!(rt::read_int(rt::apply(method, &[rt::make_int(41)])), 42);
+    rt::fai_drop(first);
+    rt::fai_drop(second);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
 }
 
 #[test]

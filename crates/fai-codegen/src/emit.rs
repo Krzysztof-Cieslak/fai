@@ -2263,6 +2263,25 @@ impl<M: Module> Translator<'_, M> {
         self.builder.def_var(var, value);
     }
 
+    /// A uniform Result slot can be interpreted as different data types in
+    /// different arms. Give an alias of the slot its own SSA identity before
+    /// it can acquire a header offset or scalar bitmap. Ordinary reads keep
+    /// their identity, including relocations to permanent closures used as
+    /// fields of a dictionary.
+    fn bind_let(&mut self, local: LocalId, value: &CExpr) {
+        let mut v = self.expr(value);
+        if value.ty == Ty::Error
+            && matches!(fai_core::bounds::peel_rc(value).kind, ExprKind::Local(_))
+            && !self.is_f64(v)
+            && !self.is_raw_int(v)
+            && self.niche_of(v).is_none()
+        {
+            v = self.builder.ins().iadd_imm(v, 0);
+        }
+        self.define_var(local, v);
+        self.bce_transfer(local, value);
+    }
+
     fn use_var(&mut self, local: LocalId) -> Value {
         let var = self.var(local);
         let v = self.builder.use_var(var);
@@ -2855,22 +2874,7 @@ impl<M: Module> Translator<'_, M> {
                     self.bce_transfer(*local, &value);
                     result
                 } else {
-                    let v = self.use_var(*local);
-                    // An untyped Result component can become a different data
-                    // type in each arm. Give each read its own SSA identity so
-                    // header offsets and scalar bitmaps learned for one alias
-                    // never describe another. The word and its ownership stay
-                    // unchanged; raw and niche values keep their representation.
-                    if e.ty == Ty::Error
-                        && self.var_ty(*local).is_none()
-                        && !self.is_f64(v)
-                        && !self.is_raw_int(v)
-                        && self.niche_of(v).is_none()
-                    {
-                        self.builder.ins().iadd_imm(v, 0)
-                    } else {
-                        v
-                    }
+                    self.use_var(*local)
                 }
             }
             ExprKind::Global(def) => self.global_value(*def, &e.ty),
@@ -2889,9 +2893,7 @@ impl<M: Module> Translator<'_, M> {
                 if self.forward_boolean(*local, value, body) {
                     return self.expr(body);
                 }
-                let v = self.expr(value);
-                self.define_var(*local, v);
-                self.bce_transfer(*local, value);
+                self.bind_let(*local, value);
                 self.expr(body)
             }
             ExprKind::MakeClosure { func, captures, alloc } => {
@@ -5821,9 +5823,7 @@ impl<M: Module> Translator<'_, M> {
                     return;
                 }
                 if !self.forward_boolean(*local, value, body) {
-                    let value_result = self.expr(value);
-                    self.define_var(*local, value_result);
-                    self.bce_transfer(*local, value);
+                    self.bind_let(*local, value);
                 }
                 self.boolean_branch(body, yes, no);
             }
@@ -7516,9 +7516,7 @@ impl<M: Module> Translator<'_, M> {
                     self.spread_return_body(body, reprs);
                     return;
                 }
-                let v = self.expr(value);
-                self.define_var(*local, v);
-                self.bce_transfer(*local, value);
+                self.bind_let(*local, value);
                 self.spread_return_body(body, reprs);
             }
             ExprKind::LetMany { locals, value, body } => {
@@ -7705,9 +7703,7 @@ impl<M: Module> Translator<'_, M> {
                 values
             }
             ExprKind::Let { local, value, body } => {
-                let value_ir = self.expr(value);
-                self.define_var(*local, value_ir);
-                self.bce_transfer(*local, value);
+                self.bind_let(*local, value);
                 self.local_components(body, component_tys)
             }
             ExprKind::LetMany { locals, value, body } => {
@@ -8689,9 +8685,7 @@ impl<M: Module> Translator<'_, M> {
                     self.expr_tail(body);
                     return;
                 }
-                let v = self.expr(value);
-                self.define_var(*local, v);
-                self.bce_transfer(*local, value);
+                self.bind_let(*local, value);
                 self.expr_tail(body);
             }
             ExprKind::LetMany { locals, value, body } => {
