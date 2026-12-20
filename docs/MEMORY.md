@@ -1407,15 +1407,18 @@ Reuse & in-place update:
     bypass general kind/field traversal only after validating both the header
     shape and immediate tags. Boxed fields, scalar slots and other shapes retain
     general traversal, including mixed compact/extended representations.
-    Destruction follows compact cells of any supported width with at most one
-    boxed child through a direct loop. The parent is recycled before decrementing
-    its sole child; shared children stop the chain. Inline strings, Bytes, boxed
+    Destruction follows compact cells in a direct loop. Fields are released
+    in reverse order. A surviving child is finished immediately; when a child
+    dies, the worklist takes only remaining siblings, excluding the consumed
+    suffix. The dead child is processed once, before earlier siblings. A
+    worklist already in use queues earlier fields and follows the last boxed
+    field directly, preserving the same order. Inline strings, Bytes, boxed
     numbers, raw Float arrays and immediate-only arrays and closure environments
     complete without a worklist. Only dead arrays can trim immediate suffixes.
     String views still release their base, and cached TCP buffers and native
     handles retain their specialized cleanup. A compact reset keeps the parent
     storage and drops its uniform children in reverse order, each through the
-    iterative release path. Branching drops and extended data retain a worklist.
+    iterative release path. Extended data retains its descriptor-based traversal.
     Bounded scalar-only tail traversals of one primitive list can borrow the
     root from their caller rather than acquire a transient scan owner. The
     borrow signature exposes that choice; explicit borrowed tail projections

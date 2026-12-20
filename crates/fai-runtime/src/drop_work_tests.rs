@@ -129,6 +129,87 @@ fn a_compact_reset_releases_uniform_children_in_reverse_without_a_worklist() {
 }
 
 #[test]
+fn repeated_children_need_no_worklist_when_only_the_last_reference_dies() {
+    assert_direct(|| {
+        let child = crate::make_str("a shared field");
+        let fields = [crate::fai_dup(child), crate::fai_dup(child), child];
+        // SAFETY: all three slots transfer a reference to the same String.
+        unsafe { crate::fai_make_data(0, 3, fields.as_ptr()) }
+    });
+}
+
+#[test]
+fn a_pair_with_two_references_to_one_child_releases_directly() {
+    assert_direct(|| {
+        let text = crate::make_str("both fields");
+        let fields = [crate::fai_dup(text), text];
+        // SAFETY: both slots transfer an owned reference to the same child.
+        unsafe { crate::fai_make_data(0, 2, fields.as_ptr()) }
+    });
+}
+
+#[test]
+fn published_siblings_that_survive_need_no_worklist() {
+    let _guard = crate::tests::lock();
+    let before = (crate::live_count(), crate::live_bytes());
+    let a = crate::make_str("one");
+    let b = crate::make_str("two");
+    let fields = [crate::fai_dup(a), crate::fai_dup(b)];
+    // SAFETY: both fields transfer one owned reference.
+    let parent = unsafe { crate::fai_make_data(0, 2, fields.as_ptr()) };
+    crate::fai_mark_shared(parent);
+    let count = INITIALIZATIONS.get();
+    crate::fai_drop(parent);
+    assert_eq!(INITIALIZATIONS.get(), count);
+    assert_eq!(crate::read_string(a), b"one");
+    assert_eq!(crate::read_string(b), b"two");
+    crate::fai_drop(a);
+    crate::fai_drop(b);
+    assert_eq!((crate::live_count(), crate::live_bytes()), before);
+}
+
+#[test]
+fn a_partially_released_branch_visits_the_dead_child_before_the_untouched_prefix() {
+    let _guard = crate::tests::lock();
+    let before = (crate::live_count(), crate::live_bytes());
+    let first = crate::fai_box_int(i64::MIN);
+    let last = crate::fai_box_int(i64::MAX);
+    let alias = crate::make_str("held");
+    let fields = [first, 0, crate::FAI_UNIT, last, crate::fai_dup(alias)];
+    let desc = crate::intern_data_descriptor(2);
+    // SAFETY: only the second field is raw Float zero. The other slots
+    // transfer one owned reference or an immediate.
+    let cell = unsafe { crate::fai_make_data_scalar(desc, 1, 5, fields.as_ptr()) };
+    crate::fai_drop(cell);
+    // The same-size pool is LIFO: the first child must have died last.
+    let a = crate::fai_box_int(i64::MIN);
+    let b = crate::fai_box_int(i64::MAX);
+    assert_eq!((a, b), (first, last));
+    assert_eq!(crate::read_string(alias), b"held");
+    crate::fai_drop(alias);
+    crate::fai_drop(a);
+    crate::fai_drop(b);
+    assert_eq!((crate::live_count(), crate::live_bytes()), before);
+}
+
+#[test]
+fn deep_pending_siblings_drain_iteratively_through_spilled_storage() {
+    let _guard = crate::tests::lock();
+    let before = (crate::live_count(), crate::live_bytes());
+    let leaf = crate::make_str("shared prefix");
+    let mut root = crate::make_bytes(b"last");
+    for _ in 0..4096 {
+        let children = [crate::fai_dup(leaf), root];
+        // SAFETY: each parent takes both its leaf reference and the old root.
+        root = unsafe { crate::fai_make_data(0, 2, children.as_ptr()) };
+    }
+    crate::fai_drop(root);
+    assert_eq!(crate::read_string(leaf), b"shared prefix");
+    crate::fai_drop(leaf);
+    assert_eq!((crate::live_count(), crate::live_bytes()), before);
+}
+
+#[test]
 fn a_compact_chain_ending_in_bytes_needs_no_worklist() {
     assert_direct(|| {
         let mut child = crate::make_bytes(b"last");
@@ -209,6 +290,7 @@ mod proptests {
         fn compact_release_respects_scalar_slots_and_aliases(
             words in prop::collection::vec(any::<i64>(), 1..=15),
             bitmap in any::<u8>(),
+            aliases in any::<u16>(),
             published in any::<bool>(),
             reset in any::<bool>(),
         ) {
@@ -223,7 +305,9 @@ mod proptests {
                 } else {
                     let v = crate::fai_box_int(word);
                     fields.push(v);
-                    retained.push((crate::fai_dup(v), word));
+                    if aliases & (1 << i) != 0 {
+                        retained.push((crate::fai_dup(v), word));
+                    }
                 }
             }
             let desc = crate::intern_data_descriptor(scalars);
