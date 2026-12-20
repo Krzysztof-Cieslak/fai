@@ -2488,10 +2488,10 @@ let serveManagedListenerTls env listener cert key handler =
   serveManagedWith env listener (Some (cert, key)) handler
 
 // One producer, one writer. The state channel serializes admission and
-// completion. Count both the queued messages (in reverse order) and those
+// completion. The count covers both the accumulated bytes and the batch
 // being written. Only the producer can register a wait for progress.
 type OutputState =
-  | PendingOutput Int (List Bytes) Bool
+  | PendingOutput Int Bytes Bool
   | FailedOutput String
 
 type OutputQueue = { progress : Channel Unit, ready : Channel Unit, state : Channel OutputState }
@@ -2519,44 +2519,58 @@ let outputWorker c queue transport =
     match c.recv queue.state with
     | None -> ()
     | Some (FailedOutput _) -> ()
-    | Some (PendingOutput count reversed waiting) ->
+    | Some (PendingOutput count bytes waiting) ->
       // There is no earlier send in flight here, so count is this batch's size.
-      let unlocked = c.send queue.state (PendingOutput count [] waiting)
-      let bytes = Bytes.concatMany (List.reverse reversed)
+      let unlocked = c.send queue.state (PendingOutput count Bytes.empty waiting)
       let result = transport.send bytes
       let finished = outputComplete c queue count result
       match result with
       | Ok _ -> outputWorker c queue transport
       | Err _ -> transport.close ()
 
+// Bound the work inside the state channel, even for thousands of empty chunks.
+// A complete response always starts with its nonempty head.
+outputMessage : List Bytes -> List Bytes
+let outputMessage chunks =
+  match chunks with
+  | _ :: _ :: _ :: _ -> [Bytes.concatMany chunks]
+  | _ -> chunks
+
+appendOutput : Bytes -> List Bytes -> Bytes
+let appendOutput pending chunks =
+  match chunks with
+  | [] -> pending
+  | first :: rest -> appendOutput (Bytes.concat pending first) rest
+
 // A complete message always includes a nonempty head. An empty input requests
 // a flush and consumes no slot. Register while holding state, then recheck on
 // every wake: a flush may need to wait for both in-flight and queued output.
-outputPut : Concurrency -> OutputQueue -> Bytes -> Result Unit String / { Concurrency }
-let outputPut c queue bytes =
+outputPut : Concurrency -> OutputQueue -> List Bytes -> Result Unit String / { Concurrency }
+let outputPut c queue chunks =
   match c.recv queue.state with
   | None -> Err "buffered response writer closed"
   | Some (FailedOutput error) ->
     let unlocked = c.send queue.state (FailedOutput error)
     Err error
-  | Some (PendingOutput count reversed _) ->
-    let flush = Bytes.isEmpty bytes
+  | Some (PendingOutput count pending _) ->
+    let flush = List.isEmpty chunks
     if count >= 16 || (flush && count > 0) then
-      let waiting = c.send queue.state (PendingOutput count reversed true)
+      let waiting = c.send queue.state (PendingOutput count pending true)
       match c.recv queue.progress with
       | None -> Err "buffered response writer cancelled"
-      | Some _ -> outputPut c queue bytes
+      | Some _ -> outputPut c queue chunks
     else if flush then
-      let unlocked = c.send queue.state (PendingOutput 0 [] false)
+      let unlocked = c.send queue.state (PendingOutput 0 Bytes.empty false)
       Ok ()
     else
-      let notify = List.isEmpty reversed
-      let unlocked = c.send queue.state (PendingOutput (count + 1) (bytes :: reversed) false)
+      let notify = Bytes.isEmpty pending
+      let bytes = appendOutput pending chunks
+      let unlocked = c.send queue.state (PendingOutput (count + 1) bytes false)
       let notified = if notify then c.send queue.ready () else ()
       Ok ()
 
 outputFlush : Concurrency -> OutputQueue -> Result Unit String / { Concurrency }
-let outputFlush c queue = outputPut c queue Bytes.empty
+let outputFlush c queue = outputPut c queue []
 
 outputTransport : Concurrency -> OutputQueue -> Transport { Net, Tls } -> Transport { Concurrency, Net, Tls }
 let outputTransport c queue transport = { Transport with
@@ -2626,7 +2640,7 @@ let serveBatchOne sender c queue transport request close handler =
         if size < 0 then
           Err "HTTP body is too large"
         else if size <= 4096 then
-          match outputPut c queue (Bytes.concatMany chunks) with
+          match outputPut c queue (outputMessage chunks) with
           | Ok _ -> Ok false
           | Err error -> Err error
         else
@@ -2646,7 +2660,7 @@ let serveBatchOne sender c queue transport request close handler =
 serveBatchScope : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Channel (Request 'ein * Bool * Bytes * Int) -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Nursery -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let serveBatchScope sender c transport initial handler nursery =
   let queue = { progress = c.channel 1, ready = c.channel 1, state = c.channel 1 }
-  let initialized = c.send queue.state (PendingOutput 0 [] false)
+  let initialized = c.send queue.state (PendingOutput 0 Bytes.empty false)
   let worker = c.spawn nursery (fun _ -> outputWorker c queue transport)
   let result =
     match c.recv initial with

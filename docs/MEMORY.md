@@ -79,13 +79,17 @@ retired; IDs are not reused).
   completion flush preceding output. Cancellation may abandon pending bytes and
   joins the writer. Response validation and rendering still happen per response;
   no response-head cache is introduced.
-  Queue state holds the reversed pending bytes, total outstanding count and
+  Queue state holds one growing buffer in wire order, total outstanding count and
   a waiter flag. The sole producer registers for progress under that lock,
   then rechecks capacity or drain after each completion. The writer releases
   only its batch count. On failure it publishes the error and discards pending
   bytes before waking the producer. A flush never reserves a slot. Buffered
   requests use one flushing transport. After a drain, a fresh read without
   surplus resumes direct sending, retaining the writer for later pipelines.
+  The writer moves out the current buffer before sending. Under the lock, the
+  producer appends at most two chunks per small reply. Longer lists, including
+  arbitrary runs of empty chunks, are coalesced before admission. The limits
+  remain 16 outstanding replies and 4096 bytes per queued reply.
 
 - Scheduled programs use runtime count operations that already skip immortal
   headers. A closed compact construction can therefore live in the native
@@ -5544,6 +5548,10 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     Authored framing is still validated before the body is collected.
   - Bytes concatenation appends into a unique left buffer and grows geometrically,
     preserving shared inputs. Empty operands transfer the other value directly.
+    A buffer whose atomic reference count returns to one can also append after
+    acquiring earlier owners' release decrements. It stays atomically counted
+    and contains no boxed children requiring publication. Immortal and aliased
+    values never enter this path.
     This bounds repeated-prefix copying during HTTP body collection.
     Allocating paths check the complete output size and copy both inputs directly
     into the final buffer, without an intermediate native vector.
