@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- Add `Url.queryValue` for the first decoded value of a case-sensitive query
+  key, without building all pairs or copying plain keys.
 - Add read-only diagnostics for fresh-root locality and publication barriers in
   ownership IR, without changing reference counting or native code generation.
   Extend the diagnostics with bounded helper publication/result summaries and

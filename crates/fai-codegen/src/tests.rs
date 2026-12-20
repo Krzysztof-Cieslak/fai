@@ -370,6 +370,16 @@ fn utf8_byte_reader_needs_no_buffer_conversion_or_boxing() {
 }
 
 #[test]
+fn utf8_delimiter_search_borrows_text_and_passes_raw_scalars() {
+    let ir = entry_ir_std(
+        "module M\npublic scan : String -> Int -> Int -> Int\nlet scan s start byte = Prim.stringByteEnd s start byte\n",
+        "scan",
+    );
+    assert_eq!(call_count(&ir), 1, "one call to the borrowed scan:\n{ir}");
+    assert!(!ir.contains("store ") && !ir.contains("brif"), "{ir}");
+}
+
+#[test]
 fn byte_length_is_a_native_load() {
     let ir = entry_ir(
         "module M\npublic length : Bytes -> Int\nlet length bytes = Bytes.length bytes\n",

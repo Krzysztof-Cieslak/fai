@@ -104,6 +104,9 @@ fn register_runtime(builder: &mut JITBuilder) {
     sym!("fai_string_length_borrowed", rt::fai_string_length_borrowed);
     sym!("fai_string_byte_at", rt::fai_string_byte_at);
     sym!("fai_string_byte_at_borrowed", rt::fai_string_byte_at_borrowed);
+    sym!("fai_string_byte_end", rt::fai_string_byte_end);
+    sym!("fai_string_byte_end_borrowed", rt::fai_string_byte_end_borrowed);
+    sym!("fai_string_byte_end_raw", rt::fai_string_byte_end_raw);
     sym!("fai_string_contains_borrowed", rt::fai_string_contains_borrowed);
     sym!("fai_to_upper", rt::fai_to_upper);
     sym!("fai_to_upper_borrowed", rt::fai_to_upper_borrowed);

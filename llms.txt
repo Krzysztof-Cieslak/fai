@@ -1168,6 +1168,8 @@ The server advances through buffered requests by byte offset. Retaining a
 request or its body never gives access to later requests on the connection.
 For an origin-form request such as `/items?`, `Url.path` returns `"/items"`
 and `Url.query` returns `Some ""`. With `/items` the query is `None`.
+Use `Url.queryValue "q" req.url` for the first decoded value of `q`.
+Keys are case-sensitive. A bare key gives `Some ""`; an absent key gives `None`.
 The server batches small complete replies in wire order and flushes them before
 reading more data or starting a streaming response. An isolated request after
 a drained pipeline can use the direct send path again.
@@ -2050,7 +2052,8 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
 - **`Url`** (opaque) — `parse : String -> Result Url String`, `toString`,
   `resolve` (relative refs / redirects); accessors `scheme`/`userinfo`/`host`/
   `port`/`effectivePort`/`path`/`query`/`fragment`/`requestTarget`/`isHttps`;
-  `queryPairs`, `encodeComponent`/`decodeComponent` (percent-encoding).
+  `queryPairs`, `queryValue : String -> Url -> Option String` (first decoded
+  key match), `encodeComponent`/`decodeComponent` (percent-encoding).
   A path reference preserves its optional scheme and query. For example,
   `Url.query` distinguishes `None` for `/p` from `Some ""` for `/p?`.
   Encoding leaves ASCII letters, digits and `-._~` unchanged and emits

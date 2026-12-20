@@ -42,6 +42,7 @@ pub const INTRINSICS: &[&str] = &[
     "hash",
     "stringLength",
     "stringByteAt",
+    "stringByteEnd",
     "toUpper",
     "toLower",
     "trim",

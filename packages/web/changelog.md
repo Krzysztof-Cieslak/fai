@@ -7,6 +7,8 @@
   `Bytes` value. It preserves middleware headers and defers source effects to HTTP.
 
 ### Changed
+- Use `Url.queryValue` for `Web.query` so lookup reads the original query
+  and name directly. The first decoded match still wins.
 - Finalize text, HTML, JSON and binary replies with one Content-Type, retaining
   ordered middleware fields and reusing an already matching header set.
 - Build typed text, HTML and JSON responses directly and keep the terminal

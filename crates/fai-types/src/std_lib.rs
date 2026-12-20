@@ -82,6 +82,9 @@ pub fn builtin_scheme(name: Symbol) -> Option<Scheme> {
         // String operations.
         "stringLength" => Scheme::mono(Ty::arrow(Ty::Con(Con::String), Ty::int())),
         "stringByteAt" => Scheme::mono(Ty::arrows([Ty::Con(Con::String), Ty::int()], Ty::int())),
+        "stringByteEnd" => {
+            Scheme::mono(Ty::arrows([Ty::Con(Con::String), Ty::int(), Ty::int()], Ty::int()))
+        }
         "toUpper" | "toLower" | "trim" => {
             Scheme::mono(Ty::arrow(Ty::Con(Con::String), Ty::Con(Con::String)))
         }

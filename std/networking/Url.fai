@@ -546,6 +546,61 @@ let queryPairs url =
   | Some q -> List.map decodePair (String.split "&" q)
 example: queryPairs (orEmpty (parse "https://a.test/?a=1&b=2")) = [("a", "1"), ("b", "2")]
 
+/// The first value with this decoded, case-sensitive key. As in `queryPairs`,
+/// a bare key has an empty value and a literal `+` remains a plus sign.
+public queryValue : String -> Url -> Option String
+let queryValue name url =
+  match query url with
+  | None -> None
+  | Some raw -> findQuery name raw 0 0
+example: queryValue "a" (orEmpty (parse "/?%61=one&a=two")) = Some "one"
+example: queryValue "q" (orEmpty (parse "/?q&other=2")) = Some ""
+example: queryValue "q" (orEmpty (parse "/?Q=1")) = None
+
+// An escaped key may decode to the requested name. Decode it as a whole,
+// including the prefix, so invalid UTF-8 preserves the original spelling.
+queryKeyEnd : String -> Int -> Int
+let queryKeyEnd raw i =
+  let b = Prim.stringByteAt raw i
+  if b < 0 || b = 38 || b = 61 then i else queryKeyEnd raw (i + 1)
+
+// Use the same checked UTF-8 byte-range copy as RegexEngine.slice. The
+// ASCII delimiters guarantee scalar boundaries even in multibyte queries.
+queryPart : String -> Int -> Int -> String
+let queryPart raw start end =
+  if start = end then
+    ""
+  else
+    match Prim.regexSlice raw start end with
+    | Err _ -> ""
+    | Ok text -> decodeComponent text
+
+// Compare literal key bytes as we go. A mismatched prefix rules out the
+// entire field. Only literal '&' and '=' delimit the encoded components.
+findQuery : String -> String -> Int -> Int -> Option String
+let findQuery name raw start i =
+  let b = Prim.stringByteAt raw i
+  if b >= 0 && b <> 37 && b <> 38 && b <> 61 && Prim.stringByteAt name (i - start) = b then
+    findQuery name raw start (i + 1)
+  else
+    let end = if b = 37 then queryKeyEnd raw i else i
+    let matched =
+      if b = 37 then
+        queryPart raw start end = name
+      else
+        (b < 0 || b = 38 || b = 61) && Prim.stringByteAt name (i - start) < 0
+    if matched then
+      if Prim.stringByteAt raw end = 61 then
+        let first = end + 1
+        Some (queryPart raw first (Prim.stringByteEnd raw first 38))
+      else
+        Some ""
+    else if b < 0 then
+      None
+    else
+      let stop = if b = 38 then i else Prim.stringByteEnd raw end 38
+      if Prim.stringByteAt raw stop < 0 then None else findQuery name raw (stop + 1) (stop + 1)
+
 // Decode one `key=value` segment, percent-decoding both halves.
 decodePair : String -> (String * String)
 let decodePair seg =
