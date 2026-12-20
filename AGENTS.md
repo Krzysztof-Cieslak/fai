@@ -864,6 +864,11 @@ fresh snapshot of all live children in registration order.
 returns, then joins the producer. Consumers may stop early without leaving a
 finite producer parked on a full channel; cancellation remains cooperative.
 
+A task parks on one channel at a time. Notification claims its wait while
+holding that channel's lock, including during close. A cancellation or
+spurious wake retracts the registration before the next wait. Scheduling
+the detached tasks takes place after unlocking.
+
 Time-unit arithmetic splits whole days from bounded nanosecond remainders before
 multiplying or adding. `Duration.multiply` supports every `Int` factor with an
 exact fractional-day result. A genuinely out-of-range final day count wraps with

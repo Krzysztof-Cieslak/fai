@@ -5095,7 +5095,12 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     allocation address. Equality, ordering, and hashing agree for scheduler,
     network, file, and TLS handles, including inside aggregates and containers.
     A contended channel operation owns a one-shot waiter registration, removed
-    on every resumption (including cancellation and spurious wakes). Notifications
+    on every resumption (including cancellation and spurious wakes). The task
+    stores the active bit and the queue holds the task directly. Notification
+    and close claim that bit under the channel lock. A resumed task that wins
+    the claim must remove itself under the same lock before re-registering.
+    A detached notifier only schedules the task, so a delayed wake cannot
+    clear a registration on another channel. Notifications
     skip inactive/cancelled registrations. Cancellation after a waiter has already
     been selected forwards any still-available value or slot to another waiter,
     so a departed task cannot consume the channel's only readiness notification.
