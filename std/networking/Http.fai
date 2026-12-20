@@ -63,7 +63,7 @@ example: Stream.toList emptyBody = Ok []
 
 /// A body of a single `Bytes` chunk.
 public bytesBody : Bytes -> Stream Bytes 'e
-let bytesBody b = Stream.cons b Stream.empty
+let bytesBody b = Stream.singleton b
 example: Stream.toList (bytesBody (Bytes.fromString "hi")) = Ok [Bytes.fromString "hi"]
 
 /// A body from a string (its UTF-8 bytes).

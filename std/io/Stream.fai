@@ -4,7 +4,7 @@ module Stream
 // streaming data (progressive file/stdio reading, generated sequences, pipelines)
 // without materializing it all at once.
 //
-// A `Stream 'a 'e` is a suspended computation that, when forced, yields one
+// A `Stream 'a 'e` holds available elements or a suspension. Each pull yields one
 // `Step`: `Done` (the end), `Yield x rest` (an element and the rest of the
 // stream), or `Fail message` (an error — e.g. a mid-stream read failure). The
 // effect parameter `'e` rides inside the suspension, so *building* a stream is
@@ -12,7 +12,7 @@ module Stream
 // transformer below has a pure (bare) arrow, while every terminal consumer carries
 // `/ 'e`.
 //
-// `Stream` is opaque (its `MkStream` constructor is hidden); build streams with
+// `Stream` is opaque (its constructors are hidden); build streams with
 // the construction kit (`empty`/`cons`/`defer`/`failed`/`unfold`) or the producers,
 // and observe one step at a time with `next`. Transformers thread `Fail` through
 // unchanged; terminal consumers return `Result _ String`, short-circuiting to
@@ -24,6 +24,8 @@ module Stream
 // when the stream value is dropped (reference counting), whether the stream is
 // fully consumed, partially consumed, or abandoned.
 public opaque type Stream 'a 'e =
+  | Empty
+  | Materialized (List 'a)
   | MkStream (Unit -> Step 'a 'e / 'e)
 
 // One observation of a stream: the end, an element with the rest, or an error.
@@ -38,16 +40,23 @@ type Step 'a 'e =
 // Forces one step of a stream: `Done`, `Yield element rest`, or `Fail message`.
 let next s =
   match s with
+  | Empty -> Done
+  | Materialized [] -> Done
+  | Materialized (x :: xs) -> Yield x (fromList xs)
   | MkStream thunk -> thunk ()
 
 // --- Construction kit (representation-agnostic; build custom sources here) ---
 /// The empty stream.
 public empty : Stream 'a 'e
-let empty = MkStream (fun u -> Done)
+let empty = Empty
 
 /// Prepends `x` to `rest` (the head is eager, the tail lazy).
 public cons : 'a -> Stream 'a 'e -> Stream 'a 'e
-let cons x rest = MkStream (fun u -> Yield x rest)
+let cons x rest =
+  match rest with
+  | Empty -> singleton x
+  | Materialized xs -> Materialized (x :: xs)
+  | MkStream _ -> MkStream (fun u -> Yield x rest)
 
 /// Suspends a stream-producing computation: nothing in `f` runs until the result
 /// is forced. The laziness primitive for hand-written producers.
@@ -86,15 +95,14 @@ example: (match uncons (fromList [7, 8]) with
 // --- Producers ---
 /// A one-element stream.
 public singleton : 'a -> Stream 'a 'e
-let singleton x = MkStream (fun u -> Yield x empty)
+let singleton x = Materialized [x]
 
-/// Streams the elements of a list.
+/// Streams an existing list without copying its elements or building suspensions.
 public fromList : List 'a -> Stream 'a 'e
 let fromList xs =
-  MkStream (fun u ->
-    match xs with
-    | [] -> Done
-    | x :: rest -> Yield x (fromList rest))
+  match xs with
+  | [] -> Empty
+  | _ :: _ -> Materialized xs
 
 let fromArrayFrom arr i =
   MkStream (fun u ->
@@ -328,9 +336,13 @@ let toListLoop s acc =
   | Fail e -> Err e
   | Yield x rest -> toListLoop rest (x :: acc)
 
-/// Collects every element into a list.
+/// Collects every element into a list. An already materialized list passes through.
 public toList : Stream 'a 'e -> Result (List 'a) String / 'e
-let toList s = toListLoop s []
+let toList s =
+  match s with
+  | Empty -> Ok []
+  | Materialized xs -> Ok xs
+  | MkStream _ -> toListLoop s []
 
 /// Collects every element into an array.
 public toArray : Stream 'a 'e -> Result (Array 'a) String / 'e

@@ -252,7 +252,7 @@
 > its type — kind inference is a per-file monotone fixpoint that classifies even
 > mutually-recursive types that thread an effect. On that, **`std/io/Stream.fai`** is a
 > lazy, pull-based, effect-carrying sequence `Stream 'a 'e` (the strict-ML `Seq`
-> shape with an effect row): an opaque `MkStream (Unit -> Step 'a 'e / 'e)` whose
+> shape with an effect row): an opaque sequence of available or deferred elements whose
 > transformers (`map`/`filter`/`take`/`flatMap`/`zip`/`scan`/…) are pure and
 > compose, while terminal consumers (`fold`/`toList`/`forEach`/…) drive the effects
 > and return `Result _ String` (an `Err` on a mid-stream `Fail`). It powers
@@ -471,6 +471,11 @@ forall xs: map (fun x -> x) xs = xs
 See the `samples/` directory for the full tour (ADTs, structural/row-polymorphic
 records, interfaces + instances, capabilities, contracts, nested modules). Each
 `.fai` file there is one self-contained module, verified by the test suite.
+
+`Stream.empty`, `singleton` and `fromList` need no suspensions. `cons` shares
+a materialized tail, and `toList` returns an existing list in constant time.
+Deferred tails and transformations remain lazy. HTTP bodies use the same
+representation for empty requests, buffered chunks and single-buffer replies.
 
 `Stream.iterate f seed` yields its seed without running `f`; each later pull
 computes one successor. Consuming `n` elements invokes `f` at most `max(0, n - 1)`

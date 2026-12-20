@@ -5127,12 +5127,19 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   composable abstraction for streaming data — generated sequences and progressive
   file/stdio reading — without materializing it. It is a **pure data type** (an
   effect-carrying ADT, D144), not an interface or a channel: `type Stream 'a 'e =
-  MkStream (Unit -> Step 'a 'e / 'e)` with `Step = Done | Yield 'a (Stream 'a 'e) |
+  Empty | Materialized (List 'a) | MkStream (Unit -> Step 'a 'e / 'e)` with
+  `Step = Done | Yield 'a (Stream 'a 'e) |
   Fail String`. A suspension yields one step when forced; the effect rides inside it,
   so **building** a stream is pure and only **consuming** it (forcing steps) performs
   `'e`. This fits a strict, pure language: it is the strict-ML `Seq` shape with an
   effect row, so it needs no laziness primitive beyond the explicit thunk.
-  - **API shape.** `Stream` is **fully opaque** (its `MkStream` constructor, the
+  - **Available elements.** Empty streams are immediate. `fromList` retains
+    the original immutable list; `singleton` and `cons` on materialized tails
+    build ordinary lists. `toList` can transfer that list directly, including
+    a shared suffix after a pull. A suspended tail stays deferred; only its
+    consumer can run effects or observe failure. HTTP uses the same operations
+    for buffered request chunks and single-buffer bodies.
+  - **API shape.** `Stream` is **fully opaque** (its constructors, the
     `Step` observation type, and the `next` step function are all internal, so the
     representation stays swappable) — consumption is through the terminal consumers
     (`fold` is universal, so no public eliminator is needed; a public `Step` would

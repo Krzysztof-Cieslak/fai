@@ -855,7 +855,9 @@ Key facts:
   slot) is an *effect* parameter, so a data type can store an effectful suspension
   — e.g. `type Lazy 'a 'e = Defer (Unit -> 'a / 'e)`. Building the value is pure;
   forcing the stored arrow performs `'e`. This is how `Stream 'a 'e` (§13) carries
-  its effect. A parameter used as both a type and an effect is `FAI3019`.
+  its effect. `Stream.fromList` and `Stream.singleton` can hold existing values
+  directly; mapping an effectful function over them still delays the effect until
+  consumption. A parameter used as both a type and an effect is `FAI3019`.
 
 Because effects are explicit, `fai query caps <symbol>` can report exactly which
 capabilities any function transitively reaches.
@@ -1817,6 +1819,9 @@ progressive file/stdio reading — without materializing it. A `Stream 'a 'e` is
 forced; the effect `'e` rides inside it, so **building** a stream is pure and only
 **consuming** it (a terminal function) performs `'e`. `Stream` is fully opaque;
 build with the kit/producers and consume with the terminals (`fold` is universal).
+`Stream.toList (Stream.fromList xs)` returns `Ok xs` in constant time, sharing
+the immutable list. `cons` prepends to a list-backed stream without copying its
+tail. Prepending to a suspended stream leaves the suspension untouched.
 Transformers are pure (`Stream → Stream`) and pass a mid-stream failure through;
 terminal consumers return `Result _ String`, `Err` on the first failure. Consumed
 streams are constant-memory; an I/O handle closes when its stream is dropped
