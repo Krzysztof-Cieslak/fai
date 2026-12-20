@@ -5731,6 +5731,14 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     empty-input policy in Fai. Token text must be nonempty ASCII `tchar`;
     values accept HTAB, space, visible ASCII and non-ASCII UTF-8 bytes, while
     request targets exclude HTAB and space and must be nonempty.
+    Incoming names use the same token bit set in a bounded byte span. When
+    a name is malformed, a scan to the first colon or line end distinguishes
+    invalid tokens from missing colons without borrowing a later line's colon.
+    After head validation, empty protocol metadata implies an empty request
+    body and leaves the complete surplus for the next request. Numeric header
+    text uses checked byte indexing. A plain hex size fits if each previous
+    accumulator is at most `maxInt / 16`; other inputs go through the normal
+    extension, UTF-8 and overflow checks in their original order.
   - **Persistent server connections.** HTTP/1.1 servers process requests in wire
     order on one connection task. Fully decoded request chunks do not capture the
     transport; bytes beyond a length-delimited body or chunked trailers are carried

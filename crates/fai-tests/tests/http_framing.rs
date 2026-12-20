@@ -636,7 +636,7 @@ fn check(body: &str, concurrent: bool) {
 #[test]
 fn header_token_scanner_accepts_exactly_http_tchar_bytes() {
     check(
-        "List.filter isTokenByte (List.range 0 256) = Bytes.toList (Bytes.fromString \"!#$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~\")",
+        "List.filter (fun c -> tokenEnd (Bytes.fromList [c]) 0 1 = 1) (List.range 0 256) = Bytes.toList (Bytes.fromString \"!#$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_`abcdefghijklmnopqrstuvwxyz|~\")",
         false,
     );
 }
@@ -661,7 +661,7 @@ List.all (fun c -> (Prim.bytesSpan (Bytes.fromList [c]) 0 1 words = 1) = (c = 9 
 #[test]
 fn text_tokens_agree_with_the_incoming_byte_scanner() {
     check(
-        "List.all (fun c -> validToken (Char.toString (Option.withDefault 'x' (Char.fromCode c))) = isTokenByte c) (List.range 0 256)",
+        "List.all (fun c -> validToken (Char.toString (Option.withDefault 'x' (Char.fromCode c))) = (tokenEnd (Bytes.fromList [c]) 0 1 = 1)) (List.range 0 256)",
         false,
     );
 }
@@ -753,6 +753,76 @@ fn byte_head_parser_preserves_missing_colon_error_precedence() {
     check(
         r#"let text = "GET / HTTP/1.1\r\nbad\u{0}\r\n: invalid\r\n\r\n"
 parseRequestHeadBytes (Bytes.fromString text) text = Err "header field is missing a colon""#,
+        false,
+    );
+}
+
+#[test]
+fn invalid_name_does_not_take_a_colon_from_the_following_line() {
+    check(
+        r#"let text = "GET / HTTP/1.1\r\nBad name\r\nGood: field\r\n\r\n"
+parseRequestHeadBytes (Bytes.fromString text) text = Err "header field is missing a colon""#,
+        false,
+    );
+}
+
+#[test]
+fn colon_after_an_invalid_non_ascii_name_is_a_field_error() {
+    check(
+        r#"let text = "GET / HTTP/1.1\r\nX-É: value\r\n\r\n"
+parseRequestHeadBytes (Bytes.fromString text) text = Err "invalid header field""#,
+        false,
+    );
+}
+
+#[test]
+fn chunk_size_at_an_offset_accepts_the_last_signed_integer() {
+    check(
+        r#"let input = Bytes.fromString "zz0007FFFFFFFFFFFFFFfz"
+chunkSizeAt input 2 21 = Ok 9223372036854775807"#,
+        false,
+    );
+}
+
+#[test]
+fn chunk_size_overflow_still_checks_extension_controls_first() {
+    check(
+        r#"let line = Bytes.fromString "8000000000000000;a\u{0}"
+chunkSizeAt line 0 (Bytes.length line) = Err "invalid chunk extension""#,
+        false,
+    );
+}
+
+#[test]
+fn decimal_header_from_a_view_rejects_trailing_unicode() {
+    check(
+        r#"let source = "ignored" ++ String.padStart 40 "0" "0" ++ "é"
+parseNumber 10 "Content-Length" (String.drop 7 source) = Err "invalid Content-Length""#,
+        false,
+    );
+}
+
+#[test]
+fn unframed_post_preserves_pipelined_surplus_without_an_extra_read() {
+    check(
+        r#"let t = { Transport with close u = (), recv n = Err "unexpected read", send b = Err "unexpected write" }
+let prefix = "POST /café HTTP/1.1\r\nX-Note: 🌍\r\n\r\n"
+let rest = Bytes.fromString "GET /next HTTP/1.1\r\n\r\n"
+let wire = Bytes.concat (Bytes.fromString prefix) rest
+match parseRequestAfter t wire 0 with
+| NextRequest req false buf cursor -> req.method = POST && Headers.get "x-note" req.headers = Some "🌍" && bodyBytes req.body = Ok Bytes.empty && unread buf cursor = rest
+| _ -> false"#,
+        false,
+    );
+}
+
+#[test]
+fn unframed_http_10_without_protocol_fields_still_closes() {
+    check(
+        r#"let t = { Transport with close u = (), recv n = Err "unexpected read", send b = Err "unexpected write" }
+match parseRequestAfter t (Bytes.fromString "GET / HTTP/1.0\r\n\r\n") 0 with
+| NextRequest req true buf 0 -> Bytes.isEmpty buf && bodyBytes req.body = Ok Bytes.empty
+| _ -> false"#,
         false,
     );
 }

@@ -2123,6 +2123,9 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
    Partial header and framing-line reads resume searching at the prior suffix.
    Request protocol metadata is collected during validation and interpreted only after
    the complete head passes, preserving duplicate order and error precedence.
+   Field names must be nonempty ASCII tokens followed by a colon. Without
+   Content-Length or Transfer-Encoding the request has an empty body; any
+   following bytes belong to the next request.
    Ordinary server responses likewise share a response-local header analysis
    between connection policy, framing and rendering; it never persists across
    requests. Their selected fields encode directly into one checked Bytes buffer,

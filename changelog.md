@@ -13,6 +13,9 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Scan incoming HTTP field names in byte spans and parse length text without
+  a temporary byte buffer. Keep unframed requests on the validated empty-body
+  path when no Connection or Expect fields require processing.
 - Avoid a full scan of existing sibling tasks on each spawn. Large groups of
   live tasks and concurrent connections now take linear registration work.
 - Avoid clearing unused TCP receive capacity on Unix. Short reads and EOF

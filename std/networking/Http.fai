@@ -585,15 +585,15 @@ let parseHeaderLine line =
       Err "invalid header field"
   | None -> Err "header field is missing a colon"
 
-isTokenByte : Int -> Bool
-let isTokenByte c =
-  // One bit per ASCII code for HTTP tchar. Shift counts are modulo 64.
-  let word = if c < 64 then 0x03ff6cfa00000000 else 0x57ffffffc7fffffe
-  c >= 0 && c < 128 && Int.and word (Int.shiftLeft 1 c) <> 0
+// One bit per ASCII code for HTTP tchar. The first non-token byte after
+// a field name must be a colon.
+tokenEnd : Bytes -> Int -> Int -> Int
+let tokenEnd bytes start end =
+  Prim.bytesSpan bytes start end (0x03ff6cfa00000000, 0x57ffffffc7fffffe, 0, 0)
 
 validToken : String -> Bool
 let validToken value =
-  // The same tchar bits as isTokenByte; non-ASCII bytes are forbidden.
+  // The same tchar bits as tokenEnd; non-ASCII bytes are forbidden.
   value <> "" && Prim.stringBytesAll value 0x03ff6cfa00000000 0x57ffffffc7fffffe 0 0
 
 validHeaderValue : String -> Bool
@@ -646,26 +646,22 @@ let digitValue c =
     c - 48
   else if c >= 65 && c <= 70 then c - 55 else if c >= 97 && c <= 102 then c - 87 else 0 - 1
 
-numberFrom : Int -> String -> Bytes -> Int -> Int -> Int -> Result Int String
-let numberFrom base what bytes i end acc =
-  if i >= end then
-    Ok acc
+numberFrom : Int -> String -> String -> Int -> Int -> Result Int String
+let numberFrom base what text i acc =
+  let c = Prim.stringByteAt text i
+  if c < 0 then
+    if i = 0 then Err ("empty " ++ what) else Ok acc
   else
-    let digit = digitValue (Bytes.unsafeGet i bytes)
+    let digit = digitValue c
     if digit < 0 || digit >= base then
       Err ("invalid " ++ what)
     else if acc > (9223372036854775807 - digit) / base then
       Err (what ++ " is too large")
     else
-      numberFrom base what bytes (i + 1) end (acc * base + digit)
+      numberFrom base what text (i + 1) (acc * base + digit)
 
 parseNumber : Int -> String -> String -> Result Int String
-let parseNumber base what text =
-  if text = "" then
-    Err ("empty " ++ what)
-  else
-    let bytes = Bytes.fromString text
-    numberFrom base what bytes 0 (Bytes.length bytes) 0
+let parseNumber base what text = numberFrom base what text 0 0
 
 contentLength : List String -> Option Int -> Result (Option Int) String
 let contentLength values expected =
@@ -769,16 +765,28 @@ let readLineFrom t buf start searchStart =
           let resumeAt = if previous > 0 then previous - 1 else 0
           readLineFrom t (Bytes.concat (unread buf start) got) 0 resumeAt
 
-// A nonempty run of hex digits is already valid UTF-8. Other lines, including
-// extensions and overflow, keep the full validation and error precedence.
+// A nonempty run of hex digits is already valid UTF-8. The maximum
+// signed Int ends in F, so every digit fits up through maxInt / 16.
+hexSize : Bytes -> Int -> Int -> Int -> Option Int
+let hexSize buf i end acc =
+  if i >= end then
+    Some acc
+  else
+    let digit = digitValue (Bytes.unsafeGet i buf)
+    if digit < 0 || acc > 0x07ffffffffffffff then
+      None
+    else
+      hexSize buf (i + 1) end (acc * 16 + digit)
+
+// Extensions, invalid bytes and overflow keep the full validation and error order.
 chunkSizeAt : Bytes -> Int -> Int -> Result Int String
 let chunkSizeAt buf start end =
   if start = end then
     Err "empty chunk size"
   else
-    match numberFrom 16 "chunk size" buf start end 0 with
-    | Ok size -> Ok size
-    | Err _ -> parseChunkSize (Bytes.slice start end buf)
+    match hexSize buf start end 0 with
+    | Some size -> Ok size
+    | None -> parseChunkSize (Bytes.slice start end buf)
 
 // Chunk sizes contain only hex digits; extension bytes remain uninterpreted.
 parseChunkSize : Bytes -> Result Int String
@@ -1853,37 +1861,42 @@ let parseRequestHeadMeta bytes =
     match parseRequestLine bytes lineEnd with
     | Err error -> Err error
     | Ok (method, url, version) ->
-      // HTAB, bytes 32..126 and all non-ASCII bytes. Whole-head UTF-8 validation
-      // precedes this scan; CR/LF and the other controls stop the value span.
-      let valueClass = (0xffffffff00000200, 0x7fffffffffffffff, -1, -1)
       let metadata = { connections = [], expectations = [], lengths = [], transfers = [] }
-      match scanRequestFields bytes length fieldsStart fieldsStart true valueClass (Array.withCapacity 16) metadata with
+      match scanRequestFields bytes length fieldsStart (Array.withCapacity 16) metadata with
       | Err error -> Err error
       | Ok (ranges, metadata) ->
         match Headers.fromRanges (Prim.bytesToString bytes) ranges with
         | Err error -> Err error
         | Ok headers -> Ok (method, url, headers, version, metadata)
 
-// Scan names byte by byte so a missing colon keeps its original error precedence.
-// A value span stops at the first control byte; only CRLF or end-of-input is a
-// valid stopping point. Trimming retains byte ranges on UTF-8 boundaries.
-scanRequestFields : Bytes -> Int -> Int -> Int -> Bool -> (Int * Int * Int * Int) -> Array Int -> HeadMetadata -> Result (Array Int * HeadMetadata) String
-let scanRequestFields bytes length lineStart index validName valueClass fields metadata =
-  let atEnd = index >= length
-  let c = if atEnd then 0 else Bytes.unsafeGet index bytes
-  let lineEnd = atEnd || (c = 13 && index + 1 < length && Bytes.unsafeGet (index + 1) bytes = 10)
-  if lineEnd then
-    if index <> lineStart then
-      Err "header field is missing a colon"
-    else if atEnd then
-      finishFields fields metadata
-    else
-      scanRequestFields bytes length (index + 2) (index + 2) true valueClass fields metadata
-  else if c = 58 then
-    if index = lineStart || not validName then
+// Even after a bad name byte, a missing colon on this line takes precedence.
+fieldNameError : Bytes -> Int -> Int -> String
+let fieldNameError bytes i length =
+  if i >= length || (Bytes.unsafeGet i bytes = 13 && i + 1 < length && Bytes.unsafeGet (i + 1) bytes = 10) then
+    "header field is missing a colon"
+  else if Bytes.unsafeGet i bytes = 58 then
+    "invalid header field"
+  else
+    fieldNameError bytes (i + 1) length
+
+// Both spans use byte offsets in the already validated UTF-8 head. Only
+// ASCII delimiters can bound a name or a trimmed field value.
+scanRequestFields : Bytes -> Int -> Int -> Array Int -> HeadMetadata -> Result (Array Int * HeadMetadata) String
+let scanRequestFields bytes length lineStart fields metadata =
+  if lineStart >= length then
+    finishFields fields metadata
+  else if Bytes.unsafeGet lineStart bytes = 13 && lineStart + 1 < length && Bytes.unsafeGet (lineStart + 1) bytes = 10 then
+    scanRequestFields bytes length (lineStart + 2) fields metadata
+  else
+    let index = tokenEnd bytes lineStart length
+    if index >= length || Bytes.unsafeGet index bytes <> 58 then
+      Err (fieldNameError bytes index length)
+    else if index = lineStart then
       Err "invalid header field"
     else
-      let end = Prim.bytesSpan bytes (index + 1) length valueClass
+      // HTAB, bytes 32..126 and non-ASCII bytes. CR/LF stops the span.
+      let end =
+        Prim.bytesSpan bytes (index + 1) length (0xffffffff00000200, 0x7fffffffffffffff, -1, -1)
       let endValid =
         end >= length || (Bytes.unsafeGet end bytes = 13 && end + 1 < length && Bytes.unsafeGet (end + 1) bytes = 10)
       if not endValid then
@@ -1897,9 +1910,7 @@ let scanRequestFields bytes length lineStart index validName valueClass fields m
         if end >= length then
           finishFields nextFields nextMetadata
         else
-          scanRequestFields bytes length (end + 2) (end + 2) true valueClass nextFields nextMetadata
-  else
-    scanRequestFields bytes length lineStart (index + 1) (validName && isTokenByte c) valueClass fields metadata
+          scanRequestFields bytes length (end + 2) nextFields nextMetadata
 
 honorExpectations : Transport 'e -> String -> List String -> BodyFraming -> Result Unit String / 'e
 let honorExpectations t version values framing =
@@ -1981,26 +1992,33 @@ let parseRequestAfter t buffered start =
   | Ok (headBytes, leftover, bodyStart) ->
     match parseRequestHeadMeta headBytes with
     | Err e -> ReadFailed e
-    | Ok (method, url, headers, version, { connections, expectations, lengths, transfers }) ->
-      match framingFrom transfers lengths NoBody with
-      | Err e -> ReadFailed e
-      | Ok framing ->
-        match honorExpectations t version expectations framing with
+    | Ok (method, url, headers, version, metadata) ->
+      match metadata with
+      | { connections = [], expectations = [], lengths = [], transfers = [] } ->
+        // No framing, Expect or Connection fields: the next byte begins
+        // another request, and the protocol version decides persistence.
+        let request = { body = Stream.empty, headers = headers, method = method, url = url }
+        NextRequest request (version <> "HTTP/1.1") leftover bodyStart
+      | { connections, expectations, lengths, transfers } ->
+        match framingFrom transfers lengths NoBody with
         | Err e -> ReadFailed e
-        | Ok _ ->
-          match readRequestBody t leftover bodyStart framing with
+        | Ok framing ->
+          match honorExpectations t version expectations framing with
           | Err e -> ReadFailed e
-          | Ok (chunks, rest, next) ->
-            let request = {
-              body = Stream.fromList chunks,
-              headers = headers,
-              method = method,
-              url = url
-            }
-            let close =
-              // HTTP/1.0 connections close even with an explicit keep-alive.
-              version <> "HTTP/1.1" || hasConnectionCloseValues connections
-            NextRequest request close rest next
+          | Ok _ ->
+            match readRequestBody t leftover bodyStart framing with
+            | Err e -> ReadFailed e
+            | Ok (chunks, rest, next) ->
+              let request = {
+                body = Stream.fromList chunks,
+                headers = headers,
+                method = method,
+                url = url
+              }
+              let close =
+                // HTTP/1.0 connections close even with an explicit keep-alive.
+                version <> "HTTP/1.1" || hasConnectionCloseValues connections
+              NextRequest request close rest next
 
 // Read one request without exposing connection bookkeeping.
 parseRequest : Transport 'e -> Result (Request 'r) String / 'e
