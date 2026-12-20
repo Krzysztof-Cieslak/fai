@@ -49,14 +49,38 @@ struct Readiness {
     /// cleared by a locked WouldBlock probe or a waiter. A wake ahead of the park is observed.
     ready: bool,
     /// Every operation currently waiting for this direction.
-    waiters: Vec<IoWaiter>,
+    waiters: IoWaiters,
 }
 
-/// One park attempt, with an identity independent of the task so a cancellation
-/// or spurious wake removes exactly its own registration.
-struct IoWaiter {
-    registration: Arc<()>,
-    task: Parked,
+/// A direction usually has one reader or writer. Keep the first registration
+/// inline and allocate only for additional simultaneous operations.
+#[derive(Default)]
+struct IoWaiters {
+    first: Option<Parked>,
+    more: Vec<Parked>,
+}
+
+impl IoWaiters {
+    fn push(&mut self, task: Parked) {
+        if self.first.is_none() && self.more.is_empty() {
+            self.first = Some(task);
+        } else {
+            self.more.push(task);
+        }
+    }
+
+    fn remove_current(&mut self) {
+        if self.first.as_ref().is_some_and(Parked::is_current) {
+            self.first = None;
+        } else {
+            self.more.retain(|task| !task.is_current());
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.more.len()
+    }
 }
 
 /// The reactor-side state of one registered socket, shared between the worker
@@ -314,8 +338,8 @@ fn wake_direction(dir: &Mutex<Readiness>) {
         r.ready = true;
         std::mem::take(&mut r.waiters)
     };
-    for waiter in waiters {
-        scheduler::unpark(waiter.task);
+    for task in waiters.first.into_iter().chain(waiters.more) {
+        scheduler::unpark(task);
     }
 }
 
@@ -385,29 +409,18 @@ fn try_io<T>(dir: &Mutex<Readiness>, attempt: impl FnOnce() -> io::Result<T>) ->
 }
 
 fn wait_locked(dir: &Mutex<Readiness>, mut r: MutexGuard<'_, Readiness>) {
-    let registration = {
-        if r.ready {
-            // A readiness edge already arrived (possibly between the caller's
-            // failed syscall and now): consume it and let the caller retry.
-            r.ready = false;
-            return;
-        }
-        let registration = Arc::new(());
-        r.waiters.push(IoWaiter {
-            registration: Arc::clone(&registration),
-            task: scheduler::current_parked(),
-        });
-        registration
-    };
+    if r.ready {
+        // An edge arrived between the failed probe and this wait.
+        r.ready = false;
+        return;
+    }
+    r.waiters.push(scheduler::current_parked());
     drop(r);
     scheduler::park();
-    // A cancellation/spurious wake can leave our registration queued. Remove it
-    // before returning. Do not clear the latch: a newer edge may have arrived
-    // while this task was being scheduled, and another operation still needs it.
-    dir.lock()
-        .expect("reactor readiness")
-        .waiters
-        .retain(|w| !Arc::ptr_eq(&w.registration, &registration));
+    // A task has a single coroutine and cannot register its next wait until
+    // this one returns. Cancellation or a spurious wake can leave our own
+    // entry queued. Remove it without consuming a newer edge or another task.
+    dir.lock().expect("reactor readiness").waiters.remove_current();
 }
 
 // ---------------------------------------------------------------------------
@@ -1831,6 +1844,64 @@ mod tests {
 
     #[test]
     fn cancelling_one_readiness_waiter_preserves_the_other() {
+        cancel_one_of_two_waiters(false);
+    }
+
+    #[test]
+    fn cancelling_the_inline_waiter_preserves_the_second() {
+        cancel_one_of_two_waiters(true);
+    }
+
+    #[test]
+    fn one_waiter_per_direction_uses_no_overflow_storage() {
+        let source = unregistered_source();
+        let parked = Arc::clone(&source);
+        let reader = scheduler::spawn(Box::new(move || {
+            wait_readable(&parked);
+            imm(1)
+        }));
+        wait_for_registrations(&source.read, 1);
+        {
+            let r = source.read.lock().unwrap();
+            assert!(r.waiters.first.is_some());
+            assert_eq!(r.waiters.more.capacity(), 0);
+        }
+        wake_direction(&source.read);
+        let read = block_on(Box::new(move || scheduler::await_handle(&reader)));
+        assert_eq!(read, imm(1));
+        assert_eq!(pending_waiters(&source.read), 0);
+    }
+
+    #[test]
+    fn a_spurious_wake_removes_the_old_wait_before_the_same_task_retries() {
+        let source = unregistered_source();
+        let waiting = Arc::clone(&source);
+        let (signal, next) = std::sync::mpsc::channel();
+        let task = scheduler::spawn(Box::new(move || {
+            signal.send(Some(scheduler::current_parked())).unwrap();
+            wait_readable(&waiting);
+            signal.send(None).unwrap();
+            wait_readable(&waiting);
+            imm(42)
+        }));
+        let wake = next.recv().unwrap().unwrap();
+        wait_for_registrations(&source.read, 1);
+        scheduler::unpark(wake);
+        assert!(next.recv().unwrap().is_none());
+        wait_for_registrations(&source.read, 1);
+        {
+            let readiness = source.read.lock().unwrap();
+            assert!(readiness.waiters.first.is_some());
+            assert_eq!(readiness.waiters.more.capacity(), 0);
+        }
+        wake_direction(&source.read);
+        let result = block_on(Box::new(move || scheduler::await_handle(&task)));
+        assert_eq!(result, imm(42));
+        assert_eq!(pending_waiters(&source.read), 0);
+    }
+
+    #[track_caller]
+    fn cancel_one_of_two_waiters(cancel_first: bool) {
         let source = unregistered_source();
         let (done, completed) = std::sync::mpsc::channel();
         let first = {
@@ -1852,11 +1923,12 @@ mod tests {
             }))
         };
         wait_for_registrations(&source.read, 2);
-        scheduler::cancel_handle(&second);
-        assert_eq!(completed.recv().unwrap(), 2);
+        let (cancelled, remaining) = if cancel_first { (1, 2) } else { (2, 1) };
+        scheduler::cancel_handle(if cancel_first { &first } else { &second });
+        assert_eq!(completed.recv().unwrap(), cancelled);
         assert_eq!(pending_waiters(&source.read), 1);
         wake_direction(&source.read);
-        assert_eq!(completed.recv().unwrap(), 1);
+        assert_eq!(completed.recv().unwrap(), remaining);
         block_on(Box::new(move || {
             scheduler::await_handle(&first);
             scheduler::await_handle(&second)

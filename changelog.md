@@ -11,6 +11,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Park a single socket reader or writer without allocating a registration or
+  a waiter list. Concurrent operations still wake together on readiness.
 - Fix incorrect results from or-patterns that bind variables. Each alternative
   must bind the same names exactly once (`FAI2025`) with compatible types
   (`FAI3001`). Use `_` or separate arms for different names. Independent

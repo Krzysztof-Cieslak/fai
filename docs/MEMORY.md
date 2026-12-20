@@ -5058,8 +5058,11 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   `WouldBlock` result invalidates a previously delivered latch before registering,
   avoiding a redundant immediate retry; a new delivery cannot acquire the lock
   until registration is complete. Successful probes and other errors preserve
-  the latch. Each direction retains all pending operations with distinct per-park
-  registrations; readiness wakes the whole group to retry its syscalls. A resumed
+  the latch. Each direction stores its first waiter inline and queues additional
+  simultaneous operations in registration order. A task owns one coroutine and
+  cannot enter its next wait until the previous cleanup has returned. Its live
+  task identity therefore distinguishes its entry without a second allocation.
+  Readiness wakes the whole group to retry its syscalls. A resumed
   operation removes its own registration on cancellation or a spurious wake and
   never clears a newer latched edge. Read and write queues are independent, and
   close/error notifications wake the affected operations. The reactor starts
