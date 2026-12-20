@@ -1528,7 +1528,7 @@ fn declare_descriptor_in_data<M: Module>(
 struct Translator<'a, M: Module> {
     /// SSA values emitted as permanent literals or capture-free function cells.
     /// Unknown merges and loop parameters retain ordinary ownership operations.
-    immortal_values: FxHashMap<Value, DataId>,
+    immortal_values: FxHashMap<Value, literals::Immortal>,
     module: &'a mut M,
     builder: FunctionBuilder<'a>,
     namer: &'a dyn Fn(DefId) -> String,
@@ -4027,7 +4027,9 @@ impl<M: Module> Translator<'_, M> {
         let descriptor = if bytes.is_ascii() { "FAI_ASCII_STRING_DESC" } else { "FAI_STRING_DESC" };
         let desc_gv = declare_descriptor_in_data(self.module, &mut desc, descriptor);
         desc.write_data_addr(rt::DESC_OFFSET as u32, desc_gv, 0);
-        self.define_literal("str", desc)
+        let text = self.define_literal("str", desc);
+        self.record_short_text(text, bytes);
+        text
     }
 
     /// A reference to a definition as a value: the static closure for a function,
@@ -4394,19 +4396,9 @@ impl<M: Module> Translator<'_, M> {
         self.builder.seal_block(fast_b);
         let destination = self.builder.ins().iadd(left, len);
         let mut offset = 0;
-        for (width, ty) in [(8, types::I64), (4, types::I32), (2, types::I16), (1, types::I8)] {
+        for width in [8, 4, 2, 1] {
             while bytes.len() - offset >= width {
-                let chunk = &bytes[offset..offset + width];
-                let word = match width {
-                    8 => i64::from_ne_bytes(chunk.try_into().expect("eight literal bytes")),
-                    4 => {
-                        i64::from(u32::from_ne_bytes(chunk.try_into().expect("four literal bytes")))
-                    }
-                    2 => {
-                        i64::from(u16::from_ne_bytes(chunk.try_into().expect("two literal bytes")))
-                    }
-                    _ => i64::from(chunk[0]),
-                };
+                let (ty, word) = literals::word(&bytes[offset..offset + width]);
                 let value = self.builder.ins().iconst(ty, word);
                 self.builder.ins().store(
                     MemFlags::new().with_notrap(),
@@ -6523,10 +6515,17 @@ impl<M: Module> Translator<'_, M> {
     /// already correct. A [`is_maybe_immediate_ty`] operand (a type variable, or a
     /// possibly-nullary union/`List`/empty record) takes the same immediate guard
     /// over the structural fallback, so a generic `=` whose runtime value is an
-    /// immediate (the common case) avoids the call. The always-boxed types keep
-    /// the out-of-line structural path.
+    /// immediate (the common case) avoids the call. A short literal String
+    /// needs a length test and at most two payload loads.
     fn inline_eq(&mut self, op: Prim, args: &[CExpr]) -> Option<Value> {
         let oty = &args[0].ty;
+        if matches!(oty, Ty::Con(Con::String)) {
+            let left = self.expr_boxed(&args[0]);
+            let right = self.expr_boxed(&args[1]);
+            return Some(self.literal_string_eq(left, right).unwrap_or_else(|| {
+                self.prim_runtime_call_borrowing(op, op.borrows_operand(oty), &[left, right])
+            }));
+        }
         if is_immediate_ty(oty) {
             let a = self.expr(&args[0]);
             let b = self.expr(&args[1]);

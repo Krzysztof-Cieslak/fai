@@ -1,17 +1,123 @@
-//! Relocatable data whose entire value graph is known to outlive the program.
+//! Relocatable data and bounded native operations on literal bytes.
 
-use cranelift_codegen::ir::{InstBuilder, InstructionData, Opcode, Value, types};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{InstBuilder, InstructionData, MemFlags, Opcode, Type, Value, types};
 use cranelift_module::{DataDescription, DataId, Linkage, Module};
 use fai_runtime as rt;
 
 use super::{Translator, declare_descriptor_in_data, fits_immediate};
 
+pub(super) struct Immortal {
+    data: DataId,
+    text: Option<ShortText>,
+}
+
+#[derive(Clone, Copy)]
+struct ShortText {
+    bytes: [u8; 16],
+    len: usize,
+}
+
+/// Native word representation shared by literal stores and comparisons.
+pub(super) fn word(bytes: &[u8]) -> (Type, i64) {
+    match bytes.len() {
+        8 => (types::I64, i64::from_ne_bytes(bytes.try_into().expect("eight bytes"))),
+        4 => (types::I32, i64::from(u32::from_ne_bytes(bytes.try_into().expect("four bytes")))),
+        2 => (types::I16, i64::from(u16::from_ne_bytes(bytes.try_into().expect("two bytes")))),
+        1 => (types::I8, i64::from(bytes[0])),
+        _ => unreachable!("literal operation uses a native word width"),
+    }
+}
+
 impl<M: Module> Translator<'_, M> {
+    /// Borrow insertion may bind a literal to a local before the comparison.
+    /// Remember its bytes on the emitted SSA value, never a rebindable variable.
+    pub(super) fn record_short_text(&mut self, value: Value, bytes: &[u8]) {
+        let mut text = ShortText { bytes: [0; 16], len: bytes.len() };
+        if let Some(dest) = text.bytes.get_mut(..bytes.len()) {
+            dest.copy_from_slice(bytes);
+            self.immortal_values.get_mut(&value).expect("emitted literal").text = Some(text);
+        }
+    }
+
+    /// Compare two evaluated, borrowed Strings when one is a literal.
+    pub(super) fn literal_string_eq(&mut self, left: Value, right: Value) -> Option<Value> {
+        let short = |value| self.immortal_values.get(&value)?.text;
+        let (text, literal) =
+            if let Some(literal) = short(left) { (right, literal) } else { (left, short(right)?) };
+        let n = literal.len;
+        let len = self.load_slot(text, rt::STRING_LEN_OFFSET / 8);
+        let same_len = self.builder.ins().icmp_imm(IntCC::Equal, len, n as i64);
+        if n == 0 {
+            return Some(self.tag_bool(same_len));
+        }
+        let inspect = self.builder.create_block();
+        let slice = self.builder.create_block();
+        let compare = self.builder.create_block();
+        let done = self.builder.create_block();
+        let base = self.builder.append_block_param(compare, types::I64);
+        let equal = self.builder.append_block_param(done, types::I8);
+        self.builder.ins().brif(same_len, inspect, &[], done, &[same_len.into()]);
+
+        self.builder.switch_to_block(inspect);
+        self.builder.seal_block(inspect);
+        let descriptor = self.load_slot(text, rt::DESC_OFFSET / 8);
+        let kind = self.load_slot(descriptor, 0);
+        let view = self.builder.ins().icmp_imm(IntCC::Equal, kind, rt::KIND_STRING_SLICE as i64);
+        self.builder.ins().brif(view, slice, &[], compare, &[text.into()]);
+
+        self.builder.set_cold_block(slice);
+        self.builder.switch_to_block(slice);
+        self.builder.seal_block(slice);
+        let owner = self.builder.ins().load(
+            types::I64,
+            MemFlags::new(),
+            text,
+            rt::SLICE_BASE_OFFSET as i32,
+        );
+        let offset = self.builder.ins().load(
+            types::I64,
+            MemFlags::new(),
+            text,
+            rt::SLICE_OFFSET_OFFSET as i32,
+        );
+        let window = self.builder.ins().iadd(owner, offset);
+        self.builder.ins().jump(compare, &[window.into()]);
+
+        self.builder.switch_to_block(compare);
+        self.builder.seal_block(compare);
+        // The first and last words may overlap. Both are entirely inside
+        // the verified window, with no alignment or padding requirement.
+        let width = 1usize << n.min(8).ilog2();
+        let mut matches = |start: usize| {
+            let (ty, expected) = word(&literal.bytes[start..start + width]);
+            let actual = self.builder.ins().load(
+                ty,
+                MemFlags::new(),
+                base,
+                (rt::STRING_BYTES_OFFSET + start) as i32,
+            );
+            let expected = self.builder.ins().iconst(ty, expected);
+            self.builder.ins().icmp(IntCC::Equal, actual, expected)
+        };
+        let first = matches(0);
+        let result = if n == width {
+            first
+        } else {
+            let last = matches(n - width);
+            self.builder.ins().band(first, last)
+        };
+        self.builder.ins().jump(done, &[result.into()]);
+        self.builder.switch_to_block(done);
+        self.builder.seal_block(done);
+        Some(self.tag_bool(equal))
+    }
+
     pub(super) fn immortal_address(&mut self, data: DataId) -> Value {
         let ptr = self.ptr();
         let gv = self.module.declare_data_in_func(data, self.builder.func);
         let value = self.builder.ins().symbol_value(ptr, gv);
-        self.immortal_values.insert(value, data);
+        self.immortal_values.insert(value, Immortal { data, text: None });
         value
     }
 
@@ -86,8 +192,8 @@ impl<M: Module> Translator<'_, M> {
         let mut desc = DataDescription::new();
         desc.define(bytes.into_boxed_slice());
         for (index, v) in fields.iter().enumerate() {
-            if let Some(&target) = self.immortal_values.get(v) {
-                let gv = self.module.declare_data_in_data(target, &mut desc);
+            if let Some(target) = self.immortal_values.get(v) {
+                let gv = self.module.declare_data_in_data(target.data, &mut desc);
                 desc.write_data_addr((rt::COMPACT_FIELDS_OFFSET + index * 8) as u32, gv, 0);
             }
         }

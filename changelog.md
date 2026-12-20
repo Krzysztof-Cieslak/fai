@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Compare short String literals inline, including in patterns, with a byte
+  length check and at most two unaligned reads.
 - Validate HTTP tokens, field values, reason phrases and request targets
   directly on UTF-8 strings, avoiding temporary byte buffers and byte lists.
 - Rebuild small boxed `Result` values and their tuple or record payloads
