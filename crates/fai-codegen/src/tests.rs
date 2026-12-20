@@ -253,6 +253,15 @@ fn function_ir_options(
             continue;
         }
         let Some(&file) = files.get(&def.file) else { continue };
+        // Generated loops have no source binding. The IR harness only emits
+        // the target, but calls from it need each loop's real arity and ABI.
+        for fl in &fuse_def(&db, file, def.name).loops {
+            if seen.insert(fl.lowered.def) {
+                arity.insert(fl.lowered.def, fl.arity);
+                abi.insert(fl.lowered.def, fl.abi.clone());
+                borrows.insert(fl.lowered.def, Vec::new());
+            }
+        }
         let l = rc(&db, file, def.name);
         let nparams = l.entry().params.len();
         arity.insert(def, nparams);
@@ -1811,6 +1820,21 @@ fn aliased_row_polymorphic_function_runs() {
 }
 
 #[test]
+fn a_nullary_global_calls_its_code_without_loading_a_closure() {
+    let ir = entry_ir("module M\npublic run : Unit -> Bytes\nlet run _ = Bytes.empty\n", "run");
+    assert_eq!(call_count(&ir), 1, "initializer call:\n{ir}");
+    assert!(!ir.contains("symbol_value") && !ir.contains("call_indirect"), "{ir}");
+}
+
+#[test]
+fn a_nullary_float_initializer_returns_bits_without_a_temporary_box() {
+    let ir = concurrent_entry("module M\npublic run : Unit -> Float\nlet run _ = Float.pi\n");
+    assert_eq!(call_count(&ir), 1, "only the initializer call remains:\n{ir}");
+    assert!(ir.contains("bitcast.f64"), "{ir}");
+    assert!(!ir.contains("symbol_value") && !ir.contains("load.i64"), "{ir}");
+}
+
+#[test]
 fn partial_application_via_zero_arity_binding() {
     // `inc = add 1` is a zero-arity value (a partial application); applying it
     // exercises over-application and forcing.
@@ -1935,20 +1959,32 @@ fn escaping_capturing_lambda_heap_allocates_per_iteration() {
 
 #[test]
 fn non_capturing_lambda_value_emits_no_make_closure_call() {
-    // A non-capturing lambda passed to a non-inlinable combinator (`List.map`)
-    // stays first-class but references its shared static-closure symbol: it neither
-    // takes a code address (`func_addr`) nor calls `fai_make_closure` (the
-    // 4-argument runtime call).
+    // Use a recursive user combinator to keep the callback first-class.
+    // Standard List.map can fuse and inline the lambda into its loop.
     let src = indoc! {r#"
         module M
 
+        myMap : (Int -> Int) -> List Int -> List Int
+        let myMap f xs =
+          match xs with
+          | [] -> []
+          | x :: rest -> f x :: myMap f rest
+
         useIt : List Int -> List Int
-        let useIt xs = List.map (fun x -> x + 1) xs
+        let useIt xs = myMap (fun x -> x + 1) xs
     "#};
     let ir = function_ir(src, "useIt").join("\n");
     assert!(ir.contains("symbol_value"), "references the static closure symbol:\n{ir}");
     assert!(!ir.contains("func_addr"), "no closure cell is built:\n{ir}");
     assert!(!ir.contains("(i64, i64, i64, i64) -> i64"), "no fai_make_closure call:\n{ir}");
+}
+
+#[test]
+fn a_generated_map_loop_is_called_with_its_arguments() {
+    let source = "module M\npublic mapAll : List Int -> List Int\nlet mapAll xs = List.map (fun x -> x + 1) xs\n";
+    let ir = entry_ir(source, "mapAll");
+    assert!(!ir.contains("call_indirect") && !ir.contains("symbol_value"), "{ir}");
+    assert_eq!(call_count(&ir), 1, "one direct call to the fused loop:\n{ir}");
 }
 
 #[test]

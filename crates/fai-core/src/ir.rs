@@ -236,8 +236,8 @@ impl FnAbi {
     /// leading offset-evidence parameters (integers) are uniform; each source
     /// parameter is unboxed when its declared type is exactly `Float` (a raw `f64`)
     /// or exactly `Int` (a raw `i64`), and the result likewise. Untagged-`Int` is
-    /// kept only for the register ABI (a uniform entry, reached only via `apply_n`,
-    /// keeps ints tagged). Reading the *signature* (not the body) keeps a caller's
+    /// kept only for the register ABI (a uniform entry keeps ints tagged,
+    /// including direct initializer calls). Reading the signature keeps a caller's
     /// compiled code independent of a callee's body.
     #[must_use]
     pub fn from_scheme(
@@ -292,7 +292,7 @@ impl FnAbi {
             ret = Repr::Uniform;
         }
         // Untagged ints and niche `Option`s are carried only on the register ABI; a
-        // uniform entry (reached via `apply_n`) keeps a tagged immediate / a
+        // uniform entry keeps a tagged immediate / a
         // standard boxed `Option` — both valid uniform words — bridged by the
         // wrapper. Floats stay unboxed on both ABIs (a float is never a uniform word).
         if !register_abi {

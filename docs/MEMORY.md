@@ -2927,11 +2927,12 @@ Editor integration:
   - **Who.** Direct-callable = **non-row-polymorphic** (no offset evidence) with at
     least one parameter — exactly the definitions a saturated application reaches as
     a bare `Global` head. Row-polymorphic functions bake their evidence into a
-    partial application (an `App` head, so always `apply_n`), and nullary bindings
-    are values; both are reached *only* through `apply_n`, so a register entry would
-    add a wrapper hop for no benefit. They keep the uniform array entry (and D113's
-    raw-bits `Float` slots) **unchanged** — so capability / least-authority code,
-    which is row-polymorphic, does not regress. A new `FnAbi::register_abi` flag
+    partial application. Both they and nullary bindings keep the uniform array
+    entry, with raw-bits `Float` slots. A read of a known zero-argument binding
+    can call its code symbol directly with null environment and argument
+    pointers. It still runs on every read, including each use of a returned
+    function. A scalar Float result avoids the first-class wrapper's temporary
+    box. The `FnAbi::register_abi` flag
     (from the stable signature) records this; it is part of the object fingerprint,
     and a `reg-direct-call` code-generation cache token retires old-convention
     objects. The synthetic mutual-recursion combined loop is direct-called by its

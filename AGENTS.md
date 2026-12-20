@@ -720,6 +720,9 @@ starts the scheduler when those effects require it.
 Reading a zero-argument initializer is an evaluation step in left-to-right
 operand order, including when the initializer supplies the callee. Binding
 its result to a local evaluates it once, even for a function-valued result.
+Known zero-argument initializers use a direct call with an empty slot vector.
+Each read retains its original timing. Float results travel as raw bits; a
+returned function still uses the ordinary first-class calling convention.
 
 Small, monomorphic, same-file literal values are expanded before reference
 counting, including inside the standard library. Scalar constants therefore
