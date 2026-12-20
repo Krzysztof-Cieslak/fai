@@ -4053,6 +4053,22 @@ impl<M: Module> Translator<'_, M> {
         if let Some(v) = self.bytes_prim(op, args) {
             return v;
         }
+        // A full-width integer can be formatted directly. At a uniform
+        // boundary `as_raw_int` also consumes the argument's integer box.
+        if op == Prim::IntToString {
+            let n = self.expr(&args[0]);
+            let raw = self.as_raw_int(n);
+            return self.call1("fai_int_to_string_raw", raw);
+        }
+        if op == Prim::StrAppendInt {
+            let prefix = self.expr_boxed(&args[0]);
+            let n = self.expr(&args[1]);
+            let raw = self.as_raw_int(n);
+            let suffix = self.expr_boxed(&args[2]);
+            let append = self.runtime("fai_string_append_int_raw", 3, true);
+            let call = self.builder.ins().call(append, &[prefix, raw, suffix]);
+            return self.builder.inst_results(call)[0];
+        }
         if op == Prim::StrConcat
             && let Some(value) = self.append_literal(args)
         {

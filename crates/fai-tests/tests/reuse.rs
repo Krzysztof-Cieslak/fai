@@ -831,6 +831,40 @@ fn unique_string_builder_allocates_sublinearly() {
 }
 
 #[test]
+fn decimal_builder_allocates_only_when_the_output_grows() {
+    let cost = |n: i32| {
+        let src = formatdoc! {r#"
+            module M
+            let build n acc =
+              if n <= 0 then acc else build (n - 1) (acc ++ Int.toString n ++ ",")
+            public main : Runtime -> Unit / {{ Console }}
+            let main rt = rt.console.writeLine (Int.toString (String.length (build {n} "")))
+        "#};
+        let len: usize = (1..=n).map(|i| i.to_string().len() + 1).sum();
+        allocs(&src, &len.to_string())
+    };
+    let small = cost(1000);
+    let large = cost(4000);
+    assert!(large - small <= 4, "decimal temporaries: {small} → {large}");
+}
+
+#[test]
+fn decimal_append_keeps_effectful_operands_in_order() {
+    let src = formatdoc! {r#"
+        module M
+        logged : Runtime -> String -> 'a -> 'a / {{ Console }}
+        let logged rt label value =
+          let _ = rt.console.writeLine label
+          value
+        public main : Runtime -> Unit / {{ Console }}
+        let main rt =
+          let result = logged rt "a" "λ" ++ Int.toString (logged rt "b" 7) ++ "!" ++ logged rt "c" "?" ++ Int.toString (logged rt "d" 8)
+          rt.console.writeLine result
+    "#};
+    outputs(&src, "a\nb\nc\nd\nλ7!?8");
+}
+
+#[test]
 fn foldl_concat_builder_never_forks() {
     // `List.foldl (++) "" parts` passes `(++)` first-class (through its wrapper
     // closure, not the intrinsic-inlined form). The accumulator stays uniquely

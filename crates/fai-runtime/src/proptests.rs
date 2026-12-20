@@ -310,6 +310,19 @@ fn prop_string_equality_matches_bytes() {
 }
 
 #[test]
+fn prop_decimal_append_matches_string_concatenation() {
+    check((".{0,32}", any::<i64>(), ".{0,32}"), |(left, n, right)| {
+        let base = (live_count(), live_bytes());
+        let text = fai_string_append_int(make_str(&left), make_int(n), make_str(&right));
+        let expected = format!("{left}{n}{right}");
+        prop_assert_eq!(read_string(text), expected.as_bytes());
+        prop_assert_eq!(read_int(fai_string_length(text)), expected.chars().count() as i64);
+        prop_assert_eq!((live_count(), live_bytes()), base);
+        Ok(())
+    });
+}
+
+#[test]
 fn prop_apply_n_is_split_invariant() {
     // Applying a 2-ary closure as [a, b], or [a] then [b], yields the same sum
     // and leaves nothing live.

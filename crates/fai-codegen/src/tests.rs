@@ -1058,6 +1058,25 @@ fn joined_and_loop_carried_bools_use_their_current_values() {
 }
 
 #[test]
+fn decimal_conversion_passes_the_full_integer_in_a_register() {
+    let ir = entry_ir(
+        "module M\npublic display : Int -> String\nlet display n = Int.toString n\n",
+        "display",
+    );
+    assert_eq!(call_count(&ir), 1, "only decimal formatting:\n{ir}");
+    assert!(!ir.contains("sadd_overflow"), "unneeded integer tag guard:\n{ir}");
+}
+
+#[test]
+fn integer_and_literal_append_share_one_native_call() {
+    let ir = entry_ir(
+        "module M\npublic display : String -> Int -> String\nlet display s n = s ++ Int.toString n ++ \"\\n\"\n",
+        "display",
+    );
+    assert_eq!(call_count(&ir), 1, "no number box or intermediate String:\n{ir}");
+}
+
+#[test]
 fn short_literal_append_has_an_inline_store_and_one_slow_call() {
     let ir = entry_ir(
         "module M\npublic append : String -> String\nlet append s = s ++ \"ab\"\n",

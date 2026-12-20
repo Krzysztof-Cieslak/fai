@@ -182,6 +182,7 @@ pub fn op_unsafe_to_reorder(op: Prim, args: &[CExpr]) -> bool {
         | Prim::FloatGt
         | Prim::FloatGe
         | Prim::StrConcat
+        | Prim::StrAppendInt
         | Prim::IntToString
         | Prim::FloatToString
         | Prim::IntToFloat

@@ -8,6 +8,51 @@ use fai_syntax::Symbol;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
+fn decimal_program() -> (FaiDatabase, fai_db::SourceFile) {
+    let mut db = FaiDatabase::new();
+    fai_types::std_lib::load_std(&mut db);
+    let source = r#"module M
+let label prefix n = prefix ++ Int.toString n ++ "é"
+public main : Runtime -> Unit / { Console, Concurrency }
+let main rt =
+  let prefix = Int.toString 42
+  let (a, b) = Async.parallel2 rt.concurrency (fun _ -> label prefix 0x8000000000000000) (fun _ -> label prefix 7)
+  rt.console.writeLine (a ++ "/" ++ b ++ "/" ++ prefix)
+"#;
+    let id = db.add_source("M.fai".into(), source.into());
+    let file = db.source_file(id).unwrap();
+    (db, file)
+}
+
+#[test]
+fn decimal_append_round_trips_through_the_worker_bundle() {
+    let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, file) = decimal_program();
+    let built = fai_driver::build_run_bundle(&db, file);
+    assert!(built.bundle.is_some(), "{:?}", built.diagnostics);
+    let bytes = serde_json::to_vec(&built.bundle.unwrap()).unwrap();
+    let bundle = fai_driver::bundle_from_slice(&bytes).unwrap();
+    rt::capture_start();
+    let code = fai_driver::jit_run_bundle(&bundle);
+    let output = rt::capture_take();
+    assert_eq!((code, output.as_str()), (0, "42-9223372036854775808é/427é/42\n"));
+}
+
+#[test]
+fn native_decimal_append_preserves_a_prefix_shared_across_tasks() {
+    let (db, file) = decimal_program();
+    let dir = tempfile::tempdir().unwrap();
+    let path = camino::Utf8PathBuf::from_path_buf(dir.path().join("decimal")).unwrap();
+    let built = fai_driver::build_native(&db, file, &path);
+    assert!(built.ok, "{:?}", built.diagnostics);
+    let output = std::process::Command::new(built.artifact.unwrap())
+        .env("FAI_WORKERS", "2")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, "42-9223372036854775808é/427é/42\n".as_bytes());
+}
+
 struct Harness {
     program: fai_driver::CompiledProgram,
     suffix: String,
