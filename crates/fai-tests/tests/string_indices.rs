@@ -1,6 +1,7 @@
 //! String-index ownership through the native and database-free worker paths.
 
 use fai_db::{Db, FaiDatabase};
+use fai_syntax::Symbol;
 
 const SOURCE: &str = r#"module Main
 apply : ('a -> 'b) -> 'a -> 'b
@@ -27,6 +28,63 @@ let main r =
   let ok = uniform input 0x8000000000000000 9223372036854775807 && part = "é🙂" && Bytes.toList payload = [255]
   r.console.writeLine (if ok && a = "abc" && b = "abc" && c = "abc" && d = "" then "ok" else "wrong")
 "#;
+
+#[test]
+fn byte_slicing_borrows_the_buffer_through_a_forwarding_module() {
+    let mut db = FaiDatabase::new();
+    fai_types::std_lib::load_std(&mut db);
+    db.add_source(
+        "Cut.fai".into(),
+        "module Cut\npublic window : Int -> Int -> Bytes -> Bytes\nlet window i j b = Bytes.slice i j b\n".into(),
+    );
+    let id = db.add_source(
+        "Main.fai".into(),
+        "module Main\nlet forward bytes start finish = Cut.window start finish bytes\n".into(),
+    );
+    let file = db.source_file(id).unwrap();
+    let name = Symbol::intern("forward");
+    assert_eq!(fai_rc::borrow_signature(&db, file, name).0, [true, false, false]);
+}
+
+const EXTRACT: &str =
+    "module Cut\npublic extract : Bytes -> Bytes\nlet extract b = Bytes.slice 1 3 b\n";
+const CALL: &str =
+    "module Caller\nlet append b =\n  let part = Cut.extract b\n  Bytes.concat b part\n";
+
+#[test]
+fn a_change_from_slicing_to_consuming_rebuilds_the_callers_ownership() {
+    let consume = EXTRACT.replace("Bytes.slice 1 3 b", "b");
+    fai_tests::assert_incremental_with_std_matches_clean(
+        &[
+            &[("Cut.fai", EXTRACT), ("Caller.fai", CALL)],
+            &[("Cut.fai", &consume), ("Caller.fai", CALL)],
+            &[("Cut.fai", EXTRACT), ("Caller.fai", CALL)],
+        ],
+        |db, ids| {
+            let callee = db.source_file(ids[0]).unwrap();
+            let caller = db.source_file(ids[1]).unwrap();
+            let borrowed = fai_rc::borrow_signature(db, callee, Symbol::intern("extract"));
+            assert_eq!(borrowed.0, [callee.text(db).contains("Bytes.slice")]);
+            (*fai_driver::object_code(db, caller, Symbol::intern("append"), true)).clone()
+        },
+    );
+}
+
+#[test]
+fn changing_the_window_keeps_the_callers_object_cached() {
+    let mut db = FaiDatabase::new();
+    fai_types::std_lib::load_std(&mut db);
+    db.add_source("Cut.fai".into(), EXTRACT.into());
+    let id = db.add_source("Caller.fai".into(), CALL.into());
+    let caller = db.source_file(id).unwrap();
+    let name = Symbol::intern("append");
+    let before = fai_driver::object_code(&db, caller, name, true);
+    db.enable_event_log();
+    db.add_source("Cut.fai".into(), EXTRACT.replace("1 3", "2 4"));
+    let after = fai_driver::object_code(&db, caller, name, true);
+    assert_eq!(before, after);
+    assert!(!db.take_events().iter().any(|event| event.contains("object_code")));
+}
 
 #[test]
 fn native_string_indices_leave_no_live_boxes() {

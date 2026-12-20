@@ -940,6 +940,11 @@ impl Prim {
     /// scalar indices, including their possible full-width integer boxes.
     #[must_use]
     pub fn borrows_argument(self, index: usize, first_operand_ty: &Ty) -> bool {
+        // Slice takes its byte buffer last. The two leading indices always
+        // transfer ownership, even when carried as full-width integer boxes.
+        if self == Prim::BytesSlice {
+            return index == 2;
+        }
         self.borrows_operand(first_operand_ty)
             && match self {
                 Prim::BytesGet

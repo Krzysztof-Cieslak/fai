@@ -4707,18 +4707,33 @@ pub extern "C" fn fai_bytes_slice(start: Value, end: Value, b: Value) -> Value {
 /// Slice owned Bytes at raw signed byte bounds. A full range transfers the input.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_bytes_slice_raw(start: i64, end: i64, b: Value) -> Value {
-    // SAFETY: `b` is a boxed `Bytes`; the window is copied before `b` is dropped.
+    slice_bytes::<false>(start, end, b)
+}
+
+/// Slice a borrowed byte buffer at signed byte offsets. The returned value owns
+/// its bytes, including a reference to the original buffer for a full range.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_slice_raw_borrowed(start: i64, end: i64, b: Value) -> Value {
+    slice_bytes::<true>(start, end, b)
+}
+
+#[inline]
+fn slice_bytes<const BORROWED: bool>(start: i64, end: i64, b: Value) -> Value {
+    // SAFETY: the typed buffer is live throughout the copy. A full-range
+    // result acquires its own reference or takes the incoming owner.
     let result = unsafe {
         let bytes = bytes_bytes(b);
         let len = bytes.len() as i64;
         let lo = start.clamp(0, len) as usize;
         let hi = end.clamp(lo as i64, len) as usize;
         if lo == 0 && hi == bytes.len() {
-            return b;
+            return if BORROWED { fai_dup(b) } else { b };
         }
         make_bytes(&bytes[lo..hi])
     };
-    fai_drop(b);
+    if !BORROWED {
+        fai_drop(b);
+    }
     result
 }
 
