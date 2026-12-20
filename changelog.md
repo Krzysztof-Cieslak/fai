@@ -11,6 +11,9 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Keep empty and list-backed streams free of suspensions. `Stream.toList`
+  can return an existing list in constant time, including buffered HTTP
+  request chunks and single-buffer responses. Deferred effects remain lazy.
 - Reduce atomic reference counting when channels transfer a uniquely owned
   compact message. Pipelined HTTP servers also reuse the connection's read
   transport and track completion once per batch of small responses.

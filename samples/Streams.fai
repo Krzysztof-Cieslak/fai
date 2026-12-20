@@ -14,6 +14,10 @@ let sumEvenSquares n =
 example: sumEvenSquares 10 = Ok (0 + 4 + 16 + 36 + 64)
 // The seed is the first element; no successor is evaluated until a later pull.
 example: Stream.head (Stream.iterate (fun n -> 1 / 0) 42) = Ok (Some 42)
+// An in-memory stream can share its source list. Prepending leaves the original intact.
+example: Stream.toList (Stream.cons 1 (Stream.fromList [2, 3])) = Ok [1, 2, 3]
+// A suspended tail is still only forced on demand.
+example: Stream.toList (Stream.take 1 (Stream.cons 1 (Stream.failed "later"))) = Ok [1]
 
 // A `grep`: stream a file's lines, keep those containing `needle`, and write them
 // to stdout — constant memory however large the file. The file opens on first

@@ -850,7 +850,7 @@ fn pipelined_requests_share_one_flushing_transport() {
 probeTransport : Transport { Net, Tls }
 let probeTransport = { Transport with close _ = (), recv _ = Ok Bytes.empty, send _ = Ok () }
 probeHandler : Request {} -> Result (ServerResponse {}) String
-let probeHandler _ = Ok (Ready (response 204 emptyBody))
+let probeHandler _ = Ok (Ready (textResponse 200 "ok"))
 public testBatch : String -> Bool / { Concurrency, Net, Tls }
 let testBatch input =
   let t = probeTransport
@@ -873,9 +873,9 @@ let main _ =
     };
     let short = measure(4);
     let long = measure(68);
-    // Each additional request may allocate its own body suspension, but
-    // the three closures implementing the transport belong to the connection.
-    assert!(long <= short + 64, "per-request closures: {short} → {long}");
+    // Empty requests and complete text replies need no body suspension.
+    // The flushing transport's closures belong to the connection.
+    assert_eq!(long, short, "per-request closures: {short} → {long}");
 }
 
 #[test]

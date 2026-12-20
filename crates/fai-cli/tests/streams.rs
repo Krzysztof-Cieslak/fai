@@ -31,6 +31,48 @@ fn pure_case(name: &str, expression: &str) {
 }
 
 #[test]
+fn a_shared_materialized_stream_can_be_pulled_independently() {
+    let output = run(
+        "shared-list",
+        r#"module Main
+let check xs =
+  match Stream.uncons xs with
+  | Ok (Some (x, rest)) ->
+    x = "α" && Stream.toList rest = Ok ["β", "γ"] && Stream.toList xs = Ok ["α", "β", "γ"]
+  | _ -> false
+public main : Runtime -> Unit / { Console }
+let main r =
+  let xs = Stream.fromList ["α", "β", "γ"]
+  r.console.writeLine (if check xs then "ok" else "wrong")
+"#,
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"ok\n");
+}
+
+#[test]
+fn a_materialized_prefix_never_forces_a_deferred_tail_early() {
+    let output = run(
+        "deferred-tail",
+        r#"module Main
+tail : Console -> Unit -> Stream Int { Console } / { Console }
+let tail console _ =
+  let _ = console.writeLine "tail"
+  Stream.failed "stop"
+public main : Runtime -> Unit / { Console }
+let main r =
+  let values = Stream.cons 1 (Stream.defer (tail r.console))
+  let first = Stream.toList (Stream.take 1 values)
+  let _ = r.console.writeLine (if first = Ok [1] then "first" else "wrong")
+  let all = Stream.toList values
+  r.console.writeLine (if all = Err "stop" then "failed" else "wrong")
+"#,
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"first\ntail\nfailed\n");
+}
+
+#[test]
 fn iterate_head_does_not_compute_the_next_element() {
     pure_case("head", "Stream.head (Stream.iterate (fun n -> 1 / 0) 42) = Ok (Some 42)");
 }
