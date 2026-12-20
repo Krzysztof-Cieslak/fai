@@ -458,6 +458,67 @@ fn concurrent_boxed_union_dup_needs_no_header_or_tag_guard() {
     assert_eq!(call_count(&ir), 2, "{ir}");
 }
 
+const NESTED_RESULT_TAG: &str = r#"module M
+public type Token = | End | Number Int
+public type Problem = | Bad Int | Empty
+public choose : Int -> Result Token Problem
+let choose i =
+  if i = 0 then Ok End
+  else if i = 1 then Err Empty
+  else if i = 2 then choose 3
+  else if i < 0 then Err (Bad i) else Ok (Number i)
+
+public run : Int -> Int
+let run i =
+  match choose i with
+  | Ok (Number n) -> n
+  | Err (Bad n) -> n
+  | _ -> 9
+"#;
+
+#[test]
+fn nested_result_tags_borrow_the_payload_during_a_scheduled_match() {
+    let ir = concurrent_entry(NESTED_RESULT_TAG);
+    // Only the producer returns a value. Retains would also return a word;
+    // each of the four exits still drops its owned payload.
+    assert_eq!(ir.matches(" = call fn").count(), 1, "{ir}");
+    assert_eq!(call_count(&ir), 5, "{ir}");
+}
+
+#[test]
+fn nested_result_tags_keep_boxed_numbers_and_nullary_fallthrough() {
+    let src = format!(
+        r#"{NESTED_RESULT_TAG}
+public main : Runtime -> Unit / {{ Console }}
+let main rt =
+  let numbers = run 9223372036854775807 = 9223372036854775807 && run (-7) = -7
+  rt.console.writeLine (if numbers && run 0 = 9 && run 1 = 9 then "ok" else "wrong")
+"#
+    );
+    assert_eq!(run(&src), (0, "ok\n".into()));
+}
+
+#[test]
+fn a_niche_payload_still_converts_before_a_nested_pattern() {
+    let src = r#"module M
+public choose : Int -> Result (Option Int) String
+let choose n =
+  if n = 0 then Ok None
+  else if n < 0 then Err "error" else Ok (Some n)
+public run : Int -> Int
+let run n =
+  match choose n with
+  | Ok (Some v) -> v
+  | Ok None -> 3
+  | Err message -> String.length message
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let ok = run 0 = 3 && run (-1) = 5 && run 0x7fffffffffffffff = 0x7fffffffffffffff
+  rt.console.writeLine (if ok then "ok" else "wrong")
+"#;
+    assert_eq!(run(src), (0, "ok\n".into()));
+}
+
 fn concurrent_unpack_ir(src: &str) -> String {
     function_ir_options("M.fai", src, "unpack", fai_db::SourceOrigin::User, false, true).remove(0)
 }
