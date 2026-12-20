@@ -3945,7 +3945,13 @@ Editor integration:
     escape carries `Stack` on its `App` node and builds its cell — the target's
     static closure plus the stored arguments — in a stack slot tagged
     **`KIND_STACK_PAP`** (the `KIND_PAP` peer), again released-not-freed at death.
-  - **`Heap` (may escape).** The conservative default, the prior behavior.
+  - **`Heap` (may escape).** The conservative default. For an under-applied
+    known function in scheduled code, the emitter can store its partial
+    application in static data when one to eight evaluated uniform slots are
+    all tagged constants or permanent data. The target relocation keeps the
+    uniform closure. The usual `KIND_PAP` application path handles extension,
+    saturation and excess arguments. Dynamic captures and larger prefixes
+    continue to use the heap.
   - **Escape analysis** (`fai-rc/escape.rs`) establishes non-escape. A value escapes
     when it is returned, stored in a constructor/record or a storing primitive,
     captured into another closure, or passed to a callee parameter that itself

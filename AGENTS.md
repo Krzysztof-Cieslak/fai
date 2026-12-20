@@ -743,6 +743,10 @@ Scheduled code can place compact uniform data with only constant immediate or
 immortal fields in static storage, including full-width integer literal boxes.
 Whole-cell field transfers skip count changes on such graphs and return no
 reusable storage, so rebuilding a list leaves its permanent input untouched.
+An escaping partial application of a known function can use the same permanent
+storage in scheduled code when its one to eight saved arguments are immediate
+or immortal. Its target remains a uniform closure. Dynamic arguments keep their
+ordinary lifetime and reference counts.
 Field evaluation stays strict. Reuse tokens, writable recursive links and dynamic
 fields retain ordinary construction. Serial code retains its existing inline
 count assumptions.

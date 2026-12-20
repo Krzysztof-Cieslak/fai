@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Share partial applications with constant arguments in scheduled programs,
+  avoiding repeated heap allocation and cross-task reference counts.
 - Precompute byte membership and vector masks for constant text and binary
   scans, reducing the work of validating HTTP headers.
 - Avoid allocating a result cell for each successful scheduled TCP or UDP send.

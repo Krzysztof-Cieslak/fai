@@ -229,19 +229,17 @@ impl<M: Module> Translator<'_, M> {
         }
     }
 
-    /// All fields have already run and crossed the uniform slot boundary.
-    /// Embed only tagged immediates and relocations to other permanent data.
-    /// A computed pointer, including a control-flow merge, stays dynamic.
-    pub(super) fn literal_cell(&mut self, tag: u32, fields: &[Value]) -> Option<Value> {
-        let header = rt::compact_data_metadata(tag, fields.len(), 0)? | rt::IMMORTAL_RC;
-        if !fields.iter().all(|v| {
+    /// Every evaluated uniform slot must be a tagged immediate or a
+    /// relocation to other permanent data.
+    fn static_slots(&self, fields: &[Value]) -> bool {
+        fields.iter().all(|v| {
             self.immortal_values.contains_key(v)
                 || self.constant_word(*v).is_some_and(|n| n & 1 == 1)
-        }) {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(rt::COMPACT_FIELDS_OFFSET + 8 * fields.len());
-        bytes.extend_from_slice(&header.to_le_bytes());
+        })
+    }
+
+    fn literal_slots(&mut self, mut bytes: Vec<u8>, fields: &[Value]) -> DataDescription {
+        let start = bytes.len();
         for &v in fields {
             bytes.extend_from_slice(&self.constant_word(v).unwrap_or(0).to_le_bytes());
         }
@@ -250,9 +248,44 @@ impl<M: Module> Translator<'_, M> {
         for (index, v) in fields.iter().enumerate() {
             if let Some(target) = self.immortal_values.get(v) {
                 let gv = self.module.declare_data_in_data(target.data, &mut desc);
-                desc.write_data_addr((rt::COMPACT_FIELDS_OFFSET + index * 8) as u32, gv, 0);
+                desc.write_data_addr((start + index * 8) as u32, gv, 0);
             }
         }
+        desc
+    }
+
+    /// Retain the ordinary partial-application layout, including its reference
+    /// to the closure's uniform entry. The prefix can be extended, passed
+    /// between tasks and applied repeatedly without an owning heap cell.
+    pub(super) fn literal_pap(&mut self, callee: Value, args: &[Value]) -> Option<Value> {
+        if !(1..=8).contains(&args.len()) || !self.static_slots(args) {
+            return None;
+        }
+        let target = self.immortal_values.get(&callee)?.data;
+        let size = rt::PAP_ARGS_OFFSET + args.len() * 8;
+        let mut bytes = Vec::with_capacity(size);
+        bytes.resize(rt::PAP_ARGS_OFFSET, 0);
+        bytes[rt::RC_OFFSET..rt::RC_OFFSET + 8].copy_from_slice(&rt::IMMORTAL_RC.to_le_bytes());
+        bytes[rt::SIZE_OFFSET..rt::SIZE_OFFSET + 8].copy_from_slice(&(size as u64).to_le_bytes());
+        bytes[rt::PAP_NARGS_OFFSET..rt::PAP_NARGS_OFFSET + 8]
+            .copy_from_slice(&(args.len() as u64).to_le_bytes());
+        let mut desc = self.literal_slots(bytes, args);
+        let descriptor = declare_descriptor_in_data(self.module, &mut desc, "FAI_PAP_DESC");
+        desc.write_data_addr(rt::DESC_OFFSET as u32, descriptor, 0);
+        let function = self.module.declare_data_in_data(target, &mut desc);
+        desc.write_data_addr(rt::PAP_FUNC_OFFSET as u32, function, 0);
+        Some(self.define_literal("pap", desc))
+    }
+
+    /// A computed pointer, including a control-flow merge, stays dynamic.
+    pub(super) fn literal_cell(&mut self, tag: u32, fields: &[Value]) -> Option<Value> {
+        let header = rt::compact_data_metadata(tag, fields.len(), 0)? | rt::IMMORTAL_RC;
+        if !self.static_slots(fields) {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(rt::COMPACT_FIELDS_OFFSET + 8 * fields.len());
+        bytes.extend_from_slice(&header.to_le_bytes());
+        let desc = self.literal_slots(bytes, fields);
         let value = self.define_literal("cell", desc);
         // Preserve the literal tuple itself for any other uses. Only a typed
         // span operation can interpret these four slots as class words.
