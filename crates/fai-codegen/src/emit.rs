@@ -2299,13 +2299,13 @@ impl<M: Module> Translator<'_, M> {
         self.var_tys.get(&local.index())
     }
 
-    /// How to inline a `Dup` of `local`: a no-op for a raw untagged `Int` local (it
-    /// carries no reference count, and its bit pattern is not a tag — a tag-check
-    /// could misfire and dereference the integer as a pointer); otherwise from its
+    /// How to inline a `Dup` of `local`: raw scalar locals carry no reference
+    /// counts, including ABI parameters in otherwise untyped wrappers. A tag
+    /// check on a raw bit pattern could mistake it for a pointer. Otherwise use its
     /// static type ([`dup_class`]), or a tag-checked increment when the type is
     /// unknown (the safe default).
     fn dup_plan(&self, local: LocalId) -> DupPlan {
-        if self.is_int_local(local) {
+        if self.is_int_local(local) || self.is_f64_local(local) {
             return DupPlan::NoOp;
         }
         match self.var_ty(local) {
@@ -2314,11 +2314,11 @@ impl<M: Module> Translator<'_, M> {
         }
     }
 
-    /// How to inline a `Drop` of `local`: a no-op for a raw untagged `Int` local
+    /// How to inline a `Drop` of `local`: a no-op for a raw scalar local
     /// (see [`Self::dup_plan`]); otherwise from its static type ([`drop_class`]), or
     /// a tag-checked runtime drop when the type is unknown (the polymorphic fallback).
     fn drop_plan(&self, local: LocalId) -> DropPlan {
-        if self.is_int_local(local) {
+        if self.is_int_local(local) || self.is_f64_local(local) {
             return DropPlan::NoOp;
         }
         match self.var_ty(local) {

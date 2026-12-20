@@ -118,8 +118,8 @@ pub(crate) fn mutual_combined(src: &str, member: &str) -> (bool, bool, bool) {
 
     let wrappers_sound = group.members.iter().all(|&m| {
         let w = crate::member_wrapper(&db, file, m, group);
-        let n = w.entry().params.len();
-        check_sound(&db, &crate::rc_lowered(&db, &w, &crate::BorrowSig(vec![false; n]))).is_ok()
+        let signature = crate::borrow_signature(&db, file, m.name);
+        check_sound(&db, &crate::rc_lowered(&db, &w, &signature)).is_ok()
     });
     (sound, flattened, wrappers_sound)
 }
@@ -260,6 +260,61 @@ fn flattened_mutual_members_do_not_advertise_unemitted_reuse_entries() {
     let src = "module M\ntype Cell = | Cell Int Int\nlet left n = if n <= 0 then Cell 11 31 else right (n - 1)\nlet right n = if n <= 0 then Cell 20 22 else left (n - 1)\n";
     assert_eq!(mutual_member_groups(src), vec![vec!["left".to_owned(), "right".to_owned()]]);
     assert!(reuse_sig(src, "left").is_empty());
+}
+
+#[track_caller]
+fn check_uniform_loop_slots(src: &str) {
+    use fai_core::ir::{CExpr, ExprKind as K};
+    use fai_resolve::LocalId;
+    fn check_words(e: &CExpr, slots: &[LocalId]) {
+        if let K::Local(l) = e.kind
+            && slots.contains(&l)
+        {
+            assert_eq!(e.ty, fai_types::Ty::Error, "specialized shared loop slot {l:?}");
+        }
+        crate::reuse_sig::e_children(e, &mut |child| check_words(child, slots));
+    }
+
+    let (db, file) = db_with(src);
+    assert_well_typed(&db, file).unwrap();
+    let groups = crate::mutual_groups(&db, file);
+    let [group] = groups.groups.as_slice() else { panic!("expected one group: {groups:?}") };
+    let combined = crate::combined_lowered(&db, file, group);
+    let slots = &combined.entry().params;
+    check_words(&combined.entry().body, slots);
+    let rc = crate::rc_lowered(&db, &combined, &crate::BorrowSig(vec![false; group.arity]));
+    check_sound(&db, &rc).unwrap();
+    assert!(matches!(rc.entry().body.kind, K::Join { .. }), "{}", pretty_def(&rc));
+    check_words(&rc.entry().body, slots);
+    assert!(rc.data_shapes[0].iter().all(|(l, _)| !slots.contains(l)));
+}
+
+#[test]
+fn padding_cannot_inherit_the_wider_members_function_type() {
+    check_uniform_loop_slots(indoc! {r#"
+        module M
+        let choose n k = if n <= 0 then k 40 else apply (n - 1) "payload" k
+        let apply n s k = if s = "" then 0 else choose n k
+    "#});
+}
+
+#[test]
+fn equal_arity_members_keep_immediates_and_pairs_distinct() {
+    check_uniform_loop_slots(indoc! {r#"
+        module M
+        let a n flag = if n <= 0 then 42 else if flag then b (n - 1) ("x", "y") else b n ("x", "z")
+        let b n pair = if n <= 0 then 42 else a (n - 1) (pair = ("x", "y"))
+    "#});
+}
+
+#[test]
+fn three_members_can_reuse_a_slot_at_different_widths() {
+    check_uniform_loop_slots(indoc! {r#"
+        module M
+        let a n = if n <= 0 then 42 else b n 9223372036854775807
+        let b n x = c n (x, "s") 3.5
+        let c n pair y = if pair = (0, "") || y < 0.0 then 0 else a (n - 1)
+    "#});
 }
 
 #[test]

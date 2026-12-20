@@ -11,6 +11,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Fix crashes in mutually recursive functions whose parameters differ in
+  type or number. Preserve a caller's borrowed values across the shared loop.
 - Park a single socket reader or writer without allocating a registration or
   a waiter list. Concurrent operations still wake together on readiness.
 - Fix incorrect results from or-patterns that bind variables. Each alternative

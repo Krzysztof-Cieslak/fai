@@ -302,11 +302,20 @@ pub fn combined_lowered(db: &dyn Db, file: SourceFile, group: &Group) -> Lowered
         // changes arity, so they are unaffected.
         let lowered = helper_inlined(db, file, member.name);
         let entry = lowered.entry();
-        let mut subst: FxHashMap<LocalId, LocalId> = FxHashMap::default();
-        for (i, &q) in entry.params.iter().enumerate() {
-            subst.insert(q, p[i]);
-        }
-        branches.push(remap_member(&entry.body, &mut subst, &mut next, group));
+        let mut subst = FxHashMap::default();
+        let body = remap_member(&entry.body, &mut subst, &mut next, group);
+        // A positional slot can hold a pointer in one member, a tagged value
+        // in another and padding in a third. Move each used parameter into a
+        // fresh local inside the selected branch. Only that local may acquire
+        // the member's type and layout; even a drop of unused padding must
+        // treat the incoming slot as a uniform word.
+        let bindings = entry
+            .params
+            .iter()
+            .zip(&p)
+            .filter_map(|(param, &slot)| subst.get(param).map(|&local| (local, local_expr(slot))))
+            .collect();
+        branches.push(crate::wrap_binds(bindings, body));
     }
 
     // `if tag == 0 then b0 else if tag == 1 then b1 … else b_last`.
@@ -366,9 +375,8 @@ pub fn member_wrapper(db: &dyn Db, file: SourceFile, member: DefId, group: &Grou
 }
 
 /// Rewrites a member's body into a branch of the combined function: remaps its
-/// locals into the combined function's space (parameters to the shared `p_*`
-/// slots, the rest to fresh slots) and rewrites every group-internal call to a
-/// tagged self-call of the combined function.
+/// locals, including its parameters, into fresh slots and rewrites every
+/// group-internal call to a tagged self-call of the combined function.
 fn remap_member(
     e: &CExpr,
     subst: &mut FxHashMap<LocalId, LocalId>,

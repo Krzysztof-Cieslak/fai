@@ -542,8 +542,8 @@ impl ProgramGroups {
     }
 }
 
-/// Reference-counts an in-memory (non-source-backed) definition with an all-owned
-/// signature, the way the combined functions and wrappers are compiled.
+/// Reference-counts a synthetic entry with an all-owned signature, including
+/// the combined loop behind a mutual-recursion group's wrappers.
 fn rc_owned(db: &dyn Db, lowered: &LoweredDef) -> LoweredDef {
     let n = lowered.entry().params.len();
     rc_lowered(db, lowered, &BorrowSig(vec![false; n]))
@@ -594,7 +594,11 @@ fn program_groups(db: &dyn Db, reachable: &[DefId]) -> ProgramGroups {
         let Some(file) = db.source_file(def.file) else { continue };
         let groups = mutual_groups(db, file);
         let Some(group) = groups.group_of(def) else { continue };
-        wrappers.insert(def, rc_owned(db, &member_wrapper(db, file, def, group)));
+        // Callers lend the member's borrowed arguments. The wrapper acquires
+        // its own references before passing them to the all-owned loop.
+        let wrapper = member_wrapper(db, file, def, group);
+        let signature = borrow_signature(db, file, def.name);
+        wrappers.insert(def, rc_lowered(db, &wrapper, &signature));
         if seen.insert(group.combined) {
             combined.push(rc_owned(db, &combined_lowered(db, file, group)));
             arity.insert(group.combined, group.arity);
