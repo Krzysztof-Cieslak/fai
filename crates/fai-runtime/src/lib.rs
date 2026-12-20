@@ -137,11 +137,9 @@ pub const IMMORTAL_RC: u64 = 1 << 38;
 
 /// The marker bit in an object's reference-count word meaning the object is
 /// **shared across tasks** (multi-threaded): its count lives in the low bits and
-/// is manipulated atomically. The three reference-count states are distinguished
-/// after masking metadata — `rc < IMMORTAL_RC` is the common
-/// single-threaded case (both shared, `≥ MT_FLAG`, and immortal, `= IMMORTAL_RC`,
-/// compare `≥ IMMORTAL_RC`) — then the rare branch splits shared (this bit set,
-/// atomic) from immortal (a reference-counting no-op). A shared object is produced
+/// is manipulated atomically. Testing the two state bits directly distinguishes
+/// local counts, shared counts and immortal values independently of compact
+/// metadata in the same word. A shared object is produced
 /// only by [`fai_mark_shared`] when a value crosses a task boundary. The count
 /// overflow guard keeps real counts below the state and metadata bits.
 pub const MT_FLAG: u64 = 1 << 39;
@@ -717,17 +715,16 @@ unsafe fn rc_inc(p: *mut u8) {
     // SAFETY: `p` is live; its count word is in bounds.
     unsafe {
         let header = header_word(p);
-        let rc = header & RC_STATE_MASK;
-        if rc < IMMORTAL_RC {
-            if rc >= MAX_REFCOUNT {
-                fai_panic("reference count exceeds supported range");
-            }
-            write_u64(p, RC_OFFSET, header + 1);
-        } else if rc & MT_FLAG != 0 {
+        if header & MT_FLAG != 0 {
             let previous = rc_atomic(p).fetch_add(1, Ordering::Relaxed);
             if previous & MT_COUNT_MASK >= MAX_REFCOUNT {
                 fai_panic("reference count exceeds supported range");
             }
+        } else if header & IMMORTAL_RC == 0 {
+            if header & MT_COUNT_MASK >= MAX_REFCOUNT {
+                fai_panic("reference count exceeds supported range");
+            }
+            write_u64(p, RC_OFFSET, header + 1);
         }
         // Otherwise immortal: reference counting is a no-op.
     }
@@ -746,12 +743,12 @@ unsafe fn rc_dec_is_dead(p: *mut u8) -> bool {
     // SAFETY: `p` is live; its count word is in bounds.
     unsafe {
         let header = header_word(p);
-        let rc = header & RC_STATE_MASK;
-        if rc < IMMORTAL_RC {
-            let n = rc - 1;
-            write_u64(p, RC_OFFSET, header - 1);
-            n == 0
-        } else if rc & MT_FLAG != 0 {
+        if header & (MT_FLAG | IMMORTAL_RC) == 0 {
+            debug_assert_ne!(header & MT_COUNT_MASK, 0);
+            let next = header - 1;
+            write_u64(p, RC_OFFSET, next);
+            next & RC_STATE_MASK == 0
+        } else if header & MT_FLAG != 0 {
             // The decrement publishes this task's writes (`Release`); the task that
             // observes the count hit zero acquires them before reclaiming.
             let prev = rc_atomic(p).fetch_sub(1, Ordering::Release);

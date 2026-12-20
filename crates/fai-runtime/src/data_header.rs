@@ -701,6 +701,61 @@ mod tests {
     }
 
     #[test]
+    fn releasing_the_last_local_owner_preserves_all_compact_metadata() {
+        let _guard = lock();
+        let before = (live_count(), live_bytes());
+        let fields = [FAI_UNIT; 15];
+        let metadata = compact_data_metadata(2047, 15, 255).unwrap();
+        assert_eq!(metadata, !RC_STATE_MASK);
+        // SAFETY: the first eight slots are raw Float bits; the rest are
+        // immediate values. The final decrement transfers the dead cell to
+        // fai_drop_dead, with no remaining reference.
+        unsafe {
+            let value =
+                fai_make_data_scalar(intern_data_descriptor(255), 2047, 15, fields.as_ptr());
+            let p = as_obj(value);
+            assert_eq!(header_word(p), metadata | 1);
+            assert!(rc_dec_is_dead(p));
+            assert_eq!(header_word(p), metadata);
+            fai_drop_dead(value);
+        }
+        assert_eq!((live_count(), live_bytes()), before);
+    }
+
+    #[test]
+    fn a_shared_count_can_reach_the_limit_and_drop_back_down() {
+        let _guard = lock();
+        let before = (live_count(), live_bytes());
+        let value = fai_mark_shared(data(2047, &[imm_int(3); 15]));
+        // SAFETY: the test is the only owner and no other thread can see
+        // these simulated counts. Restore the real count before final drop.
+        unsafe {
+            let p = as_obj(value);
+            let original = header_word(p);
+            let base = original & !MT_COUNT_MASK;
+            assert_eq!(base, compact_data_metadata(2047, 15, 0).unwrap() | MT_FLAG);
+            write_u64(p, RC_OFFSET, base | (MAX_REFCOUNT - 1));
+            fai_dup(value);
+            assert_eq!(header_word(p), base | MAX_REFCOUNT);
+            fai_drop(value);
+            assert_eq!(header_word(p), base | (MAX_REFCOUNT - 1));
+            write_u64(p, RC_OFFSET, original);
+        }
+        fai_drop(value);
+        assert_eq!((live_count(), live_bytes()), before);
+    }
+
+    #[test]
+    fn neither_count_operation_modifies_a_permanent_compact_header() {
+        let _guard = lock();
+        let header = compact_data_metadata(2047, 2, 0).unwrap() | IMMORTAL_RC;
+        let mut cell = [header, FAI_UNIT as u64, imm_int(42) as u64];
+        let value = from_obj(cell.as_mut_ptr().cast());
+        fai_drop(fai_dup(value));
+        assert_eq!(cell, [header, FAI_UNIT as u64, imm_int(42) as u64]);
+    }
+
+    #[test]
     fn large_counts_do_not_change_compact_metadata() {
         let _guard = lock();
         let baseline = live_count();
@@ -770,6 +825,34 @@ mod tests {
 
         proptest! {
             #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+            #[test]
+            fn ordinary_counts_keep_their_state_and_layout(
+                tag in 0i64..4096, count in 1..MAX_REFCOUNT, shared in any::<bool>()
+            ) {
+                let _guard = lock();
+                let before = (live_count(), live_bytes());
+                let value = data(tag, &[imm_int(-1), imm_int(7)]);
+                if shared {
+                    fai_mark_shared(value);
+                }
+                // SAFETY: no thread has access to this cell during the
+                // simulated count transition. Restore its sole real owner.
+                unsafe {
+                    let p = as_obj(value);
+                    let original = header_word(p);
+                    let state = original & !MT_COUNT_MASK;
+                    write_u64(p, RC_OFFSET, state | count);
+                    fai_dup(value);
+                    prop_assert_eq!(header_word(p), state | (count + 1));
+                    fai_drop(value);
+                    prop_assert_eq!(header_word(p), state | count);
+                    prop_assert_eq!(data_tag(p), tag as u64);
+                    write_u64(p, RC_OFFSET, original);
+                }
+                fai_drop(value);
+                prop_assert_eq!((live_count(), live_bytes()), before);
+            }
+
             #[test]
             fn structural_operations_ignore_raw_or_boxed_field_layout(bits in prop::collection::vec(any::<u64>(), 1..21), tag in 0i64..4096) {
                 let _guard = lock();
