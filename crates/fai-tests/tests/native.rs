@@ -1783,6 +1783,31 @@ fn stream_pipeline_builds_and_runs() {
 }
 
 #[test]
+fn stream_empty_survives_generic_option_and_first_class_boundaries() {
+    let src = indoc! {r#"
+        module Main
+
+        pass : ('a -> 'b) -> 'a -> Option 'b
+        let pass f x = Some (f x)
+
+        collect : Option (Stream String {}) -> Result (List String) String
+        let collect value =
+          match value with
+          | None -> Err "missing"
+          | Some stream -> Stream.toList stream
+
+        public main : Runtime -> Unit / { Console }
+        let main rt =
+          let xs = [pass Stream.fromList [], Some (Stream.singleton "α"), pass Stream.fromList ["β", "γ"], None]
+          let collected = List.map collect xs
+          rt.console.writeLine (if collected = [Ok [], Ok ["α"], Ok ["β", "γ"], Err "missing"] then "ok" else "wrong")
+    "#};
+    let (out, code) = build_and_run(src);
+    assert_eq!(code, Some(0));
+    assert_eq!(out, "ok\n");
+}
+
+#[test]
 fn stream_lines_from_file_builds_and_runs() {
     // A Stream consuming a real file handle: read a file's bytes in a stream and
     // count them, then a list round-trip. Validates that an effectful Stream

@@ -39,12 +39,36 @@ let testStrictRead env channel =
 testStrictTransport : Runtime -> Channel Bytes -> Transport { Concurrency }
 let testStrictTransport env channel = { Transport with close u = env.concurrency.close channel, recv max = testStrictRead env channel, send bytes = Ok () }
 
+referenceMethod : String -> Method
+let referenceMethod s =
+  match s with
+  | "GET" -> GET
+  | "POST" -> POST
+  | "PUT" -> PUT
+  | "DELETE" -> DELETE
+  | "PATCH" -> PATCH
+  | "HEAD" -> HEAD
+  | "OPTIONS" -> OPTIONS
+  | _ -> Custom s
+
+referenceRequestLine : String -> Result (Method * Url * String) String
+let referenceRequestLine line =
+  match String.split " " line with
+  | [method, target, version] ->
+    if version <> "HTTP/1.0" && version <> "HTTP/1.1" then
+      Err ("unsupported HTTP version: " ++ version)
+    else
+      match Url.parse target with
+      | Err error -> Err error
+      | Ok url -> Ok (referenceMethod method, url, version)
+  | _ -> Err ("bad request line: " ++ line)
+
 referenceRequestHead : String -> Result (Method * Url * Headers * String) String
 let referenceRequestHead text =
   match String.split "\r\n" text with
   | [] -> Err "empty request"
   | requestLine :: headerLines ->
-    match parseRequestLine requestLine with
+    match referenceRequestLine requestLine with
     | Err error -> Err error
     | Ok (method, url, version) ->
       match parseHeaderLines headerLines Headers.empty with
@@ -271,6 +295,57 @@ fn cancellation_never_hints_at_replay() {
 }
 
 #[test]
+fn origin_form_preserves_unicode_colons_and_repeated_query_delimiters() {
+    request_line_matches_reference("PATCH /café:x/😀?a=?β? HTTP/1.1");
+}
+
+#[test]
+fn origin_form_preserves_an_empty_query() {
+    request_line_matches_reference("HEAD /? HTTP/1.0");
+}
+
+#[test]
+fn network_path_keeps_authority_parsing() {
+    request_line_matches_reference("DELETE //example.org:80/a?b HTTP/1.1");
+}
+
+#[test]
+fn fragment_before_question_mark_keeps_reference_semantics() {
+    request_line_matches_reference("PUT /a#b?c HTTP/1.1");
+}
+
+#[test]
+fn absolute_form_keeps_custom_method_spelling() {
+    request_line_matches_reference("get https://example.org/café HTTP/1.1");
+}
+
+#[test]
+fn extra_spaces_precede_version_and_url_errors() {
+    request_line_matches_reference("GET //:bad HTTP/1.2 extra");
+}
+
+#[test]
+fn unsupported_version_precedes_empty_target() {
+    request_line_matches_reference("OPTIONS  HTTP/2");
+}
+
+#[test]
+fn missing_separator_cannot_use_a_space_in_a_header() {
+    request_line_matches_reference("POST /");
+}
+
+#[track_caller]
+fn request_line_matches_reference(line: &str) {
+    let text = format!("{line}\r\nX: a?b#c\r\n\r\n");
+    check(
+        &format!(
+            "let text = {text:?}\nparseRequestHeadBytes (Bytes.fromString text) text = referenceRequestHead text"
+        ),
+        false,
+    );
+}
+
+#[test]
 fn request_body_survives_after_the_next_request_is_parsed() {
     check(
         &format!(
@@ -382,10 +457,15 @@ fn request_partial_head_eof_remains_a_parse_failure() {
 mod proptests {
     use proptest::prelude::*;
 
-    use super::{check, chunks};
+    use super::{check, chunks, request_line_matches_reference};
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn request_targets_match_general_url_parsing(target in "[a-zA-Z0-9/?:#% β😀]{0,80}") {
+            request_line_matches_reference(&format!("GET /{target} HTTP/1.1"));
+        }
 
         #[test]
         fn byte_head_parser_matches_text_parser(value in ".{0,80}") {
