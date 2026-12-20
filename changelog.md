@@ -31,6 +31,9 @@
 - Share HTTP response preparation between direct and pipelined sends. Reuse
   exact standard status lines and avoid temporary field lists for simple
   buffered responses while preserving custom reasons and validation order.
+- Keep complete, chunked and failed HTTP response preparation in one value
+  so successful responses need no extra result wrapper. Retain the wire
+  length to avoid a second walk over the body before queuing.
 - Return pipelined HTTP output capacity per completed batch. Isolated requests
   on the same connection can resume direct writes after earlier replies drain.
 - Keep empty and list-backed streams free of suspensions. `Stream.toList`

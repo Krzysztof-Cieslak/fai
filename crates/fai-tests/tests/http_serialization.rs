@@ -222,7 +222,7 @@ sendScopedResponse gather false GET transport (response 200 emptyBody) = Ok fals
 fn prepared_single_field_with_requested_close_preserves_connection_order() {
     check(
         r#"match prepareScopedResponse true GET (textResponse 200 "close") with
-| Ok (CompleteResponse true chunks) -> Bytes.toString (Bytes.concatMany chunks) = Some "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: 5\r\n\r\nclose"
+| CompleteResponse true size chunks -> size = Bytes.length (Bytes.concatMany chunks) && Bytes.toString (Bytes.concatMany chunks) = Some "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: 5\r\n\r\nclose"
 | _ -> false"#,
         false,
     );
@@ -393,11 +393,52 @@ match analyzeScopedFields (Headers.toList headers) [] [] [] [] with
 }
 
 #[test]
+fn prepared_failure_reaches_the_sender_without_any_transport_operation() {
+    scoped_response_case(
+        r#"sendPrepared sender transport true (PreparationFailed "not ready") = Err "not ready""#,
+    );
+}
+
+#[test]
+fn simple_preparation_preserves_the_first_body_error_without_exposing_a_prefix() {
+    check(
+        r#"let body = Stream.cons (Bytes.fromString "first") (Stream.failed "later")
+match prepareScopedResponse false GET (response 200 body) with
+| PreparationFailed error -> error = "later"
+| _ -> false"#,
+        false,
+    );
+}
+
+#[test]
+fn prepared_size_counts_the_entire_wire_message_at_the_admission_limit() {
+    check(
+        r#"let payload = String.joinArray "" (Array.repeat 4055 "x")
+let body = Stream.fromList [Bytes.fromString payload, Bytes.empty]
+match prepareScopedResponse false GET (response 200 body) with
+| CompleteResponse false size chunks -> size = 4096 && size = Bytes.length (Bytes.concatMany chunks)
+| _ -> false"#,
+        false,
+    );
+}
+
+#[test]
+fn one_more_wire_byte_exceeds_the_admission_limit() {
+    check(
+        r#"let payload = String.joinArray "" (Array.repeat 4056 "x")
+match prepareScopedResponse false GET (response 200 (stringBody payload)) with
+| CompleteResponse false size chunks -> size = 4097 && size = Bytes.length (Bytes.concatMany chunks)
+| _ -> false"#,
+        false,
+    );
+}
+
+#[test]
 fn prepared_response_preserves_duplicates_unicode_and_computed_length() {
     check(
         r#"let headers = Headers.fromList [("X", "café"), ("Content-Length", "2"), ("X", "世界")]
 match prepareScopedResponse false GET { status = 201, reason = "Created", headers = headers, body = stringBody "é😀" } with
-| Ok (CompleteResponse close chunks) -> not close && Bytes.toString (Bytes.concatMany chunks) = Some "HTTP/1.1 201 Created\r\nX: café\r\nX: 世界\r\nContent-Length: 6\r\n\r\né😀"
+| CompleteResponse close size chunks -> not close && size = Bytes.length (Bytes.concatMany chunks) && Bytes.toString (Bytes.concatMany chunks) = Some "HTTP/1.1 201 Created\r\nX: café\r\nX: 世界\r\nContent-Length: 6\r\n\r\né😀"
 | _ -> false"#,
         false,
     );
@@ -407,7 +448,7 @@ match prepareScopedResponse false GET { status = 201, reason = "Created", header
 fn prepared_response_validates_fields_before_framing_and_body() {
     check(
         r#"match prepareScopedResponse false GET { status = 200, reason = "OK", headers = Headers.fromList [("Content-Length", "bad"), ("X", "bad\nvalue")], body = Stream.failed "body forced" } with
-| Err error -> error = "invalid outgoing HTTP status line or header"
+| PreparationFailed error -> error = "invalid outgoing HTTP status line or header"
 | _ -> false"#,
         false,
     );
@@ -417,7 +458,7 @@ fn prepared_response_validates_fields_before_framing_and_body() {
 fn prepared_no_content_suppresses_invalid_framing_and_body() {
     check(
         r#"match prepareScopedResponse false GET { status = 204, reason = "No Content", headers = Headers.fromList [("Content-Length", "bad"), ("Transfer-Encoding", "unsupported")], body = Stream.failed "body forced" } with
-| Ok (CompleteResponse close chunks) -> not close && Bytes.toString (Bytes.concatMany chunks) = Some "HTTP/1.1 204 No Content\r\n\r\n"
+| CompleteResponse close size chunks -> not close && size = Bytes.length (Bytes.concatMany chunks) && Bytes.toString (Bytes.concatMany chunks) = Some "HTTP/1.1 204 No Content\r\n\r\n"
 | _ -> false"#,
         false,
     );
@@ -427,7 +468,7 @@ fn prepared_no_content_suppresses_invalid_framing_and_body() {
 fn prepared_chunked_body_stays_lazy_until_after_its_head_is_sent() {
     check(
         r#"match prepareScopedResponse false GET { status = 200, reason = "OK", headers = Headers.fromList [("Transfer-Encoding", "chunked")], body = Stream.failed "body forced" } with
-| Ok (StreamingResponse close head body) -> not close && Bytes.toString head = Some "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" && Stream.toList body = Err "body forced"
+| StreamingResponse close head body -> not close && Bytes.toString head = Some "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" && Stream.toList body = Err "body forced"
 | _ -> false"#,
         false,
     );
@@ -437,7 +478,7 @@ fn prepared_chunked_body_stays_lazy_until_after_its_head_is_sent() {
 fn prepared_buffered_body_fails_before_exposing_any_bytes() {
     check(
         r#"match prepareScopedResponse false GET { status = 200, reason = "OK", headers = Headers.empty, body = Stream.failed "body forced" } with
-| Err error -> error = "body forced"
+| PreparationFailed error -> error = "body forced"
 | _ -> false"#,
         false,
     );

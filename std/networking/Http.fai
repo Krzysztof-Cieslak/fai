@@ -2160,9 +2160,13 @@ let renderScopedHead start fields closeConn removeLength removeTransfer computed
       2) + (if removeTransfer then 0 else 4) + (if closeConn then 0 else 8)
   TextPairs.renderRows start ": " "\r\n" "\r\n" selected true rows
 
+// Retain the wire length for the batching decision. Body size has already
+// been checked. Adding the nonnegative head length can overflow only into
+// a negative Int, which the queue rejects before comparing its byte limit.
 type PreparedResponse 'e =
-  | CompleteResponse Bool (List Bytes)
+  | CompleteResponse Bool Int (List Bytes)
   | StreamingResponse Bool Bytes (Stream Bytes 'e)
+  | PreparationFailed String
 
 // A response with no fields or only a Content-Type cannot carry authored
 // framing or connection policy. Render its existing rows in wire order, with
@@ -2174,31 +2178,31 @@ let simpleFields fields =
   | [("Content-Type", _)] -> true
   | _ -> false
 
-prepareSimple : String -> List (String * String) -> Stream Bytes 'e -> Result (PreparedResponse 'e) String / 'e
+prepareSimple : String -> List (String * String) -> Stream Bytes 'e -> PreparedResponse 'e / 'e
 let prepareSimple start fields body =
   let valid =
     match fields with
     | [] -> true
     | (_, value) :: _ -> validHeaderValue (Bytes.fromString value) 0
   if not valid then
-    Err "invalid outgoing HTTP status line or header"
+    PreparationFailed "invalid outgoing HTTP status line or header"
   else
     match Stream.toList body with
-    | Err error -> Err error
+    | Err error -> PreparationFailed error
     | Ok chunks ->
       match bodySize chunks 0 with
-      | Err error -> Err error
+      | Err error -> PreparationFailed error
       | Ok size ->
         let suffix = "Content-Length: " ++ Int.toString size ++ "\r\n\r\n"
         let head = TextPairs.renderList start ": " "\r\n" suffix fields
-        Ok (CompleteResponse false (head :: chunks))
+        CompleteResponse false (Bytes.length head + size) (head :: chunks)
 
-prepareScopedResponse : Bool -> Method -> Response 'e -> Result (PreparedResponse 'e) String / 'e
+prepareScopedResponse : Bool -> Method -> Response 'e -> PreparedResponse 'e / 'e
 let prepareScopedResponse requestedClose method response =
   match response with
   | { body, headers, reason, status } ->
     match responseStart status reason with
-    | None -> Err "invalid outgoing HTTP status line or header"
+    | None -> PreparationFailed "invalid outgoing HTTP status line or header"
     | Some start ->
       let input = Headers.toList headers
       let hasBody = responseHasBody method status
@@ -2207,39 +2211,40 @@ let prepareScopedResponse requestedClose method response =
         prepareSimple start input body
       else
         match analyzeScopedFields input [] [] [] [] with
-        | Err error -> Err error
+        | Err error -> PreparationFailed error
         | Ok { connections, fields, lengths, transfers } ->
           if unsupported then
-            Err "HTTP protocol upgrades and CONNECT tunnels are not supported"
+            PreparationFailed "HTTP protocol upgrades and CONNECT tunnels are not supported"
           else
             let closeConn = requestedClose || hasConnectionCloseValues connections || status < 200
             let removeLength = not hasBody && (status = 204 || (status >= 100 && status < 200))
             let usedTransfers = if hasBody then transfers else []
             let usedLengths = if removeLength then [] else lengths
             match framingFrom usedTransfers usedLengths NoBody with
-            | Err error -> Err error
+            | Err error -> PreparationFailed error
             | Ok framing ->
               if not hasBody then
-                Ok (CompleteResponse closeConn [
-                  renderScopedHead start fields closeConn removeLength true None
-                ])
+                let head = renderScopedHead start fields closeConn removeLength true None
+                CompleteResponse closeConn (Bytes.length head) [head]
               else
                 match framing with
                 | Chunked ->
-                  Ok (StreamingResponse closeConn (renderScopedHead start fields closeConn false false None) body)
+                  StreamingResponse closeConn (renderScopedHead start fields closeConn false false None) body
                 | _ ->
                   match Stream.toList body with
-                  | Err error -> Err error
+                  | Err error -> PreparationFailed error
                   | Ok chunks ->
                     match bodySize chunks 0 with
-                    | Err error -> Err error
+                    | Err error -> PreparationFailed error
                     | Ok size ->
-                      Ok (CompleteResponse closeConn (renderScopedHead start fields closeConn true false (Some size) :: chunks))
+                      let head = renderScopedHead start fields closeConn true false (Some size)
+                      CompleteResponse closeConn (Bytes.length head + size) (head :: chunks)
 
 sendPrepared : ChunkSender -> Transport { Net, Tls } -> Bool -> PreparedResponse 'e -> Result Bool String / { Net, Tls | 'e }
 let sendPrepared sender transport gather response =
   match response with
-  | CompleteResponse close chunks ->
+  | PreparationFailed error -> Err error
+  | CompleteResponse close _ chunks ->
     // Direct bodyless responses use the transport's single head write.
     let sent = if gather then sender.send chunks else transport.send (Bytes.concatMany chunks)
     match sent with
@@ -2253,9 +2258,7 @@ let sendPrepared sender transport gather response =
 sendScopedResponse : ChunkSender -> Bool -> Method -> Transport { Net, Tls } -> Response 'e -> Result Bool String / { Net, Tls | 'e }
 let sendScopedResponse sender requestedClose method transport response =
   let gather = responseHasBody method response.status
-  match prepareScopedResponse requestedClose method response with
-  | Err error -> Err error
-  | Ok prepared -> sendPrepared sender transport gather prepared
+  sendPrepared sender transport gather (prepareScopedResponse requestedClose method response)
 
 sendResponse : Method -> Transport { Net, Tls } -> Response 'h -> Result Unit String / { Net, Tls | 'h }
 let sendResponse method t resp =
@@ -2616,26 +2619,24 @@ let serveBatchOne sender c queue transport request close handler =
   let result =
     match response with
     | Ready response ->
-      match prepareScopedResponse close request.method response with
-      | Err error -> Err error
-      | Ok prepared ->
-        match prepared with
-        | CompleteResponse false chunks ->
-          match bodySize chunks 0 with
-          | Ok size ->
-            if size <= 4096 then
-              match outputPut c queue (Bytes.concatMany chunks) with
-              | Ok _ -> Ok false
-              | Err error -> Err error
-            else
-              match outputFlush c queue with
-              | Err error -> Err error
-              | Ok _ -> sendPrepared sender transport true prepared
+      let prepared = prepareScopedResponse close request.method response
+      match prepared with
+      | PreparationFailed error -> Err error
+      | CompleteResponse false size chunks ->
+        if size < 0 then
+          Err "HTTP body is too large"
+        else if size <= 4096 then
+          match outputPut c queue (Bytes.concatMany chunks) with
+          | Ok _ -> Ok false
           | Err error -> Err error
-        | _ ->
+        else
           match outputFlush c queue with
           | Err error -> Err error
           | Ok _ -> sendPrepared sender transport true prepared
+      | _ ->
+        match outputFlush c queue with
+        | Err error -> Err error
+        | Ok _ -> sendPrepared sender transport true prepared
     | Produced _ _ ->
       match outputFlush c queue with
       | Err error -> Err error
