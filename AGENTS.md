@@ -2109,6 +2109,9 @@ preserving nonempty field order, errors and framing defaults.
 repeated/comma-joined lengths must agree. Transfer codings are parsed as tokens;
 unsupported or ambiguous framing returns `Err`. Chunked bodies validate data
 CRLFs and consume all trailers through the final empty line before pool reuse.
+The shared chunk decoder advances a byte offset across size lines, data and
+trailers. A returned data piece owns its bytes; the server loop can retain the
+offset for another request. A pooled client receives just the unread surplus.
 Framing lines/trailers are bounded, large chunks are streamed in bounded pieces,
 and buffered surplus travels with the pooled connection.
 Buffered Content-Length request bodies use reads of at most 15 KiB, further

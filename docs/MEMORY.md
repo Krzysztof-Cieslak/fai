@@ -5460,8 +5460,12 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     buffer between requests. Complete heads and buffered fixed-length bodies
     advance this offset without copying the next request. An incomplete head
     compacts its unread portion before appending; limits and delimiter overlap
-    use that portion's length. Chunked decoding and client response parsing
-    receive contiguous surplus. Only independent headers and body chunks reach
+    use that portion's length. The shared chunk decoder carries the same cursor
+    across size lines, data, terminators and trailers. A fragmented line
+    resumes at the last possible CRLF start after compaction. Hex digit spans
+    parse in place with checked arithmetic. Other size lines retain UTF-8 and
+    extension validation before numeric errors. Only the unread suffix passes
+    to a pooled client on completion. Independent headers and body chunks reach
     the handler. Exhausting a buffer resets the offset and releases the input.
     The validated request line uses bounded ASCII delimiter searches. Known
     methods and protocol versions are recognized in place. Origin-form targets

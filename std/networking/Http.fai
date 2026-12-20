@@ -589,7 +589,9 @@ let parseHeaderLine line =
 
 isTokenByte : Int -> Bool
 let isTokenByte c =
-  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 33 || (c >= 35 && c <= 39) || c = 42 || c = 43 || c = 45 || c = 46 || (c >= 94 && c <= 96) || c = 124 || c = 126
+  // One bit per ASCII code for HTTP tchar. Shift counts are modulo 64.
+  let word = if c < 64 then 0x03ff6cfa00000000 else 0x57ffffffc7fffffe
+  c >= 0 && c < 128 && Int.and word (Int.shiftLeft 1 c) <> 0
 
 validTokenFrom : Bytes -> Int -> Bool
 let validTokenFrom bytes i = tokenBytesValid bytes i (Bytes.length bytes)
@@ -661,9 +663,9 @@ let digitValue c =
     c - 48
   else if c >= 65 && c <= 70 then c - 55 else if c >= 97 && c <= 102 then c - 87 else 0 - 1
 
-numberFrom : Int -> String -> Bytes -> Int -> Int -> Result Int String
-let numberFrom base what bytes i acc =
-  if i >= Bytes.length bytes then
+numberFrom : Int -> String -> Bytes -> Int -> Int -> Int -> Result Int String
+let numberFrom base what bytes i end acc =
+  if i >= end then
     Ok acc
   else
     let digit = digitValue (Bytes.unsafeGet i bytes)
@@ -672,11 +674,15 @@ let numberFrom base what bytes i acc =
     else if acc > (9223372036854775807 - digit) / base then
       Err (what ++ " is too large")
     else
-      numberFrom base what bytes (i + 1) (acc * base + digit)
+      numberFrom base what bytes (i + 1) end (acc * base + digit)
 
 parseNumber : Int -> String -> String -> Result Int String
 let parseNumber base what text =
-  if text = "" then Err ("empty " ++ what) else numberFrom base what (Bytes.fromString text) 0 0
+  if text = "" then
+    Err ("empty " ++ what)
+  else
+    let bytes = Bytes.fromString text
+    numberFrom base what bytes 0 (Bytes.length bytes) 0
 
 contentLength : List String -> Option Int -> Result (Option Int) String
 let contentLength values expected =
@@ -708,17 +714,30 @@ let framingFrom transfers lengths fallback =
   if not (List.isEmpty transfers) then
     if not (List.isEmpty lengths) then
       Err "Transfer-Encoding and Content-Length cannot be combined"
-    else if List.map String.toLower (headerParts transfers) = ["chunked"] then
-      Ok Chunked
     else
-      Err "unsupported or ambiguous Transfer-Encoding"
-  else if List.isEmpty lengths then
-    Ok fallback
+      match transfers with
+      | ["chunked"] -> Ok Chunked
+      | _ ->
+        match List.map String.toLower (headerParts transfers) with
+        | ["chunked"] -> Ok Chunked
+        | _ -> Err "unsupported or ambiguous Transfer-Encoding"
   else
-    match contentLength (headerParts lengths) None with
-    | Err e -> Err e
-    | Ok None -> Ok fallback
-    | Ok (Some length) -> Ok (SizedBody length)
+    match lengths with
+    | [] -> Ok fallback
+    | [value] ->
+      // A bare decimal needs no splitting or trimming. On a miss, preserve
+      // comma-separated lengths, optional whitespace and diagnostic order.
+      match parseNumber 10 "Content-Length" value with
+      | Ok length -> Ok (SizedBody length)
+      | Err _ -> lengthFraming lengths fallback
+    | _ -> lengthFraming lengths fallback
+
+lengthFraming : List String -> BodyFraming -> Result BodyFraming String
+let lengthFraming lengths fallback =
+  match contentLength (headerParts lengths) None with
+  | Err e -> Err e
+  | Ok None -> Ok fallback
+  | Ok (Some length) -> Ok (SizedBody length)
 example: framingOf (Headers.fromList [("Content-Length", "5, 005")]) NoBody = Ok (SizedBody 5)
 example: framingOf (Headers.fromList [
   ("Content-Length", "-1")
@@ -746,46 +765,37 @@ let findCrlfChecked b i n =
   else
     findCrlfChecked b (i + 1) n
 
-// Read a CRLF-terminated line, returning it (without the CRLF) and the rest of the
-// buffer, pulling from the transport as needed.
-readLine : Transport 'e -> Bytes -> Result (Bytes * Bytes) String / 'e
-let readLine t buf = readLineFrom t buf 0
-
-readLineFrom : Transport 'e -> Bytes -> Int -> Result (Bytes * Bytes) String / 'e
-let readLineFrom t buf searchStart =
-  match findCrlf buf searchStart (Bytes.length buf) with
-  | Some idx ->
-    if idx > 8192 then
-      Err "framing line too large"
-    else
-      Ok (Bytes.slice 0 idx buf, Bytes.slice (idx + 2) (Bytes.length buf) buf)
+// Return the buffer and the range before CRLF. Offsets refer to the returned
+// buffer because a fragmented line may have moved to the front on refill.
+readLineFrom : Transport 'e -> Bytes -> Int -> Int -> Result (Bytes * Int * Int) String / 'e
+let readLineFrom t buf start searchStart =
+  let length = Bytes.length buf
+  match findCrlf buf searchStart length with
+  | Some idx -> if idx - start > 8192 then Err "framing line too large" else Ok (buf, start, idx)
   | None ->
-    if Bytes.length buf > 8193 then
+    let previous = length - start
+    if previous > 8193 then
       Err "framing line too large"
     else
-      match t.recv (8194 - Bytes.length buf) with
+      match t.recv (8194 - previous) with
       | Err e -> Err e
       | Ok got ->
         if Bytes.length got = 0 then
           Err "connection closed mid-line"
         else
-          let previous = Bytes.length buf
           let resumeAt = if previous > 0 then previous - 1 else 0
-          readLineFrom t (Bytes.concat buf got) resumeAt
+          readLineFrom t (Bytes.concat (unread buf start) got) 0 resumeAt
 
-// Read exactly `n` bytes, returning them and the rest of the buffer.
-readExact : Transport 'e -> Bytes -> Int -> Result (Bytes * Bytes) String / 'e
-let readExact t buf n =
-  if Bytes.length buf >= n then
-    Ok (Bytes.slice 0 n buf, Bytes.slice n (Bytes.length buf) buf)
+// A nonempty run of hex digits is already valid UTF-8. Other lines, including
+// extensions and overflow, keep the full validation and error precedence.
+chunkSizeAt : Bytes -> Int -> Int -> Result Int String
+let chunkSizeAt buf start end =
+  if start = end then
+    Err "empty chunk size"
   else
-    match t.recv 16384 with
-    | Err e -> Err e
-    | Ok got ->
-      if Bytes.length got = 0 then
-        Err "connection closed mid-body"
-      else
-        readExact t (Bytes.concat buf got) n
+    match numberFrom 16 "chunk size" buf start end 0 with
+    | Ok size -> Ok size
+    | Err _ -> parseChunkSize (Bytes.slice start end buf)
 
 // Chunk sizes contain only hex digits; extension bytes remain uninterpreted.
 parseChunkSize : Bytes -> Result Int String
@@ -860,18 +870,25 @@ type ChunkPhase =
   | ChunkData Int
   | ChunkTerminator
 
-readTrailers : Transport 'e -> Bytes -> Int -> Result Bytes String / 'e
-let readTrailers t buf used =
-  match readLine t buf with
+type ChunkRead =
+  | ChunkEnd Bytes Int
+  | ChunkPart Bytes Bytes Int ChunkPhase
+
+readTrailers : Transport 'e -> Bytes -> Int -> Int -> Result ChunkRead String / 'e
+let readTrailers t buf start used =
+  match readLineFrom t buf start start with
   | Err e -> Err e
-  | Ok (line, rest) ->
-    let total = used + Bytes.length line + 2
+  | Ok (input, first, end) ->
+    let total = used + (end - first) + 2
     if total > 65536 then
       Err "trailer block too large"
-    else if Bytes.length line = 0 then
-      Ok rest
+    else if first = end then
+      if end + 2 = Bytes.length input then
+        Ok (ChunkEnd Bytes.empty 0)
+      else
+        Ok (ChunkEnd input (end + 2))
     else
-      match Bytes.toString line with
+      match Bytes.toString (Bytes.slice first end input) with
       | None -> Err "trailers are not valid UTF-8"
       | Some text ->
         match parseHeaderLine text with
@@ -881,61 +898,67 @@ let readTrailers t buf used =
           if lower = "content-length" || lower = "transfer-encoding" then
             Err "framing header is not allowed in trailers"
           else
-            readTrailers t rest total
+            readTrailers t input (end + 2) total
 
 chunkedWith : (Bytes -> Stream Bytes 'e / 'e) -> Transport 'e -> Bytes -> Stream Bytes 'e
-let chunkedWith finish t buf = chunkedPhase finish t buf ChunkSize
+let chunkedWith finish t buf = chunkedPhase finish t buf 0 ChunkSize
 
-chunkedPhase : (Bytes -> Stream Bytes 'e / 'e) -> Transport 'e -> Bytes -> ChunkPhase -> Stream Bytes 'e
-let chunkedPhase finish t buf phase = Stream.defer (fun u -> chunkedStep finish t buf phase)
+chunkedPhase : (Bytes -> Stream Bytes 'e / 'e) -> Transport 'e -> Bytes -> Int -> ChunkPhase -> Stream Bytes 'e
+let chunkedPhase finish t buf start phase =
+  Stream.defer (fun u -> chunkedStep finish t buf start phase)
 
-type ChunkRead =
-  | ChunkEnd Bytes
-  | ChunkPart Bytes Bytes ChunkPhase
-
-chunkedStep : (Bytes -> Stream Bytes 'e / 'e) -> Transport 'e -> Bytes -> ChunkPhase -> Stream Bytes 'e / 'e
-let chunkedStep finish t buf phase =
-  match readChunk t buf phase with
+chunkedStep : (Bytes -> Stream Bytes 'e / 'e) -> Transport 'e -> Bytes -> Int -> ChunkPhase -> Stream Bytes 'e / 'e
+let chunkedStep finish t buf start phase =
+  match readChunk t buf start phase with
   | Err e -> Stream.failed e
-  | Ok (ChunkEnd rest) -> finish rest
-  | Ok (ChunkPart data rest next) -> Stream.cons data (chunkedPhase finish t rest next)
+  | Ok (ChunkEnd rest offset) -> finish (unread rest offset)
+  | Ok (ChunkPart data rest offset next) ->
+    Stream.cons data (chunkedPhase finish t rest offset next)
 
 // Both lazy response bodies and fully read requests retain the bytes following
 // the trailer terminator. A connection owner decides whether to reuse them.
-readChunk : Transport 'e -> Bytes -> ChunkPhase -> Result ChunkRead String / 'e
-let readChunk t buf phase =
+readChunk : Transport 'e -> Bytes -> Int -> ChunkPhase -> Result ChunkRead String / 'e
+let readChunk t buf start phase =
   match phase with
   | ChunkSize ->
-    match readLine t buf with
+    match readLineFrom t buf start start with
     | Err e -> Err e
-    | Ok (line, afterSize) ->
-      match parseChunkSize line with
+    | Ok (input, first, end) ->
+      match chunkSizeAt input first end with
       | Err e -> Err e
       | Ok size ->
         if size = 0 then
-          Result.map ChunkEnd (readTrailers t afterSize 0)
+          readTrailers t input (end + 2) 0
         else
-          readChunk t afterSize (ChunkData size)
+          readChunk t input (end + 2) (ChunkData size)
   | ChunkData remaining ->
-    if Bytes.length buf = 0 then
+    let available = Bytes.length buf - start
+    if available = 0 then
       match t.recv (minInt remaining 16384) with
       | Err e -> Err e
       | Ok got ->
-        if Bytes.length got = 0 then Err "connection closed mid-chunk" else readChunk t got phase
+        if Bytes.isEmpty got then Err "connection closed mid-chunk" else readChunk t got 0 phase
     else
-      let count = minInt remaining (minInt 16384 (Bytes.length buf))
-      let data = Bytes.slice 0 count buf
-      let rest = Bytes.slice count (Bytes.length buf) buf
+      let count = minInt remaining (minInt 16384 available)
       let next = if count = remaining then ChunkTerminator else ChunkData (remaining - count)
-      Ok (ChunkPart data rest next)
-  | ChunkTerminator ->
-    match readExact t buf 2 with
-    | Err e -> Err e
-    | Ok (ending, rest) ->
-      if ending = Bytes.fromString "\r\n" then
-        readChunk t rest ChunkSize
+      let data = Bytes.slice start (start + count) buf
+      if count = available then
+        Ok (ChunkPart data Bytes.empty 0 next)
       else
-        Err "invalid chunk data terminator"
+        Ok (ChunkPart data buf (start + count) next)
+  | ChunkTerminator ->
+    if Bytes.length buf - start < 2 then
+      match t.recv 16384 with
+      | Err e -> Err e
+      | Ok got ->
+        if Bytes.isEmpty got then
+          Err "connection closed mid-body"
+        else
+          readChunk t (Bytes.concat (unread buf start) got) 0 ChunkTerminator
+    else if Bytes.unsafeGet start buf = 13 && Bytes.unsafeGet (start + 1) buf = 10 then
+      readChunk t buf (start + 2) ChunkSize
+    else
+      Err "invalid chunk data terminator"
 
 // A one-shot body's surplus bytes are discarded when its transport closes.
 chunkedBody : Transport 'e -> Bytes -> Stream Bytes 'e
@@ -1795,9 +1818,9 @@ let fieldRangeKind bytes start finish =
     1
   else if size = 10 && initial = 99 && fieldBytesEqual bytes start (Bytes.fromString "connection") size 0 then
     2
-  else if size = 14 && initial = 99 && fieldBytesEqual bytes start (Bytes.fromString "content-length") size 0 then
+  else if size = 14 && initial = 99 && (Prim.bytesFindUtf8 bytes "Content-Length" start finish = start || fieldBytesEqual bytes start (Bytes.fromString "content-length") size 0) then
     3
-  else if size = 17 && initial = 116 && fieldBytesEqual bytes start (Bytes.fromString "transfer-encoding") size 0 then
+  else if size = 17 && initial = 116 && (Prim.bytesFindUtf8 bytes "Transfer-Encoding" start finish = start || fieldBytesEqual bytes start (Bytes.fromString "transfer-encoding") size 0) then
     4
   else
     0
@@ -1808,7 +1831,8 @@ let rememberField bytes start finish valueStart valueEnd metadata =
   if kind = 0 then
     metadata
   else
-    let value = Option.withDefault "" (Bytes.toString (Bytes.slice valueStart valueEnd bytes))
+    // Whole-head UTF-8 validation and ASCII trimming establish both boundaries.
+    let value = Prim.bytesToString (Bytes.slice valueStart valueEnd bytes)
     if kind = 1 then
       { metadata with expectations = value :: metadata.expectations }
     else if kind = 2 then
@@ -1932,12 +1956,12 @@ let readRequestSized t buf remaining chunks =
     let count = minInt remaining (Bytes.length buf)
     readRequestSized t (Bytes.slice count (Bytes.length buf) buf) (remaining - count) (Bytes.slice 0 count buf :: chunks)
 
-readRequestChunked : Transport 'e -> Bytes -> ChunkPhase -> List Bytes -> Result (List Bytes * Bytes) String / 'e
-let readRequestChunked t buf phase chunks =
-  match readChunk t buf phase with
+readRequestChunked : Transport 'e -> Bytes -> Int -> ChunkPhase -> List Bytes -> Result (List Bytes * Bytes * Int) String / 'e
+let readRequestChunked t buf start phase chunks =
+  match readChunk t buf start phase with
   | Err e -> Err e
-  | Ok (ChunkEnd rest) -> Ok (List.reverse chunks, rest)
-  | Ok (ChunkPart data rest next) -> readRequestChunked t rest next (data :: chunks)
+  | Ok (ChunkEnd rest offset) -> Ok (List.reverse chunks, rest, offset)
+  | Ok (ChunkPart data rest offset next) -> readRequestChunked t rest offset next (data :: chunks)
 
 // Advance within the same input when a complete fixed-size body is buffered.
 // Check the remaining length before adding a possibly full-width Content-Length.
@@ -1947,16 +1971,16 @@ let readRequestBody t buf start framing =
   | NoBody -> Ok ([], buf, start)
   | SizedBody 0 -> Ok ([], buf, start)
   | SizedBody n ->
-    if n < Bytes.length buf - start then
+    let available = Bytes.length buf - start
+    if n = available then
+      Ok ([unread buf start], Bytes.empty, 0)
+    else if n < available then
       Ok ([Bytes.slice start (start + n) buf], buf, start + n)
     else
       match readRequestSized t (unread buf start) n [] with
       | Err error -> Err error
       | Ok (chunks, rest) -> Ok (chunks, rest, 0)
-  | Chunked ->
-    match readRequestChunked t (unread buf start) ChunkSize [] with
-    | Err error -> Err error
-    | Ok (chunks, rest) -> Ok (chunks, rest, 0)
+  | Chunked -> readRequestChunked t buf start ChunkSize []
   | UntilEof -> Err "request body requires explicit framing"
 
 // None is a clean EOF between requests. A partial head or body remains an error.

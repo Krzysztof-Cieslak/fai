@@ -1062,6 +1062,39 @@ let main _ =
 }
 
 #[test]
+fn buffered_chunk_decoding_never_copies_each_unread_suffix() {
+    use fai_runtime as rt;
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = compile_http_probe(
+        r#"
+public collectChunks : String -> Bytes
+let collectChunks input =
+  let t = { Transport with close _ = (), recv _ = Err "unexpected read", send _ = Ok () }
+  match readRequestChunked t (Bytes.fromString input) 0 ChunkSize [] with
+  | Ok (chunks, _, _) -> Bytes.concatMany chunks
+  | _ -> Bytes.empty
+public main : Runtime -> Unit
+let main _ = ()
+"#,
+    );
+    let function = program.function(fai_syntax::Symbol::intern("collectChunks")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    let measure = |n| {
+        let wire = rt::make_str(&("1\r\nx\r\n".repeat(n) + "0\r\n\r\n"));
+        rt::reset_allocations();
+        let result = rt::apply(function, &[wire]);
+        let allocated = rt::allocated_bytes();
+        let expected = rt::fai_bytes_from_string(rt::make_str(&"x".repeat(n)));
+        assert_eq!(rt::fai_equal(result, expected), 3);
+        assert_eq!((rt::live_count(), rt::live_bytes()), before);
+        allocated
+    };
+    let short = measure(16);
+    let long = measure(1024);
+    assert!(long <= 65 * short, "copied chunk suffixes: {short} → {long}");
+}
+
+#[test]
 fn buffered_request_decoding_allocates_linearly_in_the_number_of_heads() {
     use fai_runtime as rt;
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

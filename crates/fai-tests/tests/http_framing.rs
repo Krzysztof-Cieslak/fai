@@ -149,8 +149,73 @@ readHeaderProgress (testTransport env input) Bytes.empty = Ok (Bytes.fromString 
 fn framing_line_search_preserves_split_crlf() {
     check(
         r#"let input = testChannel env [Bytes.fromString "a", Bytes.fromString "b", Bytes.fromString "\r", Bytes.fromString "\nrest"]
-readLine (testTransport env input) Bytes.empty = Ok (Bytes.fromString "ab", Bytes.fromString "rest")"#,
+readLineFrom (testTransport env input) Bytes.empty 0 0 = Ok (Bytes.fromString "ab\r\nrest", 0, 2)"#,
         true,
+    );
+}
+
+#[test]
+fn chunk_line_compaction_preserves_trailing_bytes_and_rebases_the_cursor() {
+    check(
+        r#"let input = testChannel env [Bytes.fromString "\nwire"]
+readLineFrom (testStrictTransport env input) (Bytes.fromString "skippedab\r") 7 7 = Ok (Bytes.fromString "ab\r\nwire", 0, 2)"#,
+        true,
+    );
+}
+
+#[test]
+fn framing_line_limit_is_relative_to_the_chunk_cursor() {
+    check(
+        r#"let t = { Transport with close _ = (), recv _ = Err "unexpected read", send _ = Ok () }
+let buf = Bytes.fromString (String.padStart 8198 "a" "\r\n")
+readLineFrom t buf 4 4 = Ok (buf, 4, 8196) && readLineFrom t buf 3 3 = Err "framing line too large""#,
+        false,
+    );
+}
+
+#[test]
+fn chunk_size_overflow_does_not_hide_invalid_utf8() {
+    check(
+        r#"let input = Bytes.concat (Bytes.fromString "skip8000000000000000") (Bytes.fromList [255])
+chunkSizeAt input 4 (Bytes.length input) = Err "invalid chunk-size line""#,
+        false,
+    );
+}
+
+#[test]
+fn chunk_size_extension_failure_precedes_overflow() {
+    check(
+        r#"let input = Bytes.fromString "skip8000000000000000;bad\u{0}"
+chunkSizeAt input 4 (Bytes.length input) = Err "invalid chunk extension""#,
+        false,
+    );
+}
+
+#[test]
+fn chunked_request_keeps_original_input_and_cursor_behind_trailers() {
+    check(
+        r#"let t = { Transport with close _ = (), recv _ = Err "unexpected read", send _ = Ok () }
+let prefix = "skipPOST /one HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n2;test\r\nbc\r\n0\r\nX: café\r\n\r\n"
+let wire = Bytes.fromString (prefix ++ "GET /two HTTP/1.1\r\n\r\n")
+match parseRequestAfter t wire 4 with
+| Ok (Some (first, false, rest, next)) ->
+  match parseRequestAfter t rest next with
+  | Ok (Some (second, false, tail, 0)) -> rest = wire && next = Bytes.length (Bytes.fromString prefix) && bodyText first.body = Ok "abc" && Url.path second.url = "/two" && Bytes.isEmpty tail
+  | _ -> false
+| _ -> false"#,
+        false,
+    );
+}
+
+#[test]
+fn a_lazy_chunk_pull_does_not_validate_the_next_terminator_early() {
+    check(
+        r#"let t = { Transport with close _ = (), recv _ = Err "unexpected read", send _ = Ok () }
+let wire = Bytes.fromString "2\r\nabXY0\r\n\r\n"
+match Stream.uncons (chunkedBody t wire) with
+| Ok (Some (first, rest)) -> first = Bytes.fromString "ab" && Stream.toList rest = Err "invalid chunk data terminator"
+| _ -> false"#,
+        false,
     );
 }
 
@@ -461,6 +526,16 @@ mod proptests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(8))]
+
+        #[test]
+        fn chunk_size_span_matches_complete_line_parser(
+            raw in prop::collection::vec(any::<u8>(),0..64),
+        ) {
+            let bytes = raw.iter().map(u8::to_string).collect::<Vec<_>>().join(", ");
+            check(&format!(
+                "let line = Bytes.fromList [{bytes}]\nlet buf = Bytes.concatMany [Bytes.fromString \"prefix\", line, Bytes.fromString \"\\r\\nrest\"]\nchunkSizeAt buf 6 (6 + Bytes.length line) = parseChunkSize line"
+            ), false);
+        }
 
         #[test]
         fn request_targets_match_general_url_parsing(target in "[a-zA-Z0-9/?:#% β😀]{0,80}") {
