@@ -11,6 +11,7 @@ public type Reason = | Invalid Int
 public type Problem = { reason : Reason }
 public type Real = { x : Float }
 
+public wide : Int -> Wide
 let wide x =
   { a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8,
     i = 9, j = 10, k = 11, l = 12, m = 13, n = 14, o = 15, p = x }
@@ -26,6 +27,15 @@ let parse n = if n < 0 then Err { reason = Invalid n } else Ok (wide n)
 
 public real : Int -> Result Real Small
 let real n = if n = 0 then Err { code = n } else Ok { x = Float.fromBits n }
+
+public floatSlot : Int -> Real
+let floatSlot n = { x = Float.fromBits n }
+
+public keep : Result Wide Small -> Bool
+let keep result = result <> Err { code = 0 }
+
+public keepReal : Result Real Small -> Bool
+let keepReal result = result <> Err { code = 0 }
 "#;
 
 const READERS: &str = r#"module Main
@@ -65,13 +75,29 @@ let bits n =
   | Err e -> e.code
   | Ok r -> Float.toBits r.x
 
+public constructed : Int -> Int
+let constructed n =
+  let result = Ok (Producer.wide n)
+  match result with
+  | Err e -> e.code
+  | Ok r -> if Producer.keep result then r.p else -1
+
+public constructedBits : Int -> Int
+let constructedBits n =
+  let result = Ok (Producer.floatSlot n)
+  let retained = Producer.keepReal result
+  match result with
+  | Err e -> e.code
+  | Ok r -> if retained then Float.toBits r.x else -1
+
 public main : Runtime -> Unit / { Console }
 let main rt =
   let wide = records 42 = 42 && reversed 73 = 73 && merged 41 = 42
   let compact = records (-7) = -7 && reversed (-9) = -9 && merged (-1) = -1
   let shared = parse 0x7fffffffffffffff = 0x7fffffffffffffff && parse (-8) = -8
   let scalar = bits 0xfff8000000000082 = 0xfff8000000000082 && bits 0 = 0
-  rt.console.writeLine (if wide && compact && shared && scalar then "ok" else "wrong")
+  let local = constructed 68 = 68 && constructedBits 42 = 42
+  rt.console.writeLine (if wide && compact && shared && scalar && local then "ok" else "wrong")
 "#;
 
 #[track_caller]
@@ -110,6 +136,16 @@ fn a_retained_result_keeps_its_wide_record_and_full_width_field_alive() {
 #[test]
 fn a_uniform_error_field_does_not_hide_a_raw_success_slot() {
     check_layout("bits", i64::MIN, i64::MIN);
+}
+
+#[test]
+fn a_typed_source_keeps_its_extended_header_through_a_local_constructor() {
+    check_layout("constructed", 42, 42);
+}
+
+#[test]
+fn a_local_constructor_preserves_the_typed_sources_raw_float_slot() {
+    check_layout("constructedBits", 42, 42);
 }
 
 #[test]

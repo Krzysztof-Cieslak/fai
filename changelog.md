@@ -12,7 +12,8 @@
 
 ### Changed
 - Fix incorrect field reads and crashes when the two arms of a `Result`
-  use different record header sizes or store `Float` fields differently.
+  use different record header sizes or store `Float` fields differently,
+  including locally constructed values retained across a call.
 - Return `Result` values containing concrete unions without a wrapper when
   every variant is free of observable cleanup. Preserve the ordinary layout
   for opaque representations and resource-bearing variants.
