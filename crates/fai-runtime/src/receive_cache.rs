@@ -74,8 +74,8 @@ thread_local! {
     } };
 }
 
-/// Obtain private storage before a read. The caller resets length and initializes
-/// the entire payload before lending it to the socket, including after reuse.
+/// Obtain private storage before a read. The caller resets the length and
+/// exposes only the initialized payload prefix, including after reuse.
 #[inline(never)]
 pub(super) fn allocate() -> *mut u8 {
     let Ok(Some(p)) = CACHE.try_with(Cache::take) else {

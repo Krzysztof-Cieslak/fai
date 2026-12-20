@@ -440,7 +440,7 @@ fn wait_locked(dir: &Mutex<Readiness>, mut r: MutexGuard<'_, Readiness>) {
 // itself and parking on the reactor when it would block — so I/O runs in parallel
 // across workers and only readiness wakeups cross to the reactor thread.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::mem::ManuallyDrop;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, ToSocketAddrs};
 
@@ -931,8 +931,9 @@ fn recv_value(
         recv_stack::<4096>(sock, src, capacity)
     } else {
         let mut buffer = ReceiveBuffer::new(capacity);
-        let count = recv_into(sock, src, buffer.bytes_mut())?;
-        Ok(buffer.finish(count))
+        let count = recv_into(sock, src, buffer.storage())?.len();
+        // SAFETY: the socket initialized exactly this prefix of the private buffer.
+        Ok(unsafe { buffer.finish(count) })
     }
 }
 
@@ -945,17 +946,14 @@ fn recv_stack<const N: usize>(
     capacity: usize,
 ) -> Result<Value, String> {
     debug_assert!(capacity <= N);
-    let mut buffer = [0u8; N];
-    let count = recv_into(sock, src, &mut buffer[..capacity])?;
-    Ok(crate::make_bytes(&buffer[..count]))
+    let mut buffer = [MaybeUninit::uninit(); N];
+    Ok(crate::make_bytes(recv_into(sock, src, &mut buffer[..capacity])?))
 }
 
 #[cfg(test)]
 fn recv_loop(sock: &Mutex<TcpStream>, src: &Arc<IoSource>, cap: usize) -> Result<Vec<u8>, String> {
-    let mut buffer = vec![0u8; cap];
-    let count = recv_into(sock, src, &mut buffer)?;
-    buffer.truncate(count);
-    Ok(buffer)
+    let mut buffer = vec![MaybeUninit::uninit(); cap];
+    Ok(recv_into(sock, src, &mut buffer)?.to_vec())
 }
 
 struct ReceiveBuffer {
@@ -972,32 +970,39 @@ impl ReceiveBuffer {
         } else {
             crate::alloc_obj(size, &crate::FAI_BYTES_DESC)
         };
-        // SAFETY: the private allocation holds capacity bytes. Read's initialized
-        // buffer contract is satisfied before passing its payload to the socket.
-        unsafe {
-            crate::write_u64(pointer, crate::STRING_LEN_OFFSET, 0);
-            std::ptr::write_bytes(pointer.add(crate::STRING_BYTES_OFFSET), 0, capacity);
-        }
+        // SAFETY: the allocation has a length slot. No payload bytes are
+        // visible until a successful receive, including after cache reuse.
+        unsafe { crate::write_u64(pointer, crate::STRING_LEN_OFFSET, 0) };
         Self { value: crate::from_obj(pointer), capacity }
     }
 
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: this guard is the only owner of its initialized private buffer.
+    fn storage(&mut self) -> &mut [MaybeUninit<u8>] {
+        // SAFETY: this guard owns the entire writable allocation exclusively.
         unsafe {
             std::slice::from_raw_parts_mut(
-                crate::as_obj(self.value).add(crate::STRING_BYTES_OFFSET),
+                crate::as_obj(self.value).add(crate::STRING_BYTES_OFFSET).cast(),
                 self.capacity,
             )
         }
     }
 
-    fn finish(mut self, length: usize) -> Value {
+    #[cfg(test)]
+    fn filled(mut self, length: usize, byte: u8) -> Value {
+        self.storage()[..length].fill(MaybeUninit::new(byte));
+        // SAFETY: the entire requested prefix was just initialized.
+        unsafe { self.finish(length) }
+    }
+
+    /// # Safety
+    /// The first `length` bytes of the allocation must have been initialized.
+    unsafe fn finish(mut self, length: usize) -> Value {
         debug_assert!(length <= self.capacity);
         if length < self.capacity / 4 {
             // A tiny read must not pin a mostly unused large allocation.
-            return crate::make_bytes(&self.bytes_mut()[..length]);
+            // SAFETY: the caller guarantees this prefix was initialized.
+            return crate::make_bytes(unsafe { self.storage()[..length].assume_init_ref() });
         }
-        // SAFETY: recv_into initialized this prefix; only that prefix is exposed.
+        // SAFETY: the caller initialized this prefix; only that prefix is exposed.
         unsafe {
             crate::write_u64(crate::as_obj(self.value), crate::STRING_LEN_OFFSET, length as u64)
         };
@@ -1011,18 +1016,44 @@ impl Drop for ReceiveBuffer {
     }
 }
 
-fn recv_into(
+/// Borrow only the prefix filled by a successful receive. Failed probes and
+/// suspensions never lend uninitialized memory to a Rust `Read` implementation.
+fn recv_into<'a>(
     sock: &Mutex<TcpStream>,
     src: &Arc<IoSource>,
-    buffer: &mut [u8],
-) -> Result<usize, String> {
+    buffer: &'a mut [MaybeUninit<u8>],
+) -> Result<&'a [u8], String> {
+    #[cfg(unix)]
+    let mut receive = || {
+        use std::os::fd::AsRawFd;
+        let socket = sock.lock().expect("connection lock");
+        socket.try_io(|| {
+            // SAFETY: recv only writes to the supplied storage, which stays
+            // live for this syscall. With flags zero on a TCP stream the
+            // returned byte count is the initialized prefix, including EOF.
+            let n = unsafe {
+                libc::recv(socket.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0)
+            };
+            if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+        })
+    };
+    #[cfg(not(unix))]
+    let mut receive = {
+        use std::io::Read;
+        buffer.fill(MaybeUninit::new(0));
+        // SAFETY: the complete requested window is initialized for Read.
+        let initialized = unsafe { buffer.assume_init_mut() };
+        move || sock.lock().expect("connection lock").read(initialized)
+    };
     loop {
         if scheduler::is_cancelled() {
             return Err(scheduler::CANCELLED_MESSAGE.to_owned());
         }
-        let res = try_io(&src.read, || sock.lock().expect("connection lock").read(buffer));
+        let res = try_io(&src.read, &mut receive);
         match res {
-            Ok(n) => return Ok(n),
+            // SAFETY: a successful probe initialized at least the first n
+            // bytes. The remainder stays private, even on a short read.
+            Ok(n) => return Ok(unsafe { buffer[..n].assume_init_ref() }),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e.to_string()),
@@ -1471,10 +1502,9 @@ mod tests {
         let _guard = crate::tests::lock();
         let base = (crate::live_count(), crate::live_bytes());
         crate::reset_allocations();
-        let mut buffer = ReceiveBuffer::new(65536);
+        let buffer = ReceiveBuffer::new(65536);
         let original = buffer.value;
-        buffer.bytes_mut().fill(255);
-        let result = buffer.finish(65536);
+        let result = buffer.filled(65536, 255);
         assert_eq!(result, original);
         assert_eq!(crate::allocations(), 1);
         // SAFETY: the finished buffer owns its initialized visible payload.
@@ -1487,9 +1517,7 @@ mod tests {
     fn short_receive_does_not_retain_large_storage() {
         let _guard = crate::tests::lock();
         let base = (crate::live_count(), crate::live_bytes());
-        let mut buffer = ReceiveBuffer::new(65536);
-        buffer.bytes_mut()[0] = 42;
-        let result = buffer.finish(1);
+        let result = ReceiveBuffer::new(65536).filled(1, 42);
         assert!(crate::live_bytes() - base.1 < 128);
         // SAFETY: finish published exactly one initialized byte.
         assert_eq!(unsafe { crate::bytes_bytes(result) }, [42]);
@@ -2224,6 +2252,48 @@ mod tests {
     #[test]
     fn receive_above_stack_limit_returns_independent_bytes() {
         receive_snapshot(4097);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_short_tcp_read_leaves_spare_storage_untouched() {
+        let (mut stream, mut peer) = connected_pair();
+        let source = register(&mut stream).unwrap();
+        block_on(Box::new(move || {
+            let socket = Mutex::new(stream);
+            let mut storage = [MaybeUninit::new(0xa5); 256];
+            peer.write_all(&[0xf0]).unwrap();
+            assert_eq!(recv_into(&socket, &source, &mut storage).unwrap(), [0xf0]);
+            // SAFETY: every slot initially contained the sentinel byte.
+            assert_eq!(unsafe { storage[1..].assume_init_ref() }, [0xa5; 255]);
+            deregister(&source, &mut *socket.lock().unwrap());
+            imm(0)
+        }));
+    }
+
+    #[test]
+    fn eof_after_a_large_receive_exposes_no_previous_bytes() {
+        let _guard = crate::tests::lock();
+        let before = (crate::live_count(), crate::live_bytes());
+        let (mut stream, mut peer) = connected_pair();
+        let source = register(&mut stream).unwrap();
+        block_on(Box::new(move || {
+            let socket = Mutex::new(stream);
+            peer.write_all(&[0x80]).unwrap();
+            peer.shutdown(Shutdown::Write).unwrap();
+            let payload = recv_value(&socket, &source, 8192).unwrap();
+            let eof = recv_value(&socket, &source, 8192).unwrap();
+            // SAFETY: both results are live Bytes owners.
+            unsafe {
+                assert_eq!(crate::bytes_bytes(payload), [0x80]);
+                assert!(crate::bytes_bytes(eof).is_empty());
+            }
+            crate::fai_drop(payload);
+            crate::fai_drop(eof);
+            deregister(&source, &mut *socket.lock().unwrap());
+            imm(0)
+        }));
+        assert_eq!((crate::live_count(), crate::live_bytes()), before);
     }
 
     #[test]

@@ -43,15 +43,13 @@ fn exhausted_reads_reuse_bounded_storage_and_restore_live_counters() {
 #[test]
 fn a_new_receive_cannot_observe_the_previous_payload() {
     isolated(|| {
-        let mut old = ReceiveBuffer::new(CAPACITY);
-        old.bytes_mut().fill(0xff);
-        let original = old.finish(CAPACITY);
+        let original = ReceiveBuffer::new(CAPACITY).filled(CAPACITY, 0xff);
         fai_drop(original);
-        let mut next = ReceiveBuffer::new(CAPACITY);
+        let next = ReceiveBuffer::new(CAPACITY);
         assert_eq!(next.value, original);
-        assert!(next.bytes_mut().iter().all(|b| *b == 0));
-        next.bytes_mut()[0] = 7;
-        let short = next.finish(1);
+        // SAFETY: the length is initialized on acquisition, before the read.
+        assert!(unsafe { bytes_bytes(next.value) }.is_empty());
+        let short = next.filled(1, 7);
         assert_ne!(short, original);
         // SAFETY: the returned Bytes owns its single initialized byte.
         assert_eq!(unsafe { bytes_bytes(short) }, [7]);
@@ -60,11 +58,38 @@ fn a_new_receive_cannot_observe_the_previous_payload() {
 }
 
 #[test]
+fn a_reused_buffer_transfers_only_the_initialized_utf8_prefix() {
+    isolated(|| {
+        let old = ReceiveBuffer::new(CAPACITY).filled(CAPACITY, 0xff);
+        fai_drop(old);
+        let bytes = ReceiveBuffer::new(CAPACITY).filled(CAPACITY / 4, b'a');
+        assert_eq!(bytes, old);
+        assert_eq!(crate::fai_bytes_is_utf8_borrowed(bytes), crate::from_bool(true));
+        let text = fai_bytes_to_string(bytes);
+        assert_eq!(text, bytes);
+        assert_eq!(crate::read_string(text), vec![b'a'; CAPACITY / 4]);
+        fai_drop(text);
+    });
+}
+
+#[test]
+fn an_empty_read_of_recycled_storage_has_no_payload() {
+    isolated(|| {
+        let old = ReceiveBuffer::new(CAPACITY).filled(CAPACITY, 0x80);
+        fai_drop(old);
+        let buffer = ReceiveBuffer::new(CAPACITY);
+        assert_eq!(buffer.value, old);
+        let empty = buffer.filled(0, 0);
+        // SAFETY: the returned Bytes owns its initialized, empty prefix.
+        assert!(unsafe { bytes_bytes(empty) }.is_empty());
+        fai_drop(empty);
+    });
+}
+
+#[test]
 fn a_shared_alias_keeps_its_buffer_until_the_last_drop() {
     isolated(|| {
-        let mut recv = ReceiveBuffer::new(CAPACITY);
-        recv.bytes_mut().fill(0xab);
-        let owner = fai_mark_shared(recv.finish(CAPACITY));
+        let owner = fai_mark_shared(ReceiveBuffer::new(CAPACITY).filled(CAPACITY, 0xab));
         let alias = fai_dup(owner);
         fai_drop(owner);
         let next = ReceiveBuffer::new(CAPACITY);
@@ -82,10 +107,11 @@ fn a_shared_alias_keeps_its_buffer_until_the_last_drop() {
 #[test]
 fn final_drop_on_another_thread_recycles_on_that_thread() {
     isolated(|| {
-        let original =
-            std::thread::spawn(|| fai_mark_shared(ReceiveBuffer::new(CAPACITY).finish(CAPACITY)))
-                .join()
-                .unwrap();
+        let original = std::thread::spawn(|| {
+            fai_mark_shared(ReceiveBuffer::new(CAPACITY).filled(CAPACITY, 0))
+        })
+        .join()
+        .unwrap();
         fai_drop(original);
         let next = ReceiveBuffer::new(CAPACITY);
         assert_eq!(next.value, original);
@@ -95,7 +121,7 @@ fn final_drop_on_another_thread_recycles_on_that_thread() {
 #[test]
 fn equal_ordinary_bytes_hash_identically_and_do_not_enter_the_cache() {
     isolated(|| {
-        let received = ReceiveBuffer::new(CAPACITY).finish(CAPACITY);
+        let received = ReceiveBuffer::new(CAPACITY).filled(CAPACITY, 0);
         let before = system();
         let ordinary = make_bytes(&vec![0; CAPACITY]);
         assert!(values_equal(received, ordinary));
@@ -110,7 +136,7 @@ fn equal_ordinary_bytes_hash_identically_and_do_not_enter_the_cache() {
 fn transferred_strings_retain_ordinary_reclamation() {
     isolated(|| {
         let before = system();
-        let value = ReceiveBuffer::new(CAPACITY).finish(CAPACITY);
+        let value = ReceiveBuffer::new(CAPACITY).filled(CAPACITY, 0);
         let text = fai_bytes_to_string(value);
         assert_eq!(value, text);
         fai_drop(text);
@@ -144,7 +170,7 @@ fn a_quarter_full_read_keeps_its_storage_through_a_list() {
     isolated(|| {
         let buffer = ReceiveBuffer::new(CAPACITY);
         let original = buffer.value;
-        let bytes = buffer.finish(CAPACITY / 4);
+        let bytes = buffer.filled(CAPACITY / 4, 0);
         assert_eq!(original, bytes);
         let list = crate::cons_list(&[bytes]);
         fai_drop(list);
@@ -163,9 +189,7 @@ mod proptests {
         ) {
             isolated(move || {
                 for (n, fill, shared) in reads {
-                    let mut buffer = ReceiveBuffer::new(CAPACITY);
-                    buffer.bytes_mut()[..n].fill(fill);
-                    let value = buffer.finish(n);
+                    let value = ReceiveBuffer::new(CAPACITY).filled(n, fill);
                     if shared {
                         fai_mark_shared(value);
                     }
