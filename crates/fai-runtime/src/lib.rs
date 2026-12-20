@@ -4620,7 +4620,9 @@ pub unsafe extern "C" fn fai_make_closure(
 }
 
 /// Allocates a partial application capturing `func` and `nargs` arguments
-/// (rc = 1). Ownership of `func` and the args transfers in.
+/// (rc = 1). Ownership of `func` and the args transfers in. The target is
+/// always a closure: extending a partial application combines its arguments
+/// before checking the original target's arity.
 unsafe fn make_pap(func: Value, args: *const i64, nargs: u64) -> Value {
     let size = PAP_ARGS_OFFSET + nargs as usize * 8;
     let p = alloc_obj(size, &FAI_PAP_DESC);
@@ -4652,26 +4654,30 @@ unsafe fn apply_pap(callee: Value, argc: usize, args: *const Value) -> Value {
     unsafe {
         let stored = read_u64(p, PAP_NARGS_OFFSET) as usize;
         let total = stored + argc;
-        let mut local = [FAI_UNIT; 4];
+        let mut local = [MaybeUninit::uninit(); 4];
         let mut wide;
         let combined = if total <= local.len() {
             &mut local[..total]
         } else {
-            wide = vec![FAI_UNIT; total];
-            &mut wide[..]
+            wide = Vec::<Value>::with_capacity(total);
+            &mut wide.spare_capacity_mut()[..total]
         };
         let func = fai_dup(read_i64(p, PAP_FUNC_OFFSET));
         let (prefix, suffix) = combined.split_at_mut(stored);
         for (i, slot) in prefix.iter_mut().enumerate() {
-            *slot = fai_dup(read_i64(p, PAP_ARGS_OFFSET + i * 8));
+            slot.write(fai_dup(read_i64(p, PAP_ARGS_OFFSET + i * 8)));
         }
         for (i, slot) in suffix.iter_mut().enumerate() {
-            *slot = *args.add(i);
+            slot.write(*args.add(i));
         }
         fai_drop(callee);
-        // Ownership transfers to the call. The slots stay live until it
-        // returns, including across suspension and over-application.
-        fai_apply_n(func, total as u64, combined.as_ptr())
+        debug_assert!(is_boxed(func));
+        debug_assert!(matches!(object_kind(as_obj(func)), KIND_CLOSURE | KIND_STACK_CLOSURE));
+        // Both slices were filled, and ownership transfers to the call. The
+        // storage stays live through suspension and any over-application.
+        // Heap partials retain the original closure; stack partials store a
+        // static function closure. Neither can contain a nested partial target.
+        apply_closure(func, total as u64, combined.assume_init_ref().as_ptr())
     }
 }
 
@@ -4699,7 +4705,19 @@ pub unsafe extern "C" fn fai_apply_n(callee: Value, argc: u64, args: *const i64)
     if kind != KIND_CLOSURE && kind != KIND_STACK_CLOSURE {
         fai_panic("application of a non-function value (bad descriptor)");
     }
+    // SAFETY: the descriptor check establishes a closure and the incoming
+    // arguments are owned by this call.
+    unsafe { apply_closure(callee, argc, args) }
+}
 
+/// Apply a known closure to an owned argument prefix. Over-application still
+/// dispatches the returned value, which can itself be a partial application.
+///
+/// # Safety
+/// `callee` is an owned closure and `args` supplies `argc` owned values.
+#[inline(always)]
+unsafe fn apply_closure(callee: Value, argc: u64, args: *const Value) -> Value {
+    let p = as_obj(callee);
     // SAFETY: `p` is a closure (heap or stack — identical layout).
     let (arity, code) =
         unsafe { (read_u64(p, CLOSURE_ARITY_OFFSET), read_ptr(p, CLOSURE_CODE_OFFSET)) };
