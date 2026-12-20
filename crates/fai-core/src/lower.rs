@@ -270,6 +270,89 @@ struct MatchTag {
     used: bool,
 }
 
+/// A refutable arm may have several ways to reject the input. In a tree IR
+/// each copy of a nontrivial fallback would include all the following arms.
+/// Test such a pattern with Boolean leaves, then project its bindings only
+/// on the successful edge. Simple patterns retain their single decision.
+#[derive(Clone)]
+enum OnMiss {
+    Continue(CExpr),
+    Test,
+    Bind,
+}
+
+impl OnMiss {
+    fn branch(self, cond: CExpr, success: CExpr) -> CExpr {
+        let fail = match self {
+            Self::Bind => return success,
+            Self::Test => boolean(false),
+            Self::Continue(fail) => fail,
+        };
+        let ty = success.ty.clone();
+        CExpr::new(K::If { cond: Box::new(cond), then: Box::new(success), els: Box::new(fail) }, ty)
+    }
+
+    fn needs_field(&self, module: &Module, pat: PatId) -> bool {
+        match self {
+            Self::Continue(_) => !matches!(module.pat(pat).kind, PatKind::Wildcard),
+            Self::Test => pattern_shape(module, pat).tests != 0,
+            Self::Bind => pattern_shape(module, pat).binds,
+        }
+    }
+}
+
+fn boolean(value: bool) -> CExpr {
+    CExpr::new(K::Lit(Lit::Bool(value)), Ty::bool())
+}
+
+#[derive(Clone, Copy, Default)]
+struct PatternShape {
+    tests: usize,
+    binds: bool,
+}
+
+fn pattern_shape(module: &Module, pat: PatId) -> PatternShape {
+    let mut shape = PatternShape::default();
+    let mut include = |child| {
+        let nested = pattern_shape(module, child);
+        shape.tests += nested.tests;
+        shape.binds |= nested.binds;
+    };
+    match &module.pat(pat).kind {
+        PatKind::Wildcard | PatKind::Unit => {}
+        PatKind::Var(_) => shape.binds = true,
+        PatKind::Paren(inner) => include(*inner),
+        PatKind::As { pat, .. } => {
+            include(*pat);
+            shape.binds = true;
+        }
+        PatKind::Tuple(fields) | PatKind::Or(fields) => fields.iter().copied().for_each(include),
+        PatKind::Record { fields, .. } => fields.iter().map(|f| f.pat).for_each(include),
+        PatKind::List(fields) => {
+            fields.iter().copied().for_each(include);
+            shape.tests += fields.len() + 1; // One cons per element, then nil.
+        }
+        PatKind::Cons { head, tail } => {
+            include(*head);
+            include(*tail);
+            shape.tests += 1;
+        }
+        PatKind::Constructor { args, .. } => {
+            args.iter().copied().for_each(include);
+            shape.tests += 1;
+        }
+        PatKind::Error
+        | PatKind::Int(_)
+        | PatKind::Float(_)
+        | PatKind::Char(_)
+        | PatKind::Bool(_)
+        | PatKind::String(_) => {
+            shape.tests = 1;
+        }
+    }
+    shape
+}
+
 impl Lowerer<'_> {
     fn span(&self, range: TextRange) -> Span {
         Span::new(self.file.source(self.db), range)
@@ -1151,7 +1234,7 @@ impl Lowerer<'_> {
         let mut chain = CExpr::new(K::Error, ty.clone());
         for arm in arms.iter().rev() {
             let body = self.lower_expr(arm.body);
-            chain = self.compile_pattern(s, &sty, arm.pat, body, chain);
+            chain = self.compile_arm(s, &sty, arm.pat, body, chain);
         }
         if let Some(observed) = self.match_tags.remove(&s)
             && observed.used
@@ -1188,6 +1271,34 @@ impl Lowerer<'_> {
             > 1
     }
 
+    fn compile_arm(
+        &mut self,
+        local: LocalId,
+        ty: &Ty,
+        pat: PatId,
+        body: CExpr,
+        rest: CExpr,
+    ) -> CExpr {
+        if !matches!(
+            rest.kind,
+            K::Error
+                | K::Local(_)
+                | K::Lit(Lit::Unit | Lit::Bool(_) | Lit::Int(_) | Lit::Char(_) | Lit::Float(_))
+        ) {
+            let shape = pattern_shape(self.module, pat);
+            if shape.tests > 1 {
+                let test = self.compile_pattern(local, ty, pat, boolean(true), OnMiss::Test);
+                let selected = if shape.binds {
+                    self.compile_pattern(local, ty, pat, body, OnMiss::Bind)
+                } else {
+                    body
+                };
+                return OnMiss::Continue(rest).branch(test, selected);
+            }
+        }
+        self.compile_pattern(local, ty, pat, body, OnMiss::Continue(rest))
+    }
+
     /// Compiles a single pattern match of `value_local` (whose **concrete** type is
     /// `value_ty`) against `pat`: on success it binds the pattern's variables and
     /// evaluates `success`; otherwise `fail`. `value_ty` is the scrutinee value's
@@ -1200,7 +1311,7 @@ impl Lowerer<'_> {
         value_ty: &Ty,
         pat: PatId,
         success: CExpr,
-        fail: CExpr,
+        fail: OnMiss,
     ) -> CExpr {
         let value = || CExpr::new(K::Local(value_local), value_ty.clone());
         let result_ty = success.ty.clone();
@@ -1211,6 +1322,9 @@ impl Lowerer<'_> {
                 success
             }
             PatKind::Var(_) => {
+                if matches!(fail, OnMiss::Test) {
+                    return success;
+                }
                 let local = self.resolved.local_of(pat).unwrap_or_else(|| self.fresh_local());
                 CExpr::new(
                     K::Let { local, value: Box::new(value()), body: Box::new(success) },
@@ -1250,7 +1364,17 @@ impl Lowerer<'_> {
                 self.compile_fields(value_local, &elems, &elem_tys, scalars, None, success, &fail)
             }
             PatKind::List(elems) => {
-                let elems = elems.clone();
+                // Once the spine has been checked, only project through the
+                // last element that supplies a binding to the selected arm.
+                let end = if matches!(fail, OnMiss::Bind) {
+                    elems
+                        .iter()
+                        .rposition(|&p| pattern_shape(self.module, p).binds)
+                        .map_or(0, |i| i + 1)
+                } else {
+                    elems.len()
+                };
+                let elems = elems[..end].to_vec();
                 self.compile_list_pattern(value_local, value_ty, &elems, success, fail)
             }
             PatKind::Cons { head, tail } => {
@@ -1285,10 +1409,34 @@ impl Lowerer<'_> {
             }
             PatKind::Or(alts) => {
                 let alts = alts.clone();
-                let mut chain = fail;
+                if matches!(fail, OnMiss::Test) || !pattern_shape(self.module, pat).binds {
+                    if matches!(fail, OnMiss::Bind) {
+                        return success;
+                    }
+                    // An alternative can reject in several places as well.
+                    // Neither its siblings nor the arm body belong at those leaves.
+                    let mut any = boolean(false);
+                    for alt in alts.into_iter().rev() {
+                        let test = self.compile_pattern(
+                            value_local,
+                            value_ty,
+                            alt,
+                            boolean(true),
+                            OnMiss::Test,
+                        );
+                        any = OnMiss::Continue(any).branch(test, boolean(true));
+                    }
+                    return fail.branch(any, success);
+                }
+                // Binding alternatives can project different paths. Select
+                // the matching alternative before exposing any of its fields.
+                let mut chain = match fail {
+                    OnMiss::Continue(rest) => rest,
+                    OnMiss::Bind => error_expr(),
+                    OnMiss::Test => unreachable!(),
+                };
                 for &alt in alts.iter().rev() {
-                    chain =
-                        self.compile_pattern(value_local, value_ty, alt, success.clone(), chain);
+                    chain = self.compile_arm(value_local, value_ty, alt, success.clone(), chain);
                 }
                 chain
             }
@@ -1296,6 +1444,9 @@ impl Lowerer<'_> {
                 // Bind the alias name to the whole matched value, then match the
                 // inner pattern against the same value.
                 let inner = *inner;
+                if matches!(fail, OnMiss::Test) {
+                    return self.compile_pattern(value_local, value_ty, inner, success, fail);
+                }
                 let local = self.resolved.local_of(pat).unwrap_or_else(|| self.fresh_local());
                 let bound = CExpr::new(
                     K::Let { local, value: Box::new(value()), body: Box::new(success) },
@@ -1319,7 +1470,7 @@ impl Lowerer<'_> {
         value_ty: &Ty,
         fields: &[(Symbol, PatId)],
         success: CExpr,
-        fail: CExpr,
+        fail: OnMiss,
     ) -> CExpr {
         // The scrutinee's concrete record type gives the field offsets *and* their
         // resolved types (the pattern's own field types are unsubstituted variables).
@@ -1333,6 +1484,9 @@ impl Lowerer<'_> {
         let result_ty = success.ty.clone();
         let mut inner = success;
         for &(name, fpat) in fields.iter().rev() {
+            if !fail.needs_field(self.module, fpat) {
+                continue;
+            }
             let Some(pos) = row.fields.iter().position(|(l, _)| *l == name) else {
                 continue;
             };
@@ -1377,14 +1531,10 @@ impl Lowerer<'_> {
     }
 
     /// `if <value> = <lit> then success else fail`.
-    fn test_lit(&mut self, value: CExpr, lit: Lit, success: CExpr, fail: CExpr) -> CExpr {
-        let result_ty = success.ty.clone();
+    fn test_lit(&mut self, value: CExpr, lit: Lit, success: CExpr, fail: OnMiss) -> CExpr {
         let lit = CExpr::new(K::Lit(lit), value.ty.clone());
         let cond = CExpr::new(K::Prim { op: Prim::Eq, args: vec![value, lit] }, Ty::bool());
-        CExpr::new(
-            K::If { cond: Box::new(cond), then: Box::new(success), els: Box::new(fail) },
-            result_ty,
-        )
+        fail.branch(cond, success)
     }
 
     /// `if tag(value_local) = <tag> then success else fail`. `niche` is the
@@ -1396,9 +1546,11 @@ impl Lowerer<'_> {
         tag: u32,
         niche: Option<crate::niche::NicheKind>,
         success: CExpr,
-        fail: CExpr,
+        fail: OnMiss,
     ) -> CExpr {
-        let result_ty = success.ty.clone();
+        if matches!(fail, OnMiss::Bind) {
+            return success;
+        }
         let read = if let Some(observed) = self.match_tags.get_mut(&value_local) {
             debug_assert!(!observed.used || observed.niche == niche);
             observed.used = true;
@@ -1412,10 +1564,7 @@ impl Lowerer<'_> {
         };
         let tag_lit = CExpr::new(K::Lit(Lit::Int(i64::from(tag))), Ty::int());
         let cond = CExpr::new(K::Prim { op: Prim::Eq, args: vec![read, tag_lit] }, Ty::bool());
-        CExpr::new(
-            K::If { cond: Box::new(cond), then: Box::new(success), els: Box::new(fail) },
-            result_ty,
-        )
+        fail.branch(cond, success)
     }
 
     /// Projects and matches each field of a data value, threading `success`
@@ -1434,11 +1583,14 @@ impl Lowerer<'_> {
         scalars: u64,
         niche: Option<crate::niche::NicheKind>,
         success: CExpr,
-        fail: &CExpr,
+        fail: &OnMiss,
     ) -> CExpr {
         let result_ty = success.ty.clone();
         let mut inner = success;
         for (i, &fp) in fields.iter().enumerate().rev() {
+            if !fail.needs_field(self.module, fp) {
+                continue;
+            }
             let index = u32::try_from(i).unwrap_or(0);
             // The slot's scalar-ness comes from `scalars` (a constructor's declared
             // float fields), which can differ from the instantiated field type. The
@@ -1493,12 +1645,16 @@ impl Lowerer<'_> {
         value_ty: &Ty,
         elems: &[PatId],
         success: CExpr,
-        fail: CExpr,
+        fail: OnMiss,
     ) -> CExpr {
         let Some((&head, rest)) = elems.split_first() else {
             // `[]` matches the `Nil` tag.
             return self.test_tag(value_local, NIL_TAG, None, success, fail);
         };
+        if matches!(fail, OnMiss::Bind) && rest.is_empty() {
+            let elem = list_elem_ty(value_ty);
+            return self.compile_fields(value_local, &[head], &[elem], 0, None, success, &fail);
+        }
         // A `Cons` cell: head = field 0, tail matches the rest of the list.
         let tail_local = self.fresh_local();
         let tail_match =
@@ -1586,7 +1742,7 @@ impl Lowerer<'_> {
             // The destructured value's concrete type drives field scalar-ness.
             let value_ty = self.ty_of(stmt.value);
             let s = self.fresh_local();
-            let matched = self.compile_pattern(s, &value_ty, stmt.pat, body, error_expr());
+            let matched = self.compile_arm(s, &value_ty, stmt.pat, body, error_expr());
             CExpr::new(K::Let { local: s, value: Box::new(value), body: Box::new(matched) }, ty)
         }
     }

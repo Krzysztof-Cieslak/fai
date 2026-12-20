@@ -93,6 +93,60 @@ fn nested_matches_keep_separate_tag_observations() {
 }
 
 #[test]
+fn singleton_list_arms_have_linear_core_size() {
+    // A singleton literal has three failure points: cons, its head and nil.
+    // A small fixture already distinguishes a single suffix from triplication.
+    let size = |arms: usize| {
+        let mut source = String::from("module M\nlet choose xs =\n  match xs with\n");
+        for i in 0..arms {
+            source.push_str(&format!("  | [\"case{i}\"] -> {i}\n"));
+        }
+        source.push_str("  | _ -> 99\n");
+        let (db, file) = db_with(&source);
+        let def = core(&db, file, Symbol::intern("choose"));
+        crate::helper_inline::node_count(&def.entry().body)
+    };
+    let short = size(3);
+    let long = size(6);
+    assert!(long <= short * 2 + 8, "three arms: {short}, six arms: {long}");
+}
+
+#[test]
+fn nested_rejections_keep_a_single_nontrivial_fallback() {
+    let source = indoc! {r#"
+        module M
+        let choose xs =
+          match xs with
+          | Some ([1, x], true) -> x
+          | Some ([2, y], false) -> y
+          | _ -> String.length "fallthrough"
+    "#};
+    let ir = lower(source, "choose");
+    assert_eq!(ir.matches("\"fallthrough\"").count(), 1, "{ir}");
+}
+
+#[test]
+fn nested_alternatives_share_the_selected_body_and_the_next_arm() {
+    let source = indoc! {r#"
+        module M
+        let choose xs =
+          match xs with
+          | [(1 | 2), (3 | 4)] -> "selected"
+          | _ -> "other"
+    "#};
+    let ir = lower(source, "choose");
+    assert_eq!(ir.matches("\"selected\"").count(), 1, "{ir}");
+    assert_eq!(ir.matches("\"other\"").count(), 1, "{ir}");
+}
+
+#[test]
+fn a_multi_test_arm_still_observes_its_root_tag_once() {
+    let source = "module M\ntype T = | A Int | B Int\nlet select x = match x with | A 0 -> 10 | B 1 -> 20 | _ -> 0\n";
+    let ir = lower(source, "select");
+    assert_eq!(ir.matches("(tag ").count(), 1, "{ir}");
+}
+
+#[test]
 fn list_tag_calculations_keep_their_short_live_ranges() {
     let lowered =
         lower("module M\nlet empty xs = match xs with | [] -> true | _ :: _ -> false\n", "empty");

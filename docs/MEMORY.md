@@ -1097,6 +1097,13 @@ Data layer (ADTs, pattern matching, structural records with rows):
   projections, and records reuse the same nodes with **tag 0**. `DataTag` and
   `DataField` **consume** their base operand, which keeps them reference-count
   correct under the existing dup-at-use discipline.
+  A compound arm with several possible failures uses a short-circuit Boolean
+  guard before a nontrivial fallback. Nested tests can reject with a scalar
+  `false`; the following arms occur once outside the guard. Successful arms
+  project just the fields needed for their bindings, preserving the original
+  scrutinee, projection layout, first-match order and tail positions. Alternatives
+  without bindings share their success body as well. A sequence of singleton
+  literal-list patterns thus needs linear Core space.
 - **D70 Structural ordering is lenient, like equality (amends D42):** `<`, `<=`,
   `>`, `>=` are admitted on **any non-function type** and lowered to a single
   runtime `fai_compare` (constructor tags order by declaration order, records by

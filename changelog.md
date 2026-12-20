@@ -11,6 +11,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Prevent exponential compiler memory use in `match` expressions with repeated
+  list and other nested patterns. Multiple failure paths now share later arms.
 - Decode buffered HTTP chunks and trailers by byte offset, avoiding repeated
   copies of following chunks and messages. Scan plain hex sizes in place
   and handle single decimal lengths without splitting a header list.
