@@ -68,6 +68,9 @@
   can return an existing list in constant time, including buffered HTTP
   request chunks and single-buffer responses. `Stream.iterate` now yields each
   successor with one deferred tail, preserving the timing of effects.
+- Fold available stream elements directly over their list. `Stream.map` and
+  `Stream.filter` retain the remaining list in a suspension and evaluate
+  callbacks only when pulled, skipping rejected elements without wrapping them.
 - Advance through buffered HTTP request heads and fixed-length bodies by
   byte offset, avoiding repeated copies of subsequent requests. Parse request
   lines directly from validated bytes and construct origin-form URLs once.

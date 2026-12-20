@@ -16,6 +16,10 @@ example: sumEvenSquares 10 = Ok (0 + 4 + 16 + 36 + 64)
 example: Stream.head (Stream.iterate (fun n -> 1 / 0) 42) = Ok (Some 42)
 // An in-memory stream can share its source list. Prepending leaves the original intact.
 example: Stream.toList (Stream.cons 1 (Stream.fromList [2, 3])) = Ok [1, 2, 3]
+example: Stream.fold (fun acc x -> acc * 10 + x) 0 (Stream.fromList [1, 2, 3]) = Ok 123
+// A partial consumer never asks the mapper for the zero divisor.
+example: Stream.toList (Stream.take 1 (Stream.map (fun x ->
+  6 / x) (Stream.fromList [2, 0]))) = Ok [3]
 // A suspended tail is still only forced on demand.
 example: Stream.toList (Stream.take 1 (Stream.cons 1 (Stream.failed "later"))) = Ok [1]
 

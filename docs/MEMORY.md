@@ -5246,6 +5246,12 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     a shared suffix after a pull. A suspended tail stays deferred; only its
     consumer can run effects or observe failure. HTTP uses the same operations
     for buffered request chunks and single-buffer bodies.
+    A fold can consume a materialized suffix through `List.foldl`, including
+    after a suspended prefix. Mapping and filtering keep the remaining list
+    in the result suspension and inspect it on demand. Rejected elements
+    advance a tail-recursive list cursor with no intermediate stream step.
+    Filtering stops at the first accepted item on each pull. A suspended
+    source still runs only when pulled and propagates the first failure.
   - **API shape.** `Stream` is **fully opaque** (its constructors, the
     `Step` observation type, and the `next` step function are all internal, so the
     representation stays swappable) — consumption is through the terminal consumers

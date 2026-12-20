@@ -42,7 +42,7 @@ listStep : List 'a -> Step 'a 'e
 let listStep xs =
   match xs with
   | [] -> Done
-  | x :: rest -> Yield x (fromList rest)
+  | x :: rest -> Yield x (Materialized rest)
 
 // Forces one step of a stream: `Done`, `Yield element rest`, or `Fail message`.
 next : Stream 'a 'e -> Step 'a 'e / 'e
@@ -104,7 +104,10 @@ let singleton x = Materialized [x]
 
 /// Streams an existing list without copying its elements or building suspensions.
 public fromList : List 'a -> Stream 'a 'e
-let fromList xs = Materialized xs
+let fromList xs =
+  match xs with
+  | [] -> empty
+  | _ -> Materialized xs
 
 let fromArrayFrom arr i =
   MkStream (fun u ->
@@ -139,21 +142,51 @@ let iterateStep f x = Yield x (MkStream (fun u -> iterateStep f (f x)))
 /// Applies `f` to every element.
 public map : ('a -> 'b / 'e) -> Stream 'a 'e -> Stream 'b 'e
 let map f s =
+  match s with
+  | Materialized xs -> mapList f xs
+  | MkStream step ->
+    MkStream (fun u ->
+      match step u with
+      | Done -> Done
+      | Fail e -> Fail e
+      | Yield x rest -> Yield (f x) (map f rest))
+
+// Keep the unconsumed list in the suspension. Pulling it runs just one
+// callback and carries the tail directly into the next suspension.
+mapList : ('a -> 'b / 'e) -> List 'a -> Stream 'b 'e
+let mapList f xs =
   MkStream (fun u ->
-    match next s with
+    match xs with
+    | [] -> Done
+    | x :: rest -> Yield (f x) (mapList f rest))
+
+// Rejected elements need no stream step. Stop testing as soon as the
+// current pull has one value to return.
+filterListStep : ('a -> Bool / 'e) -> List 'a -> Step 'a 'e / 'e
+let filterListStep p xs =
+  match xs with
+  | [] -> Done
+  | x :: rest -> if p x then Yield x (filterList p rest) else filterListStep p rest
+
+filterList : ('a -> Bool / 'e) -> List 'a -> Stream 'a 'e
+let filterList p xs = MkStream (fun u -> filterListStep p xs)
+
+filterStep : ('a -> Bool / 'e) -> Stream 'a 'e -> Step 'a 'e / 'e
+let filterStep p s =
+  match s with
+  | Materialized xs -> filterListStep p xs
+  | MkStream step ->
+    match step () with
     | Done -> Done
     | Fail e -> Fail e
-    | Yield x rest -> Yield (f x) (map f rest))
-
-let filterStep p s =
-  match next s with
-  | Done -> Done
-  | Fail e -> Fail e
-  | Yield x rest -> if p x then Yield x (filter p rest) else filterStep p rest
+    | Yield x rest -> if p x then Yield x (filter p rest) else filterStep p rest
 
 /// Keeps only the elements satisfying `p`.
 public filter : ('a -> Bool / 'e) -> Stream 'a 'e -> Stream 'a 'e
-let filter p s = MkStream (fun u -> filterStep p s)
+let filter p s =
+  match s with
+  | Materialized xs -> filterList p xs
+  | _ -> MkStream (fun u -> filterStep p s)
 
 let filterMapStep f s =
   match next s with
@@ -322,10 +355,13 @@ let intersperse sep s =
 /// Left fold over the stream's elements.
 public fold : ('acc -> 'a -> 'acc / 'e) -> 'acc -> Stream 'a 'e -> Result 'acc String / 'e
 let fold f acc s =
-  match next s with
-  | Done -> Ok acc
-  | Fail e -> Err e
-  | Yield x rest -> fold f (f acc x) rest
+  match s with
+  | Materialized xs -> Ok (List.foldl f acc xs)
+  | MkStream step ->
+    match step () with
+    | Done -> Ok acc
+    | Fail e -> Err e
+    | Yield x rest -> fold f (f acc x) rest
 
 /// Applies `f` to every element for its effect.
 public forEach : ('a -> Unit / 'e) -> Stream 'a 'e -> Result Unit String / 'e
@@ -608,3 +644,5 @@ example: drain (fromList [1, 2, 3]) = Ok ()
 example: forEach (fun x -> ()) (fromList [1, 2, 3]) = Ok ()
 forall xs: toList (fromList xs) = Ok xs
 forall xs: length (fromList xs) = Ok (List.length xs)
+forall xs: toList (map (fun x -> x + 1) (fromList xs)) = Ok (List.map (fun x -> x + 1) xs)
+forall xs: toList (filter (fun x -> x >= 0) (fromList xs)) = Ok (List.filter (fun x -> x >= 0) xs)

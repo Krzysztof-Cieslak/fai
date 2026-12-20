@@ -1851,6 +1851,8 @@ build with the kit/producers and consume with the terminals (`fold` is universal
 `Stream.toList (Stream.fromList xs)` returns `Ok xs` in constant time, sharing
 the immutable list. `cons` prepends to a list-backed stream without copying its
 tail. Prepending to a suspended stream leaves the suspension untouched.
+`fold` consumes an available list directly. `map` and `filter` are lazy even
+over lists: a pull runs only the callbacks needed to produce that element.
 Transformers are pure (`Stream → Stream`) and pass a mid-stream failure through;
 terminal consumers return `Result _ String`, `Err` on the first failure. Consumed
 streams are constant-memory; an I/O handle closes when its stream is dropped

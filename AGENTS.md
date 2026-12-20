@@ -477,6 +477,9 @@ records, interfaces + instances, capabilities, contracts, nested modules). Each
 
 `Stream.empty`, `singleton` and `fromList` need no suspensions. `cons` shares
 a materialized tail, and `toList` returns an existing list in constant time.
+`fold` delegates an available suffix to `List.foldl`. `map` and `filter`
+retain the list cursor in a suspension. Each pull maps one element or checks
+predicates only through the next match, including after a deferred prefix.
 Deferred tails and transformations remain lazy. HTTP bodies use the same
 representation for empty requests, buffered chunks and single-buffer replies.
 
