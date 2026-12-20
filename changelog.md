@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Avoid a full scan of existing sibling tasks on each spawn. Large groups of
+  live tasks and concurrent connections now take linear registration work.
 - Avoid clearing unused TCP receive capacity on Unix. Short reads and EOF
   expose only the bytes returned by the socket, including on recycled storage.
 - Call known top-level value initializers directly at each read, preserving

@@ -85,7 +85,43 @@ struct Task {
     /// cancellation tree: cancelling a task cancels its whole descendant subtree, so
     /// a timeout or a server shutdown tears down everything the cancelled work
     /// started.
-    children: Mutex<Vec<Weak<Task>>>,
+    children: Mutex<Children>,
+}
+
+/// Cancellation keeps weak links so a finished child releases its coroutine
+/// and result immediately. Prune in batches: scanning every live sibling on
+/// each spawn makes creating a large group quadratic.
+#[derive(Default)]
+struct Children {
+    tasks: Vec<Weak<Task>>,
+    prune_at: usize,
+    #[cfg(test)]
+    examined: usize,
+}
+
+impl Children {
+    fn register(&mut self, child: &Arc<Task>) {
+        if self.tasks.len() >= self.prune_at {
+            self.prune();
+        }
+        self.tasks.push(Arc::downgrade(child));
+    }
+
+    fn prune(&mut self) {
+        #[cfg(test)]
+        {
+            self.examined += self.tasks.len();
+        }
+        self.tasks.retain(|w| w.strong_count() != 0);
+        // At least half the next scan's entries will be new. Recompute from
+        // survivors so a short-lived workload has a bounded list of weak links.
+        self.prune_at = self.tasks.len().saturating_mul(2).max(8);
+    }
+
+    fn snapshot(&mut self) -> Vec<Arc<Task>> {
+        self.prune();
+        self.tasks.iter().filter_map(Weak::upgrade).collect()
+    }
 }
 
 thread_local! {
@@ -254,11 +290,7 @@ fn cancel_task(task: &Arc<Task>) {
 fn cancel_children(task: &Arc<Task>) {
     // Snapshot live children (pruning dead weak refs), then cancel them outside the
     // lock so the recursion never holds a `children` lock across another task's.
-    let kids: Vec<Arc<Task>> = {
-        let mut children = task.children.lock().expect("task children");
-        children.retain(|w| w.strong_count() > 0);
-        children.iter().filter_map(Weak::upgrade).collect()
-    };
+    let kids = task.children.lock().expect("task children").snapshot();
     for kid in &kids {
         cancel_task(kid);
     }
@@ -272,11 +304,7 @@ fn cancel_children(task: &Arc<Task>) {
 /// spawned during teardown cannot escape it.
 fn register_child(child: &Arc<Task>) {
     if let Some(parent) = current_task_opt() {
-        {
-            let mut children = parent.children.lock().expect("task children");
-            children.retain(|w| w.strong_count() > 0);
-            children.push(Arc::downgrade(child));
-        }
+        parent.children.lock().expect("task children").register(child);
         if parent.cancelled.load(Ordering::Acquire)
             && parent.cleanup_depth.load(Ordering::Acquire) == 0
         {
@@ -567,7 +595,7 @@ fn make_task(
         yielder: AtomicPtr::new(std::ptr::null_mut()),
         cancelled: AtomicBool::new(false),
         cleanup_depth: AtomicUsize::new(0),
-        children: Mutex::new(Vec::new()),
+        children: Mutex::new(Children::default()),
     })
 }
 
@@ -1338,6 +1366,83 @@ pub extern "C" fn fai_block_on(main_thunk: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idle_child() -> Arc<Task> {
+        Arc::new(Task {
+            coro: Mutex::new(None),
+            yielder: AtomicPtr::new(std::ptr::null_mut()),
+            cancelled: AtomicBool::new(false),
+            cleanup_depth: AtomicUsize::new(0),
+            children: Mutex::new(Children::default()),
+        })
+    }
+
+    #[test]
+    fn registering_a_large_live_group_visits_linearly_many_siblings() {
+        let mut children = Children::default();
+        let live: Vec<_> = (0..4097).map(|_| idle_child()).collect();
+        for task in &live {
+            children.register(task);
+        }
+        assert!(children.examined <= 2 * live.len(), "{} entries visited", children.examined);
+        let snapshot = children.snapshot();
+        assert_eq!(snapshot.len(), live.len());
+        assert!(snapshot.iter().zip(&live).all(|(a, b)| Arc::ptr_eq(a, b)));
+    }
+
+    #[test]
+    fn short_lived_siblings_leave_bounded_weak_storage() {
+        let mut children = Children::default();
+        let retained = idle_child();
+        children.register(&retained);
+        for _ in 0..10_000 {
+            children.register(&idle_child());
+            assert!(children.tasks.len() <= 8);
+        }
+        let live = children.snapshot();
+        assert_eq!(children.tasks.len(), 1);
+        assert_eq!(live.len(), 1);
+        assert!(Arc::ptr_eq(&live[0], &retained));
+    }
+
+    #[test]
+    fn a_cancellation_snapshot_prunes_between_registration_batches() {
+        let mut children = Children::default();
+        let first = idle_child();
+        let last = idle_child();
+        children.register(&first);
+        children.register(&idle_child());
+        children.register(&last);
+        let snapshot = children.snapshot();
+        assert_eq!(snapshot.len(), 2);
+        assert!(Arc::ptr_eq(&snapshot[0], &first));
+        assert!(Arc::ptr_eq(&snapshot[1], &last));
+        drop(snapshot);
+        drop(first);
+        drop(last);
+        assert!(children.snapshot().is_empty());
+        assert!(children.tasks.is_empty());
+    }
+
+    #[test]
+    fn cancellation_reaches_every_child_across_pruning_boundaries() {
+        let result = block_on(Box::new(|| {
+            let ch = channel(1);
+            let mut children = Vec::new();
+            for _ in 0..33 {
+                let gate = Arc::clone(&ch);
+                children.push(spawn(Box::new(move || {
+                    let _ = chan_recv(&gate);
+                    imm(i64::from(is_cancelled()))
+                })));
+            }
+            cancel_task(&current_task());
+            // A missed child must finish too, reporting it was not cancelled.
+            chan_close(&ch);
+            imm(children.iter().map(|c| of_imm(await_handle(c))).sum())
+        }));
+        assert_eq!(of_imm(result), 33);
+    }
 
     #[test]
     fn cleanup_masks_and_restores_sticky_cancellation() {
