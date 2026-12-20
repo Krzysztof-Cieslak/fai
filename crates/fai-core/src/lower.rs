@@ -1205,7 +1205,7 @@ impl Lowerer<'_> {
         CExpr::new(K::Prim { op: int_prim, args: vec![cmp, zero] }, ty)
     }
 
-    /// Lowers `f >> g` to a lifted `fun x -> g (f x)`.
+    /// Lower an explicit lambda or a local function with its complete arrow type.
     fn lower_lambda(&mut self, params: &[PatId], body: ExprId, ty: Ty) -> CExpr {
         let param_locals: Vec<LocalId> = params.iter().map(|&p| self.param_local(p)).collect();
         let body = self.lower_expr(body);
@@ -1770,11 +1770,11 @@ impl Lowerer<'_> {
         let value = if stmt.params.is_empty() {
             self.lower_expr(stmt.value)
         } else {
-            let value_ty = self.ty_of(stmt.value);
-            let param_locals: Vec<LocalId> =
-                stmt.params.iter().map(|&p| self.param_local(p)).collect();
-            let body = self.lower_expr(stmt.value);
-            self.lift_lambda(param_locals, body, value_ty)
+            // The RHS is just the body. Only the binder carries the arrows;
+            // a nested closure may capture this local without another typed
+            // use in the enclosing function to establish its representation.
+            let function_ty = self.types.pat_type(stmt.pat).cloned().unwrap_or(Ty::Error);
+            self.lower_lambda(&stmt.params, stmt.value, function_ty)
         };
         // A simple `let g = f` binding `g` directly to a non-row-polymorphic
         // top-level function value (a bare `Global` of arrow type — a row-polymorphic
@@ -1814,9 +1814,8 @@ impl Lowerer<'_> {
             CExpr::new(K::Let { local, value: Box::new(value), body: Box::new(body) }, ty)
         } else {
             // The destructured value's concrete type drives field scalar-ness.
-            let value_ty = self.ty_of(stmt.value);
             let s = self.fresh_local();
-            let matched = self.compile_arm(s, &value_ty, stmt.pat, body, error_expr());
+            let matched = self.compile_arm(s, &value.ty, stmt.pat, body, error_expr());
             CExpr::new(K::Let { local: s, value: Box::new(value), body: Box::new(matched) }, ty)
         }
     }

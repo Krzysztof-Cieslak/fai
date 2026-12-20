@@ -16,6 +16,36 @@ use fai_tests::{Revision, assert_incremental_matches_clean};
 use indoc::indoc;
 
 #[test]
+fn captured_local_function_edits_match_clean_native_objects() {
+    let source = "module M\nlet make k =\n  let add x = k + x\n  fun n -> add n\n";
+    let explicit = source.replace("add x =", "add = fun x ->");
+    let predicate = source.replace("k + x", "k < x");
+    fai_tests::assert_incremental_with_std_matches_clean(
+        &[&[("M.fai", source)], &[("M.fai", &explicit)], &[("M.fai", &predicate)]],
+        |db, files| {
+            (*object_code(db, db.source_file(files[0]).unwrap(), Symbol::intern("make"), false))
+                .clone()
+        },
+    );
+}
+
+#[test]
+fn comments_preserve_captured_local_function_lowering() {
+    let mut db = fai_db::FaiDatabase::new();
+    fai_types::std_lib::load_std(&mut db);
+    let source = "module M\nlet make k =\n  let add x = k + x\n  fun n -> add n\n";
+    let id = db.add_source("M.fai".into(), source.into());
+    let file = db.source_file(id).unwrap();
+    let name = Symbol::intern("make");
+    let ir = core(&db, file, name);
+    let before = object_code(&db, file, name, false);
+    db.add_source("M.fai".into(), format!("// unchanged binding\n{source}"));
+    assert_eq!(ir, core(&db, file, name));
+    let after = object_code(&db, file, name, false);
+    assert!(std::sync::Arc::ptr_eq(&before, &after));
+}
+
+#[test]
 fn array_layout_preservation_edits_match_clean_objects() {
     let source = "module M\nlet copy n source target = if n <= 0 then target else copy (n - 1) source (Array.unsafeSet (n - 1) (Array.unsafeGet (n - 1) source) target)\n";
     let edited = source.replace("source (Array.unsafeSet", "target (Array.unsafeSet");

@@ -3036,6 +3036,10 @@ Editor integration:
     latent-effect inference as `fun message -> …`: creation is pure, and the
     body's effect rides the saturating arrow. A parameterless local value binding
     still evaluates eagerly and contributes its effects to the enclosing body.
+    Both spellings lower to a closure with its full function type. The local
+    shorthand's binder carries that type; the right-hand side gives the lifted
+    body's result type. A closure environment records captured local IDs, so
+    the creator needs the correct binding type even for a capture-only use.
   - **Forcing top-level values.** A private nullary definition keeps its
     initializer's execution effect separately from the value type. Every read
     incurs that effect (values are not memoized), including through nested data,
