@@ -446,7 +446,7 @@ use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, ToSocketAddrs};
 
 use mio::net::{TcpListener, TcpStream, UdpSocket};
 
-use crate::Value;
+use crate::{Value, err_result, ok_result};
 
 /// The reactor-side state of a network socket, owned by its Fai handle cell.
 enum NetObject {
@@ -521,19 +521,6 @@ fn net_of(v: Value) -> ManuallyDrop<Arc<NetObject>> {
     ManuallyDrop::new(unsafe { Arc::from_raw(raw as usize as *const NetObject) })
 }
 
-/// Builds `Ok v` (`Result _ _` is `| Ok 'ok | Err 'err`, so `Ok` is tag 0).
-fn ok_result(v: Value) -> Value {
-    // SAFETY: one owned field moves into the `Ok` cell.
-    unsafe { crate::fai_make_data(0, 1, [v].as_ptr()) }
-}
-
-/// Builds `Err <message>` (tag 1) from an error string.
-fn err_result(msg: &str) -> Value {
-    let s = crate::make_string(msg.as_bytes());
-    // SAFETY: one owned field moves into the `Err` cell.
-    unsafe { crate::fai_make_data(1, 1, [s].as_ptr()) }
-}
-
 /// Report the actual numeric peer for protocol cancellation side channels.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_net_peer(value: Value) -> Value {
@@ -551,8 +538,7 @@ pub extern "C" fn fai_net_peer(value: Value) -> Value {
                 crate::make_string(peer.ip().to_string().as_bytes()),
                 crate::fai_box_int(i64::from(peer.port())),
             ];
-            // SAFETY: the owned address and port fields move into the tuple.
-            ok_result(unsafe { crate::fai_make_data(0, 2, fields.as_ptr()) })
+            ok_result(crate::compact_value::<0, 2>(fields))
         }
     }
 }
@@ -1219,10 +1205,7 @@ pub extern "C" fn fai_udp_recv(sock: Value, max: Value) -> Value {
             let data = crate::make_bytes(&buf);
             let host = crate::make_string(from.ip().to_string().as_bytes());
             let port = crate::fai_box_int(i64::from(from.port()));
-            // A 3-tuple `(Bytes, String, Int)` is a tag-0 data value with 3 fields.
-            // SAFETY: three owned fields move into the tuple.
-            let tuple = unsafe { crate::fai_make_data(0, 3, [data, host, port].as_ptr()) };
-            ok_result(tuple)
+            ok_result(crate::compact_value::<0, 3>([data, host, port]))
         }
         Err(e) => err_result(&e),
     }

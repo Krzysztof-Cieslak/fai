@@ -1407,6 +1407,9 @@ Reuse & in-place update:
     bypass general kind/field traversal only after validating both the header
     shape and immediate tags. Boxed fields, scalar slots and other shapes retain
     general traversal, including mixed compact/extended representations.
+    Native hosts with a constant tag and field count can use the compact
+    constructor directly for owned uniform fields. The layout is checked
+    at compile time; dynamic shapes and scalar bitmaps retain the general ABI.
     Destruction follows compact cells in a direct loop. Fields are released
     in reverse order. A surviving child is finished immediately; when a child
     dies, the worklist takes only remaining siblings, excluding the consumed

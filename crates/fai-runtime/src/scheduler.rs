@@ -1336,8 +1336,7 @@ pub extern "C" fn fai_recv(chan: Value) -> Value {
     let received = chan_recv(&chan_of(chan));
     crate::fai_drop(chan);
     match received {
-        // SAFETY: one owned field moves into the `Some` cell.
-        Some(v) => unsafe { crate::fai_make_data(1, 1, [v].as_ptr()) },
+        Some(v) => crate::some_value(v),
         None => 1,
     }
 }
