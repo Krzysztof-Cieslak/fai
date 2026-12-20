@@ -141,6 +141,14 @@ pub fn in_task() -> bool {
 /// [`current_parked`] inside a task and consumed by [`unpark`] from any thread.
 pub struct Parked(Arc<Task>);
 
+impl Parked {
+    /// Whether this registration belongs to the currently executing task.
+    /// Both references keep the task alive, including across worker migration.
+    pub(crate) fn is_current(&self) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.0), current_task_ptr())
+    }
+}
+
 /// Captures the currently running task so an external waker (the reactor) can
 /// re-queue it. Must be called inside a task (see [`in_task`]). Pair it with a
 /// later [`park`] — register the [`Parked`] with the waiter, release the waiter's

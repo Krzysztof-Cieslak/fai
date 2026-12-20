@@ -126,8 +126,13 @@ fn candidate_worker() {
                 let connection = connect_candidates(candidates, connect_address)
                     .unwrap_or_else(|error| panic!("second endpoint is listening: {error}"));
                 assert_eq!(reactor().sources.lock().unwrap().len(), baseline + 1);
-                listener.set_nonblocking(true).unwrap();
-                let _accepted = listener.accept().unwrap();
+                // A connected client can observe its peer before the server
+                // queues the completed handshake for accept. The supervising
+                // process bounds this wait, including on a failed fallback.
+                let NetObject::Conn { sock, .. } = &connection else { panic!("expected TCP") };
+                let client_addr = sock.lock().unwrap().local_addr().unwrap();
+                let (_accepted, peer) = listener.accept().unwrap();
+                assert_eq!(peer, client_addr);
                 drop(connection);
             }
             "all-fail" => {
