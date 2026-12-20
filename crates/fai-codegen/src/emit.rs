@@ -4690,14 +4690,20 @@ impl<M: Module> Translator<'_, M> {
     /// or erased (`App(Con::Array, Error)`, the combined mutual-recursion function)
     /// element takes the uniform path, so concrete *and* generic sites inline.
     fn array_prim(&mut self, op: Prim, args: &[CExpr], result_ty: &Ty) -> Option<Value> {
-        // In a concurrent program, the inlined allocator fast path caches the
-        // thread-local pool base across the function, which a task may invalidate by
-        // migrating workers at a suspension point; and an in-place array mutation
-        // must consult a shared array's count atomically. Take the runtime `Array`
-        // mutating operations instead. Read-only length/element access uses no
-        // pool address or uniqueness test, and owned boxed results still acquire
-        // their reference through the concurrency-aware runtime dup.
-        if self.concurrent && !matches!(op, Prim::ArrayLength | Prim::ArrayGet | Prim::ArrayPeek) {
+        // A task may migrate at suspension. Reads and writes within existing
+        // capacity need no cached worker-local pool address. Scheduled writes
+        // check ownership atomically; all allocation stays in the runtime.
+        if self.concurrent
+            && !matches!(
+                op,
+                Prim::ArrayLength
+                    | Prim::ArrayGet
+                    | Prim::ArrayPeek
+                    | Prim::ArraySet
+                    | Prim::ArrayPush
+                    | Prim::ArrayPushReserved
+            )
+        {
             return None;
         }
         // `Array.withCapacity` (and `empty`/`singleton`/the builders that bottom out
@@ -4722,8 +4728,10 @@ impl<M: Module> Translator<'_, M> {
             Prim::ArrayUnique => Some(self.array_unique_inline(args)),
             Prim::ArrayTake => Some(self.array_take_inline(args, result_ty)),
             Prim::ArrayPut => Some(self.array_put_inline(args)),
-            Prim::ArrayPush => Some(self.array_push_inline(args)),
-            Prim::ArrayPushReserved => Some(self.array_push_reserved_inline(args)),
+            Prim::ArrayPushReserved if !self.concurrent => {
+                Some(self.array_push_reserved_inline(args))
+            }
+            Prim::ArrayPush | Prim::ArrayPushReserved => Some(self.array_push_inline(args)),
             _ => None,
         }
     }
@@ -5211,6 +5219,19 @@ impl<M: Module> Translator<'_, M> {
         self.builder.block_params(merge_b)[0]
     }
 
+    /// Only a local count of one permits mutation: the array may acquire
+    /// children that would require publication at the next task boundary.
+    /// The array header has no compact metadata. Keep all atomic states,
+    /// including a single remaining shared owner, on the runtime path.
+    fn array_local_owner(&mut self, base: Value) -> Value {
+        let rc = if self.concurrent {
+            self.builder.ins().atomic_load(types::I64, MemFlags::trusted(), base)
+        } else {
+            self.load_slot(base, rt::RC_OFFSET / 8)
+        };
+        self.builder.ins().icmp_imm(IntCC::Equal, rc, 1)
+    }
+
     /// `Array.unsafeSet`: an inline in-place store when the array is uniquely owned
     /// and the index is in bounds; otherwise the runtime `fai_array_set`, which
     /// copies a shared array and aborts (located) on an out-of-bounds index. The
@@ -5233,7 +5254,8 @@ impl<M: Module> Translator<'_, M> {
         };
 
         let len_off = i32::try_from(rt::ARRAY_LEN_OFFSET).expect("array length offset");
-        let known_unique = matches!(args[0].kind, ExprKind::Local(local) if self.unique_array_locals.contains(&local));
+        let known_unique = !self.concurrent
+            && matches!(args[0].kind, ExprKind::Local(local) if self.unique_array_locals.contains(&local));
         let proven = self.index_proven(&args[0], &args[1]);
         if proven && self.bce_shadow {
             self.shadow_bounds_assert(base, raw_idx);
@@ -5245,9 +5267,7 @@ impl<M: Module> Translator<'_, M> {
         let unique = if known_unique {
             self.builder.ins().iconst(types::I8, 1)
         } else {
-            let rc_off = i32::try_from(rt::RC_OFFSET).expect("rc offset");
-            let rc = self.builder.ins().load(types::I64, MemFlags::trusted(), base, rc_off);
-            self.builder.ins().icmp_imm(IntCC::Equal, rc, 1)
+            self.array_local_owner(base)
         };
 
         // When the index is provably in range, the in-place fast path is gated on
@@ -5401,7 +5421,8 @@ impl<M: Module> Translator<'_, M> {
     ///
     /// - **unique, room to spare** — write the spare slot at `len` and bump the
     ///   length, in place.
-    /// - **unique, full** — grow: inline a fresh, larger pooled buffer, move the
+    /// - **unique, full** — grow in the runtime for scheduled code. Otherwise
+    ///   inline a fresh, larger pooled buffer, move the
     ///   elements over (ownership transfers, no dup/drop), append the new element,
     ///   then reclaim the old buffer inline (its children moved out). The grow
     ///   factor matches the runtime (double, from a base of 4).
@@ -5420,34 +5441,37 @@ impl<M: Module> Translator<'_, M> {
         };
 
         let len_off = i32::try_from(rt::ARRAY_LEN_OFFSET).expect("array length offset");
-        let rc_off = i32::try_from(rt::RC_OFFSET).expect("rc offset");
         let size_off = i32::try_from(rt::SIZE_OFFSET).expect("size offset");
         let elems_bytes = i64::try_from(rt::ARRAY_ELEMS_OFFSET).expect("array elems offset");
 
         let len = self.builder.ins().load(types::I64, MemFlags::trusted(), base, len_off);
-        let rc = self.builder.ins().load(types::I64, MemFlags::trusted(), base, rc_off);
+        let unique = self.array_local_owner(base);
         let size = self.builder.ins().load(types::I64, MemFlags::trusted(), base, size_off);
         // cap = (size - ARRAY_ELEMS_OFFSET) / 8
         let usable = self.builder.ins().iadd_imm(size, -elems_bytes);
         let cap = self.builder.ins().ushr_imm(usable, 3);
         let has_room = self.builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
-        let unique = self.builder.ins().icmp_imm(IntCC::Equal, rc, 1);
         // The new length, used by both unique paths; computed here so it dominates
         // them (the entry block dominates the whole append).
         let len1 = self.builder.ins().iadd_imm(len, 1);
 
-        let unique_b = self.builder.create_block();
         let fast_b = self.builder.create_block();
-        let grow_b = self.builder.create_block();
         let shared_b = self.builder.create_block();
         let merge_b = self.builder.create_block();
         self.builder.append_block_param(merge_b, types::I64);
-        self.builder.ins().brif(unique, unique_b, &[], shared_b, &[]);
-
-        // Unique owner: append in place if there is spare capacity, else grow.
-        self.builder.switch_to_block(unique_b);
-        self.builder.seal_block(unique_b);
-        self.builder.ins().brif(has_room, fast_b, &[], grow_b, &[]);
+        let grow = if self.concurrent {
+            let fits = self.builder.ins().band(unique, has_room);
+            self.builder.ins().brif(fits, fast_b, &[], shared_b, &[]);
+            None
+        } else {
+            let unique_b = self.builder.create_block();
+            let grow_b = self.builder.create_block();
+            self.builder.ins().brif(unique, unique_b, &[], shared_b, &[]);
+            self.builder.switch_to_block(unique_b);
+            self.builder.seal_block(unique_b);
+            self.builder.ins().brif(has_room, fast_b, &[], grow_b, &[]);
+            Some(grow_b)
+        };
 
         // Fast path: write the spare slot at `len` and bump the length.
         self.builder.switch_to_block(fast_b);
@@ -5457,30 +5481,32 @@ impl<M: Module> Translator<'_, M> {
         self.builder.ins().store(MemFlags::trusted(), len1, base, len_off);
         self.builder.ins().jump(merge_b, &[base.into()]);
 
-        // Grow path (unique but full, so `len == cap`): a fresh buffer of double the
-        // capacity (4 from empty), the elements moved over, the new element
-        // appended, and the old buffer reclaimed.
-        self.builder.switch_to_block(grow_b);
-        self.builder.seal_block(grow_b);
-        self.check_array_capacity(len1);
-        let is_empty = self.builder.ins().icmp_imm(IntCC::Equal, cap, 0);
-        let doubled = self.builder.ins().ishl_imm(cap, 1);
-        let four = self.builder.ins().iconst(types::I64, 4);
-        let new_cap = self.builder.ins().select(is_empty, four, doubled);
-        let max = i64::try_from(rt::MAX_ARRAY_CAPACITY).expect("maximum array capacity");
-        let max = self.builder.ins().iconst(types::I64, max);
-        let new_cap = self.builder.ins().umin(new_cap, max);
-        let new_bytes = self.builder.ins().ishl_imm(new_cap, 3);
-        let new_size = self.builder.ins().iadd_imm(new_bytes, elems_bytes);
-        let grown = self.inline_alloc_array(new_size);
-        self.copy_array_elems(base, grown, len);
-        let (gaddr, gslot) = self.array_elem_addr(grown, len);
-        self.array_push_store(grown, gaddr, gslot, value, concrete_float, generic);
-        self.builder.ins().store(MemFlags::trusted(), len1, grown, len_off);
-        self.inline_free_array(base, size);
-        self.builder.ins().jump(merge_b, &[grown.into()]);
+        if let Some(grow_b) = grow {
+            // Grow path (unique but full, so `len == cap`): a fresh buffer of double the
+            // capacity (4 from empty), the elements moved over, the new element
+            // appended, and the old buffer reclaimed.
+            self.builder.switch_to_block(grow_b);
+            self.builder.seal_block(grow_b);
+            self.check_array_capacity(len1);
+            let is_empty = self.builder.ins().icmp_imm(IntCC::Equal, cap, 0);
+            let doubled = self.builder.ins().ishl_imm(cap, 1);
+            let four = self.builder.ins().iconst(types::I64, 4);
+            let new_cap = self.builder.ins().select(is_empty, four, doubled);
+            let max = i64::try_from(rt::MAX_ARRAY_CAPACITY).expect("maximum array capacity");
+            let max = self.builder.ins().iconst(types::I64, max);
+            let new_cap = self.builder.ins().umin(new_cap, max);
+            let new_bytes = self.builder.ins().ishl_imm(new_cap, 3);
+            let new_size = self.builder.ins().iadd_imm(new_bytes, elems_bytes);
+            let grown = self.inline_alloc_array(new_size);
+            self.copy_array_elems(base, grown, len);
+            let (gaddr, gslot) = self.array_elem_addr(grown, len);
+            self.array_push_store(grown, gaddr, gslot, value, concrete_float, generic);
+            self.builder.ins().store(MemFlags::trusted(), len1, grown, len_off);
+            self.inline_free_array(base, size);
+            self.builder.ins().jump(merge_b, &[grown.into()]);
+        }
 
-        // Shared: the runtime copies the shared buffer with the new element.
+        // The runtime copies a shared buffer or grows a full local one.
         self.builder.switch_to_block(shared_b);
         self.builder.seal_block(shared_b);
         // The runtime expects a uniform value: a concrete float's raw bits are
