@@ -27,6 +27,31 @@ fn formatting_zero_keeps_one_digit() {
 }
 
 #[test]
+fn decimal_groups_keep_zeroes_between_nonzero_digits() {
+    let mut buffer = [0xff; 20];
+    assert_eq!(decimal_bytes(1_000_000_000_000_000_001, &mut buffer), b"1000000000000000001");
+}
+
+#[test]
+fn a_single_leading_digit_follows_the_minus_sign() {
+    let mut buffer = [0xff; 20];
+    assert_eq!(decimal_bytes(-100, &mut buffer), b"-100");
+}
+
+#[test]
+fn two_leading_digits_need_no_extra_prefix() {
+    let mut buffer = [0xff; 20];
+    assert_eq!(decimal_bytes(9900, &mut buffer), b"9900");
+}
+
+#[test]
+fn one_pair_fills_the_low_digits_after_a_longer_conversion() {
+    let mut buffer = [0xff; 20];
+    assert_eq!(decimal_bytes(i64::MIN, &mut buffer), b"-9223372036854775808");
+    assert_eq!(decimal_bytes(10, &mut buffer), b"10");
+}
+
+#[test]
 fn empty_bytes_share_immortal_storage() {
     let _guard = lock();
     let base = (live_count(), live_bytes());
@@ -119,6 +144,19 @@ mod proptests {
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn decimal_groups_match_rust_around_every_power_of_ten(
+            exponent in 0u32..=18,
+            adjustment in -2i64..=2,
+            negative in any::<bool>(),
+        ) {
+            let mut buffer = [0xff; 20];
+            let n = 10i64.pow(exponent) + adjustment;
+            let value = if negative { -n } else { n };
+            let expected = value.to_string();
+            prop_assert_eq!(decimal_bytes(value, &mut buffer), expected.as_bytes());
+        }
+
         #[test]
         fn integer_rendering_matches_rust(value in any::<i64>()) {
             let _guard = lock();

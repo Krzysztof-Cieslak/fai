@@ -102,6 +102,7 @@
   and resumes partial writes without traversing the input list again.
 - Format `Int.toString` directly from a full-width register. Append decimal
   digits and a following literal to a String builder without a temporary String.
+  Both paths render two digits at a time using a small fixed table.
 - Reduce temporary allocations in `Url.parse` by slicing query and fragment
   components directly and building the final URL once. Speed up single-byte
   delimiter searches for URLs and `String.splitOnce`.

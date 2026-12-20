@@ -3772,6 +3772,9 @@ Editor integration:
     pass combines the prefix, the integer and an optional following literal.
     The runtime formats up to 20 ASCII bytes in stack storage, checks the total
     size and appends directly with the usual uniqueness and growth rules.
+    The shared decimal renderer divides the unsigned magnitude into two-digit
+    groups. A compile-time table supplies ASCII digit pairs in byte order;
+    only the leading group can use a single digit.
     A computed suffix stays after the append. An independently bound decimal
     string keeps its original lifetime and can be shared.
   - **Proven structurally, not by the named bellwethers.** The acceptance signal is
