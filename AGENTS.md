@@ -507,8 +507,11 @@ At most eight variants are generated; exact constant folding exposes ordinary
 loop lowering. Dynamic arguments retain evaluation order, and generic, exported,
 effectful or unsupported functions keep their shared entry.
 Spread-result entries can loop an exactly returned self-call by rebinding their
-scalar and aggregate-component locals simultaneously. Post-call work, temporary
-borrow conversions and stack-backed captures keep ordinary calls. A carried Float
+scalar and aggregate-component locals simultaneously. Post-call work and temporary
+borrow conversions keep ordinary calls. A locally created callback or partial
+application passed to a self-call owns storage that survives the next iteration.
+Other temporary callbacks can stay on the stack, including in a terminating
+branch, without preventing loop lowering. A carried Float
 record therefore needs neither a recursive frame nor an intermediate cell on the
 eligible path; broader boxed-result and nested aggregate loops remain deferred.
 Native function entries use at least 64-byte alignment in both AOT and JIT code.

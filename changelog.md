@@ -11,6 +11,10 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Preserve constant stack use for tail calls returning several registers
+  when another branch uses a temporary callback. This fixes stack overflows
+  on long SemVer requirements. A closure or partial application carried
+  into the next iteration keeps its own storage.
 - Release temporary values borrowed by calls that return multiple values
   in registers. This fixes a leak when passing a top-level value directly
   to a function returning a `Result` or tuple. Preserve the original value

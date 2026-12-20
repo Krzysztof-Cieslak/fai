@@ -44,6 +44,30 @@ fn saturated_inline_lambda_still_stack_allocates() {
 }
 
 #[test]
+fn a_fresh_callback_carried_by_a_self_call_owns_its_storage() {
+    let body = marked("let make n old = if n = 0 then old 0 else make (n - 1) (fun x -> x + n)");
+    assert!(body.contains("closure/heap"), "{body}");
+    assert!(!body.contains("closure/stack"), "{body}");
+}
+
+#[test]
+fn both_conditional_aliases_of_carried_partials_own_their_storage() {
+    let body = marked(
+        "let add a b = a + b\nlet make n f =\n  let left = add n\n  let right = add (n + 1)\n  let next = if n = 1 then left else right\n  if n = 0 then f 1 else make (n - 1) next",
+    );
+    assert_eq!(body.matches("(app @add").count(), 2, "{body}");
+    assert!(!body.contains("app stack"), "{body}");
+}
+
+#[test]
+fn a_callback_from_an_outer_frame_can_still_be_lent_to_a_loop() {
+    let body = marked(
+        "let go n f = if n = 0 then f 1 else go (n - 1) f\nlet make n = go n (fun x -> x + n)",
+    );
+    assert!(body.contains("closure/stack"), "{body}");
+}
+
+#[test]
 fn generic_map_records_an_arity_requirement() {
     let mut db = FaiDatabase::new();
     let id = db.add_source("M.fai".into(), "module M\nlet map f xs =\n  match xs with\n  | [] -> []\n  | x :: rest -> f x :: map f rest\n".into());

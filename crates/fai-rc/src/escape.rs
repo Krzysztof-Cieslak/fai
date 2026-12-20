@@ -189,8 +189,9 @@ pub fn mark_escaping_closures(db: &dyn Db, lowered: &mut LoweredDef) {
     let def = lowered.def;
     let arities: Vec<_> = lowered.fns.iter().map(|f| f.params.len()).collect();
     for f in &mut lowered.fns {
-        // Marking runs after the signatures are finalized, so self-calls consult
-        // the memoized query (not an in-progress signature).
+        // Marking also accounts for reuse of this frame by a self-call.
+        // Callers have their own, longer-lived frames and continue to use
+        // the ordinary escape profile.
         let analysis = analyze(db, &f.params, &f.body, def, None, &arities);
         let marker = Marker { db, self_def: def, arities: &arities, locals: &analysis.arities };
         marker.mark(&mut f.body, &analysis.escaped);
@@ -341,11 +342,11 @@ struct Analysis {
     arities: FxHashMap<LocalId, usize>,
 }
 
-/// Per-argument escape flags for a call: a saturated self-call uses the in-progress
-/// signature (during the fixpoint) or the finalized query (during marking); a
-/// saturated call to another function consults its escape signature; every other
-/// call (a first-class callee, or an under-application whose closure rides into a
-/// partial application) escapes its arguments.
+/// A saturated self-call uses the in-progress signature during inference.
+/// During allocation marking it is an escape boundary: a fresh callback
+/// carried into the next iteration must survive reuse of the same stack slot.
+/// Other direct calls use their callee's profile. Unknown calls and partial
+/// applications can retain all their arguments.
 fn call_arg_uses(
     db: &dyn Db,
     self_def: DefId,
@@ -355,15 +356,11 @@ fn call_arg_uses(
 ) -> Vec<EscapeUse> {
     if let K::Global(def) = &func.kind {
         if *def == self_def {
-            if let Some(sig) = self_sig {
-                if !sig.is_empty() && nargs >= sig.len() {
-                    return sig.to_vec();
-                }
-            } else if let Some(file) = db.source_file(def.file) {
-                let sig = escape_profile(db, file, def.name);
-                if !sig.is_empty() && nargs >= sig.len() {
-                    return sig;
-                }
+            if let Some(sig) = self_sig
+                && !sig.is_empty()
+                && nargs >= sig.len()
+            {
+                return sig.to_vec();
             }
         } else if let Some(file) = db.source_file(def.file) {
             let sig = escape_profile(db, file, def.name);
@@ -411,8 +408,8 @@ fn runtime_arity(
 struct Analyzer<'a> {
     db: &'a dyn Db,
     self_def: DefId,
-    /// The in-progress self signature during the fixpoint (`Some`), or `None` when
-    /// marking (self-calls then consult the finalized query).
+    /// `None` during allocation marking, when the next iteration can reuse
+    /// the current frame. Inference supplies the in-progress signature.
     self_sig: Option<&'a [EscapeUse]>,
     /// The tracked roots each local derives from, including both arms of an
     /// alias-producing branch and the result of a nested let expression.
