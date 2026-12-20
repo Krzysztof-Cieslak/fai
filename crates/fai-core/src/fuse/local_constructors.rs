@@ -6,9 +6,7 @@
 
 use super::*;
 use crate::ir::FieldIndex;
-use fai_resolve::AdtRef;
-use fai_types::RowEnd;
-use rustc_hash::FxHashSet;
+use crate::resources::resource_free;
 
 pub(super) fn reduce(db: &dyn Db, base: Arc<LoweredDef>) -> Arc<LoweredDef> {
     let mut cx = Reducer {
@@ -66,60 +64,6 @@ pub(super) fn children(e: &mut CExpr, f: &mut impl FnMut(&mut CExpr)) {
         | K::HoleStart { body, .. } => f(body),
         K::HoleFill { cell, .. } => f(cell),
         _ => {}
-    }
-}
-
-pub(super) fn resource_free(
-    db: &dyn Db,
-    ty: &Ty,
-    visiting: &mut FxHashSet<AdtRef>,
-    budget: &mut usize,
-) -> bool {
-    if *budget == 0 {
-        return false;
-    }
-    *budget -= 1;
-    match ty {
-        Ty::Unit
-        | Ty::Con(Con::Int | Con::Float | Con::Bool | Con::Char | Con::String | Con::Bytes) => true,
-        Ty::App(head, item) if matches!(head.as_ref(), Ty::Con(Con::List | Con::Array)) => {
-            resource_free(db, item, visiting, budget)
-        }
-        Ty::Tuple(fields) => fields.iter().all(|field| resource_free(db, field, visiting, budget)),
-        Ty::Record(row) if row.tail == RowEnd::Closed => {
-            row.fields.iter().all(|(_, field)| resource_free(db, field, visiting, budget))
-        }
-        Ty::Adt(adt) => {
-            if visiting.contains(adt) {
-                return true;
-            }
-            let Some(file) = db.source_file(adt.file) else { return false };
-            let decls = fai_resolve::type_decls(db, file);
-            let Some(info) = decls.type_named(adt.name) else { return false };
-            if info.opaque || info.is_alias || !info.params.is_empty() {
-                return false;
-            }
-            visiting.insert(*adt);
-            let result = info.ctors.iter().all(|name| {
-                let Some(ctor) = decls.ctor(*name) else { return false };
-                let Some(scheme) = fai_types::constructor_scheme(db, file, *name) else {
-                    return false;
-                };
-                let repr = crate::representation::runtime_type(db, &scheme.ty);
-                let mut ty = &repr;
-                for _ in 0..ctor.arity {
-                    let Ty::Arrow(input, output, _) = ty else { return false };
-                    if !resource_free(db, input, visiting, budget) {
-                        return false;
-                    }
-                    ty = output;
-                }
-                true
-            });
-            visiting.remove(adt);
-            result
-        }
-        _ => false,
     }
 }
 
@@ -224,8 +168,7 @@ impl Reducer<'_> {
             K::MakeData { args, reuse: None, .. } => {
                 *leaves += 1;
                 *constructors += 1;
-                args.iter()
-                    .all(|arg| resource_free(self.db, &arg.ty, &mut FxHashSet::default(), &mut 128))
+                args.iter().all(|arg| resource_free(self.db, &arg.ty, 128))
             }
             // These branches retain their forcing/call boundary. Distributing
             // the continuation can still remove cells on constructor branches.
@@ -312,9 +255,7 @@ impl Reducer<'_> {
                 }
                 K::MakeData { tag, args, reuse: None, .. }
                     if args.len() <= 8
-                        && args.iter().all(|arg| {
-                            resource_free(self.db, &arg.ty, &mut FxHashSet::default(), &mut 128)
-                        }) =>
+                        && args.iter().all(|arg| resource_free(self.db, &arg.ty, 128)) =>
                 {
                     let fields: Vec<_> = args
                         .iter()

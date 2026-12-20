@@ -1,10 +1,11 @@
 //! Type-derived bounds for data headers, retained after nominal type erasure.
 
 use fai_core::ir::{CExpr, DataShape, ExprKind as K};
+use fai_core::resources::resource_free;
 use fai_db::Db;
-use fai_resolve::{AdtRef, LocalId, type_decls};
+use fai_resolve::{LocalId, type_decls};
 use fai_types::{Con, RowEnd, Ty};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::reuse_sig::e_children;
 
@@ -44,7 +45,7 @@ impl Collector<'_> {
         }
         let shape = *self.types.entry(ty.clone()).or_insert_with(|| {
             let mut shape = shape(self.db, ty)?;
-            shape.resource_free = resource_free(self.db, ty, &mut FxHashSet::default(), &mut 256);
+            shape.resource_free = is_resource_free(self.db, ty);
             Some(shape)
         });
         self.locals
@@ -173,74 +174,10 @@ fn structural_shape<'a>(fields: impl Iterator<Item = &'a Ty>) -> Option<DataShap
     })
 }
 
-fn resource_free(
-    db: &dyn Db,
-    ty: &Ty,
-    visiting: &mut FxHashSet<AdtRef>,
-    budget: &mut usize,
-) -> bool {
-    if *budget == 0 {
-        return false;
-    }
-    *budget -= 1;
-    match ty {
-        Ty::Unit
-        | Ty::Con(Con::Int | Con::Float | Con::Bool | Con::Char | Con::String | Con::Bytes) => true,
-        Ty::App(head, element) if matches!(head.as_ref(), Ty::Con(Con::List | Con::Array)) => {
-            resource_free(db, element, visiting, budget)
-        }
-        Ty::Tuple(fields) => fields.iter().all(|ty| resource_free(db, ty, visiting, budget)),
-        Ty::Record(row) if row.tail == RowEnd::Closed => {
-            row.fields.iter().all(|(_, ty)| resource_free(db, ty, visiting, budget))
-        }
-        Ty::Adt(adt) => {
-            if visiting.contains(adt) {
-                return true;
-            }
-            let Some(file) = db.source_file(adt.file) else {
-                return false;
-            };
-            let decls = type_decls(db, file);
-            let Some(info) = decls.type_named(adt.name) else {
-                return false;
-            };
-            // Native handles have opaque placeholder declarations. Unknown type
-            // arguments and abstract representations cannot prove this property.
-            if info.opaque || info.is_alias || !info.params.is_empty() {
-                return false;
-            }
-            visiting.insert(*adt);
-            let result = info.ctors.iter().all(|name| {
-                let Some(ctor) = decls.ctor(*name) else {
-                    return false;
-                };
-                let Some(scheme) = fai_types::constructor_scheme(db, file, *name) else {
-                    return false;
-                };
-                let repr = fai_core::representation::runtime_type(db, &scheme.ty);
-                let mut ty = &repr;
-                for _ in 0..ctor.arity {
-                    let Ty::Arrow(from, to, _) = ty else {
-                        return false;
-                    };
-                    if !resource_free(db, from, visiting, budget) {
-                        return false;
-                    }
-                    ty = to;
-                }
-                true
-            });
-            visiting.remove(adt);
-            result
-        }
-        _ => false,
-    }
-}
-
 /// Whether a value has no observable resource finalization. Unknown and opaque
 /// types retain their exact release positions.
 pub(crate) fn is_resource_free(db: &dyn Db, ty: &Ty) -> bool {
-    resource_free(db, ty, &mut FxHashSet::default(), &mut 256)
+    resource_free(db, ty, 256)
 }
 
 #[cfg(test)]
@@ -373,12 +310,7 @@ mod tests {
         let mut db = fai_db::FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let file = db.add_source("M.fai".into(), source.into());
-        resource_free(
-            &db,
-            &Ty::Adt(AdtRef::new(file, Symbol::intern("T"))),
-            &mut FxHashSet::default(),
-            &mut 256,
-        )
+        super::is_resource_free(&db, &Ty::Adt(AdtRef::new(file, Symbol::intern("T"))))
     }
 
     #[test]

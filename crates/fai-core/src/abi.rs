@@ -16,6 +16,7 @@ use fai_syntax::ast::ItemKind;
 
 use crate::ir::{FnAbi, Repr};
 use crate::niche::niche_scheme;
+use crate::resources::plain_result_value;
 
 /// `name`'s native calling-convention shape (see [`FnAbi`]). Tracked so its
 /// memoization boundary keeps a dependent's recompute independent of unrelated
@@ -157,41 +158,6 @@ fn aggregate_width(ty: &fai_types::Ty) -> Option<u8> {
     Some(n as u8)
 }
 
-// Separating a tag from its payload can release the payload before a later
-// tag-only observation. Admit only values with no observable finalization.
-fn plain_result_value(db: Option<&dyn Db>, ty: &fai_types::Ty) -> bool {
-    use fai_types::{Con, RowEnd, Ty};
-    fn visit(db: Option<&dyn Db>, ty: &Ty, remaining: &mut usize) -> bool {
-        if *remaining == 0 {
-            return false;
-        }
-        *remaining -= 1;
-        match ty {
-            Ty::Unit
-            | Ty::Con(Con::Int | Con::Float | Con::Bool | Con::Char | Con::String | Con::Bytes) => {
-                true
-            }
-            Ty::App(head, value) => {
-                let container = match head.as_ref() {
-                    Ty::Con(Con::List | Con::Array) => true,
-                    Ty::Adt(adt) => {
-                        adt.name.as_str() == "Option"
-                            && Some(adt.file) == db.and_then(fai_resolve::prelude_source)
-                    }
-                    _ => false,
-                };
-                container && visit(db, value, remaining)
-            }
-            Ty::Tuple(fields) => fields.iter().all(|field| visit(db, field, remaining)),
-            Ty::Record(row) if row.tail == RowEnd::Closed => {
-                row.fields.iter().all(|(_, field)| visit(db, field, remaining))
-            }
-            _ => false,
-        }
-    }
-    visit(db, ty, &mut 256)
-}
-
 /// A bounded Result return layout. Float payloads retain their scalar-slot box.
 #[must_use]
 pub fn tagged_result_layout(db: &dyn Db, ty: &fai_types::Ty) -> Option<[u8; 2]> {
@@ -314,6 +280,75 @@ mod tests {
             "module M\ntype Option 'a = | Stored 'a Reader\nlet make r = (\"file\", Stored 1 r)\n",
         );
         assert_eq!(pair.ret, Repr::Uniform);
+    }
+
+    #[test]
+    fn concrete_union_payloads_travel_as_owned_words() {
+        assert_eq!(
+            source_result_shape(
+                "module M\ntype Value = | Empty | Number Int | Pair Value Value\ntype Reason = | Missing | Bad (Option String)\nmake : Value -> Result Value Reason\nlet make v = Ok v\n"
+            ),
+            Some([0, 0])
+        );
+    }
+
+    #[test]
+    fn unions_inside_result_tuples_keep_independent_owners() {
+        assert_eq!(
+            source_result_shape(
+                "module M\ntype Token = | Eof | Literal Float | Word String\nmake : Token -> Result (Token * List Token) String\nlet make v = Ok (v, [v])\n"
+            ),
+            Some([2, 0])
+        );
+    }
+
+    #[test]
+    fn a_recursive_back_edge_does_not_hide_an_unused_resource_variant() {
+        assert_eq!(
+            source_result_shape(
+                "module M\ntype A = | Empty | More B\ntype B = | Back A | Open (Option Reader)\nmake : Int -> Result Int A\nlet make n = Ok n\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn opaque_union_placeholders_cannot_prove_plain_result_payloads() {
+        assert_eq!(
+            source_result_shape(
+                "module M\npublic opaque type Handle = | Storage Int\nmake : Int -> Result Handle String\nlet make n = Ok (Storage n)\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn union_methods_can_capture_resources() {
+        assert_eq!(
+            source_result_shape(
+                "module M\ntype Job = | Closed | Run (Unit -> Int)\nmake : Int -> Result Job String\nlet make _ = Ok Closed\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn only_concrete_nonparametric_unions_extend_result_layouts() {
+        assert_eq!(
+            source_result_shape(
+                "module M\ntype Token 'a = | Literal 'a\nmake : Int -> Result (Token Int) String\nlet make n = Ok (Literal n)\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn wide_nullary_unions_also_spend_the_type_walk_budget() {
+        let ctors = (0..256).map(|i| format!("| Case{i}")).collect::<Vec<_>>().join(" ");
+        let src = format!(
+            "module M\ntype Code = {ctors}\nmake : Code -> Result Code String\nlet make v = Ok v\n"
+        );
+        assert_eq!(source_result_shape(&src), None);
     }
 
     #[test]

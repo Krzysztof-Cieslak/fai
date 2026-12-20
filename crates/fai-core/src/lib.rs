@@ -27,6 +27,7 @@ pub mod pretty;
 pub mod purity;
 pub mod reassoc;
 pub mod representation;
+pub mod resources;
 mod scalar_peel;
 mod test_support;
 pub use test_support::{test_location_key, test_location_target};
