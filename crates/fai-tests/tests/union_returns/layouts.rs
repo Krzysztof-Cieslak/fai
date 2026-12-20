@@ -1,0 +1,125 @@
+//! Mutually exclusive payloads sharing a return register can have unrelated headers.
+
+use super::*;
+
+const VALUES: &str = r#"module Producer
+public type Wide =
+  { a : Int, b : Int, c : Int, d : Int, e : Int, f : Int, g : Int, h : Int,
+    i : Int, j : Int, k : Int, l : Int, m : Int, n : Int, o : Int, p : Int }
+public type Small = { code : Int }
+public type Reason = | Invalid Int
+public type Problem = { reason : Reason }
+public type Real = { x : Float }
+
+let wide x =
+  { a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8,
+    i = 9, j = 10, k = 11, l = 12, m = 13, n = 14, o = 15, p = x }
+
+public records : Int -> Result Wide Small
+let records n = if n < 0 then Err { code = n } else Ok (wide n)
+
+public reversed : Int -> Result Small Wide
+let reversed n = if n < 0 then Ok { code = n } else Err (wide n)
+
+public parse : Int -> Result Wide Problem
+let parse n = if n < 0 then Err { reason = Invalid n } else Ok (wide n)
+
+public real : Int -> Result Real Small
+let real n = if n = 0 then Err { code = n } else Ok { x = Float.fromBits n }
+"#;
+
+const READERS: &str = r#"module Main
+public records : Int -> Int
+let records n =
+  match Producer.records n with
+  | Err e -> e.code
+  | Ok r -> r.p
+
+public reversed : Int -> Int
+let reversed n =
+  match Producer.reversed n with
+  | Ok r -> r.code
+  | Err e -> e.p
+
+public parse : Int -> Int
+let parse n =
+  let result = Producer.parse n
+  let value =
+    match result with
+    | Err e ->
+      match e.reason with
+      | Producer.Invalid code -> code
+    | Ok r -> r.p
+  if result = Producer.parse n then value else 0
+
+public merged : Int -> Int
+let merged n =
+  let result = if n < 0 then Producer.records n else Producer.records (n + 1)
+  match result with
+  | Err e -> e.code
+  | Ok r -> r.p
+
+public bits : Int -> Int
+let bits n =
+  match Producer.real n with
+  | Err e -> e.code
+  | Ok r -> Float.toBits r.x
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let wide = records 42 = 42 && reversed 73 = 73 && merged 41 = 42
+  let compact = records (-7) = -7 && reversed (-9) = -9 && merged (-1) = -1
+  let shared = parse 0x7fffffffffffffff = 0x7fffffffffffffff && parse (-8) = -8
+  let scalar = bits 0xfff8000000000082 = 0xfff8000000000082 && bits 0 = 0
+  rt.console.writeLine (if wide && compact && shared && scalar then "ok" else "wrong")
+"#;
+
+#[track_caller]
+fn check_layout(name: &str, input: i64, expected: i64) {
+    let _guard = RUN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, file) = sources(AllocationControl::Enabled, VALUES, READERS);
+    let mut program = fai_driver::jit_compile(&db, file).unwrap();
+    let read = program.function(Symbol::intern(name)).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    let result = rt::apply(read, &[rt::make_int(input)]);
+    assert_eq!(rt::read_int(result), expected);
+    rt::fai_drop(result);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
+}
+
+#[test]
+fn compact_error_does_not_change_the_success_field_offset() {
+    check_layout("records", 42, 42);
+}
+
+#[test]
+fn compact_success_does_not_change_the_error_field_offset() {
+    check_layout("reversed", 73, 73);
+}
+
+#[test]
+fn a_local_merge_keeps_the_selected_payload_layout() {
+    check_layout("merged", 41, 42);
+}
+
+#[test]
+fn a_retained_result_keeps_its_wide_record_and_full_width_field_alive() {
+    check_layout("parse", i64::MAX, i64::MAX);
+}
+
+#[test]
+fn a_uniform_error_field_does_not_hide_a_raw_success_slot() {
+    check_layout("bits", i64::MIN, i64::MIN);
+}
+
+#[test]
+fn serialized_results_keep_each_arms_header_and_scalar_bitmap() {
+    let (db, file) = sources(AllocationControl::Enabled, VALUES, READERS);
+    check_worker(&db, file);
+}
+
+#[test]
+fn native_results_keep_each_arms_header_and_scalar_bitmap() {
+    let (db, file) = sources(AllocationControl::Enabled, VALUES, READERS);
+    check_native(&db, file);
+}
