@@ -250,6 +250,62 @@ fn apply_partial_then_complete() {
     assert_eq!(live_count(), base, "closure + pap fully released");
 }
 
+unsafe extern "C" fn collect_args<const N: usize>(_env: *const i64, args: *const i64) -> Value {
+    // SAFETY: the test closure's arity is N. Transfer the N owned values
+    // into a list so both argument order and lifetime are observable.
+    cons_list(unsafe { std::slice::from_raw_parts(args, N) })
+}
+
+#[test]
+fn four_argument_partial_preserves_saved_values_across_shared_calls() {
+    let _g = lock();
+    let base = (live_count(), live_bytes());
+    let f = closure(collect_args::<4>, 4);
+    let partial = apply(f, &[make_str("one"), make_str("two")]);
+    fai_mark_shared(partial);
+    let first = apply(fai_dup(partial), &[make_str("three"), make_str("four")]);
+    let second = apply(partial, &[make_str("a"), make_str("b")]);
+    let expected = cons_list(&["one", "two", "three", "four"].map(make_str));
+    assert_eq!(fai_equal(first, expected), TRUE);
+    assert_eq!(fai_equal(second, cons_list(&["one", "two", "a", "b"].map(make_str))), TRUE);
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn partial_arguments_can_cross_the_stack_limit_while_still_unsaturated() {
+    let _g = lock();
+    let base = (live_count(), live_bytes());
+    let f = closure(collect_args::<6>, 6);
+    let first = apply(f, &[make_int(i64::MIN), make_int(2)]);
+    let second = apply(first, &[make_int(3), make_int(4)]);
+    let third = apply(second, &[make_int(5)]);
+    let result = apply(third, &[make_int(i64::MAX)]);
+    let expected = cons_list(&[i64::MIN, 2, 3, 4, 5, i64::MAX].map(make_int));
+    assert_eq!(fai_equal(result, expected), TRUE);
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn wide_partial_over_application_passes_the_suffix_to_the_returned_function() {
+    let _g = lock();
+    let base = (live_count(), live_bytes());
+    let partial = apply(closure(code_const, 2), &[closure(code_add3, 3)]);
+    let result = apply(partial, &[make_str("discard"), make_int(BIG), make_int(3), make_int(4)]);
+    assert!(int_eq(result, BIG + 7));
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn zero_argument_partial_accepts_a_null_argument_pointer() {
+    let _g = lock();
+    let base = (live_count(), live_bytes());
+    let partial = apply(closure(code_id, 1), &[]);
+    // SAFETY: zero incoming arguments require no storage.
+    let again = unsafe { fai_apply_n(partial, 0, std::ptr::null()) };
+    assert!(int_eq(apply(again, &[make_int(BIG)]), BIG));
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
 #[test]
 fn apply_over() {
     let _g = lock();

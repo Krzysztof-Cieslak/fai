@@ -4637,6 +4637,44 @@ unsafe fn make_pap(func: Value, args: *const i64, nargs: u64) -> Value {
     from_obj(p)
 }
 
+/// Expand a partial application in a separate frame. Most calls need just a
+/// few slots; a wider application still uses one contiguous argument array.
+///
+/// # Safety
+/// `callee` owns a heap or stack partial application. `args` supplies `argc`
+/// owned values and may be null only when `argc` is zero.
+#[inline(never)]
+unsafe fn apply_pap(callee: Value, argc: usize, args: *const Value) -> Value {
+    let p = as_obj(callee);
+    // SAFETY: both kinds of partial application have the same layout. Retain
+    // the target and saved arguments before dropping our reference to the
+    // shell, which may still be reachable through another alias.
+    unsafe {
+        let stored = read_u64(p, PAP_NARGS_OFFSET) as usize;
+        let total = stored + argc;
+        let mut local = [FAI_UNIT; 4];
+        let mut wide;
+        let combined = if total <= local.len() {
+            &mut local[..total]
+        } else {
+            wide = vec![FAI_UNIT; total];
+            &mut wide[..]
+        };
+        let func = fai_dup(read_i64(p, PAP_FUNC_OFFSET));
+        let (prefix, suffix) = combined.split_at_mut(stored);
+        for (i, slot) in prefix.iter_mut().enumerate() {
+            *slot = fai_dup(read_i64(p, PAP_ARGS_OFFSET + i * 8));
+        }
+        for (i, slot) in suffix.iter_mut().enumerate() {
+            *slot = *args.add(i);
+        }
+        fai_drop(callee);
+        // Ownership transfers to the call. The slots stay live until it
+        // returns, including across suspension and over-application.
+        fai_apply_n(func, total as u64, combined.as_ptr())
+    }
+}
+
 /// Applies `callee` to `argc` arguments, handling exact, partial, and
 /// over-application. Consumes `callee` and every argument.
 ///
@@ -4653,26 +4691,9 @@ pub unsafe extern "C" fn fai_apply_n(callee: Value, argc: u64, args: *const i64)
     let kind = unsafe { object_kind(p) };
 
     if kind == KIND_PAP || kind == KIND_STACK_PAP {
-        // Take owned references to the stored target and arguments, then release
-        // this reference to the shell (a stack partial application releases its
-        // children but is not freed). Dropping (rather than unconditionally
-        // freeing) is correct when the partial application is shared: a dup'd PAP
-        // applied here must not free storage another reference still holds.
-        // SAFETY: `p` is a partial application (heap or stack — identical layout).
-        unsafe {
-            let func = fai_dup(read_i64(p, PAP_FUNC_OFFSET));
-            let stored = read_u64(p, PAP_NARGS_OFFSET);
-            let total = stored + argc;
-            let mut combined: Vec<i64> = Vec::with_capacity(total as usize);
-            for i in 0..stored as usize {
-                combined.push(fai_dup(read_i64(p, PAP_ARGS_OFFSET + i * 8)));
-            }
-            for i in 0..argc as usize {
-                combined.push(*args.add(i));
-            }
-            fai_drop(callee);
-            return fai_apply_n(func, total, combined.as_ptr());
-        }
+        // SAFETY: the descriptor identifies a partial application and this
+        // call owns the callee and the incoming arguments.
+        return unsafe { apply_pap(callee, argc as usize, args) };
     }
 
     if kind != KIND_CLOSURE && kind != KIND_STACK_CLOSURE {

@@ -29,6 +29,9 @@
 - Reduce atomic reference counting when channels transfer a uniquely owned
   compact message. Pipelined HTTP servers also reuse the connection's read
   transport and track completion once per batch of small responses.
+- Complete partial applications with up to four combined arguments using
+  stack storage. `Net.sendMany` initializes only the occupied vector slots
+  and resumes partial writes without traversing the input list again.
 - Reduce temporary allocations in `Url.parse` by slicing query and fragment
   components directly and building the final URL once. Speed up single-byte
   delimiter searches for URLs and `String.splitOnce`.

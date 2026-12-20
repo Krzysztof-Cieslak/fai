@@ -27,6 +27,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::io;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -828,52 +829,35 @@ fn send_many_chunks(
     mut write: impl FnMut(&[io::IoSlice<'_>]) -> io::Result<usize>,
 ) -> Result<(), String> {
     let mut cursor = chunks;
-    let mut offset = 0;
-    let mut batch = [io::IoSlice::new(&[]); GATHER_BATCH];
+    let mut batch = [MaybeUninit::uninit(); GATHER_BATCH];
     while crate::is_boxed(cursor) {
         let mut used = 0;
-        let mut next = cursor;
-        let mut skip = offset;
-        while crate::is_boxed(next) && used < batch.len() {
+        while crate::is_boxed(cursor) && used < batch.len() {
             // SAFETY: chunks owns this cons cell and its Bytes head until return.
-            let (bytes, tail) = unsafe { byte_chunk(next) };
-            if skip < bytes.len() {
-                batch[used] = io::IoSlice::new(&bytes[skip..]);
+            let (bytes, tail) = unsafe { byte_chunk(cursor) };
+            if !bytes.is_empty() {
+                batch[used].write(io::IoSlice::new(bytes));
                 used += 1;
             }
-            skip = 0;
-            next = tail;
-        }
-        if used == 0 {
-            break;
-        }
-        if scheduler::is_cancelled() {
-            return Err(scheduler::CANCELLED_MESSAGE.to_owned());
-        }
-        let mut written = match write(&batch[..used]) {
-            Ok(0) => return Err("send: connection closed".to_owned()),
-            Ok(count) => count,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error.to_string()),
-        };
-        while crate::is_boxed(cursor) {
-            // SAFETY: the original chunks owner is still live through this walk.
-            let (bytes, tail) = unsafe { byte_chunk(cursor) };
-            let remaining = bytes.len() - offset;
-            if written < remaining {
-                offset += written;
-                break;
-            }
-            written -= remaining;
             cursor = tail;
-            offset = 0;
+        }
+        // SAFETY: every slot below `used` was initialized in this iteration.
+        // The original list owns all buffers across partial writes and parks.
+        let mut pending = unsafe { batch[..used].assume_init_mut() };
+        while !pending.is_empty() {
+            if scheduler::is_cancelled() {
+                return Err(scheduler::CANCELLED_MESSAGE.to_owned());
+            }
+            match write(pending) {
+                Ok(0) => return Err("send: connection closed".to_owned()),
+                Ok(count) => io::IoSlice::advance_slices(&mut pending, count),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error.to_string()),
+            }
         }
     }
     Ok(())
@@ -1315,6 +1299,72 @@ mod tests {
     }
 
     #[test]
+    fn gather_write_finishes_a_partial_batch_before_loading_the_next() {
+        let _guard = crate::tests::lock();
+        let base = (crate::live_count(), crate::live_bytes());
+        let mut values: Vec<_> = (0..GATHER_BATCH).map(|_| crate::make_bytes(b"ab")).collect();
+        values.extend([crate::make_bytes(b""), crate::make_bytes(b"next")]);
+        let chunks = crate::cons_list(&values);
+        let mut calls = 0;
+        send_many_chunks(chunks, |batch| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert_eq!(batch.len(), GATHER_BATCH);
+                    Ok(GATHER_BATCH * 2 - 1)
+                }
+                2 => {
+                    assert_eq!(batch.len(), 1);
+                    assert_eq!(&*batch[0], b"b");
+                    Err(io::ErrorKind::Interrupted.into())
+                }
+                3 => {
+                    assert_eq!(batch.len(), 1);
+                    assert_eq!(&*batch[0], b"b");
+                    Ok(1)
+                }
+                4 => {
+                    assert_eq!(batch.len(), 1);
+                    assert_eq!(&*batch[0], b"next");
+                    Ok(4)
+                }
+                _ => panic!("unexpected additional write"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 4);
+        crate::fai_drop(chunks);
+        assert_eq!((crate::live_count(), crate::live_bytes()), base);
+    }
+
+    #[test]
+    fn gather_write_error_after_partial_progress_leaves_the_list_intact() {
+        let _guard = crate::tests::lock();
+        let base = (crate::live_count(), crate::live_bytes());
+        let chunks = crate::cons_list(&[crate::make_bytes(b"abc"), crate::make_bytes(b"d")]);
+        let mut accepted = false;
+        let result = send_many_chunks(chunks, |batch| {
+            if accepted {
+                assert_eq!(&*batch[0], b"bc");
+                Err(io::Error::other("failed"))
+            } else {
+                accepted = true;
+                Ok(1)
+            }
+        });
+        assert_eq!(result, Err("failed".into()));
+        send_many_chunks(chunks, |batch| {
+            assert_eq!(batch.len(), 2);
+            assert_eq!(&*batch[0], b"abc");
+            assert_eq!(&*batch[1], b"d");
+            Ok(4)
+        })
+        .unwrap();
+        crate::fai_drop(chunks);
+        assert_eq!((crate::live_count(), crate::live_bytes()), base);
+    }
+
+    #[test]
     fn gather_write_retries_interrupted_calls() {
         let _guard = crate::tests::lock();
         let chunks = crate::cons_list(&[crate::make_bytes(b"retry")]);
@@ -1346,6 +1396,40 @@ mod tests {
         let chunks = crate::cons_list(&[crate::make_bytes(b"")]);
         assert_eq!(send_many_chunks(chunks, |_| panic!("empty write")), Ok(()));
         crate::fai_drop(chunks);
+    }
+
+    mod proptests {
+        use proptest::prelude::*;
+
+        use super::{GATHER_BATCH, send_many_chunks};
+
+        proptest! {
+            #[test]
+            fn gather_write_preserves_bytes_under_arbitrary_short_writes(
+                chunks in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..9), 0..160),
+                limits in prop::collection::vec(1usize..64, 1..16),
+            ) {
+                let _guard = crate::tests::lock();
+                let base = (crate::live_count(), crate::live_bytes());
+                let parts = chunks.iter().map(|p| crate::make_bytes(p)).collect::<Vec<_>>();
+                let list = crate::cons_list(&parts);
+                let mut output = Vec::new();
+                let mut calls = 0;
+                let result = send_many_chunks(list, |batch| {
+                    assert!((1..=GATHER_BATCH).contains(&batch.len()));
+                    assert!(batch.iter().all(|part| !part.is_empty()));
+                    let limit = limits[calls % limits.len()];
+                    calls += 1;
+                    let previous = output.len();
+                    output.extend(batch.iter().flat_map(|s| s.iter().copied()).take(limit));
+                    Ok(output.len() - previous)
+                });
+                crate::fai_drop(list);
+                prop_assert_eq!(result, Ok(()));
+                prop_assert_eq!(output, chunks.concat());
+                prop_assert_eq!((crate::live_count(), crate::live_bytes()), base);
+            }
+        }
     }
 
     #[test]
