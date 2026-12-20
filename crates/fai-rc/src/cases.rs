@@ -72,10 +72,17 @@ fn returned_byte_buffers_keep_owned_parameters() {
 }
 
 #[test]
-fn byte_slices_keep_owned_parameters_for_transfer() {
-    let source = "module M\nlet prefix bytes = Bytes.slice 0 1 bytes\n";
+fn byte_slices_lend_only_the_buffer_and_consume_the_bounds() {
+    let source = "module M\nlet prefix start endPos bytes = Bytes.slice start endPos bytes\n";
     sound(source, "prefix");
-    assert_eq!(crate::tests::borrow_sig(source, "prefix"), vec![false]);
+    assert_eq!(crate::tests::borrow_sig(source, "prefix"), vec![false, false, true]);
+}
+
+#[test]
+fn appending_after_a_slice_still_owns_the_original_buffer() {
+    let source = "module M\nlet append bytes = Bytes.concat bytes (Bytes.slice 0 1 bytes)\n";
+    sound(source, "append");
+    assert_eq!(crate::tests::borrow_sig(source, "append"), vec![false]);
 }
 
 #[test]

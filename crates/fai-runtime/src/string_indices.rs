@@ -102,6 +102,46 @@ fn raw_full_width_byte_slice_transfers_the_complete_input() {
 }
 
 #[test]
+fn borrowed_full_byte_range_outlives_the_shared_source() {
+    let _guard = tests::lock();
+    let baseline = (live_count(), live_bytes());
+    let input = fai_mark_shared(make_bytes(&[0, 255, 8]));
+    let before = allocations();
+    let output = fai_bytes_slice_raw_borrowed(i64::MIN, i64::MAX, input);
+    assert_eq!(input, output);
+    assert_eq!(allocations(), before);
+    fai_drop(input);
+    assert_eq!(fai_bytes_get_borrowed(output, imm_int(1)), imm_int(255));
+    fai_drop(output);
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
+
+#[test]
+fn borrowed_byte_window_does_not_retain_the_large_buffer() {
+    let _guard = tests::lock();
+    let baseline = (live_count(), live_bytes());
+    let input = make_bytes(&[255; 65536]);
+    let output = fai_bytes_slice_raw_borrowed(6, 8, input);
+    assert_ne!(output, input);
+    assert_eq!(fai_bytes_length_borrowed(input), imm_int(65536));
+    fai_drop(input);
+    assert!(live_bytes() - baseline.1 < 128);
+    assert_eq!(fai_bytes_length(output), imm_int(2));
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
+
+#[test]
+fn a_borrowed_reversed_byte_range_keeps_its_input() {
+    let _guard = tests::lock();
+    let baseline = (live_count(), live_bytes());
+    let input = make_bytes(&[2, 3]);
+    let output = fai_bytes_slice_raw_borrowed(i64::MAX, i64::MIN, input);
+    assert_eq!(fai_bytes_length(output), imm_int(0));
+    assert_eq!(fai_bytes_length(input), imm_int(2));
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
+
+#[test]
 fn uniform_byte_slice_releases_shared_wide_bounds_on_a_reversed_range() {
     let _guard = tests::lock();
     let baseline = (live_count(), live_bytes());
@@ -119,6 +159,29 @@ mod proptests {
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn borrowed_byte_ranges_match_the_original_snapshot(
+            input in prop::collection::vec(any::<u8>(), 0..1024),
+            start in prop_oneof![-20i64..1050, any::<i64>()],
+            end in prop_oneof![-20i64..1050, any::<i64>()],
+        ) {
+            let lo = start.clamp(0, input.len() as i64) as usize;
+            let hi = end.clamp(lo as i64, input.len() as i64) as usize;
+            let _guard = tests::lock();
+            let baseline = (live_count(), live_bytes());
+            let source = make_bytes(&input);
+            let output = fai_bytes_slice_raw_borrowed(start, end, source);
+            // SAFETY: the source and result are owned Bytes at their respective reads.
+            let original = unsafe { bytes_bytes(source).to_vec() };
+            fai_drop(source);
+            // SAFETY: the slice result retains its own storage.
+            let result = unsafe { bytes_bytes(output).to_vec() };
+            fai_drop(output);
+            prop_assert_eq!(original, &input[..]);
+            prop_assert_eq!(result, &input[lo..hi]);
+            prop_assert_eq!((live_count(), live_bytes()), baseline);
+        }
+
         #[test]
         fn raw_substrings_match_independently_clipped_scalar_ranges(
             chars in prop::collection::vec(any::<char>(), 0..1024),

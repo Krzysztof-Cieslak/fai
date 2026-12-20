@@ -149,6 +149,7 @@ fn register_runtime(builder: &mut JITBuilder) {
     sym!("fai_bytes_span_table", rt::fai_bytes_span_table);
     sym!("fai_bytes_slice", rt::fai_bytes_slice);
     sym!("fai_bytes_slice_raw", rt::fai_bytes_slice_raw);
+    sym!("fai_bytes_slice_raw_borrowed", rt::fai_bytes_slice_raw_borrowed);
     sym!("fai_bytes_from_list", rt::fai_bytes_from_list);
     sym!("fai_bytes_to_list", rt::fai_bytes_to_list);
     sym!("fai_bytes_from_string", rt::fai_bytes_from_string);

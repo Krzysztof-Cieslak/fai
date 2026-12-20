@@ -5719,12 +5719,13 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     buffering uses it after full stream consumption, preserving failure order.
     Buffered sending joins the rendered head and chunks directly after checking
     their total length, avoiding an intermediate flat body.
-  - A full-range `Bytes.slice` transfers its input after clamping both bounds.
-    Partial ranges copy; boxed indices are released on both paths, and retained
-    aliases keep their contents through subsequent concatenation.
-  - Byte length, element access and UTF-8 validation borrow their immutable input.
+  - `Bytes.slice` borrows its buffer and owns both signed bounds. A clamped
+    full range acquires a reference for the result. The consuming runtime
+    entry can transfer its input directly. Partial ranges copy; boxed indices
+    are released on both paths, and aliases keep their original contents.
+  - Byte length, slicing, element access and UTF-8 validation borrow their immutable input.
     Reader helpers and invariant-buffer loops propagate the loan through ordinary
-    borrow inference. Slice/concat remain owned so transfer and reuse are possible.
+    borrow inference. Concatenation remains owned for transfer and reuse.
     Byte length and indexed access lower to native loads, including concurrent
     code. An unsigned bounds check rejects negative and oversized raw indices;
     uniform scalar arguments are consumed at conversion and results keep the

@@ -2154,12 +2154,12 @@ or transfers a sole nonempty chunk. HTTP buffering uses it after the body stream
 has completed, preserving errors and chunk order without repeated growth copies.
 Buffered sends calculate the checked length and join the head with those chunks
 directly, without first materializing a separate flat body buffer.
-`Bytes.slice` transfers its input when the clamped range covers the complete
-buffer. Partial ranges remain independent copies, and full-width index boxes
-are released on either path.
-Byte length, indexing and UTF-8 validation borrow their buffer. Borrow inference
-propagates that loan through reader helpers and invariant-buffer loops; builders
-and slice operations keep owned arguments so they can transfer or reuse storage.
+`Bytes.slice` borrows its input and returns an owned reference when the clamped
+range covers the complete buffer. Partial ranges are independent copies.
+Both bounds remain owned and full-width index boxes are released on either path.
+Byte length, indexing and UTF-8 validation also borrow their buffer. Borrow
+inference propagates these loans through reader helpers and invariant-buffer
+loops. Builders keep owned arguments for transfer and reuse.
 Byte lengths and element reads compile to native loads with raw integer indices
 and results, including in concurrent programs. Bounds failures keep the runtime
 byte-index diagnostic; uniform and first-class boundaries retain normal boxing.
