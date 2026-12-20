@@ -156,6 +156,21 @@ let effects n =
   | Err problem -> problem.reason
   | Ok data -> data.a
 
+public selected : Int -> Int
+let selected n =
+  let item = if n = 0 then Producer.make (-12) else Producer.make n
+  match item with
+  | Ok row -> row.count + String.length row.a
+  | Err problem -> problem.code + String.length problem.reason
+
+public selectedOption : Int -> Int
+let selectedOption n =
+  let value = if n = 0 then Ok (None, "missing") else Producer.maybe n
+  match value with
+  | Ok (Some x, _) -> x
+  | Ok (None, text) -> String.length text
+  | Err error -> String.length error
+
 public main : Runtime -> Unit / { Console, Concurrency }
 let main runtime =
   let (x, y) = Async.parallel2 runtime.concurrency
@@ -167,7 +182,8 @@ let main runtime =
   let ok = missing = None && choose 0 = 5 && choose (-9) = 2 && choose 9223372036854775807 = 9223372036854775807
   let options = nested 0 = "none" && nested 1 = "inner" && nested 17 = "17" && nested (-9) = "-9"
   let fields = optionalField 0 = "absent:0" && optionalField 3 = "3:3" && optionalField (-12) = "-12"
-  let good = ok && options && fields && record 42 = 47 && record (-12) = -9 && roundtrip (-9223372036854775808) = -9223372036854775808
+  let picks = selected 0 = -9 && selected 42 = 44 && selectedOption 0 = 7 && selectedOption 9223372036854775807 = 9223372036854775807
+  let good = ok && options && fields && picks && record 42 = 47 && record (-12) = -9 && roundtrip (-9223372036854775808) = -9223372036854775808
   runtime.console.writeLine (if good then a ++ b ++ present ++ Option.withDefault "?" value else "wrong")
 "#;
 

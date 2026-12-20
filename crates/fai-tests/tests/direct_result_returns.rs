@@ -25,6 +25,10 @@ impl Harness {
         db.add_source("Producer.fai".into(), r#"module Producer
 public produce : Int -> Result (Int * String) String
 let produce n = if n < 0 then Err "bad" else Ok (n, Int.toString n)
+public viaBranch : Int -> Result (Int * String) String
+let viaBranch n =
+  let selected = if n = 0 then Err "empty" else produce n
+  selected
 public pass : Result (Int * String) String -> Result (Int * String) String
 let pass value = value
 public descend : Int -> Result (Int * String) String
@@ -43,6 +47,32 @@ let floating value = Ok (value, Float.fromBits (-9223372036854775808))
         let id = db.add_source("Main.fai".into(), r#"module Main
 public consume : Int -> Int
 let consume n = match Producer.produce n with | Ok (value, text) -> value + String.length text | Err error -> String.length error
+public selected : Int -> Int
+let selected n =
+  let picked = if n = 0 then Err "zero" else Producer.produce n
+  match picked with
+  | Ok (value, text) -> value + String.length text
+  | Err error -> String.length error
+public returned : Int -> Int
+let returned n =
+  match Producer.viaBranch n with | Ok (value, _) -> value | Err text -> String.length text
+public chooseEffect : Int -> Int / { Console }
+let chooseEffect n =
+  let picked = if n = 0 then Producer.effectful 0 else Producer.effectful n
+  match picked with
+  | Ok (value, _) -> value
+  | Err _ -> -1
+public different : Int -> Result String (Int * String * String)
+let different n =
+  let result = if n < 0 then Err "negative" else Producer.produce n
+  match result with
+  | Ok (_, text) -> Ok text
+  | Err text -> Err (n, text, "!")
+public differentCount : Int -> Int
+let differentCount n =
+  match different n with
+  | Ok text -> String.length text
+  | Err (value, a, b) -> value + String.length a + String.length b
 public boxed : Int -> Result (Int * String) String
 let boxed n = Producer.produce n
 public ignore : Int -> Bool
@@ -88,6 +118,80 @@ let main r =
     fn call(&mut self, name: &str, n: i64) -> rt::Value {
         rt::apply(self.program.function(Symbol::intern(name)).unwrap(), &[rt::make_int(n)])
     }
+}
+
+#[test]
+fn conditional_success_uses_just_the_payload_allocation() {
+    let mut h = Harness::new();
+    let before = (rt::live_count(), rt::live_bytes());
+    rt::reset_allocations();
+    let result = h.call("selected", 42);
+    assert_eq!(rt::read_int(result), 44);
+    assert_eq!(rt::allocations(), 1);
+    rt::fai_drop(result);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
+}
+
+#[test]
+fn disabling_scalar_replacement_retains_the_conditional_boxes() {
+    let mut h = Harness::controlled(fai_db::AllocationControl::NoScalarReplacement);
+    rt::reset_allocations();
+    let result = h.call("selected", 42);
+    assert_eq!(rt::read_int(result), 44);
+    assert_eq!(rt::allocations(), 3);
+    rt::fai_drop(result);
+}
+
+#[test]
+fn conditional_literal_error_uses_no_heap_storage() {
+    let mut h = Harness::new();
+    rt::reset_allocations();
+    let result = h.call("selected", 0);
+    assert_eq!(rt::read_int(result), 4);
+    assert_eq!(rt::allocations(), 0);
+    rt::fai_drop(result);
+}
+
+#[test]
+fn conditional_forwarding_does_not_rebox_a_direct_result() {
+    let mut h = Harness::new();
+    rt::reset_allocations();
+    let result = h.call("returned", 42);
+    assert_eq!(rt::read_int(result), 42);
+    assert_eq!(rt::allocations(), 1);
+    rt::fai_drop(result);
+}
+
+#[test]
+fn conditional_components_use_the_local_layout_before_the_outer_result_layout() {
+    let mut h = Harness::new();
+    let before = (rt::live_count(), rt::live_bytes());
+    let result = h.call("differentCount", i64::MIN);
+    assert_eq!(rt::read_int(result), i64::MIN + 9);
+    rt::fai_drop(result);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
+}
+
+#[test]
+fn conditional_success_releases_a_full_width_transport_box() {
+    let mut h = Harness::new();
+    let before = (rt::live_count(), rt::live_bytes());
+    let result = h.call("selected", i64::MAX);
+    assert_eq!(rt::read_int(result), i64::MAX.wrapping_add(19));
+    rt::fai_drop(result);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
+}
+
+#[test]
+fn conditional_spread_executes_exactly_one_effectful_branch() {
+    let mut h = Harness::new();
+    let before = (rt::live_count(), rt::live_bytes());
+    rt::capture_start();
+    let result = h.call("chooseEffect", 0);
+    assert_eq!(rt::capture_take(), "produce\n");
+    assert_eq!(rt::read_int(result), -1);
+    rt::fai_drop(result);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
 }
 
 #[test]

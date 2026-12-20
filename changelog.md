@@ -11,6 +11,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Keep eligible `Result` values in registers when a branch selects a direct
+  call or constructor and the next operation matches or returns the result.
 - Let a busy single worker serve other tasks before reading from a TCP
   connection it just wrote to. Poll readiness more often during these handoffs.
 - Fix crashes in mutually recursive functions whose parameters differ in

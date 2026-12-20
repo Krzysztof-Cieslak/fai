@@ -111,7 +111,13 @@ retired; IDs are not reused).
   and uniform payload components. This extends aggregate scalar replacement
   across call boundaries without depending on callee bodies. Tuple and closed
   record payloads of two through seven uniform fields fit the eight-word native
-  return budget. Record fields use canonical label order. A Prelude `Option`
+  return budget. An immediately tested conditional can bind the same components
+  locally across branches produced by eligible direct calls or constructors.
+  A bounded scan checks branch tails. A local merge uses its own Result layout
+  even inside a function returning a different shape. A selected result forwarded
+  unchanged can instead flow directly into the function's return convention.
+  The chosen branch retains its argument order, effects and independent owners.
+  Record fields use canonical label order. A Prelude `Option`
   qualifies only when its payload qualifies; the transport word has the
   standard slot representation. Forwarding a uniform field into another
   return convention uses the destination's representation, including
