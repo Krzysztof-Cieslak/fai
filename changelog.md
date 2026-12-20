@@ -11,6 +11,9 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Return `Result` payloads containing verified opaque data directly, including
+  application values, URLs, headers and calendar values. Preserve the release
+  order of native handles and resource-bearing data.
 - Evaluate a top-level initializer in source order before later argument
   computations. A local binding of a function-valued initializer now runs
   it once, including when the local is unused or called multiple times.

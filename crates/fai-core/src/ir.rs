@@ -994,6 +994,7 @@ impl Prim {
             } else {
                 "fai_regex_slice_parts"
             }),
+            Prim::TextPairsFromRanges if !borrowed => Some("fai_text_pairs_from_ranges_parts"),
             _ => None,
         }
     }

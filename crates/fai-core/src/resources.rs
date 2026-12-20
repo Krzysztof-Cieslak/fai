@@ -1,29 +1,49 @@
 //! Bounded proof that moving a value's last use cannot change resource cleanup.
 
-use fai_db::Db;
+use fai_db::{Db, SourceFile};
 use fai_resolve::AdtRef;
 use fai_types::{Con, RowEnd, Ty};
 use rustc_hash::FxHashSet;
+
+/// User-defined unions have ordinary Fai storage: the external native ABI
+/// cannot manufacture a nominal union. Embedded declarations can instead
+/// stand for host handles. Only known value types may cross this boundary.
+fn opaque_value(db: &dyn Db, file: SourceFile, adt: AdtRef) -> bool {
+    if !file.is_std(db) {
+        return true;
+    }
+    let Some(module) = fai_resolve::module_name(db, file) else { return false };
+    let name = adt.name.as_str();
+    match (module.0.as_str(), name) {
+        // Both storage forms retain only text, pairs, and integer offsets.
+        ("TextPairs", "Table") => true,
+        (
+            module,
+            "Url" | "Instant" | "Duration" | "LocalDate" | "LocalTime" | "LocalDateTime" | "Offset"
+            | "OffsetDateTime" | "Period",
+        ) => module == name,
+        _ => false,
+    }
+}
 
 /// Plain data suitable for local constructor reduction and borrowing scans.
 /// An unknown representation, an incomplete declaration or exhausted budget
 /// keeps the ordinary ownership boundaries.
 pub fn resource_free(db: &dyn Db, ty: &Ty, budget: usize) -> bool {
-    Check { db: Some(db), remaining: budget, options: false, active: FxHashSet::default() }
-        .visit(ty)
+    Check { db: Some(db), remaining: budget, result: false, active: FxHashSet::default() }.visit(ty)
 }
 
 /// Separating a Result tag from its payload can release the payload before a
 /// later tag test. The Result transport also supports uniform Prelude options;
 /// an ordinary local tuple without a database cannot assume their identity.
 pub(crate) fn plain_result_value(db: Option<&dyn Db>, ty: &Ty) -> bool {
-    Check { db, remaining: 256, options: true, active: FxHashSet::default() }.visit(ty)
+    Check { db, remaining: 256, result: true, active: FxHashSet::default() }.visit(ty)
 }
 
 struct Check<'a> {
     db: Option<&'a dyn Db>,
     remaining: usize,
-    options: bool,
+    result: bool,
     active: FxHashSet<AdtRef>,
 }
 
@@ -41,7 +61,7 @@ impl Check<'_> {
             Ty::App(head, item) => {
                 let container = match head.as_ref() {
                     Ty::Con(Con::List | Con::Array) => true,
-                    Ty::Adt(adt) if self.options => {
+                    Ty::Adt(adt) if self.result => {
                         adt.name.as_str() == "Option"
                             && Some(adt.file) == self.db.and_then(fai_resolve::prelude_source)
                     }
@@ -68,9 +88,9 @@ impl Check<'_> {
         let Some(file) = db.source_file(adt.file) else { return false };
         let decls = fai_resolve::type_decls(db, file);
         let Some(info) = decls.type_named(adt.name) else { return false };
-        // An opaque placeholder can stand for a native handle. Charge even
-        // nullary constructors to bound work for very wide unions.
-        if info.opaque
+        // Opaque values stay intact in a Result. Check every hidden field for
+        // observable cleanup, without exposing the representation to callers.
+        if (info.opaque && !(self.result && opaque_value(db, file, adt)))
             || info.is_alias
             || !info.params.is_empty()
             || info.ctors.is_empty()

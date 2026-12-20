@@ -1,7 +1,7 @@
 //! Native tag/payload results avoid wrappers while preserving ownership boundaries.
 use std::sync::{Mutex, MutexGuard};
 
-use fai_db::{Db, FaiDatabase};
+use fai_db::{Db, FaiDatabase, Setter};
 use fai_runtime as rt;
 use fai_syntax::Symbol;
 
@@ -151,6 +151,43 @@ fn native_result_aliases_preserve_the_payload_owner() {
     let value = h.call("shared", &[rt::make_str("abc")]);
     assert_eq!(rt::read_int(value), 2);
     rt::fai_drop(value);
+    assert_eq!((rt::live_count(), rt::live_bytes()), baseline);
+}
+
+#[test]
+fn text_pair_ranges_transfer_the_table_out_of_the_native_entry() {
+    let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut db = FaiDatabase::new();
+    let ids = fai_types::std_lib::load_std(&mut db);
+    let file = ids
+        .into_iter()
+        .filter_map(|id| db.source_file(id))
+        .find(|f| f.path(&db).ends_with("/TextPairs.fai"))
+        .unwrap();
+    let probe = r#"
+public probe : String -> Array Int -> Int
+let probe text ranges =
+  match Prim.textPairsFromRanges text ranges with
+  | Ok table -> if isEmpty table then 0 else 1
+  | Err message -> String.length message
+public main : Runtime -> Unit
+let main _ = ()
+"#;
+    let text = format!("{}\n{probe}", file.text(&db));
+    file.set_text(&mut db).to(text);
+    let mut compiled = fai_driver::jit_compile(&db, file).unwrap();
+    let probe = compiled.function(Symbol::intern("probe")).unwrap();
+    let baseline = (rt::live_count(), rt::live_bytes());
+    let text = rt::make_str("a:b");
+    let ranges =
+        [0, 1, 2, 3].into_iter().fold(rt::fai_array_with_capacity(rt::make_int(4)), |a, n| {
+            rt::fai_array_push(a, rt::make_int(n))
+        });
+    rt::reset_allocations();
+    let result = rt::apply(probe, &[text, ranges]);
+    assert_eq!(rt::read_int(result), 1);
+    assert_eq!(rt::allocations(), 1);
+    rt::fai_drop(result);
     assert_eq!((rt::live_count(), rt::live_bytes()), baseline);
 }
 
