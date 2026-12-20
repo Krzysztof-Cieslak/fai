@@ -11,6 +11,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Avoid a temporary reference-count increment and release when a nested
+  pattern borrows a value solely to inspect its constructor tag.
 - Preserve constant stack use for tail calls returning several registers
   when another branch uses a temporary callback. This fixes stack overflows
   on long SemVer requirements. A closure or partial application carried

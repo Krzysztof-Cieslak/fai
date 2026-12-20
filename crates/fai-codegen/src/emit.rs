@@ -3657,9 +3657,36 @@ impl<M: Module> Translator<'_, M> {
         if matches!(result_ty, Ty::Con(Con::Int)) { self.mark_raw(raw) } else { self.tag_int(raw) }
     }
 
-    /// Avoid emitting duplicate ownership checks on impossible match paths
-    /// and on complete field transfers in concurrent code.
+    /// A nested pattern can introduce an owned alias just to inspect a
+    /// constructor tag. The original owner survives this entire sequence.
+    /// Keep the alias's layout facts for the tag test, but borrow the word
+    /// across the adjacent read instead of incrementing and releasing it.
+    fn borrow_tag_alias<'b>(&mut self, e: &'b CExpr) -> Option<&'b CExpr> {
+        let ExprKind::Let { local: alias, value, body } = &e.kind else { return None };
+        let ExprKind::Dup { local: owner, body: source } = &value.kind else { return None };
+        let ExprKind::Let { local, value: tag, body } = &body.kind else { return None };
+        let ExprKind::DataTag { base, niche: None } = &tag.kind else { return None };
+        let ExprKind::Drop { local: dead, body } = &body.kind else { return None };
+        if dead != alias
+            || !matches!(source.kind, ExprKind::Local(id) if id == *owner)
+            || !matches!(base.kind, ExprKind::Local(id) if id == *alias)
+            || [*alias, *owner].iter().any(|&id| {
+                self.is_int_local(id) || self.is_f64_local(id) || self.niche_local(id).is_some()
+            })
+        {
+            return None;
+        }
+        self.bind_let(*alias, source);
+        self.bind_let(*local, tag);
+        Some(body)
+    }
+
+    /// Borrow immediate tag inspections and avoid redundant ownership checks
+    /// on impossible match paths and complete concurrent field transfers.
     fn ownership_prefix<'b>(&mut self, e: &'b CExpr) -> Option<&'b CExpr> {
+        if let Some(body) = self.borrow_tag_alias(e) {
+            return Some(body);
+        }
         if !self.concurrent {
             return None;
         }
