@@ -1,8 +1,8 @@
 //! Immutable ordered text pairs with list-backed and indexed UTF-8 storage.
 //!
-//! Both representations have the same value equality, ordering and hashing.
-//! Indexed values own their text and ranges; no cursor borrows a connection or
-//! mutable parser buffer. The two owned children use the ordinary RC graph walk.
+//! All representations have the same value equality, ordering and hashing.
+//! Indexed values own their text and ranges. Only the first two words can
+//! reference other objects, so the ordinary RC graph walk covers all forms.
 
 use std::cmp::Ordering;
 
@@ -11,8 +11,15 @@ use crate::{Value, fai_drop, fai_dup, imm_int, is_boxed};
 pub(crate) const SOURCE_OFFSET: usize = crate::HEADER_SIZE;
 pub(crate) const RANGES_OFFSET: usize = SOURCE_OFFSET + 8;
 
+// The second word distinguishes a list (immediate zero), an index array
+// (pointer) and a short inline index (positive immediate slot count).
+const INLINE_OFFSET: usize = RANGES_OFFSET + 8;
+const MAX_INLINE_SLOTS: usize = 16;
+const _: () =
+    assert!(SOURCE_OFFSET == crate::ARRAY_LEN_OFFSET && RANGES_OFFSET == crate::ARRAY_ELEMS_OFFSET);
+
 fn children(value: Value) -> (Value, Value) {
-    // SAFETY: typed text-pair operands have this two-child descriptor layout.
+    // SAFETY: every table has these two initialized words after the header.
     unsafe {
         let p = crate::as_obj(value);
         debug_assert_eq!(crate::object_kind(p), crate::KIND_TEXT_PAIRS);
@@ -46,6 +53,48 @@ unsafe fn ranges<'a>(value: Value) -> &'a [Value] {
     }
 }
 
+/// # Safety
+/// The caller borrows an indexed table and its second word for this traversal.
+unsafe fn table_ranges(owner: &Value, index: Value) -> &[Value] {
+    if is_boxed(index) {
+        // SAFETY: the index array remains owned by the table.
+        return unsafe { ranges(index) };
+    }
+    let count = crate::unbox_int(index) as usize;
+    debug_assert!(count > 0 && count <= MAX_INLINE_SLOTS && count.is_multiple_of(4));
+    // SAFETY: make_indexed moved exactly this many immediate offsets past
+    // the two header slots before publishing the table.
+    unsafe { std::slice::from_raw_parts(crate::as_obj(*owner).add(INLINE_OFFSET).cast(), count) }
+}
+
+/// A small, private index with spare capacity can become the table itself.
+/// Only immediate offsets can live beyond the two reference-counted slots.
+fn make_indexed(text: Value, index: Value) -> Value {
+    let p = crate::as_obj(index);
+    // SAFETY: the caller transfers the validated Array Int and input text.
+    // The array size includes its entire capacity; the count test excludes
+    // aliased, published and permanent storage before any mutation.
+    unsafe {
+        let count = crate::array_len(index);
+        if count > 0
+            && count <= MAX_INLINE_SLOTS
+            && crate::rc_load(p) == 1
+            && count < crate::array_cap(index)
+            && ranges(index).iter().all(|&value| !is_boxed(value))
+        {
+            // Shift the initialized prefix one slot into the available
+            // space. The overlapping move keeps the allocation size intact.
+            let slots = p.add(RANGES_OFFSET).cast::<Value>();
+            std::ptr::copy(slots, slots.add(1), count);
+            crate::write_i64(p, SOURCE_OFFSET, text);
+            crate::write_i64(p, RANGES_OFFSET, imm_int(count as i64));
+            crate::write_ptr(p, crate::DESC_OFFSET, (&raw const crate::FAI_TEXT_PAIRS_DESC).cast());
+            return index;
+        }
+    }
+    make(text, index)
+}
+
 #[derive(Clone, Copy)]
 struct Text<'a> {
     text: &'a str,
@@ -65,9 +114,11 @@ enum Pairs<'a> {
 
 fn pairs(owner: &Value) -> Pairs<'_> {
     let (source, index) = children(*owner);
-    if is_boxed(index) {
+    if index != imm_int(0) {
         // SAFETY: indexed storage owns a String and validated ranges for it.
-        unsafe { Pairs::Indexed(crate::string_str(source), ranges(index).chunks_exact(4)) }
+        unsafe {
+            Pairs::Indexed(crate::string_str(source), table_ranges(owner, index).chunks_exact(4))
+        }
     } else {
         Pairs::List(source, std::marker::PhantomData)
     }
@@ -173,7 +224,7 @@ fn from_ranges(text: Value, index: Value) -> (i64, Value) {
                 && input.is_char_boundary(end as usize)
         });
     if valid {
-        (0, make(text, index))
+        (0, make_indexed(text, index))
     } else {
         fai_drop(text);
         fai_drop(index);
@@ -185,15 +236,15 @@ fn from_ranges(text: Value, index: Value) -> (i64, Value) {
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_text_pairs_to_list(value: Value) -> Value {
     let (source, index) = children(value);
-    let result = if !is_boxed(index) {
+    let result = if index == imm_int(0) {
         fai_dup(source)
     } else {
         // SAFETY: the text remains owned by value and construction checked all
         // ranges. Each output String owns its bytes independently of that text.
         let text = unsafe { crate::string_str(source) };
         let mut list = imm_int(crate::NIL_TAG);
-        // SAFETY: value retains this index array through the complete traversal.
-        for quad in unsafe { ranges(index) }.chunks_exact(4).rev() {
+        // SAFETY: value owns the index for the complete traversal.
+        for quad in unsafe { table_ranges(&value, index) }.chunks_exact(4).rev() {
             let at = |i: usize| crate::unbox_int(quad[i]) as usize;
             let name = crate::make_string(&text.as_bytes()[at(0)..at(1)]);
             let field = crate::make_string(&text.as_bytes()[at(2)..at(3)]);
@@ -256,11 +307,11 @@ pub extern "C" fn fai_text_pairs_get_all(value: Value, lower: Value) -> Value {
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_text_pairs_is_empty_borrowed(value: Value) -> Value {
     let (source, index) = children(value);
-    // SAFETY: the index, when present, is an array retained by the borrowed value.
-    crate::from_bool(if is_boxed(index) {
-        unsafe { crate::array_len(index) == 0 }
-    } else {
+    crate::from_bool(if index == imm_int(0) {
         !is_boxed(source)
+    } else {
+        // SAFETY: the caller keeps this indexed table live.
+        unsafe { table_ranges(&value, index) }.is_empty()
     })
 }
 
