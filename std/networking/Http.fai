@@ -1705,31 +1705,67 @@ let chunkedResponse status headers body = {
 example: (chunkedResponse 200 Headers.empty emptyBody).status = 200
 
 // --- Request parsing (server side) -----------------------------------------
-methodFromString : String -> Method
-let methodFromString s =
-  if s = "GET" then
-    GET
-  else if s = "POST" then
-    POST
-  else if s = "PUT" then
-    PUT
-  else if s = "DELETE" then
-    DELETE
-  else if s = "PATCH" then
-    PATCH
-  else if s = "HEAD" then HEAD else if s = "OPTIONS" then OPTIONS else Custom s
+// The whole head has passed UTF-8 validation. Line boundaries and all
+// delimiters used below are ASCII, so every extracted range is valid text.
+lineText : Bytes -> Int -> Int -> String
+let lineText bytes start finish = Prim.bytesToString (Bytes.slice start finish bytes)
 
-parseRequestLine : String -> Result (Method * Url * String) String
-let parseRequestLine line =
-  match String.split " " line with
-  | [methodStr, target, version] ->
-    if version <> "HTTP/1.0" && version <> "HTTP/1.1" then
-      Err ("unsupported HTTP version: " ++ version)
+requestTarget : Bytes -> Int -> Int -> Result Url String
+let requestTarget bytes start finish =
+  // A single leading slash excludes both a scheme and an authority. Preserve
+  // general URL parsing for network paths, fragments and other target forms.
+  if start < finish && Bytes.unsafeGet start bytes = 47 && (start + 1 = finish || Bytes.unsafeGet (start + 1) bytes <> 47) && Prim.bytesFindUtf8 bytes "#" start finish < 0 then
+    let query = Prim.bytesFindUtf8 bytes "?" start finish
+    if query < 0 then
+      Ok (Url.originForm (lineText bytes start finish) None)
     else
-      match Url.parse target with
+      Ok (Url.originForm (lineText bytes start query) (Some (lineText bytes (query + 1) finish)))
+  else
+    Url.parse (lineText bytes start finish)
+
+requestMethod : Bytes -> Int -> Method
+let requestMethod bytes size =
+  if size = 3 && Prim.bytesFindUtf8 bytes "GET" 0 size = 0 then
+    GET
+  else if size = 4 && Prim.bytesFindUtf8 bytes "POST" 0 size = 0 then
+    POST
+  else if size = 3 && Prim.bytesFindUtf8 bytes "PUT" 0 size = 0 then
+    PUT
+  else if size = 4 && Prim.bytesFindUtf8 bytes "HEAD" 0 size = 0 then
+    HEAD
+  else if size = 5 && Prim.bytesFindUtf8 bytes "PATCH" 0 size = 0 then
+    PATCH
+  else if size = 6 && Prim.bytesFindUtf8 bytes "DELETE" 0 size = 0 then
+    DELETE
+  else if size = 7 && Prim.bytesFindUtf8 bytes "OPTIONS" 0 size = 0 then
+    OPTIONS
+  else
+    Custom (lineText bytes 0 size)
+
+parseRequestLine : Bytes -> Int -> Result (Method * Url * String) String
+let parseRequestLine bytes finish =
+  let first = Prim.bytesFindUtf8 bytes " " 0 finish
+  let second = Prim.bytesFindUtf8 bytes " " (first + 1) finish
+  if first < 0 || second < 0 then
+    Err ("bad request line: " ++ lineText bytes 0 finish)
+  else
+    let start = second + 1
+    let version =
+      if finish - start = 8 && Prim.bytesFindUtf8 bytes "HTTP/1.1" start finish = start then
+        "HTTP/1.1"
+      else if finish - start = 8 && Prim.bytesFindUtf8 bytes "HTTP/1.0" start finish = start then
+        "HTTP/1.0"
+      else
+        ""
+    if version = "" then
+      if Prim.bytesFindUtf8 bytes " " start finish >= 0 then
+        Err ("bad request line: " ++ lineText bytes 0 finish)
+      else
+        Err ("unsupported HTTP version: " ++ lineText bytes start finish)
+    else
+      match requestTarget bytes (first + 1) second with
       | Err e -> Err e
-      | Ok url -> Ok (methodFromString methodStr, url, version)
-  | other -> Err ("bad request line: " ++ line)
+      | Ok url -> Ok (requestMethod bytes first, url, version)
 
 type HeadMetadata = {
   connections : List String,
@@ -1804,8 +1840,7 @@ let parseRequestHeadMeta bytes =
       match findCrlf bytes 0 length with
       | None -> (length, length)
       | Some end -> (end, end + 2)
-    let requestLine = Prim.bytesToString (Bytes.slice 0 lineEnd bytes)
-    match parseRequestLine requestLine with
+    match parseRequestLine bytes lineEnd with
     | Err error -> Err error
     | Ok (method, url, version) ->
       // HTAB, bytes 32..126 and all non-ASCII bytes. Whole-head UTF-8 validation

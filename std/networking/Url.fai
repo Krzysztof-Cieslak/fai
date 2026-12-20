@@ -20,6 +20,11 @@ let fields url =
   match url with
   | MkUrl r -> r
 
+// An HTTP origin-form target has a path and an optional raw query. The
+// request parser has already identified the component boundaries.
+internal originForm : String -> Option String -> Url
+let originForm path query = withoutAuthority None path query None
+
 // A relative path or a scheme without an authority.
 withoutAuthority : Option String -> String -> Option String -> Option String -> Url
 let withoutAuthority scheme path query fragment = MkUrl {

@@ -1993,7 +1993,11 @@ construction; disposition names and filenames escape quotes and backslashes.
 HTTP/1.1 servers retain connections across sequential and ordered pipelined
 requests. Request bodies are fully decoded into independent chunks before the
 handler runs; surplus bytes belong to the next request. A private byte offset
-advances over buffered heads and fixed-length bodies. Incomplete heads resume
+advances over buffered heads and fixed-length bodies. After UTF-8 validation,
+the request line is scanned within its byte bounds. Known methods and versions
+need no temporary strings. Single-slash origin targets without fragments build
+the URL from their path and raw query; other forms retain general parsing.
+Incomplete heads resume
 their search relative to the compacted prefix, preserving split delimiters and
 the per-head size limit. Either peer's
 `Connection: close` ends reuse, and HTTP/1.0 requests close their connection.

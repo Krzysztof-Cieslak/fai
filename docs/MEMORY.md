@@ -5456,6 +5456,12 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     use that portion's length. Chunked decoding and client response parsing
     receive contiguous surplus. Only independent headers and body chunks reach
     the handler. Exhausting a buffer resets the offset and releases the input.
+    The validated request line uses bounded ASCII delimiter searches. Known
+    methods and protocol versions are recognized in place. Origin-form targets
+    with one leading slash and no fragment use the same URL representation
+    as `Url.parse`, preserving the distinction between absent and empty queries.
+    All other targets use the general parser. Separator count still precedes
+    version validation, which precedes target interpretation.
     Large native TCP receives fill their final Bytes allocation directly and
     compact a short result below one quarter capacity. A scoped owner frees the
     private buffer on failure. Full 15 KiB TCP receive allocations have a distinct
