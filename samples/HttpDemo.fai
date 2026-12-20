@@ -57,6 +57,8 @@ example: Url.encodeComponent "café +雪" = "caf%C3%A9%20%2B%E9%9B%AA"
 example: Int.fromString (Url.decodeComponent "%2D42") = Some (0 - 42)
 example: Url.decodeComponent "café+😀" = "café+😀"
 example: Url.decodeComponent "%GG" = "%GG"
+example: Result.map Url.query (Url.parse "/search?") = Ok (Some "")
+example: Result.map Url.query (Url.parse "/search") = Ok None
 
 // The request handler: echo the requested path back as plain text. A handler
 // returns `Ok response`; an `Err` becomes a 500.
