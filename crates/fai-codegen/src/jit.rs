@@ -291,6 +291,7 @@ fn register_runtime(builder: &mut JITBuilder) {
     sym!("fai_compression_step", rt::fai_compression_step);
     sym!("fai_text_pairs_from_list", rt::fai_text_pairs_from_list);
     sym!("fai_text_pairs_from_ranges", rt::fai_text_pairs_from_ranges);
+    sym!("fai_text_pairs_from_ranges_parts", rt::fai_text_pairs_from_ranges_parts);
     sym!("fai_text_pairs_to_list", rt::fai_text_pairs_to_list);
     sym!("fai_text_pairs_get", rt::fai_text_pairs_get);
     sym!("fai_text_pairs_get_borrowed", rt::fai_text_pairs_get_borrowed);

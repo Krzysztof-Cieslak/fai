@@ -14,6 +14,13 @@ mod layouts;
 const PRODUCER: &str = r#"module Producer
 public type Value = | Empty | Number Int | Real Float | Node String Value
 public type Reason = | Missing | Negative Int
+public opaque type Amount = | Amount Int
+
+public amount : Int -> Result Amount String
+let amount n = if n < 0 then Err "negative" else Ok (Amount n)
+
+public number : Amount -> Int
+let number amt = match amt with | Amount n -> n
 
 public make : Int -> Result Value Reason
 let make n =
@@ -30,6 +37,30 @@ let real bits = Ok (Real (Float.fromBits bits))
 "#;
 
 const CONSUMER: &str = r#"module Main
+public amount : Int -> Int
+let amount n =
+  match Producer.amount n with
+  | Ok value -> Producer.number value
+  | Err message -> String.length message
+
+public call : (Int -> Result Producer.Amount String) -> Int -> Int
+let call f n =
+  match f n with
+  | Ok value -> Producer.number value
+  | Err message -> String.length message
+
+public link : String -> Result (Url * Headers * String) String
+let link s =
+  match Url.parse s with
+  | Err e -> Err e
+  | Ok u -> Ok (u, Headers.fromList [("X", s)], s)
+
+public valid : String -> Bool
+let valid s =
+  match link s with
+  | Err e -> e <> ""
+  | Ok (url, fields, text) -> Url.toString url = text && Headers.get "x" fields = Some s
+
 public read : Int -> Int
 let read n =
   match Producer.make n with
@@ -60,7 +91,9 @@ public main : Runtime -> Unit / { Console, Concurrency }
 let main rt =
   let (a, b) = Async.parallel2 rt.concurrency (fun _ -> inspect 42) (fun _ -> via Producer.make 9)
   let ok = a = 44 && b = 9 && read (-5) = -5 && read 0 = 0 && bits 0xfff8000000000082 = 0xfff8000000000082
-  rt.console.writeLine (if ok then "ok" else "wrong")
+  let hidden = amount 41 = 41 && amount (-3) = 8 && call Producer.amount 100 = 100
+  let fields = valid "/items?q=雪" && valid "https://[::1]:8080/a" && valid "http://"
+  rt.console.writeLine (if ok && hidden && fields then "ok" else "wrong")
 "#;
 
 fn program(control: AllocationControl) -> (FaiDatabase, fai_db::SourceFile) {
@@ -92,6 +125,21 @@ fn allocation_count(control: AllocationControl, n: i64, expected: i64) {
     let result = rt::apply(read, &[rt::make_int(n)]);
     assert_eq!(rt::read_int(result), n);
     assert_eq!(rt::allocations(), expected);
+    rt::fai_drop(result);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
+}
+
+#[test]
+fn a_cross_file_opaque_union_does_not_need_an_outer_result_cell() {
+    let _guard = RUN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, file) = program(AllocationControl::Enabled);
+    let mut program = fai_driver::jit_compile(&db, file).unwrap();
+    let amount = program.function(Symbol::intern("amount")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    rt::reset_allocations();
+    let result = rt::apply(amount, &[rt::make_int(73)]);
+    assert_eq!(rt::read_int(result), 73);
+    assert_eq!(rt::allocations(), 1);
     rt::fai_drop(result);
     assert_eq!((rt::live_count(), rt::live_bytes()), before);
 }
@@ -157,6 +205,17 @@ fn check_native(db: &FaiDatabase, file: fai_db::SourceFile) {
 #[test]
 fn adding_a_resource_variant_changes_the_abi_and_rebuilds_the_caller() {
     let source = "module A\npublic type T = | Number Int\npublic make : Int -> Result T String\nlet make n = Ok (Number n)\n";
+    check_resource_edit(source);
+}
+
+#[test]
+fn a_hidden_resource_variant_invalidates_the_caller_with_the_same_public_signature() {
+    let source = "module A\npublic opaque type T = | Number Int\npublic make : Int -> Result T String\nlet make n = Ok (Number n)\n";
+    check_resource_edit(source);
+}
+
+#[track_caller]
+fn check_resource_edit(source: &str) {
     let edited = source.replace("Number Int", "Number Int | Resource Reader");
     let caller = "module B\npublic success : Int -> Bool\nlet success n = match A.make n with | Ok _ -> true | Err _ -> false\n";
     fai_tests::assert_incremental_with_std_matches_clean(

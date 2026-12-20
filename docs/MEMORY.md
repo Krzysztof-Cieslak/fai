@@ -137,9 +137,16 @@ retired; IDs are not reused).
   proof checks all constructors of every reachable nonparameterized union,
   charging both types and variants to a finite budget. An active recursive
   edge reuses the enclosing obligation; the remaining fields and alternatives
-  still have to pass. Opaque, generic and incomplete declarations provide no
-  evidence. Local constructor reduction and borrowing use the same traversal,
-  with Prelude option support confined to the existing return conventions.
+  still have to pass. Generic and incomplete declarations provide no evidence.
+  Opaque application unions use their real Fai fields in the return proof;
+  the external native ABI cannot provide a nominal union. Embedded opaque
+  placeholders are excluded unless explicitly identified as values: URLs,
+  calendar data and immutable text pairs. A text-pair table retains only an
+  immutable pair list or text and integer offsets. Its native range builder
+  validates those offsets and can return the tag and owned table or error
+  through the same native Result convention as checked UTF-8 slices.
+  Local constructor reduction and borrowing use the same traversal, with
+  opaque data and Prelude option support confined to return conventions.
   Resource-bearing
   results stay boxed: splitting a tag from its payload could otherwise release a
   resource before a later tag-only use. Generic and direct-Float payloads retain

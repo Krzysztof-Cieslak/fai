@@ -135,6 +135,29 @@ pub extern "C" fn fai_text_pairs_from_list(list: Value) -> Value {
 /// Own checked UTF-8 ranges, four offsets per pair. All operands are consumed.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_text_pairs_from_ranges(text: Value, index: Value) -> Value {
+    let (tag, payload) = from_ranges(text, index);
+    data(tag, &[payload])
+}
+
+/// Validate the ranges, returning the raw Result tag and transferring one
+/// owned table or error message. Both arguments are consumed.
+///
+/// # Safety
+/// `payload` must point to one aligned writable Value. Its previous contents
+/// are not released. Both success and failure initialize the slot.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_text_pairs_from_ranges_parts(
+    text: Value,
+    index: Value,
+    payload: *mut Value,
+) -> i64 {
+    let (tag, value) = from_ranges(text, index);
+    // SAFETY: the caller reserves a writable, aligned output slot.
+    unsafe { payload.write(value) };
+    tag
+}
+
+fn from_ranges(text: Value, index: Value) -> (i64, Value) {
     // SAFETY: the typed operands are a String and an Array Int, owned for the call.
     let input = unsafe { crate::string_str(text) };
     // SAFETY: the typed index array remains owned until validation is complete.
@@ -150,11 +173,11 @@ pub extern "C" fn fai_text_pairs_from_ranges(text: Value, index: Value) -> Value
                 && input.is_char_boundary(end as usize)
         });
     if valid {
-        data(0, &[make(text, index)])
+        (0, make(text, index))
     } else {
         fai_drop(text);
         fai_drop(index);
-        data(1, &[crate::make_string(b"invalid text-pair ranges")])
+        (1, crate::make_string(b"invalid text-pair ranges"))
     }
 }
 

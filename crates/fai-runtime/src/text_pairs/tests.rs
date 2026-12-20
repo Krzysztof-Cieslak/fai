@@ -15,6 +15,59 @@ fn indexes(values: &[i64]) -> Value {
     })
 }
 
+fn range_parts(text: Value, offsets: Value) -> (i64, Value) {
+    let mut result = FAI_UNIT;
+    // SAFETY: result is one initialized, writable slot without any owned data.
+    let tag = unsafe { fai_text_pairs_from_ranges_parts(text, offsets, &mut result) };
+    (tag, result)
+}
+
+#[test]
+fn the_native_range_result_owns_just_its_table() {
+    balanced(|| {
+        let text = make_str("é:🙂");
+        let ranges = indexes(&[0, 2, 3, 7]);
+        reset_allocations();
+        let (tag, table) = range_parts(text, ranges);
+        assert_eq!((tag, allocations()), (0, 1));
+        assert_eq!(children(table), (text, ranges));
+        let expected = list(&[("é".into(), "🙂".into())]);
+        assert!(values_equal(table, expected));
+        fai_drop(expected);
+        fai_drop(table);
+    });
+}
+
+#[test]
+fn invalid_range_parts_release_full_width_indices_and_return_only_the_error() {
+    balanced(|| {
+        let offsets = indexes(&[0, 1, 2, i64::MAX]);
+        let input = make_str("x:y");
+        reset_allocations();
+        let (tag, error) = range_parts(input, offsets);
+        assert_eq!((tag, allocations()), (1, 1));
+        assert_eq!(read_string(error), b"invalid text-pair ranges");
+        fai_drop(error);
+    });
+}
+
+#[test]
+fn a_rejected_utf8_boundary_leaves_shared_arguments_unchanged() {
+    balanced(|| {
+        let text = make_str("é:x");
+        let offsets = indexes(&[0, 1, 3, 4]);
+        let (tag, error) = range_parts(fai_dup(text), fai_dup(offsets));
+        assert_eq!(tag, 1);
+        assert_eq!(read_string(error), b"invalid text-pair ranges");
+        assert_eq!(read_string(text), "é:x".as_bytes());
+        // SAFETY: the retained Array Int owns all four immediate slots.
+        assert_eq!(unsafe { ranges(offsets) }, &[imm_int(0), imm_int(1), imm_int(3), imm_int(4)]);
+        fai_drop(error);
+        fai_drop(text);
+        fai_drop(offsets);
+    });
+}
+
 fn render_fields(fields: &[(&str, &str)]) -> Value {
     cons_list(&fields.iter().map(|(a, b)| data(0, &[make_str(a), make_str(b)])).collect::<Vec<_>>())
 }
@@ -561,6 +614,24 @@ mod proptests {
     }
 
     proptest! {
+        #[test]
+        fn range_results_agree_with_the_uniform_entry(
+            text in ".{0,48}", offsets in prop::collection::vec(prop_oneof![-2i64..100, any::<i64>()], 0..13)
+        ) {
+            balanced(|| {
+                let input = make_str(&text);
+                let positions = indexes(&offsets);
+                let boxed = fai_text_pairs_from_ranges(fai_dup(input), fai_dup(positions));
+                let (tag, value) = range_parts(input, positions);
+                let expected = fai_data_field(boxed, 0);
+                assert_eq!(tag, read_int(fai_data_tag(boxed)));
+                assert!(values_equal(value, expected));
+                fai_drop(expected);
+                fai_drop(value);
+                fai_drop(boxed);
+            });
+        }
+
         #[test]
         fn selected_row_encoding_matches_filtering_and_reversal(
             rows in prop::collection::vec((-2i64..66, any::<String>(), any::<String>()), 0..24),

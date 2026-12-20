@@ -313,12 +313,62 @@ mod tests {
     }
 
     #[test]
-    fn opaque_union_placeholders_cannot_prove_plain_result_payloads() {
+    fn opaque_application_data_keeps_its_nominal_payload() {
         assert_eq!(
             source_result_shape(
                 "module M\npublic opaque type Handle = | Storage Int\nmake : Int -> Result Handle String\nlet make n = Ok (Storage n)\n"
             ),
+            Some([0, 0])
+        );
+    }
+
+    #[test]
+    fn an_opaque_application_union_cannot_hide_a_resource() {
+        assert_eq!(
+            source_result_shape(
+                "module M\npublic opaque type T = | Value Int | Hidden Reader\nmake : Int -> Result T String\nlet make n = Ok (Value n)\n"
+            ),
             None
+        );
+    }
+
+    #[test]
+    fn a_native_handle_placeholder_is_not_a_data_constructor() {
+        assert_eq!(
+            source_result_shape(
+                "module M\nmake : Connection -> Result Connection String\nlet make c = Ok c\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn an_opaque_record_payload_with_a_callback_keeps_its_wrapper() {
+        assert_eq!(
+            source_result_shape(
+                "module M\npublic opaque type T = | T { run : Unit -> Unit }\nmake : T -> Result T String\nlet make t = Ok t\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ordinary_opaque_calendar_data_follows_the_checked_field_walk() {
+        assert_eq!(
+            source_result_shape(
+                "module M\nmake : LocalDateTime -> Result LocalDateTime String\nlet make t = Ok t\n"
+            ),
+            Some([0, 0])
+        );
+    }
+
+    #[test]
+    fn an_opaque_value_inside_a_product_remains_a_single_word() {
+        assert_eq!(
+            source_result_shape(
+                "module M\nmake : Url -> Headers -> Result (Url * Headers * String) String\nlet make u h = Ok (u, h, \"ok\")\n"
+            ),
+            Some([3, 0])
         );
     }
 
