@@ -2265,6 +2265,10 @@ network readiness and timers while idle. Off-thread scheduling wakes the poll;
 multi-worker execution retains the dedicated reactor thread.
 The single worker also polls nonblocking after bounded task batches, so a queue
 that stays runnable cannot starve ready sockets or expired timers.
+When a task writes to TCP and starts a read on that connection in one turn,
+a busy sole worker may first run other ready tasks. The hint expires on a read
+or a task switch. Such handoffs check readiness after at most sixteen consecutive
+resumes; other tasks keep the usual 64-resume poll budget.
 Concurrent operations cannot consume the notification in that interval. Network
 and reactor tests have bounded CI timeouts so a stalled wait fails promptly.
 

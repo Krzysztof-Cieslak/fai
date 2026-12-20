@@ -44,6 +44,8 @@ use crate::{Value, fai_dup};
 enum Suspend {
     /// Parked on a synchronization object; do not re-queue until woken.
     Park,
+    /// Still runnable; the worker should transfer its reference to the queue.
+    Runnable,
 }
 
 /// The coroutine type backing a task: resumed with `()`, yields a [`Suspend`]
@@ -378,11 +380,42 @@ fn schedule(task: Arc<Task>) {
 
 thread_local! {
     static IS_WORKER: Cell<bool> = const { Cell::new(false) };
+    // A sole worker clears this hint at each resume. It owns no socket or
+    // task reference and cannot follow a task onto another worker.
+    static TCP_WRITE: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// Whether networking can be driven by the sole scheduler worker while idle.
 pub(crate) fn has_single_worker() -> bool {
     SCHEDULER.get().is_some_and(|scheduler| scheduler.stealers.len() == 1)
+}
+
+/// Remember a completed, nonempty TCP write for this task's current turn.
+pub(crate) fn note_tcp_write(token: usize) {
+    if has_single_worker() {
+        TCP_WRITE.set(Some(token));
+    }
+}
+
+/// On a busy sole worker, a peer may still be responding to our write. Let
+/// already-runnable tasks run before the first receive attempt. The hint is
+/// single-use; the socket must still be probed before any readiness wait.
+pub(crate) fn before_tcp_read(token: usize) {
+    let Some(sched) = SCHEDULER.get() else { return };
+    let [local] = sched.stealers.as_slice() else { return };
+    if TCP_WRITE.take() == Some(token)
+        && (!local.is_empty() || !sched.injector.is_empty())
+        && in_task()
+        && !is_cancelled()
+    {
+        suspend_current(Suspend::Runnable);
+    }
+}
+
+// A chain of voluntary handoffs can keep the queue busy without a single
+// failed read. Check readiness sooner then, so a parked peer gets its turn.
+fn poll_due(resumed: usize, handoff: bool) -> bool {
+    resumed >= 64 || (handoff && resumed >= 16)
 }
 
 /// A worker thread: run tasks until shutdown, stealing when its own queue is empty.
@@ -397,10 +430,18 @@ fn worker_loop(local: Deque<Arc<Task>>) {
         }
         match find_task(sched, &local) {
             Some(task) => {
-                run_task(&task);
+                if single_worker {
+                    TCP_WRITE.set(None);
+                }
+                let handoff = run_task(&task);
+                if handoff {
+                    // A local requeue could indefinitely bypass the injector.
+                    // The sole worker is active, so no wakeup is necessary.
+                    sched.injector.push(task);
+                }
                 if single_worker {
                     resumed += 1;
-                    if resumed == 64 {
+                    if poll_due(resumed, handoff) {
                         // A runnable queue need not become empty. Give ready I/O
                         // and expired timers a turn without waiting for idle.
                         crate::reactor::poll_ready();
@@ -451,10 +492,11 @@ fn find_task(sched: &Scheduler, local: &Deque<Arc<Task>>) -> Option<Arc<Task>> {
 
 /// Resumes a task once, holding its coroutine lock for the whole resume so it can
 /// never run on two workers at once. A completed task drops its coroutine.
-fn run_task(task: &Arc<Task>) {
+/// Returns true only when the worker should requeue the runnable task.
+fn run_task(task: &Arc<Task>) -> bool {
     let mut guard = task.coro.lock().expect("task coro lock");
     let Some(coro) = guard.as_mut() else {
-        return; // already finished (a spurious wake)
+        return false; // already finished (a spurious wake)
     };
     let prev = CURRENT_TASK.with(|c| c.replace(Arc::as_ptr(task)));
     // Re-establish this worker's yielder for the (possibly migrated) task from its
@@ -466,6 +508,7 @@ fn run_task(task: &Arc<Task>) {
     CURRENT_YIELDER.with(|c| c.set(prev_yielder));
     CURRENT_TASK.with(|c| c.set(prev));
     match result {
+        CoroutineResult::Yield(Suspend::Runnable) => return true,
         CoroutineResult::Yield(Suspend::Park) => {
             // Parked: the object it waits on holds an `Arc` and will re-queue it.
             // Keep the coroutine so the next resume continues it.
@@ -483,6 +526,7 @@ fn run_task(task: &Arc<Task>) {
             }
         }
     }
+    false
 }
 
 /// Builds a task whose body runs `body` and stores the result via `on_done`.
@@ -1371,6 +1415,19 @@ mod tests {
     }
     fn of_imm(v: Value) -> i64 {
         v >> 1
+    }
+
+    #[test]
+    fn repeated_runnable_handoffs_bound_the_next_readiness_check() {
+        assert!(!poll_due(15, true));
+        assert!(poll_due(16, true));
+        assert!(poll_due(17, true));
+    }
+
+    #[test]
+    fn other_wakeups_keep_the_existing_poll_budget() {
+        assert!(!poll_due(63, false));
+        assert!(poll_due(64, false));
     }
 
     #[test]

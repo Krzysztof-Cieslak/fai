@@ -1138,6 +1138,9 @@ Small TCP receives use bounded coroutine-stack scratch buffers and return
 independent Bytes values, including across suspension and concurrent reads.
 Bounded task batches also poll nonblocking, preserving I/O and timer progress
 when other tasks keep the runnable queue nonempty.
+A busy single worker may run another ready task between sending data and
+starting the next receive on the same TCP connection. The receive still
+observes cancellation before reading any bytes.
 
 TCP/UDP port arguments are checked in `0..65535`; invalid values return `Err`
 before network activity. Zero requests an ephemeral port for listen/bind.
