@@ -5718,6 +5718,12 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     its structural operations compare logical pair contents in order, independent
     of source text, whitespace, offsets and storage form. This preserves header
     equality/order/hash inside generic aggregates and associative containers.
+    A validated, local, uniquely owned range array with a spare slot can become
+    the table allocation. At most sixteen immediate offsets move one word to
+    leave room for the text owner and a positive tagged slot count. Only the
+    first two words may reference other objects, just as for separate storage.
+    A zero immediate still identifies a list, and a pointer identifies a separate
+    array. Published, aliased, full, empty and wider indexes keep their storage.
     Selective lookup copies only matching values and bulk enumeration copies
     all ranges directly. The native primitive handles storage and text operations;
     HTTP scanning, validation, metadata interpretation and framing remain in Fai.

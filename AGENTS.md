@@ -2176,12 +2176,14 @@ Strings and rows, supports substring views, and constructs no field-line Strings
 Internally assembled status lines validate the bounded numeric status and their
 variable reason directly. Fixed protocol text and the generated final CRLF need
 no temporary slices; invalid reasons still fail before body evaluation.
-Received headers retain one validated UTF-8 head and an ordered array of field
-ranges. Selective lookup materializes matching values; bulk enumeration copies
+Received headers retain one validated UTF-8 head and an ordered field index.
+A unique local array with spare capacity can become the table itself for up
+to four pairs of immediate offsets. Shared and full arrays remain separate.
+Selective lookup materializes matching values; bulk enumeration copies
 all fields directly. The standard-library-private `TextPairs` storage primitive
 also accepts existing String-pair lists. Its equality, ordering and hashing
 observe only the ordered pairs, so parsed and constructed `Headers` remain
-interchangeable, including as generic map/set keys. Both storage forms own their
+interchangeable, including as generic map/set keys. All storage forms own their
 children through ordinary reference counting; retained headers survive later
 requests and task transfer. `TextPairs` is an internal reserved standard module.
 Contract generation builds its logical String pairs through the storage factory,

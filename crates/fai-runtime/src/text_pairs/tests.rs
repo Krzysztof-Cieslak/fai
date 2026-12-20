@@ -10,7 +10,11 @@ fn list(fields: &[(String, String)]) -> Value {
 }
 
 fn indexes(values: &[i64]) -> Value {
-    values.iter().fold(fai_array_with_capacity(make_int(values.len() as i64)), |array, &n| {
+    with_capacity(values, values.len())
+}
+
+fn with_capacity(values: &[i64], capacity: usize) -> Value {
+    values.iter().fold(fai_array_with_capacity(make_int(capacity as i64)), |array, &n| {
         fai_array_push(array, make_int(n))
     })
 }
@@ -35,6 +39,124 @@ fn the_native_range_result_owns_just_its_table() {
         assert!(values_equal(table, expected));
         fai_drop(expected);
         fai_drop(table);
+    });
+}
+
+#[test]
+fn one_spare_slot_allows_an_index_to_become_its_table() {
+    balanced(|| {
+        let text = make_str("é:🙂");
+        let index = with_capacity(&[0, 2, 3, 7], 5);
+        reset_allocations();
+        let (tag, table) = range_parts(text, index);
+        assert_eq!((tag, table, allocations()), (0, index, 0));
+        assert_eq!(children(table), (text, imm_int(4)));
+        assert_eq!(fai_text_pairs_is_empty_borrowed(table), from_bool(false));
+        let original = list(&[("é".into(), "🙂".into())]);
+        assert_eq!(values_compare(table, original), Ordering::Equal);
+        assert_eq!(values_hash(table), values_hash(original));
+        let materialized = fai_text_pairs_to_list(table);
+        let expected = fai_text_pairs_to_list(original);
+        assert!(values_equal(materialized, expected));
+        fai_drop(materialized);
+        fai_drop(expected);
+    });
+}
+
+#[test]
+fn spare_capacity_does_not_allow_repurposing_a_retained_index() {
+    balanced(|| {
+        let index = with_capacity(&[0, 1, 2, 3], 16);
+        let (tag, table) = range_parts(make_str("X:a"), fai_dup(index));
+        assert_eq!(tag, 0);
+        assert_ne!(table, index);
+        assert_eq!(children(table).1, index);
+        let changed = fai_array_set(index, make_int(2), make_int(0));
+        assert_eq!(pairs(&table).next().unwrap().1.text, "a");
+        fai_drop(changed);
+        fai_drop(table);
+    });
+}
+
+#[test]
+fn an_atomic_index_with_one_owner_keeps_its_array_representation() {
+    balanced(|| {
+        let index = fai_mark_shared(with_capacity(&[0, 1, 2, 3], 5));
+        let (tag, table) = range_parts(make_str("K:v"), index);
+        assert_eq!(tag, 0);
+        assert_ne!(table, index);
+        assert_eq!(children(table).1, index);
+        fai_drop(table);
+    });
+}
+
+#[test]
+fn inline_limit_preserves_duplicate_order_and_empty_ranges() {
+    balanced(|| {
+        let index = with_capacity(&[0, 1, 2, 3, 0, 1, 3, 3, 0, 1, 2, 3, 0, 1, 0, 0], 17);
+        let (tag, table) = range_parts(make_str("X:a"), index);
+        assert_eq!((tag, table), (0, index));
+        let got = fai_text_pairs_get_all(table, make_str("x"));
+        let expected = cons_list(&[make_str("a"), make_str(""), make_str("a"), make_str("")]);
+        assert!(values_equal(got, expected));
+        fai_drop(got);
+        fai_drop(expected);
+    });
+}
+
+#[test]
+fn more_than_four_pairs_retain_their_original_storage() {
+    balanced(|| {
+        let index = with_capacity(&[0; 20], 21);
+        let (tag, table) = range_parts(make_str(""), index);
+        assert_eq!(tag, 0);
+        assert_eq!(children(table).1, index);
+        assert_eq!(pairs(&table).count(), 5);
+        fai_drop(table);
+    });
+}
+
+#[test]
+fn an_empty_index_with_capacity_is_distinct_from_a_list() {
+    balanced(|| {
+        let index = with_capacity(&[], 5);
+        let (tag, table) = range_parts(make_str("unused"), index);
+        assert_eq!(tag, 0);
+        assert_eq!(children(table).1, index);
+        assert_eq!(fai_text_pairs_is_empty_borrowed(table), from_bool(true));
+        assert_eq!(fai_text_pairs_to_list(table), imm_int(NIL_TAG));
+    });
+}
+
+#[test]
+fn inline_offsets_retain_the_source_across_threads() {
+    balanced(|| {
+        let index = with_capacity(&[0, 1, 2, 6], 8);
+        let (tag, table) = range_parts(make_str("Y:🙂"), index);
+        assert_eq!((tag, table), (0, index));
+        let sent = fai_dup(fai_mark_shared(table));
+        std::thread::spawn(move || {
+            let result = fai_text_pairs_get(sent, make_str("y"));
+            let value = fai_data_field(result, 0);
+            assert_eq!(read_string(value), "🙂".as_bytes());
+            fai_drop(value);
+            fai_drop(result);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(pairs(&table).next().unwrap().0.text, "Y");
+        fai_drop(table);
+    });
+}
+
+#[test]
+fn a_bad_boundary_releases_an_index_with_spare_capacity() {
+    balanced(|| {
+        let index = with_capacity(&[0, 1, 3, 4], 5);
+        let (tag, error) = range_parts(make_str("é:a"), index);
+        assert_eq!(tag, 1);
+        assert_eq!(read_string(error), b"invalid text-pair ranges");
+        fai_drop(error);
     });
 }
 
@@ -333,6 +455,10 @@ fn large_row_encoding_allocates_and_releases_one_final_mapping() {
 }
 
 fn view(fields: &[(String, String)], padding: &str) -> Value {
+    view_with_spare(fields, padding, 0)
+}
+
+fn view_with_spare(fields: &[(String, String)], padding: &str, spare: usize) -> Value {
     let mut text = padding.to_owned();
     let mut offsets = Vec::new();
     for (first, second) in fields {
@@ -344,7 +470,8 @@ fn view(fields: &[(String, String)], padding: &str) -> Value {
         }
     }
     text.push_str(padding);
-    let result = fai_text_pairs_from_ranges(make_str(&text), indexes(&offsets));
+    let index = with_capacity(&offsets, offsets.len() + spare);
+    let result = fai_text_pairs_from_ranges(make_str(&text), index);
     assert_eq!(read_int(fai_data_tag(result)), 0);
     let table = fai_data_field(result, 0);
     fai_drop(result);
@@ -689,11 +816,11 @@ mod proptests {
             balanced(|| {
                 let a = list(&fields);
                 let b = view(&fields, "prefix\0🙂");
-                let c = view(&fields, "different source");
+                let c = view_with_spare(&fields, "different source", 1);
                 assert!(values_equal(a, b) && values_equal(b, c));
                 assert_eq!(values_hash(a), values_hash(b));
                 assert_eq!(values_hash(b), values_hash(c));
-                let materialized = fai_text_pairs_to_list(fai_dup(b));
+                let materialized = fai_text_pairs_to_list(fai_dup(c));
                 let original = fai_text_pairs_to_list(fai_dup(a));
                 assert!(values_equal(materialized, original));
                 fai_drop(materialized);
