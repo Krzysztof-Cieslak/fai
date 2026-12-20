@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Call known top-level value initializers directly at each read, preserving
+  effects and avoiding an intermediate box for scalar Float results.
 - Let scheduled programs update or append within the capacity of uniquely
   owned array buffers, including raw Float slots, after an atomic ownership check.
 - Compare short String literals inline, including in patterns, with a byte

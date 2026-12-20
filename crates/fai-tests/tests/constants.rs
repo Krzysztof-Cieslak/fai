@@ -57,11 +57,99 @@ fn effectful_initializers_still_run_once_per_read() {
 }
 
 #[test]
+fn an_initializer_returning_a_function_is_forced_before_each_argument() {
+    run(
+        r#"module M
+let next =
+  let _ = stdConsole.writeLine "function"
+  fun x -> x + 1
+let value =
+  let _ = stdConsole.writeLine "argument"
+  20
+public main : Runtime -> Unit / { Console }
+let main r = r.console.writeLine (Int.toString (next value + next value))
+"#,
+        "function\nargument\nfunction\nargument\n42",
+    );
+}
+
+#[test]
 fn an_untaken_branch_does_not_force_a_trapping_initializer() {
     run(
         "module M\nlet value = 1 / 0\nlet choose use = if use then value else 42\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (Int.toString (choose false))\n",
         "42",
     );
+}
+
+fn initializer_program() -> (FaiDatabase, fai_db::SourceFile) {
+    let mut db = FaiDatabase::new();
+    fai_types::std_lib::load_std(&mut db);
+    db.add_source(
+        "Values.fai".into(),
+        r#"module Values
+public precise : Float
+let precise = Float.fromBits 0x7ff800000000000f
+public wide : Int
+let wide = 0x8000000000000001
+public optional : Option String
+let optional = Some (String.join "" ["a", "b"])
+public empty : List 'a
+let empty = []
+public step : Int -> Int
+let step = fun x -> x + 1
+"#
+        .into(),
+    );
+    let id = db.add_source("Main.fai".into(), r#"module Main
+public load : Int -> Int
+let load n = if n <= 0 then 0 else if Float.toBits Values.precise = 0x7ff800000000000f then load (n - 1) else 1
+public main : Runtime -> Unit / { Console, Concurrency }
+let main r =
+  let (bits, wide) = Async.parallel2 r.concurrency (fun _ -> Float.toBits Values.precise) (fun _ -> Values.wide)
+  let step = Values.step
+  let ok = Values.optional = Some "ab" && (42 :: Values.empty) = [step 41] && ("x" :: Values.empty) = ["x"]
+  r.console.writeLine (if ok && bits = 0x7ff800000000000f && wide = 0x8000000000000001 then "ok" else "wrong")
+"#.into());
+    let file = db.source_file(id).unwrap();
+    (db, file)
+}
+
+#[test]
+fn cross_module_float_initializers_need_no_bridge_allocations() {
+    let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, file) = initializer_program();
+    let mut compiled = fai_driver::jit_compile(&db, file).unwrap();
+    let load = compiled.function(Symbol::intern("load")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    rt::reset_allocations();
+    let result = rt::apply(load, &[rt::make_int(4096)]);
+    assert_eq!(rt::read_int(result), 0);
+    assert_eq!(rt::allocations(), 0);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
+}
+
+#[test]
+fn worker_initializers_preserve_raw_and_uniform_results() {
+    let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, file) = initializer_program();
+    let bundle = fai_driver::build_run_bundle(&db, file).bundle.unwrap();
+    let bytes = serde_json::to_vec(&bundle).unwrap();
+    let bundle = fai_driver::bundle_from_slice(&bytes).unwrap();
+    rt::capture_start();
+    let exit = fai_driver::jit_run_bundle(&bundle);
+    assert_eq!((exit, rt::capture_take()), (0, "ok\n".to_owned()));
+}
+
+#[test]
+fn native_initializers_link_across_files() {
+    let (db, file) = initializer_program();
+    let dir = tempfile::tempdir().unwrap();
+    let path = camino::Utf8PathBuf::from_path_buf(dir.path().join("values")).unwrap();
+    let build = fai_driver::build_native(&db, file, &path);
+    assert!(build.ok, "{:?}", build.diagnostics);
+    let output = std::process::Command::new(build.artifact.unwrap()).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"ok\n");
 }
 
 #[test]

@@ -10,9 +10,10 @@
 //! parameter — uses a register-passing entry `fn(env, a0, …, aN) -> ret`: a
 //! saturated direct call passes its value arguments in registers (a scalar
 //! `Float` as an `f64` register), skipping the spilled argument array. Every other
-//! function — lifted lambdas, row-polymorphic and nullary entries, reached through
-//! `fai_apply_n` — keeps the uniform `fn(env: *const i64, args: *const i64) -> i64`
-//! convention: parameters are read from `args`, captures from `env`. The
+//! function — lifted lambdas, row-polymorphic and nullary entries — keeps the
+//! uniform `fn(env: *const i64, args: *const i64) -> i64` convention: parameters
+//! are read from `args`, captures from `env`. Known nullary initializers are
+//! called directly with both pointers null. The
 //! first-class value form always uses the uniform convention, so a register entry
 //! is reached for that form through a bridging wrapper (the static closure's code).
 //! Values are uniform tagged 64-bit words (except an unboxed scalar `Float`).
@@ -4032,32 +4033,18 @@ impl<M: Module> Translator<'_, M> {
         text
     }
 
-    /// A reference to a definition as a value: the static closure for a function,
-    /// or — for a zero-arity binding (a value, not a function) — its forced
-    /// result (applying the closure to no arguments).
+    /// A function reference uses its static closure. Each read of a nullary
+    /// binding calls its known initializer at that point, even when the result
+    /// is itself a function. Its uniform entry takes an empty argument vector
+    /// and may return raw Float bits, as for other direct uniform calls.
     fn global_value(&mut self, def: DefId, result_ty: &Ty) -> Value {
+        if (self.arity_of)(def) == 0 {
+            return self.direct_application(def, &[], result_ty);
+        }
         let name = closure_symbol(self.namer, def);
         let data_id =
             self.module.declare_data(&name, Linkage::Import, false, false).expect("declare global");
-        let closure = self.immortal_address(data_id);
-        if (self.arity_of)(def) == 0 {
-            // Force the value binding: apply the closure to zero arguments.
-            let null = self.builder.ins().iconst(types::I64, 0);
-            let argc = self.builder.ins().iconst(types::I64, 0);
-            let f = self.runtime("fai_apply_n", 3, true);
-            let call = self.builder.ins().call(f, &[closure, argc, null]);
-            let forced = self.builder.inst_results(call)[0];
-            // A forced value binding comes back in the uniform representation and
-            // owned: a `Float` is unboxed to `f64`, a monomorphic `Int` is untagged
-            // to a raw `i64` (releasing any box), both consuming the owned result.
-            match result_ty {
-                Ty::Con(Con::Float) => self.owning_unbox(forced),
-                Ty::Con(Con::Int) => self.as_raw_int(forced),
-                _ => forced,
-            }
-        } else {
-            closure
-        }
+        self.immortal_address(data_id)
     }
 
     fn prim(&mut self, op: Prim, args: &[CExpr], result_ty: &Ty) -> Value {
@@ -7487,10 +7474,9 @@ impl<M: Module> Translator<'_, M> {
         let result = if abi.register_abi {
             self.direct_call(def, args.len(), &abi, &call_args)
         } else {
-            // Evidence-fused row-polymorphic self-calls can remain non-tail.
-            // They call the borrowing entry directly, but it still takes a
-            // spilled slot array rather than register arguments. Scalar Float
-            // slots/results use raw bits on this ABI; generic slots stay boxed.
+            // Evidence-fused row-polymorphic self-calls and nullary initializers
+            // use the uniform entry. The slot pointer is null for no arguments.
+            // Scalar Floats use raw bits on this ABI; generic slots stay boxed.
             let slots: Vec<_> = call_args[1..]
                 .iter()
                 .map(|&value| if self.is_f64(value) { self.f64_to_i64(value) } else { value })
