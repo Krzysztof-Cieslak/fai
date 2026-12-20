@@ -424,6 +424,10 @@ literal. Decimal digits go directly into the destination, and all computed
 operands keep their original evaluation order.
 Both decimal appends and standalone conversions format the unsigned magnitude
 two digits at a time, including the minimum signed integer.
+An integer formatted for an immediate, non-retaining primitive reader can use
+a single 96-byte frame slot. Literal text on both sides may total 44 UTF-8 bytes.
+The reader and final release must be adjacent apart from literal operands and
+cleanup. Returned, shared, sliced or captured text keeps ordinary storage.
 A bounded scalar-only literal-append loop can check its incoming String's unique,
 nonempty inline form once. Its fast body retains capacity checks and normal
 growth; every carried String must derive from that owner through short literals.

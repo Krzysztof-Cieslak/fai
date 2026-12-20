@@ -98,6 +98,7 @@ fn register_runtime(builder: &mut JITBuilder) {
     sym!("fai_string_concat", rt::fai_string_concat);
     sym!("fai_string_append_int", rt::fai_string_append_int);
     sym!("fai_string_append_int_raw", rt::fai_string_append_int_raw);
+    sym!("fai_format_int_in_slot", rt::fai_format_int_in_slot);
     sym!("fai_int_to_string", rt::fai_int_to_string);
     sym!("fai_int_to_string_raw", rt::fai_int_to_string_raw);
     sym!("fai_string_length", rt::fai_string_length);

@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Avoid a heap allocation when a short decimal String is read immediately
+  for its length, a comparison, a search or a text encoding.
 - Keep buffered HTTP request fields and chunks together until dispatch.
   Collect byte streams directly and use the stored length of a single chunk
   when sending a buffered message.

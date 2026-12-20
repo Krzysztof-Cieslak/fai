@@ -96,6 +96,10 @@ pub const DATA_FIELDS_OFFSET: usize = HEADER_SIZE + 8;
 pub const STRING_LEN_OFFSET: usize = HEADER_SIZE;
 /// Byte offset of an *inline* `String`'s first content byte.
 pub const STRING_BYTES_OFFSET: usize = HEADER_SIZE + 8;
+/// Storage for a short decimal String whose only reader cannot retain it.
+pub const DECIMAL_SLOT_BYTES: usize = 96;
+/// Space for the two literals after reserving the header and signed decimal.
+pub const DECIMAL_LITERAL_BYTES: usize = DECIMAL_SLOT_BYTES - STRING_BYTES_OFFSET - 20;
 
 /// Byte offset of a string slice's base (the inline `String` it views; a slice
 /// always points at an inline base, never another slice).
@@ -3597,6 +3601,43 @@ pub extern "C" fn fai_string_append_int(prefix: Value, n: Value, suffix: Value) 
 pub extern "C" fn fai_string_append_int_raw(prefix: Value, n: i64, suffix: Value) -> Value {
     let mut buffer = [0u8; 20];
     concat_strings(prefix, decimal_bytes(n, &mut buffer), suffix)
+}
+
+/// Render an integer between borrowed literal Strings for an immediate reader.
+/// The frame owns the result. Its count disables ordinary heap reclamation.
+///
+/// # Safety
+/// `slot` is exclusive, eight-byte aligned storage for [`DECIMAL_SLOT_BYTES`]
+/// bytes, disjoint from both valid Strings. Neither the String nor any view
+/// of it may survive a slot overwrite or the end of this frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_format_int_in_slot(
+    slot: *mut u8,
+    prefix: Value,
+    number: i64,
+    suffix: Value,
+) {
+    let mut buffer = [0; 20];
+    let digits = decimal_bytes(number, &mut buffer);
+    // SAFETY: both inputs stay live. The combined literal limit leaves room
+    // for every signed decimal and all three copies are disjoint from the
+    // destination. Only the initialized prefix becomes visible to readers.
+    unsafe {
+        let a = string_bytes(prefix);
+        let b = string_bytes(suffix);
+        if a.len() > DECIMAL_LITERAL_BYTES || b.len() > DECIMAL_LITERAL_BYTES - a.len() {
+            fai_allocation_size_panic();
+        }
+        let len = a.len() + digits.len() + b.len();
+        write_u64(slot, RC_OFFSET, IMMORTAL_RC);
+        write_u64(slot, SIZE_OFFSET, DECIMAL_SLOT_BYTES as u64);
+        set_string_ascii(slot, string_is_ascii(prefix) && string_is_ascii(suffix));
+        write_u64(slot, STRING_LEN_OFFSET, len as u64);
+        let out = slot.add(STRING_BYTES_OFFSET);
+        std::ptr::copy_nonoverlapping(a.as_ptr(), out, a.len());
+        std::ptr::copy_nonoverlapping(digits.as_ptr(), out.add(a.len()), digits.len());
+        std::ptr::copy_nonoverlapping(b.as_ptr(), out.add(a.len() + digits.len()), b.len());
+    }
 }
 
 // The optional decimal bytes are ASCII scratch storage independent of both
