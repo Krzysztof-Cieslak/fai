@@ -8,8 +8,14 @@ let answer =
 public readAnswer : Unit -> Int / { Console }
 let readAnswer u = answer
 
+// Reading this binding computes the answer and returns a pure callback.
+let addAnswer =
+  let n = answer
+  fun x -> x + n
+
 public main : Runtime -> Unit / { Console }
 let main runtime =
-  let first = readAnswer ()
-  let second = readAnswer ()
+  let local = addAnswer
+  let first = local 0
+  let second = local 0
   runtime.console.writeLine (Int.toString (first + second))

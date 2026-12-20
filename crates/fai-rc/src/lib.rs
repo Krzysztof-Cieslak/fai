@@ -175,7 +175,7 @@ pub fn rc_lowered(db: &dyn Db, lowered: &LoweredDef, self_sig: &BorrowSig) -> Lo
         } else {
             f.body.clone()
         };
-        let body = anf(raw, &mut next);
+        let body = anf(db, raw, &mut next);
         let mut body = aliases::coalesce(db, body);
         if i == 0
             && let Some(plan) = borrow_scan::plan(
@@ -357,8 +357,20 @@ fn max_local(e: &CExpr, max: &mut usize) {
 // ---------------------------------------------------------------------------
 
 /// Whether `e` is an atom (needs no binding to appear as an operand).
-fn is_atom(e: &CExpr) -> bool {
-    matches!(e.kind, K::Lit(_) | K::Local(_) | K::Global(_) | K::Error)
+fn is_atom(db: &dyn Db, e: &CExpr) -> bool {
+    match e.kind {
+        K::Lit(_) | K::Local(_) | K::Error => true,
+        // Reading a zero-arity source definition runs its initializer.
+        // Generated functions such as a combined mutual loop have no source
+        // binding and can have an empty default ABI despite taking arguments.
+        K::Global(def) => {
+            !fai_core::abi_of(db, def).params.is_empty()
+                || db
+                    .source_file(def.file)
+                    .is_none_or(|file| fai_resolve::module_defs(db, file).get(def.name).is_none())
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn fresh(next: &mut usize) -> LocalId {
@@ -372,72 +384,72 @@ pub(crate) fn fresh(next: &mut usize) -> LocalId {
 /// to the enclosing sequence rather than nested in a `let` value). Flat sequencing
 /// keeps a value's last use — and so its drop/reset — at the outer level where a
 /// following construction can recycle it.
-fn anf(e: CExpr, next: &mut usize) -> CExpr {
+fn anf(db: &dyn Db, e: CExpr, next: &mut usize) -> CExpr {
     let mut binds = Vec::new();
-    let op = anf_op(e, &mut binds, next);
+    let op = anf_op(db, e, &mut binds, next);
     wrap_binds(binds, op)
 }
 
 /// Normalizes `e` into an operation (or atom) whose operands are atoms, pushing
 /// every binding — including the contents of any nested `let` — into `binds`.
-fn anf_op(e: CExpr, binds: &mut Vec<(LocalId, CExpr)>, next: &mut usize) -> CExpr {
+fn anf_op(db: &dyn Db, e: CExpr, binds: &mut Vec<(LocalId, CExpr)>, next: &mut usize) -> CExpr {
     let CExpr { kind, ty } = e;
     match kind {
         K::Lit(_) | K::Local(_) | K::Global(_) | K::Error => CExpr::new(kind, ty),
         K::Prim { op, args } => {
-            let args = args.into_iter().map(|a| atomize(a, binds, next)).collect();
+            let args = args.into_iter().map(|a| atomize(db, a, binds, next)).collect();
             CExpr::new(K::Prim { op, args }, ty)
         }
         K::Foreign { symbol, args, marshalled } => {
-            let args = args.into_iter().map(|a| atomize(a, binds, next)).collect();
+            let args = args.into_iter().map(|a| atomize(db, a, binds, next)).collect();
             CExpr::new(K::Foreign { symbol, args, marshalled }, ty)
         }
         K::MakeData { tag, args, reuse, scalars, niche } => {
-            let args = args.into_iter().map(|a| atomize(a, binds, next)).collect();
+            let args = args.into_iter().map(|a| atomize(db, a, binds, next)).collect();
             CExpr::new(K::MakeData { tag, args, reuse, scalars, niche }, ty)
         }
         // A-normal form runs before reference counting forwards reuse tokens, so
         // `reuse` is empty here; it is carried through verbatim.
         K::App { func, args, reuse, alloc } => {
-            let func = Box::new(atomize(*func, binds, next));
-            let args = args.into_iter().map(|a| atomize(a, binds, next)).collect();
+            let func = Box::new(atomize(db, *func, binds, next));
+            let args = args.into_iter().map(|a| atomize(db, a, binds, next)).collect();
             CExpr::new(K::App { func, args, reuse, alloc }, ty)
         }
         // SROA runs after A-normal form, so these are not encountered here; handled
         // defensively (atomize a spread's components; normalize a letmany's halves).
         K::Spread { components } => {
-            let components = components.into_iter().map(|a| atomize(a, binds, next)).collect();
+            let components = components.into_iter().map(|a| atomize(db, a, binds, next)).collect();
             CExpr::new(K::Spread { components }, ty)
         }
         K::LetMany { locals, value, body } => CExpr::new(
             K::LetMany {
                 locals,
-                value: Box::new(anf(*value, next)),
-                body: Box::new(anf(*body, next)),
+                value: Box::new(anf(db, *value, next)),
+                body: Box::new(anf(db, *body, next)),
             },
             ty,
         ),
         K::DataTag { base, niche } => {
-            CExpr::new(K::DataTag { base: Box::new(to_local(*base, binds, next)), niche }, ty)
+            CExpr::new(K::DataTag { base: Box::new(to_local(db, *base, binds, next)), niche }, ty)
         }
         K::DataField { base, index, scalar, niche } => CExpr::new(
-            K::DataField { base: Box::new(to_local(*base, binds, next)), index, scalar, niche },
+            K::DataField { base: Box::new(to_local(db, *base, binds, next)), index, scalar, niche },
             ty,
         ),
         // Branches keep their own scopes (a binding in one branch must not escape).
         K::If { cond, then, els } => CExpr::new(
             K::If {
-                cond: Box::new(atomize(*cond, binds, next)),
-                then: Box::new(anf(*then, next)),
-                els: Box::new(anf(*els, next)),
+                cond: Box::new(atomize(db, *cond, binds, next)),
+                then: Box::new(anf(db, *then, next)),
+                els: Box::new(anf(db, *els, next)),
             },
             ty,
         ),
         // Flatten the binding into the enclosing sequence and continue with body.
         K::Let { local, value, body } => {
-            let value = anf_op(*value, binds, next);
+            let value = anf_op(db, *value, binds, next);
             binds.push((local, value));
-            anf_op(*body, binds, next)
+            anf_op(db, *body, binds, next)
         }
         // Captures are locals already; no compound operands.
         K::MakeClosure { func, captures, alloc } => {
@@ -446,20 +458,20 @@ fn anf_op(e: CExpr, binds: &mut Vec<(LocalId, CExpr)>, next: &mut usize) -> CExp
         // Not produced by lowering; handled defensively for exhaustiveness.
         K::Reset { value, token, body } => CExpr::new(
             K::Reset {
-                value: Box::new(anf(*value, next)),
+                value: Box::new(anf(db, *value, next)),
                 token,
-                body: Box::new(anf(*body, next)),
+                body: Box::new(anf(db, *body, next)),
             },
             ty,
         ),
         K::FreeReuse { token, body } => {
-            CExpr::new(K::FreeReuse { token, body: Box::new(anf(*body, next)) }, ty)
+            CExpr::new(K::FreeReuse { token, body: Box::new(anf(db, *body, next)) }, ty)
         }
         K::Dup { local, body } => {
-            CExpr::new(K::Dup { local, body: Box::new(anf(*body, next)) }, ty)
+            CExpr::new(K::Dup { local, body: Box::new(anf(db, *body, next)) }, ty)
         }
         K::Drop { local, body } => {
-            CExpr::new(K::Drop { local, body: Box::new(anf(*body, next)) }, ty)
+            CExpr::new(K::Drop { local, body: Box::new(anf(db, *body, next)) }, ty)
         }
         // The tail-call transform runs after reference counting, so its loop and
         // hole nodes never reach A-normal form.
@@ -473,9 +485,9 @@ fn anf_op(e: CExpr, binds: &mut Vec<(LocalId, CExpr)>, next: &mut usize) -> CExp
 
 /// Normalizes `e` and, if the result is compound, binds it to a fresh local,
 /// returning the bound atom; pushes all bindings into `binds`.
-fn atomize(e: CExpr, binds: &mut Vec<(LocalId, CExpr)>, next: &mut usize) -> CExpr {
-    let r = anf_op(e, binds, next);
-    if is_atom(&r) {
+fn atomize(db: &dyn Db, e: CExpr, binds: &mut Vec<(LocalId, CExpr)>, next: &mut usize) -> CExpr {
+    let r = anf_op(db, e, binds, next);
+    if is_atom(db, &r) {
         return r;
     }
     bind(r, binds, next)
@@ -485,8 +497,8 @@ fn atomize(e: CExpr, binds: &mut Vec<(LocalId, CExpr)>, next: &mut usize) -> CEx
 /// literal). A projection borrows its base, so the base must be an owned local
 /// that reference counting can release — in particular a global naming a forced
 /// zero-arity value, which allocates when read.
-fn to_local(e: CExpr, binds: &mut Vec<(LocalId, CExpr)>, next: &mut usize) -> CExpr {
-    let r = anf_op(e, binds, next);
+fn to_local(db: &dyn Db, e: CExpr, binds: &mut Vec<(LocalId, CExpr)>, next: &mut usize) -> CExpr {
+    let r = anf_op(db, e, binds, next);
     if matches!(r.kind, K::Local(_)) {
         return r;
     }
@@ -851,33 +863,14 @@ impl Rc<'_> {
     ) -> OperandPlan {
         let is_borrow = |i: usize| borrows.get(i).copied().unwrap_or(false);
 
-        // A borrowed global may force an initializer that allocates. Give
-        // that value an owner, and evaluate any preceding globals in order
-        // before moving it out of the call. A spread stays a group of scalars.
+        // A-normal form has already evaluated initializers in source order.
+        // Give any remaining borrowed literal or function a local owner.
         let mut bindings = Vec::new();
-        let last_global = operands
-            .iter()
-            .enumerate()
-            .rposition(|(i, a)| is_borrow(i) && matches!(a.kind, K::Global(_)));
-        let mut bind = |arg: &mut CExpr| {
-            let id = self.fresh();
-            let local = CExpr::new(K::Local(id), arg.ty.clone());
-            bindings.push((id, std::mem::replace(arg, local)));
-        };
-        for (i, a) in operands.iter_mut().enumerate() {
-            let before = last_global.is_some_and(|last| i < last);
-            if let K::Spread { components } = &mut a.kind {
-                if before {
-                    for component in components {
-                        if matches!(component.kind, K::Global(_)) {
-                            bind(component);
-                        }
-                    }
-                }
-            } else if (is_borrow(i) && !matches!(a.kind, K::Local(_)))
-                || (before && matches!(a.kind, K::Global(_)))
-            {
-                bind(a);
+        for (i, arg) in operands.iter_mut().enumerate() {
+            if is_borrow(i) && !matches!(arg.kind, K::Local(_) | K::Spread { .. }) {
+                let id = self.fresh();
+                let local = CExpr::new(K::Local(id), arg.ty.clone());
+                bindings.push((id, std::mem::replace(arg, local)));
             }
         }
 

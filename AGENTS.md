@@ -701,6 +701,9 @@ and into callers' arrows. Exported (`public`/`internal`) value initializers must
 be pure; expose effectful initialization through a `Unit -> … / { … }` function.
 A private custom `runtime` builder may have forcing effects, and the launcher
 starts the scheduler when those effects require it.
+Reading a zero-argument initializer is an evaluation step in left-to-right
+operand order, including when the initializer supplies the callee. Binding
+its result to a local evaluates it once, even for a function-valued result.
 
 Small, monomorphic, same-file literal values are expanded before reference
 counting, including inside the standard library. Scalar constants therefore

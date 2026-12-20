@@ -124,6 +124,12 @@ pub(crate) fn mutual_combined(src: &str, member: &str) -> (bool, bool, bool) {
     (sound, flattened, wrappers_sound)
 }
 
+#[test]
+fn combined_calls_stay_direct_when_a_branch_also_forces_a_global() {
+    let source = "module M\nlet endValue = String.length \"done\"\nlet left n = if n <= 0 then endValue else right (n - 1)\nlet right n = if n <= 0 then 0 else left (n - 1)\n";
+    assert_eq!(mutual_combined(source, "left"), (true, true, true));
+}
+
 /// The reuse signature (accepted token size classes) of `name` in `src`.
 pub(crate) fn reuse_sig(src: &str, name: &str) -> Vec<u32> {
     let (db, file) = db_with(src);
