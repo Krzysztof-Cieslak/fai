@@ -2212,6 +2212,9 @@ No per-connection receive buffer is retained.
 Each thread can recycle up to 64 dead 15 KiB TCP receive buffers. They stay
 charged as system storage until thread exit. Other sizes, ordinary Bytes and
 buffers retagged as Strings use their existing release paths.
+Unix TCP receives initialize only the prefix returned by the socket, in both
+stack and heap storage. A new or recycled buffer starts with zero visible bytes.
+The portable `Read` path initializes its full requested window before the first probe.
 Incomplete header and framing-line reads retain their searched byte offset.
 Only the possible cross-chunk delimiter prefix is examined again after appending.
 HEAD, 204, and 304 responses have no body regardless of length metadata. Clients

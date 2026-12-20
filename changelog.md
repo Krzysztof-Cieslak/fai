@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Avoid clearing unused TCP receive capacity on Unix. Short reads and EOF
+  expose only the bytes returned by the socket, including on recycled storage.
 - Call known top-level value initializers directly at each read, preserving
   effects and avoiding an intermediate box for scalar Float results.
   Keep unrelated native objects cached when an edit introduces a new read.
