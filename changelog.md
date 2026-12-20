@@ -11,6 +11,10 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Fix incorrect results from or-patterns that bind variables. Each alternative
+  must bind the same names exactly once (`FAI2025`) with compatible types
+  (`FAI3001`). Use `_` or separate arms for different names. Independent
+  choices now share their arm body and avoid eager expansion during checking.
 - Prevent exponential compiler memory use in `match` expressions with repeated
   list and other nested patterns. Multiple failure paths now share later arms.
 - Decode buffered HTTP chunks and trailers by byte offset, avoiding repeated

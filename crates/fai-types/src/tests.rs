@@ -1596,6 +1596,98 @@ fn or_pattern_binds_consistently_across_alternatives() {
     assert_eq!(type_of(&db, f[0], "unwrap"), "T -> Int");
 }
 
+#[test]
+fn alternative_bindings_require_a_common_type_even_when_unused() {
+    let src = "module M\ntype T = | NumValue Int | Word String\nlet f t = match t with | NumValue n | Word n -> 42\n";
+    let (db, files) = db_with(&[("M.fai", src)]);
+    let diags = check_diags(&db, files[0]);
+    let err = diags.iter().find(|d| d.code == crate::TYPE_MISMATCH).unwrap();
+    assert_eq!(err.message, "type mismatch in an or-pattern binding: `Int` vs `String`");
+    let start = src.find("n ->").unwrap() as u32;
+    assert_eq!((err.primary.start().raw(), err.primary.end().raw()), (start, start + 1));
+}
+
+#[test]
+fn shared_binders_constrain_both_type_parameters() {
+    let src = "module M\ntype T 'a 'b = | Left 'a | Right 'b\nlet either t = match t with | Left n | Right n -> n\n";
+    let (db, files) = db_with(&[("M.fai", src)]);
+    assert_eq!(type_of(&db, files[0], "either"), "T 'a 'a -> 'a");
+}
+
+#[test]
+fn independent_or_patterns_do_not_materialize_their_product() {
+    let choices = ["(true | false)"; 8].join(", ");
+    let src = format!("module M\nlet f x = match x with | ({choices}) -> 1\n");
+    let (db, files) = db_with(&[("M.fai", &src)]);
+    crate::exhaustive::PEAK_MATRIX_ROWS.set(0);
+    assert!(check_diags(&db, files[0]).is_empty());
+    assert_eq!(crate::exhaustive::PEAK_MATRIX_ROWS.get(), 1);
+}
+
+#[test]
+fn nested_partial_alternatives_leave_a_missing_case() {
+    let src = "module M\ntype T = | A | B | C\nlet f t = match t with | ((A | B), true) | (C, false) -> 1 | (_, false) -> 2\n";
+    let (db, files) = db_with(&[("M.fai", src)]);
+    assert_eq!(check_codes(&db, files[0]), ["FAI4001"]);
+}
+
+#[test]
+fn nested_choices_preserve_correlation_and_arm_redundancy() {
+    let src = "module M\nlet f p = match p with | ((1 | 2), 0) | (3, 1) -> 1 | (2, 1) -> 2 | ((2 | 1), 0) -> 3 | _ -> 4\n";
+    let (db, files) = db_with(&[("M.fai", src)]);
+    let errors = check_diags(&db, files[0]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let err = &errors[0];
+    assert_eq!(err.code, crate::UNREACHABLE_ARM);
+    assert_eq!(err.message, "this match arm is unreachable");
+    assert_eq!(err.primary.start().raw(), src.find("| ((2 | 1)").unwrap() as u32);
+}
+
+mod choice_proptests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn pattern(mask: u8) -> String {
+        let names = ["A", "B", "C"];
+        let alts = names
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &name)| (mask & (1 << i) != 0).then_some(name))
+            .collect::<Vec<_>>();
+        format!("({})", alts.join(" | "))
+    }
+
+    proptest! {
+        #[test]
+        fn coverage_matches_a_finite_product(arms in prop::collection::vec((1u8..8, 1u8..8), 1..8)) {
+            let mut text = String::from("module M\ntype T = | A | B | C\nlet f x =\n  match x with\n");
+            let mut covered = 0_u16;
+            let mut dead = Vec::new();
+            for (a,b) in arms {
+                let mut matches = 0;
+                for i in 0..3 {
+                    if a & (1 << i) != 0 {
+                        matches |= u16::from(b) << (3*i);
+                    }
+                }
+                if matches & !covered == 0 {
+                    dead.push(text.len() as u32 + 2);
+                }
+                covered |= matches;
+                text.push_str(&format!("  | ({}, {}) -> 0\n", pattern(a), pattern(b)));
+            }
+            let (db, files) = db_with(&[("M.fai", &text)]);
+            let errors = check_diags(&db, files[0]);
+            let actual: Vec<_> = errors.iter().filter(|d| d.code == crate::UNREACHABLE_ARM)
+                .map(|d| d.primary.start().raw()).collect();
+            prop_assert_eq!(&actual, &dead, "{}", text);
+            prop_assert_eq!(errors.len(), dead.len() + usize::from(covered != 0x1ff), "{}: {:?}", text, errors);
+            prop_assert_eq!(errors.iter().any(|d| d.code == crate::NON_EXHAUSTIVE_MATCH), covered != 0x1ff, "{}", text);
+        }
+    }
+}
+
 // ── User-defined operators ───────────────────────────────────────────────────
 
 #[test]

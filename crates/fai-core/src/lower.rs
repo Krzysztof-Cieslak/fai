@@ -102,6 +102,7 @@ pub fn core(db: &dyn Db, file: SourceFile, name: Symbol) -> Arc<LoweredDef> {
         fns: vec![placeholder_fn()],
         evidence: FxHashMap::default(),
         aliases: FxHashMap::default(),
+        alternative_locals: FxHashMap::default(),
         match_tags: FxHashMap::default(),
         emit_unsupported: true,
         failed: std::cell::Cell::new(false),
@@ -169,6 +170,7 @@ pub fn lower_params_body(
         fns: vec![placeholder_fn()],
         evidence: FxHashMap::default(),
         aliases: FxHashMap::default(),
+        alternative_locals: FxHashMap::default(),
         match_tags: FxHashMap::default(),
         // The contract synthesizer runs outside a tracked query, so it must not
         // accumulate diagnostics; the explicit failure flag lets the caller
@@ -254,6 +256,9 @@ struct Lowerer<'a> {
     /// This turns `g x` into a direct call and drops the redundant binding. Keyed by
     /// the (unique) `LocalId`, so it is scope-exact and append-only.
     aliases: FxHashMap<LocalId, DefId>,
+    /// While collecting one alternative's values, keep its definitions
+    /// distinct from the common locals visible in the arm body.
+    alternative_locals: FxHashMap<LocalId, LocalId>,
     /// One typed tag observation per active match's root scrutinee.
     match_tags: FxHashMap<LocalId, MatchTag>,
     /// Whether to accumulate unsupported-construct diagnostics. The per-definition
@@ -1299,6 +1304,85 @@ impl Lowerer<'_> {
         self.compile_pattern(local, ty, pat, body, OnMiss::Continue(rest))
     }
 
+    fn pattern_local(&mut self, pat: PatId) -> LocalId {
+        let Some(slot) = self.resolved.local_of(pat) else { return self.fresh_local() };
+        self.alternative_locals.get(&slot).copied().unwrap_or(slot)
+    }
+
+    /// The guard established that at least one alternative matches. Choose
+    /// the first such path and return its bindings in the same order on every
+    /// path. Keep the continuation (including any further choices) outside
+    /// the selection so independent alternatives never multiply its size.
+    fn bind_alternatives(
+        &mut self,
+        value: LocalId,
+        ty: &Ty,
+        alts: &[PatId],
+        binders: &[PatId],
+        mut success: CExpr,
+    ) -> CExpr {
+        let types: Vec<_> =
+            binders.iter().map(|&p| self.types.pat_type(p).cloned().unwrap_or(Ty::Error)).collect();
+        let scalars = crate::ir::scalar_field_mask(types.iter());
+        let mut choice = None;
+        for &alt in alts.iter().rev() {
+            let outer = std::mem::take(&mut self.alternative_locals);
+            let mut args = Vec::with_capacity(binders.len());
+            for (&pat, field_ty) in binders.iter().zip(&types) {
+                let temp = self.fresh_local();
+                if let Some(slot) = self.resolved.local_of(pat) {
+                    self.alternative_locals.insert(slot, temp);
+                }
+                args.push(CExpr::new(K::Local(temp), field_ty.clone()));
+            }
+            let result = if args.len() == 1 {
+                args.remove(0)
+            } else {
+                CExpr::new(
+                    K::MakeData { tag: 0, args, reuse: None, scalars, niche: None },
+                    Ty::Tuple(types.clone()),
+                )
+            };
+            let selected = self.compile_pattern(value, ty, alt, result, OnMiss::Bind);
+            self.alternative_locals = outer;
+            choice = Some(match choice {
+                None => selected,
+                Some(rest) => {
+                    let test = self.compile_pattern(value, ty, alt, boolean(true), OnMiss::Test);
+                    OnMiss::Continue(rest).branch(test, selected)
+                }
+            });
+        }
+        let Some(choice) = choice else { return self.failure() };
+        let result_ty = success.ty.clone();
+        let local = if let [pat] = binders {
+            self.pattern_local(*pat)
+        } else {
+            let tuple = self.fresh_local();
+            for (i, (&pat, field_ty)) in binders.iter().zip(types).enumerate().rev() {
+                let field = CExpr::new(
+                    K::DataField {
+                        base: Box::new(CExpr::new(K::Local(tuple), choice.ty.clone())),
+                        index: FieldIndex::Const(i as u32),
+                        scalar: i < 64 && scalars & (1 << i) != 0,
+                        niche: None,
+                    },
+                    field_ty,
+                );
+                success = CExpr::new(
+                    K::Let {
+                        local: self.pattern_local(pat),
+                        value: Box::new(field),
+                        body: Box::new(success),
+                    },
+                    result_ty.clone(),
+                );
+            }
+            tuple
+        };
+        CExpr::new(K::Let { local, value: Box::new(choice), body: Box::new(success) }, result_ty)
+    }
+
     /// Compiles a single pattern match of `value_local` (whose **concrete** type is
     /// `value_ty`) against `pat`: on success it binds the pattern's variables and
     /// evaluates `success`; otherwise `fail`. `value_ty` is the scrutinee value's
@@ -1325,7 +1409,7 @@ impl Lowerer<'_> {
                 if matches!(fail, OnMiss::Test) {
                     return success;
                 }
-                let local = self.resolved.local_of(pat).unwrap_or_else(|| self.fresh_local());
+                let local = self.pattern_local(pat);
                 CExpr::new(
                     K::Let { local, value: Box::new(value()), body: Box::new(success) },
                     result_ty,
@@ -1408,37 +1492,27 @@ impl Lowerer<'_> {
                 self.test_tag(value_local, tag, niche, bind, fail)
             }
             PatKind::Or(alts) => {
-                let alts = alts.clone();
-                if matches!(fail, OnMiss::Test) || !pattern_shape(self.module, pat).binds {
-                    if matches!(fail, OnMiss::Bind) {
-                        return success;
+                let success = match self.resolved.or_binders.get(&pat) {
+                    Some(binders) if !matches!(fail, OnMiss::Test) => {
+                        self.bind_alternatives(value_local, value_ty, alts, binders, success)
                     }
-                    // An alternative can reject in several places as well.
-                    // Neither its siblings nor the arm body belong at those leaves.
-                    let mut any = boolean(false);
-                    for alt in alts.into_iter().rev() {
-                        let test = self.compile_pattern(
-                            value_local,
-                            value_ty,
-                            alt,
-                            boolean(true),
-                            OnMiss::Test,
-                        );
-                        any = OnMiss::Continue(any).branch(test, boolean(true));
-                    }
-                    return fail.branch(any, success);
-                }
-                // Binding alternatives can project different paths. Select
-                // the matching alternative before exposing any of its fields.
-                let mut chain = match fail {
-                    OnMiss::Continue(rest) => rest,
-                    OnMiss::Bind => error_expr(),
-                    OnMiss::Test => unreachable!(),
+                    _ => success,
                 };
-                for &alt in alts.iter().rev() {
-                    chain = self.compile_arm(value_local, value_ty, alt, success.clone(), chain);
+                if matches!(fail, OnMiss::Bind) {
+                    return success;
                 }
-                chain
+                let mut any = boolean(false);
+                for &alt in alts.iter().rev() {
+                    let test = self.compile_pattern(
+                        value_local,
+                        value_ty,
+                        alt,
+                        boolean(true),
+                        OnMiss::Test,
+                    );
+                    any = OnMiss::Continue(any).branch(test, boolean(true));
+                }
+                fail.branch(any, success)
             }
             PatKind::As { pat: inner, .. } => {
                 // Bind the alias name to the whole matched value, then match the
@@ -1447,7 +1521,7 @@ impl Lowerer<'_> {
                 if matches!(fail, OnMiss::Test) {
                     return self.compile_pattern(value_local, value_ty, inner, success, fail);
                 }
-                let local = self.resolved.local_of(pat).unwrap_or_else(|| self.fresh_local());
+                let local = self.pattern_local(pat);
                 let bound = CExpr::new(
                     K::Let { local, value: Box::new(value()), body: Box::new(success) },
                     result_ty,
@@ -1511,7 +1585,7 @@ impl Lowerer<'_> {
             match &self.module.pat(fpat).kind {
                 PatKind::Wildcard => {}
                 PatKind::Var(_) => {
-                    let local = self.resolved.local_of(fpat).unwrap_or_else(|| self.fresh_local());
+                    let local = self.pattern_local(fpat);
                     inner = CExpr::new(
                         K::Let { local, value: Box::new(projection()), body: Box::new(inner) },
                         result_ty.clone(),
@@ -1618,7 +1692,7 @@ impl Lowerer<'_> {
                 // A wildcard field needs no projection (the scrutinee's drop frees it).
                 PatKind::Wildcard => {}
                 PatKind::Var(_) => {
-                    let local = self.resolved.local_of(fp).unwrap_or_else(|| self.fresh_local());
+                    let local = self.pattern_local(fp);
                     inner = CExpr::new(
                         K::Let { local, value: Box::new(projection()), body: Box::new(inner) },
                         result_ty.clone(),

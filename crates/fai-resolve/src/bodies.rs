@@ -60,6 +60,9 @@ pub struct ResolvedBodies {
     /// The local slot bound by each variable/wildcard pattern, so inference can
     /// type locals by the same `LocalId` resolution assigned to their uses.
     pub pat_locals: FxHashMap<PatId, LocalId>,
+    /// One representative binder per shared local of each binding or-pattern,
+    /// in slot order. All alternative occurrences use the same lexical slot.
+    pub or_binders: FxHashMap<PatId, Vec<PatId>>,
     /// Lexical module scope for each interface instance, consumed by type lookup.
     pub instance_scopes: FxHashMap<ExprId, Vec<Symbol>>,
 }
@@ -409,6 +412,7 @@ pub fn resolve(db: &dyn Db, file: SourceFile) -> Arc<ResolvedBodies> {
         deps_by_def: FxHashMap::default(),
         contract_deps: Vec::new(),
         pat_locals: FxHashMap::default(),
+        or_binders: FxHashMap::default(),
         instance_scopes: FxHashMap::default(),
     };
 
@@ -421,6 +425,7 @@ pub fn resolve(db: &dyn Db, file: SourceFile) -> Arc<ResolvedBodies> {
         deps_by_def: cx.deps_by_def,
         contract_deps: cx.contract_deps,
         pat_locals: cx.pat_locals,
+        or_binders: cx.or_binders,
         instance_scopes: cx.instance_scopes,
     })
 }
@@ -514,7 +519,16 @@ struct Resolver<'a> {
     deps_by_def: FxHashMap<DefId, Vec<DefId>>,
     contract_deps: Vec<DefId>,
     pat_locals: FxHashMap<PatId, LocalId>,
+    or_binders: FxHashMap<PatId, Vec<PatId>>,
     instance_scopes: FxHashMap<ExprId, Vec<Symbol>>,
+}
+
+/// Nested alternatives share the enclosing choice's lexical slots. Their
+/// common names contribute just once to the containing pattern.
+#[derive(Default)]
+struct AlternativeBindings {
+    slots: FxHashMap<Symbol, LocalId>,
+    current: Vec<PatId>,
 }
 
 impl Resolver<'_> {
@@ -537,24 +551,80 @@ impl Resolver<'_> {
     }
 
     fn bind_pattern(&mut self, pat: PatId) {
+        self.bind_pattern_in(pat, None);
+    }
+
+    fn bind_name(&mut self, pat: PatId, name: Symbol, group: Option<&mut AlternativeBindings>) {
+        let slot = if let Some(group) = group {
+            group.current.push(pat);
+            *group.slots.entry(name).or_insert_with(|| self.scope.bind(name))
+        } else {
+            self.scope.bind(name)
+        };
+        self.pat_locals.insert(pat, slot);
+    }
+
+    fn bind_alternatives(&mut self, pat: PatId, alts: &[PatId], group: &mut AlternativeBindings) {
+        let start = group.current.len();
+        let mut first: Option<Vec<PatId>> = None;
+        for &alt in alts {
+            self.bind_pattern_in(alt, Some(group));
+            let mut names = group.current.split_off(start);
+            let slot = |p: &PatId| self.pat_locals[p].index();
+            names.sort_by_key(slot);
+            if let Some(pair) = names.windows(2).find(|pair| slot(&pair[0]) == slot(&pair[1])) {
+                emit(
+                    self.db,
+                    Diagnostic::error(
+                        crate::INCONSISTENT_ALTERNATIVES,
+                        "a name is bound more than once in this alternative",
+                        self.span(self.module.pat(pair[1]).span),
+                    ),
+                );
+                names.dedup_by_key(|p| slot(p));
+            }
+            if let Some(expected) = &first {
+                if !names.iter().map(slot).eq(expected.iter().map(slot)) {
+                    emit(
+                        self.db,
+                        Diagnostic::error(
+                            crate::INCONSISTENT_ALTERNATIVES,
+                            "or-pattern alternatives must bind the same names",
+                            self.span(self.module.pat(alt).span),
+                        )
+                        .with_help(
+                            "bind the same names as the first alternative, or use separate arms",
+                        ),
+                    );
+                }
+            } else {
+                first = Some(names);
+            }
+        }
+        if let Some(names) = first
+            && !names.is_empty()
+        {
+            group.current.extend_from_slice(&names);
+            self.or_binders.insert(pat, names);
+        }
+    }
+
+    fn bind_pattern_in(&mut self, pat: PatId, mut group: Option<&mut AlternativeBindings>) {
         let node = self.module.pat(pat);
         match &node.kind {
-            PatKind::Var(name) => {
-                let slot = self.scope.bind(*name);
-                self.pat_locals.insert(pat, slot);
-            }
+            PatKind::Var(name) => self.bind_name(pat, *name, group),
             PatKind::Wildcard => {
                 let slot = self.scope.bind_anonymous();
                 self.pat_locals.insert(pat, slot);
             }
             PatKind::Tuple(elems) | PatKind::List(elems) => {
                 for &e in elems {
-                    self.bind_pattern(e);
+                    self.bind_pattern_in(e, group.as_deref_mut());
                 }
             }
             PatKind::Cons { head, tail } => {
-                self.bind_pattern(*head);
-                self.bind_pattern(*tail);
+                self.bind_pattern_in(*head, group.as_deref_mut());
+                self.bind_pattern_in(*tail, group);
             }
             PatKind::Constructor { name, args } => {
                 // Resolve the constructor head (a reference), then bind its args.
@@ -593,31 +663,27 @@ impl Resolver<'_> {
                 };
                 self.by_pat.insert(pat, res);
                 for &a in args {
-                    self.bind_pattern(a);
+                    self.bind_pattern_in(a, group.as_deref_mut());
                 }
             }
             PatKind::Or(alts) => {
-                // Each alternative must bind the same variables; the types phase
-                // checks that. Bind each so its variables are in scope.
-                for &a in alts {
-                    self.bind_pattern(a);
-                }
+                let mut outer = AlternativeBindings::default();
+                self.bind_alternatives(pat, alts, group.unwrap_or(&mut outer));
             }
             PatKind::As { pat: inner, name } => {
                 // Bind the alias name (keyed by the as-pattern node), then bind the
                 // inner pattern's own variables.
-                let slot = self.scope.bind(*name);
-                self.pat_locals.insert(pat, slot);
-                self.bind_pattern(*inner);
+                self.bind_name(pat, *name, group.as_deref_mut());
+                self.bind_pattern_in(*inner, group);
             }
             PatKind::Record { fields, .. } => {
                 // Each field's sub-pattern binds (punning's is a `Var(name)`).
                 let pats: Vec<PatId> = fields.iter().map(|f| f.pat).collect();
                 for p in pats {
-                    self.bind_pattern(p);
+                    self.bind_pattern_in(p, group.as_deref_mut());
                 }
             }
-            PatKind::Paren(inner) => self.bind_pattern(*inner),
+            PatKind::Paren(inner) => self.bind_pattern_in(*inner, group),
             PatKind::Int(_)
             | PatKind::Float(_)
             | PatKind::String(_)

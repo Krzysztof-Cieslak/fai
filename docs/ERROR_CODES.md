@@ -424,6 +424,12 @@ A module import collides with another import, an automatically available module,
 
 Module re-exports form a cycle or exceed 128 import layers. Break the cycle or expose a shorter public module path. Resolution reports a diagnostic instead of recursing through an unbounded import chain.
 
+### FAI2025 — inconsistent or-pattern bindings
+
+**Severity:** error
+
+Each alternative of an or-pattern must bind the same names exactly once. Use `_` for ignored fields or give the alternatives separate arms. For example, `Left x | Right x -> x` binds `x` on both paths.
+
 ## FAI3xxx — Types & rows
 
 ### FAI3001 — type mismatch

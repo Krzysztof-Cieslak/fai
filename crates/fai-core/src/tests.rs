@@ -140,6 +140,23 @@ fn nested_alternatives_share_the_selected_body_and_the_next_arm() {
 }
 
 #[test]
+fn independent_binding_choices_keep_a_single_body() {
+    let size = |n| {
+        let choices = (0..n).map(|i| format!("(A v{i} | B v{i})")).collect::<Vec<_>>().join(", ");
+        let src = format!(
+            "module M\ntype T = | A Int | B Int\nlet f x = match x with | ({choices}) -> \"chosen\"\n"
+        );
+        let (db, file) = db_with(&src);
+        let def = core(&db, file, Symbol::intern("f"));
+        assert_eq!(pretty_def(&def).matches("\"chosen\"").count(), 1);
+        crate::helper_inline::node_count(&def.entry().body)
+    };
+    let short = size(3);
+    let long = size(6);
+    assert!(long <= short * 2 + 8, "{short} -> {long}");
+}
+
+#[test]
 fn a_multi_test_arm_still_observes_its_root_tag_once() {
     let source = "module M\ntype T = | A Int | B Int\nlet select x = match x with | A 0 -> 10 | B 1 -> 20 | _ -> 0\n";
     let ir = lower(source, "select");
