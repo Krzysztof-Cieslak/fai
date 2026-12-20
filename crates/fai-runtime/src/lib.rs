@@ -4458,7 +4458,8 @@ pub extern "C" fn fai_list_reverse_prefix(count: Value, mut list: Value) -> Valu
 mod byte_class;
 mod byte_search;
 pub use byte_class::{
-    fai_string_bytes_all, fai_string_bytes_all_borrowed, fai_string_bytes_all_raw,
+    byte_class_table, fai_bytes_span_table, fai_string_bytes_all, fai_string_bytes_all_borrowed,
+    fai_string_bytes_all_raw, fai_string_bytes_all_table,
 };
 pub use byte_search::{
     fai_bytes_find, fai_bytes_find_borrowed, fai_bytes_find_raw, fai_bytes_find_utf8,

@@ -9,7 +9,15 @@ use super::{Translator, declare_descriptor_in_data, fits_immediate};
 
 pub(super) struct Immortal {
     data: DataId,
-    text: Option<ShortText>,
+    contents: Contents,
+}
+
+#[derive(Clone, Copy)]
+enum Contents {
+    Other,
+    Text(ShortText),
+    Int(i64),
+    Words([u64; 4]),
 }
 
 #[derive(Clone, Copy)]
@@ -36,13 +44,17 @@ impl<M: Module> Translator<'_, M> {
         let mut text = ShortText { bytes: [0; 16], len: bytes.len() };
         if let Some(dest) = text.bytes.get_mut(..bytes.len()) {
             dest.copy_from_slice(bytes);
-            self.immortal_values.get_mut(&value).expect("emitted literal").text = Some(text);
+            self.immortal_values.get_mut(&value).expect("emitted literal").contents =
+                Contents::Text(text);
         }
     }
 
     /// Compare two evaluated, borrowed Strings when one is a literal.
     pub(super) fn literal_string_eq(&mut self, left: Value, right: Value) -> Option<Value> {
-        let short = |value| self.immortal_values.get(&value)?.text;
+        let short = |value| match self.immortal_values.get(&value)?.contents {
+            Contents::Text(text) => Some(text),
+            _ => None,
+        };
         let (text, literal) =
             if let Some(literal) = short(left) { (right, literal) } else { (left, short(right)?) };
         let n = literal.len;
@@ -117,17 +129,47 @@ impl<M: Module> Translator<'_, M> {
         let ptr = self.ptr();
         let gv = self.module.declare_data_in_func(data, self.builder.func);
         let value = self.builder.ins().symbol_value(ptr, gv);
-        self.immortal_values.insert(value, Immortal { data, text: None });
+        self.immortal_values.insert(value, Immortal { data, contents: Contents::Other });
         value
     }
 
-    pub(super) fn define_literal(&mut self, kind: &str, mut desc: DataDescription) -> Value {
+    fn define_data(&mut self, kind: &str, mut desc: DataDescription, writable: bool) -> DataId {
         let name = format!("{}__fn{}__{kind}{}", self.base, self.fn_index, self.literal_counter);
         self.literal_counter += 1;
-        let id = self.module.declare_data(&name, Linkage::Local, true, false).expect("literal");
+        let id = self.module.declare_data(&name, Linkage::Local, writable, false).expect("literal");
         desc.set_align(8);
         self.module.define_data(id, &desc).expect("define literal");
+        id
+    }
+
+    pub(super) fn define_literal(&mut self, kind: &str, desc: DataDescription) -> Value {
+        let id = self.define_data(kind, desc, true);
         self.immortal_address(id)
+    }
+
+    // A lookup table is read-only native data. Its address must never enter
+    // the map of Fai object pointers or acquire a reference count.
+    fn byte_class_address(&mut self, words: [u64; 4]) -> Value {
+        let mut desc = DataDescription::new();
+        desc.define(Box::new(rt::byte_class_table(words)));
+        let id = self.define_data("byte_class", desc, false);
+        let gv = self.module.declare_data_in_func(id, self.builder.func);
+        let ptr = self.ptr();
+        self.builder.ins().symbol_value(ptr, gv)
+    }
+
+    pub(super) fn raw_byte_class(&mut self, values: &[Value]) -> Option<Value> {
+        let [a, b, c, d] = values else { return None };
+        let word = |v| self.constant_int(v).map(|n| n as u64);
+        let words = [word(*a)?, word(*b)?, word(*c)?, word(*d)?];
+        Some(self.byte_class_address(words))
+    }
+
+    pub(super) fn boxed_byte_class(&mut self, class: Value) -> Option<Value> {
+        let Contents::Words(words) = self.immortal_values.get(&class)?.contents else {
+            return None;
+        };
+        Some(self.byte_class_address(words))
     }
 
     fn constant_word(&self, v: Value) -> Option<i64> {
@@ -139,25 +181,27 @@ impl<M: Module> Translator<'_, M> {
         }
     }
 
+    fn constant_int(&self, raw: Value) -> Option<i64> {
+        if let Some(n) = self.constant_word(raw) {
+            return Some(n);
+        }
+        // Source negation lowers to wrapping subtraction from zero.
+        let dfg = &self.builder.func.dfg;
+        let inst = dfg.value_def(dfg.resolve_aliases(raw)).inst()?;
+        let InstructionData::Binary { opcode: Opcode::Isub, args: [left, right] } = dfg.insts[inst]
+        else {
+            return None;
+        };
+        if self.constant_word(left)? != 0 {
+            return None;
+        }
+        Some(self.constant_word(right)?.wrapping_neg())
+    }
+
     /// Convert a raw constant to the same uniform word as `fai_box_int`.
     /// The tagged form is itself a constant; a wider Int gets an immortal box.
     pub(super) fn literal_int_slot(&mut self, raw: Value) -> Option<Value> {
-        let n = if let Some(n) = self.constant_word(raw) {
-            n
-        } else {
-            // Source negation lowers to wrapping subtraction from zero.
-            let dfg = &self.builder.func.dfg;
-            let inst = dfg.value_def(dfg.resolve_aliases(raw)).inst()?;
-            let InstructionData::Binary { opcode: Opcode::Isub, args: [left, right] } =
-                dfg.insts[inst]
-            else {
-                return None;
-            };
-            if self.constant_word(left)? != 0 {
-                return None;
-            }
-            self.constant_word(right)?.wrapping_neg()
-        };
+        let n = self.constant_int(raw)?;
         if fits_immediate(n) {
             return Some(self.builder.ins().iconst(types::I64, (n << 1) | 1));
         }
@@ -170,7 +214,19 @@ impl<M: Module> Translator<'_, M> {
         desc.define(data.into_boxed_slice());
         let descriptor = declare_descriptor_in_data(self.module, &mut desc, "FAI_INT_DESC");
         desc.write_data_addr(rt::DESC_OFFSET as u32, descriptor, 0);
-        Some(self.define_literal("int", desc))
+        let value = self.define_literal("int", desc);
+        self.immortal_values.get_mut(&value).expect("emitted literal").contents = Contents::Int(n);
+        Some(value)
+    }
+
+    fn int_word(&self, value: Value) -> Option<u64> {
+        if let Some(tagged) = self.constant_word(value) {
+            return (tagged & 1 == 1).then_some((tagged >> 1) as u64);
+        }
+        match self.immortal_values.get(&value)?.contents {
+            Contents::Int(n) => Some(n as u64),
+            _ => None,
+        }
     }
 
     /// All fields have already run and crossed the uniform slot boundary.
@@ -197,6 +253,16 @@ impl<M: Module> Translator<'_, M> {
                 desc.write_data_addr((rt::COMPACT_FIELDS_OFFSET + index * 8) as u32, gv, 0);
             }
         }
-        Some(self.define_literal("cell", desc))
+        let value = self.define_literal("cell", desc);
+        // Preserve the literal tuple itself for any other uses. Only a typed
+        // span operation can interpret these four slots as class words.
+        if let [a, b, c, d] = fields
+            && let [Some(a), Some(b), Some(c), Some(d)] =
+                [*a, *b, *c, *d].map(|field| self.int_word(field))
+        {
+            self.immortal_values.get_mut(&value).expect("emitted literal").contents =
+                Contents::Words([a, b, c, d]);
+        }
+        Some(value)
     }
 }

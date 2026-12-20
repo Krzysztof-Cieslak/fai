@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Precompute byte membership and vector masks for constant text and binary
+  scans, reducing the work of validating HTTP headers.
 - Avoid allocating a result cell for each successful scheduled TCP or UDP send.
 - Skip empty prefixes and suffixes when formatting integers in a frame slot.
 - Avoid a heap allocation when a short decimal String is read immediately

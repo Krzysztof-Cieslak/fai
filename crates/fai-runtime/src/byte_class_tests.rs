@@ -1,12 +1,76 @@
 //! Scalar/vector agreement, exact stopping positions and slice-boundary reads.
 
 use super::{
-    fai_string_bytes_all, fai_string_bytes_all_borrowed, fai_string_bytes_all_raw, prefix,
+    byte_class_table, fai_bytes_span_table, fai_string_bytes_all, fai_string_bytes_all_borrowed,
+    fai_string_bytes_all_raw, fai_string_bytes_all_table, prefix, table_prefix,
 };
 use crate::tests::lock;
 use crate::{allocations, fai_drop, from_bool, live_bytes, live_count, make_int, make_str};
 
 const LETTER_A: [u64; 4] = [0, 1 << (b'a' - 64), 0, 0];
+
+#[test]
+fn literal_class_borrows_the_exact_view() {
+    let _guard = lock();
+    let baseline = (live_count(), live_bytes());
+    let source = make_str(&format!("\n{}\r", "é".repeat(99)));
+    let slice = crate::fai_string_substring(make_int(1), make_int(99), source);
+    let table = byte_class_table([0, 0, 1 << 41, 8]);
+    let before = allocations();
+    assert_eq!(fai_string_bytes_all_table(slice, &table), from_bool(true));
+    assert_eq!(allocations(), before);
+    assert_eq!(crate::read_string(slice), "é".repeat(99).as_bytes());
+    fai_drop(slice);
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
+
+#[test]
+fn literal_class_clamps_the_full_signed_range() {
+    let _guard = lock();
+    let bytes = crate::make_bytes(&[63, 64, 127, 128, 191, 192, 255, 0]);
+    let table = byte_class_table([1 << 63, (1 << 63) | 1, (1 << 63) | 1, (1 << 63) | 1]);
+    assert_eq!(fai_bytes_span_table(bytes, i64::MIN, i64::MAX, &table), 7);
+    fai_drop(bytes);
+}
+
+#[test]
+fn reversed_literal_class_span_returns_its_clamped_start() {
+    let _guard = lock();
+    let bytes = crate::make_bytes(b"abc");
+    assert_eq!(fai_bytes_span_table(bytes, i64::MAX, i64::MIN, &byte_class_table([0; 4])), 3);
+    fai_drop(bytes);
+}
+
+#[test]
+fn literal_class_rejects_a_byte_at_the_first_vector_boundary() {
+    let mut bytes = [b'a'; 64];
+    bytes[16] = b'b';
+    assert_eq!(table_prefix(&bytes, &byte_class_table(LETTER_A)), 16);
+}
+
+#[test]
+fn literal_class_rejects_the_final_lane_before_a_tail() {
+    let mut bytes = [b'a'; 67];
+    bytes[63] = b'b';
+    assert_eq!(table_prefix(&bytes, &byte_class_table(LETTER_A)), 63);
+}
+
+#[test]
+fn literal_class_preserves_an_unaligned_exclusive_end() {
+    let _guard = lock();
+    let bytes = crate::make_bytes(&[b'a'; 99]);
+    let table = byte_class_table(LETTER_A);
+    assert_eq!(fai_bytes_span_table(bytes, 3, 98, &table), 98);
+    fai_drop(bytes);
+}
+
+#[test]
+fn literal_class_has_no_byte_to_test_in_empty_text() {
+    let _guard = lock();
+    let empty = make_str("");
+    assert_eq!(fai_string_bytes_all_table(empty, &byte_class_table([0; 4])), from_bool(true));
+    fai_drop(empty);
+}
 
 #[test]
 fn empty_string_passes_an_empty_class() {
@@ -162,11 +226,24 @@ mod guarded {
             assert_eq!(libc::mprotect(end.cast(), page, libc::PROT_NONE), 0);
             let start = end.sub(length);
             std::ptr::write_bytes(start, b'a', length);
+            let table = byte_class_table(LETTER_A);
             assert_eq!(prefix(std::slice::from_raw_parts(start, length), LETTER_A), length);
+            assert_eq!(table_prefix(std::slice::from_raw_parts(start, length), &table), length);
             end.sub(1).write(b'b');
             assert_eq!(prefix(std::slice::from_raw_parts(start, length), LETTER_A), length - 1);
+            assert_eq!(table_prefix(std::slice::from_raw_parts(start, length), &table), length - 1);
             drop(mapping);
         }
+    }
+
+    #[test]
+    fn literal_table_short_prefix_ends_before_an_inaccessible_page() {
+        check(63);
+    }
+
+    #[test]
+    fn literal_table_first_vector_scan_stops_at_the_page_boundary() {
+        check(64);
     }
 
     #[test]
@@ -195,6 +272,18 @@ mod proptests {
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn compiled_membership_matches_all_four_arbitrary_words(
+            words in any::<[u64; 4]>(),
+            bytes in prop::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let table = byte_class_table(words);
+            let allowed = |b: u8| words[usize::from(b / 64)] & (1 << (b % 64)) != 0;
+            let expected: [u8; 256] = std::array::from_fn(|b| u8::from(allowed(b as u8)));
+            prop_assert_eq!(&table[..256], &expected);
+            prop_assert_eq!(table_prefix(&bytes, &table), bytes.iter().take_while(|&&b| allowed(b)).count());
+        }
+
         #[test]
         fn string_bytes_all_checks_every_utf8_byte(
             text in any::<String>(), words in any::<[i64; 4]>(),
@@ -226,6 +315,7 @@ mod proptests {
             let bytes = &storage[alignment..];
             let expected = bytes.iter().position(|byte| !allowed.contains(byte)).unwrap_or(bytes.len());
             prop_assert_eq!(prefix(bytes, words), expected);
+            prop_assert_eq!(table_prefix(bytes, &byte_class_table(words)), expected);
         }
     }
 }

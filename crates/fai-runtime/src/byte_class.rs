@@ -1,6 +1,65 @@
-//! Bounded prefix scans over arbitrary byte classes, with per-call vector tables.
+//! Bounded prefix scans over arbitrary byte classes and compiled literal tables.
 
-use crate::{Value, fai_drop, from_bool, string_bytes, unbox_int};
+use crate::{Value, bytes_bytes, fai_drop, from_bool, string_bytes, unbox_int};
+
+/// Compile all 256 membership bits for scalar lookup and the same two
+/// 16-byte shuffle masks used by the vector scanner. The native object stores
+/// just these bytes, with no pointers or target-dependent integer layout.
+pub fn byte_class_table(words: [u64; 4]) -> [u8; 288] {
+    let mut table = [0; 288];
+    for (byte, slot) in table[..256].iter_mut().enumerate() {
+        *slot = ((words[byte / 64] >> (byte % 64)) & 1) as u8;
+    }
+    let (lower, upper) = tables(words);
+    table[256..272].copy_from_slice(&lower);
+    table[272..].copy_from_slice(&upper);
+    table
+}
+
+#[inline]
+fn table_prefix(bytes: &[u8], table: &[u8; 288]) -> usize {
+    // Short fields often have a long suffix belonging to later fields.
+    // Inspect the first group before dispatching a longer vector scan.
+    let scalar = |range: &[u8]| range.iter().take_while(|&&b| table[usize::from(b)] != 0).count();
+    if bytes.len() < 64 {
+        return scalar(bytes);
+    }
+    let first = scalar(&bytes[..16]);
+    if first != 16 {
+        return first;
+    }
+    let at = first
+        + vector_prefix(&bytes[first..], || {
+            let (masks, _) = table[256..].as_chunks::<16>();
+            (masks[0], masks[1])
+        });
+    at + scalar(&bytes[at..])
+}
+
+/// Borrow a String and test the bytes in its visible window against a
+/// compiler-provided table from [`byte_class_table`].
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_bytes_all_table(s: Value, table: &[u8; 288]) -> Value {
+    // SAFETY: the caller retains the String and any slice base during the scan.
+    let bytes = unsafe { string_bytes(s) };
+    from_bool(table_prefix(bytes, table) == bytes.len())
+}
+
+/// Find the first excluded byte in a borrowed, clamped range. A reversed
+/// range is empty and returns its clamped starting offset.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_span_table(
+    bytes: Value,
+    start: i64,
+    end: i64,
+    table: &[u8; 288],
+) -> i64 {
+    // SAFETY: the caller retains the Bytes value throughout the scan.
+    let bytes = unsafe { bytes_bytes(bytes) };
+    let start = start.clamp(0, bytes.len() as i64);
+    let end = end.clamp(start, bytes.len() as i64);
+    start + table_prefix(&bytes[start as usize..end as usize], table) as i64
+}
 
 /// Test all bytes of a borrowed UTF-8 String against four raw class words.
 /// Bit `b % 64` of word `b / 64` selects byte `b`. Empty strings always match.
@@ -59,23 +118,34 @@ pub(super) fn prefix(bytes: &[u8], words: [u64; 4]) -> usize {
 
 #[inline(never)]
 fn long_prefix(bytes: &[u8], words: [u64; 4]) -> usize {
+    let at = vector_prefix(bytes, || tables(words));
+    at + scalar(&bytes[at..], words)
+}
+
+type Masks = ([u8; 16], [u8; 16]);
+
+// Skip accepted groups. The caller checks any tail, which may start at
+// the first rejected byte or at the beginning of its vector.
+#[inline]
+fn vector_prefix(bytes: &[u8], masks: impl FnOnce() -> Masks) -> usize {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if std::arch::is_x86_feature_detected!("ssse3") {
         // SAFETY: runtime detection establishes SSSE3; the callee bounds every load.
-        return unsafe { x86_prefix(bytes, words) };
+        return unsafe { x86_prefix(bytes, masks()) };
     }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     if std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: runtime detection establishes NEON; the callee bounds every load.
-        return unsafe { arm_prefix(bytes, words) };
+        return unsafe { arm_prefix(bytes, masks()) };
     }
-    scalar(bytes, words)
+    #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let _ = (bytes, masks);
+    0
 }
 
 // Each low nibble selects a byte whose bits encode the eight high nibbles in
 // one half of the class. Arbitrary classes need only these two 16-byte tables.
-#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
-fn tables(words: [u64; 4]) -> ([u8; 16], [u8; 16]) {
+fn tables(words: [u64; 4]) -> Masks {
     let mut lower = [0u8; 16];
     let mut upper = [0u8; 16];
     for (low, (lower_byte, upper_byte)) in lower.iter_mut().zip(&mut upper).enumerate() {
@@ -90,10 +160,9 @@ fn tables(words: [u64; 4]) -> ([u8; 16], [u8; 16]) {
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "ssse3")]
-unsafe fn x86_prefix(bytes: &[u8], words: [u64; 4]) -> usize {
+unsafe fn x86_prefix(bytes: &[u8], (lower, upper): Masks) -> usize {
     use std::arch::x86_64::*;
 
-    let (lower, upper) = tables(words);
     // SAFETY: both arrays have exactly 16 initialized bytes; unaligned loads are
     // allowed. Every input load is guarded by at least 16 remaining slice bytes.
     unsafe {
@@ -118,16 +187,15 @@ unsafe fn x86_prefix(bytes: &[u8], words: [u64; 4]) -> usize {
             }
             index += 16;
         }
-        index + scalar(&bytes[index..], words)
+        index
     }
 }
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[target_feature(enable = "neon")]
-unsafe fn arm_prefix(bytes: &[u8], words: [u64; 4]) -> usize {
+unsafe fn arm_prefix(bytes: &[u8], (lower, upper): Masks) -> usize {
     use std::arch::aarch64::*;
 
-    let (lower, upper) = tables(words);
     // SAFETY: the tables contain 16 initialized bytes, and each input load is
     // guarded by 16 remaining bytes. NEON permits unaligned byte loads.
     unsafe {
@@ -146,11 +214,11 @@ unsafe fn arm_prefix(bytes: &[u8], words: [u64; 4]) -> usize {
             );
             let bit = vshlq_u8(vdupq_n_u8(1), vreinterpretq_s8_u8(high));
             if vmaxvq_u8(vceqq_u8(vandq_u8(masks, bit), zero)) != 0 {
-                return index + scalar(&bytes[index..index + 16], words);
+                return index;
             }
             index += 16;
         }
-        index + scalar(&bytes[index..], words)
+        index
     }
 }
 

@@ -5751,12 +5751,17 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     headers may keep normal buffer growth capacity rather than a tight copy.
     The field-value loop uses a generic bounded byte-class span. Names keep their
     token scan, and Fai checks the span's stopping byte for CRLF/end-of-input before
-    trimming optional whitespace and recording offsets. Class preparation remains
-    per request. The primitive borrows its buffer/class and consumes scalar bounds;
+    trimming optional whitespace and recording offsets. The primitive borrows
+    its buffer/class and consumes scalar bounds;
     validation order and public APIs remain unchanged.
-    Long valid prefixes use per-call nibble lookup tables and bounded 16-byte
-    vector loads on supported x86-64/ARM64 processors. Short prefixes and other
-    targets keep scalar scanning; byte classes remain arbitrary and no request
+    Long valid prefixes use nibble lookup tables and bounded 16-byte
+    vector loads on supported x86-64/ARM64 processors. A known class from four
+    raw constants or a permanent tuple of four integer constants uses a read-only
+    table of 256 scalar membership bytes and two 16-byte vector masks. The
+    compiler records this fact on the evaluated SSA value, so a branch merge or
+    changed loop argument cannot retain stale class bits. Dynamic classes
+    compute masks on demand. Short prefixes and other targets keep scalar
+    scanning; byte classes remain arbitrary and no request
     data is cached. Empty protocol-metadata lists are handled directly after
     head validation, retaining framing defaults and all nonempty error ordering.
     A whole-String byte-class test borrows the inline text or the exact window
