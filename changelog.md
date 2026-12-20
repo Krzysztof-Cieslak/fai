@@ -11,6 +11,10 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Release temporary values borrowed by calls that return multiple values
+  in registers. This fixes a leak when passing a top-level value directly
+  to a function returning a `Result` or tuple. Preserve the original value
+  when the same argument is both borrowed and consumed by one call.
 - Fix incorrect field reads and crashes when the two arms of a `Result`
   use different record header sizes or store `Float` fields differently,
   including locally constructed values retained across a call.

@@ -634,6 +634,26 @@ struct Rc<'a> {
     call_borrows: &'a dyn Fn(DefId, usize) -> Vec<bool>,
 }
 
+/// Ordinary and multi-result operations have the same input ownership.
+/// Their result binders determine where the trailing releases go.
+struct OperandPlan {
+    bindings: Vec<(LocalId, CExpr)>,
+    dups: Vec<LocalId>,
+    dead: Vec<LocalId>,
+}
+
+impl OperandPlan {
+    fn wrap(self, finish: impl FnOnce(Vec<LocalId>) -> CExpr) -> CExpr {
+        let mut body = finish(self.dead);
+        // The plan scans consuming operands backwards. Prepending the
+        // duplicates restores their left-to-right order.
+        for local in self.dups {
+            body = dup_(local, body);
+        }
+        wrap_binds(self.bindings, body)
+    }
+}
+
 impl Rc<'_> {
     fn fresh(&mut self) -> LocalId {
         fresh(&mut self.next)
@@ -689,7 +709,7 @@ impl Rc<'_> {
             // results), with consumed-but-live arguments duplicated before the call
             // and dead borrowed arguments dropped after the bind. A spread argument
             // is a `Spread` of scalar-float components (no reference count).
-            K::LetMany { locals, value, body } => {
+            K::LetMany { locals, mut value, body } => {
                 let fvb = fv_owned(&body, self.captures);
                 let mut live_after = fvb.clone();
                 for l in &locals {
@@ -700,7 +720,7 @@ impl Rc<'_> {
                 let unused: Vec<_> =
                     locals.iter().copied().filter(|local| !fvb.contains(local)).collect();
                 let body2 = dropify(unused, body2);
-                let (args, borrows) = match &value.kind {
+                let (args, borrows) = match &mut value.kind {
                     K::App { func, args, .. } => {
                         let borrows = match &func.kind {
                             K::Global(def) => (self.call_borrows)(*def, args.len()),
@@ -709,7 +729,8 @@ impl Rc<'_> {
                         (args, borrows)
                     }
                     K::Prim { op, args } if op.native_result_symbol(false).is_some() => {
-                        (args, prim_borrows(*op, args))
+                        let borrows = prim_borrows(*op, args);
+                        (args, borrows)
                     }
                     _ => {
                         let value2 = self.owned(*value, &live_after);
@@ -719,66 +740,33 @@ impl Rc<'_> {
                         );
                     }
                 };
-                let is_borrow = |i: usize| borrows.get(i).copied().unwrap_or(false);
-                let consumed: Locals = args
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, a)| match a.kind {
-                        K::Local(x) if !is_borrow(i) => Some(x),
-                        _ => None,
-                    })
-                    .collect();
-                let mut dups = Vec::new();
-                let mut dead = Vec::new();
-                for (i, a) in args.iter().enumerate() {
-                    let K::Local(x) = a.kind else { continue };
-                    if is_borrow(i) {
-                        if !self.is_capture(x)
-                            && !live_after.contains(&x)
-                            && !consumed.contains(&x)
-                            && !dead.contains(&x)
-                        {
-                            dead.push(x);
-                        }
-                    } else {
-                        let later =
-                            args.iter().enumerate().skip(i + 1).any(|(j, b)| {
-                                !is_borrow(j) && matches!(b.kind, K::Local(y) if y == x)
-                            });
-                        if self.is_capture(x) || live_after.contains(&x) || later {
-                            dups.push(x);
-                        }
-                    }
-                }
-                let inner = dropify(dead, body2);
-                let mut out = CExpr::new(K::LetMany { locals, value, body: Box::new(inner) }, ty);
-                for x in dups.into_iter().rev() {
-                    out = dup_(x, out);
-                }
-                out
+                let plan = self.plan_operands(args, &borrows, &live_after);
+                plan.wrap(|dead| {
+                    let body = Box::new(dropify(dead, body2));
+                    CExpr::new(K::LetMany { locals, value, body }, ty)
+                })
             }
             // Reference counting runs before reuse tokens are forwarded, so `reuse`
             // is empty here; it is carried through verbatim (tokens are not
             // reference-counted operands).
             K::App { func, args, reuse, alloc } => {
-                // The callee value is consumed; arguments at a saturated direct
-                // call to a top-level definition follow its borrow signature.
-                let nargs = args.len();
-                let arg_borrows = match &func.kind {
-                    K::Global(def) => (self.call_borrows)(*def, nargs),
-                    _ => vec![false; nargs],
-                };
-                let mut borrows = Vec::with_capacity(nargs + 1);
-                borrows.push(false);
-                borrows.extend(arg_borrows);
-                let mut operands = Vec::with_capacity(nargs + 1);
+                // Keep the global callee in place: only the arguments need
+                // ownership decisions, and the direct ABI depends on its identity.
+                if let K::Global(def) = func.kind {
+                    let borrows = (self.call_borrows)(def, args.len());
+                    return self.operands_rc(args, &borrows, live, |args| {
+                        CExpr::new(K::App { func, args, reuse, alloc }, ty)
+                    });
+                }
+                // An indirect call consumes both the callee and its arguments.
+                let mut operands = Vec::with_capacity(args.len() + 1);
                 operands.push(*func);
                 operands.extend(args);
                 let rebuilt = move |mut ops: Vec<CExpr>| {
                     let func = Box::new(ops.remove(0));
                     CExpr::new(K::App { func, args: ops, reuse, alloc }, ty.clone())
                 };
-                self.operands_rc(operands, &borrows, live, rebuilt)
+                self.operands_rc(operands, &[], live, rebuilt)
             }
             K::MakeClosure { func, captures, alloc } => {
                 let inner =
@@ -837,93 +825,91 @@ impl Rc<'_> {
     /// use is here is dropped right after it.
     fn operands_rc(
         &mut self,
-        operands: Vec<CExpr>,
+        mut operands: Vec<CExpr>,
         borrows: &[bool],
         live: &Locals,
         rebuild: impl FnOnce(Vec<CExpr>) -> CExpr,
     ) -> CExpr {
+        let plan = self.plan_operands(&mut operands, borrows, live);
+        let e = rebuild(operands);
+        plan.wrap(|dead| {
+            if dead.is_empty() {
+                return e;
+            }
+            let ty = e.ty.clone();
+            let tmp = self.fresh();
+            let body = dropify(dead, CExpr::new(K::Local(tmp), ty.clone()));
+            CExpr::new(K::Let { local: tmp, value: Box::new(e), body: Box::new(body) }, ty)
+        })
+    }
+
+    fn plan_operands(
+        &mut self,
+        operands: &mut [CExpr],
+        borrows: &[bool],
+        live: &Locals,
+    ) -> OperandPlan {
         let is_borrow = |i: usize| borrows.get(i).copied().unwrap_or(false);
 
-        // A borrowed operand must be a local the caller owns and releases. A
-        // non-local (e.g. a boxed literal) is bound to a fresh local first, so it
-        // is dropped after the operation rather than leaked.
-        let mut pre_binds: Vec<(LocalId, CExpr)> = Vec::new();
-        let operands: Vec<CExpr> = operands
-            .into_iter()
+        // A borrowed global may force an initializer that allocates. Give
+        // that value an owner, and evaluate any preceding globals in order
+        // before moving it out of the call. A spread stays a group of scalars.
+        let mut bindings = Vec::new();
+        let last_global = operands
+            .iter()
             .enumerate()
-            .map(|(i, a)| {
-                if is_borrow(i) && !matches!(a.kind, K::Local(_)) {
-                    let ty = a.ty.clone();
-                    let t = self.fresh();
-                    pre_binds.push((t, a));
-                    CExpr::new(K::Local(t), ty)
-                } else {
-                    a
+            .rposition(|(i, a)| is_borrow(i) && matches!(a.kind, K::Global(_)));
+        let mut bind = |arg: &mut CExpr| {
+            let id = self.fresh();
+            let local = CExpr::new(K::Local(id), arg.ty.clone());
+            bindings.push((id, std::mem::replace(arg, local)));
+        };
+        for (i, a) in operands.iter_mut().enumerate() {
+            let before = last_global.is_some_and(|last| i < last);
+            if let K::Spread { components } = &mut a.kind {
+                if before {
+                    for component in components {
+                        if matches!(component.kind, K::Global(_)) {
+                            bind(component);
+                        }
+                    }
                 }
-            })
-            .collect();
-
-        // Locals this operation consumes (transfers ownership of).
-        let mut consumed = Locals::default();
-        for (i, a) in operands.iter().enumerate() {
-            if !is_borrow(i)
-                && let K::Local(x) = a.kind
+            } else if (is_borrow(i) && !matches!(a.kind, K::Local(_)))
+                || (before && matches!(a.kind, K::Global(_)))
             {
-                consumed.insert(x);
+                bind(a);
             }
         }
 
-        // Duplicate a consume operand still needed afterward: a borrowed slot,
-        // live after the op, or consumed again at a later operand.
-        let mut dups = Vec::new();
-        for (i, a) in operands.iter().enumerate() {
-            if is_borrow(i) {
-                continue;
-            }
-            if let K::Local(x) = a.kind {
-                let later = operands
-                    .iter()
-                    .enumerate()
-                    .skip(i + 1)
-                    .any(|(j, b)| !is_borrow(j) && matches!(b.kind, K::Local(y) if y == x));
-                if self.is_capture(x) || live.contains(&x) || later {
-                    dups.push(x);
-                }
-            }
-        }
-
-        // A borrowed operand whose last use is this op (not consumed here, not
-        // live, not a capture) is released right after the operation.
+        // A loan must survive the entire call. A callee can release or
+        // update a consuming argument before inspecting a borrowed alias,
+        // regardless of the order in which they appear in the argument list.
+        let mut retained = Locals::default();
         let mut dead = Vec::new();
         for (i, a) in operands.iter().enumerate() {
             if is_borrow(i)
                 && let K::Local(x) = a.kind
+                && retained.insert(x)
                 && !self.is_capture(x)
                 && !live.contains(&x)
-                && !consumed.contains(&x)
-                && !dead.contains(&x)
             {
                 dead.push(x);
             }
         }
 
-        let mut e = rebuild(operands);
-        if !dead.is_empty() {
-            let ty = e.ty.clone();
-            let tmp = self.fresh();
-            let body = dropify(dead, CExpr::new(K::Local(tmp), ty.clone()));
-            e = CExpr::new(K::Let { local: tmp, value: Box::new(e), body: Box::new(body) }, ty);
+        // At most the last consuming use can transfer the original owner.
+        // A loan, capture or later use reserves that owner as well.
+        let mut dups = Vec::new();
+        for (i, a) in operands.iter().enumerate().rev() {
+            if !is_borrow(i)
+                && let K::Local(x) = a.kind
+                && (self.is_capture(x) || live.contains(&x) || !retained.insert(x))
+            {
+                dups.push(x);
+            }
         }
-        for x in dups.into_iter().rev() {
-            e = dup_(x, e);
-        }
-        // Bind any borrowed non-local operands outermost (they evaluate first, are
-        // borrowed by the operation, and were released by the dead-borrow drops).
-        for (local, value) in pre_binds.into_iter().rev() {
-            let ty = e.ty.clone();
-            e = CExpr::new(K::Let { local, value: Box::new(value), body: Box::new(e) }, ty);
-        }
-        e
+
+        OperandPlan { bindings, dups, dead }
     }
 
     /// Wraps a borrowing projection in tail position so that owned borrowed locals

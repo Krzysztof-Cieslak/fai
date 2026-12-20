@@ -117,6 +117,14 @@ retired; IDs are not reused).
   even inside a function returning a different shape. A selected result forwarded
   unchanged can instead flow directly into the function's return convention.
   The chosen branch retains its argument order, effects and independent owners.
+  A caller owns each initializer it lends to the callee, including a direct
+  reference to a top-level value. Ordinary and multi-result calls use the
+  same operand ownership rules; temporary owners are released after all
+  the result registers have been bound. Passing the same value to owned
+  and borrowed parameters reserves an owner until the call returns, even
+  when the consuming parameter comes first. An untyped payload alias gets its
+  own identity for field offsets and scalar layouts, even if its source had
+  a concrete type before the branch. Other reads preserve static relocations.
   Record fields use canonical label order. A Prelude `Option`
   qualifies only when its payload qualifies; the transport word has the
   standard slot representation. Forwarding a uniform field into another

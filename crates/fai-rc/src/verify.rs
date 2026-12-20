@@ -136,18 +136,35 @@ impl Checker<'_> {
         Ok(())
     }
 
-    /// An operation operand: a borrowed atom is read; otherwise it is consumed.
-    fn operand(
+    /// Loans must still have an owner after *all* argument transfers.
+    fn operands(
         &mut self,
-        a: &CExpr,
-        is_borrow: bool,
+        args: &[CExpr],
+        borrows: &[bool],
         refs: &mut HashMap<LocalId, i64>,
     ) -> Result<(), String> {
-        if is_borrow && let ExprKind::Local(x) = a.kind {
-            self.borrow(x, refs)
-        } else {
-            self.eval(a, refs)
+        for (i, arg) in args.iter().enumerate() {
+            if !borrows.get(i).copied().unwrap_or(false) {
+                self.eval(arg, refs)?;
+            }
         }
+        for (arg, &borrow) in args.iter().zip(borrows) {
+            if borrow {
+                match arg.kind {
+                    ExprKind::Local(x) => self.borrow(x, refs)?,
+                    // Field borrowing can introduce immediate slot offsets
+                    // after ownership insertion.
+                    ExprKind::Lit(_) => {}
+                    _ => {
+                        return Err(format!(
+                            "fn{}: borrowed argument has no local owner",
+                            self.fn_index
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Reads `x` without consuming it (borrow); the value must still be alive.
@@ -174,14 +191,12 @@ impl Checker<'_> {
             ExprKind::Local(x) => self.consume(*x, refs)?,
             ExprKind::Prim { op, args } => {
                 let borrows = crate::prim_borrows(*op, args);
-                for (i, a) in args.iter().enumerate() {
-                    self.operand(a, borrows.get(i).copied().unwrap_or(false), refs)?;
-                }
+                self.operands(args, &borrows, refs)?;
             }
             // A foreign call consumes every operand (no borrowing variants).
             ExprKind::Foreign { args, .. } => {
                 for a in args {
-                    self.operand(a, false, refs)?;
+                    self.eval(a, refs)?;
                 }
             }
             ExprKind::MakeData { args, reuse, .. } => {
@@ -198,9 +213,7 @@ impl Checker<'_> {
                     ExprKind::Global(def) => (self.arg_borrows)(*def, args.len()),
                     _ => Vec::new(),
                 };
-                for (i, a) in args.iter().enumerate() {
-                    self.operand(a, borrows.get(i).copied().unwrap_or(false), refs)?;
-                }
+                self.operands(args, &borrows, refs)?;
                 // Each forwarded reuse token is consumed by the call (the callee
                 // reuses or frees it), exactly like a `MakeData` reuse token; a
                 // null-token pad (`None`) is no value, so it is skipped.
