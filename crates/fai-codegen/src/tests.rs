@@ -2966,6 +2966,38 @@ fn polymorphic_compare_emits_the_immediate_guard() {
 }
 
 #[test]
+fn empty_literal_equality_only_loads_the_length() {
+    let ir = entry_ir("module M\npublic run : String -> Bool\nlet run s = s = \"\"\n", "run");
+    assert_eq!(call_count(&ir), 0, "{ir}");
+    assert_eq!(ir.matches("load.i64").count(), 1, "{ir}");
+}
+
+#[test]
+fn a_three_byte_literal_compares_two_overlapping_words() {
+    let ir = entry_ir("module M\npublic run : String -> Bool\nlet run s = \"λx\" = s\n", "run");
+    assert_eq!(call_count(&ir), 0, "{ir}");
+    assert_eq!(ir.matches("load.i16").count(), 2, "{ir}");
+}
+
+#[test]
+fn scheduled_sixteen_byte_literal_equality_uses_no_calls() {
+    let ir = concurrent_entry(
+        "module M\npublic run : String -> Bool\nlet run s = s <> \"0123456789abcdef\"\n",
+    );
+    assert_eq!(call_count(&ir), 0, "{ir}");
+    assert!(!ir.contains("store "), "no reference count changes:\n{ir}");
+}
+
+#[test]
+fn seventeen_byte_literal_equality_keeps_the_runtime_call() {
+    let ir = entry_ir(
+        "module M\npublic run : String -> Bool\nlet run s = s = \"0123456789abcdefg\"\n",
+        "run",
+    );
+    assert_eq!(call_count(&ir), 1, "{ir}");
+}
+
+#[test]
 fn equality_on_an_always_boxed_type_keeps_the_direct_call() {
     // `String` is always boxed, so the immediate guard would always miss: keep the
     // direct (borrowed) structural call with no guard branch.

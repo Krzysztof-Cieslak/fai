@@ -3709,6 +3709,11 @@ Editor integration:
     Collection joins first check the complete output size and then copy parts and
     separators directly into one Fai buffer. Both list and array inputs remain
     borrowed; the two passes use constant auxiliary storage and support slice views.
+    Equality against a short String literal uses a byte-length check before
+    any payload reads. Up to 16 bytes fit in two native-width unaligned reads
+    covering the start and end; their ranges may overlap. A view resolves to
+    the retained base and byte offset. Either operand order, `<>` and pattern
+    matching keep the ordinary UTF-8 byte equality and borrowing contract.
     Character-indexed slicing resolves an ASCII prefix by its byte count after a
     wide-byte ASCII check. For a non-ASCII prefix, the remaining scalar index
     gives a conservative byte distance. Round down to a UTF-8 boundary and

@@ -431,6 +431,9 @@ shared or sliced inputs need at most two such appends. Captured or uncertain
 loops retain ordinary appends.
 `String.join` and `String.joinArray` size their result with checked arithmetic,
 then copy into one final buffer without an intermediate growable string.
+Equality with a String literal of at most 16 UTF-8 bytes checks byte length
+before loading at most two native words. The loads stay inside the string or
+its visible substring window. Longer and dynamic comparisons use the runtime.
 Known-ASCII Strings carry descriptor evidence without adding per-value fields.
 Their lengths and character-to-byte boundaries use the byte count directly;
 views inherit the evidence from their retained base. Construction and joins
