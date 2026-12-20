@@ -7,6 +7,8 @@
   `Bytes` value. It preserves middleware headers and defers source effects to HTTP.
 
 ### Changed
+- Finalize text, HTML, JSON and binary replies with one Content-Type, retaining
+  ordered middleware fields and reusing an already matching header set.
 - Build typed text, HTML and JSON responses directly and keep the terminal
   response intact when no middleware fields survive.
 - `Web.query` scans for the first matching key without building a list of all

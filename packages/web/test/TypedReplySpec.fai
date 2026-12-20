@@ -1,0 +1,54 @@
+module TypedReplySpec
+
+let plain = ("Content-Type", "text/plain; charset=utf-8")
+
+let check fields handler status reason body expected =
+  match Web.mockContext Http.POST "/item?q=one" with
+  | Err error -> Expect.fail error
+  | Ok initial ->
+    let response = initial.response
+    let original = { response with headers = Headers.fromList fields }
+    let ctx = { initial with params = [("item", "42")], response = original }
+    match handler ctx with
+    | Web.Halt done ->
+      let showFields = (Test.list (Test.tuple2 Test.string Test.string)).show
+      Expect.all [
+        Expect.equal Test.int.show status done.response.status,
+        Expect.equal identity reason done.response.reason,
+        Expect.equal showFields expected (Headers.toList done.response.headers),
+        Expect.isTrue "new body" (Http.bodyText done.response.body = Ok body),
+        Expect.isTrue "original request and parameters" (Web.method done = Http.POST && Web.query "q" done = Some "one" && Web.param "item" done = Some "42"),
+        Expect.equal showFields fields (Headers.toList ctx.response.headers),
+        Expect.isTrue "initial response" (ctx.response.status = 404 && Http.bodyText ctx.response.body = Ok "")
+      ]
+    | _ -> Expect.fail "expected Halt"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Typed replies" [
+  Test.test "a sole matching type still replaces the status, reason and body" (fun _ -> check [
+    plain
+  ] (Web.respond 202 "next") 202 "Accepted" "next" [plain]),
+  Test.test "a matching value with different name casing gets the canonical spelling" (fun _ -> check [
+    ("content-type", "text/plain; charset=utf-8")
+  ] (Web.text "x") 200 "OK" "x" [plain]),
+  Test.test "an empty header collection gains the response type" (fun _ -> check [] (Web.created "new") 201 "Created" "new" [
+    plain
+  ]),
+  Test.test "changing the sole response type keeps no stale text metadata" (fun _ -> check [
+    plain
+  ] (Web.html "<p>λ</p>") 200 "OK" "<p>λ</p>" [("Content-Type", "text/html; charset=utf-8")]),
+  Test.test "duplicate stale lengths and types disappear in one pass" (fun _ -> check [
+    ("CONTENT-LENGTH", "1"),
+    ("Set-Cookie", "a=1"),
+    plain,
+    ("X-Note", "λ"),
+    ("Content-Length", "2"),
+    ("set-cookie", "b=2"),
+    ("CONTENT-TYPE", "stale")
+  ] (Web.text "abc") 200 "OK" "abc" [
+    ("Set-Cookie", "a=1"),
+    ("X-Note", "λ"),
+    ("set-cookie", "b=2"),
+    plain
+  ])
+]
