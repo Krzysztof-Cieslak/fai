@@ -736,6 +736,9 @@ or a function. Such values are not memoized. The effect flows into callers and
 captured closures. Exported (`public`/`internal`) value initializers must be pure
 (`FAI5001`); export effectful work as `Unit -> ... / { ... }` instead. Private
 `runtime` builders may initialize effectfully, including on the scheduler.
+Operands run left to right. In `combine value (read runtime)`, the initializer
+of `value` runs before `read`. Use `let f = callback` to force a function-valued
+initializer once and share its result across local calls.
 
 Collection callbacks obey their written arrows too. `HashDict.updateOr` takes a
 pure updater and invokes it exactly once on the existing value or the default;

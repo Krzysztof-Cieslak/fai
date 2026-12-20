@@ -140,7 +140,9 @@ impl Simplifier<'_> {
     fn method_value(&self, value: &CExpr) -> bool {
         match value.kind {
             K::MakeClosure { func, .. } => self.method_functions.contains(&func),
-            K::Global(_) => true,
+            // A zero-argument binding can produce a function by running
+            // an effectful initializer, even if the local is never used.
+            K::Global(def) => crate::abi_of(self.db, def).register_abi,
             _ => false,
         }
     }
@@ -661,6 +663,20 @@ mod tests {
         assert_eq!(before, super::super::simplified(&db, file, Symbol::intern("run")));
         let events = db.take_events();
         assert_eq!(events.iter().filter(|e| e.contains("simplified")).count(), 1, "{events:?}");
+    }
+
+    #[test]
+    fn an_unused_function_valued_initializer_keeps_its_effect() {
+        let text = reduced(
+            "module M\nlet action =\n  let printed = stdConsole.writeLine \"once\"\n  fun x -> x + 1\nlet run u =\n  let unused = action\n  1\n",
+        );
+        assert!(text.contains("@action") || text.contains("\"once\""), "{text}");
+    }
+
+    #[test]
+    fn a_discarded_global_can_still_trap() {
+        let text = reduced("module M\nlet fail = 1 / 0\nlet run u =\n  let _ = fail\n  42\n");
+        assert!(text.contains("@fail"), "{text}");
     }
 
     #[test]

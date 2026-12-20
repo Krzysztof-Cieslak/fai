@@ -1780,16 +1780,14 @@ impl Lowerer<'_> {
             let function_ty = self.types.pat_type(stmt.pat).cloned().unwrap_or(Ty::Error);
             self.lower_lambda(&stmt.params, stmt.value, function_ty)
         };
-        // A simple `let g = f` binding `g` directly to a non-row-polymorphic
-        // top-level function value (a bare `Global` of arrow type — a row-polymorphic
-        // `f` lowers to a `Global` partial application, and a nullary value to a
-        // non-arrow type, so both are excluded) is recorded as an alias and the
-        // binding dropped: every use of `g` copy-propagates to `Global f`, turning a
-        // saturated `g …` into a direct call. The discarded value is a pure
-        // immortal-closure fetch, so this is sound and changes no observable result.
+        // A plain top-level function is an immortal closure, so copying its
+        // name through a local alias can expose a direct call. A zero-argument
+        // initializer can also return a function. Reading it may run effects
+        // or trap, and the local binding must do that exactly once.
         if is_simple_binder(self.module, stmt.pat)
             && matches!(value.ty, Ty::Arrow(_, _, _))
             && let K::Global(def) = &value.kind
+            && crate::abi_of(self.db, *def).register_abi
         {
             let def = *def;
             let local = self.param_local(stmt.pat);

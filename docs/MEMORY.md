@@ -1261,9 +1261,12 @@ Reuse & in-place update:
     makes sequence points explicit (so the dup/drop rules are exact) and makes
     every projection base a local — including a projection off a forced
     zero-arity global, which **must** be bound so the value it allocates is
-    released. Done in `fai-rc` rather than lowering (same effect, all
-    reference-counting normalization in one place; observable semantics
-    identical). Chosen over a narrower "bind only temporary projection bases."
+    released. Every read of a zero-arity global in operand position is bound
+    in source order, since an initializer can have effects or trap. This
+    includes an initializer returning a function. Only a function definition
+    with actual parameters can be copied through a local alias as an inert
+    closure reference. The distinction follows the binding's calling
+    convention and survives a change of arity with the same arrow type.
   - **Borrowing projections.** `fai_data_field`/`fai_data_tag` no longer drop
     their base; they read through it (the field is duplicated out). The base is an
     ordinary owned local that reference counting drops once at its last use — the

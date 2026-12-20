@@ -11,6 +11,9 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Evaluate a top-level initializer in source order before later argument
+  computations. A local binding of a function-valued initializer now runs
+  it once, including when the local is unused or called multiple times.
 - Keep constructor and list layout information on nested pattern tests and
   field reads, including when a `Result` payload travels in a register.
 - Avoid a temporary reference-count increment and release when a nested
