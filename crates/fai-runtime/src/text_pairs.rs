@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 
-use crate::{Value, fai_drop, fai_dup, imm_int, is_boxed};
+use crate::{TEXT_PAIRS_LIST_MARKER, Value, fai_drop, fai_dup, imm_int, is_boxed};
 
 pub(crate) const SOURCE_OFFSET: usize = crate::HEADER_SIZE;
 pub(crate) const RANGES_OFFSET: usize = SOURCE_OFFSET + 8;
@@ -114,7 +114,7 @@ enum Pairs<'a> {
 
 fn pairs(owner: &Value) -> Pairs<'_> {
     let (source, index) = children(*owner);
-    if index != imm_int(0) {
+    if index != TEXT_PAIRS_LIST_MARKER {
         // SAFETY: indexed storage owns a String and validated ranges for it.
         unsafe {
             Pairs::Indexed(crate::string_str(source), table_ranges(owner, index).chunks_exact(4))
@@ -183,7 +183,7 @@ pub(crate) fn hash(value: Value) -> u64 {
 /// Own an existing list of String pairs without copying its fields.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_text_pairs_from_list(list: Value) -> Value {
-    make(list, imm_int(0))
+    make(list, TEXT_PAIRS_LIST_MARKER)
 }
 
 /// Own checked UTF-8 ranges, four offsets per pair. All operands are consumed.
@@ -239,7 +239,7 @@ fn from_ranges(text: Value, index: Value) -> (i64, Value) {
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_text_pairs_to_list(value: Value) -> Value {
     let (source, index) = children(value);
-    let result = if index == imm_int(0) {
+    let result = if index == TEXT_PAIRS_LIST_MARKER {
         fai_dup(source)
     } else {
         // SAFETY: the text remains owned by value and construction checked all
@@ -310,7 +310,7 @@ pub extern "C" fn fai_text_pairs_get_all(value: Value, lower: Value) -> Value {
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_text_pairs_is_empty_borrowed(value: Value) -> Value {
     let (source, index) = children(value);
-    crate::from_bool(if index == imm_int(0) {
+    crate::from_bool(if index == TEXT_PAIRS_LIST_MARKER {
         !is_boxed(source)
     } else {
         // SAFETY: the caller keeps this indexed table live.

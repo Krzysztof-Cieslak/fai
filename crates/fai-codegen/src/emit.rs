@@ -4188,6 +4188,13 @@ impl<M: Module> Translator<'_, M> {
         // A float operand of a non-float primitive (e.g. `{ r with x = … }`'s new
         // value) crosses a uniform `i64` boundary, so it is boxed in.
         let vals: Vec<Value> = args.iter().map(|a| self.expr_boxed(a)).collect();
+        if self.concurrent
+            && op == Prim::TextPairsFromList
+            && let [source] = vals.as_slice()
+            && let Some(table) = self.literal_text_pairs(*source)
+        {
+            return table;
+        }
         // An inspect-only primitive whose operands reference counting lent (boxed,
         // reference-counted values) calls the non-consuming runtime variant — the
         // caller drops them at their last use. Reference counting selects the

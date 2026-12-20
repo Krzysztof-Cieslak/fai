@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Keep immutable text-pair tables built from permanent lists in static
+  storage in scheduled code, including constant HTTP headers.
 - Transfer a byte buffer directly into `Bytes.slice` at its final owned use,
   including calls through the first-class function.
 - Inline eligible forwarding calls to standard primitives while preserving
