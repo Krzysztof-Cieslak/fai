@@ -3851,17 +3851,33 @@ pub extern "C" fn fai_string_drop_raw(count: i64, s: Value) -> Value {
     }
 }
 
+// Each non-leading group has two digits, including leading zeroes. Keep
+// the table in byte order so a pair copy is independent of endianness.
+const DIGIT_PAIRS: [[u8; 2]; 100] = {
+    let mut pairs = [[0; 2]; 100];
+    let mut i = 0;
+    while i < pairs.len() {
+        pairs[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+        i += 1;
+    }
+    pairs
+};
+
 // At most nineteen decimal digits and a sign, including i64::MIN.
 fn decimal_bytes(integer: i64, buffer: &mut [u8; 20]) -> &[u8] {
     let mut magnitude = integer.unsigned_abs();
     let mut start = buffer.len();
-    loop {
+    while magnitude >= 100 {
+        start -= 2;
+        buffer[start..start + 2].copy_from_slice(&DIGIT_PAIRS[(magnitude % 100) as usize]);
+        magnitude /= 100;
+    }
+    if magnitude < 10 {
         start -= 1;
-        buffer[start] = b'0' + (magnitude % 10) as u8;
-        magnitude /= 10;
-        if magnitude == 0 {
-            break;
-        }
+        buffer[start] = b'0' + magnitude as u8;
+    } else {
+        start -= 2;
+        buffer[start..start + 2].copy_from_slice(&DIGIT_PAIRS[magnitude as usize]);
     }
     if integer < 0 {
         start -= 1;
