@@ -2039,6 +2039,10 @@ batch count while preserving concurrent admissions. The sole producer
 registers its wait for capacity or a flush under the same state lock and
 rechecks after each notification. When no buffered input remains, an
 acknowledged drain lets isolated requests use direct sends again.
+Response preparation returns complete chunks, a lazy chunked stream or a
+validation/body failure in one private union. Failures write no response bytes.
+Batch admission uses the prepared wire byte count, rejecting overflow before
+applying the small-message limit.
 Response producers finish and expire their writers before another request runs.
 Cancellation and accept failure terminate the connection tasks, including idle
 reads. There is no implicit idle timeout; applications own the serving lifetime.

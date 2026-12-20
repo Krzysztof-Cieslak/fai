@@ -65,6 +65,11 @@ retired; IDs are not reused).
   or a sole `Content-Type`, validate its value and encode the original rows
   with a computed length suffix. Unusual framing, close and suppression rules
   go through full classification. No request data or rendered head is cached.
+  The private preparation type combines complete chunks, deferred chunked
+  output and preparation failure. Both send paths preserve the failure without
+  entering a transport write, and a buffered body fails as a whole.
+  Complete responses retain the head-plus-body byte count for admission.
+  A negative sum signals overflow of the two checked nonnegative lengths.
 
 - HTTP serving buffers small complete responses once pipelining is observed.
   A scoped writer may drain them while a later handler is blocked; handler order

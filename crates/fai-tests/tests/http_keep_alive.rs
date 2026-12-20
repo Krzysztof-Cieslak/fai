@@ -850,7 +850,7 @@ fn fixed_text_preparation_avoids_temporary_classified_rows() {
 public prepareText : String -> Bytes
 let prepareText text =
   match prepareScopedResponse false GET (textResponse 200 text) with
-  | Ok (CompleteResponse _ chunks) -> Bytes.concatMany chunks
+  | CompleteResponse _ _ chunks -> Bytes.concatMany chunks
   | _ -> Bytes.empty
 public main : Runtime -> Unit
 let main _ = ()
