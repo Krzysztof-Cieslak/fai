@@ -4918,6 +4918,14 @@ Editor integration:
 
 Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
 
+- Child registration links a task to its parent before scheduling it.
+  Each pruning pass retains live weak links and allows another batch of new
+  children proportional to that live set. This bounds the total registration
+  scan work linearly and keeps stale links bounded at fixed concurrency.
+  Cancellation still collects all live children in order under the parent
+  lock and acts on them after unlocking. A new child also checks for
+  cancellation after registering to cover either ordering of the race.
+
 - **D138 Biased reference counting (the foundation for sharing across tasks).**
   Perceus counts (D2) are non-atomic, which is unsound once a value is reachable
   from two tasks. Because Fai is pure, the *only* cross-task hazard on a shared

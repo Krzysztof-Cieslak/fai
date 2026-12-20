@@ -844,6 +844,10 @@ Optimized runtime retry loops must not retain a worker's thread-local cell addre
 across a suspension: a resumed task may be on another worker. Cancellation and
 waiter registration therefore observe the resuming worker's task context.
 
+Cancellation tracks children through weak references. Registration prunes in
+batches proportional to the number of surviving children; cancellation takes a
+fresh snapshot of all live children in registration order.
+
 `Async.pipe` cancels its producer and closes its channel when the consumer
 returns, then joins the producer. Consumers may stop early without leaving a
 finite producer parked on a full channel; cancellation remains cooperative.
