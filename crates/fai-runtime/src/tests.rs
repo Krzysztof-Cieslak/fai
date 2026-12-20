@@ -250,7 +250,11 @@ fn apply_partial_then_complete() {
     assert_eq!(live_count(), base, "closure + pap fully released");
 }
 
-unsafe extern "C" fn collect_args<const N: usize>(_env: *const i64, args: *const i64) -> Value {
+/// Test entry that consumes its N arguments in order.
+pub(super) unsafe extern "C" fn collect_args<const N: usize>(
+    _env: *const i64,
+    args: *const i64,
+) -> Value {
     // SAFETY: the test closure's arity is N. Transfer the N owned values
     // into a list so both argument order and lifetime are observable.
     cons_list(unsafe { std::slice::from_raw_parts(args, N) })
@@ -292,6 +296,29 @@ fn wide_partial_over_application_passes_the_suffix_to_the_returned_function() {
     let partial = apply(closure(code_const, 2), &[closure(code_add3, 3)]);
     let result = apply(partial, &[make_str("discard"), make_int(BIG), make_int(3), make_int(4)]);
     assert!(int_eq(result, BIG + 7));
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn shared_partial_keeps_its_target_environment_live() {
+    let _g = lock();
+    let base = (live_count(), live_bytes());
+    let adder = apply(closure(code_make_adder, 1), &[make_int(BIG)]);
+    let partial = apply(adder, &[]);
+    fai_mark_shared(partial);
+    assert!(int_eq(apply(fai_dup(partial), &[imm_int(1)]), BIG + 1));
+    assert!(int_eq(apply(partial, &[imm_int(2)]), BIG + 2));
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn over_application_dispatches_a_partial_returned_from_a_partial() {
+    let _g = lock();
+    let base = (live_count(), live_bytes());
+    let add = apply(closure(code_add, 2), &[make_int(BIG)]);
+    let saved = apply(closure(code_const, 2), &[add]);
+    let result = apply(saved, &[make_str("ignored"), imm_int(1)]);
+    assert!(int_eq(result, BIG + 1));
     assert_eq!((live_count(), live_bytes()), base);
 }
 

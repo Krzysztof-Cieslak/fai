@@ -339,6 +339,26 @@ fn prop_apply_n_is_split_invariant() {
 }
 
 #[test]
+fn prop_partial_prefixes_preserve_every_owned_slot_across_the_stack_limit() {
+    check((any::<[i64; 8]>(), 0usize..8, 0usize..8), |(values, a, b)| {
+        let base = (live_count(), live_bytes());
+        let args = values.map(make_int);
+        // SAFETY: the test entry consumes exactly eight owned values and
+        // has no environment. Each split below transfers a disjoint prefix.
+        let f = unsafe {
+            fai_make_closure(crate::tests::collect_args::<8> as *const u8, 8, 0, std::ptr::null())
+        };
+        let first = apply(f, &args[..a.min(b)]);
+        let second = apply(first, &args[a.min(b)..a.max(b)]);
+        let result = apply(second, &args[a.max(b)..]);
+        let expected = cons_list(&values.map(make_int));
+        prop_assert_eq!(fai_equal(result, expected), TRUE);
+        prop_assert_eq!((live_count(), live_bytes()), base);
+        Ok(())
+    });
+}
+
+#[test]
 fn prop_reference_counting_is_balanced() {
     // Build a boxed value, duplicate it `dups` times (so the count is dups + 1),
     // then drop it that many times: the object is freed exactly at zero.
