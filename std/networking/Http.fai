@@ -2452,35 +2452,29 @@ public serveManagedListenerTls : { concurrency : Concurrency, net : Net, tls : T
 let serveManagedListenerTls env listener cert key handler =
   serveManagedWith env listener (Some (cert, key)) handler
 
-// A credit remains held until its bytes have been sent, bounding queued and
-// in-flight responses together. The writer only receives complete small messages;
-// larger messages and streaming producers use an acknowledged flush barrier.
-// The request loop is the only producer. A flush blocks that loop until the
-// writer replies, so only the final item of a batch can have a reply channel.
-type OutputAck = Channel (Result Unit String)
-
+// One producer, one writer. The state channel serializes admission and
+// completion. Count both the queued messages (in reverse order) and those
+// being written. Only the producer can register a wait for progress.
 type OutputState =
-  | PendingOutput Int (List Bytes) (Option OutputAck)
+  | PendingOutput Int (List Bytes) Bool
   | FailedOutput String
 
-type OutputQueue = { credits : Channel Unit, ready : Channel Unit, state : Channel OutputState }
+type OutputQueue = { progress : Channel Unit, ready : Channel Unit, state : Channel OutputState }
 
-outputCredits : Concurrency -> Channel Unit -> Int -> Unit / { Concurrency }
-let outputCredits c credits n =
-  if n <= 0 then
-    ()
-  else
-    let sent = c.send credits ()
-    outputCredits c credits (n - 1)
-
-outputComplete : Concurrency -> OutputQueue -> Int -> Option OutputAck -> Result Unit String -> Unit / { Concurrency }
-let outputComplete c queue count ack result =
-  match ack with
-  | None -> outputCredits c queue.credits count
-  | Some reply ->
-    let released = outputCredits c queue.credits (count - 1)
-    let reported = c.send reply result
-    c.send queue.credits ()
+// New messages can arrive during a send. Release only the completed batch,
+// or permanently stop admission and discard the pending bytes on failure.
+outputComplete : Concurrency -> OutputQueue -> Int -> Result Unit String -> Unit / { Concurrency }
+let outputComplete c queue count result =
+  match c.recv queue.state with
+  | None -> ()
+  | Some (FailedOutput error) -> c.send queue.state (FailedOutput error)
+  | Some (PendingOutput total pending notify) ->
+    let state =
+      match result with
+      | Ok _ -> PendingOutput (total - count) pending false
+      | Err message -> FailedOutput message
+    let released = c.send queue.state state
+    if notify then c.send queue.progress () else ()
 
 outputWorker : Concurrency -> OutputQueue -> Transport { Net, Tls } -> Unit / { Concurrency, Net, Tls }
 let outputWorker c queue transport =
@@ -2490,49 +2484,44 @@ let outputWorker c queue transport =
     match c.recv queue.state with
     | None -> ()
     | Some (FailedOutput _) -> ()
-    | Some (PendingOutput count reversed ack) ->
-      let unlocked = c.send queue.state (PendingOutput 0 [] None)
+    | Some (PendingOutput count reversed waiting) ->
+      // There is no earlier send in flight here, so count is this batch's size.
+      let unlocked = c.send queue.state (PendingOutput count [] waiting)
       let bytes = Bytes.concatMany (List.reverse reversed)
-      let result = if Bytes.isEmpty bytes then Ok () else transport.send bytes
+      let result = transport.send bytes
+      let finished = outputComplete c queue count result
       match result with
-      | Ok _ ->
-        let finished = outputComplete c queue count ack result
-        outputWorker c queue transport
-      | Err error ->
-        let stopped = c.close queue.credits
-        let pending = c.recv queue.state
-        let failed = c.send queue.state (FailedOutput error)
-        let finished = outputComplete c queue count ack result
-        let discarded =
-          match pending with
-          | Some (PendingOutput n _ reply) -> outputComplete c queue n reply result
-          | _ -> ()
-        transport.close ()
+      | Ok _ -> outputWorker c queue transport
+      | Err _ -> transport.close ()
 
-outputPut : Concurrency -> OutputQueue -> Bytes -> Option OutputAck -> Result Unit String / { Concurrency }
-let outputPut c queue bytes ack =
-  match c.recv queue.credits with
+// A complete message always includes a nonempty head. An empty input requests
+// a flush and consumes no slot. Register while holding state, then recheck on
+// every wake: a flush may need to wait for both in-flight and queued output.
+outputPut : Concurrency -> OutputQueue -> Bytes -> Result Unit String / { Concurrency }
+let outputPut c queue bytes =
+  match c.recv queue.state with
   | None -> Err "buffered response writer closed"
-  | Some _ ->
-    match c.recv queue.state with
-    | None -> Err "buffered response writer closed"
-    | Some (FailedOutput error) ->
-      let unlocked = c.send queue.state (FailedOutput error)
-      Err error
-    | Some (PendingOutput count reversed _) ->
-      let unlocked = c.send queue.state (PendingOutput (count + 1) (bytes :: reversed) ack)
-      let notified = if count = 0 then c.send queue.ready () else ()
+  | Some (FailedOutput error) ->
+    let unlocked = c.send queue.state (FailedOutput error)
+    Err error
+  | Some (PendingOutput count reversed _) ->
+    let flush = Bytes.isEmpty bytes
+    if count >= 16 || (flush && count > 0) then
+      let waiting = c.send queue.state (PendingOutput count reversed true)
+      match c.recv queue.progress with
+      | None -> Err "buffered response writer cancelled"
+      | Some _ -> outputPut c queue bytes
+    else if flush then
+      let unlocked = c.send queue.state (PendingOutput 0 [] false)
+      Ok ()
+    else
+      let notify = List.isEmpty reversed
+      let unlocked = c.send queue.state (PendingOutput (count + 1) (bytes :: reversed) false)
+      let notified = if notify then c.send queue.ready () else ()
       Ok ()
 
 outputFlush : Concurrency -> OutputQueue -> Result Unit String / { Concurrency }
-let outputFlush c queue =
-  let ack = c.channel 1
-  match outputPut c queue Bytes.empty (Some ack) with
-  | Err error -> Err error
-  | Ok _ ->
-    match c.recv ack with
-    | None -> Err "buffered response writer cancelled"
-    | Some result -> result
+let outputFlush c queue = outputPut c queue Bytes.empty
 
 outputTransport : Concurrency -> OutputQueue -> Transport { Net, Tls } -> Transport { Concurrency, Net, Tls }
 let outputTransport c queue transport = { Transport with
@@ -2547,16 +2536,44 @@ let outputTransport c queue transport = { Transport with
 
 // Keep the flushing transport local to the connection's request loop. The
 // writer uses the original transport and never needs the wrapper's captures.
-serveBatchLoop : ChunkSender -> Concurrency -> OutputQueue -> Transport { Net, Tls } -> Transport { Concurrency, Net, Tls } -> Bytes -> Int -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
-let serveBatchLoop sender c queue transport reader buffered start handler =
-  match parseRequestAfter reader buffered start with
+serveBatchLoop : ChunkSender -> Concurrency -> OutputQueue -> Transport { Net, Tls } -> Transport { Concurrency, Net, Tls } -> Bytes -> Int -> Bool -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
+let serveBatchLoop sender c queue transport reader buffered start pending handler =
+  // A fresh read requires a barrier only if the previous reply could be
+  // queued. Once drained, all reads for this request can use the transport
+  // directly. A partial buffered request still needs the flushing wrapper.
+  let fresh = Bytes.isEmpty buffered
+  let parsed =
+    if fresh then
+      if pending then
+        match outputFlush c queue with
+        | Err error -> Err error
+        | Ok _ -> parseRequestAfter transport buffered start
+      else
+        parseRequestAfter transport buffered start
+    else
+      parseRequestAfter reader buffered start
+  match parsed with
   | Err error -> Err error
   | Ok None -> Ok ()
   | Ok (Some (request, close, rest, next)) ->
-    match serveBatchOne sender c queue transport request close handler with
+    let direct = fresh && Bytes.isEmpty rest
+    let sent =
+      if direct then
+        serveDirect sender c transport request close handler
+      else
+        serveBatchOne sender c queue transport request close handler
+    match sent with
     | Err error -> Err error
     | Ok true -> Ok ()
-    | Ok false -> serveBatchLoop sender c queue transport reader rest next handler
+    | Ok false -> serveBatchLoop sender c queue transport reader rest next (not direct) handler
+
+serveDirect : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Request 'ein -> Bool -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Bool String / { Concurrency, Net, Tls | 'e }
+let serveDirect sender c transport request close handler =
+  let response =
+    match handler request with
+    | Ok response -> response
+    | Err error -> Ready (errorResponse 500 error)
+  sendPlannedWith sender close c request.method transport response
 
 serveBatchOne : ChunkSender -> Concurrency -> OutputQueue -> Transport { Net, Tls } -> Request 'ein -> Bool -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Bool String / { Concurrency, Net, Tls | 'e }
 let serveBatchOne sender c queue transport request close handler =
@@ -2575,7 +2592,7 @@ let serveBatchOne sender c queue transport request close handler =
           match bodySize chunks 0 with
           | Ok size ->
             if size <= 4096 then
-              match outputPut c queue (Bytes.concatMany chunks) None with
+              match outputPut c queue (Bytes.concatMany chunks) with
               | Ok _ -> Ok false
               | Err error -> Err error
             else
@@ -2595,9 +2612,8 @@ let serveBatchOne sender c queue transport request close handler =
 
 serveBatchScope : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Channel (Request 'ein * Bool * Bytes * Int) -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Nursery -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let serveBatchScope sender c transport initial handler nursery =
-  let queue = { credits = c.channel 16, ready = c.channel 1, state = c.channel 1 }
-  let seeded = outputCredits c queue.credits 16
-  let initialized = c.send queue.state (PendingOutput 0 [] None)
+  let queue = { progress = c.channel 1, ready = c.channel 1, state = c.channel 1 }
+  let initialized = c.send queue.state (PendingOutput 0 [] false)
   let worker = c.spawn nursery (fun _ -> outputWorker c queue transport)
   let result =
     match c.recv initial with
@@ -2608,7 +2624,7 @@ let serveBatchScope sender c transport initial handler nursery =
       | Ok true -> Ok ()
       | Ok false ->
         let reader = outputTransport c queue transport
-        serveBatchLoop sender c queue transport reader rest next handler
+        serveBatchLoop sender c queue transport reader rest next true handler
   let flushed = outputFlush c queue
   let stopped = c.close queue.ready
   let joined = c.await worker
@@ -2629,11 +2645,7 @@ let serveBatchDetect sender c transport buffered handler =
       let seeded = c.send initial (request, close, rest, next)
       c.scope (serveBatchScope sender c transport initial handler)
     else
-      let response =
-        match handler request with
-        | Ok response -> response
-        | Err error -> Ready (errorResponse 500 error)
-      match sendPlannedWith sender close c request.method transport response with
+      match serveDirect sender c transport request close handler with
       | Err error -> Err error
       | Ok true -> Ok ()
       | Ok false -> serveBatchDetect sender c transport rest handler

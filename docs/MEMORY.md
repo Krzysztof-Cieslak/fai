@@ -74,12 +74,13 @@ retired; IDs are not reused).
   completion flush preceding output. Cancellation may abandon pending bytes and
   joins the writer. Response validation and rendering still happen per response;
   no response-head cache is introduced.
-  One flushing transport belongs to the request loop. Queue state holds the
-  reversed bytes, the number of reserved credits and an optional final flush
-  acknowledgement. The connection's sole producer waits for each flush before
-  continuing. The writer consumes the byte list directly and retains just
-  completion metadata across the send. A failure reports to either an in-flight
-  or a pending flush, and closes admission before releasing waiting callers.
+  Queue state holds the reversed pending bytes, total outstanding count and
+  a waiter flag. The sole producer registers for progress under that lock,
+  then rechecks capacity or drain after each completion. The writer releases
+  only its batch count. On failure it publishes the error and discards pending
+  bytes before waking the producer. A flush never reserves a slot. Buffered
+  requests use one flushing transport. After a drain, a fresh read without
+  surplus resumes direct sending, retaining the writer for later pipelines.
 
 - On x86-64 System V and AArch64 a monomorphic direct call may return two
   independently owned uniform tuple fields. Eligible fields are strings, bytes,
