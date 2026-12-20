@@ -3892,6 +3892,35 @@ pub extern "C" fn fai_string_byte_at(s: Value, index: Value) -> Value {
     byte
 }
 
+/// Borrow a String and find the first matching byte from a clamped start.
+/// Return its byte length for a missing or out-of-range delimiter.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_byte_end_raw(s: Value, start: i64, byte: i64) -> i64 {
+    // SAFETY: the caller retains the String and any backing slice for this scan.
+    let text = unsafe { string_bytes(s) };
+    let length = text.len() as i64;
+    let start = start.clamp(0, length) as usize;
+    let Ok(byte) = u8::try_from(byte) else { return length };
+    memchr::memchr(byte, &text[start..]).map_or(length, |n| (start + n) as i64)
+}
+
+/// Borrow the String and consume both uniform integer operands.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_byte_end_borrowed(s: Value, start: Value, byte: Value) -> Value {
+    let end = fai_string_byte_end_raw(s, unbox_int(start), unbox_int(byte));
+    fai_drop(start);
+    fai_drop(byte);
+    fai_box_int(end)
+}
+
+/// Find a byte delimiter, consuming all operands.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_byte_end(s: Value, start: Value, byte: Value) -> Value {
+    let end = fai_string_byte_end_borrowed(s, start, byte);
+    fai_drop(s);
+    end
+}
+
 /// Uppercases a `String` (operand consumed).
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_to_upper(s: Value) -> Value {

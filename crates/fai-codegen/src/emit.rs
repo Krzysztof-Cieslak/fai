@@ -4144,6 +4144,17 @@ impl<M: Module> Translator<'_, M> {
         if op == Prim::StringByteAt && matches!(args[0].ty, Ty::Con(Con::String)) {
             return self.string_byte_at(args);
         }
+        if op == Prim::StringByteEnd && matches!(args[0].ty, Ty::Con(Con::String)) {
+            let text = self.expr_boxed(&args[0]);
+            let start = self.expr(&args[1]);
+            let start = self.as_raw_int(start);
+            let byte = self.expr(&args[2]);
+            let byte = self.as_raw_int(byte);
+            let f = self.runtime("fai_string_byte_end_raw", 3, true);
+            let call = self.builder.ins().call(f, &[text, start, byte]);
+            let offset = self.builder.inst_results(call)[0];
+            return self.mark_raw(offset);
+        }
         if op == Prim::StrConcat
             && let Some(value) = self.append_literal(args)
         {

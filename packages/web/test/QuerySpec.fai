@@ -31,6 +31,11 @@ let tests = Test.describe "Web.query" [
   Test.test "keys are case sensitive" (fun _ -> check "x" "/?X=1&xx=2" None),
   Test.test "the first decoded key wins" (fun _ ->
     check "x" "/?a=1&%78=first&x=last" (Some "first")),
+  Test.test "a truncated escape stops at an equals sign" (fun _ ->
+    check "a%2" "/?a%2=1&a%2=2" (Some "1")),
+  Test.test "a decoded NUL is a key character" (fun _ -> check "a\u{0}b" "/?a%00b=1" (Some "1")),
+  Test.test "a matched empty key can follow Unicode and escaped separators" (fun _ ->
+    check "" "/?é=%26&=雪%3Dyes" (Some "雪=yes")),
   Test.test "only literal separators split fields" (fun _ ->
     check "a&b=c" "/?a%26b%3Dc=x=y%26z#fragment" (Some "x=y&z")),
   Test.test "plus stays literal" (fun _ -> check "a+b" "/?a+b=x+y" (Some "x+y")),

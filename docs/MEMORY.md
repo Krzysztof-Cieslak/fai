@@ -5581,6 +5581,11 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     and copying its initial ASCII run once before any escapes. Decoding keeps
     malformed escapes and the original spelling on invalid decoded UTF-8.
     URL scheme and date/time digit checks use the same reader.
+    `Url.queryValue` and `Web.query` agree with the first matching entry of
+    `Url.queryPairs`. Compare plain names in their original UTF-8 windows
+    and decode escaped keys and selected values by component. Literal `&`
+    and the first literal `=` delimit before decoding; missing keys, bare
+    keys, empty names and repeated names retain distinct behavior.
   - Unchanged text transforms return an owned reference to their input. ASCII
     lowercase output and decimal integer formatting avoid native temporary
     Strings. Empty Bytes share immortal storage, and native drop plans retain

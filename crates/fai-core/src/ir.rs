@@ -857,6 +857,8 @@ pub enum Prim {
     StringBytesAll,
     /// Inspect one UTF-8 byte at a signed offset, returning -1 outside the string.
     StringByteAt,
+    /// The byte offset of the next delimiter at or after an offset, or the byte length.
+    StringByteEnd,
 }
 
 /// Whether values of `ty` are boxed, reference-counted heap values, so lending
@@ -901,6 +903,7 @@ impl Prim {
                 | Prim::Hash
                 | Prim::StringLength
                 | Prim::StringByteAt
+                | Prim::StringByteEnd
                 | Prim::StringContains
                 | Prim::StringFind
                 | Prim::StringBytesAll
@@ -939,9 +942,11 @@ impl Prim {
     pub fn borrows_argument(self, index: usize, first_operand_ty: &Ty) -> bool {
         self.borrows_operand(first_operand_ty)
             && match self {
-                Prim::BytesGet | Prim::RegexSlice | Prim::StringBytesAll | Prim::StringByteAt => {
-                    index == 0
-                }
+                Prim::BytesGet
+                | Prim::RegexSlice
+                | Prim::StringBytesAll
+                | Prim::StringByteAt
+                | Prim::StringByteEnd => index == 0,
                 Prim::BytesFind | Prim::BytesFindUtf8 => index < 2,
                 Prim::BytesSpan => index == 0 || index == 3,
                 Prim::TextPairsRenderRows => index < 4 || index == 6,
@@ -961,6 +966,7 @@ impl Prim {
             Prim::Hash => Some("fai_hash_borrowed"),
             Prim::StringLength => Some("fai_string_length_borrowed"),
             Prim::StringByteAt => Some("fai_string_byte_at_borrowed"),
+            Prim::StringByteEnd => Some("fai_string_byte_end_borrowed"),
             Prim::StringContains => Some("fai_string_contains_borrowed"),
             Prim::StringFind => Some("fai_string_find_borrowed"),
             Prim::StringBytesAll => Some("fai_string_bytes_all_borrowed"),
@@ -1057,6 +1063,7 @@ impl Prim {
             Prim::IsValidCharCode => "fai_is_valid_char_code",
             Prim::StringLength => "fai_string_length",
             Prim::StringByteAt => "fai_string_byte_at",
+            Prim::StringByteEnd => "fai_string_byte_end",
             Prim::ToUpper => "fai_to_upper",
             Prim::ToLower => "fai_to_lower",
             Prim::Trim => "fai_trim",
@@ -1187,6 +1194,7 @@ impl Prim {
             | Prim::RegexTestText
             | Prim::RegexTestBytes
             | Prim::RegexSlice
+            | Prim::StringByteEnd
             | Prim::CompressionStep
             | Prim::CryptoPbkdf2Sha256 => 3,
             _ => 2,
@@ -1218,6 +1226,7 @@ impl Prim {
             "isValidCharCode" => Prim::IsValidCharCode,
             "stringLength" => Prim::StringLength,
             "stringByteAt" => Prim::StringByteAt,
+            "stringByteEnd" => Prim::StringByteEnd,
             "toUpper" => Prim::ToUpper,
             "toLower" => Prim::ToLower,
             "trim" => Prim::Trim,

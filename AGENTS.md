@@ -1006,9 +1006,13 @@ records transport EOF. `Tls.readPlaintext` returns `Result (Option Bytes) String
 `None` is pending, `Some Bytes.empty` is authenticated `close_notify`, and raw TCP
 EOF without that notification is an error after buffered plaintext is drained.
 
+`Url.queryValue name url` and `Web.query name ctx` select the first pair with
+the exact decoded key. Bare keys have empty values, and a missing query
+differs from a present empty query. Only literal `&` and `=` delimit fields.
+
 `Url.decodeComponent` preserves unescaped Unicode and malformed percent escapes.
 Components without percent escapes pass through without replacement buffers.
-It leaves `+` literal. If the decoded bytes are not valid UTF-8, it returns the
+Decoding leaves `+` literal. If the decoded bytes are not valid UTF-8, it returns the
 original component unchanged; valid Unicode percent-encoding round-trips exactly.
 `Url.encodeComponent` scans UTF-8 bytes in order, retaining unchanged unreserved
 components and emitting uppercase escapes for every other byte. A private

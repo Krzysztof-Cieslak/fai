@@ -195,6 +195,7 @@ pub fn op_unsafe_to_reorder(op: Prim, args: &[CExpr]) -> bool {
         | Prim::IsValidCharCode
         | Prim::StringLength
         | Prim::StringByteAt
+        | Prim::StringByteEnd
         | Prim::ToUpper
         | Prim::ToLower
         | Prim::Trim
