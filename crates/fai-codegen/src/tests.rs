@@ -331,6 +331,34 @@ fn permuted_int_array_reads_have_no_transient_reference_counts() {
 }
 
 #[test]
+fn binary_search_keeps_both_bounds_and_the_result_raw() {
+    let ir = entry_ir_std(
+        "module M\npublic scan : Bytes -> Bytes -> Int -> Int -> Int\nlet scan b pattern first last = Prim.bytesFind b pattern first last\n",
+        "scan",
+    );
+    assert_eq!(call_count(&ir), 1, "only the borrowed search remains:\n{ir}");
+    assert!(!ir.contains("sadd_overflow"), "bounds should not be tagged:\n{ir}");
+}
+
+#[test]
+fn utf8_search_borrows_the_pattern_and_passes_raw_bounds() {
+    let ir = entry_ir_std(
+        "module M\npublic scan : Bytes -> String -> Int -> Int -> Int\nlet scan b pattern first last = Prim.bytesFindUtf8 b pattern first last\n",
+        "scan",
+    );
+    assert_eq!(call_count(&ir), 1, "one search without integer boxing:\n{ir}");
+}
+
+#[test]
+fn byte_span_borrows_the_final_class_operand_and_preserves_raw_bounds() {
+    let ir = entry_ir_std(
+        "module M\npublic scan : Bytes -> Int -> Int -> (Int * Int * Int * Int) -> Int\nlet scan b first last mask = Prim.bytesSpan b first last mask\n",
+        "scan",
+    );
+    assert_eq!(call_count(&ir), 1, "one span without integer boxing:\n{ir}");
+}
+
+#[test]
 fn byte_length_is_a_native_load() {
     let ir = entry_ir(
         "module M\npublic length : Bytes -> Int\nlet length bytes = Bytes.length bytes\n",

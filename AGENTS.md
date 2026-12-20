@@ -2062,6 +2062,9 @@ range and still returns an absolute offset. An empty pattern matches the start;
 a reversed clamped range returns None. Search borrows its buffers and uses a portable
 native byte-pattern engine. HTTP delimiter searches use its String-pattern
 entry to borrow literal UTF-8 bytes without constructing a temporary buffer.
+Typed search and byte-class scans pass bounds and return offsets as raw Ints.
+Short patterns check a bounded number of candidate starts, advancing by one
+after a miss so overlapping matches remain visible.
 Validated request header names are filtered by their ASCII initial before any
 lowercase metadata comparison; original spelling, order and errors are preserved.
 String/Bytes conversion transfers a unique inline buffer by changing its kind.

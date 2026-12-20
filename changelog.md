@@ -38,6 +38,9 @@
 - Share closed literal data in scheduled programs, including nested compact
   constructors, lists and full-width integer constants stored in data fields.
   Skip child reference counts when unpacking permanent cells for reconstruction.
+- Keep byte-search bounds and offsets in integer registers. Short delimiter
+  searches check a bounded number of candidate positions before falling back
+  to the general substring matcher.
 - Return eligible pairs and `Result` record fields in registers at direct
   calls, avoiding temporary cells while preserving ownership of unused
   fields and the boxed representation at first-class boundaries. Forwarded

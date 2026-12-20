@@ -1762,7 +1762,9 @@ functions and normal boxing at generic or first-class boundaries.
 `Bytes.find needle bytes` searches a binary pattern without copying its inputs.
 `Bytes.findIn start end needle bytes` searches within clamped byte bounds and
 returns an absolute offset. Empty patterns match the clamped start; reversed clamped
-ranges return `None`. HTTP also uses this native search for its delimiters and
+ranges return `None`. Short patterns may overlap: searching for `"aab"` in
+`"aaaaaab"` as bytes returns `Some 4`. Typed calls keep search bounds and
+offsets unboxed. HTTP also uses this native search for its delimiters and
 filters irrelevant header names before lowercase metadata comparison.
 Conversions between String and Bytes can transfer uniquely owned inline storage.
 Shared values and substring views copy; UTF-8 validation remains required for text.
