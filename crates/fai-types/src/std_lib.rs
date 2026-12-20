@@ -81,6 +81,7 @@ pub fn builtin_scheme(name: Symbol) -> Option<Scheme> {
         "hash" => single_var_scheme(|a| Ty::arrow(a, Ty::int())),
         // String operations.
         "stringLength" => Scheme::mono(Ty::arrow(Ty::Con(Con::String), Ty::int())),
+        "stringByteAt" => Scheme::mono(Ty::arrows([Ty::Con(Con::String), Ty::int()], Ty::int())),
         "toUpper" | "toLower" | "trim" => {
             Scheme::mono(Ty::arrow(Ty::Con(Con::String), Ty::Con(Con::String)))
         }

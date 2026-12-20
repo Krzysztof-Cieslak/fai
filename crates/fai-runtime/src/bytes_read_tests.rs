@@ -3,6 +3,49 @@ use super::*;
 use crate::tests::lock;
 
 #[test]
+fn utf8_byte_reader_keeps_continuations_distinct_from_missing_bytes() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let text = make_str("é\0");
+    let byte = |offset| read_int(fai_string_byte_at_borrowed(text, make_int(offset)));
+    assert_eq!([byte(0), byte(1), byte(2), byte(3)], [0xc3, 0xa9, 0, -1]);
+    fai_drop(text);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn utf8_byte_reader_uses_the_visible_window_of_a_nested_view() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let text = make_str(&format!("x{}y", "é".repeat(80)));
+    let middle = fai_string_substring(make_int(1), make_int(80), text);
+    let tail = fai_string_drop(make_int(16), middle);
+    assert_eq!(read_int(fai_string_byte_at_borrowed(tail, make_int(0))), 0xc3);
+    assert_eq!(read_int(fai_string_byte_at_borrowed(tail, make_int(127))), 0xa9);
+    assert_eq!(read_int(fai_string_byte_at(tail, make_int(128))), -1);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn utf8_byte_reader_releases_full_width_uniform_offsets() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let text = make_str("x");
+    let low = fai_string_byte_at_borrowed(text, make_int(i64::MIN));
+    let high = fai_string_byte_at(text, make_int(i64::MAX));
+    assert_eq!((read_int(low), read_int(high)), (-1, -1));
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn utf8_byte_reader_releases_an_empty_owned_input() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    assert_eq!(read_int(fai_string_byte_at(make_str(""), make_int(0))), -1);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
 fn borrowed_length_retains_its_buffer() {
     let _guard = lock();
     let baseline = (live_count(), live_bytes());

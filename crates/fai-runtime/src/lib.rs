@@ -3873,6 +3873,25 @@ pub extern "C" fn fai_string_length_borrowed(s: Value) -> Value {
     imm_int(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
+/// Read a UTF-8 byte at a zero-based byte offset or -1 outside the String.
+/// Borrow the String, consuming the signed index.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_byte_at_borrowed(s: Value, index: Value) -> Value {
+    let offset = usize::try_from(unbox_int(index)).ok();
+    fai_drop(index);
+    // SAFETY: the caller retains the String and any slice base for the read.
+    let bytes = unsafe { string_bytes(s) };
+    imm_int(offset.and_then(|i| bytes.get(i)).map_or(-1, |&b| i64::from(b)))
+}
+
+/// Read a UTF-8 byte at a signed byte offset, consuming both operands.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_byte_at(s: Value, index: Value) -> Value {
+    let byte = fai_string_byte_at_borrowed(s, index);
+    fai_drop(s);
+    byte
+}
+
 /// Uppercases a `String` (operand consumed).
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_to_upper(s: Value) -> Value {

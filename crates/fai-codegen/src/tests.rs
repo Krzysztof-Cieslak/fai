@@ -359,6 +359,17 @@ fn byte_span_borrows_the_final_class_operand_and_preserves_raw_bounds() {
 }
 
 #[test]
+fn utf8_byte_reader_needs_no_buffer_conversion_or_boxing() {
+    let ir = entry_ir_std(
+        "module M\npublic read : String -> Int -> Int\nlet read text i = Prim.stringByteAt text i\n",
+        "read",
+    );
+    assert!(ir.contains("uload8.i64") && ir.contains("icmp ult"), "{ir}");
+    assert_eq!(call_count(&ir), 0, "even out-of-range indices return a scalar:\n{ir}");
+    assert!(!ir.contains("store "), "no reference count changes:\n{ir}");
+}
+
+#[test]
 fn byte_length_is_a_native_load() {
     let ir = entry_ir(
         "module M\npublic length : Bytes -> Int\nlet length bytes = Bytes.length bytes\n",

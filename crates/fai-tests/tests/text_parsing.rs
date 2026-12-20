@@ -172,7 +172,18 @@ fn an_invalid_authority_still_reports_the_port_error() {
     check(r#"Url.parse "https://host:65536/path?x#f" = Err "invalid URL port""#);
 }
 
-const BOUNDARY_SOURCE: &str = "module Main\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let split = List.map (String.splitOnce \"😀\") [\"é😀x😀\", \"none\"]\n  let number = Int.fromString \"-18446744073709551617\"\n  r.console.writeLine (if split = [Some (\"é\", \"x😀\"), None] && number = Some (0 - 1) then \"ok\" else \"wrong\")\n";
+const BOUNDARY_SOURCE: &str = r#"module Main
+public main : Runtime -> Unit / { Console, Concurrency }
+let main r =
+  let split = List.map (String.splitOnce "😀") ["é😀x😀", "none"]
+  let number = Int.fromString "-18446744073709551617"
+  let view = String.substring 1 65 ("é" ++ String.joinArray "" (Array.repeat 64 "0") ++ "7x")
+  let (parsed, encoded) = Async.parallel2 r.concurrency
+    (fun _ -> List.map Int.fromString [view, "", "-", "42λ"])
+    (fun _ -> Url.encodeComponent (view ++ "é+"))
+  let shared = parsed = [Some 7, None, None, None] && encoded = view ++ "%C3%A9%2B"
+  r.console.writeLine (if shared && split = [Some ("é", "x😀"), None] && number = Some (0 - 1) then "ok" else "wrong")
+"#;
 
 #[test]
 fn worker_boundaries_preserve_text_primitives() {
@@ -200,6 +211,28 @@ fn native_boundaries_preserve_text_primitives() {
     let output = std::process::Command::new(built.artifact.unwrap()).output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(output.stdout, b"ok\n");
+}
+
+#[test]
+fn a_shared_decimal_view_needs_no_temporary_binary_buffer() {
+    use fai_runtime as rt;
+    let _guard = SERIAL.lock().unwrap();
+    let mut db = FaiDatabase::new();
+    fai_types::std_lib::load_std(&mut db);
+    let source = db.add_source("Main.fai".into(), "module Main\npublic decode : String -> Int\nlet decode text = match Int.fromString text with | None -> 0 | Some n -> n\npublic main : Runtime -> Unit\nlet main r = ()\n".into());
+    let mut compiled = fai_driver::jit_compile(&db, db.source_file(source).unwrap()).unwrap();
+    let decode = compiled.function(fai_syntax::Symbol::intern("decode")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    let digits = format!("-{}42", "0".repeat(10000));
+    let base = rt::make_str(&format!("λ{digits}z"));
+    let view = rt::fai_string_substring(rt::make_int(1), rt::make_int(10003), base);
+    rt::reset_allocations();
+    let result = rt::apply(decode, &[rt::fai_dup(view)]);
+    assert_eq!(rt::read_int(result), -42);
+    assert_eq!(rt::allocations(), 0, "the consumer returns an immediate");
+    assert_eq!(rt::read_string(view), digits.as_bytes());
+    rt::fai_drop(view);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
 }
 
 #[test]

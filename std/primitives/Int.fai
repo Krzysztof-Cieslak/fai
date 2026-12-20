@@ -80,34 +80,33 @@ example: floorMod (0 - 1) 7 = 6
 example: floorMod 7 (0 - 3) = 0 - 2
 forall a: floorMod a 1 = 0
 
-// ASCII decimal accumulation keeps wrapping semantics for every input length.
-// Applying the sign per digit also handles minInt without a separate negation.
-parseDigitsFrom : Int -> Int -> Int -> Int -> Bytes -> Option Int
-let parseDigitsFrom i n acc sign bytes =
-  if i >= n then
-    Some acc
+// Accumulation and final negation both wrap, including for minInt.
+parseDigitsFrom : Int -> Int -> Bool -> String -> Option Int
+let parseDigitsFrom i acc negative text =
+  let code = Prim.stringByteAt text i
+  if code < 0 then
+    Some (if negative then 0 - acc else acc)
+  else if code < 48 || code > 57 then
+    None
   else
-    let digit = Bytes.unsafeGet i bytes - 48
-    if digit < 0 || digit > 9 then
-      None
-    else
-      parseDigitsFrom (i + 1) n (acc * 10 + digit * sign) sign bytes
+    parseDigitsFrom (i + 1) (acc * 10 + (code - 48)) negative text
 
 /// Parse a base-10 integer, with an optional leading `-`. `None` if `s` is empty,
 /// is a lone `-`, or contains any non-digit character. Out-of-range values wrap to
 /// the 64-bit pattern, as the arithmetic operators do.
 public fromString : String -> Option Int
 let fromString s =
-  let bytes = Bytes.fromString s
-  let n = Bytes.length bytes
-  if n = 0 then
+  let initial = Prim.stringByteAt s 0
+  let negative = initial = 45
+  let first = if negative then Prim.stringByteAt s 1 else initial
+  if first < 48 || first > 57 then
     None
-  else if Bytes.unsafeGet 0 bytes = 45 then
-    if n = 1 then None else parseDigitsFrom 1 n 0 (0 - 1) bytes
   else
-    parseDigitsFrom 0 n 0 1 bytes
+    parseDigitsFrom (if negative then 2 else 1) (first - 48) negative s
 example: fromString "42" = Some 42
 example: fromString "-7" = Some (0 - 7)
 example: fromString "" = None
 example: fromString "12a" = None
+example: fromString "-18446744073709551617" = Some (0 - 1)
+example: fromString "١" = None
 forall n: fromString (toString n) = Some n

@@ -48,6 +48,33 @@ fn empty_component_is_preserved() {
 }
 
 #[test]
+fn encoding_an_unreserved_view_retains_its_bytes_without_allocation() {
+    let _guard = lock();
+    let mut program = compile();
+    let encode = program.function(Symbol::intern("encode")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    let plain = "A9az-_.~".repeat(20);
+    let input = rt::make_str(&format!("λ{plain}%"));
+    let view = rt::fai_string_substring(rt::make_int(1), rt::make_int(160), input);
+    rt::reset_allocations();
+    let result = rt::apply(encode, &[rt::fai_dup(view)]);
+    assert_eq!(rt::allocations(), 0);
+    assert_eq!(rt::read_string(result), plain.as_bytes());
+    rt::fai_drop(result);
+    rt::fai_drop(view);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
+}
+
+#[test]
+fn encoding_after_a_long_ascii_prefix_uses_uppercase_hex_for_every_utf8_byte() {
+    let _guard = lock();
+    let prefix = "x".repeat(4096);
+    let source = format!("{prefix}é/🦀\0%+z");
+    let encoded = call(&mut compile(), "encode", &source);
+    assert_eq!(encoded, format!("{prefix}%C3%A9%2F%F0%9F%A6%80%00%25%2Bz"));
+}
+
+#[test]
 fn unescaped_component_does_not_allocate_or_consume_other_owners() {
     let _guard = lock();
     let mut program = compile();
@@ -106,6 +133,7 @@ fn lowercase_hex_is_accepted() {
 mod proptests {
     use proptest::prelude::*;
     use proptest::test_runner::TestRunner;
+    use std::fmt::Write;
 
     use super::*;
 
@@ -120,6 +148,15 @@ mod proptests {
             .run(&strings, |text| {
                 let mut program = program.borrow_mut();
                 let encoded = call(&mut program, "encode", &text);
+                let mut expected = String::new();
+                for byte in text.bytes() {
+                    if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                        expected.push(char::from(byte));
+                    } else {
+                        write!(&mut expected, "%{byte:02X}").unwrap();
+                    }
+                }
+                prop_assert_eq!(&encoded, &expected);
                 let decoded = call(&mut program, "decode", &encoded);
                 prop_assert_eq!(decoded, text);
                 Ok(())

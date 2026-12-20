@@ -100,8 +100,8 @@ let dtOf y mo d h mi s =
 // Whether a one-character string is an ASCII digit.
 isDigit : String -> Bool
 let isDigit c =
-  let bytes = Bytes.fromString c
-  Bytes.length bytes = 1 && Bytes.unsafeGet 0 bytes >= 48 && Bytes.unsafeGet 0 bytes <= 57
+  let first = Prim.stringByteAt c 0
+  first >= 48 && first <= 57 && Prim.stringByteAt c 1 < 0
 
 // Whether `c` begins a field code (rather than literal text).
 isFieldChar : String -> Bool
