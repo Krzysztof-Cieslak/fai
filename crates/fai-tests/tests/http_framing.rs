@@ -276,10 +276,10 @@ fn request_body_survives_after_the_next_request_is_parsed() {
         &format!(
             r#"let channel = testChannel env {}
 let t = testTransport env channel
-match parseRequestAfter t Bytes.empty with
-| Ok (Some (first, false, rest)) ->
-  match parseRequestAfter t rest with
-  | Ok (Some (second, false, tail)) -> bodyText first.body = Ok "abc" && Url.path second.url = "/two" && Bytes.isEmpty tail
+match parseRequestAfter t Bytes.empty 0 with
+| Ok (Some (first, false, rest, next)) ->
+  match parseRequestAfter t rest next with
+  | Ok (Some (second, false, tail, 0)) -> bodyText first.body = Ok "abc" && Url.path second.url = "/two" && Bytes.isEmpty tail && next > 0
   | _ -> false
 | _ -> false"#,
             chunks(&[
@@ -291,15 +291,65 @@ match parseRequestAfter t Bytes.empty with
 }
 
 #[test]
+fn cursor_compaction_preserves_a_split_terminator_and_following_request() {
+    check(
+        r#"let input = Bytes.fromString "consumedGET /café HTTP/1.1\r\nX: α\r\n\r"
+let channel = testChannel env [Bytes.fromString "\nGET /next HTTP/1.1\r\n\r\n"]
+let t = testStrictTransport env channel
+match parseRequestAfter t input 8 with
+| Ok (Some (first, false, buf, next)) ->
+  match parseRequestAfter t buf next with
+  | Ok (Some (second, false, tail, 0)) -> Url.path first.url = "/café" && Headers.get "X" first.headers = Some "α" && Url.path second.url = "/next" && Bytes.isEmpty tail
+  | _ -> false
+| _ -> false"#,
+        true,
+    );
+}
+
+#[test]
+fn cursor_header_limit_excludes_the_consumed_prefix() {
+    check(
+        r#"let t = { Transport with close _ = (), recv _ = Err "unexpected read", send _ = Ok () }
+let input = Bytes.fromString (String.padStart 65540 "x" "\r\n\r\n")
+match readHeaderFrom t input 4 4 with
+| Ok (head, rest, 0) -> Bytes.length head = 65536 && Bytes.isEmpty rest && readHeaderFrom t input 3 3 = Err (false, "header block too large")
+| _ -> false"#,
+        false,
+    );
+}
+
+#[test]
+fn cursor_counts_only_the_unread_bytes_of_an_incomplete_head() {
+    check(
+        r#"let t = { Transport with close _ = (), recv _ = Ok Bytes.empty, send _ = Ok () }
+let input = Bytes.fromString (String.padStart 65540 "x" "")
+readHeaderFrom t input 4 4 = Err (false, "connection closed before end of headers") && readHeaderFrom t input 3 3 = Err (false, "header block too large")"#,
+        false,
+    );
+}
+
+#[test]
+fn full_width_content_length_with_a_nonzero_cursor_waits_for_more_data() {
+    check(
+        r#"let t = { Transport with close _ = (), recv _ = Ok Bytes.empty, send _ = Ok () }
+let input = Bytes.fromString "prevPOST / HTTP/1.1\r\nContent-Length: 9223372036854775807\r\n\r\nx"
+match parseRequestAfter t input 4 with
+| Err message -> message = "connection closed before end of body"
+| _ -> false"#,
+        false,
+    );
+}
+
+#[test]
 fn request_chunked_trailer_terminator_can_cross_transport_reads() {
     check(
         &format!(
             r#"let channel = testChannel env {}
 let t = testTransport env channel
-match parseRequestAfter t Bytes.empty with
-| Ok (Some (first, false, rest)) ->
-  match parseRequestAfter t rest with
-  | Ok (Some (second, false, tail)) -> bodyText first.body = Ok "ab" && Url.path second.url = "/two"
+match parseRequestAfter t Bytes.empty 0 with
+| Ok (Some (first, false, rest, next)) ->
+  match parseRequestAfter t rest next with
+  | Ok (Some (second, false, tail, 0)) -> bodyText first.body = Ok "ab" && Url.path second.url = "/two"
   | _ -> false
 | _ -> false"#,
             chunks(&[
@@ -316,7 +366,7 @@ match parseRequestAfter t Bytes.empty with
 #[test]
 fn request_clean_eof_is_not_a_parse_failure() {
     check(
-        "let t = { Transport with close u = (), recv n = Ok Bytes.empty, send b = Ok () }\nmatch parseRequestAfter t Bytes.empty with\n| Ok None -> true\n| _ -> false",
+        "let t = { Transport with close u = (), recv n = Ok Bytes.empty, send b = Ok () }\nmatch parseRequestAfter t Bytes.empty 0 with\n| Ok None -> true\n| _ -> false",
         false,
     );
 }
@@ -324,7 +374,7 @@ fn request_clean_eof_is_not_a_parse_failure() {
 #[test]
 fn request_partial_head_eof_remains_a_parse_failure() {
     check(
-        "let t = { Transport with close u = (), recv n = Ok Bytes.empty, send b = Ok () }\nmatch parseRequestAfter t (Bytes.fromString \"GET /\") with\n| Err message -> message = \"connection closed before end of headers\"\n| _ -> false",
+        "let t = { Transport with close u = (), recv n = Ok Bytes.empty, send b = Ok () }\nmatch parseRequestAfter t (Bytes.fromString \"GET /\") 0 with\n| Err message -> message = \"connection closed before end of headers\"\n| _ -> false",
         false,
     );
 }
@@ -361,10 +411,10 @@ mod proptests {
                 &format!(
                     r#"let channel = testChannel env {}
 let t = testTransport env channel
-match parseRequestAfter t Bytes.empty with
-| Ok (Some (first, false, rest)) ->
-  match parseRequestAfter t rest with
-  | Ok (Some (second, false, tail)) -> bodyText first.body = Ok "ab" && Url.path second.url = "/two" && Bytes.isEmpty tail
+match parseRequestAfter t Bytes.empty 0 with
+| Ok (Some (first, false, rest, next)) ->
+  match parseRequestAfter t rest next with
+  | Ok (Some (second, false, tail, 0)) -> bodyText first.body = Ok "ab" && Url.path second.url = "/two" && Bytes.isEmpty tail
   | _ -> false
 | _ -> false"#,
                     chunks(&[&wire[..split], &wire[split..]])
@@ -522,7 +572,7 @@ fn invalid_utf8_still_precedes_field_errors() {
     check(
         r#"let wire = Bytes.concat (Bytes.fromString "GET / HTTP/1.1\r\nBad\r\nX: ") (Bytes.fromList [255, 13, 10, 13, 10])
 let t = { Transport with close u = (), recv n = Err "unexpected read", send b = Ok () }
-match parseRequestAfter t wire with
+match parseRequestAfter t wire 0 with
 | Err error -> error = "request headers are not valid UTF-8"
 | Ok _ -> false"#,
         false,
@@ -565,7 +615,7 @@ fn protocol_collection_keeps_framing_error_precedence() {
     check(
         r#"let text = "POST / HTTP/1.1\r\nContent-Length: -1\r\ncontent-length: 9223372036854775808\r\nExpect: unsupported\r\n\r\n"
 let t = { Transport with close u = (), recv n = Err "body read", send b = Err "transport touched" }
-match parseRequestAfter t (Bytes.fromString text) with
+match parseRequestAfter t (Bytes.fromString text) 0 with
 | Err error -> error = "invalid Content-Length"
 | Ok _ -> false"#,
         false,

@@ -14,6 +14,8 @@
 - Keep empty and list-backed streams free of suspensions. `Stream.toList`
   can return an existing list in constant time, including buffered HTTP
   request chunks and single-buffer responses. Deferred effects remain lazy.
+- Advance through buffered HTTP request heads and fixed-length bodies by
+  byte offset, avoiding repeated copies of subsequent requests.
 - Reduce atomic reference counting when channels transfer a uniquely owned
   compact message. Pipelined HTTP servers also reuse the connection's read
   transport and track completion once per batch of small responses.

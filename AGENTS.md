@@ -1992,7 +1992,10 @@ construction; disposition names and filenames escape quotes and backslashes.
 
 HTTP/1.1 servers retain connections across sequential and ordered pipelined
 requests. Request bodies are fully decoded into independent chunks before the
-handler runs; surplus bytes belong to the next request. Either peer's
+handler runs; surplus bytes belong to the next request. A private byte offset
+advances over buffered heads and fixed-length bodies. Incomplete heads resume
+their search relative to the compacted prefix, preserving split delimiters and
+the per-head size limit. Either peer's
 `Connection: close` ends reuse, and HTTP/1.0 requests close their connection.
 Small complete pipelined responses use a bounded scoped writer. Handlers remain
 sequential, but a later handler may start before an earlier write completes or

@@ -477,31 +477,42 @@ let headerErrorMessage failure =
 // Transport errors (including cancellation), malformed data, and partial heads
 // cannot request replay.
 readHeaderProgress : Transport 'e -> Bytes -> Result (Bytes * Bytes) (Bool * String) / 'e
-let readHeaderProgress t acc = readHeaderFrom t acc 0
+let readHeaderProgress t acc =
+  match readHeaderFrom t acc 0 0 with
+  | Err error -> Err error
+  | Ok (head, buf, start) -> Ok (head, unread buf start)
+
+// Only the connection loop retains the full buffer. Compact before appending
+// a new read, or when handing surplus to a consumer that needs contiguous bytes.
+unread : Bytes -> Int -> Bytes
+let unread buf start = if start = 0 then buf else Bytes.slice start (Bytes.length buf) buf
 
 // A previously searched prefix can only begin a new terminator in its final
 // three bytes. Keep a byte offset, since appending may move the buffer.
-readHeaderFrom : Transport 'e -> Bytes -> Int -> Result (Bytes * Bytes) (Bool * String) / 'e
-let readHeaderFrom t acc searchStart =
-  match findBoundary acc searchStart (Bytes.length acc) with
+readHeaderFrom : Transport 'e -> Bytes -> Int -> Int -> Result (Bytes * Bytes * Int) (Bool * String) / 'e
+let readHeaderFrom t acc start searchStart =
+  let length = Bytes.length acc
+  match findBoundary acc searchStart length with
   | Some boundary ->
-    if boundary > 65536 then
+    if boundary - start > 65536 then
       Err (false, "header block too large")
+    else if boundary = length then
+      Ok (Bytes.slice start boundary acc, Bytes.empty, 0)
     else
-      Ok (Bytes.slice 0 boundary acc, Bytes.slice boundary (Bytes.length acc) acc)
+      Ok (Bytes.slice start boundary acc, acc, boundary)
   | None ->
-    if Bytes.length acc > 65536 then
+    let previous = length - start
+    if previous > 65536 then
       Err (false, "header block too large")
     else
       match t.recv 4096 with
       | Err e -> Err (false, e)
       | Ok chunk ->
         if Bytes.length chunk = 0 then
-          Err (Bytes.length acc = 0, "connection closed before end of headers")
+          Err (previous = 0, "connection closed before end of headers")
         else
-          let previous = Bytes.length acc
           let resumeAt = if previous > 3 then previous - 3 else 0
-          readHeaderFrom t (Bytes.concat acc chunk) resumeAt
+          readHeaderFrom t (Bytes.concat (unread acc start) chunk) 0 resumeAt
 
 // The index just past the first `\r\n\r\n` in `b`, or `None`.
 findBoundary : Bytes -> Int -> Int -> Option Int
@@ -1890,22 +1901,34 @@ let readRequestChunked t buf phase chunks =
   | Ok (ChunkEnd rest) -> Ok (List.reverse chunks, rest)
   | Ok (ChunkPart data rest next) -> readRequestChunked t rest next (data :: chunks)
 
-readRequestBody : Transport 'e -> Bytes -> BodyFraming -> Result (List Bytes * Bytes) String / 'e
-let readRequestBody t buf framing =
+// Advance within the same input when a complete fixed-size body is buffered.
+// Check the remaining length before adding a possibly full-width Content-Length.
+readRequestBody : Transport 'e -> Bytes -> Int -> BodyFraming -> Result (List Bytes * Bytes * Int) String / 'e
+let readRequestBody t buf start framing =
   match framing with
-  | NoBody -> Ok ([], buf)
-  | SizedBody n -> readRequestSized t buf n []
-  | Chunked -> readRequestChunked t buf ChunkSize []
+  | NoBody -> Ok ([], buf, start)
+  | SizedBody 0 -> Ok ([], buf, start)
+  | SizedBody n ->
+    if n < Bytes.length buf - start then
+      Ok ([Bytes.slice start (start + n) buf], buf, start + n)
+    else
+      match readRequestSized t (unread buf start) n [] with
+      | Err error -> Err error
+      | Ok (chunks, rest) -> Ok (chunks, rest, 0)
+  | Chunked ->
+    match readRequestChunked t (unread buf start) ChunkSize [] with
+    | Err error -> Err error
+    | Ok (chunks, rest) -> Ok (chunks, rest, 0)
   | UntilEof -> Err "request body requires explicit framing"
 
 // None is a clean EOF between requests. A partial head or body remains an error.
 // HTTP/1.0 connections close even if a peer asks for the optional keep-alive.
-parseRequestAfter : Transport 'e -> Bytes -> Result (Option (Request 'r * Bool * Bytes)) String / 'e
-let parseRequestAfter t buffered =
-  match readHeaderProgress t buffered with
+parseRequestAfter : Transport 'e -> Bytes -> Int -> Result (Option (Request 'r * Bool * Bytes * Int)) String / 'e
+let parseRequestAfter t buffered start =
+  match readHeaderFrom t buffered start start with
   | Err (true, _) -> Ok None
   | Err (false, e) -> Err e
-  | Ok (headBytes, leftover) ->
+  | Ok (headBytes, leftover, bodyStart) ->
     match parseRequestHeadMeta headBytes with
     | Err e -> Err e
     | Ok (method, url, headers, version, { connections, expectations, lengths, transfers }) ->
@@ -1915,24 +1938,24 @@ let parseRequestAfter t buffered =
         match honorExpectations t version expectations framing with
         | Err e -> Err e
         | Ok _ ->
-          match readRequestBody t leftover framing with
+          match readRequestBody t leftover bodyStart framing with
           | Err e -> Err e
-          | Ok (chunks, rest) ->
+          | Ok (chunks, rest, next) ->
             let request = {
               body = Stream.fromList chunks,
               headers = headers,
               method = method,
               url = url
             }
-            Ok (Some (request, version <> "HTTP/1.1" || hasConnectionCloseValues connections, rest))
+            Ok (Some (request, version <> "HTTP/1.1" || hasConnectionCloseValues connections, rest, next))
 
 // Read one request without exposing connection bookkeeping.
 parseRequest : Transport 'e -> Result (Request 'r) String / 'e
 let parseRequest t =
-  match parseRequestAfter t Bytes.empty with
+  match parseRequestAfter t Bytes.empty 0 with
   | Err e -> Err e
   | Ok None -> Err "connection closed before end of headers"
-  | Ok (Some (request, _, _)) -> Ok request
+  | Ok (Some (request, _, _, _)) -> Ok request
 
 // --- Server ----------------------------------------------------------------
 // Run the handler over a parsed request, mapping an `Err` to a 500 response.
@@ -2285,14 +2308,14 @@ let sendPlannedWith sender requestedClose c method transport response =
 
 serveRequests : Concurrency -> Transport { Net, Tls } -> Bytes -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let serveRequests c transport buffered handler =
-  serveRequestsWith (bufferedChunkSender transport) c transport buffered handler
+  serveRequestsWith (bufferedChunkSender transport) c transport buffered 0 handler
 
-serveRequestsWith : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Bytes -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
-let serveRequestsWith sender c transport buffered handler =
-  match parseRequestAfter transport buffered with
+serveRequestsWith : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Bytes -> Int -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
+let serveRequestsWith sender c transport buffered start handler =
+  match parseRequestAfter transport buffered start with
   | Err error -> Err error
   | Ok None -> Ok ()
-  | Ok (Some (request, closeConn, rest)) ->
+  | Ok (Some (request, closeConn, rest, next)) ->
     let response =
       match handler request with
       | Ok response -> response
@@ -2300,7 +2323,7 @@ let serveRequestsWith sender c transport buffered handler =
     match sendPlannedWith sender closeConn c request.method transport response with
     | Err error -> Err error
     | Ok true -> Ok ()
-    | Ok false -> serveRequestsWith sender c transport rest handler
+    | Ok false -> serveRequestsWith sender c transport rest next handler
 
 handleManaged : { concurrency : Concurrency, net : Net, tls : Tls | 'r } -> Connection -> Option (Bytes * Bytes) -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Unit / { Concurrency, Net, Tls | 'e }
 let handleManaged env connection tlsConfig handler =
@@ -2454,16 +2477,16 @@ let outputTransport c queue transport = { Transport with
 
 // Keep the flushing transport local to the connection's request loop. The
 // writer uses the original transport and never needs the wrapper's captures.
-serveBatchLoop : ChunkSender -> Concurrency -> OutputQueue -> Transport { Net, Tls } -> Transport { Concurrency, Net, Tls } -> Bytes -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
-let serveBatchLoop sender c queue transport reader buffered handler =
-  match parseRequestAfter reader buffered with
+serveBatchLoop : ChunkSender -> Concurrency -> OutputQueue -> Transport { Net, Tls } -> Transport { Concurrency, Net, Tls } -> Bytes -> Int -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
+let serveBatchLoop sender c queue transport reader buffered start handler =
+  match parseRequestAfter reader buffered start with
   | Err error -> Err error
   | Ok None -> Ok ()
-  | Ok (Some (request, close, rest)) ->
+  | Ok (Some (request, close, rest, next)) ->
     match serveBatchOne sender c queue transport request close handler with
     | Err error -> Err error
     | Ok true -> Ok ()
-    | Ok false -> serveBatchLoop sender c queue transport reader rest handler
+    | Ok false -> serveBatchLoop sender c queue transport reader rest next handler
 
 serveBatchOne : ChunkSender -> Concurrency -> OutputQueue -> Transport { Net, Tls } -> Request 'ein -> Bool -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Bool String / { Concurrency, Net, Tls | 'e }
 let serveBatchOne sender c queue transport request close handler =
@@ -2500,7 +2523,7 @@ let serveBatchOne sender c queue transport request close handler =
       | Ok _ -> sendPlannedWith sender close c request.method transport response
   result
 
-serveBatchScope : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Channel (Request 'ein * Bool * Bytes) -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Nursery -> Result Unit String / { Concurrency, Net, Tls | 'e }
+serveBatchScope : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Channel (Request 'ein * Bool * Bytes * Int) -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Nursery -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let serveBatchScope sender c transport initial handler nursery =
   let queue = { credits = c.channel 16, ready = c.channel 1, state = c.channel 1 }
   let seeded = outputCredits c queue.credits 16
@@ -2509,13 +2532,13 @@ let serveBatchScope sender c transport initial handler nursery =
   let result =
     match c.recv initial with
     | None -> Err "buffered response writer cancelled"
-    | Some (request, close, rest) ->
+    | Some (request, close, rest, next) ->
       match serveBatchOne sender c queue transport request close handler with
       | Err error -> Err error
       | Ok true -> Ok ()
       | Ok false ->
         let reader = outputTransport c queue transport
-        serveBatchLoop sender c queue transport reader rest handler
+        serveBatchLoop sender c queue transport reader rest next handler
   let flushed = outputFlush c queue
   let stopped = c.close queue.ready
   let joined = c.await worker
@@ -2525,15 +2548,15 @@ let serveBatchScope sender c transport initial handler nursery =
 
 serveBatchDetect : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Bytes -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let serveBatchDetect sender c transport buffered handler =
-  match parseRequestAfter transport buffered with
+  match parseRequestAfter transport buffered 0 with
   | Err error -> Err error
   | Ok None -> Ok ()
-  | Ok (Some (request, close, rest)) ->
+  | Ok (Some (request, close, rest, next)) ->
     if not (Bytes.isEmpty rest) && not close then
       // Transfer the first request out of the scope callback's environment.
       // Otherwise its body and headers stay captured for the connection's life.
       let initial = c.channel 1
-      let seeded = c.send initial (request, close, rest)
+      let seeded = c.send initial (request, close, rest, next)
       c.scope (serveBatchScope sender c transport initial handler)
     else
       let response =
