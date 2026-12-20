@@ -290,6 +290,10 @@ pub const KIND_COMPRESSION: u64 = 22;
 /// Immutable ordered String pairs, backed by a list or validated UTF-8 ranges.
 pub const KIND_TEXT_PAIRS: u64 = 23;
 
+/// The two words following a list-backed text table's header are its source
+/// list and this marker. Indexed tables carry a pointer or a positive count.
+pub const TEXT_PAIRS_LIST_MARKER: Value = imm_int(0);
+
 /// Byte offset of the raw `Arc` pointer inside a task, channel, or nursery handle
 /// cell.
 pub const HANDLE_PTR_OFFSET: usize = HEADER_SIZE;
@@ -415,6 +419,7 @@ pub static FAI_REGEX_DESC: Descriptor = descriptor(KIND_REGEX, "Regex");
 #[unsafe(no_mangle)]
 pub static FAI_COMPRESSION_DESC: Descriptor = descriptor(KIND_COMPRESSION, "Compression");
 /// Descriptor for text-pair storage, whose two slots own ordinary Fai children.
+#[unsafe(no_mangle)]
 pub static FAI_TEXT_PAIRS_DESC: Descriptor = descriptor(KIND_TEXT_PAIRS, "TextPairs");
 
 /// Descriptor for boxed (overflowed) `Int` objects (leaf).
@@ -620,7 +625,7 @@ fn from_obj(p: *mut u8) -> Value {
 
 /// Encodes a 63-bit-or-smaller integer as an immediate (`n << 1 | 1`).
 #[inline]
-fn imm_int(n: i64) -> Value {
+const fn imm_int(n: i64) -> Value {
     (n << 1) | 1
 }
 

@@ -254,6 +254,23 @@ impl<M: Module> Translator<'_, M> {
         desc
     }
 
+    /// The ordinary list-backed text table owns a list and a storage marker.
+    /// A permanent list already owns only permanent tuples and strings.
+    pub(super) fn literal_text_pairs(&mut self, source: Value) -> Option<Value> {
+        if !self.static_slots(&[source]) {
+            return None;
+        }
+        let size = rt::HEADER_SIZE + 16;
+        let mut header = vec![0; rt::HEADER_SIZE];
+        header[rt::RC_OFFSET..rt::RC_OFFSET + 8].copy_from_slice(&rt::IMMORTAL_RC.to_le_bytes());
+        header[rt::SIZE_OFFSET..rt::SIZE_OFFSET + 8].copy_from_slice(&(size as u64).to_le_bytes());
+        let marker = self.builder.ins().iconst(types::I64, rt::TEXT_PAIRS_LIST_MARKER);
+        let mut desc = self.literal_slots(header, &[source, marker]);
+        let descriptor = declare_descriptor_in_data(self.module, &mut desc, "FAI_TEXT_PAIRS_DESC");
+        desc.write_data_addr(rt::DESC_OFFSET as u32, descriptor, 0);
+        Some(self.define_literal("pairs", desc))
+    }
+
     /// Retain the ordinary partial-application layout, including its reference
     /// to the closure's uniform entry. The prefix can be extended, passed
     /// between tasks and applied repeatedly without an owning heap cell.
