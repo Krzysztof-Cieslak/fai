@@ -6,6 +6,7 @@ module HttpDemo
 // streaming response. Queued and in-flight replies share the same bound.
 // After flushing a pipeline the same connection can send isolated replies directly.
 // A handler may retain the decoded request body independently of later reads.
+// EOF between requests ends the connection; an incomplete request never reaches the handler.
 // Fragmented header reads retain their search position across receives.
 // The chunk decoder also advances through buffered data and trailers by byte
 // offset. Collect a lazy body to observe any error following its last data chunk.

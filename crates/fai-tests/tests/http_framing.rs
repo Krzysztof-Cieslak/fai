@@ -198,9 +198,9 @@ fn chunked_request_keeps_original_input_and_cursor_behind_trailers() {
 let prefix = "skipPOST /one HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n2;test\r\nbc\r\n0\r\nX: café\r\n\r\n"
 let wire = Bytes.fromString (prefix ++ "GET /two HTTP/1.1\r\n\r\n")
 match parseRequestAfter t wire 4 with
-| Ok (Some (first, false, rest, next)) ->
+| NextRequest first false rest next ->
   match parseRequestAfter t rest next with
-  | Ok (Some (second, false, tail, 0)) -> rest = wire && next = Bytes.length (Bytes.fromString prefix) && bodyText first.body = Ok "abc" && Url.path second.url = "/two" && Bytes.isEmpty tail
+  | NextRequest second false tail 0 -> rest = wire && next = Bytes.length (Bytes.fromString prefix) && bodyText first.body = Ok "abc" && Url.path second.url = "/two" && Bytes.isEmpty tail
   | _ -> false
 | _ -> false"#,
         false,
@@ -417,9 +417,9 @@ fn request_body_survives_after_the_next_request_is_parsed() {
             r#"let channel = testChannel env {}
 let t = testTransport env channel
 match parseRequestAfter t Bytes.empty 0 with
-| Ok (Some (first, false, rest, next)) ->
+| NextRequest first false rest next ->
   match parseRequestAfter t rest next with
-  | Ok (Some (second, false, tail, 0)) -> bodyText first.body = Ok "abc" && Url.path second.url = "/two" && Bytes.isEmpty tail && next > 0
+  | NextRequest second false tail 0 -> bodyText first.body = Ok "abc" && Url.path second.url = "/two" && Bytes.isEmpty tail && next > 0
   | _ -> false
 | _ -> false"#,
             chunks(&[
@@ -437,9 +437,9 @@ fn cursor_compaction_preserves_a_split_terminator_and_following_request() {
 let channel = testChannel env [Bytes.fromString "\nGET /next HTTP/1.1\r\n\r\n"]
 let t = testStrictTransport env channel
 match parseRequestAfter t input 8 with
-| Ok (Some (first, false, buf, next)) ->
+| NextRequest first false buf next ->
   match parseRequestAfter t buf next with
-  | Ok (Some (second, false, tail, 0)) -> Url.path first.url = "/café" && Headers.get "X" first.headers = Some "α" && Url.path second.url = "/next" && Bytes.isEmpty tail
+  | NextRequest second false tail 0 -> Url.path first.url = "/café" && Headers.get "X" first.headers = Some "α" && Url.path second.url = "/next" && Bytes.isEmpty tail
   | _ -> false
 | _ -> false"#,
         true,
@@ -474,7 +474,7 @@ fn full_width_content_length_with_a_nonzero_cursor_waits_for_more_data() {
         r#"let t = { Transport with close _ = (), recv _ = Ok Bytes.empty, send _ = Ok () }
 let input = Bytes.fromString "prevPOST / HTTP/1.1\r\nContent-Length: 9223372036854775807\r\n\r\nx"
 match parseRequestAfter t input 4 with
-| Err message -> message = "connection closed before end of body"
+| ReadFailed message -> message = "connection closed before end of body"
 | _ -> false"#,
         false,
     );
@@ -487,9 +487,9 @@ fn request_chunked_trailer_terminator_can_cross_transport_reads() {
             r#"let channel = testChannel env {}
 let t = testTransport env channel
 match parseRequestAfter t Bytes.empty 0 with
-| Ok (Some (first, false, rest, next)) ->
+| NextRequest first false rest next ->
   match parseRequestAfter t rest next with
-  | Ok (Some (second, false, tail, 0)) -> bodyText first.body = Ok "ab" && Url.path second.url = "/two"
+  | NextRequest second false tail 0 -> bodyText first.body = Ok "ab" && Url.path second.url = "/two"
   | _ -> false
 | _ -> false"#,
             chunks(&[
@@ -506,7 +506,35 @@ match parseRequestAfter t Bytes.empty 0 with
 #[test]
 fn request_clean_eof_is_not_a_parse_failure() {
     check(
-        "let t = { Transport with close u = (), recv n = Ok Bytes.empty, send b = Ok () }\nmatch parseRequestAfter t Bytes.empty 0 with\n| Ok None -> true\n| _ -> false",
+        "let t = { Transport with close u = (), recv n = Ok Bytes.empty, send b = Ok () }\nmatch parseRequestAfter t Bytes.empty 0 with\n| EndOfRequests -> true\n| _ -> false",
+        false,
+    );
+}
+
+#[test]
+fn a_transport_error_between_complete_requests_is_not_clean_eof() {
+    check(
+        r#"let t = { Transport with close _ = (), recv _ = Err "read failure", send _ = Ok () }
+match parseRequestAfter t (Bytes.fromString "GET /a HTTP/1.1\r\n\r\n") 0 with
+| NextRequest first false rest next ->
+  match parseRequestAfter t rest next with
+  | ReadFailed error -> error = "read failure" && Url.path first.url = "/a"
+  | _ -> false
+| _ -> false"#,
+        false,
+    );
+}
+
+#[test]
+fn a_close_decision_and_a_surplus_cursor_can_coexist() {
+    check(
+        r#"let t = { Transport with close _ = (), recv _ = Err "unexpected read", send _ = Ok () }
+let head = Bytes.fromString "GET /last HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+let input = Bytes.concat head (Bytes.fromString "surplus")
+match parseRequestAfter t input 0 with
+| NextRequest request true rest next ->
+  Url.path request.url = "/last" && rest = input && next = Bytes.length head && unread rest next = Bytes.fromString "surplus"
+| _ -> false"#,
         false,
     );
 }
@@ -514,7 +542,7 @@ fn request_clean_eof_is_not_a_parse_failure() {
 #[test]
 fn request_partial_head_eof_remains_a_parse_failure() {
     check(
-        "let t = { Transport with close u = (), recv n = Ok Bytes.empty, send b = Ok () }\nmatch parseRequestAfter t (Bytes.fromString \"GET /\") 0 with\n| Err message -> message = \"connection closed before end of headers\"\n| _ -> false",
+        "let t = { Transport with close u = (), recv n = Ok Bytes.empty, send b = Ok () }\nmatch parseRequestAfter t (Bytes.fromString \"GET /\") 0 with\n| ReadFailed message -> message = \"connection closed before end of headers\"\n| _ -> false",
         false,
     );
 }
@@ -567,9 +595,9 @@ mod proptests {
                     r#"let channel = testChannel env {}
 let t = testTransport env channel
 match parseRequestAfter t Bytes.empty 0 with
-| Ok (Some (first, false, rest, next)) ->
+| NextRequest first false rest next ->
   match parseRequestAfter t rest next with
-  | Ok (Some (second, false, tail, 0)) -> bodyText first.body = Ok "ab" && Url.path second.url = "/two" && Bytes.isEmpty tail
+  | NextRequest second false tail 0 -> bodyText first.body = Ok "ab" && Url.path second.url = "/two" && Bytes.isEmpty tail
   | _ -> false
 | _ -> false"#,
                     chunks(&[&wire[..split], &wire[split..]])
@@ -728,8 +756,8 @@ fn invalid_utf8_still_precedes_field_errors() {
         r#"let wire = Bytes.concat (Bytes.fromString "GET / HTTP/1.1\r\nBad\r\nX: ") (Bytes.fromList [255, 13, 10, 13, 10])
 let t = { Transport with close u = (), recv n = Err "unexpected read", send b = Ok () }
 match parseRequestAfter t wire 0 with
-| Err error -> error = "request headers are not valid UTF-8"
-| Ok _ -> false"#,
+| ReadFailed error -> error = "request headers are not valid UTF-8"
+| _ -> false"#,
         false,
     );
 }
@@ -771,8 +799,8 @@ fn protocol_collection_keeps_framing_error_precedence() {
         r#"let text = "POST / HTTP/1.1\r\nContent-Length: -1\r\ncontent-length: 9223372036854775808\r\nExpect: unsupported\r\n\r\n"
 let t = { Transport with close u = (), recv n = Err "body read", send b = Err "transport touched" }
 match parseRequestAfter t (Bytes.fromString text) 0 with
-| Err error -> error = "invalid Content-Length"
-| Ok _ -> false"#,
+| ReadFailed error -> error = "invalid Content-Length"
+| _ -> false"#,
         false,
     );
 }

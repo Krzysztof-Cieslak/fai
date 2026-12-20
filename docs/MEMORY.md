@@ -5516,6 +5516,11 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     Header and framing-line reads resume delimiter search at the previous suffix,
     retaining three bytes for a header terminator and one for CRLF. Byte offsets
     survive buffer growth, preserving the first terminator and buffered surplus.
+    The server's read result has three alternatives: a complete request, clean
+    EOF between requests, or a failure. The complete alternative contains the
+    parsed request, close policy, immutable receive buffer and unread offset
+    directly. A transport error always retains its message, even when no
+    bytes of the next head have arrived.
     A server carries the unread byte offset alongside the immutable receive
     buffer between requests. Complete heads and buffered fixed-length bodies
     advance this offset without copying the next request. An incomplete head

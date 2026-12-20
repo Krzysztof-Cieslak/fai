@@ -1983,25 +1983,30 @@ let readRequestBody t buf start framing =
   | Chunked -> readRequestChunked t buf start ChunkSize []
   | UntilEof -> Err "request body requires explicit framing"
 
-// None is a clean EOF between requests. A partial head or body remains an error.
-// HTTP/1.0 connections close even if a peer asks for the optional keep-alive.
-parseRequestAfter : Transport 'e -> Bytes -> Int -> Result (Option (Request 'r * Bool * Bytes * Int)) String / 'e
+// A clean EOF is valid only between requests. A successful read carries the
+// request, close decision, receive buffer and next offset in one value.
+type RequestRead 'e =
+  | EndOfRequests
+  | ReadFailed String
+  | NextRequest (Request 'e) Bool Bytes Int
+
+parseRequestAfter : Transport 'e -> Bytes -> Int -> RequestRead 'r / 'e
 let parseRequestAfter t buffered start =
   match readHeaderFrom t buffered start start with
-  | Err (true, _) -> Ok None
-  | Err (false, e) -> Err e
+  | Err (true, _) -> EndOfRequests
+  | Err (false, e) -> ReadFailed e
   | Ok (headBytes, leftover, bodyStart) ->
     match parseRequestHeadMeta headBytes with
-    | Err e -> Err e
+    | Err e -> ReadFailed e
     | Ok (method, url, headers, version, { connections, expectations, lengths, transfers }) ->
       match framingFrom transfers lengths NoBody with
-      | Err e -> Err e
+      | Err e -> ReadFailed e
       | Ok framing ->
         match honorExpectations t version expectations framing with
-        | Err e -> Err e
+        | Err e -> ReadFailed e
         | Ok _ ->
           match readRequestBody t leftover bodyStart framing with
-          | Err e -> Err e
+          | Err e -> ReadFailed e
           | Ok (chunks, rest, next) ->
             let request = {
               body = Stream.fromList chunks,
@@ -2009,15 +2014,18 @@ let parseRequestAfter t buffered start =
               method = method,
               url = url
             }
-            Ok (Some (request, version <> "HTTP/1.1" || hasConnectionCloseValues connections, rest, next))
+            let close =
+              // HTTP/1.0 connections close even with an explicit keep-alive.
+              version <> "HTTP/1.1" || hasConnectionCloseValues connections
+            NextRequest request close rest next
 
 // Read one request without exposing connection bookkeeping.
 parseRequest : Transport 'e -> Result (Request 'r) String / 'e
 let parseRequest t =
   match parseRequestAfter t Bytes.empty 0 with
-  | Err e -> Err e
-  | Ok None -> Err "connection closed before end of headers"
-  | Ok (Some (request, _, _, _)) -> Ok request
+  | ReadFailed e -> Err e
+  | EndOfRequests -> Err "connection closed before end of headers"
+  | NextRequest request _ _ _ -> Ok request
 
 // --- Server ----------------------------------------------------------------
 // Run the handler over a parsed request, mapping an `Err` to a 500 response.
@@ -2407,9 +2415,9 @@ let serveRequests c transport buffered handler =
 serveRequestsWith : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Bytes -> Int -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let serveRequestsWith sender c transport buffered start handler =
   match parseRequestAfter transport buffered start with
-  | Err error -> Err error
-  | Ok None -> Ok ()
-  | Ok (Some (request, closeConn, rest, next)) ->
+  | ReadFailed error -> Err error
+  | EndOfRequests -> Ok ()
+  | NextRequest request closeConn rest next ->
     let response =
       match handler request with
       | Ok response -> response
@@ -2570,16 +2578,16 @@ let serveBatchLoop sender c queue transport reader buffered start pending handle
     if fresh then
       if pending then
         match outputFlush c queue with
-        | Err error -> Err error
+        | Err error -> ReadFailed error
         | Ok _ -> parseRequestAfter transport buffered start
       else
         parseRequestAfter transport buffered start
     else
       parseRequestAfter reader buffered start
   match parsed with
-  | Err error -> Err error
-  | Ok None -> Ok ()
-  | Ok (Some (request, close, rest, next)) ->
+  | ReadFailed error -> Err error
+  | EndOfRequests -> Ok ()
+  | NextRequest request close rest next ->
     let direct = fresh && Bytes.isEmpty rest
     let sent =
       if direct then
@@ -2659,9 +2667,9 @@ let serveBatchScope sender c transport initial handler nursery =
 serveBatchDetect : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Bytes -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let serveBatchDetect sender c transport buffered handler =
   match parseRequestAfter transport buffered 0 with
-  | Err error -> Err error
-  | Ok None -> Ok ()
-  | Ok (Some (request, close, rest, next)) ->
+  | ReadFailed error -> Err error
+  | EndOfRequests -> Ok ()
+  | NextRequest request close rest next ->
     if not (Bytes.isEmpty rest) && not close then
       // Transfer the first request out of the scope callback's environment.
       // Otherwise its body and headers stay captured for the connection's life.

@@ -1104,7 +1104,7 @@ countBuffered : Bytes -> Int -> Int -> Int
 let countBuffered input start count =
   let t = { Transport with close _ = (), recv _ = Err "unexpected read", send _ = Ok () }
   match parseRequestAfter t input start with
-  | Ok (Some (_, false, buf, next)) ->
+  | NextRequest _ false buf next ->
     if Bytes.isEmpty buf then count + 1 else countBuffered buf next (count + 1)
   | _ -> -1
 public countHeads : String -> Int
@@ -1142,7 +1142,7 @@ let testDecodeLoop count total =
   if count = 0 then total else
     let transport = { Transport with close _ = (), recv _ = Err "unexpected read", send _ = Ok () }
     match parseRequestAfter transport (Bytes.fromString "POST /one HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\nX-End: yes\r\n\r\n") 0 with
-    | Ok (Some (request, false, rest, 0)) ->
+    | NextRequest request false rest 0 ->
       match bodyText request.body with
       | Ok text -> testDecodeLoop (count - 1) (total + String.length text)
       | Err _ -> -1
