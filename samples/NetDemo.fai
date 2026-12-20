@@ -5,6 +5,7 @@ module NetDemo
 // Bytes concatenation copies directly into one final, independent buffer.
 // With one scheduler worker, readiness is polled at idle without a reactor-thread handoff.
 // Busy task queues also service readiness between bounded batches of resumes.
+// A busy single worker may run other ready tasks between a send and the next read.
 // TCP networking through the `Net` capability, threaded in from `main`. A program
 // that uses `Net` runs on the scheduler (like `Concurrency`): each operation parks
 // its task on the I/O reactor while it would block, so a server can handle many

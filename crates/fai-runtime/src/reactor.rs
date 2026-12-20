@@ -760,6 +760,9 @@ fn send_loop(sock: &Mutex<TcpStream>, src: &Arc<IoSource>, data: &[u8]) -> Resul
             Err(e) => return Err(e.to_string()),
         }
     }
+    if written > 0 {
+        scheduler::note_tcp_write(src.token);
+    }
     Ok(())
 }
 
@@ -770,11 +773,19 @@ pub extern "C" fn fai_net_send_many(conn: Value, chunks: Value) -> Value {
     let result = {
         let object = net_of(conn);
         match &**object {
-            NetObject::Conn { sock, src } => send_many_chunks(chunks, |batch| {
-                try_io(&src.write, || {
-                    send_vectored(&mut sock.lock().expect("connection lock"), batch)
-                })
-            }),
+            NetObject::Conn { sock, src } => {
+                let mut wrote = false;
+                let result = send_many_chunks(chunks, |batch| {
+                    wrote = true;
+                    try_io(&src.write, || {
+                        send_vectored(&mut sock.lock().expect("connection lock"), batch)
+                    })
+                });
+                if wrote && result.is_ok() {
+                    scheduler::note_tcp_write(src.token);
+                }
+                result
+            }
             NetObject::Listener { .. } | NetObject::Udp { .. } => {
                 Err("send: handle is not a connection".to_owned())
             }
@@ -904,6 +915,11 @@ fn recv_value(
     src: &Arc<IoSource>,
     capacity: usize,
 ) -> Result<Value, String> {
+    // Let a busy worker serve other connections while this peer responds.
+    // No buffer, socket lock or waiter registration spans the handoff.
+    if capacity != 0 {
+        scheduler::before_tcp_read(src.token);
+    }
     if capacity <= 256 {
         recv_stack::<256>(sock, src, capacity)
     } else if capacity <= 4096 {
@@ -1529,6 +1545,36 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_receiver_gives_runnable_work_a_turn() {
+        run_worker_driver_case("busy-receiver");
+    }
+
+    #[test]
+    fn a_vectored_write_also_allows_a_receive_handoff() {
+        run_worker_driver_case("busy-gather");
+    }
+
+    #[test]
+    fn a_receiver_without_a_peer_does_not_park() {
+        run_worker_driver_case("lone-receiver");
+    }
+
+    #[test]
+    fn a_read_on_a_different_connection_does_not_yield() {
+        run_worker_driver_case("different-socket");
+    }
+
+    #[test]
+    fn a_send_hint_does_not_carry_over_to_a_new_task() {
+        run_worker_driver_case("next-turn");
+    }
+
+    #[test]
+    fn cancellation_during_a_read_handoff_is_observed_before_the_probe() {
+        run_worker_driver_case("cancel-handoff");
+    }
+
+    #[test]
     fn worker_driver_child() {
         let Ok(case) = std::env::var("FAI_WORKER_DRIVER_CASE") else { return };
         block_on(Box::new(|| {
@@ -1536,6 +1582,99 @@ mod tests {
             imm(0)
         }));
         match case.as_str() {
+            "busy-receiver" | "busy-gather" => {
+                let gathered = case == "busy-gather";
+                let result = block_on(Box::new(move || {
+                    let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let observed = Arc::clone(&active);
+                    let (mut socket, mut peer) = connected_pair();
+                    let source = register(&mut socket).unwrap();
+                    let conn =
+                        net_handle_value(NetObject::Conn { sock: Mutex::new(socket), src: source });
+                    let sent = if gathered {
+                        let chunks =
+                            crate::cons_list(&[crate::make_bytes(b"Q"), crate::make_bytes(b"2")]);
+                        fai_net_send_many(crate::fai_dup(conn), chunks)
+                    } else {
+                        fai_net_send(crate::fai_dup(conn), crate::make_bytes(b"Q"))
+                    };
+                    assert_eq!(crate::read_int(crate::fai_data_tag(sent)), 0);
+                    crate::fai_drop(sent);
+                    peer.write_all(b"R").unwrap();
+                    let task = scheduler::spawn(Box::new(move || {
+                        observed.store(true, Ordering::Release);
+                        imm(1)
+                    }));
+                    let received = fai_net_recv(conn, crate::make_int(1));
+                    assert!(active.load(Ordering::Acquire));
+                    assert_eq!(crate::read_int(crate::fai_data_tag(received)), 0);
+                    let bytes = crate::fai_data_field(received, 0);
+                    // SAFETY: the returned Bytes owner is held through the read.
+                    assert_eq!(unsafe { crate::bytes_bytes(bytes) }, b"R");
+                    crate::fai_drop(bytes);
+                    crate::fai_drop(received);
+                    scheduler::await_handle(&task)
+                }));
+                assert_eq!(of_imm(result), 1);
+            }
+            "lone-receiver" => {
+                // Outside a task no handoff is possible, even after the
+                // scheduler has started on its own thread.
+                scheduler::before_tcp_read(1);
+                let result = block_on(Box::new(|| {
+                    scheduler::note_tcp_write(1);
+                    scheduler::before_tcp_read(1);
+                    imm(42)
+                }));
+                assert_eq!(of_imm(result), 42);
+            }
+            "different-socket" | "next-turn" => {
+                let other_socket = case == "different-socket";
+                block_on(Box::new(move || {
+                    let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let observed = Arc::clone(&active);
+                    let reader = scheduler::spawn(Box::new(move || {
+                        if other_socket {
+                            scheduler::note_tcp_write(2);
+                        }
+                        scheduler::before_tcp_read(1);
+                        // A mismatched read consumes the old hint as well.
+                        scheduler::before_tcp_read(2);
+                        assert!(!observed.load(Ordering::Acquire));
+                        imm(1)
+                    }));
+                    let next = scheduler::spawn(Box::new(move || {
+                        active.store(true, Ordering::Release);
+                        imm(2)
+                    }));
+                    scheduler::note_tcp_write(1);
+                    scheduler::await_handle(&reader);
+                    scheduler::await_handle(&next)
+                }));
+            }
+            "cancel-handoff" => {
+                let result = block_on(Box::new(|| {
+                    let (mut socket, mut peer) = connected_pair();
+                    let source = register(&mut socket).unwrap();
+                    peer.write_all(b"R").unwrap();
+                    let reader = scheduler::spawn(Box::new(move || {
+                        let socket = Mutex::new(socket);
+                        scheduler::note_tcp_write(source.token);
+                        let read = recv_value(&socket, &source, 1);
+                        deregister(&source, &mut *socket.lock().unwrap());
+                        assert_eq!(read.unwrap_err(), scheduler::CANCELLED_MESSAGE);
+                        imm(42)
+                    }));
+                    let target = Arc::clone(&reader);
+                    let canceller = scheduler::spawn(Box::new(move || {
+                        scheduler::cancel_handle(&target);
+                        imm(1)
+                    }));
+                    scheduler::await_handle(&canceller);
+                    scheduler::await_handle(&reader)
+                }));
+                assert_eq!(of_imm(result), 42);
+            }
             "busy-timer" => {
                 let result = block_on(Box::new(|| {
                     let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));

@@ -11,6 +11,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Let a busy single worker serve other tasks before reading from a TCP
+  connection it just wrote to. Poll readiness more often during these handoffs.
 - Fix crashes in mutually recursive functions whose parameters differ in
   type or number. Preserve a caller's borrowed values across the shared loop.
 - Park a single socket reader or writer without allocating a registration or
