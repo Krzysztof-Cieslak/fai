@@ -315,6 +315,30 @@ fn row_encoding_preserves_order_unicode_empty_fields_and_separators() {
 }
 
 #[test]
+fn rendering_repeated_list_fields_leaves_their_shared_strings_alive() {
+    balanced(|| {
+        let text = make_str("λ\0雪");
+        let pair = data(0, &[fai_dup(text), fai_dup(text)]);
+        let rows = fai_mark_shared(cons_list(&[fai_dup(pair), pair]));
+        let separator = make_str("=");
+        let ending = make_str(";");
+        let empty = make_str("");
+        reset_allocations();
+        let bytes = fai_text_pairs_render_list_borrowed(empty, separator, ending, empty, rows);
+        assert_eq!(allocations(), 1);
+        fai_drop(rows);
+        fai_drop(separator);
+        fai_drop(ending);
+        fai_drop(empty);
+        assert_eq!(read_string(text), "λ\0雪".as_bytes());
+        fai_drop(text);
+        // SAFETY: the result is an owned Bytes value independent of the inputs.
+        assert_eq!(unsafe { bytes_bytes(bytes) }, "λ\0雪=λ\0雪;λ\0雪=λ\0雪;".as_bytes());
+        fai_drop(bytes);
+    });
+}
+
+#[test]
 fn row_encoding_with_no_rows_keeps_only_prefix_and_suffix() {
     balanced(|| {
         let encoded = fai_text_pairs_render_list(
