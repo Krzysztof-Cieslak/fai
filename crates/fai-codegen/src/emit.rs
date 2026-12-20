@@ -2855,7 +2855,22 @@ impl<M: Module> Translator<'_, M> {
                     self.bce_transfer(*local, &value);
                     result
                 } else {
-                    self.use_var(*local)
+                    let v = self.use_var(*local);
+                    // An untyped Result component can become a different data
+                    // type in each arm. Give each read its own SSA identity so
+                    // header offsets and scalar bitmaps learned for one alias
+                    // never describe another. The word and its ownership stay
+                    // unchanged; raw and niche values keep their representation.
+                    if e.ty == Ty::Error
+                        && self.var_ty(*local).is_none()
+                        && !self.is_f64(v)
+                        && !self.is_raw_int(v)
+                        && self.niche_of(v).is_none()
+                    {
+                        self.builder.ins().iadd_imm(v, 0)
+                    } else {
+                        v
+                    }
                 }
             }
             ExprKind::Global(def) => self.global_value(*def, &e.ty),

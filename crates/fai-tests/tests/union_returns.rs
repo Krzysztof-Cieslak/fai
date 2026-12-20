@@ -8,6 +8,9 @@ use fai_syntax::Symbol;
 
 static RUN: Mutex<()> = Mutex::new(());
 
+#[path = "union_returns/layouts.rs"]
+mod layouts;
+
 const PRODUCER: &str = r#"module Producer
 public type Value = | Empty | Number Int | Real Float | Node String Value
 public type Reason = | Missing | Negative Int
@@ -61,11 +64,19 @@ let main rt =
 "#;
 
 fn program(control: AllocationControl) -> (FaiDatabase, fai_db::SourceFile) {
+    sources(control, PRODUCER, CONSUMER)
+}
+
+fn sources(
+    control: AllocationControl,
+    producer: &str,
+    consumer: &str,
+) -> (FaiDatabase, fai_db::SourceFile) {
     let mut db = FaiDatabase::new();
     db.set_allocation_control(control);
     fai_types::std_lib::load_std(&mut db);
-    db.add_source("Producer.fai".into(), PRODUCER.into());
-    let id = db.add_source("Main.fai".into(), CONSUMER.into());
+    db.add_source("Producer.fai".into(), producer.into());
+    let id = db.add_source("Main.fai".into(), consumer.into());
     let file = db.source_file(id).unwrap();
     (db, file)
 }
@@ -108,7 +119,12 @@ fn disabling_scalar_replacement_keeps_both_cells() {
 #[test]
 fn the_worker_preserves_repeated_fields_and_first_class_wrappers() {
     let (db, file) = program(AllocationControl::Enabled);
-    let built = fai_driver::build_run_bundle(&db, file);
+    check_worker(&db, file);
+}
+
+#[track_caller]
+fn check_worker(db: &FaiDatabase, file: fai_db::SourceFile) {
+    let built = fai_driver::build_run_bundle(db, file);
     assert!(built.bundle.is_some(), "{:?}", built.diagnostics);
     let bytes = serde_json::to_vec(&built.bundle.unwrap()).unwrap();
     let bundle = fai_driver::bundle_from_slice(&bytes).unwrap();
@@ -121,9 +137,14 @@ fn the_worker_preserves_repeated_fields_and_first_class_wrappers() {
 #[test]
 fn native_union_payloads_keep_scalar_slots_and_ownership() {
     let (db, file) = program(AllocationControl::Enabled);
+    check_native(&db, file);
+}
+
+#[track_caller]
+fn check_native(db: &FaiDatabase, file: fai_db::SourceFile) {
     let dir = tempfile::tempdir().unwrap();
     let path = camino::Utf8PathBuf::from_path_buf(dir.path().join("unions")).unwrap();
-    let built = fai_driver::build_native(&db, file, &path);
+    let built = fai_driver::build_native(db, file, &path);
     assert!(built.ok, "{:?}", built.diagnostics);
     let output = std::process::Command::new(built.artifact.unwrap())
         .env("FAI_WORKERS", "2")
