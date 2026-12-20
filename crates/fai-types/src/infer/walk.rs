@@ -1169,6 +1169,17 @@ impl<E: Env> Walker<'_, E> {
         ty
     }
 
+    /// An arm sees one monomorphic type for each name, including aliases
+    /// and names projected from different constructor fields on different paths.
+    fn bind_pattern_local(&mut self, pat: PatId, expected: &SolveTy) {
+        let Some(slot) = self.resolved.local_of(pat) else { return };
+        if let Some(LocalBinding::Mono(first)) = self.locals.get(&slot).cloned() {
+            self.unify_at(self.module.pat(pat).span, &first, expected, "an or-pattern binding");
+        } else {
+            self.locals.insert(slot, LocalBinding::Mono(expected.clone()));
+        }
+    }
+
     /// Checks a pattern against the `expected` scrutinee type, unifying the
     /// pattern's structure with it and binding its variables. Records the slot
     /// type of every bound variable so later uses resolve to it.
@@ -1178,11 +1189,7 @@ impl<E: Env> Walker<'_, E> {
         }
         let span = self.module.pat(pat).span;
         match &self.module.pat(pat).kind {
-            PatKind::Var(_) | PatKind::Wildcard => {
-                if let Some(slot) = self.resolved.local_of(pat) {
-                    self.locals.insert(slot, LocalBinding::Mono(expected.clone()));
-                }
-            }
+            PatKind::Var(_) | PatKind::Wildcard => self.bind_pattern_local(pat, expected),
             PatKind::Unit => self.unify_at(span, expected, &SolveTy::Unit, "a `()` pattern"),
             PatKind::Int(_) => self.unify_at(span, expected, &SolveTy::int(), "an integer pattern"),
             PatKind::Float(_) => self.unify_at(
@@ -1235,9 +1242,7 @@ impl<E: Env> Walker<'_, E> {
             PatKind::As { pat: inner, .. } => {
                 // The alias name (keyed by the as-pattern node) has the scrutinee
                 // type; the inner pattern is checked against it too.
-                if let Some(slot) = self.resolved.local_of(pat) {
-                    self.locals.insert(slot, LocalBinding::Mono(expected.clone()));
-                }
+                self.bind_pattern_local(pat, expected);
                 self.check_pattern(*inner, expected);
             }
             PatKind::Constructor { args, .. } => self.check_ctor_pattern(pat, args, expected, span),

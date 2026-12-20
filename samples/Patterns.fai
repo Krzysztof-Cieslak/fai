@@ -11,6 +11,16 @@ example: rank 1 = 0
 example: rank 4 = 1
 example: rank 9 = 2
 
+/// Each alternative supplies the same name. The first matching one wins.
+public firstPresent : Option Int * Option Int -> Int
+let firstPresent pair =
+  match pair with
+  | (Some n, _) | (_, Some n) -> n
+  | _ -> 0
+example: firstPresent (Some 10, Some 32) = 10
+example: firstPresent (None, Some 32) = 32
+example: firstPresent (None, None) = 0
+
 /// An as-pattern binds the whole matched value while also destructuring it.
 public canonical : Int * Int -> Int * Int
 let canonical pair =

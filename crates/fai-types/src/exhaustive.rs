@@ -24,6 +24,11 @@ use crate::{NON_EXHAUSTIVE_MATCH, UNREACHABLE_ARM, body_types, contract_body_typ
 const NIL_TAG: i64 = 0;
 const CONS_TAG: i64 = 1;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PEAK_MATRIX_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A finite-domain constructor key (used for coverage/completeness).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConKey {
@@ -38,12 +43,23 @@ enum ConKey {
 }
 
 /// An internal pattern for the usefulness algorithm.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum IPat {
     Wild,
     Con { key: ConKey, args: Vec<IPat> },
     Lit(LiteralKey),
     Or(Vec<IPat>),
+}
+
+impl IPat {
+    /// Alternatives are flattened only at their own position. The fields of
+    /// a constructor stay intact until specialization reaches their columns.
+    fn alternatives(&self) -> &[Self] {
+        match self {
+            Self::Or(alts) => alts,
+            _ => std::slice::from_ref(self),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,16 +209,12 @@ impl MatchChecker<'_> {
     fn check_match(&mut self, scrutinee: ExprId, arms: &[MatchArm]) {
         let scrutinee_ty = self.types.get(scrutinee).cloned().unwrap_or(Ty::Error);
 
-        // Build the matrix, expanding or-patterns into separate rows.
+        // Keep one row per arm. Expanding every independent choice up front
+        // would require the Cartesian product of the fields' alternatives.
         let mut matrix: Vec<Vec<IPat>> = Vec::new();
         for arm in arms {
-            let rows = expand_or(self.lower_pat(arm.pat));
-            // An arm is redundant when none of its rows is useful against the
-            // matrix built from earlier arms.
-            let useful_here = rows.iter().any(|row| {
-                self.useful(&matrix, std::slice::from_ref(row), std::slice::from_ref(&scrutinee_ty))
-            });
-            if !useful_here {
+            let row = vec![self.lower_pat(arm.pat)];
+            if !self.useful(&matrix, &row, std::slice::from_ref(&scrutinee_ty)) {
                 emit(
                     self.db,
                     Diagnostic::error(
@@ -212,9 +224,7 @@ impl MatchChecker<'_> {
                     ),
                 );
             }
-            for row in rows {
-                matrix.push(vec![row]);
-            }
+            matrix.push(row);
         }
 
         // Exhaustiveness: a wildcard row is useful iff some value escapes.
@@ -316,7 +326,33 @@ impl MatchChecker<'_> {
                 sub.resize(arity, IPat::Wild);
                 IPat::Con { key: ConKey::Tag(i64::from(tag)), args: sub }
             }
-            PatKind::Or(alts) => IPat::Or(alts.iter().map(|&a| self.lower_pat(a)).collect()),
+            PatKind::Or(alts) => {
+                let mut choices = Vec::new();
+                for &alt in alts {
+                    match self.lower_pat(alt) {
+                        IPat::Wild => return IPat::Wild,
+                        IPat::Or(inner) => choices.extend(inner),
+                        other => choices.push(other),
+                    }
+                }
+                // A column like `Left x | Right x` covers the complete type.
+                // Collapsing it avoids revisiting the same suffix per tag.
+                if let Some(ty) = self.types.pat_type(pat)
+                    && let Sig::Finite(ctors) = self.signature_of(ty)
+                    && !ctors.is_empty()
+                    && ctors.iter().all(|ctor| {
+                        choices.iter().any(|choice| {
+                            matches!(choice, IPat::Con { key, args } if *key == ctor.key
+                            && args.len() == ctor.fields.len()
+                            && args.iter().all(|p| matches!(p, IPat::Wild)))
+                        })
+                    })
+                {
+                    IPat::Wild
+                } else {
+                    IPat::Or(choices)
+                }
+            }
             PatKind::Record { fields, open } => {
                 let invalid = || IPat::Lit(LiteralKey::Invalid(pat));
                 let Some(Ty::Record(row)) = self.types.pat_type(pat) else {
@@ -364,19 +400,28 @@ impl MatchChecker<'_> {
 
     /// Whether `q` (a single-row pattern vector) is useful against `matrix`.
     fn useful(&self, matrix: &[Vec<IPat>], q: &[IPat], col_types: &[Ty]) -> bool {
+        #[cfg(test)]
+        PEAK_MATRIX_ROWS.with(|peak| peak.set(peak.get().max(matrix.len())));
         // Base case: no columns. Useful iff the matrix has no rows.
         let Some((head, rest)) = q.split_first() else {
             return matrix.is_empty();
         };
         let rest_types = &col_types[1..];
         match head {
+            IPat::Or(_)
+                if matrix
+                    .iter()
+                    .any(|row| row == q || row.iter().all(|p| matches!(p, IPat::Wild))) =>
+            {
+                false
+            }
             IPat::Or(alts) => alts.iter().any(|alt| {
                 let mut q2 = vec![alt.clone()];
                 q2.extend_from_slice(rest);
                 self.useful(matrix, &q2, col_types)
             }),
             IPat::Con { key, args } => {
-                let spec = self.specialize(matrix, key, args.len());
+                let spec = Self::specialize(matrix, key, args.len());
                 let mut q2 = args.clone();
                 q2.extend_from_slice(rest);
                 let field_types = self.ctor_field_types(&col_types[0], key, args.len());
@@ -385,7 +430,7 @@ impl MatchChecker<'_> {
                 self.useful(&spec, &q2, &types2)
             }
             IPat::Lit(value) => {
-                let spec = self.specialize_lit(matrix, value);
+                let spec = Self::specialize_lit(matrix, value);
                 self.useful(&spec, rest, rest_types)
             }
             IPat::Wild => self.useful_wild(matrix, rest, col_types),
@@ -402,7 +447,7 @@ impl MatchChecker<'_> {
                 let complete = ctors.iter().all(|c| present.contains(&c.key));
                 if complete {
                     ctors.iter().any(|c| {
-                        let spec = self.specialize(matrix, &c.key, c.fields.len());
+                        let spec = Self::specialize(matrix, &c.key, c.fields.len());
                         let mut q2 = vec![IPat::Wild; c.fields.len()];
                         q2.extend_from_slice(rest);
                         let mut types2 = c.fields.clone();
@@ -419,56 +464,43 @@ impl MatchChecker<'_> {
 
     /// Specialization `S(c, matrix)`: keep rows whose first pattern is `c` (with
     /// its arguments) or a wildcard (expanded to `arity` wildcards).
-    fn specialize(&self, matrix: &[Vec<IPat>], key: &ConKey, arity: usize) -> Vec<Vec<IPat>> {
+    fn specialize(matrix: &[Vec<IPat>], key: &ConKey, arity: usize) -> Vec<Vec<IPat>> {
         let mut out = Vec::new();
         for row in matrix {
             // A row shorter than the column being matched can only come from an
             // already-reported ill-typed pattern (e.g. a wrong-arity constructor
             // or tuple). Skip it rather than panic.
             let Some((head, rest)) = row.split_first() else { continue };
-            match head {
-                IPat::Con { key: k, args } if k == key => {
-                    let mut new = args.clone();
-                    new.extend_from_slice(rest);
+            let start = out.len();
+            for alt in head.alternatives() {
+                let mut new = match alt {
+                    IPat::Con { key: k, args } if k == key => args.clone(),
+                    IPat::Wild => vec![IPat::Wild; arity],
+                    _ => continue,
+                };
+                new.extend_from_slice(rest);
+                if !out[start..].contains(&new) {
                     out.push(new);
                 }
-                IPat::Wild => {
-                    let mut new = vec![IPat::Wild; arity];
-                    new.extend_from_slice(rest);
-                    out.push(new);
-                }
-                IPat::Or(alts) => {
-                    for alt in expand_or(IPat::Or(alts.clone())) {
-                        let mut expanded = vec![alt];
-                        expanded.extend_from_slice(rest);
-                        out.extend(self.specialize(&[expanded], key, arity));
-                    }
-                }
-                _ => {}
             }
         }
         out
     }
 
     /// Literal specialization: rows with the same literal, or a wildcard.
-    fn specialize_lit(&self, matrix: &[Vec<IPat>], value: &LiteralKey) -> Vec<Vec<IPat>> {
+    fn specialize_lit(matrix: &[Vec<IPat>], value: &LiteralKey) -> Vec<Vec<IPat>> {
         let mut out = Vec::new();
         for row in matrix {
             // A row shorter than the column being matched can only come from an
             // already-reported ill-typed pattern (e.g. a wrong-arity constructor
             // or tuple). Skip it rather than panic.
             let Some((head, rest)) = row.split_first() else { continue };
-            match head {
-                IPat::Lit(v) if v == value => out.push(rest.to_vec()),
-                IPat::Wild => out.push(rest.to_vec()),
-                IPat::Or(alts) => {
-                    for alt in expand_or(IPat::Or(alts.clone())) {
-                        let mut expanded = vec![alt];
-                        expanded.extend_from_slice(rest);
-                        out.extend(self.specialize_lit(&[expanded], value));
-                    }
-                }
-                _ => {}
+            if head
+                .alternatives()
+                .iter()
+                .any(|alt| matches!(alt, IPat::Wild) || matches!(alt, IPat::Lit(v) if v == value))
+            {
+                out.push(rest.to_vec());
             }
         }
         out
@@ -575,47 +607,12 @@ impl MatchChecker<'_> {
     }
 }
 
-/// Expands an or-pattern (at any depth in the first position) into a list of
-/// or-free rows.
-fn expand_or(pat: IPat) -> Vec<IPat> {
-    match pat {
-        IPat::Or(alts) => alts.into_iter().flat_map(expand_or).collect(),
-        IPat::Con { key, args } => {
-            // Cartesian product over the arguments' expansions.
-            let mut rows: Vec<Vec<IPat>> = vec![Vec::new()];
-            for arg in args {
-                let expansions = expand_or(arg);
-                let mut next = Vec::new();
-                for row in &rows {
-                    for e in &expansions {
-                        let mut r = row.clone();
-                        r.push(e.clone());
-                        next.push(r);
-                    }
-                }
-                rows = next;
-            }
-            rows.into_iter().map(|args| IPat::Con { key: key.clone(), args }).collect()
-        }
-        other => vec![other],
-    }
-}
-
 /// The default matrix `D(matrix)`: rows with a wildcard first pattern, tails kept.
 fn default_matrix(matrix: &[Vec<IPat>]) -> Vec<Vec<IPat>> {
     let mut out = Vec::new();
     for row in matrix {
-        let (head, rest) = row.split_first().expect("non-empty row");
-        match head {
-            IPat::Wild => out.push(rest.to_vec()),
-            IPat::Or(alts) => {
-                for alt in expand_or(IPat::Or(alts.clone())) {
-                    let mut expanded = vec![alt];
-                    expanded.extend_from_slice(rest);
-                    out.extend(default_matrix(&[expanded]));
-                }
-            }
-            _ => {}
+        if let Some((IPat::Wild, rest)) = row.split_first() {
+            out.push(rest.to_vec());
         }
     }
     out

@@ -72,6 +72,22 @@ fn private_body_edit_work_is_independent_of_workspace_size() {
 }
 
 #[test]
+fn moving_shared_pattern_binders_preserves_native_objects() {
+    let mut db = FaiDatabase::new();
+    fai_types::std_lib::load_std(&mut db);
+    let source = "module M\npublic f : List Int -> Int\nlet f xs = match xs with | [0, x] | [x, 0] -> x | _ -> 42\n";
+    let id = db.add_source("M.fai".into(), source.into());
+    let file = db.source_file(id).unwrap();
+    let name = Symbol::intern("f");
+    let before = object_code(&db, file, name, false);
+    db.enable_event_log();
+    file.set_text(&mut db).to(format!("// λ\n{source}"));
+    let after = object_code(&db, file, name, false);
+    assert!(std::sync::Arc::ptr_eq(&before, &after));
+    assert_eq!(count(&db.take_events(), "object_code"), 0);
+}
+
+#[test]
 fn comment_edit_does_not_recheck_other_modules() {
     // A trivia (comment) edit shifts byte offsets, so the edited file's own
     // bodies are re-inferred (body-level cutoff is deferred — future work),

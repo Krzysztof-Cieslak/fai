@@ -601,6 +601,9 @@ match scrutinee with
 
 Arms align under `match`; each starts with `| `. Matches must be **exhaustive**
 (`FAI4001`); arms must be **reachable** (`FAI4002`).
+The first matching alternative supplies the arm's bindings. Each alternative
+must bind the same names exactly once (`FAI2025`), with compatible types
+(`FAI3001`). Use `_` for ignored fields, or separate arms for different names.
 
 Pattern forms:
 
@@ -614,6 +617,11 @@ match n with
 match n with
 | 0 | 1 | 2 -> "small"
 | _ -> "big"
+
+// either side can supply n; prefer the left if both are present
+match pair with
+| (Some n, _) | (_, Some n) -> n
+| _ -> 0
 
 // constructors, binding payloads
 match shape with

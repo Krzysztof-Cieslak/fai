@@ -48,6 +48,71 @@ fn codes(diags: &[fai_diagnostics::Diagnostic]) -> Vec<&str> {
 }
 
 #[test]
+fn reordered_alternatives_share_slots_without_capturing_outer_names() {
+    let text =
+        "module M\nlet f x t = match t with | (0, x, y) | (y, x, 0) -> (x, y) | _ -> (x, 0)\n";
+    let (db, files) = db_with(&[("M.fai", text)]);
+    let file = files[0];
+    assert!(resolve_diags(&db, file).is_empty());
+    let parsed = fai_syntax::parse(&db, file);
+    let resolved = resolve(&db, file);
+    let mut slots: Vec<_> = resolved
+        .pat_locals
+        .iter()
+        .map(|(&pat, &slot)| (parsed.module.pat(pat).span.start(), slot.index()))
+        .collect();
+    slots.sort_unstable();
+    let slots: Vec<_> = slots.into_iter().map(|(_, s)| s).collect();
+    assert_eq!(slots, [0, 1, 2, 3, 3, 2, 4]);
+}
+
+#[track_caller]
+fn inconsistent_alternative(text: &str, expected: &str, message: &str) {
+    let (db, files) = db_with(&[("M.fai", text)]);
+    let errors = resolve_diags(&db, files[0]);
+    assert_eq!(codes(&errors), ["FAI2025"], "{errors:?}");
+    let error = &errors[0];
+    let start = text.find(expected).unwrap() as u32;
+    assert_eq!(
+        (error.primary.start().raw(), error.primary.end().raw()),
+        (start, start + expected.len() as u32)
+    );
+    assert_eq!(error.message, message);
+}
+
+#[test]
+fn a_missing_alternative_binding_has_a_located_error() {
+    inconsistent_alternative(
+        "module M\n(* λ *) let f x = match x with | [n] | [] -> n | _ -> 0\n",
+        "[]",
+        "or-pattern alternatives must bind the same names",
+    );
+}
+
+#[test]
+fn a_nested_alternative_cannot_supply_a_different_name() {
+    inconsistent_alternative(
+        "module M\nlet f x = match x with | [([a] | [b])] -> a | _ -> 0\n",
+        "[b]",
+        "or-pattern alternatives must bind the same names",
+    );
+}
+
+#[test]
+fn two_bindings_in_one_alternative_cannot_share_a_slot() {
+    let text = "module M\nlet f t = match t with | (a, a) | (a, _) -> a\n";
+    let (db, files) = db_with(&[("M.fai", text)]);
+    let errors = resolve_diags(&db, files[0]);
+    assert_eq!(codes(&errors), ["FAI2025"]);
+    let start = text.find("a)").unwrap() as u32;
+    assert_eq!(
+        (errors[0].primary.start().raw(), errors[0].primary.end().raw()),
+        (start, start + 1)
+    );
+    assert_eq!(errors[0].message, "a name is bound more than once in this alternative");
+}
+
+#[test]
 fn pairs_signature_with_binding() {
     let (db, files) = db_with(&[(
         "M.fai",

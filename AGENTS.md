@@ -942,6 +942,10 @@ When a pattern can reject its input at multiple points, the compiler can test
 the pattern with short-circuit Boolean branches and keep one copy of later
 arms. It projects bindings only after success. Singleton list matches therefore
 grow linearly with the number of arms, including literal command names.
+Or-pattern alternatives bind the same names exactly once (`FAI2025`), with
+one type per name (`FAI3001`). The first matching alternative supplies the
+values to a single arm body. Coverage checks keep independent alternatives
+in their own columns until specialization.
 Contracts also require a closed, empty execution-effect row: an honest effectful
 helper or an effect-carrying stream cannot hide its effects from `FAI6004`.
 Holding an unused effectful function does not invoke its latent effect.

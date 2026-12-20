@@ -1104,6 +1104,13 @@ Data layer (ADTs, pattern matching, structural records with rows):
   scrutinee, projection layout, first-match order and tail positions. Alternatives
   without bindings share their success body as well. A sequence of singleton
   literal-list patterns thus needs linear Core space.
+  Or-patterns bind one lexical local per name across every alternative.
+  Different sets or repeated names within an alternative produce `FAI2025`;
+  incompatible types produce `FAI3001`. The first matching alternative
+  supplies its bindings, in lexical slot order, to a shared continuation.
+  One binding flows directly and several use an ordinary typed tuple.
+  Coverage checks specialize choices only at the current column, avoiding
+  the eager Cartesian product of independent choices.
 - **D70 Structural ordering is lenient, like equality (amends D42):** `<`, `<=`,
   `>`, `>=` are admitted on **any non-function type** and lowered to a single
   runtime `fai_compare` (constructor tags order by declaration order, records by

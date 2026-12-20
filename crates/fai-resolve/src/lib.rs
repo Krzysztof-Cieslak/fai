@@ -101,9 +101,19 @@ pub const INVALID_IMPORT: DiagnosticCode = DiagnosticCode::new("FAI2022");
 pub const IMPORT_NAME_CONFLICT: DiagnosticCode = DiagnosticCode::new("FAI2023");
 /// Module import/re-export traversal is cyclic or exceeds its depth bound.
 pub const CYCLIC_IMPORT: DiagnosticCode = DiagnosticCode::new("FAI2024");
+/// An alternative binds a different set of names or binds a name twice.
+pub const INCONSISTENT_ALTERNATIVES: DiagnosticCode = DiagnosticCode::new("FAI2025");
 
 /// Diagnostic codes owned by name resolution/visibility (the `FAI2xxx` range).
 pub const CODES: &[CodeInfo] = &[
+    CodeInfo {
+        code: INCONSISTENT_ALTERNATIVES,
+        title: "inconsistent or-pattern bindings",
+        default_severity: Severity::Error,
+        explanation: "Each alternative of an or-pattern must bind the same names exactly once. \
+                      Use `_` for ignored fields or give the alternatives separate arms. \
+                      For example, `Left x | Right x -> x` binds `x` on both paths.",
+    },
     CodeInfo {
         code: UNKNOWN_DEPENDENCY,
         title: "unknown imported dependency",

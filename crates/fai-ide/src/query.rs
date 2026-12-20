@@ -277,8 +277,7 @@ fn ctor_location(db: &dyn Db, ctor: CtorRef, resolver: &dyn SpanResolver) -> Opt
     Some(Location { span, preview: None })
 }
 
-/// The binding site of a local (the pattern that introduced it). Local slots are
-/// unique within a file's resolution, so the reverse lookup is unambiguous.
+/// Prefer the first binding in source order when alternatives share a local.
 fn local_location(
     db: &dyn Db,
     file: SourceFile,
@@ -286,8 +285,12 @@ fn local_location(
     resolver: &dyn SpanResolver,
 ) -> Option<Location> {
     let resolved = resolve(db, file);
-    let pat = resolved.pat_locals.iter().find_map(|(&p, &l)| (l == local).then_some(p))?;
     let parsed = fai_syntax::parse(db, file);
+    let pat = resolved
+        .pat_locals
+        .iter()
+        .filter_map(|(&p, &l)| (l == local).then_some(p))
+        .min_by_key(|&p| parsed.module.pat(p).span.start())?;
     let span =
         SpanJson::resolve(Span::new(file.source(db), parsed.module.pat(pat).span), resolver)?;
     Some(Location { span, preview: None })

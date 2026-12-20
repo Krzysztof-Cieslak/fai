@@ -655,6 +655,22 @@ fn prepare_rename_rejects_builtins_and_empty_positions() {
 }
 
 #[test]
+fn definition_and_rename_agree_on_alternative_binders() {
+    let mut db = FaiDatabase::new();
+    let text =
+        "module M\ntype T = | A Int | B Int\nlet f p = match p with | A item | B item -> item\n";
+    let id = db.add_source("M.fai".into(), text.into());
+    let file = db.source_file(id).unwrap();
+    let resolver = DbSpanResolver::new(&db);
+    let usage = at(text, "item\n");
+    let definition = definition_at(&db, file, usage, &resolver);
+    assert_eq!(definition.definitions[0].span.byte_start, at(text, "item |"));
+    let edits = rename_at(&db, &[file], file, at(text, "item ->"), "payload", &resolver).unwrap();
+    let positions: Vec<_> = edits.iter().map(|edit| edit.span.byte_start).collect();
+    assert_eq!(positions, [at(text, "item |"), at(text, "item ->"), usage]);
+}
+
+#[test]
 fn rename_local_rewrites_binding_and_uses() {
     let (db, file, text) = position_workspace();
     let offset = at(text, "shade + tag Red");
