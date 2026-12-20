@@ -41,6 +41,8 @@ use fai_runtime as rt;
 use fai_types::{Con, RowEnd, Ty};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+mod literals;
+
 /// Reserved callback evidence; a real native code address cannot be this value.
 const CALLBACK_INT_SUB: i64 = 1;
 
@@ -1068,7 +1070,7 @@ fn build_fn<M: Module>(
             f64_locals: FxHashSet::default(),
             int_locals: FxHashSet::default(),
             raw_int_values: FxHashSet::default(),
-            immortal_values: FxHashSet::default(),
+            immortal_values: FxHashMap::default(),
             bool_predicates: FxHashMap::default(),
             single_use_booleans: crate::boolean::single_uses(&core_fn.body),
             pending_booleans: FxHashMap::default(),
@@ -1079,10 +1081,11 @@ fn build_fn<M: Module>(
             niche_locals: FxHashMap::default(),
             standard_data_locals: FxHashSet::default(),
             niche_values: FxHashMap::default(),
+            literal_none: FxHashSet::default(),
             tag_bit_values: FxHashMap::default(),
             remainder_masks: FxHashMap::default(),
             runtime: FxHashMap::default(),
-            string_counter: 0,
+            literal_counter: 0,
             descriptors: FxHashMap::default(),
             data_layouts: FxHashMap::default(),
             data_offsets: FxHashMap::default(),
@@ -1507,7 +1510,7 @@ fn declare_descriptor_in_data<M: Module>(
 struct Translator<'a, M: Module> {
     /// SSA values emitted as permanent literals or capture-free function cells.
     /// Unknown merges and loop parameters retain ordinary ownership operations.
-    immortal_values: FxHashSet<Value>,
+    immortal_values: FxHashMap<Value, DataId>,
     module: &'a mut M,
     builder: FunctionBuilder<'a>,
     namer: &'a dyn Fn(DefId) -> String,
@@ -1589,6 +1592,9 @@ struct Translator<'a, M: Module> {
     /// standard one by Cranelift type). Boundary sites query [`Self::niche_of`] to
     /// convert to the standard representation before a value crosses a uniform slot.
     niche_values: FxHashMap<Value, NicheKind>,
+    /// Exact SSA results of constructing a niche None. Neither encoding
+    /// owns a payload; both become the same immediate in a uniform slot.
+    literal_none: FxHashSet<Value>,
     /// Numeric tag values derived from one immutable SSA word and its two tags.
     tag_bit_values: FxHashMap<Value, (Value, u32, u32)>,
     /// A raw power-of-two remainder and its immutable dividend/mask.
@@ -1598,7 +1604,7 @@ struct Translator<'a, M: Module> {
     /// capability or a user `foreign` function — caches alongside the fixed `fai_*`
     /// runtime symbols.
     runtime: FxHashMap<String, FuncRef>,
-    string_counter: usize,
+    literal_counter: usize,
     /// Per-shape data descriptors emitted for scalar-bearing cells, deduplicated
     /// by their scalar bitmap (one static per distinct bitmap used in this
     /// function). Each is a `{ kind = Data, scalar_bitmap, name = null }` static.
@@ -2043,6 +2049,9 @@ impl<M: Module> Translator<'_, M> {
     /// (a data field, closure environment, `apply_n` argument, uniform return)
     /// passes through here.
     fn niche_to_std(&mut self, v: Value, k: NicheKind) -> Value {
+        if self.literal_none.contains(&v) {
+            return self.builder.ins().iconst(types::I64, 1);
+        }
         match k {
             NicheKind::A => self.call1("fai_niche_a_to_std", v),
             NicheKind::B => self.call1("fai_niche_b_to_std", v),
@@ -2178,6 +2187,12 @@ impl<M: Module> Translator<'_, M> {
     /// value flowing into a boxed slot (a data field, environment, or argument).
     fn expr_boxed(&mut self, e: &CExpr) -> Value {
         let v = self.expr(e);
+        if self.concurrent
+            && self.is_raw_int(v)
+            && let Some(word) = self.literal_int_slot(v)
+        {
+            return word;
+        }
         if self.is_raw_int(v) && self.bounds.integer_in_range(e, i64::MIN / 2, i64::MAX / 2) {
             let tagged = self.tag_int(v);
             if self.bce_shadow {
@@ -2341,7 +2356,7 @@ impl<M: Module> Translator<'_, M> {
     }
 
     fn call1(&mut self, name: &'static str, a: Value) -> Value {
-        if name == "fai_dup" && self.immortal_values.contains(&a) {
+        if name == "fai_dup" && self.immortal_values.contains_key(&a) {
             return a;
         }
         let f = self.runtime(name, 1, true);
@@ -2350,7 +2365,7 @@ impl<M: Module> Translator<'_, M> {
     }
 
     fn call_drop(&mut self, value: Value) {
-        if self.immortal_values.contains(&value) {
+        if self.immortal_values.contains_key(&value) {
             return;
         }
         let f = self.runtime("fai_drop", 1, false);
@@ -2371,7 +2386,7 @@ impl<M: Module> Translator<'_, M> {
         immortal_check: bool,
         call: fn(&mut Self, Value),
     ) {
-        if self.immortal_values.contains(&value) {
+        if self.immortal_values.contains_key(&value) {
             return;
         }
         if !tag_check && !immortal_check {
@@ -2593,7 +2608,7 @@ impl<M: Module> Translator<'_, M> {
     /// local dup and to dup a value with no backing local — an element read from an
     /// array slot. Leaves the builder in the continuation block.
     fn emit_rc_incr_value(&mut self, cell: Value, tag_check: bool) {
-        if self.immortal_values.contains(&cell) {
+        if self.immortal_values.contains_key(&cell) {
             return;
         }
         self.unique_float_cells.remove(&cell);
@@ -2666,7 +2681,7 @@ impl<M: Module> Translator<'_, M> {
         special: bool,
         dead: impl FnOnce(&mut Self, Value),
     ) {
-        if self.immortal_values.contains(&cell) {
+        if self.immortal_values.contains_key(&cell) {
             return;
         }
         let cont_b = self.builder.create_block();
@@ -3029,11 +3044,13 @@ impl<M: Module> Translator<'_, M> {
             // reference-counted, so a `None` is the bare address (no `dup`).
             if niche == Some(NicheKind::B) {
                 let s = self.runtime_data_addr("FAI_NONE_VALUE");
+                self.literal_none.insert(s);
                 return self.mark_niche(s, NicheKind::B);
             }
             let imm = (i64::from(tag) << 1) | 1;
             let v = self.builder.ins().iconst(types::I64, imm);
             if niche == Some(NicheKind::A) {
+                self.literal_none.insert(v);
                 return self.mark_niche(v, NicheKind::A);
             }
             return v;
@@ -3052,6 +3069,18 @@ impl<M: Module> Translator<'_, M> {
             })
             .collect();
         let count = vals.len();
+        // Scheduled code uses the runtime count protocol, which handles
+        // immortal data and numeric boxes. Serial fixed-shape drops can omit
+        // that guard. A destination-passing loop writes into its new cells.
+        if self.concurrent
+            && self.result_slot.is_none()
+            && reuse.is_none()
+            && scalars == 0
+            && let Some(result) = self.literal_cell(tag, &vals)
+        {
+            self.record_data_layout(result, tag, count, 0);
+            return result;
+        }
         // In concurrent code the allocating worker must be chosen after all
         // arguments have run. Pass the complete header and small uniform
         // payloads directly to the runtime, without an argument array.
@@ -3923,8 +3952,6 @@ impl<M: Module> Translator<'_, M> {
 
     /// Emits an immortal static `String` object and yields its address.
     fn string_literal(&mut self, bytes: &[u8]) -> Value {
-        let name = format!("{}__fn{}__str{}", self.base, self.fn_index, self.string_counter);
-        self.string_counter += 1;
         let total = rt::STRING_BYTES_OFFSET + bytes.len();
         let mut data = vec![0u8; total];
         data[rt::RC_OFFSET..rt::RC_OFFSET + 8].copy_from_slice(&rt::IMMORTAL_RC.to_le_bytes());
@@ -3935,21 +3962,12 @@ impl<M: Module> Translator<'_, M> {
 
         // Retain the ordinary data section and relocatable descriptor layout.
         // Immortal reference counts are never changed by runtime ownership ops.
-        let data_id =
-            self.module.declare_data(&name, Linkage::Local, true, false).expect("declare string");
         let mut desc = DataDescription::new();
         desc.define(data.into_boxed_slice());
-        desc.set_align(8); // a String value is a tagged pointer; keep the low bits clear.
         let descriptor = if bytes.is_ascii() { "FAI_ASCII_STRING_DESC" } else { "FAI_STRING_DESC" };
         let desc_gv = declare_descriptor_in_data(self.module, &mut desc, descriptor);
         desc.write_data_addr(rt::DESC_OFFSET as u32, desc_gv, 0);
-        self.module.define_data(data_id, &desc).expect("define string");
-
-        let ptr = self.ptr();
-        let gv = self.module.declare_data_in_func(data_id, self.builder.func);
-        let value = self.builder.ins().symbol_value(ptr, gv);
-        self.immortal_values.insert(value);
-        value
+        self.define_literal("str", desc)
     }
 
     /// A reference to a definition as a value: the static closure for a function,
@@ -3959,10 +3977,7 @@ impl<M: Module> Translator<'_, M> {
         let name = closure_symbol(self.namer, def);
         let data_id =
             self.module.declare_data(&name, Linkage::Import, false, false).expect("declare global");
-        let ptr = self.ptr();
-        let gv = self.module.declare_data_in_func(data_id, self.builder.func);
-        let closure = self.builder.ins().symbol_value(ptr, gv);
-        self.immortal_values.insert(closure);
+        let closure = self.immortal_address(data_id);
         if (self.arity_of)(def) == 0 {
             // Force the value binding: apply the closure to zero arguments.
             let null = self.builder.ins().iconst(types::I64, 0);
@@ -7904,11 +7919,7 @@ impl<M: Module> Translator<'_, M> {
     /// `dup`/`drop` balance harmlessly (it is never freed).
     fn static_closure(&mut self, func: FnId) -> Value {
         let data = self.lambda_closures[func.index()].expect("non-capturing lambda static closure");
-        let ptr = self.ptr();
-        let gv = self.module.declare_data_in_func(data, self.builder.func);
-        let value = self.builder.ins().symbol_value(ptr, gv);
-        self.immortal_values.insert(value);
-        value
+        self.immortal_address(data)
     }
 
     /// A capturing lambda that provably does not escape its creating activation:
@@ -8805,9 +8816,10 @@ fn is_immediate_ty(ty: &Ty) -> bool {
     matches!(ty, Ty::Unit | Ty::Con(Con::Bool) | Ty::Con(Con::Char))
 }
 
-/// Literal strings, empty byte buffers and function closures can be immortal. Data,
-/// arrays, numeric boxes and handles are allocated normally. Unknown types keep
-/// the state guard; niche payloads are handled separately by the caller.
+/// Types needing an immortality guard before a serial inline decrement.
+/// Scheduled code can additionally emit static data and boxed Int constants:
+/// its runtime calls always handle immortal counts, even without a caller guard.
+/// Niche payloads are handled separately by the caller.
 fn may_be_immortal(ty: &Ty) -> bool {
     matches!(
         ty,

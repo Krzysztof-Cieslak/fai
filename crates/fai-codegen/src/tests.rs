@@ -455,6 +455,39 @@ fn concurrent_constructor_ir(src: &str) -> String {
 }
 
 #[test]
+fn concurrent_closed_constructor_uses_no_allocation_calls() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic type T = | Empty | Row String Int Bool Char Unit\npublic build : Unit -> T\nlet build _ = Row \"λ\" 9223372036854775807 true '€' ()\n",
+    );
+    assert_eq!(call_count(&ir), 0, "the constructor and full-width box are static:\n{ir}");
+}
+
+#[test]
+fn concurrent_signed_literals_include_wrapping_negation() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic build : Unit -> Int * Int * Int * Int\nlet build _ = (-1, -9223372036854775808, 0x7fffffffffffffff, 1)\n",
+    );
+    assert_eq!(call_count(&ir), 0, "constant tuple and wide integer slots:\n{ir}");
+}
+
+#[test]
+fn concurrent_dynamic_field_prevents_a_static_constructor() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic type T = | Row String Int Bool\npublic build : Bool -> T\nlet build flag = Row \"x\" 1 flag\n",
+    );
+    assert_eq!(call_count(&ir), 1, "one constructor per invocation:\n{ir}");
+}
+
+#[test]
+fn concurrent_destination_passing_keeps_writable_spine_cells() {
+    let ir = concurrent_constructor_ir(
+        "module M\npublic build : Int -> List Int\nlet build n = if n <= 0 then [] else 7 :: build (n - 1)\n",
+    );
+    assert!(ir.contains("stack_addr"), "expected a destination-passing loop:\n{ir}");
+    assert!(call_count(&ir) > 0, "the next link is written into fresh storage:\n{ir}");
+}
+
+#[test]
 fn concurrent_one_field_construction_passes_the_payload_in_a_register() {
     let ir = concurrent_constructor_ir(
         "module M\npublic type Box 'a = | Box 'a\npublic build : 'a -> Box 'a\nlet build x = Box x\n",

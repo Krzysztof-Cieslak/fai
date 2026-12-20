@@ -35,6 +35,8 @@
 - Reduce temporary allocations in `Url.parse` by slicing query and fragment
   components directly and building the final URL once. Speed up single-byte
   delimiter searches for URLs and `String.splitOnce`.
+- Share closed literal data in scheduled programs, including nested compact
+  constructors, lists and full-width integer constants stored in data fields.
 - Return eligible pairs and `Result` record fields in registers at direct
   calls, avoiding temporary cells while preserving ownership of unused
   fields and the boxed representation at first-class boundaries. Forwarded
