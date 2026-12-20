@@ -569,6 +569,27 @@ pub(crate) fn check_sound(db: &dyn Db, def: &LoweredDef) -> Result<(), String> {
     crate::check_rc(def, &borrows)
 }
 
+#[test]
+fn verifier_rejects_a_borrowed_initializer_without_a_local_owner() {
+    let (db, file) =
+        db_with("module M\nlet text = Int.toString 42\nlet size = String.length text\n");
+    let name = Symbol::intern("size");
+    let raw = fai_core::core_inlined(&db, file, name);
+    let error = check_sound(&db, &raw).unwrap_err();
+    assert!(error.contains("borrowed argument has no local owner"), "{error}");
+    check_sound(&db, &rc(&db, file, name)).unwrap();
+}
+
+#[test]
+fn verifier_checks_an_earlier_loan_after_a_later_transfer() {
+    let (db, file) = db_with("module M\nlet second x y = y\nlet both x = second x x\n");
+    let name = Symbol::intern("both");
+    let raw = fai_core::core_inlined(&db, file, name);
+    let error = check_sound(&db, &raw).unwrap_err();
+    assert!(error.contains("borrow of released/unbound"), "{error}");
+    check_sound(&db, &rc(&db, file, name)).unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // Closure escape inference.
 // ---------------------------------------------------------------------------
