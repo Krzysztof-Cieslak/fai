@@ -853,6 +853,8 @@ pub enum Prim {
     TextPairsRenderRows,
     /// Append a decimal Int and a literal suffix to a String in one operation.
     StrAppendInt,
+    /// Whether every UTF-8 byte of a String belongs to a four-word byte class.
+    StringBytesAll,
 }
 
 /// Whether values of `ty` are boxed, reference-counted heap values, so lending
@@ -898,6 +900,7 @@ impl Prim {
                 | Prim::StringLength
                 | Prim::StringContains
                 | Prim::StringFind
+                | Prim::StringBytesAll
                 | Prim::ToUpper
                 | Prim::ToLower
                 | Prim::Trim
@@ -933,7 +936,7 @@ impl Prim {
     pub fn borrows_argument(self, index: usize, first_operand_ty: &Ty) -> bool {
         self.borrows_operand(first_operand_ty)
             && match self {
-                Prim::BytesGet | Prim::RegexSlice => index == 0,
+                Prim::BytesGet | Prim::RegexSlice | Prim::StringBytesAll => index == 0,
                 Prim::BytesFind | Prim::BytesFindUtf8 => index < 2,
                 Prim::BytesSpan => index == 0 || index == 3,
                 Prim::TextPairsRenderRows => index < 4 || index == 6,
@@ -954,6 +957,7 @@ impl Prim {
             Prim::StringLength => Some("fai_string_length_borrowed"),
             Prim::StringContains => Some("fai_string_contains_borrowed"),
             Prim::StringFind => Some("fai_string_find_borrowed"),
+            Prim::StringBytesAll => Some("fai_string_bytes_all_borrowed"),
             Prim::ToUpper => Some("fai_to_upper_borrowed"),
             Prim::ToLower => Some("fai_to_lower_borrowed"),
             Prim::Trim => Some("fai_trim_borrowed"),
@@ -1051,6 +1055,7 @@ impl Prim {
             Prim::Trim => "fai_trim",
             Prim::StringContains => "fai_string_contains",
             Prim::StringFind => "fai_string_find",
+            Prim::StringBytesAll => "fai_string_bytes_all",
             Prim::StringSplit => "fai_string_split",
             Prim::StringJoin => "fai_string_join",
             Prim::StringSubstring => "fai_string_substring",
@@ -1121,7 +1126,7 @@ impl Prim {
     pub fn arity(self) -> usize {
         match self {
             Prim::BytesFind | Prim::BytesFindUtf8 | Prim::BytesSpan => 4,
-            Prim::TextPairsRenderList => 5,
+            Prim::TextPairsRenderList | Prim::StringBytesAll => 5,
             Prim::TextPairsRenderRows => 7,
             Prim::IntToString
             | Prim::IntBox
@@ -1210,6 +1215,7 @@ impl Prim {
             "trim" => Prim::Trim,
             "stringContains" => Prim::StringContains,
             "stringFind" => Prim::StringFind,
+            "stringBytesAll" => Prim::StringBytesAll,
             "stringConcat" => Prim::StrConcat,
             "split" => Prim::StringSplit,
             "join" => Prim::StringJoin,

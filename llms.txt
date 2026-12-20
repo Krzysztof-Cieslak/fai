@@ -1194,6 +1194,9 @@ safe, and parsed headers compare and hash like the same constructed field list.
 Field-value scanning uses a bounded native byte-class operation; malformed
 controls still fail before framing or body consumption, with unchanged UTF-8
 and whitespace rules.
+Outgoing names must be nonempty ASCII tokens. Values may include tabs, spaces
+and Unicode text. Request targets must be nonempty and exclude ASCII whitespace,
+other ASCII control bytes and DEL.
 
 HTTP servers can own scoped producers with `Http.produced` and managed listeners:
 the producer receives a lifetime-checked chunk writer after headers are sent.
@@ -2087,7 +2090,9 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
    and use fixed ASCII token predicates without temporary membership lists.
    Request fields use byte-oriented validation and trimming, preserving UTF-8,
    duplicate order, and first-error precedence.
-   Field values use native byte-class spans while names retain their token scan.
+    Field values use native byte-class spans while names retain their token scan.
+    Outgoing validation reads UTF-8 text and substring views directly, including
+    method names, request targets, status reasons and field names and values.
    Long valid spans use bounded vector scans where supported; short inputs stay
    scalar, with identical rejection positions and per-call preparation. Empty
    protocol metadata takes direct default paths only after head validation.

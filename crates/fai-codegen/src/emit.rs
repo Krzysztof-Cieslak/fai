@@ -4110,6 +4110,18 @@ impl<M: Module> Translator<'_, M> {
         if let Some(v) = self.array_prim(op, args, result_ty) {
             return v;
         }
+        if op == Prim::StringBytesAll && op.borrows_operand(&args[0].ty) {
+            // Keep the class in scalar registers. A uniform caller may have
+            // supplied full-width boxes, which as_raw_int consumes once.
+            let mut values = [self.expr_boxed(&args[0]); 5];
+            for (slot, arg) in values[1..].iter_mut().zip(&args[1..]) {
+                let word = self.expr(arg);
+                *slot = self.as_raw_int(word);
+            }
+            let f = self.runtime("fai_string_bytes_all_raw", values.len(), true);
+            let call = self.builder.ins().call(f, &values);
+            return self.builder.inst_results(call)[0];
+        }
         if let Some(v) = self.bytes_prim(op, args) {
             return v;
         }

@@ -5672,6 +5672,12 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     targets keep scalar scanning; byte classes remain arbitrary and no request
     data is cached. Empty protocol-metadata lists are handled directly after
     head validation, retaining framing defaults and all nonempty error ordering.
+    A whole-String byte-class test borrows the inline text or the exact window
+    of a substring and shares that prefix scanner. Four scalar mask arguments
+    avoid a tuple and temporary binary copies. HTTP keeps the byte sets and
+    empty-input policy in Fai. Token text must be nonempty ASCII `tchar`;
+    values accept HTAB, space, visible ASCII and non-ASCII UTF-8 bytes, while
+    request targets exclude HTAB and space and must be nonempty.
   - **Persistent server connections.** HTTP/1.1 servers process requests in wire
     order on one connection task. Fully decoded request chunks do not capture the
     transport; bytes beyond a length-delimited body or chunked trailers are carried

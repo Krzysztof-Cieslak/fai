@@ -10,6 +10,9 @@ static RUN: Mutex<()> = Mutex::new(());
 const SPAN: &str = r#"
 public testSpan : Bytes -> Int -> Int -> (Int * Int * Int * Int) -> Int
 let testSpan bytes start finish words = Prim.bytesSpan bytes start finish words
+
+public testAll : String -> Int -> Int -> Int -> Int -> Bool
+let testAll text a b c d = Prim.stringBytesAll text a b c d
 "#;
 
 const MAIN: &str = r#"module Main
@@ -28,7 +31,13 @@ let main runtime =
     (fun _ -> Bytes.testSpan long (-9223372036854775807 - 1) 9223372036854775807 letters)
     (fun _ -> Callback.call (Bytes.testSpan long 5) 700 letters)
   let longOk = longPrefix = 768 && clipped = 700 && Bytes.length long = 770 && Bytes.unsafeGet 769 long = 255
-  runtime.console.writeLine (if first = 3 && second = 3 && complete = 4 && uniform && longOk && Bytes.toList bytes = [63, 64, 126, 127] && words = (-9223372036854775807 - 1, 9223372036854775807, 0, 0) then "ok" else "bad")
+  let view = String.substring 1 300 ("\n" ++ String.joinArray "" (Array.repeat 300 "é") ++ "\r")
+  let (allowed, rejected) = Async.parallel2 runtime.concurrency
+    (fun _ -> Callback.call (Bytes.testAll view 0 0 (-1)) (-1))
+    (fun _ -> Bytes.testAll view (-1) (-1) 0 (-1))
+  let valid = Uniform.accept { enabled = true, extra = 42 } "?" 0x8000000000000000
+  let textOk = allowed && not rejected && valid && String.length view = 300
+  runtime.console.writeLine (if first = 3 && second = 3 && complete = 4 && uniform && longOk && textOk && Bytes.toList bytes = [63, 64, 126, 127] && words = (-9223372036854775807 - 1, 9223372036854775807, 0, 0) then "ok" else "bad")
 "#;
 
 fn source() -> (FaiDatabase, SourceFile) {
@@ -52,6 +61,11 @@ public scan : { enabled : Bool | 'r } -> Bytes -> Int -> Int -> (Int * Int * Int
 let scan settings bytes start finish words =
   let found = Bytes.testSpan bytes start finish words
   settings.enabled && found = 4 && start = -9223372036854775807 - 1 && finish = 9223372036854775807
+
+public accept : { enabled : Bool | 'r } -> String -> Int -> Bool
+let accept settings text word =
+  let valid = Bytes.testAll text word word word word
+  settings.enabled && valid && word = 0x8000000000000000
 "#
         .into(),
     );
@@ -80,6 +94,9 @@ fn byte_span_borrowing_survives_worker_serialization() {
         .find(|def| def.id.module == "Bytes" && def.id.name == "testSpan")
         .unwrap();
     assert_eq!(span.entry_borrowed, [true, false, false, true]);
+    let all =
+        bundle.defs.iter().find(|d| d.id.module == "Bytes" && d.id.name == "testAll").unwrap();
+    assert_eq!(all.entry_borrowed, [true, false, false, false, false]);
     let bundle = fai_driver::bundle_from_slice(&serde_json::to_vec(&bundle).unwrap()).unwrap();
     let _guard = RUN.lock().unwrap();
     fai_runtime::capture_start();

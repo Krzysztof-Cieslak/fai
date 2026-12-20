@@ -82,6 +82,7 @@ fn prim_name(op: Prim) -> &'static str {
         Prim::Trim => "trim",
         Prim::StringContains => "stringContains",
         Prim::StringFind => "stringFind",
+        Prim::StringBytesAll => "stringBytesAll",
         Prim::StringSplit => "split",
         Prim::StringJoin => "join",
         Prim::StringSubstring => "substring",

@@ -46,6 +46,7 @@ pub const INTRINSICS: &[&str] = &[
     "trim",
     "stringContains",
     "stringFind",
+    "stringBytesAll",
     "stringConcat",
     "split",
     "join",

@@ -2157,6 +2157,9 @@ or end-of-input completes the field. Whole-head UTF-8 validation, optional
 whitespace trimming, duplicate order and first-error precedence are preserved.
 The generic span primitive borrows its buffer and four-word class, consumes its
 scalar bounds, and contains no HTTP-specific rules or cross-request state.
+Whole-string validation borrows UTF-8 bytes directly from text or a slice,
+with four raw mask words. HTTP defines the accepted sets for tokens, values
+and request targets; empty values are allowed, empty tokens and targets fail.
 Incoming heads validate UTF-8 before interpreting the request line or fields.
 After byte parsing, a uniquely owned head transfers into its retained header
 text instead of being copied; shared inputs retain ordinary value semantics.
