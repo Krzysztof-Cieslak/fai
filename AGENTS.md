@@ -672,6 +672,8 @@ Local function shorthand (`let log message = body`) has the same latent effects
 as `let log = fun message -> body`: constructing it is pure, and calling its
 saturating arrow performs the body's effects. A parameterless local value binding
 is evaluated immediately.
+Lowering takes the local function's complete arrow type from its binder. A
+second closure can capture it as a function even if its result is a raw scalar.
 
 Private top-level values retain a separate **forcing effect**: reading one runs
 its initializer each time, and incurs that effect even when the value is a

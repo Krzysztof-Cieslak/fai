@@ -18,6 +18,49 @@ use indoc::indoc;
 /// each test is its own process and the lock is trivially uncontended.)
 static SERIAL: Mutex<()> = Mutex::new(());
 
+const LOCAL_TASK: &str = indoc! {r#"
+    module Prog
+    public main : Runtime -> Unit / { Console, Concurrency }
+    let main rt =
+      let c = rt.concurrency
+      let seed = 40
+      let action _ = seed + 2
+      let answer = c.scope (fun nursery -> c.await (c.spawn nursery action))
+      rt.console.writeLine (Int.toString answer)
+"#};
+
+#[test]
+fn a_local_task_captured_by_a_scope_survives_worker_serialization() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut db = fai_db::FaiDatabase::new();
+    fai_types::std_lib::load_std(&mut db);
+    let id = db.add_source("Prog.fai".into(), LOCAL_TASK.into());
+    let built = fai_driver::build_run_bundle(&db, db.source_file(id).unwrap());
+    let bundle = built.bundle.unwrap_or_else(|| panic!("{:?}", built.diagnostics));
+    let bytes = serde_json::to_vec(&bundle).unwrap();
+    let bundle = fai_driver::bundle_from_slice(&bytes).unwrap();
+    fai_runtime::capture_start();
+    let code = fai_driver::jit_run_bundle(&bundle);
+    assert_eq!((code, fai_runtime::capture_take()), (0, "42\n".to_owned()));
+}
+
+#[test]
+fn a_native_scope_can_spawn_an_integer_returning_local_function() {
+    let mut db = fai_db::FaiDatabase::new();
+    fai_types::std_lib::load_std(&mut db);
+    let id = db.add_source("Prog.fai".into(), LOCAL_TASK.into());
+    let dir = tempfile::tempdir().unwrap();
+    let path = camino::Utf8PathBuf::from_path_buf(dir.path().join("local")).unwrap();
+    let built = fai_driver::build_native(&db, db.source_file(id).unwrap(), &path);
+    assert!(built.ok, "{:?}", built.diagnostics);
+    let output = std::process::Command::new(built.artifact.unwrap())
+        .env("FAI_WORKERS", "2")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"42\n");
+}
+
 /// Compiles and JIT-runs `src` (a self-contained program), returning its captured
 /// stdout and exit code.
 fn run(src: &str) -> (String, i32) {

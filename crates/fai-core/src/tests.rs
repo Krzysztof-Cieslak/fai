@@ -372,6 +372,46 @@ fn lowers_lambda_with_capture() {
 }
 
 #[test]
+fn local_function_closure_has_the_binders_full_arrow_type() {
+    use crate::ExprKind as K;
+    use fai_types::Ty;
+    let (db, file) = db_with(indoc! {r#"
+        module M
+        let make base =
+          let sum x y = base + x + y
+          fun n -> sum n 2
+    "#});
+    let lowered = core(&db, file, Symbol::intern("make"));
+    let K::Let { local, value, body } = &lowered.fns[0].body.kind else { panic!("local binding") };
+    let K::MakeClosure { func, .. } = value.kind else { panic!("local function") };
+    assert_eq!(value.ty, Ty::arrow(Ty::int(), Ty::arrow(Ty::int(), Ty::int())));
+    assert_eq!(lowered.fns[func.index()].body.ty, Ty::int());
+    assert!(matches!(&body.kind, K::MakeClosure { captures, .. } if captures == &[*local]));
+}
+
+#[test]
+fn local_function_closure_keeps_the_effect_on_its_last_arrow() {
+    use crate::ExprKind as K;
+    use fai_types::Ty;
+    let (db, file) = db_with(indoc! {r#"
+        module M
+        make : Console -> (String -> String -> Unit / { Console })
+        let make console =
+          let print a b = console.writeLine (a ++ b)
+          print
+    "#});
+    let lowered = core(&db, file, Symbol::intern("make"));
+    let K::Let { value, body, .. } = &lowered.fns[0].body.kind else { panic!("local binding") };
+    assert_eq!(value.ty, body.ty);
+    let Ty::Arrow(_, tail, first) = &value.ty else { panic!("first argument") };
+    let Ty::Arrow(_, result, second) = tail.as_ref() else { panic!("second argument") };
+    assert!(first.is_pure());
+    assert_eq!(second.labels.len(), 1);
+    assert_eq!(second.labels[0].name, Symbol::intern("Console"));
+    assert_eq!(result.as_ref(), &Ty::Unit);
+}
+
+#[test]
 fn lowers_not_equal_to_not_of_eq() {
     let src = indoc! {r#"
         module M

@@ -19,3 +19,9 @@ let nothing = () // Unit
 let shouted = "go" ++ "!" // "go!"
 
 let isEven = count % 2 = 0 // here `=` is the equality operator
+
+// The returned function captures a local helper along with its environment.
+let offsetBy base =
+  let add n = base + n
+  fun value -> add value
+example: offsetBy 40 2 = 42

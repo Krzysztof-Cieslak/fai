@@ -192,6 +192,8 @@
   use `Http.bodyBytes` or `Http.bodyText` when a combined payload is required.
 
 ### Fixed
+- Fix crashes when a closure captures a local function such as `let add x = x + 1`.
+  The captured function now retains its type and ownership in JIT and native code.
 - Do not forward reuse tokens to mutual-tail-recursion members whose standalone
   entries are replaced by combined-loop wrappers.
 - Keep split-Result tag comparisons and tuple reconstruction in A-normal form,

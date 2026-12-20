@@ -377,7 +377,8 @@ let scaleAll k xs =
 `let log message = body` carries the same latent effects as
 `let log = fun message -> body`: creating the function is pure; calling it
 performs the body's effects. A local value without parameters is evaluated
-immediately.
+immediately. Another function can capture a local function and call it later,
+including after the defining call has returned.
 
 **Local `let` bindings are not recursive.** A local function cannot call itself,
 and locals cannot refer to each other before they are defined. A function that

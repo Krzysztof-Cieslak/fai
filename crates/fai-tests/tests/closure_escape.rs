@@ -90,11 +90,35 @@ fn native_conditional_alias_survives_its_frame() {
 }
 
 #[test]
+fn a_returned_lambda_can_capture_an_integer_returning_local_function() {
+    check("local-int", false);
+}
+
+#[test]
+fn a_native_returned_lambda_can_capture_a_float_returning_local_function() {
+    check("local-float", true);
+}
+
+#[test]
+fn a_local_predicate_keeps_its_captured_owner() {
+    check("local-bool", false);
+}
+
+#[test]
 fn closure_worker() {
     let Ok(case) = std::env::var("FAI_ESCAPE_CASE") else { return };
     let (body, expected) = match case.as_str() {
         "inline" => ("(fun x y -> seed + x + y) 1", "3731"),
         "bound" => ("let f = fun x y -> seed + x + y\nf 1", "3731"),
+        "local-int" => ("let plus x = seed + x\nfun value -> plus value", "3728"),
+        "local-float" => (
+            "let plus x = Int.toFloat seed + x\nfun n -> Float.toInt (plus (Int.toFloat n))",
+            "3728",
+        ),
+        "local-bool" => (
+            "let values = [seed]\nlet smaller n = n < List.sum values\nfun n -> if smaller n then n else 0",
+            "3568",
+        ),
         "boxed" => ("let values = [seed]\n(fun x y -> List.sum values + x + y) 1", "3731"),
         "pap" => ("let partial = add seed 1\npartial", "3731"),
         "nested-pap" => ("let first = addThree seed\nlet second = first 1\nsecond 2", "3737"),
