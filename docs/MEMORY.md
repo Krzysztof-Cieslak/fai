@@ -86,7 +86,9 @@ retired; IDs are not reused).
   headers. A closed compact construction can therefore live in the native
   data section if every evaluated uniform slot is a tagged constant or a
   relocation to other immortal data. Wide Int literals use the ordinary box
-  layout with an immortal count. Each operand still runs in order. Scalar
+  layout with an immortal count. Whole-cell field transfers can skip child
+  acquisitions for this transitive permanent graph; a reset still returns
+  no storage token. Each operand still runs in order. Scalar
   slots, dynamic pointers, reuse tokens and destination-passing loops keep
   ordinary construction. Serial fixed-shape decrements may omit the immortal
   guard and retain their original allocation policy.

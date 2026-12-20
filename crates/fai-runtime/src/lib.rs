@@ -131,7 +131,8 @@ pub const PAP_NARGS_OFFSET: usize = HEADER_SIZE + 8;
 pub const PAP_ARGS_OFFSET: usize = HEADER_SIZE + 16;
 
 /// The state marker for statically emitted, immortal objects such as strings and
-/// top-level closures. Their reference-count operations are no-ops.
+/// top-level closures. Their reference-count operations are no-ops. Every
+/// uniform slot of an immortal data cell is immediate or itself immortal.
 pub const IMMORTAL_RC: u64 = 1 << 38;
 
 /// The marker bit in an object's reference-count word meaning the object is
@@ -2948,7 +2949,7 @@ unsafe fn consume_fields<const RESET: bool>(value: Value) -> Value {
                 return value;
             }
             free_storage(p, COMPACT_FIELDS_OFFSET + fields * 8);
-        } else {
+        } else if header & IMMORTAL_RC == 0 {
             // Acquire the children before relinquishing our parent reference:
             // another task can release its own alias during the operation.
             fai_dup(read_i64(p, COMPACT_FIELDS_OFFSET));
@@ -2960,6 +2961,9 @@ unsafe fn consume_fields<const RESET: bool>(value: Value) -> Value {
             }
             fai_drop(value);
         }
+        // An immortal data cell owns only immediates and other permanent
+        // values. Its fields already need no acquisition and its storage
+        // cannot be reused.
         NO_REUSE
     }
 }

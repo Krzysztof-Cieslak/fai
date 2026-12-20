@@ -687,6 +687,8 @@ retain their forcing boundary. A separate eligibility query preserves early
 cutoff for values that cannot be expanded.
 Scheduled code can place compact uniform data with only constant immediate or
 immortal fields in static storage, including full-width integer literal boxes.
+Whole-cell field transfers skip count changes on such graphs and return no
+reusable storage, so rebuilding a list leaves its permanent input untouched.
 Field evaluation stays strict. Reuse tokens, writable recursive links and dynamic
 fields retain ordinary construction. Serial code retains its existing inline
 count assumptions.
