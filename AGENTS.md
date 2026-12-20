@@ -2182,9 +2182,10 @@ children through ordinary reference counting; retained headers survive later
 requests and task transfer. `TextPairs` is an internal reserved standard module.
 Contract generation builds its logical String pairs through the storage factory,
 so `forall` over Headers and user generator overrides remain supported.
-Incoming field names retain their bytewise token checks. Field values use a
-bounded native byte-class span, stopping at the first forbidden byte; only CRLF
-or end-of-input completes the field. Whole-head UTF-8 validation, optional
+Incoming field names and values use bounded byte-class spans. A name must
+be a nonempty token followed by a colon; a malformed name is checked for a
+missing colon within its own line. Only CRLF or end-of-input completes the
+value. Whole-head UTF-8 validation, optional
 whitespace trimming, duplicate order and first-error precedence are preserved.
 The generic span primitive borrows its buffer and four-word class, consumes its
 scalar bounds, and contains no HTTP-specific rules or cross-request state.
@@ -2201,6 +2202,9 @@ short prefixes and unsupported targets retain scalar scans. The first rejected
 byte and exclusive end remain exact. HTTP metadata helpers directly handle
 empty field lists after head validation, avoiding empty transformations while
 preserving nonempty field order, errors and framing defaults.
+Without Connection, Expect or framing fields a validated request has an empty
+body and leaves the surplus cursor intact. Framing numbers use checked text
+reads. Plain hexadecimal sizes use a bounded byte scan before extension parsing.
 
 **HTTP framing invariant:** lengths are bounded nonnegative decimal values, and
 repeated/comma-joined lengths must agree. Transfer codings are parsed as tokens;
