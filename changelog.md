@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Reduce the cost of encoding ordered text pairs by specializing iterator
+  reads for their backing storage, including list-backed HTTP headers.
 - Prepare byte-class masks inside the selected SSSE3 or NEON scanner,
   reducing setup work for long binary and text scans.
 - Reuse a task's channel registration across blocking sends and receives.

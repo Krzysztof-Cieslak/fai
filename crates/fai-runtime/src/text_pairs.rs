@@ -127,6 +127,9 @@ fn pairs(owner: &Value) -> Pairs<'_> {
 impl<'a> Iterator for Pairs<'a> {
     type Item = (Text<'a>, Text<'a>);
 
+    // List encoders know the storage variant and need only the byte slices.
+    // Expose that distinction to both the sizing pass and the copying pass.
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::List(cursor, _) => {
