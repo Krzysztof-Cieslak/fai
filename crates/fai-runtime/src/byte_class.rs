@@ -131,12 +131,12 @@ fn vector_prefix(bytes: &[u8], masks: impl FnOnce() -> Masks) -> usize {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     if std::arch::is_x86_feature_detected!("ssse3") {
         // SAFETY: runtime detection establishes SSSE3; the callee bounds every load.
-        return unsafe { x86_prefix(bytes, masks()) };
+        return unsafe { x86_prefix(bytes, masks) };
     }
     #[cfg(all(target_arch = "aarch64", not(miri)))]
     if std::arch::is_aarch64_feature_detected!("neon") {
         // SAFETY: runtime detection establishes NEON; the callee bounds every load.
-        return unsafe { arm_prefix(bytes, masks()) };
+        return unsafe { arm_prefix(bytes, masks) };
     }
     #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
     let _ = (bytes, masks);
@@ -160,7 +160,8 @@ fn tables(words: [u64; 4]) -> Masks {
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "ssse3")]
-unsafe fn x86_prefix(bytes: &[u8], (lower, upper): Masks) -> usize {
+unsafe fn x86_prefix(bytes: &[u8], masks: impl FnOnce() -> Masks) -> usize {
+    let (lower, upper) = masks();
     use std::arch::x86_64::*;
 
     // SAFETY: both arrays have exactly 16 initialized bytes; unaligned loads are
@@ -193,7 +194,8 @@ unsafe fn x86_prefix(bytes: &[u8], (lower, upper): Masks) -> usize {
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[target_feature(enable = "neon")]
-unsafe fn arm_prefix(bytes: &[u8], (lower, upper): Masks) -> usize {
+unsafe fn arm_prefix(bytes: &[u8], masks: impl FnOnce() -> Masks) -> usize {
+    let (lower, upper) = masks();
     use std::arch::aarch64::*;
 
     // SAFETY: the tables contain 16 initialized bytes, and each input load is
