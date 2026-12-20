@@ -3343,6 +3343,13 @@ Editor integration:
     group shares padded uniform slots, so it **erases `Int`** (as it already erased
     `Float`) to keep ints tagged; its integer arithmetic takes the tagged guarded
     path with the runtime fallback retained — the surviving use of that path.
+    Each branch moves its used parameters from the shared slots into fresh
+    locals. Only these locals carry the member's type and shape evidence.
+    Reference counts on the incoming slots always handle uniform words,
+    including immediate padding supplied to a narrower member.
+    A member's wrapper honors its inferred borrowing signature and acquires
+    an owner for each borrowed value it forwards to the combined loop. Its
+    native scalar parameters carry no counts, even with erased local types.
   - **Boundary-box release at borrowed scalar arguments (a fix spanning D113).** A
     scalar (raw `Int` or unboxed `Float`) boxed at a direct-call boundary for a
     **borrowed** parameter is a caller-owned temporary the callee inspects but does

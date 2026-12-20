@@ -487,6 +487,10 @@ times, so dropping the tail never performs look-ahead effects or traps.
 Ordinary self-tail calls become loop back-edges even when the function also has
 non-tail recursive calls. Those calls retain the normal stack and evaluation
 order; constructor-modulo recursion keeps its stricter reordering checks.
+Mutually tail-recursive functions share uniform loop slots. Each selected
+member binds its parameters to fresh locals, keeping its layout and ownership
+assumptions separate from other members and unused padding. Entry wrappers
+respect the caller's loans and pass owned values into the loop.
 Any remaining evidence-fused row-polymorphic self-call keeps the uniform slot
 ABI, including raw Float bits and the callee's argument-borrowing convention.
 An owned self-call result immediately combined with an evaluated `Int` by `+`
