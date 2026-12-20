@@ -1097,7 +1097,6 @@ fn build_fn<M: Module>(
             borrowed_projections: FxHashSet::default(),
             invariant_callback: None,
             spread_loop: None,
-            frame_dependent: false,
             unique_array_versioned: false,
             unique_array_locals: FxHashSet::default(),
             unique_string_versioned: false,
@@ -1631,8 +1630,6 @@ struct Translator<'a, M: Module> {
     invariant_callback: Option<(LocalId, usize, Value)>,
     /// A spread-result entry's local self-tail-call back-edge.
     spread_loop: Option<Block>,
-    /// A stack closure or PAP can keep references into the current activation.
-    frame_dependent: bool,
     /// Prevents recursively cloning a versioned numeric-array loop.
     unique_array_versioned: bool,
     /// Array aliases proven to preserve the entry guard's unique ownership.
@@ -7606,7 +7603,11 @@ impl<M: Module> Translator<'_, M> {
         let mut values = vec![null];
         let mut lent = Vec::new();
         self.marshal_args(&abi, &borrowed, args, &mut values, &mut lent);
-        if self.frame_dependent || !lent.is_empty() {
+        // Escape analysis excludes frame-local closures and partials from
+        // self-call arguments. A stack temporary used elsewhere in this
+        // function cannot keep this particular call from looping. Borrowed
+        // conversions created here still require a release after the call.
+        if !lent.is_empty() {
             let result = self.direct_call_n(self.lowered.def, args.len(), &abi, &values, n);
             for value in lent {
                 self.call_drop(value);
@@ -7978,7 +7979,6 @@ impl<M: Module> Translator<'_, M> {
     /// (the frame reclaims the slot on return). Escape analysis guarantees no
     /// reference outlives the frame, so the stack pointer never dangles.
     fn stack_closure(&mut self, func: FnId, captures: &[LocalId]) -> Value {
-        self.frame_dependent = true;
         let arity = self.lowered.fns[func.index()].params.len() as i64;
         let n = captures.len();
         let size = rt::CLOSURE_ENV_OFFSET + n * 8;
@@ -8073,7 +8073,6 @@ impl<M: Module> Translator<'_, M> {
     /// children without freeing the cell when it dies. The target is the callee's
     /// immortal static closure, the stored arguments are owned (uniform `i64`).
     fn stack_pap(&mut self, def: DefId, args: &[CExpr]) -> Value {
-        self.frame_dependent = true;
         let n = args.len();
         let size = rt::PAP_ARGS_OFFSET + n * 8;
         let ptr = self.ptr();

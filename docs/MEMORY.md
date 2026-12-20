@@ -4704,8 +4704,14 @@ Editor integration:
   - **Loop-carried components.** A register entry that returns a spread aggregate
     can loop an exactly returned self-call by simultaneously rebinding the scalar
     parameters and aggregate component locals. The public/direct/first-class ABI
-    is unchanged. Post-call work, caller-owned conversion temporaries and
-    stack-backed captures retain ordinary calls; non-tail recursion does too.
+    is unchanged. Post-call work and caller-owned conversion temporaries retain
+    ordinary calls; non-tail recursion does too. Closure allocation treats
+    self-call arguments as escaping the current iteration. A locally created
+    closure or partial application passed that way must survive reuse of the
+    same stack slot. The interprocedural escape profile remains unchanged:
+    a caller's frame outlives the whole loop. A frame-local callback used in
+    a terminating branch or consumed before a back-edge therefore cannot
+    disable loop lowering for the rest of the function.
     These loops preserve argument/effect order and avoid both recursive frames
     and aggregate cells. Broader boxed-result and nested-aggregate loop shapes
     remain deferred. Structural `=`/`compare`/`hash` on an FFA **reassembles**
