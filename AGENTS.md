@@ -883,10 +883,10 @@ buffer allocation as well as in-place reuse.
 Compact data headers reduce a two-field cell from 48 to 24 bytes. Non-data buffer
 and handle layouts remain descriptor-based, and compact/extended data values
 interoperate through the same structural and ownership operations.
-Iterative destruction classifies compact data using its header and stops
-at the second boxed child. Branching cells retain reverse field release order.
-Compact cells with at most one boxed child release as a direct iterative
-chain. Shared children stop the chain without changing their contents.
+Iterative destruction processes compact fields in reverse order. Surviving
+children need no worklist entries. When a child dies, only earlier unprocessed
+siblings need to be queued; the dead child is visited directly. Compact chains
+remain iterative and shared children keep their contents.
 Inline strings, Bytes, boxed numbers, arrays and closures without boxed
 children bypass the destruction worklist. String views still release their
 base; cached TCP buffers and native handles keep their own cleanup paths.

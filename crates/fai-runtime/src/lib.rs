@@ -1504,96 +1504,116 @@ pub extern "C" fn fai_drop(v: Value) {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn fai_drop_dead(v: Value) {
-    // SAFETY: the caller owns a dead allocation. Only a cell left pending by
-    // the linear walk is handed to the general worklist.
+    // SAFETY: each iteration owns a dead cell. Process the fields in the
+    // worklist's reverse order. A child that survives needs no bookkeeping;
+    // once one dies, finish it before decrementing any earlier sibling.
     unsafe {
-        let Some(p) = release_linear(as_obj(v)) else { return };
-        release_branching(p);
+        let mut p = as_obj(v);
+        loop {
+            let header = header_word(p);
+            if header & COMPACT_DATA == 0 {
+                if !release_leaf(p) {
+                    release_branching(p, None);
+                }
+                return;
+            }
+            let count = ((header >> COMPACT_FIELDS_SHIFT) & 15) as usize;
+            let scalars = (header >> COMPACT_SCALARS_SHIFT) & 255;
+            if count == 2 && scalars == 0 {
+                // A list of immediate heads can recycle its entire spine
+                // without a worklist. With two boxed fields, visit the tail first.
+                let head = read_i64(p, COMPACT_FIELDS_OFFSET);
+                let tail = read_i64(p, COMPACT_FIELDS_OFFSET + 8);
+                let child = if is_boxed(head) {
+                    if is_boxed(tail) && rc_dec_is_dead(as_obj(tail)) {
+                        return release_branching(p, Some((1, as_obj(tail))));
+                    }
+                    head
+                } else {
+                    tail
+                };
+                let size = COMPACT_FIELDS_OFFSET + 16;
+                pool_push(size / SIZE_STEP, p);
+                note_free(size);
+                if !is_boxed(child) || !rc_dec_is_dead(as_obj(child)) {
+                    return;
+                }
+                p = as_obj(child);
+                continue;
+            }
+            let mut dead = None;
+            for i in (0..count).rev() {
+                if scalars & (1 << i) != 0 {
+                    continue;
+                }
+                let child = read_i64(p, COMPACT_FIELDS_OFFSET + i * 8);
+                if !is_boxed(child) {
+                    continue;
+                }
+                if let Some(first) = dead {
+                    // Only the prefix through i still owns references. The
+                    // consumed suffix may already contain dangling pointers.
+                    return release_branching(p, Some((i + 1, first)));
+                }
+                if rc_dec_is_dead(as_obj(child)) {
+                    dead = Some(as_obj(child));
+                }
+            }
+            let size = COMPACT_FIELDS_OFFSET + count * 8;
+            pool_push(size / SIZE_STEP, p);
+            note_free(size);
+            let Some(child) = dead else { return };
+            p = child;
+        }
     }
 }
 
-/// Keeps worklist storage out of the small linear-release frame.
+/// Keep worklist storage off the paths where every child survives or only
+/// the last child needs further destruction.
 ///
 /// # Safety
-/// `p` is the pending dead cell returned by `release_linear`.
+/// `p` is either a dead non-leaf with a descriptor, or a dead compact parent
+/// with `remaining` unconsumed fields and one already-decremented dead child.
 #[inline(never)]
-unsafe fn release_branching(p: *mut u8) {
-    // SAFETY: children are collected before the dead parent is recycled.
+unsafe fn release_branching(p: *mut u8, pending: Option<(usize, *mut u8)>) {
+    // SAFETY: the prefix is collected before recycling the parent. Process
+    // the dead child first, without a second decrement.
     unsafe {
         let mut work = DropWork::new();
-        if !release_compact(p, &mut work) {
+        if let Some((remaining, child)) = pending {
+            if let Some(last) = release_compact(p, header_word(p), remaining, &mut work) {
+                work.push(last);
+            }
+            release_queued(child, &mut work);
+        } else {
             release_other(p, &mut work);
         }
         drain(&mut work);
     }
 }
 
-enum Children {
-    Empty,
-    One(Value),
-    Branch,
-}
-
-/// Inspect a compact cell up to its second boxed child. No references change
-/// during classification, so a branch can use the ordinary LIFO traversal.
+/// Follow the last child directly and leave earlier siblings on the worklist.
+/// Keep this walk inside the drain loop for arrays of many small values.
 ///
 /// # Safety
-/// `p` owns the initialized slots described by the compact `header`.
-#[inline]
-unsafe fn compact_children(p: *mut u8, header: u64) -> Children {
-    let count = ((header >> COMPACT_FIELDS_SHIFT) & 15) as usize;
-    let scalars = (header >> COMPACT_SCALARS_SHIFT) & 255;
-    if count == 2 && scalars == 0 {
-        // SAFETY: both slots of this compact pair are initialized uniform words.
-        let (a, b) =
-            unsafe { (read_i64(p, COMPACT_FIELDS_OFFSET), read_i64(p, COMPACT_FIELDS_OFFSET + 8)) };
-        return match (is_boxed(a), is_boxed(b)) {
-            (false, false) => Children::Empty,
-            (true, false) => Children::One(a),
-            (false, true) => Children::One(b),
-            (true, true) => Children::Branch,
-        };
-    }
-    let mut child = None;
-    for index in 0..count {
-        if scalars & (1 << index) == 0 {
-            // SAFETY: this is a uniform slot within the compact field count.
-            let value = unsafe { read_i64(p, COMPACT_FIELDS_OFFSET + index * 8) };
-            if is_boxed(value) && child.replace(value).is_some() {
-                return Children::Branch;
-            }
-        }
-    }
-    child.map_or(Children::Empty, Children::One)
-}
-
-/// Frees a compact chain and any terminal leaf. Returns the first cell needing
-/// the general scan.
-///
-/// # Safety
-/// `p` is a live allocation whose reference count has reached zero.
+/// `p` is a dead allocation which still owns all of its fields.
 #[inline(always)]
-unsafe fn release_linear(mut p: *mut u8) -> Option<*mut u8> {
-    // SAFETY: each iteration owns a dead cell. Its sole child is loaded before
-    // recycling the parent, and is followed only after its final reference drops.
+unsafe fn release_queued(mut p: *mut u8, work: &mut DropWork) {
+    // SAFETY: the header selects the appropriate layout and live field count.
     unsafe {
         loop {
             let header = header_word(p);
             if header & COMPACT_DATA == 0 {
-                return if release_leaf(p) { None } else { Some(p) };
-            }
-            let children = compact_children(p, header);
-            if matches!(children, Children::Branch) {
-                return Some(p);
+                if !release_leaf(p) {
+                    release_other(p, work);
+                }
+                return;
             }
             let count = ((header >> COMPACT_FIELDS_SHIFT) & 15) as usize;
-            let size = COMPACT_FIELDS_OFFSET + count * 8;
-            pool_push(size / SIZE_STEP, p);
-            note_free(size);
-            let Children::One(child) = children else { return None };
-            p = as_obj(child);
+            let Some(last) = release_compact(p, header, count, work) else { return };
+            p = as_obj(last);
             if !rc_dec_is_dead(p) {
-                return None;
+                return;
             }
         }
     }
@@ -1658,33 +1678,39 @@ unsafe fn release_leaf(p: *mut u8) -> bool {
     }
 }
 
-/// Scans and recycles a dead compact data cell, returning false for other kinds.
+/// Queue the still-owned prefix except for its last boxed child. Recycle
+/// the complete compact cell and transfer that child to the caller.
 ///
 /// # Safety
-/// `p` is a live allocation whose reference count reached zero.
-#[inline]
-unsafe fn release_compact(p: *mut u8, work: &mut DropWork) -> bool {
+/// `p` is a dead compact allocation with `remaining` live initial fields.
+#[inline(always)]
+unsafe fn release_compact(
+    p: *mut u8,
+    header: u64,
+    remaining: usize,
+    work: &mut DropWork,
+) -> Option<Value> {
     // SAFETY: compact metadata describes the initialized field region. Its size
     // is at most 128 bytes, so the corresponding eight-byte pool class exists.
     unsafe {
-        let header = header_word(p);
-        if header & COMPACT_DATA == 0 {
-            return false;
-        }
         let fields = ((header >> COMPACT_FIELDS_SHIFT) & 15) as usize;
+        debug_assert!(header & COMPACT_DATA != 0 && remaining <= fields);
         let scalars = (header >> COMPACT_SCALARS_SHIFT) & 255;
-        for index in 0..fields {
+        let mut last = None;
+        for index in 0..remaining {
             if scalars & (1 << index) == 0 {
                 let value = read_i64(p, COMPACT_FIELDS_OFFSET + index * 8);
-                if is_boxed(value) {
-                    work.push(value);
+                if is_boxed(value)
+                    && let Some(earlier) = last.replace(value)
+                {
+                    work.push(earlier);
                 }
             }
         }
         let size = COMPACT_FIELDS_OFFSET + fields * 8;
         pool_push(size / SIZE_STEP, p);
         note_free(size);
-        true
+        last
     }
 }
 
@@ -1694,7 +1720,7 @@ unsafe fn release_compact(p: *mut u8, work: &mut DropWork) -> bool {
 /// `p` is a dead descriptor-based allocation for which `release_leaf` returned false.
 #[inline(never)]
 unsafe fn release_other(p: *mut u8, work: &mut DropWork) {
-    // SAFETY: release_linear handled leaves and native resources. Scan the
+    // SAFETY: release_leaf handled leaves and native resources. Scan the
     // remaining objects before freeing any heap-resident backing storage.
     unsafe {
         if desc_kind(obj_descriptor(p)) == KIND_ARRAY {
@@ -1886,17 +1912,15 @@ unsafe fn scan_push(p: *mut u8, work: &mut DropWork) -> u64 {
 
 /// Drains a drop worklist: decrement each queued value, freeing (and enqueuing
 /// the children of) any that reaches zero. Purely iterative.
+#[inline(never)]
 fn drain(work: &mut DropWork) {
     while let Some(w) = work.pop() {
         // Only boxed values are ever pushed.
         let q = as_obj(w);
         // SAFETY: `q` is a live object pointer.
         unsafe {
-            if rc_dec_is_dead(q)
-                && let Some(q) = release_linear(q)
-                && !release_compact(q, work)
-            {
-                release_other(q, work);
+            if rc_dec_is_dead(q) {
+                release_queued(q, work);
             }
         }
     }
