@@ -167,6 +167,26 @@ fn discarding_a_transferred_token_does_not_release_its_former_child() {
 }
 
 #[test]
+fn resetting_an_immortal_pair_leaves_its_nested_fields_intact() {
+    let _guard = lock();
+    let baseline = (live_count(), live_bytes());
+    let mut nested = [compact_data_metadata(1, 1, 0).unwrap() | IMMORTAL_RC, imm_int(9) as u64];
+    let child = from_obj(nested.as_mut_ptr().cast());
+    let mut slots =
+        [compact_data_metadata(0, 2, 0).unwrap() | IMMORTAL_RC, imm_int(4) as u64, child as u64];
+    let parent = from_obj(slots.as_mut_ptr().cast());
+    let [first, second] = load_fields(parent);
+    // SAFETY: the two aligned, complete compact cells outlive every use. All
+    // slots are immediate or immortal and both parent slots were loaded.
+    assert_eq!(unsafe { fai_reset_fields(parent) }, NO_REUSE);
+    assert_eq!([first, second], [imm_int(4), child]);
+    assert_eq!(take::<1>(second), [imm_int(9)]);
+    assert_eq!(load_fields::<2>(parent), [first, second]);
+    assert_eq!((rc_of(parent), rc_of(child)), (IMMORTAL_RC, IMMORTAL_RC));
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
+
+#[test]
 fn shared_reset_preserves_the_snapshot_and_returns_no_token() {
     let _guard = lock();
     let base = live_count();

@@ -37,6 +37,7 @@
   delimiter searches for URLs and `String.splitOnce`.
 - Share closed literal data in scheduled programs, including nested compact
   constructors, lists and full-width integer constants stored in data fields.
+  Skip child reference counts when unpacking permanent cells for reconstruction.
 - Return eligible pairs and `Result` record fields in registers at direct
   calls, avoiding temporary cells while preserving ownership of unused
   fields and the boxed representation at first-class boundaries. Forwarded
