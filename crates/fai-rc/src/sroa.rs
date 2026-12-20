@@ -58,6 +58,23 @@ enum Bind {
     Many(Vec<LocalId>, CExpr),
 }
 
+/// The representation required at the end of an expression. A local merge
+/// may need a different Result layout from the enclosing function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    Boxed,
+    Aggregate(usize),
+    Tagged([u8; 2]),
+}
+
+fn result_words(widths: [u8; 2]) -> usize {
+    1 + usize::from(widths[0].max(widths[1]).max(1))
+}
+
+// Bound the extra scan before merging a local Result. Initializers and
+// branch conditions are evaluated normally and do not enter the scan.
+const BRANCH_BUDGET: usize = 64;
+
 /// Rewrites one function's A-normal-form `body` for SROA, given its calling
 /// convention `abi` (the entry's real ABI, or the uniform default for a lifted
 /// lambda) and `params`. Returns the rewritten body and, per parameter, the
@@ -79,7 +96,6 @@ pub fn sroa_fn(
         comps: FxHashMap::default(),
         boxed: FxHashMap::default(),
         tagged: FxHashMap::default(),
-        result_layout: abi.tagged_result(),
         next,
     };
     let mut spread_params: Vec<Option<Vec<LocalId>>> = vec![None; params.len()];
@@ -91,7 +107,13 @@ pub fn sroa_fn(
             spread_params[p] = Some(locals);
         }
     }
-    let want = abi.spread_return().map(<[_]>::len);
+    let want = if let Some(widths) = abi.tagged_result() {
+        Destination::Tagged(widths)
+    } else if let Some(fields) = abi.spread_return() {
+        Destination::Aggregate(fields.len())
+    } else {
+        Destination::Boxed
+    };
     let body = cx.rewrite(body, want);
     let spread_params =
         if spread_params.iter().any(Option::is_some) { spread_params } else { Vec::new() };
@@ -107,8 +129,6 @@ struct Sroa<'a> {
     boxed: FxHashMap<LocalId, LocalId>,
     /// Logical Result locals whose tag and payload now live in components.
     tagged: FxHashMap<LocalId, Tagged>,
-    /// The current entry's Result return convention, absent in uniform lambdas.
-    result_layout: Option<[u8; 2]>,
     next: &'a mut usize,
 }
 
@@ -134,14 +154,39 @@ impl Sroa<'_> {
         id
     }
 
-    /// Rewrites `e`. `want` is `Some(n)` when `e` is in tail position of a
-    /// spread-result function with `n` components (so a produced FFA becomes a
-    /// multi-value `Spread`).
-    fn rewrite(&mut self, e: CExpr, want: Option<usize>) -> CExpr {
+    /// Rewrites `e`, passing the requested representation to every tail.
+    fn rewrite(&mut self, e: CExpr, want: Destination) -> CExpr {
         let CExpr { kind, ty } = e;
         match kind {
             K::Let { local, value, body } => {
                 let mut binds = Vec::new();
+                if matches!(value.kind, K::If { .. })
+                    && let Some(widths) = fai_core::abi::tagged_result_layout(self.db, &value.ty)
+                {
+                    let destination = Destination::Tagged(widths);
+                    if want == destination
+                        && matches!(body.kind, K::Local(v) if v == local)
+                        && body.ty == value.ty
+                    {
+                        // Let the original branches return their components
+                        // directly, retaining any self-call in tail position.
+                        return self.rewrite(*value, want);
+                    }
+                    let mut budget = BRANCH_BUDGET;
+                    if tests_tag(&body, local)
+                        && self.component_branches(&value, widths, &mut budget)
+                    {
+                        let ty = value.ty.clone();
+                        let n = result_words(widths);
+                        let mut producer = self.rewrite(*value, destination);
+                        producer.ty = tagged_transport(n);
+                        let locals: Vec<_> = (0..n).map(|_| self.fresh()).collect();
+                        let components = tagged_locals(&locals);
+                        self.tagged.insert(local, Tagged { widths, ty, components });
+                        binds.push(Bind::Many(locals, producer));
+                        return wrap(binds, self.rewrite(*body, want));
+                    }
+                }
                 if matches!(value.kind, K::MakeData { tag: 0 | 1, ref args, reuse: None, .. } if args.len() == 1)
                     && let Some(widths) = fai_core::abi::tagged_result_layout(self.db, &value.ty)
                 {
@@ -164,7 +209,7 @@ impl Sroa<'_> {
             }
             // A pre-existing `LetMany` would only arise from a re-run; pass through.
             K::LetMany { locals, value, body } => {
-                let value = Box::new(self.rewrite(*value, None));
+                let value = Box::new(self.rewrite(*value, Destination::Boxed));
                 let body = Box::new(self.rewrite(*body, want));
                 CExpr::new(K::LetMany { locals, value, body }, ty)
             }
@@ -187,11 +232,35 @@ impl Sroa<'_> {
     /// Rewrites a branch (or other nested scope) with its own materialization cache
     /// (a branch's reassemblies stay confined to it; never allocate on a path that
     /// does not box).
-    fn scoped(&mut self, e: CExpr, want: Option<usize>) -> CExpr {
+    fn scoped(&mut self, e: CExpr, want: Destination) -> CExpr {
         let saved = std::mem::take(&mut self.boxed);
         let out = self.rewrite(e, want);
         self.boxed = saved;
         out
+    }
+
+    /// Restrict a local merge to branches that can provide the components
+    /// themselves. In particular, do not unpack an existing boxed parameter
+    /// or the result of an indirect call just to select between two owners.
+    fn component_branches(&self, e: &CExpr, widths: [u8; 2], remaining: &mut usize) -> bool {
+        if *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
+        match &e.kind {
+            K::If { then, els, .. } => {
+                self.component_branches(then, widths, remaining)
+                    && self.component_branches(els, widths, remaining)
+            }
+            K::Let { body, .. } => self.component_branches(body, widths, remaining),
+            K::MakeData { tag: 0 | 1, args, reuse: None, niche: None, .. } => args.len() == 1,
+            K::App { .. } | K::Prim { .. } => {
+                self.result_call_layout(e) == Some(widths)
+                    && self.spread_call_arity(e) == Some(result_words(widths))
+            }
+            K::Error => true,
+            _ => false,
+        }
     }
 
     fn wraps_in_result(&self, local: LocalId, body: &CExpr) -> bool {
@@ -263,8 +332,8 @@ impl Sroa<'_> {
                 // branches of &&/||). Their projections need the same component
                 // rewriting as a conditional in tail position.
                 let cond = Box::new(self.rewrite_atom(*cond, binds));
-                let then = Box::new(self.scoped(*then, None));
-                let els = Box::new(self.scoped(*els, None));
+                let then = Box::new(self.scoped(*then, Destination::Boxed));
+                let els = Box::new(self.scoped(*els, Destination::Boxed));
                 CExpr::new(K::If { cond, then, els }, ty)
             }
             K::DataField { base, index, scalar, niche } => {
@@ -371,15 +440,16 @@ impl Sroa<'_> {
 
     /// The tail of a function: a multi-value `Spread` when the result is spread,
     /// else the operand-rewritten value.
-    fn rewrite_tail(&mut self, e: CExpr, want: Option<usize>, binds: &mut Vec<Bind>) -> CExpr {
+    fn rewrite_tail(&mut self, e: CExpr, want: Destination, binds: &mut Vec<Bind>) -> CExpr {
         match want {
-            Some(n) => {
+            Destination::Tagged(widths) => {
                 let ty = e.ty.clone();
-                let components = if let Some(widths) = self.result_layout {
-                    self.tagged_components(e, widths, binds)
-                } else {
-                    self.as_components(e, n, binds)
-                };
+                let components = self.tagged_components(e, widths, binds);
+                CExpr::new(K::Spread { components }, ty)
+            }
+            Destination::Aggregate(n) => {
+                let ty = e.ty.clone();
+                let components = self.as_components(e, n, binds);
                 CExpr::new(K::Spread { components }, ty)
             }
             // A boxed (non-spread) result: an aggregate wider than the target's
@@ -387,7 +457,7 @@ impl Sroa<'_> {
             // tail position has no register home, so reassemble it into its cell;
             // any other form (a direct construction, a boxed-returning call) lowers
             // to a boxed value through the ordinary operation rewrite.
-            None => {
+            Destination::Boxed => {
                 if let K::Local(v) = &e.kind
                     && (self.comps.contains_key(v) || self.tagged.contains_key(v))
                 {
@@ -593,7 +663,7 @@ impl Sroa<'_> {
         widths: [u8; 2],
         binds: &mut Vec<Bind>,
     ) -> Vec<CExpr> {
-        let n = 1 + usize::from(widths[0].max(widths[1]).max(1));
+        let n = result_words(widths);
         if let K::Local(local) = e.kind
             && let Some(tagged) = self.tagged.get(&local)
         {
@@ -695,6 +765,15 @@ impl Sroa<'_> {
     }
 }
 
+fn tests_tag(body: &CExpr, local: LocalId) -> bool {
+    let first = match &body.kind {
+        K::Let { value, .. } => value.as_ref(),
+        _ => body,
+    };
+    matches!(&first.kind, K::DataTag { base, niche: None }
+        if matches!(base.kind, K::Local(v) if v == local))
+}
+
 // LetMany describes physical results to the local-type collectors. The callee's
 // logical Result type remains in its signature and in the tracked Tagged value.
 fn tagged_transport(n: usize) -> Ty {
@@ -753,6 +832,45 @@ fn error() -> CExpr {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_selected_result_can_be_read_and_then_boxed_for_a_callback() {
+        let source = r#"module M
+run : Bool -> String -> (Result (String * String) String -> Int) -> Int
+let run b s use =
+  let x = if b then Ok (s, s) else Err s
+  match x with
+  | Ok (a, _) -> String.length a + use x
+  | Err e -> String.length e
+"#;
+        crate::tests::check_program(source, "run").unwrap();
+    }
+
+    #[test]
+    fn a_branch_between_borrowed_results_keeps_its_boxes() {
+        let source = r#"module M
+run : Bool -> Result Int String -> Result Int String -> Int
+let run b x y =
+  let selected = if b then x else y
+  match selected with | Ok n -> n | Err _ -> 0
+"#;
+        let ir = crate::tests::rc_checked(source, "run");
+        assert!(!ir.contains("letmany"), "{ir}");
+        crate::tests::check_program(source, "run").unwrap();
+    }
+
+    #[test]
+    fn a_tag_only_test_does_not_split_a_resource_owner() {
+        let source = r#"module M
+run : Bool -> Reader -> Bool
+let run b reader =
+  let selected = if b then Ok reader else Err "closed"
+  match selected with | Ok _ -> true | Err _ -> false
+"#;
+        let ir = crate::tests::rc_checked(source, "run");
+        assert!(!ir.contains("letmany"), "{ir}");
+        crate::tests::check_program(source, "run").unwrap();
+    }
+
     #[test]
     fn unpacking_an_indirect_result_balances_its_reused_tag() {
         let source = "module M\nrun : (Unit -> Result Int String) -> Result Int String\nlet run produce = produce ()\n";

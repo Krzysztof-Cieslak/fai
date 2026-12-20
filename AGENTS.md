@@ -512,6 +512,11 @@ borrow conversions and stack-backed captures keep ordinary calls. A carried Floa
 record therefore needs neither a recursive frame nor an intermediate cell on the
 eligible path; broader boxed-result and nested aggregate loops remain deferred.
 Native function entries use at least 64-byte alignment in both AOT and JIT code.
+An immediately matched conditional can carry a resource-free `Result` through
+the branch merge as a tag and owned fields. Only the selected branch runs;
+an existing boxed owner or an indirect producer keeps its usual representation.
+Returning a selected `Result` directly uses the enclosing function's result
+layout, independently of any nested local match.
 On x86-64 System V and AArch64, an eligible `(Int, state)` tuple result can use
 two return registers: a raw integer and an owned uniform state value. Tuple
 parameters and first-class results remain boxed; unused state results are dropped.
