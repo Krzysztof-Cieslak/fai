@@ -126,12 +126,96 @@ fn url_allocations(input: &str, limit: i64) {
 
 #[test]
 fn an_origin_path_needs_no_query_or_fragment_pairs() {
-    url_allocations("/pipeline", 4);
+    url_allocations("/pipeline", 3);
 }
 
 #[test]
-fn a_query_needs_only_its_pieces_and_optional_value() {
-    url_allocations("/baseline11?a=23&b=32", 7);
+fn a_query_keeps_the_presence_flag_in_the_url() {
+    url_allocations("/items?a=23&b=32", 5);
+}
+
+#[test]
+fn removing_a_fragment_resolves_to_the_same_hash_key_as_a_parsed_path() {
+    check(
+        r#"(match (Url.parse "/parent#old", Url.parse "/path?q") with | (Ok base, Ok expected) -> (match Url.resolve base "/path?q" with | Ok actual -> actual = expected && HashDict.get actual (HashDict.singleton expected 42) = Some 42 | Err _ -> false) | _ -> false)"#,
+    );
+}
+
+#[test]
+fn adding_an_empty_fragment_preserves_the_distinction_from_a_bare_path() {
+    check(
+        r##"(match Url.parse "/a?" with | Ok base -> Url.resolve base "#" = Url.parse "/a?#" && Url.resolve base "#" <> Ok base | Err _ -> false)"##,
+    );
+}
+
+#[test]
+fn scheme_without_authority_survives_a_relative_resolution() {
+    check(
+        r#"(match Url.parse "x:alpha/beta?q#f" with | Ok base -> Url.resolve base "gamma?" = Url.parse "x:alpha/gamma?" | Err _ -> false)"#,
+    );
+}
+
+#[test]
+fn a_path_with_an_empty_query_keeps_its_structural_position() {
+    check(
+        r#"Url.parse "/a" < Url.parse "/a?" && Url.parse "/a?" < Url.parse "/a?x" && Url.parse "/a?z" < Url.parse "/b""#,
+    );
+}
+
+#[test]
+fn component_order_puts_absent_fragment_and_host_first() {
+    check(
+        r#"Url.parse "z:last?q" < Url.parse "//a/" && Url.parse "//z/" < Url.parse "/a#" && Url.parse "a:x" < Url.parse "b:x""#,
+    );
+}
+
+mod proptests {
+    use super::*;
+    use fai_runtime as rt;
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+
+    #[test]
+    fn ordering_agrees_with_the_component_record() {
+        let _guard = SERIAL.lock().unwrap();
+        let mut db = FaiDatabase::new();
+        fai_types::std_lib::load_std(&mut db);
+        let id = db.add_source("Main.fai".into(), r#"module Main
+let components u = (Url.fragment u, Url.host u, Url.path u, Url.port u, Url.query u, Url.scheme u, Url.userinfo u)
+public agrees : String -> String -> Bool
+let agrees a b =
+  match (Url.parse a, Url.parse b) with
+  | (Ok x, Ok y) -> compare x y = compare (components x) (components y)
+  | _ -> false
+public main : Runtime -> Unit
+let main _ = ()
+"#.into());
+        let mut compiled = fai_driver::jit_compile(&db, db.source_file(id).unwrap()).unwrap();
+        let agrees = compiled.function(fai_syntax::Symbol::intern("agrees")).unwrap();
+        let url = || {
+            (
+                prop::sample::select(vec!["/", "x:/", "//host/", "https://user@a:123/"]),
+                "[a-zé]{0,8}",
+                prop::option::of("[a-z?]{0,6}"),
+                prop::option::of("[a-z]{0,6}"),
+            )
+                .prop_map(|(prefix, path, query, fragment)| {
+                    let q = query.map(|s| format!("?{s}")).unwrap_or_default();
+                    let f = fragment.map(|s| format!("#{s}")).unwrap_or_default();
+                    format!("{prefix}{path}{q}{f}")
+                })
+        };
+        let baseline = (rt::live_count(), rt::live_bytes());
+        TestRunner::default()
+            .run(&(url(), url()), |(x, y)| {
+                let result = rt::apply(agrees, &[rt::make_str(&x), rt::make_str(&y)]);
+                prop_assert_eq!(rt::read_int(result), 1);
+                rt::fai_drop(result);
+                prop_assert_eq!((rt::live_count(), rt::live_bytes()), baseline);
+                Ok(())
+            })
+            .unwrap();
+    }
 }
 
 #[test]

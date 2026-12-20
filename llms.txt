@@ -1195,6 +1195,8 @@ Received headers support cheap selective reads with `Headers.get`/`getAll`;
 `Headers.toList` materializes all fields in their original order. Their storage
 is immutable and owned: retaining headers or passing them to another task is
 safe, and parsed headers compare and hash like the same constructed field list.
+Directly parsed and resolved URLs with the same components can be used
+interchangeably as map keys. A trailing `?` is an explicitly empty query.
 Field-value scanning uses a bounded native byte-class operation; malformed
 controls still fail before framing or body consumption, with unchanged UTF-8
 and whitespace rules.
@@ -2049,6 +2051,8 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
   `resolve` (relative refs / redirects); accessors `scheme`/`userinfo`/`host`/
   `port`/`effectivePort`/`path`/`query`/`fragment`/`requestTarget`/`isHttps`;
   `queryPairs`, `encodeComponent`/`decodeComponent` (percent-encoding).
+  A path reference preserves its optional scheme and query. For example,
+  `Url.query` distinguishes `None` for `/p` from `Some ""` for `/p?`.
   Encoding leaves ASCII letters, digits and `-._~` unchanged and emits
   uppercase `%XX` escapes for all other UTF-8 bytes in a linear scan.
   Decoding preserves literal Unicode, malformed percent escapes, and `+`.

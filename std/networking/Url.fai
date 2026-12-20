@@ -9,33 +9,74 @@ module Url
 //
 // The query is kept raw (faithful to the wire); `queryPairs` decodes it into
 // key/value pairs on demand, and `encodeComponent`/`decodeComponent` apply
-// percent-encoding. The components live in a record behind a single hidden
-// constructor (an opaque union, so the type is nominal across files).
+// percent-encoding. A path without authority or fragment only needs the
+// path, optional query and optional scheme. This case sorts first: fragment
+// and host are the leading record fields and both are absent. Its remaining
+// fields follow their record order, preserving structural comparison.
 public opaque type Url =
-  | MkUrl { fragment : Option String, host : Option String, path : String, port : Option Int, query : Option String, scheme : Option String, userinfo : Option String }
+  | PathReference String Bool String (Option String)
+  | MkUrl Parts
 
-// Unwrap the components record.
-fields : Url -> { fragment : Option String, host : Option String, path : String, port : Option Int, query : Option String, scheme : Option String, userinfo : Option String }
+type Parts = {
+  fragment : Option String,
+  host : Option String,
+  path : String,
+  port : Option Int,
+  query : Option String,
+  scheme : Option String,
+  userinfo : Option String
+}
+
+// Keep the query's presence and value in field order. A missing query
+// always has the empty payload, so it precedes a present empty query.
+pathReference : String -> Option String -> Option String -> Url
+let pathReference path query scheme =
+  match query with
+  | None -> PathReference path false "" scheme
+  | Some raw -> PathReference path true raw scheme
+
+// Resolution can add or remove a fragment. Always select the canonical
+// representation for the final components, including an empty reference.
+fromParts : Parts -> Url
+let fromParts parts =
+  if isSome parts.fragment || isSome parts.host then
+    MkUrl parts
+  else
+    pathReference parts.path parts.query parts.scheme
+
+fields : Url -> Parts
 let fields url =
   match url with
+  | PathReference path present query scheme -> {
+    fragment = None,
+    host = None,
+    path = path,
+    port = None,
+    query = if present then Some query else None,
+    scheme = scheme,
+    userinfo = None
+  }
   | MkUrl r -> r
 
 // An HTTP origin-form target has a path and an optional raw query. The
 // request parser has already identified the component boundaries.
 internal originForm : String -> Option String -> Url
-let originForm path query = withoutAuthority None path query None
+let originForm path query = pathReference path query None
 
 // A relative path or a scheme without an authority.
 withoutAuthority : Option String -> String -> Option String -> Option String -> Url
-let withoutAuthority scheme path query fragment = MkUrl {
-  fragment = fragment,
-  host = None,
-  path = path,
-  port = None,
-  query = query,
-  scheme = scheme,
-  userinfo = None
-}
+let withoutAuthority scheme path query fragment =
+  match fragment with
+  | None -> pathReference path query scheme
+  | Some _ -> MkUrl {
+    fragment = fragment,
+    host = None,
+    path = path,
+    port = None,
+    query = query,
+    scheme = scheme,
+    userinfo = None
+  }
 
 // Whether an `Option` holds a value.
 isSome : Option 'a -> Bool
@@ -207,37 +248,60 @@ let assemble rest query fragment =
 
 /// The scheme (lower-cased), e.g. `Some "https"`; `None` for an origin-form target.
 public scheme : Url -> Option String
-let scheme url = (fields url).scheme
+let scheme url =
+  match url with
+  | PathReference _ _ _ value -> value
+  | MkUrl r -> r.scheme
 example: scheme (orEmpty (parse "https://a.test/")) = Some "https"
 
 /// The userinfo (`user:pass`) if present.
 public userinfo : Url -> Option String
-let userinfo url = (fields url).userinfo
+let userinfo url =
+  match url with
+  | PathReference _ _ _ _ -> None
+  | MkUrl r -> r.userinfo
 example: userinfo (orEmpty (parse "https://u@a.test/")) = Some "u"
 
 /// The host (a registered name or a bracketed IPv6 literal) if present.
 public host : Url -> Option String
-let host url = (fields url).host
+let host url =
+  match url with
+  | PathReference _ _ _ _ -> None
+  | MkUrl r -> r.host
 example: host (orEmpty (parse "https://a.test:9/p")) = Some "a.test"
 
 /// The explicit port if one was given.
 public port : Url -> Option Int
-let port url = (fields url).port
+let port url =
+  match url with
+  | PathReference _ _ _ _ -> None
+  | MkUrl r -> r.port
 example: port (orEmpty (parse "https://a.test:9/p")) = Some 9
 
 /// The path (`"/"`-rooted for an absolute URL; may be empty for a bare relative).
 public path : Url -> String
-let path url = (fields url).path
+let path url =
+  match url with
+  | PathReference value _ _ _ -> value
+  | MkUrl r -> r.path
 example: path (orEmpty (parse "https://a.test/x/y")) = "/x/y"
 
 /// The raw query string (without the leading `?`) if present.
 public query : Url -> Option String
-let query url = (fields url).query
+let query url =
+  match url with
+  | PathReference _ present value _ -> if present then Some value else None
+  | MkUrl r -> r.query
 example: query (orEmpty (parse "https://a.test/?a=1&b=2")) = Some "a=1&b=2"
+example: query (orEmpty (parse "/path?")) = Some ""
+example: query (orEmpty (parse "/path")) = None
 
 /// The fragment (without the leading `#`) if present.
 public fragment : Url -> Option String
-let fragment url = (fields url).fragment
+let fragment url =
+  match url with
+  | PathReference _ _ _ _ -> None
+  | MkUrl r -> r.fragment
 example: fragment (orEmpty (parse "https://a.test/#top")) = Some "top"
 
 // Unwrap a parse result, falling back to the empty URL (for use in contracts).
@@ -251,26 +315,25 @@ let orEmpty r =
 /// 443 for `https`), else `None`.
 public effectivePort : Url -> Option Int
 let effectivePort url =
-  match (fields url).port with
+  match port url with
   | Some p -> Some p
   | None ->
-    if (fields url).scheme = Some "http" then
-      Some 80
-    else if (fields url).scheme = Some "https" then Some 443 else None
+    let protocol = scheme url
+    if protocol = Some "http" then Some 80 else if protocol = Some "https" then Some 443 else None
 example: effectivePort (orEmpty (parse "https://a.test/")) = Some 443
 
 /// Whether the scheme is `https`.
 public isHttps : Url -> Bool
-let isHttps url = (fields url).scheme = Some "https"
+let isHttps url = scheme url = Some "https"
 example: isHttps (orEmpty (parse "https://a.test/")) = true
 
 /// The origin-form request target: the path (defaulting to `/`) plus `?query`. This
 /// is what goes on the HTTP request line.
 public requestTarget : Url -> String
 let requestTarget url =
-  let r = fields url
-  let p = if r.path = "" then "/" else r.path
-  match r.query with
+  let raw = path url
+  let p = if raw = "" then "/" else raw
+  match query url with
   | Some q -> p ++ "?" ++ q
   | None -> p
 example: requestTarget (orEmpty (parse "https://a.test/p?x=1")) = "/p?x=1"
@@ -279,7 +342,19 @@ example: requestTarget (orEmpty (parse "https://a.test/p?x=1")) = "/p?x=1"
 /// or just path?query#frag for an origin-form URL).
 public toString : Url -> String
 let toString url =
-  let r = fields url
+  match url with
+  | PathReference path present query scheme ->
+    let prefix =
+      match scheme with
+      | None -> path
+      | Some s -> s ++ ":" ++ path
+    if present then prefix ++ "?" ++ query else prefix
+  | MkUrl r -> renderParts r
+example: toString (orEmpty (parse "https://a.test:8/p?x=1#h")) = "https://a.test:8/p?x=1#h"
+forall tail: Result.map toString (parse ("/items/" ++ tail)) = Ok ("/items/" ++ tail)
+
+renderParts : Parts -> String
+let renderParts r =
   let q =
     match r.query with
     | Some s -> "?" ++ s
@@ -289,11 +364,9 @@ let toString url =
     | Some s -> "#" ++ s
     | None -> ""
   renderAuthority r ++ r.path ++ q ++ f
-example: toString (orEmpty (parse "https://a.test:8/p?x=1#h")) = "https://a.test:8/p?x=1#h"
-forall tail: Result.map toString (parse ("/items/" ++ tail)) = Ok ("/items/" ++ tail)
 
 // Render independent scheme/authority prefixes (both absent for origin-form).
-renderAuthority : { fragment : Option String, host : Option String, path : String, port : Option Int, query : Option String, scheme : Option String, userinfo : Option String } -> String
+renderAuthority : Parts -> String
 let renderAuthority r =
   let scheme =
     match r.scheme with
@@ -326,12 +399,15 @@ let resolve base ref =
   | Ok r ->
     let rf = fields r
     if isSome rf.scheme then
-      Ok (MkUrl { rf with path = removeDotSegments rf.path })
+      Ok (fromParts { rf with path = removeDotSegments rf.path })
     else if isSome rf.host then
-      Ok (MkUrl { rf with path = removeDotSegments rf.path, scheme = (fields base).scheme })
+      Ok (MkUrl { rf with path = removeDotSegments rf.path, scheme = scheme base })
     else
       Ok (resolveRelative (fields base) rf)
 example: Result.map host (resolve (orEmpty (parse "https://a.test/x/")) "/y") = Ok (Some "a.test")
+example: resolve (orEmpty (parse "/items?x#details")) "" = parse "/items?x"
+example: resolve (orEmpty (parse "/items?x")) "#details" = parse "/items?x#details"
+forall left right: compare (orEmpty (parse left)) (orEmpty (parse right)) = compare (fields (orEmpty (parse left))) (fields (orEmpty (parse right)))
 
 // Reference-resolution examples use the base from the URI resolution algorithm.
 resolved : String -> Result String String
@@ -395,7 +471,7 @@ example: Result.map effectivePort (parse "http://a.test:00080/") = Ok (Some 80)
 
 // Resolve a reference record `rf` with no authority against the base's scheme and
 // authority, merging the path.
-resolveRelative : { fragment : Option String, host : Option String, path : String, port : Option Int, query : Option String, scheme : Option String, userinfo : Option String } -> { fragment : Option String, host : Option String, path : String, port : Option Int, query : Option String, scheme : Option String, userinfo : Option String } -> Url
+resolveRelative : Parts -> Parts -> Url
 let resolveRelative base rf =
   let p =
     if String.take 1 rf.path = "/" then
@@ -407,7 +483,7 @@ let resolveRelative base rf =
     else
       removeDotSegments (mergePath base.path rf.path)
   let query = if rf.path = "" && not (isSome rf.query) then base.query else rf.query
-  MkUrl { rf with
+  fromParts { rf with
     host = base.host,
     path = p,
     port = base.port,
@@ -465,7 +541,7 @@ let dropLast xs =
 /// percent-decoding each key and value. A pair without `=` yields an empty value.
 public queryPairs : Url -> List (String * String)
 let queryPairs url =
-  match (fields url).query with
+  match query url with
   | None -> []
   | Some q -> List.map decodePair (String.split "&" q)
 example: queryPairs (orEmpty (parse "https://a.test/?a=1&b=2")) = [("a", "1"), ("b", "2")]

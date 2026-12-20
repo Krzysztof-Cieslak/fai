@@ -5696,10 +5696,14 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     remain unchanged; clients needing one-response lifetime send `Connection: close`.
   - **HTTP (pure Fai).** `std/networking/Http.fai` is an HTTP/1.1 client and server over `Net`,
     with an opaque validated `Url` (`std/networking/Url.fai`) and a case-insensitive, order- and
-    duplicate-preserving `Headers` (`std/networking/Headers.fai`). `Url` is an opaque **union**
-    wrapping its component record, not an opaque record: records are structural, so an
-    opaque record leaks its fields across files, whereas a single hidden constructor
-    keeps the type nominal (the date & time value-type shape). Component decoding
+    duplicate-preserving `Headers` (`std/networking/Headers.fai`). `Url` is an opaque
+    union. References with neither fragment nor authority store the path, query
+    and scheme directly. Their missing fragment and host are the first two
+    component sort keys, so this case sorts first. Other values retain their
+    complete record. Both parsing and resolution choose the same representation
+    for the same components. The query presence flag and String follow the path,
+    with an empty payload for an absent query. This preserves the ordering of
+    absent and present queries and needs no stored option cell. Component decoding
     walks UTF-8 bytes, preserving every literal byte and consuming `%XX` only when
     both hex digits are valid. Malformed escapes remain literal; if decoded bytes
     are not valid UTF-8, the entire original component is preserved. `+` remains

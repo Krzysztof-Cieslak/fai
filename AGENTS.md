@@ -1028,6 +1028,9 @@ Unsupported widths and unterminated literals return `None`.
 
 `Url.resolve` accepts empty, query/fragment-only, network-path, and relative
 references, normalizing literal dot segments while preserving escaped separators.
+URLs without an authority or fragment store the path, query and scheme directly.
+Parsing, HTTP origin-form construction and resolution choose the same layout,
+preserving equality, hash lookup and component order.
 An empty path inherits the base query unless replaced. URL authorities require
 nonempty hosts, balanced bracket syntax, and unsigned decimal ports in 0..65535.
 `Url.parse` locates query and fragment delimiters in the original string and

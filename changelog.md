@@ -95,6 +95,9 @@
 - Read UTF-8 bytes directly in integer, URL and date/time parsers, including
   substring views. Percent-encode URL components in linear time and keep
   unchanged unreserved text without copying.
+- Store URLs without authority or fragment in one compact value. Parsing,
+  HTTP origin-form requests and resolution retain the same component order
+  and distinguish missing queries from empty ones.
 - Share closed literal data in scheduled programs, including nested compact
   constructors, lists and full-width integer constants stored in data fields.
   Skip child reference counts when unpacking permanent cells for reconstruction.
