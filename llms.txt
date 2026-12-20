@@ -1180,6 +1180,8 @@ connections as well; there is no implicit idle timeout.
 Ordinary response headers are validated and classified once during each send;
 the result is reused only within that response. No cross-request cache or
 special preparation API is needed.
+After detecting pipelining, the server may append small replies to a pending
+byte buffer while an earlier batch is being sent. Handler order is preserved.
 `Http.textResponse` and other complete replies compute the byte length of
 the body. Custom status reasons and Content-Type values must be valid even
 when the response only has one field.
@@ -1763,6 +1765,7 @@ unchanged.
 
 Concatenation checks the complete allocation size. It appends into a uniquely
 owned left buffer, growing geometrically when full, and copies shared buffers.
+The final owner can also reuse capacity after a transfer between tasks.
 An empty operand returns the other value. Inputs remain immutable values.
 Spare growth capacity stays below the 16 KiB independent-mapping boundary while
 the required complete allocation fits there; later growth resumes normal
@@ -2112,6 +2115,8 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
   `serveTls`/`serveListenerTls` (HTTPS, given a PEM cert+key) — a task per
    connection, serving ordered requests until either peer sends `Connection: close`.
    Small complete pipelined responses use a bounded per-connection writer.
+   Up to 16 replies of at most 4096 bytes each can be outstanding. The writer
+   sends one accumulated buffer per batch, preserving the order of chunks.
    Queued and in-flight replies share that bound. A flush waits for the
    writer to finish all preceding batches or report a send error. Completion
    returns capacity in batches; flushing requires no spare queue slot.

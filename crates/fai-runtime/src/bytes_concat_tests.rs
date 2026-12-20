@@ -85,6 +85,74 @@ fn unique_left_appends_within_spare_capacity() {
 }
 
 #[test]
+fn last_atomic_owner_appends_in_place_and_can_publish_again() {
+    let _guard = lock();
+    let baseline = (live_count(), live_bytes());
+    let left = fai_mark_shared(make_bytes(&[0, 255, 128]));
+    let other = fai_dup(left);
+    std::thread::spawn(move || fai_drop(other)).join().unwrap();
+    let right = make_bytes(&[13, 10]);
+    reset_allocations();
+    let result = fai_bytes_concat(left, right);
+    assert_eq!(result, left);
+    assert_eq!(allocations(), 0);
+    // SAFETY: the new buffer is live and exclusively owned here.
+    assert_eq!(unsafe { rc_load(as_obj(result)) }, MT_FLAG | 1);
+    let alias = fai_dup(fai_mark_shared(result));
+    let changed = fai_bytes_concat(result, make_bytes(&[42]));
+    assert_ne!(changed, alias);
+    // SAFETY: the retained reference and the updated output are both live.
+    unsafe {
+        assert_eq!(bytes_bytes(alias), [0, 255, 128, 13, 10]);
+        assert_eq!(bytes_bytes(changed), [0, 255, 128, 13, 10, 42]);
+    }
+    fai_drop(alias);
+    fai_drop(changed);
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
+
+#[test]
+fn atomic_buffer_append_is_ordered_after_the_last_other_reader() {
+    let _guard = lock();
+    let baseline = (live_count(), live_bytes());
+    let left = fai_mark_shared(make_bytes(&[42, 0]));
+    let reader = fai_dup(left);
+    let task = std::thread::spawn(move || {
+        // SAFETY: the reader owns a reference until its release below.
+        assert_eq!(unsafe { bytes_bytes(reader) }, [42, 0]);
+        fai_drop(reader);
+    });
+    // Either copy the observed shared buffer or acquire the reader's release.
+    let joined = fai_bytes_concat(left, make_bytes(&[128, 255]));
+    task.join().unwrap();
+    // SAFETY: the result retains its initialized bytes.
+    assert_eq!(unsafe { bytes_bytes(joined) }, [42, 0, 128, 255]);
+    fai_drop(joined);
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
+
+#[test]
+fn repeatedly_transferred_bytes_keep_geometric_growth() {
+    let _guard = lock();
+    let baseline = (live_count(), live_bytes());
+    let chunk = make_bytes(&[0, 255]);
+    let mut buffer = make_bytes(&[1]);
+    reset_allocations();
+    for _ in 0..256 {
+        buffer = fai_bytes_concat(fai_mark_shared(buffer), fai_dup(chunk));
+    }
+    assert!(allocations() <= 8, "growth alone should allocate");
+    // SAFETY: the last append leaves a fully initialized owned buffer.
+    let bytes = unsafe { bytes_bytes(buffer) };
+    assert_eq!(bytes.len(), 513);
+    assert_eq!(bytes[0], 1);
+    assert!(bytes[1..].chunks_exact(2).all(|pair| pair == [0, 255]));
+    fai_drop(buffer);
+    fai_drop(chunk);
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
+
+#[test]
 fn full_unique_left_grows_geometrically() {
     let _guard = lock();
     let baseline = (live_count(), live_bytes());
@@ -325,11 +393,13 @@ mod proptests {
             left in prop::collection::vec(any::<u8>(), 8100..8300),
             right in prop::collection::vec(any::<u8>(), 1..8300),
             shared in any::<bool>(),
+            atomic in any::<bool>(),
         ) {
             let _guard = crate::tests::lock();
             let before = (super::live_count(), super::live_bytes());
             let a = super::make_bytes(&left);
             let b = super::make_bytes(&right);
+            if atomic { super::fai_mark_shared(a); }
             let passed = if shared { super::fai_dup(a) } else { a };
             let result = super::fai_bytes_concat(passed, super::fai_dup(b));
             let expected: Vec<_> = left.iter().chain(&right).copied().collect();

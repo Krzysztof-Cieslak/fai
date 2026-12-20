@@ -20,10 +20,45 @@ use super::*;
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
+/// Thread exit can follow mutex release. Drain this test's dead cells first
+/// so their slab and receive-cache counters cannot change the next snapshot.
+#[must_use]
+pub(crate) struct TestGuard {
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl Drop for TestGuard {
+    fn drop(&mut self) {
+        POOL.with(|pool| {
+            let old = Pool::new();
+            for class in 0..NUM_CLASSES {
+                pool.heads[class].swap(&old.heads[class]);
+                pool.active[class].swap(&old.active[class]);
+                pool.offsets[class].set(0);
+            }
+            // The ordinary Pool destructor releases cached ownership only.
+        });
+        receive_cache::drain_test_cache();
+    }
+}
+
 /// Serializes runtime tests (shared global counter + sink) and tolerates a
 /// poisoned lock from an earlier panicking test.
-pub(crate) fn lock() -> MutexGuard<'static, ()> {
-    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+pub(crate) fn lock() -> TestGuard {
+    TestGuard { _guard: TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+
+#[test]
+fn test_guard_releases_cached_slab_owners_before_thread_exit() {
+    {
+        let _guard = lock();
+        fai_drop(make_bytes(&[42]));
+        assert!(POOL.with(|pool| pool.heads.iter().any(|h| !h.get().is_null())));
+    }
+    POOL.with(|pool| {
+        assert!(pool.heads.iter().all(|h| h.get().is_null()));
+        assert!(pool.active.iter().all(|cursor| cursor.get().is_null()));
+    });
 }
 
 /// `true`/`false` as Fai `Bool` immediates.

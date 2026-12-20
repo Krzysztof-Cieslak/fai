@@ -907,6 +907,63 @@ let main _ =
 }
 
 #[test]
+fn queued_bytes_keep_wire_order_and_issue_one_notification_per_batch() {
+    use fai_runtime as rt;
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = compile_http_probe(
+        r#"
+public testBatch : Unit -> Bool / { Concurrency }
+let testBatch _ =
+  let c = stdConcurrency
+  let queue = { progress = c.channel 1, ready = c.channel 2, state = c.channel 1 }
+  let _ = c.send queue.state (PendingOutput 0 Bytes.empty false)
+  let first = outputPut c queue [Bytes.fromString "abc", Bytes.fromList [0, 255]]
+  let before = c.recv queue.state
+  match before with
+  | Some (PendingOutput 1 bytes false) ->
+    let _ = c.send queue.state (PendingOutput 1 bytes false)
+    let second = outputPut c queue [Bytes.fromString "xy", Bytes.empty]
+    let _ = c.close queue.ready
+    let ready = c.recv queue.ready
+    let extra = c.recv queue.ready
+    let state = c.recv queue.state
+    let expected = Bytes.fromList [97, 98, 99, 0, 255, 120, 121]
+    first = Ok () && second = Ok () && ready = Some () && extra = None && Bytes.length bytes = 5 && state = Some (PendingOutput 2 expected false)
+  | _ -> false
+public main : Runtime -> Unit / { Concurrency }
+let main _ =
+  let _ = testBatch ()
+  ()
+"#,
+    );
+    let function = program.function(fai_syntax::Symbol::intern("testBatch")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    assert_eq!(run_output_probe(function, rt::FAI_UNIT), 3);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
+}
+
+#[test]
+fn many_empty_chunks_are_combined_before_output_admission() {
+    use fai_runtime as rt;
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = compile_http_probe(
+        r#"
+public testMessage : Unit -> Bool
+let testMessage _ =
+  let middle = List.map (fun _ -> Bytes.empty) (List.range 0 20000)
+  let chunks = Bytes.fromString "head" :: List.append middle [Bytes.fromList [0, 255]]
+  outputMessage chunks = [Bytes.fromList [104, 101, 97, 100, 0, 255]]
+public main : Runtime -> Unit
+let main _ = ()
+"#,
+    );
+    let function = program.function(fai_syntax::Symbol::intern("testMessage")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    assert_eq!(rt::apply(function, &[rt::FAI_UNIT]), 3);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
+}
+
+#[test]
 fn failed_output_reports_the_flush_error_and_stops_admission() {
     use fai_runtime as rt;
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -918,14 +975,14 @@ public testFailure : Unit -> Bool / { Concurrency, Net, Tls }
 let testFailure _ =
   let c = stdConcurrency
   let queue = { progress = c.channel 1, ready = c.channel 1, state = c.channel 1 }
-  let _ = c.send queue.state (PendingOutput 1 [Bytes.fromString "first"] true)
+  let _ = c.send queue.state (PendingOutput 1 (Bytes.fromString "first") true)
   let _ = c.send queue.ready ()
   let _ = c.close queue.ready
   let _ = outputWorker c queue failingTransport
   let _ = c.close queue.progress
   let woke = c.recv queue.progress
   let reported = outputFlush c queue
-  let rejected = outputPut c queue (Bytes.fromString "second")
+  let rejected = outputPut c queue [Bytes.fromString "second"]
   woke = Some () && reported = Err "failed send" && rejected = reported
 public main : Runtime -> Unit / { Concurrency, Net, Tls }
 let main _ =
@@ -948,11 +1005,11 @@ public testComplete : Unit -> Bool / { Concurrency }
 let testComplete _ =
   let c = stdConcurrency
   let queue = { progress = c.channel 2, ready = c.channel 1, state = c.channel 1 }
-  let queued = [Bytes.fromString "last", Bytes.fromString "middle"]
+  let queued = Bytes.fromString "middlelast"
   let _ = c.send queue.state (PendingOutput 16 queued true)
   let _ = outputComplete c queue 14 (Ok ())
   let state = c.recv queue.state
-  let _ = c.send queue.state (PendingOutput 2 [] false)
+  let _ = c.send queue.state (PendingOutput 2 Bytes.empty false)
   let _ = outputComplete c queue 2 (Ok ())
   let _ = c.close queue.progress
   let signal = c.recv queue.progress
@@ -978,11 +1035,11 @@ public testFull : Unit -> Bool / { Concurrency }
 let testFull _ =
   let c = stdConcurrency
   let queue = { progress = c.channel 1, ready = c.channel 1, state = c.channel 1 }
-  let _ = c.send queue.state (PendingOutput 16 [] false)
+  let _ = c.send queue.state (PendingOutput 16 Bytes.empty false)
   let _ = c.close queue.progress
-  let blocked = outputPut c queue (Bytes.fromString "over limit")
+  let blocked = outputPut c queue [Bytes.fromString "over limit"]
   let state = c.recv queue.state
-  blocked = Err "buffered response writer cancelled" && state = Some (PendingOutput 16 [] true)
+  blocked = Err "buffered response writer cancelled" && state = Some (PendingOutput 16 Bytes.empty true)
 public main : Runtime -> Unit / { Concurrency }
 let main _ =
   let _ = testFull ()
@@ -1002,7 +1059,7 @@ public testPending : Unit -> Bool / { Concurrency }
 let testPending _ =
   let c = stdConcurrency
   let queue = { progress = c.channel 1, ready = c.channel 1, state = c.channel 1 }
-  let _ = c.send queue.state (PendingOutput 2 [Bytes.fromString "pending"] true)
+  let _ = c.send queue.state (PendingOutput 2 (Bytes.fromString "pending") true)
   let _ = outputComplete c queue 1 (Err "disconnected")
   let _ = c.close queue.progress
   let signal = c.recv queue.progress

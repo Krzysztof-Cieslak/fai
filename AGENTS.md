@@ -2061,7 +2061,9 @@ fails. Pending output can drain while that handler waits. Request reads,
 informational replies, large responses and streaming producers flush preceding
 output first. Cancellation may discard pending output and joins the writer.
 The request loop keeps one flushing transport per pipelined connection.
-The writer takes a reversed list of byte buffers. Completion releases the
+The writer takes the pending byte buffer in wire order. Each message contributes
+at most two chunks under the state lock; longer chunk lists are combined first.
+The writer owns its batch independently of the next accumulation. Completion releases the
 batch count while preserving concurrent admissions. The sole producer
 registers its wait for capacity or a flush under the same state lock and
 rechecks after each notification. When no buffered input remains, an

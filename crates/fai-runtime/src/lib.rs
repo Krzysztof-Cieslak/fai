@@ -4347,7 +4347,8 @@ pub extern "C" fn fai_bytes_get_borrowed(b: Value, i: Value) -> Value {
 
 /// `Bytes.concat`: `a` followed by `b` (both consumed). Unique left buffers append
 /// in place, growing geometrically with a stop below the mapping boundary when
-/// the live data fits there. Shared buffers retain value semantics.
+/// the live data fits there. An atomic buffer with one remaining owner can
+/// also append in place. Shared buffers retain value semantics.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_bytes_concat(a: Value, b: Value) -> Value {
     // SAFETY: Bytes are inline buffers. A unique left operand cannot alias the
@@ -4368,7 +4369,17 @@ pub extern "C" fn fai_bytes_concat(a: Value, b: Value) -> Value {
         let length = la.checked_add(lb).unwrap_or_else(|| fai_allocation_size_panic());
         let tight_size = checked_buffer_size(STRING_BYTES_OFFSET, length, 1)
             .unwrap_or_else(|| fai_allocation_size_panic());
-        let unique = rc_load(pa) == 1;
+        let unique = match rc_load(pa) {
+            1 => true,
+            state if state == MT_FLAG | 1 => {
+                // A Bytes buffer is a leaf. Acquiring the other owners' release
+                // decrements makes their reads complete before mutation. Keep
+                // the atomic state: no child graph needs to be republished.
+                fence(Ordering::Acquire);
+                true
+            }
+            _ => false,
+        };
         let capacity = read_u64(pa, SIZE_OFFSET) as usize - STRING_BYTES_OFFSET;
         if unique && length <= capacity {
             std::ptr::copy_nonoverlapping(

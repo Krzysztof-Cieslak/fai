@@ -4,6 +4,7 @@ module HttpDemo
 // preserves response order but does not acknowledge delivery to the peer.
 // The connection flushes earlier replies before another network read or a
 // streaming response. Queued and in-flight replies share the same bound.
+// The writer takes one batch in wire order; later replies use a new buffer.
 // After flushing a pipeline the same connection can send isolated replies directly.
 // A handler may retain the decoded request body independently of later reads.
 // EOF between requests ends the connection; an incomplete request never reaches the handler.

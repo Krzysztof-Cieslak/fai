@@ -64,6 +64,11 @@
   length to avoid a second walk over the body before queuing.
 - Return pipelined HTTP output capacity per completed batch. Isolated requests
   on the same connection can resume direct writes after earlier replies drain.
+- Accumulate small pipelined replies in wire order, with a separate buffer for
+  the active send. `Bytes.concat` can reuse spare capacity when a buffer passed
+  between tasks has one owner again.
+- Stabilize runtime storage tests by releasing each test thread's cached
+  allocations before another test reads the process-wide counters.
 - Keep empty and list-backed streams free of suspensions. `Stream.toList`
   can return an existing list in constant time, including buffered HTTP
   request chunks and single-buffer responses. `Stream.iterate` now yields each

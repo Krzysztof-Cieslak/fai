@@ -46,16 +46,25 @@ impl Cache {
         self.len.set(index + 1);
         true
     }
-}
 
-impl Drop for Cache {
-    fn drop(&mut self) {
+    fn drain(&self) {
         while let Some(p) = self.take() {
             // SAFETY: every occupied slot exclusively owns a dead SIZE-byte
             // allocation. The logical object was released on cache insertion.
             unsafe { system_dealloc(p, SIZE) };
         }
     }
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn drain_test_cache() {
+    CACHE.with(Cache::drain);
 }
 
 thread_local! {
