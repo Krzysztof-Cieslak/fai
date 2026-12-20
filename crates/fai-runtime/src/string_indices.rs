@@ -1,4 +1,4 @@
-//! Full-width string indices are owned arguments, including clamped indices.
+//! Raw and uniform slicing, including full-width and clamped indices.
 
 use super::*;
 
@@ -47,11 +47,98 @@ fn substring_releases_both_references_to_a_shared_index_box() {
     );
 }
 
+#[test]
+fn a_negative_start_still_counts_toward_the_substring_length() {
+    let _guard = tests::lock();
+    let text = fai_string_substring_raw(-2, 4, make_str("é🙂x"));
+    assert_eq!(read_string(text), "é🙂".as_bytes());
+    fai_drop(text);
+}
+
+#[test]
+fn a_huge_length_saturates_after_a_unicode_start() {
+    let _guard = tests::lock();
+    let text = fai_string_substring_raw(2, i64::MAX, make_str("a🙂éλ"));
+    assert_eq!(read_string(text), "éλ".as_bytes());
+    fai_drop(text);
+}
+
+#[test]
+fn a_long_substring_of_a_view_stays_inside_its_window() {
+    let _guard = tests::lock();
+    let baseline = (live_count(), live_bytes());
+    let input = make_str(&format!("前{}後", "🦀ö".repeat(512)));
+    let view = fai_string_substring_raw(1, 1024, fai_dup(input));
+    let result = fai_string_substring_raw(511, i64::MAX, view);
+    fai_drop(input);
+    assert_eq!(read_string(result), format!("ö{}", "🦀ö".repeat(256)).as_bytes());
+    fai_drop(result);
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
+
+#[test]
+fn raw_prefix_and_suffix_keep_a_shared_source_alive() {
+    let _guard = tests::lock();
+    let baseline = (live_count(), live_bytes());
+    let text = fai_mark_shared(make_str(&"a🙂".repeat(128)));
+    let left = fai_string_take_raw(128, fai_dup(text));
+    let right = fai_string_drop_raw(128, text);
+    assert_eq!(read_string(left), "a🙂".repeat(64).as_bytes());
+    fai_drop(left);
+    assert_eq!(read_string(right), "a🙂".repeat(64).as_bytes());
+    fai_drop(right);
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
+
+#[test]
+fn raw_full_width_byte_slice_transfers_the_complete_input() {
+    let _guard = tests::lock();
+    let data = make_bytes(&[0, 255, 8]);
+    let before = allocations();
+    let output = fai_bytes_slice_raw(i64::MIN, i64::MAX, data);
+    assert_eq!(output, data);
+    assert_eq!(allocations(), before);
+    fai_drop(output);
+}
+
+#[test]
+fn uniform_byte_slice_releases_shared_wide_bounds_on_a_reversed_range() {
+    let _guard = tests::lock();
+    let baseline = (live_count(), live_bytes());
+    let end = make_int(i64::MIN);
+    let retained = fai_dup(end);
+    let empty = fai_bytes_slice(make_int(i64::MAX), end, make_bytes(&[0, 255, 8]));
+    assert_eq!(fai_bytes_length(empty), imm_int(0));
+    assert_eq!(read_int(retained), i64::MIN);
+    fai_drop(retained);
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
+
 mod proptests {
     use super::*;
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn raw_substrings_match_independently_clipped_scalar_ranges(
+            chars in prop::collection::vec(any::<char>(), 0..1024),
+            start in prop_oneof![-50i64..1100, any::<i64>()],
+            len in prop_oneof![-50i64..1100, any::<i64>()],
+        ) {
+            let clip = |n: i128| n.clamp(0, chars.len() as i128) as usize;
+            let a = clip(start.into());
+            let b = clip(i128::from(start) + i128::from(len)).max(a);
+            let expected: String = chars[a..b].iter().collect();
+            let text: String = chars.iter().collect();
+            let _guard = tests::lock();
+            let baseline = (live_count(), live_bytes());
+            let piece = fai_string_substring_raw(start, len, make_str(&text));
+            let actual = read_string(piece);
+            fai_drop(piece);
+            prop_assert_eq!(actual, expected.as_bytes());
+            prop_assert_eq!((live_count(), live_bytes()), baseline);
+        }
+
         #[test]
         fn arbitrary_owned_indices_are_released(count in any::<i64>()) {
             let _guard = tests::lock();

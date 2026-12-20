@@ -2,7 +2,31 @@
 
 use fai_db::{Db, FaiDatabase};
 
-const SOURCE: &str = "module Main\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let a = String.take 9223372036854775807 \"abc\"\n  let b = String.drop (-9223372036854775808) \"abc\"\n  let c = String.substring 0 9223372036854775807 \"abc\"\n  let d = String.substring 9223372036854775807 1 \"abc\"\n  r.console.writeLine (if a = \"abc\" && b = \"abc\" && c = \"abc\" && d = \"\" then \"ok\" else \"wrong\")\n";
+const SOURCE: &str = r#"module Main
+apply : ('a -> 'b) -> 'a -> 'b
+let apply f x = f x
+
+uniform : { text : String, bytes : Bytes | 'r } -> Int -> Int -> Bool
+let uniform input lo hi =
+  let a = String.take hi input.text
+  let b = String.drop lo input.text
+  let c = String.substring 0 hi input.text
+  let d = String.substring hi 1 input.text
+  let bytes = Bytes.slice lo hi input.bytes
+  a = "abc" && b = "abc" && c = "abc" && d = "" && bytes = input.bytes && hi = 9223372036854775807 && lo = 0x8000000000000000
+
+public main : Runtime -> Unit / { Console }
+let main r =
+  let input = { text = "abc", bytes = Bytes.fromList [0, 255], other = true }
+  let a = String.take 9223372036854775807 "abc"
+  let b = String.drop (-9223372036854775808) "abc"
+  let c = String.substring 0 9223372036854775807 "abc"
+  let d = String.substring 9223372036854775807 1 "abc"
+  let part = apply (String.substring (-1) 3) "é🙂z"
+  let payload = apply (Bytes.slice 1 9223372036854775807) input.bytes
+  let ok = uniform input 0x8000000000000000 9223372036854775807 && part = "é🙂" && Bytes.toList payload = [255]
+  r.console.writeLine (if ok && a = "abc" && b = "abc" && c = "abc" && d = "" then "ok" else "wrong")
+"#;
 
 #[test]
 fn native_string_indices_leave_no_live_boxes() {

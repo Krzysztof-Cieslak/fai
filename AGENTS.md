@@ -438,6 +438,10 @@ establish the fact, concatenation propagates it, and Unicode appends clear it.
 Other strings retain Unicode-scalar indexing and all indices stay clamped.
 String slicing releases owned full-width index/count boxes after decoding them,
 including negative and oversized arguments that are clamped to the string.
+Native `String.take`, `drop`, `substring` and `Bytes.slice` accept raw indices.
+Substring lengths count from the original requested start before clamping;
+the end lookup resumes at the established UTF-8 boundary. Long non-ASCII
+prefixes count chunks of complete Unicode scalars before the final short walk.
 `String.splitOnce separator text` returns the two pieces around the first match,
 or None; an empty separator splits at the start. HTTP and URL parsing use this
 without building full split lists. `Int.fromString` scans ASCII bytes directly,
