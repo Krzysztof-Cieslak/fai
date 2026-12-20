@@ -887,6 +887,10 @@ and handle layouts remain descriptor-based, and compact/extended data values
 interoperate through the same structural and ownership operations.
 Small native results with known tags and uniform fields use the same compact
 constructor as generated code. Their payloads transfer exactly once.
+Reference-count operations select local, shared and immortal behavior directly
+from the two header flags. A local decrement tests the updated count for zero
+without disturbing the compact metadata. Shared decrements retain release
+ordering and acquire on the final reference.
 Iterative destruction processes compact fields in reverse order. Surviving
 children need no worklist entries. When a child dies, only earlier unprocessed
 siblings need to be queued; the dead child is visited directly. Compact chains

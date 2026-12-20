@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Reduce work in runtime reference counting by testing the sharing and
+  immortality flags directly and checking the updated local count for zero.
 - Reuse small private field indexes as header tables when there is space,
   avoiding a separate allocation while retaining the original field order.
 - Build small native results with precomputed data layouts. Socket, channel,

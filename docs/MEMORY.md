@@ -4957,7 +4957,11 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   values or Perceus ownership. The high 24 bits encode the compact marker, a
   four-bit field count, an eight-bit scalar bitmap, and an eleven-bit constructor
   tag; the low 40 bits carry count/state (`IMMORTAL_RC = 1 << 38`). Ordinary counts
-  are guarded at 2^37 before reaching flags or metadata. A fitting data cell's
+  are guarded at 2^37 before reaching flags or metadata. Increment checks
+  the shared bit before distinguishing immortal and local storage. Decrement
+  subtracts directly when both state flags are clear, then tests the new count
+  independently of the metadata. Shared operations keep their atomic ordering
+  and final acquire fence. A fitting data cell's
   fields begin at byte 8, making a two-field cons/tuple 24 bytes. Larger shapes
   retain the existing descriptor/size/tag header and fields at byte 32. Metadata
   readers use atomic loads because count updates share the word. Structural
