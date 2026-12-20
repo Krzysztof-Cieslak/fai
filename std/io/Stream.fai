@@ -106,7 +106,7 @@ let singleton x = Materialized [x]
 public fromList : List 'a -> Stream 'a 'e
 let fromList xs =
   match xs with
-  | [] -> empty
+  | [] -> Materialized []
   | _ -> Materialized xs
 
 let fromArrayFrom arr i =
