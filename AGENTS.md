@@ -938,6 +938,10 @@ overrides like other user ADTs.
 Examples and properties support exhaustive `match` expressions directly, including
 inside lambdas. Lowering distinguishes their unreachable fallthroughs from actual
 unsupported constructs.
+When a pattern can reject its input at multiple points, the compiler can test
+the pattern with short-circuit Boolean branches and keep one copy of later
+arms. It projects bindings only after success. Singleton list matches therefore
+grow linearly with the number of arms, including literal command names.
 Contracts also require a closed, empty execution-effect row: an honest effectful
 helper or an effect-carrying stream cannot hide its effects from `FAI6004`.
 Holding an unused effectful function does not invoke its latent effect.
