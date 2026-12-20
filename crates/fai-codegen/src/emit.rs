@@ -4085,14 +4085,35 @@ impl<M: Module> Translator<'_, M> {
         }
     }
 
-    /// Immutable byte readers need neither a runtime call nor a uniform integer
-    /// boundary. The caller retains the buffer for the complete operation; this
-    /// is also safe in concurrent code and consults no worker-local state.
+    /// Immutable byte readers keep scalar indices and offsets in raw registers.
+    /// Length and indexing are inline. The search routines borrow their buffers
+    /// throughout the operation, including in concurrent code.
     fn bytes_prim(&mut self, op: Prim, args: &[CExpr]) -> Option<Value> {
-        if !matches!(op, Prim::BytesLength | Prim::BytesGet)
-            || !matches!(&args.first()?.ty, Ty::Con(Con::Bytes))
-        {
+        if !matches!(&args.first()?.ty, Ty::Con(Con::Bytes)) {
             return None;
+        }
+        let search = match op {
+            Prim::BytesFind => Some("fai_bytes_find_raw"),
+            Prim::BytesFindUtf8 => Some("fai_bytes_find_utf8_raw"),
+            Prim::BytesSpan => Some("fai_bytes_span_raw"),
+            Prim::BytesLength | Prim::BytesGet => None,
+            _ => return None,
+        };
+        if let Some(symbol) = search {
+            // The two borrowed operands are in different positions for a
+            // span and a search. Scalar bounds are owned: converting a
+            // uniform one to raw also releases any full-width integer box.
+            let values: [Value; 4] = std::array::from_fn(|i| {
+                let value = self.expr(&args[i]);
+                if op.borrows_argument(i, &args[0].ty) {
+                    self.ensure_boxed(value)
+                } else {
+                    self.as_raw_int(value)
+                }
+            });
+            let function = self.runtime(symbol, values.len(), true);
+            let call = self.builder.ins().call(function, &values);
+            return Some(self.mark_raw(self.builder.inst_results(call)[0]));
         }
         let base = self.expr(&args[0]);
         let offset = i32::try_from(rt::STRING_LEN_OFFSET).expect("byte length offset");

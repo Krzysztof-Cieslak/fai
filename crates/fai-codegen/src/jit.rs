@@ -121,8 +121,10 @@ fn register_runtime(builder: &mut JITBuilder) {
     sym!("fai_bytes_length_borrowed", rt::fai_bytes_length_borrowed);
     sym!("fai_bytes_find", rt::fai_bytes_find);
     sym!("fai_bytes_find_borrowed", rt::fai_bytes_find_borrowed);
+    sym!("fai_bytes_find_raw", rt::fai_bytes_find_raw);
     sym!("fai_bytes_find_utf8", rt::fai_bytes_find_utf8);
     sym!("fai_bytes_find_utf8_borrowed", rt::fai_bytes_find_utf8_borrowed);
+    sym!("fai_bytes_find_utf8_raw", rt::fai_bytes_find_utf8_raw);
     sym!("fai_bytes_get", rt::fai_bytes_get);
     sym!("fai_bytes_get_borrowed", rt::fai_bytes_get_borrowed);
     sym!("fai_bytes_index_panic", rt::fai_bytes_index_panic);
@@ -130,6 +132,7 @@ fn register_runtime(builder: &mut JITBuilder) {
     sym!("fai_bytes_concat_many", rt::fai_bytes_concat_many);
     sym!("fai_bytes_span", rt::fai_bytes_span);
     sym!("fai_bytes_span_borrowed", rt::fai_bytes_span_borrowed);
+    sym!("fai_bytes_span_raw", rt::fai_bytes_span_raw);
     sym!("fai_bytes_slice", rt::fai_bytes_slice);
     sym!("fai_bytes_from_list", rt::fai_bytes_from_list);
     sym!("fai_bytes_to_list", rt::fai_bytes_to_list);

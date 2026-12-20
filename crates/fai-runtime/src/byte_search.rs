@@ -8,15 +8,45 @@ fn find(haystack: &[u8], needle: &[u8], start: i64, end: i64) -> i64 {
     let end = end.clamp(0, length) as usize;
     haystack
         .get(start..end)
-        .and_then(|range| memchr::memmem::find(range, needle))
+        .and_then(|range| find_in(range, needle))
         .map_or(-1, |index| (start + index) as i64)
 }
 
-fn search(haystack: &[u8], needle: &[u8], start: Value, end: Value) -> Value {
+// Delimiters are often short and close to the start of the range. Bound the
+// number of candidate checks so repetitive input retains linear search time.
+fn find_in(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+    let Some(&first) = needle.first() else { return Some(0) };
+    let last = bytes.len().checked_sub(needle.len())?;
+    if last == 0 {
+        return (bytes == needle).then_some(0);
+    }
+    if needle.len() == 1 {
+        return memchr::memchr(first, bytes);
+    }
+    let mut start = 0;
+    if needle.len() <= 8 {
+        // When the first byte already matches, the last byte is a better
+        // filter for repeated prefixes. Index this window by candidate start
+        // so either filter returns the same absolute position in `bytes`.
+        let probe = if bytes[0] == first { needle.len() - 1 } else { 0 };
+        let candidates = &bytes[probe..probe + last + 1];
+        for _ in 0..2 {
+            start += memchr::memchr(needle[probe], &candidates[start..])?;
+            if bytes[start..].starts_with(needle) {
+                return Some(start);
+            }
+            // Only this starting position failed. A match can overlap it.
+            start += 1;
+        }
+    }
+    memchr::memmem::find(&bytes[start..], needle).map(|i| start + i)
+}
+
+fn consume_bounds(start: Value, end: Value) -> (i64, i64) {
     let (first, last) = (unbox_int(start), unbox_int(end));
     fai_drop(start);
     fai_drop(end);
-    fai_box_int(find(haystack, needle, first, last))
+    (first, last)
 }
 
 fn span(bytes: &[u8], start: i64, end: i64, words: [u64; 4]) -> i64 {
@@ -48,19 +78,23 @@ pub extern "C" fn fai_bytes_span_borrowed(
     end: Value,
     class: Value,
 ) -> Value {
-    let (first, last) = (unbox_int(start), unbox_int(end));
-    fai_drop(start);
-    fai_drop(end);
+    let (first, last) = consume_bounds(start, end);
+    fai_box_int(fai_bytes_span_raw(bytes, first, last, class))
+}
+
+/// Borrow the byte buffer and class. The bounds and result are raw signed
+/// integers, including the clamped start of an empty or reversed range.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_span_raw(bytes: Value, first: i64, last: i64, class: Value) -> i64 {
     // SAFETY: class is a typed four-Int tuple and both buffers remain borrowed
     // through this call. The class words are copied before scanning the bytes.
-    let result = unsafe {
+    unsafe {
         let object = crate::as_obj(class);
         let offset = crate::data_offset(object);
         let words =
             std::array::from_fn(|i| unbox_int(crate::read_i64(object, offset + i * 8)) as u64);
         span(bytes_bytes(bytes), first, last, words)
-    };
-    fai_box_int(result)
+    }
 }
 
 /// Find the first complete pattern in a clamped byte range, returning an absolute
@@ -83,8 +117,15 @@ pub extern "C" fn fai_bytes_find_borrowed(
     start: Value,
     end: Value,
 ) -> Value {
-    // SAFETY: both arguments are live Bytes buffers retained by the caller.
-    unsafe { search(bytes_bytes(bytes), bytes_bytes(needle), start, end) }
+    let (first, last) = consume_bounds(start, end);
+    fai_box_int(fai_bytes_find_raw(bytes, needle, first, last))
+}
+
+/// Search borrowed Bytes with raw signed bounds, returning a raw offset or -1.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_find_raw(bytes: Value, needle: Value, start: i64, end: i64) -> i64 {
+    // SAFETY: both buffers remain owned by the caller throughout the search.
+    unsafe { find(bytes_bytes(bytes), bytes_bytes(needle), start, end) }
 }
 
 /// Search for the UTF-8 bytes of a String without constructing a pattern buffer.
@@ -111,8 +152,21 @@ pub extern "C" fn fai_bytes_find_utf8_borrowed(
     start: Value,
     end: Value,
 ) -> Value {
-    // SAFETY: bytes is Bytes and needle is String; the caller retains both.
-    unsafe { search(bytes_bytes(bytes), string_bytes(needle), start, end) }
+    let (first, last) = consume_bounds(start, end);
+    fai_box_int(fai_bytes_find_utf8_raw(bytes, needle, first, last))
+}
+
+/// Search borrowed Bytes for a borrowed UTF-8 string with raw signed bounds.
+/// The return value is a raw byte offset or -1.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_find_utf8_raw(
+    bytes: Value,
+    needle: Value,
+    start: i64,
+    end: i64,
+) -> i64 {
+    // SAFETY: the caller retains the buffer and the inline or sliced string.
+    unsafe { find(bytes_bytes(bytes), string_bytes(needle), start, end) }
 }
 
 #[cfg(test)]
@@ -311,6 +365,49 @@ mod tests {
     }
 
     #[test]
+    fn fallback_can_overlap_the_last_failed_short_match() {
+        assert_eq!(find(b"..!aaaab?", b"aab", 2, 8), 5);
+    }
+
+    #[test]
+    fn last_byte_filter_reports_the_start_of_a_complete_match() {
+        assert_eq!(find(b"!aaaaaab?", b"aab", 1, 8), 5);
+    }
+
+    #[test]
+    fn an_equal_length_range_requires_an_exact_match() {
+        assert_eq!(find(b"aba", b"baa", 0, 3), -1);
+    }
+
+    #[test]
+    fn a_miss_at_the_only_candidate_near_the_end_leaves_an_empty_filter() {
+        assert_eq!(find(b"..aaac", b"aaab", 0, 6), -1);
+    }
+
+    #[test]
+    fn eight_byte_pattern_can_end_at_the_exclusive_limit() {
+        assert_eq!(find(b"abcabcabcab!", b"abcabcab", 1, 11), 3);
+    }
+
+    #[test]
+    fn a_nine_byte_pattern_uses_the_general_range_search() {
+        assert_eq!(find(b"abcabcabcabc", b"abcabcabc", 1, 12), 3);
+    }
+
+    #[test]
+    fn raw_binary_offsets_do_not_consume_either_buffer() {
+        let _guard = lock();
+        let base = (live_count(), live_bytes());
+        let input = make_bytes(&[0, 1, 255, 1]);
+        let needle = make_bytes(&[255]);
+        assert_eq!(fai_bytes_find_raw(input, needle, i64::MIN, i64::MAX), 2);
+        assert_eq!(fai_bytes_find_raw(input, needle, 3, i64::MAX), -1);
+        fai_drop(input);
+        fai_drop(needle);
+        assert_eq!((live_count(), live_bytes()), base);
+    }
+
+    #[test]
     fn long_repetitive_patterns_preserve_first_match() {
         let mut bytes = vec![b'a'; 20000];
         bytes.push(b'b');
@@ -425,6 +522,20 @@ mod proptests {
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn short_patterns_match_the_first_window_in_dense_inputs(
+            bytes in proptest::collection::vec(0u8..3, 0..192),
+            needle in proptest::collection::vec(0u8..3, 1..=9),
+            start in 0usize..48,
+            count in 0usize..192,
+        ) {
+            let lo = start.min(bytes.len());
+            let hi = (lo + count).min(bytes.len());
+            let expected = bytes[lo..hi].windows(needle.len())
+                .position(|part| part == needle).map_or(-1, |i| (lo + i) as i64);
+            prop_assert_eq!(find(&bytes, &needle, lo as i64, hi as i64), expected);
+        }
+
         #[test]
         fn byte_class_scan_agrees_with_set_membership(
             bytes in proptest::collection::vec(any::<u8>(), 0..256),

@@ -340,6 +340,12 @@ retired; IDs are not reused).
   for literal protocol delimiters. HTTP retains checked fallback scans for
   unproven internal ranges and filters validated ASCII header initials before
   lowercasing names for protocol metadata.
+  Typed native calls pass raw bounds and return a raw signed offset. Converting
+  a uniform bound releases a full-width box once. Single bytes use `memchr`;
+  patterns up to eight bytes test at most two candidate starts before passing
+  the remaining suffix to `memmem`. If the first byte already matches, scanning
+  for the final byte helps with repeated prefixes. A failed candidate rules out
+  only its own starting position. Both entry ABIs use the same range rules.
 
 - Native Result decomposition is opt-in through the primitive ABI catalog. A
   portable C entry returns the raw tag and writes one owned payload to an aligned

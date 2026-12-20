@@ -59,10 +59,10 @@ impl Harness {
 fn full_width_bounds_and_owned_buffers_are_released() {
     let mut h = Harness::new();
     let baseline = (rt::live_count(), rt::live_bytes());
-    let value = h.call(
-        "search",
-        &[rt::make_int(i64::MIN), rt::make_int(i64::MAX), bytes("\0b"), bytes("c\0b")],
-    );
+    let args = [rt::make_int(i64::MIN), rt::make_int(i64::MAX), bytes("\0b"), bytes("c\0b")];
+    rt::reset_allocations();
+    let value = h.call("search", &args);
+    assert_eq!(rt::allocations(), 0, "the full-width bounds were boxed again");
     assert_eq!(rt::read_int(value), 1);
     rt::fai_drop(value);
     assert_eq!((rt::live_count(), rt::live_bytes()), baseline);
