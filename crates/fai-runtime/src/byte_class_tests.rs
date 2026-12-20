@@ -10,6 +10,34 @@ use crate::{allocations, fai_drop, from_bool, live_bytes, live_count, make_int, 
 const LETTER_A: [u64; 4] = [0, 1 << (b'a' - 64), 0, 0];
 
 #[test]
+fn mask_setup_runs_once_for_the_selected_vector_scanner() {
+    let mut setups = 0;
+    let input = [b'a'; 513];
+    let consumed = super::vector_prefix(&input[1..], || {
+        setups += 1;
+        super::tables(LETTER_A)
+    });
+    // Scalar fallback consumes no vectors and needs neither mask.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    let expected = usize::from(std::arch::is_x86_feature_detected!("ssse3"));
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    let expected = usize::from(std::arch::is_aarch64_feature_detected!("neon"));
+    #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let expected = 0usize;
+    assert_eq!((setups, consumed), (expected, expected * 512));
+}
+
+#[test]
+fn compiled_and_dynamic_masks_agree_on_a_high_byte_after_the_scalar_prefix() {
+    let words = [0, 0, 0, 1 << 63];
+    let mut bytes = [255; 515];
+    bytes[510] = 254;
+    let window = &bytes[1..];
+    assert_eq!(prefix(window, words), 509);
+    assert_eq!(table_prefix(window, &byte_class_table(words)), 509);
+}
+
+#[test]
 fn literal_class_borrows_the_exact_view() {
     let _guard = lock();
     let baseline = (live_count(), live_bytes());

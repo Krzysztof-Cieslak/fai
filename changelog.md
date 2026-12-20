@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Prepare byte-class masks inside the selected SSSE3 or NEON scanner,
+  reducing setup work for long binary and text scans.
 - Reuse a task's channel registration across blocking sends and receives.
   Repeated waits avoid allocating a separate notification object.
 - Share partial applications with constant arguments in scheduled programs,
