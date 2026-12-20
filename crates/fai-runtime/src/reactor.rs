@@ -28,7 +28,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::io;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -709,6 +709,29 @@ fn finish_connect(stream: &mut TcpStream, src: &Arc<IoSource>) -> Result<(), Str
     }
 }
 
+// A successful send has the same one-field value for every socket. The
+// scheduler's ownership operations support permanent data cells, including
+// across task boundaries. An inline caller can still require a fresh cell.
+fn send_success() -> Value {
+    if scheduler::in_task() { permanent_success() } else { ok_result(crate::FAI_UNIT) }
+}
+
+fn permanent_success() -> Value {
+    #[repr(C)]
+    struct Success {
+        header: AtomicU64,
+        unit: Value,
+    }
+    const _: () = assert!(std::mem::offset_of!(Success, unit) == crate::COMPACT_FIELDS_OFFSET);
+    static SUCCESS: Success = Success {
+        header: AtomicU64::new(
+            crate::compact_data_metadata(0, 1, 0).expect("compact Ok") | crate::IMMORTAL_RC,
+        ),
+        unit: crate::FAI_UNIT,
+    };
+    crate::from_obj((&raw const SUCCESS).cast_mut().cast())
+}
+
 /// `Net.send`: write all of `bytes` to a connection (parking while the send buffer
 /// is full). Returns `Result Unit String`. Consumes both operands.
 #[unsafe(no_mangle)]
@@ -730,7 +753,7 @@ pub extern "C" fn fai_net_send(conn: Value, bytes: Value) -> Value {
     crate::fai_drop(conn);
     crate::fai_drop(bytes);
     match result {
-        Ok(()) => ok_result(crate::FAI_UNIT),
+        Ok(()) => send_success(),
         Err(e) => err_result(&e),
     }
 }
@@ -785,7 +808,7 @@ pub extern "C" fn fai_net_send_many(conn: Value, chunks: Value) -> Value {
     crate::fai_drop(conn);
     crate::fai_drop(chunks);
     match result {
-        Ok(()) => ok_result(crate::FAI_UNIT),
+        Ok(()) => send_success(),
         Err(error) => err_result(&error),
     }
 }
@@ -1156,7 +1179,7 @@ pub extern "C" fn fai_udp_send(sock: Value, host: Value, port: Value, bytes: Val
     crate::fai_drop(sock);
     crate::fai_drop(bytes);
     match result {
-        Ok(()) => ok_result(crate::FAI_UNIT),
+        Ok(()) => send_success(),
         Err(e) => err_result(&e),
     }
 }
@@ -1262,6 +1285,48 @@ mod tests {
 
     use super::*;
     use crate::scheduler::block_on;
+
+    #[test]
+    fn an_inline_send_returns_an_ordinary_success_cell() {
+        let _guard = crate::tests::lock();
+        let before = (crate::live_count(), crate::live_bytes());
+        let success = send_success();
+        assert_ne!(success, permanent_success());
+        assert_eq!(crate::fai_equal_borrowed(success, permanent_success()), crate::from_bool(true));
+        assert_eq!(crate::values_hash(success), crate::values_hash(permanent_success()));
+        crate::fai_drop(success);
+        assert_eq!((crate::live_count(), crate::live_bytes()), before);
+    }
+
+    #[test]
+    fn sharing_and_resetting_a_success_never_recycles_the_static_cell() {
+        let _guard = crate::tests::lock();
+        let before = crate::allocations();
+        let value = crate::fai_mark_shared(permanent_success());
+        let reference = crate::fai_dup(value);
+        assert_eq!(crate::fai_drop_reuse(reference), crate::NO_REUSE);
+        assert_eq!(crate::fai_data_field(value, 0), crate::FAI_UNIT);
+        // SAFETY: the sole uniform field has been loaded and is immediate.
+        assert_eq!(unsafe { crate::fai_reset_fields(value) }, crate::NO_REUSE);
+        assert_eq!(crate::data_tag_of(permanent_success()), 0);
+        assert_eq!(crate::allocations(), before);
+    }
+
+    #[test]
+    fn simultaneous_send_success_readers_preserve_the_shared_header() {
+        let _guard = crate::tests::lock();
+        let first = permanent_success();
+        let other = std::thread::spawn(move || {
+            let second = permanent_success();
+            assert_eq!(second, first);
+            assert_eq!(crate::fai_data_field(second, 0), crate::FAI_UNIT);
+            crate::fai_drop(second);
+        });
+        crate::fai_drop(crate::fai_dup(first));
+        other.join().unwrap();
+        // SAFETY: the static object always retains its original header.
+        assert_eq!(unsafe { crate::rc_load(crate::as_obj(first)) }, crate::IMMORTAL_RC);
+    }
 
     #[test]
     fn socket_vectored_send_preserves_order_and_empty_slices() {
@@ -1652,6 +1717,7 @@ mod tests {
                         fai_net_send(crate::fai_dup(conn), crate::make_bytes(b"Q"))
                     };
                     assert_eq!(crate::read_int(crate::fai_data_tag(sent)), 0);
+                    assert_eq!(sent, permanent_success());
                     crate::fai_drop(sent);
                     peer.write_all(b"R").unwrap();
                     let task = scheduler::spawn(Box::new(move || {
