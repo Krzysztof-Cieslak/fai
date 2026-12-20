@@ -82,6 +82,15 @@ retired; IDs are not reused).
   requests use one flushing transport. After a drain, a fresh read without
   surplus resumes direct sending, retaining the writer for later pipelines.
 
+- Scheduled programs use runtime count operations that already skip immortal
+  headers. A closed compact construction can therefore live in the native
+  data section if every evaluated uniform slot is a tagged constant or a
+  relocation to other immortal data. Wide Int literals use the ordinary box
+  layout with an immortal count. Each operand still runs in order. Scalar
+  slots, dynamic pointers, reuse tokens and destination-passing loops keep
+  ordinary construction. Serial fixed-shape decrements may omit the immortal
+  guard and retain their original allocation policy.
+
 - On x86-64 System V and AArch64 a monomorphic direct call may return two
   independently owned uniform tuple fields. Eligible fields are strings, bytes,
   lists, arrays, Prelude options and nested structural aggregates whose contents
