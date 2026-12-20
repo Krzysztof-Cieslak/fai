@@ -3674,8 +3674,22 @@ fn char_byte_offset(s: &str, char_idx: i64) -> usize {
     if index == s.len() || s.as_bytes()[..index].is_ascii() {
         return index;
     }
-    // `nth(k)` yields the k-th char's byte index, or `None` once exhausted.
-    s.char_indices().nth(index).map_or(s.len(), |(i, _)| i)
+    // A prefix of at most k bytes cannot contain more than k scalars.
+    // Count whole scalars in those bytes in bulk, stopping on a boundary.
+    // Even for four-byte scalars each iteration removes roughly a quarter
+    // of the remaining distance, without rescanning any counted prefix.
+    let mut remaining = index;
+    let mut offset = 0;
+    while remaining >= 32 {
+        let rest = &s[offset..];
+        if remaining >= rest.len() {
+            return s.len();
+        }
+        let bytes = rest.floor_char_boundary(remaining);
+        remaining -= rest[..bytes].chars().count();
+        offset += bytes;
+    }
+    s[offset..].char_indices().nth(remaining).map_or(s.len(), |(i, _)| offset + i)
 }
 
 /// Resolves a clamped scalar index, using the stored ASCII fact when available.
@@ -3755,12 +3769,27 @@ pub extern "C" fn fai_string_substring(start: Value, len: Value, s: Value) -> Va
     let (cstart, clen) = (unbox_int(start), unbox_int(len));
     fai_drop(start);
     fai_drop(len);
+    fai_string_substring_raw(cstart, clen, s)
+}
+
+/// Slice an owned String at signed scalar offsets, without boxing the indices.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_substring_raw(start: i64, len: i64, s: Value) -> Value {
+    let first = start.max(0);
+    let end = start.saturating_add(len).max(first);
     // SAFETY: `s` is a boxed string-like value of valid UTF-8.
     unsafe {
-        let total = read_u64(as_obj(s), STRING_LEN_OFFSET) as usize;
-        let b0 = string_char_offset(s, cstart);
-        let b1 = if clen <= 0 { b0 } else { string_char_offset(s, cstart.saturating_add(clen)) };
-        if b0 == 0 && b1 == total {
+        let text = string_str(s);
+        let (b0, b1) = if string_is_ascii(s) {
+            let clamp = |n: i64| usize::try_from(n).unwrap_or(usize::MAX).min(text.len());
+            (clamp(first), clamp(end))
+        } else {
+            // The second boundary is relative to the first. Negative starts
+            // still count toward the requested length before clamping.
+            let b0 = char_byte_offset(text, first);
+            (b0, b0 + char_byte_offset(&text[b0..], end - first))
+        };
+        if b0 == 0 && b1 == text.len() {
             return s; // the whole string: hand the operand back
         }
         let piece = make_piece(s, b0, b1 - b0);
@@ -3775,6 +3804,12 @@ pub extern "C" fn fai_string_substring(start: Value, len: Value, s: Value) -> Va
 pub extern "C" fn fai_string_take(n: Value, s: Value) -> Value {
     let count = unbox_int(n);
     fai_drop(n);
+    fai_string_take_raw(count, s)
+}
+
+/// Take a scalar-counted prefix, consuming the String and taking a raw count.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_take_raw(count: i64, s: Value) -> Value {
     // SAFETY: `s` is a boxed string-like value of valid UTF-8.
     unsafe {
         let end = string_char_offset(s, count);
@@ -3793,6 +3828,12 @@ pub extern "C" fn fai_string_take(n: Value, s: Value) -> Value {
 pub extern "C" fn fai_string_drop(n: Value, s: Value) -> Value {
     let count = unbox_int(n);
     fai_drop(n);
+    fai_string_drop_raw(count, s)
+}
+
+/// Drop a scalar-counted prefix, consuming the String and taking a raw count.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_drop_raw(count: i64, s: Value) -> Value {
     // SAFETY: `s` is a boxed string-like value of valid UTF-8.
     unsafe {
         let total = string_bytes(s).len();
@@ -4549,21 +4590,25 @@ pub extern "C" fn fai_bytes_concat_many(chunks: Value) -> Value {
 pub extern "C" fn fai_bytes_slice(start: Value, end: Value, b: Value) -> Value {
     let s = unbox_int(start);
     let e = unbox_int(end);
+    fai_drop(start);
+    fai_drop(end);
+    fai_bytes_slice_raw(s, e, b)
+}
+
+/// Slice owned Bytes at raw signed byte bounds. A full range transfers the input.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_bytes_slice_raw(start: i64, end: i64, b: Value) -> Value {
     // SAFETY: `b` is a boxed `Bytes`; the window is copied before `b` is dropped.
     let result = unsafe {
         let bytes = bytes_bytes(b);
         let len = bytes.len() as i64;
-        let lo = s.clamp(0, len) as usize;
-        let hi = e.clamp(lo as i64, len) as usize;
+        let lo = start.clamp(0, len) as usize;
+        let hi = end.clamp(lo as i64, len) as usize;
         if lo == 0 && hi == bytes.len() {
-            fai_drop(start);
-            fai_drop(end);
             return b;
         }
         make_bytes(&bytes[lo..hi])
     };
-    fai_drop(start);
-    fai_drop(end);
     fai_drop(b);
     result
 }

@@ -3710,14 +3710,20 @@ Editor integration:
     separators directly into one Fai buffer. Both list and array inputs remain
     borrowed; the two passes use constant auxiliary storage and support slice views.
     Character-indexed slicing resolves an ASCII prefix by its byte count after a
-    wide-byte ASCII check. Non-ASCII prefixes keep the Unicode-scalar walk; negative
-    and oversized indices remain clamped without narrowing a full-width Int.
+    wide-byte ASCII check. For a non-ASCII prefix, the remaining scalar index
+    gives a conservative byte distance. Round down to a UTF-8 boundary and
+    count complete scalars in bulk, leaving a short scalar walk at the end.
+    Negative and oversized indices remain clamped without narrowing a full-width Int.
     A second immutable descriptor of the same String kind records proven ASCII
     contents without adding per-object fields. Constructors and completed joins
     establish it, concatenation propagates it in constant work, and a Unicode
     append clears it, including inline native appends. Views inherit only their
     retained base's evidence. Known-ASCII lengths and boundary lookup use byte
     counts directly; unknown descriptors retain the existing scalar scans.
+    Direct `Bytes.slice`, `String.take`, `String.drop` and `String.substring`
+    calls accept raw integer bounds. A substring looks up the second boundary
+    relative to the first, with the absolute end clamped after saturated
+    addition so a negative start still counts toward the requested length.
     The consumed substring/take/drop index operands are released after decoding,
     including boxed full-width counts and shared start/length boxes.
     Concatenating the empty string returns the other operand without copying. Leaf

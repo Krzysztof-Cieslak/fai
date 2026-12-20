@@ -4103,6 +4103,9 @@ impl<M: Module> Translator<'_, M> {
         if let Some(v) = self.inline_prim(op, args) {
             return v;
         }
+        if let Some(v) = self.slice_prim(op, args) {
+            return v;
+        }
         // `Array` length/get/set/push on a statically-recognized array operand
         // compile to inline loads/stores (with an inline bounds check + located
         // abort), removing the per-access call + index unbox + dup/drop. A
@@ -4305,6 +4308,28 @@ impl<M: Module> Translator<'_, M> {
         self.builder.switch_to_block(done);
         self.builder.seal_block(done);
         self.mark_raw(result)
+    }
+
+    /// Slices own the input buffer and consume their scalar bounds. Decode an
+    /// existing uniform index once, including its drop, or use an existing raw Int.
+    fn slice_prim(&mut self, op: Prim, args: &[CExpr]) -> Option<Value> {
+        let symbol = match op {
+            Prim::BytesSlice => "fai_bytes_slice_raw",
+            Prim::StringSubstring => "fai_string_substring_raw",
+            Prim::StringTake => "fai_string_take_raw",
+            Prim::StringDrop => "fai_string_drop_raw",
+            _ => return None,
+        };
+        let first = self.expr(&args[0]);
+        let mut words = [self.as_raw_int(first); 3];
+        if args.len() == 3 {
+            let second = self.expr(&args[1]);
+            words[1] = self.as_raw_int(second);
+        }
+        words[args.len() - 1] = self.expr_boxed(&args[args.len() - 1]);
+        let function = self.runtime(symbol, args.len(), true);
+        let call = self.builder.ins().call(function, &words[..args.len()]);
+        Some(self.builder.inst_results(call)[0])
     }
 
     /// Appends a short literal directly into a unique inline String with room.

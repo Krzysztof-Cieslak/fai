@@ -380,6 +380,36 @@ fn utf8_delimiter_search_borrows_text_and_passes_raw_scalars() {
 }
 
 #[test]
+fn substring_indices_need_no_integer_boxing() {
+    let ir = entry_ir(
+        "module M\npublic cut : Int -> Int -> String -> String\nlet cut a b text = String.substring a b text\n",
+        "cut",
+    );
+    assert_eq!(call_count(&ir), 1, "only the slice call remains:\n{ir}");
+    assert!(!ir.contains("ishl"), "the indices stay raw:\n{ir}");
+}
+
+#[test]
+fn byte_slice_indices_need_no_integer_boxing() {
+    let ir = entry_ir(
+        "module M\npublic cut : Int -> Int -> Bytes -> Bytes\nlet cut a b input = Bytes.slice a b input\n",
+        "cut",
+    );
+    assert_eq!(call_count(&ir), 1, "only the slice call remains:\n{ir}");
+    assert!(!ir.contains("ishl"), "the indices stay raw:\n{ir}");
+}
+
+#[test]
+fn prefix_and_suffix_counts_need_no_integer_boxing() {
+    let ir = entry_ir(
+        "module M\npublic cut : Int -> Int -> String -> String\nlet cut a b text = String.take b (String.drop a text)\n",
+        "cut",
+    );
+    assert_eq!(call_count(&ir), 2, "only the two slice calls remain:\n{ir}");
+    assert!(!ir.contains("ishl"), "the counts stay raw:\n{ir}");
+}
+
+#[test]
 fn byte_length_is_a_native_load() {
     let ir = entry_ir(
         "module M\npublic length : Bytes -> Int\nlet length bytes = Bytes.length bytes\n",

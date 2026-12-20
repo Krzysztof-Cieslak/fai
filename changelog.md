@@ -205,6 +205,9 @@
   to cover the larger capability dictionary.
 - Transfer uniquely owned inline buffers between String and Bytes without
   copying, while preserving UTF-8 validation, substring views and shared aliases.
+- Pass `Bytes.slice` and String slice indices in integer registers. Locate a
+  Unicode substring's end from its start without rescanning the preceding text,
+  and count long UTF-8 prefixes in blocks.
 - Read buffered HTTP request bodies in bounded 15 KiB batches, reducing transient
   page mappings while retaining normal large-body reclamation and streaming
   response chunk sizes.
