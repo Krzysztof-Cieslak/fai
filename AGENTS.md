@@ -2366,6 +2366,8 @@ When a task writes to TCP and starts a read on that connection in one turn,
 a busy sole worker may first run other ready tasks. The hint expires on a read
 or a task switch. Such handoffs check readiness after at most sixteen consecutive
 resumes; other tasks keep the usual 64-resume poll budget.
+Successful scheduled TCP, vectored TCP and UDP sends share one permanent
+`Ok ()` value. Inline execution keeps the ordinary owned result layout.
 Concurrent operations cannot consume the notification in that interval. Network
 and reactor tests have bounded CI timeouts so a stalled wait fails promptly.
 

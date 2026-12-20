@@ -13,6 +13,7 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Avoid allocating a result cell for each successful scheduled TCP or UDP send.
 - Skip empty prefixes and suffixes when formatting integers in a frame slot.
 - Avoid a heap allocation when a short decimal String is read immediately
   for its length, a comparison, a search or a text encoding.

@@ -5697,6 +5697,9 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     batches up to 128 nonempty buffers to reduce split writes; other platforms
     keep 16. Managed plain HTTP uses it after buffering the complete body.
     TLS and arbitrary Transport values retain the contiguous send fallback.
+    Scheduled TCP and UDP sends return a permanent compact `Ok ()` on
+    success. Its sole field is immediate, so it owns no socket or buffer.
+    Inline callers retain ordinary result storage. Errors keep their text.
     Unix vectored writes use per-call SIGPIPE suppression so a disconnected
     peer becomes an ordinary send error, including in native executables with
     default signal handling. Existing process signal handlers are untouched.
