@@ -2213,8 +2213,9 @@ After byte parsing, a uniquely owned head transfers into its retained header
 text instead of being copied; shared inputs retain ordinary value semantics.
 Saved headers may keep the buffer's normal bounded growth capacity.
 Long valid byte-class prefixes use bounded 16-byte vector loads on supported
-x86-64 and ARM64 processors. Two small lookup tables are built within each call;
-short prefixes and unsupported targets retain scalar scans. The first rejected
+x86-64 and ARM64 processors. For a known four-word literal, the compiler can
+embed a byte-membership table and both vector masks as read-only data. Dynamic
+classes build the masks only for long prefixes. The first rejected
 byte and exclusive end remain exact. HTTP metadata helpers directly handle
 empty field lists after head validation, avoiding empty transformations while
 preserving nonempty field order, errors and framing defaults.

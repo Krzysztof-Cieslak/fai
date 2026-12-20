@@ -13,6 +13,21 @@ let testSpan bytes start finish words = Prim.bytesSpan bytes start finish words
 
 public testAll : String -> Int -> Int -> Int -> Int -> Bool
 let testAll text a b c d = Prim.stringBytesAll text a b c d
+
+public fixedSpan : Bytes -> Int -> Int -> Int
+let fixedSpan bytes start finish =
+  Prim.bytesSpan bytes start finish (0x8000000000000000, 0x7fffffffffffffff, -1, -1)
+
+public fixedText : String -> Bool
+let fixedText text = Prim.stringBytesAll text 0x8000000000000000 0 0x20000000000 8
+
+public varyingText : String -> Int -> Bool
+let varyingText text mask = Prim.stringBytesAll text 0 0 mask 8
+
+public varyingSpan : Bytes -> Bool -> Int
+let varyingSpan bytes allow =
+  let mask = if allow then (-1, -1, -1, -1) else (0, -1, -1, -1)
+  Prim.bytesSpan bytes 0 4 mask
 "#;
 
 const MAIN: &str = r#"module Main
@@ -36,7 +51,12 @@ let main runtime =
     (fun _ -> Callback.call (Bytes.testAll view 0 0 (-1)) (-1))
     (fun _ -> Bytes.testAll view (-1) (-1) 0 (-1))
   let valid = Uniform.accept { enabled = true, extra = 42 } "?" 0x8000000000000000
-  let textOk = allowed && not rejected && valid && String.length view = 300
+  let (span, matches) = Async.parallel2 runtime.concurrency
+    (fun _ -> Bytes.fixedSpan bytes 0x8000000000000000 0x7fffffffffffffff)
+    (fun _ -> Bytes.fixedText view)
+  let fixed = span = 3 && matches && Bytes.fixedText "?" && not (Bytes.fixedText "!")
+  let dynamic = Bytes.varyingSpan bytes true = 4 && Bytes.varyingSpan bytes false = 0 && Bytes.varyingText view (-1) && not (Bytes.varyingText view 0)
+  let textOk = allowed && not rejected && valid && String.length view = 300 && fixed && dynamic
   runtime.console.writeLine (if first = 3 && second = 3 && complete = 4 && uniform && longOk && textOk && Bytes.toList bytes = [63, 64, 126, 127] && words = (-9223372036854775807 - 1, 9223372036854775807, 0, 0) then "ok" else "bad")
 "#;
 
@@ -72,6 +92,44 @@ let accept settings text word =
     let id = db.add_source("Main.fai".into(), MAIN.into());
     let file = db.source_file(id).unwrap();
     (db, file)
+}
+
+#[track_caller]
+fn check_scanner(name: &str, expected: &str, unused: &str) {
+    let (db, _) = source();
+    let bytes = db
+        .all_source_files()
+        .into_iter()
+        .find(|file| file.path(&db).ends_with("/Bytes.fai"))
+        .unwrap();
+    let object = fai_driver::object_code(&db, bytes, Symbol::intern(name), true);
+    let uses = |symbol: &str| object.windows(symbol.len()).any(|w| w == symbol.as_bytes());
+    assert!(
+        uses(expected),
+        "{name} should call {expected}: {}",
+        fai_core::pretty_def(&fai_rc::rc(&db, bytes, Symbol::intern(name)))
+    );
+    assert!(!uses(unused), "{name} should omit {unused}");
+}
+
+#[test]
+fn a_span_with_a_literal_wide_integer_tuple_uses_compiled_masks() {
+    check_scanner("fixedSpan", "fai_bytes_span_table", "fai_bytes_span_raw");
+}
+
+#[test]
+fn a_string_with_four_literal_words_uses_compiled_masks() {
+    check_scanner("fixedText", "fai_string_bytes_all_table", "fai_string_bytes_all_raw");
+}
+
+#[test]
+fn a_class_selected_by_a_parameter_uses_the_dynamic_span() {
+    check_scanner("varyingSpan", "fai_bytes_span_raw", "fai_bytes_span_table");
+}
+
+#[test]
+fn a_single_unknown_class_word_keeps_dynamic_string_validation() {
+    check_scanner("varyingText", "fai_string_bytes_all_raw", "fai_string_bytes_all_table");
 }
 
 #[test]

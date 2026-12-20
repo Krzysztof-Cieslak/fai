@@ -4091,8 +4091,10 @@ impl<M: Module> Translator<'_, M> {
                 self.dup_value(word, &Ty::int());
                 return word;
             }
-            let value = self.expr(arg);
-            return self.ensure_boxed(value);
+            // Identical mask words can share an IntBox binding. Use the
+            // same slot conversion as an individual tuple field so that a
+            // repeated constant still has a known uniform representation.
+            return self.expr_boxed(arg);
         }
         if op == Prim::DataPeek
             && let [base, index] = args
@@ -4135,6 +4137,11 @@ impl<M: Module> Translator<'_, M> {
             for (slot, arg) in values[1..].iter_mut().zip(&args[1..]) {
                 let word = self.expr(arg);
                 *slot = self.as_raw_int(word);
+            }
+            if let Some(table) = self.raw_byte_class(&values[1..]) {
+                let f = self.runtime("fai_string_bytes_all_table", 2, true);
+                let call = self.builder.ins().call(f, &[values[0], table]);
+                return self.builder.inst_results(call)[0];
             }
             let f = self.runtime("fai_string_bytes_all_raw", values.len(), true);
             let call = self.builder.ins().call(f, &values);
@@ -4223,7 +4230,7 @@ impl<M: Module> Translator<'_, M> {
             // The two borrowed operands are in different positions for a
             // span and a search. Scalar bounds are owned: converting a
             // uniform one to raw also releases any full-width integer box.
-            let values: [Value; 4] = std::array::from_fn(|i| {
+            let mut values: [Value; 4] = std::array::from_fn(|i| {
                 let value = self.expr(&args[i]);
                 if op.borrows_argument(i, &args[0].ty) {
                     self.ensure_boxed(value)
@@ -4231,6 +4238,14 @@ impl<M: Module> Translator<'_, M> {
                     self.as_raw_int(value)
                 }
             });
+            let symbol = if op == Prim::BytesSpan
+                && let Some(table) = self.boxed_byte_class(values[3])
+            {
+                values[3] = table;
+                "fai_bytes_span_table"
+            } else {
+                symbol
+            };
             let function = self.runtime(symbol, values.len(), true);
             let call = self.builder.ins().call(function, &values);
             return Some(self.mark_raw(self.builder.inst_results(call)[0]));

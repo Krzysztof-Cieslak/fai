@@ -121,6 +121,7 @@ fn register_runtime(builder: &mut JITBuilder) {
     sym!("fai_string_bytes_all", rt::fai_string_bytes_all);
     sym!("fai_string_bytes_all_borrowed", rt::fai_string_bytes_all_borrowed);
     sym!("fai_string_bytes_all_raw", rt::fai_string_bytes_all_raw);
+    sym!("fai_string_bytes_all_table", rt::fai_string_bytes_all_table);
     sym!("fai_string_split", rt::fai_string_split);
     sym!("fai_string_split_borrowed", rt::fai_string_split_borrowed);
     sym!("fai_string_join", rt::fai_string_join);
@@ -145,6 +146,7 @@ fn register_runtime(builder: &mut JITBuilder) {
     sym!("fai_bytes_span", rt::fai_bytes_span);
     sym!("fai_bytes_span_borrowed", rt::fai_bytes_span_borrowed);
     sym!("fai_bytes_span_raw", rt::fai_bytes_span_raw);
+    sym!("fai_bytes_span_table", rt::fai_bytes_span_table);
     sym!("fai_bytes_slice", rt::fai_bytes_slice);
     sym!("fai_bytes_slice_raw", rt::fai_bytes_slice_raw);
     sym!("fai_bytes_from_list", rt::fai_bytes_from_list);

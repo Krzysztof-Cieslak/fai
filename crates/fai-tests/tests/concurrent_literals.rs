@@ -22,6 +22,9 @@ let build _ = Entry "λ" 9223372036854775807 [2, 5, 8] true '€' ()
 public record : Unit -> { label : String, count : Int }
 let record _ = { label = "first", count = 7 }
 
+public repeated : Unit -> Int * Int * Int
+let repeated _ = (-9223372036854775807, -9223372036854775807, 0)
+
 public blank : Unit -> { name : Option String, code : Option Int }
 let blank _ = { name = None, code = None }
 
@@ -107,6 +110,27 @@ fn a_repeated_constructor_shares_one_immutable_graph_without_heap_objects() {
     assert_eq!(first, second);
     assert_eq!(rt::data_tag_of(first), 1);
     assert_eq!(rt::fai_drop_reuse(first), 0);
+    rt::fai_drop(second);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
+}
+
+#[test]
+fn a_shared_wide_literal_box_stays_permanent_in_both_slots() {
+    let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (db, file) = program();
+    let mut program = fai_driver::jit_compile(&db, file).unwrap();
+    let repeated = program.function(Symbol::intern("repeated")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    rt::reset_allocations();
+    let row = rt::apply(repeated, &[rt::FAI_UNIT]);
+    rt::fai_mark_shared(row);
+    let first = rt::fai_data_field(row, 0);
+    let second = rt::fai_data_field(row, 1);
+    assert_eq!(rt::allocations(), 0);
+    assert_eq!(rt::read_int(first), -i64::MAX);
+    assert_eq!(rt::read_int(second), -i64::MAX);
+    rt::fai_drop(row);
+    rt::fai_drop(first);
     rt::fai_drop(second);
     assert_eq!((rt::live_count(), rt::live_bytes()), before);
 }
