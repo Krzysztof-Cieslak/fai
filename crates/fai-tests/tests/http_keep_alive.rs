@@ -917,18 +917,16 @@ let failingTransport = { Transport with close _ = (), recv _ = Err "unexpected r
 public testFailure : Unit -> Bool / { Concurrency, Net, Tls }
 let testFailure _ =
   let c = stdConcurrency
-  let queue = { credits = c.channel 2, ready = c.channel 1, state = c.channel 1 }
-  let reply = c.channel 1
-  let _ = outputCredits c queue.credits 2
-  let _ = c.send queue.state (PendingOutput 0 [] None)
-  let _ = outputPut c queue (Bytes.fromString "first") None
-  let _ = outputPut c queue Bytes.empty (Some reply)
+  let queue = { progress = c.channel 1, ready = c.channel 1, state = c.channel 1 }
+  let _ = c.send queue.state (PendingOutput 1 [Bytes.fromString "first"] true)
+  let _ = c.send queue.ready ()
   let _ = c.close queue.ready
   let _ = outputWorker c queue failingTransport
-  let _ = c.close reply
-  let reported = c.recv reply
-  let rejected = outputPut c queue Bytes.empty None
-  reported = Some (Err "failed send") && Result.isErr rejected
+  let _ = c.close queue.progress
+  let woke = c.recv queue.progress
+  let reported = outputFlush c queue
+  let rejected = outputPut c queue (Bytes.fromString "second")
+  woke = Some () && reported = Err "failed send" && rejected = reported
 public main : Runtime -> Unit / { Concurrency, Net, Tls }
 let main _ =
   let _ = testFailure ()
@@ -939,6 +937,128 @@ let main _ =
     let before = (rt::live_count(), rt::live_bytes());
     assert_eq!(run_output_probe(function, rt::FAI_UNIT), 3);
     assert_eq!((rt::live_count(), rt::live_bytes()), before);
+}
+
+#[test]
+fn completion_releases_only_in_flight_messages_and_wakes_a_registered_waiter_once() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = compile_http_probe(
+        r#"
+public testComplete : Unit -> Bool / { Concurrency }
+let testComplete _ =
+  let c = stdConcurrency
+  let queue = { progress = c.channel 2, ready = c.channel 1, state = c.channel 1 }
+  let queued = [Bytes.fromString "last", Bytes.fromString "middle"]
+  let _ = c.send queue.state (PendingOutput 16 queued true)
+  let _ = outputComplete c queue 14 (Ok ())
+  let state = c.recv queue.state
+  let _ = c.send queue.state (PendingOutput 2 [] false)
+  let _ = outputComplete c queue 2 (Ok ())
+  let _ = c.close queue.progress
+  let signal = c.recv queue.progress
+  let second = c.recv queue.progress
+  let flushed = outputFlush c queue
+  state = Some (PendingOutput 2 queued false) && signal = Some () && second = None && flushed = Ok ()
+public main : Runtime -> Unit / { Concurrency }
+let main _ =
+  let _ = testComplete ()
+  ()
+"#,
+    );
+    let function = program.function(fai_syntax::Symbol::intern("testComplete")).unwrap();
+    assert_eq!(run_output_probe(function, fai_runtime::FAI_UNIT), 3);
+}
+
+#[test]
+fn in_flight_messages_alone_can_exhaust_admission() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = compile_http_probe(
+        r#"
+public testFull : Unit -> Bool / { Concurrency }
+let testFull _ =
+  let c = stdConcurrency
+  let queue = { progress = c.channel 1, ready = c.channel 1, state = c.channel 1 }
+  let _ = c.send queue.state (PendingOutput 16 [] false)
+  let _ = c.close queue.progress
+  let blocked = outputPut c queue (Bytes.fromString "over limit")
+  let state = c.recv queue.state
+  blocked = Err "buffered response writer cancelled" && state = Some (PendingOutput 16 [] true)
+public main : Runtime -> Unit / { Concurrency }
+let main _ =
+  let _ = testFull ()
+  ()
+"#,
+    );
+    let function = program.function(fai_syntax::Symbol::intern("testFull")).unwrap();
+    assert_eq!(run_output_probe(function, fai_runtime::FAI_UNIT), 3);
+}
+
+#[test]
+fn a_failed_batch_discards_queued_bytes_and_releases_a_waiting_flush() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = compile_http_probe(
+        r#"
+public testPending : Unit -> Bool / { Concurrency }
+let testPending _ =
+  let c = stdConcurrency
+  let queue = { progress = c.channel 1, ready = c.channel 1, state = c.channel 1 }
+  let _ = c.send queue.state (PendingOutput 2 [Bytes.fromString "pending"] true)
+  let _ = outputComplete c queue 1 (Err "disconnected")
+  let _ = c.close queue.progress
+  let signal = c.recv queue.progress
+  let result = outputFlush c queue
+  let state = c.recv queue.state
+  signal = Some () && result = Err "disconnected" && state = Some (FailedOutput "disconnected")
+public main : Runtime -> Unit / { Concurrency }
+let main _ =
+  let _ = testPending ()
+  ()
+"#,
+    );
+    let function = program.function(fai_syntax::Symbol::intern("testPending")).unwrap();
+    assert_eq!(run_output_probe(function, fai_runtime::FAI_UNIT), 3);
+}
+
+#[test]
+fn fragmented_pipeline_can_return_to_single_requests_and_batch_again() {
+    server(HANDLER, false, |socket| {
+        for _ in 0..32 {
+            send(socket, b"GET /a HTTP/1.1\r\nHost: x\r\n\r\nG");
+            assert_eq!(response(socket, false).body, b"/a:");
+            send(socket, b"ET /b HTTP/1.1\r\nHost: x\r\n\r\n");
+            assert_eq!(response(socket, false).body, b"/b:");
+            send(socket, b"GET /c HTTP/1.1\r\nHost: x\r\n\r\n");
+            assert_eq!(response(socket, false).body, b"/c:");
+            send(socket, b"GET /d HTTP/1.1\r\nHost: x\r\n\r\nGET /e HTTP/1.1\r\nHost: x\r\n\r\n");
+            assert_eq!(response(socket, false).body, b"/d:");
+            assert_eq!(response(socket, false).body, b"/e:");
+        }
+    });
+}
+
+#[test]
+fn an_isolated_request_after_a_pipeline_uses_the_direct_sender() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = compile_http_probe(
+        r#"
+nextRequest : Transport { Net, Tls }
+let nextRequest = { Transport with close _ = (), recv _ = Ok (Bytes.fromString "GET /later HTTP/1.1\r\n\r\n"), send _ = Ok () }
+directSender : ChunkSender
+let directSender = { ChunkSender with send _ = Err "direct" }
+respondToPath : Request {} -> Result (ServerResponse {}) String
+let respondToPath request = Ok (Ready (textResponse 200 (Url.path request.url)))
+public testDirect : Unit -> Bool / { Concurrency, Net, Tls }
+let testDirect _ =
+  let wire = Bytes.fromString "GET /one HTTP/1.1\r\n\r\nGET /two HTTP/1.1\r\n\r\n"
+  serveBatchDetect directSender stdConcurrency nextRequest wire respondToPath = Err "direct"
+public main : Runtime -> Unit / { Concurrency, Net, Tls }
+let main _ =
+  let _ = testDirect ()
+  ()
+"#,
+    );
+    let function = program.function(fai_syntax::Symbol::intern("testDirect")).unwrap();
+    assert_eq!(run_output_probe(function, fai_runtime::FAI_UNIT), 3);
 }
 
 #[test]

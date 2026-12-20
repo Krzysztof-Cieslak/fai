@@ -1154,7 +1154,8 @@ request or its body never gives access to later requests on the connection.
 For an origin-form request such as `/items?`, `Url.path` returns `"/items"`
 and `Url.query` returns `Some ""`. With `/items` the query is `None`.
 The server batches small complete replies in wire order and flushes them before
-reading more data or starting a streaming response.
+reading more data or starting a streaming response. An isolated request after
+a drained pipeline can use the direct send path again.
 Request-body chunk boundaries are unspecified; use `Http.bodyBytes`/`bodyText`
 to combine them when needed.
 HTTP/1.0 closes after its response. Cancel the serving task to terminate idle
@@ -2088,7 +2089,8 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
    connection, serving ordered requests until either peer sends `Connection: close`.
    Small complete pipelined responses use a bounded per-connection writer.
    Queued and in-flight replies share that bound. A flush waits for the
-   writer to finish the preceding batch or report a send error.
+   writer to finish all preceding batches or report a send error. Completion
+   returns capacity in batches; flushing requires no spare queue slot.
    Handlers run sequentially, but a later handler can start before an earlier
    response finishes writing; its invocation does not prove prior delivery.
    Pending output can drain while a handler waits. Reads, informational replies,

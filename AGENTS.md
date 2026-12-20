@@ -2007,9 +2007,11 @@ fails. Pending output can drain while that handler waits. Request reads,
 informational replies, large responses and streaming producers flush preceding
 output first. Cancellation may discard pending output and joins the writer.
 The request loop keeps one flushing transport per pipelined connection.
-The writer takes a reversed list of byte buffers and a credit count. Only
-the last item can require acknowledgement, since the sole producer waits
-for that reply before submitting further output.
+The writer takes a reversed list of byte buffers. Completion releases the
+batch count while preserving concurrent admissions. The sole producer
+registers its wait for capacity or a flush under the same state lock and
+rechecks after each notification. When no buffered input remains, an
+acknowledged drain lets isolated requests use direct sends again.
 Response producers finish and expire their writers before another request runs.
 Cancellation and accept failure terminate the connection tasks, including idle
 reads. There is no implicit idle timeout; applications own the serving lifetime.
