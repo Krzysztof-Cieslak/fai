@@ -3529,6 +3529,30 @@ unsafe fn string_cap(v: Value) -> usize {
 /// Concatenation with the empty string returns the other operand without copying.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_string_concat(a: Value, b: Value) -> Value {
+    concat_strings(a, &[], b)
+}
+
+/// Append an Int and suffix to a String, consuming all three uniform operands.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_append_int(prefix: Value, n: Value, suffix: Value) -> Value {
+    let integer = unbox_int(n);
+    fai_drop(n);
+    fai_string_append_int_raw(prefix, integer, suffix)
+}
+
+/// Append a raw Int and a suffix, consuming both Strings. The digits stay
+/// on the stack until the destination has room for the complete append.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_append_int_raw(prefix: Value, n: i64, suffix: Value) -> Value {
+    let mut buffer = [0u8; 20];
+    concat_strings(prefix, decimal_bytes(n, &mut buffer), suffix)
+}
+
+// The optional decimal bytes are ASCII scratch storage independent of both
+// operands. Inline the empty case so ordinary concatenation has two copies.
+#[inline(always)]
+fn concat_strings(a: Value, digits: &[u8], b: Value) -> Value {
+    debug_assert!(digits.is_ascii());
     // SAFETY: `a` and `b` are boxed `String`s (guaranteed by typing). A uniquely
     // owned left operand is a distinct allocation from `b` (aliasing would make it
     // shared, rc != 1), so the in-place append never overlaps `b`.
@@ -3538,11 +3562,11 @@ pub extern "C" fn fai_string_concat(a: Value, b: Value) -> Value {
         let lb = read_u64(pb, STRING_LEN_OFFSET) as usize;
 
         // Empty operand: the result is the other operand (release the empty one).
-        if lb == 0 {
+        if lb == 0 && digits.is_empty() {
             fai_drop(b);
             return a;
         }
-        if la == 0 {
+        if la == 0 && digits.is_empty() {
             fai_drop(a);
             return b;
         }
@@ -3552,7 +3576,8 @@ pub extern "C" fn fai_string_concat(a: Value, b: Value) -> Value {
 
         // Both operands' bytes, resolved uniformly (either may be a slice view).
         let (a_ptr, b_ptr) = (string_bytes(a).as_ptr(), string_bytes(b).as_ptr());
-        let need = la.checked_add(lb).unwrap_or_else(|| fai_allocation_size_panic());
+        let prefix = la.checked_add(digits.len()).unwrap_or_else(|| fai_allocation_size_panic());
+        let need = prefix.checked_add(lb).unwrap_or_else(|| fai_allocation_size_panic());
         // In place only when the left operand is an inline, uniquely-owned buffer
         // with spare capacity: a slice views a shared base and owns no extensible
         // buffer, so it can never be appended into.
@@ -3560,7 +3585,9 @@ pub extern "C" fn fai_string_concat(a: Value, b: Value) -> Value {
         if inline_unique && need <= string_cap(a) {
             // Append `b`'s bytes after `a`'s and bump the length — no allocation,
             // `a`'s bytes not re-copied.
-            std::ptr::copy_nonoverlapping(b_ptr, pa.add(STRING_BYTES_OFFSET + la), lb);
+            let dest = pa.add(STRING_BYTES_OFFSET);
+            std::ptr::copy_nonoverlapping(digits.as_ptr(), dest.add(la), digits.len());
+            std::ptr::copy_nonoverlapping(b_ptr, dest.add(prefix), lb);
             write_u64(pa, STRING_LEN_OFFSET, need as u64);
             if a_ascii && !b_ascii {
                 set_string_ascii(pa, false);
@@ -3574,8 +3601,9 @@ pub extern "C" fn fai_string_concat(a: Value, b: Value) -> Value {
             // left slice (such a slice would retain this buffer). Shift its own
             // bytes with memmove semantics, then place the prefix in the gap.
             let bytes = pb.add(STRING_BYTES_OFFSET);
-            std::ptr::copy(bytes, bytes.add(la), lb);
+            std::ptr::copy(bytes, bytes.add(prefix), lb);
             std::ptr::copy_nonoverlapping(a_ptr, bytes, la);
+            std::ptr::copy_nonoverlapping(digits.as_ptr(), bytes.add(la), digits.len());
             write_u64(pb, STRING_LEN_OFFSET, need as u64);
             if b_ascii && !a_ascii {
                 set_string_ascii(pb, false);
@@ -3595,11 +3623,15 @@ pub extern "C" fn fai_string_concat(a: Value, b: Value) -> Value {
         } else {
             // Shared, or a slice (which never owns extensible capacity): fork a
             // fresh tight buffer. A uniqueness-loss copy (counted).
-            note_string_copy();
+            if la != 0 {
+                note_string_copy();
+            }
             alloc_string_with_ascii(need, need, ascii)
         };
-        std::ptr::copy_nonoverlapping(a_ptr, q.add(STRING_BYTES_OFFSET), la);
-        std::ptr::copy_nonoverlapping(b_ptr, q.add(STRING_BYTES_OFFSET + la), lb);
+        let dest = q.add(STRING_BYTES_OFFSET);
+        std::ptr::copy_nonoverlapping(a_ptr, dest, la);
+        std::ptr::copy_nonoverlapping(digits.as_ptr(), dest.add(la), digits.len());
+        std::ptr::copy_nonoverlapping(b_ptr, dest.add(prefix), lb);
         if inline_unique {
             // Ownership of `a`'s bytes moved into `q`; reclaim its old memory
             // directly (no child scan — an inline string is a leaf).
@@ -3778,12 +3810,9 @@ pub extern "C" fn fai_string_drop(n: Value, s: Value) -> Value {
     }
 }
 
-/// Renders an `Int` as a `String` (operand consumed).
-#[unsafe(no_mangle)]
-pub extern "C" fn fai_int_to_string(n: Value) -> Value {
-    let integer = unbox_int(n);
+// At most nineteen decimal digits and a sign, including i64::MIN.
+fn decimal_bytes(integer: i64, buffer: &mut [u8; 20]) -> &[u8] {
     let mut magnitude = integer.unsigned_abs();
-    let mut buffer = [0u8; 20];
     let mut start = buffer.len();
     loop {
         start -= 1;
@@ -3797,9 +3826,22 @@ pub extern "C" fn fai_int_to_string(n: Value) -> Value {
         start -= 1;
         buffer[start] = b'-';
     }
-    let result = make_string_with_ascii(&buffer[start..], true);
+    &buffer[start..]
+}
+
+/// Renders an `Int` as a `String` (operand consumed).
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_int_to_string(n: Value) -> Value {
+    let result = fai_int_to_string_raw(unbox_int(n));
     fai_drop(n);
     result
+}
+
+/// Render a raw signed Int in decimal without an input box.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_int_to_string_raw(n: i64) -> Value {
+    let mut buffer = [0u8; 20];
+    make_string_with_ascii(decimal_bytes(n, &mut buffer), true)
 }
 
 /// Borrows a boxed `String` as a `&str` (the bytes are valid UTF-8 by typing).

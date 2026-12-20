@@ -16,8 +16,12 @@
 //! a tree to its ordered leaves and rebuilding it left-nested leaves the operand
 //! evaluation order — and therefore any effects performed while computing the
 //! operands — unchanged.
+//!
+//! A decimal conversion appended to the prefix can write its digits directly
+//! into the destination. Include a following literal in the same append, but
+//! leave the next computed operand after it in evaluation order.
 
-use crate::ir::{CExpr, CoreFn, ExprKind as K, LoweredDef, Prim};
+use crate::ir::{CExpr, CoreFn, ExprKind as K, Lit, LoweredDef, Prim};
 
 /// Returns `def` with every `++` chain in every function body rewritten to
 /// left-nested form. Cheap and behavior-preserving; intended to run on the
@@ -51,10 +55,19 @@ fn reassoc(e: &CExpr) -> CExpr {
         flatten_concat(e, &mut leaves);
         // A maximal StrConcat tree has at least two leaves (a binary node); fold
         // them left-associatively. Each rebuilt node is a `String` like the input.
-        let mut leaves = leaves.into_iter();
+        let mut leaves = leaves.into_iter().peekable();
         let mut acc = leaves.next().expect("a StrConcat node has operands");
-        for leaf in leaves {
-            acc = CExpr::new(K::Prim { op: Prim::StrConcat, args: vec![acc, leaf] }, e.ty.clone());
+        while let Some(leaf) = leaves.next() {
+            let kind = if let K::Prim { op: Prim::IntToString, mut args } = leaf.kind {
+                let integer = args.pop().expect("Int.toString has one operand");
+                let suffix = leaves
+                    .next_if(|s| matches!(s.kind, K::Lit(Lit::Str(_))))
+                    .unwrap_or_else(|| CExpr::new(K::Lit(Lit::Str(Vec::new())), e.ty.clone()));
+                K::Prim { op: Prim::StrAppendInt, args: vec![acc, integer, suffix] }
+            } else {
+                K::Prim { op: Prim::StrConcat, args: vec![acc, leaf] }
+            };
+            acc = CExpr::new(kind, e.ty.clone());
         }
         return acc;
     }
@@ -140,7 +153,7 @@ mod tests {
     use fai_types::{Con, Ty};
 
     use super::reassoc;
-    use crate::ir::{CExpr, ExprKind as K, Prim};
+    use crate::ir::{CExpr, ExprKind as K, Lit, Prim};
 
     fn sty() -> Ty {
         Ty::Con(Con::String)
@@ -153,6 +166,50 @@ mod tests {
 
     fn cat(l: CExpr, r: CExpr) -> CExpr {
         CExpr::new(K::Prim { op: Prim::StrConcat, args: vec![l, r] }, sty())
+    }
+
+    fn decimal() -> CExpr {
+        let n = CExpr::new(K::Local(LocalId::from_index(1)), Ty::int());
+        CExpr::new(K::Prim { op: Prim::IntToString, args: vec![n] }, sty())
+    }
+
+    #[test]
+    fn decimal_append_includes_the_following_literal() {
+        let suffix = CExpr::new(K::Lit(Lit::Str(b"!".to_vec())), sty());
+        let joined = reassoc(&cat(local(0), cat(decimal(), suffix.clone())));
+        let K::Prim { op: Prim::StrAppendInt, args } = joined.kind else {
+            panic!("expected an integer append");
+        };
+        assert_eq!(
+            args,
+            [local(0), CExpr::new(K::Local(LocalId::from_index(1)), Ty::int()), suffix]
+        );
+    }
+
+    #[test]
+    fn a_computed_suffix_remains_after_the_decimal_append() {
+        let joined = reassoc(&cat(local(0), cat(decimal(), local(2))));
+        let K::Prim { op: Prim::StrConcat, args } = joined.kind else {
+            panic!("expected an outer concatenation");
+        };
+        assert_eq!(args[1], local(2));
+        let K::Prim { op: Prim::StrAppendInt, args } = &args[0].kind else {
+            panic!("expected the integer to be appended first");
+        };
+        assert_eq!(args[2], CExpr::new(K::Lit(Lit::Str(vec![])), sty()));
+    }
+
+    #[test]
+    fn a_separately_bound_decimal_keeps_its_own_string() {
+        let binding = CExpr::new(
+            K::Let {
+                local: LocalId::from_index(2),
+                value: Box::new(decimal()),
+                body: Box::new(cat(local(2), local(2))),
+            },
+            sty(),
+        );
+        assert_eq!(reassoc(&binding), binding);
     }
 
     /// Renders an expression's concat nesting so a test can pin the exact tree

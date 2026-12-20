@@ -96,7 +96,10 @@ fn register_runtime(builder: &mut JITBuilder) {
     sym!("fai_data_field", rt::fai_data_field);
     sym!("fai_data_peek", rt::fai_data_peek);
     sym!("fai_string_concat", rt::fai_string_concat);
+    sym!("fai_string_append_int", rt::fai_string_append_int);
+    sym!("fai_string_append_int_raw", rt::fai_string_append_int_raw);
     sym!("fai_int_to_string", rt::fai_int_to_string);
+    sym!("fai_int_to_string_raw", rt::fai_int_to_string_raw);
     sym!("fai_string_length", rt::fai_string_length);
     sym!("fai_string_length_borrowed", rt::fai_string_length_borrowed);
     sym!("fai_string_contains_borrowed", rt::fai_string_contains_borrowed);

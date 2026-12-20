@@ -851,6 +851,8 @@ pub enum Prim {
     TextPairsRenderList,
     /// Encode selected labelled String-pair rows, optionally in reverse order.
     TextPairsRenderRows,
+    /// Append a decimal Int and a literal suffix to a String in one operation.
+    StrAppendInt,
 }
 
 /// Whether values of `ty` are boxed, reference-counted heap values, so lending
@@ -1030,6 +1032,7 @@ impl Prim {
             Prim::Hash => "fai_hash",
             Prim::Eq => "fai_equal",
             Prim::StrConcat => "fai_string_concat",
+            Prim::StrAppendInt => "fai_string_append_int",
             Prim::IntToString => "fai_int_to_string",
             Prim::FloatToString => "fai_float_to_string",
             Prim::IntToFloat => "fai_int_to_float",
@@ -1160,6 +1163,7 @@ impl Prim {
             | Prim::TextPairsIsEmpty
             | Prim::CryptoScramPassword => 1,
             Prim::RecordUpdate
+            | Prim::StrAppendInt
             | Prim::ArraySet
             | Prim::ArrayPut
             | Prim::StringSubstring

@@ -419,6 +419,9 @@ rehash work at the cost of additional spare capacity. `HashSet` grows twofold.
 String concatenation prefers appending into a fitting unique left buffer. When
 that cannot fit, a unique inline right buffer with enough capacity can absorb the
 prefix in place. Shared operands and borrowing slices retain their contents.
+In a `++` chain, appending an `Int.toString` result can also include the next
+literal. Decimal digits go directly into the destination, and all computed
+operands keep their original evaluation order.
 A bounded scalar-only literal-append loop can check its incoming String's unique,
 nonempty inline form once. Its fast body retains capacity checks and normal
 growth; every carried String must derive from that owner through short literals.

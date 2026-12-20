@@ -3690,6 +3690,12 @@ Editor integration:
     left-nested keeps operand evaluation (hence effect) order. Borrow signatures and
     purity read the un-reassociated inlined body (the rewrite changes neither), so
     only reference counting and codegen observe it.
+    When an appended leaf is the resolved `Int.toString` primitive, the same
+    pass combines the prefix, the integer and an optional following literal.
+    The runtime formats up to 20 ASCII bytes in stack storage, checks the total
+    size and appends directly with the usual uniqueness and growth rules.
+    A computed suffix stays after the append. An independently bound decimal
+    string keeps its original lifetime and can be shared.
   - **Proven structurally, not by the named bellwethers.** The acceptance signal is
     a deterministic gate — a `string_build` registry algorithm (a recursive
     literal-append builder) whose allocations stay sub-linear (only the O(log n)

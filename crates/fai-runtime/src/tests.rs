@@ -220,6 +220,65 @@ fn string_concat_and_console_capture() {
     assert_eq!(live_count(), base);
 }
 
+#[test]
+fn decimal_append_exact_fit_keeps_the_owned_prefix_and_updates_ascii() {
+    let _g = lock();
+    let base = (live_count(), live_bytes());
+    let left = make_str("abcd");
+    let suffix = make_str("é");
+    reset_allocations();
+    let result = fai_string_append_int(left, make_int(-7), suffix);
+    assert_eq!(result, left);
+    assert_eq!(allocations(), 0);
+    assert_eq!(read_string(result), "abcd-7é".as_bytes());
+    assert!(int_eq(fai_string_length(result), 7));
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn decimal_append_can_prepend_into_a_unique_right_buffer() {
+    let _g = lock();
+    let base = (live_count(), live_bytes());
+    let left = make_str("α");
+    let right = make_str("xyz");
+    let result = fai_string_append_int(fai_dup(left), make_int(0), right);
+    assert_eq!(result, right);
+    assert_eq!(read_string(result), "α0xyz".as_bytes());
+    assert_eq!(read_string(left), "α".as_bytes());
+    assert!(int_eq(fai_string_length(result), 5));
+    fai_drop(left);
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn decimal_append_keeps_a_view_and_its_base_intact() {
+    let _g = lock();
+    let base = (live_count(), live_bytes());
+    let original = "0123456789".repeat(8);
+    let text = make_str(&original);
+    let view = fai_string_drop(make_int(18), fai_dup(text));
+    let result = fai_string_append_int(view, make_int(i64::MIN), fai_dup(text));
+    assert_eq!(
+        read_string(result),
+        format!("{}{}{original}", &original[18..], i64::MIN).as_bytes()
+    );
+    assert_eq!(read_string(text), original.as_bytes());
+    fai_drop(result);
+    fai_drop(text);
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn decimal_append_two_empty_ends_still_emit_the_number() {
+    let _g = lock();
+    let base = (live_count(), live_bytes());
+    let empty = make_str("");
+    let result = fai_string_append_int(fai_dup(empty), make_int(i64::MAX), empty);
+    assert_eq!(read_string(result), i64::MAX.to_string().as_bytes());
+    fai_drop(result);
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
 // --- Closures & application ---------------------------------------------
 
 #[test]

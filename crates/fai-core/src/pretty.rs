@@ -64,6 +64,7 @@ fn prim_name(op: Prim) -> &'static str {
         Prim::Hash => "hash",
         Prim::Eq => "=",
         Prim::StrConcat => "++",
+        Prim::StrAppendInt => "stringAppendInt",
         Prim::IntToString => "intToString",
         Prim::FloatToString => "floatToString",
         Prim::IntToFloat => "intToFloat",
