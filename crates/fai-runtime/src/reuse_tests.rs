@@ -115,6 +115,69 @@ fn an_alias_keeps_the_original_pair_after_extracted_children_are_released() {
 }
 
 #[test]
+fn a_wide_reset_moves_repeated_fields_before_reusing_the_parent() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    let child = big();
+    let cell = data(2047, &[fai_dup(child), imm_int(1), fai_dup(child), child]);
+    let [a, b, c, d] = load_fields(cell);
+    // SAFETY: the four loaded uniform words will own all references after
+    // the reset. Reconstruction consumes those words and the empty shell.
+    let result = unsafe {
+        let token = fai_reset_fields(cell);
+        assert_eq!(token, cell);
+        assert_eq!(rc_of(child), 3);
+        fai_reuse(token, 0, 4, [b, c, d, a].as_ptr())
+    };
+    assert_eq!(result, cell);
+    assert_eq!(field_int(result, 0), 1);
+    assert_eq!(field_int(result, 3), BIG);
+    fai_drop(result);
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn eight_fields_survive_a_concurrent_last_parent_release() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    let words: [Value; 8] = std::array::from_fn(|i| fai_box_int(BIG + i as i64));
+    let cell = fai_mark_shared(data(0, &words));
+    let other = fai_dup(cell);
+    let task = std::thread::spawn(move || fai_drop(other));
+    let moved = take::<8>(cell);
+    task.join().unwrap();
+    assert_eq!(moved.map(unbox_int), std::array::from_fn(|i| BIG + i as i64));
+    for value in moved {
+        assert_eq!(rc_of(value), MT_FLAG | 1);
+        fai_drop(value);
+    }
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn an_immortal_triple_keeps_its_repeated_child_on_reset() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let mut nested = [compact_data_metadata(0, 1, 0).unwrap() | IMMORTAL_RC, imm_int(7) as u64];
+    let child = from_obj(nested.as_mut_ptr().cast());
+    let mut slots = [
+        compact_data_metadata(2, 3, 0).unwrap() | IMMORTAL_RC,
+        child as u64,
+        imm_int(-2) as u64,
+        child as u64,
+    ];
+    let parent = from_obj(slots.as_mut_ptr().cast());
+    let fields = load_fields::<3>(parent);
+    // SAFETY: the immortal parent and both references to the permanent child
+    // outlive the complete transfer. Every slot was loaded in order.
+    assert_eq!(unsafe { fai_reset_fields(parent) }, NO_REUSE);
+    assert_eq!(fields, [child, imm_int(-2), child]);
+    assert_eq!(take::<3>(parent), fields);
+    assert_eq!((rc_of(parent), rc_of(child)), (IMMORTAL_RC, IMMORTAL_RC));
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
 fn transferred_children_survive_a_concurrent_last_parent_release() {
     let _guard = lock();
     let base = live_count();

@@ -1,22 +1,37 @@
 //! Identifies consecutive field extractions immediately followed by owner death.
 
-use fai_core::ir::{CExpr, ExprKind as K, FieldIndex};
+use fai_core::ir::{CExpr, ExprKind as K, FieldIndex, Prim};
 use fai_resolve::LocalId;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+/// A retained Int projection keeps the original uniform slot word. Treat it
+/// as the same read for grouping, without skipping any intervening operation.
+pub(crate) fn projection(value: &CExpr) -> &CExpr {
+    if let K::Prim { op: Prim::IntBox, args } = &value.kind
+        && let [field] = args.as_slice()
+        && matches!(field.kind, K::DataField { scalar: false, niche: None, .. })
+        && field.ty == fai_types::Ty::int()
+    {
+        field
+    } else {
+        value
+    }
+}
+
 fn group(mut e: &CExpr) -> Option<(LocalId, Vec<u32>)> {
     let K::Let { value, .. } = &e.kind else { return None };
-    let K::DataField { base, niche: None, .. } = &value.kind else { return None };
+    let K::DataField { base, niche: None, .. } = &projection(value).kind else { return None };
     let K::Local(root) = base.kind else { return None };
     let mut fields = Vec::new();
     while let K::Let { value, body, .. } = &e.kind {
-        let K::DataField { base, index: FieldIndex::Const(index), niche: None, .. } = &value.kind
+        let K::DataField { base, index: FieldIndex::Const(index), niche: None, .. } =
+            &projection(value).kind
         else {
             return None;
         };
         if !matches!(base.kind, K::Local(local) if local == root)
             || fields.contains(index)
-            || fields.len() == 8
+            || fields.len() == fai_runtime::MAX_TRANSFER_FIELDS
         {
             return None;
         }
@@ -52,7 +67,7 @@ pub(crate) fn collect(body: &CExpr) -> FxHashSet<(LocalId, u32)> {
             *reads.entry((root, *index)).or_insert(true) &= grouped;
         }
         if let K::Let { value, body, .. } = &e.kind {
-            visit(value, reads, group(e).is_some(), budget);
+            visit(projection(value), reads, group(e).is_some(), budget);
             visit(body, reads, false, budget);
             return;
         }
@@ -100,7 +115,7 @@ pub(crate) fn collect(body: &CExpr) -> FxHashSet<(LocalId, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fai_core::ir::{Lit, Prim};
+    use fai_core::ir::Lit;
     use fai_types::Ty;
 
     #[test]
@@ -151,6 +166,22 @@ mod tests {
     fn distinct_fields_before_owner_death_can_move() {
         let body = field(1, 0, field(2, 1, released()));
         assert_eq!(collect(&body), FxHashSet::from_iter([(root(), 0), (root(), 1)]));
+    }
+
+    #[test]
+    fn a_retained_integer_does_not_break_the_complete_group() {
+        let mut body = field(1, 0, field(2, 1, released()));
+        let K::Let { value, .. } = &mut body.kind else { unreachable!() };
+        **value = CExpr::new(K::Prim { op: Prim::IntBox, args: vec![*value.clone()] }, Ty::int());
+        assert_eq!(collect(&body), FxHashSet::from_iter([(root(), 0), (root(), 1)]));
+    }
+
+    #[test]
+    fn wrapping_a_repeated_read_does_not_permit_a_move() {
+        let mut body = field(1, 0, field(2, 0, released()));
+        let K::Let { value, .. } = &mut body.kind else { unreachable!() };
+        **value = CExpr::new(K::Prim { op: Prim::IntBox, args: vec![*value.clone()] }, Ty::int());
+        assert!(collect(&body).is_empty());
     }
 
     #[test]

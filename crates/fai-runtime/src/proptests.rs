@@ -88,6 +88,53 @@ fn prop_compact_register_entries_agree_with_uniform_construction() {
 }
 
 #[test]
+fn prop_complete_field_transfers_preserve_full_width_words() {
+    check(
+        (
+            prop::collection::vec(any::<i64>(), 1..=MAX_TRANSFER_FIELDS),
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+        ),
+        |(inputs, shared, retain, reset)| {
+            let before = (live_count(), live_bytes());
+            let slots: Vec<_> = inputs.iter().map(|&n| fai_box_int(n)).collect();
+            // SAFETY: these initialized uniform slots transfer into the new compact cell.
+            let cell = unsafe { fai_make_data(0, slots.len() as i64, slots.as_ptr()) };
+            if shared {
+                fai_mark_shared(cell);
+            }
+            let alias = retain.then(|| fai_dup(cell));
+            // SAFETY: slots still holds every field word in order. Ownership
+            // moves back from the cell before reading or releasing any value.
+            unsafe {
+                if reset {
+                    let token = fai_reset_fields(cell);
+                    prop_assert_eq!(token != NO_REUSE, !retain);
+                    fai_free_reuse(token);
+                } else {
+                    fai_take_fields(cell);
+                }
+            }
+            for (i, slot) in slots.into_iter().enumerate() {
+                prop_assert_eq!(unbox_int(slot), inputs[i]);
+                fai_drop(slot);
+                if let Some(alias) = alias {
+                    let copy = fai_data_field(alias, i as i64);
+                    prop_assert_eq!(read_int(copy), inputs[i]);
+                    fai_drop(copy);
+                }
+            }
+            if let Some(alias) = alias {
+                fai_drop(alias);
+            }
+            prop_assert_eq!((live_count(), live_bytes()), before);
+            Ok(())
+        },
+    );
+}
+
+#[test]
 fn prop_transferred_pair_matches_ordinary_ownership() {
     check(
         (any::<i64>(), any::<i64>(), any::<bool>(), any::<bool>(), any::<bool>()),

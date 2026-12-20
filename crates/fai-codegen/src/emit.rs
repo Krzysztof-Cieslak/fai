@@ -3726,15 +3726,17 @@ impl<M: Module> Translator<'_, M> {
         self.take_fields(e)
     }
 
-    /// Fuse a complete run of owned, representation-preserving projections
+    /// Fuse a complete run of owned, uniform-slot projections
     /// with the parent release. Concurrent code otherwise calls the runtime
     /// separately for each acquisition and again to drop the parent.
     fn take_fields<'b>(&mut self, e: &'b CExpr) -> Option<&'b CExpr> {
         let ExprKind::Let { value, .. } = &e.kind else { return None };
-        let ExprKind::DataField { base, .. } = &value.kind else { return None };
+        let ExprKind::DataField { base, .. } = &crate::take_fields::projection(value).kind else {
+            return None;
+        };
         let ExprKind::Local(root) = base.kind else { return None };
         let shape = self.local_data_shape(root)?;
-        if !(1..=2).contains(&shape.max_fields)
+        if !(1..=rt::MAX_TRANSFER_FIELDS).contains(&(shape.max_fields as usize))
             || shape.scalars != 0
             || rt::compact_data_metadata(shape.max_tag, shape.max_fields as usize, 0).is_none()
             || self.niche_local(root).is_some()
@@ -3745,7 +3747,7 @@ impl<M: Module> Translator<'_, M> {
         // A valid projection of the highest possible slot proves that this
         // constructor has exactly max_fields, even in a mixed-arity union.
         let mut tail = e;
-        let mut bindings = [None; 2];
+        let mut bindings = [None; rt::MAX_TRANSFER_FIELDS];
         for index in 0..shape.max_fields {
             let ExprKind::Let { local, value, body } = &tail.kind else { return None };
             let ExprKind::DataField {
@@ -3753,7 +3755,7 @@ impl<M: Module> Translator<'_, M> {
                 index: FieldIndex::Const(field),
                 scalar: false,
                 niche: None,
-            } = &value.kind
+            } = &crate::take_fields::projection(value).kind
             else {
                 return None;
             };
@@ -3762,13 +3764,12 @@ impl<M: Module> Translator<'_, M> {
                 || !self.takeable_fields.contains(&(root, index))
                 || self.borrowed_projections.contains(&(root, index))
                 || self.niche_local(*local).is_some()
-                || self.is_int_local(*local)
                 || self.is_f64_local(*local)
-                || matches!(value.ty, Ty::Con(Con::Int | Con::Float) | Ty::Error)
+                || matches!(value.ty, Ty::Con(Con::Float) | Ty::Error)
             {
                 return None;
             }
-            bindings[index as usize] = Some((*local, value.as_ref()));
+            bindings[index as usize] = Some((*local, value.as_ref(), index as usize));
             tail = body;
         }
         let (token, body) = match &tail.kind {
@@ -3779,17 +3780,26 @@ impl<M: Module> Translator<'_, M> {
             _ => return None,
         };
         let cell = self.use_var(root);
-        for (index, (local, value)) in bindings.into_iter().flatten().enumerate() {
-            let field = self.load_slot(cell, rt::COMPACT_FIELDS_OFFSET / 8 + index);
-            self.define_var(local, field);
-            self.bce_transfer(local, value);
-        }
+        // The words are still borrowed. In particular, unboxing a full-width
+        // Int could drop its box while the parent or another field owns it.
+        let fields = bindings.map(|binding| {
+            binding.map(|(local, value, index)| {
+                let field = self.load_slot(cell, rt::COMPACT_FIELDS_OFFSET / 8 + index);
+                (local, value, field)
+            })
+        });
         if let Some(token) = token {
             let reset = self.call1("fai_reset_fields", cell);
             self.define_var(token, reset);
         } else {
             let take = self.runtime("fai_take_fields", 1, false);
             self.builder.ins().call(take, &[cell]);
+        }
+        // Every field now owns its word, including any integer box. Apply
+        // the ordinary local conversion only after the complete transfer.
+        for (local, value, field) in fields.into_iter().flatten() {
+            self.define_var(local, field);
+            self.bce_transfer(local, value);
         }
         Some(body)
     }

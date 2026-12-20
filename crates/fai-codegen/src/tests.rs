@@ -670,6 +670,25 @@ fn concurrent_pair_consumption_needs_one_release_before_the_callback() {
     assert_eq!(call_count(&ir), 2, "one transfer and one callback:\n{ir}");
 }
 
+#[test]
+fn concurrent_four_field_consumption_needs_one_release_before_the_callback() {
+    let ir = concurrent_unpack_ir(
+        "module M\npublic unpack : (String -> String -> String -> String -> String) -> (String * String * String * String) -> String\nlet unpack f row = match row with | (a, b, c, d) -> f a b c d\n",
+    );
+    assert_eq!(call_count(&ir), 2, "one transfer and one callback:\n{ir}");
+}
+
+#[test]
+fn concurrent_integer_field_conversion_follows_the_transfer() {
+    let ir = concurrent_unpack_ir(
+        "module M\npublic unpack : (Int * String * Int) -> String\nlet unpack row = match row with | (a, b, c) -> if a + c > 0 then b else \"\"\n",
+    );
+    let (loads, after) = ir.split_once("call ").unwrap_or_else(|| panic!("{ir}"));
+    assert_eq!(loads.matches("load.i64").count(), 3, "load every slot first:\n{ir}");
+    assert!(!loads.contains("brif"), "no conversion before transfer:\n{ir}");
+    assert_eq!(after.matches("sshr_imm").count(), 2, "unbox both owned Ints:\n{ir}");
+}
+
 fn concurrent_constructor_ir(src: &str) -> String {
     function_ir_options("M.fai", src, "build", fai_db::SourceOrigin::User, false, true).remove(0)
 }

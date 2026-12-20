@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Transfer up to eight uniform fields from a consumed compact value in one
+  operation under the scheduler, including full-width integers.
 - Release compact data fields directly when their children remain shared.
   Only pending siblings need worklist storage, with the same destruction order.
 - Scan incoming HTTP field names in byte spans and parse length text without
