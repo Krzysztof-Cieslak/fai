@@ -4141,6 +4141,9 @@ impl<M: Module> Translator<'_, M> {
             let call = self.builder.ins().call(append, &[prefix, raw, suffix]);
             return self.builder.inst_results(call)[0];
         }
+        if op == Prim::StringByteAt && matches!(args[0].ty, Ty::Con(Con::String)) {
+            return self.string_byte_at(args);
+        }
         if op == Prim::StrConcat
             && let Some(value) = self.append_literal(args)
         {
@@ -4231,6 +4234,66 @@ impl<M: Module> Translator<'_, M> {
         let offset = i32::try_from(rt::STRING_BYTES_OFFSET).expect("byte payload offset");
         let byte = self.builder.ins().uload8(types::I64, MemFlags::trusted(), address, offset);
         Some(self.mark_raw(byte))
+    }
+
+    /// Resolve the inline base before adding the shared byte-payload offset.
+    /// Views always retain an inline base, so this needs at most one indirection.
+    fn string_window(&mut self, text: Value) -> Value {
+        let descriptor = self.load_slot(text, rt::DESC_OFFSET / 8);
+        let kind = self.load_slot(descriptor, 0);
+        let view = self.builder.ins().icmp_imm(IntCC::Equal, kind, rt::KIND_STRING_SLICE as i64);
+        let slice = self.builder.create_block();
+        let ready = self.builder.create_block();
+        let base = self.builder.append_block_param(ready, types::I64);
+        self.builder.ins().brif(view, slice, &[], ready, &[text.into()]);
+        self.builder.switch_to_block(slice);
+        self.builder.seal_block(slice);
+        let owner = self.builder.ins().load(
+            types::I64,
+            MemFlags::new(),
+            text,
+            rt::SLICE_BASE_OFFSET as i32,
+        );
+        let offset = self.builder.ins().load(
+            types::I64,
+            MemFlags::new(),
+            text,
+            rt::SLICE_OFFSET_OFFSET as i32,
+        );
+        let window = self.builder.ins().iadd(owner, offset);
+        self.builder.ins().jump(ready, &[window.into()]);
+        self.builder.switch_to_block(ready);
+        self.builder.seal_block(ready);
+        base
+    }
+
+    /// Byte-based standard-library parsers can read text without converting
+    /// it to a separate Bytes value. A negative index fails the unsigned test.
+    fn string_byte_at(&mut self, args: &[CExpr]) -> Value {
+        let text = self.expr_boxed(&args[0]);
+        let index = self.expr(&args[1]);
+        let index = self.as_raw_int(index);
+        let length = self.load_slot(text, rt::STRING_LEN_OFFSET / 8);
+        let valid = self.builder.ins().icmp(IntCC::UnsignedLessThan, index, length);
+        let read = self.builder.create_block();
+        let done = self.builder.create_block();
+        let result = self.builder.append_block_param(done, types::I64);
+        let missing = self.builder.ins().iconst(types::I64, -1);
+        self.builder.ins().brif(valid, read, &[], done, &[missing.into()]);
+        self.builder.switch_to_block(read);
+        self.builder.seal_block(read);
+        let base = self.string_window(text);
+        let address = self.builder.ins().iadd(base, index);
+        let byte = self.builder.ins().uload8(
+            types::I64,
+            MemFlags::new(),
+            address,
+            rt::STRING_BYTES_OFFSET as i32,
+        );
+        self.builder.ins().jump(done, &[byte.into()]);
+        self.builder.switch_to_block(done);
+        self.builder.seal_block(done);
+        self.mark_raw(result)
     }
 
     /// Appends a short literal directly into a unique inline String with room.

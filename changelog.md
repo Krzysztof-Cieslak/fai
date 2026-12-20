@@ -92,6 +92,9 @@
 - Reduce temporary allocations in `Url.parse` by slicing query and fragment
   components directly and building the final URL once. Speed up single-byte
   delimiter searches for URLs and `String.splitOnce`.
+- Read UTF-8 bytes directly in integer, URL and date/time parsers, including
+  substring views. Percent-encode URL components in linear time and keep
+  unchanged unreserved text without copying.
 - Share closed literal data in scheduled programs, including nested compact
   constructors, lists and full-width integer constants stored in data fields.
   Skip child reference counts when unpacking permanent cells for reconstruction.

@@ -175,13 +175,10 @@ let parseReference input =
 isAlphaCode : Int -> Bool
 let isAlphaCode code = (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
 
-schemeTail : Bytes -> Int -> Bool
-let schemeTail bytes i =
-  if i >= Bytes.length bytes then
-    true
-  else
-    let code = Bytes.unsafeGet i bytes
-    (isAlnumCode code || code = 43 || code = 45 || code = 46) && schemeTail bytes (i + 1)
+schemeTail : String -> Int -> Bool
+let schemeTail text i =
+  let code = Prim.stringByteAt text i
+  code < 0 || ((isAlnumCode code || code = 43 || code = 45 || code = 46) && schemeTail text (i + 1))
 
 splitScheme : String -> Result (Option String * String) String
 let splitScheme text =
@@ -191,8 +188,7 @@ let splitScheme text =
     if String.contains prefix "/" then
       Ok (None, text)
     else
-      let bytes = Bytes.fromString prefix
-      if Bytes.length bytes > 0 && isAlphaCode (Bytes.unsafeGet 0 bytes) && schemeTail bytes 1 then
+      if isAlphaCode (Prim.stringByteAt prefix 0) && schemeTail prefix 1 then
         Ok (Some (String.toLower prefix), rest)
       else
         Err "invalid URL scheme"
@@ -484,35 +480,41 @@ let decodePair seg =
 /// Percent-encode a string for use in a URL component: ASCII letters, digits, and
 /// `- _ . ~` pass through; every other byte becomes `%XX`.
 public encodeComponent : String -> String
-let encodeComponent s = encodeFrom s 0 (String.length s) ""
+let encodeComponent s = encodePrefix s 0
 example: encodeComponent "a b&c" = "a%20b%26c"
+example: encodeComponent "é+雪" = "%C3%A9%2B%E9%9B%AA"
 
-// Append the percent-encoding of `s`'s characters from index `i` to `n` onto `acc`.
-encodeFrom : String -> Int -> Int -> String -> String
-let encodeFrom s i n acc =
-  if i >= n then acc else encodeFrom s (i + 1) n (acc ++ encodeChar (String.substring i 1 s))
+// A prefix of unreserved bytes is all ASCII, so the byte and scalar offsets
+// coincide until the first escape. Unchanged components keep their storage.
+encodePrefix : String -> Int -> String
+let encodePrefix s i =
+  let b = Prim.stringByteAt s i
+  if b < 0 then
+    s
+  else if isUnreserved b then
+    encodePrefix s (i + 1)
+  else
+    encodeFrom s i (if i = 0 then "" else String.take i s)
 
-// Encode a single character: keep it if unreserved, else percent-encode its bytes.
-encodeChar : String -> String
-let encodeChar c = if isUnreserved c then c else encodeBytes (Bytes.toList (Bytes.fromString c)) ""
+// Every byte after the first escape is inspected in wire order. A literal
+// character is always ASCII; other bytes each contribute two hex digits.
+encodeFrom : String -> Int -> String -> String
+let encodeFrom s i acc =
+  let b = Prim.stringByteAt s i
+  if b < 0 then
+    acc
+  else if isUnreserved b then
+    encodeFrom s (i + 1) (acc ++ Char.toString (Prim.charFromCode b))
+  else
+    encodeFrom s (i + 1) (acc ++ "%" ++ hexDigit (b / 16) ++ hexDigit (Int.and b 15))
 
-// Whether a one-character string is an unreserved URL character (ASCII letter,
-// digit, or one of `- _ . ~`). A multi-byte (non-ASCII) character is reserved, so
-// its UTF-8 bytes get percent-encoded.
-isUnreserved : String -> Bool
-let isUnreserved c = isAlnumCode (firstByte c) || c = "-" || c = "_" || c = "." || c = "~"
+isUnreserved : Int -> Bool
+let isUnreserved b = isAlnumCode b || b = 45 || b = 95 || b = 46 || b = 126
 
 // Whether a byte is an ASCII letter or digit.
 isAlnumCode : Int -> Bool
 let isAlnumCode code =
   (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
-
-// Append the `%XX` encoding of each byte onto `acc`.
-encodeBytes : List Int -> String -> String
-let encodeBytes bytes acc =
-  match bytes with
-  | [] -> acc
-  | b :: rest -> encodeBytes rest (acc ++ "%" ++ hexDigit (b / 16) ++ hexDigit (Int.floorMod b 16))
 
 // A single upper-case hex digit for `0..15` (the percent-encoding convention).
 hexDigit : Int -> String
@@ -526,8 +528,7 @@ let decodeComponent s =
   if not (String.contains s "%") then
     s
   else
-    let bytes = Bytes.fromString s
-    match Bytes.toString (Bytes.fromList (decodeFrom bytes 0 (Bytes.length bytes) [])) with
+    match Bytes.toString (Bytes.fromList (decodeFrom s 0 [])) with
     | Some decoded -> decoded
     | None -> s
 example: decodeComponent "a%20b%26c" = "a b&c"
@@ -539,22 +540,17 @@ forall s: decodeComponent (encodeComponent s) = s
 
 // Decode UTF-8 bytes, accumulating in reverse. A literal character keeps every
 // byte, and a '%' consumes three bytes only when both hex digits are valid.
-decodeFrom : Bytes -> Int -> Int -> List Int -> List Int
-let decodeFrom s i n acc =
-  if i >= n then
+decodeFrom : String -> Int -> List Int -> List Int
+let decodeFrom s i acc =
+  let b = Prim.stringByteAt s i
+  if b < 0 then
     List.reverse acc
-  else if Bytes.unsafeGet i s = 37 && n - i >= 3 then
-    match (hexVal (Bytes.unsafeGet (i + 1) s), hexVal (Bytes.unsafeGet (i + 2) s)) with
-    | (Some hi, Some lo) -> decodeFrom s (i + 3) n ((hi * 16 + lo) :: acc)
-    | _ -> decodeFrom s (i + 1) n (37 :: acc)
+  else if b = 37 then
+    match (hexVal (Prim.stringByteAt s (i + 1)), hexVal (Prim.stringByteAt s (i + 2))) with
+    | (Some hi, Some lo) -> decodeFrom s (i + 3) ((hi * 16 + lo) :: acc)
+    | _ -> decodeFrom s (i + 1) (37 :: acc)
   else
-    decodeFrom s (i + 1) n (Bytes.unsafeGet i s :: acc)
-
-// The first byte of a (single-character) string.
-firstByte : String -> Int
-let firstByte c =
-  let b = Bytes.fromString c
-  if Bytes.length b > 0 then Bytes.unsafeGet 0 b else 0
+    decodeFrom s (i + 1) (b :: acc)
 
 // The numeric value of a hex byte (case-insensitive), or None for a non-digit.
 hexVal : Int -> Option Int

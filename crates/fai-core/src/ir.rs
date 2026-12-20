@@ -855,6 +855,8 @@ pub enum Prim {
     StrAppendInt,
     /// Whether every UTF-8 byte of a String belongs to a four-word byte class.
     StringBytesAll,
+    /// Inspect one UTF-8 byte at a signed offset, returning -1 outside the string.
+    StringByteAt,
 }
 
 /// Whether values of `ty` are boxed, reference-counted heap values, so lending
@@ -898,6 +900,7 @@ impl Prim {
                 | Prim::Compare
                 | Prim::Hash
                 | Prim::StringLength
+                | Prim::StringByteAt
                 | Prim::StringContains
                 | Prim::StringFind
                 | Prim::StringBytesAll
@@ -936,7 +939,9 @@ impl Prim {
     pub fn borrows_argument(self, index: usize, first_operand_ty: &Ty) -> bool {
         self.borrows_operand(first_operand_ty)
             && match self {
-                Prim::BytesGet | Prim::RegexSlice | Prim::StringBytesAll => index == 0,
+                Prim::BytesGet | Prim::RegexSlice | Prim::StringBytesAll | Prim::StringByteAt => {
+                    index == 0
+                }
                 Prim::BytesFind | Prim::BytesFindUtf8 => index < 2,
                 Prim::BytesSpan => index == 0 || index == 3,
                 Prim::TextPairsRenderRows => index < 4 || index == 6,
@@ -955,6 +960,7 @@ impl Prim {
             Prim::Compare => Some("fai_compare_borrowed"),
             Prim::Hash => Some("fai_hash_borrowed"),
             Prim::StringLength => Some("fai_string_length_borrowed"),
+            Prim::StringByteAt => Some("fai_string_byte_at_borrowed"),
             Prim::StringContains => Some("fai_string_contains_borrowed"),
             Prim::StringFind => Some("fai_string_find_borrowed"),
             Prim::StringBytesAll => Some("fai_string_bytes_all_borrowed"),
@@ -1050,6 +1056,7 @@ impl Prim {
             Prim::CharFromCode => "fai_char_from_code",
             Prim::IsValidCharCode => "fai_is_valid_char_code",
             Prim::StringLength => "fai_string_length",
+            Prim::StringByteAt => "fai_string_byte_at",
             Prim::ToUpper => "fai_to_upper",
             Prim::ToLower => "fai_to_lower",
             Prim::Trim => "fai_trim",
@@ -1210,6 +1217,7 @@ impl Prim {
             "charFromCode" => Prim::CharFromCode,
             "isValidCharCode" => Prim::IsValidCharCode,
             "stringLength" => Prim::StringLength,
+            "stringByteAt" => Prim::StringByteAt,
             "toUpper" => Prim::ToUpper,
             "toLower" => Prim::ToLower,
             "trim" => Prim::Trim,

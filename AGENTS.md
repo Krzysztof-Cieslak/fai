@@ -1010,6 +1010,11 @@ EOF without that notification is an error after buffered plaintext is drained.
 Components without percent escapes pass through without replacement buffers.
 It leaves `+` literal. If the decoded bytes are not valid UTF-8, it returns the
 original component unchanged; valid Unicode percent-encoding round-trips exactly.
+`Url.encodeComponent` scans UTF-8 bytes in order, retaining unchanged unreserved
+components and emitting uppercase escapes for every other byte. A private
+borrowed byte reader covers inline text and substring views. `Int.fromString`
+uses that reader for optional-minus ASCII decimal parsing, with wrapping
+64-bit accumulation. Public String slicing and length remain scalar-indexed.
 
 `Period.between` chooses whole years, then months, in the requested direction,
 applying each with calendar clamping before computing residual days. Applying

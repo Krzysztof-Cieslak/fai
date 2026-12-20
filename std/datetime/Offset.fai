@@ -151,12 +151,11 @@ forall s: Option.andThen (fun offset -> parse (toString offset)) (ofSeconds s) =
 
 twoDigits : String -> Option Int
 let twoDigits text =
-  let bytes = Bytes.fromString text
-  if Bytes.length bytes <> 2 then
+  if Prim.stringByteAt text 2 >= 0 then
     None
   else
-    let first = Bytes.unsafeGet 0 bytes
-    let second = Bytes.unsafeGet 1 bytes
+    let first = Prim.stringByteAt text 0
+    let second = Prim.stringByteAt text 1
     if first < 48 || first > 57 || second < 48 || second > 57 then
       None
     else

@@ -5574,6 +5574,13 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     matches at the start. HTTP/URL helpers use it for nonempty delimiters.
     `Int.fromString` scans ASCII bytes, preserving optional-minus syntax and
     wrapping arithmetic without per-digit substrings or string comparisons.
+    A private String byte reader borrows the visible UTF-8 window and returns
+    -1 beyond either bound. The index is owned, including a possible uniform
+    integer box. Decimal parsing applies the sign after wrapping accumulation.
+    URL component encoding advances by byte, retaining an all-unreserved input
+    and copying its initial ASCII run once before any escapes. Decoding keeps
+    malformed escapes and the original spelling on invalid decoded UTF-8.
+    URL scheme and date/time digit checks use the same reader.
   - Unchanged text transforms return an owned reference to their input. ASCII
     lowercase output and decimal integer formatting avoid native temporary
     Strings. Empty Bytes share immortal storage, and native drop plans retain

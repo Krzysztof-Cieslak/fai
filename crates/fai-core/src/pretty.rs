@@ -77,6 +77,7 @@ fn prim_name(op: Prim) -> &'static str {
         Prim::CharFromCode => "charFromCode",
         Prim::IsValidCharCode => "isValidCharCode",
         Prim::StringLength => "stringLength",
+        Prim::StringByteAt => "stringByteAt",
         Prim::ToUpper => "toUpper",
         Prim::ToLower => "toLower",
         Prim::Trim => "trim",

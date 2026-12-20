@@ -53,6 +53,8 @@ module HttpDemo
 // Likewise, feedIncoming reports ciphertext progress. readPlaintext distinguishes
 // pending (None), clean TLS EOF (Some empty bytes), and truncation (Err).
 example: Url.decodeComponent "café%20😀" = "café 😀"
+example: Url.encodeComponent "café +雪" = "caf%C3%A9%20%2B%E9%9B%AA"
+example: Int.fromString (Url.decodeComponent "%2D42") = Some (0 - 42)
 example: Url.decodeComponent "café+😀" = "café+😀"
 example: Url.decodeComponent "%GG" = "%GG"
 

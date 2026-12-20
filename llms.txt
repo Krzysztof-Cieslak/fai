@@ -1187,6 +1187,10 @@ the body. Custom status reasons and Content-Type values must be valid even
 when the response only has one field.
 An error while collecting a buffered response prevents its head and body from
 being sent. A chunked stream can fail after the head has already been sent.
+Use `Url.encodeComponent` on a single query key or value before joining fields.
+It escapes UTF-8 bytes, including a literal `+` as `%2B`. `Int.fromString`
+accepts only ASCII decimal digits with an optional leading minus and wraps
+on overflow; check the range separately for bounded protocol fields.
 Received headers support cheap selective reads with `Headers.get`/`getAll`;
 `Headers.toList` materializes all fields in their original order. Their storage
 is immutable and owned: retaining headers or passing them to another task is
@@ -1909,6 +1913,7 @@ Stream.fileLines runtime (Result.withDefault Path.empty (Path.fromString "log.tx
 
 ```
 toString          : Int -> String
+fromString        : String -> Option Int               // ASCII decimal, optional -, wraps on overflow
 toFloat           : Int -> Float
 and               : Int -> Int -> Int
 or                : Int -> Int -> Int
@@ -2044,6 +2049,8 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
   `resolve` (relative refs / redirects); accessors `scheme`/`userinfo`/`host`/
   `port`/`effectivePort`/`path`/`query`/`fragment`/`requestTarget`/`isHttps`;
   `queryPairs`, `encodeComponent`/`decodeComponent` (percent-encoding).
+  Encoding leaves ASCII letters, digits and `-._~` unchanged and emits
+  uppercase `%XX` escapes for all other UTF-8 bytes in a linear scan.
   Decoding preserves literal Unicode, malformed percent escapes, and `+`.
   Unescaped components pass through without replacement buffers. If
   decoded bytes would be invalid UTF-8, the original component is returned

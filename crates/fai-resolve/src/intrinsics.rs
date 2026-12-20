@@ -41,6 +41,7 @@ pub const INTRINSICS: &[&str] = &[
     // structural equality. The hash containers (`HashDict`/`HashSet`) build on it.
     "hash",
     "stringLength",
+    "stringByteAt",
     "toUpper",
     "toLower",
     "trim",
