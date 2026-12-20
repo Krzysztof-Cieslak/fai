@@ -29,12 +29,36 @@ let tail xs =
   | Ok (Some (x, rest)) -> Result.withDefault [] (Stream.toList rest)
   | _ -> []
 
+public count : Int -> Int
+let count n =
+  let source = Stream.iterate (fun x -> x + 1) 0
+  Result.withDefault (-1) (Stream.length (Stream.take n source))
+
 public main : Runtime -> Unit
 let main _ = ()
 "#
         .into(),
     );
     fai_driver::jit_compile(&db, db.source_file(id).unwrap()).unwrap()
+}
+
+#[test]
+fn taking_successors_builds_only_one_tail_and_one_take_suspension_per_element() {
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = program();
+    let count = program.function(Symbol::intern("count")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    let measure = |n| {
+        rt::reset_allocations();
+        let result = rt::apply(count, &[rt::make_int(n)]);
+        assert_eq!(rt::read_int(result), n);
+        rt::fai_drop(result);
+        assert_eq!((rt::live_count(), rt::live_bytes()), before);
+        rt::closure_allocations()
+    };
+    let short = measure(4);
+    let long = measure(1028);
+    assert!(long <= short + 2048, "extra successor suspensions: {short} → {long}");
 }
 
 #[test]

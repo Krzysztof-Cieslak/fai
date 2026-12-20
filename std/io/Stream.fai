@@ -24,9 +24,8 @@ module Stream
 // when the stream value is dropped (reference counting), whether the stream is
 // fully consumed, partially consumed, or abandoned.
 public opaque type Stream 'a 'e =
-  | Empty
-  | Materialized (List 'a)
   | MkStream (Unit -> Step 'a 'e / 'e)
+  | Materialized (List 'a)
 
 // One observation of a stream: the end, an element with the rest, or an error.
 // Internal: `Stream` is fully opaque — build streams with the construction kit and
@@ -37,24 +36,30 @@ type Step 'a 'e =
   | Yield 'a (Stream 'a 'e)
   | Fail String
 
+// Keep the list pattern separate so the suspension path stays small enough
+// to inline into the transformer and consumer loops.
+listStep : List 'a -> Step 'a 'e
+let listStep xs =
+  match xs with
+  | [] -> Done
+  | x :: rest -> Yield x (fromList rest)
+
 // Forces one step of a stream: `Done`, `Yield element rest`, or `Fail message`.
+next : Stream 'a 'e -> Step 'a 'e / 'e
 let next s =
   match s with
-  | Empty -> Done
-  | Materialized [] -> Done
-  | Materialized (x :: xs) -> Yield x (fromList xs)
   | MkStream thunk -> thunk ()
+  | Materialized xs -> listStep xs
 
 // --- Construction kit (representation-agnostic; build custom sources here) ---
 /// The empty stream.
 public empty : Stream 'a 'e
-let empty = Empty
+let empty = Materialized []
 
 /// Prepends `x` to `rest` (the head is eager, the tail lazy).
 public cons : 'a -> Stream 'a 'e -> Stream 'a 'e
 let cons x rest =
   match rest with
-  | Empty -> singleton x
   | Materialized xs -> Materialized (x :: xs)
   | MkStream _ -> MkStream (fun u -> Yield x rest)
 
@@ -99,10 +104,7 @@ let singleton x = Materialized [x]
 
 /// Streams an existing list without copying its elements or building suspensions.
 public fromList : List 'a -> Stream 'a 'e
-let fromList xs =
-  match xs with
-  | [] -> Empty
-  | _ :: _ -> Materialized xs
+let fromList xs = Materialized xs
 
 let fromArrayFrom arr i =
   MkStream (fun u ->
@@ -126,7 +128,12 @@ let repeat x = MkStream (fun u -> Yield x (repeat x))
 /// The infinite stream `x, f x, f (f x), …` (use with `take`/`takeWhile`).
 /// The seed needs no call to `f`; each additional pull computes one successor.
 public iterate : ('a -> 'a / 'e) -> 'a -> Stream 'a 'e
-let iterate f x = MkStream (fun u -> Yield x (defer (fun v -> iterate f (f x))))
+let iterate f x = MkStream (fun u -> iterateStep f x)
+
+// One suspension per successor. Its pull produces the step directly, so a
+// consumer stopping at x neither constructs nor forces an intermediate stream.
+iterateStep : ('a -> 'a / 'e) -> 'a -> Step 'a 'e
+let iterateStep f x = Yield x (MkStream (fun u -> iterateStep f (f x)))
 
 // --- Transformers (pure: they build a stream; `Fail` passes through) ---
 /// Applies `f` to every element.
@@ -340,7 +347,6 @@ let toListLoop s acc =
 public toList : Stream 'a 'e -> Result (List 'a) String / 'e
 let toList s =
   match s with
-  | Empty -> Ok []
   | Materialized xs -> Ok xs
   | MkStream _ -> toListLoop s []
 

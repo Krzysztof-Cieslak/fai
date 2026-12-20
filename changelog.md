@@ -13,7 +13,8 @@
 ### Changed
 - Keep empty and list-backed streams free of suspensions. `Stream.toList`
   can return an existing list in constant time, including buffered HTTP
-  request chunks and single-buffer responses. Deferred effects remain lazy.
+  request chunks and single-buffer responses. `Stream.iterate` now yields each
+  successor with one deferred tail, preserving the timing of effects.
 - Advance through buffered HTTP request heads and fixed-length bodies by
   byte offset, avoiding repeated copies of subsequent requests. Parse request
   lines directly from validated bytes and construct origin-form URLs once.
