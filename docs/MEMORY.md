@@ -59,6 +59,12 @@ retired; IDs are not reused).
   encode directly in reverse order without materializing another pair list.
   Inputs, including String views, are borrowed through the two traversals and
   retain immutable value semantics; scalar mask/direction arguments are consumed.
+  Managed direct and pipelined responses share preparation. Exact known status
+  and reason pairs use immutable status lines. Other reasons still undergo
+  control-byte validation. For a body-bearing persistent reply with no fields
+  or a sole `Content-Type`, validate its value and encode the original rows
+  with a computed length suffix. Unusual framing, close and suppression rules
+  go through full classification. No request data or rendered head is cached.
 
 - HTTP serving buffers small complete responses once pipelining is observed.
   A scoped writer may drain them while a later handler is blocked; handler order

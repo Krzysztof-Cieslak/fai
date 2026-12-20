@@ -57,10 +57,26 @@ let emptyMiddleware _ =
     ("Content-Type", "text/plain; charset=utf-8")
   ], 200, "body")) (observe Headers.empty (Web.text "body"))
 
+let replaceOnlyType _ =
+  let headers = Headers.fromList [("Content-Type", "old")]
+  Expect.equal render (Ok ([
+    ("Content-Type", "text/html; charset=utf-8")
+  ], 200, "λ")) (observe headers (Web.html "λ"))
+
+let preserveReason _ =
+  match Web.mockContext Http.GET "/create" with
+  | Err error -> Expect.equal identity "valid request" error
+  | Ok ctx ->
+    match Web.respond 202 "queued" ctx with
+    | Web.Halt done -> Expect.equal identity "Accepted" done.response.reason
+    | _ -> Expect.equal identity "terminal response" "other outcome"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "terminal response headers" [
   Test.test "strip stale body metadata once and preserve cookies and aliases" keepsCookies,
   Test.test "bodyless responses discard stale metadata" noContent,
   Test.test "explicit terminal headers replace same-name middleware fields" replacesLocation,
-  Test.test "an empty middleware set keeps the terminal headers" emptyMiddleware
+  Test.test "an empty middleware set keeps the terminal headers" emptyMiddleware,
+  Test.test "a single stale type is replaced by the HTML responder" replaceOnlyType,
+  Test.test "a text response keeps the Web reason phrase" preserveReason
 ]

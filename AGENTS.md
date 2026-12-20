@@ -2029,6 +2029,10 @@ growth resumes the normal doubling sizes. This avoids mapping spare capacity
 early while preserving prompt release of genuinely large buffers.
 `Http.textResponse` constructs its single Content-Type field directly, preserving
 header spelling, body evaluation and status/reason behavior.
+Managed sends and queued responses share one preparation step. A body-bearing
+keep-alive response with no header or just `Content-Type` can append its computed
+length directly after the original fields. The value is still validated first.
+Standard status-line literals require an exact match on both status and phrase.
 `Bytes.concatMany` collects a list of binary chunks into one checked allocation,
 or transfers a sole nonempty chunk. HTTP buffering uses it after the body stream
 has completed, preserving errors and chunk order without repeated growth copies.

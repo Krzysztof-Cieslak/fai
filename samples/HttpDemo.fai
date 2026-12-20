@@ -36,7 +36,8 @@ module HttpDemo
 // Empty protocol metadata takes direct defaults after head validation.
 // Body collection can grow uniquely owned byte buffers without repeated prefix copies.
 // Spare Bytes capacity stays below the mapping boundary while the data fits there.
-// Text responses construct their Content-Type field directly.
+// Text responses construct their Content-Type field directly. A custom
+// reason phrase is validated and sent verbatim, even for a familiar status.
 // Either peer can send Connection: close; cancellation also ends idle reads.
 // HEAD, 204, and 304 responses are bodyless; a server skips their body stream.
 // Informational responses are skipped before the client's final response.

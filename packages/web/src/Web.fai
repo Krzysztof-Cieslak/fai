@@ -269,18 +269,16 @@ example: reasonPhrase 599 = "Status"
 
 // A text/plain response with a corrected reason phrase.
 textResponse : Int -> String -> Http.Response 'e
-let textResponse status body =
-  let base = Http.textResponse status body
-  { base with reason = reasonPhrase status }
+let textResponse status body = typedResponse status "text/plain; charset=utf-8" body
 
 // A response carrying a single header, an explicit body, and a reason phrase.
 typedResponse : Int -> String -> String -> Http.Response 'e
-let typedResponse status contentType body =
-  let base = Http.response status (Http.stringBody body)
-  { base with
-    headers = Headers.set "Content-Type" contentType base.headers,
-    reason = reasonPhrase status
-  }
+let typedResponse status contentType body = {
+  body = Http.stringBody body,
+  headers = Headers.fromList [("Content-Type", contentType)],
+  reason = reasonPhrase status,
+  status = status
+}
 
 replaceHeader : Headers -> (String * String) -> Headers
 let replaceHeader headers field =
@@ -310,14 +308,16 @@ let atMostOne fields =
 
 finishResponse : Http.Response 'e -> HttpHandler 'e
 let finishResponse response ctx =
-  let kept = List.filter keepResponseHeader (Headers.toList ctx.response.headers)
+  let kept =
+    match Headers.toList ctx.response.headers with
+    | [("Content-Type", _)] -> []
+    | original -> List.filter keepResponseHeader original
   let supplied = Headers.toList response.headers
-  let headers =
-    if List.isEmpty kept && atMostOne supplied then
-      response.headers
-    else
-      List.foldl replaceHeader (Headers.fromList kept) supplied
-  Halt { ctx with response = { response with headers = headers } }
+  if List.isEmpty kept && atMostOne supplied then
+    Halt { ctx with response = response }
+  else
+    let headers = List.foldl replaceHeader (Headers.fromList kept) supplied
+    Halt { ctx with response = { response with headers = headers } }
 
 /// Respond with `status` and a plain-text body, ending the pipeline.
 public respond : Int -> String -> HttpHandler 'e

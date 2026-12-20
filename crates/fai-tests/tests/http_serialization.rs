@@ -186,6 +186,57 @@ fn scoped_response_bytes(expected: &str, body: &str) {
 }
 
 #[test]
+fn a_single_content_type_keeps_its_spelling_and_counts_body_bytes_across_chunks() {
+    scoped_response_bytes(
+        "HTTP/1.1 201 Created\r\nContent-Type: x/test; note=café\r\nContent-Length: 6\r\n\r\né😀",
+        r#"let body = Stream.fromList [Bytes.fromString "é", Bytes.empty, Bytes.fromString "😀"]
+sendScopedResponse sender false POST transport { status = 201, reason = "Created", headers = Headers.fromList [("Content-Type", "x/test; note=café")], body = body } = Ok false"#,
+    );
+}
+
+#[test]
+fn a_single_content_type_is_validated_before_the_body() {
+    scoped_response_case(
+        r#"sendScopedResponse sender false GET transport { status = 200, reason = "OK", headers = Headers.fromList [("Content-Type", "text/plain\r\nX: no")], body = Stream.failed "body forced" } = Err "invalid outgoing HTTP status line or header""#,
+    );
+}
+
+#[test]
+fn custom_head_does_not_force_a_simple_response_body_or_use_the_gather_sender() {
+    scoped_response_bytes(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n",
+        r#"let unused = { ChunkSender with send chunks = Err "unexpected gather" }
+sendScopedResponse unused false (Custom "HEAD") transport { status = 200, reason = "OK", headers = Headers.fromList [("Content-Type", "text/plain")], body = Stream.failed "body forced" } = Ok false"#,
+    );
+}
+
+#[test]
+fn empty_buffered_response_still_goes_through_the_chunk_sender() {
+    scoped_response_case(
+        r#"let gather = { ChunkSender with send chunks = if chunks = [Bytes.fromString "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"] then Ok () else Err "wrong chunks" }
+sendScopedResponse gather false GET transport (response 200 emptyBody) = Ok false"#,
+    );
+}
+
+#[test]
+fn prepared_single_field_with_requested_close_preserves_connection_order() {
+    check(
+        r#"match prepareScopedResponse true GET (textResponse 200 "close") with
+| Ok (CompleteResponse true chunks) -> Bytes.toString (Bytes.concatMany chunks) = Some "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: 5\r\n\r\nclose"
+| _ -> false"#,
+        false,
+    );
+}
+
+#[test]
+fn a_standard_status_keeps_an_overridden_reason_and_noncanonical_field_name() {
+    scoped_response_bytes(
+        "HTTP/1.1 404 Custom\r\ncontent-type: alternative\r\nContent-Length: 1\r\n\r\nx",
+        r#"sendScopedResponse sender false GET transport { status = 404, reason = "Custom", headers = Headers.fromList [("content-type", "alternative")], body = stringBody "x" } = Ok false"#,
+    );
+}
+
+#[test]
 fn scoped_response_preserves_duplicates_and_replaces_close_and_length_in_order() {
     scoped_response_bytes(
         "HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nX-Note: café\t世界\r\nSet-Cookie: b=2\r\nConnection: close\r\nContent-Length: 6\r\n\r\né😀",
@@ -397,6 +448,17 @@ mod proptests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(16))]
+        #[test]
+        fn protocol_status_lines_match_decimal_rendering(
+            status in prop_oneof![Just(200), Just(201), Just(204), Just(400), Just(404), Just(500), 100..=999],
+            standard in any::<bool>(),
+        ) {
+            let reason = if standard { "reasonFor status" } else { r#""é\tother""# };
+            super::check(&format!(
+                "let status = {status}\nlet phrase = {reason}\nresponseStart status phrase = Some (\"HTTP/1.1 \" ++ Int.toString status ++ \" \" ++ phrase ++ \"\\r\\n\")"
+            ), false);
+        }
+
         #[test]
         fn scoped_classification_matches_header_operations(
             fields in prop::collection::vec((0u8..4, "[A-Za-z][A-Za-z0-9-]{0,10}", "[A-Za-z0-9 \t]{0,16}", any::<bool>()), 0..16),
