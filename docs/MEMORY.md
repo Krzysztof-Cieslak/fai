@@ -5070,7 +5070,13 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     reference counting routes to the branchful runtime `fai_dup`/`fai_drop` (a value
     may be shared across tasks) and inlined `Array` allocation routes to the runtime
     allocator (the cached thread-local pool base would go stale across a task's
-    worker migration); and `main` runs as the scheduler's **root task**
+    worker migration). An append can still use a spare slot, and a set can
+    overwrite a live slot, after an atomic header load proves a local count
+    of one. Both regular and reserved appends take that guard in scheduled
+    code. A shared count (even one remaining owner), growth or a failed
+    index check uses the normal runtime operation. This preserves
+    publication of new children and avoids any worker-local allocation state.
+    `main` runs as the scheduler's **root task**
     (`fai_run_main_concurrent`, which `block_on`s it) so `scope`/`spawn`/`await` run
     inside a task. The flag rides the code-generation config — part of the
     `object_code` query key, the on-disk cache fingerprint, and the run-bundle wire

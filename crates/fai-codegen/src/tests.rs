@@ -824,6 +824,41 @@ fn merging_literals_with_owned_text_keeps_the_dynamic_release() {
 }
 
 #[test]
+fn concurrent_array_push_checks_the_count_atomically_and_writes_a_spare_slot() {
+    let ir = concurrent_entry(
+        "module M\npublic run : String -> Array String -> Array String\nlet run s xs = Array.push s xs\n",
+    );
+    assert_eq!(ir.matches("atomic_load").count(), 1, "{ir}");
+    assert!(ir.contains("icmp ult"), "room check:\n{ir}");
+    assert_eq!(ir.matches("store.i64").count(), 2, "element and length stores:\n{ir}");
+    assert_eq!(call_count(&ir), 1, "only the runtime fallback remains:\n{ir}");
+    assert!(!ir.contains("symbol_value"), "no inline allocation:\n{ir}");
+}
+
+#[test]
+fn concurrent_array_push_boxes_a_float_only_on_the_fallback() {
+    let ir = concurrent_entry(
+        "module M\npublic run : Float -> Array Float -> Array Float\nlet run n xs = Array.push n xs\n",
+    );
+    let (check, branches) = ir.split_once("brif").unwrap_or_else(|| panic!("{ir}"));
+    assert!(check.contains("atomic_load"), "{ir}");
+    assert_eq!(call_count(check), 0, "the input should stay raw:\n{ir}");
+    assert_eq!(call_count(branches), 2, "box and push on the slow path:\n{ir}");
+    assert!(branches.contains("symbol_value"), "the buffer records raw Float slots:\n{ir}");
+}
+
+#[test]
+fn concurrent_array_set_guards_the_index_and_local_owner_before_storing() {
+    let ir = concurrent_entry(
+        "module M\npublic run : Int -> Float -> Array Float -> Array Float\nlet run i v xs = Array.unsafeSet i v xs\n",
+    );
+    assert_eq!(ir.matches("atomic_load").count(), 1, "{ir}");
+    assert!(ir.contains("icmp ult") && ir.contains("brif"), "{ir}");
+    assert_eq!(ir.matches("store.i64").count(), 1, "missing native overwrite:\n{ir}");
+    assert!(!ir.contains("symbol_value"), "no cached allocator state:\n{ir}");
+}
+
+#[test]
 fn concurrent_array_length_is_a_native_load() {
     let ir = function_ir_options(
         "M.fai",

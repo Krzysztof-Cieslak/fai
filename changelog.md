@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Let scheduled programs update or append within the capacity of uniquely
+  owned array buffers, including raw Float slots, after an atomic ownership check.
 - Compare short String literals inline, including in patterns, with a byte
   length check and at most two unaligned reads.
 - Validate HTTP tokens, field values, reason phrases and request targets

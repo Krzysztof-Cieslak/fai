@@ -906,8 +906,10 @@ Proven permanent String literals and capture-free closures skip native dup/drop
 operations entirely. Dynamic values, unknown merges and loop parameters retain
 their normal ownership paths.
 Read-only Array length and element access can use native loads under concurrency.
-Boxed results acquire references through the concurrency-aware runtime; mutation
-and allocation retain their runtime paths without cached worker-local pointers.
+Boxed results acquire references through the concurrency-aware runtime. Scheduled
+writes atomically check for one local owner before updating a live slot or
+appending within capacity. Growth and shared buffers use the runtime without
+cached worker-local pointers.
 Structural comparisons and hashes also borrow polymorphic operands. Borrow
 inference follows these readers and permits unchanged inspect-only self-tail
 parameters to remain borrowed; changing or newly constructed arguments stay
@@ -934,7 +936,8 @@ retain child release; shared buffers still wait for their final owner.
 Counted Array producers and fresh Array map/filter outputs can append directly
 within their proven reservation. The output buffer stays private to the builder;
 each completed element extends its initialized prefix. Debug/shadow execution
-checks capacity and uniqueness, and concurrent execution keeps the runtime path.
+checks capacity and uniqueness. Concurrent builders use the ordinary guarded
+append, including its atomic count check and runtime fallback.
 Bulk `Array.repeat` preserves its clamped result-length evidence: length is at
 least the requested count, and equals a proven nonnegative count. Negative
 counts remain empty and never justify an element access.
