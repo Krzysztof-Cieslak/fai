@@ -1162,6 +1162,9 @@ connections as well; there is no implicit idle timeout.
 Ordinary response headers are validated and classified once during each send;
 the result is reused only within that response. No cross-request cache or
 special preparation API is needed.
+`Http.textResponse` and other complete replies compute the byte length of
+the body. Custom status reasons and Content-Type values must be valid even
+when the response only has one field.
 Received headers support cheap selective reads with `Headers.get`/`getAll`;
 `Headers.toList` materializes all fields in their original order. Their storage
 is immutable and owned: retaining headers or passing them to another task is
@@ -2076,8 +2079,10 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
    Ordinary server responses likewise share a response-local header analysis
    between connection policy, framing and rendering; it never persists across
    requests. Their selected fields encode directly into one checked Bytes buffer,
-   preserving ordered duplicates and borrowed String views without constructing
-   intermediate field-line Strings or a second list of selected fields. Server:
+   preserving ordered duplicates and borrowed String views. Common status
+   lines use constants only when the reason matches exactly. A keep-alive
+   reply with just `Content-Type` can use its existing row and a length suffix
+   without building a classified list. Server:
   `serve`/`serveListener` (HTTP) and
   `serveTls`/`serveListenerTls` (HTTPS, given a PEM cert+key) — a task per
    connection, serving ordered requests until either peer sends `Connection: close`.

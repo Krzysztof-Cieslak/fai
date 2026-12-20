@@ -7,6 +7,8 @@
   `Bytes` value. It preserves middleware headers and defers source effects to HTTP.
 
 ### Changed
+- Build typed text, HTML and JSON responses directly and keep the terminal
+  response intact when no middleware fields survive.
 - `Web.query` scans for the first matching key without building a list of all
   query pairs or decoding unrelated values. Escaping and duplicate-key behavior
   are unchanged.

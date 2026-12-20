@@ -842,6 +842,34 @@ fn run_output_probe(function: i64, argument: i64) -> i64 {
 }
 
 #[test]
+fn fixed_text_preparation_avoids_temporary_classified_rows() {
+    use fai_runtime as rt;
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = compile_http_probe(
+        r#"
+public prepareText : String -> Bytes
+let prepareText text =
+  match prepareScopedResponse false GET (textResponse 200 text) with
+  | Ok (CompleteResponse _ chunks) -> Bytes.concatMany chunks
+  | _ -> Bytes.empty
+public main : Runtime -> Unit
+let main _ = ()
+"#,
+    );
+    let function = program.function(fai_syntax::Symbol::intern("prepareText")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    let input = rt::make_str("é😀");
+    rt::reset_allocations();
+    let result = rt::apply(function, &[input]);
+    let count = rt::allocations();
+    assert_eq!(rt::closure_allocations(), 0);
+    let expected = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 6\r\n\r\né😀";
+    assert_eq!(rt::fai_equal(result, rt::fai_bytes_from_string(rt::make_str(expected))), 3);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
+    assert!(count <= 19, "fixed response allocated {count} objects");
+}
+
+#[test]
 fn pipelined_requests_share_one_flushing_transport() {
     use fai_runtime as rt;
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

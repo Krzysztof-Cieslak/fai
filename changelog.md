@@ -11,6 +11,9 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Share HTTP response preparation between direct and pipelined sends. Reuse
+  exact standard status lines and avoid temporary field lists for simple
+  buffered responses while preserving custom reasons and validation order.
 - Keep empty and list-backed streams free of suspensions. `Stream.toList`
   can return an existing list in constant time, including buffered HTTP
   request chunks and single-buffer responses. `Stream.iterate` now yields each
