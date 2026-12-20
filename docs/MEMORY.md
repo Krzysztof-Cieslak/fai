@@ -3787,6 +3787,13 @@ Editor integration:
     only the leading group can use a single digit.
     A computed suffix stays after the append. An independently bound decimal
     string keeps its original lifetime and can be shared.
+    A single immediately borrowed decimal string can occupy a 96-byte native
+    frame slot, reused across disjoint reads. The compiler reserves twenty
+    bytes for the signed integer and permits at most 44 literal bytes around
+    it. Only scalar readers and encoders that copy their inputs are eligible.
+    The final drop must follow the reader within a bounded straight-line
+    sequence. A substring, split, user callback, alias or other potential
+    escape keeps its original allocation.
   - **Proven structurally, not by the named bellwethers.** The acceptance signal is
     a deterministic gate — a `string_build` registry algorithm (a recursive
     literal-append builder) whose allocations stay sub-linear (only the O(log n)

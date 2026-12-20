@@ -286,6 +286,58 @@ fn decimal_append_can_prepend_into_a_unique_right_buffer() {
 }
 
 #[test]
+fn a_frame_decimal_can_fill_the_last_byte_of_its_slot() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let left = "x".repeat(DECIMAL_LITERAL_BYTES - 1);
+    let prefix = make_str(&left);
+    let suffix = make_str("!");
+    let mut storage = [u64::MAX; DECIMAL_SLOT_BYTES / 8 + 2];
+    let address = storage[1..].as_mut_ptr().cast();
+    let text = from_obj(address);
+    let allocated = allocations();
+    // SAFETY: the aligned slot is between two guard words. The input owners
+    // outlive formatting; the temporary String is read only in this frame.
+    unsafe {
+        fai_format_int_in_slot(address, prefix, i64::MIN, suffix);
+        assert!(string_is_ascii(text));
+        assert_eq!(rc_load(address), IMMORTAL_RC);
+    }
+    assert_eq!(read_string(text), format!("{left}{}!", i64::MIN).as_bytes());
+    fai_drop(text);
+    assert_eq!(allocations(), allocated);
+    assert_eq!((storage[0], storage[storage.len() - 1]), (u64::MAX, u64::MAX));
+    fai_drop(prefix);
+    fai_drop(suffix);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn a_shorter_frame_decimal_replaces_length_and_ascii_evidence() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let long = make_str("🙂\0");
+    let empty = make_str("");
+    let mut storage = [0u64; DECIMAL_SLOT_BYTES / 8];
+    let address = storage.as_mut_ptr().cast();
+    let text = from_obj(address);
+    // SAFETY: storage has the required size and alignment. Both String
+    // owners are live and all readers finish before the next write.
+    unsafe {
+        fai_format_int_in_slot(address, empty, i64::MAX, long);
+        assert!(!string_is_ascii(text));
+        assert_eq!(read_string(text), format!("{}🙂\0", i64::MAX).as_bytes());
+        assert_eq!(read_int(fai_string_length_borrowed(text)), 21);
+        fai_format_int_in_slot(address, empty, 0, empty);
+        assert!(string_is_ascii(text));
+        assert_eq!(read_string(text), b"0");
+    }
+    fai_drop(long);
+    fai_drop(empty);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
 fn decimal_append_keeps_a_view_and_its_base_intact() {
     let _g = lock();
     let base = (live_count(), live_bytes());

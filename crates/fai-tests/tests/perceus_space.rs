@@ -303,13 +303,13 @@ fn addition_tail_accumulator_uses_no_heap_storage() {
 }
 
 #[test]
-fn repeated_string_prefixes_keep_peak_storage_constant() {
+fn repeated_decimal_prefix_reads_need_no_heap_storage() {
     let mut harness = Harness::new();
     let short = harness.measure("stringPrefixes", 8, 8 * 6);
     let long = harness.measure("stringPrefixes", 4096, 4096 * 6);
     assert_eq!((long.peak_bytes, long.peak_objects), (short.peak_bytes, short.peak_objects));
-    assert_eq!(long.peak_objects, 1, "concatenation reuses the freshly rendered digit");
-    assert_eq!(long.allocations, 4096);
+    assert_eq!((long.peak_objects, long.peak_bytes), (0, 0));
+    assert_eq!((short.allocations, long.allocations), (0, 0));
 }
 
 #[test]

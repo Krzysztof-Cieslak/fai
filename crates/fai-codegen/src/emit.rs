@@ -28,7 +28,7 @@ use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, MemFlags, Value, types};
-use cranelift_codegen::ir::{StackSlotData, StackSlotKind, TrapCode};
+use cranelift_codegen::ir::{StackSlot, StackSlotData, StackSlotKind, TrapCode};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use fai_core::NicheKind;
@@ -42,6 +42,7 @@ use fai_runtime as rt;
 use fai_types::{Con, RowEnd, Ty};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+mod decimal;
 mod literals;
 
 /// Reserved callback evidence; a real native code address cannot be this value.
@@ -1090,6 +1091,7 @@ fn build_fn<M: Module>(
             f64_locals: FxHashSet::default(),
             int_locals: FxHashSet::default(),
             raw_int_values: FxHashSet::default(),
+            decimal_slot: None,
             immortal_values: FxHashMap::default(),
             bool_predicates: FxHashMap::default(),
             single_use_booleans: crate::boolean::single_uses(&core_fn.body),
@@ -1527,6 +1529,8 @@ fn declare_descriptor_in_data<M: Module>(
 
 /// Per-function translation state.
 struct Translator<'a, M: Module> {
+    /// Temporary decimal strings have disjoint lifetimes within this frame.
+    decimal_slot: Option<StackSlot>,
     /// SSA values emitted as permanent literals or capture-free function cells.
     /// Unknown merges and loop parameters retain ordinary ownership operations.
     immortal_values: FxHashMap<Value, literals::Immortal>,
@@ -3701,9 +3705,11 @@ impl<M: Module> Translator<'_, M> {
         Some(body)
     }
 
-    /// Borrow immediate tag inspections and avoid redundant ownership checks
-    /// on impossible match paths and complete concurrent field transfers.
+    /// Recognize short, closed ownership sequences before ordinary emission.
     fn ownership_prefix<'b>(&mut self, e: &'b CExpr) -> Option<&'b CExpr> {
+        if let Some(body) = self.temporary_decimal(e) {
+            return Some(body);
+        }
         if let Some(body) = self.borrow_tag_alias(e) {
             return Some(body);
         }

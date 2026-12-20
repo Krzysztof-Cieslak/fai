@@ -28,6 +28,32 @@ const TRUE: Value = 3;
 const FALSE: Value = 1;
 
 #[test]
+fn prop_frame_decimal_matches_owned_formatting() {
+    check((any::<i64>(), 0..=DECIMAL_LITERAL_BYTES, 0..=DECIMAL_LITERAL_BYTES), |(x, a, b)| {
+        let before = (live_count(), live_bytes());
+        let left = "a".repeat(a);
+        let right = "β".repeat(b.min(DECIMAL_LITERAL_BYTES - a) / 2);
+        let prefix = make_str(&left);
+        let suffix = make_str(&right);
+        let mut buffer = [0u64; DECIMAL_SLOT_BYTES / 8];
+        let slot = buffer.as_mut_ptr().cast();
+        // SAFETY: the word array supplies the complete aligned frame slot,
+        // the input Strings stay live and the result never leaves this frame.
+        unsafe { fai_format_int_in_slot(slot, prefix, x, suffix) };
+        let value = from_obj(slot);
+        let expected = make_str(&format!("{left}{x}{right}"));
+        prop_assert!(values_equal(value, expected));
+        prop_assert_eq!(values_hash(value), values_hash(expected));
+        fai_drop(value);
+        fai_drop(expected);
+        fai_drop(prefix);
+        fai_drop(suffix);
+        prop_assert_eq!((live_count(), live_bytes()), before);
+        Ok(())
+    });
+}
+
+#[test]
 fn prop_compact_register_entries_agree_with_uniform_construction() {
     check(
         (0u32..2048, prop::collection::vec(any::<i64>(), 1..=4), 0usize..=5),
