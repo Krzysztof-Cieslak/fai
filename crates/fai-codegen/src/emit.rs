@@ -7155,6 +7155,16 @@ impl<M: Module> Translator<'_, M> {
         // back boxed/tagged and owned, unboxed to its raw representation.
         let callee = self.expr(func);
         let vals: Vec<Value> = args.iter().map(|a| self.expr_boxed(a)).collect();
+        // The value form of a known function is its permanent uniform
+        // closure. A partial application with a permanent prefix can be
+        // stored beside it. The arity includes any row evidence.
+        if self.concurrent
+            && let ExprKind::Global(def) = func.kind
+            && args.len() < (self.arity_of)(def)
+            && let Some(value) = self.literal_pap(callee, &vals)
+        {
+            return value;
+        }
         let cached = self.invariant_callback.filter(|(local, arity, _)| {
             *arity == vals.len() && matches!(func.kind, ExprKind::Local(value) if value == *local)
         });
