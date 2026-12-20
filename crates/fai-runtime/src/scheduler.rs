@@ -81,6 +81,10 @@ struct Task {
     /// rather than resuming its work.
     cancelled: AtomicBool,
     cleanup_depth: AtomicUsize,
+    /// A task can park on only one channel at a time. Either the notifier
+    /// claims this registration under the channel lock, or the resumed task
+    /// removes it under that lock before it can start another wait.
+    channel_waiting: AtomicBool,
     /// The tasks this one spawned (weakly held, pruned on use), forming the
     /// cancellation tree: cancelling a task cancels its whole descendant subtree, so
     /// a timeout or a server shutdown tears down everything the cancelled work
@@ -595,6 +599,7 @@ fn make_task(
         yielder: AtomicPtr::new(std::ptr::null_mut()),
         cancelled: AtomicBool::new(false),
         cleanup_depth: AtomicUsize::new(0),
+        channel_waiting: AtomicBool::new(false),
         children: Mutex::new(Children::default()),
     })
 }
@@ -960,15 +965,10 @@ pub fn spawn_in(nursery: &Arc<Nursery>, body: Box<dyn FnOnce() -> Value + Send>)
 struct ChanState {
     buf: VecDeque<Value>,
     closed: bool,
-    recv_waiters: Vec<Arc<ChannelWaiter>>,
-    send_waiters: Vec<Arc<ChannelWaiter>>,
-}
-
-/// One park attempt, distinct even when the same task waits again after a
-/// spurious wake. Inactive registrations cannot consume a later notification.
-struct ChannelWaiter {
-    task: Arc<Task>,
-    active: AtomicBool,
+    recv_waiters: Vec<Arc<Task>>,
+    send_waiters: Vec<Arc<Task>>,
+    #[cfg(test)]
+    registrations: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -978,7 +978,7 @@ enum ChannelWaitKind {
 }
 
 impl ChanState {
-    fn waiters(&mut self, kind: ChannelWaitKind) -> &mut Vec<Arc<ChannelWaiter>> {
+    fn waiters(&mut self, kind: ChannelWaitKind) -> &mut Vec<Arc<Task>> {
         match kind {
             ChannelWaitKind::Send => &mut self.send_waiters,
             ChannelWaitKind::Receive => &mut self.recv_waiters,
@@ -988,13 +988,13 @@ impl ChanState {
 
 /// Takes one live registration under the channel lock, skipping cancelled tasks
 /// even if they have not yet resumed to remove their own registration.
-fn take_channel_waiter(waiters: &mut Vec<Arc<ChannelWaiter>>) -> Option<Arc<Task>> {
-    while let Some(waiter) = waiters.pop() {
-        if waiter.active.swap(false, Ordering::AcqRel)
-            && !(waiter.task.cancelled.load(Ordering::Acquire)
-                && waiter.task.cleanup_depth.load(Ordering::Acquire) == 0)
+fn take_channel_waiter(waiters: &mut Vec<Arc<Task>>) -> Option<Arc<Task>> {
+    while let Some(task) = waiters.pop() {
+        if task.channel_waiting.swap(false, Ordering::AcqRel)
+            && !(task.cancelled.load(Ordering::Acquire)
+                && task.cleanup_depth.load(Ordering::Acquire) == 0)
         {
-            return Some(Arc::clone(&waiter.task));
+            return Some(task);
         }
     }
     None
@@ -1004,16 +1004,24 @@ fn take_channel_waiter(waiters: &mut Vec<Arc<ChannelWaiter>>) -> Option<Arc<Task
 /// on every wake (including cancellation and spurious wakes). A normal notifier
 /// already removed it, so that common case avoids scanning the remaining queue.
 fn park_channel(chan: &Chan, mut state: MutexGuard<'_, ChanState>, kind: ChannelWaitKind) {
-    let waiter = Arc::new(ChannelWaiter { task: current_task(), active: AtomicBool::new(true) });
-    state.waiters(kind).push(Arc::clone(&waiter));
+    let task = current_task();
+    debug_assert!(!task.channel_waiting.load(Ordering::Relaxed));
+    task.channel_waiting.store(true, Ordering::Relaxed);
+    state.waiters(kind).push(Arc::clone(&task));
+    #[cfg(test)]
+    {
+        state.registrations += 1;
+    }
     drop(state);
     suspend_current(Suspend::Park);
-    if waiter.active.swap(false, Ordering::AcqRel) {
+    if task.channel_waiting.load(Ordering::Acquire)
+        && task.channel_waiting.swap(false, Ordering::AcqRel)
+    {
         chan.state
             .lock()
             .expect("chan lock")
             .waiters(kind)
-            .retain(|entry| !Arc::ptr_eq(entry, &waiter));
+            .retain(|entry| !Arc::ptr_eq(entry, &task));
     }
 }
 
@@ -1042,6 +1050,8 @@ pub fn channel(capacity: usize) -> Arc<Chan> {
             closed: false,
             recv_waiters: Vec::new(),
             send_waiters: Vec::new(),
+            #[cfg(test)]
+            registrations: 0,
         }),
         capacity: capacity.max(1),
     })
@@ -1122,18 +1132,28 @@ pub fn chan_recv(chan: &Arc<Chan>) -> Option<Value> {
     }
 }
 
+// Claim the registrations before unlocking. After that, a task can resume on
+// another wake and park on a different channel before we call `schedule`.
+// The detached list owns only task references, with no further claim to make.
+fn take_all_channel_waiters(waiters: &mut Vec<Arc<Task>>) -> Vec<Arc<Task>> {
+    let mut tasks = std::mem::take(waiters);
+    tasks.retain(|task| task.channel_waiting.swap(false, Ordering::AcqRel));
+    tasks
+}
+
 /// Closes a channel: no more sends, and receivers drain then get `None`. Wakes all
 /// blocked senders and receivers so they observe the close.
 pub fn chan_close(chan: &Arc<Chan>) {
     let (receivers, senders) = {
         let mut st = chan.state.lock().expect("chan lock");
         st.closed = true;
-        (std::mem::take(&mut st.recv_waiters), std::mem::take(&mut st.send_waiters))
+        (
+            take_all_channel_waiters(&mut st.recv_waiters),
+            take_all_channel_waiters(&mut st.send_waiters),
+        )
     };
-    for waiter in receivers.into_iter().chain(senders) {
-        if waiter.active.swap(false, Ordering::AcqRel) {
-            schedule(Arc::clone(&waiter.task));
-        }
+    for task in receivers.into_iter().chain(senders) {
+        schedule(task);
     }
 }
 
@@ -1372,6 +1392,7 @@ mod tests {
             yielder: AtomicPtr::new(std::ptr::null_mut()),
             cancelled: AtomicBool::new(false),
             cleanup_depth: AtomicUsize::new(0),
+            channel_waiting: AtomicBool::new(false),
             children: Mutex::new(Children::default()),
         })
     }
@@ -2208,22 +2229,69 @@ mod tests {
         wait_for_channel_receivers(&ch, 1);
         let task = receiver.task.lock().unwrap().upgrade().unwrap();
         for _ in 0..4 {
-            let previous = Arc::clone(&ch.state.lock().unwrap().recv_waiters[0]);
+            let previous = ch.state.lock().unwrap().registrations;
             schedule(Arc::clone(&task));
-            loop {
-                let state = ch.state.lock().unwrap();
-                if state.recv_waiters.len() == 1 && !Arc::ptr_eq(&state.recv_waiters[0], &previous)
-                {
-                    break;
-                }
-                drop(state);
-                std::thread::yield_now();
-            }
-            assert!(!previous.active.load(Ordering::Acquire));
+            wait_for_registration(&ch, previous + 1, &task);
         }
         cancel_handle(&receiver);
         wait_for_completion(&receiver);
         assert!(ch.state.lock().unwrap().recv_waiters.is_empty());
+        assert!(!task.channel_waiting.load(Ordering::Acquire));
+    }
+
+    fn wait_for_registration(ch: &Chan, count: usize, task: &Arc<Task>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = ch.state.lock().unwrap();
+            if state.registrations >= count {
+                assert_eq!(state.recv_waiters.len(), 1);
+                assert!(Arc::ptr_eq(&state.recv_waiters[0], task));
+                assert!(task.channel_waiting.load(Ordering::Acquire));
+                break;
+            }
+            drop(state);
+            assert!(std::time::Instant::now() < deadline, "receiver failed to re-register");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_delayed_close_notification_cannot_disarm_a_later_channel_wait() {
+        let first = channel(1);
+        let second = channel(1);
+        let receiver = {
+            let first = Arc::clone(&first);
+            let second = Arc::clone(&second);
+            spawn(Box::new(move || {
+                assert_eq!(chan_recv(&first), None);
+                chan_recv(&second).unwrap()
+            }))
+        };
+        wait_for_channel_receivers(&first, 1);
+        let mut closing = {
+            let mut state = first.state.lock().unwrap();
+            state.closed = true;
+            take_all_channel_waiters(&mut state.recv_waiters)
+        };
+        let task = closing.pop().unwrap();
+        // A separate wake lets the task reach its next receive before the
+        // closing thread gets around to scheduling the detached list.
+        schedule(Arc::clone(&task));
+        wait_for_registration(&second, 1, &task);
+        schedule(Arc::clone(&task));
+        wait_for_registration(&second, 2, &task);
+        chan_send(&second, imm(42));
+        assert_eq!(block_on(Box::new(move || await_handle(&receiver))), imm(42));
+        assert!(!task.channel_waiting.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn closing_skips_an_already_retracted_channel_wait() {
+        let task = idle_child();
+        let mut entries = vec![Arc::clone(&task)];
+        assert!(take_all_channel_waiters(&mut entries).is_empty());
+        assert!(entries.is_empty());
+        assert_eq!(Arc::strong_count(&task), 1);
     }
 
     #[test]
