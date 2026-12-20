@@ -149,6 +149,44 @@ sendMessage false transport "HTTP/1.1 200 OK\r\n" Headers.empty (Stream.fromList
 }
 
 #[test]
+fn an_empty_chunk_list_has_zero_length() {
+    check("checkedSize [] = Ok 0", false);
+}
+
+#[test]
+fn a_single_chunk_counts_utf8_bytes() {
+    check(r#"checkedSize [Bytes.fromString "aé🙂"] = Ok 7"#, false);
+}
+
+#[test]
+fn multi_chunk_measurement_includes_empty_and_binary_chunks() {
+    check(
+        "checkedSize [Bytes.empty, Bytes.fromList [0, 255], Bytes.empty, Bytes.fromList [128]] = Ok 3",
+        false,
+    );
+}
+
+#[test]
+fn deferred_and_materialized_chunks_produce_identical_bytes() {
+    check(
+        r#"let pieces = [Bytes.empty, Bytes.fromList [1, 0, 255], Bytes.fromString "é"]
+let stream = Stream.fromList pieces
+bodyBytes (Stream.defer (fun _ -> stream)) = bodyBytes stream && bodyBytes stream = Ok (Bytes.concatMany pieces)"#,
+        false,
+    );
+}
+
+#[test]
+fn a_late_body_failure_prevents_a_buffered_head_write() {
+    check(
+        r#"let t = { Transport with close _ = (), recv _ = Ok Bytes.empty, send _ = Err "transport touched" }
+let body = Stream.cons (Bytes.fromString "part") (Stream.failed "later")
+sendMessage false t "HTTP/1.1 200 OK\r\n" Headers.empty body = Err "later""#,
+        true,
+    );
+}
+
+#[test]
 fn body_size_overflow_is_checked_before_arithmetic() {
     check(
         "bodySize [Bytes.fromList [1]] 9223372036854775807 = Err \"HTTP body is too large\"",

@@ -1175,7 +1175,8 @@ reading more data or starting a streaming response. An isolated request after
 a drained pipeline can use the direct send path again.
 Request-body chunk boundaries are unspecified; use `Http.bodyBytes`/`bodyText`
 to combine them when needed. Chunked messages use the same buffered cursor as
-request heads. Each returned chunk is independent of later reads.
+request heads. The server hands the handler an immutable stream over fully
+decoded chunks. Retaining a request is safe across subsequent reads.
 A clean EOF between requests ends the loop. A partial head or body is an error.
 HTTP/1.0 closes after its response. Cancel the serving task to terminate idle
 connections as well; there is no implicit idle timeout.
@@ -2150,12 +2151,13 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
    Cancellation joins the writer and may discard pending output.
    HTTP/1.0 requests close after their response. Cancel the serving task to shut
    down, including idle connections; no implicit idle timeout is imposed.
-   Request bodies are fully read before handlers run, and surplus bytes are
-   retained for the next request. A received `resp.body` is a
+   Server request streams contain independent byte chunks. All chunks are read
+   before dispatch; surplus bytes stay with the next request. A client `resp.body` is a
    **lazy `Stream Bytes`** decoded on demand (chunked / Content-Length / read-to-EOF),
    so a big download streams; consume it with `bodyBytes`/`bodyText` or the `Stream`
    combinators, and drop the response to close the connection. Build a request/sent
-   body with `emptyBody`/`bytesBody`/`stringBody` (sent with Content-Length);
+   body with `emptyBody`/`bytesBody`/`stringBody` (sent with Content-Length
+   after collection succeeds; even a final pull error prevents the send);
    responses via `response`/`textResponse`/`errorResponse`. `textResponse`
    constructs its Content-Type field directly, with ordinary immutable header values.
    HEAD, 204, and 304 responses have empty bodies; the server does not evaluate a

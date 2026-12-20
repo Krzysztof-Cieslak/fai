@@ -74,10 +74,19 @@ example: Stream.toList (stringBody "hi") = Ok [Bytes.fromString "hi"]
 /// Drain a body stream into a single `Bytes` value.
 public bodyBytes : Stream Bytes 'e -> Result Bytes String / 'e
 let bodyBytes body =
-  match Stream.toList body with
+  match Stream.byteChunks body with
   | Err e -> Err e
   | Ok chunks -> Ok (Bytes.concatMany chunks)
 example: bodyBytes (stringBody "abc") = Ok (Bytes.fromString "abc")
+
+// The size of a single buffer already fits an Int. Only a sum of lengths
+// needs an overflow check. Collection must finish before measuring the body.
+checkedSize : List Bytes -> Result Int String
+let checkedSize chunks =
+  match chunks with
+  | [] -> Ok 0
+  | [only] -> Ok (Bytes.length only)
+  | _ -> bodySize chunks 0
 
 bodySize : List Bytes -> Int -> Result Int String
 let bodySize chunks total =
@@ -433,10 +442,10 @@ let sendValidMessageWith sender closeConn t startLine headers body =
     | Err e -> Err e
     | Ok sent -> sendChunkedBody t body
   | Ok _ ->
-    match Stream.toList body with
+    match Stream.byteChunks body with
     | Err e -> Err e
     | Ok chunks ->
-      match bodySize chunks 0 with
+      match checkedSize chunks with
       | Err e -> Err e
       | Ok size -> sender.send (renderSizedHead startLine framed size :: chunks)
 
@@ -1977,56 +1986,83 @@ let readRequestBody t buf start framing =
   | Chunked -> readRequestChunked t buf start ChunkSize []
   | UntilEof -> Err "request body requires explicit framing"
 
-// A clean EOF is valid only between requests. A successful read carries the
-// request, close decision, receive buffer and next offset in one value.
-type RequestRead 'e =
+// Only a clean EOF between requests ends the connection normally.
+type RequestReadError =
   | EndOfRequests
   | ReadFailed String
-  | NextRequest (Request 'e) Bool Bytes Int
 
-parseRequestAfter : Transport 'e -> Bytes -> Int -> RequestRead 'r / 'e
+// The body is already fully buffered. Keep its immutable chunks beside the
+// other parsed fields until the caller builds the handler's request.
+type RequestParts = {
+  chunks : List Bytes,
+  close : Bool,
+  headers : Headers,
+  method : Method,
+  next : Int,
+  rest : Bytes,
+  url : Url
+}
+
+receivedRequest : Method -> Url -> Headers -> List Bytes -> Request 'e
+let receivedRequest method url headers chunks = {
+  body = Stream.fromList chunks,
+  headers = headers,
+  method = method,
+  url = url
+}
+
+parseRequestAfter : Transport 'e -> Bytes -> Int -> Result RequestParts RequestReadError / 'e
 let parseRequestAfter t buffered start =
   match readHeaderFrom t buffered start start with
-  | Err (true, _) -> EndOfRequests
-  | Err (false, e) -> ReadFailed e
+  | Err (true, _) -> Err EndOfRequests
+  | Err (false, e) -> Err (ReadFailed e)
   | Ok (headBytes, leftover, bodyStart) ->
     match parseRequestHeadMeta headBytes with
-    | Err e -> ReadFailed e
+    | Err e -> Err (ReadFailed e)
     | Ok (method, url, headers, version, metadata) ->
       match metadata with
       | { connections = [], expectations = [], lengths = [], transfers = [] } ->
         // No framing, Expect or Connection fields: the next byte begins
         // another request, and the protocol version decides persistence.
-        let request = { body = Stream.empty, headers = headers, method = method, url = url }
-        NextRequest request (version <> "HTTP/1.1") leftover bodyStart
+        Ok {
+          chunks = [],
+          close = version <> "HTTP/1.1",
+          headers = headers,
+          method = method,
+          next = bodyStart,
+          rest = leftover,
+          url = url
+        }
       | { connections, expectations, lengths, transfers } ->
         match framingFrom transfers lengths NoBody with
-        | Err e -> ReadFailed e
+        | Err e -> Err (ReadFailed e)
         | Ok framing ->
           match honorExpectations t version expectations framing with
-          | Err e -> ReadFailed e
+          | Err e -> Err (ReadFailed e)
           | Ok _ ->
             match readRequestBody t leftover bodyStart framing with
-            | Err e -> ReadFailed e
+            | Err e -> Err (ReadFailed e)
             | Ok (chunks, rest, next) ->
-              let request = {
-                body = Stream.fromList chunks,
-                headers = headers,
-                method = method,
-                url = url
-              }
               let close =
                 // HTTP/1.0 connections close even with an explicit keep-alive.
                 version <> "HTTP/1.1" || hasConnectionCloseValues connections
-              NextRequest request close rest next
+              Ok {
+                chunks = chunks,
+                close = close,
+                headers = headers,
+                method = method,
+                next = next,
+                rest = rest,
+                url = url
+              }
 
 // Read one request without exposing connection bookkeeping.
 parseRequest : Transport 'e -> Result (Request 'r) String / 'e
 let parseRequest t =
   match parseRequestAfter t Bytes.empty 0 with
-  | ReadFailed e -> Err e
-  | EndOfRequests -> Err "connection closed before end of headers"
-  | NextRequest request _ _ _ -> Ok request
+  | Err (ReadFailed e) -> Err e
+  | Err EndOfRequests -> Err "connection closed before end of headers"
+  | Ok { chunks, headers, method, url | _ } -> Ok (receivedRequest method url headers chunks)
 
 // --- Server ----------------------------------------------------------------
 // Run the handler over a parsed request, mapping an `Err` to a 500 response.
@@ -2187,10 +2223,10 @@ let prepareSimple start fields body =
   if not valid then
     PreparationFailed "invalid outgoing HTTP status line or header"
   else
-    match Stream.toList body with
+    match Stream.byteChunks body with
     | Err error -> PreparationFailed error
     | Ok chunks ->
-      match bodySize chunks 0 with
+      match checkedSize chunks with
       | Err error -> PreparationFailed error
       | Ok size ->
         let suffix = "Content-Length: " ++ Int.toString size ++ "\r\n\r\n"
@@ -2231,10 +2267,10 @@ let prepareScopedResponse requestedClose method response =
                 | Chunked ->
                   StreamingResponse closeConn (renderScopedHead start fields closeConn false false None) body
                 | _ ->
-                  match Stream.toList body with
+                  match Stream.byteChunks body with
                   | Err error -> PreparationFailed error
                   | Ok chunks ->
-                    match bodySize chunks 0 with
+                    match checkedSize chunks with
                     | Err error -> PreparationFailed error
                     | Ok size ->
                       let head = renderScopedHead start fields closeConn true false (Some size)
@@ -2418,14 +2454,15 @@ let serveRequests c transport buffered handler =
 serveRequestsWith : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Bytes -> Int -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let serveRequestsWith sender c transport buffered start handler =
   match parseRequestAfter transport buffered start with
-  | ReadFailed error -> Err error
-  | EndOfRequests -> Ok ()
-  | NextRequest request closeConn rest next ->
+  | Err (ReadFailed error) -> Err error
+  | Err EndOfRequests -> Ok ()
+  | Ok { chunks, close = closeConn, headers, method, next, rest, url } ->
+    let request = receivedRequest method url headers chunks
     let response =
       match handler request with
       | Ok response -> response
       | Err error -> Ready (errorResponse 500 error)
-    match sendPlannedWith sender closeConn c request.method transport response with
+    match sendPlannedWith sender closeConn c method transport response with
     | Err error -> Err error
     | Ok true -> Ok ()
     | Ok false -> serveRequestsWith sender c transport rest next handler
@@ -2595,16 +2632,17 @@ let serveBatchLoop sender c queue transport reader buffered start pending handle
     if fresh then
       if pending then
         match outputFlush c queue with
-        | Err error -> ReadFailed error
+        | Err error -> Err (ReadFailed error)
         | Ok _ -> parseRequestAfter transport buffered start
       else
         parseRequestAfter transport buffered start
     else
       parseRequestAfter reader buffered start
   match parsed with
-  | ReadFailed error -> Err error
-  | EndOfRequests -> Ok ()
-  | NextRequest request close rest next ->
+  | Err (ReadFailed error) -> Err error
+  | Err EndOfRequests -> Ok ()
+  | Ok { chunks, close, headers, method, next, rest, url } ->
+    let request = receivedRequest method url headers chunks
     let direct = fresh && Bytes.isEmpty rest
     let sent =
       if direct then
@@ -2618,14 +2656,16 @@ let serveBatchLoop sender c queue transport reader buffered start pending handle
 
 serveDirect : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Request 'ein -> Bool -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Bool String / { Concurrency, Net, Tls | 'e }
 let serveDirect sender c transport request close handler =
+  let method = request.method
   let response =
     match handler request with
     | Ok response -> response
     | Err error -> Ready (errorResponse 500 error)
-  sendPlannedWith sender close c request.method transport response
+  sendPlannedWith sender close c method transport response
 
 serveBatchOne : ChunkSender -> Concurrency -> OutputQueue -> Transport { Net, Tls } -> Request 'ein -> Bool -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Bool String / { Concurrency, Net, Tls | 'e }
 let serveBatchOne sender c queue transport request close handler =
+  let method = request.method
   let response =
     match handler request with
     | Ok response -> response
@@ -2633,7 +2673,7 @@ let serveBatchOne sender c queue transport request close handler =
   let result =
     match response with
     | Ready response ->
-      let prepared = prepareScopedResponse close request.method response
+      let prepared = prepareScopedResponse close method response
       match prepared with
       | PreparationFailed error -> Err error
       | CompleteResponse false size chunks ->
@@ -2654,7 +2694,7 @@ let serveBatchOne sender c queue transport request close handler =
     | Produced _ _ ->
       match outputFlush c queue with
       | Err error -> Err error
-      | Ok _ -> sendPlannedWith sender close c request.method transport response
+      | Ok _ -> sendPlannedWith sender close c method transport response
   result
 
 serveBatchScope : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Channel (Request 'ein * Bool * Bytes * Int) -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Nursery -> Result Unit String / { Concurrency, Net, Tls | 'e }
@@ -2682,9 +2722,10 @@ let serveBatchScope sender c transport initial handler nursery =
 serveBatchDetect : ChunkSender -> Concurrency -> Transport { Net, Tls } -> Bytes -> (Request 'ein -> Result (ServerResponse 'e) String / 'e) -> Result Unit String / { Concurrency, Net, Tls | 'e }
 let serveBatchDetect sender c transport buffered handler =
   match parseRequestAfter transport buffered 0 with
-  | ReadFailed error -> Err error
-  | EndOfRequests -> Ok ()
-  | NextRequest request close rest next ->
+  | Err (ReadFailed error) -> Err error
+  | Err EndOfRequests -> Ok ()
+  | Ok { chunks, close, headers, method, next, rest, url } ->
+    let request = receivedRequest method url headers chunks
     if not (Bytes.isEmpty rest) && not close then
       // Transfer the first request out of the scope callback's environment.
       // Otherwise its body and headers stay captured for the connection's life.

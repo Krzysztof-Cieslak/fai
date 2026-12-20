@@ -2080,9 +2080,11 @@ lines, and control characters before any bytes are sent. `Http.multipartBody`
 returns `Result (Stream Bytes 'e) String`, validating boundary and metadata before
 construction; disposition names and filenames escape quotes and backslashes.
 
-The HTTP server reader distinguishes a complete request, clean EOF between
-requests and a read failure. A complete request carries its close decision and
-receive cursor in one value. The server honors close even with buffered surplus.
+The HTTP server reader returns the decoded fields and immutable chunks alongside
+the close decision and receive cursor. It distinguishes clean EOF between
+requests from a read failure. The handler receives a stream over those chunks.
+The server honors close even with buffered surplus. Buffered sends collect
+the entire body before measuring its length and writing any output.
 HTTP/1.1 servers retain connections across sequential and ordered pipelined
 requests. Request bodies are fully decoded into independent chunks before the
 handler runs; surplus bytes belong to the next request. A private byte offset
