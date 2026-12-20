@@ -914,6 +914,41 @@ let main _ =
 }
 
 #[test]
+fn buffered_request_decoding_allocates_linearly_in_the_number_of_heads() {
+    use fai_runtime as rt;
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = compile_http_probe(
+        r#"
+countBuffered : Bytes -> Int -> Int -> Int
+let countBuffered input start count =
+  let t = { Transport with close _ = (), recv _ = Err "unexpected read", send _ = Ok () }
+  match parseRequestAfter t input start with
+  | Ok (Some (_, false, buf, next)) ->
+    if Bytes.isEmpty buf then count + 1 else countBuffered buf next (count + 1)
+  | _ -> -1
+public countHeads : String -> Int
+let countHeads wire = countBuffered (Bytes.fromString wire) 0 0
+public main : Runtime -> Unit
+let main _ = ()
+"#,
+    );
+    let function = program.function(fai_syntax::Symbol::intern("countHeads")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    let measure = |n| {
+        let wire = rt::make_str(&"GET /items HTTP/1.1\r\nHost: local\r\n\r\n".repeat(n));
+        rt::reset_allocations();
+        let count = rt::apply(function, &[wire]);
+        assert_eq!(rt::read_int(count), n as i64);
+        rt::fai_drop(count);
+        assert_eq!((rt::live_count(), rt::live_bytes()), before);
+        rt::allocated_bytes()
+    };
+    let short = measure(16);
+    let long = measure(1024);
+    assert!(long <= 65 * short, "copying unread suffixes: {short} → {long}");
+}
+
+#[test]
 fn repeated_request_decoding_keeps_bounded_live_storage() {
     use fai_runtime as runtime;
     use fai_syntax::Symbol;
@@ -925,8 +960,8 @@ testDecodeLoop : Int -> Int -> Int
 let testDecodeLoop count total =
   if count = 0 then total else
     let transport = { Transport with close _ = (), recv _ = Err "unexpected read", send _ = Ok () }
-    match parseRequestAfter transport (Bytes.fromString "POST /one HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\nX-End: yes\r\n\r\n") with
-    | Ok (Some (request, false, rest)) ->
+    match parseRequestAfter transport (Bytes.fromString "POST /one HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\nX-End: yes\r\n\r\n") 0 with
+    | Ok (Some (request, false, rest, 0)) ->
       match bodyText request.body with
       | Ok text -> testDecodeLoop (count - 1) (total + String.length text)
       | Err _ -> -1

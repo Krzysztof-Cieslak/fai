@@ -1149,6 +1149,8 @@ before retrying an unconsumed suffix. Feed empty bytes only to report TCP EOF.
 
 HTTP/1.1 requests reuse a connection unless either peer sends `Connection: close`.
 Pipelined requests run sequentially, with fully read, independent request bodies.
+The server advances through buffered requests by byte offset. Retaining a
+request or its body never gives access to later requests on the connection.
 The server batches small complete replies in wire order and flushes them before
 reading more data or starting a streaming response.
 Request-body chunk boundaries are unspecified; use `Http.bodyBytes`/`bodyText`

@@ -5449,6 +5449,13 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     Header and framing-line reads resume delimiter search at the previous suffix,
     retaining three bytes for a header terminator and one for CRLF. Byte offsets
     survive buffer growth, preserving the first terminator and buffered surplus.
+    A server carries the unread byte offset alongside the immutable receive
+    buffer between requests. Complete heads and buffered fixed-length bodies
+    advance this offset without copying the next request. An incomplete head
+    compacts its unread portion before appending; limits and delimiter overlap
+    use that portion's length. Chunked decoding and client response parsing
+    receive contiguous surplus. Only independent headers and body chunks reach
+    the handler. Exhausting a buffer resets the offset and releases the input.
     Large native TCP receives fill their final Bytes allocation directly and
     compact a short result below one quarter capacity. A scoped owner frees the
     private buffer on failure. Full 15 KiB TCP receive allocations have a distinct
