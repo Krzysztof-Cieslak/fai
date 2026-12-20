@@ -214,6 +214,47 @@ let largeDynamicTable _ =
       bodyFor app ("/group/" ++ Int.toString id ++ "/value") = Ok (Int.toString id ++ ":value")) ids
   Expect.equal Test.bool.show true hits
 
+let longCandidateChain _ =
+  let skipped = List.map (fun _ -> Router.route "/same" (fun _ -> Web.Skip)) (List.range 0 4096)
+  let app = Router.router (Web.text "fallback") [
+    Router.get skipped,
+    Router.route "/same" (Web.text "first"),
+    Router.get [Router.route "/same" (Web.text "second")]
+  ]
+  let show = (Test.result Test.string Test.string).show
+  Expect.all [
+    Expect.equal show (Ok "first") (bodyFor app "/same"),
+    Expect.equal show (Ok "first") (bodyFor app "/same/")
+  ]
+
+let anyMethodAfterMismatch _ =
+  let app = Router.router (Web.text "fallback") [
+    Router.get [Router.route "/resource" (Web.text "GET")],
+    Router.route "/resource" (Web.text "any"),
+    Router.post [Router.route "/resource" (Web.text "POST")]
+  ]
+  let run method =
+    match Web.mockContext method "/resource" with
+    | Err error -> Err error
+    | Ok ctx -> bodyOn app ctx
+  let show = (Test.result Test.string Test.string).show
+  Expect.all [
+    Expect.equal show (Ok "GET") (run Http.GET),
+    Expect.equal show (Ok "any") (run Http.POST),
+    Expect.equal show (Ok "any") (run (Http.Custom "REPORT"))
+  ]
+
+let rejectedExactDoesNotBacktrack _ =
+  let app = Router.router (Web.text "fallback") [
+    Router.post [Router.route "/docs/current" (Web.text "wrong method")],
+    Router.get [Router.route "/docs/{name}" (Web.text "wrong capture")]
+  ]
+  let show = (Test.result Test.string Test.string).show
+  Expect.all [
+    Expect.equal show (Ok "fallback") (bodyFor app "/docs/current"),
+    Expect.equal show (Ok "fallback") (bodyFor app "/docs//current/")
+  ]
+
 tests : Test.Suite Test.Context { Concurrency }
 let tests = Test.describe "compiled route dispatch" [
   Test.test "successful static routes clear inherited parameters" staticClearsParams,
@@ -227,5 +268,8 @@ let tests = Test.describe "compiled route dispatch" [
     expectMatched "/café/😀" "/café/😀"),
   Test.test "large exact tables retain every handler through growth" largeStaticTable,
   Test.test "large dynamic edge tables preserve binary-search and capture results" largeDynamicTable,
+  Test.test "many skipped candidates reach the first remaining handler" longCandidateChain,
+  Test.test "unrestricted rules retain their position for custom methods" anyMethodAfterMismatch,
+  Test.test "a rejected static path does not fall through to a capture" rejectedExactDoesNotBacktrack,
   Test.property "compiled routing agrees with complete-match precedence" (Test.tuple2 Test.int Test.int) agreesWithModel
 ]

@@ -7,6 +7,9 @@
   `Bytes` value. It preserves middleware headers and defers source effects to HTTP.
 
 ### Changed
+- Compile same-path routes in linear time and keep candidates in declaration
+  order for exact and normalized paths. Method rejection and `Web.Skip` retain
+  the original fallback context.
 - Use `Url.queryValue` for `Web.query` so lookup reads the original query
   and name directly. The first decoded match still wins.
 - Finalize text, HTML, JSON and binary replies with one Content-Type, retaining

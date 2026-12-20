@@ -119,7 +119,7 @@ let insertAt node segs method names handler =
     | [] -> MkNode {
       capture = capture,
       children = children,
-      handlers = List.append handlers [(method, List.reverse names, handler)]
+      handlers = (method, List.reverse names, handler) :: handlers
     }
     | seg :: rest ->
       match seg with
@@ -151,14 +151,25 @@ let addRoutes node prefix method routes =
   | r :: rest -> addRoutes (addRoute node prefix method r) prefix method rest
 
 // --- Startup compilation ---------------------------------------------------
-// Nodes and static edges are contiguous. Exact paths index their terminal node,
-// so method rejection keeps the same selected path instead of trying a capture.
-type CompiledNode 'e = {
-  capture : Int,
-  edgeCount : Int,
-  edgeStart : Int,
-  handlers : List (Candidate 'e)
-}
+// Each rule was prepended during insertion. Link the candidates in declaration
+// order, storing each handler with its method guard and successor in one cell.
+type Choices 'e =
+  | NoHandler
+  | AnyMethod (List String) (Web.HttpHandler 'e) (Choices 'e)
+  | ByMethod Http.Method (List String) (Web.HttpHandler 'e) (Choices 'e)
+
+compileChoices : List (Candidate 'e) -> Choices 'e -> Choices 'e
+let compileChoices candidates choices =
+  match candidates with
+  | [] -> choices
+  | (method, names, handler) :: rest ->
+    match method with
+    | None -> compileChoices rest (AnyMethod names handler choices)
+    | Some verb -> compileChoices rest (ByMethod verb names handler choices)
+
+// Both the exact-path index and the segment tree share the same terminal.
+// A method mismatch stays on that path instead of trying a capture.
+type CompiledNode 'e = { capture : Int, edgeCount : Int, edgeStart : Int, handlers : Choices 'e }
 
 type Compiled 'e = {
   edges : Array (String * Int),
@@ -187,15 +198,19 @@ let compileNode node prefix literal compiled =
   match compiled with
   | { edges, exact, nodes } ->
     let index = Array.length nodes
+    let indexed = literal && not (List.isEmpty fields.handlers)
+    let choices = compileChoices fields.handlers NoHandler
     let nextExact =
-      if literal && not (List.isEmpty fields.handlers) then
-        HashDict.insert (if prefix = "" then "/" else prefix) index exact
-      else
-        exact
+      if indexed then HashDict.insert (if prefix = "" then "/" else prefix) index exact else exact
     let reserved = {
       edges = edges,
       exact = nextExact,
-      nodes = Array.push { capture = (0 - 1), edgeCount = 0, edgeStart = 0, handlers = [] } nodes
+      nodes = Array.push {
+        capture = (0 - 1),
+        edgeCount = 0,
+        edgeStart = 0,
+        handlers = NoHandler
+      } nodes
     }
     let (children, afterChildren) =
       compileChildren (Dict.toList fields.children) prefix literal [] reserved
@@ -203,9 +218,9 @@ let compileNode node prefix literal compiled =
       match fields.capture with
       | None -> (0 - 1, afterChildren)
       | Some child -> compileNode child "" false afterChildren
-    finishNode index capture fields.handlers children afterCapture
+    finishNode index capture choices children afterCapture
 
-finishNode : Int -> Int -> List (Candidate 'e) -> List (String * Int) -> Compiled 'e -> (Int * Compiled 'e)
+finishNode : Int -> Int -> Choices 'e -> List (String * Int) -> Compiled 'e -> (Int * Compiled 'e)
 let finishNode index capture handlers children compiled =
   match compiled with
   | { edges, exact, nodes } ->
@@ -242,11 +257,14 @@ let edgeAt edges key low high =
 // order and returning the candidates at the matched node. Static edges win; a
 // failed static branch falls back to the capture edge. A prefix without terminal
 // handlers is a failed path match, not an endpoint.
-lookupNode : Compiled 'e -> Int -> List String -> List String -> Option (List String * List (Candidate 'e))
+lookupNode : Compiled 'e -> Int -> List String -> List String -> Option (List String * Choices 'e)
 let lookupNode compiled index segs params =
   let r = Array.unsafeGet index compiled.nodes
   match segs with
-  | [] -> if List.isEmpty r.handlers then None else Some (params, r.handlers)
+  | [] ->
+    match r.handlers with
+    | NoHandler -> None
+    | choices -> Some (params, choices)
   | seg :: rest ->
     let child = edgeAt compiled.edges seg r.edgeStart (r.edgeStart + r.edgeCount)
     let viaStatic = if child < 0 then None else lookupNode compiled child rest params
@@ -254,34 +272,30 @@ let lookupNode compiled index segs params =
     | Some result -> Some result
     | None -> if r.capture < 0 then None else lookupNode compiled r.capture rest (seg :: params)
 
-matchesMethod : Option Http.Method -> Http.Method -> Bool
-let matchesMethod expected actual =
-  match expected with
-  | None -> true
-  | Some method -> method = actual
-
-applyCandidate : List String -> Candidate 'e -> Web.HttpHandler 'e
-let applyCandidate values candidate ctx =
-  match candidate with
-  | (method, names, handler) ->
-    if matchesMethod method ctx.request.method then
-      let selected =
-        if List.isEmpty names && List.isEmpty ctx.params then
-          ctx
-        else
-          { ctx with params = List.zip names values }
-      handler selected
+applyCandidate : List String -> List String -> Web.HttpHandler 'e -> Web.HttpHandler 'e
+let applyCandidate values names handler ctx =
+  let selected =
+    if List.isEmpty names && List.isEmpty ctx.params then
+      ctx
     else
-      Web.Skip
+      { ctx with params = List.zip names values }
+  handler selected
 
-chooseCaptured : List String -> List (Candidate 'e) -> Web.HttpHandler 'e -> Web.HttpHandler 'e
+chooseCaptured : List String -> Choices 'e -> Web.HttpHandler 'e -> Web.HttpHandler 'e
 let chooseCaptured values candidates fallback ctx =
   match candidates with
-  | [] -> fallback ctx
-  | candidate :: rest ->
-    match applyCandidate values candidate ctx with
+  | NoHandler -> fallback ctx
+  | AnyMethod names handler rest ->
+    match applyCandidate values names handler ctx with
     | Web.Skip -> chooseCaptured values rest fallback ctx
     | result -> result
+  | ByMethod method names handler rest ->
+    if method = ctx.request.method then
+      match applyCandidate values names handler ctx with
+      | Web.Skip -> chooseCaptured values rest fallback ctx
+      | result -> result
+    else
+      chooseCaptured values rest fallback ctx
 
 /// Build a handler that dispatches each request through `routes`, running
 /// `fallback` when no route matches the path, no registered method matches, or
@@ -299,8 +313,7 @@ let router fallback routes =
     let path = Web.path ctx
     let exact = HashDict.getOr (0 - 1) path compiled.exact
     if exact >= 0 then
-      let node = Array.unsafeGet exact compiled.nodes
-      chooseCaptured [] node.handlers fallback ctx
+      chooseCaptured [] (Array.unsafeGet exact compiled.nodes).handlers fallback ctx
     else
       match lookupNode compiled root (splitPath path) [] with
       | None -> fallback ctx

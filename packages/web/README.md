@@ -230,7 +230,8 @@ constructing temporary handler lists. Static matches reuse an already-empty
 parameter context; successful matches still replace inherited route parameters.
 
 Startup compilation produces contiguous node and edge arrays and an exact-path
-index. Canonical static paths reach their terminal node directly. Other paths
+index. Handlers for the same path are linked in declaration order in linear time.
+Canonical static paths reach their terminal node directly. Other paths
 walk segments through the compiled nodes, binary-searching sorted static edges
 before trying a capture. Repeated/trailing slash behavior remains the same.
 A static prefix without a terminal route is a path miss and allows a capture
