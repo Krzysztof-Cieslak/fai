@@ -1,5 +1,41 @@
 //! Bounded prefix scans over arbitrary byte classes, with per-call vector tables.
 
+use crate::{Value, fai_drop, from_bool, string_bytes, unbox_int};
+
+/// Test all bytes of a borrowed UTF-8 String against four raw class words.
+/// Bit `b % 64` of word `b / 64` selects byte `b`. Empty strings always match.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_bytes_all_raw(s: Value, a: i64, b: i64, c: i64, d: i64) -> Value {
+    // SAFETY: the caller retains the String, including any slice base, during the scan.
+    let bytes = unsafe { string_bytes(s) };
+    from_bool(prefix(bytes, [a as u64, b as u64, c as u64, d as u64]) == bytes.len())
+}
+
+/// Borrow the String and consume the four uniform Int arguments.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_bytes_all_borrowed(
+    s: Value,
+    a: Value,
+    b: Value,
+    c: Value,
+    d: Value,
+) -> Value {
+    let [a, b, c, d] = [a, b, c, d].map(|word| {
+        let raw = unbox_int(word);
+        fai_drop(word);
+        raw
+    });
+    fai_string_bytes_all_raw(s, a, b, c, d)
+}
+
+/// Test all UTF-8 bytes against a byte class, consuming all five arguments.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_string_bytes_all(s: Value, a: Value, b: Value, c: Value, d: Value) -> Value {
+    let result = fai_string_bytes_all_borrowed(s, a, b, c, d);
+    fai_drop(s);
+    result
+}
+
 #[inline]
 fn scalar(bytes: &[u8], words: [u64; 4]) -> usize {
     bytes.iter().take_while(|&&b| words[usize::from(b >> 6)] & (1 << (b & 63)) != 0).count()

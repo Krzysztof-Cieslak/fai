@@ -370,6 +370,17 @@ fn byte_length_is_a_native_load() {
 }
 
 #[test]
+fn utf8_class_reads_the_string_and_four_raw_words_in_one_call() {
+    let ir = entry_ir_std(
+        "module M\npublic accepts : String -> Int -> Bool\nlet accepts text high = Prim.stringBytesAll text 0x8000000000000000 0x7fffffffffffffff 0 high\n",
+        "accepts",
+    );
+    assert_eq!(call_count(&ir), 1, "only the classifier call remains:\n{ir}");
+    assert!(!ir.contains("store "), "no boxing or count stores:\n{ir}");
+    assert!(!ir.contains("ishl"), "native mask operands remain raw:\n{ir}");
+}
+
+#[test]
 fn a_literal_reader_needs_no_reference_count_calls() {
     let ir = entry_ir(
         "module M\npublic has : String -> Bool\nlet has text = String.contains text \"needle\"\n",

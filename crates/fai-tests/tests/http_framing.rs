@@ -644,7 +644,7 @@ fn header_token_scanner_accepts_exactly_http_tchar_bytes() {
 #[test]
 fn header_value_scanner_accepts_exactly_field_value_bytes() {
     check(
-        "List.filter (fun c -> validHeaderValue (Bytes.fromList [c]) 0) (List.range 0 256) = 9 :: List.append (List.range 32 127) (List.range 128 256)",
+        "List.filter (fun c -> validHeaderValue (Char.toString (Option.withDefault 'x' (Char.fromCode c)))) (List.range 0 256) = 9 :: List.append (List.range 32 127) (List.range 128 256)",
         false,
     );
 }
@@ -653,7 +653,23 @@ fn header_value_scanner_accepts_exactly_field_value_bytes() {
 fn native_value_class_matches_field_validation_over_all_bytes() {
     check(
         r#"let words = (0xffffffff00000200, 0x7fffffffffffffff, -1, -1)
-List.all (fun c -> (Prim.bytesSpan (Bytes.fromList [c]) 0 1 words = 1) = validHeaderValue (Bytes.fromList [c]) 0) (List.range 0 256)"#,
+List.all (fun c -> (Prim.bytesSpan (Bytes.fromList [c]) 0 1 words = 1) = (c = 9 || (c >= 32 && c <> 127))) (List.range 0 256)"#,
+        false,
+    );
+}
+
+#[test]
+fn text_tokens_agree_with_the_incoming_byte_scanner() {
+    check(
+        "List.all (fun c -> validToken (Char.toString (Option.withDefault 'x' (Char.fromCode c))) = isTokenByte c) (List.range 0 256)",
+        false,
+    );
+}
+
+#[test]
+fn request_targets_keep_spaces_controls_and_del_out_of_the_wire() {
+    check(
+        "List.all (fun c -> validRequestTarget (Char.toString (Option.withDefault 'x' (Char.fromCode c))) = (c > 32 && c <> 127)) (List.range 0 256)",
         false,
     );
 }
@@ -702,9 +718,11 @@ match parseRequestHeadBytes (Bytes.fromString text) text with
 }
 
 #[test]
-fn header_scanners_honor_offsets_and_empty_suffixes() {
+fn header_scanners_honor_view_offsets_and_empty_suffixes() {
     check(
-        "let bytes = Bytes.fromString \" a-b\"\nnot (validTokenFrom bytes 0) && validTokenFrom bytes 1 && validTokenFrom bytes 4 && validTokenFrom bytes 5 && validTokenFrom Bytes.empty 0 && not (validHeaderValue (Bytes.fromList [0, 9, 255]) 0) && validHeaderValue (Bytes.fromList [0, 9, 255]) 1 && validHeaderValue Bytes.empty 0",
+        r#"let text = "\r" ++ String.joinArray "" (Array.repeat 640 "a") ++ "\n"
+let view = String.substring 1 640 text
+validToken view && validHeaderValue view && not (validHeaderValue (String.drop 1 text)) && validHeaderValue "" && not (validToken "") && not (validRequestTarget "")"#,
         false,
     );
 }

@@ -112,6 +112,9 @@ fn register_runtime(builder: &mut JITBuilder) {
     sym!("fai_string_contains", rt::fai_string_contains);
     sym!("fai_string_find", rt::fai_string_find);
     sym!("fai_string_find_borrowed", rt::fai_string_find_borrowed);
+    sym!("fai_string_bytes_all", rt::fai_string_bytes_all);
+    sym!("fai_string_bytes_all_borrowed", rt::fai_string_bytes_all_borrowed);
+    sym!("fai_string_bytes_all_raw", rt::fai_string_bytes_all_raw);
     sym!("fai_string_split", rt::fai_string_split);
     sym!("fai_string_split_borrowed", rt::fai_string_split_borrowed);
     sym!("fai_string_join", rt::fai_string_join);

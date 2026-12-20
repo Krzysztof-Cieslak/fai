@@ -25,7 +25,8 @@ module HttpDemo
 // HTTPS sends bounded plaintext pieces and drains TLS ciphertext between writes.
 // IPv6 URLs use brackets (http://[::1]:8080/); TCP/TLS receive the bare address.
 // HTTP/1.1 servers reuse connections and process pipelined requests in order.
-// Header validation preserves HTTP's ASCII rules without per-byte temporary lists.
+// Outgoing header names must be ASCII tokens. Values can contain Unicode;
+// both are checked directly on the supplied text before the body is sent.
 // Request field scanning preserves Unicode values and duplicate field order.
 // A validated, uniquely owned head transfers into header text after byte parsing.
 // Buffered sends render their computed byte length after the other header fields.

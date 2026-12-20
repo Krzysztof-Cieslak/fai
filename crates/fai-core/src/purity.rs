@@ -199,6 +199,7 @@ pub fn op_unsafe_to_reorder(op: Prim, args: &[CExpr]) -> bool {
         | Prim::Trim
         | Prim::StringContains
         | Prim::StringFind
+        | Prim::StringBytesAll
         | Prim::StringSplit
         | Prim::StringJoin
         | Prim::StringSubstring

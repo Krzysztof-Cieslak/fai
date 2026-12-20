@@ -11,6 +11,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Validate HTTP tokens, field values, reason phrases and request targets
+  directly on UTF-8 strings, avoiding temporary byte buffers and byte lists.
 - Rebuild small boxed `Result` values and their tuple or record payloads
   without temporary field arrays when calling through a function value.
 - Return `Result` payloads containing verified opaque data directly, including

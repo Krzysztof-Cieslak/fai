@@ -1,8 +1,65 @@
 //! Scalar/vector agreement, exact stopping positions and slice-boundary reads.
 
-use super::prefix;
+use super::{
+    fai_string_bytes_all, fai_string_bytes_all_borrowed, fai_string_bytes_all_raw, prefix,
+};
+use crate::tests::lock;
+use crate::{allocations, fai_drop, from_bool, live_bytes, live_count, make_int, make_str};
 
 const LETTER_A: [u64; 4] = [0, 1 << (b'a' - 64), 0, 0];
+
+#[test]
+fn empty_string_passes_an_empty_class() {
+    let _guard = lock();
+    let value = make_str("");
+    assert_eq!(fai_string_bytes_all_raw(value, 0, 0, 0, 0), from_bool(true));
+    fai_drop(value);
+}
+
+#[test]
+fn utf8_continuation_bytes_must_also_match() {
+    let _guard = lock();
+    let value = make_str("é");
+    // The leading byte is 0xc3 and the continuation is 0xa9.
+    assert_eq!(fai_string_bytes_all_raw(value, 0, 0, 0, 8), from_bool(false));
+    assert_eq!(fai_string_bytes_all_raw(value, 0, 0, 1 << 41, 8), from_bool(true));
+    fai_drop(value);
+}
+
+#[test]
+fn utf8_class_borrows_only_the_slice_window_without_storage() {
+    let _guard = lock();
+    let baseline = (live_count(), live_bytes());
+    let source = make_str(&format!("\n{}\r", "a".repeat(777)));
+    let slice = crate::fai_string_substring(make_int(1), make_int(777), source);
+    let before = allocations();
+    assert_eq!(fai_string_bytes_all_raw(slice, 0, 1 << 33, 0, 0), from_bool(true));
+    assert_eq!(allocations(), before);
+    assert_eq!(crate::read_string(slice), vec![b'a'; 777]);
+    fai_drop(slice);
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
+
+#[test]
+fn uniform_utf8_class_consumes_wide_words_and_keeps_the_string() {
+    let _guard = lock();
+    let text = make_str("?\u{7f}");
+    let baseline = (live_count(), live_bytes());
+    let [a, b, c, d] = [i64::MIN, i64::MIN, i64::MAX, i64::MAX].map(make_int);
+    assert_eq!(fai_string_bytes_all_borrowed(text, a, b, c, d), from_bool(true));
+    assert_eq!((live_count(), live_bytes()), baseline);
+    assert_eq!(crate::read_string(text), b"?\x7f");
+    fai_drop(text);
+}
+
+#[test]
+fn owned_utf8_class_releases_every_input_on_rejection() {
+    let _guard = lock();
+    let baseline = (live_count(), live_bytes());
+    let [a, b, c, d] = [i64::MAX; 4].map(make_int);
+    assert_eq!(fai_string_bytes_all(make_str("?"), a, b, c, d), from_bool(false));
+    assert_eq!((live_count(), live_bytes()), baseline);
+}
 
 #[track_caller]
 fn rejected_at(length: usize, index: usize) {
@@ -138,6 +195,19 @@ mod proptests {
     use proptest::prelude::*;
 
     proptest! {
+        #[test]
+        fn string_bytes_all_checks_every_utf8_byte(
+            text in any::<String>(), words in any::<[i64; 4]>(),
+        ) {
+            let expected = text.bytes().all(|b| words[usize::from(b / 64)] & (1 << (b % 64)) != 0);
+            let _guard = lock();
+            let value = make_str(&text);
+            let [a, b, c, d] = words;
+            let actual = fai_string_bytes_all_raw(value, a, b, c, d);
+            fai_drop(value);
+            prop_assert_eq!(actual, from_bool(expected));
+        }
+
         #[test]
         fn long_class_prefixes_match_ordered_set_membership(
             allowed in prop::collection::btree_set(any::<u8>(), 1..=256),

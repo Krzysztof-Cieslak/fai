@@ -90,6 +90,10 @@ pub fn builtin_scheme(name: Symbol) -> Option<Scheme> {
         "stringFind" => {
             Scheme::mono(Ty::arrows([Ty::Con(Con::String), Ty::Con(Con::String)], Ty::int()))
         }
+        "stringBytesAll" => Scheme::mono(Ty::arrows(
+            [Ty::Con(Con::String), Ty::int(), Ty::int(), Ty::int(), Ty::int()],
+            Ty::bool(),
+        )),
         "stringConcat" => Scheme::mono(Ty::arrows(
             [Ty::Con(Con::String), Ty::Con(Con::String)],
             Ty::Con(Con::String),
