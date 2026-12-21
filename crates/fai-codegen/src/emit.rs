@@ -7189,9 +7189,16 @@ impl<M: Module> Translator<'_, M> {
         }
     }
 
-    /// Applies an already-evaluated callee value to boxed arguments through the
-    /// runtime `fai_apply_n` (the uniform first-class path); yields the boxed result.
+    /// Applies an evaluated callee to boxed arguments. Scheduled unary calls
+    /// pass their operand directly; the closure still sees uniform slots.
     fn apply_n(&mut self, callee: Value, vals: &[Value]) -> Value {
+        if self.concurrent
+            && let [argument] = vals
+        {
+            let f = self.runtime("fai_apply_one", 2, true);
+            let call = self.builder.ins().call(f, &[callee, *argument]);
+            return self.builder.inst_results(call)[0];
+        }
         let args_ptr = self.spill(vals);
         let argc = self.builder.ins().iconst(types::I64, vals.len() as i64);
         let f = self.runtime("fai_apply_n", 3, true);

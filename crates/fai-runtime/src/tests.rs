@@ -416,6 +416,79 @@ fn decimal_append_two_empty_ends_still_emit_the_number() {
 // --- Closures & application ---------------------------------------------
 
 #[test]
+fn unary_application_transfers_its_boxed_argument_to_the_result() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    let input = make_str("kept λ");
+    // SAFETY: the unary identity returns its one owned input.
+    let result = unsafe { fai_apply_one(closure(code_id, 1), input) };
+    assert_eq!(result, input);
+    assert_eq!(read_string(result), "kept λ".as_bytes());
+    fai_drop(result);
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn unary_application_releases_the_last_environment_after_the_call() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    let captured = apply(closure(code_make_adder, 1), &[make_int(BIG)]);
+    fai_mark_shared(captured);
+    // SAFETY: each invocation owns one reference to the unary adder.
+    let first = unsafe { fai_apply_one(fai_dup(captured), imm_int(1)) };
+    // SAFETY: the second call consumes the final reference to the adder.
+    let second = unsafe { fai_apply_one(captured, imm_int(2)) };
+    assert!(int_eq(first, BIG + 1));
+    assert!(int_eq(second, BIG + 2));
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn unary_calls_extend_a_partial_application_in_order() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    // SAFETY: each call transfers a live function and the next Int operand.
+    let result = unsafe {
+        let first = fai_apply_one(closure(code_add3, 3), make_int(BIG));
+        let second = fai_apply_one(first, imm_int(2));
+        fai_apply_one(second, imm_int(3))
+    };
+    assert!(int_eq(result, BIG + 5));
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn unary_application_keeps_a_shared_partial_prefix_alive() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    // SAFETY: the binary constant function captures its first argument.
+    let saved = unsafe { fai_apply_one(closure(code_const, 2), make_str("prefix")) };
+    fai_mark_shared(saved);
+    // SAFETY: each call completes an independently owned reference.
+    let first = unsafe { fai_apply_one(fai_dup(saved), make_str("ignored")) };
+    // SAFETY: the last call receives its own second argument too.
+    let second = unsafe { fai_apply_one(saved, make_str("unused")) };
+    assert_eq!(read_string(first), b"prefix");
+    fai_drop(first);
+    assert_eq!(read_string(second), b"prefix");
+    fai_drop(second);
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
+fn unary_overapplication_of_a_nullary_closure_preserves_the_argument() {
+    unsafe extern "C" fn identity(_env: *const i64, _args: *const i64) -> Value {
+        closure(code_id, 1)
+    }
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    // SAFETY: the nullary closure yields an identity that accepts the Int.
+    let value = unsafe { fai_apply_one(closure(identity, 0), make_int(i64::MIN)) };
+    assert!(int_eq(value, i64::MIN));
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
 fn apply_exact() {
     let _g = lock();
     let base = live_count();

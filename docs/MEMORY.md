@@ -2963,7 +2963,11 @@ Editor integration:
     uniform `fn(env, args)` pointer, so a register entry's static closure points at a
     **bridging wrapper** that loads the boxed argument array into registers (unboxing
     a float, releasing borrowed arguments) — generalizing the borrow-only / float-only
-    owned wrapper.
+    owned wrapper. Scheduled callers with a single dynamic argument can
+    pass the word directly to `fai_apply_one`. The runtime supplies its
+    address to a saturated closure and keeps the environment alive through
+    return. A wider closure stores a one-word prefix. Previously supplied
+    prefixes and nullary targets use the ordinary application machinery.
   - **Two widenings of the direct path.** (1) A `let g = f` binding a non-row-poly
     top-level function is **copy-propagated** in lowering (every `g` becomes
     `Global f`, the binding dropped), so `g x` is a direct call and `g`-as-a-value is

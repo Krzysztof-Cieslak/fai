@@ -8,6 +8,21 @@ fn subtraction() -> Value {
 }
 
 #[test]
+fn unary_application_preserves_the_static_subtraction_target() {
+    let _guard = lock();
+    let base = (live_count(), live_bytes());
+    // SAFETY: the static binary operation first captures its left operand;
+    // the second application owns the partial and its final operand.
+    let result = unsafe {
+        let partial = fai_apply_one(subtraction(), make_int(i64::MAX));
+        fai_apply_one(partial, make_int(i64::MAX - 4))
+    };
+    assert_eq!(read_int(result), 4);
+    fai_drop(result);
+    assert_eq!((live_count(), live_bytes()), base);
+}
+
+#[test]
 fn subtraction_closure_uses_left_to_right_operands() {
     let _guard = lock();
     let baseline = live_count();

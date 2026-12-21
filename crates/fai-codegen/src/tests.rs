@@ -468,6 +468,21 @@ fn concurrent_entry(src: &str) -> String {
 }
 
 #[test]
+fn a_scheduled_unary_call_passes_its_argument_without_a_stack_array() {
+    let ir = concurrent_entry("module M\npublic run : ('a -> 'b) -> 'a -> 'b\nlet run f x = f x\n");
+    assert_eq!(call_count(&ir), 1, "{ir}");
+    assert!(!ir.contains("stack_store") && !ir.contains("stack_addr"), "{ir}");
+}
+
+#[test]
+fn a_scheduled_binary_call_keeps_the_uniform_argument_array() {
+    let ir = concurrent_entry(
+        "module M\npublic run : ('a -> 'b -> 'c) -> 'a -> 'b -> 'c\nlet run f x y = f x y\n",
+    );
+    assert_eq!(ir.matches("stack_store").count(), 2, "{ir}");
+}
+
+#[test]
 fn concurrent_generic_dup_skips_immediates_before_reading_the_header() {
     let ir = concurrent_entry("module M\npublic run : 'a -> 'a * 'a\nlet run x = (x, x)\n");
     let (test, boxed) = ir.split_once("atomic_load").unwrap_or_else(|| panic!("{ir}"));
