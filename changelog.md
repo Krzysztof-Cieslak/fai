@@ -28,6 +28,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Reuse the checked runtime kind when comparing or hashing structural keys,
+  reducing repeated header reads in generic hash collections.
 - Transfer exclusively owned inline buffers and boxed numbers through channels
   without atomic counting, including direct fields of a unique compact message.
   Retained aliases and substring views keep shared publication.

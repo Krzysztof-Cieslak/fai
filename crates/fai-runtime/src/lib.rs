@@ -5101,26 +5101,28 @@ pub extern "C" fn fai_equal_borrowed(a: Value, b: Value) -> Value {
     from_bool(values_equal(a, b))
 }
 
-/// Whether `v` is a function value (a closure or partial application).
-fn is_function_value(v: Value) -> bool {
-    if !is_boxed(v) {
-        return false;
-    }
-    // SAFETY: `v` is boxed.
-    let kind = unsafe { object_kind(as_obj(v)) };
-    kind == KIND_CLOSURE || kind == KIND_STACK_CLOSURE || kind == KIND_PAP || kind == KIND_STACK_PAP
+#[inline]
+fn function_kind(kind: u64) -> bool {
+    matches!(kind, KIND_CLOSURE | KIND_STACK_CLOSURE | KIND_PAP | KIND_STACK_PAP)
 }
 
-/// Aborts if either operand is a function value: equality/ordering is undefined
-/// on functions. The type checker rejects this for concrete types; this guards
-/// the residual case (a polymorphic comparison instantiated at a function type).
-fn guard_comparable(a: Value, b: Value) {
-    if is_function_value(a) || is_function_value(b) {
+/// A polymorphic comparison can encounter a function even when the operand's
+/// static type is unknown. Keep the checked kind for structural dispatch:
+/// a changing shared count does not change the object's representation.
+#[inline]
+fn comparable_kind(value: Value) -> Option<u64> {
+    if !is_boxed(value) {
+        return None;
+    }
+    // SAFETY: the comparison borrows this boxed operand throughout the walk.
+    let kind = unsafe { object_kind(as_obj(value)) };
+    if function_kind(kind) {
         terminal::restore_on_fault();
         process::restore_on_fault();
         eprintln!("fai: equality/ordering is not defined on functions");
         std::process::exit(71);
     }
+    Some(kind)
 }
 
 /// Native resource handles compare by the identity of their retained resource,
@@ -5173,14 +5175,11 @@ fn values_equal(a: Value, b: Value) -> bool {
     {
         return left[0] == right[0] && left[1] == right[1];
     }
-    guard_comparable(a, b);
-    match (is_boxed(a), is_boxed(b)) {
-        (false, false) => a == b,
-        (true, true) => {
+    match (comparable_kind(a), comparable_kind(b)) {
+        (None, None) => a == b,
+        (Some(ka), Some(kb)) => {
             // SAFETY: both are boxed values.
             unsafe {
-                let ka = object_kind(as_obj(a));
-                let kb = object_kind(as_obj(b));
                 // An inline `String` and a borrowing slice are both `String` values:
                 // compare them by content regardless of representation (so a sliced
                 // `"abc"` equals an inline `"abc"`, e.g. as `Dict` keys).
@@ -5303,8 +5302,10 @@ pub extern "C" fn fai_compare_borrowed(a: Value, b: Value) -> Value {
 
 fn values_compare(a: Value, b: Value) -> std::cmp::Ordering {
     use std::cmp::Ordering;
-    guard_comparable(a, b);
-    // Both immediates: compare payloads (Int values, Bool, or nullary tags).
+    // Ordering uses only one boxed kind after the immediate and sentinel
+    // cases. Avoid carrying two kinds through that decision.
+    let _ = comparable_kind(a);
+    let _ = comparable_kind(b);
     if !is_boxed(a) && !is_boxed(b) {
         return (a >> 1).cmp(&(b >> 1));
     }
@@ -5319,9 +5320,8 @@ fn values_compare(a: Value, b: Value) -> std::cmp::Ordering {
             (false, _) => Ordering::Greater,
         };
     }
-    // Otherwise identify the kind from a boxed operand (both share a type).
     let boxed = if is_boxed(a) { a } else { b };
-    // SAFETY: `boxed` is a boxed value.
+    // SAFETY: at least one operand is boxed, and both have the same Fai type.
     let kind = unsafe { object_kind(as_obj(boxed)) };
     if is_resource_kind(kind) {
         return resource_identity(a).cmp(&resource_identity(b));
@@ -5468,12 +5468,6 @@ fn values_hash(v: Value) -> u64 {
         let second = (second >> 1) as u64;
         return mix64(hash_combine(hash_combine(seed, first), second));
     }
-    if is_function_value(v) {
-        terminal::restore_on_fault();
-        process::restore_on_fault();
-        eprintln!("fai: hashing is not defined on functions");
-        std::process::exit(71);
-    }
     if !is_boxed(v) {
         // An immediate: an `Int` that fits the 63-bit payload, a `Bool`, a `Char`,
         // or a nullary constructor (whose payload is its tag). A value small enough
@@ -5484,6 +5478,12 @@ fn values_hash(v: Value) -> u64 {
     }
     // SAFETY: `v` is boxed, so it has a valid descriptor.
     let kind = unsafe { object_kind(as_obj(v)) };
+    if function_kind(kind) {
+        terminal::restore_on_fault();
+        process::restore_on_fault();
+        eprintln!("fai: hashing is not defined on functions");
+        std::process::exit(71);
+    }
     if is_string_kind(kind) {
         // SAFETY: `v` is a boxed string-like value (inline buffer or slice view).
         return hash_bytes(unsafe { string_bytes(v) });

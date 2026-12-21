@@ -92,6 +92,8 @@ fn inline_string_and_slice_view_hash_equal() {
     // SAFETY: `view` is a boxed string-like value.
     assert!(unsafe { is_string_slice(view) }, "the suffix is retained as a slice view, not copied");
     let inline = make_string(&[b'a'; 40]);
+    assert_eq!(comparable_kind(view), Some(KIND_STRING_SLICE));
+    assert_eq!(comparable_kind(inline), Some(KIND_STRING));
     assert_eq!(
         fai_equal_borrowed(view, inline),
         3,
@@ -105,6 +107,103 @@ fn inline_string_and_slice_view_hash_equal() {
     fai_drop(view);
     fai_drop(inline);
     assert_eq!(live_count(), base, "leak-free");
+}
+
+#[test]
+fn equal_binary_and_text_content_still_has_distinct_kinds() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let bytes = make_bytes(b"a\0b");
+    let text = make_str("a\0b");
+    assert_eq!(comparable_kind(bytes), Some(KIND_BYTES));
+    assert!(!values_equal(bytes, text));
+    assert!(!values_equal(text, bytes));
+    fai_drop(text);
+    fai_drop(bytes);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn a_boxed_integer_and_an_immediate_keep_numeric_order_in_both_directions() {
+    let _guard = lock();
+    let before = live_count();
+    let boxed = make_int(i64::MIN);
+    let small = imm_int(-1);
+    assert_eq!(comparable_kind(small), None);
+    assert_eq!(comparable_kind(boxed), Some(KIND_INT));
+    assert!(!values_equal(small, boxed));
+    assert_eq!(values_compare(boxed, small), std::cmp::Ordering::Less);
+    assert_eq!(values_compare(small, boxed), std::cmp::Ordering::Greater);
+    fai_drop(boxed);
+    assert_eq!(live_count(), before);
+}
+
+#[test]
+fn structural_keys_stay_equal_during_shared_count_updates() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let key = fai_mark_shared(data(1, &[make_str("clé"), make_int(i64::MAX)]));
+    let expected = data(1, &[make_str("clé"), make_int(i64::MAX)]);
+    let other = fai_dup(key);
+    let task = std::thread::spawn(move || {
+        for _ in 0..32 {
+            fai_drop(fai_dup(other));
+        }
+        fai_drop(other);
+    });
+    for _ in 0..32 {
+        assert_eq!(comparable_kind(key), Some(KIND_DATA));
+        assert!(values_equal(key, expected));
+        assert_eq!(values_hash(key), values_hash(expected));
+    }
+    task.join().unwrap();
+    fai_drop(expected);
+    fai_drop(key);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[cfg(not(miri))]
+#[test]
+fn polymorphic_key_worker() {
+    let Ok(mode) = std::env::var("FAI_FUNCTION_KEY_TEST") else { return };
+    let function = (&raw const FAI_INT_SUB_CLOSURE) as usize as Value;
+    match mode.as_str() {
+        "hash" => _ = fai_hash_borrowed(function),
+        "equal" => _ = fai_equal_borrowed(imm_int(0), function),
+        "order" => _ = fai_compare_borrowed(function, imm_int(0)),
+        _ => panic!("unknown operation"),
+    }
+}
+
+#[cfg(not(miri))]
+#[track_caller]
+fn check_function_error(mode: &str, operation: &str) {
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "hash_tests::polymorphic_key_worker", "--nocapture"])
+        .env("FAI_FUNCTION_KEY_TEST", mode)
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(71));
+    let expected = format!("fai: {operation} is not defined on functions");
+    assert!(String::from_utf8_lossy(&result.stderr).contains(&expected));
+}
+
+#[cfg(not(miri))]
+#[test]
+fn a_function_key_cannot_be_hashed() {
+    check_function_error("hash", "hashing");
+}
+
+#[cfg(not(miri))]
+#[test]
+fn equality_checks_a_function_on_the_right_of_an_immediate() {
+    check_function_error("equal", "equality/ordering");
+}
+
+#[cfg(not(miri))]
+#[test]
+fn ordering_rejects_a_function_before_reading_its_payload() {
+    check_function_error("order", "equality/ordering");
 }
 
 #[test]
