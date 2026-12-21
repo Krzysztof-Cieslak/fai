@@ -194,6 +194,11 @@ pub(crate) fn poll_ready() {
 fn poll_worker(block: bool) -> bool {
     let Some(reactor) = REACTOR.get() else { return false };
     let Some(driver) = &reactor.worker_poll else { return false };
+    // The driver can first appear after the worker's empty queue search.
+    // Never skip a nonblocking fairness poll while the queue is busy.
+    if block && scheduler::work_pending_before_poll() {
+        return true;
+    }
     let mut driver = driver.lock().expect("worker reactor poll");
     let WorkerPoll { poll, events } = &mut *driver;
     let timeout = if block { next_timeout() } else { Some(Duration::ZERO) };
@@ -1535,6 +1540,11 @@ mod tests {
     }
 
     #[test]
+    fn work_queued_before_reactor_startup_prevents_the_first_blocking_poll() {
+        run_worker_driver_case("startup");
+    }
+
+    #[test]
     fn external_cancellation_wakes_a_polling_worker() {
         run_worker_driver_case("cancel");
     }
@@ -1577,6 +1587,38 @@ mod tests {
     #[test]
     fn worker_driver_child() {
         let Ok(case) = std::env::var("FAI_WORKER_DRIVER_CASE") else { return };
+        if case == "startup" {
+            // Hold the sole worker between its last empty search and the
+            // blocking poll. The external submission cannot signal a waker
+            // that has yet to be created.
+            let (empty, searched) = std::sync::mpsc::sync_channel(0);
+            let (installed, resume) = std::sync::mpsc::sync_channel(0);
+            let (completed, result) = std::sync::mpsc::channel();
+            let limit = Duration::from_secs(5);
+            let worker = scheduler::spawn(Box::new(move || {
+                assert!(REACTOR.get().is_none());
+                empty.send(()).unwrap();
+                resume.recv_timeout(limit).unwrap();
+                assert!(poll_on_idle());
+                imm(1)
+            }));
+            searched.recv_timeout(limit).unwrap();
+            let queued = scheduler::spawn(Box::new(move || {
+                completed.send(()).unwrap();
+                imm(2)
+            }));
+            assert!(REACTOR.get().is_none());
+            assert!(reactor().worker_poll.is_some());
+            installed.send(()).unwrap();
+            // No further task, timer or socket operation can wake this poll.
+            result.recv_timeout(limit).expect("queued task did not run");
+            block_on(Box::new(move || {
+                assert_eq!(scheduler::await_handle(&worker), imm(1));
+                assert_eq!(scheduler::await_handle(&queued), imm(2));
+                imm(0)
+            }));
+            return;
+        }
         block_on(Box::new(|| {
             assert!(reactor().worker_poll.is_some());
             imm(0)

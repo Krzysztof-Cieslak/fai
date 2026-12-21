@@ -5510,6 +5510,13 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
     point. External scheduling interrupts the poll with its waker. A reactor
     initialized outside that mode keeps its dedicated thread; socket readiness
     locks and task ownership rules are unchanged.
+    A blocking worker poll rechecks the injector after observing the installed
+    reactor. The check and the submitter's notification use the same idle
+    mutex. If submission enters first, the worker sees its queued work. If
+    the worker enters first, the later submitter sees the waker. No scheduler
+    lock is held during I/O. This covers publication before the first reactor
+    initialization, when the external thread can only signal the condition
+    variable.
     A bounded batch of task resumes also triggers a nonblocking poll, preventing
     a continuously runnable queue from starving sockets or expired timers.
     A successful nonempty TCP write records the socket registration token
