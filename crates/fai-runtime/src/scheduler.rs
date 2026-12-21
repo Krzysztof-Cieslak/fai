@@ -1342,7 +1342,7 @@ pub extern "C" fn fai_channel(capacity: Value) -> Value {
 /// operands; returns `Unit`.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_send(chan: Value, v: Value) -> Value {
-    crate::publish(v, crate::Publication::ChannelMove);
+    crate::publish_message(v);
     chan_send(&chan_of(chan), v);
     crate::fai_drop(chan);
     crate::FAI_UNIT

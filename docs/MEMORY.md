@@ -5010,11 +5010,14 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   repeatably awaited results always use full publication. A channel send consumes
   its message, and the channel mutex transfers it to exactly one receiver or
   discard path. A compact root whose state is exactly one local owner can
-  therefore move with its count unchanged. Every boxed child is still published
-  transitively: the sender can retain aliases to those children. No shared
-  object becomes local through this check, even at count one. Only the bounded
-  compact root can be rescanned on a repeated move; other layouts retain full
-  publication. The acyclic heap bounds the walk; the spawn/channel
+  therefore move with its count unchanged. An inline `Bytes` or `String` buffer
+  or boxed number can also move if it has one local owner and is the message
+  itself or a direct field of the moved root. Each field needs its own check:
+  a sender can retain aliases independently of its message. String views and
+  nested graphs still publish transitively, as does a retained message. No
+  shared object becomes local through this check, even at count one. Repeated
+  transfers rescan at most fifteen direct fields. The acyclic heap bounds
+  the walk; the spawn/channel
   hand-off is the happens-before edge that publishes the marks. Marking is the Lean-4
   model. A shared cell with an atomic count of 1 is still exclusively owned (no other
   task can hold a reference), so **in-place reuse/update still applies** to it via an

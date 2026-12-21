@@ -1822,6 +1822,28 @@ impl DropWork {
     }
 }
 
+/// Visit the references in a compact data cell in field order.
+///
+/// # Safety
+/// `p` is a live compact cell with the supplied header. Its slots must remain
+/// initialized and owned throughout every visit.
+#[inline]
+unsafe fn compact_children(p: *mut u8, header: u64, mut visit: impl FnMut(Value)) {
+    debug_assert_ne!(header & COMPACT_DATA, 0);
+    let count = ((header >> COMPACT_FIELDS_SHIFT) & 15) as usize;
+    let scalars = (header >> COMPACT_SCALARS_SHIFT) & 255;
+    for i in 0..count {
+        if scalars & (1 << i) != 0 {
+            continue;
+        }
+        // SAFETY: the field count bounds the read and this is a uniform slot.
+        let field = unsafe { read_i64(p, COMPACT_FIELDS_OFFSET + i * 8) };
+        if is_boxed(field) {
+            visit(field);
+        }
+    }
+}
+
 /// Pushes the boxed, reference-counted children of the live object `p` onto
 /// `work` (immediates carry no count and are skipped). The child layout is
 /// recovered from the object's kind, identified by its descriptor's kind tag.
@@ -1833,17 +1855,7 @@ unsafe fn scan_push(p: *mut u8, work: &mut DropWork) -> u64 {
     unsafe {
         let header = header_word(p);
         if header & COMPACT_DATA != 0 {
-            let count = ((header >> COMPACT_FIELDS_SHIFT) & 15) as usize;
-            let scalars = (header >> COMPACT_SCALARS_SHIFT) & 255;
-            for i in 0..count {
-                if scalars & (1 << i) != 0 {
-                    continue;
-                }
-                let field = read_i64(p, COMPACT_FIELDS_OFFSET + i * 8);
-                if is_boxed(field) {
-                    work.push(field);
-                }
-            }
+            compact_children(p, header, |field| work.push(field));
             return KIND_DATA;
         }
         let kind = desc_kind(obj_descriptor(p));
@@ -1963,51 +1975,89 @@ pub unsafe extern "C" fn fai_free(v: Value) {
 /// edge that publishes the marks.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_mark_shared(v: Value) -> Value {
-    publish(v, Publication::Shared);
-    v
-}
-
-enum Publication {
-    Shared,
-    ChannelMove,
-}
-
-/// A channel consumes its message and hands it to exactly one receiver (or
-/// drops it). The channel lock orders that transfer. Only an already-local,
-/// uniquely owned compact root can keep its local count. Even that root may
-/// contain aliases retained by the sender, so publish all children normally.
-/// Limiting the exception to compact roots bounds rescanning on repeated sends
-/// to at most fifteen fields, even for a large graph.
-fn publish(v: Value, publication: Publication) {
     if is_boxed(v) {
         let mut work = DropWork::new();
         // SAFETY: a boxed value is a live object pointer.
-        unsafe { mark_shared_one(as_obj(v), &mut work, publication) };
+        unsafe { mark_shared_one(as_obj(v), &mut work) };
         while let Some(w) = work.pop() {
             // SAFETY: only boxed children are pushed onto the worklist.
-            unsafe { mark_shared_one(as_obj(w), &mut work, Publication::Shared) };
+            unsafe { mark_shared_one(as_obj(w), &mut work) };
         }
     }
+    v
+}
+
+/// A channel hands each message to one receiver or discard path under its
+/// lock. A compact root with one local owner can transfer that ownership,
+/// as can an independently unique leaf in one of its fields. Inspect at
+/// most fifteen slots again on a subsequent send. Nested graphs, retained
+/// aliases and views still need transitive publication.
+fn publish_message(v: Value) {
+    if !is_boxed(v) {
+        return;
+    }
+    let p = as_obj(v);
+    // SAFETY: the send owns the boxed root and its fields until publication
+    // finishes. The channel lock orders access to each transferred owner.
+    unsafe {
+        let header = header_word(p);
+        if header & RC_STATE_MASK == 1 && header & COMPACT_DATA != 0 {
+            compact_children(p, header, |field| {
+                publish_message_part(field, header_word(as_obj(field)))
+            });
+        } else {
+            publish_message_part(v, header);
+        }
+    }
+}
+
+/// # Safety
+/// `v` is a boxed message or a direct boxed field of an exclusively moved
+/// message. `header` was read atomically from that value.
+#[inline]
+unsafe fn publish_message_part(v: Value, header: u64) {
+    let rc = header & RC_STATE_MASK;
+    if rc >= IMMORTAL_RC {
+        return;
+    }
+    if header & COMPACT_DATA == 0 {
+        // SAFETY: this is a live descriptor-based object. Only inline
+        // storage qualifies: a String slice can share its base with a sender.
+        let kind = unsafe { desc_kind(obj_descriptor(as_obj(v))) };
+        if matches!(kind, KIND_BYTES | KIND_STRING | KIND_INT | KIND_FLOAT) {
+            if rc != 1 {
+                // SAFETY: aliases exist, but all are local before this
+                // handoff. An inline leaf has no descendants to visit.
+                unsafe { mark_local_shared(as_obj(v), header) };
+            }
+            return;
+        }
+    }
+    fai_mark_shared(v);
+}
+
+/// # Safety
+/// The live object is local to this task. Its current header is `header`.
+#[inline]
+unsafe fn mark_local_shared(p: *mut u8, header: u64) {
+    debug_assert!(header & RC_STATE_MASK < IMMORTAL_RC);
+    // SAFETY: the channel or task handoff publishes this local store.
+    unsafe { write_u64(p, RC_OFFSET, header | MT_FLAG) };
 }
 
 /// Publish one local object and enqueue its boxed children. Never demote a
 /// shared count, even if the current snapshot shows a single remaining owner.
 ///
 /// # Safety
-/// `p` is live. `ChannelMove` is valid only for the consumed message root.
+/// `p` is live.
 #[inline]
-unsafe fn mark_shared_one(p: *mut u8, work: &mut DropWork, publication: Publication) {
+unsafe fn mark_shared_one(p: *mut u8, work: &mut DropWork) {
     // SAFETY: `p` is live; its count word and children are in bounds.
     unsafe {
         let header = header_word(p);
         let rc = header & RC_STATE_MASK;
         if rc < IMMORTAL_RC {
-            let moved = matches!(publication, Publication::ChannelMove)
-                && rc == 1
-                && header & COMPACT_DATA != 0;
-            if !moved {
-                write_u64(p, RC_OFFSET, header | MT_FLAG);
-            }
+            mark_local_shared(p, header);
             scan_push(p, work);
         }
         // Already shared (`MT_FLAG` set ⇒ `rc ≥ MT_FLAG > IMMORTAL_RC`) or immortal

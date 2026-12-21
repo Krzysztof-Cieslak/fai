@@ -28,6 +28,9 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Transfer exclusively owned inline buffers and boxed numbers through channels
+  without atomic counting, including direct fields of a unique compact message.
+  Retained aliases and substring views keep shared publication.
 - Preserve forwarded callback effects in Rust local, pattern and expression
   type queries for functions with explicit effect-polymorphic signatures.
 - Pass completed HTTP response chunks directly to the sender or the bounded
