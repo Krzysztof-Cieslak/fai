@@ -16,6 +16,28 @@ use fai_tests::{Revision, assert_incremental_matches_clean};
 use indoc::indoc;
 
 #[test]
+fn adding_and_changing_a_global_read_matches_clean_objects() {
+    let float = "module Values\npublic offset : Float\nlet offset = 1.5\n";
+    let integer = "module Values\npublic offset : Int\nlet offset = 2\n";
+    let literal = "module Caller\npublic add : Float -> Float\nlet add x = x + 1.0\n";
+    let read = "module Caller\npublic add : Float -> Float\nlet add x = x + Values.offset\n";
+    let convert =
+        "module Caller\npublic add : Float -> Float\nlet add x = x + Int.toFloat Values.offset\n";
+    fai_tests::assert_incremental_with_std_matches_clean(
+        &[
+            &[("Values.fai", float), ("Caller.fai", literal)],
+            &[("Values.fai", float), ("Caller.fai", read)],
+            &[("Values.fai", integer), ("Caller.fai", convert)],
+            &[("Values.fai", float), ("Caller.fai", read)],
+        ],
+        |db, files| {
+            (*object_code(db, db.source_file(files[1]).unwrap(), Symbol::intern("add"), false))
+                .clone()
+        },
+    );
+}
+
+#[test]
 fn captured_local_function_edits_match_clean_native_objects() {
     let source = "module M\nlet make k =\n  let add x = k + x\n  fun n -> add n\n";
     let explicit = source.replace("add x =", "add = fun x ->");

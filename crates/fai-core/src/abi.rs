@@ -13,6 +13,7 @@ use fai_db::{Db, SourceFile};
 use fai_resolve::{DefId, module_defs};
 use fai_syntax::Symbol;
 use fai_syntax::ast::ItemKind;
+use fai_types::SignatureKey;
 
 use crate::ir::{FnAbi, Repr};
 use crate::niche::niche_scheme;
@@ -23,8 +24,14 @@ use crate::resources::plain_result_value;
 /// edits (a callee body edit that does not change its signature does not ripple).
 /// A synthesized function gets its explicit ABI from its owning transformation,
 /// so ownership lowering and native emission agree on spread arguments/results.
-#[salsa::tracked]
 pub fn abi(db: &dyn Db, file: SourceFile, name: Symbol) -> Arc<FnAbi> {
+    definition_abi(db, SignatureKey::local(db, file, name))
+}
+
+#[salsa::tracked]
+fn definition_abi<'db>(db: &'db dyn Db, key: SignatureKey<'db>) -> Arc<FnAbi> {
+    let file = key.file(db);
+    let name = key.name(db);
     if let Some((owner, _)) =
         name.as_str().strip_prefix("fuse#").and_then(|rest| rest.rsplit_once('#'))
     {

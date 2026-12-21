@@ -383,6 +383,64 @@ fn codegen_firewall_is_independent_of_workspace_size() {
     assert_eq!(small, 1, "only the edited module's object is recompiled");
 }
 
+#[test]
+fn introducing_a_global_read_leaves_unrelated_objects_warm() {
+    let mut db = FaiDatabase::new();
+    fai_types::std_lib::load_std(&mut db);
+    db.add_source(
+        "Values.fai".into(),
+        indoc! {r#"
+            module Values
+            public offset : Float
+            let offset = 1.5
+            public adjustment : Float
+            let adjustment = 2.0
+            public bias : Float
+            let bias = 3.0
+        "#}
+        .into(),
+    );
+    let id = db.add_source(
+        "Caller.fai".into(),
+        "module Caller\npublic add : Float -> Float\nlet add x = x + 1.0\n".into(),
+    );
+    let caller = db.source_file(id).unwrap();
+    let mut unrelated = Vec::new();
+    for i in 0..128 {
+        // Warm other cross-module arities as well as each function's own ABI.
+        let src = format!("module G{i}\npublic next{i} : Int -> Int\nlet next{i} x = x + 1\n");
+        db.add_source(format!("G{i}.fai").into(), src);
+        let src =
+            format!("module F{i}\npublic g{i} : Int -> Int\nlet g{i} x = G{i}.next{i} x + {i}\n");
+        let id = db.add_source(format!("F{i}.fai").into(), src);
+        unrelated.push((db.source_file(id).unwrap(), Symbol::intern(&format!("g{i}"))));
+    }
+    let warm = |db: &FaiDatabase| {
+        let object = object_code(db, caller, Symbol::intern("add"), false);
+        for &(file, name) in &unrelated {
+            object_code(db, file, name, false);
+        }
+        object
+    };
+    let mut before = warm(&db);
+    db.enable_event_log();
+    // Cross the signature key retention window with a fresh read each time.
+    let mut edit = |name: &str| {
+        caller.set_text(&mut db).to(format!(
+            "module Caller\npublic add : Float -> Float\nlet add x = x + Values.{name}\n"
+        ));
+        let after = warm(&db);
+        assert_ne!(before, after);
+        before = after;
+        let events = db.take_events();
+        assert_eq!(count(&events, "object_code"), 1, "only the caller needs code generation");
+        assert_eq!(count(&events, "body_types"), 1, "only the caller needs body analysis");
+    };
+    edit("offset");
+    edit("adjustment");
+    edit("bias");
+}
+
 /// Builds `Lib` (an eligible helper `mk` plus a public `top` that calls it, so
 /// `top` inlines `mk` *within the module*), `Main` (which calls `Lib.top` across a
 /// module boundary, where the inliner never reaches), and `fillers` independent

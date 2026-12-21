@@ -1017,7 +1017,8 @@ fn same_named_alias_cycle_reports_the_reference_that_closes_it() {
         ("B.fai", b),
     ]);
     let name = fai_syntax::Symbol::intern("value");
-    let diags = crate::query::signature_scheme::accumulated::<Diag>(&db, f[0], name);
+    let key = crate::SignatureKey::local(&db, f[0], name);
+    let diags = crate::query::signature_scheme::accumulated::<Diag>(&db, key);
     assert_eq!(diags.len(), 1);
     let diag = &diags[0].0;
     assert_eq!(diag.code, crate::RECURSIVE_ALIAS);

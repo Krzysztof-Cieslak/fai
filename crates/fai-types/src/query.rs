@@ -141,26 +141,44 @@ impl SccTypes {
     }
 }
 
-/// The lowered scheme of a definition's *declared signature*, if it has one.
+/// The identity of a signature in its observing scope. Native arity and ABI
+/// queries use the definition's own scope.
 ///
-/// This is a tracked query so its (body-edit-stable) value enables early cutoff:
-/// editing a private body re-runs this query but yields the same scheme, so
-/// dependents (other modules' inference) are cut off — the firewall.
+/// A changed caller can introduce a new reference before unrelated objects
+/// have been revalidated. Keep keys from the preceding revision through that
+/// pass: recycling a key also invalidates every query that read it. Older,
+/// unused keys remain eligible for collection.
+#[salsa::interned(revisions = 2)]
+pub struct SignatureKey<'db> {
+    /// The file declaring the binding.
+    pub file: SourceFile,
+    /// The name within that file, including any nested module path.
+    pub name: Symbol,
+    observer: Option<SourceFile>,
+}
+
+impl<'db> SignatureKey<'db> {
+    /// A signature as seen inside the file that declares it.
+    pub fn local(db: &'db dyn Db, file: SourceFile, name: Symbol) -> Self {
+        Self::new(db, file, name, Some(file))
+    }
+}
+
+/// A body edit that preserves the declared scheme stops at this query.
 #[salsa::tracked]
-pub fn signature_scheme(db: &dyn Db, file: SourceFile, name: Symbol) -> Option<Scheme> {
-    declared_scheme(db, file, name)
+pub(crate) fn signature_scheme<'db>(db: &'db dyn Db, key: SignatureKey<'db>) -> Option<Scheme> {
+    crate::infer::declared_scheme_observed(db, key.file(db), key.name(db), key.observer(db))
 }
 
 /// A declared signature with opacity determined by `observer`, while its names
 /// resolve in the declaring scope. `None` exposes the abstract public surface.
-#[salsa::tracked]
 pub fn signature_scheme_observed(
     db: &dyn Db,
     file: SourceFile,
     name: Symbol,
     observer: Option<SourceFile>,
 ) -> Option<Scheme> {
-    crate::infer::declared_scheme_observed(db, file, name, observer)
+    signature_scheme(db, SignatureKey::new(db, file, name, observer))
 }
 
 /// The scheme of a data constructor declared in `file` (e.g. `Some : 'a ->
@@ -248,7 +266,7 @@ pub(crate) fn reference_forcing_effect(
 /// cross-file signature cannot turn into an inferred dependency on another file.
 pub fn declared_or_inferred_scheme(db: &dyn Db, def: DefId) -> Option<Scheme> {
     let file = db.source_file(def.file)?;
-    if let Some(scheme) = signature_scheme(db, file, def.name) {
+    if let Some(scheme) = signature_scheme(db, SignatureKey::local(db, file, def.name)) {
         return Some(scheme);
     }
     // Introspection and lowering may ask for the definition's own inferred type.
