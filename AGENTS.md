@@ -697,7 +697,8 @@ in-order extraction of a compact cell with up to eight uniform fields can
 consume the parent in one runtime call. A sole local owner transfers the fields
 and frees or resets the cell without scanning them. Shared and multiply owned
 cells acquire the children before releasing the parent. Integer slots convert
-to raw locals after transfer, consuming full-width boxes exactly once. Borrowed
+to raw locals after transfer, consuming full-width boxes exactly once. A group
+of only raw Int reads and immediates leaves all boxes with the parent. Borrowed
 fields, raw Float slots and uncertain projections retain ordinary ownership.
 Mutually exclusive branches may each transfer the same fields when every read
 belongs to such a death-point group. A read outside a group keeps that field's

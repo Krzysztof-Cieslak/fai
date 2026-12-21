@@ -3361,7 +3361,9 @@ Editor integration:
     ownership and frees the sole local parent or retains its empty reuse token.
     Shared and multiply owned parents acquire children before release; fields
     of permanent data need no count changes. Each loaded word becomes owned
-    before a raw Int local can consume its full-width box. No thread-local
+    before a raw Int local can consume its full-width box. A group consisting
+    only of raw Int reads and immediate values uses borrowing reads and one
+    parent release, avoiding separate drops for the boxes. No thread-local
     pointer crosses a suspension. Borrowed owners, raw Float slots, niche
     conversions and uncertain layouts retain ordinary projections. Alternative branches may
     transfer the same field only when every read belongs to a valid death-point

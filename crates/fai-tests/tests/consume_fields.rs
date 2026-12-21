@@ -20,6 +20,13 @@ public generic : ('a -> 'b -> 'a) -> ('a * 'b) -> 'a
 let generic f value = match value with | (a, b) -> f a b
 public intPair : (Int -> String -> String) -> (Int * String) -> String
 let intPair f value = match value with | (a, b) -> f a b
+public numbers : Int -> Int * Bool * Int
+let numbers n =
+  if n = 0 then numbers 1 else (n, n > 0, n - 1)
+public readNumbers : Int -> Int
+let readNumbers n =
+  match numbers n with
+  | (a, positive, b) -> if positive then a - b else b - a
 public triple : (String -> String -> String -> String) -> (String * String * String) -> String
 let triple f value = match value with | (a, b, c) -> f a b c
 public mixed : (Int * String * Int) -> String
@@ -77,11 +84,12 @@ let main runtime =
   let (printed, rotated) = Async.parallel2 c (fun _ -> Helpers.mixed entry) (fun _ -> Helpers.rotate entry)
   let full = printed = left && rotated = (lo, left, hi) && entry = (hi, left, lo) && Helpers.borrowed entry = left ++ "-1"
   let unique = Helpers.rotate (lo, "n", 23) = (23, "n", lo)
+  let numbers = Helpers.readNumbers hi = 1 && Helpers.readNumbers lo = -1
   let wide = Helpers.eight ("a", "b", "c", left, "e", "f", "g", left) = "abc" ++ left ++ "efg" ++ left
   let bigger = Helpers.nine ("1", "2", "3", "4", "5", "6", "7", "8", "9") = "123456789"
   let rows = Helpers.readRow (Helpers.Small hi "v") = "v" && Helpers.readRow (Helpers.Complete hi "w" lo) = "w"
   let fallback = Helpers.partialTriple ("a", left, "c") = "c" && Helpers.finalFloat (left, Float.toBits nan, nan) = left
-  let passed = strings && raw && ordinary && retained && received = Some 42 && full && unique && wide && bigger && rows && fallback
+  let passed = strings && raw && ordinary && retained && received = Some 42 && full && unique && numbers && wide && bigger && rows && fallback
   runtime.console.writeLine (if passed then "ok" else "wrong")
 "#;
 
@@ -141,6 +149,11 @@ fn a_generic_structural_field_can_be_a_raw_float() {
 #[test]
 fn a_retained_integer_field_transfers_as_a_uniform_word() {
     assert!(uses_take("intPair", true));
+}
+
+#[test]
+fn scalar_reads_leave_full_width_integer_boxes_with_the_parent() {
+    assert!(!uses_take("readNumbers", true));
 }
 
 #[test]

@@ -3772,6 +3772,16 @@ impl<M: Module> Translator<'_, M> {
             bindings[index as usize] = Some((*local, value.as_ref(), index as usize));
             tail = body;
         }
+        // Raw Int reads borrow any full-width box. If no field needs an
+        // owner, let the parent release those boxes together instead of
+        // transferring them just to drop each one after conversion.
+        if bindings
+            .iter()
+            .flatten()
+            .all(|(local, value, _)| self.is_int_local(*local) || is_immediate_ty(&value.ty))
+        {
+            return None;
+        }
         let (token, body) = match &tail.kind {
             ExprKind::Drop { local, body } if *local == root => (None, body),
             ExprKind::Reset { value, token, body } if matches!(value.kind, ExprKind::Local(id) if id == root) => {
