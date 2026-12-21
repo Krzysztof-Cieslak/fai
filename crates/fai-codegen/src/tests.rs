@@ -683,7 +683,9 @@ fn concurrent_integer_field_conversion_follows_the_transfer() {
     let ir = concurrent_unpack_ir(
         "module M\npublic unpack : (Int * String * Int) -> String\nlet unpack row = match row with | (a, b, c) -> if a + c > 0 then b else \"\"\n",
     );
-    let (loads, after) = ir.split_once("call ").unwrap_or_else(|| panic!("{ir}"));
+    // The function header can contain `windows_fastcall`. Match the first
+    // direct call instruction, as in `call_count`.
+    let (loads, after) = ir.split_once("call fn").unwrap_or_else(|| panic!("{ir}"));
     assert_eq!(loads.matches("load.i64").count(), 3, "load every slot first:\n{ir}");
     assert!(!loads.contains("brif"), "no conversion before transfer:\n{ir}");
     assert_eq!(after.matches("sshr_imm").count(), 2, "unbox both owned Ints:\n{ir}");
