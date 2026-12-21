@@ -133,6 +133,12 @@ retired; IDs are not reused).
   Ordinary record updates and unrelated local
   niche conversions retain their existing ownership boundaries. Uniform and
   first-class boundaries reconstruct ordinary Result and aggregate cells.
+  The adapter combines the raw tag with the one-field header and passes
+  the owned payload directly to the compact constructor. A split payload
+  uses tag zero and the same constructor selection as ordinary uniform
+  data. Four fields fit on System V x86-64 and AArch64, three on Windows
+  x64; wider payloads still use a field array. Each branch consumes only
+  its own words, with no change to reference counts or cell layout.
   A concrete union stays intact as one owned word in this transport. The
   proof checks all constructors of every reachable nonparameterized union,
   charging both types and variants to a finite budget. An active recursive

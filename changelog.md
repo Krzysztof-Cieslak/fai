@@ -11,6 +11,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Rebuild small boxed `Result` values and their tuple or record payloads
+  without temporary field arrays when calling through a function value.
 - Return `Result` payloads containing verified opaque data directly, including
   application values, URLs, headers and calendar values. Preserve the release
   order of native handles and resource-bearing data.

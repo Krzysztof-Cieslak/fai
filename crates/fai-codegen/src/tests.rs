@@ -485,6 +485,66 @@ fn nested_result_tags_borrow_the_payload_during_a_scheduled_match() {
     assert_eq!(call_count(&ir), 5, "{ir}");
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod result_wrappers {
+    use super::*;
+
+    fn wrapper(src: &str, concurrent: bool) -> String {
+        let mut functions = function_ir_options(
+            "M.fai",
+            src,
+            "build",
+            fai_db::SourceOrigin::User,
+            false,
+            concurrent,
+        );
+        assert_eq!(functions.len(), 2, "one entry and its first-class wrapper");
+        functions.pop().unwrap()
+    }
+
+    #[test]
+    fn an_opaque_result_uses_no_temporary_field_array() {
+        let src = r#"module M
+public opaque type T = | Wrapped Int
+public build : Int -> Result T String
+let build n = if n < 0 then Err "negative" else Ok (Wrapped n)
+"#;
+        let ir = wrapper(src, true);
+        assert!(!ir.contains("stack_store") && !ir.contains("stack_addr"), "{ir}");
+    }
+
+    #[test]
+    fn both_tuple_payloads_fit_the_compact_constructors() {
+        let src = r#"module M
+public build : String -> Result (String * String) (String * String * String)
+let build s = if s = "" then Err (s, s, s) else Ok (s, s)
+"#;
+        let ir = wrapper(src, false);
+        assert!(!ir.contains("stack_store") && !ir.contains("stack_addr"), "{ir}");
+    }
+
+    #[test]
+    fn four_fields_obey_the_native_argument_limit() {
+        let src = r#"module M
+public build : String -> Result (String * Int * Bool * String) String
+let build s = Ok (s, 1, true, s)
+"#;
+        let ir = wrapper(src, true);
+        let stores = if cfg!(all(target_arch = "x86_64", target_os = "windows")) { 4 } else { 0 };
+        assert_eq!(ir.matches("stack_store").count(), stores, "{ir}");
+    }
+
+    #[test]
+    fn a_wide_error_spills_only_its_own_fields() {
+        let src = r#"module M
+public build : String -> Result Bool (String * String * String * String * String * String * String)
+let build s = if s = "" then Ok false else Err (s, s, s, s, s, s, s)
+"#;
+        let ir = wrapper(src, true);
+        assert_eq!(ir.matches("stack_store").count(), 7, "{ir}");
+    }
+}
+
 #[test]
 fn nested_result_tags_keep_boxed_numbers_and_nullary_fallthrough() {
     let src = format!(
