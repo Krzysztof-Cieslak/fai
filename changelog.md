@@ -13,6 +13,7 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Skip empty prefixes and suffixes when formatting integers in a frame slot.
 - Avoid a heap allocation when a short decimal String is read immediately
   for its length, a comparison, a search or a text encoding.
 - Keep buffered HTTP request fields and chunks together until dispatch.

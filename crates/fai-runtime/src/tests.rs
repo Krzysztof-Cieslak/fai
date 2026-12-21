@@ -338,6 +338,53 @@ fn a_shorter_frame_decimal_replaces_length_and_ascii_evidence() {
 }
 
 #[test]
+fn empty_affixes_preserve_ascii_for_the_smallest_integer() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let prefix = make_string_with_ascii(b"", false);
+    let suffix = make_string_with_ascii(b"", false);
+    let mut storage = [u64::MAX; DECIMAL_SLOT_BYTES / 8];
+    let slot = storage.as_mut_ptr().cast();
+    let text = from_obj(slot);
+    let allocated = allocations();
+    // SAFETY: both empty inputs remain live while the disjoint, aligned
+    // slot is filled. The String is consumed before leaving this frame.
+    unsafe { fai_format_int_in_slot(slot, prefix, i64::MIN, suffix) };
+    fai_drop(prefix);
+    fai_drop(suffix);
+    assert_eq!(read_string(text), b"-9223372036854775808");
+    // SAFETY: the complete String header was initialized in the live slot.
+    assert!(unsafe { string_is_ascii(text) });
+    fai_drop(text);
+    assert_eq!(allocations(), allocated);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn an_empty_suffix_does_not_hide_a_unicode_prefix_view() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let prefix = fai_string_drop(make_int(1), make_str(&format!("x{}", "é".repeat(22))));
+    let suffix = make_str("");
+    let mut storage = [0u64; DECIMAL_SLOT_BYTES / 8];
+    let slot = storage.as_mut_ptr().cast();
+    let text = from_obj(slot);
+    // SAFETY: the prefix view owns its base. Formatting borrows both inputs
+    // and writes exactly one aligned slot, which outlives its readers.
+    unsafe {
+        assert!(is_string_slice(prefix));
+        fai_format_int_in_slot(slot, prefix, i64::MIN, suffix);
+        assert!(!string_is_ascii(text));
+    }
+    fai_drop(prefix);
+    fai_drop(suffix);
+    assert_eq!(read_string(text), format!("{}{}", "é".repeat(22), i64::MIN).as_bytes());
+    assert_eq!(read_int(fai_string_length_borrowed(text)), 42);
+    fai_drop(text);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
 fn decimal_append_keeps_a_view_and_its_base_intact() {
     let _g = lock();
     let base = (live_count(), live_bytes());

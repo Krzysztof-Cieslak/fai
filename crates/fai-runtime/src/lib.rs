@@ -3619,24 +3619,37 @@ pub unsafe extern "C" fn fai_format_int_in_slot(
 ) {
     let mut buffer = [0; 20];
     let digits = decimal_bytes(number, &mut buffer);
-    // SAFETY: both inputs stay live. The combined literal limit leaves room
-    // for every signed decimal and all three copies are disjoint from the
-    // destination. Only the initialized prefix becomes visible to readers.
+    // SAFETY: inline Strings and views store their byte length at the same
+    // offset. Both inputs stay live and disjoint from the destination. The
+    // combined literal limit leaves room for every signed decimal.
     unsafe {
-        let a = string_bytes(prefix);
-        let b = string_bytes(suffix);
-        if a.len() > DECIMAL_LITERAL_BYTES || b.len() > DECIMAL_LITERAL_BYTES - a.len() {
+        let left = read_u64(as_obj(prefix), STRING_LEN_OFFSET) as usize;
+        let right = read_u64(as_obj(suffix), STRING_LEN_OFFSET) as usize;
+        if left > DECIMAL_LITERAL_BYTES || right > DECIMAL_LITERAL_BYTES - left {
             fai_allocation_size_panic();
         }
-        let len = a.len() + digits.len() + b.len();
+        let len = left + digits.len() + right;
         write_u64(slot, RC_OFFSET, IMMORTAL_RC);
         write_u64(slot, SIZE_OFFSET, DECIMAL_SLOT_BYTES as u64);
-        set_string_ascii(slot, string_is_ascii(prefix) && string_is_ascii(suffix));
         write_u64(slot, STRING_LEN_OFFSET, len as u64);
         let out = slot.add(STRING_BYTES_OFFSET);
-        std::ptr::copy_nonoverlapping(a.as_ptr(), out, a.len());
-        std::ptr::copy_nonoverlapping(digits.as_ptr(), out.add(a.len()), digits.len());
-        std::ptr::copy_nonoverlapping(b.as_ptr(), out.add(a.len() + digits.len()), b.len());
+        // A bare Int.toString needs only the digit copy. An empty input
+        // contributes no non-ASCII bytes, even if its descriptor is general.
+        let mut ascii = true;
+        if left != 0 {
+            ascii = string_is_ascii(prefix);
+            std::ptr::copy_nonoverlapping(string_bytes(prefix).as_ptr(), out, left);
+        }
+        std::ptr::copy_nonoverlapping(digits.as_ptr(), out.add(left), digits.len());
+        if right != 0 {
+            ascii = ascii && string_is_ascii(suffix);
+            std::ptr::copy_nonoverlapping(
+                string_bytes(suffix).as_ptr(),
+                out.add(left + digits.len()),
+                right,
+            );
+        }
+        set_string_ascii(slot, ascii);
     }
 }
 
