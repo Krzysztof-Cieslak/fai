@@ -65,9 +65,12 @@ retired; IDs are not reused).
   or a sole `Content-Type`, validate its value and encode the original rows
   with a computed length suffix. Unusual framing, close and suppression rules
   go through full classification. No request data or rendered head is cached.
-  The private preparation type combines complete chunks, deferred chunked
-  output and preparation failure. Both send paths preserve the failure without
-  entering a transport write, and a buffered body fails as a whole.
+  Classify the response mode together with the status line and field list.
+  A simple reply returns its complete wire size and owned chunks directly
+  to either sender. Detailed preparation can instead return a deferred
+  chunked stream or suppress the body entirely. A protocol error waits for
+  field validation. Both paths preserve failures before a transport write,
+  and a buffered body fails as a whole.
   Complete responses retain the head-plus-body byte count for admission.
   A negative sum signals overflow of the two checked nonnegative lengths.
 

@@ -2148,6 +2148,9 @@ header spelling, body evaluation and status/reason behavior.
 Managed sends and queued responses share one preparation step. A body-bearing
 keep-alive response with no header or just `Content-Type` can append its computed
 length directly after the original fields. The value is still validated first.
+The completed wire size and chunks flow directly to the sender or queue.
+Larger replies wait for earlier writes to flush. Header validation precedes
+unsupported-protocol errors, and suppressed bodies remain unforced.
 Standard status-line literals require an exact match on both status and phrase.
 `Bytes.concatMany` collects a list of binary chunks into one checked allocation,
 or transfers a sole nonempty chunk. HTTP buffering uses it after the body stream

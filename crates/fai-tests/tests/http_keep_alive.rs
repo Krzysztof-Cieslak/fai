@@ -849,8 +849,12 @@ fn fixed_text_preparation_avoids_temporary_classified_rows() {
         r#"
 public prepareText : String -> Bytes
 let prepareText text =
-  match prepareScopedResponse false GET (textResponse 200 text) with
-  | CompleteResponse _ _ chunks -> Bytes.concatMany chunks
+  let { body, headers, reason, status } = textResponse 200 text
+  match responseFields false GET status reason headers with
+  | Ok (start, fields, SimpleFields) ->
+    match prepareSimple start fields body with
+    | Ok (_, chunks) -> Bytes.concatMany chunks
+    | Err _ -> Bytes.empty
   | _ -> Bytes.empty
 public main : Runtime -> Unit
 let main _ = ()
@@ -867,6 +871,72 @@ let main _ = ()
     assert_eq!(rt::fai_equal(result, rt::fai_bytes_from_string(rt::make_str(expected))), 3);
     assert_eq!((rt::live_count(), rt::live_bytes()), before);
     assert!(count <= 19, "fixed response allocated {count} objects");
+}
+
+#[track_caller]
+fn complete_delivery(size: i64, initial: &str, expected: &str) {
+    use fai_runtime as rt;
+    let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut program = compile_http_probe(&format!(
+        r#"
+public deliver : Int -> Bool / {{ Concurrency, Net, Tls }}
+let deliver size =
+  let c = stdConcurrency
+  let queue = {{ progress = c.channel 1, ready = c.channel 1, state = c.channel 1 }}
+  let _ = c.send queue.state ({initial})
+  let bytes = Bytes.fromString (String.joinArray "" (Array.repeat size "a"))
+  let sender = {{ ChunkSender with send chunks = if chunks = [bytes] then Err "direct" else Err "wrong data" }}
+  let reply = enqueueComplete sender c queue size [bytes]
+  let _ = c.close queue.ready
+  let ready = c.recv queue.ready
+  let state = c.recv queue.state
+  {expected}
+public main : Runtime -> Unit / {{ Concurrency, Net, Tls }}
+let main _ =
+  let _ = deliver 1
+  ()
+"#
+    ));
+    let function = program.function(fai_syntax::Symbol::intern("deliver")).unwrap();
+    let before = (rt::live_count(), rt::live_bytes());
+    assert_eq!(run_output_probe(function, rt::make_int(size)), 3);
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
+}
+
+#[test]
+fn a_complete_reply_at_the_wire_limit_stays_queued() {
+    complete_delivery(
+        4096,
+        "PendingOutput 0 Bytes.empty false",
+        "reply = Ok false && ready = Some () && state = Some (PendingOutput 1 bytes false)",
+    );
+}
+
+#[test]
+fn a_larger_reply_propagates_the_direct_sender_error_after_flushing() {
+    complete_delivery(
+        4097,
+        "PendingOutput 0 Bytes.empty false",
+        r#"reply = Err "direct" && ready = None && state = Some (PendingOutput 0 Bytes.empty false)"#,
+    );
+}
+
+#[test]
+fn an_earlier_writer_failure_prevents_a_large_direct_send() {
+    complete_delivery(
+        4097,
+        r#"FailedOutput "earlier write""#,
+        r#"reply = Err "earlier write" && ready = None && state = Some (FailedOutput "earlier write")"#,
+    );
+}
+
+#[test]
+fn a_negative_wire_size_cannot_reach_the_queue_or_sender() {
+    complete_delivery(
+        -1,
+        "PendingOutput 0 Bytes.empty false",
+        r#"reply = Err "HTTP body is too large" && ready = None && state = Some (PendingOutput 0 Bytes.empty false)"#,
+    );
 }
 
 #[test]
@@ -948,18 +1018,26 @@ fn many_empty_chunks_are_combined_before_output_admission() {
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut program = compile_http_probe(
         r#"
-public testMessage : Unit -> Bool
+public testMessage : Unit -> Bool / { Concurrency, Net, Tls }
 let testMessage _ =
+  let c = stdConcurrency
+  let queue = { progress = c.channel 1, ready = c.channel 1, state = c.channel 1 }
+  let _ = c.send queue.state (PendingOutput 0 Bytes.empty false)
+  let sender = { ChunkSender with send _ = Err "unexpected write" }
   let middle = List.map (fun _ -> Bytes.empty) (List.range 0 20000)
   let chunks = Bytes.fromString "head" :: List.append middle [Bytes.fromList [0, 255]]
-  outputMessage chunks = [Bytes.fromList [104, 101, 97, 100, 0, 255]]
-public main : Runtime -> Unit
-let main _ = ()
+  let sent = enqueueComplete sender c queue 6 chunks
+  let state = c.recv queue.state
+  sent = Ok false && state = Some (PendingOutput 1 (Bytes.fromList [104, 101, 97, 100, 0, 255]) false)
+public main : Runtime -> Unit / { Concurrency, Net, Tls }
+let main _ =
+  let _ = testMessage ()
+  ()
 "#,
     );
     let function = program.function(fai_syntax::Symbol::intern("testMessage")).unwrap();
     let before = (rt::live_count(), rt::live_bytes());
-    assert_eq!(rt::apply(function, &[rt::FAI_UNIT]), 3);
+    assert_eq!(run_output_probe(function, rt::FAI_UNIT), 3);
     assert_eq!((rt::live_count(), rt::live_bytes()), before);
 }
 

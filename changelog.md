@@ -13,6 +13,9 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Pass completed HTTP response chunks directly to the sender or the bounded
+  writer for simple keep-alive replies. Admission still counts the full head
+  and body, and a failed buffered body sends no prefix.
 - Keep immutable text-pair tables built from permanent lists in static
   storage in scheduled code, including constant HTTP headers.
 - Transfer a byte buffer directly into `Bytes.slice` at its final owned use,
