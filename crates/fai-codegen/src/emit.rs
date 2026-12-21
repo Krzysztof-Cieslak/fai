@@ -751,12 +751,39 @@ fn box_tagged_result<M: Module>(
     widths: [u8; 2],
     components: &[Value],
 ) -> Value {
+    fn construct<M: Module>(
+        module: &mut M,
+        builder: &mut FunctionBuilder,
+        symbol: &str,
+        args: &[Value],
+    ) -> Value {
+        let mut signature = module.make_signature();
+        signature.params.resize(args.len(), AbiParam::new(types::I64));
+        signature.returns.push(AbiParam::new(types::I64));
+        let id =
+            module.declare_function(symbol, Linkage::Import, &signature).expect("data constructor");
+        let function = module.declare_func_in_func(id, builder.func);
+        let call = builder.ins().call(function, args);
+        builder.inst_results(call)[0]
+    }
+
     fn cell<M: Module>(
         module: &mut M,
         builder: &mut FunctionBuilder,
         tag: Value,
         fields: &[Value],
     ) -> Value {
+        // A Result has a raw 0/1 tag. A split tuple or record has tag zero.
+        // Both carry owned uniform words, including boxed full-width Ints.
+        if let Some(entry) = compact_constructor(fields.len(), false)
+            && let Some(shape) = rt::compact_data_metadata(0, fields.len(), 0)
+        {
+            let bits = builder.ins().ishl_imm(tag, i64::from(rt::COMPACT_TAG_SHIFT));
+            let header = builder.ins().bor_imm(bits, (shape | 1) as i64);
+            let mut args = [header; 5];
+            args[1..=fields.len()].copy_from_slice(fields);
+            return construct(module, builder, entry, &args[..=fields.len()]);
+        }
         let slot = builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
             (fields.len() * 8) as u32,
@@ -767,15 +794,7 @@ fn box_tagged_result<M: Module>(
         }
         let pointer = builder.ins().stack_addr(types::I64, slot, 0);
         let count = builder.ins().iconst(types::I64, fields.len() as i64);
-        let mut signature = module.make_signature();
-        signature.params.extend([AbiParam::new(types::I64); 3]);
-        signature.returns.push(AbiParam::new(types::I64));
-        let id = module
-            .declare_function("fai_make_data", Linkage::Import, &signature)
-            .expect("data constructor");
-        let function = module.declare_func_in_func(id, builder.func);
-        let call = builder.ins().call(function, &[tag, count, pointer]);
-        builder.inst_results(call)[0]
+        construct(module, builder, "fai_make_data", &[tag, count, pointer])
     }
     if widths == [0, 0] {
         return cell(module, builder, components[0], &components[1..2]);

@@ -545,6 +545,9 @@ after the same checks. Functions, handles and unknown payloads keep their
 original ownership and release positions.
 First-class boundaries reconstruct the normal values. Resource-bearing results
 stay boxed so later tag-only observations retain the original resource lifetime.
+Reconstruction passes the `Result` header and its owned payload directly to
+the compact constructor. A split tuple or record uses the same convention
+when its fields fit; larger payloads keep the ordinary field array.
 The signature-derived layout preserves the cross-module body-edit firewall.
 Opted-in native primitives can likewise return a raw Result tag and write one
 owned uniform payload to a caller-provided slot. Their payload contract must be

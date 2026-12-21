@@ -22,6 +22,16 @@ let amount n = if n < 0 then Err "negative" else Ok (Amount n)
 public number : Amount -> Int
 let number amt = match amt with | Amount n -> n
 
+public type Row = { z : Amount, a : String, x : Int, y : String }
+public row : Int -> Result Row (String * String * Amount)
+let row n =
+  let s = Int.toString n
+  if n < 0 then Err (s, s, Amount n)
+  else Ok { z = Amount n, a = s, x = n, y = s }
+
+public invoke : (Int -> 'a) -> Int -> 'a
+let invoke f n = f n
+
 public make : Int -> Result Value Reason
 let make n =
   if n < 0 then Err (Negative n)
@@ -87,13 +97,23 @@ let via f n =
   | Ok (Producer.Number k) -> k
   | _ -> 0
 
+let verifyRow n =
+  let saved = Producer.invoke Producer.row n
+  let text = Int.toString n
+  let valid =
+    match saved with
+    | Ok row -> n >= 0 && row.a = text && row.y = text && row.x = n && Producer.number row.z = n
+    | Err (a, b, value) -> n < 0 && a = text && b = text && Producer.number value = n
+  valid && saved = Producer.row n
+
 public main : Runtime -> Unit / { Console, Concurrency }
 let main rt =
   let (a, b) = Async.parallel2 rt.concurrency (fun _ -> inspect 42) (fun _ -> via Producer.make 9)
   let ok = a = 44 && b = 9 && read (-5) = -5 && read 0 = 0 && bits 0xfff8000000000082 = 0xfff8000000000082
   let hidden = amount 41 = 41 && amount (-3) = 8 && call Producer.amount 100 = 100
   let fields = valid "/items?q=雪" && valid "https://[::1]:8080/a" && valid "http://"
-  rt.console.writeLine (if ok && hidden && fields then "ok" else "wrong")
+  let rows = verifyRow 0x7fffffffffffffff && verifyRow 0x8000000000000000
+  rt.console.writeLine (if ok && hidden && fields && rows then "ok" else "wrong")
 "#;
 
 fn program(control: AllocationControl) -> (FaiDatabase, fai_db::SourceFile) {
@@ -177,9 +197,11 @@ fn check_worker(db: &FaiDatabase, file: fai_db::SourceFile) {
     let bytes = serde_json::to_vec(&built.bundle.unwrap()).unwrap();
     let bundle = fai_driver::bundle_from_slice(&bytes).unwrap();
     let _guard = RUN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = (rt::live_count(), rt::live_bytes());
     rt::capture_start();
     let code = fai_driver::jit_run_bundle(&bundle);
     assert_eq!((code, rt::capture_take()), (0, "ok\n".to_owned()));
+    assert_eq!((rt::live_count(), rt::live_bytes()), before);
 }
 
 #[test]
