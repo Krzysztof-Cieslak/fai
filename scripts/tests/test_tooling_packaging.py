@@ -5,11 +5,57 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import warnings
 import zipfile
 
+import smoke_compiler
 import tooling_packaging
+
+
+class CompilerCleanupTests(unittest.TestCase):
+    @staticmethod
+    def locked(code):
+        error = PermissionError("executable in use")
+        error.winerror = code
+        return error
+
+    def test_windows_access_denied_during_shutdown_is_retried(self):
+        executable = Mock()
+        executable.unlink.side_effect = [self.locked(5), None]
+        with patch.object(smoke_compiler.time, "sleep") as wait:
+            smoke_compiler.remove_relocated_compiler(executable)
+        wait.assert_called_once_with(0.05)
+        self.assertEqual(executable.unlink.call_count, 2)
+
+    def test_windows_sharing_violation_is_retried(self):
+        executable = Mock()
+        executable.unlink.side_effect = [self.locked(32), None]
+        with patch.object(smoke_compiler.time, "sleep") as wait:
+            smoke_compiler.remove_relocated_compiler(executable)
+        wait.assert_called_once_with(0.05)
+        self.assertEqual(executable.unlink.call_count, 2)
+
+    def test_permanent_denial_raises_at_the_original_deadline(self):
+        executable = Mock()
+        failure = self.locked(5)
+        executable.unlink.side_effect = [self.locked(32), failure]
+        with patch.object(smoke_compiler.time, "monotonic", side_effect=[2, 31.99, 32]), \
+                patch.object(smoke_compiler.time, "sleep") as wait:
+            with self.assertRaises(PermissionError) as raised:
+                smoke_compiler.remove_relocated_compiler(executable)
+        self.assertIs(raised.exception, failure)
+        wait.assert_called_once_with(0.05)
+
+    def test_unrelated_permission_failures_propagate_immediately(self):
+        executable = Mock()
+        failure = PermissionError("permission denied")
+        executable.unlink.side_effect = failure
+        with patch.object(smoke_compiler.time, "sleep") as wait:
+            with self.assertRaises(PermissionError) as raised:
+                smoke_compiler.remove_relocated_compiler(executable)
+        self.assertIs(raised.exception, failure)
+        wait.assert_not_called()
 
 
 class ToolingPackagingTests(unittest.TestCase):

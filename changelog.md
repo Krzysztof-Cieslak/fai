@@ -239,6 +239,9 @@
   use `Http.bodyBytes` or `Http.bodyText` when a combined payload is required.
 
 ### Fixed
+- Let Windows release the relocated compiler after daemon shutdown when
+  cleanup reports access denied. The packaging check still fails if the
+  executable remains locked after 30 seconds.
 - Prevent a single scheduler worker from blocking in its first I/O poll
   with runnable work already queued during reactor startup.
 - Fix crashes when a closure captures a local function such as `let add x = x + 1`.

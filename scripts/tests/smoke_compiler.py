@@ -19,6 +19,22 @@ def daemon_pid(status):
     return match.group(1)
 
 
+def remove_relocated_compiler(executable):
+    """Wait for the stopped daemon to release its executable before removing the workspace."""
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            executable.unlink()
+            return
+        except PermissionError as error:
+            # Shutdown acknowledgement can precede process exit. Windows can
+            # report either access denied or a sharing violation while the
+            # executable image is still mapped.
+            if getattr(error, "winerror", None) not in (5, 32) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fai", type=Path, required=True)
@@ -133,17 +149,7 @@ def main():
                 invoke(other, "daemon", "stop")
         finally:
             invoke(relocated, "daemon", "stop")
-            # Shutdown acknowledgement can precede process exit. Windows keeps
-            # the executable locked until exit; wait for release before rmtree.
-            deadline = time.monotonic() + 30
-            while True:
-                try:
-                    relocated.unlink()
-                    break
-                except PermissionError as error:
-                    if getattr(error, "winerror", None) != 32 or time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.05)
+            remove_relocated_compiler(relocated)
     print("Relocated compiler: identity, warm daemon, contracts, JIT and AOT passed")
 
 
