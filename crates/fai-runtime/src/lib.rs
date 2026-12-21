@@ -5014,6 +5014,48 @@ unsafe fn apply_pap(callee: Value, argc: usize, args: *const Value) -> Value {
     }
 }
 
+/// Apply one owned argument passed in a register. The uniform closure still
+/// expects a slot array, and can borrow the argument's address for this call.
+///
+/// # Safety
+/// The caller transfers a function value and its argument. The argument must
+/// match the first parameter of the closure or remaining partial application.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fai_apply_one(callee: Value, argument: Value) -> Value {
+    if !is_boxed(callee) {
+        fai_panic("application of a non-function value");
+    }
+    let p = as_obj(callee);
+    // SAFETY: the owned callee is live. Check the header before loading the
+    // descriptor, and the closure kind before reading the arity and entry.
+    unsafe {
+        let header = header_word(p);
+        if header & COMPACT_DATA == 0 {
+            let kind = desc_kind(obj_descriptor(p));
+            if matches!(kind, KIND_PAP | KIND_STACK_PAP) {
+                return apply_pap(callee, 1, &argument);
+            }
+            if matches!(kind, KIND_CLOSURE | KIND_STACK_CLOSURE) {
+                let arity = read_u64(p, CLOSURE_ARITY_OFFSET);
+                if arity > 1 {
+                    return make_pap(callee, &argument, 1);
+                }
+                if arity == 0 {
+                    return fai_apply_n(callee, 1, &argument);
+                }
+                let code = read_ptr(p, CLOSURE_CODE_OFFSET);
+                let entry: CodeFn = std::mem::transmute::<*const u8, CodeFn>(code);
+                let result = entry(p.add(CLOSURE_ENV_OFFSET).cast(), &argument);
+                if header != IMMORTAL_RC {
+                    fai_drop(callee);
+                }
+                return result;
+            }
+        }
+        fai_panic("application of a non-function value (bad descriptor)")
+    }
+}
+
 /// Applies `callee` to `argc` arguments, handling exact, partial, and
 /// over-application. Consumes `callee` and every argument.
 ///

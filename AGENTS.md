@@ -793,6 +793,10 @@ A capture-free two-argument `fun a b -> a - b` over Int uses a canonical immorta
 closure. An invariant callback loop can recognize it once and inline subtraction
 without argument spills or an indirect call, retaining full-width wrapping and
 the ordinary uniform closure ABI elsewhere.
+Scheduled dynamic calls with one argument pass its owned word to the runtime
+in a register. The closure still sees the ordinary argument array. Partial
+applications retain the argument and captured environments stay live through
+return, including when the callback suspends.
 A single-use `<= 0` test of that canonical subtraction can compare immediate
 operands directly, avoiding a temporary comparator result and redundant count
 checks. Full-width integers preserve wrapping subtraction; other callbacks keep

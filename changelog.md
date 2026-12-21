@@ -28,6 +28,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Pass one argument directly to the runtime for scheduled calls through a
+  function value. Captured functions keep their environments until return.
 - Reuse the checked runtime kind when comparing or hashing structural keys,
   reducing repeated header reads in generic hash collections.
 - Transfer exclusively owned inline buffers and boxed numbers through channels
