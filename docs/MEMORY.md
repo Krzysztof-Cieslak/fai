@@ -2818,10 +2818,11 @@ Editor integration:
   data/record/tuple field, a closure environment, an `apply_n`/first-class
   argument or result, or a generic (type-variable) position — and **unboxed** when
   read back out (a field read is a borrowing load of the box's bits; an
-  `apply_n`/generic-call result or a forced `Float` global is read and released).
+  `apply_n`/generic-call result is read and released). Direct reads of a
+  scalar `Float` initializer receive its raw bits.
   - **Calling convention.** A definition's *entry* uses an unboxed-float ABI —
     scalar `Float` parameters and a scalar `Float` result travel as raw `f64`
-    bits — derived from its stable type signature (a tracked `float_abi` query, so
+    bits — derived from its stable type signature (the tracked `definition_abi` query, so
     a caller's object depends on a callee's *signature*, not its body; the
     firewall holds). Saturated direct calls between monomorphic float functions
     thus allocate nothing — a tail-recursive float accumulator loops allocation
@@ -2937,6 +2938,13 @@ Editor integration:
     and a `reg-direct-call` code-generation cache token retires old-convention
     objects. The synthetic mutual-recursion combined loop is direct-called by its
     member wrappers, so it carries the flag too.
+  - **Incremental call metadata.** The signature, arity and ABI queries share
+    an interned key that includes the declaring file, name and observing scope.
+    Native calls use the declaration's own scope. Retaining the preceding
+    revision's keys lets a changed caller first read a new initializer without
+    displacing signatures still needed to validate other objects. Older unused
+    keys can be collected. Initializers have no arguments to borrow, so object
+    emission and cache lookup skip borrow analysis for those references.
   - **`Float` in registers.** A scalar `Float` argument/result of a register entry
     is an **`f64` register** (not raw bits in an `i64` slot), matching the native FP
     ABI; the first-class wrapper unboxes a boxed float argument to `f64` and boxes an
@@ -4706,9 +4714,9 @@ Editor integration:
     Float use descriptor-aware comparison rather than uniform-slot inlining.
   - **ABI is signature-derived (the firewall).** A new `Repr::Spread(components)`
     extends the per-slot ABI representation (the groundwork #114 laid). A shared
-    `abi` query in `fai-core` derives each definition's calling convention from its
+    `definition_abi` query in `fai-core` derives each definition's calling convention from its
     *signature* (the SROA pass, reference counting, and code generation all consult
-    it; the driver's `float_abi` delegates to it), so a caller's compiled object
+    it directly), so a caller's compiled object
     depends on a callee's signature, not its body. Spread is **register-ABI only**:
     a uniform entry (row-polymorphic / nullary, reached via `apply_n`) keeps the
     boxed cell, bridged by the first-class wrapper, which explodes boxed arguments

@@ -264,8 +264,14 @@ mod symbol_tests {
 /// A definition's runtime arity: its source parameters plus the leading offset
 /// evidence its (row-polymorphic) type requires. Read from the binding and the
 /// signature, both body-edit-stable, so the codegen firewall stays intact.
-#[salsa::tracked]
 pub fn def_arity(db: &dyn Db, file: SourceFile, name: Symbol) -> usize {
+    definition_arity(db, fai_types::SignatureKey::local(db, file, name))
+}
+
+#[salsa::tracked]
+fn definition_arity<'db>(db: &'db dyn Db, key: fai_types::SignatureKey<'db>) -> usize {
+    let file = key.file(db);
+    let name = key.name(db);
     let source_params = fai_core::abi::source_param_count(db, file, name);
     let def = DefId::new(file.source(db), name);
     let evidence = fai_core::representation::definition_scheme(db, def)
@@ -277,23 +283,11 @@ pub(crate) fn arity_of(db: &dyn Db, def: DefId) -> usize {
     db.source_file(def.file).map_or(0, |f| def_arity(db, f, def.name))
 }
 
-/// A definition's native calling-convention shape: which runtime parameters carry
-/// an unboxed `Float` (raw `f64` bits) and whether the result is an unboxed
-/// `Float`. Derived from the *signature* (peeling the syntactic source-parameter
-/// count off the type; leading offset-evidence parameters are integers, never
-/// floats) so it is body-edit-stable, preserving the codegen firewall: a caller's
-/// object depends on a callee's signature, not its body. Tracked (like
-/// [`def_arity`]) so its memoization boundary keeps a dependent's recompute
-/// independent of unrelated edits.
-#[salsa::tracked]
-pub fn float_abi(db: &dyn Db, file: SourceFile, name: Symbol) -> Arc<FnAbi> {
-    // The native calling-convention shape is computed once, in `fai-core`, so the
-    // SROA pass (`fai-rc`) and code generation agree on every definition's ABI.
-    fai_core::abi::abi(db, file, name)
-}
-
+/// Share the signature query with lowering. A second tracked wrapper would
+/// intern its own keys during emission, displacing unrelated cached signatures
+/// when an edit introduces a new reference.
 pub(crate) fn abi_of(db: &dyn Db, def: DefId) -> FnAbi {
-    db.source_file(def.file).map_or_else(FnAbi::default, |f| (*float_abi(db, f, def.name)).clone())
+    (*fai_core::abi_of(db, def)).clone()
 }
 
 /// A definition's per-parameter borrow flags — the same [`borrow_signature`] the
@@ -400,7 +394,13 @@ impl<'db> CallMetadata<'db> {
     }
 
     pub(crate) fn borrows(&self, def: DefId) -> Vec<bool> {
-        if self.loops.contains_key(&def) { Vec::new() } else { borrows_of(self.db, def) }
+        // An initializer has no arguments to borrow. Asking for its borrow
+        // signature would unnecessarily lower its body at the first read.
+        if self.loops.contains_key(&def) || arity_of(self.db, def) == 0 {
+            Vec::new()
+        } else {
+            borrows_of(self.db, def)
+        }
     }
 }
 

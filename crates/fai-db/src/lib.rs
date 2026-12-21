@@ -155,11 +155,11 @@ struct SourceRegistry {
     slots: Vec<Option<SourceFile>>,
 }
 
-/// A per-id projection lets an unrelated membership change cut off before
-/// queries that only look up an already-known source.
+/// Use the historical input itself as a stable query key. Looking up a new
+/// source then needs no interned slot that could evict another file's lookup.
 #[salsa::tracked]
-fn registered_source(db: &dyn Db, registry: SourceRegistry, id: SourceId) -> Option<SourceFile> {
-    registry.slots(db).get(id.index()).copied().flatten()
+fn registered_source(db: &dyn Db, file: SourceFile) -> Option<SourceFile> {
+    SourceRegistry::get(db).slots(db).get(file.source(db).index()).copied().flatten()
 }
 
 /// The synthetic path namespace of the embedded standard library.
@@ -239,7 +239,13 @@ impl salsa::Database for FaiDatabase {}
 #[salsa::db]
 impl Db for FaiDatabase {
     fn source_file(&self, id: SourceId) -> Option<SourceFile> {
-        registered_source(self, SourceRegistry::get(self), id)
+        if let Some(&file) = self.files.get(id.index()) {
+            registered_source(self, file)
+        } else {
+            // Even a miss must depend on membership: a later addition can
+            // allocate this id for the first time.
+            SourceRegistry::get(self).slots(self).get(id.index()).copied().flatten()
+        }
     }
 
     fn all_source_files(&self) -> Vec<SourceFile> {
@@ -685,6 +691,26 @@ mod tests {
         db.add_source("B.fai".into(), "b".into());
         assert!(source_exists(&db));
         assert!(!db.take_events().iter().any(|e| e.contains("source_exists")));
+    }
+
+    #[salsa::tracked]
+    fn source_is_active(db: &dyn Db, file: SourceFile) -> bool {
+        db.source_file(file.source(db)) == Some(file)
+    }
+
+    #[test]
+    fn a_first_lookup_after_an_edit_keeps_other_file_lookups_warm() {
+        let mut db = FaiDatabase::new();
+        for i in 0..256 {
+            db.add_source(format!("F{i}.fai").into(), String::new());
+        }
+        let files = db.all_source_files();
+        assert!(files[1..].iter().all(|&file| source_is_active(&db, file)));
+        files[0].set_text(&mut db).to("module F0\n".into());
+        assert!(source_is_active(&db, files[0]));
+        db.enable_event_log();
+        assert!(files[1..].iter().all(|&file| source_is_active(&db, file)));
+        assert!(db.take_events().is_empty());
     }
 
     #[test]
