@@ -24,7 +24,7 @@ fn receive(channel: Value) -> Value {
 }
 
 #[test]
-fn channel_moves_a_unique_compact_root_but_shares_every_descendant() {
+fn channel_moves_a_unique_compact_root_but_shares_nested_graphs() {
     let _guard = lock();
     let before = (live_count(), live_bytes());
     let channel = fai_mark_shared(scheduler::fai_channel(make_int(1)));
@@ -54,6 +54,144 @@ fn channel_moves_a_unique_compact_root_but_shares_every_descendant() {
         }
         fai_drop(retained);
     });
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn a_byte_buffer_moves_between_threads_and_keeps_its_local_count() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let channel = fai_mark_shared(scheduler::fai_channel(make_int(1)));
+    let receiver = fai_dup(channel);
+    let input = make_bytes(&[0, 255]);
+    let task = std::thread::spawn(move || {
+        let buffer = receive(receiver);
+        assert_eq!(state(buffer), 1);
+        let output = fai_bytes_concat(buffer, make_bytes(&[1]));
+        assert_eq!(output, buffer);
+        // SAFETY: the receiver owns the initialized Bytes until the drop below.
+        assert_eq!(unsafe { bytes_bytes(output) }, [0, 255, 1]);
+        fai_drop(output);
+    });
+    scheduler::fai_send(channel, input);
+    task.join().unwrap();
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn compact_message_fields_move_independently_of_retained_siblings() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let channel = scheduler::fai_channel(make_int(1));
+    let bytes = make_bytes(&[1, 2]);
+    let retained = make_str("kept");
+    let text = make_str("moved");
+    let integer = fai_box_int(i64::MAX);
+    let float = fai_box_float((-0.0_f64).to_bits() as i64);
+    let root = message(&[bytes, fai_dup(retained), text, integer, float]);
+    scheduler::fai_send(fai_dup(channel), root);
+    let received = receive(channel);
+    assert_eq!(state(received), 1);
+    assert_eq!(state(retained), MT_FLAG | 2);
+    assert_eq!([state(bytes), state(text), state(integer), state(float)], [1; 4]);
+    fai_drop(received);
+    assert_eq!(read_string(retained), b"kept");
+    fai_drop(retained);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn a_string_view_still_publishes_its_retained_base() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let channel = scheduler::fai_channel(make_int(1));
+    let base = make_str(&"a".repeat(128));
+    let view = fai_string_take(make_int(64), fai_dup(base));
+    assert_eq!(state(base), 2);
+    scheduler::fai_send(fai_dup(channel), message(&[view]));
+    let received = receive(channel);
+    assert_eq!(state(view), MT_FLAG | 1);
+    assert_eq!(state(base), MT_FLAG | 2);
+    fai_drop(base);
+    assert_eq!(read_string(view), [b'a'; 64]);
+    fai_drop(received);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn resending_a_buffer_with_a_new_alias_publishes_both_owners() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let channel = scheduler::fai_channel(make_int(1));
+    scheduler::fai_send(fai_dup(channel), make_bytes(&[42]));
+    let held = receive(fai_dup(channel));
+    assert_eq!(state(held), 1);
+    scheduler::fai_send(fai_dup(channel), fai_dup(held));
+    let again = receive(fai_dup(channel));
+    assert_eq!(state(again), MT_FLAG | 2);
+    fai_drop(held);
+    scheduler::fai_send(fai_dup(channel), message(&[again]));
+    let last = receive(channel);
+    assert_eq!(state(again), MT_FLAG | 1);
+    fai_drop(last);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn a_retained_parent_publishes_a_singly_owned_buffer_too() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let channel = scheduler::fai_channel(make_int(1));
+    let bytes = make_bytes(&[255]);
+    let root = message(&[bytes]);
+    scheduler::fai_send(fai_dup(channel), fai_dup(root));
+    let received = receive(channel);
+    assert_eq!(state(root), MT_FLAG | 2);
+    assert_eq!(state(bytes), MT_FLAG | 1);
+    fai_drop(received);
+    fai_drop(root);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn a_receiver_cannot_append_into_the_senders_retained_buffer() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let channel = fai_mark_shared(scheduler::fai_channel(make_int(1)));
+    let receiver = fai_dup(channel);
+    let bytes = make_bytes(&[17, 19]);
+    let task = std::thread::spawn(move || {
+        let packet = receive(receiver);
+        let field = fai_data_field(packet, 0);
+        fai_drop(packet);
+        assert_eq!(state(field), MT_FLAG | 2);
+        let updated = fai_bytes_concat(field, make_bytes(&[23]));
+        assert_ne!(field, updated);
+        // SAFETY: the resulting Bytes remains owned until released below.
+        assert_eq!(unsafe { bytes_bytes(updated) }, [17, 19, 23]);
+        fai_drop(updated);
+    });
+    scheduler::fai_send(channel, message(&[fai_dup(bytes)]));
+    // SAFETY: the sender retains a separate owner for the entire exchange.
+    assert_eq!(unsafe { bytes_bytes(bytes) }, [17, 19]);
+    task.join().unwrap();
+    assert_eq!(state(bytes), MT_FLAG | 1);
+    fai_drop(bytes);
+    assert_eq!((live_count(), live_bytes()), before);
+}
+
+#[test]
+fn a_moved_buffer_becomes_shared_when_the_receiver_publishes_its_message() {
+    let _guard = lock();
+    let before = (live_count(), live_bytes());
+    let channel = scheduler::fai_channel(make_int(1));
+    let bytes = make_bytes(&[0, 128, 255]);
+    scheduler::fai_send(fai_dup(channel), message(&[bytes]));
+    let received = receive(channel);
+    assert_eq!(state(bytes), 1);
+    fai_mark_shared(received);
+    assert_eq!(state(bytes), MT_FLAG | 1);
+    fai_drop(received);
     assert_eq!((live_count(), live_bytes()), before);
 }
 
