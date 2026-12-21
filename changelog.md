@@ -229,6 +229,8 @@
   use `Http.bodyBytes` or `Http.bodyText` when a combined payload is required.
 
 ### Fixed
+- Prevent a single scheduler worker from blocking in its first I/O poll
+  with runnable work already queued during reactor startup.
 - Fix crashes when a closure captures a local function such as `let add x = x + 1`.
   The captured function now retains its type and ownership in JIT and native code.
 - Do not forward reuse tokens to mutual-tail-recursion members whose standalone

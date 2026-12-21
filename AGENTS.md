@@ -2294,6 +2294,10 @@ change the process-wide signal disposition.
 When the scheduler has one worker at reactor initialization, that worker polls
 network readiness and timers while idle. Off-thread scheduling wakes the poll;
 multi-worker execution retains the dedicated reactor thread.
+The sole worker rechecks runnable work after observing the poll driver, under
+the same idle lock that orders external submissions before their wake check.
+The lock is released before polling. A task queued before reactor startup
+cannot be stranded by the transition from a condition variable to I/O polling.
 The single worker also polls nonblocking after bounded task batches, so a queue
 that stays runnable cannot starve ready sockets or expired timers.
 When a task writes to TCP and starts a read on that connection in one turn,

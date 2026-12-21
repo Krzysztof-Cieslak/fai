@@ -371,11 +371,25 @@ fn scheduler() -> &'static Scheduler {
 fn schedule(task: Arc<Task>) {
     let sched = scheduler();
     sched.injector.push(task);
+    // Publish the queue change through the idle gate before checking for
+    // a reactor. If a worker already decided to poll under this gate, its
+    // waker is now visible to the submitting thread.
+    {
+        let _guard = sched.idle.lock().expect("idle lock");
+        sched.signal.notify_one();
+    }
     if !IS_WORKER.with(Cell::get) {
         crate::reactor::wake_worker_poll();
     }
+}
+
+/// Recheck the queue after finding the sole worker's poll driver. An earlier
+/// submission can predate the waker, so it may have signalled only the condvar.
+/// A later external submission crosses this same gate and wakes the poll.
+pub(crate) fn work_pending_before_poll() -> bool {
+    let sched = scheduler();
     let _guard = sched.idle.lock().expect("idle lock");
-    sched.signal.notify_one();
+    !sched.injector.is_empty() || sched.shutdown.load(Ordering::Acquire)
 }
 
 thread_local! {
