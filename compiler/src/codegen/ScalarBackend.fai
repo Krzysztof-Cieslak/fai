@@ -1,0 +1,244 @@
+module ScalarBackend
+
+internal type Input =
+  | Front ScalarQueries.Input
+  | Folding
+  | Borrowing
+  | Loops
+
+internal type Setting =
+  | Source ScalarQueries.Setting
+  | Enabled Bool
+
+internal type Key =
+  | Frontend ScalarQueries.Key
+  | Names String
+  | Optimized Scalar.Name
+  | Calls Scalar.Name
+  | Graph
+  | Component Scalar.Name
+  | Analyze (List Scalar.Name)
+  | Borrow Scalar.Name
+  | Entry Scalar.Name
+  | Owned Scalar.Name
+  | Object Scalar.Name
+  | Launcher Scalar.Name
+  | Reachable Scalar.Name
+
+internal type Groups = Dict Scalar.Name (List Scalar.Name)
+
+internal type Value =
+  | Semantic ScalarQueries.Value
+  | Definitions (List Scalar.Name)
+  | Body Scalar.Typed
+  | Components Groups
+  | Loans ScalarBorrow.Signatures
+  | Borrowed (List Bool)
+  | Abi ScalarAbi.Entry
+  | Function ScalarAbi.Function
+  | Native Machine.Batch
+  | Failed String
+
+internal type Database = Query.Database Input Key Setting Value
+
+type Step = Query.Step Input Key Setting Value
+
+let read setting =
+  match setting with
+  | Source value -> Some value
+  | _ -> None
+
+let unwrap value =
+  match value with
+  | Semantic answer -> answer
+  | _ -> ScalarQueries.Absent
+
+let embedding = { input = Front, key = Frontend, read = read, unwrap = unwrap, wrap = Semantic }
+
+let enabled setting =
+  match setting with
+  | Some (Enabled false) -> false
+  | _ -> true
+
+let fail message = Query.Done (Failed message)
+
+let names result =
+  match unwrap result with
+  | ScalarQueries.Collected file -> Query.Done (Definitions (Dict.keys file.declarations))
+  | _ -> Query.Done (Definitions [])
+
+let optimized result =
+  match unwrap result with
+  | ScalarQueries.Checked typed ->
+    Query.Input Folding (fun mode ->
+      Query.Done (Body (ScalarOptimize.optimize (enabled mode) typed)))
+  | _ -> fail "missing typed definition"
+
+let calls result =
+  match result with
+  | Body typed -> Query.Done (Definitions typed.body.calls)
+  | _ -> fail "missing optimized definition"
+
+// Demand edges separately from bodies. A changed constant cannot force
+// a new decomposition of the workspace's recursive call graph.
+edges : List Scalar.Name -> Groups -> Step
+let edges pending graph =
+  match pending with
+  | [] -> Query.Done (Components (Components.groups graph))
+  | id :: rest -> Query.Demand (Calls id) (edge id rest graph)
+
+let edge id rest graph result =
+  match result with
+  | Definitions targets -> edges rest (Dict.insert id targets graph)
+  | _ -> fail ("missing call edges for " ++ Scalar.text id)
+
+files : List String -> List Scalar.Name -> Step
+let files paths ids =
+  match paths with
+  | [] -> edges ids Dict.empty
+  | first :: rest ->
+    Query.Demand (Names first) (fun result ->
+      match result with
+      | Definitions keys -> files rest (List.append keys ids)
+      | _ -> fail "missing file definitions")
+
+let graph input =
+  match input with
+  | Some (Source (ScalarQueries.Paths paths)) -> files paths []
+  | _ -> fail "missing workspace membership"
+
+let component id result =
+  match result with
+  | Components groups -> Query.Done (Definitions (Dict.getOr [id] id groups))
+  | _ -> Query.Done result
+
+let selected id result =
+  match result with
+  | Loans summary ->
+    match Dict.get id summary with
+    | Some loans -> Query.Done (Borrowed loans)
+    | None -> fail "missing borrow summary"
+  | _ -> Query.Done result
+
+let borrow id result =
+  match result with
+  | Definitions members -> Query.Demand (Analyze members) (selected id)
+  | _ -> Query.Done result
+
+external : List ScalarBorrow.Summary -> List Scalar.Name -> ScalarBorrow.Signatures -> Step
+let external local targets known =
+  match targets with
+  | [] -> Query.Done (Loans (ScalarBorrow.solve local known))
+  | id :: rest ->
+    Query.Demand (Borrow id) (fun value ->
+      match value with
+      | Borrowed mask -> external local rest (Dict.insert id mask known)
+      | _ -> Query.Done value)
+
+analyze : Set Scalar.Name -> List Scalar.Name -> List ScalarBorrow.Summary -> Set Scalar.Name -> Step
+let analyze members pending local targets =
+  match pending with
+  | [] -> external local (Set.toList (Set.difference targets members)) Dict.empty
+  | id :: rest -> Query.Demand (Optimized id) (summarize members rest local targets)
+
+let summarize members rest local targets result =
+  match result with
+  | Body typed ->
+    let summary = ScalarBorrow.summarize typed
+    analyze members rest (summary :: local) (Set.union targets (ScalarBorrow.targets summary))
+  | _ -> Query.Done result
+
+let applyLoans id sig result =
+  match result with
+  | Borrowed mask -> Query.Done (Abi (ScalarAbi.entry id sig mask))
+  | _ -> Query.Done result
+
+entry : Scalar.Name -> Value -> Step
+let entry id result =
+  match unwrap result with
+  | ScalarQueries.Interface (ScalarInfer.Found known) ->
+    let sig = known.signature
+    Query.Input Borrowing (fun mode ->
+      if enabled mode then
+        Query.Demand (Borrow id) (applyLoans id sig)
+      else
+        applyLoans id sig (Borrowed (List.map (fun _ -> false) sig.inputs)))
+  | _ -> fail ("no signature for " ++ Scalar.text id)
+
+entries : Scalar.Typed -> List Scalar.Name -> Dict Scalar.Name ScalarAbi.Entry -> Step
+let entries typed pending known =
+  match pending with
+  | [] ->
+    match ScalarAbi.verify typed known with
+    | Ok function -> Query.Done (Function function)
+    | Err message -> fail message
+  | id :: rest ->
+    Query.Demand (Entry id) (fun result ->
+      match result with
+      | Abi abi -> entries typed rest (Dict.insert id abi known)
+      | _ -> Query.Done result)
+
+let owned result =
+  match result with
+  | Body typed -> entries typed (typed.body.id :: typed.body.calls) Dict.empty
+  | _ -> Query.Done result
+
+let native result =
+  match result with
+  | Ok batch -> Query.Done (Native batch)
+  | Err message -> fail message
+
+let emit result =
+  match result with
+  | Function function ->
+    Query.Input Loops (fun mode -> native (ScalarEmit.emit (enabled mode) function))
+  | _ -> Query.Done result
+
+let launcher result =
+  match result with
+  | Abi abi -> native (ScalarEmit.launcher abi)
+  | _ -> Query.Done result
+
+reachable : List Scalar.Name -> Set Scalar.Name -> Step
+let reachable pending visited =
+  match pending with
+  | [] -> Query.Done (Definitions (Set.toList visited))
+  | id :: rest ->
+    if Set.member id visited then
+      reachable rest visited
+    else
+      Query.Demand (Calls id) (fun result ->
+        match result with
+        | Definitions ids -> reachable (List.append ids rest) (Set.insert id visited)
+        | _ -> Query.Done result)
+
+evaluate : Key -> Step
+let evaluate key =
+  match key with
+  | Frontend request -> QueryLift.lift embedding (ScalarQueries.evaluate request)
+  | Names path -> Query.Demand (Frontend (ScalarQueries.File path)) names
+  | Optimized id -> Query.Demand (Frontend (ScalarQueries.Typed id)) optimized
+  | Calls id -> Query.Demand (Optimized id) calls
+  | Graph -> Query.Input (Front ScalarQueries.Members) graph
+  | Component id -> Query.Demand Graph (component id)
+  | Analyze members -> analyze (Set.fromList members) members [] Set.empty
+  | Borrow id -> Query.Demand (Component id) (borrow id)
+  | Entry id -> Query.Demand (Frontend (ScalarQueries.Signature id.scope id)) (entry id)
+  | Owned id -> Query.Demand (Optimized id) owned
+  | Object id -> Query.Demand (Owned id) emit
+  | Launcher id -> Query.Demand (Entry id) launcher
+  | Reachable id -> reachable [id] Set.empty
+
+internal empty : Int -> Database
+let empty capacity = Query.create capacity evaluate (fun a b -> a = b)
+
+internal members : List String -> Database -> Database
+let members paths db =
+  Query.set (Front ScalarQueries.Members) (Source (ScalarQueries.Paths (List.sort paths))) db
+
+internal put : String -> Bytes -> Database -> Database
+let put path bytes db =
+  Query.set (Front (ScalarQueries.Source path)) (Source (ScalarQueries.Content bytes)) db
+
+internal remove : String -> Database -> Database
+let remove path db = Query.remove (Front (ScalarQueries.Source path)) db
