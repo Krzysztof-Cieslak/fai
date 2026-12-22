@@ -1804,6 +1804,11 @@ extracted when linking, making compiler bundles independent of Cargo build paths
   changes, commit them, open the pull request, monitor CI, and merge once all four
   required checks pass on the exact current head. No separate user prompt is
   needed to open or merge the PR. Resolve failures and preserve branch protection.
+- **Exception for the Fai-written compiler:** keep [stack #995](https://github.com/Krzysztof-Cieslak/fai/stack/995)
+  open as a separate line of development. Retain the existing merged base. Publish
+  subsequent PRs to that stack and monitor CI, but do not merge or enable auto-merge.
+  Landing requires the complete qualification evidence in `docs/BOOTSTRAPPING.md`
+  and explicit approval from the repository owner.
 
 ### Dependent changes: native GitHub PR stacks
 

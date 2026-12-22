@@ -25,6 +25,13 @@ commits within each branch. Document the evidence and remaining limitations as
 the work lands. Keep experimental tools separate from the public `fai` commands,
 published packages and release channel.
 
+**Merge policy:** keep [stack #995](https://github.com/Krzysztof-Cieslak/fai/stack/995)
+open throughout development. The first four PRs already form the base at
+`3a5e16df`. Leave that base in place. Keep the remaining branches separate
+from `main`, including after their individual CI runs pass. Do not merge any
+further part of this stack or enable auto-merge. Review the complete compiler
+and qualification evidence together before requesting explicit approval to land.
+
 ### Architecture
 
 - `compiler/` is a private Fai package. Use the standard library initially.
