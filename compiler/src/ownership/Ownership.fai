@@ -1,0 +1,143 @@
+module Ownership
+
+// Live values pass implicitly along a control edge. A jump also transfers
+// its explicit arguments to the destination's fresh parameter slots.
+type Liveness = Dict Int (Set Int)
+
+type Life = { live : Set Int, steps : List Owned.Step }
+
+type Count = { reads : Bool, transfers : Int }
+
+let usage counts pair =
+  match pair with
+  | (id, mode) ->
+    let count = Dict.getOr { reads = false, transfers = 0 } id counts
+    let next =
+      match mode with
+      | CallFacts.Read -> { count with reads = true }
+      | CallFacts.Consume -> { count with transfers = count.transfers + 1 }
+    Dict.insert id next counts
+
+let copies id count rest = if count <= 0 then rest else copies id (count - 1) (Owned.Dup id :: rest)
+
+type Actions = { after : List Owned.Step, before : List Owned.Step, live : Set Int }
+
+// Reads keep their owner through the entire operation. Even if the same
+// argument is consumed elsewhere in that call, a loan cannot expire early.
+charges : Owned.Context -> Set Int -> Int -> Count -> Actions -> Actions
+let charges ctx later id count acc =
+  let live = Set.insert id acc.live
+  if not (Owned.tracked ctx id) then
+    { acc with live = live }
+  else
+    let last = Owned.owned ctx id && not (Set.member id later)
+    let transfer = last && not count.reads
+    let number = count.transfers - (if transfer then 1 else 0)
+    let after = if last && count.reads then Owned.Drop id :: acc.after else acc.after
+    { after = after, before = copies id number acc.before, live = live }
+
+actions : Owned.Context -> Set Int -> CallFacts.Uses -> Actions
+let actions ctx later uses =
+  let initial = { after = [], before = [], live = later }
+  Dict.foldl (charges ctx later) initial (List.foldl usage Dict.empty uses)
+
+binding : Owned.Context -> Option Int -> Anf.Binding -> Life -> Life
+let binding ctx incoming instruction future =
+  let id = instruction.id
+  let released =
+    if Owned.owned ctx id && not (Set.member id future.live) then
+      Owned.Drop id :: future.steps
+    else
+      future.steps
+  let after = Set.remove id future.live
+  let uses = CallFacts.inputs ctx.calls instruction.op
+  let cost = actions ctx after uses
+  let token = if incoming = Some id then Some Owned.Incoming else None
+  let run = Owned.Eval instruction token :: List.append cost.after released
+  { live = cost.live, steps = List.append cost.before run }
+
+let carried live label = Dict.getOr Set.empty label live
+
+let discard ctx original keep =
+  List.filter (Owned.owned ctx) (Set.toList (Set.difference original keep))
+
+exit : Owned.Context -> Liveness -> Anf.Exit -> Life * List Int * List Int
+let exit ctx known ending =
+  match ending with
+  | Anf.Branch flag yes no ->
+    let a = carried known yes
+    let b = carried known no
+    let live = Set.insert flag (Set.union a b)
+    ({ live = live, steps = [] }, discard ctx live a, discard ctx live b)
+  | _ ->
+    let later =
+      match ending with
+      | Anf.Jump target _ -> carried known target
+      | _ -> Set.empty
+    let cost = actions ctx later (CallFacts.outgoing ctx.signature.borrowed ending)
+    ({ live = cost.live, steps = List.append cost.before cost.after }, [], [])
+
+type Backwards = { blocks : List Owned.Block, inherited : Liveness }
+
+block : Bool -> Owned.Context -> Anf.Block -> Backwards -> Backwards
+let block reuse ctx source acc =
+  let (ending, yes, no) = exit ctx acc.inherited source.exit
+  let token =
+    match (ctx.signature.reuse, source.exit) with
+    | (Some _, Anf.Return result) -> Some result
+    | _ -> None
+  let start = List.foldr (binding ctx token) ending source.bindings
+  let params = Set.fromList source.label.params
+  let inherited = Set.difference start.live params
+  let unused = List.map Owned.Drop (discard ctx params start.live)
+  let all = List.append unused start.steps
+  let steps = if reuse then Reset.insert ctx.calls all else all
+  let owned = {
+    exit = source.exit,
+    inherited = inherited,
+    label = source.label,
+    no = no,
+    steps = steps,
+    yes = yes
+  }
+  { blocks = owned :: acc.blocks, inherited = Dict.insert source.label.id inherited acc.inherited }
+
+let loan acc pair =
+  match pair with
+  | (id, true) -> Set.insert id acc
+  | _ -> acc
+
+function : FunctionalOptimize.Options -> CallFacts.Table -> Dict Int Anf.Function -> CallFacts.Signature -> Anf.Function -> Owned.Function
+let function options calls lambdas signature fn =
+  let pairs = List.zip fn.arguments signature.borrowed
+  let loans = List.foldl loan (Set.fromList fn.captures) pairs
+  let ctx = { calls = calls, fn = fn, loans = loans, signature = signature }
+  let empty = { blocks = [], inherited = Dict.empty }
+  let result = List.foldr (block options.reuse ctx) empty fn.blocks
+  {
+    blocks = result.blocks,
+    closures = ClosureUse.classify options.stack lambdas fn,
+    loans = loans,
+    original = fn,
+    signature = signature
+  }
+
+lifted : FunctionalOptimize.Options -> CallFacts.Table -> Dict Int Anf.Function -> Int -> Anf.Function -> Owned.Function
+let lifted options calls lambdas _ fn =
+  let sig = { borrowed = List.map (fun _ -> false) fn.arguments, reuse = None, shape = fn.shape }
+  function options calls lambdas sig fn
+
+internal insert : FunctionalOptimize.Options -> CallFacts.Table -> Anf.Definition -> Result Owned.Definition String
+let insert options calls definition =
+  match Dict.get definition.id calls with
+  | None -> Err "missing ownership signature"
+  | Some signature ->
+    let entry = function options calls definition.lambdas signature definition.entry
+    let lambdas = Dict.map (lifted options calls definition.lambdas) definition.lambdas
+    Ok {
+      calls = calls,
+      entry = entry,
+      id = definition.id,
+      lambdas = lambdas,
+      targets = definition.targets
+    }

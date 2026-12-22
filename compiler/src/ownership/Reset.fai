@@ -1,0 +1,57 @@
+module Reset
+
+// A successful field projection proves the parent is a data cell of
+// this arity. Only the final release of such a parent can supply storage.
+let inspect sizes step =
+  match step with
+  | Owned.Eval binding _ ->
+    match binding.op with
+    | Anf.Field parent _ width -> Dict.insert parent width sizes
+    | _ -> sizes
+  | _ -> sizes
+
+type Demand = { needs : Dict Int (List Int), reset : Set Int, targets : Dict Int Int }
+
+let claim width owner state =
+  match Dict.get width state.needs with
+  | Some (id :: rest) -> {
+    needs = Dict.insert width rest state.needs,
+    reset = Set.insert owner state.reset,
+    targets = Dict.insert id owner state.targets
+  }
+  | _ -> state
+
+let require calls sizes state step =
+  match step with
+  | Owned.Drop id ->
+    match Dict.get id sizes with
+    | None -> state
+    | Some width -> claim width id state
+  | Owned.Eval binding None ->
+    match Owned.tokenSize calls binding.op with
+    | Some width ->
+      let targets = binding.id :: Dict.getOr [] width state.needs
+      { state with needs = Dict.insert width targets state.needs }
+    | None -> state
+  | _ -> state
+
+let assign assignments step =
+  match step with
+  | Owned.Drop id -> if Set.member id assignments.reset then Owned.Reset id else step
+  | Owned.Eval binding None ->
+    match Dict.get binding.id assignments.targets with
+    | Some owner -> Owned.Eval binding (Some (Owned.Recycled owner))
+    | None -> step
+  | _ -> step
+
+/// Pair each token with one later allocation in the same block. A call
+/// known to accept a token competes for storage like a local construction.
+internal insert : CallFacts.Table -> List Owned.Step -> List Owned.Step
+let insert calls steps =
+  let sizes = List.foldl inspect Dict.empty steps
+  if Dict.isEmpty sizes then
+    steps
+  else
+    let empty = { needs = Dict.empty, reset = Set.empty, targets = Dict.empty }
+    let result = List.foldl (require calls sizes) empty (List.reverse steps)
+    List.map (assign result) steps

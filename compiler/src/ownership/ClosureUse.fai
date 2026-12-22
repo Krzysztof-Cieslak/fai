@@ -1,0 +1,48 @@
+module ClosureUse
+
+internal type Placement =
+  | Static
+  | Stack
+  | Heap
+
+let update escaping binding =
+  match binding.op with
+  | Anf.Apply _ args -> List.foldl (fun s id -> Set.insert id s) escaping args
+  | op -> List.foldl (fun s id -> Set.insert id s) escaping (Anf.inputs op)
+
+let partial arity escaping binding =
+  match binding.op with
+  | Anf.Apply head args ->
+    if Dict.getOr 0 head arity > List.length args then Set.insert head escaping else escaping
+  | _ -> escaping
+
+arity : Dict Int Anf.Function -> Dict Int Int -> Anf.Binding -> Dict Int Int
+let arity lambdas table binding =
+  match binding.op with
+  | Anf.Closure id _ ->
+    match Dict.get id lambdas with
+    | Some fn -> Dict.insert binding.id (List.length fn.arguments) table
+    | None -> table
+  | _ -> table
+
+let escape arities escaping block =
+  let used = List.foldl update escaping block.bindings
+  let retained = List.foldl (partial arities) used block.bindings
+  List.foldl (fun s id -> Set.insert id s) retained (Anf.operands block.exit)
+
+let place stack escaping table binding =
+  match binding.op with
+  | Anf.Closure _ [] -> Dict.insert binding.id Static table
+  | Anf.Closure _ _ ->
+    let kind = if stack && not (Set.member binding.id escaping) then Stack else Heap
+    Dict.insert binding.id kind table
+  | _ -> table
+
+// A captured closure may live in its defining frame only when every
+// occurrence is as a saturated callee. A partial call can retain it.
+internal classify : Bool -> Dict Int Anf.Function -> Anf.Function -> Dict Int Placement
+let classify stack lambdas fn =
+  let bindings = List.concatMap (fun block -> block.bindings) fn.blocks
+  let arities = List.foldl (arity lambdas) Dict.empty bindings
+  let escaped = List.foldl (escape arities) Set.empty fn.blocks
+  List.foldl (place stack escaped) Dict.empty bindings

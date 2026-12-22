@@ -1,0 +1,59 @@
+module Owned
+
+internal type Token =
+  | Incoming
+  | Recycled Int
+
+internal type Step =
+  | Dup Int
+  | Drop Int
+  | Reset Int
+  | Eval Anf.Binding (Option Token)
+
+internal type Block = {
+  exit : Anf.Exit,
+  inherited : Set Int,
+  label : Anf.Label,
+  no : List Int,
+  steps : List Step,
+  yes : List Int
+}
+
+internal type Function = {
+  blocks : List Block,
+  closures : Dict Int ClosureUse.Placement,
+  loans : Set Int,
+  original : Anf.Function,
+  signature : CallFacts.Signature
+}
+
+internal type Definition = {
+  calls : CallFacts.Table,
+  entry : Function,
+  id : Global.Name,
+  lambdas : Dict Int Function,
+  targets : FunctionInfo.Environment
+}
+
+internal type Context = {
+  calls : CallFacts.Table,
+  fn : Anf.Function,
+  loans : Set Int,
+  signature : CallFacts.Signature
+}
+
+internal tracked : Context -> Int -> Bool
+let tracked ctx id = Dict.get id ctx.fn.repr = Some Anf.Word
+
+internal owned : Context -> Int -> Bool
+let owned ctx id = tracked ctx id && not (Set.member id ctx.loans)
+
+internal tokenSize : CallFacts.Table -> Anf.Operator -> Option Int
+let tokenSize calls op =
+  match op with
+  | Anf.Make _ fields -> Some (List.length fields)
+  | Anf.Direct id _ ->
+    match Dict.get id calls with
+    | Some signature -> signature.reuse
+    | None -> None
+  | _ -> None

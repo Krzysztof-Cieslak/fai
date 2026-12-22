@@ -8,6 +8,7 @@ let checked db id =
   | Ok (FunctionalQueries.Checked result) -> (next, Some result)
   | _ -> (next, None)
 
+internal build : String -> FunctionalOptimize.Options -> Result Anf.Definition String
 let build text settings =
   let source = ScalarQueries.Content (Bytes.fromString ("module M\n" ++ text))
   let base = Query.set ScalarQueries.Members (ScalarQueries.Paths ["M"]) (FunctionalQueries.empty 0)
