@@ -213,10 +213,11 @@ Console entry for those comparisons.
 ## Compiler services
 
 `program` uses the full default runtime and a verified selection of standard
-sources. It accepts a local group of files with one top-level module per file.
+sources. A file has one top-level module and can contain nested modules.
 `compiler/src/Main.fai` is the compiler's own entry; the other `src` files
-are its library. Package resolution, nested modules, editor requests and
-distribution remain outside this private protocol.
+are its library. The file-list commands below take local source groups.
+The [workspace service](#workspace-service) also accepts package graphs and
+editor buffers from the private distribution's native host.
 
 ```text
 fai-boot program check SDK FILE...
@@ -228,6 +229,7 @@ fai-boot program build MODE ADAPTER IDENTITY CACHE WORK CC SDK [FLAGS...] -- ENT
 fai-boot program run MODE ADAPTER WORK SDK [--library PATH]... ENTRY [FILE...] [-- ARG...]
 fai-boot program test MODE ADAPTER WORK SDK [--library PATH]... [OPTIONS...] FILE...
 fai-boot program session MODE ADAPTER IDENTITY CACHE WORK CC SDK [FLAGS...]
+fai-boot program --target TRIPLE workspace MODE ADAPTER IDENTITY CACHE WORK CC SDK [FLAGS...]
 ```
 
 `check` performs semantic analysis only. `observe` adds the source positions,
@@ -334,3 +336,42 @@ per union, 32 fields per alternative or record, and 1,024 graph entries
 and edges. Unsupported generators, uninhabited types and ambiguous overrides
 fail individually. Run `python3 scripts/bootstrap.py services` to exercise
 the compiler, native controls, and successful and failing worker cases.
+
+### Workspace service
+
+The [private client](../bootstrap/README.md#native-client-qualification)
+uses the ordinary project loader to obtain source ownership, dependency
+aliases, selected targets, lock policy and native link inputs. The Fai
+service reads the selected texts and constructs the module directory,
+including lexical nesting, import aliases and public re-exports. A module's
+identity includes its package and source role. Library definitions are
+visible to sibling executables and tests, with `internal` access limited
+to one package. Development dependencies apply only in test scopes.
+
+The service loads all standard modules from the SDK, verifies each source
+digest against `Library.complete`, and keeps the trusted source keys
+separate from every user key. `Prim` calls and host-ABI declarations are
+available only to these trusted modules. The caller cannot assign a module
+name, visibility, type or code-generation rule to supplied text.
+
+`FunctionalQueries.Document` joins the current positions with typed bodies.
+The Fai index contains lexical binding identities and ranges, qualified
+uses, calls, constructors, inferred types, fields, documentation, contracts,
+and module aliases. It keeps display types separate from physical types so a
+public opaque alias stays abstract. `TypeSearch` parses a type pattern and
+compares its shape against the visible schemes, including repeated variables
+and open records. The host projects these observations into the existing
+query and LSP response types. A rename is rechecked on a speculative source
+selection before any edits are returned.
+
+Identical requests share an immutable client index. After an edit, the
+service returns full documents only for changed views. A changed callee
+can therefore update its caller's inferred types even when that caller's
+source bytes stayed identical. Comments can move positions independently of
+type and native work. A library build starts at the selected public and
+internal definitions and follows their dependencies, including generated
+loops. Tests keep their captured source coordinates after releasing the
+request's database snapshot.
+
+See [the wire formats](../bootstrap/PROTOCOL.md#workspace-requests) for
+request framing, artifact lifetimes and test progress.

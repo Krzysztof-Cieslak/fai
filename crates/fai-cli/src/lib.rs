@@ -1087,7 +1087,7 @@ fn run_in_process_worker(
         return match fai_driver::candidate::image(&session, entry, program_args) {
             Ok(image) => spawn_worker(&image, program_args, &[], err),
             Err(problem) => {
-                let _ = writeln!(err, "{problem}");
+                let _ = writeln!(err, "{}", problem.trim_end_matches('\n'));
                 EXIT_COMPILE_ERROR
             }
         };

@@ -1,0 +1,115 @@
+name: Private compiler compatibility
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [bootstrap/production-compatibility]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-compiler-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  BOOTSTRAP_REVISION: ${{ github.sha }}
+  CARGO_BUILD_JOBS: 2
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_CI_DEBUG: 0
+  RAYON_NUM_THREADS: 2
+  FAI_WORKERS: 2
+  PYTHONUTF8: 1
+
+jobs:
+  prepare:
+    name: Check the native host inventory
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'Fai-Qualification=native')
+    runs-on: ubuntu-22.04
+    outputs:
+      rust: ${{ steps.hosts.outputs.rust }}
+      matrix: ${{ steps.hosts.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BOOTSTRAP_REVISION }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -B -m unittest discover -s scripts/tests -p 'test_bootstrap*.py'
+      - id: hosts
+        run: python -B scripts/bootstrap_portable.py --matrix >> "$GITHUB_OUTPUT"
+
+  native:
+    name: Self-build and exercise ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deploymentTarget }}
+      RUSTUP_TOOLCHAIN: ${{ needs.prepare.outputs.rust }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BOOTSTRAP_REVISION }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: ${{ startsWith(matrix.target, 'aarch64') && 'arm64' || 'amd64' }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bootstrap-native-${{ matrix.target }}
+      - name: Verify the native compiler and relocated clients
+        run: python -B scripts/bootstrap_portable.py --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        if: always() && !cancelled()
+        with:
+          name: compiler-evidence-${{ matrix.target }}
+          path: |
+            target/bootstrap/seed/ci/manifest.json
+            target/bootstrap/native/run-*/compiler/
+            target/bootstrap/native/run-*/two/
+            target/bootstrap/native/run-*/three/
+            target/bootstrap/native/run-*/candidate.zip
+            target/bootstrap/native/run-*/compatibility/
+            target/bootstrap/native/run-*/workspace/
+            target/bootstrap/native/run-*/native.json
+          retention-days: 14
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compiler-report-${{ matrix.target }}
+          path: target/bootstrap/reports/native-${{ matrix.target }}.json
+          retention-days: 30
+          if-no-files-found: error
+
+  comparison:
+    name: Verify all six native reports
+    needs: native
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BOOTSTRAP_REVISION }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: compiler-report-*
+          path: target/reports
+          merge-multiple: true
+      - run: python -B scripts/bootstrap_portable.py --verify-reports target/reports >> "$GITHUB_STEP_SUMMARY"

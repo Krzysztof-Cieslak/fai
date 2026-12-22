@@ -59,6 +59,52 @@ including standard-library sources. The link probe runs after moving the kit
 and uses empty Rust homes. Only a kit selected by the trusted build environment
 may supply standard sources. A project cannot nominate its own privileged files.
 
+## Native client qualification
+
+On any [listed host](../scripts/release-targets.json), use the pinned native
+Rust toolchain and the system linker. Windows requires the corresponding MSVC
+developer shell. From a clean checkout with the seed commit in Git history:
+
+```sh
+python3 -B scripts/bootstrap_portable.py
+```
+
+The command verifies the seed sources for this host and builds three compiler
+generations. The two self-builds use fresh output and cache directories.
+It compares the reachable sets, canonical typed and owned IR, instructions,
+calling conventions, target object bytes, and linked executable bytes. The
+Linux isolation run below separately inventories every process and link input.
+
+`target/bootstrap/native/run-*/candidate.zip` contains a private `bin/fai`
+entry, `libexec/fai-compiler`, `libexec/fai-clif-adapter` and a complete
+`sdk/` (`.exe` suffixes on Windows). The command extracts to a different
+path, checks all file digests and verifies that repacking yields the original
+archive. ZIP order, timestamps and modes are fixed. The manifest identifies
+the client, compiler, adapter, target, source and SDK. Trust the archive's
+source before executing it. Startup verifies the installed set; a damaged
+kit or missing compiler fails closed. Restore the complete verified archive
+or use the existing Rust compiler to recover.
+
+The installed client selects the Fai compiler only when invoked explicitly.
+It shares project loading and public serialization with the Rust reference.
+The two builds have separate daemon endpoints and object identities. The
+comparison runs both in fresh homes, with application arguments, changed
+sources, package locks, dependency aliases, development scopes, shared native
+libraries, named suites, JUnit and ordinary examples. It also exercises LSP
+over stdio with both position encodings and compares warm edits, declaration
+movement, typed document reuse, native invalidations and disk cache reuse
+across a process restart. Results are under `compatibility/` and `workspace/`.
+
+The **Private compiler compatibility** workflow reads the release host
+catalog. While the workflow is outside the default branch, push a reviewed
+revision on `bootstrap/production-compatibility` with `Fai-Qualification=native`
+in the head commit message to request all six runs. The comparison job checks
+the exact source revision and each installed tool identity. To repeat that
+check, download the six `compiler-report-*` artifacts into one directory and
+run `python3 -B scripts/bootstrap_portable.py --verify-reports DIRECTORY` at
+the recorded commit. The workflow has read-only repository permissions. It
+does not install a default compiler, create release tags or publish a release.
+
 ## Reference observations
 
 The Rust reference comes from the working checkout and records its own build

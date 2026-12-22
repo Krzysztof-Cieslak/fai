@@ -1,0 +1,528 @@
+"""Exercise a relocated candidate and the independent Rust client on the same inputs."""
+
+import difflib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as xml
+
+import bootstrap_editor
+from bootstrap_native import check
+import bootstrap_rebuild as rebuild
+import compiler
+
+
+SUFFIX = ".exe" if os.name == "nt" else ""
+
+ARITHMETIC = """module Arithmetic
+
+/// Increment λ.
+public inc : Int -> Int
+let inc x = x + 1
+example: inc 1 = 2
+forall x: inc x = x + 1
+
+module Nested =
+  public sum : Int -> Int -> Int
+  let sum left right = left + right
+
+public log : Console -> String -> Unit / { Console }
+let log c s = c.writeLine s
+"""
+
+CLIENT = """module Client
+
+let twice n = Arithmetic.inc (Arithmetic.inc n)
+
+let answer = twice 40
+
+let report c = Arithmetic.log c "ok"
+
+let combine a b c d e f g h = a + b + c + d + e + f + g + h
+"""
+
+ENTRY = """module Main
+
+public main : Runtime -> Unit / { Console, Env }
+let main rt =
+  let args = String.join ":" (rt.env.args ())
+  rt.console.writeLine (Int.toString (Arithmetic.inc 41) ++ ":" ++ args)
+"""
+
+CASES = """module Cases
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "arithmetic" [
+  Test.test "λ: one" (fun _ -> Expect.equal Int.toString 42 (Arithmetic.inc 41)),
+  Test.skip "not selected" (Test.test "later" (fun _ -> Expect.fail "unreachable")),
+  Test.property "identity" Test.int (fun n -> Expect.equal Int.toString n n)
+]
+"""
+
+LIBRARIES = """module Main
+
+import encoding.Base64 as Transport
+import semver.Semver as Version
+
+let value =
+  match Version.parse "1.2.3-rc.1+build" with
+  | Ok version -> Version.toString version
+  | Err _ -> "invalid version"
+
+let query =
+  match Url.parse "https://example.org/a?x=%CE%BB" with
+  | Ok url -> Option.withDefault "missing" (Url.queryValue "x" url)
+  | Err _ -> "bad URL"
+
+let headers = Headers.fromList [("X-Name", "yes"), ("X-name", "later")]
+
+let calendar =
+  match DateTimeFormat.parseDate "yyyy-MM-dd" "2024-02-29" with
+  | Some date -> DateTimeFormat.formatDate "dd/MM/yyyy" date
+  | None -> "invalid date"
+
+let probe =
+  let result = RegexEngine.slice "Aé🙂B" 3 7
+  let encoded = Transport.encode (Bytes.fromString "Fai!")
+  let codec = CompressionEngine.create [| 1, 2, 6, 1024, 1024, 64, 1024, 16 |]
+  if Result.isOk codec && result = Ok "🙂" && TextCells.width false "界" = 2 then
+    encoded
+  else
+    "bad host"
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let response = Http.textResponse 200 value
+  let body = Result.withDefault "bad stream" (Http.bodyText response.body)
+  let field = Option.withDefault "missing" (Headers.get "x-name" headers)
+  rt.console.writeLine (String.join ":" [body, query, field, calendar, probe])
+"""
+
+QUERIES = (
+    ("symbols",), ("api", "Arithmetic"), ("def", "Arithmetic.inc"),
+    ("type", "Client.fai:3:8"), ("docs", "Arithmetic.inc"), ("refs", "Arithmetic.inc"),
+    ("outline", "Arithmetic"), ("callers", "Arithmetic.inc"), ("callees", "Client.twice"),
+    ("dependents", "Arithmetic.inc", "--transitive"), ("caps", "Client.report"),
+    ("search", "Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int"),
+)
+
+ERRORS = {
+    "unbound": ("let value = missing", ["FAI2001"]),
+    "signature": ("public let f x = x + 1", ["FAI3003"]),
+    "mismatch": ('public value : Int\nlet value = "abc"', ["FAI3004"]),
+    "integer": ("let x = 18446744073709551616", ["FAI1005"]),
+    "intrinsic": ("let a = Prim.hash 42", ["FAI2014"]),
+    "contract": ("example: 42", ["FAI3007"]),
+    "duplicate": ("let x = 1\nlet x = 2", ["FAI2004"]),
+    "parse": ("let value = (", ["FAI1020", "FAI1020"]),
+}
+
+
+def required():
+    return {
+        "check-cold", "check", "query-absent", "query-moved", "diagnostic", "check-repaired",
+        "format-check", "format", "format-idempotent", "jit-daemon", "jit-cold", "build",
+        "run-error-daemon", "run-error-cold", "build-error", "stdio-daemon", "stdio-cold",
+        "test-list", "test-pass", "test-human", "test-filter", "test-focus", "test-deny", "test-blocked",
+        "test-crash", "test-property", "test-failure", "junit-failure",
+        "example-failure", "skip-examples", "resolve", "package-check", "package-identity",
+        "package-tests", "package-run", "package-build", "invalid-lock", "lock-repaired",
+        "native-run", "native-build", "editor-utf-8", "editor-utf-16", "recovery",
+        "libraries-check", "libraries-jit", "libraries-aot", "standard-docs", "standard-signature",
+        "compiler-project", "compiler-query", "compiler-edit-test",
+        *("query-" + query[0] for query in QUERIES),
+        *("error-" + name for name in ERRORS),
+    }
+
+
+def write(path, source):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(source.encode("utf-8"))
+
+
+def environment(folder):
+    env = {**os.environ, "CARGO_HOME": str(folder / "no-cargo"), "RUSTUP_HOME": str(folder / "no-rust"),
+           "FAI_HOME": str(folder / "home"), "FAI_TOOLCHAIN_DIR": str(folder / "toolchains"),
+           "FAI_CACHE_DIR": str(folder / "cache"), "FAI_RUNTIME_DIR": str(folder / "sockets")}
+    for key in ("FAI_TOOLCHAIN", "FAI_TOOLCHAIN_PROBE", "FAI_TOOLCHAIN_DISPATCHED",
+                "FAI_REPORT_ALLOCATIONS", "FAI_COMPILER_CACHE"):
+        env.pop(key, None)
+    env["PATH"] = os.pathsep.join(part for part in env.get("PATH", "").split(os.pathsep)
+                                  if ".cargo" not in part and ".rustup" not in part)
+    return env
+
+
+def equal(label, expected, observed):
+    if expected == observed:
+        return
+    def lines(value):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, indent=2).splitlines()
+    diff = difflib.unified_diff(lines(expected), lines(observed), "reference", "candidate", lineterm="")
+    raise ValueError(f"{label} differs:\n" + "\n".join(diff)[:3200])
+
+
+def normalize(row, command):
+    """Execution duration is the only nondeterministic field in a test report."""
+    version = 2 if command == "test" else 1
+    check(row["schemaVersion"] == version, f"invalid public schema for {command}")
+    if command == "test":
+        check(isinstance(row.get("events"), list), "missing test events")
+        duration = row["summary"].pop("elapsedMs")
+        check(type(duration) is int and duration >= 0, "invalid test duration")
+    return row
+
+
+def junit(path):
+    root = xml.parse(path).getroot()
+    for node in root.iter():
+        if "time" in node.attrib:
+            check(float(node.attrib.pop("time")) >= 0, "invalid JUnit duration")
+    return xml.tostring(root, encoding="unicode")
+
+
+def process(args, cwd, env, status=0, stdin=None):
+    result = subprocess.run(args, cwd=cwd, env=env, input=stdin, capture_output=True, timeout=300)
+    check(result.returncode == status,
+          f"{args}: expected {status}, got {result.returncode}: {result.stderr[-900:]!r} "
+          f"{result.stdout[:1200]!r}")
+    return result
+
+
+class Clients:
+    def __init__(self, reference, candidate, env, output):
+        self.tools = (reference, candidate)
+        self.env = env
+        self.output = output
+        self.observations = {}
+        self.daemons = set()
+
+    def invoke(self, tool, project, args, *, direct=False, status=0, structured=True, frozen=False):
+        flags = ["--no-local", "--frozen" if frozen else "--offline", "-C", project]
+        if direct:
+            flags.append("--no-daemon")
+        else:
+            self.daemons.add((tool, project))
+        if structured:
+            flags.append("--message-format=json")
+        response = process([tool, *flags, *args], project, self.env, status)
+        notice = b"resolved selected dependency graphs offline\n" if args[0] == "resolve" else b""
+        check(response.stderr.replace(b"\r\n", b"\n") == notice,
+              f"{args} unexpected stderr: {response.stderr[:1000]!r}")
+        if not structured:
+            return response.stdout.decode().replace("\r\n", "\n")
+        return normalize(json.loads(response.stdout), args[0])
+
+    def pair(self, label, project, *args, **options):
+        answers = [self.invoke(tool, project, args, **options) for tool in self.tools]
+        self.record(label, answers)
+        return answers[1]
+
+    def record(self, label, answers):
+        check(label not in self.observations, f"repeated observation {label}")
+        rebuild.write(self.output / f"{label}.json", {"reference": answers[0], "candidate": answers[1]})
+        equal(label, *answers)
+        self.observations[label] = rebuild.digest(answers[1])
+        print(f"  {label}: matched", flush=True)
+
+    def status(self, project):
+        pids = []
+        for tool in self.tools:
+            info = json.loads(process([tool, "build-info"], project, self.env).stdout)
+            text = self.invoke(tool, project, ["daemon", "status"], structured=False)
+            match = re.search(r"pid (\d+)", text)
+            check(match and info["toolBuildId"] in text, "client did not find its own daemon")
+            pids.append(int(match[1]))
+        check(len(set(pids)) == 2, "different compiler builds shared a daemon")
+        return pids
+
+    def stop(self):
+        for tool, project in sorted(self.daemons):
+            subprocess.run([tool, "--no-local", "-C", project, "daemon", "stop"],
+                           cwd=project, env=self.env, timeout=30, capture_output=True)
+        self.daemons.clear()
+
+
+def commands(clients, project):
+    source = project / "Arithmetic.fai"
+    write(source, ARITHMETIC)
+    write(project / "Client.fai", CLIENT)
+    clients.pair("check-cold", project, "check", "--no-examples", direct=True)
+    clients.pair("check", project, "check")
+    pids = clients.status(project)
+    for query in QUERIES:
+        answer = clients.pair("query-" + query[0], project, "query", *query)
+        if query[0] == "docs":
+            check(answer["doc"]["markdown"] == "Increment λ." and len(answer["contracts"]) == 2,
+                  "documentation or attached examples missing")
+        if query[0] == "refs":
+            check(len(answer["references"]) == 4, "missing use sites")
+        if query[0] == "search":
+            check(any(hit["symbol"]["path"] == "Client.combine" and hit["score"] == 1.0
+                      for hit in answer["results"]), "missing exact type match")
+    clients.pair("query-absent", project, "query", "def", "Arithmetic.missing", status=1)
+    reference = clients.pair("standard-docs", project, "query", "docs", "List.map")
+    check([row["kind"] for row in reference["contracts"]] == ["example", "forall"],
+          "standard documentation lost contracts")
+    clients.pair("standard-signature", project, "query", "type", "List.foldl")
+    write(source, ARITHMETIC.replace("Increment λ.", "New description 🙂."))
+    clients.pair("query-moved", project, "query", "docs", "Arithmetic.inc")
+    write(source, ARITHMETIC)
+    broken = project / "Bad.fai"
+    write(broken, "module Bad\n// λ\nlet problem = Absent.value\n")
+    diagnostic = clients.pair("diagnostic", project, "check", "--no-examples", status=1)
+    [problem] = diagnostic["diagnostics"]
+    check(problem["code"] == "FAI2008" and problem["primary"]["file"] == "Bad.fai",
+          "expected located unknown module")
+    for key, (source, codes) in ERRORS.items():
+        write(broken, f"module Bad\n// λ\n{source}\n")
+        response = clients.pair("error-" + key, project, "check", "--no-examples", status=1)
+        check([d["code"] for d in response["diagnostics"]] == codes, f"unexpected {key} diagnostics")
+    broken.unlink()
+    clients.pair("check-repaired", project, "check", "--no-examples")
+    check(clients.status(project) == pids, "daemon restarted after an invalid edit")
+    messy = project / "Messy.fai"
+    unformatted = "module Messy\nlet  number   =   1+2\n"
+    write(messy, unformatted)
+    clients.pair("format-check", project, "fmt", "--check", "Messy.fai", status=1)
+    formats = []
+    for tool in clients.tools:
+        write(messy, unformatted)
+        clients.invoke(tool, project, ["fmt", "Messy.fai"])
+        formats.append(messy.read_text(encoding="utf-8"))
+    clients.record("format", formats)
+    check(formats[0] != unformatted, "formatter failed to change the source")
+    clients.pair("format-idempotent", project, "fmt", "--check", "Messy.fai")
+    write(project / "Main.fai", ENTRY)
+    argv = ["space here", "", "λ"]
+    for direct in (False, True):
+        out = clients.pair(f"jit-{'cold' if direct else 'daemon'}", project, "run", "Main.fai",
+                           "--", *argv, direct=direct, structured=False)
+        check(out == "42:space here::λ\n", "application arguments changed")
+    executable = project / ("program" + SUFFIX)
+    clients.pair("build", project, "build", "Main.fai", "--out", executable)
+    check(process([executable, *argv], project, clients.env).stdout == "42:space here::λ\n".encode(),
+          "unexpected AOT output")
+    saved = compiler.file_digest(executable)
+    write(project / "Main.fai", "module Main\npublic main : Runtime -> Unit\nlet main rt = missing\n")
+    clients.pair("build-error", project, "build", "Main.fai", "--out", executable, status=1)
+    check(compiler.file_digest(executable) == saved, "failed build overwrote a prior executable")
+    for mode, flags in (("daemon", []), ("cold", ["--no-daemon"])):
+        results = []
+        for tool in clients.tools:
+            args = [tool, "--no-local", "--offline", "--color=never", "-C", project, *flags, "run", "Main.fai"]
+            response = process(args, project, clients.env, status=4)
+            check(not response.stdout and b"FAI2001" in response.stderr, "compile failure escaped to stdout")
+            results.append(response.stderr.decode())
+        clients.record("run-error-" + mode, results)
+    write(project / "Main.fai", 'module Main\npublic main : Runtime -> Unit / { Console }\n'
+          'let main rt =\n  let line = rt.console.readLine ()\n'
+          '  let _ = rt.console.writeError "diagnostic\\n"\n'
+          '  match line with\n  | Ok (Some value) -> rt.console.writeLine value\n  | _ -> ()\n')
+    payload = "π and 🙂\n".encode()
+    for mode, flags in (("daemon", []), ("cold", ["--no-daemon"])):
+        results = []
+        for tool in clients.tools:
+            args = [tool, "--no-local", "--offline", "-C", project, *flags, "run", "Main.fai"]
+            response = process(args, project, clients.env, stdin=payload)
+            check(response.stdout == payload and response.stderr == b"diagnostic\n", "stdio changed")
+            results.append([response.stdout.decode(), response.stderr.decode()])
+        clients.record("stdio-" + mode, results)
+
+
+def test_reports(clients, project):
+    write(project / "Arithmetic.fai", ARITHMETIC)
+    cases = project / "Cases.fai"
+    write(cases, CASES)
+    options = ["test", "--seed", "42", "--count", "24", "--max-size", "16"]
+    listed = clients.pair("test-list", project, *options, "--list")
+    check(listed["total"] == 5 and listed["summary"]["listed"] == 5, "incomplete test discovery")
+    test = clients.pair("test-pass", project, *options)
+    check(test["passed"] == 4 and test["summary"]["skipped"] == 1, "wrong test counts")
+    listings = []
+    for tool in clients.tools:
+        human = clients.invoke(tool, project, [*options, "--list", "--color=never"], structured=False)
+        text, count = re.subn(r"finished in [0-9]+\.[0-9]{2}s(?=\n?$)", "finished in TIME", human)
+        check(count == 1 and "λ: one" in text, "missing live selection or human test summary")
+        listings.append(text)
+    clients.record("test-human", listings)
+    clients.pair("test-filter", project, *options, "--match", "λ: one", direct=True)
+    changed = CASES.replace('Test.test "λ: one"', 'Test.focus (Test.test "λ: one"').replace(
+        "inc 41)),", "inc 41))),")
+    write(cases, changed)
+    focus = clients.pair("test-focus", project, *options)
+    check(focus["focused"] and focus["total"] == 1, "focused case not isolated")
+    deny = clients.pair("test-deny", project, *options, "--deny-focused", status=1)
+    check(deny["diagnostics"][0]["code"] == "FAI6008", "focus not rejected")
+    write(cases, CASES.replace("Int.toString 42", "Int.toString 41"))
+    reports = []
+    results = []
+    for tool in clients.tools:
+        path = project / "test.xml"
+        path.unlink(missing_ok=True)
+        results.append(clients.invoke(tool, project, [*options, "--junit", path], status=1))
+        reports.append(junit(path))
+    clients.record("test-failure", results)
+    clients.record("junit-failure", reports)
+    check(results[1]["summary"]["failed"] == 1 and results[1]["diagnostics"][0]["code"] == "FAI6009",
+          "expected one structured assertion failure")
+    write(cases, CASES)
+    write(project / "Arithmetic.fai", ARITHMETIC.replace("inc 1 = 2", "inc 1 = 3"))
+    clients.pair("example-failure", project, "check", status=1)
+    clients.pair("skip-examples", project, "check", "--no-examples")
+    write(project / "Arithmetic.fai", ARITHMETIC.replace("inc 1 = 2", "inc 1"))
+    blocked = clients.pair("test-blocked", project, *options, status=1)
+    check(blocked["summary"]["blocked"] == 2 and not blocked["events"],
+          "invalid contract did not block execution")
+    write(project / "Arithmetic.fai", ARITHMETIC.replace("inc 1 = 2", "1 / 0 = 1"))
+    crash = clients.pair("test-crash", project, *options, status=1)
+    check(crash["summary"]["crashed"] == 1 and crash["summary"]["passed"] == 3,
+          "a crashing example prevented subsequent execution")
+    write(project / "Arithmetic.fai", ARITHMETIC.replace("inc x = x + 1\n\nmodule", "inc x = x\n\nmodule"))
+    failed = clients.pair("test-property", project, *options, status=1)
+    [counterexample] = [event["counterexample"] for event in failed["events"] if "counterexample" in event]
+    check(counterexample == "x = 0", "incorrect shrunk counterexample")
+
+
+def package(root, name, extra=""):
+    write(root / "fai.toml", f'manifest-version = 1\n[package]\nname = "{name}"\n'
+          'version = "0.1.0"\npublish = false\n' + extra)
+
+
+def packages(clients, base):
+    package(base / "core", "values")
+    write(base / "core/src/Values.fai", "module Values\npublic value : Int\nlet value = 40\n"
+          "internal privateValue : Int\nlet privateValue = 7\n")
+    package(base / "facade", "facade", '[dependencies]\nvalues = { path = "../core" }\n')
+    write(base / "facade/src/Facade.fai", "module Facade\npublic import values.Values as Numbers\n")
+    project = base / "app"
+    package(project, "app", '[dependencies]\nservice = { path = "../facade" }\n'
+            '[dev-dependencies]\nfixture = { path = "../core" }\n')
+    write(project / "src/Answer.fai", "module Answer\nimport service.Facade as F\n"
+          "public answer : Int\nlet answer = F.Numbers.value + 2\n")
+    write(project / "src/Main.fai", "module Main\npublic main : Runtime -> Unit / { Console }\n"
+          "let main rt = rt.console.writeLine (Int.toString Answer.answer)\n")
+    write(project / "tests/Answers.fai", 'module Answers\nimport fixture.Values as Data\n'
+          'tests : Test.Suite Test.Context { }\nlet tests = Test.test "development" (fun _ ->\n'
+          '  Expect.equal Int.toString Answer.answer (Data.value + 2))\n')
+    lock = project / "fai.lock"
+    locks = []
+    for tool in clients.tools:
+        lock.unlink(missing_ok=True)
+        clients.invoke(tool, project, ["resolve"], direct=True, structured=False)
+        locks.append(compiler.file_digest(lock))
+    clients.record("resolve", locks)
+    clients.pair("package-check", project, "check", "--no-examples", frozen=True)
+    clients.pair("package-identity", project, "query", "type", "Answer.answer", frozen=True)
+    clients.pair("package-tests", project, "test", "--seed", "42", frozen=True)
+    result = clients.pair("package-run", project, "run", frozen=True, structured=False)
+    check(result == "42\n", "re-exported dependency resolved incorrectly")
+    out = project / ("linked" + SUFFIX)
+    clients.pair("package-build", project, "build", "--bin", "app", "--out", out, frozen=True)
+    check(process([out], project, clients.env).stdout == b"42\n", "package executable failed")
+    check(compiler.file_digest(lock) == locks[0], "a frozen operation modified the lock")
+    original = lock.read_bytes()
+    lock.write_bytes(b"not valid metadata\n")
+    try:
+        clients.pair("invalid-lock", project, "check", "--no-examples", status=3, direct=True, frozen=True)
+        check(lock.read_bytes() == b"not valid metadata\n", "invalid lock was overwritten")
+    finally:
+        lock.write_bytes(original)
+    clients.pair("lock-repaired", project, "check", "--no-examples", frozen=True)
+
+
+def native_inputs(clients, project):
+    package(project, "native-app", '[native]\nlibrary-dirs = ["native code"]\nlibraries = ["answer"]\n')
+    write(project / "src/Main.fai", 'module Main\nforeign "native_answer" increment : Int -> Int / { Console }\n'
+          'public main : Runtime -> Unit / { Console }\n'
+          'let main rt = rt.console.writeLine (Int.toString (increment 41))\n')
+    native = project / "native code"
+    write(native / "answer.c", "#include <stdint.h>\n#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
+          "int64_t native_answer(int64_t n) { return n + 1; }\n")
+    if os.name == "nt":
+        command = ["cl.exe", "/nologo", "/LD", "answer.c", "/link", "/OUT:answer.dll"]
+        search = "PATH"
+    else:
+        apple = sys.platform == "darwin"
+        command = [os.environ.get("CC", "cc"), "-dynamiclib" if apple else "-shared", "-fPIC",
+                   "answer.c", "-o", "libanswer.dylib" if apple else "libanswer.so"]
+        search = "DYLD_LIBRARY_PATH" if apple else "LD_LIBRARY_PATH"
+    process(command, native, clients.env)
+    clients.invoke(clients.tools[0], project, ["resolve"], direct=True, structured=False)
+    result = clients.pair("native-run", project, "run", frozen=True, structured=False)
+    check(result == "42\n", "unexpected result from shared library")
+    out = project / ("caller" + SUFFIX)
+    clients.pair("native-build", project, "build", "--bin", "native-app", "--out", out, frozen=True)
+    env = dict(clients.env)
+    env[search] = str(native) + os.pathsep + env.get(search, "")
+    check(process([out], project, env).stdout == b"42\n", "native executable failed")
+
+
+def libraries(clients, base):
+    for name in ("encoding", "semver"):
+        source = compiler.ROOT / "packages" / name
+        for directory in ("src", "examples"):
+            shutil.copytree(source / directory, base / name / directory)
+        shutil.copyfile(source / "fai.toml", base / name / "fai.toml")
+    project = base / "consumer"
+    package(project, "consumer", '[dependencies]\nencoding = { path = "../encoding" }\n'
+            'semver = { path = "../semver" }\n')
+    write(project / "src/Main.fai", LIBRARIES)
+    clients.invoke(clients.tools[0], project, ["resolve"], direct=True, structured=False)
+    clients.pair("libraries-check", project, "check", "--no-examples", frozen=True)
+    expected = "1.2.3-rc.1+build:λ:yes:29/02/2024:RmFpIQ==\n"
+    answer = clients.pair("libraries-jit", project, "run", frozen=True, structured=False)
+    check(answer == expected, "unexpected library JIT result")
+    executable = project / ("libraries" + SUFFIX)
+    clients.pair("libraries-aot", project, "build", "--bin", "consumer", "--out", executable, frozen=True)
+    check(process([executable], project, clients.env).stdout == expected.encode(), "library AOT result differs")
+
+
+def compiler_project(clients, project):
+    """Cross the public package and test interfaces using the compiler itself."""
+    source = compiler.ROOT / "compiler"
+    project.mkdir()
+    for item in ("fai.toml", "fai.lock", "bench/QueryWork.fai", "tests/DocumentIndexTests.fai"):
+        dest = project / item
+        dest.parent.mkdir(exist_ok=True)
+        shutil.copyfile(source / item, dest)
+    shutil.copytree(source / "src", project / "src")
+    original = rebuild.inventory(project)
+    clients.pair("compiler-project", project, "check", "--no-examples", frozen=True)
+    selected = clients.pair("compiler-query", project, "query", "type", "TypeDisplay.show", frozen=True)
+    check(selected["target"]["name"] == "show" and selected["type"]["display"] == "Ty -> String",
+          "wrong compiler signature")
+    test = clients.pair("compiler-edit-test", project, "test", "--seed", "42", "--match",
+                        "refresh byte coordinates", "--deny-focused", frozen=True)
+    check(test["total"] == test["passed"] == 1 and test["events"][0]["kind"] == "test",
+          "expected the compiler document edit test")
+    check(original == rebuild.inventory(project), "checking the compiler changed a frozen input")
+
+
+def qualify(reference, candidate, folder):
+    output = folder / "compatibility"
+    output.mkdir()
+    base = "/tmp/opencode" if Path("/tmp/opencode").is_dir() else "/tmp" if sys.platform == "darwin" else None
+    with tempfile.TemporaryDirectory(prefix="fai-b-", dir=base) as tmp:
+        root = Path(tmp).resolve()
+        clients = Clients(reference, candidate, environment(root), output)
+        for run, name in ((commands, "workspace"), (test_reports, "tests"),
+                          (packages, "packages"), (native_inputs, "native"), (libraries, "libraries"),
+                          (compiler_project, "compiler")):
+            try:
+                run(clients, root / name)
+            finally:
+                clients.stop()
+        project = root / "editor"
+        write(project / "Arithmetic.fai", ARITHMETIC)
+        write(project / "Client.fai", CLIENT)
+        for encoding in ("utf-8", "utf-16"):
+            observations = [bootstrap_editor.scenario(tool, project, clients.env, encoding)
+                            for tool in clients.tools]
+            clients.record(f"editor-{encoding}", observations)
+        clients.pair("recovery", project, "check", "--no-examples", direct=True)
+    return clients.observations

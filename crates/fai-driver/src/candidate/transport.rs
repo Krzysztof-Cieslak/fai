@@ -157,6 +157,18 @@ fn sources<'a>(session: &'a Session, request: &Request<'_>) -> Result<Vec<Input<
     files.into_iter().map(|file| input(db, file, request.selection.contains(&file))).collect()
 }
 
+// Standard sources are already present in the verified SDK. The host keeps
+// their display locations for any diagnostic emitted by the compiler.
+fn standard_inputs(db: &dyn Db) -> impl Iterator<Item = (String, SourceFile)> {
+    db.all_source_files().into_iter().filter_map(|file| {
+        if !file.is_std(db) {
+            return None;
+        }
+        let name = camino::Utf8Path::new(file.path(db)).file_stem()?;
+        Some((format!("\0standard:{name}"), file))
+    })
+}
+
 pub(super) fn fingerprint(
     session: &Session,
     request: &Request<'_>,
@@ -494,6 +506,10 @@ pub(crate) fn detach(
         let id = map.add(path.into(), input.text.to_owned());
         keys.insert(input.key.clone(), id);
     }
+    for (key, file) in standard_inputs(session.db()) {
+        let id = map.add(file.path(session.db()).clone().into(), file.text(session.db()).clone());
+        keys.insert(key, id);
+    }
     let held = connection.worker()?.lock().map_err(|_| "candidate workspace interrupted")?.take();
     let mut worker = match held {
         Some(worker) => worker,
@@ -546,7 +562,10 @@ pub(super) fn with_overlays(
         // Reconstructing the next revision from its full snapshot is safe.
         *slot = None;
     }
-    result
+    drop(slot);
+    let mut reply = result?;
+    reply.sources.extend(standard_inputs(session.db()));
+    Ok(reply)
 }
 
 #[cfg(test)]
