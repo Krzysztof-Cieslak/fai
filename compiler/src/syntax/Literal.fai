@@ -1,0 +1,47 @@
+module Literal
+
+// Only called for lexer-validated quoted text. Preserve whole UTF-8 runs;
+// decode a Unicode escape into its scalar before encoding it into the result.
+let unicode bytes i value =
+  if i >= Bytes.length bytes then
+    Err "unterminated Unicode escape"
+  else
+    let b = Bytes.unsafeGet i bytes
+    if b = 125 then
+      match Char.fromCode value with
+      | None -> Err "invalid Unicode scalar"
+      | Some c -> Ok (i + 1, Bytes.fromString (Char.toString c))
+    else
+      let digit = LexNumber.digit b
+      if digit >= 16 || value > 0x10ffff then
+        Err "invalid Unicode escape"
+      else
+        unicode bytes (i + 1) (value * 16 + digit)
+
+let escape bytes i =
+  match Bytes.get i bytes with
+  | Some 110 -> Ok (i + 1, Bytes.fromList [10])
+  | Some 114 -> Ok (i + 1, Bytes.fromList [13])
+  | Some 116 -> Ok (i + 1, Bytes.fromList [9])
+  | Some 48 -> Ok (i + 1, Bytes.fromList [0])
+  | Some 117 -> unicode bytes (i + 2) 0
+  | Some b -> Ok (i + 1, Bytes.fromList [b])
+  | None -> Err "missing escape character"
+
+let walk bytes i start limit acc =
+  if i >= limit then
+    let parts = List.reverse (Bytes.slice start limit bytes :: acc)
+    match Bytes.toString (Bytes.concatMany parts) with
+    | Some text -> Ok text
+    | None -> Err "invalid string literal"
+  else if Bytes.unsafeGet i bytes = 92 then
+    match escape bytes (i + 1) with
+    | Err error -> Err error
+    | Ok (next, value) -> walk bytes next next limit (value :: Bytes.slice start i bytes :: acc)
+  else
+    walk bytes (i + 1) start limit acc
+
+internal string : String -> Result String String
+let string raw =
+  let bytes = Bytes.fromString raw
+  walk bytes 1 1 (Bytes.length bytes - 1) []

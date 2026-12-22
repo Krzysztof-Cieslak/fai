@@ -1,0 +1,171 @@
+module ScalarFile
+
+type Binding = {
+  body : Ast.ExprId,
+  params : List Ast.PatId,
+  span : Syntax.Span,
+  visibility : Ast.Visibility
+}
+
+type Written = { signature : Scalar.Signature, span : Syntax.Span, visibility : Ast.Visibility }
+
+type Collected = {
+  bindings : Dict String Binding,
+  errors : List Syntax.Issue,
+  signatures : Dict String Written
+}
+
+let problem code span message = Syntax.issue code span.start span.finish message
+
+let atom tree id =
+  let node = Ast.ty tree id
+  match node.kind with
+  | Ast.TyCon "Int" -> Ok Scalar.Integer
+  | Ast.TyCon "Bool" -> Ok Scalar.Boolean
+  | Ast.TyCon "Unit" | Ast.TyUnit -> Ok Scalar.UnitValue
+  | Ast.TyCon "Runtime" -> Ok Scalar.RuntimeValue
+  | Ast.TyParen t -> atom tree t
+  | _ -> Err (Scalar.unsupported node.span "expected a scalar type")
+
+let effect annotation =
+  match annotation with
+  | None -> Ok false
+  | Some value ->
+    match (value.labels, value.tail) with
+    | ([], Ast.Closed) -> Ok false
+    | (["Console"], Ast.Closed) -> Ok true
+    | _ -> Err (Scalar.unsupported value.span "unsupported effect annotation")
+
+signature : Ast.Module -> Ast.TypeId -> List Scalar.Ty -> Bool -> Result Scalar.Signature Syntax.Issue
+let signature tree id reversed console =
+  let node = Ast.ty tree id
+  match node.kind with
+  | Ast.TyParen t -> signature tree t reversed console
+  | Ast.Arrow from to annotation ->
+    if console then
+      Err (Scalar.unsupported node.span "an effect before saturation requires a closure")
+    else
+      match (atom tree from, effect annotation) with
+      | (Err e, _) | (_, Err e) -> Err e
+      | (Ok input, Ok used) -> signature tree to (input :: reversed) used
+  | _ ->
+    match atom tree id with
+    | Err e -> Err e
+    | Ok result -> Ok { console = console, inputs = List.reverse reversed, result = result }
+
+let error issue acc = { acc with errors = issue :: acc.errors }
+
+collect : Ast.Module -> Collected -> Ast.ItemId -> Collected
+let collect tree acc id =
+  let item = Ast.item tree id
+  match item.kind with
+  | Ast.Signature vis name ty ->
+    if Dict.member name acc.signatures then
+      error (problem "FAI2006" item.span ("multiple signatures for `" ++ name ++ "`")) acc
+    else
+      match signature tree ty [] false with
+      | Err issue -> error issue acc
+      | Ok sig ->
+        let info = { signature = sig, span = item.span, visibility = vis }
+        { acc with signatures = Dict.insert name info acc.signatures }
+  | Ast.Binding vis name params body ->
+    if Dict.member name acc.bindings then
+      error (problem "FAI2004" item.span ("duplicate definition `" ++ name ++ "`")) acc
+    else if FormatData.variable name <> name then
+      error (Scalar.unsupported item.span "user-defined operators require general overload resolution") acc
+    else
+      let info = { body = body, params = params, span = item.span, visibility = vis }
+      { acc with bindings = Dict.insert name info acc.bindings }
+  | _ -> error (Scalar.unsupported item.span "declaration outside the scalar subset") acc
+
+declaration : String -> Binding -> Option Written -> Result Scalar.Declaration Syntax.Issue
+let declaration name binding annotation =
+  let arity = List.length binding.params
+  match annotation with
+  | None ->
+    if binding.visibility = Ast.Private then
+      Ok { arity = arity, signature = None, visibility = Ast.Private }
+    else
+      Err (problem "FAI3003" binding.span ("missing signature for `" ++ name ++ "`"))
+  | Some written ->
+    if binding.visibility <> Ast.Private then
+      Err (problem "FAI2009" binding.span "place visibility on the signature")
+    else if List.length written.signature.inputs <> arity then
+      Err (problem "FAI3004" written.span "declared arity differs from the binding")
+    else
+      Ok { arity = arity, signature = Some written.signature, visibility = written.visibility }
+
+type FileBuilder = {
+  bodies : Dict Scalar.Name Scalar.Body,
+  declarations : Dict Scalar.Name Scalar.Declaration,
+  errors : List Syntax.Issue,
+  sites : Dict Scalar.Name Scalar.Site
+}
+
+resolve : Ast.Module -> String -> Set String -> Dict String Written -> String -> Binding -> FileBuilder -> FileBuilder
+let resolve tree scope names signatures name binding builder =
+  let id = Scalar.name scope name
+  match declaration name binding (Dict.get name signatures) with
+  | Err issue -> error issue builder
+  | Ok decl ->
+    match ScalarResolve.resolve tree names id binding.params binding.body with
+    | Err issues -> { builder with errors = List.append (List.reverse issues) builder.errors }
+    | Ok body ->
+      let site = { declaration = binding.span, root = Ast.exprIndex binding.body }
+      {
+        bodies = Dict.insert id body builder.bodies,
+        declarations = Dict.insert id decl builder.declarations,
+        errors = builder.errors,
+        sites = Dict.insert id site builder.sites
+      }
+
+// Only unsigned definitions can participate in a type-inference cycle.
+// Signed bodies are checked independently, even in a mutually recursive call graph.
+let groups declarations bodies =
+  let unsigned = Dict.filter (fun _ decl -> Option.isNone decl.signature) declarations
+  let edges =
+    Dict.map (fun id body ->
+      if Dict.member id unsigned then
+        List.filter (fun key -> Dict.member key unsigned) body.calls
+      else
+        []) bodies
+  Components.groups edges
+
+let orphan bindings name entry acc =
+  if Dict.member name bindings then
+    acc
+  else
+    problem "FAI2005" entry.span ("no definition for `" ++ name ++ "`") :: acc
+
+internal collectFile : Ast.Module -> Result Scalar.File (List Syntax.Issue)
+let collectFile tree =
+  let scope = Option.withDefault "" tree.name
+  let collected =
+    List.foldl (collect tree) {
+      bindings = Dict.empty,
+      errors = [],
+      signatures = Dict.empty
+    } tree.roots
+  let imports =
+    List.map (fun d ->
+      Scalar.unsupported d.span "external imports require package resolution") tree.imports
+  let errors = Dict.foldl (orphan collected.bindings) collected.errors collected.signatures
+  let names = Set.fromList (Dict.keys collected.bindings)
+  let initial = {
+    bodies = Dict.empty,
+    declarations = Dict.empty,
+    errors = List.append errors imports,
+    sites = Dict.empty
+  }
+  let result = Dict.foldl (resolve tree scope names collected.signatures) initial collected.bindings
+  if List.isEmpty result.errors then
+    Ok {
+      bodies = result.bodies,
+      declarations = result.declarations,
+      groups = groups result.declarations result.bodies,
+      name = scope,
+      sites = result.sites,
+      tree = tree
+    }
+  else
+    Err (List.reverse result.errors)
