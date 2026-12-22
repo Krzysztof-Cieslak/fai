@@ -1,0 +1,183 @@
+module NativeBatch
+
+// Function definitions keep a direct register entry. A static closure
+// points to a private bridge from (borrowed env, owned argv) to that entry.
+let convert args reps loans reversed cleanup builder =
+  match (args, reps, loans) with
+  | (arg :: rest, rep :: more, borrowed :: masks) ->
+    if rep = Anf.Raw then
+      let (raw, next) = NativeOps.call "fai_marshal_int" [arg] builder
+      convert rest more masks (raw :: reversed) cleanup (NativeOps.drop arg next)
+    else
+      let after = if borrowed then arg :: cleanup else cleanup
+      convert rest more masks (arg :: reversed) after builder
+  | _ -> (List.reverse reversed, cleanup, builder)
+
+let release builder value = NativeOps.drop value builder
+
+bridge : Global.Name -> CallFacts.Signature -> List Int -> Flow.Builder -> NativeOps.Emission
+let bridge id facts inputs builder =
+  let (args, cleanup, first) = convert inputs facts.shape.inputs facts.borrowed [] [] builder
+  let (result, next) = NativeOps.direct id facts args None first
+  let last = List.foldl release next cleanup
+  if facts.shape.output = Anf.Raw then
+    NativeOps.call "fai_box_int" [result] last
+  else
+    (result, last)
+
+type Product = { data : List Machine.Data, functions : List Machine.Function }
+
+type Wrapper =
+  | User CallFacts.Signature
+  | Constructor Algebra.Alternative
+  | Intrinsic FunctionInfo.Intrinsic
+
+let arity wrapper =
+  match wrapper with
+  | User facts -> List.length facts.shape.inputs
+  | Constructor head -> head.count
+  | Intrinsic op -> FunctionInfo.arity op
+
+wrap : Global.Name -> Wrapper -> Product -> Result Product String
+let wrap id wrapper product =
+  let count = arity wrapper
+  let sig = NativeLayout.uniform (NativeLayout.wrapper id)
+  let (_, a) = Flow.begin sig.params
+  let (inputs, b) = NativeOps.loads 1 count a
+  let (value, c) =
+    match wrapper with
+    | User facts -> bridge id facts inputs b
+    | Constructor head -> NativeOps.data head.tag inputs None b
+    | Intrinsic op -> NativeOps.intrinsic op inputs b
+  match Flow.finish (Flow.close (Machine.Return [value]) c) with
+  | Err why -> Err why
+  | Ok blocks ->
+    let slots =
+      match wrapper with
+      | Constructor _ -> [8 * count]
+      | _ -> []
+    let export =
+      match wrapper with
+      | User _ -> true
+      | _ -> false
+    let cell = NativeLayout.closure export (NativeLayout.closureName id) sig.name count
+    let fn = { blocks = blocks, export = false, signature = sig, slots = slots }
+    Ok { data = cell :: product.data, functions = fn :: product.functions }
+
+let firstClass acc binding =
+  match binding.op with
+  | Anf.GlobalValue id -> Set.insert id acc
+  | _ -> acc
+
+let staticText results binding =
+  match binding.op with
+  | Anf.StringValue text -> Set.insert text results
+  | _ -> results
+
+let wrapValue targets result id =
+  match result with
+  | Err why -> Err why
+  | Ok product ->
+    match Dict.get id targets with
+    | Some (FunctionInfo.Variant ctor) -> wrap id (Constructor ctor.head) product
+    | Some (FunctionInfo.Primitive op) -> wrap id (Intrinsic op) product
+    | Some (FunctionInfo.Function _) -> Ok product
+    | _ -> Err ("unknown closure " ++ Global.text id)
+
+lift : Owned.Definition -> Result Product String -> Owned.Function -> Result Product String
+let lift definition result fn =
+  match result with
+  | Err why -> Err why
+  | Ok product ->
+    match NativeFunction.emit definition fn with
+    | Err why -> Err why
+    | Ok function ->
+      let index = fn.original.id
+      let items =
+        if List.isEmpty fn.original.captures then
+          NativeLayout.closure false (NativeLayout.lambdaCell index) function.signature.name (List.length fn.original.arguments) :: product.data
+        else
+          product.data
+      Ok { data = items, functions = function :: product.functions }
+
+type References = { addresses : Set String, functions : Dict String Machine.Signature }
+
+references : References -> Machine.Op -> References
+let references acc op =
+  match op with
+  | Machine.Call sig _ -> { acc with functions = Dict.insert sig.name sig acc.functions }
+  | Machine.Address symbol -> { acc with addresses = Set.insert symbol acc.addresses }
+  | _ -> acc
+
+let blockRefs acc block = List.foldl references acc block.ops
+
+functionRefs : References -> Machine.Function -> References
+let functionRefs acc fn = List.foldl blockRefs acc fn.blocks
+
+let relocation names pair =
+  match pair with
+  | (_, name) -> Set.insert name names
+
+let dataRefs names item = List.foldl relocation names item.relocations
+
+internal batch : List Machine.Function -> List Machine.Data -> Machine.Batch
+let batch functions data =
+  let provided = Set.fromList (List.map (fun fn -> fn.signature.name) functions)
+  let local = Set.fromList (List.map (fun item -> item.name) data)
+  let initial = { addresses = List.foldl dataRefs Set.empty data, functions = Dict.empty }
+  let used = List.foldl functionRefs initial functions
+  let imports = Dict.filter (fun name _ -> not (Set.member name provided)) used.functions
+  let symbols = Set.union local (Set.union provided (Set.fromList (Dict.keys imports)))
+  {
+    data = data,
+    dataImports = Set.toList (Set.difference used.addresses symbols),
+    functions = functions,
+    imports = Dict.values imports
+  }
+
+let instructions fn = List.concatMap (fun block -> block.bindings) fn.original.blocks
+
+build : Owned.Definition -> Machine.Function -> Result Machine.Batch String
+let build definition entry =
+  let lambdas = Dict.values definition.lambdas
+  let code = List.concatMap instructions (definition.entry :: lambdas)
+  let symbols = List.foldl firstClass Set.empty code
+  let texts = List.foldl staticText Set.empty code
+  let base = { data = List.map NativeLayout.text (Set.toList texts), functions = [entry] }
+  let user =
+    if List.isEmpty definition.entry.original.arguments then
+      Ok base
+    else
+      wrap definition.id (User definition.entry.signature) base
+  let lifted = List.foldl (lift definition) user lambdas
+  match List.foldl (wrapValue definition.targets) lifted (Set.toList symbols) with
+  | Err why -> Err why
+  | Ok product -> Ok (batch (List.reverse product.functions) (List.reverse product.data))
+
+internal emit : Owned.Definition -> Result Machine.Batch String
+let emit definition =
+  match OwnershipVerify.check definition with
+  | Err why -> Err why
+  | Ok _ ->
+    match NativeFunction.emit definition definition.entry with
+    | Err why -> Err why
+    | Ok entry -> build definition entry
+
+internal launcher : Global.Name -> FunctionInfo.Signature -> CallFacts.Signature -> Result Machine.Batch String
+let launcher id signature facts =
+  match Poly.split 1 signature.scheme with
+  | Some ([Poly.Apply "Runtime" []], effect, Poly.Apply "Unit" []) ->
+    if signature.arity <> 1 || (effect <> Poly.pure && effect <> Poly.console) then
+      Err "main must accept the default runtime and use only Console"
+    else
+      let sig = Machine.signature "main" [Machine.I32, Machine.I64] [Machine.I32]
+      let (_, a) = Flow.begin sig.params
+      let (unit, b) = NativeOps.constant 1 a
+      let (_, c) = NativeOps.call "fai_benchmark_begin" [unit] b
+      let (_, d) = NativeOps.direct id facts [unit] None c
+      let (_, e) = NativeOps.call "fai_benchmark_end" [unit] d
+      let (zero, f) = Flow.emit Machine.I32 (Machine.Const Machine.I32 0) e
+      match Flow.finish (Flow.close (Machine.Return [zero]) f) with
+      | Err why -> Err why
+      | Ok blocks -> Ok (batch [Machine.function sig [] blocks] [])
+  | _ -> Err "main must accept Runtime and return Unit"

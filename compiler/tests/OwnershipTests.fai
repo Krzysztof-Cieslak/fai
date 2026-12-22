@@ -14,7 +14,7 @@ let build text options =
     match Ownership.insert options calls def with
     | Err reason -> Err reason
     | Ok owned ->
-      match OwnershipVerify.check owned with
+      match NativeBatch.emit owned with
       | Err reason -> Err reason
       | Ok _ -> Ok owned
 
