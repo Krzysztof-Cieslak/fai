@@ -1,0 +1,105 @@
+module Primitive
+
+// The primitive table is reachable only from authenticated library
+// modules. Argument ownership is independent for each runtime operand.
+internal type Spec = {
+  borrowed : List Bool,
+  inputs : List Poly.Ty,
+  output : Poly.Ty,
+  symbol : String
+}
+
+let a = Poly.Parameter 0
+
+let int = Poly.int
+
+let real = Poly.atom "Float"
+
+let char = Poly.atom "Char"
+
+let text = Poly.atom "String"
+
+let bytes = Poly.atom "Bytes"
+
+let array ty = Poly.Apply "Array" [ty]
+
+let call symbol inputs output borrowed = Some {
+  borrowed = borrowed,
+  inputs = inputs,
+  output = output,
+  symbol = "fai_" ++ symbol
+}
+
+let owned symbol inputs output = call symbol inputs output (List.map (fun _ -> false) inputs)
+
+let read symbol inputs output =
+  call (symbol ++ "_borrowed") inputs output (List.map (fun _ -> true) inputs)
+
+internal concat : Spec
+let concat = {
+  borrowed = [false, false],
+  inputs = [text, text],
+  output = text,
+  symbol = "fai_string_concat"
+}
+
+internal lookup : String -> Option Spec
+let lookup name =
+  match name with
+  | "compare" -> read "compare" [a, a] int
+  | "arrayWithCapacity" -> owned "array_with_capacity" [int] (array a)
+  | "arrayLength" -> read "array_length" [array a] int
+  | "arrayGet" -> read "array_get" [array a, int] a
+  | "arraySet" -> owned "array_set" [array a, int, a] (array a)
+  | "arrayPush" -> owned "array_push" [array a, a] (array a)
+  | "arrayRepeat" -> owned "array_repeat" [int, a] (array a)
+  | "arrayUnique" -> owned "array_unique" [array a] (array a)
+  | "intToString" -> owned "int_to_string" [int] text
+  | "intToFloat" -> owned "int_to_float" [int] real
+  | "intAnd" -> owned "int_and" [int, int] int
+  | "intOr" -> owned "int_or" [int, int] int
+  | "intXor" -> owned "int_xor" [int, int] int
+  | "intShiftLeft" -> owned "int_shl" [int, int] int
+  | "intShiftRight" -> owned "int_shr" [int, int] int
+  | "intShiftRightLogical" -> owned "int_shr_logical" [int, int] int
+  | "intComplement" -> owned "int_complement" [int] int
+  | "floatToString" -> owned "float_to_string" [real] text
+  | "floatToInt" -> owned "float_to_int" [real] int
+  | "floatFromBits" -> owned "float_from_bits" [int] real
+  | "floatToBits" -> owned "float_to_bits" [real] int
+  | "sqrt" -> owned "sqrt" [real] real
+  | "charFromCode" -> owned "char_from_code" [int] char
+  | "charToCode" -> owned "char_to_code" [char] int
+  | "charToString" -> owned "char_to_string" [char] text
+  | "isValidCharCode" -> owned "is_valid_char_code" [int] Poly.bool
+  | "stringLength" -> read "string_length" [text] int
+  | "stringByteAt" -> call "string_byte_at_borrowed" [text, int] int [true, false]
+  | "stringContains" -> read "string_contains" [text, text] Poly.bool
+  | "stringFind" -> read "string_find" [text, text] int
+  | "substring" -> owned "string_substring" [int, int, text] text
+  | "take" -> owned "string_take" [int, text] text
+  | "drop" -> owned "string_drop" [int, text] text
+  | "toUpper" -> owned "to_upper" [text] text
+  | "toLower" -> owned "to_lower" [text] text
+  | "trim" -> owned "trim" [text] text
+  | "split" -> read "string_split" [text, text] (Poly.list text)
+  | "arraySplit" -> read "array_split" [text, text] (array text)
+  | "join" -> read "string_join" [text, Poly.list text] text
+  | "arrayJoin" -> read "array_join" [text, array text] text
+  | "bytesLength" -> read "bytes_length" [bytes] int
+  | "bytesGet" -> call "bytes_get_borrowed" [bytes, int] int [true, false]
+  | "bytesFind" -> call "bytes_find_borrowed" [
+    bytes,
+    bytes,
+    int,
+    int
+  ] int [true, true, false, false]
+  | "bytesFromList" -> owned "bytes_from_list" [Poly.list int] bytes
+  | "bytesToList" -> owned "bytes_to_list" [bytes] (Poly.list int)
+  | "bytesConcat" -> owned "bytes_concat" [bytes, bytes] bytes
+  | "bytesConcatMany" -> owned "bytes_concat_many" [Poly.list bytes] bytes
+  | "bytesSlice" -> owned "bytes_slice" [int, int, bytes] bytes
+  | "bytesIsUtf8" -> read "bytes_is_utf8" [bytes] Poly.bool
+  | "bytesFromString" -> owned "bytes_from_string" [text] bytes
+  | "bytesToString" -> owned "bytes_to_string" [bytes] text
+  | _ -> None

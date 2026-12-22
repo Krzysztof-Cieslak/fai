@@ -111,8 +111,12 @@ let validCall ctx binding =
     | Some sig ->
       List.length args = List.length sig.borrowed && reps table args = List.map Some sig.shape.inputs && Dict.get binding.id table = Some sig.shape.output
   | Anf.Compare _ left right -> Dict.get left table = Dict.get right table
-  | Anf.Arithmetic _ left right -> reps table [left, right] = [Some Anf.Raw, Some Anf.Raw]
-  | Anf.Negate id | Anf.Box id -> Dict.get id table = Some Anf.Raw
+  | Anf.Arithmetic _ left right ->
+    let result = Dict.get binding.id table
+    result <> Some Anf.Word && reps table [left, right] = [result, result]
+  | Anf.Negate id ->
+    Dict.get id table = Dict.get binding.id table && Dict.get id table <> Some Anf.Word
+  | Anf.Box id -> Dict.get id table <> Some Anf.Word
   | _ -> List.all (fun id -> Dict.get id table = Some Anf.Word) (Anf.inputs binding.op)
 
 execute : Context -> State -> Owned.Step -> State

@@ -25,16 +25,18 @@ operation : Context -> State -> Anf.Binding -> Option Int -> NativeOps.Emission
 let operation ctx state binding reuse =
   let builder = state.builder
   let reg = slot state.registers
+  let rep id = Dict.getOr Anf.Word id ctx.fn.original.repr
   match binding.op with
-  | Anf.Literal n | Anf.Immediate n -> NativeOps.constant n builder
+  | Anf.Literal n ->
+    let ty = NativeLayout.machine (rep binding.id)
+    Flow.emit ty (Machine.Const ty n) builder
+  | Anf.Immediate n -> NativeOps.constant n builder
   | Anf.StringValue text -> NativeOps.address (NativeLayout.textName text) builder
-  | Anf.Box raw -> NativeOps.call "fai_box_int" [reg raw] builder
-  | Anf.Unbox word -> NativeOps.call "fai_marshal_int" [reg word] builder
-  | Anf.Arithmetic name a b -> ScalarMachine.binary Machine.I64 name (reg a) (reg b) builder
-  | Anf.Negate a -> ScalarMachine.unary "-" (reg a) builder
-  | Anf.Compare name a b ->
-    let raw = Dict.get a ctx.fn.original.repr = Some Anf.Raw
-    NativeOps.comparison raw name (reg a) (reg b) builder
+  | Anf.Box raw -> NativeOps.box (rep raw) (reg raw) builder
+  | Anf.Unbox word -> NativeOps.unbox (rep binding.id) (reg word) builder
+  | Anf.Arithmetic name a b -> NativeOps.arithmetic (rep a) name (reg a) (reg b) builder
+  | Anf.Negate a -> NativeOps.negate (rep a) (reg a) builder
+  | Anf.Compare name a b -> NativeOps.comparison (rep a) name (reg a) (reg b) builder
   | Anf.Tag base -> NativeOps.tag (reg base) builder
   | Anf.Field base index _ -> NativeOps.field (reg base) index builder
   | Anf.Update base index replacement ->
@@ -154,15 +156,16 @@ let emitBlock ctx state block =
   let code = List.foldl (step ctx) initial block.steps
   { code with builder = exit ctx code block }
 
-reserve : Bool -> List Owned.Block -> Dict Int Flow.Label -> Flow.Builder -> Dict Int Flow.Label * Flow.Builder
-let reserve linked blocks table builder =
+reserve : Dict Int Anf.Rep -> Bool -> List Owned.Block -> Dict Int Flow.Label -> Flow.Builder -> Dict Int Flow.Label * Flow.Builder
+let reserve repr linked blocks table builder =
   match blocks with
   | [] -> (table, builder)
   | block :: rest ->
-    let args = List.map (fun _ -> Machine.I64) block.label.params
+    let args =
+      List.map (fun id -> NativeLayout.machine (Dict.getOr Anf.Word id repr)) block.label.params
     let params = if linked && block.label.id = 0 then Machine.I64 :: args else args
     let (label, next) = Flow.reserve params builder
-    reserve linked rest (Dict.insert block.label.id label table) next
+    reserve repr linked rest (Dict.insert block.label.id label table) next
 
 let restore mask values reversed builder =
   match (mask, values) with
@@ -196,7 +199,7 @@ let emit definition fn =
       NativeLayout.uniform (NativeLayout.lifted fn.original.id)
   let frame = NativeLayout.frame fn
   let (entry, first) = Flow.begin signature.params
-  let (labels, a) = reserve frame.linked fn.blocks Dict.empty first
+  let (labels, a) = reserve fn.original.repr frame.linked fn.blocks Dict.empty first
   let header = label labels 0
   let (params, tokens, b) = parameters fn entry a
   let (input, c) =

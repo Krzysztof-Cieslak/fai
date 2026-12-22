@@ -5,6 +5,8 @@ module Functional
 // coordinates live in a separate table that is never part of a scheme.
 internal type Literal =
   | Number Int
+  | Floating Int
+  | Character Int
   | Boolean Bool
   | Text String
   | Unit
@@ -34,6 +36,7 @@ internal type Op =
   | Match Int (List Arm)
   | Sequence (List Arm) Int
   | ListValue (List Int)
+  | ArrayValue (List Int)
   | Tuple (List Int)
   | Record (List (String * Int))
   | Update Int (List (String * Int))
@@ -169,6 +172,8 @@ internal literalType : Literal -> String
 let literalType literal =
   match literal with
   | Number _ -> "Int"
+  | Floating _ -> "Float"
+  | Character _ -> "Char"
   | Boolean _ -> "Bool"
   | Text _ -> "String"
   | Unit -> "Unit"
@@ -186,7 +191,7 @@ let children op =
   | Branch test yes no -> [test, yes, no]
   | Match root arms -> root :: List.map (fun arm -> arm.body) arms
   | Sequence bindings result -> List.append (List.map (fun item -> item.body) bindings) [result]
-  | ListValue ids | Tuple ids -> ids
+  | ListValue ids | ArrayValue ids | Tuple ids -> ids
   | Record fields -> List.map fieldValue fields
   | Update base fields -> base :: List.map fieldValue fields
   | Field base _ -> [base]

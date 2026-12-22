@@ -50,6 +50,20 @@ let intrinsic site op args builder =
   let (values, next) = boxed site args builder
   Anf.add site Anf.Word (Anf.Intrinsic op values) next
 
+let primitive site name args builder =
+  match Primitive.lookup name with
+  | Some spec -> intrinsic site (FunctionInfo.Builtin spec) args builder
+  | None -> Anf.error ("unknown primitive `" ++ name ++ "`") builder
+
+let append site result element =
+  match result with
+  | (array, builder) -> primitive site "arrayPush" [array, element] builder
+
+let array site inputs builder =
+  let (count, first) = Anf.add site Anf.Raw (Anf.Literal (List.length inputs)) builder
+  let initial = primitive site "arrayWithCapacity" [count] first
+  List.foldl (append site) initial inputs
+
 let arity target =
   match target with
   | FunctionInfo.Function sig -> sig.arity
@@ -168,7 +182,9 @@ let binary ctx names site op left right builder =
   let (b, second) = value ctx names right first
   match op with
   | "::" -> make site 1 [a, b] second
-  | "+" | "-" | "*" | "/" | "%" -> Anf.add site Anf.Raw (Anf.Arithmetic op a b) second
+  | "++" -> intrinsic site (FunctionInfo.Builtin Primitive.concat) [a, b] second
+  | "+" | "-" | "*" | "/" | "%" ->
+    Anf.add site (representation ctx site) (Anf.Arithmetic op a b) second
   | _ -> Anf.add site Anf.Word (Anf.Compare op a b) second
 
 bindings : Context -> EnvMap -> List Functional.Arm -> Build -> EnvMap * Build
@@ -203,6 +219,9 @@ let expression ctx names site op builder =
   | Functional.ListValue ids ->
     let (inputs, next) = values ctx names ids [] builder
     list site inputs next
+  | Functional.ArrayValue ids ->
+    let (inputs, next) = values ctx names ids [] builder
+    array site inputs next
   | Functional.Tuple ids ->
     let (inputs, next) = values ctx names ids [] builder
     make site 0 inputs next
@@ -221,7 +240,7 @@ let expression ctx names site op builder =
   | Functional.Binary op x y -> binary ctx names site op x y builder
   | Functional.Unary _ inner ->
     let (raw, next) = value ctx names inner builder
-    Anf.add site Anf.Raw (Anf.Negate raw) next
+    Anf.add site (representation ctx site) (Anf.Negate raw) next
   | Functional.WriteLine host ->
     let (_, next) = value ctx names host builder
     Anf.add site Anf.Word (Anf.GlobalValue write) next

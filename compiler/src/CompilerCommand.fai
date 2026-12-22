@@ -17,6 +17,7 @@ let parse arguments =
   | ["format", path] -> Ok (Render path)
   | "scalar" :: rest -> compile NativeDriver.Scalar rest
   | "functional" :: rest -> compile NativeDriver.Functional rest
+  | "data" :: rest -> compile NativeDriver.Data rest
   | ["list-kernel", input, mode, adapter, identity, work, cache] ->
     if mode = "reuse" || mode = "fresh" then
       Ok (Kernel {

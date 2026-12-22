@@ -6,8 +6,7 @@ replace : State -> State
 let replace current = { current with key = current.key + 1 }
 
 advance : Int -> State -> State
-let advance n state =
-  if n <= 0 then state else advance (n - 1) (replace state)
+let advance n state = if n <= 0 then state else advance (n - 1) (replace state)
 
 let swap (a, b) = (b, a)
 
@@ -19,7 +18,7 @@ let select item =
 
 public main : Runtime -> Unit / { Console }
 let main rt =
-  let first = { text = "α", key = 42 }
+  let first = { key = 42, text = "α" }
   let changed = advance 100000 first
   let (a, b) = swap (first, changed)
   let _ = rt.console.writeLine (Int.toString a.key)

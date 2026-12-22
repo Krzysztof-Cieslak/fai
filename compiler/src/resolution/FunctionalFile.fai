@@ -58,6 +58,14 @@ let declare ctx acc id =
       | Ok scheme ->
         let entry = { scheme = scheme, span = span, visibility = visibility }
         { acc with annotations = Dict.insert name entry acc.annotations }
+  | Ast.Example body ->
+    let name = "$example" ++ Int.toString (Ast.itemIndex id)
+    let entry = { params = [], root = body, span = span, visibility = Ast.Private }
+    let annotation = { scheme = Poly.bool, span = span, visibility = Ast.Private }
+    { acc with
+      annotations = Dict.insert name annotation acc.annotations,
+      bindings = Dict.insert name entry acc.bindings
+    }
   | Ast.TypeDecl _ _ _ _ shape ->
     match Algebra.read ctx id with
     | Err issue -> { acc with errors = issue :: acc.errors }
@@ -129,9 +137,16 @@ let dependencies headers id body =
     | None -> false
   if needsBody id then List.filter needsBody body.globals else []
 
-internal collect : Ast.Module -> Result Functional.Module (List Syntax.Issue)
-let collect tree =
+let ordinary tree id =
+  match (Ast.item tree id).kind with
+  | Ast.Example _ | Ast.Forall _ _ -> false
+  | _ -> true
+
+internal collectAt : String -> Ast.Module -> Result Functional.Module (List Syntax.Issue)
+let collectAt path tree =
   let scope = Option.withDefault "" tree.name
+  let trusted = Library.trusted scope path
+  let roots = if trusted then List.filter (ordinary tree) tree.roots else tree.roots
   let local = List.foldl (typeName tree) Set.empty tree.roots
   let initial = {
     annotations = Dict.empty,
@@ -142,7 +157,7 @@ let collect tree =
     typeSpans = Dict.empty
   }
   let declarations =
-    List.foldl (declare { local = local, scope = scope, tree = tree }) initial tree.roots
+    List.foldl (declare { local = local, scope = scope, tree = tree }) initial roots
   let ctx = { names = declarations.names, scope = scope, tree = tree }
   let empty = {
     bodies = Dict.empty,
@@ -154,7 +169,7 @@ let collect tree =
   let result = Dict.foldl (resolve ctx declarations.annotations) checked declarations.bindings
   if scope = "" then
     Err [Scalar.unsupported tree.header "expected a module name"]
-  else if List.member scope ["Prelude", "Prim", "Int", "List", "Console"] then
+  else if Library.reserved scope && not trusted then
     Err [Global.issue tree.header (Global.problem "FAI2016" ("reserved module `" ++ scope ++ "`"))]
   else if not (List.isEmpty tree.imports) then
     Err (List.map (fun entry ->
@@ -173,3 +188,6 @@ let collect tree =
       name = scope,
       typeSpans = declarations.typeSpans
     }
+
+internal collect : Ast.Module -> Result Functional.Module (List Syntax.Issue)
+let collect tree = collectAt "" tree

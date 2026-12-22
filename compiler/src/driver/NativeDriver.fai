@@ -3,6 +3,7 @@ module NativeDriver
 internal type Language =
   | Scalar
   | Functional
+  | Data
 
 internal type Tools = {
   cc : String,
@@ -31,6 +32,7 @@ type Saved = Dict String (Machine.Batch * ObjectStore.Artifact)
 type Database =
   | Scalars ScalarBackend.Database
   | Functions FunctionalBackend.Database
+  | WithLibrary FunctionalBackend.Database
 
 type Run = {
   db : Database,
@@ -43,7 +45,7 @@ type SessionState = { db : Database, paths : Set String, request : Int, saved : 
 let control language mode =
   match language with
   | Scalar -> List.member mode ["default", "no-fold", "no-borrow", "no-loops"]
-  | Functional -> List.member mode [
+  | Functional | Data -> List.member mode [
     "default",
     "no-borrow",
     "no-loops",
@@ -74,7 +76,7 @@ let parse language args =
   match args with
   | "check" :: first :: rest -> Ok (Check (first :: rest))
   | "audit" :: mode :: first :: rest ->
-    if language = Functional && control language mode then
+    if language <> Scalar && control language mode then
       Ok (Audit mode (first :: rest))
     else
       Err "invalid ownership audit"
@@ -106,25 +108,42 @@ let functionalDb selection =
     stack = selection <> "no-stack",
     tokens = selection <> "no-tokens"
   }
-  Functions (FunctionalBackend.configure options (FunctionalBackend.empty 65536))
+  FunctionalBackend.configure options (FunctionalBackend.empty 65536)
 
-initial : Language -> String -> SessionState
-let initial language selection =
-  let db =
+library : FileSystem -> String -> List Library.Module -> FunctionalBackend.Database -> Result Database String / { FileSystem }
+let library fs sdk entries db =
+  match entries with
+  | [] -> Ok (WithLibrary db)
+  | moduleInfo :: rest ->
+    match SourceDriver.load fs (sdk ++ "/" ++ moduleInfo.path) with
+    | Err error -> Err error
+    | Ok bytes ->
+      if Library.authenticate moduleInfo bytes then
+        let next = FunctionalBackend.put (Library.key moduleInfo.name) bytes db
+        library fs sdk rest next
+      else
+        Err ("incompatible standard source: " ++ moduleInfo.path)
+
+initial : FileSystem -> Language -> String -> String -> Result SessionState String / { FileSystem }
+let initial fs language selection sdk =
+  let result =
     match language with
-    | Scalar -> scalarDb selection
-    | Functional -> functionalDb selection
-  { db = db, paths = Set.empty, request = 0, saved = Dict.empty }
+    | Scalar -> Ok (scalarDb selection)
+    | Functional -> Ok (Functions (functionalDb selection))
+    | Data -> library fs sdk Library.modules (functionalDb selection)
+  Result.map (fun db -> { db = db, paths = Set.empty, request = 0, saved = Dict.empty }) result
 
 let put path bytes db =
   match db with
   | Scalars old -> Scalars (ScalarBackend.put path bytes old)
   | Functions old -> Functions (FunctionalBackend.put path bytes old)
+  | WithLibrary old -> WithLibrary (FunctionalBackend.put path bytes old)
 
 let remove path db =
   match db with
   | Scalars old -> Scalars (ScalarBackend.remove path old)
   | Functions old -> Functions (FunctionalBackend.remove path old)
+  | WithLibrary old -> WithLibrary (FunctionalBackend.remove path old)
 
 evaluate : ScalarWorkspace.Mode -> List String -> Database -> Run
 let evaluate mode paths db =
@@ -135,6 +154,9 @@ let evaluate mode paths db =
   | Functions state ->
     let run = FunctionalWorkspace.run mode paths state
     { db = Functions run.db, objects = run.output.objects, render = FunctionalReport.render run }
+  | WithLibrary state ->
+    let run = FunctionalWorkspace.run mode (List.append Library.keys paths) state
+    { db = WithLibrary run.db, objects = run.output.objects, render = FunctionalReport.render run }
 
 load : FileSystem -> List String -> Database -> Result Database String / { FileSystem }
 let load fs paths db =
@@ -152,7 +174,8 @@ let load fs paths db =
 read : FileSystem -> List String -> SessionState -> Result SessionState String / { FileSystem }
 let read fs paths state =
   let current = Set.fromList paths
-  if List.isEmpty paths || List.length paths <> Set.size current || Set.member "" current then
+  if List.isEmpty paths || List.length paths <> Set.size current || Set.member "" current || List.any (fun path ->
+    String.contains path "\0") paths then
     Err "expected distinct source paths"
   else
     let removed = Set.difference state.paths current
@@ -314,31 +337,45 @@ let session host tools state =
     let _ = host.console.writeLine reply
     session host tools next
 
+inspect : Host -> Language -> String -> Bool -> List String -> Unit / { Console, FileSystem }
+let inspect host language mode audit files =
+  let (sdk, paths) =
+    match (language, files) with
+    | (Data, first :: rest) -> (first, rest)
+    | _ -> ("", files)
+  let result =
+    match initial host.fs language mode sdk with
+    | Err reason -> Err reason
+    | Ok state -> read host.fs paths state
+  match result with
+  | Err error -> host.console.writeLine (SourceDriver.failure error)
+  | Ok loaded ->
+    if audit then
+      match loaded.db with
+      | Functions db -> host.console.writeLine (FunctionalReport.audit paths db)
+      | WithLibrary db ->
+        host.console.writeLine (FunctionalReport.audit (List.append Library.keys paths) db)
+      | _ -> host.console.writeLine (SourceDriver.failure "expected a functional workspace")
+    else
+      let output = evaluate ScalarWorkspace.Check paths loaded.db
+      host.console.writeLine (output.render [] None ScalarReport.empty)
+
 internal run : Host -> Language -> Request -> Unit / { Clock, Console, FileSystem, ProcessHost.Process }
 let run host language action =
   match action with
-  | Audit mode paths ->
-    match read host.fs paths (initial language mode) with
+  | Audit mode paths -> inspect host language mode true paths
+  | Check paths -> inspect host language "default" false paths
+  | Build tools _ | Session tools ->
+    match initial host.fs language tools.control tools.sdk with
     | Err error -> host.console.writeLine (SourceDriver.failure error)
-    | Ok loaded ->
-      match loaded.db with
-      | Functions db -> host.console.writeLine (FunctionalReport.audit paths db)
-      | _ -> host.console.writeLine (SourceDriver.failure "expected a functional workspace")
-  | Check paths ->
-    match read host.fs paths (initial language "default") with
-    | Err error -> host.console.writeLine (SourceDriver.failure error)
-    | Ok loaded ->
-      let output = evaluate ScalarWorkspace.Check paths loaded.db
-      host.console.writeLine (output.render [] None ScalarReport.empty)
-  | Build tools (first :: rest) ->
-    match directory host.fs tools.work with
-    | Err error -> host.console.writeLine (SourceDriver.failure error)
-    | Ok _ ->
-      let (_, reply) =
-        request host tools (ScalarWorkspace.Executable first) (first :: rest) (initial language tools.control)
-      host.console.writeLine reply
-  | Build _ [] -> host.console.writeLine (SourceDriver.failure "expected an entry source")
-  | Session tools ->
-    match directory host.fs tools.work with
-    | Err error -> host.console.writeLine (SourceDriver.failure error)
-    | Ok _ -> session host tools (initial language tools.control)
+    | Ok state ->
+      match directory host.fs tools.work with
+      | Err error -> host.console.writeLine (SourceDriver.failure error)
+      | Ok _ ->
+        match action with
+        | Build _ (first :: rest) ->
+          let (_, reply) =
+            request host tools (ScalarWorkspace.Executable first) (first :: rest) state
+          host.console.writeLine reply
+        | Session _ -> session host tools state
+        | _ -> host.console.writeLine (SourceDriver.failure "expected an entry source")

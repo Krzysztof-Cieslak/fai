@@ -29,6 +29,7 @@ let inputs table op =
     match Dict.get callee table with
     | Some sig -> apply sig.borrowed args
     | None -> all Consume args
+  | Anf.Intrinsic (FunctionInfo.Builtin spec) args -> apply spec.borrowed args
   | Anf.Closure _ _ | Anf.Apply _ _ | Anf.Make _ _ | Anf.Update _ _ _ | Anf.Intrinsic _ _ ->
     all Consume (Anf.inputs op)
   | _ -> all Read (Anf.inputs op)
@@ -84,7 +85,8 @@ let builder binding =
   | Anf.Make _ _ | Anf.Direct _ _ -> true
   | _ -> false
 
-let observeRaw repr facts id = if Dict.get id repr = Some Anf.Raw then consumes facts id else facts
+let observeRaw repr facts id =
+  if Dict.get id repr <> Some Anf.Word then consumes facts id else facts
 
 let uses repr reconstruct facts binding =
   match binding.op with

@@ -14,6 +14,9 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Compile tuples, structural records, Floats, arrays and text and byte
+  operations in the private Fai compiler. Load verified standard-library
+  sources from the runtime SDK and track borrowing per native argument.
 - Preserve integer and floating-point comparisons across inlined generic
   helpers. Equality, ordering and hashing read the exact Float bits even
   when an operand still occupies a uniform slot.

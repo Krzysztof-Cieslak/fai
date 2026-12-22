@@ -8,6 +8,56 @@ let constant n builder = ScalarMachine.constant n builder
 internal call : String -> List Int -> Flow.Builder -> Emission
 let call name args builder = ScalarMachine.call (Machine.word name (List.length args)) args builder
 
+internal bits : Int -> Flow.Builder -> Emission
+let bits value builder = Flow.emit Machine.I64 (Machine.Bitcast Machine.I64 value) builder
+
+internal float : Int -> Flow.Builder -> Emission
+let float value builder = Flow.emit Machine.F64 (Machine.Bitcast Machine.F64 value) builder
+
+internal unbox : Anf.Rep -> Int -> Flow.Builder -> Emission
+let unbox rep value builder =
+  if rep = Anf.Real then
+    ScalarMachine.call (Machine.signature "fai_marshal_float" [
+      Machine.I64
+    ] [Machine.F64]) [value] builder
+  else
+    call "fai_marshal_int" [value] builder
+
+internal box : Anf.Rep -> Int -> Flow.Builder -> Emission
+let box rep value builder =
+  if rep = Anf.Real then
+    let (word, next) = bits value builder
+    call "fai_box_float" [word] next
+  else
+    call "fai_box_int" [value] builder
+
+internal negate : Anf.Rep -> Int -> Flow.Builder -> Emission
+let negate rep value builder =
+  if rep = Anf.Real then
+    let (word, first) = bits value builder
+    let (sign, second) = constant 0x8000000000000000 first
+    let (changed, last) = Flow.emit Machine.I64 (Machine.Bin Machine.BitXor word sign) second
+    float changed last
+  else
+    ScalarMachine.unary "-" value builder
+
+internal arithmetic : Anf.Rep -> String -> Int -> Int -> Flow.Builder -> Emission
+let arithmetic rep op left right builder =
+  if rep = Anf.Real then
+    if op = "%" then
+      let sig = Machine.signature "fmod" [Machine.F64, Machine.F64] [Machine.F64]
+      ScalarMachine.call sig [left, right] builder
+    else
+      let kind =
+        match op with
+        | "+" -> Machine.Add
+        | "-" -> Machine.Sub
+        | "*" -> Machine.Mul
+        | _ -> Machine.Div
+      Flow.emit Machine.F64 (Machine.Bin kind left right) builder
+  else
+    ScalarMachine.binary Machine.I64 op left right builder
+
 internal drop : Int -> Flow.Builder -> Flow.Builder
 let drop value builder =
   let sig = Machine.signature "fai_drop" [Machine.I64] []
@@ -104,6 +154,7 @@ let intrinsic op args builder =
   | (FunctionInfo.Compare, [_, _]) -> call "fai_compare" args builder
   | (FunctionInfo.ShowInt, [_]) -> call "fai_int_to_string" args builder
   | (FunctionInfo.Write, [_]) -> call "fai_console_write_line" args builder
+  | (FunctionInfo.Builtin spec, _) -> call spec.symbol args builder
   | _ -> (-1, builder)
 
 internal predicate : Int -> Flow.Builder -> Emission
@@ -124,9 +175,18 @@ let rawCompare symbol x y builder =
   let (condition, next) = ScalarMachine.binary Machine.I8 symbol x y builder
   boolean condition next
 
-internal comparison : Bool -> String -> Int -> Int -> Flow.Builder -> Emission
-let comparison raw symbol x y builder =
-  if raw then
+internal comparison : Anf.Rep -> String -> Int -> Int -> Flow.Builder -> Emission
+let comparison rep symbol x y builder =
+  if rep = Anf.Real then
+    let (a, first) = bits x builder
+    let (b, second) = bits y first
+    if symbol = "=" || symbol = "<>" then
+      rawCompare symbol a b second
+    else
+      let (ordering, third) = call "fai_float_compare_bits" [a, b] second
+      let (zero, last) = constant 1 third
+      rawCompare symbol ordering zero last
+  else if rep = Anf.Raw then
     rawCompare symbol x y builder
   else if symbol = "=" then
     call "fai_equal_borrowed" [x, y] builder
