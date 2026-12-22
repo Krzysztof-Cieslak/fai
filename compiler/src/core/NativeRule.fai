@@ -1,0 +1,75 @@
+module NativeRule
+
+internal rep : DataOp.Element -> Anf.Rep
+let rep elem =
+  match elem with
+  | DataOp.Integer -> Anf.Raw
+  | DataOp.FloatSlot -> Anf.Real
+  | _ -> Anf.Word
+
+internal shape : DataOp.Code -> Anf.Shape
+let shape op =
+  let i = Anf.Raw
+  let f = Anf.Real
+  let v = Anf.Word
+  let sig inputs output = { inputs = inputs, output = output }
+  match op with
+  | DataOp.Length -> sig [v] i
+  | DataOp.ByteAt _ -> sig [v, i] i
+  | DataOp.Get elem _ -> sig [v, i] (rep elem)
+  | DataOp.SetAt elem _ -> sig [v, i, rep elem] v
+  | DataOp.Push elem -> sig [v, rep elem] v
+  | DataOp.Reserve -> sig [i] v
+  | DataOp.Repeat -> sig [i, v] v
+  | DataOp.Bits "complement" -> sig [i] i
+  | DataOp.Bits _ -> sig [i, i] i
+  | DataOp.ToFloat | DataOp.FromBits -> sig [i] f
+  | DataOp.ToInt | DataOp.ToBits -> sig [f] i
+  | DataOp.SquareRoot -> sig [f] f
+  | DataOp.ShowInt -> sig [i] v
+  | DataOp.Substring | DataOp.Slice -> sig [i, i, v] v
+  | DataOp.Take | DataOp.Drop -> sig [i, v] v
+
+internal emit : Int -> DataOp.Code -> List Int -> Anf.Builder -> Int * Anf.Builder
+let emit site code args builder =
+  let sig = shape code
+  let (inputs, next) = Anf.adapt site sig.inputs args builder
+  Anf.add site sig.output (Anf.Native code inputs) next
+
+let scalar scope member =
+  match (scope, member) with
+  | ("Int", "and") | ("Int", "or") | ("Int", "xor") | ("Int", "complement") | ("Int", "shiftLeft") | ("Int", "shiftRight") | ("Int", "shiftRightLogical") ->
+    Some (DataOp.Bits member)
+  | ("Int", "toFloat") -> Some DataOp.ToFloat
+  | ("Int", "toString") -> Some DataOp.ShowInt
+  | ("Float", "toInt") -> Some DataOp.ToInt
+  | ("Float", "fromBits") -> Some DataOp.FromBits
+  | ("Float", "toBits") -> Some DataOp.ToBits
+  | ("Float", "sqrt") -> Some DataOp.SquareRoot
+  | ("Bytes", "length") | ("Array", "length") -> Some DataOp.Length
+  | ("Bytes", "slice") -> Some DataOp.Slice
+  | ("String", "substring") -> Some DataOp.Substring
+  | ("String", "take") -> Some DataOp.Take
+  | ("String", "drop") -> Some DataOp.Drop
+  | ("Array", "repeat") -> Some DataOp.Repeat
+  | ("Array", "withCapacity") -> Some DataOp.Reserve
+  | _ -> None
+
+let elementOf ty =
+  match ty with
+  | Poly.Apply "Array" [element] -> DataOp.element element
+  | _ -> DataOp.Dynamic
+
+// Only a saturated call to a resolved library function is eligible. The
+// standard module names are reserved and the loader authenticates their
+// sources. Evaluate every argument before reordering any register.
+internal select : Global.Name -> Poly.Ty -> List Int -> Option (DataOp.Code * List Int)
+let select name result args =
+  match (name.scope, name.binding, args) with
+  | ("Array", "unsafeGet", [index, array]) ->
+    Some (DataOp.Get (DataOp.element result) DataOp.Checked, [array, index])
+  | ("Array", "unsafeSet", [index, item, array]) ->
+    Some (DataOp.SetAt (elementOf result) DataOp.Checked, [array, index, item])
+  | ("Array", "push", [item, array]) -> Some (DataOp.Push (elementOf result), [array, item])
+  | ("Bytes", "unsafeGet", [index, bytes]) -> Some (DataOp.ByteAt DataOp.Checked, [bytes, index])
+  | _ -> Option.map (fun code -> (code, args)) (scalar name.scope name.binding)

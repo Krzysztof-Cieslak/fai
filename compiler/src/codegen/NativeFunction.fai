@@ -73,6 +73,7 @@ let operation ctx state binding reuse =
     | None -> ([], builder)
     | Some signature -> NativeOps.direct name signature (List.map group args) reuse builder
   | Anf.Intrinsic builtin args -> one (NativeOps.intrinsic builtin (List.map reg args) builder)
+  | Anf.Native code args -> one (NativeData.operation code (List.map reg args) builder)
 
 let permanent known binding =
   match binding.op with

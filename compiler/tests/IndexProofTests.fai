@@ -1,0 +1,101 @@
+module IndexProofTests
+
+let binding id op = { id = id, op = op, origin = id }
+
+let operation id code args = binding id (Anf.Native code args)
+
+let read id base index = operation id (DataOp.Get DataOp.Integer DataOp.Checked) [base, index]
+
+let zero = binding 4 (Anf.Literal 0)
+
+let length = operation 5 DataOp.Length [0]
+
+let upper = binding 6 (Anf.Compare "<" 2 5)
+
+let lower = binding 7 (Anf.Compare ">=" 2 4)
+
+let repeated = [read 8 0 2, read 9 0 2]
+
+let block id bindings exit = { bindings = bindings, exit = exit, label = { id = id, params = [] } }
+
+let proof binding =
+  match binding.op with
+  | Anf.Native (DataOp.Get _ mode) _ | Anf.Native (DataOp.SetAt _ mode) _ | Anf.Native (DataOp.ByteAt mode) _ -> [
+    mode
+  ]
+  | _ -> []
+
+let check options blocks expected =
+  let fn = {
+    arguments = [0, 1, 2, 3],
+    blocks = blocks,
+    captures = [],
+    id = -1,
+    repr = Dict.fromList (List.map (fun id -> (id, Anf.Raw)) (List.range 2 20)),
+    shape = { inputs = [Anf.Word, Anf.Word, Anf.Raw, Anf.Raw], output = Anf.Raw }
+  }
+  let result = IndexProof.optimize options fn
+  let actual = List.concatMap (fun b -> List.concatMap proof b.bindings) result.blocks
+  Expect.isTrue "unexpected bounds decisions" (expected = actual)
+
+let single ops = [block 0 ops (Anf.Return 9)]
+
+let enabled = FunctionalOptimize.enabled
+
+let guarded = [
+  block 0 [zero, lower] (Anf.Branch 7 1 3),
+  block 1 [length, upper] (Anf.Branch 6 2 3),
+  block 2 [read 9 0 2] (Anf.Return 9),
+  block 3 [] (Anf.Return 4)
+]
+
+let unrelated _ = check enabled (single [read 8 0 2, read 9 1 2]) [DataOp.Checked, DataOp.Checked]
+
+let plusOne _ =
+  let next = binding 10 (Anf.Arithmetic "+" 2 3)
+  check enabled (single [read 8 0 2, next, read 9 0 10]) [DataOp.Checked, DataOp.Checked]
+
+let branch _ =
+  let cases = [
+    block 0 [zero, lower] (Anf.Branch 7 1 2),
+    block 1 [read 8 0 2] (Anf.Jump 3 []),
+    block 2 [] (Anf.Jump 3 []),
+    block 3 [read 9 0 2] (Anf.Return 9)
+  ]
+  check enabled cases [DataOp.Checked, DataOp.Checked]
+
+let update _ =
+  let write = operation 10 (DataOp.SetAt DataOp.Integer DataOp.Checked) [0, 2, 8]
+  check enabled (single [
+    read 8 0 2,
+    write,
+    read 9 10 2
+  ]) [DataOp.Checked, DataOp.Proven, DataOp.Proven]
+
+let repetition count expected =
+  let repeat = operation 10 DataOp.Repeat [11, 1]
+  check enabled (single [zero, binding 11 (Anf.Literal count), repeat, read 9 10 4]) [expected]
+
+let unchecked = DataOp.Proven
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "index proofs" [
+  Test.test "retain the first probe" (fun _ -> check enabled (single repeated) [
+    DataOp.Checked,
+    unchecked
+  ]),
+  Test.test "disable the analysis" (fun _ -> check { enabled with
+    bounds = false
+  } (single repeated) [DataOp.Checked, DataOp.Checked]),
+  Test.test "shadow only proven reads" (fun _ -> check { enabled with
+    shadow = true
+  } (single repeated) [DataOp.Checked, DataOp.Shadow]),
+  Test.test "two dominating comparisons" (fun _ -> check enabled guarded [unchecked]),
+  Test.test "do not transfer to another buffer" unrelated,
+  Test.test "wrapping expressions require a new proof" plusOne,
+  Test.test "intersect branch evidence" branch,
+  Test.test "updates retain the same length" update,
+  Test.test "repeat one" (fun _ -> repetition 1 unchecked),
+  Test.test "empty repeat" (fun _ -> repetition 0 DataOp.Checked),
+  Test.test "negative repeat" (fun _ -> repetition (-1) DataOp.Checked)
+]

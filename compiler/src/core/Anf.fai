@@ -31,6 +31,7 @@ internal type Operator =
   | Direct Global.Name (List Int)
   | Apply Int (List Int)
   | Intrinsic FunctionInfo.Intrinsic (List Int)
+  | Native DataOp.Code (List Int)
 
 internal type Binding = { id : Int, op : Operator, origin : Int }
 
@@ -122,7 +123,8 @@ let inputs op =
   | Literal _ | Immediate _ | StringValue _ | GlobalValue _ -> []
   | Box id | Unbox id | Negate id | Tag id | Field id _ _ | Component id _ -> [id]
   | Arithmetic _ x y | Compare _ x y | Update x _ y -> [x, y]
-  | Bundle args | Make _ args | Closure _ args | Direct _ args | Intrinsic _ args -> args
+  | Bundle args | Make _ args | Closure _ args | Direct _ args | Intrinsic _ args | Native _ args ->
+    args
   | Apply head args -> head :: args
 
 internal operands : Exit -> List Int

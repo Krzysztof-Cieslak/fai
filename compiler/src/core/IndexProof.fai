@@ -1,0 +1,149 @@
+module IndexProof
+
+// Facts concern the current invocation's immutable SSA values. A tail
+// recurrence replaces all arguments together and starts with no facts.
+type Index =
+  | Constant Int
+  | Register Int
+  | Unboxed Int
+
+type Fact =
+  | Nonnegative Index
+  | Before Index Int
+
+type Facts = Set Fact
+
+type Evidence = {
+  capacities : Dict Int Int,
+  indices : Dict Int Index,
+  lengths : Dict Int Int,
+  roots : Dict Int Int,
+  tests : Dict Int (String * Int * Int)
+}
+
+index : Evidence -> Int -> Index
+let index e id = Dict.getOr (Register id) id e.indices
+
+root : Evidence -> Int -> Int
+let root e id = Dict.getOr id id e.roots
+
+remember : Evidence -> Int -> Index -> Evidence
+let remember e id value = { e with indices = Dict.insert id value e.indices }
+
+length : Evidence -> Int -> Int -> Evidence
+let length e id n = { e with capacities = Dict.insert id n e.capacities }
+
+summarize : Dict Int Anf.Rep -> Evidence -> Anf.Binding -> Evidence
+let summarize reps e binding =
+  let id = binding.id
+  match binding.op with
+  | Anf.Literal n -> if Dict.get id reps = Some Anf.Raw then remember e id (Constant n) else e
+  | Anf.Unbox from -> if Dict.get id reps = Some Anf.Raw then remember e id (Unboxed from) else e
+  | Anf.Native DataOp.Length [array] -> { e with lengths = Dict.insert id (root e array) e.lengths }
+  | Anf.Native DataOp.Reserve _ -> length e id 0
+  | Anf.Native DataOp.Repeat [count, _] ->
+    match index e count with
+    | Constant n -> length e id (if n < 0 then 0 else n)
+    | _ -> e
+  | Anf.Native (DataOp.Push _) [xs, _] -> length e id (Dict.getOr 0 (root e xs) e.capacities + 1)
+  | Anf.Native (DataOp.SetAt _ _) [xs, _, _] -> { e with
+    roots = Dict.insert id (root e xs) e.roots
+  }
+  | Anf.Compare op a b -> { e with tests = Dict.insert id (op, a, b) e.tests }
+  | _ -> e
+
+let lower e facts id = Set.insert (Nonnegative (index e id)) facts
+
+let bound e facts id array = Set.insert (Before (index e id) array) facts
+
+let valid e facts id array =
+  let key = index e id
+  let base = root e array
+  match key with
+  | Constant n ->
+    n >= 0 && (n < Dict.getOr 0 base e.capacities || Set.member (Before key base) facts)
+  | _ -> Set.member (Nonnegative key) facts && Set.member (Before key base) facts
+
+// a < b, or a <= b. An upper bound is useful only for a strict
+// comparison to the length of the very same buffer.
+let less e strict a b facts =
+  let next =
+    match index e a with
+    | Constant n -> if n >= 0 || (strict && n = -1) then lower e facts b else facts
+    | _ -> facts
+  match Dict.get b e.lengths with
+  | Some buffer -> if strict then bound e next a buffer else next
+  | None -> next
+
+let condition e flag taken facts =
+  match Dict.get flag e.tests with
+  | Some ("<", a, b) -> if taken then less e true a b facts else less e false b a facts
+  | Some ("<=", a, b) -> if taken then less e false a b facts else less e true b a facts
+  | Some (">", a, b) -> if taken then less e true b a facts else less e false a b facts
+  | Some (">=", a, b) -> if taken then less e false b a facts else less e true a b facts
+  | _ -> facts
+
+type Scan = { facts : Facts, reversed : List Anf.Binding }
+
+access : Evidence -> DataOp.Bounds -> Scan -> Anf.Binding -> Int -> Int -> (DataOp.Bounds -> Anf.Operator) -> Scan
+let access e proof state binding array id replace =
+  let next = bound e (lower e state.facts id) id (root e array)
+  let op = if valid e state.facts id array then replace proof else binding.op
+  { facts = next, reversed = { binding with op = op } :: state.reversed }
+
+step : Evidence -> DataOp.Bounds -> Scan -> Anf.Binding -> Scan
+let step e proof state binding =
+  match binding.op with
+  | Anf.Native (DataOp.Get elem _) [array, id] ->
+    access e proof state binding array id (fun p -> Anf.Native (DataOp.Get elem p) [array, id])
+  | Anf.Native (DataOp.ByteAt _) [bytes, id] ->
+    access e proof state binding bytes id (fun p -> Anf.Native (DataOp.ByteAt p) [bytes, id])
+  | Anf.Native (DataOp.SetAt elem _) [array, id, value] ->
+    access e proof state binding array id (fun p -> Anf.Native (DataOp.SetAt elem p) [
+      array,
+      id,
+      value
+    ])
+  | _ -> { state with reversed = binding :: state.reversed }
+
+let propagate target facts entries =
+  let agreed =
+    match Dict.get target entries with
+    | Some previous -> Set.intersection previous facts
+    | None -> facts
+  Dict.insert target agreed entries
+
+type Walk = { blocks : List Anf.Block, entries : Dict Int Facts }
+
+rewrite : Evidence -> DataOp.Bounds -> Walk -> Anf.Block -> Walk
+let rewrite e proof walk block =
+  let initial = { facts = Dict.getOr Set.empty block.label.id walk.entries, reversed = [] }
+  let result = List.foldl (step e proof) initial block.bindings
+  let entries =
+    match block.exit with
+    | Anf.Jump target _ -> propagate target result.facts walk.entries
+    | Anf.Branch flag yes no ->
+      let next = propagate yes (condition e flag true result.facts) walk.entries
+      propagate no (condition e flag false result.facts) next
+    | _ -> walk.entries
+  {
+    blocks = { block with bindings = List.reverse result.reversed } :: walk.blocks,
+    entries = entries
+  }
+
+internal optimize : FunctionalOptimize.Options -> Anf.Function -> Anf.Function
+let optimize options fn =
+  if not options.bounds then
+    fn
+  else
+    let empty = {
+      capacities = Dict.empty,
+      indices = Dict.empty,
+      lengths = Dict.empty,
+      roots = Dict.empty,
+      tests = Dict.empty
+    }
+    let e = List.foldl (fun acc b -> List.foldl (summarize fn.repr) acc b.bindings) empty fn.blocks
+    let proof = DataOp.checked true options.shadow
+    let result = List.foldl (rewrite e proof) { blocks = [], entries = Dict.empty } fn.blocks
+    { fn with blocks = List.reverse result.blocks }

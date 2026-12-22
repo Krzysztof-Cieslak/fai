@@ -69,9 +69,12 @@ let settings key input =
     | _ -> defaults
   if key = Lowering then
     Query.Done (Options { defaults with
+      bounds = opts.bounds,
       constructors = opts.constructors,
       inline = opts.inline,
       loops = opts.loops,
+      native = opts.native,
+      shadow = opts.shadow,
       spread = opts.spread
     })
   else
