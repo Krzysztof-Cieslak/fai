@@ -91,13 +91,21 @@ def activated(baseline, other, mode):
     return {"changed": changed, "removed": removed, "added": added}
 
 
+def resident_build(retained, stages):
+    """An object cache hit must not conceal eviction of the inference graph."""
+    check(0 < retained <= 131_072, "invalid compiler profile state")
+    check(all(stage.get("evictions") == 0 for stage in stages),
+          "the compiler's own build evicted query results")
+
+
 def profile_answer(data, expected):
     check(data["schemaVersion"] == 1 and data["ok"] and set(data["phases"]) == set(PHASES),
           "incomplete compiler profile")
     check(all(data["phases"][name]["executions"] > 0 for name in PHASES if name != "encoding"),
           "the profile skipped a query family")
     compilation = scalar.validated(data["compilation"])
-    check(compilation["ok"] and 0 < data["retained"] <= 65536, "invalid compiler profile state")
+    check(compilation["ok"], "invalid compiler profile state")
+    resident_build(data["retained"], data["phases"].values())
     check(all(rebuild.digest(compilation[k]) == expected[k] for k in ("signatures", "locals")),
           "compiler profile changed the checked signatures or local types")
     code = data["instructions"]
@@ -237,6 +245,7 @@ def replay_builds(inputs, binary, folder):
             scalar.validated(diagnostic)
             response, build_ns = scalar.exchange(process, "build", files, timeout=600, limit=1 << 27)
             scalar.validated(response)
+            resident_build(response["retained"], [diagnostic["work"], response["work"]])
             start = time.perf_counter_ns()
             cold = subprocess.check_output([*tools("build", "default", folder / name), "--", *files],
                                            timeout=600)

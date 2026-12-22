@@ -7,6 +7,7 @@ type Context = {
   keys : List OffsetEvidence.Key,
   lambdas : Dict Int FreeVariables.Lambda,
   local : LocalEvidence.Info,
+  methods : StaticMethods.Index,
   options : FunctionalOptimize.Options,
   routes : Dict Int TailCells.Route,
   self : Bool,
@@ -115,6 +116,14 @@ let helperFor ctx name remaining =
   else
     None
 
+let dictionary site slots builder =
+  let add state slot =
+    let (values, previous) = state
+    let (id, next) = Anf.add site Anf.Word (Anf.Closure slot []) previous
+    (id :: values, next)
+  let (reversed, done) = List.foldl add ([], builder) slots
+  make site 0 (List.reverse reversed) done
+
 reference : Context -> EnvMap -> Int -> Global.Name -> Build -> Int * Build
 let reference ctx names site name builder =
   match Dict.get name ctx.typed.targets with
@@ -122,14 +131,21 @@ let reference ctx names site name builder =
     let (offsets, first) =
       RecordLayout.supply ctx.typed (evidence ctx names) site sig.scheme builder
     if sig.arity = 0 then
-      let constant =
-        if ctx.options.aggregateHelpers && FunctionalOptimize.constantType sig then
-          helperFor ctx name first.budget
-        else
-          None
+      let ordinary state = Anf.add site (shape ctx sig).output (Anf.Direct name offsets) state
+      let constant = if ctx.options.aggregateHelpers then helperFor ctx name first.budget else None
       match constant with
-      | Some helper -> inlineBody ctx helper [] first
-      | None -> Anf.add site (shape ctx sig).output (Anf.Direct name offsets) first
+      | Some helper ->
+        if FunctionalOptimize.constantType sig then
+          inlineBody ctx helper [] first
+        else if ctx.self then
+          match Dict.get name ctx.methods.entries with
+          | Some slots -> dictionary site slots { first with
+            budget = first.budget - Dict.size helper.body.nodes
+          }
+          | None -> ordinary first
+        else
+          ordinary first
+      | None -> ordinary first
     else
       let (callee, next) = Anf.add site Anf.Word (Anf.GlobalValue name) first
       apply site callee offsets next
@@ -235,6 +251,36 @@ let invoke ctx failure env callback args builder =
       | (None, Some target) -> direct nested env id id name target args builder
       | _ -> Anf.error "missing sequence callback" builder
 
+unroll : Context -> EnvMap -> Int -> Pipeline.Loop -> List Int -> Build -> Int * Build
+let unroll ctx names site loop items builder =
+  let (seed, a) =
+    match loop.consumer with
+    | Pipeline.Fold _ initial -> value ctx names initial builder
+    | _ -> Anf.add site Anf.Raw (Anf.Literal 0) builder
+  let (strict, b) = values ctx names items [] a
+  let call = invoke ctx ctx.failure names
+  let stage state current =
+    let (item, previous) = state
+    match current with
+    | Pipeline.Map f -> call f [item] previous
+    | _ -> Anf.error "unexpected filter in literal fold" previous
+  let step state input =
+    let (acc, before) = state
+    let (item, next) = List.foldl stage (input, before) loop.stages
+    match loop.consumer with
+    | Pipeline.Fold f _ ->
+      let (result, done) = call f [acc, item] next
+      Anf.coerce site (representation ctx site) result done
+    | Pipeline.Sum | Pipeline.Count ->
+      let (n, last) =
+        if loop.consumer = Pipeline.Sum then
+          Anf.coerce site Anf.Raw item next
+        else
+          Anf.add site Anf.Raw (Anf.Literal 1) next
+      Anf.add site Anf.Raw (Anf.Arithmetic "+" acc n) last
+    | _ -> Anf.error "unexpected literal consumer" next
+  List.foldl step (seed, b) strict
+
 application : Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
 let application ctx names site head args builder =
   let environment = {
@@ -246,12 +292,17 @@ let application ctx names site head args builder =
   let loop = if ctx.self then Pipeline.identify environment site else None
   match loop with
   | Some recipe ->
-    let hooks = {
-      hidden = OffsetEvidence.slots ctx.keys,
-      invoke = invoke ctx,
-      read = value ctx names
+    match Pipeline.unroll environment recipe builder.budget with
+    | Some (items, cost) -> unroll ctx names site recipe items { builder with
+      budget = builder.budget - cost
     }
-    CollectionLower.lower ctx.typed.body.id site ctx.options (representation ctx site) hooks names recipe builder
+    | None ->
+      let hooks = {
+        hidden = OffsetEvidence.slots ctx.keys,
+        invoke = invoke ctx,
+        read = value ctx names
+      }
+      CollectionLower.lower ctx.typed.body.id site ctx.options (representation ctx site) hooks names recipe builder
   | None ->
     let choice =
       if ctx.options.dictionaries && not (Dict.isEmpty ctx.typed.selections) then
@@ -474,7 +525,14 @@ let binary ctx names site op left right builder =
       | Some (Anf.Spread _) -> true
       | Some rep -> Anf.special rep
       | None -> false
-    if uniform a || uniform b then
+    let immediate =
+      match Dict.get left ctx.typed.types with
+      | Some (Poly.Apply "Bool" []) | Some (Poly.Apply "Char" []) | Some (Poly.Apply "Unit" []) ->
+        true
+      | _ -> false
+    if immediate && ctx.options.native then
+      NativeRule.emit site (DataOp.ImmediateCompare op) [a, b] second
+    else if uniform a || uniform b then
       let (x, third) = Anf.coerce site Anf.Word a second
       let (y, final) = Anf.coerce site Anf.Word b third
       Anf.add site Anf.Word (Anf.Compare op x y) final
@@ -905,11 +963,28 @@ let capture local id fn =
   let offsets = OffsetEvidence.slots (LocalEvidence.frame local id).captured
   { fn with captures = List.append offsets fn.captures }
 
+relocate : Context -> Set Int -> Int -> StaticMethods.Method -> Result (Dict Int Anf.Function) String -> Result (Dict Int Anf.Function) String
+let relocate ctx used index method previous =
+  if not (Set.member index used) then
+    previous
+  else
+    match previous with
+    | Err why -> Err why
+    | Ok functions ->
+      let owner = helperContext ctx method.owner
+      match lift owner method.original method.lambda (Ok Dict.empty) with
+      | Err why -> Err why
+      | Ok moved ->
+        match Dict.get method.original moved with
+        | Some fn -> Ok (Dict.insert index { fn with id = index } functions)
+        | None -> Err "missing relocated method"
+
 internal definition : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
 let definition options helpers typed = specialize options helpers Dict.empty typed
 
 internal specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionInfo.Typed -> Result Anf.Definition String
-let specialize options helpers factories typed =
+let specialize options helpers factories source =
+  let typed = FunctionAliases.expose source
   let local = LocalEvidence.analyze typed
   let lambdas = Dict.map (capture local) (FreeVariables.collect typed.body)
   let shape = Anf.shapeFor typed.plain options typed.signature
@@ -922,6 +997,7 @@ let specialize options helpers factories typed =
     keys = local.root,
     lambdas = lambdas,
     local = local,
+    methods = StaticMethods.collect lambdas helpers,
     options = options,
     routes = routes,
     self = true,
@@ -931,16 +1007,20 @@ let specialize options helpers factories typed =
   match lower ctx (-1) [] typed.body.parameters typed.body.root with
   | Err message -> Err message
   | Ok (entry, generated) ->
-    match Dict.foldl (lift ctx) (Ok Dict.empty) lambdas with
+    let own = Dict.foldl (lift ctx) (Ok Dict.empty) lambdas
+    let roots = closures entry
+    let copy = relocate ctx (Set.fromList roots)
+    match Dict.foldl copy own ctx.methods.methods with
     | Err message -> Err message
     | Ok lifted ->
       let targets = Dict.foldl merge (Dict.foldl merge typed.targets helpers) factories
       let complete = Dict.insert write (FunctionInfo.Primitive FunctionInfo.Write) targets
-      let live = reachable lifted (closures entry) Dict.empty
+      let live = reachable lifted roots Dict.empty
       Ok {
         entry = entry,
         generated = generated,
         id = typed.body.id,
         lambdas = live,
+        scan = BorrowScan.infer typed.signature entry,
         targets = complete
       }

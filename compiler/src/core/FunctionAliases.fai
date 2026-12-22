@@ -1,0 +1,76 @@
+module FunctionAliases
+
+// A global function is already an immutable closure. Follow its aliases
+// before capture collection and saturation. Reading a nullary initializer
+// can perform work; applying hidden offsets can build a partial application.
+// Both must retain their original binding and lifetime.
+type Aliases = Dict Int Global.Name
+
+let slot arm =
+  match arm.pattern with
+  | Functional.Pattern _ (Functional.Bind id) -> Some id
+  | _ -> None
+
+bind : FunctionInfo.Typed -> Aliases -> Functional.Arm -> Aliases
+let bind typed aliases arm =
+  let body = typed.body
+  match slot arm with
+  | None -> aliases
+  | Some id ->
+    match Dict.get (FunctionalOptimize.bare body arm.body) body.nodes with
+    | Some (Functional.Reference name) ->
+      match Dict.get name typed.targets with
+      | Some (FunctionInfo.Function signature) ->
+        if signature.arity > 0 && signature.forcing = Poly.pure && List.isEmpty (OffsetEvidence.keys signature.scheme) then
+          Dict.insert id name aliases
+        else
+          aliases
+      | _ -> aliases
+    | Some (Functional.Local source) ->
+      match Dict.get source aliases with
+      | Some name -> Dict.insert id name aliases
+      | None -> aliases
+    | _ -> aliases
+
+// Binder IDs are unique within a definition, including across lambda
+// boundaries. The outer sequence supplies aliases to each nested body.
+let gather typed pending aliases =
+  match pending with
+  | [] -> aliases
+  | first :: rest ->
+    match Dict.get first typed.body.nodes with
+    | None -> gather typed rest aliases
+    | Some op ->
+      let next =
+        match op with
+        | Functional.Sequence statements _ -> List.foldl (bind typed) aliases statements
+        | _ -> aliases
+      gather typed (List.append (Functional.children op) rest) next
+
+let replace aliases _ op =
+  match op with
+  | Functional.Local slot ->
+    match Dict.get slot aliases with
+    | Some id -> Functional.Reference id
+    | None -> op
+  | Functional.Sequence statements tail ->
+    let keep arm =
+      match slot arm with
+      | Some id -> not (Dict.member id aliases)
+      | None -> true
+    match List.filter keep statements with
+    | [] -> Functional.Alias tail
+    | rest -> Functional.Sequence rest tail
+  | _ -> op
+
+internal expose : FunctionInfo.Typed -> FunctionInfo.Typed
+let expose typed =
+  let body = typed.body
+  if Dict.isEmpty typed.targets then
+    typed
+  else
+    let aliases = gather typed [body.root] Dict.empty
+    if Dict.isEmpty aliases then
+      typed
+    else
+      { typed with body = { body with nodes = Dict.map (replace aliases) body.nodes } }

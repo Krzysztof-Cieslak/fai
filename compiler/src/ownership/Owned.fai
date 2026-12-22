@@ -12,16 +12,20 @@ internal type Step =
 
 internal type Block = {
   exit : Anf.Exit,
+  freeNo : Option Token,
+  freeYes : Option Token,
   inherited : Set Int,
   label : Anf.Label,
   no : List Int,
   steps : List Step,
+  storage : Option (Token * Int),
   yes : List Int
 }
 
 internal type Function = {
   blocks : List Block,
   closures : Dict Int ClosureUse.Placement,
+  cursors : Set Int,
   loans : Set Int,
   original : Anf.Function,
   signature : CallFacts.Signature
@@ -37,6 +41,7 @@ internal type Definition = {
 
 internal type Context = {
   calls : CallFacts.Table,
+  cursors : Set Int,
   fn : Anf.Function,
   loans : Set Int,
   signature : CallFacts.Signature
@@ -47,6 +52,14 @@ let tracked ctx id = Anf.tracked ctx.fn.repr id
 
 internal owned : Context -> Int -> Bool
 let owned ctx id = tracked ctx id && not (Set.member id ctx.loans)
+
+internal outgoing : Set Int -> List Bool -> Anf.Exit -> CallFacts.Uses
+let outgoing cursors borrowed exit =
+  match exit with
+  | Anf.Jump _ args ->
+    let mode id = if Set.member id cursors then CallFacts.Read else CallFacts.Consume
+    List.map (fun id -> (id, mode id)) args
+  | _ -> CallFacts.outgoing borrowed exit
 
 internal tokenSize : CallFacts.Table -> Anf.Operator -> Option Int
 let tokenSize calls op =

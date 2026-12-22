@@ -1,0 +1,78 @@
+module StaticMethods
+
+// Relocating a literal instance requires fresh lifted-function identities
+// in the caller. Keep the original body and local numbering for each method;
+// only its address in the enclosing native batch changes.
+internal type Method = { lambda : FreeVariables.Lambda, original : Int, owner : FunctionInfo.Typed }
+
+internal type Index = {
+  entries : Dict Global.Name (List Int),
+  methods : Dict Int Method,
+  next : Int
+}
+
+internal candidate : FunctionInfo.Signature -> Bool
+let candidate signature =
+  match signature.scheme with
+  | Poly.Apply name [] ->
+    signature.arity = 0 && signature.forcing = Poly.pure && String.contains name "."
+  | _ -> false
+
+method : FunctionInfo.Typed -> Dict Int FreeVariables.Lambda -> Int -> Bool
+let method typed lambdas site =
+  match (Dict.get site lambdas, Dict.get site typed.types) with
+  | (Some info, Some ty) ->
+    List.isEmpty info.captures && not (List.isEmpty info.parameters) && List.isEmpty (OffsetEvidence.keys ty)
+  | _ -> false
+
+let members typed =
+  let body = typed.body
+  if not (candidate typed.signature) || Dict.size body.nodes > 32 || not (Dict.isEmpty typed.targets && Dict.isEmpty typed.selections) then
+    None
+  else
+    match Dict.get body.root body.nodes with
+    | Some (Functional.Instance _ entries) ->
+      let sites = RecordLayout.ordered entries (List.map Functional.fieldValue entries)
+      let lambdas = FreeVariables.collect body
+      if List.isEmpty sites || List.length sites <> Dict.size lambdas || not (List.all (method typed lambdas) sites) then
+        None
+      else
+        Some (sites, lambdas)
+    | _ -> None
+
+internal eligible : FunctionInfo.Typed -> Bool
+let eligible typed = Option.isSome (members typed)
+
+// Keep branching factories behind their own signature. The dispatch
+// reducer can choose a method in a consumer without also copying that
+// method into every factory that merely selects a dictionary.
+internal accepts : Functional.Body -> Bool
+let accepts body =
+  let choice op =
+    match op with
+    | Functional.Branch _ _ _ | Functional.Match _ _ -> true
+    | _ -> false
+  not (List.any choice (Dict.values body.nodes))
+
+let includeMethod owner lambdas state site =
+  let (index, reversed) = state
+  match Dict.get site lambdas with
+  | None -> state
+  | Some lambda ->
+    let id = index.next
+    let method = { lambda = lambda, original = site, owner = owner }
+    let methods = Dict.insert id method index.methods
+    ({ index with methods = methods, next = id + 1 }, id :: reversed)
+
+let includeInstance name typed index =
+  match members typed with
+  | None -> index
+  | Some (sites, lambdas) ->
+    let (placed, reversed) = List.foldl (includeMethod typed lambdas) (index, []) sites
+    { placed with entries = Dict.insert name (List.reverse reversed) placed.entries }
+
+internal collect : Dict Int FreeVariables.Lambda -> Dict Global.Name FunctionInfo.Typed -> Index
+let collect lambdas helpers =
+  let after id _ next = if id >= next then id + 1 else next
+  let first = Dict.foldl after 0 lambdas
+  Dict.foldl includeInstance { entries = Dict.empty, methods = Dict.empty, next = first } helpers

@@ -164,6 +164,9 @@ internal tagged : Facts -> Term -> Bool
 let tagged facts value =
   not facts.limited && minimum facts value >= -4611686018427387904 && maximum facts value <= 4611686018427387903
 
+internal nonnegative : Facts -> Term -> Bool
+let nonnegative facts value = not facts.limited && minimum facts value >= 0
+
 internal valid : Facts -> Term -> Term -> Bool
 let valid facts index length =
   not facts.limited && minimum facts index >= 0 && (Option.withDefault 0 (bound facts index length) < 0 || maximum facts index < minimum facts length)

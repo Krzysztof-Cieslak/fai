@@ -14,12 +14,15 @@ let shape op =
   let v = Anf.Word
   let sig inputs output = { inputs = inputs, output = output }
   match op with
-  | DataOp.Length | DataOp.ByteLength -> sig [v] i
+  | DataOp.Length | DataOp.ByteLength | DataOp.TextLength -> sig [v] i
   | DataOp.TagInteger _ -> sig [i] v
+  | DataOp.ImmediateCompare _ -> sig [v, v] v
+  | DataOp.UnsignedPower _ _ _ -> sig [i] i
   | DataOp.ByteAt _ -> sig [v, i] i
   | DataOp.Get elem _ -> sig [v, i] (rep elem)
   | DataOp.SetAt elem _ -> sig [v, i, rep elem] v
-  | DataOp.Push elem -> sig [v, rep elem] v
+  | DataOp.Push elem | DataOp.PushReserved elem _ -> sig [v, rep elem] v
+  | DataOp.PushImmediate _ -> sig [v, i] v
   | DataOp.Reserve -> sig [i] v
   | DataOp.CheckCapacity -> sig [i] i
   | DataOp.Unique -> sig [v] v
@@ -52,6 +55,7 @@ let scalar scope member =
   | ("Float", "sqrt") -> Some DataOp.SquareRoot
   | ("Array", "length") -> Some DataOp.Length
   | ("Bytes", "length") -> Some DataOp.ByteLength
+  | ("String", "length") -> Some DataOp.TextLength
   | ("Bytes", "slice") -> Some DataOp.Slice
   | ("String", "substring") -> Some DataOp.Substring
   | ("String", "take") -> Some DataOp.Take

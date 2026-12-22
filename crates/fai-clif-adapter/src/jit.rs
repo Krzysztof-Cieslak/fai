@@ -149,7 +149,7 @@ pub(crate) fn run(bytes: &[u8], execution: Execution) -> Result<i32> {
     }
     let mut module = JITModule::new(builder);
     for batch in &request.units {
-        emit::define(&mut module, batch, true)?;
+        emit::define(&mut module, batch, true, None)?;
     }
     module.finalize_definitions().map_err(Fault::new)?;
     let entry = address(&module, &request.entry)?;

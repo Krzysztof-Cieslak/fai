@@ -1,13 +1,17 @@
 module NativeFunction
 
 type Context = {
+  choices : Dict Int ScalarSelect.Choice,
   definition : Owned.Definition,
   fn : Owned.Function,
   frame : NativeLayout.Frame,
   header : Flow.Label,
   hole : Int,
   labels : Dict Int Flow.Label,
-  permanent : Set Int
+  lifted : Dict Int Int,
+  permanent : Set Int,
+  scalars : NativeScalar.Facts,
+  storage : Dict Int Owned.Token
 }
 
 type State = {
@@ -31,8 +35,14 @@ let token state source =
   | None -> None
   | Some key -> Dict.get key state.tokens
 
-// Recycled tokens are block-local. Only a constructor helper's entry
-// accepts a token from its caller, including the null fallback.
+// The same owner can die independently on several predecessors of a
+// join. Its storage therefore needs an explicit block argument, even
+// though each predecessor calls it by the same owner ID.
+let supply ctx state target args =
+  match Dict.get target ctx.storage with
+  | Some key -> Dict.getOr (-1) key state.tokens :: args
+  | None -> args
+
 operation : Context -> State -> Anf.Binding -> Option Int -> List Int * Flow.Builder
 let operation ctx state binding reuse =
   let builder = state.builder
@@ -64,9 +74,13 @@ let operation ctx state binding reuse =
   | Anf.Payload id -> ([reg id], builder)
   | Anf.Encode id -> one (NativeOps.wrap (rep id) (group id) builder)
   | Anf.Decode id -> NativeOps.unwrap (rep binding.id) (reg id) builder
-  | Anf.Arithmetic name a b -> one (NativeOps.arithmetic (rep a) name (reg a) (reg b) builder)
+  | Anf.Arithmetic name a b ->
+    one (NativeScalar.arithmetic ctx.scalars (rep a) binding.id name a b (reg a) (reg b) builder)
   | Anf.Negate a -> one (NativeOps.negate (rep a) (reg a) builder)
-  | Anf.Compare name a b -> one (NativeOps.comparison (rep a) name (reg a) (reg b) builder)
+  | Anf.Compare name a b ->
+    one (NativeScalar.comparison ctx.scalars (rep a) binding.id name a b (reg a) (reg b) builder)
+  | Anf.Native (DataOp.ImmediateCompare name) [a, b] ->
+    one (NativeScalar.comparison ctx.scalars Anf.Raw binding.id name a b (reg a) (reg b) builder)
   | Anf.Bundle ids -> (List.map reg ids, builder)
   | Anf.Component id index -> ([first (List.drop index (group id))], builder)
   | Anf.Tag base ->
@@ -75,7 +89,12 @@ let operation ctx state binding reuse =
       ([first (List.drop (Anf.owners (rep base)) (group base))], builder)
     | Anf.Niche -> one (NativeOps.optionTag (reg base) builder)
     | _ -> one (NativeOps.tag (reg base) builder)
-  | Anf.Field base index _ -> one (NativeOps.field (reg base) index builder)
+  | Anf.Field base index _ ->
+    if Set.member binding.id ctx.fn.cursors then
+      let (slot, a) = NativeOps.constant (2 * index + 1) builder
+      one (NativeOps.call "fai_data_peek" [reg base, slot] a)
+    else
+      one (NativeOps.field (reg base) index builder)
   | Anf.FieldAt base index -> one (NativeOps.call "fai_data_field" [reg base, reg index] builder)
   | Anf.UpdateAt base index replacement ->
     let (offset, next) = NativeOps.box Anf.Raw (reg index) builder
@@ -96,19 +115,37 @@ let operation ctx state binding reuse =
   | Anf.Apply callee args ->
     match Dict.get binding.id ctx.frame.closures with
     | Some slot -> one (NativeOps.partial slot (reg callee) (List.map reg args) builder)
-    | None -> one (NativeOps.apply (reg callee) (List.map reg args) builder)
+    | None ->
+      let known =
+        Option.andThen (fun id -> Dict.get id ctx.definition.lambdas) (Dict.get callee ctx.lifted)
+      let inputs = List.map reg args
+      match known with
+      | Some fn ->
+        if List.length fn.original.arguments = List.length args then
+          one (NativeOps.lifted fn.original.id (List.isEmpty fn.original.captures) (reg callee) inputs builder)
+        else
+          one (NativeOps.apply (reg callee) inputs builder)
+      | None -> one (NativeOps.apply (reg callee) inputs builder)
   | Anf.Direct name args ->
     match Dict.get name ctx.definition.calls with
     | None -> ([], builder)
     | Some signature -> NativeOps.direct name signature (List.map group args) reuse builder
   | Anf.Intrinsic builtin args -> one (NativeOps.intrinsic builtin (List.map reg args) builder)
-  | Anf.Native code args -> one (NativeData.operation code (List.map reg args) builder)
+  | Anf.Native code args ->
+    let borrowed = Set.member (first args) ctx.fn.loans
+    one (NativeData.operation borrowed code (List.map reg args) builder)
   | Anf.External spec args -> one (NativeForeign.call spec (List.map reg args) builder)
+
+let lifted known binding =
+  match binding.op with
+  | Anf.Closure id _ -> Dict.insert binding.id id known
+  | _ -> known
 
 let permanent known binding =
   match binding.op with
   | Anf.Native (DataOp.TagInteger DataOp.Proven) _ | Anf.Native (DataOp.TagInteger DataOp.Shadow) _ ->
     Set.insert binding.id known
+  | Anf.Native (DataOp.ImmediateCompare _) _ -> Set.insert binding.id known
   | Anf.EmptyOption | Anf.Immediate _ | Anf.StringValue _ | Anf.GlobalValue _ | Anf.Closure _ [] | Anf.Compare _ _ _ ->
     Set.insert binding.id known
   | _ -> known
@@ -143,31 +180,77 @@ let label labels id = Dict.getOr { id = -1, params = [] } id labels
 
 // A branch owns all values needed on either path. Cleanup belongs on the
 // selected edge, after the predicate has been consumed.
-let cleanup target drops builder =
-  if List.isEmpty drops then
+let release state storage builder =
+  match token state storage with
+  | None -> builder
+  | Some value ->
+    let sig = Machine.signature "fai_free_reuse" [Machine.I64] []
+    let (_, next) = Flow.apply [] (Machine.Call sig [value]) builder
+    next
+
+let cleanup target drops storage builder =
+  if List.isEmpty drops && Option.isNone storage then
     (target, builder)
   else
     let (edge, next) = Flow.reserve [] builder
     (edge, next)
 
-let trampoline drop start target drops builder =
-  if List.isEmpty drops then
+let trampoline state drop start target args drops storage builder =
+  if List.isEmpty drops && Option.isNone storage then
     builder
   else
-    let after = List.foldl drop (Flow.enter start builder) drops
-    Flow.jump target [] after
+    let after = List.foldl drop (release state storage (Flow.enter start builder)) drops
+    Flow.jump target args after
+
+let route start target args = Flow.edge start (if start.id = target.id then args else [])
+
+// Read both states from the original environment, then rebind the entire
+// loop header at once. Identical owners and multi-register groups are
+// forwarded intact, without selecting, borrowing or copying their fields.
+let select reg flag pair acc =
+  let (before, after) = pair
+  let (values, builder) = acc
+  if before = after then
+    (List.append (lanes reg before) values, builder)
+  else
+    let op = Machine.Select flag (slot reg before) (slot reg after)
+    let (value, next) = Flow.emit Machine.I64 op builder
+    (value :: values, next)
+
+selected : Context -> State -> Int -> ScalarSelect.Choice -> Flow.Builder
+let selected ctx state condition choice =
+  let both = List.foldl (step ctx) state choice.steps
+  let (args, next) = List.foldr (select both.registers condition) ([], both.builder) choice.args
+  if choice.again then
+    Flow.jump ctx.header (if ctx.frame.linked then ctx.hole :: args else args) next
+  else
+    returned ctx args next
 
 branch : Context -> State -> Owned.Block -> Int -> Int -> Int -> Flow.Builder
 let branch ctx state block flag yes no =
   let drop = account ctx state.registers NativeOps.drop
   let left = label ctx.labels yes
   let right = label ctx.labels no
-  let (condition, a) = NativeOps.predicate (slot state.registers flag) state.builder
-  let (l, b) = cleanup left block.yes a
-  let (r, c) = cleanup right block.no b
-  let d = Flow.branch condition l r c
-  let e = trampoline drop l left block.yes d
-  trampoline drop r right block.no e
+  let yesArgs = supply ctx state yes []
+  let noArgs = supply ctx state no []
+  let test = slot state.registers flag
+  let (condition, a) =
+    if Set.member flag ctx.scalars.predicates then
+      (test, state.builder)
+    else
+      NativeOps.predicate test state.builder
+  if block.yes = block.no && block.freeYes = block.freeNo then
+    let cleaned = List.foldl drop (release state block.freeYes a) block.yes
+    match Dict.get block.label.id ctx.choices with
+    | Some choice -> selected ctx { state with builder = cleaned } condition choice
+    | None ->
+      Flow.close (Machine.Branch condition (Flow.edge left yesArgs) (Flow.edge right noArgs)) cleaned
+  else
+    let (l, b) = cleanup left block.yes block.freeYes a
+    let (r, c) = cleanup right block.no block.freeNo b
+    let d = Flow.close (Machine.Branch condition (route l left yesArgs) (route r right noArgs)) c
+    let e = trampoline state drop l left yesArgs block.yes block.freeYes d
+    trampoline state drop r right noArgs block.no block.freeNo e
 
 returned : Context -> List Int -> Flow.Builder -> Flow.Builder
 let returned ctx values builder =
@@ -193,7 +276,8 @@ let exit ctx state block =
   let arguments ids = List.concatMap (lanes state.registers) ids
   match block.exit with
   | Anf.Return id -> returned ctx (lanes state.registers id) state.builder
-  | Anf.Jump dest args -> Flow.jump (label ctx.labels dest) (arguments args) state.builder
+  | Anf.Jump dest args ->
+    Flow.jump (label ctx.labels dest) (supply ctx state dest (arguments args)) state.builder
   | Anf.Branch condition yes no -> branch ctx state block condition yes no
   | Anf.Link holes args ->
     let (next, built) = List.foldl (link state.registers) (ctx.hole, state.builder) holes
@@ -215,12 +299,22 @@ let install repr table ids values =
 emitBlock : Context -> State -> Owned.Block -> State
 let emitBlock ctx state block =
   let entry = label ctx.labels block.label.id
-  let params =
-    if ctx.frame.linked && block.label.id = 0 then List.tail entry.params else entry.params
+  let (params, tokens) =
+    if block.label.id = 0 then
+      let args = if ctx.frame.linked then List.tail entry.params else entry.params
+      (args, state.tokens)
+    else
+      match block.storage with
+      | Some (key, _) -> (List.tail entry.params, Dict.singleton key (first entry.params))
+      | None -> (entry.params, Dict.empty)
   let table = install ctx.fn.original.repr state.registers block.label.params params
-  let initial = { state with builder = Flow.enter entry state.builder, registers = table }
+  let initial = { builder = Flow.enter entry state.builder, registers = table, tokens = tokens }
   let code = List.foldl (step ctx) initial block.steps
-  { code with builder = exit ctx code block }
+  let cleaned =
+    match block.exit with
+    | Anf.Branch _ _ _ -> code
+    | _ -> { code with builder = release code block.freeYes code.builder }
+  { cleaned with builder = exit ctx cleaned block }
 
 reserve : Dict Int Anf.Rep -> Bool -> List Owned.Block -> Dict Int Flow.Label -> Flow.Builder -> Dict Int Flow.Label * Flow.Builder
 let reserve repr linked blocks table builder =
@@ -229,7 +323,8 @@ let reserve repr linked blocks table builder =
   | block :: rest ->
     let args =
       List.concatMap (fun id -> NativeLayout.lanes (Dict.getOr Anf.Word id repr)) block.label.params
-    let params = if linked && block.label.id = 0 then Machine.I64 :: args else args
+    let extra = if block.label.id = 0 then linked else Option.isSome block.storage
+    let params = if extra then Machine.I64 :: args else args
     let (label, next) = Flow.reserve params builder
     reserve repr linked rest (Dict.insert block.label.id label table) next
 
@@ -261,6 +356,11 @@ let expand pair =
   match pair with
   | (skip, rep) -> List.map (fun _ -> skip) (NativeLayout.lanes rep)
 
+let storage slots block =
+  match block.storage with
+  | Some (key, _) -> if block.label.id = 0 then slots else Dict.insert block.label.id key slots
+  | None -> slots
+
 internal emit : Owned.Definition -> Owned.Function -> Result Machine.Function String
 let emit definition fn =
   let global = fn.original.id < 0
@@ -270,8 +370,11 @@ let emit definition fn =
     else
       NativeLayout.uniform (NativeLayout.lifted fn.original.id)
   let frame = NativeLayout.frame fn
+  let all = List.concatMap (fun block -> block.bindings) fn.original.blocks
+  let scalars = NativeScalar.inspect fn.original all
+  let selection = ScalarSelect.analyze scalars fn
   let (entry, first) = Flow.begin signature.params
-  let (labels, a) = reserve fn.original.repr frame.linked fn.blocks Dict.empty first
+  let (labels, a) = reserve fn.original.repr frame.linked selection.blocks Dict.empty first
   let header = label labels 0
   let (params, tokens, b) = parameters fn entry a
   let (input, c) =
@@ -280,18 +383,21 @@ let emit definition fn =
       (ptr :: params, next)
     else
       (params, b)
-  let all = List.concatMap (fun block -> block.bindings) fn.original.blocks
   let context = {
+    choices = selection.choices,
     definition = definition,
     fn = fn,
     frame = frame,
     header = header,
     hole = Option.withDefault (-1) (List.head header.params),
     labels = labels,
-    permanent = List.foldl permanent Set.empty all
+    lifted = List.foldl lifted Dict.empty all,
+    permanent = List.foldl permanent Set.empty all,
+    scalars = scalars,
+    storage = List.foldl storage Dict.empty fn.blocks
   }
   let initial = { builder = Flow.jump header input c, registers = Dict.empty, tokens = tokens }
-  let result = List.foldl (emitBlock context) initial fn.blocks
+  let result = List.foldl (emitBlock context) initial selection.blocks
   match Flow.finish result.builder with
   | Err why -> Err why
   | Ok blocks -> Ok { blocks = blocks, export = global, signature = signature, slots = frame.sizes }

@@ -107,6 +107,26 @@ pub(crate) enum Binary {
     Le,
     Gt,
     Ge,
+    Ult,
+}
+
+/// Constant-right-operand forms emitted directly by the instruction selector.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Immediate {
+    Add,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Ushr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
 }
 
 #[derive(Deserialize)]
@@ -114,13 +134,19 @@ pub(crate) enum Binary {
 pub(crate) enum Op {
     Const(Ty, i64),
     Bin(Binary, usize, usize),
+    Imm(Immediate, usize, i64),
+    Select(usize, usize, usize),
+    AddOverflow(usize, usize),
     SignedToFloat(usize),
     TruncateSigned(usize),
     SquareRoot(usize),
     ExtendByte(usize),
     Load(Ty, usize, i32),
+    Readonly(usize, i32),
+    LoadByte(usize, i32),
     AtomicLoad(usize),
     Store(usize, usize, i32),
+    StackStore(usize, usize, i32),
     Stack(usize),
     Address(String),
     Call(String, Vec<usize>),

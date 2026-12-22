@@ -41,8 +41,8 @@ let actions ctx later uses =
   let initial = { after = [], before = [], live = later }
   Dict.foldl (charges ctx later) initial (List.foldl usage Dict.empty uses)
 
-binding : Owned.Context -> Option Int -> Anf.Binding -> Life -> Life
-let binding ctx incoming instruction future =
+binding : Owned.Context -> Anf.Binding -> Life -> Life
+let binding ctx instruction future =
   let id = instruction.id
   let released =
     if Owned.owned ctx id && not (Set.member id future.live) then
@@ -52,8 +52,7 @@ let binding ctx incoming instruction future =
   let after = Set.remove id future.live
   let uses = CallFacts.inputs ctx.calls instruction.op
   let cost = actions ctx after uses
-  let token = if incoming = Some id then Some Owned.Incoming else None
-  let run = Owned.Eval instruction token :: List.append cost.after released
+  let run = Owned.Eval instruction None :: List.append cost.after released
   { live = cost.live, steps = List.append cost.before run }
 
 let carried live label = Dict.getOr Set.empty label live
@@ -74,7 +73,7 @@ let exit ctx known ending =
       match ending with
       | Anf.Jump target _ -> carried known target
       | _ -> Set.empty
-    let cost = actions ctx later (CallFacts.outgoing ctx.signature.borrowed ending)
+    let cost = actions ctx later (Owned.outgoing ctx.cursors ctx.signature.borrowed ending)
     ({ live = cost.live, steps = List.append cost.before cost.after }, [], [])
 
 type Backwards = { blocks : List Owned.Block, inherited : Liveness }
@@ -82,11 +81,7 @@ type Backwards = { blocks : List Owned.Block, inherited : Liveness }
 block : Bool -> Owned.Context -> Anf.Block -> Backwards -> Backwards
 let block reuse ctx source acc =
   let (ending, yes, no) = exit ctx acc.inherited source.exit
-  let token =
-    match (ctx.signature.reuse, source.exit) with
-    | (Some _, Anf.Return result) -> Some result
-    | _ -> None
-  let start = List.foldr (binding ctx token) ending source.bindings
+  let start = List.foldr (binding ctx) ending source.bindings
   let params = Set.fromList source.label.params
   let inherited = Set.difference start.live params
   let unused = List.map Owned.Drop (discard ctx params start.live)
@@ -94,10 +89,13 @@ let block reuse ctx source acc =
   let steps = if reuse then Reset.insert ctx.calls all else all
   let owned = {
     exit = source.exit,
+    freeNo = None,
+    freeYes = None,
     inherited = inherited,
     label = source.label,
     no = no,
     steps = steps,
+    storage = None,
     yes = yes
   }
   { blocks = owned :: acc.blocks, inherited = Dict.insert source.label.id inherited acc.inherited }
@@ -107,16 +105,25 @@ let loan acc pair =
   | (id, true) -> Set.insert id acc
   | _ -> acc
 
-function : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> CallFacts.Signature -> Anf.Function -> Owned.Function
-let function options calls analysis profiles signature fn =
+function : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Option Anf.Scan -> CallFacts.Signature -> Anf.Function -> Owned.Function
+let function options calls analysis profiles scan signature fn =
   let pairs = List.zip fn.arguments signature.borrowed
-  let loans = List.foldl loan (Set.fromList fn.captures) pairs
-  let ctx = { calls = calls, fn = fn, loans = loans, signature = signature }
+  let parameters = List.foldl loan (Set.fromList fn.captures) pairs
+  let cursors =
+    match scan with
+    | Some info -> if Set.member info.root parameters then info.cursors else Set.empty
+    | None -> Set.empty
+  let loans = Set.union parameters cursors
+  let ctx = { calls = calls, cursors = cursors, fn = fn, loans = loans, signature = signature }
   let empty = { blocks = [], inherited = Dict.empty }
   let result = List.foldr (block options.reuse ctx) empty fn.blocks
   {
-    blocks = result.blocks,
+    blocks = if options.reuse then
+      Reset.route calls signature.reuse result.blocks
+    else
+      result.blocks,
     closures = ClosureUse.classify options.stack analysis profiles fn,
+    cursors = cursors,
     loans = loans,
     original = fn,
     signature = signature
@@ -125,14 +132,14 @@ let function options calls analysis profiles signature fn =
 lifted : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Int -> Anf.Function -> Owned.Function
 let lifted options calls analysis profiles _ fn =
   let sig = { borrowed = List.map (fun _ -> false) fn.arguments, reuse = None, shape = fn.shape }
-  function options calls analysis profiles sig fn
+  function options calls analysis profiles None sig fn
 
 internal insertWith : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Anf.Definition -> Result Owned.Definition String
 let insertWith options calls analysis profiles definition =
   match Dict.get definition.id calls with
   | None -> Err "missing ownership signature"
   | Some signature ->
-    let entry = function options calls analysis profiles signature definition.entry
+    let entry = function options calls analysis profiles definition.scan signature definition.entry
     let lambdas = Dict.map (lifted options calls analysis profiles) definition.lambdas
     Ok {
       calls = calls,

@@ -26,6 +26,7 @@ internal type Binary =
   | AtMost
   | Greater
   | AtLeast
+  | UnsignedLess
 
 internal type Unary =
   | SignedToFloat
@@ -38,10 +39,16 @@ internal type Signature = { name : String, params : List Ty, returns : List Ty }
 internal type Op =
   | Const Ty Int
   | Bin Binary Int Int
+  | Imm Binary Int Int
+  | Select Int Int Int
+  | AddOverflow Int Int
   | UnaryOp Unary Int
   | Load Ty Int Int
+  | Readonly Int Int
+  | LoadByte Int Int
   | AtomicLoad Int
   | Store Int Int Int
+  | StackStore Int Int Int
   | Stack Int
   | Address String
   | Call Signature (List Int)
@@ -89,7 +96,8 @@ let begin params = { next = List.length params, params = params, reversed = [] }
 internal width : Op -> Int
 let width op =
   match op with
-  | Store _ _ _ -> 0
+  | Store _ _ _ | StackStore _ _ _ -> 0
+  | AddOverflow _ _ -> 2
   | Call sig _ -> List.length sig.returns
   | Indirect _ _ returns _ -> List.length returns
   | _ -> 1

@@ -9,7 +9,7 @@ type Entries = Dict String Entry
 
 let available op =
   match op with
-  | Machine.Stack _ | Machine.Address _ -> false
+  | Machine.Stack _ | Machine.StackStore _ _ _ | Machine.Address _ -> false
   | _ -> true
 
 let eligible fn = List.all (fun block -> List.all available block.ops) fn.blocks

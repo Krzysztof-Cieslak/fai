@@ -208,14 +208,15 @@ let admit controls id rest seen known result =
 
 type Candidates = Set Global.Name * Set Global.Name
 
-candidate : FunctionalOptimize.Options -> Global.Name -> Global.Name -> FunctionInfo.Target -> Candidates -> Candidates
-let candidate controls caller id target acc =
+candidate : FunctionalOptimize.Options -> Functional.Body -> Global.Name -> FunctionInfo.Target -> Candidates -> Candidates
+let candidate controls body id target acc =
   match target with
   | FunctionInfo.Function sig ->
     let (functions, values) = acc
+    let caller = body.id
     if id.scope <> caller.scope || id = caller then
       acc
-    else if sig.arity > 0 || (controls.aggregateHelpers && FunctionalOptimize.constantType sig) then
+    else if sig.arity > 0 || (controls.aggregateHelpers && (FunctionalOptimize.constantType sig || (StaticMethods.candidate sig && StaticMethods.accepts body))) then
       (Set.insert id functions, values)
     else if FunctionalOptimize.scalarValue sig then (functions, Set.insert id values) else acc
   | _ -> acc
@@ -233,7 +234,7 @@ let applied body values _ op known =
 candidates : FunctionalOptimize.Options -> FunctionInfo.Typed -> List Global.Name
 let candidates controls typed =
   let (functions, values) =
-    Dict.foldl (candidate controls typed.body.id) (Set.empty, Set.empty) typed.targets
+    Dict.foldl (candidate controls typed.body) (Set.empty, Set.empty) typed.targets
   if Set.isEmpty values then
     Set.toList functions
   else
@@ -268,7 +269,8 @@ let generated id result =
         entry = entry,
         generated = Dict.empty,
         id = id,
-        lambdas = Dict.empty
+        lambdas = Dict.empty,
+        scan = None
       })
   | _ -> Query.Done result
 

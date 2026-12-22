@@ -51,12 +51,21 @@ let lanes rep =
     List.map (fun _ -> Machine.I64) (List.range 0 (widthOf rep))
   | _ -> [machine rep]
 
+internal compact : Int -> Int -> Bool
+let compact tag count = tag >= 0 && tag <= 2047 && count >= 1 && count <= 4
+
+// A uniform compact cell starts with one local owner and a zero bitmap.
+internal header : Int -> Int -> Int
+let header tag count =
+  Int.or 0x8000000000000001 (Int.or (Int.shiftLeft count 59) (Int.shiftLeft tag 40))
+
 internal scratch : Anf.Rep -> List Int
 let scratch rep =
   match rep with
-  | Anf.Outcome -> [8]
-  | Anf.IntState | Anf.Spread _ | Anf.Fields _ -> [8 * widthOf rep]
-  | Anf.Split _ _ -> [8 * Anf.owners rep]
+  | Anf.Spread n -> [8 * n]
+  | Anf.Fields _ | Anf.Split _ _ ->
+    let count = Anf.owners rep
+    if compact 0 count then [] else [8 * count]
   | _ -> []
 
 internal descriptorName : Int -> String

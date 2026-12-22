@@ -5,14 +5,22 @@ module BackendProfile
 // definitions outside the executable's reach, as in the ownership audit.
 type Db = FunctionalBackend.Database
 
-type Totals = { db : Db, edges : Int, executions : Int, hits : Int, unchanged : Int }
+type Totals = {
+  db : Db,
+  edges : Int,
+  evictions : Int,
+  executions : Int,
+  hits : Int,
+  unchanged : Int
+}
 
-let initial db = { db = db, edges = 0, executions = 0, hits = 0, unchanged = 0 }
+let initial db = { db = db, edges = 0, evictions = 0, executions = 0, hits = 0, unchanged = 0 }
 
 add : Db -> Query.Trace FunctionalBackend.Key -> Totals -> Totals
 let add db trace before = {
   db = db,
   edges = before.edges + trace.edges,
+  evictions = before.evictions + trace.evictions,
   executions = before.executions + List.length trace.runs,
   hits = before.hits + trace.hits,
   unchanged = before.unchanged + trace.unchanged
@@ -22,6 +30,7 @@ let measure start finish totals = JsonText.object [
   ("wallMs", Int.toString (finish - start)),
   ("executions", Int.toString totals.executions),
   ("edges", Int.toString totals.edges),
+  ("evictions", Int.toString totals.evictions),
   ("hits", Int.toString totals.hits),
   ("unchanged", Int.toString totals.unchanged)
 ]

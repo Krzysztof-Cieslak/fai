@@ -1,0 +1,123 @@
+module BorrowScan
+
+// Only tails reachable through the original list may borrow the caller's
+// root. A scan can return a scalar or hand the cursor to a direct call
+// whose own parameter must also be borrowed. A changing array, a source
+// operation with effects or a stored cursor invalidates the whole proof.
+type Context = { header : Option Int, position : Int, primitive : Bool }
+
+type State = { advances : Bool, scan : Anf.Scan }
+
+let scalar ty =
+  match ty with
+  | Poly.Apply name [] -> List.member name ["Int", "Float", "Bool", "Char", "Unit"]
+  | _ -> false
+
+let input args index found =
+  match args with
+  | [] -> found
+  | Poly.Apply "List" [ty] :: rest ->
+    if Option.isSome found then None else input rest (index + 1) (Some (index, scalar ty))
+  | ty :: rest -> if scalar ty then input rest (index + 1) found else None
+
+let cursor state id = Set.member id state.scan.cursors
+
+let derived state id =
+  let scan = state.scan
+  { state with scan = { scan with cursors = Set.insert id scan.cursors } }
+
+let at i args = Option.withDefault (-1) (List.head (List.drop i args))
+
+let forward name state item =
+  let (index, id) = item
+  if cursor state id then
+    let scan = state.scan
+    let next = { scan with forward = (name, index) :: scan.forward }
+    { advances = true, scan = next }
+  else
+    state
+
+inspect : Context -> Anf.Exit -> State -> Anf.Binding -> Option State
+let inspect ctx exit state binding =
+  let allowed condition = if condition then Some state else None
+  match binding.op with
+  | Anf.Tag base -> allowed (cursor state base)
+  | Anf.Field base 0 2 -> allowed (ctx.primitive && cursor state base)
+  | Anf.Field base 1 2 -> if cursor state base then Some (derived state binding.id) else None
+  | Anf.Direct name args ->
+    if exit <> Anf.Return binding.id || not (List.any (cursor state) args) then
+      None
+    else
+      Some (List.foldl (forward name) state (List.zip (List.range 0 (List.length args)) args))
+  | Anf.Literal _ | Anf.Immediate _ | Anf.Compare _ _ _ | Anf.Arithmetic _ _ _ | Anf.Negate _ | Anf.Unbox _ | Anf.Native (DataOp.Bits _) _ | Anf.Native (DataOp.ImmediateCompare _) _ | Anf.Native (DataOp.UnsignedPower _ _ _) _ ->
+    allowed (not (List.any (cursor state) (Anf.inputs binding.op)))
+  | _ -> None
+
+let transition position args state =
+  let carried = List.filter (cursor state) args
+  if carried = [at position args] then Some { state with advances = true } else None
+
+let exit ctx ending state =
+  match ending with
+  | Anf.Jump target args ->
+    if ctx.header = Some target then transition (ctx.position + 1) args state else None
+  | Anf.Recur args ->
+    if ctx.primitive && Option.isNone ctx.header then transition ctx.position args state else None
+  | Anf.Link _ _ -> None
+  | _ -> if List.any (cursor state) (Anf.operands ending) then None else Some state
+
+let block ctx previous item =
+  let next acc binding = Option.andThen (fun state -> inspect ctx item.exit state binding) acc
+  Option.andThen (exit ctx item.exit) (List.foldl next previous item.bindings)
+
+// A wrapping-sum loop adds a leading counter at a private join. The
+// argument vector at that jump is exactly the original parameter vector,
+// following the zero initial accumulator.
+initial : Anf.Function -> Int -> State -> Option (Option Int * State)
+let initial fn position state =
+  match fn.blocks with
+  | { exit = Anf.Jump target (_ :: args) | _ } :: rest ->
+    if args <> fn.arguments then
+      None
+    else
+      match List.find (fun b -> b.label.id = target) rest with
+      | Some header ->
+        let slot = at (position + 1) header.label.params
+        if slot < 0 then None else Some (Some target, derived state slot)
+      | _ -> None
+  | _ -> Some (None, state)
+
+let cost n block = n + 1 + List.length block.bindings
+
+let analyze fn position primitive =
+  let root = at position fn.arguments
+  let start = {
+    advances = false,
+    scan = { cursors = Set.singleton root, forward = [], root = root }
+  }
+  if root < 0 || List.foldl cost 0 fn.blocks > 256 then
+    None
+  else
+    match initial fn position start with
+    | None -> None
+    | Some (header, state) ->
+      let ctx = { header = header, position = position, primitive = primitive }
+      match List.foldl (block ctx) (Some state) fn.blocks with
+      | Some result ->
+        if result.advances && Set.size result.scan.cursors > 1 then Some result.scan else None
+      | None -> None
+
+internal infer : FunctionInfo.Signature -> Anf.Function -> Option Anf.Scan
+let infer signature fn =
+  if signature.arity <> List.length fn.arguments || signature.arity = 0 then
+    None
+  else
+    match Poly.split signature.arity signature.scheme with
+    | Some (args, effects, result) ->
+      if effects <> Poly.pure || not (scalar result) then
+        None
+      else
+        match input args 0 None with
+        | Some (index, primitive) -> analyze fn index primitive
+        | _ -> None
+    | _ -> None

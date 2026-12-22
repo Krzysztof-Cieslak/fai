@@ -1,0 +1,156 @@
+module FingerprintTests
+
+// Compare the exact requests consumed by ObjectStore. No source offsets,
+// query counters, or identities from a particular database enter the key.
+let settings = { FunctionalOptimize.enabled with inline = false }
+
+let key target tools batch = ObjectStore.key tools (MachineJson.encodeFor target batch)
+
+let fingerprint batch = key NativeTarget.LinuxX64 "tools" batch
+
+let request options scope text db =
+  let input = Bytes.fromString ("module " ++ scope ++ "\n" ++ text)
+  let loaded = FunctionalBackend.put scope input (FunctionalBackend.configure options db)
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects [scope] loaded
+  let result =
+    if List.isEmpty run.output.diagnostics then
+      Option.map fingerprint (Dict.get (scope ++ ".f") run.output.objects)
+    else
+      None
+  (run.db, result)
+
+let empty _ = FunctionalBackend.empty 4096
+
+let change before after different =
+  let run = request settings "M"
+  let (db, first) = run before (empty ())
+  let (next, edit) = run after db
+  let (_, clean) = run after (empty ())
+  let (_, restored) = run before next
+  Expect.isTrue after (Option.isSome first && Option.isSome edit && (first <> edit) = different && edit = clean && restored = first)
+
+let variants bodies =
+  let result body =
+    let (_, output) = request settings "M" ("let f x = " ++ body) (empty ())
+    output
+  let keys = List.map result bodies
+  Expect.isTrue "every emitted literal has a distinct request" (List.all Option.isSome keys && Set.size (Set.fromList keys) = List.length keys)
+
+let scope _ =
+  let read moduleName =
+    let (_, result) = request settings moduleName "let f x = x + 1" (empty ())
+    result
+  let a = read "A"
+  let b = read "B"
+  Expect.isTrue "the definition name is part of its exported symbol" (Option.isSome a && Option.isSome b && a <> b)
+
+let foreignName symbol = "foreign \"" ++ symbol ++ "\" f : Int -> Int / { Console }"
+
+let identityAt ty = "f : " ++ ty ++ " -> " ++ ty ++ "\nlet f x = x"
+
+let caller ty signature =
+  signature ++ "let g x = x\nf : " ++ ty ++ " -> " ++ ty ++ "\nlet f x = g x"
+
+let typedCall ty = change (caller ty "") (caller ty ("g : " ++ ty ++ " -> " ++ ty ++ "\n")) true
+
+let arity _ =
+  let f = "\nlet f x = g x x"
+  change ("let g x y = x + y" ++ f) ("let g x = fun y -> x + y" ++ f) true
+
+let components _ =
+  let pair = "f : (Float * Float) -> Float * Float\nlet f (x, y) = "
+  change (pair ++ "(x, y)") (pair ++ "(y, x)") true
+
+let reused _ =
+  let program pair = "g : Int -> Int -> Int * Int\nlet g a b = " ++ pair ++ "\nlet f a b = g a b"
+  let first = program "(a, b)"
+  let (db, ordinary) = request settings "M" first (empty ())
+  let (warm, off) = request { settings with tokens = false } "M" first db
+  let (next, restored) = request settings "M" first warm
+  let (_, edited) = request settings "M" (program "(b, a)") next
+  Expect.isTrue "the caller uses the reuse signature, independently of the helper body" (Option.isSome ordinary && Option.isSome off && ordinary <> off && restored = ordinary && edited = ordinary)
+
+let symbols _ =
+  let scope moduleName = "module " ++ moduleName ++ "\npublic g : Int -> Int\nlet g x = x"
+  let put name db = FunctionalBackend.put name (Bytes.fromString (scope name)) db
+  let base = put "A" (put "B" (empty ()))
+  let call name =
+    let source = Bytes.fromString ("module M\nlet f x = " ++ name ++ ".g x")
+    let run =
+      FunctionalWorkspace.run ScalarWorkspace.Objects [
+        "M",
+        "A",
+        "B"
+      ] (FunctionalBackend.put "M" source base)
+    Option.map fingerprint (Dict.get "M.f" run.output.objects)
+  let a = call "A"
+  let b = call "B"
+  Expect.isTrue "same-spelled callees from different modules remain distinct" (Option.isSome a && Option.isSome b && a <> b)
+
+let signatures imported =
+  let shape = Machine.signature "two" [Machine.I64] [Machine.I64, Machine.I64]
+  let batch =
+    if imported then
+      Machine.batch [shape] []
+    else
+      let body = { exit = Machine.Return [0, 0], ops = [], params = shape.params }
+      Machine.batch [] [Machine.function shape [] [body]]
+  let native = MachineJson.encodeFor NativeTarget.WindowsX64 batch
+  let other = MachineJson.encodeFor NativeTarget.WindowsArm64 batch
+  let normalized =
+    // Compare under the same target name, isolating the convention bit.
+    String.join "aarch64" (String.split "x86_64" native)
+  let fingerprint text = ObjectStore.key "fixed" text
+  Expect.isTrue "the private return convention is a cache input" (String.contains normalized "\"tail\":true" && not (String.contains other "\"tail\":true") && fingerprint normalized <> fingerprint other)
+
+let toolIdentity _ =
+  let batch = Machine.batch [Machine.word "f" 1] []
+  Expect.isTrue "adapter, compiler and runtime identity" (key NativeTarget.LinuxX64 "first" batch <> key NativeTarget.LinuxX64 "second" batch)
+
+let reservation _ =
+  let program = "let f n = Array.range 0 n"
+  let generated options =
+    let run = PipelineTests.range options program
+    List.map fingerprint (Dict.values (Dict.filter (fun name _ ->
+      String.contains name "$loop$") run.output.objects))
+  let ordinary = generated settings
+  let checked = generated { settings with bounds = false }
+  let shadow = generated { settings with shadow = true }
+  Expect.isTrue "reserved, shadow-checked and ordinary appends have different code" (List.all (fun result ->
+    List.length result = 1) [
+    ordinary,
+    checked,
+    shadow
+  ] && Set.size (Set.fromList [ordinary, checked, shadow]) = 3)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native object fingerprints" [
+  Test.test "different bodies invalidate their own objects" (fun _ ->
+    change "let f n = n + 1" "let f n = n + 2" true),
+  Test.test "native symbol changes reach the importing object" (fun _ ->
+    change (foreignName "foreign_a") (foreignName "foreign_b") true),
+  Test.test "integer, text and Boolean literals differ" (fun _ -> variants ["1", "\"1\"", "true"]),
+  Test.test "character, code point and String literals differ" (fun _ -> variants [
+    "'a'",
+    "97",
+    "'b'",
+    "\"a\""
+  ]),
+  Test.test "fresh databases agree across a Unicode position shift" (fun _ ->
+    change "let f n = n + 1" "// λ🌍\nlet f n = n + 1" false),
+  Test.test "definition scope is part of the key" scope,
+  Test.test "imported module scope is part of the key" symbols,
+  Test.test "a change to callee arity changes the direct entry" arity,
+  Test.test "the Float parameter and return convention matters" (fun _ ->
+    change "let f x = x" (identityAt "Float") true),
+  Test.test "a tagged identity and raw Int identity differ" (fun _ ->
+    change "let f x = x" (identityAt "Int") true),
+  Test.test "the caller depends on the callee's Float convention" (fun _ -> typedCall "Float"),
+  Test.test "the caller depends on the callee's Int convention" (fun _ -> typedCall "Int"),
+  Test.test "a definition includes its register transport" (fun _ -> signatures false),
+  Test.test "an import includes its register transport" (fun _ -> signatures true),
+  Test.test "a token convention crosses the call boundary independently of the body" reused,
+  Test.test "changing spread component order changes the native batch" components,
+  Test.test "a reservation proof changes the generated loop key" reservation,
+  Test.test "compiler and SDK identities invalidate identical requests" toolIdentity
+]

@@ -1,0 +1,108 @@
+module NativeArrayTests
+
+let inspect source check =
+  let result = ArrayBoundsTests.build source
+  match Dict.get "M.f" result.output.objects with
+  | Some { functions = first :: _ | _ } ->
+    Expect.isTrue source (List.isEmpty result.output.diagnostics && check first)
+  | _ -> Expect.fail source
+
+let count test entry = List.length (List.filter test (ScalarCodeTests.operations entry))
+
+let unsigned op =
+  match op with
+  | Machine.Bin Machine.UnsignedLess _ _ -> true
+  | _ -> false
+
+let frozen op =
+  match op with
+  | Machine.Readonly _ 24 -> true
+  | _ -> false
+
+let checked op =
+  match op with
+  | Machine.AddOverflow x y -> x = y
+  | _ -> false
+
+let atomic op =
+  match op with
+  | Machine.AtomicLoad _ -> true
+  | _ -> false
+
+let slot kind op =
+  match op with
+  | Machine.Load actual _ 32 -> actual = kind
+  | _ -> false
+
+let read ty kind =
+  let onlyFault entry = ScalarCodeTests.calls entry = ["fai_array_index_panic"]
+  inspect ("f : Int -> Array " ++ ty ++ " -> " ++ ty ++ "\nlet f i xs = Array.unsafeGet i xs") (fun entry ->
+    count unsigned entry = 1 && count frozen entry = 1 && count (slot kind) entry = 1 && onlyFault entry)
+
+let dot _ =
+  let source =
+    "f : Int -> Float -> Array Float -> Array Float -> Float\nlet f i acc xs ys = if i >= Array.length xs then acc else f (i + 1) (acc + Array.unsafeGet i xs * Array.unsafeGet i ys) xs ys\npublic total : Array Float -> Array Float -> Float\nlet total xs ys = f 0 0.0 xs ys"
+  inspect source (fun entry ->
+    count frozen entry = 2 && count unsigned entry = 1 && count (slot Machine.F64) entry = 2)
+
+let store offset op =
+  match op with
+  | Machine.Store _ _ n -> offset = n
+  | _ -> false
+
+let append _ =
+  inspect "f : String -> Array String -> Array String\nlet f x xs = Array.push x xs" (fun entry ->
+    count atomic entry = 1 && count unsigned entry = 1 && count (store 32) entry = 1 && count (store 24) entry = 1 && ScalarCodeTests.calls entry = [
+      "fai_array_push"
+    ])
+
+let update _ =
+  inspect "f : Int -> Float -> Array Float -> Array Float\nlet f i v xs = Array.unsafeSet i v xs" (fun entry ->
+    count atomic entry = 1 && count unsigned entry = 1 && count (store 32) entry = 1 && count (store 24) entry = 0 && count frozen entry = 0)
+
+let bytes _ =
+  let name = Library.key "Bytes"
+  let source =
+    "module Bytes\npublic unsafeGet : Int -> Bytes -> Int\nlet unsafeGet i b = Prim.bytesGet b i"
+  let db =
+    FunctionalBackend.put name (Bytes.fromString source) (DataTests.source "let f i xs = Bytes.unsafeGet i xs + Bytes.unsafeGet (i + 1) xs")
+  let output = (FunctionalWorkspace.run ScalarWorkspace.Objects ["M", name] db).output
+  let zeroExtended op =
+    match op with
+    | Machine.LoadByte _ 32 -> true
+    | _ -> false
+  match Dict.get "M.f" output.objects with
+  | Some { functions = entry :: _ | _ } ->
+    Expect.isTrue "two unsigned bytes with independent bounds and no ownership changes" (count zeroExtended entry = 2 && count unsigned entry = 2 && ScalarCodeTests.calls entry = [
+      "fai_bytes_index_panic",
+      "fai_bytes_index_panic"
+    ])
+  | _ -> Expect.fail "missing Bytes reader"
+
+let constant _ =
+  inspect "let f xs = Array.push 4611686018427387903 xs" (fun entry -> count checked entry = 0)
+
+let wide _ =
+  inspect "let f xs = Array.push 4611686018427387904 xs" (fun entry -> count checked entry > 0)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native array and byte operations" [
+  Test.test "a Float load reads the raw slot directly" (fun _ -> read "Float" Machine.F64),
+  Test.test "an Int load reads full-width boxes without transient owners" (fun _ ->
+    read "Int" Machine.I64),
+  Test.test "each borrowed buffer length is invariant" dot,
+  Test.test "growing buffers retain mutable lengths" (fun _ ->
+    inspect "let f n xs = if n = 0 then xs else f (n - 1) (Array.push (Array.length xs) xs)" (fun entry ->
+      count frozen entry = 0)),
+  Test.test "append checks ownership and spare capacity" append,
+  Test.test "overwrite checks ownership and the index before storing" update,
+  Test.test "byte reads zero-extend and borrow their source" bytes,
+  Test.test "an unknown element needs an overflow guard" (fun _ ->
+    inspect "f : Int -> Array Int -> Array Int\nlet f n xs = Array.push n xs" (fun entry ->
+      count checked entry > 0)),
+  Test.test "a proven index never needs an overflow guard" (fun _ ->
+    inspect "let f n xs = if n < 0 then xs else if n < Array.length xs then Array.push n xs else xs" (fun entry ->
+      count checked entry = 0)),
+  Test.test "the largest immediate fits" constant,
+  Test.test "the next integer retains its full-width path" wide
+]

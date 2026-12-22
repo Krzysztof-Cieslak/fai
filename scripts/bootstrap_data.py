@@ -189,8 +189,9 @@ def verify_controls(cases):
           and stats("MapSum", "no-fusion")["allocatedBytes"] >= 12_000_000
           and 12_000_000 <= stats("MapSumShared")["allocatedBytes"] < 12_001_000,
           "fusion must retain exactly the shared source")
-    check("fai_apply_n" in imports("MapSum", "no-callbacks")
-          and "fai_apply_n" not in imports("MapSum", "default"),
+    dynamic = {"fai_apply_one", "fai_apply_n"}
+    check(not dynamic.isdisjoint(imports("MapSum", "no-callbacks"))
+          and dynamic.isdisjoint(imports("MapSum", "default")),
           "the specialized element operation retained indirect dispatch")
     check(allocations("Combinators") < 32 and allocations("Combinators", "no-fusion") > 100_000,
           "list or array stages failed to fuse")

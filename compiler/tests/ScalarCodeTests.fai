@@ -1,0 +1,183 @@
+module ScalarCodeTests
+
+// Inspect the exported function independently from its uniform wrapper.
+// The wrapper still needs the normal conversions for first-class calls.
+internal inspect : String -> (Machine.Function -> Bool) -> Test.Check
+let inspect source check = configured FunctionalOptimize.enabled source check
+
+internal configured : FunctionalOptimize.Options -> String -> (Machine.Function -> Bool) -> Test.Check
+let configured options source check =
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  let output = (FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db).output
+  match Dict.get "M.f" output.objects with
+  | Some batch ->
+    match List.filter (fun fn -> fn.export) batch.functions with
+    | [entry] -> Expect.isTrue source (List.isEmpty output.diagnostics && check entry)
+    | _ -> Expect.fail "expected a single native entry"
+  | _ ->
+    Expect.fail (source ++ ": " ++ String.join "; " (List.map (fun d ->
+      d.issue.message) output.diagnostics))
+
+internal operations : Machine.Function -> List Machine.Op
+let operations entry = List.concatMap (fun b -> b.ops) entry.blocks
+
+internal binary : Machine.Function -> List Machine.Binary
+let binary entry =
+  let kind op =
+    match op with
+    | Machine.Bin n _ _ | Machine.Imm n _ _ -> [n]
+    | _ -> []
+  List.concatMap kind (operations entry)
+
+internal calls : Machine.Function -> List String
+let calls entry =
+  let name op =
+    match op with
+    | Machine.Call signature _ -> [signature.name]
+    | Machine.Indirect _ _ _ _ -> ["indirect"]
+    | _ -> []
+  List.concatMap name (operations entry)
+
+internal branches : Machine.Function -> List Machine.Block
+let branches entry =
+  let conditional block =
+    match block.exit with
+    | Machine.Branch _ _ _ -> true
+    | _ -> false
+  List.filter conditional entry.blocks
+
+let pure entry = List.isEmpty (calls entry) && List.isEmpty (branches entry)
+
+let calculation code expected =
+  inspect ("f : Int -> Int\nlet f n = " ++ code) (fun entry ->
+    pure entry && binary entry = expected)
+
+let predicate code expected =
+  let raw block =
+    match (block.exit, List.reverse block.ops) with
+    | (Machine.Branch condition _ _, Machine.Bin kind _ _ :: _) | (Machine.Branch condition _ _, Machine.Imm kind _ _ :: _) ->
+      let width = List.sum (List.map Machine.width block.ops)
+      List.member kind expected && condition = List.length block.params + width - 1
+    | _ -> false
+  let check entry =
+    let checks = branches entry
+    List.length checks = List.length expected && List.all raw checks && binary entry = expected
+  inspect code check
+
+let terminal fault block =
+  match (block.exit, List.reverse block.ops) with
+  | (Machine.Trap, Machine.Call sig _ :: _) -> sig.name = fault
+  | _ -> false
+
+let dynamic op kind fault =
+  inspect ("let f x y = x " ++ op ++ " y") (fun entry ->
+    List.length (branches entry) = 2 && List.member kind (binary entry) && calls entry = [
+      fault
+    ] && List.any (terminal fault) entry.blocks)
+
+let divisorZero _ =
+  inspect "let f n = n / 0" (fun entry ->
+    List.any (terminal "fai_int_div") entry.blocks && not (List.member Machine.Div (binary entry)))
+
+let comparison op kind =
+  inspect ("f : Int -> Int -> Bool\nlet f x y = x " ++ op ++ " y") (fun entry ->
+    pure entry && List.head (binary entry) = Some kind)
+
+let signed = [Machine.Shr, Machine.Ushr, Machine.Add, Machine.Shr]
+
+let divisible code =
+  let check entry =
+    let mask =
+      match entry.blocks with
+      | _ :: block :: _ -> List.member (Machine.Imm Machine.BitAnd 0 7) block.ops
+      | _ -> false
+    pure entry && mask && not (List.member Machine.Shr (binary entry))
+  inspect ("let f n = " ++ code) check
+
+let guarded operation kind =
+  let check entry =
+    let ops = binary entry
+    List.member kind ops && not (List.member Machine.Shr ops) && List.isEmpty (calls entry)
+  inspect ("let f value count = if value <= 0 then count else f (value " ++ operation ++ " 2) (count + 1)") check
+
+let maybeNegative _ =
+  inspect "let f n = if n > 0 then (n + 1) / 2 else n" (fun entry ->
+    List.member Machine.Shr (binary entry))
+
+let shared _ =
+  inspect "let f n =\n  let r = n % 8\n  if r = 0 then n else r" (fun entry ->
+    List.member Machine.Shr (binary entry))
+
+let kept _ =
+  inspect "let f n =\n  let b = n > 0\n  if b then b else false" (fun entry ->
+    List.member Machine.ExtendByte (List.concatMap (fun op ->
+      match op with
+      | Machine.UnaryOp name _ -> [name]
+      | _ -> []) (operations entry)))
+
+let floatOrder _ =
+  inspect "let f x = x < 4.0" (fun entry ->
+    pure entry && List.head (binary entry) = Some Machine.Less && not (List.member Machine.BitXor (binary entry)))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "scalar native operations" [
+  Test.test "addition uses the two raw parameters" (fun _ ->
+    inspect "let f x y = x + y" (fun entry -> pure entry && binary entry = [Machine.Add])),
+  Test.test "ordering materializes a Boolean without control flow" (fun _ ->
+    comparison "<" Machine.Less),
+  Test.test "equality materializes a Boolean without control flow" (fun _ ->
+    comparison "=" Machine.Equal),
+  Test.test "a character comparison needs no structural fallback" (fun _ ->
+    inspect "f : Char -> Char -> Bool\nlet f a b = a = b" (fun entry ->
+      pure entry && List.head (binary entry) = Some Machine.Equal)),
+  Test.test "a direct test branches on the raw comparison" (fun _ -> predicate "let f x = if x < 0 then 1.0 else 2.0" [
+    Machine.Less
+  ]),
+  Test.test "a local alias preserves the raw comparison" (fun _ -> predicate "let f x =\n  let b = x < 0\n  let alias = b\n  if alias then 1.0 else 2.0" [
+    Machine.Less
+  ]),
+  Test.test "a spread result branches on the raw comparison" (fun _ -> predicate "let f x = if x < 0 then (1.0, 2.0) else (3.0, 4.0)" [
+    Machine.Less
+  ]),
+  Test.test "a shared test also returns its tagged Boolean" kept,
+  Test.test "positive Float constants compare signed bits" floatOrder,
+  Test.test "dynamic division guards zero and negative one" (fun _ ->
+    dynamic "/" Machine.Div "fai_int_div"),
+  Test.test "dynamic remainder guards zero and negative one" (fun _ ->
+    dynamic "%" Machine.Rem "fai_int_rem"),
+  Test.test "a literal zero reaches only the runtime fault" divisorZero,
+  Test.test "division by one preserves all bits" (fun _ -> calculation "n / 1" []),
+  Test.test "division by minus one wraps at the minimum" (fun _ -> calculation "n / (-1)" [
+    Machine.Sub,
+    Machine.Sub
+  ]),
+  Test.test "division by three has no guards" (fun _ -> calculation "n / 3" [Machine.Div]),
+  Test.test "remainder by three has no guards" (fun _ -> calculation "n % 3" [Machine.Rem]),
+  Test.test "signed division by two uses a rounding bias" (fun _ -> calculation "n / 2" signed),
+  Test.test "the highest positive power of two still has a bias" (fun _ ->
+    calculation "n / 4611686018427387904" signed),
+  Test.test "signed remainder retains the dividend sign" (fun _ ->
+    calculation "n % 2" (List.append signed [Machine.Shl, Machine.Sub])),
+  Test.test "a positive loop dividend needs only a logical shift" (fun _ ->
+    guarded "/" Machine.Ushr),
+  Test.test "a positive remainder needs only a mask" (fun _ -> guarded "%" Machine.BitAnd),
+  Test.test "a possibly wrapping addition loses the lower bound" maybeNegative,
+  Test.test "a sole remainder zero test masks the dividend" (fun _ -> divisible "n % 8 = 0"),
+  Test.test "a reversed divisibility test masks the dividend" (fun _ -> divisible "0 <> n % 8"),
+  Test.test "a separately observed remainder keeps its signed value" shared,
+  Test.test "a left triple uses scaled addition" (fun _ -> calculation "3 * n" [
+    Machine.Shl,
+    Machine.Add
+  ]),
+  Test.test "a right quintuple uses scaled addition" (fun _ -> calculation "n * 5" [
+    Machine.Shl,
+    Machine.Add
+  ]),
+  Test.test "a factor of nine uses scaled addition" (fun _ -> calculation "9 * n" [
+    Machine.Shl,
+    Machine.Add
+  ]),
+  Test.test "other multipliers retain multiplication" (fun _ -> calculation "n * 7" [Machine.Mul]),
+  Test.test "Float doubling reuses the evaluated operand" (fun _ ->
+    inspect "let f x = 2.0 * x" (fun entry -> pure entry && binary entry = [Machine.Add]))
+]

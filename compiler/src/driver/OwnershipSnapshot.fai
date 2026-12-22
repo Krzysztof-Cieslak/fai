@@ -58,11 +58,20 @@ let native value =
   match value with
   | DataOp.Length -> tag "length" []
   | DataOp.ByteLength -> tag "byteLength" []
+  | DataOp.TextLength -> tag "textLength" []
   | DataOp.TagInteger policy -> tag "tagInteger" [bounds policy]
+  | DataOp.ImmediateCompare op -> tag "immediateCompare" [text op]
+  | DataOp.UnsignedPower divide shift policy -> tag "unsignedPower" [
+    bool divide,
+    number shift,
+    bounds policy
+  ]
   | DataOp.ByteAt policy -> tag "byte" [bounds policy]
   | DataOp.Get ty policy -> tag "get" [element ty, bounds policy]
   | DataOp.SetAt ty policy -> tag "set" [element ty, bounds policy]
   | DataOp.Push ty -> tag "push" [element ty]
+  | DataOp.PushImmediate proof -> tag "pushImmediate" [bounds proof]
+  | DataOp.PushReserved ty proof -> tag "pushReserved" [element ty, bounds proof]
   | DataOp.Reserve -> tag "reserve" []
   | DataOp.Repeat -> tag "repeat" []
   | DataOp.CheckCapacity -> tag "capacity" []
@@ -156,11 +165,17 @@ let placement place =
   | ClosureUse.Stack -> text "stack"
   | ClosureUse.Heap -> text "heap"
 
+let storage entry =
+  let (key, width) = entry
+  array [token key, number width]
+
 block : Owned.Block -> String
 let block item = object [
   ("label", number item.label.id),
   ("params", ids item.label.params),
   ("inherited", ids (Set.toList item.inherited)),
+  ("storage", JsonText.option storage item.storage),
+  ("free", array [JsonText.option token item.freeYes, JsonText.option token item.freeNo]),
   ("steps", array (List.map step item.steps)),
   ("exit", exit item.exit),
   ("yes", ids item.yes),
@@ -175,6 +190,7 @@ let function fn = object [
   ("parameters", ids fn.original.arguments),
   ("captures", ids fn.original.captures),
   ("loans", ids (Set.toList fn.loans)),
+  ("cursors", ids (Set.toList fn.cursors)),
   ("closures", table number placement fn.closures),
   ("blocks", array (List.map block fn.blocks))
 ]

@@ -62,7 +62,7 @@ let wrap id wrapper product =
   | Ok blocks ->
     let slots =
       match wrapper with
-      | Constructor _ -> [8 * count]
+      | Constructor head -> if NativeLayout.compact head.tag count then [] else [8 * count]
       | User facts -> NativeLayout.scratch facts.shape.output
       | _ -> []
     let export =

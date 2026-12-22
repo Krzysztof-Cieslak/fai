@@ -1,0 +1,101 @@
+module ScalarSelect
+
+// Select only across terminal, single-predecessor blocks. Neither arm
+// may acquire or release an owner, inspect a heap cell, call, trap or
+// depend on a fact that holds only after taking its incoming edge.
+internal type Choice = { again : Bool, args : List (Int * Int), steps : List Owned.Step }
+
+internal type Selection = { blocks : List Owned.Block, choices : Dict Int Choice }
+
+type Context = {
+  blocks : Dict Int Owned.Block,
+  counts : Dict Int Int,
+  facts : NativeScalar.Facts,
+  repr : Dict Int Anf.Rep
+}
+
+let raw ctx id = Dict.get id ctx.repr = Some Anf.Raw
+
+let safe ctx op =
+  match op with
+  | Anf.Literal _ | Anf.Negate _ | Anf.Arithmetic "+" _ _ | Anf.Arithmetic "-" _ _ | Anf.Arithmetic "*" _ _ | Anf.Native (DataOp.Bits _) _ ->
+    true
+  | Anf.Arithmetic "/" _ divisor | Anf.Arithmetic "%" _ divisor ->
+    Option.isSome (Option.andThen DataOp.power (Dict.get divisor ctx.facts.literals))
+  | _ -> false
+
+let total ctx step =
+  match step with
+  | Owned.Eval binding None ->
+    raw ctx binding.id && safe ctx binding.op && List.all (raw ctx) (Anf.inputs binding.op)
+  | _ -> false
+
+arm : Context -> Int -> Option Owned.Block
+let arm ctx id =
+  match Dict.get id ctx.blocks with
+  | Some block ->
+    if id <> 0 && Dict.get id ctx.counts = Some 1 && List.isEmpty block.label.params && Option.isNone block.storage && Option.isNone block.freeYes && Option.isNone block.freeNo && List.isEmpty block.yes && List.isEmpty block.no && List.length block.steps <= 12 then
+      Some block
+    else
+      None
+  | None -> None
+
+let combined ctx again steps xs ys =
+  let allowed pair =
+    let (x, y) = pair
+    (again && x = y) || (raw ctx x && raw ctx y)
+  if List.length xs <> List.length ys || List.length steps + List.length xs > 12 then
+    None
+  else
+    let args = List.zip xs ys
+    if List.all allowed args && List.all (total ctx) steps then
+      Some { again = again, args = args, steps = steps }
+    else
+      None
+
+let choose ctx left right =
+  match (arm ctx left, arm ctx right) with
+  | (Some a, Some b) ->
+    let steps = List.append a.steps b.steps
+    match (a.exit, b.exit) with
+    | (Anf.Return x, Anf.Return y) -> combined ctx false steps [x] [y]
+    | (Anf.Recur xs, Anf.Recur ys) -> combined ctx true steps xs ys
+    | _ -> None
+  | _ -> None
+
+type Fold = Set Int * Dict Int Choice
+
+reduce : Context -> Fold -> Owned.Block -> Fold
+let reduce ctx acc block =
+  match block.exit with
+  | Anf.Branch _ yes no ->
+    if block.yes = block.no && block.freeYes = block.freeNo then
+      match choose ctx yes no with
+      | None -> acc
+      | Some choice ->
+        let (removed, choices) = acc
+        (Set.insert yes (Set.insert no removed), Dict.insert block.label.id choice choices)
+    else
+      acc
+  | _ -> acc
+
+let edge counts id = Dict.insert id (Dict.getOr 0 id counts + 1) counts
+
+internal analyze : NativeScalar.Facts -> Owned.Function -> Selection
+let analyze facts fn =
+  match fn.blocks with
+  | [] | [_] | [_, _] -> { blocks = fn.blocks, choices = Dict.empty }
+  | _ ->
+    let incoming counts block = List.foldl edge counts (Anf.targets block.exit)
+    let ctx = {
+      blocks = Dict.fromList (List.map (fun block -> (block.label.id, block)) fn.blocks),
+      counts = List.foldl incoming Dict.empty fn.blocks,
+      facts = facts,
+      repr = fn.original.repr
+    }
+    let (removed, choices) = List.foldl (reduce ctx) (Set.empty, Dict.empty) fn.blocks
+    let keep block = not (Set.member block.label.id removed)
+    {
+      blocks = if Set.isEmpty removed then fn.blocks else List.filter keep fn.blocks,
+      choices = choices
+    }

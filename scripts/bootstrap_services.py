@@ -270,7 +270,7 @@ def applied_values(runs):
           "the range producer was not fused independently")
     shapes = enabled["native"]
     loops = [v for name, v in shapes.items() if name.startswith("FoldPipeline.run$loop$")]
-    check(len(loops) == 1 and "fai_apply_n" not in loops[0]["imports"]
+    check(len(loops) == 1 and {"fai_apply_n", "fai_apply_one"}.isdisjoint(loops[0]["imports"])
           and "FoldPipeline.transform" not in shapes and "FoldPipeline.shift" not in shapes,
           "the composed callback retained a call in the generated loop")
 
@@ -292,7 +292,7 @@ def controls(cases):
           "missing niche option convention")
     dispatch = cases["InterfaceDispatch"]["runs"]["default"]["native"]
     check("InterfaceDispatch.loop" in dispatch and "InterfaceDispatch.pick" not in dispatch
-          and "fai_apply_n" not in dispatch["InterfaceDispatch.loop"]["imports"],
+          and {"fai_apply_n", "fai_apply_one"}.isdisjoint(dispatch["InterfaceDispatch.loop"]["imports"]),
           "the dispatch loop retained an indirect call")
     check("fai_run_main_concurrent" in cases["Tasks"]["runs"]["default"]["native"]["$launcher"]["imports"],
           "concurrent launcher was not selected")

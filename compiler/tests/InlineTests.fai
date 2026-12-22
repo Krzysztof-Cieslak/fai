@@ -118,8 +118,51 @@ let strict _ =
     Expect.isTrue "both arguments must execute before selecting the first" (signs = ["+", "/"])
   | _ -> Expect.fail source
 
+let directAlias bindings =
+  let source = "let add x = x + 1\nlet f n =\n  " ++ bindings ++ "\n  k n"
+  let (_, control) = load source (FunctionalBackend.configure { options with inline = false } base)
+  match (checked source, control.result) with
+  | (Some def, Ok (FunctionalBackend.Body plain)) ->
+    let call op =
+      match op with
+      | Anf.Direct id [_] -> id = Global.name "M" "add"
+      | _ -> false
+    Expect.isTrue "copy propagation exposes the direct call before helper expansion" (ops def = [
+      Anf.Literal 1,
+      Anf.Arithmetic "+" 0 1
+    ] && List.length (ops plain) = 1 && List.all call (ops plain))
+  | _ -> Expect.fail source
+
+let nestedAlias _ =
+  let source = "let add x = x + 1\nlet f u =\n  let k = add\n  fun x -> k x"
+  match checked source with
+  | Some def ->
+    match Dict.values def.lambdas with
+    | [fn] ->
+      Expect.isTrue "a reference to an immortal function needs no environment" (List.isEmpty fn.captures)
+    | _ -> Expect.fail "expected the returned closure"
+  | _ -> Expect.fail source
+
+let forced _ =
+  let source =
+    "let supply =\n  let _ = 1 / 0\n  fun n -> n + 1\nlet f n =\n  let k = supply\n  k n + k n"
+  match checked source with
+  | Some def ->
+    let read op =
+      match op with
+      | Anf.Direct { binding = "supply", scope = "M" } [] -> true
+      | _ -> false
+    Expect.isTrue "a function-valued initializer runs once at the binding" (List.length (List.filter read (ops def)) = 1)
+  | _ -> Expect.fail source
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "helper calls and operand order" [
+  Test.test "a global function alias disappears before inlining" (fun _ ->
+    directAlias "let k = add"),
+  Test.test "a chain of aliases keeps its direct call" (fun _ ->
+    directAlias "let i = add\n  let j = i\n  let k = j"),
+  Test.test "a nested closure does not capture a function alias" nestedAlias,
+  Test.test "a zero-arity global keeps its original forcing point" forced,
   Test.test "small helpers fold transitively" (fun _ -> reduced (chain "1") ["+", "+"]),
   Test.test "an inner edit reaches a transitive caller" dependency,
   Test.test "a signed recursion cycle blocks expansion" cycles,

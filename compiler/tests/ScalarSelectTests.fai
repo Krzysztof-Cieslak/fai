@@ -1,0 +1,64 @@
+module ScalarSelectTests
+
+let selected op =
+  match op with
+  | Machine.Select _ _ _ -> true
+  | _ -> false
+
+let count entry = List.length (List.filter selected (ScalarCodeTests.operations entry))
+
+let unchanged source =
+  ScalarCodeTests.inspect source (fun entry ->
+    count entry = 0 && not (List.isEmpty (ScalarCodeTests.branches entry)))
+
+let select source n =
+  ScalarCodeTests.inspect source (fun entry ->
+    count entry = n && List.isEmpty (ScalarCodeTests.branches entry) && List.isEmpty (ScalarCodeTests.calls entry))
+
+let collatz = "let f value = if value % 2 = 0 then value / 2 else 3 * value + 1"
+
+let loop =
+  "let f n a b = if n <= 0 then a - b else if n % 2 = 0 then f (n - 1) b (a + 1) else f (n - 1) (b - 1) a"
+
+let carried =
+  "let f n k xs = if n <= 0 then xs else if k = 0 then f (n - 1) (k + 1) xs else f (n - 1) (k - 1) xs"
+
+let backEdges code =
+  let one block =
+    match block.exit with
+    | Machine.Jump (1, _) -> true
+    | _ -> false
+  ScalarCodeTests.inspect code (fun entry ->
+    count entry > 0 && List.length (ScalarCodeTests.branches entry) = 1 && List.length (List.filter one entry.blocks) = 2)
+
+let many _ =
+  let arm = String.join " + " (List.map (fun _ -> "n") (List.range 0 12))
+  unchanged ("let f n = if n < 0 then " ++ arm ++ " else " ++ arm)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "bounded integer alternatives" [
+  Test.test "total alternatives reuse the divisibility predicate" (fun _ -> select collatz 1),
+  Test.test "a positive power of two can divide the minimum value" (fun _ ->
+    select "let f n = if n = 0 then n else -9223372036854775808 / 2" 1),
+  Test.test "select the entire next state in parallel" (fun _ -> backEdges loop),
+  Test.test "an unchanged owner can cross both back edges" (fun _ -> backEdges carried),
+  Test.test "a conditional division by zero stays conditional" (fun _ ->
+    unchanged "let f n = if n = 0 then 42 else 1 / 0"),
+  Test.test "an unknown divisor might trap" (fun _ ->
+    unchanged "let f n = if n = 0 then 42 else 1 / n"),
+  Test.test "a projection retains its branch and release" (fun _ ->
+    unchanged "f : Bool -> { x : Int } -> Int\nlet f b r = if b then r.x else 1"),
+  Test.test "a captured callback stays on the selected path" (fun _ ->
+    unchanged "let f b g = if b then g 1 else 0"),
+  Test.test "generic values keep their lifetime" (fun _ ->
+    unchanged "let f b x y = if b then x else y"),
+  Test.test "an unknown representation cannot be selected" (fun _ ->
+    unchanged "let f flag value = if flag then value else value"),
+  Test.test "a native Float uses ordinary branches" (fun _ ->
+    unchanged "let f flag x = if flag then x + 1.0 else x"),
+  Test.test "different carried owners retain conditional cleanup" (fun _ ->
+    unchanged "let f n x y = if n <= 0 then x else if n = 2 then f (n - 1) x y else f (n - 1) y x"),
+  Test.test "a potentially trapping next state keeps both paths" (fun _ ->
+    unchanged "let f n t = if n < 1 then t else if n = 2 then f (n - 1) (t + 1) else f (n - 1) (t / (n - 2))"),
+  Test.test "both alternatives spend one shared work budget" many
+]

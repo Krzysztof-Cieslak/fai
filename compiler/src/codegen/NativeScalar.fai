@@ -1,0 +1,158 @@
+module NativeScalar
+
+// Literal bits belong to one SSA definition. A comparison used only by
+// branches can stay an i8. A signed remainder used only for equality
+// against zero can be replaced by a low-bit test for either dividend sign.
+internal type Facts = { literals : Dict Int Int, masks : Set Int, predicates : Set Int }
+
+let remember facts id n = { facts with literals = Dict.insert id n facts.literals }
+
+collect : Dict Int Anf.Rep -> Facts -> Anf.Binding -> Facts
+let collect types facts binding =
+  let id = binding.id
+  match binding.op with
+  | Anf.Literal n -> remember facts id n
+  | Anf.Negate value ->
+    match Dict.get value facts.literals with
+    | Some n -> if Dict.get id types = Some Anf.Raw then remember facts id (0 - n) else facts
+    | None -> facts
+  | Anf.Arithmetic "%" _ _ -> { facts with masks = Set.insert id facts.masks }
+  | Anf.Compare _ a _ ->
+    if Dict.get a types = Some Anf.Word then
+      facts
+    else
+      { facts with predicates = Set.insert id facts.predicates }
+  | Anf.Native (DataOp.ImmediateCompare _) _ -> { facts with
+    predicates = Set.insert id facts.predicates
+  }
+  | _ -> facts
+
+requireWord : Facts -> Int -> Facts
+let requireWord facts id =
+  if Set.member id facts.predicates then
+    { facts with predicates = Set.remove id facts.predicates }
+  else if Set.member id facts.masks then { facts with masks = Set.remove id facts.masks } else facts
+
+let consume facts binding =
+  match binding.op with
+  | Anf.Compare "=" a b | Anf.Compare "<>" a b ->
+    if Set.member a facts.masks && Dict.get b facts.literals = Some 0 then
+      requireWord facts b
+    else if Set.member b facts.masks && Dict.get a facts.literals = Some 0 then
+      requireWord facts a
+    else
+      requireWord (requireWord facts a) b
+  | _ -> List.foldl requireWord facts (Anf.inputs binding.op)
+
+let restrict facts block =
+  let next = List.foldl consume facts block.bindings
+  match block.exit with
+  | Anf.Branch _ _ _ -> next
+  | _ -> List.foldl requireWord next (Anf.operands block.exit)
+
+internal inspect : Anf.Function -> List Anf.Binding -> Facts
+let inspect fn bindings =
+  let initial = { literals = Dict.empty, masks = Set.empty, predicates = Set.empty }
+  let facts = List.foldl (collect fn.repr) initial bindings
+  if Set.isEmpty facts.predicates && Set.isEmpty facts.masks then
+    facts
+  else
+    List.foldl restrict facts fn.blocks
+
+let word kind x y = Flow.emit Machine.I64 (Machine.Bin kind x y)
+
+let constant = ScalarMachine.constant
+
+let shifted kind x amount builder = Flow.emit Machine.I64 (Machine.Imm kind x amount) builder
+
+// Arithmetic right shift rounds down. Add 2^k - 1 only for a negative
+// dividend to round the quotient toward zero, then recover signed residue.
+let power divide mask shift x builder =
+  if shift = 0 then
+    if divide then (x, builder) else constant 0 builder
+  else if mask && not divide then
+    Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd x (Int.shiftLeft 1 shift - 1)) builder
+  else
+    let (sign, a) = shifted Machine.Shr x 63 builder
+    let (bias, b) = shifted Machine.Ushr sign (64 - shift) a
+    let (biased, c) = word Machine.Add x bias b
+    let (quotient, d) = shifted Machine.Shr biased shift c
+    if divide then
+      (quotient, d)
+    else
+      let (product, e) = shifted Machine.Shl quotient shift d
+      word Machine.Sub x product e
+
+let divide isDivision mask n x y builder =
+  if n = 0 then
+    // The adapter requires every continuation to have an incoming edge.
+    // Keep the remaining strict expression behind a constant false edge.
+    let (fault, a) = Flow.reserve [] builder
+    let (rest, b) = Flow.reserve [] a
+    let (always, c) = ScalarMachine.flag true b
+    let d = Flow.enter fault (Flow.branch always fault rest c)
+    let (zero, e) = constant 1 d
+    let symbol = if isDivision then "fai_int_div" else "fai_int_rem"
+    let (_, f) = NativeOps.call symbol [zero, zero] e
+    constant 0 (Flow.enter rest (Flow.close Machine.Trap f))
+  else if n = -1 then
+    if isDivision then ScalarMachine.unary "-" x builder else constant 0 builder
+  else
+    match DataOp.power n with
+    | Some shift -> power isDivision mask shift x builder
+    | None -> word (if isDivision then Machine.Div else Machine.Rem) x y builder
+
+let multiply rep n value factor builder =
+  if rep = Anf.Real then
+    let op = if n = 0x4000000000000000 then Machine.Add else Machine.Mul
+    let other = if op = Machine.Add then value else factor
+    Flow.emit Machine.F64 (Machine.Bin op value other) builder
+  else if n = 3 || n = 5 || n = 9 then
+    let shift = if n = 3 then 1 else if n = 5 then 2 else 3
+    let (scaled, a) = shifted Machine.Shl value shift builder
+    word Machine.Add scaled value a
+  else
+    word Machine.Mul value factor builder
+
+internal arithmetic : Facts -> Anf.Rep -> Int -> String -> Int -> Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let arithmetic facts rep id op a b x y builder =
+  if op = "*" then
+    match (Dict.get a facts.literals, Dict.get b facts.literals) with
+    | (_, Some n) -> multiply rep n x y builder
+    | (Some n, _) -> multiply rep n y x builder
+    | _ -> NativeOps.arithmetic rep op x y builder
+  else if rep = Anf.Raw && (op = "/" || op = "%") then
+    match Dict.get b facts.literals with
+    | Some n -> divide (op = "/") (Set.member id facts.masks) n x y builder
+    | None -> NativeOps.arithmetic rep op x y builder
+  else
+    NativeOps.arithmetic rep op x y builder
+
+// For a nonnegative constant, the signed ordering of the two bit strings
+// agrees with total order. The non-constant operand may be any NaN or zero.
+let floating facts op a b x y builder =
+  let (left, c) = NativeOps.bits x builder
+  let (right, d) = NativeOps.bits y c
+  let positive id = Dict.getOr (-1) id facts.literals >= 0
+  if op = "=" || op = "<>" || positive a || positive b then
+    ScalarMachine.binary Machine.I8 op left right d
+  else
+    let (order, e) = NativeOps.call "fai_float_compare_bits" [left, right] d
+    let (zero, f) = constant 1 e
+    ScalarMachine.binary Machine.I8 op order zero f
+
+internal comparison : Facts -> Anf.Rep -> Int -> String -> Int -> Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let comparison facts rep id op a b x y builder =
+  if rep = Anf.Word then
+    NativeOps.structural op x y builder
+  else
+    let (flag, next) =
+      if rep = Anf.Real then
+        floating facts op a b x y builder
+      else
+        match (if op = "=" || op = "<>" then Dict.get b facts.literals else None) with
+        | Some n ->
+          let test = if op = "=" then Machine.Equal else Machine.Different
+          Flow.emit Machine.I8 (Machine.Imm test x n) builder
+        | None -> ScalarMachine.binary Machine.I8 op x y builder
+    if Set.member id facts.predicates then (flag, next) else NativeOps.boolean flag next

@@ -76,11 +76,14 @@ internal type Function = {
   shape : Shape
 }
 
+internal type Scan = { cursors : Set Int, forward : List (Global.Name * Int), root : Int }
+
 internal type Definition = {
   entry : Function,
   generated : Dict Global.Name Function,
   id : Global.Name,
   lambdas : Dict Int Function,
+  scan : Option Scan,
   targets : FunctionInfo.Environment
 }
 

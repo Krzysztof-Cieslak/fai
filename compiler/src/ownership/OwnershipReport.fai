@@ -2,7 +2,7 @@ module OwnershipReport
 
 // Flat, per-block projection for the independent Rust RC interpreter.
 // The original owner of a loan enters and leaves the block unchanged.
-// A free register or token may never appear as an incoming owner.
+// A live token is a separate linear owner at each block boundary.
 let incoming = 0x7fffffff
 
 let recycled id = 0x40000000 + id
@@ -11,10 +11,22 @@ let number n = Int.toString n
 
 let ids values = JsonText.array (List.map number values)
 
-let token value =
+let tokenId value =
   match value with
-  | Owned.Incoming -> number incoming
-  | Owned.Recycled id -> number (recycled id)
+  | Owned.Incoming -> incoming
+  | Owned.Recycled id -> recycled id
+
+let token value = number (tokenId value)
+
+let storage slot values =
+  match slot with
+  | Some (id, _) -> tokenId id :: values
+  | None -> values
+
+let cleanup slot drops =
+  match slot with
+  | Some id -> tokenId id :: drops
+  | None -> drops
 
 let useArg fn pair =
   match pair with
@@ -48,26 +60,34 @@ let consumed uses pair =
 
 let tail drops transfers = JsonText.object [("drops", ids drops), ("transfers", ids transfers)]
 
-block : CallFacts.Table -> Owned.Function -> Dict Int (Set Int) -> Owned.Block -> String
+block : CallFacts.Table -> Owned.Function -> Dict Int Owned.Block -> Owned.Block -> String
 let block calls fn live item =
   let tracked id = Anf.tracked fn.original.repr id
   let initial = List.filter tracked (List.append item.label.params (Set.toList item.inherited))
-  let retained = List.filter (fun id -> Set.member id fn.loans) initial
+  let entered = List.filter (fun id -> Set.member id fn.loans) initial
+  let alias step =
+    match step with
+    | Owned.Eval binding _ -> if Set.member binding.id fn.cursors then [binding.id] else []
+    | _ -> []
+  let retained = List.append entered (List.concatMap alias item.steps)
   let next label =
-    List.filter (fun id ->
-      tracked id && not (Set.member id fn.loans)) (Set.toList (Dict.getOr Set.empty label live))
-  let params = if Option.isSome fn.signature.reuse then incoming :: initial else initial
-  let uses = CallFacts.outgoing fn.signature.borrowed item.exit
+    match Dict.get label live with
+    | None -> []
+    | Some target ->
+      let owned id = tracked id && not (Set.member id fn.loans)
+      storage target.storage (List.filter owned (Set.toList target.inherited))
+  let params = storage item.storage initial
+  let uses = Owned.outgoing fn.cursors fn.signature.borrowed item.exit
   let owned = List.filter tracked (List.foldl consumed [] uses)
   let final = List.append owned retained
   let paths =
     match item.exit with
     | Anf.Branch _ yes no -> [
-      tail item.yes (List.append (next yes) final),
-      tail item.no (List.append (next no) final)
+      tail (cleanup item.freeYes item.yes) (List.append (next yes) final),
+      tail (cleanup item.freeNo item.no) (List.append (next no) final)
     ]
-    | Anf.Jump dest _ -> [tail [] (List.append (next dest) final)]
-    | _ -> [tail [] final]
+    | Anf.Jump dest _ -> [tail (cleanup item.freeYes []) (List.append (next dest) final)]
+    | _ -> [tail (cleanup item.freeYes []) final]
   JsonText.object [
     ("id", number item.label.id),
     ("params", ids params),
@@ -77,7 +97,7 @@ let block calls fn live item =
 
 function : CallFacts.Table -> Owned.Function -> String
 let function calls fn =
-  let live = Dict.fromList (List.map (fun b -> (b.label.id, b.inherited)) fn.blocks)
+  let live = Dict.fromList (List.map (fun b -> (b.label.id, b)) fn.blocks)
   JsonText.object [
     ("id", number fn.original.id),
     ("borrowed", JsonText.array (List.map JsonText.boolean fn.signature.borrowed)),

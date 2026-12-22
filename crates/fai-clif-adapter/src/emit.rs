@@ -73,11 +73,38 @@ fn binary(builder: &mut FunctionBuilder<'_>, op: Binary, a: Value, b: Value) -> 
         Binary::Le => ins.icmp(IntCC::SignedLessThanOrEqual, a, b),
         Binary::Gt => ins.icmp(IntCC::SignedGreaterThan, a, b),
         Binary::Ge => ins.icmp(IntCC::SignedGreaterThanOrEqual, a, b),
+        Binary::Ult => ins.icmp(IntCC::UnsignedLessThan, a, b),
     }
 }
 
 fn arguments(indices: &[usize], values: &[Value]) -> Vec<Value> {
     indices.iter().map(|&i| values[i]).collect()
+}
+
+fn immediate(
+    builder: &mut FunctionBuilder<'_>,
+    op: crate::ir::Immediate,
+    x: Value,
+    n: i64,
+) -> Value {
+    use crate::ir::Immediate as Imm;
+
+    let ins = builder.ins();
+    match op {
+        Imm::Add => ins.iadd_imm(x, n),
+        Imm::And => ins.band_imm(x, n),
+        Imm::Or => ins.bor_imm(x, n),
+        Imm::Xor => ins.bxor_imm(x, n),
+        Imm::Shl => ins.ishl_imm(x, n),
+        Imm::Shr => ins.sshr_imm(x, n),
+        Imm::Ushr => ins.ushr_imm(x, n),
+        Imm::Eq => ins.icmp_imm(IntCC::Equal, x, n),
+        Imm::Ne => ins.icmp_imm(IntCC::NotEqual, x, n),
+        Imm::Lt => ins.icmp_imm(IntCC::SignedLessThan, x, n),
+        Imm::Le => ins.icmp_imm(IntCC::SignedLessThanOrEqual, x, n),
+        Imm::Gt => ins.icmp_imm(IntCC::SignedGreaterThan, x, n),
+        Imm::Ge => ins.icmp_imm(IntCC::SignedGreaterThanOrEqual, x, n),
+    }
 }
 
 fn operation(
@@ -92,6 +119,13 @@ fn operation(
         Op::Const(Ty::F64, bits) => builder.ins().f64const(Ieee64::with_bits(*bits as u64)),
         Op::Const(ty, n) => builder.ins().iconst(machine(*ty), *n),
         Op::Bin(op, a, b) => binary(builder, *op, values[*a], values[*b]),
+        Op::Imm(op, id, n) => immediate(builder, *op, values[*id], *n),
+        Op::Select(flag, yes, no) => builder.ins().select(values[*flag], values[*yes], values[*no]),
+        Op::AddOverflow(left, right) => {
+            let (sum, overflow) = builder.ins().sadd_overflow(values[*left], values[*right]);
+            values.extend([sum, overflow]);
+            return;
+        }
         Op::SignedToFloat(id) => builder.ins().fcvt_from_sint(types::F64, values[*id]),
         Op::TruncateSigned(id) => builder.ins().fcvt_to_sint_sat(types::I64, values[*id]),
         Op::SquareRoot(id) => builder.ins().sqrt(values[*id]),
@@ -99,11 +133,24 @@ fn operation(
         Op::Load(ty, pointer, offset) => {
             builder.ins().load(machine(*ty), MemFlags::new(), values[*pointer], *offset)
         }
+        Op::Readonly(pointer, offset) => builder.ins().load(
+            types::I64,
+            MemFlags::new().with_readonly(),
+            values[*pointer],
+            *offset,
+        ),
+        Op::LoadByte(pointer, offset) => {
+            builder.ins().uload8(types::I64, MemFlags::new(), values[*pointer], *offset)
+        }
         Op::AtomicLoad(address) => {
             builder.ins().atomic_load(types::I64, MemFlags::new(), values[*address])
         }
         Op::Store(source, address, offset) => {
             builder.ins().store(MemFlags::new(), values[*source], values[*address], *offset);
+            return;
+        }
+        Op::StackStore(source, slot, offset) => {
+            builder.ins().stack_store(values[*source], slots[*slot], *offset);
             return;
         }
         Op::Stack(slot) => builder.ins().stack_addr(types::I64, slots[*slot], 0),
@@ -140,6 +187,7 @@ fn function(
     symbols: &Symbols<'_>,
     f: &Function,
     absolute: bool,
+    inspection: Option<&mut Vec<String>>,
 ) -> Result<()> {
     let mut ctx = module.make_context();
     ctx.func.signature = direct_signature(module, &f.signature);
@@ -203,6 +251,11 @@ fn function(
         }
     }
     verify_function(&ctx.func, module.isa()).map_err(Fault::new)?;
+    // Record the verified function before legalization, at the same point
+    // used by the Rust backend's instruction assertions.
+    if let Some(list) = inspection {
+        list.push(ctx.func.display().to_string());
+    }
     module
         .define_function(symbols.functions[f.signature.name.as_str()], &mut ctx)
         .map_err(Fault::new)
@@ -223,7 +276,12 @@ pub(crate) fn isa(target: Triple, pic: bool, opt_level: &str) -> Result<isa::Own
 
 /// Private symbols are local to a native object. Give them independent identities
 /// when multiple units share one in-memory module.
-pub(crate) fn define(module: &mut impl Module, batch: &Batch, anonymous: bool) -> Result<()> {
+pub(crate) fn define(
+    module: &mut impl Module,
+    batch: &Batch,
+    anonymous: bool,
+    mut inspection: Option<&mut Vec<String>>,
+) -> Result<()> {
     let mut symbols = Symbols::default();
     let externs = batch.imports.iter().map(|s| (s, Linkage::Import));
     let definitions = batch.functions.iter().map(|f| (&f.signature, linkage(f.export)));
@@ -267,16 +325,21 @@ pub(crate) fn define(module: &mut impl Module, batch: &Batch, anonymous: bool) -
     }
     let absolute = !anonymous && !batch.settings.pic;
     for f in &batch.functions {
-        function(module, &symbols, f, absolute).map_err(|e| e.at(&f.signature.name))?;
+        function(module, &symbols, f, absolute, inspection.as_deref_mut())
+            .map_err(|e| e.at(&f.signature.name))?;
     }
     Ok(())
 }
 
-pub(crate) fn object(batch: &Batch) -> Result<Vec<u8>> {
-    object_for(target_lexicon::HOST, batch)
+pub(crate) fn object(batch: &Batch, inspection: Option<&mut Vec<String>>) -> Result<Vec<u8>> {
+    object_for(target_lexicon::HOST, batch, inspection)
 }
 
-fn object_for(mut target: Triple, batch: &Batch) -> Result<Vec<u8>> {
+fn object_for(
+    mut target: Triple,
+    batch: &Batch,
+    inspection: Option<&mut Vec<String>>,
+) -> Result<Vec<u8>> {
     // Target-lexicon reports Darwin on a Mac. Mach-O requires the macOS
     // platform number in LC_BUILD_VERSION for the native linker.
     if let OperatingSystem::Darwin(version) = target.operating_system {
@@ -290,7 +353,7 @@ fn object_for(mut target: Triple, batch: &Batch) -> Result<Vec<u8>> {
     let mut module = ObjectModule::new(
         ObjectBuilder::new(isa, "fai", default_libcall_names()).map_err(Fault::new)?,
     );
-    define(&mut module, batch, false)?;
+    define(&mut module, batch, false, inspection)?;
     module.finish().emit().map_err(Fault::new)
 }
 
@@ -322,7 +385,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        object_for(target.parse().unwrap(), &batch).unwrap()
+        object_for(target.parse().unwrap(), &batch, None).unwrap()
     }
 
     #[test]

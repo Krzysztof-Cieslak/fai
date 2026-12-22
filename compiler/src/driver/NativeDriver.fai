@@ -186,7 +186,11 @@ let configured capacity language selection =
   }
   FunctionalBackend.configure options (FunctionalBackend.empty capacity)
 
-let functionalDb language selection = configured 65536 language selection
+// A complete compiler build retains both its inference graph and its
+// generated native objects. Use the same bounded working set for file
+// sessions and package requests so a build cannot evict the next check.
+let functionalDb language selection =
+  configured (if language = Program then 131072 else 65536) language selection
 
 library : FileSystem -> String -> List Library.Module -> List String -> FunctionalBackend.Database -> Result Database String / { FileSystem }
 let library fs sdk entries keys db =
@@ -672,7 +676,7 @@ let run host language action =
         let (_, reply) = launch execute host tools paths state
         host.console.writeLine reply
   | Workspace tools ->
-    match library host.fs tools.sdk Library.complete [] (configured 131072 Program tools.control) with
+    match library host.fs tools.sdk Library.complete [] (functionalDb Program tools.control) with
     | Err error -> host.console.writeLine (SourceDriver.failure error)
     | Ok db ->
       match directory host.fs tools.work with

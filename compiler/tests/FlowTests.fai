@@ -29,6 +29,25 @@ let join _ =
     ] && end.ops = [Machine.Bin Machine.Add 1 0] && end.exit = Machine.Return [2])
   | _ -> Expect.fail "expected four blocks"
 
+let constants _ =
+  let (_, start) = Flow.begin [Machine.I64, Machine.I64]
+  let (next, a) = Flow.reserve [] start
+  let b = Flow.enter next (Flow.jump next [] a)
+  let (positive, c) = Flow.emit Machine.I8 (Machine.Imm Machine.Greater 1 17) b
+  let (chosen, d) = Flow.emit Machine.I64 (Machine.Select positive 1 0) c
+  let (_, e) = Flow.apply [] (Machine.StackStore chosen 0 8) d
+  match Flow.finish (Flow.close (Machine.Return [chosen]) e) with
+  | Ok [from, last] ->
+    Expect.isTrue "only values participate in renumbering" (from.exit = Machine.Jump (1, [
+      0,
+      1
+    ]) && last.ops = [
+      Machine.Imm Machine.Greater 1 17,
+      Machine.Select 2 1 0,
+      Machine.StackStore 3 0 8
+    ] && last.exit = Machine.Return [3])
+  | _ -> Expect.fail "missing block parameters"
+
 let unbound _ =
   let (_, builder) = Flow.begin []
   let result = Flow.finish (Flow.close (Machine.Return [999]) builder)
@@ -57,6 +76,7 @@ let omitted _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native block parameters" [
+  Test.test "preserve immediate, stack, and select operands" constants,
   Test.test "supply implicit join arguments" join,
   Test.test "reject a missing register" unbound,
   Test.test "reject an unfinished block" missing,

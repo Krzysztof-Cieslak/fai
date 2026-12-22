@@ -60,6 +60,160 @@ fn compile(batch: Value) -> Vec<u8> {
 }
 
 #[test]
+fn inspection_keeps_verified_instruction_order_and_object_bytes() {
+    let batch = sample();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.json");
+    let inspected = dir.path().join("inspected.o");
+    let ordinary = run(dir.path(), &serde_json::to_vec(&batch).unwrap(), true);
+    assert!(ordinary.get("ir").is_none());
+    let output = Command::new(env!("CARGO_BIN_EXE_fai-clif-adapter"))
+        .arg("--inspect-ir")
+        .arg(input)
+        .arg(&inspected)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["symbols"], ordinary["symbols"]);
+    let text = reply["ir"].as_array().unwrap();
+    assert_eq!(text.len(), 1);
+    let function = text[0].as_str().unwrap();
+    let (body, _) = function.split_once("return ").unwrap();
+    assert!(body.contains("iadd "));
+    assert_eq!(fs::read(inspected).unwrap(), fs::read(dir.path().join("out.o")).unwrap());
+}
+
+#[test]
+fn inspection_cannot_bypass_validation() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["exit"] = json!({"return":[9]});
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("invalid.json");
+    fs::write(&input, serde_json::to_vec(&batch).unwrap()).unwrap();
+    let file = dir.path().join("out.o");
+    let output = Command::new(env!("CARGO_BIN_EXE_fai-clif-adapter"))
+        .arg("--inspect-ir")
+        .arg(input)
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(reply.get("ir").is_none() && !file.exists());
+}
+
+fn word_op(op: Value) -> Value {
+    let mut batch = sample();
+    batch["functions"][0]["slots"] = json!([16]);
+    batch["functions"][0]["blocks"][0]["ops"] = json!([op]);
+    batch["functions"][0]["blocks"][0]["exit"] = json!({"return":[0]});
+    batch
+}
+
+#[test]
+fn immediate_and_select_can_write_the_last_full_slot() {
+    let mut batch = word_op(json!({"imm":["eq",0,0]}));
+    batch["functions"][0]["blocks"][0]["ops"] = json!([
+        {"imm":["eq",0,0]}, {"imm":["shl",0,63]}, {"select":[1,0,2]},
+        {"stackStore":[3,0,8]}, {"stack":0}, {"load":["i64",4,8]}
+    ]);
+    batch["functions"][0]["blocks"][0]["exit"] = json!({"return":[5]});
+    compile(batch);
+}
+
+#[test]
+fn rejects_out_of_range_shift_immediate() {
+    reject(word_op(json!({"imm":["shr",0,64]})), "shift amount");
+}
+
+#[test]
+fn rejects_negative_shift_immediate() {
+    reject(word_op(json!({"imm":["ushr",0,-1]})), "shift amount");
+}
+
+#[test]
+fn rejects_non_predicate_select() {
+    reject(word_op(json!({"select":[0,0,0]})), "expected I8");
+}
+
+#[test]
+fn rejects_non_word_alternative() {
+    let mut batch = word_op(json!({"select":[0,0,0]}));
+    batch["functions"][0]["blocks"][0]["ops"] = json!([{"imm":["eq",0,0]}, {"select":[1,1,0]}]);
+    reject(batch, "expected I64");
+}
+
+#[test]
+fn rejects_missing_stack_store_slot() {
+    reject(word_op(json!({"stackStore":[0,1,0]})), "undefined stack slot");
+}
+
+#[test]
+fn rejects_negative_stack_store_offset() {
+    reject(word_op(json!({"stackStore":[0,0,-8]})), "aligned slot range");
+}
+
+#[test]
+fn rejects_misaligned_stack_store() {
+    reject(word_op(json!({"stackStore":[0,0,1]})), "aligned slot range");
+}
+
+#[test]
+fn rejects_truncated_stack_store() {
+    let mut batch = word_op(json!({"stackStore":[0,0,8]}));
+    batch["functions"][0]["slots"] = json!([15]);
+    reject(batch, "aligned slot range");
+}
+
+#[test]
+fn rejects_partial_word_stack_store() {
+    let mut batch = word_op(json!({"stackStore":[0,0,0]}));
+    batch["functions"][0]["blocks"][0]["ops"] = json!([{"imm":["eq",0,0]}, {"stackStore":[1,0,0]}]);
+    reject(batch, "full word");
+}
+
+#[test]
+fn checked_add_defines_a_word_and_a_following_predicate() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"] = json!([{"addOverflow":[0,0]}, {"select":[2,0,1]}]);
+    batch["functions"][0]["blocks"][0]["exit"] = json!({"return":[3]});
+    compile(batch);
+}
+
+#[test]
+fn checked_add_rejects_a_float_operand() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"] = json!([{"const":["f64",0]}, {"addOverflow":[0,1]}]);
+    reject(batch, "expected I64");
+}
+
+#[test]
+fn unsigned_check_and_byte_load_use_word_operands() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"] = json!([
+        {"readonly":[0,24]}, {"const":["i64",0]}, {"bin":["ult",2,1]},
+        {"loadByte":[0,32]}, {"select":[3,4,2]}
+    ]);
+    batch["functions"][0]["blocks"][0]["exit"] = json!({"return":[5]});
+    compile(batch);
+}
+
+#[test]
+fn byte_load_rejects_a_predicate_address() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"] = json!([{"bin":["ult",0,0]}, {"loadByte":[1,32]}]);
+    reject(batch, "expected I64");
+}
+
+#[test]
+fn readonly_load_rejects_a_float_address() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"] = json!([{"const":["f64",0]}, {"readonly":[1,24]}]);
+    reject(batch, "expected I64");
+}
+
+#[test]
 fn rejects_the_wrong_native_relocation_model() {
     let mut batch = sample();
     batch["settings"]["pic"] = json!(!batch["settings"]["pic"].as_bool().unwrap());

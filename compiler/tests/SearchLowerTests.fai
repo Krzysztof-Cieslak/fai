@@ -1,0 +1,111 @@
+module SearchLowerTests
+
+let list = Library.key "List"
+
+let array = Library.key "Array"
+
+let string = Library.key "String"
+
+let sequences =
+  "public sum : List Int -> Int\nlet sum xs = 0\npublic length : List 'a -> Int\nlet length xs = 0\npublic map : ('a -> 'b / 'e) -> List 'a -> List 'b / 'e\nlet map f xs =\n  match xs with\n  | [] -> []\n  | x :: rest -> f x :: map f rest\npublic foldl : ('a -> 'b -> 'a / 'e) -> 'a -> List 'b -> 'a / 'e\nlet foldl f acc xs =\n  match xs with\n  | [] -> acc\n  | x :: rest -> foldl f (f acc x) rest\npublic any : ('a -> Bool / 'e) -> List 'a -> Bool / 'e\nlet any f xs =\n  match xs with\n  | [] -> false\n  | x :: rest -> if f x then true else any f rest\npublic all : ('a -> Bool / 'e) -> List 'a -> Bool / 'e\nlet all f xs =\n  match xs with\n  | [] -> true\n  | x :: rest -> if f x then all f rest else false\npublic member : 'a -> List 'a -> Bool\nlet member x xs = any (fun y -> y = x) xs\n"
+
+let buffers =
+  "public map : ('a -> 'b / 'e) -> Array 'a -> Array 'b / 'e\nlet map f xs = [| f (Prim.arrayGet xs 0) |]\npublic any : ('a -> Bool / 'e) -> Array 'a -> Bool / 'e\nlet any f xs = f (Prim.arrayGet xs 0)\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i xs = Prim.arrayGet xs i\n"
+
+let base =
+  let a =
+    FunctionalBackend.put list (Bytes.fromString ("module List\n" ++ sequences)) (FunctionalBackend.empty 4096)
+  let b = FunctionalBackend.put array (Bytes.fromString ("module Array\n" ++ buffers)) a
+  FunctionalBackend.put string (Bytes.fromString "module String\npublic length : String -> Int\nlet length s = Prim.stringLength s") b
+
+let compile text db =
+  let loaded = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text ++ "\n")) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M", list, array, string] loaded
+
+let lowered result =
+  let (_, answer) = Query.get (FunctionalBackend.Lower (Global.name "M" "f")) result.db
+  match answer.result with
+  | Ok (FunctionalBackend.Body def) ->
+    if List.isEmpty result.output.diagnostics && Dict.member "M.f" result.output.objects then
+      Some def
+    else
+      None
+  | _ -> None
+
+let loops source count remaining =
+  let result = compile source base
+  match lowered result with
+  | Some def ->
+    let calls = List.map Global.text (CallFacts.calls def)
+    let live = List.filter (fun name -> not (String.contains name "$loop$")) calls
+    Expect.isTrue (String.join ", " calls) (Dict.size def.generated = count && List.sort live = remaining)
+  | None ->
+    Expect.fail (String.join "; " (List.map (fun item ->
+      item.issue.message) result.output.diagnostics))
+
+let literal = "let f () = List.sum (List.map (fun x -> x + 1) [10, 20, 30])"
+
+let reduces _ =
+  match lowered (compile literal base) with
+  | Some def ->
+    let ops = List.map (fun b -> b.op) (List.concatMap (fun b -> b.bindings) def.entry.blocks)
+    let add op =
+      match op with
+      | Anf.Arithmetic "+" _ _ -> true
+      | _ -> false
+    let alloc op =
+      match op with
+      | Anf.Make _ _ | Anf.Closure _ _ | Anf.Apply _ _ -> true
+      | _ -> false
+    Expect.isTrue "no source spine, intermediate list or callback allocation" (List.length (List.filter add ops) = 6 && not (List.any alloc ops) && CallFacts.calls def = [])
+  | None -> Expect.fail "missing sum"
+
+let text _ =
+  let source = "let f () = List.sum (List.map String.length [\"a\", \"λ🌍\"])"
+  match lowered (compile source base) with
+  | Some def ->
+    let count b = b.op
+    let reader op =
+      match op with
+      | Anf.Native DataOp.TextLength _ -> true
+      | _ -> false
+    let operations = List.map count (List.concatMap (fun b -> b.bindings) def.entry.blocks)
+    Expect.isTrue "the unrolled calls borrow both UTF-8 values" (List.length (List.filter reader operations) = 2 && CallFacts.calls def = [])
+  | None -> Expect.fail "missing string length calls"
+
+let barrier source = "let f xs = List.any (fun x -> x = 1) (List.map " ++ source ++ " xs)"
+
+let edit _ =
+  let first = compile literal base
+  let changed = "let f xs = List.sum (List.map (fun x -> x + 1) xs)"
+  let next = compile changed first.db
+  let clean = compile changed base
+  let last = compile literal next.db
+  let generated result =
+    List.filter (fun key -> String.contains key "$loop$") (Dict.keys result.output.objects)
+  Expect.isTrue "only a literal loses the synthesized loop" (generated first = [] && List.length (generated next) = 1 && clean.output = next.output && last.output = first.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "strict collection consumers" [
+  Test.test "a small mapped literal unrolls into arithmetic" reduces,
+  Test.test "an unrolled text callback uses the intrinsic" text,
+  Test.test "a materialized text map folds in one loop" (fun _ -> loops "let f xs = List.sum (List.map String.length xs)" 1 []),
+  Test.test "a checked map finishes before array search" (fun _ -> loops "let f xs = Array.any (fun x -> x = 1) (Array.map (fun n -> Array.unsafeGet n [| 1 |]) xs)" 2 []),
+  Test.test "potential division keeps a strict map" (fun _ -> loops (barrier "(fun n -> 1 / n)") 1 [
+    "List.map"
+  ]),
+  Test.test "an unproven recursive map is materialized" (fun _ -> loops ("let spin n = if n = 0 then spin n else 1\n" ++ barrier "spin") 1 [
+    "List.map",
+    "M.spin"
+  ]),
+  Test.test "a total map can stop with the search" (fun _ -> loops (barrier "(fun n -> n + 1)") 1 []),
+  Test.test "an open effect keeps both standard stages" (fun _ -> loops "public f : (Int -> Int / 'e) -> List Int -> Int / 'e\nlet f g xs = List.foldl (fun a x -> a + g x) 0 (List.map g xs)" 0 [
+    "List.foldl",
+    "List.map"
+  ]),
+  Test.test "a shared source keeps its list" (fun _ -> loops "let f () =\n  let xs = [1, 2, 3]\n  List.sum xs + List.length xs" 2 []),
+  Test.test "a literal beyond the size bound stays materialized" (fun _ -> loops "let f () = List.sum [1,2,3,4,5,6,7,8,9]" 1 []),
+  Test.test "a captured predicate can stop on the first false" (fun _ -> loops "let f k xs = List.all (fun x -> x > k) xs" 1 []),
+  Test.test "membership receives one already evaluated key" (fun _ -> loops "let f k xs = List.member (k + 1) xs" 1 []),
+  Test.test "switch between unrolled and generated loops across revisions" edit
+]
