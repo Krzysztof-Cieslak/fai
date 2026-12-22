@@ -1,0 +1,34 @@
+module Global
+
+internal type Name = { binding : String, scope : String }
+
+internal name : String -> String -> Name
+let name scope binding = { binding = binding, scope = scope }
+
+internal text : Name -> String
+let text id = id.scope ++ "." ++ id.binding
+
+internal upper : String -> Bool
+let upper value =
+  let first = String.take 1 value
+  first >= "A" && first <= "Z"
+
+internal qualified : String -> String -> Name
+let qualified scope value =
+  match List.reverse (String.split "." value) with
+  | last :: parent :: rest -> name (String.join "." (List.reverse (parent :: rest))) last
+  | _ -> name scope value
+
+internal nil : Name
+let nil = name "$List" "Nil"
+
+internal cons : Name
+let cons = name "$List" "Cons"
+
+internal type Problem = { code : String, message : String }
+
+internal problem : String -> String -> Problem
+let problem code message = { code = code, message = message }
+
+internal issue : Syntax.Span -> Problem -> Syntax.Issue
+let issue span error = Syntax.issue error.code span.start span.finish error.message

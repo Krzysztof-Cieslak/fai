@@ -98,3 +98,20 @@ let substitute arguments ty =
   | Parameter index -> Option.withDefault ty (List.head (List.drop index arguments))
   | Apply name fields -> Apply name (List.map (substitute arguments) fields)
   | Shared _ -> ty
+
+let descend level ty = (level + 1, ty)
+
+let measure remaining tasks =
+  match tasks with
+  | [] -> true
+  | (depth, ty) :: rest ->
+    if depth > 512 || remaining <= 0 then
+      false
+    else
+      match ty with
+      | Apply _ children ->
+        measure (remaining - 1) (List.append (List.map (descend depth) children) rest)
+      | _ -> measure (remaining - 1) rest
+
+internal fits : Ty -> Bool
+let fits ty = measure 131072 [(1, ty)]

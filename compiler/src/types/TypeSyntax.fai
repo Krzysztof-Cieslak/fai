@@ -1,0 +1,92 @@
+module TypeSyntax
+
+// Decode in the declaring scope. Each signature gets its own parameter
+// numbering; type declarations supply their explicit parameter order.
+internal type Context = { local : Set String, scope : String, tree : Ast.Module }
+
+type Variables = Dict String Int
+
+internal builtin : String -> Option Int
+let builtin name =
+  match name with
+  | "Int" | "Bool" | "Unit" | "String" | "Char" | "Runtime" | "!Console" | "!" -> Some 0
+  | "List" -> Some 1
+  | "->" -> Some 3
+  | _ -> None
+
+resolve : Context -> String -> String
+let resolve ctx name =
+  if String.contains name "." || Option.isSome (builtin name) then
+    name
+  else if not (Set.member name ctx.local) && (name = "Option" || name = "Result") then
+    "Prelude." ++ name
+  else
+    ctx.scope ++ "." ++ name
+
+let variable name variables =
+  match Dict.get name variables with
+  | Some index -> (Poly.Parameter index, variables)
+  | None ->
+    let index = Dict.size variables
+    (Poly.Parameter index, Dict.insert name index variables)
+
+let effect annotation variables =
+  match annotation with
+  | None -> Ok (Poly.pure, variables)
+  | Some row ->
+    match (row.labels, row.tail) with
+    | ([], Ast.Closed) -> Ok (Poly.pure, variables)
+    | (["Console"], Ast.Closed) -> Ok (Poly.console, variables)
+    | ([], Ast.Named name) -> Ok (variable name variables)
+    | _ -> Err (Scalar.unsupported row.span "unsupported capability row")
+
+read : Context -> Ast.TypeId -> Variables -> Result (Poly.Ty * Variables) Syntax.Issue
+let read ctx id variables =
+  let item = Ast.ty ctx.tree id
+  match item.kind with
+  | Ast.TyVar name -> Ok (variable name variables)
+  | Ast.TyCon name -> Ok (Poly.atom (resolve ctx name), variables)
+  | Ast.TyUnit -> Ok (Poly.unit, variables)
+  | Ast.TyParen inner -> read ctx inner variables
+  | Ast.TyApp head arg ->
+    match read ctx head variables with
+    | Err e -> Err e
+    | Ok (Poly.Apply name args, next) ->
+      match read ctx arg next with
+      | Err e -> Err e
+      | Ok (value, last) -> Ok (Poly.Apply name (List.append args [value]), last)
+    | _ ->
+      Err (Syntax.issue "FAI3012" item.span.start item.span.finish "expected a type constructor")
+  | Ast.Arrow a b annotation ->
+    match read ctx a variables with
+    | Err e -> Err e
+    | Ok (input, first) ->
+      match read ctx b first with
+      | Err e -> Err e
+      | Ok (output, second) ->
+        match effect annotation second with
+        | Err e -> Err e
+        | Ok (row, last) -> Ok (Poly.arrow input row output, last)
+  | _ -> Err (Scalar.unsupported item.span "unsupported type expression")
+
+internal signature : Context -> Ast.TypeId -> Result Poly.Ty Syntax.Issue
+let signature ctx id =
+  match read ctx id Dict.empty with
+  | Err issue -> Err issue
+  | Ok (ty, _) -> Ok ty
+
+internal field : Context -> List String -> Ast.TypeId -> Result Poly.Ty Syntax.Issue
+let field ctx parameters id =
+  let arity = List.length parameters
+  let variables = Dict.fromList (List.zip parameters (List.range 0 arity))
+  let span = (Ast.ty ctx.tree id).span
+  if Dict.size variables <> arity then
+    Err (Syntax.issue "FAI2011" span.start span.finish "duplicate type parameter")
+  else
+    match read ctx id variables with
+    | Err e -> Err e
+    | Ok (ty, complete) ->
+      if Dict.size complete = arity then
+        Ok ty
+      else
+        Err (Syntax.issue "FAI3008" span.start span.finish "undeclared type parameter")
