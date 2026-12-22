@@ -1,0 +1,41 @@
+module Library
+
+// Trusted inputs have identities outside the native path domain. Only
+// bytes authenticated against this source inventory can occupy them.
+internal type Module = { digest : String, name : String, path : String }
+
+let item folder name digest = {
+  digest = digest,
+  name = name,
+  path = "std/" ++ folder ++ "/" ++ name ++ ".fai"
+}
+
+internal modules : List Module
+let modules = [
+  item "collections" "Array" "233f302c86ac5e7d073482da98fdffaaf7416e88a56078607a83eb92118cfeb9",
+  item "collections" "List" "63f8b9b7b3cf92532ecbe3f70851f4efa8cdc332b930526990872262d3cef3de",
+  item "primitives" "Int" "c42a92aec5615b9cd051cf66d500b0f757e29e19eac613e7cff071701ebdbc72",
+  item "primitives" "Float" "e1d0224afa6820b5e649cb9d5658be57f96a94d4d30f331699fb3870c941c0b3",
+  item "primitives" "Char" "92786dde592456b00de9f3dd54ca2058a9c5db9780e4267d2c86dd93f6bec43b",
+  item "primitives" "String" "f850dfe10a0998618160f8a2345a1ef1bb2094b95cb5518cfc124b372521b244",
+  item "primitives" "Bytes" "b36d489f7cac5274c5fac8ac85abd27baa54011bfe23ab9a2b5c165ea99bde4d",
+  item "core" "Option" "36903c92852777289b9d1b63104b5e420db7baa662ab2388e1df4e2d82692f1d",
+  item "core" "Result" "bf03aa31040d099921da565d2c971034710ce0492218c14086ae6bd06d18941c"
+]
+
+internal key : String -> String
+let key name = "\0standard:" ++ name
+
+internal keys : List String
+let keys = List.map (fun entry -> key entry.name) modules
+
+internal reserved : String -> Bool
+let reserved name =
+  name = "Prim" || name = "Prelude" || name = "Console" || List.any (fun entry ->
+    entry.name = name) modules
+
+internal trusted : String -> String -> Bool
+let trusted name path = path = key name && List.member path keys
+
+internal authenticate : Module -> Bytes -> Bool
+let authenticate entry bytes = SourceDriver.digest bytes = entry.digest

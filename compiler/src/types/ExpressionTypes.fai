@@ -89,6 +89,9 @@ let binary ctx site symbol left right state =
   let (a, first) = infer ctx left state
   let (b, next) = infer ctx right first
   match symbol with
+  | "++" ->
+    let checked = Constraints.expect ctx site "String" a next
+    (a, Constraints.expect ctx site "String" b checked)
   | "::" ->
     let (list, created) = Constraints.node "List" [a] next
     (list, Constraints.same ctx site list b created)
@@ -124,6 +127,9 @@ let expression ctx site op state =
   | Functional.ListValue items ->
     let (ty, first) = Constraints.fresh ctx state
     Constraints.node "List" [ty] (elements ctx ty items first)
+  | Functional.ArrayValue items ->
+    let (ty, first) = Constraints.fresh ctx state
+    Constraints.node "Array" [ty] (elements ctx ty items first)
   | Functional.Tuple ids -> tuple ctx ids [] state
   | Functional.Record entries ->
     let (members, next) = fields ctx entries Dict.empty state

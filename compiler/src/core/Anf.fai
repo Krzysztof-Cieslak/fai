@@ -5,6 +5,7 @@ module Anf
 // takes explicit phi arguments; dominating values remain in lexical scope.
 internal type Rep =
   | Raw
+  | Real
   | Word
 
 internal type Shape = { inputs : List Rep, output : Rep }
@@ -70,7 +71,11 @@ internal type Builder = {
 }
 
 internal rep : Poly.Ty -> Rep
-let rep ty = if ty = Poly.int then Raw else Word
+let rep ty =
+  match ty with
+  | Poly.Apply "Int" [] -> Raw
+  | Poly.Apply "Float" [] -> Real
+  | _ -> Word
 
 internal shape : FunctionInfo.Signature -> Shape
 let shape signature =
@@ -167,15 +172,19 @@ let coerce site wanted value builder =
   | Some actual ->
     if actual = wanted then
       (value, builder)
-    else if wanted = Raw then
-      add site Raw (Unbox value) builder
-    else
+    else if actual = Word then
+      add site wanted (Unbox value) builder
+    else if wanted = Word then
       add site Word (Box value) builder
+    else
+      error "mismatched scalar representations" builder
 
 internal literal : Int -> Functional.Literal -> Builder -> Int * Builder
 let literal site constant builder =
   match constant with
   | Functional.Number n -> add site Raw (Literal n) builder
+  | Functional.Floating bits -> add site Real (Literal bits) builder
+  | Functional.Character code -> add site Word (Immediate (code * 2 + 1)) builder
   | Functional.Boolean b -> add site Word (Immediate (if b then 3 else 1)) builder
   | Functional.Unit -> add site Word (Immediate 1) builder
   | Functional.Text text -> add site Word (StringValue text) builder

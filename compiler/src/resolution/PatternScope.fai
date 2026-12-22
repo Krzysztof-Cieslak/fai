@@ -70,6 +70,11 @@ let pattern ctx pid before =
   | Ast.Wildcard -> make Functional.Any scope
   | Ast.PatUnit -> make (Functional.Test Functional.Unit) scope
   | Ast.PatBool value -> make (Functional.Test (Functional.Boolean value)) scope
+  | Ast.PatFloat raw -> make (Functional.Test (Functional.Floating (FloatLiteral.bits raw))) scope
+  | Ast.PatChar raw ->
+    match Literal.character raw with
+    | Ok value -> make (Functional.Test (Functional.Character value)) scope
+    | Err why -> make Functional.Any (error span "FAI7001" why scope)
   | Ast.PatInt raw ->
     match signed raw with
     | Some n -> make (Functional.Test (Functional.Number n)) scope

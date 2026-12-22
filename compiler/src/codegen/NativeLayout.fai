@@ -31,11 +31,19 @@ let lambdaCell index = lifted index ++ "_closure"
 internal uniform : String -> Machine.Signature
 let uniform name = Machine.word name 2
 
-let slot ty = if ty = Anf.Raw then "i" else "v"
+internal machine : Anf.Rep -> Machine.Ty
+let machine ty = if ty = Anf.Real then Machine.F64 else Machine.I64
+
+let slot ty =
+  match ty with
+  | Anf.Raw -> "i"
+  | Anf.Real -> "f"
+  | Anf.Word -> "v"
 
 let argument pair =
   match pair with
   | (Anf.Raw, true) -> "_"
+  | (Anf.Real, _) -> "f"
   | (rep, loan) -> if loan then "b" else slot rep
 
 internal direct : Global.Name -> CallFacts.Signature -> Machine.Signature
@@ -47,9 +55,9 @@ let direct name facts =
     | Some size -> "r" ++ Int.toString size
   let signature = String.join "" (List.map argument (List.zip shape.inputs facts.borrowed))
   let label = prefix name ++ "_" ++ token ++ signature ++ "_" ++ slot shape.output
-  let count =
-    List.length (List.filter not (CallFacts.omitted facts)) + (if token = "" then 0 else 1)
-  Machine.word label count
+  let args = List.map machine (ScalarAbi.select (CallFacts.omitted facts) shape.inputs)
+  let params = if token = "" then args else Machine.I64 :: args
+  Machine.signature label params [machine shape.output]
 
 internal closure : Bool -> String -> String -> Int -> Machine.Data
 let closure export name code arity = {

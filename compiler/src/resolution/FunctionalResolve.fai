@@ -29,6 +29,7 @@ let variable ctx locals span name state =
 
 let known op =
   match op with
+  | "++" -> true
   | "+" | "-" | "*" | "/" | "%" | "&&" | "||" | "<" | ">" | "<=" | ">=" | "=" | "<>" | "::" -> true
   | _ -> false
 
@@ -143,6 +144,12 @@ let expression ctx names id build =
     match LexNumber.integer raw with
     | Some n -> Functional.node span (Functional.Constant (Functional.Number n)) build
     | None -> reject span "invalid numeric literal" build
+  | Ast.Floating raw ->
+    Functional.node span (Functional.Constant (Functional.Floating (FloatLiteral.bits raw))) build
+  | Ast.Character raw ->
+    match Literal.character raw with
+    | Ok code -> Functional.node span (Functional.Constant (Functional.Character code)) build
+    | Err why -> reject span why build
   | Ast.Text raw ->
     match Literal.string raw with
     | Ok value -> Functional.node span (Functional.Constant (Functional.Text value)) build
@@ -173,6 +180,9 @@ let expression ctx names id build =
   | Ast.Tuple ids ->
     let (items, next) = expressions ctx names ids [] build
     Functional.node span (Functional.Tuple items) next
+  | Ast.ArrayValue ids ->
+    let (items, next) = expressions ctx names ids [] build
+    Functional.node span (Functional.ArrayValue items) next
   | Ast.Record entries ->
     let (items, next) = fields ctx names entries Set.empty [] build
     Functional.node span (Functional.Record items) next

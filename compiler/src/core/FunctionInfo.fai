@@ -16,6 +16,7 @@ internal type Intrinsic =
   | Compare
   | ShowInt
   | Write
+  | Builtin Primitive.Spec
 
 internal type Target =
   | Function Signature
@@ -60,11 +61,13 @@ let scheme op =
   | Compare -> Poly.function [a, a] Poly.pure Poly.int
   | ShowInt -> Poly.function [Poly.int] Poly.pure (Poly.atom "String")
   | Write -> Poly.function [Poly.atom "String"] Poly.console Poly.unit
+  | Builtin spec -> Poly.function spec.inputs Poly.pure spec.output
 
 internal arity : Intrinsic -> Int
 let arity op =
   match op with
   | Compare | Const -> 2
+  | Builtin spec -> List.length spec.inputs
   | _ -> 1
 
 let add name target constructors =

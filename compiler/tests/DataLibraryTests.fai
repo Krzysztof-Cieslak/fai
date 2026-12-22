@@ -1,0 +1,72 @@
+module DataLibraryTests
+
+let object text =
+  let result = (DataTests.compile text).output
+  Dict.get "M.f" result.objects
+
+let scalar _ =
+  match object "let f x y = if x < -0.0 then y * x else x / y" with
+  | Some { functions = fn :: _ | _ } ->
+    Expect.isTrue "native scalars" (fn.signature.params = [
+      Machine.F64,
+      Machine.F64
+    ] && fn.signature.returns = [Machine.F64])
+  | _ -> Expect.fail "no Float entry"
+
+let fake _ =
+  let path = "<std>/Array.fai"
+  let text = "module Array\nlet length x = Prim.arrayLength x"
+  let db = FunctionalBackend.put path (Bytes.fromString text) (FunctionalBackend.empty 4096)
+  let result = FunctionalWorkspace.run ScalarWorkspace.Check [path] db
+  Expect.isTrue "disk modules have no library privileges" (List.any (fun d ->
+    d.issue.code = "FAI2016") result.output.diagnostics)
+
+let validated _ =
+  let invalid entry = not (Library.authenticate entry (Bytes.fromString ("module " ++ entry.name)))
+  Expect.isTrue "source identities include the complete input" (List.all invalid Library.modules)
+
+let borrowed name expected =
+  match Primitive.lookup name with
+  | None -> Expect.fail "missing runtime operation"
+  | Some spec ->
+    let ids = List.range 0 (List.length spec.inputs)
+    let op = Anf.Intrinsic (FunctionInfo.Builtin spec) ids
+    let modes =
+      List.map (fun pair ->
+        match pair with
+        | (_, use) -> use = CallFacts.Read) (CallFacts.inputs Dict.empty op)
+    Expect.isTrue name (modes = expected)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native data library" [
+  Test.test "conditional arithmetic keeps raw Float inputs and results" scalar,
+  Test.test "a user path cannot impersonate a library" fake,
+  Test.test "modified standard source bytes fail authentication" validated,
+  Test.test "Prim remains private" (fun _ ->
+    DataTests.rejected "let f x = Prim.bytesLength x" "FAI2014"),
+  Test.test "array reads lend both operands" (fun _ -> borrowed "arrayGet" [true, true]),
+  Test.test "byte reads consume a possibly boxed index" (fun _ -> borrowed "bytesGet" [
+    true,
+    false
+  ]),
+  Test.test "search consumes the two range bounds" (fun _ -> borrowed "bytesFind" [
+    true,
+    true,
+    false,
+    false
+  ]),
+  Test.test "growing an array transfers both owners" (fun _ -> borrowed "arrayPush" [false, false]),
+  Test.test "array elements agree" (fun _ ->
+    DataTests.typed "let f = [| 1.0, 0.1 |]" "Array Float"),
+  Test.test "empty array is polymorphic" (fun _ -> DataTests.typed "let f = [| |]" "Array 'a"),
+  Test.test "heterogeneous array is rejected" (fun _ ->
+    DataTests.rejected "let f = [| 1, 2.0 |]" "FAI3001"),
+  Test.test "character matching remains distinct from integers" (fun _ ->
+    DataTests.typed "let f c =\n  match c with\n  | '😀' -> 42\n  | _ -> 0" "Char -> Int"),
+  Test.test "string concatenation is typed" (fun _ ->
+    DataTests.typed "let f x = \"π\" ++ x" "String -> String"),
+  Test.test "reject numeric text concatenation" (fun _ ->
+    DataTests.rejected "let f = 1 ++ \"x\"" "FAI3001"),
+  Test.test "reject mixed arithmetic" (fun _ -> DataTests.rejected "let f = 1 + 2.0" "FAI3001"),
+  Test.test "check example result type" (fun _ -> DataTests.rejected "example: 42" "FAI3004")
+]

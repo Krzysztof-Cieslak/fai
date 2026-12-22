@@ -48,11 +48,11 @@ let unwrap result =
 
 let embedding = { input = identity, key = Source, read = Some, unwrap = unwrap, wrap = SourceValue }
 
-let collect result =
+let collect path result =
   match unwrap result with
   | ScalarQueries.SyntaxValue (SyntaxQueries.Parsed parsed) ->
     if List.isEmpty parsed.diagnostics then
-      match FunctionalFile.collect parsed.tree with
+      match FunctionalFile.collectAt path parsed.tree with
       | Ok file -> Query.Done (Collected file)
       | Err issues -> Query.Done (Invalid issues)
     else
@@ -180,15 +180,42 @@ let constructor caller id result =
     | None -> missing "FAI2012" ("unknown constructor `" ++ Global.text id ++ "`")
   | _ -> Query.Done result
 
+let denied = "the intrinsics module `Prim` is only available inside standard-library modules"
+
+let provider scope value =
+  match unwrap value with
+  | ScalarQueries.Modules modules ->
+    match Dict.get scope modules with
+    | Some [path] -> Library.trusted scope path
+    | _ -> false
+  | _ -> false
+
+primitive : String -> Global.Name -> Value -> Step
+let primitive caller id index =
+  if provider caller index then
+    match Primitive.lookup id.binding with
+    | Some spec -> target (FunctionInfo.Primitive (FunctionInfo.Builtin spec))
+    | None -> missing "FAI2001" ("unknown primitive `" ++ id.binding ++ "`")
+  else
+    missing "FAI2014" denied
+
 lookup : String -> Global.Name -> Step
 let lookup caller id =
   if id.scope = "Prim" then
-    missing "FAI2014" "the intrinsics module `Prim` is only available inside standard-library modules"
+    Query.Demand (Source ScalarQueries.Index) (primitive caller id)
   else if Global.upper id.binding then
     Query.Demand Catalog (constructor caller id)
   else
     match FunctionInfo.primitive id with
-    | Some builtin -> target (FunctionInfo.Primitive builtin)
+    | Some builtin ->
+      if id.scope = "Int" then
+        Query.Demand (Source ScalarQueries.Index) (fun index ->
+          if provider id.scope index then
+            Query.Demand (Header id) (function caller id)
+          else
+            target (FunctionInfo.Primitive builtin))
+      else
+        target (FunctionInfo.Primitive builtin)
     | None -> Query.Demand (Header id) (function caller id)
 
 dependencies : String -> List Functional.Member -> List Global.Name -> FunctionInfo.Environment -> Step
@@ -301,7 +328,8 @@ internal evaluate : Key -> Step
 let evaluate key =
   match key with
   | Source request -> QueryLift.lift embedding (ScalarQueries.evaluate request)
-  | File path -> Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path))) collect
+  | File path ->
+    Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path))) (collect path)
   | Module scope -> Query.Demand (Source ScalarQueries.Index) (resolve scope)
   | Types path -> Query.Demand (File path) types
   | Catalog -> Query.Input ScalarQueries.Members gather

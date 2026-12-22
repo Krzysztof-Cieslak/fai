@@ -35,7 +35,7 @@ let step calls fn item =
     let args = List.concatMap (useArg fn) uses
     let fields = [
       ("result", number binding.id),
-      ("raw", JsonText.boolean (Dict.get binding.id fn.original.repr = Some Anf.Raw)),
+      ("raw", JsonText.boolean (Dict.get binding.id fn.original.repr <> Some Anf.Word)),
       ("operands", JsonText.array args),
       ("reuse", JsonText.option token storage)
     ]

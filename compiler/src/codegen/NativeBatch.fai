@@ -5,8 +5,8 @@ module NativeBatch
 let convert args reps loans reversed cleanup builder =
   match (args, reps, loans) with
   | (arg :: rest, rep :: more, borrowed :: masks) ->
-    if rep = Anf.Raw then
-      let (raw, next) = NativeOps.call "fai_marshal_int" [arg] builder
+    if rep <> Anf.Word then
+      let (raw, next) = NativeOps.unbox rep arg builder
       convert rest more masks (raw :: reversed) cleanup (NativeOps.drop arg next)
     else
       let after = if borrowed then arg :: cleanup else cleanup
@@ -15,13 +15,18 @@ let convert args reps loans reversed cleanup builder =
 
 let release builder value = NativeOps.drop value builder
 
+let releaseLoan builder pair =
+  match pair with
+  | (true, value) -> NativeOps.drop value builder
+  | _ -> builder
+
 bridge : Global.Name -> CallFacts.Signature -> List Int -> Flow.Builder -> NativeOps.Emission
 let bridge id facts inputs builder =
   let (args, cleanup, first) = convert inputs facts.shape.inputs facts.borrowed [] [] builder
   let (result, next) = NativeOps.direct id facts args None first
   let last = List.foldl release next cleanup
-  if facts.shape.output = Anf.Raw then
-    NativeOps.call "fai_box_int" [result] last
+  if facts.shape.output <> Anf.Word then
+    NativeOps.box facts.shape.output result last
   else
     (result, last)
 
@@ -48,7 +53,12 @@ let wrap id wrapper product =
     match wrapper with
     | User facts -> bridge id facts inputs b
     | Constructor head -> NativeOps.data head.tag inputs None b
-    | Intrinsic op -> NativeOps.intrinsic op inputs b
+    | Intrinsic op ->
+      let (result, next) = NativeOps.intrinsic op inputs b
+      match op with
+      | FunctionInfo.Builtin spec ->
+        (result, List.foldl releaseLoan next (List.zip spec.borrowed inputs))
+      | _ -> (result, next)
   match Flow.finish (Flow.close (Machine.Return [value]) c) with
   | Err why -> Err why
   | Ok blocks ->
