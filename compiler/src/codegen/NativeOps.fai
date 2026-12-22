@@ -1,0 +1,149 @@
+module NativeOps
+
+internal type Emission = Int * Flow.Builder
+
+internal constant : Int -> Flow.Builder -> Emission
+let constant n builder = ScalarMachine.constant n builder
+
+internal call : String -> List Int -> Flow.Builder -> Emission
+let call name args builder = ScalarMachine.call (Machine.word name (List.length args)) args builder
+
+internal drop : Int -> Flow.Builder -> Flow.Builder
+let drop value builder =
+  let sig = Machine.signature "fai_drop" [Machine.I64] []
+  let (_, next) = Flow.apply [] (Machine.Call sig [value]) builder
+  next
+
+internal dup : Int -> Flow.Builder -> Flow.Builder
+let dup value builder =
+  let (_, next) = call "fai_dup" [value] builder
+  next
+
+internal store : Int -> Int -> Int -> Flow.Builder -> Flow.Builder
+let store value address offset builder =
+  let (_, next) = Flow.apply [] (Machine.Store value address offset) builder
+  next
+
+internal address : String -> Flow.Builder -> Emission
+let address name builder = Flow.emit Machine.I64 (Machine.Address name) builder
+
+internal stack : Int -> Flow.Builder -> Emission
+let stack slot builder = Flow.emit Machine.I64 (Machine.Stack slot) builder
+
+let stores ptr offset values builder =
+  match values with
+  | [] -> builder
+  | value :: rest -> stores ptr (offset + 8) rest (store value ptr offset builder)
+
+internal loads : Int -> Int -> Flow.Builder -> List Int * Flow.Builder
+let loads ptr count builder = loadAt ptr count 0 [] builder
+
+let loadAt ptr count index values builder =
+  if index >= count then
+    (List.reverse values, builder)
+  else
+    let (value, next) = Flow.emit Machine.I64 (Machine.Load Machine.I64 ptr (index * 8)) builder
+    loadAt ptr count (index + 1) (value :: values) next
+
+let spill args builder =
+  let (ptr, next) = stack 0 builder
+  (ptr, stores ptr 0 args next)
+
+internal data : Int -> List Int -> Option Int -> Flow.Builder -> Emission
+let data tag fields token builder =
+  let (ptr, a) = spill fields builder
+  let (kind, b) = constant tag a
+  let (count, c) = constant (List.length fields) b
+  match token with
+  | None -> call "fai_make_data" [kind, count, ptr] c
+  | Some raw -> call "fai_reuse" [raw, kind, count, ptr] c
+
+internal apply : Int -> List Int -> Flow.Builder -> Emission
+let apply callee args builder =
+  let (ptr, a) = spill args builder
+  let (count, b) = constant (List.length args) a
+  call "fai_apply_n" [callee, count, ptr] b
+
+internal direct : Global.Name -> CallFacts.Signature -> List Int -> Option Int -> Flow.Builder -> Emission
+let direct name facts args token builder =
+  let target = NativeLayout.direct name facts
+  match (facts.reuse, token) with
+  | (None, _) -> ScalarMachine.call target args builder
+  | (Some _, Some id) -> ScalarMachine.call target (id :: args) builder
+  | (Some _, None) ->
+    let (zero, next) = constant 0 builder
+    ScalarMachine.call target (zero :: args) next
+
+internal closure : Int -> Int -> List Int -> Option Int -> Flow.Builder -> Emission
+let closure lambda arity captures slot builder =
+  if List.isEmpty captures then
+    address (NativeLayout.lambdaCell lambda) builder
+  else
+    let (code, a) = address (NativeLayout.lifted lambda) builder
+    let (count, b) = constant (List.length captures) a
+    let (inputs, c) = constant arity b
+    match slot with
+    | None ->
+      let (ptr, d) = spill captures c
+      call "fai_make_closure" [code, inputs, count, ptr] d
+    | Some id ->
+      let (ptr, d) = stack id c
+      let (one, e) = constant 1 d
+      let (desc, f) = address "FAI_STACK_CLOSURE_DESC" e
+      let (size, g) = constant (48 + 8 * List.length captures) f
+      let header = [one, desc, size, code, inputs, count]
+      (ptr, stores ptr 48 captures (stores ptr 0 header g))
+
+internal intrinsic : FunctionInfo.Intrinsic -> List Int -> Flow.Builder -> Emission
+let intrinsic op args builder =
+  match (op, args) with
+  | (FunctionInfo.Identity, [x]) -> (x, builder)
+  | (FunctionInfo.Const, [x, y]) -> (x, drop y builder)
+  | (FunctionInfo.Not, [_]) -> call "fai_not" args builder
+  | (FunctionInfo.Compare, [_, _]) -> call "fai_compare" args builder
+  | (FunctionInfo.ShowInt, [_]) -> call "fai_int_to_string" args builder
+  | (FunctionInfo.Write, [_]) -> call "fai_console_write_line" args builder
+  | _ -> (-1, builder)
+
+internal predicate : Int -> Flow.Builder -> Emission
+let predicate flag builder =
+  let (one, next) = constant 1 builder
+  Flow.emit Machine.I8 (Machine.Bin Machine.Different flag one) next
+
+let boolean predicate builder =
+  let (yes, a) = Flow.reserve [] builder
+  let (no, b) = Flow.reserve [] a
+  let (join, c) = Flow.reserve [Machine.I64] b
+  let d = Flow.branch predicate yes no c
+  let (one, e) = constant 3 (Flow.enter yes d)
+  let (zero, f) = constant 1 (Flow.enter no (Flow.jump join [one] e))
+  (Option.withDefault (-1) (List.head join.params), Flow.enter join (Flow.jump join [zero] f))
+
+let rawCompare symbol x y builder =
+  let (condition, next) = ScalarMachine.binary Machine.I8 symbol x y builder
+  boolean condition next
+
+internal comparison : Bool -> String -> Int -> Int -> Flow.Builder -> Emission
+let comparison raw symbol x y builder =
+  if raw then
+    rawCompare symbol x y builder
+  else if symbol = "=" then
+    call "fai_equal_borrowed" [x, y] builder
+  else if symbol = "<>" then
+    let (equal, next) = call "fai_equal_borrowed" [x, y] builder
+    call "fai_not" [equal] next
+  else
+    let (result, a) = call "fai_compare_borrowed" [x, y] builder
+    let (zero, b) = constant 1 a
+    rawCompare symbol result zero b
+
+internal tag : Int -> Flow.Builder -> Emission
+let tag value builder =
+  let (word, a) = call "fai_data_tag" [value] builder
+  let (one, b) = constant 1 a
+  Flow.emit Machine.I64 (Machine.Bin Machine.Shr word one) b
+
+internal field : Int -> Int -> Flow.Builder -> Emission
+let field base index builder =
+  let (rawIndex, next) = constant index builder
+  call "fai_data_field" [base, rawIndex] next

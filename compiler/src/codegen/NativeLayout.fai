@@ -1,0 +1,119 @@
+module NativeLayout
+
+// These offsets come from runtime-abi.json. The harness accepts the
+// corresponding SDK only on little-endian Linux x86-64.
+let immortal = 0x4000000000
+
+let word value =
+  List.map (fun i -> Int.and 255 (Int.shiftRightLogical value (8 * i))) (List.range 0 8)
+
+let bytes words = Bytes.fromList (List.concatMap word words)
+
+let digest name = SourceDriver.digest (Bytes.fromString name)
+
+let prefix name = "ff_" ++ digest (Global.text name)
+
+internal closureName : Global.Name -> String
+let closureName name = prefix name ++ "_closure"
+
+internal wrapper : Global.Name -> String
+let wrapper name = prefix name ++ "_value"
+
+internal lifted : Int -> String
+let lifted index = "lambda_" ++ Int.toString index
+
+internal textName : String -> String
+let textName text = "text_" ++ digest text
+
+internal lambdaCell : Int -> String
+let lambdaCell index = lifted index ++ "_closure"
+
+internal uniform : String -> Machine.Signature
+let uniform name = Machine.word name 2
+
+let slot ty = if ty = Anf.Raw then "i" else "v"
+
+let argument pair =
+  match pair with
+  | (rep, loan) -> if loan then "b" else slot rep
+
+internal direct : Global.Name -> CallFacts.Signature -> Machine.Signature
+let direct name facts =
+  let shape = facts.shape
+  let token =
+    match facts.reuse with
+    | None -> ""
+    | Some size -> "r" ++ Int.toString size
+  let signature = String.join "" (List.map argument (List.zip shape.inputs facts.borrowed))
+  let label = prefix name ++ "_" ++ token ++ signature ++ "_" ++ slot shape.output
+  let count = List.length shape.inputs + (if token = "" then 0 else 1)
+  Machine.word label count
+
+internal closure : Bool -> String -> String -> Int -> Machine.Data
+let closure export name code arity = {
+  align = 8,
+  bytes = bytes [immortal, 0, 48, 0, arity, 0],
+  export = export,
+  name = name,
+  relocations = [(8, "FAI_CLOSURE_DESC"), (24, code)],
+  writable = false
+}
+
+internal text : String -> Machine.Data
+let text value =
+  let payload = Bytes.fromString value
+  let length = Bytes.length payload
+  let size = 32 + length
+  {
+    align = 8,
+    bytes = Bytes.concat (bytes [immortal, 0, size, length]) payload,
+    export = false,
+    name = textName value,
+    relocations = [(8, "FAI_STRING_DESC")],
+    writable = false
+  }
+
+internal type Frame = { closures : Dict Int Int, linked : Bool, sizes : List Int }
+
+let link block =
+  match block.exit with
+  | Anf.Link _ _ -> true
+  | _ -> false
+
+let width maximum binding =
+  let n =
+    match binding.op with
+    | Anf.Make _ args | Anf.Closure _ args | Anf.Apply _ args -> List.length args
+    | _ -> 0
+  if n > maximum then n else maximum
+
+let stack placements binding =
+  match binding.op with
+  | Anf.Closure _ args ->
+    if Dict.get binding.id placements = Some ClosureUse.Stack then
+      [(binding.id, 48 + 8 * List.length args)]
+    else
+      []
+  | _ -> []
+
+let first pair =
+  match pair with
+  | (id, _) -> id
+
+let second pair =
+  match pair with
+  | (_, value) -> value
+
+// Slot zero is shared scratch for calls that consume their argument
+// vector synchronously. Slot one holds a list root when linking tails.
+internal frame : Owned.Function -> Frame
+let frame fn =
+  let bindings = List.concatMap (fun block -> block.bindings) fn.original.blocks
+  let count = List.foldl width 1 bindings
+  let stackCells = List.concatMap (stack fn.closures) bindings
+  let slots = List.range 2 (2 + List.length stackCells)
+  {
+    closures = Dict.fromList (List.zip (List.map first stackCells) slots),
+    linked = List.any link fn.original.blocks,
+    sizes = (count * 8) :: 8 :: List.map second stackCells
+  }
