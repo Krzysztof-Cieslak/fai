@@ -1,0 +1,133 @@
+module LocalEvidence
+
+// A generalized local function can be applied at several different record
+// layouts. Capture enclosing offsets once, and bind the remaining offsets
+// at each use. A partial global application stores its already evaluated
+// prefix so a later instantiation cannot repeat an initializer.
+internal type Source =
+  | Lambda
+  | Prefix Global.Name (List Int)
+
+internal type Binding = {
+  arguments : List OffsetEvidence.Argument,
+  scheme : Poly.Ty,
+  source : Source
+}
+
+internal type Frame = { captured : List OffsetEvidence.Key, own : List OffsetEvidence.Key }
+
+internal type Info = {
+  bindings : Dict Int Binding,
+  frames : Dict Int Frame,
+  root : List OffsetEvidence.Key
+}
+
+let slot pattern =
+  match pattern with
+  | Functional.Pattern _ (Functional.Bind id) -> Some id
+  | _ -> None
+
+let prefix typed node =
+  match Dict.get node typed.body.nodes with
+  | Some (Functional.Reference name) -> Some (name, node, [])
+  | Some (Functional.Application head args) ->
+    let index = FunctionalOptimize.bare typed.body head
+    match Dict.get index typed.body.nodes with
+    | Some (Functional.Reference name) -> Some (name, index, args)
+    | _ -> None
+  | _ -> None
+
+let requirement key = { base = 0, inherited = Some key }
+
+let pending available arg =
+  match arg.inherited with
+  | Some key -> not (List.member key available)
+  | None -> false
+
+partial : FunctionInfo.Typed -> List OffsetEvidence.Key -> Int -> Poly.Ty -> Int -> Info -> Info
+let partial typed available id scheme node info =
+  match prefix typed node with
+  | Some (name, head, prefix) ->
+    match Dict.get name typed.targets with
+    | Some (FunctionInfo.Function target) ->
+      let actual = Dict.getOr Poly.unit head typed.types
+      match OffsetEvidence.arguments target.scheme actual with
+      | Some args ->
+        if List.length prefix < target.arity && List.any (pending available) args then
+          let entry = { arguments = args, scheme = scheme, source = Prefix name prefix }
+          { info with bindings = Dict.insert id entry info.bindings }
+        else
+          info
+      | None -> info
+    | _ -> info
+  | None -> info
+
+binding : FunctionInfo.Typed -> List OffsetEvidence.Key -> Info -> Functional.Arm -> Info
+let binding typed available info arm =
+  match slot arm.pattern with
+  | None -> info
+  | Some id ->
+    let scheme = Dict.getOr Poly.unit id typed.locals
+    match scheme with
+    | Poly.Apply "->" _ ->
+      let keys = OffsetEvidence.keys scheme
+      let own = List.filter (fun key -> not (List.member key available)) keys
+      if List.isEmpty own then
+        info
+      else
+        let node = FunctionalOptimize.bare typed.body arm.body
+        match Dict.get node typed.body.nodes with
+        | Some (Functional.Lambda _ _) ->
+          let entry = { arguments = List.map requirement own, scheme = scheme, source = Lambda }
+          let frame = { captured = available, own = own }
+          { info with
+            bindings = Dict.insert id entry info.bindings,
+            frames = Dict.insert node frame info.frames
+          }
+        | _ -> partial typed available id scheme node info
+    | _ -> info
+
+walk : FunctionInfo.Typed -> List (Int * List OffsetEvidence.Key) -> Info -> Info
+let walk typed tasks info =
+  match tasks with
+  | [] -> info
+  | (id, available) :: rest ->
+    match Dict.get id typed.body.nodes with
+    | None -> walk typed rest info
+    | Some (Functional.Lambda _ body) ->
+      let default = { captured = available, own = [] }
+      let frame = Dict.getOr default id info.frames
+      let more = List.append available frame.own
+      walk typed ((body, more) :: rest) { info with frames = Dict.insert id frame info.frames }
+    | Some op ->
+      let next =
+        match op with
+        | Functional.Sequence arms _ -> List.foldl (binding typed available) info arms
+        | _ -> info
+      let work = List.map (fun child -> (child, available)) (Functional.children op)
+      walk typed (List.append work rest) next
+
+internal analyze : FunctionInfo.Typed -> Info
+let analyze typed =
+  let root = OffsetEvidence.keys typed.signature.scheme
+  let initial = { bindings = Dict.empty, frames = Dict.empty, root = root }
+  walk typed [(typed.body.root, root)] initial
+
+internal frame : Info -> Int -> Frame
+let frame info site = Dict.getOr { captured = info.root, own = [] } site info.frames
+
+let combine table arg =
+  match arg.inherited with
+  | None -> arg
+  | Some key ->
+    match Dict.get key table with
+    | None -> arg
+    | Some delta -> { base = arg.base + delta.base, inherited = delta.inherited }
+
+internal instantiate : Binding -> Poly.Ty -> Option (List OffsetEvidence.Argument)
+let instantiate entry actual =
+  match OffsetEvidence.arguments entry.scheme actual with
+  | None -> None
+  | Some values ->
+    let table = Dict.fromList (List.zip (OffsetEvidence.keys entry.scheme) values)
+    Some (List.map (combine table) entry.arguments)

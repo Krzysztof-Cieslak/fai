@@ -1,0 +1,102 @@
+module OffsetEvidence
+
+// Each open row carries one offset for each field it excludes. Offsets
+// count only labels contributed by the unknown tail, before this label in
+// lexical order. The explicit fields still contribute a static base.
+internal type Key = Int * String
+
+internal type Argument = { base : Int, inherited : Option Key }
+
+type Rows = { labels : Dict Int (Set String), reversed : List Int }
+
+let collect fields tail rows =
+  match tail with
+  | Some (Poly.Parameter variable) ->
+    let known = Dict.get variable rows.labels
+    let order = if Option.isNone known then variable :: rows.reversed else rows.reversed
+    let all = Set.union (Option.withDefault Set.empty known) (Set.fromList (Dict.keys fields))
+    { labels = Dict.insert variable all rows.labels, reversed = order }
+  | _ -> rows
+
+let enumerate rows variable =
+  let labels = Set.toList (Dict.getOr Set.empty variable rows.labels)
+  List.map (fun name -> (variable, name)) labels
+
+walk : List Poly.Ty -> Rows -> List Key
+let walk pending rows =
+  match pending with
+  | [] -> List.concatMap (enumerate rows) (List.reverse rows.reversed)
+  | Poly.Apply name args :: rest ->
+    let next =
+      match FieldRow.decode name args with
+      | Some row -> collect row.fields row.tail rows
+      | None -> rows
+    walk (List.append args rest) next
+  | _ :: rest -> walk rest rows
+
+internal keys : Poly.Ty -> List Key
+let keys ty = walk [ty] { labels = Dict.empty, reversed = [] }
+
+// Source slots are nonnegative. Hidden slots keep their identity across
+// nested closures and synthesized collection callbacks.
+internal slots : List Key -> List Int
+let slots keys = List.map (fun n -> -1 - n) (List.range 0 (List.length keys))
+
+internal slot : List Key -> Key -> Option Int
+let slot keys key = find keys key (-1)
+
+let find remaining key i =
+  match remaining with
+  | [] -> None
+  | first :: rest -> if first = key then Some i else find rest key (i - 1)
+
+internal type Row = FieldRow.Row Poly.Ty
+
+type Pair = Poly.Ty * Poly.Ty
+
+let shared fields name ty acc =
+  match Dict.get name fields with
+  | None -> acc
+  | Some actual -> (ty, actual) :: acc
+
+instantiate : List Pair -> Dict Int Row -> Dict Int Row
+let instantiate pending rows =
+  match pending with
+  | [] -> rows
+  | (Poly.Apply left xs, Poly.Apply right ys) :: rest ->
+    match (FieldRow.decode left xs, FieldRow.decode right ys) with
+    | (Some a, Some b) ->
+      let next =
+        match a.tail with
+        | Some (Poly.Parameter key) ->
+          let tail = { fields = Dict.difference b.fields a.fields, tail = b.tail }
+          Dict.insert key tail rows
+        | _ -> rows
+      instantiate (Dict.foldl (shared b.fields) rest a.fields) next
+    | _ -> instantiate (List.append (List.zip xs ys) rest) rows
+  | _ :: rest -> instantiate rest rows
+
+internal field : Row -> String -> Argument
+let field row label =
+  let preceding = List.length (List.takeWhile (fun key -> key < label) (Dict.keys row.fields))
+  let inherited =
+    match row.tail with
+    | Some (Poly.Parameter key) -> Some (key, label)
+    | _ -> None
+  { base = preceding, inherited = inherited }
+
+let argument rows request result =
+  match (request, result) with
+  | ((variable, name), Some rest) ->
+    match Dict.get variable rows with
+    | Some row -> Some (field row name :: rest)
+    | None -> None
+  | _ -> None
+
+internal arguments : Poly.Ty -> Poly.Ty -> Option (List Argument)
+let arguments scheme actual =
+  match keys scheme with
+  | [] -> Some []
+  | requests ->
+    let rows = instantiate [(scheme, actual)] Dict.empty
+    List.foldr (argument rows) (Some []) requests

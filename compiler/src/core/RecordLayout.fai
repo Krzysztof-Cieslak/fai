@@ -18,14 +18,66 @@ let label pair =
 internal ordered : List (String * Int) -> List Int -> List Int
 let ordered entries ids = Dict.values (Dict.fromList (List.zip (names entries) ids))
 
-internal select : FunctionInfo.Typed -> Int -> Int -> Int -> String -> Anf.Builder -> Int * Anf.Builder
-let select typed site owner value name builder =
+internal type Scope = { keys : List OffsetEvidence.Key, names : Dict Int Int }
+
+internal scope : List OffsetEvidence.Key -> Dict Int Int -> Scope
+let scope keys names = { keys = keys, names = names }
+
+internal offset : Scope -> Int -> OffsetEvidence.Argument -> Anf.Builder -> Int * Anf.Builder
+let offset evidence site argument builder =
+  match argument.inherited with
+  | None -> Anf.add site Anf.Raw (Anf.Literal argument.base) builder
+  | Some key ->
+    let slot = OffsetEvidence.slot evidence.keys key
+    match Option.andThen (fun id -> Dict.get id evidence.names) slot with
+    | None -> Anf.error "missing record offset evidence" builder
+    | Some value ->
+      let (raw, a) = Anf.coerce site Anf.Raw value builder
+      if argument.base = 0 then
+        (raw, a)
+      else
+        let (base, b) = Anf.add site Anf.Raw (Anf.Literal argument.base) a
+        Anf.add site Anf.Raw (Anf.Arithmetic "+" base raw) b
+
+internal offsets : Scope -> Int -> List OffsetEvidence.Argument -> List Int -> Anf.Builder -> List Int * Anf.Builder
+let offsets evidence site pending reversed builder =
+  match pending with
+  | [] -> (List.reverse reversed, builder)
+  | arg :: rest ->
+    let (value, next) = offset evidence site arg builder
+    offsets evidence site rest (value :: reversed) next
+
+internal supply : FunctionInfo.Typed -> Scope -> Int -> Poly.Ty -> Anf.Builder -> List Int * Anf.Builder
+let supply typed evidence site scheme builder =
+  let actual = Dict.getOr Poly.unit site typed.types
+  match OffsetEvidence.arguments scheme actual with
+  | Some [] -> ([], builder)
+  | Some args -> offsets evidence site args [] builder
+  | None -> ([], Anf.fail "missing record instantiation" builder)
+
+internal select : FunctionInfo.Typed -> Scope -> Int -> Int -> Int -> String -> Anf.Builder -> Int * Anf.Builder
+let select typed evidence site owner value name builder =
   match labels typed owner with
   | Some fields ->
     match FieldRow.offset name fields with
     | None -> Anf.error "unknown field in a closed record" builder
     | Some offset -> Anf.project site value offset (List.length fields) builder
-  | None -> Anf.error "an open record requires offset evidence" builder
+  | None ->
+    match Option.andThen Poly.fields (Dict.get owner typed.types) with
+    | None -> Anf.error "missing record layout" builder
+    | Some row ->
+      let (index, next) = offset evidence site (OffsetEvidence.field row name) builder
+      Anf.add site Anf.Word (Anf.FieldAt value index) next
+
+internal dynamicUpdate : Scope -> Int -> FieldRow.Row Poly.Ty -> List (String * Int) -> Int -> Anf.Builder -> Int * Anf.Builder
+let dynamicUpdate scope site row entries base builder =
+  match entries with
+  | [] -> (base, builder)
+  | (name, value) :: rest ->
+    let (index, a) = offset scope site (OffsetEvidence.field row name) builder
+    let (word, b) = Anf.coerce site Anf.Word value a
+    let (result, c) = Anf.add site Anf.Word (Anf.UpdateAt base index word) b
+    dynamicUpdate scope site row rest result c
 
 internal update : Int -> List String -> List String -> List Int -> Int -> Anf.Builder -> Int * Anf.Builder
 let update site fields labels values base builder =

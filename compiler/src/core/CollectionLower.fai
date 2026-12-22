@@ -7,6 +7,7 @@ module CollectionLower
 internal type Build = Anf.Builder
 
 internal type Hooks = {
+  hidden : List Int,
   invoke : Anf.Label -> Dict Int Int -> Pipeline.Callback -> List Int -> Build -> Int * Build,
   read : Int -> Build -> Int * Build
 }
@@ -200,7 +201,7 @@ let closures read pending reversed builder =
 
 let invariants ctx names builder =
   if ctx.options.callbacks then
-    let keys = Pipeline.captures ctx.loop
+    let keys = List.append ctx.hooks.hidden (Pipeline.captures ctx.loop)
     (keys, List.map (fun id -> Dict.getOr (-1) id names) keys, builder)
   else
     let keys = List.map Pipeline.site (Pipeline.callbacks ctx.loop)

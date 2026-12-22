@@ -105,6 +105,15 @@ validCall : Context -> Anf.Binding -> Bool
 let validCall ctx binding =
   let table = ctx.fn.original.repr
   match binding.op with
+  | Anf.FieldAt base index ->
+    reps table [base, index, binding.id] = [Some Anf.Word, Some Anf.Raw, Some Anf.Word]
+  | Anf.UpdateAt base index value ->
+    reps table [
+      base,
+      index,
+      value,
+      binding.id
+    ] = [Some Anf.Word, Some Anf.Raw, Some Anf.Word, Some Anf.Word]
   | Anf.Native code args ->
     let sig = NativeRule.shape code
     List.length args = List.length (DataOp.borrowed code) && reps table args = List.map Some sig.inputs && Dict.get binding.id table = Some sig.output

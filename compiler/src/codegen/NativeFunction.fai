@@ -54,6 +54,10 @@ let operation ctx state binding reuse =
   | Anf.Component id index -> ([first (List.drop index (group id))], builder)
   | Anf.Tag base -> one (NativeOps.tag (reg base) builder)
   | Anf.Field base index _ -> one (NativeOps.field (reg base) index builder)
+  | Anf.FieldAt base index -> one (NativeOps.call "fai_data_field" [reg base, reg index] builder)
+  | Anf.UpdateAt base index replacement ->
+    let (offset, next) = NativeOps.box Anf.Raw (reg index) builder
+    one (NativeOps.call "fai_record_update" [reg base, offset, reg replacement] next)
   | Anf.Update base index replacement ->
     let (offset, next) = NativeOps.constant (index * 2 + 1) builder
     one (NativeOps.call "fai_record_update" [reg base, offset, reg replacement] next)

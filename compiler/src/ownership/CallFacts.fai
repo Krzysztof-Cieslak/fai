@@ -31,6 +31,7 @@ let inputs table op =
     | None -> all Consume args
   | Anf.Intrinsic (FunctionInfo.Builtin spec) args -> apply spec.borrowed args
   | Anf.Native code args -> apply (DataOp.borrowed code) args
+  | Anf.UpdateAt _ _ _ -> all Consume (Anf.inputs op)
   | Anf.Closure _ _ | Anf.Apply _ _ | Anf.Make _ _ | Anf.Update _ _ _ | Anf.Intrinsic _ _ ->
     all Consume (Anf.inputs op)
   | _ -> all Read (Anf.inputs op)

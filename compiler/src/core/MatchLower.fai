@@ -2,7 +2,11 @@ module MatchLower
 
 internal type Locals = Dict Int Int
 
-internal type Context = { failure : Anf.Label, typed : FunctionInfo.Typed }
+internal type Context = {
+  failure : Anf.Label,
+  keys : List OffsetEvidence.Key,
+  typed : FunctionInfo.Typed
+}
 
 let condition flag failure builder =
   let (yes, first) = Anf.reserve [] builder
@@ -54,6 +58,16 @@ let fields ctx locals site value size index children builder =
     let (names, b) = pattern ctx locals first field a
     fields ctx names site value size (index + 1) rest b
 
+recordFields : Context -> Locals -> Int -> Int -> List (String * Functional.Pattern) -> Anf.Builder -> Locals * Anf.Builder
+let recordFields ctx locals site value entries builder =
+  match entries with
+  | [] -> (locals, builder)
+  | (name, child) :: rest ->
+    let (field, a) =
+      RecordLayout.select ctx.typed (RecordLayout.scope ctx.keys locals) site site value name builder
+    let (bound, b) = pattern ctx locals child field a
+    recordFields ctx bound site value rest b
+
 internal pattern : Context -> Locals -> Functional.Pattern -> Int -> Anf.Builder -> Locals * Anf.Builder
 let pattern ctx locals pat value builder =
   match pat with
@@ -67,7 +81,7 @@ let pattern ctx locals pat value builder =
       fields ctx locals site value (List.length items) 0 items builder
     | Functional.RecordPattern entries _ ->
       match RecordLayout.labels ctx.typed site with
-      | None -> (locals, Anf.fail "an open record pattern requires offset evidence" builder)
+      | None -> recordFields ctx locals site value entries builder
       | Some labels ->
         let selected = Dict.fromList entries
         let ignored = Functional.Pattern (-1) Functional.Any

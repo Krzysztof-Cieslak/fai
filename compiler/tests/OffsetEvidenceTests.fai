@@ -1,0 +1,65 @@
+module OffsetEvidenceTests
+
+let row parameter names =
+  let fields = Dict.fromList (List.map (fun name -> (name, Poly.int)) names)
+  Poly.record { fields = fields, tail = Option.map Poly.Parameter parameter }
+
+let keys _ =
+  let left = row (Some 7) ["z", "c"]
+  let right = row (Some 1) ["c", "a"]
+  let scheme = Poly.function [left, right] Poly.pure left
+  let expected = [(7, "c"), (7, "z"), (1, "a"), (1, "c")]
+  Expect.isTrue "order is structural, independent of solver numbering" (OffsetEvidence.keys scheme = expected)
+
+let supplied _ =
+  let source = row (Some 0) ["c", "z"]
+  let use = row None ["a", "b", "c", "m", "z"]
+  let expected = [{ base = 2, inherited = None }, { base = 3, inherited = None }]
+  Expect.isTrue "count tail fields only" (OffsetEvidence.arguments source use = Some expected)
+
+let forwarded _ =
+  let source = row (Some 0) ["c", "z"]
+  let use = row (Some 3) ["a", "c", "m", "z"]
+  let expected = [{ base = 1, inherited = Some (3, "c") }, { base = 2, inherited = Some (3, "z") }]
+  Expect.isTrue "retain a caller offset plus the explicit delta" (OffsetEvidence.arguments source use = Some expected)
+
+let builds text =
+  let output = (DataTests.compile text).output
+  Expect.isTrue (String.join "; " (List.map (fun d ->
+    d.issue.message) output.diagnostics)) (List.isEmpty output.diagnostics && not (Dict.isEmpty output.objects))
+
+let cross _ =
+  let helper =
+    Bytes.fromString "module H\npublic read : { key : Int | _ } -> Int\nlet read r = r.key\n"
+  let put fields db =
+    let text = "module M\nlet f = H.read { " ++ fields ++ " }\n"
+    FunctionalBackend.put "M" (Bytes.fromString text) db
+  let db = FunctionalBackend.put "H" helper (FunctionalBackend.empty 4096)
+  let compile = FunctionalWorkspace.run ScalarWorkspace.Objects ["H", "M"]
+  let before = compile (put "key = 42, z = 3" db)
+  let edit = compile (put "a = 3, key = 42" before.db)
+  let fresh = compile (put "a = 3, key = 42" db)
+  let same name = Dict.get name before.output.objects = Dict.get name edit.output.objects
+  Expect.isTrue "only the caller supplies a different offset" (List.isEmpty edit.output.diagnostics && edit.output = fresh.output && same "H.read" && not (same "M.f"))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "record evidence" [
+  Test.test "independent rows and a repeated result" keys,
+  Test.test "closed instantiation" supplied,
+  Test.test "open instantiation" forwarded,
+  Test.test "order follows parameters, not first use" (fun _ ->
+    builds "let f p q = q.x * 10 + p.x"),
+  Test.test "capture offsets in a returned lambda" (fun _ -> builds "let f p = fun n -> p.x + n"),
+  Test.test "record pattern reads an unknown layout" (fun _ ->
+    builds "let f { x, z | _ } = z ++ x"),
+  Test.test "compose offsets through a call" (fun _ ->
+    builds "let get r = r.z\nlet f r = r.a + get r"),
+  Test.test "type changing update" (fun _ -> builds "let f r = { r with x = r.x + 1, z = false }"),
+  Test.test "recursive rows retain offset slots" (fun _ ->
+    builds "let f i r = if i = 0 then r else f (i - 1) { r with x = r.x + 1 }"),
+  Test.test "moving a field reuses a polymorphic callee" cross,
+  Test.test "late evidence for a generalized lambda" (fun _ ->
+    builds "let f n =\n  let get r = r.x\n  get { a = true, x = n } + get { x = n, z = false }"),
+  Test.test "late evidence for a stored partial application" (fun _ ->
+    builds "let set x r = { r with x = x }\nlet f n =\n  let replace = set n\n  (replace { a = 0, x = true }).x")
+]
