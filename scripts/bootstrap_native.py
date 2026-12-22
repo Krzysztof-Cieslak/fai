@@ -115,9 +115,12 @@ def experiment(root, candidate, adapter, sdk, metadata, cc, oracle, identity, di
     _, distinct = build("distinct", "reuse", identity + "-changed")
     check(not distinct["hit"] and distinct["key"] != cold["key"], "stale tool cache hit")
     measurements = {}
+    link_times = {}
     for name, obj in [("reference", reference), ("reuse", reused), ("fresh", fresh)]:
         path = stage / f"{name}-probe"
+        started = time.perf_counter_ns()
         link(cc, sdk, metadata, root / "bootstrap/list_probe.c", obj, path)
+        link_times[name] = time.perf_counter_ns() - started
         rows = []
         for size in [0, 1, 50, 100000, "wide"]:
             for sharing in ("unique", "shared"):
@@ -130,7 +133,8 @@ def experiment(root, candidate, adapter, sdk, metadata, cc, oracle, identity, di
         measurements[name] = rows
     return {"operation": operation, "source": compiler.file_digest(fixture),
             "input": exported["coreText"], "reference": exported["ownedText"],
-            "builds": [cold, warm, disabled, repaired, distinct], "measurements": measurements}
+            "builds": [cold, warm, disabled, repaired, distinct], "linkNs": link_times,
+            "measurements": measurements}
 
 
 def run(root, out, candidate, adapter, sdk, metadata, cc, oracle):
@@ -143,3 +147,44 @@ def run(root, out, candidate, adapter, sdk, metadata, cc, oracle):
                                 identity, Path(tmp), op) for op in ("increment", "square")]
     return {"schemaVersion": 1, "tools": tools, "identity": identity,
             "domain": "fai-object-storage-v1", "experiments": scenarios}
+
+
+def query_work(program, count, fillers):
+    run = subprocess.run([program, str(count), str(fillers)], capture_output=True,
+                         env={**os.environ, "FAI_REPORT_ALLOCATIONS": "1", "FAI_REPORT_RSS": "1"},
+                         timeout=60, check=True, text=True)
+    work = json.loads(run.stdout)
+    stats = [json.loads(line.removeprefix("fai-allocation-stats: "))
+             for line in run.stderr.splitlines() if line.startswith("fai-allocation-stats: ")]
+    rss = [int(line.removeprefix("fai-peak-rss-kib: "))
+           for line in run.stderr.splitlines() if line.startswith("fai-peak-rss-kib: ")]
+    check(len(stats) == len(rss) == 1, f"missing query-work observations: {run.stderr}")
+    counters = stats[0]
+    check(counters["domain"] == "fai-object-storage-v1" and counters["arrayCopies"] == 0
+          and counters["finalLiveObjects"] == counters["baselineLiveObjects"]
+          and counters["finalLiveBytes"] == counters["baselineLiveBytes"],
+          f"query workload copied an array or retained owners: {counters}")
+    # Three queries read the bytes directly. A change in comment width moves
+    # the syntax ranges and rechecks the item summary once per digit boundary.
+    check(work == {"runs": 3 * count + len(str(count)), "edges": 5 * count},
+          f"unexpected query work after {count} edits with {fillers} fillers: {work}")
+    return {"edits": count, "unrelated": fillers, "work": work, "counters": counters,
+            "processPeakRssKiB": rss[0]}
+
+
+def queries(root, out, binary):
+    program = out / "stage1/query-work"
+    program.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([binary, "--frozen", "--no-local", "--no-daemon", "-C", root / "compiler",
+                    "build", "--bin", "query-work", "--out", program], check=True)
+    samples = []
+    for size in (5, 50):
+        small, large = (query_work(program, n, size) for n in (64, 10000))
+        a, b = small["counters"], large["counters"]
+        check(b["peakLiveObjects"] <= a["peakLiveObjects"] + 16
+              and b["peakLiveBytes"] <= a["peakLiveBytes"] + 1024
+              and b["peakBackingBytes"] <= a["peakBackingBytes"] + 2 * 65536,
+              f"space grew with the edit count: {a} → {b}")
+        samples.extend([small, large])
+    return {"schemaVersion": 1, "compiler": run_json([binary, "build-info"]),
+            "executable": compiler.file_digest(program), "samples": samples}

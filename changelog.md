@@ -7,7 +7,9 @@
   formatting to the experimental Fai compiler. Compare its output with Rust
   across tracked source files, generated malformed inputs and edit sequences.
 - Add a private Cranelift adapter for verified, typed instruction batches
-  targeting Linux x86-64 relocatable objects.
+  targeting Linux x86-64 relocatable objects. Exercise Fai-owned list reuse
+  and cached native emission against the Rust implementation, and bound
+  retained query storage over repeated source edits.
 - Add a private Fai compiler package and a reproducible Rust seed check for
   self-hosting development.
 - Add `Url.queryValue` for the first decoded value of a case-sensitive query

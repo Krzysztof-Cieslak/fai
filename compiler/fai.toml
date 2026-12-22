@@ -6,7 +6,12 @@ name = "fai-boot"
 version = "0.1.0"
 publish = false
 auto-main = false
+default-run = "fai-boot"
 
 [[bin]]
 name = "fai-boot"
 path = "src/Main.fai"
+
+[[bin]]
+name = "query-work"
+path = "bench/QueryWork.fai"

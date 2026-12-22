@@ -11,6 +11,8 @@ python3 scripts/bootstrap.py check
 python3 scripts/bootstrap.py sdk
 python3 scripts/bootstrap.py reference
 python3 scripts/bootstrap.py syntax
+python3 scripts/bootstrap.py queries
+python3 scripts/bootstrap.py native
 python3 scripts/bootstrap.py inventory
 python3 scripts/bootstrap.py baseline
 ```
@@ -77,6 +79,26 @@ identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
   files narrow the comparison. Use `--candidate target/bootstrap/stage1/fai-boot`
   to reuse a checked binary; otherwise this command runs `check` first.
   The reference and candidate streams are kept in the reports directory.
+- `queries` builds an instrumented Fai executable that edits comments in a
+  warm workspace with an outstanding reader snapshot. It checks work counts
+  with five and fifty unrelated files, then bounds live space, allocator
+  backing and array copies as revisions grow from 64 to 10,000. Process RSS is
+  reported independently in `queries.json`. Use the assertion-enabled seed or
+  `--fai` with an instrumented compiler.
+- `native` exercises the [object protocol](PROTOCOL.md) through the Fai
+  `list-kernel` command. `--candidate` can reuse a checked binary. The Rust
+  reference exports a typed `List Int -> List Int` function before ownership
+  insertion. Fai recognizes a restricted, pure spine transformation, normalizes
+  the locals, inserts ownership operations and emits a destination-passing
+  native loop. Other shapes return errors. Both the Fai verifier and the Rust
+  reference-count interpreter check the chosen operations. Only the Fai
+  compiler invokes the adapter for the candidate. The harness links the Rust,
+  Fai and reuse-disabled objects independently against the same C caller.
+  It verifies every transformed element, original shared values, full-width
+  integer wrapping, allocation deltas, complete release, cold/warm cache use,
+  corrupt-entry recovery and compiler identity isolation. `native.json` keeps
+  total process, adapter read/validation, machine compilation and linking times.
+  This experiment still uses Rust for source-to-Core translation.
 - `inventory` loads the compiler through its frozen package session, checks
   the package and embedded standard library, and enumerates the actual native
   definitions, primitives and foreign calls in the entry's worker bundle.

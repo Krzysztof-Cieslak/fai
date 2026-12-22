@@ -286,15 +286,15 @@ def native(profile, candidate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["seed", "check", "sdk", "reference", "compare",
-                                            "inventory", "baseline", "syntax", "native"])
+                                            "inventory", "baseline", "syntax", "native", "queries"])
     parser.add_argument("files", nargs="*", help="Fai sources for reference, two reports for compare")
     parser.add_argument("--profile", choices=compiler.PROFILES, default="ci")
     parser.add_argument("--no-build", action="store_true", help="require a cached seed")
     parser.add_argument("--fai", type=Path, help="check the private package with another compiler")
     parser.add_argument("--candidate", type=Path, help="already checked fai-boot executable")
     args = parser.parse_args()
-    if args.fai and args.action != "check":
-        parser.error("--fai is only valid with check")
+    if args.fai and args.action not in {"check", "queries"}:
+        parser.error("--fai is only valid with check or queries")
     if args.candidate and args.action not in {"syntax", "native"}:
         parser.error("--candidate is only valid with syntax or native")
     if args.action in {"syntax", "native"}:
@@ -325,6 +325,11 @@ def main():
         print(report(args.profile, args.action))
         return
     binary = args.fai.resolve(strict=True) if args.fai else seed(args.profile, args.no_build)
+    if args.action == "queries":
+        path = OUT / "reports/queries.json"
+        write_json(path, bootstrap_native.queries(ROOT, OUT, binary))
+        print(path)
+        return
     print(check_package(binary) if args.action == "check" else binary)
 
 

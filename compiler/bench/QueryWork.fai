@@ -1,0 +1,64 @@
+module QueryWork
+
+// Keep the counter window outside the compiler library and exclude
+// argument decoding and result rendering.
+foreign "fai_benchmark_begin" begin : Int -> Int / { Console }
+
+foreign "fai_benchmark_end" finish : Int -> Int / { Console }
+
+let input n =
+  Bytes.fromString ("module M\n// " ++ Int.toString n ++ "\npublic f : Int\nlet f = 1\n")
+
+let load count db =
+  if count < 0 then
+    db
+  else
+    let name = Int.toString count
+    let (next, _) = Query.get (SyntaxQueries.PublicCount name) (Query.set name (input 0) db)
+    load (count - 1) next
+
+let edits n expected db runs edges =
+  if n <= 0 then
+    if Query.retained db = expected then (runs, edges) else (-1, -1)
+  else
+    let changed = Query.set "0" (input n) db
+    let (next, answer) = Query.get (SyntaxQueries.PublicCount "0") changed
+    if answer.result = Ok (SyntaxQueries.Count 1) && not (List.member (SyntaxQueries.PublicCount "0") answer.trace.runs) then
+      edits (n - 1) expected next (runs + List.length answer.trace.runs) (edges + answer.trace.edges)
+    else
+      (-1, -1)
+
+let measure count fillers =
+  let db = load fillers (SyntaxQueries.empty 0)
+  let (warm, _) = Query.get (SyntaxQueries.PublicCount "0") db
+  let (runs, edges) = edits count (Query.retained warm) warm 0 0
+  let (_, previous) =
+    // Keep a real reader's snapshot alive during the edits, and verify its
+    // old revision is still warm after the final write.
+    Query.get (SyntaxQueries.PublicCount "0") warm
+  if previous.result = Ok (SyntaxQueries.Count 1) && previous.trace.runs = [] then
+    runs * 10000000 + edges
+  else
+    -1
+
+run : Console -> String -> String -> Unit / { Console }
+let run console repetitions fillers =
+  match (Int.fromString repetitions, Int.fromString fillers) with
+  | (Some n, Some modules) ->
+    if n < 1 || n > 100000 || modules < 0 || modules > 1000 then
+      console.writeLine "invalid workload"
+    else
+      let _ = begin 0
+      let value = measure n modules
+      let _ = finish 0
+      console.writeLine (JsonText.object [
+        ("runs", Int.toString (value / 10000000)),
+        ("edges", Int.toString (value % 10000000))
+      ])
+  | _ -> console.writeLine "invalid arguments"
+
+public main : Runtime -> Unit / { Console, Env }
+let main host =
+  match host.env.args () with
+  | [count, fillers] -> run host.console count fillers
+  | _ -> host.console.writeLine "expected edit count and unrelated module count"
