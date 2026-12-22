@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Changed
+- Run source-package publication checks once on Linux x86-64, retaining
+  dependency checks for macOS and Windows. Native PR checks and all six
+  compiler release targets stay in place.
 - Refresh the published JSON example to use `json` 0.1.1 on Fai 0.1.x and
   0.2.x. Check that the README command matches the sample's dependency.
 

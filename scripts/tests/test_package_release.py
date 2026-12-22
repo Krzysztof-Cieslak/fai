@@ -51,16 +51,15 @@ class PackageFixture(unittest.TestCase):
         self.git("commit", "-q", "-m", "Prepare package source")
 
     def reports(self):
-        result = []
-        for target in package_release.TARGETS:
-            plan = {"schemaVersion": 1, "ok": True, "status": "planned", "commit": self.value["commit"],
-                    "tree": self.value["tree"], "validatedHost": target, "remote": "origin", "branch": "main",
-                    "packages": [{key: item[key] for key in ("name", "path", "version", "tag")}
-                                 for item in self.value["packages"]]}
-            result.append({"schemaVersion": 1, "request": copy.deepcopy(self.value), "plan": plan,
-                           "compiler": {"version": "0.1.0", "profile": "release", "debugAssertions": False,
-                                        "sourceId": "a" * 64, "target": target}})
-        return result
+        target = "x86_64-unknown-linux-gnu"
+        plan = {"schemaVersion": 1, "ok": True, "status": "planned", "commit": self.value["commit"],
+                "tree": self.value["tree"], "validatedHost": target, "remote": "origin", "branch": "main",
+                "metadataTargets": ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"],
+                "packages": [{key: item[key] for key in ("name", "path", "version", "tag")}
+                             for item in self.value["packages"]]}
+        return [{"schemaVersion": 1, "request": copy.deepcopy(self.value), "plan": plan,
+                 "compiler": {"version": "0.1.0", "profile": "release", "debugAssertions": False,
+                              "sourceId": "a" * 64, "toolBuildId": "b" * 64, "target": target}}]
 
 
 class PreparedMetadataTests(PackageFixture):
@@ -171,22 +170,58 @@ class PreparedMetadataTests(PackageFixture):
 
 
 class QualificationTests(PackageFixture):
-    def test_matching_three_host_evidence_is_accepted(self):
+    def test_request_requires_only_linux_execution(self):
+        self.assertEqual(self.value["targets"], ["x86_64-unknown-linux-gnu"])
+
+    def test_one_linux_report_with_both_metadata_targets_is_accepted(self):
         package_release.verify_reports(self.value, self.reports())
 
-    def test_missing_host_is_rejected(self):
-        with self.assertRaisesRegex(release.ReleaseError, "all three"):
-            package_release.verify_reports(self.value, self.reports()[:-1])
+    def test_missing_report_is_rejected(self):
+        with self.assertRaisesRegex(release.ReleaseError, "exactly one"):
+            package_release.verify_reports(self.value, [])
 
-    def test_duplicate_host_is_rejected(self):
+    def test_duplicate_report_is_rejected(self):
         reports = self.reports()
-        with self.assertRaisesRegex(release.ReleaseError, "duplicate"):
+        with self.assertRaisesRegex(release.ReleaseError, "exactly one"):
             package_release.verify_reports(self.value, reports + [reports[0]])
 
-    def test_different_compiler_sources_are_rejected(self):
+    def test_another_native_host_cannot_replace_linux(self):
         reports = self.reports()
-        reports[0]["compiler"]["sourceId"] = "b" * 64
-        with self.assertRaisesRegex(release.ReleaseError, "same compiler"):
+        reports[0]["compiler"]["target"] = reports[0]["plan"]["validatedHost"] = "aarch64-apple-darwin"
+        with self.assertRaisesRegex(release.ReleaseError, "x86_64-unknown-linux-gnu"):
+            package_release.verify_reports(self.value, reports)
+
+    def test_a_request_cannot_change_the_qualification_host(self):
+        self.value["targets"] = ["x86_64-pc-windows-msvc"]
+        with self.assertRaisesRegex(release.ReleaseError, "no longer matches"):
+            package_release.verify_request(self.value, self.root)
+
+    def test_linux_report_cannot_satisfy_a_three_host_request(self):
+        self.value["targets"].extend(["aarch64-apple-darwin", "x86_64-pc-windows-msvc"])
+        with self.assertRaisesRegex(release.ReleaseError, "exactly one"):
+            package_release.verify_reports(self.value, self.reports())
+
+    def test_wrong_plan_host_is_rejected(self):
+        reports = self.reports()
+        reports[0]["plan"]["validatedHost"] = "x86_64-pc-windows-msvc"
+        with self.assertRaisesRegex(release.ReleaseError, "plan disagrees"):
+            package_release.verify_reports(self.value, reports)
+
+    def test_missing_non_host_metadata_is_rejected(self):
+        reports = self.reports()
+        reports[0]["plan"]["metadataTargets"].remove("aarch64-apple-darwin")
+        with self.assertRaisesRegex(release.ReleaseError, "metadata"):
+            package_release.verify_reports(self.value, reports)
+
+    def test_metadata_order_is_irrelevant(self):
+        reports = self.reports()
+        reports[0]["plan"]["metadataTargets"].reverse()
+        package_release.verify_reports(self.value, reports)
+
+    def test_duplicate_target_cannot_replace_windows_metadata(self):
+        reports = self.reports()
+        reports[0]["plan"]["metadataTargets"] = ["aarch64-apple-darwin"] * 2
+        with self.assertRaisesRegex(release.ReleaseError, "metadata"):
             package_release.verify_reports(self.value, reports)
 
     def test_wrong_compiler_version_is_rejected(self):
@@ -236,14 +271,14 @@ class InstalledCompilerTests(PackageFixture):
     def setUp(self):
         super().setUp()
         self.info = {"version": "0.1.0", "profile": "release", "debugAssertions": False,
-                     "sourceId": "a" * 64, "target": package_release.TARGETS[0]}
+                     "sourceId": "a" * 64, "target": package_release.NATIVE_TARGET}
         self.actual = copy.deepcopy(self.info)
         self.real_run = release.run
         self.real_process_run = subprocess.run
         self.installations = []
 
     def installer(self, command, **kwargs):
-        if command[0] in {"sh", "powershell.exe"}:
+        if command[0] == "sh":
             self.installations.append(command)
             return subprocess.CompletedProcess(command, 0)
         return self.real_process_run(command, **kwargs)
@@ -329,6 +364,12 @@ class ValidationInvocationTests(PackageFixture):
             self.validate()
         self.assertFalse(self.output.exists())
 
+    def test_validation_requires_cross_platform_metadata_before_writing_evidence(self):
+        del self.plan["metadataTargets"]
+        with self.assertRaisesRegex(release.ReleaseError, "metadata"):
+            self.validate()
+        self.assertFalse(self.output.exists())
+
 
 class PublicationTests(PackageFixture):
     def setUp(self):
@@ -337,6 +378,7 @@ class PublicationTests(PackageFixture):
         self.commands = []
         self.output = Path(self.temporary.name) / "publication.json"
         self.real_run = release.run
+        self.published_build = self.reports()[0]["compiler"]
 
     def command(self, *arguments, **kwargs):
         self.commands.append(arguments)
@@ -351,6 +393,7 @@ class PublicationTests(PackageFixture):
     def perform(self):
         with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main"}), \
              mock.patch.object(release, "require_repository"), \
+             mock.patch.object(package_release, "published_build", return_value=self.published_build), \
              mock.patch.object(release, "run", side_effect=self.command), \
              mock.patch.object(release, "github_release", side_effect=lambda tag, *args, **kwargs: self.github.get(tag)):
             return package_release.publish(self.value, self.reports(), self.output, self.root)
@@ -391,10 +434,24 @@ class PublicationTests(PackageFixture):
 
     def test_missing_host_prevents_any_tag_publication(self):
         with mock.patch.object(self, "reports", return_value=[]), \
-             self.assertRaisesRegex(release.ReleaseError, "all three"):
+             self.assertRaisesRegex(release.ReleaseError, "exactly one"):
             self.perform()
         self.assertEqual(self.git("tag"), "")
         self.assertEqual(self.github, {})
+
+    def test_different_build_of_the_same_source_cannot_publish(self):
+        self.published_build["toolBuildId"] = "c" * 64
+        with self.assertRaisesRegex(release.ReleaseError, "published build"):
+            self.perform()
+        self.assertEqual(self.git("tag"), "")
+        self.assertEqual(self.github, {})
+
+    def test_wrong_compiler_source_cannot_publish(self):
+        self.published_build["sourceId"] = "c" * 64
+        with self.assertRaisesRegex(release.ReleaseError, "published build"):
+            self.perform()
+        self.assertEqual(self.git("tag"), "")
+        self.assertFalse(self.output.exists())
 
     def test_conflicting_release_notes_are_not_overwritten(self):
         self.perform()
@@ -420,7 +477,7 @@ class RepositoryReleaseTests(unittest.TestCase):
                 self.assertIn("Unreleased", release.sections(changelog))
                 self.assertTrue(release.notes(changelog, metadata["version"]).strip())
 
-    def test_workflow_is_manual_and_requires_all_native_reports(self):
+    def test_workflow_is_manual_and_requires_qualification(self):
         workflow = (package_release.ROOT / ".github/workflows/package-release.yml").read_text()
         self.assertIn("workflow_dispatch:", workflow)
         self.assertNotIn("  push:", workflow)
@@ -428,6 +485,18 @@ class RepositoryReleaseTests(unittest.TestCase):
         self.assertIn("needs: [prepare, validate]", workflow)
         self.assertIn("default: false", workflow)
         self.assertIn("steps.source.outputs.commit", workflow)
+
+    def test_package_qualification_runs_once_on_linux(self):
+        workflow = (package_release.ROOT / ".github/workflows/package-release.yml").read_text()
+        qualification = workflow.split("\n  validate:\n", 1)[1].split("\n  publish:\n", 1)[0]
+        self.assertIn("runs-on: ubuntu-22.04", qualification)
+        self.assertNotIn("matrix:", qualification)
+        self.assertNotIn("msvc-dev-cmd", qualification)
+        self.assertEqual(workflow.count("name: package-qualification-x86_64-unknown-linux-gnu"), 2)
+
+    def test_qualification_accounts_for_every_workspace_platform(self):
+        workspace = tomllib.loads((package_release.ROOT / "packages/fai.toml").read_text())
+        self.assertCountEqual(workspace["lock-targets"], [package_release.NATIVE_TARGET, *package_release.METADATA_TARGETS])
 
 
 if __name__ == "__main__":

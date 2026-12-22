@@ -1356,8 +1356,9 @@ and recoverable.
 
 ## 16. Publishing and release transactions
 
-For this repository's maintained packages, the manual Actions workflow qualifies
-prepared releases on three native hosts before publication. See
+For this repository's maintained packages, the manual Actions workflow runs
+publication checks on Linux x86-64 and validates dependency metadata for macOS
+ARM64 and Windows x86-64. Native platform tests remain in the required CI jobs. See
 [RELEASING_PACKAGES.md](RELEASING_PACKAGES.md) for compiler prerequisites,
 agent-friendly dispatch commands, and exact-version retry rules. The CLI below
 also supports other package repositories and local maintainer workflows.
