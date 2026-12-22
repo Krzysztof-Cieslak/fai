@@ -53,6 +53,23 @@ fn infers_identity() {
 }
 
 #[test]
+fn body_variable_identity_links_each_parameter_to_its_use() {
+    use fai_syntax::ast::{ExprKind, ItemKind};
+    let (db, files) = db_with(&[("M.fai", "module M\nlet swap a b = (b, a)\n")]);
+    let parsed = fai_syntax::parse(&db, files[0]);
+    let module = &parsed.module;
+    let ItemKind::Binding { params, body, name, .. } = &module.items[module.roots[0].index()].kind
+    else {
+        panic!("expected binding");
+    };
+    let ExprKind::Tuple(items) = &module.expr(*body).kind else { panic!("expected tuple") };
+    let types = crate::body_types(&db, files[0], *name);
+    assert_ne!(types.pat_type(params[0]), types.pat_type(params[1]));
+    assert_eq!(types.pat_type(params[0]), types.get(items[1]));
+    assert_eq!(types.pat_type(params[1]), types.get(items[0]));
+}
+
+#[test]
 fn parameter_pattern_rejects_uncovered_alternatives() {
     let source = "module M\n// π\nlet get (Some value) = value\n";
     let (db, files) = db_with_std(&[("M.fai", source)]);

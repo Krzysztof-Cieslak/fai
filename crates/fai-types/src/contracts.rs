@@ -104,7 +104,7 @@ fn check_contract_body(
     walker.close_residual_effect(&param_tys);
     let execution_effect = walker.body_effect();
     let effect_sites = walker.effect_sites();
-    let expr_types = walker.collect_expr_types();
+    let (expr_types, _) = walker.collect_body_types();
 
     // Capability-valued expressions are excluded from contracts independently
     // of the execution-effect check below.
