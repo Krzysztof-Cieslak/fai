@@ -71,6 +71,8 @@ let collect tree acc id =
   | Ast.Binding vis name params body ->
     if Dict.member name acc.bindings then
       error (problem "FAI2004" item.span ("duplicate definition `" ++ name ++ "`")) acc
+    else if List.length params > 256 then
+      error (Scalar.unsupported item.span "more than 256 direct parameters") acc
     else if FormatData.variable name <> name then
       error (Scalar.unsupported item.span "user-defined operators require general overload resolution") acc
     else

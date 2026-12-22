@@ -1,0 +1,262 @@
+module ScalarQueries
+
+internal type Input =
+  | Source String
+  | Members
+
+internal type Setting =
+  | Content Bytes
+  | Paths (List String)
+
+internal type Key =
+  | SyntaxOf SyntaxQueries.Key
+  | ModuleName String
+  | Index
+  | File String
+  | Resolve String
+  | Declaration Scalar.Name
+  | Definition Scalar.Name
+  | Component Scalar.Name
+  | Signature String Scalar.Name
+  | Infer (List Scalar.Name)
+  | Typed Scalar.Name
+  | Check String
+
+internal type Report = {
+  errors : List Syntax.Issue,
+  signatures : Dict Scalar.Name Scalar.Signature
+}
+
+internal type Value =
+  | Absent
+  | SyntaxValue SyntaxQueries.Value
+  | Name String
+  | Modules (Dict String (List String))
+  | Collected Scalar.File
+  | Invalid (List Syntax.Issue)
+  | Declared Scalar.Declaration
+  | Member ScalarInfer.Member
+  | Group (List Scalar.Name)
+  | Interface ScalarInfer.Lookup
+  | Inferred (Result (Dict Scalar.Name Scalar.Typed) (List Scalar.Error))
+  | Checked Scalar.Typed
+  | Reported Report
+
+internal type Step = Query.Step Input Key Setting Value
+
+internal type Database = Query.Database Input Key Setting Value
+
+let content setting =
+  match setting with
+  | Content bytes -> Some bytes
+  | _ -> None
+
+let syntax result =
+  match result with
+  | SyntaxValue value -> value
+  | _ -> SyntaxQueries.Absent
+
+let embedding = {
+  input = Source,
+  key = SyntaxOf,
+  read = content,
+  unwrap = syntax,
+  wrap = SyntaxValue
+}
+
+let parse path continue = Query.Demand (SyntaxOf (SyntaxQueries.Parse path)) continue
+
+let moduleName value =
+  match syntax value with
+  | SyntaxQueries.Parsed parsed -> Query.Done (Name (Option.withDefault "" parsed.tree.name))
+  | _ -> Query.Done Absent
+
+let invalid code span message =
+  Query.Done (Invalid [Syntax.issue code span.start span.finish message])
+
+let collect value =
+  match syntax value with
+  | SyntaxQueries.Parsed parsed ->
+    if not (List.isEmpty parsed.diagnostics) then
+      Query.Done (Invalid parsed.diagnostics)
+    else
+      match parsed.tree.name with
+      | None -> invalid "FAI7001" parsed.tree.header "expected an explicit module name"
+      | Some scope ->
+        if List.member scope ["Prim", "Int", "Prelude", "Console"] then
+          invalid "FAI2016" parsed.tree.header ("reserved module name `" ++ scope ++ "`")
+        else
+          match ScalarFile.collectFile parsed.tree with
+          | Ok file -> Query.Done (Collected file)
+          | Err issues -> Query.Done (Invalid issues)
+  | _ -> Query.Done Absent
+
+index : List String -> Dict String (List String) -> Step
+let index paths modules =
+  match paths with
+  | [] -> Query.Done (Modules modules)
+  | path :: rest -> Query.Demand (ModuleName path) (indexed path rest modules)
+
+let indexed path rest modules value =
+  match value with
+  | Name scope ->
+    let previous = Dict.getOr [] scope modules
+    index rest (Dict.insert scope (path :: previous) modules)
+  | _ -> index rest modules
+
+let members input =
+  match input with
+  | Some (Paths paths) -> index paths Dict.empty
+  | _ -> Query.Done (Modules Dict.empty)
+
+let resolve scope value =
+  match value with
+  | Modules modules ->
+    match Dict.get scope modules with
+    | Some [path] -> Query.Demand (File path) Query.Done
+    | _ -> Query.Done Absent
+  | _ -> Query.Done Absent
+
+let definition key id value =
+  match value with
+  | Collected file ->
+    match (key, Dict.get id file.declarations) with
+    | (Declaration _, Some decl) -> Query.Done (Declared decl)
+    | (Definition _, Some decl) ->
+      match Dict.get id file.bodies with
+      | Some body -> Query.Done (Member { body = body, declaration = decl })
+      | None -> Query.Done Absent
+    | (Component _, Some _) -> Query.Done (Group (Dict.getOr [id] id file.groups))
+    | _ -> Query.Done Absent
+  | _ -> Query.Done Absent
+
+let missing code message = Query.Done (Interface (ScalarInfer.Missing code message))
+
+let found visibility signature =
+  Query.Done (Interface (ScalarInfer.Found { signature = signature, visibility = visibility }))
+
+let inferred visibility value =
+  match value with
+  | Checked typed -> found visibility typed.signature
+  | _ -> missing "FAI3001" "the called definition has no valid inferred type"
+
+// Only an unsigned, local binding needs a body to supply a type. In
+// particular an inaccessible private function cannot induce a query cycle.
+signature : String -> Scalar.Name -> Value -> Step
+let signature caller id value =
+  match value with
+  | Declared decl ->
+    if caller <> id.scope && decl.visibility = Ast.Private then
+      missing "FAI2003" ("private definition `" ++ Scalar.text id ++ "`")
+    else
+      match decl.signature with
+      | Some sig -> found decl.visibility sig
+      | None -> Query.Demand (Typed id) (inferred decl.visibility)
+  | _ ->
+    if id.scope = "Prim" then
+      missing "FAI2014" "intrinsics are only available to the embedded standard library"
+    else
+      missing "FAI2001" ("unbound name `" ++ Scalar.text id ++ "`")
+
+type GroupInput = { locals : List ScalarInfer.Member, targets : Set Scalar.Name }
+
+dependencies : String -> List ScalarInfer.Member -> List Scalar.Name -> Dict Scalar.Name ScalarInfer.Lookup -> Step
+let dependencies caller locals calls env =
+  match calls with
+  | [] -> Query.Done (Inferred (ScalarInfer.group locals env))
+  | id :: rest ->
+    Query.Demand (Signature caller id) (fun value ->
+      match value with
+      | Interface lookup -> dependencies caller locals rest (Dict.insert id lookup env)
+      | _ -> Query.Done Absent)
+
+group : List Scalar.Name -> GroupInput -> Step
+let group ids acc =
+  match ids with
+  | [] ->
+    match acc.locals with
+    | [] -> Query.Done Absent
+    | first :: _ ->
+      let targets =
+        List.foldl (fun keys item -> Set.remove item.body.id keys) acc.targets acc.locals
+      dependencies first.body.id.scope (List.reverse acc.locals) (Set.toList targets) Dict.empty
+  | id :: rest -> Query.Demand (Definition id) (extend rest acc)
+
+let extend rest acc value =
+  match value with
+  | Member member ->
+    let keys = List.foldl (fun keys callee -> Set.insert callee keys) acc.targets member.body.calls
+    group rest { locals = member :: acc.locals, targets = keys }
+  | _ -> Query.Done Absent
+
+let select id result =
+  match result with
+  | Inferred (Ok types) ->
+    match Dict.get id types with
+    | Some checked -> Query.Done (Checked checked)
+    | None -> Query.Done Absent
+  | _ -> Query.Done Absent
+
+let typed id value =
+  match value with
+  | Group ids -> Query.Demand (Infer ids) (select id)
+  | _ -> Query.Done Absent
+
+let failed issues = Query.Done (Reported { errors = issues, signatures = Dict.empty })
+
+checkGroups : Scalar.File -> List (List Scalar.Name) -> Report -> Step
+let checkGroups file pending report =
+  match pending with
+  | [] -> Query.Done (Reported report)
+  | ids :: rest -> Query.Demand (Infer ids) (checkedGroup file rest report)
+
+checkedGroup : Scalar.File -> List (List Scalar.Name) -> Report -> Value -> Step
+let checkedGroup file rest report value =
+  match value with
+  | Inferred (Err errors) ->
+    let issues = List.map (Scalar.locate file) errors
+    checkGroups file rest { report with errors = List.append issues report.errors }
+  | Inferred (Ok types) ->
+    let signatures =
+      Dict.foldl (fun id t acc -> Dict.insert id t.signature acc) report.signatures types
+    checkGroups file rest { report with signatures = signatures }
+  | _ -> failed [Scalar.unsupported file.tree.header "missing inference group"]
+
+unique : Scalar.File -> Value -> Step
+let unique file result =
+  match result with
+  | Modules modules ->
+    match Dict.get file.name modules with
+    | Some [_] ->
+      let groups = Set.toList (Set.fromList (Dict.values file.groups))
+      checkGroups file groups { errors = [], signatures = Dict.empty }
+    | _ ->
+      let header = file.tree.header
+      failed [
+        Syntax.issue "FAI2007" header.start header.finish ("duplicate module `" ++ file.name ++ "`")
+      ]
+  | _ -> Query.Done Absent
+
+let checkFile value =
+  match value with
+  | Collected file -> Query.Demand Index (unique file)
+  | Invalid issues -> failed issues
+  | _ -> Query.Done Absent
+
+internal evaluate : Key -> Step
+let evaluate key =
+  match key with
+  | SyntaxOf request -> QueryLift.lift embedding (SyntaxQueries.evaluate request)
+  | ModuleName path -> parse path moduleName
+  | Index -> Query.Input Members members
+  | File path -> parse path collect
+  | Resolve scope -> Query.Demand Index (resolve scope)
+  | Declaration id | Definition id | Component id ->
+    Query.Demand (Resolve id.scope) (definition key id)
+  | Signature caller id -> Query.Demand (Declaration id) (signature caller id)
+  | Infer ids -> group ids { locals = [], targets = Set.empty }
+  | Typed id -> Query.Demand (Component id) (typed id)
+  | Check path -> Query.Demand (File path) checkFile
+
+internal empty : Int -> Database
+let empty capacity = Query.create capacity evaluate (fun a b -> a = b)

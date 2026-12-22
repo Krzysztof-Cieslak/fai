@@ -60,7 +60,7 @@ let fromSource key path source =
       Query.Demand (Tokens path) (fun raw -> Query.Demand (Parse path) (formatted bytes raw))
     | Items _ | PublicCount _ -> Query.Done Absent
 
-evaluate : Key -> Query.Step String Key Bytes Value
+internal evaluate : Key -> Query.Step String Key Bytes Value
 let evaluate key =
   match key with
   | Tokens path | Layout path | Lines path | Parse path | Format path ->

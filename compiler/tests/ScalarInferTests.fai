@@ -1,0 +1,128 @@
+module ScalarInferTests
+
+let put path source db =
+  Query.set (ScalarQueries.Source path) (ScalarQueries.Content (Bytes.fromString source)) db
+
+let files paths =
+  Query.set ScalarQueries.Members (ScalarQueries.Paths paths) (ScalarQueries.empty 0)
+
+let one text = put "file" text (files ["file"])
+
+let run path db = Query.get (ScalarQueries.Check path) db
+
+let report value =
+  match value with
+  | Ok (ScalarQueries.Reported result) -> Some result
+  | _ -> None
+
+let successful value =
+  match report value with
+  | Some r -> List.isEmpty r.errors
+  | None -> false
+
+let errors value =
+  match report value with
+  | Some r -> List.map (fun issue -> issue.code) r.errors
+  | None -> ["missing report"]
+
+let inferred text binding expected =
+  let (_, answer) = run "file" (one ("module M\n" ++ text))
+  match report answer.result with
+  | Some r ->
+    let actual = Option.map Scalar.signatureText (Dict.get (Scalar.name "M" binding) r.signatures)
+    Expect.isTrue ("expected " ++ expected ++ ", got " ++ Option.withDefault (SyntaxReport.issues r.errors) actual) (List.isEmpty r.errors && actual = Some expected)
+  | None -> Expect.fail "query failed"
+
+let invalid text code =
+  let (_, answer) = run "file" (one ("module M\n" ++ text))
+  Expect.isTrue ("expected " ++ code) (List.member code (errors answer.result))
+
+let helper expr = "module Helper\npublic helper : Int -> Int\nlet helper x = " ++ expr
+
+let probe = "module Probe\npublic probe : Int -> Int\nlet probe x = Helper.helper x"
+
+let initial = put "a" (helper "x + 1") (put "b" probe (files ["a", "b"]))
+
+let infer key =
+  match key with
+  | ScalarQueries.Infer _ -> true
+  | _ -> false
+
+let cut _ =
+  let (warm, first) = run "b" initial
+  let (again, second) = run "b" warm
+  let (next, edit) = run "b" (put "a" (helper "x + 2") again)
+  let (_, broken) =
+    run "b" (put "a" "module Helper\npublic helper : Bool -> Int\nlet helper x = 0" next)
+  let changes = JsonText.array (List.map JsonText.string (errors broken.result))
+  Expect.isTrue ("only a changed signature reaches probe: " ++ changes) (successful first.result && List.filter infer first.trace.runs = [
+    ScalarQueries.Infer [Scalar.name "Probe" "probe"]
+  ] && second.trace.runs = [] && second.trace.edges = 0 && edit.result = first.result && not (List.any infer edit.trace.runs) && errors broken.result = [
+    "FAI3001"
+  ] && List.any infer broken.trace.runs)
+
+let visibility _ =
+  let (warm, ok) = run "b" initial
+  let (privateDb, denied) = run "b" (put "a" "module Helper\nlet helper x = x + 1" warm)
+  let (internalDb, accepted) =
+    run "b" (put "a" "module Helper\ninternal helper : Int -> Int\nlet helper x = x + 1" privateDb)
+  let (_, removed) = run "b" (Query.remove (ScalarQueries.Source "a") internalDb)
+  Expect.isTrue "module visibility" (successful ok.result && errors denied.result = [
+    "FAI2003"
+  ] && accepted.result = ok.result && errors removed.result = ["FAI2001"])
+
+let movement _ =
+  let source = "module M\nlet f x = x + true"
+  let moved = "// π\n" ++ source
+  let (warm, first) = run "file" (one source)
+  let (next, second) = run "file" (put "file" moved warm)
+  let (_, clean) = run "file" (one moved)
+  let (_, fixed) = run "file" (put "file" "module M\nlet f x = x + 1" next)
+  match (report first.result, report second.result) with
+  | (Some a, Some b) ->
+    match (a.errors, b.errors) with
+    | ([one], [two]) ->
+      Expect.isTrue "rebind the location" (one.code = "FAI3001" && one.span = Syntax.span 23 27 && two.span = Syntax.span 29 33 && two.message = "type mismatch: Bool and Int" && second.result = clean.result && not (List.any infer second.trace.runs) && successful fixed.result)
+    | _ -> Expect.fail "unexpected diagnostic count"
+  | _ -> Expect.fail "query failed"
+
+let regroup _ =
+  let a = "module M\nlet f x = x + 1\nlet g x = f x"
+  let b = "module M\nlet f x = if x = 0 then 1 else g (x - 1)\nlet g x = f x"
+  let (warm, first) = run "file" (one a)
+  let (next, joined) = run "file" (put "file" b warm)
+  let (_, clean) = run "file" (one b)
+  let (_, reverted) = run "file" (put "file" a next)
+  Expect.isTrue "cycle creation and removal" (successful first.result && successful joined.result && joined.result = clean.result && reverted.result = first.result && List.length (List.filter infer joined.trace.runs) = 1)
+
+let duplicate _ =
+  let (_, answer) = run "b" (put "a" "module Probe\nlet other = true" initial)
+  Expect.isTrue "distinct paths" (errors answer.result = ["FAI2007"])
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "scalar inference" [
+  Test.test "solve mutual recursion" (fun _ ->
+    inferred "let even n = if n = 0 then true else odd (n - 1)\nlet odd n = if n = 0 then false else even (n - 1)" "even" "Int -> Bool"),
+  Test.test "infer booleans under short-circuit operators" (fun _ ->
+    inferred "let f x y = x || not y" "f" "Bool -> Bool -> Bool"),
+  Test.test "local shadowing" (fun _ ->
+    inferred "let f x =\n  let x = x + 1\n  let x = x > 0\n  x" "f" "Int -> Bool"),
+  Test.test "propagate console use" (fun _ ->
+    inferred "let write rt x = rt.console.writeLine (Int.toString x)\nlet f rt = write rt 1" "f" "Runtime -> Unit / { Console }"),
+  Test.test "type errors follow moved source" movement,
+  Test.test "isolate users of a signed binding" cut,
+  Test.test "track changes to visibility and module removal" visibility,
+  Test.test "regroup when calls change" regroup,
+  Test.test "diagnose duplicate modules" duplicate,
+  Test.test "require a Boolean condition" (fun _ -> invalid "let n = if 0 then 1 else 2" "FAI3001"),
+  Test.test "reject inconsistent branches" (fun _ ->
+    invalid "let n = if true then 1 else false" "FAI3001"),
+  Test.test "reject a false signature" (fun _ -> invalid "public n : Int\nlet n = false" "FAI3004"),
+  Test.test "reject a missing effect" (fun _ ->
+    invalid "public f : Runtime -> Unit\nlet f r = r.console.writeLine \"test\"" "FAI5001"),
+  Test.test "reject an unused effect" (fun _ ->
+    invalid "public f : Runtime -> Unit / { Console }\nlet f r = ()" "FAI5001"),
+  Test.test "reject user intrinsic calls" (fun _ -> invalid "let f x = Prim.hash x" "FAI2014"),
+  Test.test "reject unknown names" (fun _ -> invalid "let f x = missing x" "FAI2001"),
+  Test.test "decline unresolved generic variables" (fun _ -> invalid "let f x = x" "FAI7001")
+]
