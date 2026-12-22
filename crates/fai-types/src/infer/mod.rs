@@ -533,7 +533,9 @@ pub fn infer_local_types(
             .collect();
         let body_ty = walker.infer_expr(body);
         walker.close_residual_effect(&param_tys);
-        let fn_ty = SolveTy::arrows_solver(param_tys, body_ty);
+        // A pure result arrow would close a callback effect shared with
+        // the declared signature when we unify the two below.
+        let fn_ty = SolveTy::arrows_solver_eff(param_tys, body_ty, walker.body_effect_solve());
         let _ = walker.cx.unify(&fn_ty, &member_ty);
         walker.collect_local_types()
     };
@@ -641,7 +643,7 @@ pub fn infer_body_types(
         .collect();
     let body_ty = walker.infer_expr(body);
     walker.close_residual_effect(&param_tys);
-    let fn_ty = SolveTy::arrows_solver(param_tys, body_ty);
+    let fn_ty = SolveTy::arrows_solver_eff(param_tys, body_ty, walker.body_effect_solve());
     let _ = walker.cx.unify(&fn_ty, &member_ty);
     let exprs = walker.collect_expr_types();
     let pats = walker.collect_pat_types();
