@@ -1,0 +1,56 @@
+module Tool
+
+// Compiler subprocesses take filenames, never piped input. Bound the
+// diagnostic stream, including both pipes, and reap the child on all paths.
+let options = {
+  bufferBytes = 65536,
+  chunkBytes = 16384,
+  drainTimeoutMs = Some 5000,
+  graceMs = 500,
+  pollMs = 25,
+  timeoutMs = Some 120000
+}
+
+let command exe arguments = {
+  arguments = arguments,
+  directory = "",
+  edits = [],
+  executable = exe,
+  inherit = true,
+  stderrMode = 0,
+  stdinMode = 2,
+  stdoutMode = 0
+}
+
+drain : ProcessHost.Process -> ProcessHost.Session -> Int -> List Bytes -> List Bytes -> Result (String * String) String / { ProcessHost.Process }
+let drain host session total out errors =
+  match host.next session with
+  | Err failure -> Err failure.message
+  | Ok None ->
+    let stdout = Bytes.toString (Bytes.concatMany (List.reverse out))
+    let stderr = Bytes.toString (Bytes.concatMany (List.reverse errors))
+    match (stdout, stderr) with
+    | (Some output, Some diagnostics) -> Ok (output, diagnostics)
+    | _ -> Err "tool output is not UTF-8"
+  | Ok (Some chunk) ->
+    let size = total + Bytes.length chunk.bytes
+    if size > 1048576 then
+      Err "tool output exceeds 1 MiB"
+    else if chunk.stderr then
+      drain host session size out (chunk.bytes :: errors)
+    else
+      drain host session size (chunk.bytes :: out) errors
+
+internal run : ProcessHost.Process -> String -> List String -> Result String String / { ProcessHost.Process }
+let run host exe arguments =
+  match host.start [command exe arguments] options with
+  | Err failure -> Err failure.message
+  | Ok session ->
+    let result = drain host session 0 [] []
+    let report = host.close session
+    match (result, report.failure, report.cleanup, report.exits) with
+    | (Err message, _, _, _) -> Err message
+    | (_, Some failure, _, _) -> Err failure.message
+    | (_, _, failure :: _, _) -> Err failure.message
+    | (Ok (stdout, _), None, [], [Some (ProcessHost.Exited 0)]) -> Ok stdout
+    | (Ok (stdout, stderr), _, _, _) -> Err (exe ++ " failed: " ++ stderr ++ stdout)

@@ -1,0 +1,115 @@
+module ObjectStore
+
+// The build harness supplies a digest covering the compiler executable,
+// verified runtime SDK and adapter executable. The encoded low-level batch
+// contains its target, settings, symbols, signatures and all native data.
+internal type Tools = { adapter : String, cache : String, identity : String }
+
+internal type Artifact = { hit : Bool, key : String, object : String, reply : String }
+
+internal key : String -> String -> String
+let key identity request =
+  SourceDriver.digest (Bytes.fromString (JsonText.array [
+    "\"fai-object-v1\"",
+    JsonText.string identity,
+    request
+  ]))
+
+let digest key bytes = Crypto.sha256 (Bytes.concat (Bytes.fromString key) bytes)
+
+let elf bytes =
+  Bytes.length bytes >= 64 && Bytes.slice 0 6 bytes = Bytes.fromList [127, 69, 76, 70, 2, 1]
+
+// One file holds both the integrity check and the object. A failed
+// write, changed key or stale/corrupt entry yields a cold miss.
+internal pack : String -> Bytes -> Bytes
+let pack key bytes = Bytes.concat (digest key bytes) bytes
+
+internal unpack : String -> Bytes -> Option Bytes
+let unpack key entry =
+  let bytes = Bytes.slice 32 (Bytes.length entry) entry
+  if elf bytes && Bytes.slice 0 32 entry = digest key bytes then Some bytes else None
+
+write : FileSystem -> Io.Temporary -> Path -> Bytes -> Result Unit FileSystem.Error / { FileSystem }
+let write fs resource file bytes =
+  match fs.temporaryWriter resource with
+  | Err e -> Err e
+  | Ok writer ->
+    match fs.writeChunk writer bytes with
+    | Err e -> Err e
+    | Ok _ ->
+      match fs.closeWriter writer with
+      | Err e -> Err e
+      | Ok _ -> Result.map (fun _ -> ()) (fs.persistTemporary resource file true)
+
+publish : FileSystem -> Path -> Path -> Bytes -> Result Unit String / { FileSystem }
+let publish fs directory file bytes =
+  match fs.createTemporary directory false with
+  | Err e -> Err (FileSystem.errorToString e)
+  | Ok resource ->
+    let result = write fs resource file bytes
+    let cleanup = fs.closeTemporary resource
+    match (result, cleanup) with
+    | (Ok _, Ok _) -> Ok ()
+    | (Err a, Err b) -> Err (FileSystem.errorToString a ++ "; " ++ FileSystem.errorToString b)
+    | (Err e, _) | (_, Err e) -> Err (FileSystem.errorToString e)
+
+load : FileSystem -> String -> Path -> Option Bytes / { FileSystem }
+let load fs id cached =
+  match fs.readBytes cached 67108896 with
+  | Err _ -> None
+  | Ok bytes -> unpack id bytes
+
+build : FileSystem -> ProcessHost.Process -> Tools -> String -> Path -> Path -> String -> String -> Path -> String -> Result Artifact String / { FileSystem, ProcessHost.Process }
+let build fs process tools id cache cached input output file request =
+  match Path.fromString input with
+  | Err e -> Err (Path.errorToString e)
+  | Ok source ->
+    match fs.writeFile source request with
+    | Err e -> Err (FileSystem.errorToString e)
+    | Ok _ ->
+      match Tool.run process tools.adapter [input, output] with
+      | Err e -> Err e
+      | Ok reply ->
+        match fs.readBytes file 67108864 with
+        | Err e -> Err (FileSystem.errorToString e)
+        | Ok bytes ->
+          if not (elf bytes) then
+            Err "adapter produced an invalid object"
+          else
+            match publish fs cache cached (pack id bytes) with
+            | Err e -> Err e
+            | Ok _ -> Ok { hit = false, key = id, object = output, reply = reply }
+
+/// The caller supplies a fresh, per-request output directory. The cache
+/// may be shared by separate compiler processes on the same host.
+internal compile : FileSystem -> ProcessHost.Process -> Tools -> String -> Machine.Batch -> Result Artifact String / { FileSystem, ProcessHost.Process }
+let compile fs process tools directory batch =
+  let request = MachineJson.encode batch
+  let id = key tools.identity request
+  let input = directory ++ "/batch.json"
+  let output = directory ++ "/result.o"
+  let entry = tools.cache ++ "/" ++ id
+  match (Path.fromString directory, Path.fromString output, Path.fromString tools.cache, Path.fromString entry) with
+  | (Ok work, Ok file, Ok cache, Ok cached) ->
+    match fs.createDirectories cache with
+    | Err e -> Err (FileSystem.errorToString e)
+    | Ok _ ->
+      match fs.createDirectory work with
+      | Err e -> Err (FileSystem.errorToString e)
+      | Ok _ ->
+        match load fs id cached with
+        | None -> build fs process tools id cache cached input output file request
+        | Some bytes ->
+          match fs.writeBytes file bytes with
+          | Err e -> Err (FileSystem.errorToString e)
+          | Ok _ -> Ok { hit = true, key = id, object = output, reply = "" }
+  | _ -> Err "invalid artifact path"
+
+internal fields : Artifact -> List (String * String)
+let fields artifact = [
+  ("key", JsonText.string artifact.key),
+  ("object", JsonText.string artifact.object),
+  ("hit", JsonText.boolean artifact.hit),
+  ("adapter", JsonText.string artifact.reply)
+]
