@@ -74,7 +74,15 @@ let relate lower upper bounds solver =
     else
       match cell with
       | Unify.Rigid _ ->
-        if Set.isEmpty missing && lower.tail = None then Ok (bounds, a) else Err Unify.Mismatch
+        if not (Set.isEmpty missing) then
+          Err Unify.Mismatch
+        else
+          match lower.tail with
+          | None -> Ok (bounds, a)
+          | Some variable ->
+            match Unify.unify variable id a with
+            | Ok next -> Ok (bounds, next)
+            | Err issue -> Err issue
       | _ ->
         let (value, b) = Unify.effectNode missing lower.tail a
         Ok (Dict.insert id (value :: Dict.getOr [] id bounds) bounds, b)

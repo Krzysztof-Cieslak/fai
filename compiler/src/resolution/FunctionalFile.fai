@@ -20,7 +20,7 @@ type Declarations = {
 
 let typeName tree names id =
   match (Ast.item tree id).kind with
-  | Ast.TypeDecl _ _ name _ _ -> Set.insert name names
+  | Ast.TypeDecl _ _ name _ _ | Ast.Interface _ name _ _ -> Set.insert name names
   | _ -> names
 
 addError : Syntax.Span -> String -> String -> { errors : List Syntax.Issue | 'r } -> { errors : List Syntax.Issue | 'r }
@@ -66,7 +66,7 @@ let declare ctx acc id =
       annotations = Dict.insert name annotation acc.annotations,
       bindings = Dict.insert name entry acc.bindings
     }
-  | Ast.TypeDecl _ _ _ _ shape ->
+  | Ast.TypeDecl _ _ _ _ _ | Ast.Interface _ _ _ _ ->
     match Algebra.read ctx id with
     | Err issue -> { acc with errors = issue :: acc.errors }
     | Ok definition ->
@@ -75,15 +75,15 @@ let declare ctx acc id =
         addError span "FAI2004" ("duplicate type `" ++ key ++ "`") acc
       else
         let area =
-          match shape with
-          | Ast.Alias ty -> (Ast.ty ctx.tree ty).span
+          match node.kind with
+          | Ast.TypeDecl _ _ _ _ (Ast.Alias ty) -> (Ast.ty ctx.tree ty).span
           | _ -> span
         let updated = { acc with
           definitions = Dict.insert key definition acc.definitions,
           typeSpans = Dict.insert definition.id area acc.typeSpans
         }
         match definition.form with
-        | Algebra.Alias _ -> updated
+        | Algebra.Alias _ | Algebra.Methods _ -> updated
         | Algebra.Union cases -> List.foldl (variantName ctx.scope span) updated cases
   | _ -> addError span "FAI7001" "unsupported top-level declaration" acc
 

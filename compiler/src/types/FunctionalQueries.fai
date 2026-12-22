@@ -30,7 +30,7 @@ internal type Value =
   | Collected Functional.Module
   | Declarations Algebra.Definitions
   | Defined Algebra.Catalog
-  | PublicTypes (Dict String String)
+  | PublicTypes Algebra.Surface
   | Problem Functional.Problem
   | Declared Functional.Header
   | Definition Functional.Body
@@ -92,7 +92,10 @@ let publicTypes result =
   match result with
   | Defined table ->
     let hidden = Dict.filter (fun _ declaration -> declaration.hidden) table.definitions
-    Query.Done (PublicTypes (Dict.map (fun _ d -> d.id.scope) hidden))
+    Query.Done (PublicTypes {
+      hidden = Dict.map (fun _ d -> d.id.scope) hidden,
+      interfaces = table.interfaces
+    })
   | _ -> Query.Done result
 
 let gather input =
