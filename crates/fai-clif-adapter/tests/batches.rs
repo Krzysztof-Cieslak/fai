@@ -1,0 +1,191 @@
+//! Exercise the private process boundary, including partial-output prevention.
+
+#![cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use object::{Object, ObjectSection, ObjectSymbol};
+use serde_json::{Value, json};
+
+fn sample() -> Value {
+    json!({
+        "version": 1, "target": "x86_64-unknown-linux-gnu",
+        "settings": {"optLevel": "speed", "pic": true},
+        "imports": [], "dataImports": [], "data": [],
+        "functions": [{
+            "signature": {"name":"answer", "params":["i64"], "returns":["i64"]},
+            "export": true, "slots": [],
+            "blocks": [{"params":["i64"],"ops":[{"const":["i64",1]},{"bin":["add",0,1]}],
+                        "exit":{"return":[2]}}]
+        }]
+    })
+}
+
+#[track_caller]
+fn run(directory: &Path, batch: &[u8], success: bool) -> Value {
+    let input = directory.join("in.json");
+    fs::write(&input, batch).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_fai-clif-adapter"))
+        .arg(input)
+        .arg(directory.join("out.o"))
+        .output()
+        .unwrap();
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!("no structured response: {e}, {}", String::from_utf8_lossy(&output.stderr))
+    });
+    assert_eq!(reply["version"], 1);
+    assert_eq!(reply["ok"], success, "{reply}");
+    assert_eq!(output.status.code(), Some(if success { 0 } else { 1 }), "{reply}");
+    reply
+}
+
+#[track_caller]
+fn reject(batch: Value, message: &str) -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    let result = run(dir.path(), &serde_json::to_vec(&batch).unwrap(), false);
+    assert!(!dir.path().join("out.o").exists());
+    let fault = &result["error"];
+    assert!(fault["message"].as_str().unwrap().contains(message), "{fault}");
+    fault.clone()
+}
+
+#[track_caller]
+fn compile(batch: Value) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let result = run(dir.path(), &serde_json::to_vec(&batch).unwrap(), true);
+    let bytes = fs::read(dir.path().join("out.o")).unwrap();
+    assert_eq!(result["objectBytes"], bytes.len());
+    assert_eq!(result["symbols"][0], "answer");
+    bytes
+}
+
+#[test]
+fn emits_deterministic_elf() {
+    let bytes = compile(sample());
+    assert_eq!(bytes, compile(sample()));
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    assert_eq!(file.format(), object::BinaryFormat::Elf);
+    assert_eq!(file.architecture(), object::Architecture::X86_64);
+    assert!(file.symbol_by_name("answer").unwrap().is_definition());
+}
+
+#[test]
+fn supports_block_arguments_stack_and_indirect_calls() {
+    let mut batch = sample();
+    batch["functions"][0]["slots"] = json!([8]);
+    batch["functions"][0]["blocks"] = json!([
+        {"params":["i64"], "ops":[{"stack":0}, {"store":[0,1,0]}, {"load":["i64",1,0]},
+            {"const":["i64",0]},{"bin":["gt",2,3]}], "exit":{"branch":[4,[1,[2]],[2,[3]]]}},
+        {"params":["i64"], "ops":[{"const":["i64",1]}, {"bin":["sub",0,1]},
+            {"address":"answer"}, {"indirect":[3,["i64"],["i64"],[2]]}], "exit":{"jump":[2,[4]]}},
+        {"params":["i64"], "ops":[], "exit":{"return":[0]}}
+    ]);
+    compile(batch);
+}
+
+#[test]
+fn data_relocates_functions_and_imports() {
+    let mut batch = sample();
+    batch["dataImports"] = json!(["external"]);
+    batch["data"] = json!([{"name":"pair","export":true,"writable":true,"align":8,
+        "bytes":vec![0u8;16],"relocations":[[0,"answer"],[8,"external"]]}]);
+    let bytes = compile(batch);
+    let file = object::File::parse(bytes.as_slice()).unwrap();
+    assert_eq!(file.sections().map(|s| s.relocations().count()).sum::<usize>(), 2);
+}
+
+#[test]
+fn checks_incompatible_version() {
+    let mut batch = sample();
+    batch["version"] = json!(0);
+    reject(batch, "version");
+}
+
+#[test]
+fn checks_target_before_emission() {
+    let mut batch = sample();
+    batch["target"] = json!("other");
+    reject(batch, "target");
+}
+
+#[test]
+fn rejects_undeclared_values_with_location() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"][1] = json!({"bin":["add",0,2]});
+    let fault = reject(batch, "undefined value");
+    assert_eq!(fault["function"], "answer");
+    assert_eq!(fault["block"], 0);
+    assert_eq!(fault["operation"], 1);
+}
+
+#[test]
+fn rejects_missing_blocks() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["exit"] = json!({"jump":[1,[]]});
+    assert_eq!(reject(batch, "undefined block")["operation"], 2);
+}
+
+#[test]
+fn rejects_wrong_edge_arity() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"] = json!([
+        {"params":["i64"],"ops":[],"exit":{"jump":[1,[]]}},
+        {"params":["i64"],"ops":[],"exit":{"return":[0]}}
+    ]);
+    reject(batch, "expected 1 arguments");
+}
+
+#[test]
+fn rejects_wrong_call_signature() {
+    let mut batch = sample();
+    batch["imports"] = json!([{"name":"other","params":["f64"],"returns":["i64"]}]);
+    batch["functions"][0]["blocks"][0]["ops"][1] = json!({"call":["other",[0]]});
+    reject(batch, "expected F64");
+}
+
+#[test]
+fn rejects_duplicate_symbols_across_kinds() {
+    let mut batch = sample();
+    batch["dataImports"] = json!(["answer"]);
+    reject(batch, "duplicate");
+}
+
+#[test]
+fn rejects_unknown_symbols() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"][1] = json!({"address":"unknown"});
+    reject(batch, "undefined symbol");
+}
+
+#[test]
+fn rejects_invalid_relocation_offset() {
+    let mut batch = sample();
+    batch["data"] = json!([{"name":"x","export":true,"writable":false,"align":8,
+        "bytes":[0],"relocations":[[0,"answer"]]}]);
+    reject(batch, "relocation");
+}
+
+#[test]
+fn rejects_missing_stack_slot() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"][0] = json!({"stack":0});
+    reject(batch, "stack slot");
+}
+
+#[test]
+fn rejects_malformed_input_without_an_object() {
+    let dir = tempfile::tempdir().unwrap();
+    run(dir.path(), b"{", false);
+    assert!(!dir.path().join("out.o").exists());
+}
+
+#[test]
+fn preserves_existing_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("out.o");
+    fs::write(&output, b"keep").unwrap();
+    run(dir.path(), &serde_json::to_vec(&sample()).unwrap(), false);
+    assert_eq!(fs::read(output).unwrap(), b"keep");
+}

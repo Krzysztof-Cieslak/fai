@@ -1,0 +1,145 @@
+//! Private batch format. Block-local values are numbered in definition order,
+//! starting at zero with the block's parameters. Branches pass all live values.
+
+use serde::{Deserialize, Serialize};
+
+pub(crate) const VERSION: u32 = 1;
+pub(crate) const TARGET: &str = "x86_64-unknown-linux-gnu";
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Ty {
+    I8,
+    I32,
+    I64,
+    F64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Signature {
+    pub name: String,
+    pub params: Vec<Ty>,
+    pub returns: Vec<Ty>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Batch {
+    pub version: u32,
+    pub target: String,
+    pub settings: Settings,
+    pub imports: Vec<Signature>,
+    pub data_imports: Vec<String>,
+    pub data: Vec<Data>,
+    pub functions: Vec<Function>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct Settings {
+    pub opt_level: String,
+    pub pic: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Data {
+    pub name: String,
+    pub export: bool,
+    pub writable: bool,
+    pub align: u64,
+    pub bytes: Vec<u8>,
+    pub relocations: Vec<(u32, String)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Function {
+    pub signature: Signature,
+    pub export: bool,
+    pub slots: Vec<u32>,
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Block {
+    pub params: Vec<Ty>,
+    pub ops: Vec<Op>,
+    pub exit: Exit,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Binary {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Ushr,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Op {
+    Const(Ty, i64),
+    Bin(Binary, usize, usize),
+    Load(Ty, usize, i32),
+    Store(usize, usize, i32),
+    Stack(usize),
+    Address(String),
+    Call(String, Vec<usize>),
+    Indirect(usize, Vec<Ty>, Vec<Ty>, Vec<usize>),
+    Bitcast(Ty, usize),
+}
+
+pub(crate) type Edge = (usize, Vec<usize>);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Exit {
+    Jump(Edge),
+    Branch(usize, Edge, Edge),
+    Return(Vec<usize>),
+    Trap,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Fault {
+    pub message: String,
+    pub function: Option<String>,
+    pub block: Option<usize>,
+    pub operation: Option<usize>,
+}
+
+impl Fault {
+    pub(crate) fn new(message: impl ToString) -> Self {
+        Self { message: message.to_string(), function: None, block: None, operation: None }
+    }
+
+    pub(crate) fn at(mut self, name: &str) -> Self {
+        self.function = Some(name.into());
+        self
+    }
+
+    pub(crate) fn in_block(mut self, block: usize, operation: usize) -> Self {
+        self.block = Some(block);
+        self.operation = Some(operation);
+        self
+    }
+}
+
+pub(crate) type Result<T> = std::result::Result<T, Fault>;
