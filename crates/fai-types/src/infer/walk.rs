@@ -315,33 +315,29 @@ impl<E: Env> Walker<'_, E> {
         self.record_types = true;
     }
 
-    /// The recorded per-expression types, defaulted and reified against a shared
-    /// renumbering (so a variable shared between expressions renders the same).
-    /// Call after inferring the body; requires [`Self::enable_type_recording`].
-    pub fn collect_expr_types(&mut self) -> Vec<(ExprId, crate::ty::Ty)> {
-        let mut entries: Vec<(ExprId, SolveTy)> =
-            self.expr_types.iter().map(|(id, ty)| (*id, ty.clone())).collect();
-        entries.sort_by_key(|(id, _)| id.index());
-        for (_, solve) in &entries {
+    /// Reify expressions and patterns with one variable numbering. Parameter
+    /// order can differ from first use in the body. In particular an open
+    /// record projection must retain its parameter's row identity so it uses
+    /// the right offset evidence.
+    #[allow(clippy::type_complexity)]
+    pub fn collect_body_types(
+        &mut self,
+    ) -> (Vec<(ExprId, crate::ty::Ty)>, Vec<(PatId, crate::ty::Ty)>) {
+        let mut exprs: Vec<_> = self.expr_types.keys().copied().collect();
+        let mut pats: Vec<_> = self.pat_types.keys().copied().collect();
+        exprs.sort_unstable_by_key(|id| id.index());
+        pats.sort_unstable_by_key(|id| id.index());
+        let solves: Vec<_> = exprs
+            .iter()
+            .map(|id| &self.expr_types[id])
+            .chain(pats.iter().map(|id| &self.pat_types[id]))
+            .cloned()
+            .collect();
+        for solve in &solves {
             self.cx.default_numerics_deep(solve);
         }
-        let solves: Vec<SolveTy> = entries.iter().map(|(_, s)| s.clone()).collect();
-        let reified = self.cx.reify_many(&solves);
-        entries.iter().map(|(id, _)| *id).zip(reified).collect()
-    }
-
-    /// The recorded per-pattern types, defaulted and reified. Requires
-    /// [`Self::enable_type_recording`]; call after inferring the body.
-    pub fn collect_pat_types(&mut self) -> Vec<(PatId, crate::ty::Ty)> {
-        let mut entries: Vec<(PatId, SolveTy)> =
-            self.pat_types.iter().map(|(id, ty)| (*id, ty.clone())).collect();
-        entries.sort_by_key(|(id, _)| id.index());
-        for (_, solve) in &entries {
-            self.cx.default_numerics_deep(solve);
-        }
-        let solves: Vec<SolveTy> = entries.iter().map(|(_, s)| s.clone()).collect();
-        let reified = self.cx.reify_many(&solves);
-        entries.iter().map(|(id, _)| *id).zip(reified).collect()
+        let mut types = self.cx.reify_many(&solves).into_iter();
+        (exprs.into_iter().zip(&mut types).collect(), pats.into_iter().zip(types).collect())
     }
 
     /// Infers the type of an expression, recording it when enabled.

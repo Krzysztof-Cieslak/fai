@@ -47,6 +47,36 @@ pub(crate) fn run(src: &str) -> (i32, String) {
 }
 
 #[test]
+fn row_evidence_follows_parameter_identity_under_reversed_use() {
+    let source = indoc! {r#"
+        module M
+        let combine p q = q.x * 10 + p.x
+        public main : Runtime -> Unit / { Console }
+        let main rt =
+          rt.console.writeLine (Int.toString (combine { a = 100, x = 2 } { x = 4, z = 11 }))
+    "#};
+    assert_eq!(run(source), (0, "42\n".into()));
+}
+
+#[test]
+fn row_evidence_keeps_the_same_arity_for_partial_application_and_entry() {
+    let source = indoc! {r#"
+        module M
+        let step e state item =
+          if item.op then
+            { n = state.n + e.a + e.b, items = { item with op = false } :: state.items }
+          else
+            { state with items = item :: state.items }
+        public main : Runtime -> Unit / { Console }
+        let main rt =
+          let f = step { a = 20, b = 22, c = true }
+          let result = List.foldl f { n = 0, items = [] } [{ id = 1, op = true }]
+          rt.console.writeLine (Int.toString result.n)
+    "#};
+    assert_eq!(run(source), (0, "42\n".into()));
+}
+
+#[test]
 fn parameter_pattern_returns_swapped_owned_fields() {
     let src = indoc! {r#"
         module M

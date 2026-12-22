@@ -645,9 +645,7 @@ pub fn infer_body_types(
     walker.close_residual_effect(&param_tys);
     let fn_ty = SolveTy::arrows_solver_eff(param_tys, body_ty, walker.body_effect_solve());
     let _ = walker.cx.unify(&fn_ty, &member_ty);
-    let exprs = walker.collect_expr_types();
-    let pats = walker.collect_pat_types();
-    (exprs, pats)
+    walker.collect_body_types()
 }
 
 /// Infers the per-expression and per-pattern types of a contract body, with the
@@ -676,8 +674,7 @@ pub fn infer_contract_body_types(
         let _ = walker.bind_param(p);
     }
     let _ = walker.infer_expr(body);
-    let exprs = walker.collect_expr_types();
-    let pats = walker.collect_pat_types();
+    let (exprs, pats) = walker.collect_body_types();
     let exprs = exprs.into_iter().map(|(e, t)| (e, monomorphize(&t))).collect();
     let pats = pats.into_iter().map(|(p, t)| (p, monomorphize(&t))).collect();
     (exprs, pats)
