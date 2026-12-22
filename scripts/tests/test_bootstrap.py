@@ -310,3 +310,13 @@ class FunctionalEvidenceTests(unittest.TestCase):
             bootstrap_functional.compare_types(self.reference, self.candidate, {
                 "M": "type Box = | A", "N": "type Box = | B",
             })
+
+    def test_wrong_closure_offset(self):
+        incompatible = {
+            "wordBytes": 8, "unit": 1, "compact": {"fields": 8},
+            "header": {"rc": 0, "descriptor": 8, "size": 16, "immortal": 1 << 38},
+            "string": {"length": 24, "bytes": 32},
+            "closure": {"arity": 32, "captures": 40, "code": 24, "env": 56},
+        }
+        with self.assertRaisesRegex(ValueError, "closure layout"):
+            bootstrap_functional.validate_layout(incompatible)

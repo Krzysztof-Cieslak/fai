@@ -15,6 +15,16 @@ import compiler
 from bootstrap_native import check, run_json
 
 
+def validate_layout(layout):
+    header = layout["header"]
+    check(layout["wordBytes"] == 8 and layout["unit"] == 1 and layout["compact"]["fields"] == 8
+          and (header["rc"], header["descriptor"], header["size"]) == (0, 8, 16)
+          and header["immortal"] == 1 << 38
+          and layout["string"]["length"] == 24 and layout["string"]["bytes"] == 32
+          and layout["closure"] == {"arity": 32, "captures": 40, "code": 24, "env": 48},
+          "incompatible runtime object or closure layout")
+
+
 def variables(text):
     """Rename in first-occurrence order across the whole binder vector."""
     names = {}
@@ -226,6 +236,7 @@ def diagnostics(root, binary, candidate):
 
 
 def run(root, out, candidate, adapter, sdk, metadata, linker, binary, oracle):
+    validate_layout(json.loads((sdk / "runtime-abi.json").read_bytes()))
     identity, digest = bootstrap_native.tool_identity(candidate, adapter, sdk)
 
     def tools(action, mode, directory):
