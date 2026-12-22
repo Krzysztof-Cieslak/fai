@@ -7,6 +7,10 @@ members = ["cli", "compression", "config", "config/examples", "csv", "csv/exampl
 # Portable declarations use this checkout explicitly during workspace development.
 
 [[overrides]]
+replace = { git = "https://github.com/Krzysztof-Cieslak/fai.git", subdir = "packages/compression" }
+with = { path = "compression" }
+
+[[overrides]]
 replace = { git = "https://github.com/Krzysztof-Cieslak/fai.git", subdir = "packages/diff" }
 with = { path = "diff" }
 

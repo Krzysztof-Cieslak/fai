@@ -80,6 +80,16 @@ let choose handlers ctx =
 public continue : HttpHandler 'e
 let continue ctx = Continue ctx
 
+/// Negotiate gzip on a completed response. Wrap the terminal handler or router;
+/// intermediate outcomes and scoped producers pass through unchanged.
+public gzip : HttpHandler 'e -> HttpHandler 'e
+let gzip handler ctx =
+  match handler ctx with
+  | Halt done -> Halt { done with
+    response = ResponseCompression.gzip ctx.request.headers done.response
+  }
+  | other -> other
+
 /// Require the request to use `method`, otherwise skip. Used to gate a handler on
 /// an HTTP verb.
 public requireMethod : Http.Method -> HttpHandler 'e

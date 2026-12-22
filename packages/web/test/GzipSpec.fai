@@ -1,0 +1,243 @@
+module GzipSpec
+
+import compression.Gzip
+import json.Json
+import sse.Sse
+
+request : Http.Method -> String -> List String -> Result (Web.HttpContext 'e) String
+let request method target accepts =
+  let fields = Headers.fromList (List.map (fun value -> ("Accept-Encoding", value)) accepts)
+  Result.map (fun ctx -> { ctx with
+    request = { ctx.request with headers = fields }
+  }) (Web.mockContext method target)
+
+inspect : List String -> Web.HttpHandler { } -> (Http.Response { } -> Test.Check) -> Test.Check
+let inspect accepts handler check =
+  match request Http.GET "/" accepts with
+  | Err error -> Expect.fail error
+  | Ok ctx ->
+    match Web.gzip handler ctx with
+    | Web.Halt done -> check done.response
+    | _ -> Expect.fail "expected a completed response"
+
+let header name expected headers =
+  Expect.equal (Test.list Test.string).show expected (Headers.getAll name headers)
+
+let original bytes encoded =
+  Expect.isTrue "decodes to the original bytes" (Gzip.decompress encoded = Ok bytes)
+
+let negotiated accepts compressed _ =
+  inspect accepts (Web.text "hello") (fun response -> Expect.all [
+    Expect.equal Int.toString 200 response.status,
+    header "Vary" ["Accept-Encoding"] response.headers,
+    header "Content-Encoding" (if compressed then ["gzip"] else []) response.headers,
+    Expect.ok identity (fun bytes ->
+      if compressed then
+        original (Bytes.fromString "hello") bytes
+      else
+        Expect.isTrue "uncompressed body" (bytes = Bytes.fromString "hello")) (Http.bodyBytes response.body)
+  ])
+
+let rejected accepts _ =
+  inspect accepts (Web.byteStream (Stream.failed "must not pull")) (fun response -> Expect.all [
+    Expect.equal Int.toString 406 response.status,
+    header "Vary" ["Accept-Encoding"] response.headers,
+    header "Content-Encoding" [] response.headers,
+    Expect.isTrue "empty refusal" (Http.bodyBytes response.body = Ok Bytes.empty)
+  ])
+
+let metadata _ =
+  let handler = Web.chain [
+    Web.addHeader "Vary" "Origin",
+    Web.addHeader "Set-Cookie" "a=1",
+    Web.addHeader "Set-Cookie" "b=2",
+    Web.setHeader "ETag" "\"plain\"",
+    Web.setHeader "Content-Digest" "old",
+    Web.setHeader "Accept-Ranges" "bytes",
+    Web.respondJson 201 (Json.String "λ")
+  ]
+  inspect [
+    "gzip"
+  ] handler (fun response -> Expect.all [
+    Expect.equal Int.toString 201 response.status,
+    header "Vary" ["Origin", "Accept-Encoding"] response.headers,
+    header "Content-Type" ["application/json"] response.headers,
+    header "Set-Cookie" ["a=1", "b=2"] response.headers,
+    header "Content-Encoding" ["gzip"] response.headers,
+    header "ETag" [] response.headers,
+    header "Content-Digest" [] response.headers,
+    header "Accept-Ranges" [] response.headers,
+    Expect.ok identity (original (Bytes.fromString "\"λ\"")) (Http.bodyBytes response.body)
+  ])
+
+let existingVary value _ =
+  inspect [
+    "gzip"
+  ] (Web.chain [
+    Web.setHeader "vary" value,
+    Web.text "hello"
+  ]) (fun response -> header "Vary" [value] response.headers)
+
+let plainHandler handler _ =
+  inspect ["gzip"] handler (fun response -> header "Content-Encoding" [] response.headers)
+
+let originalLength _ =
+  let handler ctx =
+    let response = Http.textResponse 200 "hello"
+    Web.Halt { ctx with
+      response = { response with headers = Headers.set "Content-Length" "5" response.headers }
+    }
+  inspect ["gzip"] handler (fun response -> header "Content-Length" [] response.headers)
+
+let notModified _ =
+  inspect [
+    "gzip"
+  ] (Web.respond 304 "") (fun response -> Expect.all [
+    header "Content-Encoding" [] response.headers,
+    header "Vary" ["Accept-Encoding"] response.headers
+  ])
+
+let preEncoded _ =
+  inspect [
+    "gzip"
+  ] (Web.chain [
+    Web.setHeader "content-encoding" "br",
+    Web.bytes Bytes.empty
+  ]) (fun response -> Expect.all [
+    header "Content-Encoding" ["br"] response.headers,
+    Expect.isTrue "untouched bytes" (Http.bodyBytes response.body = Ok Bytes.empty)
+  ])
+
+let failure _ =
+  inspect [
+    "gzip"
+  ] (Web.byteStream (Stream.failed "source failed")) (fun response ->
+    Expect.isTrue "failure reaches stream consumer" (Http.bodyBytes response.body = Err "source failed"))
+
+let nonterminal _ =
+  match request Http.GET "/" ["gzip"] with
+  | Err error -> Expect.fail error
+  | Ok ctx ->
+    match Web.gzip (Web.setHeader "X-Step" "one") ctx with
+    | Web.Continue next -> Expect.all [
+      header "X-Step" ["one"] next.response.headers,
+      header "Vary" [] next.response.headers
+    ]
+    | _ -> Expect.fail "expected the pipeline to continue"
+
+let producer _ =
+  match request Http.GET "/" ["gzip"] with
+  | Err error -> Expect.fail error
+  | Ok ctx ->
+    let handler current = Web.Produce current (fun write -> write Bytes.empty)
+    match Web.gzip handler ctx with
+    | Web.Produce done _ -> header "Content-Encoding" [] done.response.headers
+    | _ -> Expect.fail "expected a scoped producer"
+
+let chunks parts =
+  let bytes = List.map Bytes.fromString parts
+  inspect [
+    "gzip"
+  ] (Web.byteStream (Stream.fromList bytes)) (fun response ->
+    Expect.ok identity (original (Bytes.concatMany bytes)) (Http.bodyBytes response.body))
+
+let binary =
+  let block = Bytes.fromList (List.range 0 255)
+  Bytes.concatMany (List.map (fun _ -> block) (List.range 1 300))
+
+fetch : Runtime -> Int -> Http.Method -> Bool -> Test.Check / { Net, Tls }
+let fetch runtime port method chunked =
+  match request method ("http://127.0.0.1:" ++ Int.toString port ++ "/") ["gzip"] with
+  | Err error -> Expect.fail error
+  | Ok ctx ->
+    match Http.requestOnce runtime None ctx.request with
+    | Err error -> Expect.fail error
+    | Ok response ->
+      match Http.bodyBytes response.body with
+      | Err error -> Expect.fail error
+      | Ok bytes ->
+        let length =
+          if chunked || method = Http.HEAD then [] else [Int.toString (Bytes.length bytes)]
+        Expect.all [
+          header "Content-Encoding" ["gzip"] response.headers,
+          header "Content-Length" length response.headers,
+          header "Transfer-Encoding" (if chunked then ["chunked"] else []) response.headers,
+          if method = Http.HEAD then
+            Expect.isTrue "empty HEAD" (Bytes.isEmpty bytes)
+          else
+            original binary bytes
+        ]
+
+pull : Concurrency -> Channel Unit -> Unit -> Stream Bytes { Concurrency } / { Concurrency }
+let pull c observed _ =
+  let sent = c.send observed ()
+  Stream.singleton binary
+
+serve : Runtime -> Listener -> Http.Method -> Bool -> Nursery -> Test.Check / { Concurrency, Net, Tls }
+let serve runtime listener method chunked nursery =
+  let c = runtime.concurrency
+  let observed = c.channel 2
+  let body = Stream.defer (pull c observed)
+  let framing = if chunked then Web.setHeader "Transfer-Encoding" "chunked" else Web.continue
+  let app = Web.gzip (Web.chain [framing, Web.byteStream body])
+  let task = c.spawn nursery (fun _ -> Web.serveListener runtime listener app)
+  let result = fetch runtime (runtime.net.localPort listener) method chunked
+  let stopped = c.cancel task
+  let closed = c.close observed
+  let first = c.recv observed
+  let second = c.recv observed
+  Expect.all [
+    result,
+    Expect.isTrue "only GET pulls the source, once" (first = (if method = Http.HEAD then
+      None
+    else
+      Some ()) && second = None)
+  ]
+
+onWire : Http.Method -> Bool -> Test.Context -> Test.Check / { Concurrency, Net, Tls }
+let onWire method chunked ctx =
+  match ctx.runtime.net.listen 0 with
+  | Err error -> Expect.fail error
+  | Ok listener -> ctx.runtime.concurrency.scope (serve ctx.runtime listener method chunked)
+
+tests : Test.Suite Test.Context { Concurrency, Net, Tls }
+let tests = Test.describe "Web.gzip" [
+  Test.test "no preference serves identity" (negotiated [] false),
+  Test.test "empty field serves identity" (negotiated [""] false),
+  Test.test "match whole coding tokens" (negotiated ["mygzip, br"] false),
+  Test.test "case insensitive repeated fields" (negotiated ["br", "GZip ; Q=0.001, deflate"] true),
+  Test.test "alias" (negotiated ["x-gzip"] true),
+  Test.test "gzip wins a tie" (negotiated ["gzip;q=0.1, identity;q=0.100"] true),
+  Test.test "use the highest explicit weight" (negotiated ["gzip;q=0", "gzip;q=0.5"] true),
+  Test.test "identity preferred" (negotiated ["identity, gzip;q=0.999"] false),
+  Test.test "wildcard" (negotiated ["br, *;q=0.2"] true),
+  Test.test "explicit refusal overrides wildcard" (negotiated ["*, gzip;q=0"] false),
+  Test.test "explicit acceptance overrides wildcard" (negotiated ["*;q=0, gzip"] true),
+  Test.test "invalid quality cannot enable gzip" (negotiated ["gzip;q=0.9999"] false),
+  Test.test "no supported encoding" (rejected ["identity;q=0, br"]),
+  Test.test "wildcard refusal" (rejected ["*;q=0"]),
+  Test.test "vary and representation metadata" metadata,
+  Test.test "existing vary token" (existingVary "Origin, aCcEpT-EnCoDiNg"),
+  Test.test "existing vary wildcard" (existingVary "*"),
+  Test.test "discard the original content length" originalLength,
+  Test.test "no content" (plainHandler Web.noContent),
+  Test.test "not modified still varies" notModified,
+  Test.test "partial content" (plainHandler (Web.respond 206 "part")),
+  Test.test "content range" (plainHandler (Web.chain [
+    Web.setHeader "Content-Range" "bytes 0-1/4",
+    Web.text "ab"
+  ])),
+  Test.test "event stream" (plainHandler (Web.sse (Stream.singleton (Sse.comment "hello")))),
+  Test.test "no-transform" (plainHandler (Web.chain [
+    Web.setHeader "Cache-Control" "public, No-Transform",
+    Web.text "plain"
+  ])),
+  Test.test "pre-encoded bytes" preEncoded,
+  Test.test "stream errors remain deferred" failure,
+  Test.test "middleware can continue" nonterminal,
+  Test.test "scoped producers are left to the server" producer,
+  Test.property "arbitrary chunk boundaries round trip" (Test.list Test.string) chunks,
+  Test.test "computed length on the wire" (onWire Http.GET false),
+  Test.test "chunked on the wire" (onWire Http.GET true),
+  Test.test "HEAD never pulls the source" (onWire Http.HEAD false)
+]

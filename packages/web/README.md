@@ -1,9 +1,9 @@
 # web — a micro web framework for Fai
 
-Version **0.2.0** · Requires **Fai 0.2.x** · [Changelog](changelog.md)
+Version **0.2.1** · Requires **Fai 0.2.x** · [Changelog](changelog.md)
 
 ```sh
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/web --as web --version '^0.2.0'
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/web --as web --version '^0.2.1'
 ```
 
 A small, [Giraffe](https://github.com/giraffe-fsharp/Giraffe)-inspired web
@@ -24,7 +24,7 @@ packages/web/
 ## Using it today
 
 After running `fai add` in your project, use `import web.Web` and
-`import web.Router`. Fai resolves the `json` and `sse` dependencies for you.
+`import web.Router`. Fai resolves the `compression`, `json` and `sse` dependencies for you.
 To run the examples from a checkout of the Fai repository:
 
 ```sh
@@ -109,6 +109,32 @@ Web.chain [
   Web.text "ok"
 ]
 ```
+
+### Response compression
+
+`Web.gzip` wraps a terminal handler or router. Apply it to routes that benefit
+from compression, for example a public product listing:
+
+```fai
+let productRoutes catalog = Router.router (Web.notFound "missing") [
+  Router.get [Router.route "/products" (Web.gzip (Web.json catalog))]
+]
+```
+
+The wrapped handler runs once. On `Halt`, the middleware negotiates gzip or
+identity using all `Accept-Encoding` fields. An absent or empty field selects
+identity. Explicit weights override `*`, and gzip wins a positive tie. When
+both encodings are excluded, the result is an empty 406. Negotiable responses
+vary on `Accept-Encoding`, including when sent uncompressed. Compression strips
+the original length, validators tied to the bytes and range advertisement.
+HTTP computes the compressed length or streams an explicitly chunked response.
+
+Encoding is lazy: HEAD never pulls the body. The [compression package](../compression/README.md)
+supplies the gzip stream with its default level and limits (64 MiB each for
+input and output). Source and encoder errors propagate as stream failures.
+Already encoded, partial, bodyless, `Cache-Control: no-transform`, event-stream
+and scoped producer responses bypass compression. Other handler outcomes pass
+through unchanged. Avoid compressing secrets together with user-controlled text.
 
 ### JSON
 
