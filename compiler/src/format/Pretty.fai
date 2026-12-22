@@ -32,7 +32,7 @@ let fits width stack =
     | job :: rest ->
       match job.doc with
       | Text text ->
-        if String.contains "\n" text then true else fits (width - String.length text) rest
+        if String.contains text "\n" then true else fits (width - String.length text) rest
       | Suffix text -> fits (width - 1 - String.length text) rest
       | Cat docs -> fits width (sequence docs 0 job.flat rest)
       | Nest inner -> fits width (push inner 0 job.flat rest)
@@ -54,7 +54,7 @@ let emit pending text parts =
   else if pending > 0 then text :: indent pending :: parts else text :: parts
 
 let advance column text =
-  if String.contains "\n" text then
+  if String.contains text "\n" then
     let lines = String.splitArray "\n" text
     String.length (Array.unsafeGet (Array.length lines - 1) lines)
   else

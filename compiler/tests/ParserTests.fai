@@ -33,6 +33,13 @@ let recover _ =
   Expect.isTrue "error does not hide later binding" (List.length parsed.tree.roots = 2 && List.map (fun d ->
     d.code) parsed.diagnostics = ["FAI1021", "FAI1020"])
 
+let qualifiedUnion _ =
+  let parsed = parse "module M\ntype T = Other.Head | Tail"
+  match parsed.diagnostics with
+  | [issue] ->
+    Expect.isTrue "qualified union head" (issue.code = "FAI1020" && issue.span = Syntax.span 18 28 && issue.message = "a union constructor name cannot be qualified")
+  | _ -> Expect.fail "missing qualified constructor diagnostic"
+
 let afterEdit _ =
   let broken = "module M\nlet x = 1 let y = 2"
   let key = SyntaxQueries.Parse "M"
@@ -58,6 +65,7 @@ let tests = Test.describe "incremental syntax" [
   Test.test "comment and body edits stop at the item summary" cutoff,
   Test.test "spelling changes reach the AST" sameWidth,
   Test.test "recover at declaration boundaries" recover,
+  Test.test "a union cannot start with a qualified constructor" qualifiedUnion,
   Test.test "shift and then repair a diagnostic" afterEdit,
   Test.test "bound recursive parentheses" (fun _ ->
     Expect.isTrue "nesting" (deep (String.padStart 10000 "(" "0" ++ String.padStart 9999 ")" ""))),

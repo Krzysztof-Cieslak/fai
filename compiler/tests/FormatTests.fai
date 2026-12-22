@@ -38,8 +38,14 @@ let invalidated _ =
   let (_, current) = Query.get key (Query.set "M" (Bytes.fromString "module M\n// y\nlet x=1") db)
   Expect.isTrue "trivia affects rendering" (current.result <> old.result && current.result = Ok (SyntaxQueries.Formatted (Some "module M\n\n// y\nlet x = 1\n")))
 
+let embeddedNewline _ =
+  let prefix = "(* " ++ String.padStart 120 "a" "" ++ "\nsecond *)"
+  let suffix = Pretty.Group (Pretty.Cat [Pretty.Text " a", Pretty.Line, Pretty.Text "b"])
+  Expect.equal identity (prefix ++ " a b") (Pretty.print (Pretty.Cat [Pretty.Text prefix, suffix]))
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "formatting" [
+  Test.test "embedded newlines reset the current column" embeddedNewline,
   Test.test "pending comma precedes the line suffix" comments,
   Test.test "record labels are sorted" sorted,
   Test.test "width counts Unicode scalars" unicode,
