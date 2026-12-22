@@ -45,3 +45,23 @@ internal string : String -> Result String String
 let string raw =
   let bytes = Bytes.fromString raw
   walk bytes 1 1 (Bytes.length bytes - 1) []
+
+let code bytes i value =
+  if i = Bytes.length bytes then
+    value
+  else
+    code bytes (i + 1) (64 * value + Int.and (Bytes.unsafeGet i bytes) 63)
+
+internal character : String -> Result Int String
+let character raw =
+  match string raw with
+  | Err e -> Err e
+  | Ok text ->
+    if String.length text <> 1 then
+      Err "expected a single Unicode scalar"
+    else
+      let bytes = Bytes.fromString text
+      let first = Bytes.unsafeGet 0 bytes
+      let mask =
+        if first < 128 then 127 else if first < 224 then 31 else if first < 240 then 15 else 7
+      Ok (code bytes 1 (Int.and first mask))

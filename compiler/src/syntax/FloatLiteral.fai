@@ -1,0 +1,132 @@
+module FloatLiteral
+
+// Unsigned, lexer-validated decimal text. The order counts the digits
+// before the point after normalizing the first significant digit to the
+// front. Binary64 midpoints have at most 1075 fractional places. Keep
+// a longer significant prefix and one sticky digit for a nonzero suffix.
+type Decimal = { digits : Bytes, order : Int }
+
+let byte bytes i = if i < Bytes.length bytes then Bytes.unsafeGet i bytes else (-1)
+
+let exponent bytes i sign magnitude =
+  if i >= Bytes.length bytes then
+    sign * magnitude
+  else
+    let b = byte bytes i
+    let limit = Bytes.length bytes + 2048
+    if b = 95 || b = 43 then
+      exponent bytes (i + 1) sign magnitude
+    else if b = 45 then
+      exponent bytes (i + 1) (-1) magnitude
+    else
+      let n = magnitude * 10 + b - 48
+      exponent bytes (i + 1) sign (if n > limit then limit else n)
+
+let scan bytes i fraction order count sticky reversed =
+  let b = byte bytes i
+  if b < 0 || b = 69 || b = 101 then
+    let last = if sticky then 49 :: reversed else reversed
+    { digits = Bytes.fromList (List.reverse last), order = order + exponent bytes (i + 1) 1 0 }
+  else if b = 95 then
+    scan bytes (i + 1) fraction order count sticky reversed
+  else if b = 46 then
+    scan bytes (i + 1) true order count sticky reversed
+  else
+    let leading = count = 0 && b = 48
+    let next = order + (if fraction then 0 else 1) - (if leading then 1 else 0)
+    if leading then
+      scan bytes (i + 1) fraction next count sticky reversed
+    else if count >= 1100 then
+      scan bytes (i + 1) fraction next count (sticky || b <> 48) reversed
+    else
+      scan bytes (i + 1) fraction next (count + 1) sticky (b :: reversed)
+
+// Exact rounding by decimal comparison with adjacent midpoints, using
+// the same base-10^9 arithmetic as the source package JsonNumber.
+let limbs value =
+  if value < 1000000000 then [| value |] else [| value % 1000000000, value / 1000000000 |]
+
+let scale factor i carry words =
+  if i = Array.length words then
+    if carry = 0 then words else Array.push carry words
+  else
+    let n = Array.unsafeGet i words * factor + carry
+    scale factor (i + 1) (n / 1000000000) (Array.unsafeSet i (n % 1000000000) words)
+
+let power base left acc = if left = 0 then acc else power base (left - 1) (base * acc)
+
+let multiply base chunk remaining words =
+  if remaining = 0 then
+    words
+  else
+    let n = if chunk < remaining then chunk else remaining
+    multiply base chunk (remaining - n) (scale (power base n 1) 0 0 words)
+
+let decimal words i text =
+  if i < 0 then
+    Bytes.fromString text
+  else
+    decimal words (i - 1) (text ++ String.padStart 9 "0" (Int.toString (Array.unsafeGet i words)))
+
+let midpoint bits =
+  let field = Int.shiftRightLogical bits 52
+  let low = Int.and bits 0xfffffffffffff
+  let mantissa = if field = 0 then low else low + 0x10000000000000
+  let exp = if field = 0 then (-1075) else field - 1076
+  let initial = limbs (2 * mantissa + 1)
+  let scaled = if exp < 0 then multiply 5 12 (0 - exp) initial else multiply 2 29 exp initial
+  let i = Array.length scaled - 1
+  let digits = decimal scaled (i - 1) (Int.toString (Array.unsafeGet i scaled))
+  { digits = digits, order = Bytes.length digits + (if exp < 0 then exp else 0) }
+
+let digit bytes i = if i < Bytes.length bytes then Bytes.unsafeGet i bytes else 48
+
+let compareDigits a b i =
+  if i >= Bytes.length a && i >= Bytes.length b then
+    0
+  else
+    let delta = digit a i - digit b i
+    if delta = 0 then compareDigits a b (i + 1) else delta
+
+roundBits : Decimal -> Int -> Int -> Int
+let roundBits value low high =
+  if low = high then
+    low
+  else
+    let mid = low + (high - low) / 2
+    let boundary = midpoint mid
+    let order = value.order - boundary.order
+    let difference = if order = 0 then compareDigits value.digits boundary.digits 0 else order
+    if difference < 0 || (difference = 0 && Int.and mid 1 = 0) then
+      roundBits value low mid
+    else
+      roundBits value (mid + 1) high
+
+let ten n product = if n = 0 then product else ten (n - 1) (10.0 * product)
+
+let small bytes i n =
+  if i >= Bytes.length bytes then
+    Int.toFloat n
+  else
+    small bytes (i + 1) (n * 10 + byte bytes i - 48)
+
+let magnitude bytes start =
+  let value = scan bytes start false 0 0 false []
+  let count = Bytes.length value.digits
+  let exponent = value.order - count
+  if count = 0 || value.order < (-324) then
+    0
+  else if value.order > 309 then
+    0x7ff0000000000000
+  else if count <= 15 && exponent >= -22 && exponent <= 22 then
+    // Both inputs are exact binary64 values here. One rounded multiply
+    // or divide suffices; a rounded decimal reciprocal would round twice.
+    let x = small value.digits 0 0
+    Float.toBits (if exponent < 0 then x / ten (0 - exponent) 1.0 else x * ten exponent 1.0)
+  else
+    roundBits value 0 0x7ff0000000000000
+
+internal bits : String -> Int
+let bits raw =
+  let bytes = Bytes.fromString raw
+  if byte bytes 0 = 45 then Int.or 0x8000000000000000 (magnitude bytes 1) else magnitude bytes 0
