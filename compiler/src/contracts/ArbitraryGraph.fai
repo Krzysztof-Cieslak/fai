@@ -88,6 +88,7 @@ let expand layouts overrides ty =
 
 let limit = Global.problem "FAI6002" "generator type graph exceeds the expansion limit"
 
+variants : Algebra.Catalog -> Overrides -> List Poly.Ty -> List Algebra.Variant -> List Algebra.Variant -> Result Shape Global.Problem
 let variants catalog overrides arguments pending reversed =
   match pending with
   | [] -> Ok (Union (List.reverse reversed))
@@ -108,6 +109,7 @@ let variants catalog overrides arguments pending reversed =
       | _ -> Err limit
     | None -> Err (Global.problem "FAI6002" "missing generator constructor")
 
+structural : Algebra.Catalog -> Overrides -> Poly.Ty -> String -> List Poly.Ty -> Result Shape Global.Problem
 let structural catalog overrides ty name args =
   match (Poly.fields ty, Dict.get name catalog.definitions) with
   | (Some { fields, tail = None }, _) ->

@@ -72,6 +72,7 @@ let row ctx labels tail variables =
     let (value, next) = variable ("#effect" ++ Int.toString (Dict.size variables)) variables
     (Poly.effect atoms (Some value), next)
 
+effect : Context -> Option Ast.Effect -> Variables -> Poly.Ty * Variables
 let effect ctx annotation variables =
   match annotation with
   | None -> (Poly.pure, variables)

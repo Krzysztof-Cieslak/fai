@@ -64,6 +64,7 @@ let visit table tasks uses =
 
 let uses table ty = visit table [(false, ty)] empty
 
+merge : Int -> Uses -> Uses -> Uses
 let merge arity info ty =
   let present id = id < arity
   let add id acc = if present id then Set.insert id acc else acc

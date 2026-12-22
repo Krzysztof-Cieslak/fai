@@ -64,6 +64,7 @@ let record item status code message output state =
   let row = { code = code, item = item, message = message, output = output, status = status }
   { state with results = row :: state.results }
 
+failed : Item -> Global.Problem -> State -> State
 let failed item reason state = record item "failed" reason.code reason.message "" state
 
 let error item code why state = failed item (Global.problem code why) state
@@ -187,6 +188,7 @@ let row item = JsonText.object [
   ("stdout", JsonText.string item.output)
 ]
 
+report : ContractProtocol.Options -> State -> String
 let report options state =
   let run = state.run
   let results = List.reverse state.results
