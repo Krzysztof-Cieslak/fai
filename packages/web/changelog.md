@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
+### Added
+- `Web.gzip` negotiates gzip for terminal responses using `Accept-Encoding`,
+  preserves `Vary`, and compresses the body lazily with the `compression`
+  package. Existing handlers keep their current behavior unless wrapped.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

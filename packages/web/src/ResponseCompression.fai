@@ -1,0 +1,124 @@
+module ResponseCompression
+
+import compression.Compression
+import compression.CompressionStream
+
+// A coding's weight is in thousandths. Keep an omitted coding distinct from
+// q=0: an explicit refusal overrides a wildcard.
+type Weights = { gzip : Int, identity : Int, wildcard : Int }
+
+type Choice =
+  | Identity
+  | Gzip
+  | NotAcceptable
+
+let normalized text = String.toLower (String.trim text)
+
+let tokens name headers = List.concatMap (String.split ",") (Headers.getAll name headers)
+
+let quality text =
+  match String.splitOnce "." text with
+  | None -> if text = "1" then 1000 else 0
+  | Some (whole, fraction) ->
+    if String.length fraction > 3 || String.contains fraction "-" then
+      0
+    else
+      match Int.fromString (String.take 3 (fraction ++ "000")) with
+      | None -> 0
+      | Some n -> if whole = "0" then n else if whole = "1" && n = 0 then 1000 else 0
+example: quality "0.02" = 20
+example: quality "1.000" = 1000
+example: quality "1.001" = 0
+
+let weight parameter =
+  match String.splitOnce "=" parameter with
+  | Some (key, value) -> if normalized key = "q" then quality (String.trim value) else 0
+  | None -> 0
+
+let higher a b = if a > b then a else b
+
+addCoding : Weights -> String -> Weights
+let addCoding weights item =
+  let (coding, q) =
+    match String.splitOnce ";" item with
+    | None -> (normalized item, 1000)
+    | Some (name, parameter) -> (normalized name, weight parameter)
+  match coding with
+  | "gzip" | "x-gzip" -> { weights with gzip = higher weights.gzip q }
+  | "identity" -> { weights with identity = higher weights.identity q }
+  | "*" -> { weights with wildcard = higher weights.wildcard q }
+  | _ -> weights
+
+let choose headers =
+  let missing = { gzip = -1, identity = -1, wildcard = -1 }
+  let weights = List.foldl addCoding missing (tokens "Accept-Encoding" headers)
+  let gzip = if weights.gzip < 0 then weights.wildcard else weights.gzip
+  if gzip > 0 && gzip >= weights.identity then
+    Gzip
+  else if weights.identity = 0 || (weights.identity < 0 && weights.wildcard = 0) then
+    NotAcceptable
+  else
+    Identity
+
+let vary headers =
+  let covers token =
+    let name = normalized token
+    name = "*" || name = "accept-encoding"
+  if List.any covers (tokens "Vary" headers) then
+    headers
+  else
+    Headers.add "Vary" "Accept-Encoding" headers
+
+let eventStream raw =
+  normalized (Option.withDefault "" (List.head (String.split ";" raw))) = "text/event-stream"
+
+let eligible status headers =
+  let noTransform token = normalized token = "no-transform"
+  if status < 200 || status = 204 || status = 205 || status = 206 then
+    false
+  else if Headers.contains "Content-Encoding" headers || Headers.contains "Content-Range" headers then
+    false
+  else if List.any eventStream (Headers.getAll "Content-Type" headers) then
+    false
+  else
+    not (List.any noTransform (tokens "Cache-Control" headers))
+
+// These fields apply to the original bytes. HTTP computes the new length
+// when sending a buffered body and preserves chunked transfer when requested.
+let transformed headers =
+  let keep field =
+    let (name, _) = field
+    match String.toLower name with
+    | "content-length" | "etag" | "accept-ranges" | "content-md5" | "digest" | "content-digest" | "repr-digest" ->
+      false
+    | _ -> true
+  Headers.fromList (List.filter keep (Headers.toList headers))
+
+encode : Stream Bytes 'e -> Stream Bytes 'e
+let encode body =
+  Stream.defer (fun _ ->
+    match CompressionStream.compress Compression.Gzip Compression.encodeOptions body with
+    | Ok encoded -> encoded
+    | Err error -> Stream.failed (Compression.errorToString error))
+
+/// Select the representation without consuming the response stream.
+internal gzip : Headers -> Http.Response 'e -> Http.Response 'e
+let gzip request response =
+  if response.status = 304 then
+    { response with headers = vary response.headers }
+  else if not (eligible response.status response.headers) then
+    response
+  else
+    let headers = vary response.headers
+    match choose request with
+    | Identity -> { response with headers = headers }
+    | Gzip -> { response with
+      body = encode response.body,
+      headers = Headers.set "Content-Encoding" "gzip" (transformed headers)
+    }
+    | NotAcceptable -> {
+      body = Http.emptyBody,
+      headers = Headers.remove "Transfer-Encoding" (Headers.remove "Content-Type" (transformed headers)),
+      reason = "Not Acceptable",
+      status = 406
+    }
