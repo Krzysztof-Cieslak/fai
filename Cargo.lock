@@ -966,7 +966,6 @@ dependencies = [
  "fai-types",
  "glob",
  "indoc",
- "nix",
  "proptest",
  "rayon",
  "roxmltree",
@@ -981,7 +980,6 @@ dependencies = [
  "toml",
  "url",
  "wait-timeout",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1134,6 +1132,7 @@ dependencies = [
  "memchr",
  "miniz_oxide",
  "mio",
+ "nix",
  "proptest",
  "rcgen",
  "regex",

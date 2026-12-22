@@ -1,0 +1,172 @@
+module NativeTargetTests
+
+let empty = Bytes.fromList (List.map (fun _ -> 0) (List.range 0 64))
+
+let header bytes = Bytes.concat (Bytes.fromList bytes) empty
+
+let target selected other bytes =
+  let object = header bytes
+  Expect.isTrue "identify object header" (NativeTarget.object selected object && not (NativeTarget.object other object))
+
+let command _ =
+  let request = [
+    "program",
+    "--target",
+    "aarch64-apple-darwin",
+    "session",
+    "default",
+    "adapter",
+    "identity",
+    "cache",
+    "work",
+    "cc",
+    "sdk"
+  ]
+  match CompilerCommand.parse request with
+  | Ok (CompilerCommand.Compile NativeDriver.Program (NativeDriver.Session tools)) ->
+    Expect.isTrue "remember target" (tools.native.target = NativeTarget.MacArm64)
+  | _ -> Expect.fail "missing target"
+
+let identityDiffers _ =
+  let batch = Machine.batch [] [Machine.function (Machine.word "x" 1) [] []]
+  let one = MachineJson.encodeFor NativeTarget.LinuxX64 batch
+  let two = MachineJson.encodeFor NativeTarget.LinuxArm64 batch
+  Expect.isTrue "cache identity" (ObjectStore.key "same" one <> ObjectStore.key "same" two)
+
+let privateAbi _ =
+  let signature = Machine.signature "pair" [] [Machine.I64, Machine.I64]
+  let batch = Machine.batch [signature] [Machine.function signature [] []]
+  let windows = MachineJson.encodeFor NativeTarget.WindowsX64 batch
+  let other = MachineJson.encodeFor NativeTarget.WindowsArm64 batch
+  Expect.isTrue "import and definition convention" (List.length (String.split "\"tail\":true" windows) = 3 && List.length (String.split "\"tail\":true" other) = 1)
+
+let response args expected =
+  Expect.isTrue "exact little endian units" (NativeLink.msvcResponse args = Ok (Bytes.fromList expected))
+
+let flags selected = NativeLink.flags {
+  cc = "cc",
+  flags = ["library"],
+  sdk = "sdk",
+  target = selected
+} "out" ["a", "b"]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native targets" [
+  Test.test "accept one target for a session" command,
+  Test.test "reject unknown triples before compilation" (fun _ ->
+    Expect.isTrue "unsupported" (Result.isErr (CompilerCommand.parse [
+      "program",
+      "--target",
+      "unknown",
+      "check",
+      "sdk",
+      "Main.fai"
+    ]))),
+  Test.test "include the triple in object identities" identityDiffers,
+  Test.test "select the private pair ABI on Windows x64" privateAbi,
+  Test.test "ARM64 ELF" (fun _ -> target NativeTarget.LinuxArm64 NativeTarget.LinuxX64 [
+    127,
+    69,
+    76,
+    70,
+    2,
+    1,
+    1,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    183,
+    0
+  ]),
+  Test.test "x64 Mach-O" (fun _ -> target NativeTarget.MacX64 NativeTarget.MacArm64 [
+    207,
+    250,
+    237,
+    254,
+    7,
+    0,
+    0,
+    1,
+    3,
+    0,
+    0,
+    0,
+    1
+  ]),
+  Test.test "ARM64 Mach-O" (fun _ -> target NativeTarget.MacArm64 NativeTarget.MacX64 [
+    207,
+    250,
+    237,
+    254,
+    12,
+    0,
+    0,
+    1,
+    0,
+    0,
+    0,
+    0,
+    1
+  ]),
+  Test.test "x64 COFF" (fun _ -> target NativeTarget.WindowsX64 NativeTarget.WindowsArm64 [
+    100,
+    134,
+    1
+  ]),
+  Test.test "ARM64 COFF" (fun _ -> target NativeTarget.WindowsArm64 NativeTarget.WindowsX64 [
+    100,
+    170,
+    1
+  ]),
+  Test.test "COFF requires sections" (fun _ ->
+    Expect.isTrue "empty" (not (NativeTarget.object NativeTarget.WindowsArm64 (header [
+      100,
+      170
+    ])))),
+  Test.test "reject a short ELF header" (fun _ ->
+    Expect.isTrue "short" (not (NativeTarget.object NativeTarget.LinuxX64 (Bytes.fromList [
+      127,
+      69,
+      76,
+      70,
+      2,
+      1
+    ])))),
+  Test.test "MSVC response preserves empty values, quotes and trailing backslashes" (fun _ -> response [
+    "",
+    "\"\\"
+  ] [255, 254, 34, 0, 34, 0, 10, 0, 34, 0, 92, 0, 34, 0, 92, 0, 92, 0, 34, 0, 10, 0]),
+  Test.test "MSVC response preserves non-ASCII paths" (fun _ -> response [
+    "λ中😀"
+  ] [255, 254, 34, 0, 187, 3, 45, 78, 61, 216, 0, 222, 34, 0, 10, 0]),
+  Test.test "reject embedded MSVC line breaks" (fun _ ->
+    Expect.isTrue "newline" (Result.isErr (NativeLink.msvcResponse ["bad\nargument"]))),
+  Test.test "retain native Unix flag order" (fun _ ->
+    Expect.isTrue "Unix" (flags NativeTarget.LinuxX64 = [
+      "a",
+      "b",
+      "sdk/lib/libfai_runtime.a",
+      "-o",
+      "out",
+      "-Wl,--gc-sections",
+      "-Lsdk/lib",
+      "library"
+    ])),
+  Test.test "Darwin removes unused sections" (fun _ ->
+    Expect.isTrue "Apple" (List.member "-Wl,-dead_strip" (flags NativeTarget.MacArm64))),
+  Test.test "Windows links bundled runtime libraries" (fun _ ->
+    Expect.isTrue "Windows" (List.drop 7 (flags NativeTarget.WindowsX64) = [
+      "a",
+      "b",
+      "sdk/lib/fai_runtime.lib",
+      "library"
+    ]))
+]

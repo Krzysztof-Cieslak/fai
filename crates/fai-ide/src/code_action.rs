@@ -163,6 +163,12 @@ fn file_diagnostics(db: &dyn Db, file: SourceFile) -> Vec<Diagnostic> {
             .into_iter()
             .map(|d| d.0.clone()),
     );
-    out.retain(|d| d.primary.source() == source);
+    // Checking a file also requests resolution, so the same accumulated
+    // diagnostic may reach us through both queries. Keep distinct locations.
+    let mut seen = rustc_hash::FxHashSet::default();
+    out.retain(|d| {
+        d.primary.source() == source
+            && seen.insert((d.code.as_str(), d.primary.range(), d.message.clone()))
+    });
     out
 }

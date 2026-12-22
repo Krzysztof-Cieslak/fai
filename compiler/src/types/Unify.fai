@@ -77,7 +77,7 @@ let quantified id state = Set.member id state.quantified
 
 let inaccessible state name =
   match Dict.get name state.hidden with
-  | Some scope -> scope <> state.observer
+  | Some scope -> not (Global.sameFile scope state.observer)
   | None -> false
 
 internal size : State -> Int

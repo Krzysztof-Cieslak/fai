@@ -7,6 +7,7 @@ internal type Tools = {
   control : String,
   libraries : List String,
   sdk : String,
+  target : NativeTarget.Target,
   work : String
 }
 
@@ -16,7 +17,7 @@ internal options : Tools -> List String -> Result (Tools * List String) String
 let options tools args =
   match args with
   | "--library" :: path :: rest ->
-    if String.take 1 path = "/" && not (String.contains path "\0") then
+    if Result.withDefault false (Result.map Path.isAbsolute (Path.fromString path)) then
       options { tools with libraries = path :: tools.libraries } rest
     else
       Err "a JIT library needs an absolute path"
@@ -32,7 +33,7 @@ let execute fs host tools ordinal objects arguments =
 internal bounded : FileSystem -> ProcessHost.Process -> Tools -> Int -> Int -> Dict String Machine.Batch -> List String -> Result Output String / { FileSystem, ProcessHost.Process }
 let bounded fs host tools ordinal timeout objects arguments =
   let name = tools.work ++ "/jit-" ++ Int.toString ordinal ++ ".json"
-  match (Path.fromString name, MachineJson.image objects tools.libraries arguments) with
+  match (Path.fromString name, MachineJson.image tools.target objects tools.libraries arguments) with
   | (Err reason, _) -> Err (Path.errorToString reason)
   | (_, Err message) -> Err message
   | (Ok file, Ok text) ->

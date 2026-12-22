@@ -1,0 +1,228 @@
+module PackageScope
+
+// Package keys and executable identities come from the selected lock graph.
+// The loader never supplies a module name, declaration or resolved import.
+internal type Owner = { dependencies : Dict String String, package : String, role : String }
+
+internal type Environment = Dict String Owner
+
+internal type Scope = {
+  errors : List (Int * Global.Problem),
+  names : ModuleSpace.Names,
+  root : String
+}
+
+internal type Directory = { files : Dict String Scope, index : Dict String (List String) }
+
+type Header = {
+  conflicts : Set String,
+  imports : List ItemTree.Import,
+  nested : Set String,
+  owner : Owner,
+  root : String
+}
+
+type Addresses = Dict (String * String) (Dict String String)
+
+type Table = {
+  automatic : Addresses,
+  headers : Dict String Header,
+  index : Dict String (List String)
+}
+
+internal legacy : Owner
+let legacy = { dependencies = Dict.empty, package = "", role = "" }
+
+// '$' cannot occur in a written identifier. A package with the same module
+// name as another package therefore never shares a definition or symbol.
+internal address : Owner -> String -> String
+let address owner name =
+  if owner.package = "" then name else "P" ++ owner.package ++ "$" ++ owner.role ++ "$" ++ name
+
+let library key name = address { dependencies = Dict.empty, package = key, role = "L" } name
+
+let qualified prefix name = if prefix = "" then name else prefix ++ "." ++ name
+
+let submodules prefix found item =
+  match item with
+  | ItemTree.Item _ name (ItemTree.Nested items) ->
+    let key = qualified prefix name
+    List.foldl (submodules key) (Set.insert key found) items
+  | _ -> found
+
+let introduced names item =
+  match item with
+  | ItemTree.Item _ name (ItemTree.Union constructors) ->
+    Set.union (Set.insert name names) (Set.fromList constructors)
+  | ItemTree.Item _ name ItemTree.Alias | ItemTree.Item _ name (ItemTree.Interface _) | ItemTree.Item _ name (ItemTree.Nested _) ->
+    Set.insert name names
+  | _ -> names
+
+conflicts : ItemTree.Tree -> Set String
+let conflicts tree =
+  let local = List.foldl introduced Set.empty tree.items
+  let add acc item =
+    let (seen, repeated) = acc
+    if Set.member item.name seen then
+      (seen, Set.insert item.name repeated)
+    else
+      (Set.insert item.name seen, repeated)
+  let (_, duplicates) = List.foldl add (Set.empty, local) tree.imports
+  duplicates
+
+register : Environment -> String -> ItemTree.Tree -> Table -> Table
+let register owners path tree acc =
+  let name = Option.withDefault "" tree.name
+  let owner = Dict.getOr legacy path owners
+  let root = address owner name
+  let header = {
+    conflicts = conflicts tree,
+    imports = tree.imports,
+    nested = List.foldl (submodules "") Set.empty tree.items,
+    owner = owner,
+    root = root
+  }
+  let domain = (owner.package, owner.role)
+  let automatic = Dict.getOr Dict.empty domain acc.automatic
+  {
+    automatic = Dict.insert domain (Dict.insert name root automatic) acc.automatic,
+    headers = Dict.insert path header acc.headers,
+    index = Dict.insert root (path :: Dict.getOr [] root acc.index) acc.index
+  }
+
+let visible table owner =
+  let local = Dict.getOr Dict.empty (owner.package, owner.role) table.automatic
+  if owner.role = "L" || owner.package = "" then
+    local
+  else
+    Dict.union local (Dict.getOr Dict.empty (owner.package, "L") table.automatic)
+
+let failure message = Err (Global.problem "FAI2022" message)
+
+let conflict name =
+  Err (Global.problem "FAI2023" ("module import `" ++ name ++ "` conflicts with an existing name; choose another alias with `as`"))
+
+let unique table root =
+  match Dict.get root table.index with
+  | Some [path] -> Dict.get path table.headers
+  | _ -> None
+
+// Each recursive edge consumes a declared import site. Re-export cycles
+// are rejected even when they pass through aliases with different names.
+resolve : Table -> Set (String * String) -> Header -> ItemTree.Import -> Result String Global.Problem
+let resolve table seen source entry =
+  let site = (source.root, entry.name)
+  if Set.size seen >= 128 || Set.member site seen then
+    Err (Global.problem "FAI2024" "module re-exports form a cycle or exceed 128 import layers")
+  else if Set.member entry.name source.conflicts || Library.reserved entry.name || Dict.member entry.name (visible table source.owner) then
+    conflict entry.name
+  else
+    match entry.path with
+    | alias :: name :: rest ->
+      match Dict.get alias source.owner.dependencies with
+      | None ->
+        Err (Global.problem "FAI2021" ("`" ++ alias ++ "` is not a declared dependency in this source scope"))
+      | Some key ->
+        let root = library key name
+        match unique table root with
+        | None ->
+          if Dict.member root table.index then
+            failure ("dependency `" ++ alias ++ "` has more than one library module `" ++ name ++ "`")
+          else
+            failure ("dependency `" ++ alias ++ "` has no library module `" ++ name ++ "`")
+        | Some target -> follow table (Set.insert site seen) target.root rest
+    | _ -> failure "an import needs a dependency alias and module"
+
+follow : Table -> Set (String * String) -> String -> List String -> Result String Global.Problem
+let follow table seen target segments =
+  match segments with
+  | [] -> Ok target
+  | head :: rest ->
+    let root = Global.file target
+    let prefix = if target = root then "" else String.drop (String.length root + 1) target
+    let missing = "module path has no public module `" ++ head ++ "`"
+    match unique table root with
+    | None -> failure missing
+    | Some file ->
+      if Set.member (qualified prefix head) file.nested then
+        follow table seen (target ++ "." ++ head) rest
+      else if prefix <> "" then
+        failure missing
+      else
+        match List.find (fun entry -> entry.name = head) file.imports with
+        | None -> failure missing
+        | Some entry ->
+          if entry.visibility <> Ast.Public then
+            failure ("module alias `" ++ head ++ "` is private to its importing file")
+          else
+            match resolve table seen file entry with
+            | Err problem -> Err problem
+            | Ok scope -> follow table seen scope rest
+
+type Bindings = {
+  errors : List (Int * Global.Problem),
+  exported : Dict (String * String) String,
+  modules : Dict String String
+}
+
+bind : Table -> Header -> List ItemTree.Import -> Int -> Bindings -> Bindings
+let bind table header remaining index acc =
+  match remaining with
+  | [] -> acc
+  | first :: more ->
+    let next =
+      match resolve table Set.empty header first with
+      | Err problem -> { acc with errors = (index, problem) :: acc.errors }
+      | Ok root ->
+        let exported =
+          if first.visibility = Ast.Public then
+            Dict.insert (header.root, first.name) root acc.exported
+          else
+            acc.exported
+        { acc with exported = exported, modules = Dict.insert first.name root acc.modules }
+    bind table header more (index + 1) next
+
+let bindings table _ header =
+  let initial = { errors = [], exported = Dict.empty, modules = visible table header.owner }
+  bind table header header.imports 0 initial
+
+let exports _ entry all = Dict.union entry.exported all
+
+scope : Table -> Dict (String * String) String -> String -> Bindings -> Scope
+let scope table exported path bindings =
+  let root =
+    Option.withDefault "" (Option.map (fun item -> item.root) (Dict.get path table.headers))
+  let empty = ModuleSpace.empty
+  {
+    errors = List.reverse bindings.errors,
+    names = { empty with modules = bindings.modules, publicAliases = exported },
+    root = root
+  }
+
+internal directory : Environment -> Dict String ItemTree.Tree -> Directory
+let directory owners trees =
+  let empty = { automatic = Dict.empty, headers = Dict.empty, index = Dict.empty }
+  let table = Dict.foldl (register owners) empty trees
+  let selections = Dict.map (bindings table) table.headers
+  let exported = Dict.foldl exports Dict.empty selections
+  { files = Dict.map (scope table exported) selections, index = table.index }
+
+let importSpan entry code =
+  match code with
+  | "FAI2021" -> Option.withDefault entry.span (List.head entry.pathSpans)
+  | "FAI2023" ->
+    match entry.aliasSpan with
+    | Some span -> span
+    | None -> Option.withDefault entry.span (List.head (List.reverse entry.pathSpans))
+  | _ -> entry.span
+
+internal diagnostics : Ast.Module -> Scope -> List Syntax.Issue
+let diagnostics tree view =
+  let locate pair =
+    match pair with
+    | (index, problem) ->
+      let position =
+        Option.map (fun entry ->
+          importSpan entry problem.code) (List.head (List.drop index tree.imports))
+      Global.issue (Option.withDefault tree.header position) problem
+  List.map locate view.errors

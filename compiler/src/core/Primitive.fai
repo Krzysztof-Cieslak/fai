@@ -23,6 +23,24 @@ let bytes = Poly.atom "Bytes"
 
 let array ty = Poly.Apply "Array" [ty]
 
+let option ty = Poly.Apply "Prelude.Option" [ty]
+
+let result ok error = Poly.Apply "Prelude.Result" [ok, error]
+
+let regex = Poly.atom "RegexEngine.Program"
+
+let regexResult ty = result ty (Poly.atom "RegexEngine.Error")
+
+let spans = array (Poly.Apply "*" [int, int, int, int])
+
+let codec = Poly.atom "CompressionEngine.State"
+
+let codecError = Poly.atom "CompressionEngine.Error"
+
+let pairs = Poly.atom "TextPairs.Table"
+
+let fields = Poly.list (Poly.Apply "*" [text, text])
+
 let call symbol inputs output borrowed = Some {
   borrowed = borrowed,
   inputs = inputs,
@@ -84,6 +102,14 @@ let lookup name =
   | "isValidCharCode" -> owned "is_valid_char_code" [int] Poly.bool
   | "stringLength" -> read "string_length" [text] int
   | "stringByteAt" -> call "string_byte_at_borrowed" [text, int] int [true, false]
+  | "stringByteEnd" -> call "string_byte_end_borrowed" [text, int, int] int [true, false, false]
+  | "stringBytesAll" -> call "string_bytes_all_borrowed" [
+    text,
+    int,
+    int,
+    int,
+    int
+  ] Poly.bool [true, false, false, false, false]
   | "stringContains" -> read "string_contains" [text, text] Poly.bool
   | "stringFind" -> read "string_find" [text, text] int
   | "substring" -> owned "string_substring" [int, int, text] text
@@ -98,6 +124,18 @@ let lookup name =
   | "arrayJoin" -> read "array_join" [text, array text] text
   | "bytesLength" -> read "bytes_length" [bytes] int
   | "bytesGet" -> call "bytes_get_borrowed" [bytes, int] int [true, false]
+  | "bytesFindUtf8" -> call "bytes_find_utf8_borrowed" [
+    bytes,
+    text,
+    int,
+    int
+  ] int [true, true, false, false]
+  | "bytesSpan" -> call "bytes_span_borrowed" [
+    bytes,
+    int,
+    int,
+    Poly.Apply "*" [int, int, int, int]
+  ] int [true, false, false, true]
   | "bytesFind" -> call "bytes_find_borrowed" [
     bytes,
     bytes,
@@ -112,4 +150,43 @@ let lookup name =
   | "bytesIsUtf8" -> read "bytes_is_utf8" [bytes] Poly.bool
   | "bytesFromString" -> owned "bytes_from_string" [text] bytes
   | "bytesToString" -> owned "bytes_to_string" [bytes] text
+  | "textGraphemes" -> owned "text_graphemes" [text] (array text)
+  | "textWidth" -> owned "text_width" [Poly.bool, text] int
+  | "regexCompile" -> owned "regex_compile" [text, array int] (regexResult regex)
+  | "regexFindText" -> owned "regex_find_text" [regex, text, array int] (regexResult spans)
+  | "regexFindBytes" -> owned "regex_find_bytes" [regex, bytes, array int] (regexResult spans)
+  | "regexTestText" -> owned "regex_test_text" [regex, text, array int] (regexResult Poly.bool)
+  | "regexTestBytes" -> owned "regex_test_bytes" [regex, bytes, array int] (regexResult Poly.bool)
+  | "regexNames" -> owned "regex_names" [regex] (regexResult (array (option text)))
+  | "regexByteIndex" ->
+    owned "regex_byte_index" [text, int] (regexResult (Poly.Apply "*" [int, int]))
+  | "regexSlice" -> call "regex_slice_borrowed" [
+    text,
+    int,
+    int
+  ] (regexResult text) [true, false, false]
+  | "regexEscape" -> owned "regex_escape" [text] text
+  | "compressionCreate" -> owned "compression_create" [array int] (result codec codecError)
+  | "compressionStep" ->
+    owned "compression_step" [
+      codec,
+      bytes,
+      array int
+    ] (Poly.Apply "*" [codec, bytes, array int, option codecError])
+  | "textPairsFromList" -> owned "text_pairs_from_list" [fields] pairs
+  | "textPairsFromRanges" -> owned "text_pairs_from_ranges" [text, array int] (result pairs text)
+  | "textPairsToList" -> owned "text_pairs_to_list" [pairs] fields
+  | "textPairsGet" -> read "text_pairs_get" [pairs, text] (option text)
+  | "textPairsGetAll" -> read "text_pairs_get_all" [pairs, text] (Poly.list text)
+  | "textPairsIsEmpty" -> read "text_pairs_is_empty" [pairs] Poly.bool
+  | "textPairsRenderList" -> read "text_pairs_render_list" [text, text, text, text, fields] bytes
+  | "textPairsRenderRows" -> call "text_pairs_render_rows_borrowed" [
+    text,
+    text,
+    text,
+    text,
+    int,
+    Poly.bool,
+    Poly.list (Poly.Apply "*" [int, text, text])
+  ] bytes [true, true, true, true, false, false, true]
   | _ -> None

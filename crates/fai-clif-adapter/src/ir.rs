@@ -4,7 +4,20 @@
 use serde::{Deserialize, Serialize};
 
 pub(crate) const VERSION: u32 = 1;
-pub(crate) const TARGET: &str = "x86_64-unknown-linux-gnu";
+
+/// The machine types and relocation widths are fixed to the supported 64-bit
+/// little-endian hosts. A batch is always compiled on its target machine.
+pub(crate) fn native_target(name: &str) -> bool {
+    matches!(
+        name,
+        "x86_64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-gnu"
+            | "x86_64-apple-darwin"
+            | "aarch64-apple-darwin"
+            | "x86_64-pc-windows-msvc"
+            | "aarch64-pc-windows-msvc"
+    ) && name == target_lexicon::HOST.to_string()
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

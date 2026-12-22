@@ -1,0 +1,79 @@
+module NativeTarget
+
+// These hosts share the 64-bit little-endian value layout. The adapter
+// independently checks that the requested triple names its own host.
+internal type Target =
+  | LinuxX64
+  | LinuxArm64
+  | MacX64
+  | MacArm64
+  | WindowsX64
+  | WindowsArm64
+
+internal triple : Target -> String
+let triple target =
+  match target with
+  | LinuxX64 -> "x86_64-unknown-linux-gnu"
+  | LinuxArm64 -> "aarch64-unknown-linux-gnu"
+  | MacX64 -> "x86_64-apple-darwin"
+  | MacArm64 -> "aarch64-apple-darwin"
+  | WindowsX64 -> "x86_64-pc-windows-msvc"
+  | WindowsArm64 -> "aarch64-pc-windows-msvc"
+
+internal parse : String -> Result Target String
+let parse name =
+  let targets = [LinuxX64, LinuxArm64, MacX64, MacArm64, WindowsX64, WindowsArm64]
+  match List.find (fun target -> triple target = name) targets with
+  | None -> Err ("unsupported native compilation target: " ++ name)
+  | Some target -> Ok target
+
+internal windows : Target -> Bool
+let windows target = target = WindowsArm64 || target = WindowsX64
+
+internal apple : Target -> Bool
+let apple target = target = MacArm64 || target = MacX64
+
+internal privateReturns : Target -> Int -> Bool
+let privateReturns target count = count > 2 || (target = WindowsX64 && count = 2)
+
+let elf machine bytes =
+  Bytes.length bytes >= 64 && Bytes.slice 0 6 bytes = Bytes.fromList [
+    127,
+    69,
+    76,
+    70,
+    2,
+    1
+  ] && Bytes.slice 16 20 bytes = Bytes.fromList [1, 0, machine, 0]
+
+let mach cpu bytes =
+  Bytes.length bytes >= 32 && Bytes.slice 0 8 bytes = Bytes.fromList [
+    207,
+    250,
+    237,
+    254,
+    cpu,
+    0,
+    0,
+    1
+  ] && Bytes.slice 12 16 bytes = Bytes.fromList [1, 0, 0, 0]
+
+let coff kind bytes =
+  Bytes.length bytes >= 20 && Bytes.slice 0 2 bytes = Bytes.fromList [
+    100,
+    kind
+  ] && Bytes.slice 2 4 bytes <> Bytes.fromList [
+    0,
+    0
+  ] && Bytes.slice 16 18 bytes = Bytes.fromList [0, 0]
+
+// A valid content digest alone cannot identify the file format or ISA.
+internal object : Target -> Bytes -> Bool
+let object target bytes =
+  match target with
+  | LinuxX64 -> elf 62 bytes
+  | LinuxArm64 -> elf 183 bytes
+  | MacX64 -> mach 7 bytes
+  | MacArm64 -> mach 12 bytes
+  | WindowsX64 -> coff 134 bytes
+  | WindowsArm64 -> coff 170 bytes

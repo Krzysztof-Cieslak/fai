@@ -1,0 +1,145 @@
+module PackageScopeTests
+
+let library key deps = { dependencies = Dict.fromList deps, package = key, role = "L" }
+
+let source path owner text = (path, owner, text)
+
+let app deps body = source "app" (library "app" deps) ("module App\n" ++ body)
+
+let load acc entry =
+  let (env, db) = acc
+  let (path, owner, text) = entry
+  (Dict.insert path owner env, FunctionalBackend.put path (Bytes.fromString text) db)
+
+let run files db =
+  let (env, loaded) = List.foldl load (Dict.empty, db) files
+  FunctionalWorkspace.run ScalarWorkspace.Objects (Dict.keys env) (FunctionalBackend.packages env loaded)
+
+let cold files = run files (FunctionalBackend.empty 2000)
+
+let result files =
+  let r = cold files
+  let errors = List.map (fun item -> item.issue.message) r.output.diagnostics
+  Expect.isTrue (String.join "; " errors) (List.isEmpty errors && Dict.member "Papp$L$App.answer" r.output.objects)
+
+let problem files code =
+  let errors = (cold files).output.diagnostics
+  let codes = List.map (fun item -> item.issue.code) errors
+  Expect.isTrue (String.join "; " codes) (List.any (fun row ->
+    row.path = "app" && row.issue.code = code) errors)
+
+let root =
+  source "Json" (library "json" []) "module Json\npublic type Value = | Number Int\npublic read : Value -> Int\nlet read (Number n) = n"
+
+let facade visibility =
+  source "Web" (library "web" [
+    ("json", "json")
+  ]) ("module Web\n" ++ visibility ++ "import json.Json as Data")
+
+let reexport _ =
+  let text = "import web.Web as W\nimport json.Json as J\nlet answer = W.Data.read (J.Number 42)"
+  result [app [("web", "web"), ("json", "json")] text, root, facade "public "]
+
+let nested _ =
+  let outer =
+    "module Outer\nmodule Inner =\n  public type Value = | Number Int\n  public read : Value -> Int\n  let read (Number n) = n"
+  let entry =
+    "import lib.Outer.Inner as I\npublic n : I.Value\nlet n = I.Number 42\nlet answer = I.read n"
+  result [app [("lib", "lib")] entry, source "Outer" (library "lib" []) outer]
+
+let unknown _ =
+  let text = "// λ\nimport missing.Json as J\nlet answer = 0"
+  let first = cold [app [] text]
+  let moved = run [app [] ("// moved\n" ++ text)] first.db
+  let fresh = cold [app [] ("// moved\n" ++ text)]
+  match moved.output.diagnostics with
+  | [{ issue, path }] ->
+    Expect.isTrue issue.message (path = "app" && issue.code = "FAI2021" && issue.span = Syntax.span 33 40 && moved.output = fresh.output)
+  | _ -> Expect.fail "missing dependency must have one located error"
+
+let separate _ =
+  let left = source "left" (library "left" []) "module Numbers\npublic first : Int\nlet first = 40"
+  let right =
+    source "right" (library "right" []) "module Numbers\npublic first : Int\nlet first = 2"
+  let user =
+    app [
+      ("left", "left"),
+      ("right", "right")
+    ] "import left.Numbers as L\nimport right.Numbers as R\nlet answer = L.first + R.first"
+  let checked = cold [left, right, user]
+  let objects = checked.output.objects
+  Expect.isTrue "independent package definitions" (List.isEmpty checked.output.diagnostics && Dict.member "Pleft$L$Numbers.first" objects && Dict.member "Pright$L$Numbers.first" objects)
+
+let noImplicit _ =
+  problem [root, app [("json", "json")] "let answer = Json.read (Json.Number 2)"] "FAI2008"
+
+let privateAlias _ =
+  problem [root, facade "", app [("web", "web")] "import web.Web.Data\nlet answer = 42"] "FAI2022"
+
+let hidden _ =
+  let secret =
+    source "Library" (library "lib" []) "module Library\ninternal secret : Int\nlet secret = 42"
+  problem [secret, app [("lib", "lib")] "import lib.Library\nlet answer = Library.secret"] "FAI2020"
+
+let internalUse _ =
+  let owner = library "lib" []
+  let executable = { owner with role = "Eapp" }
+  let items = [
+    source "lib" owner "module Library\ninternal secret : Int\nlet secret = 42",
+    source "app" executable "module Main\nlet answer = Library.secret"
+  ]
+  let checked = cold items
+  Expect.isTrue "same package" (List.isEmpty checked.output.diagnostics && Dict.member "Plib$Eapp$Main.answer" checked.output.objects)
+
+let collision _ =
+  let local = source "local" (library "app" []) "module Json"
+  problem [local, root, app [("json", "json")] "import json.Json\nlet answer = 0"] "FAI2023"
+
+let cyclic _ =
+  let a = source "a" (library "a" [("b", "b")]) "module A\npublic import b.B.X as X"
+  let b = source "b" (library "b" [("a", "a")]) "module B\npublic import a.A.X as X"
+  problem [a, b, app [("a", "a")] "import a.A.X\nlet answer = 0"] "FAI2024"
+
+let rebound _ =
+  let number key literal =
+    source key (library key []) ("module Data\npublic first : Int\nlet first = " ++ literal)
+  let scope key = [
+    number "old" "1",
+    number "new" "42",
+    app [("lib", key)] "import lib.Data\nlet answer = Data.first"
+  ]
+  let original = cold (scope "old")
+  let warm = run (scope "new") original.db
+  let fresh = cold (scope "new")
+  let answer = Dict.get "Papp$L$App.answer"
+  Expect.isTrue "a changed dependency replaces the selected symbol" (List.isEmpty fresh.output.diagnostics && warm.output = fresh.output && answer warm.output.objects <> answer original.output.objects)
+
+let comment _ =
+  let entry prefix =
+    app [("json", "json")] (prefix ++ "import json.Json\nlet answer = Json.read (Json.Number 42)")
+  let first = cold [root, entry ""]
+  let latest = [root, entry "// moved\n"]
+  let warm = run latest first.db
+  let clean = cold latest
+  let changed key =
+    match key with
+    | FunctionalBackend.Frontend FunctionalQueries.Directory | FunctionalBackend.Frontend (FunctionalQueries.Infer _) | FunctionalBackend.Object _ ->
+      true
+    | _ -> false
+  Expect.isTrue "position independent imports" (List.isEmpty clean.output.diagnostics && warm.output = clean.output && not (List.any changed warm.trace.runs))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "package module resolution" [
+  Test.test "public re-exports retain nominal identity" reexport,
+  Test.test "nested imports select types and constructors" nested,
+  Test.test "unknown dependency spans follow movement" unknown,
+  Test.test "same module names in distinct packages never alias" separate,
+  Test.test "dependencies require import declarations" noImplicit,
+  Test.test "do not follow a private import" privateAlias,
+  Test.test "internal values stay in their package" hidden,
+  Test.test "a package executable sees its own internal library API" internalUse,
+  Test.test "alias conflicts with an automatic module" collision,
+  Test.test "reject re-export cycles" cyclic,
+  Test.test "a manifest-only edit changes the resolved call" rebound,
+  Test.test "a comment does not invalidate import bindings" comment
+]

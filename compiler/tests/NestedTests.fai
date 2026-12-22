@@ -1,0 +1,69 @@
+module NestedTests
+
+let put path text db = FunctionalBackend.put path (Bytes.fromString text) db
+
+let start text use =
+  put "Use" ("module Use\n" ++ use) (put "M" ("module M\n" ++ text) (FunctionalBackend.empty 4096))
+
+let compile db = FunctionalWorkspace.run ScalarWorkspace.Objects ["M", "Use"] db
+
+let successful source use =
+  let run = compile (start source use)
+  let errors = List.map (fun item -> item.issue.message) run.output.diagnostics
+  Expect.isTrue (String.join "; " errors) (List.isEmpty errors && Dict.member "Use.answer" run.output.objects)
+
+let shadow _ =
+  let source =
+    "let number = 40\nmodule N =\n  let number = true\n  module Deeper =\n    let choose = if number then M.number else 0\nlet answer = N.Deeper.choose + 2"
+  successful source "let answer = 42"
+
+let constructors _ =
+  let source =
+    "module Inner =\n  public type Value = | Value Int\n  public extract : Value -> Int\n  let extract (Value n) = n"
+  successful source "let value = M.Inner.Value 42\nlet answer = M.Inner.extract value"
+
+let enclosingInterface _ =
+  let source =
+    "interface Show =\n  number : Int -> Int\nmodule Inner =\n  let instance = { Show with number x = x + 1 }\nlet answer = Inner.instance.number 41"
+  successful source "let answer = 42"
+
+let opacity _ =
+  let source =
+    "module Inner =\n  public opaque type T = | Hidden Int\n  public build : Int -> T\n  let build x = Hidden x\nlet local = Inner.Hidden 42"
+  let ok = compile (start source "let answer = M.Inner.build 42")
+  let bad = compile (put "Use" "module Use\nlet answer = M.Inner.Hidden 42" ok.db)
+  let issues = List.map (fun item -> item.issue.code) bad.output.diagnostics
+  Expect.isTrue "opaque throughout the defining file" (List.isEmpty ok.output.diagnostics && issues = [
+    "FAI2018"
+  ])
+
+let privateUse _ =
+  let source = "module Inner =\n  let privateValue = 42\nlet local = Inner.privateValue"
+  let run = compile (start source "let answer = M.Inner.privateValue")
+  match run.output.diagnostics with
+  | [{ issue, path }] ->
+    Expect.isTrue issue.message (path = "Use" && issue.code = "FAI2003" && issue.span = Syntax.span 24 44)
+  | _ -> Expect.fail "missing private diagnostic"
+
+let moved _ =
+  let source = "module Inner =\n  public double : Int -> Int\n  let double x = x * 2"
+  let use = "let answer = M.Inner.double 21"
+  let original = compile (start source use)
+  let updated = "// λ\n" ++ source
+  let warm = compile (put "M" ("module M\n" ++ updated) original.db)
+  let cold = compile (start updated use)
+  let reran key =
+    match key with
+    | FunctionalBackend.Object _ | FunctionalBackend.Frontend (FunctionalQueries.Infer _) -> true
+    | _ -> false
+  Expect.isTrue "movement affects positions only" (List.isEmpty cold.output.diagnostics && cold.output = warm.output && not (List.any reran warm.trace.runs))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "nested scopes" [
+  Test.test "prefer the nearest lexical binding" shadow,
+  Test.test "qualify nested constructors and values" constructors,
+  Test.test "resolve a parent interface in a nested instance" enclosingInterface,
+  Test.test "observe opacity at the file boundary" opacity,
+  Test.test "reject a private member across files" privateUse,
+  Test.test "cut off shifted nested bodies before inference and emission" moved
+]

@@ -14,7 +14,12 @@ let read ctx definitions id =
 
 let make source =
   let tree = parsed source
-  let ctx = { local = Set.fromList ["Choice", "Option", "Id"], scope = "M", tree = tree }
+  let ctx = {
+    local = Set.fromList ["Choice", "Option", "Id"],
+    scope = "M",
+    space = ModuleSpace.empty,
+    tree = tree
+  }
   List.foldl (read ctx) Algebra.defaults tree.roots
 
 let choice _ =

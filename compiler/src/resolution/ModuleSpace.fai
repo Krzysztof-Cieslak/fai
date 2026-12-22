@@ -1,0 +1,56 @@
+module ModuleSpace
+
+// Module bindings always retain the defining identity, including after
+// import aliases and public re-exports. A lexical child inherits enclosing
+// declarations. Expressions check local binders before this environment.
+internal type Names = {
+  modules : Dict String String,
+  publicAliases : Dict (String * String) String,
+  types : Dict String String,
+  values : Dict String String
+}
+
+internal empty : Names
+let empty = {
+  modules = Dict.empty,
+  publicAliases = Dict.empty,
+  types = Dict.empty,
+  values = Dict.empty
+}
+
+let descend aliases scope segment = Dict.getOr (scope ++ "." ++ segment) (scope, segment) aliases
+
+internal scope : Names -> String -> String
+let scope names raw =
+  match String.split "." raw with
+  | [] -> raw
+  | first :: rest ->
+    List.foldl (descend names.publicAliases) (Dict.getOr first first names.modules) rest
+
+internal qualified : Names -> String -> String
+let qualified names raw =
+  match List.reverse (String.split "." raw) with
+  | member :: parent :: rest ->
+    let prefix = String.join "." (List.reverse (parent :: rest))
+    scope names prefix ++ "." ++ member
+  | _ -> raw
+
+internal typeReference : Names -> String -> String
+let typeReference names raw =
+  if String.contains raw "." then
+    qualified names raw
+  else
+    match Dict.get raw names.types with
+    | Some provider -> provider ++ "." ++ raw
+    | None -> raw
+
+internal extend : String -> Set String -> Dict String (List Ast.ItemId) -> Names -> Names
+let extend owner local children parent =
+  let named name _ = owner ++ "." ++ name
+  let declared = Set.foldl (fun name types -> Dict.insert name owner types) parent.types local
+  { parent with modules = Dict.union (Dict.map named children) parent.modules, types = declared }
+
+internal bind : String -> Set String -> Names -> Names
+let bind owner local parent =
+  let values = Set.foldl (fun name known -> Dict.insert name owner known) parent.values local
+  { parent with values = values }

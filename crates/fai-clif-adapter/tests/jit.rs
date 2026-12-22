@@ -1,7 +1,5 @@
 //! Exercise the isolated JIT boundary, including symbol and calling-convention checks.
 
-#![cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
-
 use std::fs;
 use std::process::Command;
 
@@ -11,7 +9,7 @@ fn unit(cell: &str, arity: u64) -> Value {
     let words = [1_u64 << 38, 0, 48, 0, arity, 0];
     let bytes: Vec<_> = words.into_iter().flat_map(u64::to_le_bytes).collect();
     json!({
-        "version":1, "target":"x86_64-unknown-linux-gnu",
+        "version":1, "target":target_lexicon::HOST.to_string(),
         "settings":{"optLevel":"speed","pic":false},
         "imports":[], "dataImports":["FAI_CLOSURE_DESC"],
         "data":[{"name":cell,"export":true,"writable":false,"align":8,"bytes":bytes,

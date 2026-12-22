@@ -114,12 +114,18 @@ pub(crate) fn module_label(db: &dyn Db, def: DefId) -> String {
     };
     let label =
         module_name(db, file).map_or_else(|| "M".to_owned(), |ModuleName(s)| s.as_str().to_owned());
+    format!("{}{label}", module_prefix(db, file))
+}
+
+/// Package and source-role prefix shared by native symbols and test identities.
+/// The module name comes from the active compiler's parser.
+pub(crate) fn module_prefix(db: &dyn Db, file: SourceFile) -> String {
     let package = match file.origin(db) {
         fai_db::SourceOrigin::Package(id) => fai_db::package_environment(db, id).map_or_else(
             || format!("unregistered:{}", id.index()),
             |package| package.key(db).clone(),
         ),
-        _ if matches!(file.role(db), fai_db::SourceRole::Library) => return label,
+        _ if matches!(file.role(db), fai_db::SourceRole::Library) => return String::new(),
         fai_db::SourceOrigin::User => "legacy".to_owned(),
         fai_db::SourceOrigin::StandardLibrary => "std".to_owned(),
     };
@@ -133,7 +139,7 @@ pub(crate) fn module_label(db: &dyn Db, def: DefId) -> String {
     hash.update(&(package.len() as u64).to_le_bytes());
     hash.update(package.as_bytes());
     hash.update(role.as_bytes());
-    format!("package:{}:{label}", hash.finalize().to_hex())
+    format!("package:{}:", hash.finalize().to_hex())
 }
 
 /// Builds the backend symbol base from a module label and a binding name. Pure,
@@ -1454,95 +1460,7 @@ pub fn jit_run_bundle(bundle: &WireBundle) -> i32 {
     )
 }
 
-/// Applies self-imposed resource limits from the environment (set by the daemon
-/// when supervising a run or test). A CPU-time limit (`FAI_RUN_CPU_SECS`,
-/// seconds) is the default guard; a memory cap (`FAI_RUN_AS_BYTES`, bytes) is
-/// opt-in. Enforced via `setrlimit` on Unix and a Job Object on Windows; a no-op
-/// on other targets.
-#[cfg(unix)]
-pub(crate) fn apply_run_limits() {
-    use nix::sys::resource::{Resource, setrlimit};
-    if let Ok(secs) = std::env::var("FAI_RUN_CPU_SECS").map(|v| v.parse::<u64>())
-        && let Ok(secs) = secs
-    {
-        let _ = setrlimit(Resource::RLIMIT_CPU, secs, secs);
-    }
-    if let Ok(bytes) = std::env::var("FAI_RUN_AS_BYTES").map(|v| v.parse::<u64>())
-        && let Ok(bytes) = bytes
-    {
-        let _ = setrlimit(Resource::RLIMIT_AS, bytes, bytes);
-    }
-}
-
-/// Assigns the current process to a new Job Object carrying the requested limits
-/// — a per-process committed-memory cap (`FAI_RUN_AS_BYTES`) and/or a user-mode
-/// CPU-time limit (`FAI_RUN_CPU_SECS`) — which the OS enforces by terminating the
-/// process when either is exceeded (the peer of the Unix `setrlimit` path). The
-/// job handle is intentionally left open: the assigned process keeps the job and
-/// its limits alive, and the OS reclaims both on exit. Best-effort throughout — a
-/// failure (e.g. an environment that forbids job nesting) just leaves the worker
-/// unbounded by the job, exactly as a failed `setrlimit` would.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-pub(crate) fn apply_run_limits() {
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-        JOB_OBJECT_LIMIT_PROCESS_TIME, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-    let cpu_secs = std::env::var("FAI_RUN_CPU_SECS").ok().and_then(|v| v.parse::<u64>().ok());
-    let mem_bytes = std::env::var("FAI_RUN_AS_BYTES").ok().and_then(|v| v.parse::<u64>().ok());
-    if cpu_secs.is_none() && mem_bytes.is_none() {
-        return;
-    }
-
-    // SAFETY: a null attribute pointer and null name request a new, unnamed job
-    // object; the call returns null on failure, which we treat as "no limits".
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if job.is_null() {
-        return;
-    }
-
-    // SAFETY: the struct is plain-old-data (integers and nested integer structs),
-    // so an all-zero value is a valid, limit-free starting point.
-    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    let mut flags = 0u32;
-    if let Some(secs) = cpu_secs {
-        // PerProcessUserTimeLimit counts user-mode time in 100-nanosecond ticks.
-        info.BasicLimitInformation.PerProcessUserTimeLimit = secs.saturating_mul(10_000_000) as i64;
-        flags |= JOB_OBJECT_LIMIT_PROCESS_TIME;
-    }
-    if let Some(bytes) = mem_bytes {
-        info.ProcessMemoryLimit = bytes as usize;
-        flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-    }
-    info.BasicLimitInformation.LimitFlags = flags;
-
-    // SAFETY: `info` is fully initialized; we pass its address and exact byte
-    // length for the matching extended-limit information class.
-    let set = unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            (&raw const info).cast(),
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    };
-    if set == 0 {
-        return;
-    }
-
-    // SAFETY: GetCurrentProcess yields a pseudo-handle to this process; assigning
-    // it to the configured job binds the limits to us.
-    unsafe {
-        AssignProcessToJobObject(job, GetCurrentProcess());
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn apply_run_limits() {}
+pub(crate) use fai_runtime::worker_limits::apply_run_limits;
 
 /// Writes the objects and the runtime archive to a temporary directory and links
 /// them into a native executable, returning the path actually produced (which
@@ -1606,7 +1524,7 @@ fn link(
 
 /// The `-L<dir>` / `-l<name>` linker flags for the project's declared native
 /// libraries (Unix `cc` syntax).
-fn native_lib_flags(native: &crate::manifest::NativeDeps) -> Vec<String> {
+pub(crate) fn native_lib_flags(native: &crate::manifest::NativeDeps) -> Vec<String> {
     let mut flags = Vec::new();
     for dir in &native.lib_dirs {
         flags.push(format!("-L{}", dir.display()));
@@ -1633,8 +1551,7 @@ fn link_unix(
     native_libs: &[&str],
     native: &crate::manifest::NativeDeps,
 ) -> Result<(), String> {
-    let linker = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
-    let mut command = std::process::Command::new(&linker);
+    let mut command = std::process::Command::new(host_linker());
     command.args(objects).arg(archive).arg("-o").arg(out.as_std_path());
     command.arg(if cfg!(target_vendor = "apple") {
         "-Wl,-dead_strip"
@@ -1697,18 +1614,11 @@ fn select_msvc_linker(
     "link.exe".into()
 }
 
-/// Links with the MSVC linker (`link.exe`, overridable via `$FAI_LINKER`). The
-/// runtime archive's objects carry `/DEFAULTLIB` directives for the C runtime, so
-/// the CRT entry point (`mainCRTStartup`) finds the emitted `main`; the reported
-/// Win32 import libraries cover the rest. Requires the MSVC environment (the
-/// `LIB` paths) on `PATH`, as a normal Rust toolchain build already does.
-fn link_msvc(
-    objects: &[std::path::PathBuf],
-    archive: &std::path::Path,
-    out: &Utf8Path,
-    native_libs: &[&str],
-    native: &crate::manifest::NativeDeps,
-) -> Result<(), String> {
+/// Select the host linker independently of the producer of the object files.
+pub(crate) fn host_linker() -> std::path::PathBuf {
+    if !cfg!(target_env = "msvc") {
+        return std::env::var_os("CC").map_or_else(|| "cc".into(), Into::into);
+    }
     let target = match std::env::consts::ARCH {
         "x86_64" => "x64",
         "aarch64" => "arm64",
@@ -1718,13 +1628,25 @@ fn link_msvc(
     let tools = std::env::var_os("VCToolsInstallDir").map(std::path::PathBuf::from);
     // Developer-shell metadata avoids a same-named Unix utility earlier on a
     // Git Bash PATH. Explicit user selection continues to take precedence.
-    let linker = select_msvc_linker(
+    select_msvc_linker(
         std::env::var_os("FAI_LINKER").map(Into::into),
         tools.as_deref(),
         &host,
         target,
-    );
-    let mut command = std::process::Command::new(&linker);
+    )
+}
+
+/// The runtime archive's objects carry `/DEFAULTLIB` directives for the C runtime,
+/// so the CRT entry point (`mainCRTStartup`) finds the emitted `main`. Requires
+/// the same MSVC developer environment as the native Rust build.
+fn link_msvc(
+    objects: &[std::path::PathBuf],
+    archive: &std::path::Path,
+    out: &Utf8Path,
+    native_libs: &[&str],
+    native: &crate::manifest::NativeDeps,
+) -> Result<(), String> {
+    let mut command = std::process::Command::new(host_linker());
     command.arg("/NOLOGO").arg("/SUBSYSTEM:CONSOLE").arg("/OPT:REF").arg(format!("/OUT:{out}"));
     // Search directories for the runtime archive's bundled dependency libraries
     // (e.g. `windows-targets`'s `windows.<ver>.lib`).
@@ -1748,7 +1670,7 @@ fn link_msvc(
         .map_err(|e| format!("writing linker response file {}: {e}", response.display()))?;
     let mut argument = std::ffi::OsString::from("@");
     argument.push(&response);
-    run_linker(std::process::Command::new(&linker).arg(argument))
+    run_linker(std::process::Command::new(command.get_program()).arg(argument))
 }
 
 fn msvc_response_file<'a>(

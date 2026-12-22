@@ -150,7 +150,8 @@ let binary ctx site symbol left right state =
     let checked = Constraints.same ctx site a b next
     Constraints.atom "Bool" { checked with comparisons = (site, a) :: checked.comparisons }
 
-let methodTypes ctx info = if ctx.body.id.scope = info.id.scope then info.local else info.exported
+let methodTypes ctx info =
+  if Global.sameFile ctx.body.id.scope info.id.scope then info.local else info.exported
 
 let specialize params ty = Poly.substitute (List.map Poly.Shared params) ty
 
@@ -215,9 +216,9 @@ let instance ctx site name entries state =
   | None -> reject "FAI3016" ("expected an interface `" ++ name ++ "`")
   | Some info ->
     let methods = methodTypes ctx info
-    if info.id.scope <> ctx.body.id.scope && info.visibility = Ast.Private then
+    if not (Global.sameFile info.id.scope ctx.body.id.scope) && info.visibility = Ast.Private then
       reject "FAI2003" ("private interface `" ++ name ++ "`")
-    else if info.visibility = Ast.Internal && Library.reserved info.id.scope <> Library.reserved ctx.body.id.scope then
+    else if info.visibility = Ast.Internal && not (Library.sameOrigin info.id.scope ctx.body.id.scope) then
       reject "FAI2020" ("internal interface `" ++ name ++ "` belongs to a different origin")
     else if List.member key ["Prelude.Num", "Prelude.Eq", "Prelude.Ord"] then
       reject "FAI3017" "built-in operator interfaces are sealed"

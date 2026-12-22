@@ -20,15 +20,15 @@ let semantic id db =
       (b, Ok (CoreSnapshot.typed source layout))
     | _ -> (b, Err ("missing typed input " ++ Global.text id))
 
-let emit name typed owned batch = JsonText.object [
+let emit target name typed owned batch = JsonText.object [
   ("name", JsonText.string name),
   ("typed", typed),
   ("owned", OwnershipSnapshot.definition owned),
-  ("instructions", JsonText.string (SourceDriver.digest (Bytes.fromString (MachineJson.encode batch))))
+  ("instructions", JsonText.string (SourceDriver.digest (Bytes.fromString (MachineJson.encodeFor target batch))))
 ]
 
-definitions : Console -> List (String * Machine.Batch) -> Db -> Unit / { Console }
-let definitions console remaining db =
+definitions : NativeTarget.Target -> Console -> List (String * Machine.Batch) -> Db -> Unit / { Console }
+let definitions target console remaining db =
   match remaining with
   | [] -> ()
   | (name, batch) :: rest ->
@@ -37,13 +37,13 @@ let definitions console remaining db =
     let (b, owned) = lookup (FunctionalBackend.OwnershipOf id) a
     match (typed, owned) with
     | (Ok tree, Ok (FunctionalBackend.Function code)) ->
-      let _ = console.writeLine (emit name tree code batch)
-      definitions console rest b
+      let _ = console.writeLine (emit target name tree code batch)
+      definitions target console rest b
     | (Err problem, _) -> console.writeLine (SourceDriver.failure problem)
     | _ -> console.writeLine (SourceDriver.failure ("missing owned function " ++ name))
 
-internal write : Console -> String -> List String -> FunctionalBackend.Database -> Unit / { Console }
-let write console first files db =
+internal write : NativeTarget.Target -> Console -> String -> List String -> FunctionalBackend.Database -> Unit / { Console }
+let write target console first files db =
   let run = FunctionalWorkspace.run (ScalarWorkspace.Executable first) files db
   match Dict.get "$launcher" run.output.objects with
   | None -> console.writeLine (FunctionalReport.render run [] None ScalarReport.empty)
@@ -53,7 +53,7 @@ let write console first files db =
       ("schemaVersion", "1"),
       ("ok", "true"),
       ("count", Int.toString (Dict.size selected)),
-      ("launcher", JsonText.string (SourceDriver.digest (Bytes.fromString (MachineJson.encode launcher))))
+      ("launcher", JsonText.string (SourceDriver.digest (Bytes.fromString (MachineJson.encodeFor target launcher))))
     ]
     let _ = console.writeLine header
-    definitions console (Dict.toList selected) run.db
+    definitions target console (Dict.toList selected) run.db

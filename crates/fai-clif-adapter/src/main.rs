@@ -98,6 +98,7 @@ fn main() -> ExitCode {
     if let [flag, request] = args.as_slice()
         && flag == "--jit"
     {
+        fai_runtime::worker_limits::apply_run_limits();
         return match read(Path::new(request)).and_then(|bytes| jit::run(&bytes)) {
             Ok(status) => ExitCode::from(u8::try_from(status).unwrap_or(1)),
             Err(error) => {
