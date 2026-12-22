@@ -67,6 +67,7 @@ let wrap id wrapper product =
         match facts.shape.output with
         | Anf.Spread width -> [8 * width]
         | Anf.Outcome -> [8]
+        | Anf.IntState -> [16]
         | _ -> []
       | _ -> []
     let export =

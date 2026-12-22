@@ -10,6 +10,7 @@ internal type Rep =
   | Word
   | Niche
   | Outcome
+  | IntState
 
 internal type Shape = { inputs : List Rep, output : Rep }
 
@@ -21,6 +22,8 @@ internal type Operator =
   | Unbox Int
   | EmptyOption
   | Tagged Int Int
+  | Pair Int Int
+  | First Int
   | Payload Int
   | Encode Int
   | Decode Int
@@ -115,42 +118,54 @@ let representation enabled ty =
       | _ -> rep ty
     | _ -> Word
 
-// These layouts have exactly one owner. For a Result the additional
-// tag lane is a raw integer, independent of the payload's lifetime.
+// These layouts have exactly one owner. A Result's tag or an integer
+// cursor accompanying a state value occupies one additional raw lane.
 internal special : Rep -> Bool
-let special rep = rep = Niche || rep = Outcome
+let special rep = rep = Niche || rep = Outcome || rep = IntState
 
 internal tracked : Dict Int Rep -> Int -> Bool
 let tracked table id =
   match Dict.get id table with
-  | Some Word | Some Niche | Some Outcome -> true
+  | Some Word | Some Niche | Some Outcome | Some IntState -> true
   | _ -> false
 
-let payload ty =
+internal resourceFree : Poly.Ty -> Bool
+let resourceFree ty =
   match ty with
   | Poly.Apply name [] -> List.member name ["Int", "Unit", "Bool", "Char", "Bytes", "String"]
   | Poly.Apply name args ->
     let known = List.member name ["List", "Array", "Prelude.Option", "Prelude.Result", "*"]
     let record = FieldRow.record name && not (FieldRow.openRow name)
-    (known || record) && List.all payload args
+    (known || record) && List.all resourceFree args
   | _ -> false
 
 internal layout : FunctionalOptimize.Options -> Poly.Ty -> Rep
 let layout options ty =
   match ty with
+  | Poly.Apply "*" [Poly.Apply "Int" [], Poly.Apply name _] ->
+    let state =
+      FieldRow.record name || String.contains name "." || List.member name [
+        "*",
+        "->",
+        "String",
+        "Bytes",
+        "Array",
+        "List"
+      ]
+    if state && options.spread && options.intState then IntState else Word
   | Poly.Apply "Prelude.Option" [arg] ->
     match arg with
     | Poly.Apply "Float" [] | Poly.Apply "Prelude.Option" _ -> Word
     | _ -> if options.niche then Niche else Word
   | Poly.Apply "Prelude.Result" [ok, error] ->
-    if options.results && payload ok && payload error then Outcome else Word
+    if options.results && resourceFree ok && resourceFree error then Outcome else Word
   | _ -> representation options.spread ty
 
-// Result parameters retain the uniform representation, including when
-// the function returns the same type. A direct return transfers both lanes.
+// Pair and Result parameters retain the uniform representation. A direct
+// return transfers both lanes even when an input has the same source type.
 let argument options ty =
   match layout options ty with
-  | Outcome -> Word
+  | Outcome | IntState -> Word
   | other -> other
 
 internal shapeWith : FunctionalOptimize.Options -> FunctionInfo.Signature -> Shape
@@ -174,7 +189,8 @@ internal inputs : Operator -> List Int
 let inputs op =
   match op with
   | Literal _ | Immediate _ | StringValue _ | GlobalValue _ | EmptyOption -> []
-  | Tagged _ id | Payload id | Encode id | Decode id -> [id]
+  | Tagged _ id | First id | Payload id | Encode id | Decode id -> [id]
+  | Pair number owner -> [number, owner]
   | Box id | Unbox id | Negate id | Tag id | Field id _ _ | Component id _ -> [id]
   | Arithmetic _ x y | Compare _ x y | Update x _ y -> [x, y]
   | FieldAt base index -> [base, index]
@@ -296,6 +312,13 @@ let project site base index width builder =
       add site Word (Payload base) builder
     else
       error "invalid payload projection" builder
+  | Some IntState ->
+    if width <> 2 || index < 0 || index > 1 then
+      error "invalid integer and state projection" builder
+    else if index = 0 then
+      add site Raw (First base) builder
+    else
+      add site Word (Payload base) builder
   | _ -> add site Word (Field base index width) builder
 
 let slot repr pair =
@@ -305,6 +328,13 @@ let slot repr pair =
 internal product : Int -> Rep -> List Int -> Builder -> Int * Builder
 let product site layout fields builder =
   match layout with
+  | IntState ->
+    match fields with
+    | [cursor, state] ->
+      let (raw, a) = coerce site Raw cursor builder
+      let (owner, b) = coerce site Word state a
+      add site IntState (Pair raw owner) b
+    | _ -> error "invalid integer and state product" builder
   | Spread n ->
     let (values, next) = adapt site (List.map (fun _ -> Real) (List.range 0 n)) fields builder
     add site layout (Bundle values) next

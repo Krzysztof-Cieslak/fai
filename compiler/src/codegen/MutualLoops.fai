@@ -22,10 +22,12 @@ let resultCount block =
 tail : Entries -> Machine.Block -> Option (String * List Int * List Machine.Op)
 let tail entries block =
   match (block.exit, List.reverse block.ops) with
-  | (Machine.Return [value], Machine.Call signature args :: rest) ->
+  | (Machine.Return values, Machine.Call signature args :: rest) ->
     match Dict.get signature.name entries with
     | Some other ->
-      if other.fn.signature = signature && List.length signature.returns = 1 && value + 1 = resultCount block then
+      let width = List.length signature.returns
+      let finish = resultCount block
+      if other.fn.signature = signature && width > 0 && values = List.range (finish - width) finish then
         Some (signature.name, args, List.reverse rest)
       else
         None

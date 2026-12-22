@@ -109,11 +109,15 @@ let validCall ctx binding =
   let result = Dict.get binding.id table
   match binding.op with
   | Anf.EmptyOption -> result = Some Anf.Niche
+  | Anf.Pair cursor owner ->
+    result = Some Anf.IntState && Dict.get cursor table = Some Anf.Raw && word owner
+  | Anf.First id -> Dict.get id table = Some Anf.IntState && result = Some Anf.Raw
   | Anf.Tagged tag id ->
     word id && ((result = Some Anf.Niche && tag = 1) || (result = Some Anf.Outcome && (tag = 0 || tag = 1)))
   | Anf.Payload id | Anf.Encode id -> special id && word binding.id
   | Anf.Decode id -> word id && special binding.id
-  | Anf.Tag id -> Anf.tracked table id && result = Some Anf.Raw
+  | Anf.Tag id ->
+    Anf.tracked table id && Dict.get id table <> Some Anf.IntState && result = Some Anf.Raw
   | Anf.FieldAt base index ->
     reps table [base, index, binding.id] = [Some Anf.Word, Some Anf.Raw, Some Anf.Word]
   | Anf.UpdateAt base index value ->
