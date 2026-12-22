@@ -44,10 +44,22 @@ let duplicate _ =
   let next = Flow.close Machine.Trap (Flow.close Machine.Trap builder)
   Expect.isTrue "duplicate terminator" (Result.isErr (Flow.finish next))
 
+let omitted _ =
+  let (_, first) = Flow.begin [Machine.I8]
+  let (head, a) = Flow.reserve [] first
+  let (body, b) = Flow.reserve [] a
+  let (done, c) = Flow.reserve [] b
+  let d = Flow.enter head (Flow.jump head [] c)
+  let e = Flow.enter body (Flow.branch 0 body done d)
+  let f = Flow.enter done (Flow.jump head [] e)
+  let result = Flow.finish (Flow.close (Machine.Return []) f)
+  Expect.isTrue "the back-edge did not carry the predicate" (result = Err "unbound virtual register on a control-flow edge")
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native block parameters" [
   Test.test "supply implicit join arguments" join,
   Test.test "reject a missing register" unbound,
   Test.test "reject an unfinished block" missing,
+  Test.test "a loop must carry its full state" omitted,
   Test.test "reject duplicate termination" duplicate
 ]
