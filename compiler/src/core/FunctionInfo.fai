@@ -15,6 +15,7 @@ internal type Intrinsic =
   | Not
   | Compare
   | ShowInt
+  | Write
 
 internal type Target =
   | Function Signature
@@ -46,6 +47,7 @@ let primitive id =
   | ("Prelude", "not") -> Some Not
   | ("Prelude", "compare") -> Some Compare
   | ("Int", "toString") -> Some ShowInt
+  | ("$Runtime", "writeLine") -> Some Write
   | _ -> None
 
 internal scheme : Intrinsic -> Poly.Ty
@@ -57,6 +59,7 @@ let scheme op =
   | Not -> Poly.function [Poly.bool] Poly.pure Poly.bool
   | Compare -> Poly.function [a, a] Poly.pure Poly.int
   | ShowInt -> Poly.function [Poly.int] Poly.pure (Poly.atom "String")
+  | Write -> Poly.function [Poly.atom "String"] Poly.console Poly.unit
 
 internal arity : Intrinsic -> Int
 let arity op =

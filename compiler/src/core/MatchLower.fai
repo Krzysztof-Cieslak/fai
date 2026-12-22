@@ -1,0 +1,86 @@
+module MatchLower
+
+internal type Locals = Dict Int Int
+
+internal type Context = { failure : Anf.Label, typed : FunctionInfo.Typed }
+
+let condition flag failure builder =
+  let (yes, first) = Anf.reserve [] builder
+  Anf.enter yes (Anf.branch flag yes failure first)
+
+let equal site expected actual failure builder =
+  let (matches, next) = Anf.add site Anf.Word (Anf.Compare "=" expected actual) builder
+  condition matches failure next
+
+let test site value literal failure builder =
+  let (expected, first) = Anf.literal site literal builder
+  let rep = Anf.rep (Poly.atom (Functional.literalType literal))
+  let (actual, next) = Anf.coerce site rep value first
+  equal site expected actual failure next
+
+let inspect site value tag failure builder =
+  let (actual, a) = Anf.add site Anf.Raw (Anf.Tag value) builder
+  let (expected, b) = Anf.add site Anf.Raw (Anf.Literal tag) a
+  equal site expected actual failure b
+
+let read locals name = Dict.getOr (-1) name locals
+
+// An alternative's successful reads flow into a single join. A failing
+// test transfers control directly to the next alternative or arm; lifetime
+// analysis will release fields that are dead on that edge.
+alternatives : Context -> Locals -> Int -> Int -> List Int -> Anf.Label -> List Functional.Pattern -> Anf.Builder -> Anf.Builder
+let alternatives ctx outer site value slots join options builder =
+  match options with
+  | [] -> Anf.fail "empty or-pattern" builder
+  | first :: rest ->
+    let (failure, a) = if List.isEmpty rest then (ctx.failure, builder) else Anf.reserve [] builder
+    let (locals, b) = pattern { ctx with failure = failure } outer first value a
+    let values = List.map (read locals) slots
+    let (args, c) = Anf.adapt site (Anf.words (List.length slots)) values b
+    let d = Anf.jump join args c
+    if List.isEmpty rest then
+      d
+    else
+      alternatives ctx outer site value slots join rest (Anf.enter failure d)
+
+fields : Context -> Locals -> Int -> Int -> Int -> Int -> List Functional.Pattern -> Anf.Builder -> Locals * Anf.Builder
+let fields ctx locals site value size index children builder =
+  match children with
+  | [] -> (locals, builder)
+  | Functional.Pattern _ Functional.Any :: rest ->
+    fields ctx locals site value size (index + 1) rest builder
+  | first :: rest ->
+    let (field, a) = Anf.add site Anf.Word (Anf.Field value index size) builder
+    let (names, b) = pattern ctx locals first field a
+    fields ctx names site value size (index + 1) rest b
+
+internal pattern : Context -> Locals -> Functional.Pattern -> Int -> Anf.Builder -> Locals * Anf.Builder
+let pattern ctx locals pat value builder =
+  match pat with
+  | Functional.Pattern site kind ->
+    match kind with
+    | Functional.Any -> (locals, builder)
+    | Functional.Bind name -> (Dict.insert name value locals, builder)
+    | Functional.As inner name -> pattern ctx (Dict.insert name value locals) inner value builder
+    | Functional.Test literal -> (locals, test site value literal ctx.failure builder)
+    | Functional.Either cases ->
+      let names = PatternTypes.slots pat
+      let (join, a) = Anf.reserve (Anf.words (List.length names)) builder
+      let b = alternatives ctx locals site value names join cases a
+      let selected = Dict.fromList (List.zip names join.params)
+      (Dict.union selected locals, Anf.enter join b)
+    | Functional.Case name args ->
+      match Dict.get name ctx.typed.targets with
+      | Some (FunctionInfo.Variant ctor) ->
+        let checked = inspect site value ctor.head.tag ctx.failure builder
+        fields ctx locals site value ctor.head.count 0 args checked
+      | _ -> (locals, Anf.fail "unresolved pattern constructor" builder)
+
+internal parameters : Context -> Locals -> List Functional.Pattern -> List Int -> Anf.Builder -> Locals * Anf.Builder
+let parameters ctx locals patterns args builder =
+  match (patterns, args) with
+  | ([], []) -> (locals, builder)
+  | (first :: more, value :: rest) ->
+    let (names, next) = pattern ctx locals first value builder
+    parameters ctx names more rest next
+  | _ -> (locals, Anf.fail "inconsistent parameter list" builder)

@@ -1,0 +1,379 @@
+module FunctionalLower
+
+type Context = {
+  failure : Anf.Label,
+  helpers : FunctionalOptimize.Helpers,
+  lambdas : Dict Int FreeVariables.Lambda,
+  options : FunctionalOptimize.Options,
+  self : Bool,
+  shape : Anf.Shape,
+  typed : FunctionInfo.Typed
+}
+
+type Destination =
+  | Finish
+  | Yield Anf.Label Anf.Rep
+
+type EnvMap = MatchLower.Locals
+
+type Build = Anf.Builder
+
+let write = Global.name "$Runtime" "writeLine"
+
+matching : Context -> MatchLower.Context
+let matching ctx = { failure = ctx.failure, typed = ctx.typed }
+
+representation : Context -> Int -> Anf.Rep
+let representation ctx site = Anf.rep (Dict.getOr Poly.unit site ctx.typed.types)
+
+let argument names slot = Dict.getOr (-1) slot names
+
+let immediate site n builder = Anf.add site Anf.Word (Anf.Immediate (2 * n + 1)) builder
+
+let boxed site args builder = Anf.adapt site (Anf.words (List.length args)) args builder
+
+let make site tag args builder =
+  if List.isEmpty args then
+    immediate site tag builder
+  else
+    let (fields, next) = boxed site args builder
+    Anf.add site Anf.Word (Anf.Make tag fields) next
+
+let apply site callee args builder =
+  if List.isEmpty args then
+    (callee, builder)
+  else
+    let (values, next) = boxed site args builder
+    Anf.add site Anf.Word (Anf.Apply callee values) next
+
+let intrinsic site op args builder =
+  let (values, next) = boxed site args builder
+  Anf.add site Anf.Word (Anf.Intrinsic op values) next
+
+let arity target =
+  match target with
+  | FunctionInfo.Function sig -> sig.arity
+  | FunctionInfo.Variant ctor -> ctor.head.count
+  | FunctionInfo.Primitive op -> FunctionInfo.arity op
+  | FunctionInfo.Missing _ -> 0
+
+reference : Context -> Int -> Global.Name -> Build -> Int * Build
+let reference ctx site name builder =
+  match Dict.get name ctx.typed.targets with
+  | Some (FunctionInfo.Function sig) ->
+    if sig.arity = 0 then
+      Anf.add site (Anf.shape sig).output (Anf.Direct name []) builder
+    else
+      Anf.add site Anf.Word (Anf.GlobalValue name) builder
+  | Some (FunctionInfo.Variant ctor) ->
+    if ctor.head.count = 0 then
+      immediate site ctor.head.tag builder
+    else
+      Anf.add site Anf.Word (Anf.GlobalValue name) builder
+  | Some (FunctionInfo.Primitive _) -> Anf.add site Anf.Word (Anf.GlobalValue name) builder
+  | _ -> Anf.error ("unresolved value " ++ Global.text name) builder
+
+values : Context -> EnvMap -> List Int -> List Int -> Build -> List Int * Build
+let values ctx names ids reversed builder =
+  match ids with
+  | [] -> (List.reverse reversed, builder)
+  | first :: rest ->
+    let (id, next) = value ctx names first builder
+    values ctx names rest (id :: reversed) next
+
+let list site ids builder =
+  let (nil, first) = immediate site 0 builder
+  prepend site (List.reverse ids) nil first
+
+let prepend site reversed tail builder =
+  match reversed with
+  | [] -> (tail, builder)
+  | item :: rest ->
+    let (cell, next) = make site 1 [item, tail] builder
+    prepend site rest cell next
+
+lambda : Context -> EnvMap -> Int -> Build -> Int * Build
+let lambda ctx names site builder =
+  match Dict.get site ctx.lambdas with
+  | None -> Anf.error "missing lifted lambda" builder
+  | Some function ->
+    let captures = List.map (argument names) function.captures
+    let (args, next) = boxed site captures builder
+    Anf.add site Anf.Word (Anf.Closure site args) next
+
+inlineBody : Context -> FunctionInfo.Typed -> List Int -> Build -> Int * Build
+let inlineBody ctx helper args builder =
+  let inline = { ctx with
+    helpers = Dict.empty,
+    self = false,
+    shape = Anf.shape helper.signature,
+    typed = helper
+  }
+  let charged = { builder with budget = builder.budget - Dict.size helper.body.nodes }
+  let (locals, first) =
+    MatchLower.parameters (matching inline) Dict.empty helper.body.parameters args charged
+  let (result, last) = value inline locals helper.body.root first
+  Anf.coerce helper.body.root inline.shape.output result last
+
+direct : Context -> Int -> Global.Name -> FunctionInfo.Target -> List Int -> Build -> Int * Build
+let direct ctx site name target args builder =
+  match target with
+  | FunctionInfo.Variant ctor -> make site ctor.head.tag args builder
+  | FunctionInfo.Primitive op -> intrinsic site op args builder
+  | FunctionInfo.Function sig ->
+    let shape = Anf.shape sig
+    let (inputs, next) = Anf.adapt site shape.inputs args builder
+    match Dict.get name ctx.helpers with
+    | Some helper ->
+      if ctx.options.inline && helper.body.id.scope = ctx.typed.body.id.scope && Dict.size helper.body.nodes <= next.budget then
+        inlineBody ctx helper inputs next
+      else
+        Anf.add site shape.output (Anf.Direct name inputs) next
+    | None -> Anf.add site shape.output (Anf.Direct name inputs) next
+  | FunctionInfo.Missing problem -> Anf.error problem.message builder
+
+indirect : Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
+let indirect ctx names site head args builder =
+  let (callee, first) = value ctx names head builder
+  let (arguments, last) = values ctx names args [] first
+  apply site callee arguments last
+
+application : Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
+let application ctx names site head args builder =
+  let body = ctx.typed.body
+  let bare = FunctionalOptimize.bare body head
+  match Dict.get bare body.nodes with
+  | Some (Functional.WriteLine host) ->
+    let (_, first) = value ctx names host builder
+    let (arguments, last) = values ctx names args [] first
+    intrinsic site FunctionInfo.Write arguments last
+  | Some (Functional.Reference name) ->
+    match Dict.get name ctx.typed.targets with
+    | None -> Anf.error "missing call target" builder
+    | Some target ->
+      let count = arity target
+      // A nullary initializer runs before its first actual. Partial calls
+      // retain the same first-class entry as a standalone function value.
+      if count = 0 || List.length args < count then
+        indirect ctx names site head args builder
+      else
+        let (inputs, first) = values ctx names args [] builder
+        let (result, next) = direct ctx site name target (List.take count inputs) first
+        apply site result (List.drop count inputs) next
+  | _ -> indirect ctx names site head args builder
+
+binary : Context -> EnvMap -> Int -> String -> Int -> Int -> Build -> Int * Build
+let binary ctx names site op left right builder =
+  let (a, first) = value ctx names left builder
+  let (b, second) = value ctx names right first
+  match op with
+  | "::" -> make site 1 [a, b] second
+  | "+" | "-" | "*" | "/" | "%" -> Anf.add site Anf.Raw (Anf.Arithmetic op a b) second
+  | _ -> Anf.add site Anf.Word (Anf.Compare op a b) second
+
+bindings : Context -> EnvMap -> List Functional.Arm -> Build -> EnvMap * Build
+let bindings ctx locals statements builder =
+  match statements with
+  | [] -> (locals, builder)
+  | first :: rest ->
+    let (id, a) = value ctx locals first.body builder
+    let (names, b) = MatchLower.pattern (matching ctx) locals first.pattern id a
+    bindings ctx names rest b
+
+let join ctx names site builder =
+  let rep = representation ctx site
+  let (label, next) = Anf.reserve [rep] builder
+  let after = into ctx names (Yield label rep) site next
+  (Option.withDefault (-1) (List.head label.params), Anf.enter label after)
+
+expression : Context -> EnvMap -> Int -> Functional.Op -> Build -> Int * Build
+let expression ctx names site op builder =
+  match op with
+  | Functional.Constant literal -> Anf.literal site literal builder
+  | Functional.Local slot -> (argument names slot, builder)
+  | Functional.Reference name -> reference ctx site name builder
+  | Functional.Application callee args -> application ctx names site callee args builder
+  | Functional.Alias inner -> value ctx names inner builder
+  | Functional.Lambda _ _ -> lambda ctx names site builder
+  | Functional.Branch _ _ _ | Functional.Match _ _ | Functional.Binary "&&" _ _ | Functional.Binary "||" _ _ ->
+    join ctx names site builder
+  | Functional.Sequence statements tail ->
+    let (extended, next) = bindings ctx names statements builder
+    value ctx extended tail next
+  | Functional.ListValue ids ->
+    let (inputs, next) = values ctx names ids [] builder
+    list site inputs next
+  | Functional.Binary op x y -> binary ctx names site op x y builder
+  | Functional.Unary _ inner ->
+    let (raw, next) = value ctx names inner builder
+    Anf.add site Anf.Raw (Anf.Negate raw) next
+  | Functional.WriteLine host ->
+    let (_, next) = value ctx names host builder
+    Anf.add site Anf.Word (Anf.GlobalValue write) next
+
+value : Context -> EnvMap -> Int -> Build -> Int * Build
+let value ctx names site builder =
+  match Dict.get site ctx.typed.body.nodes with
+  | None -> Anf.error "unknown expression" builder
+  | Some op ->
+    let (id, next) = expression ctx names site op builder
+    Anf.coerce site (representation ctx site) id next
+
+deliver : Context -> Destination -> Int -> Int -> Build -> Build
+let deliver ctx destination site result builder =
+  match destination with
+  | Finish ->
+    let (returned, next) = Anf.coerce site ctx.shape.output result builder
+    Anf.finish (Anf.Return returned) next
+  | Yield label rep ->
+    let (joined, next) = Anf.coerce site rep result builder
+    Anf.jump label [joined] next
+
+let ordinary ctx names dest site builder =
+  let (result, next) = value ctx names site builder
+  deliver ctx dest site result next
+
+let arm ctx names dest site choice builder =
+  match choice with
+  | Some id -> into ctx names dest id builder
+  | None ->
+    let (flag, next) = Anf.literal site (Functional.Boolean false) builder
+    deliver ctx dest site flag next
+
+let decide ctx names dest site test yes no builder =
+  let (condition, first) = value ctx names test builder
+  let (left, a) = Anf.reserve [] first
+  let (right, b) = Anf.reserve [] a
+  let c = Anf.branch condition left right b
+  let d =
+    match yes with
+    | Some index -> into ctx names dest index (Anf.enter left c)
+    | None ->
+      let (flag, next) = Anf.literal site (Functional.Boolean true) (Anf.enter left c)
+      deliver ctx dest site flag next
+  arm ctx names dest site no (Anf.enter right d)
+
+cases : Context -> EnvMap -> Destination -> Int -> List Functional.Arm -> Build -> Build
+let cases ctx names dest input arms builder =
+  match arms with
+  | [] -> Anf.finish Anf.Trap builder
+  | first :: rest ->
+    let (failure, a) = if List.isEmpty rest then (ctx.failure, builder) else Anf.reserve [] builder
+    let test = { failure = failure, typed = ctx.typed }
+    let (locals, b) = MatchLower.pattern test names first.pattern input a
+    let c = into ctx locals dest first.body b
+    if List.isEmpty rest then c else cases ctx names dest input rest (Anf.enter failure c)
+
+choice : Context -> EnvMap -> Destination -> Int -> List Functional.Arm -> Build -> Build
+let choice ctx names dest input arms builder =
+  let simplified =
+    if ctx.options.constructors then FunctionalOptimize.eliminate ctx.typed input arms else None
+  match simplified with
+  | Some (ids, patterns, result) ->
+    let (args, next) = values ctx names ids [] builder
+    let (locals, last) = MatchLower.parameters (matching ctx) names patterns args next
+    into ctx locals dest result last
+  | None ->
+    let (arg, next) = value ctx names input builder
+    cases ctx names dest arg arms next
+
+recursive : Context -> Int -> Option (List Int)
+let recursive ctx site =
+  let body = ctx.typed.body
+  match Dict.get (FunctionalOptimize.bare body site) body.nodes with
+  | Some (Functional.Application callee args) ->
+    if ctx.self && ctx.options.loops && List.length args = List.length body.parameters && FunctionalOptimize.direct body callee = Some body.id then
+      Some args
+    else
+      None
+  | _ -> None
+
+let nextState ctx names site args builder =
+  let (raw, first) = values ctx names args [] builder
+  Anf.adapt site ctx.shape.inputs raw first
+
+// A recursive cons tail has only a pure reconstruction after the call.
+// Pass the next destination through the loop instead of growing the stack.
+consTail : Context -> EnvMap -> Int -> Int -> Int -> Build -> Build
+let consTail ctx names site head tail builder =
+  match recursive ctx tail with
+  | Some args ->
+    let (first, a) = value ctx names head builder
+    let (next, b) = nextState ctx names site args a
+    let (nil, c) = immediate site 0 b
+    let (cell, d) = make site 1 [first, nil] c
+    Anf.finish (Anf.Link cell next) d
+  | None -> ordinary ctx names Finish site builder
+
+into : Context -> EnvMap -> Destination -> Int -> Build -> Build
+let into ctx names dest site builder =
+  match Dict.get site ctx.typed.body.nodes with
+  | Some (Functional.Alias inner) -> into ctx names dest inner builder
+  | Some (Functional.Branch test left right) ->
+    decide ctx names dest site test (Some left) (Some right) builder
+  | Some (Functional.Binary "&&" a b) -> decide ctx names dest site a (Some b) None builder
+  | Some (Functional.Binary "||" a b) -> decide ctx names dest site a None (Some b) builder
+  | Some (Functional.Sequence statements last) ->
+    let (extended, next) = bindings ctx names statements builder
+    into ctx extended dest last next
+  | Some (Functional.Match input arms) -> choice ctx names dest input arms builder
+  | Some (Functional.Binary "::" head tail) ->
+    if dest = Finish then
+      consTail ctx names site head tail builder
+    else
+      ordinary ctx names dest site builder
+  | _ ->
+    match (dest, recursive ctx site) with
+    | (Finish, Some args) ->
+      let (next, final) = nextState ctx names site args builder
+      Anf.finish (Anf.Recur next) final
+    | _ -> ordinary ctx names dest site builder
+
+lower : Context -> Int -> List Int -> List Functional.Pattern -> Int -> Result Anf.Function String
+let lower ctx index captures params root =
+  let count = List.length captures
+  let builder = Anf.begin (List.append (Anf.words count) ctx.shape.inputs)
+  let slots = builder.current.params
+  let env = List.take count slots
+  let args = List.drop count slots
+  let (failure, first) = Anf.reserve [] builder
+  let active = { ctx with failure = failure }
+  let outer = Dict.fromList (List.zip captures env)
+  let (locals, next) = MatchLower.parameters (matching active) outer params args first
+  let completed = into active locals Finish root next
+  let final = Anf.finish Anf.Trap (Anf.enter failure completed)
+  Anf.function index ctx.shape env args final
+
+lift : Context -> Int -> FreeVariables.Lambda -> Result (Dict Int Anf.Function) String -> Result (Dict Int Anf.Function) String
+let lift ctx index info acc =
+  match acc with
+  | Err e -> Err e
+  | Ok functions ->
+    let shape = { inputs = Anf.words (List.length info.parameters), output = Anf.Word }
+    let nested = { ctx with self = false, shape = shape }
+    Result.map (fun fn ->
+      Dict.insert index fn functions) (lower nested index info.captures info.parameters info.body)
+
+let merge _ helper targets = Dict.union helper.targets targets
+
+internal definition : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
+let definition options helpers typed =
+  let lambdas = FreeVariables.collect typed.body
+  let ctx = {
+    failure = { id = -1, params = [] },
+    helpers = helpers,
+    lambdas = lambdas,
+    options = options,
+    self = true,
+    shape = Anf.shape typed.signature,
+    typed = typed
+  }
+  match lower ctx (-1) [] typed.body.parameters typed.body.root with
+  | Err message -> Err message
+  | Ok entry ->
+    match Dict.foldl (lift ctx) (Ok Dict.empty) lambdas with
+    | Err message -> Err message
+    | Ok lifted ->
+      let targets = Dict.foldl merge typed.targets helpers
+      let complete = Dict.insert write (FunctionInfo.Primitive FunctionInfo.Write) targets
+      Ok { entry = entry, id = typed.body.id, lambdas = lifted, targets = complete }

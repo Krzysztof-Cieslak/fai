@@ -1,0 +1,102 @@
+module FunctionalLowerTests
+
+let name = Global.name "M" "f"
+
+let checked db id =
+  let (next, answer) = Query.get (FunctionalQueries.Typed id) db
+  match answer.result with
+  | Ok (FunctionalQueries.Checked result) -> (next, Some result)
+  | _ -> (next, None)
+
+let build text settings =
+  let source = ScalarQueries.Content (Bytes.fromString ("module M\n" ++ text))
+  let base = Query.set ScalarQueries.Members (ScalarQueries.Paths ["M"]) (FunctionalQueries.empty 0)
+  let db = Query.set (ScalarQueries.Source "M") source base
+  let (warm, typed) = checked db name
+  let id = Global.name "M" "helper"
+  let (_, candidate) = checked warm id
+  let helpers =
+    match Option.andThen FunctionalOptimize.eligible candidate with
+    | Some helper -> Dict.singleton id helper
+    | None -> Dict.empty
+  match typed with
+  | Some value -> FunctionalLower.definition settings helpers value
+  | None -> Err "missing typed definition"
+
+let ops fn =
+  List.map (fun instruction ->
+    instruction.op) (List.concatMap (fun block -> block.bindings) fn.blocks)
+
+let isMake op =
+  match op with
+  | Anf.Make _ _ -> true
+  | _ -> false
+
+let direct op =
+  match op with
+  | Anf.Direct _ _ -> true
+  | _ -> false
+
+let linked block =
+  match block.exit with
+  | Anf.Link _ _ -> true
+  | _ -> false
+
+let layout _ =
+  let text = "let f n =\n  let local x = fun y -> n + x + y\n  local"
+  match build text FunctionalOptimize.enabled with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    let counts = List.map (fun fn -> List.length fn.captures) (Dict.values def.lambdas)
+    Expect.isTrue "nested lambda environments" (counts = [
+      2,
+      1
+    ] && def.entry.shape.inputs = [Anf.Raw] && def.entry.shape.output = Anf.Word)
+
+let listLoop _ =
+  let text = "let f xs =\n  match xs with\n  | [] -> []\n  | x :: tail -> (x + 1) :: f tail"
+  let enabled = FunctionalOptimize.enabled
+  match (build text enabled, build text { enabled with loops = false }) with
+  | (Ok normal, Ok reference) ->
+    Expect.isTrue "a cons back-edge replaces the direct call" (List.any linked normal.entry.blocks && not (List.any direct (ops normal.entry)) && List.any direct (ops reference.entry) && not (List.any linked reference.entry.blocks))
+  | _ -> Expect.fail "expected two lowerings"
+
+let elimination _ =
+  let text = "let f x =\n  match Some (1 / x) with\n  | Some _ -> 0\n  | None -> 1"
+  let enabled = FunctionalOptimize.enabled
+  match (build text enabled, build text { enabled with constructors = false }) with
+  | (Ok normal, Ok reference) ->
+    let operations = ops normal.entry
+    let divide op =
+      match op with
+      | Anf.Arithmetic "/" _ _ -> true
+      | _ -> false
+    Expect.isTrue "eliminate only the constructor" (not (List.any isMake operations) && List.any divide operations && List.any isMake (ops reference.entry))
+  | _ -> Expect.fail "expected two lowerings"
+
+let inline _ =
+  let text = "let helper x = x + 1\nlet f n = helper (n - 1)"
+  let enabled = FunctionalOptimize.enabled
+  match (build text enabled, build text { enabled with inline = false }) with
+  | (Ok normal, Ok reference) ->
+    Expect.isTrue "fold a small non-recursive helper" (not (List.any direct (ops normal.entry)) && List.any direct (ops reference.entry))
+  | _ -> Expect.fail "expected two lowerings"
+
+let forcing _ =
+  let text = "let first x y = x\nlet initializer = first 0\nlet f x = initializer (x + 1)"
+  match build text FunctionalOptimize.enabled with
+  | Err reason -> Expect.fail reason
+  | Ok def ->
+    match ops def.entry with
+    | Anf.Direct id [] :: _ ->
+      Expect.isTrue "force before arguments" (id = Global.name "M" "initializer")
+    | _ -> Expect.fail "expected a direct initializer"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "functional lowering" [
+  Test.test "capture nested outer binders" layout,
+  Test.test "carry list construction through a tail loop" listLoop,
+  Test.test "preserve a discarded field's trap" elimination,
+  Test.test "inline a bounded helper" inline,
+  Test.test "force a function initializer first" forcing
+]
