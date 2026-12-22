@@ -1,0 +1,182 @@
+module CoreSnapshot
+
+// Canonical semantic values for comparing compilers. A definition uses
+// local node IDs, fully qualified global names and exact type constructors.
+// Numeric parameter IDs preserve sharing, including record and effect tails.
+let text = JsonText.string
+
+let number = Int.toString
+
+let array = JsonText.array
+
+let bool = JsonText.boolean
+
+let object = JsonText.object
+
+internal tag : String -> List String -> String
+let tag name parts = array (text name :: parts)
+
+internal ids : List Int -> String
+let ids values = array (List.map number values)
+
+internal global : Global.Name -> String
+let global id = array [text id.scope, text id.binding]
+
+internal table : ('a -> String) -> ('b -> String) -> Dict 'a 'b -> String
+let table key value rows = array (Dict.values (Dict.map (fun k v -> array [key k, value v]) rows))
+
+internal ty : Poly.Ty -> String
+let ty value =
+  match value with
+  | Poly.Shared (Poly.Id i) -> tag "unresolved" [number i]
+  | Poly.Parameter i -> tag "parameter" [number i]
+  | Poly.Apply name args -> tag "apply" [text name, array (List.map ty args)]
+
+let visibility value =
+  match value with
+  | Ast.Private -> text "private"
+  | Ast.Internal -> text "internal"
+  | Ast.Public -> text "public"
+
+let atom value =
+  match value with
+  | Functional.Number n -> tag "integer" [number n]
+  | Functional.Floating n -> tag "floatBits" [number n]
+  | Functional.Character n -> tag "character" [number n]
+  | Functional.Boolean b -> tag "boolean" [bool b]
+  | Functional.Text s -> tag "text" [text s]
+  | Functional.Unit -> tag "unit" []
+
+let field render item =
+  match item with
+  | (key, value) -> array [text key, render value]
+
+let fields render entries = array (List.map (field render) entries)
+
+let pattern pat =
+  match pat with
+  | Functional.Pattern id item -> array [number id, shape item]
+
+let patterns values = array (List.map pattern values)
+
+let shape item =
+  match item with
+  | Functional.Any -> tag "any" []
+  | Functional.Bind slot -> tag "bind" [number slot]
+  | Functional.As inner slot -> tag "as" [pattern inner, number slot]
+  | Functional.Test literal -> tag "test" [atom literal]
+  | Functional.Case name children -> tag "case" [global name, patterns children]
+  | Functional.TuplePattern children -> tag "tuple" [patterns children]
+  | Functional.RecordPattern entries open -> tag "record" [fields pattern entries, bool open]
+  | Functional.Either choices -> tag "either" [patterns choices]
+
+arms : List Functional.Arm -> String
+let arms values =
+  array (List.map (fun item -> array [pattern item.pattern, number item.body]) values)
+
+let op expression =
+  match expression with
+  | Functional.Constant literal -> tag "constant" [atom literal]
+  | Functional.Local id -> tag "local" [number id]
+  | Functional.Reference name -> tag "global" [global name]
+  | Functional.Application head args -> tag "application" [number head, ids args]
+  | Functional.Lambda parameters body -> tag "lambda" [patterns parameters, number body]
+  | Functional.Branch test yes no -> tag "branch" [number test, number yes, number no]
+  | Functional.Match value branches -> tag "match" [number value, arms branches]
+  | Functional.Sequence assignments last -> tag "sequence" [arms assignments, number last]
+  | Functional.ListValue items -> tag "list" [ids items]
+  | Functional.ArrayValue items -> tag "array" [ids items]
+  | Functional.Tuple items -> tag "tuple" [ids items]
+  | Functional.Record entries -> tag "record" [fields number entries]
+  | Functional.Instance name entries -> tag "instance" [text name, fields number entries]
+  | Functional.External native args -> tag "foreign" [
+    text native.symbol,
+    bool native.trusted,
+    ids args
+  ]
+  | Functional.Update base entries -> tag "update" [number base, fields number entries]
+  | Functional.Field base name -> tag "field" [number base, text name]
+  | Functional.Binary symbol left right -> tag "binary" [text symbol, number left, number right]
+  | Functional.Unary symbol arg -> tag "unary" [text symbol, number arg]
+  | Functional.WriteLine host -> tag "console" [number host]
+  | Functional.Alias inner -> tag "alias" [number inner]
+
+let selection pair =
+  match pair with
+  | (index, width) -> ids [index, width]
+
+internal intrinsic : FunctionInfo.Intrinsic -> String
+let intrinsic operation =
+  match operation with
+  | FunctionInfo.Identity -> tag "identity" []
+  | FunctionInfo.Const -> tag "const" []
+  | FunctionInfo.Not -> tag "not" []
+  | FunctionInfo.Compare -> tag "compare" []
+  | FunctionInfo.ShowInt -> tag "showInt" []
+  | FunctionInfo.Write -> tag "write" []
+  | FunctionInfo.Builtin spec -> tag "primitive" [
+    text spec.symbol,
+    array (List.map ty spec.inputs),
+    ty spec.output,
+    array (List.map bool spec.borrowed)
+  ]
+
+signature : FunctionInfo.Signature -> String
+let signature sig = array [
+  number sig.arity,
+  ty sig.scheme,
+  ty sig.forcing,
+  visibility sig.visibility
+]
+
+alternative : Algebra.Alternative -> String
+let alternative item = array [global item.name, number item.tag, number item.count]
+
+let target value =
+  match value with
+  | FunctionInfo.Function sig -> tag "function" [signature sig]
+  | FunctionInfo.Primitive op -> tag "primitive" [intrinsic op]
+  | FunctionInfo.Variant ctor -> tag "constructor" [
+    alternative ctor.head,
+    array (List.map alternative ctor.family),
+    ty ctor.scheme,
+    ty ctor.declared,
+    bool ctor.hidden,
+    visibility ctor.visibility
+  ]
+  | FunctionInfo.Missing why -> tag "missing" [text why.code, text why.message]
+
+internal environment : FunctionInfo.Environment -> String
+let environment targets = table global target targets
+
+// The same solved type occurs many times in compiler functions. Store
+// each distinct root once per view and reference it from terms and binders.
+let references pool _ value = number (Dict.getOr (-1) value pool)
+
+view : FunctionInfo.Typed -> String
+let view typed =
+  let values = List.append (Dict.values typed.types) (Dict.values typed.locals)
+  let types = Set.toList (Set.fromList values)
+  let pool = Dict.fromList (List.zip types (List.range 0 (List.length types)))
+  let names map = table number (fun id -> id) (Dict.map (references pool) map)
+  object [
+    ("signature", signature typed.signature),
+    ("types", array (List.map ty types)),
+    ("terms", names typed.types),
+    ("locals", names typed.locals),
+    ("targets", environment typed.targets)
+  ]
+
+internal typed : FunctionInfo.Typed -> FunctionInfo.Typed -> String
+let typed source physical =
+  let body = source.body
+  object [
+    ("id", global body.id),
+    ("parameters", patterns body.parameters),
+    ("globals", array (List.map global body.globals)),
+    ("root", number body.root),
+    ("nodes", table number op body.nodes),
+    ("methods", table number selection source.selections),
+    ("source", view source),
+    ("physical", if source = physical then text "same" else view physical)
+  ]

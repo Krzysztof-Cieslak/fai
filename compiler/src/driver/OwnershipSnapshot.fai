@@ -1,0 +1,179 @@
+module OwnershipSnapshot
+
+// Keep the order of every acquisition, transfer, release and edge cleanup.
+// The register table and call signatures disambiguate uniform words, raw
+// scalars and components which happen to have the same machine type.
+let text = JsonText.string
+
+let number = Int.toString
+
+let array = JsonText.array
+
+let object = JsonText.object
+
+let bool = JsonText.boolean
+
+let tag = CoreSnapshot.tag
+
+let ids = CoreSnapshot.ids
+
+let global = CoreSnapshot.global
+
+let table = CoreSnapshot.table
+
+let rep value =
+  match value with
+  | Anf.Word -> text "word"
+  | Anf.Raw -> text "int"
+  | Anf.Real -> text "float"
+  | Anf.Spread width -> tag "spread" [number width]
+  | Anf.Niche -> text "option"
+  | Anf.Outcome -> text "result"
+  | Anf.IntState -> text "intState"
+
+signature : CallFacts.Signature -> String
+let signature sig = object [
+  ("arguments", array (List.map rep sig.shape.inputs)),
+  ("result", rep sig.shape.output),
+  ("borrowed", array (List.map bool sig.borrowed)),
+  ("reuse", JsonText.option number sig.reuse)
+]
+
+let element value =
+  match value with
+  | DataOp.Integer -> text "int"
+  | DataOp.FloatSlot -> text "float"
+  | DataOp.Uniform -> text "uniform"
+  | DataOp.Dynamic -> text "dynamic"
+
+let bounds value =
+  match value with
+  | DataOp.Checked -> text "checked"
+  | DataOp.Proven -> text "proven"
+  | DataOp.Shadow -> text "shadow"
+
+let native value =
+  match value with
+  | DataOp.Length -> tag "length" []
+  | DataOp.ByteAt policy -> tag "byte" [bounds policy]
+  | DataOp.Get ty policy -> tag "get" [element ty, bounds policy]
+  | DataOp.SetAt ty policy -> tag "set" [element ty, bounds policy]
+  | DataOp.Push ty -> tag "push" [element ty]
+  | DataOp.Reserve -> tag "reserve" []
+  | DataOp.Repeat -> tag "repeat" []
+  | DataOp.CheckCapacity -> tag "capacity" []
+  | DataOp.Unique -> tag "unique" []
+  | DataOp.StoreProduct width policy -> tag "store" [number width, bounds policy]
+  | DataOp.Bits op -> tag "bits" [text op]
+  | DataOp.ToFloat -> tag "toFloat" []
+  | DataOp.ToInt -> tag "toInt" []
+  | DataOp.SquareRoot -> tag "sqrt" []
+  | DataOp.FromBits -> tag "fromBits" []
+  | DataOp.ToBits -> tag "toBits" []
+  | DataOp.ShowInt -> tag "showInt" []
+  | DataOp.Substring -> tag "substring" []
+  | DataOp.Take -> tag "take" []
+  | DataOp.Drop -> tag "drop" []
+  | DataOp.Slice -> tag "slice" []
+
+let opcode op =
+  match op with
+  | Anf.Literal bits -> tag "literal" [number bits]
+  | Anf.Immediate value -> tag "immediate" [number value]
+  | Anf.StringValue string -> tag "text" [text string]
+  | Anf.Box _ -> tag "box" []
+  | Anf.Unbox _ -> tag "unbox" []
+  | Anf.EmptyOption -> tag "empty" []
+  | Anf.Tagged kind _ -> tag "tagged" [number kind]
+  | Anf.Pair _ _ -> tag "pair" []
+  | Anf.First _ -> tag "first" []
+  | Anf.Payload _ -> tag "payload" []
+  | Anf.Encode _ -> tag "encode" []
+  | Anf.Decode _ -> tag "decode" []
+  | Anf.Arithmetic symbol _ _ -> tag "arithmetic" [text symbol]
+  | Anf.Compare symbol _ _ -> tag "compare" [text symbol]
+  | Anf.Negate _ -> tag "negate" []
+  | Anf.Bundle _ -> tag "bundle" []
+  | Anf.Component _ index -> tag "component" [number index]
+  | Anf.Tag _ -> tag "tag" []
+  | Anf.Field _ index width -> tag "field" [number index, number width]
+  | Anf.Update _ index _ -> tag "update" [number index]
+  | Anf.FieldAt _ _ -> tag "fieldAt" []
+  | Anf.UpdateAt _ _ _ -> tag "updateAt" []
+  | Anf.Make kind _ -> tag "make" [number kind]
+  | Anf.GlobalValue id -> tag "global" [global id]
+  | Anf.Closure index _ -> tag "closure" [number index]
+  | Anf.Direct name _ -> tag "call" [global name]
+  | Anf.Apply _ _ -> tag "apply" []
+  | Anf.Intrinsic builtin _ -> tag "intrinsic" [CoreSnapshot.intrinsic builtin]
+  | Anf.Native code _ -> tag "native" [native code]
+  | Anf.External spec _ -> tag "foreign" [
+    text spec.symbol,
+    array (List.map CoreSnapshot.ty spec.inputs),
+    CoreSnapshot.ty spec.output
+  ]
+
+let token source =
+  match source with
+  | Owned.Incoming -> text "incoming"
+  | Owned.Recycled id -> number id
+
+let step action =
+  match action with
+  | Owned.Dup id -> tag "dup" [number id]
+  | Owned.Drop id -> tag "drop" [number id]
+  | Owned.Reset id -> tag "reset" [number id]
+  | Owned.Eval binding storage -> tag "eval" [
+    number binding.id,
+    number binding.origin,
+    opcode binding.op,
+    ids (Anf.inputs binding.op),
+    JsonText.option token storage
+  ]
+
+let exit value =
+  match value with
+  | Anf.Return id -> tag "return" [number id]
+  | Anf.Jump target args -> tag "jump" [number target, ids args]
+  | Anf.Branch condition yes no -> tag "branch" [number condition, number yes, number no]
+  | Anf.Recur args -> tag "recur" [ids args]
+  | Anf.Link id args -> tag "link" [number id, ids args]
+  | Anf.Trap -> tag "trap" []
+
+let placement place =
+  match place with
+  | ClosureUse.Static -> text "static"
+  | ClosureUse.Stack -> text "stack"
+  | ClosureUse.Heap -> text "heap"
+
+block : Owned.Block -> String
+let block item = object [
+  ("label", number item.label.id),
+  ("params", ids item.label.params),
+  ("inherited", ids (Set.toList item.inherited)),
+  ("steps", array (List.map step item.steps)),
+  ("exit", exit item.exit),
+  ("yes", ids item.yes),
+  ("no", ids item.no)
+]
+
+function : Owned.Function -> String
+let function fn = object [
+  ("id", number fn.original.id),
+  ("signature", signature fn.signature),
+  ("registers", table number rep fn.original.repr),
+  ("parameters", ids fn.original.arguments),
+  ("captures", ids fn.original.captures),
+  ("loans", ids (Set.toList fn.loans)),
+  ("closures", table number placement fn.closures),
+  ("blocks", array (List.map block fn.blocks))
+]
+
+internal definition : Owned.Definition -> String
+let definition def = object [
+  ("id", global def.id),
+  ("calls", table global signature def.calls),
+  ("entry", function def.entry),
+  ("lambdas", table number function def.lambdas),
+  ("targets", CoreSnapshot.environment def.targets)
+]

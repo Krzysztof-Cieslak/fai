@@ -1,0 +1,107 @@
+module BackendProfile
+
+// Demand the same memoized queries as the ordinary compiler, with clock
+// reads between families. The graph includes synthetic functions and
+// definitions outside the executable's reach, as in the ownership audit.
+type Db = FunctionalBackend.Database
+
+type Totals = { db : Db, edges : Int, executions : Int, hits : Int, unchanged : Int }
+
+let initial db = { db = db, edges = 0, executions = 0, hits = 0, unchanged = 0 }
+
+add : Db -> Query.Trace FunctionalBackend.Key -> Totals -> Totals
+let add db trace before = {
+  db = db,
+  edges = before.edges + trace.edges,
+  executions = before.executions + List.length trace.runs,
+  hits = before.hits + trace.hits,
+  unchanged = before.unchanged + trace.unchanged
+}
+
+let measure start finish totals = JsonText.object [
+  ("wallMs", Int.toString (finish - start)),
+  ("executions", Int.toString totals.executions),
+  ("edges", Int.toString totals.edges),
+  ("hits", Int.toString totals.hits),
+  ("unchanged", Int.toString totals.unchanged)
+]
+
+collect : (Global.Name -> FunctionalBackend.Key) -> List Global.Name -> Totals -> Result Totals String
+let collect select pending totals =
+  match pending with
+  | [] -> Ok totals
+  | id :: rest ->
+    let (next, answer) = Query.get (select id) totals.db
+    match answer.result with
+    | Ok (FunctionalBackend.Abi _) | Ok (FunctionalBackend.Function _) ->
+      collect select rest (add next answer.trace totals)
+    | Ok (FunctionalBackend.Failed message) -> Err (Global.text id ++ ": " ++ message)
+    | _ -> Err ("missing query result for " ++ Global.text id)
+
+let digest batch =
+  JsonText.string (SourceDriver.digest (Bytes.fromString (MachineJson.encode batch)))
+
+let named pair =
+  match pair with
+  | (name, batch) -> (name, digest batch)
+
+let phase name start finish totals = (name, measure start finish totals)
+
+emit : Clock -> List String -> List (String * String) -> FunctionalWorkspace.Run -> Totals -> String / { Clock }
+let emit clock paths previous checked owned =
+  let start = clock.now ()
+  let result = FunctionalWorkspace.run ScalarWorkspace.Objects paths owned.db
+  let done = clock.now ()
+  if not (List.isEmpty result.output.diagnostics) then
+    FunctionalReport.render result [] None ScalarReport.empty
+  else
+    let native = add result.db result.trace (initial result.db)
+    let encoded = JsonText.object (List.map named (Dict.toList result.output.objects))
+    let end = clock.now ()
+    let extra = [phase "emission" start done native, phase "encoding" done end (initial result.db)]
+    JsonText.object [
+      ("schemaVersion", "1"),
+      ("ok", "true"),
+      ("phases", JsonText.object (List.append previous extra)),
+      ("retained", Int.toString (Query.retained result.db)),
+      ("compilation", FunctionalReport.render checked [] None ScalarReport.empty),
+      ("instructions", encoded)
+    ]
+
+run : Clock -> List String -> FunctionalWorkspace.Run -> (String * String) -> String / { Clock }
+let run clock paths checked first =
+  let start = clock.now ()
+  let (db, graph) = Query.get FunctionalBackend.Graph checked.db
+  let lowered = clock.now ()
+  match graph.result with
+  | Ok (FunctionalBackend.Components groups) ->
+    let names = Dict.keys groups
+    let lower = add db graph.trace (initial db)
+    match collect FunctionalBackend.Convention names (initial db) with
+    | Err why -> SourceDriver.failure why
+    | Ok conventions ->
+      let analyzed = clock.now ()
+      match collect FunctionalBackend.OwnershipOf names (initial conventions.db) with
+      | Err why -> SourceDriver.failure why
+      | Ok owned ->
+        let verified = clock.now ()
+        let previous = [
+          first,
+          phase "lowering" start lowered lower,
+          phase "callingConventions" lowered analyzed conventions,
+          phase "ownership" analyzed verified owned
+        ]
+        emit clock paths previous checked owned
+  | Ok (FunctionalBackend.Failed message) -> SourceDriver.failure message
+  | _ -> SourceDriver.failure "could not construct the call graph"
+
+internal profile : Clock -> List String -> FunctionalBackend.Database -> String / { Clock }
+let profile clock paths db =
+  let start = clock.now ()
+  let checked = FunctionalWorkspace.run ScalarWorkspace.Check paths db
+  let done = clock.now ()
+  if List.isEmpty checked.output.diagnostics then
+    let totals = add checked.db checked.trace (initial checked.db)
+    run clock paths checked (phase "checking" start done totals)
+  else
+    FunctionalReport.render checked [] None ScalarReport.empty
