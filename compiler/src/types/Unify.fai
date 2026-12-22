@@ -18,7 +18,14 @@ internal type Work = {
   unified : Int
 }
 
-internal opaque type State = { cells : Dict Poly.Id Cell, next : Int, work : Work }
+internal opaque type State = {
+  cells : Dict Poly.Id Cell,
+  invalidRow : Bool,
+  lacks : Dict Poly.Id (Set String),
+  next : Int,
+  numeric : Set Poly.Id,
+  work : Work
+}
 
 internal type Problem =
   | Infinite
@@ -28,7 +35,10 @@ internal type Problem =
 internal empty : State
 let empty = {
   cells = Dict.empty,
+  invalidRow = false,
+  lacks = Dict.empty,
   next = 0,
+  numeric = Set.empty,
   work = {
     compressed = 0,
     generalized = 0,
@@ -55,7 +65,15 @@ internal fresh : Int -> State -> Poly.Id * State
 let fresh level state = allocate (Free level) state
 
 internal node : String -> List Poly.Id -> State -> Poly.Id * State
-let node name fields state = allocate (Node name fields) state
+let node name fields state =
+  let next =
+    if FieldRow.openRow name then
+      match FieldRow.decode name fields with
+      | Some { fields, tail = Some tail } -> forbid tail (Set.fromList (Dict.keys fields)) state
+      | _ -> { state with invalidRow = true }
+    else
+      state
+  allocate (Node name fields) next
 
 internal atom : String -> State -> Poly.Id * State
 let atom name state = node name [] state
@@ -115,25 +133,144 @@ let occurs needle level pending seen state =
         occurs needle level rest visited lowered
       | _ -> occurs needle level rest visited updated
 
+// A row variable excludes all labels already present above it. Carry
+// those exclusions onto another open tail before installing a link.
+forbid : Poly.Id -> Set String -> State -> State
+let forbid target labels state =
+  let (root, cell, next) = resolve target state
+  match cell with
+  | Free _ | Rigid _ ->
+    let combined = Set.union labels (Dict.getOr Set.empty root next.lacks)
+    { next with lacks = Dict.insert root combined next.lacks }
+  | Node key fields ->
+    match FieldRow.decode key fields with
+    | None -> { next with invalidRow = true }
+    | Some row ->
+      let present = Set.fromList (Dict.keys row.fields)
+      if not (Set.isEmpty (Set.intersection labels present)) then
+        { next with invalidRow = true }
+      else
+        match row.tail with
+        | None -> next
+        | Some rest -> forbid rest (Set.union labels present) next
+  | Link _ -> { next with invalidRow = true }
+
+internal number : Poly.Id -> State -> Result State Problem
+let number id state =
+  let (root, cell, next) = resolve id state
+  match cell with
+  | Node "Int" [] | Node "Float" [] -> Ok next
+  | Free _ -> Ok { next with numeric = Set.insert root next.numeric }
+  | _ -> Err Mismatch
+
+let connect id other state =
+  let next =
+    match Dict.get id state.lacks with
+    | Some labels -> forbid other labels state
+    | None -> state
+  if next.invalidRow then
+    Err Mismatch
+  else if Set.member id next.numeric then
+    match number other next with
+    | Err reason -> Err reason
+    | Ok moved -> Ok (write id (Link other) moved)
+  else
+    Ok (write id (Link other) next)
+
 let bind id level other cell state =
   match cell with
   | Node _ fields ->
     match occurs id level fields Set.empty state with
-    | Ok next -> Ok (write id (Link other) next)
+    | Ok next -> connect id other next
     | Err problem -> Err problem
-  | Free depth ->
-    if depth < level then Ok (write id (Link other) state) else Ok (write other (Link id) state)
-  | Rigid _ -> Ok (write id (Link other) state)
+  | Free depth -> if depth < level then connect id other state else connect other id state
+  | Rigid _ -> connect id other state
   | Link _ -> Err Mismatch
 
 type Pair = Poly.Id * Poly.Id
+
+internal type Row = FieldRow.Row Poly.Id
+
+internal record : Row -> State -> Poly.Id * State
+let record row state =
+  let (name, fields) = FieldRow.encode row
+  node name fields state
+
+flatten : Row -> State -> Result (Row * State) Problem
+let flatten row state =
+  match row.tail with
+  | None -> Ok (row, state)
+  | Some tail ->
+    let (root, cell, db) = resolve tail state
+    match cell with
+    | Free _ | Rigid _ -> Ok ({ row with tail = Some root }, db)
+    | Node name args ->
+      match FieldRow.decode name args with
+      | None -> Err Mismatch
+      | Some extra ->
+        if FieldRow.disjoint row.fields extra.fields then
+          flatten { fields = Dict.union row.fields extra.fields, tail = extra.tail } db
+        else
+          Err Mismatch
+    | Link _ -> Err Mismatch
+
+let common right label ty pairs =
+  match Dict.get label right with
+  | Some other -> (ty, other) :: pairs
+  | None -> pairs
+
+let extend id extra tail pairs db =
+  match tail with
+  | Some rest ->
+    if Dict.isEmpty extra then
+      ((id, rest) :: pairs, db)
+    else
+      let (needed, next) = record { fields = extra, tail = tail } db
+      ((id, needed) :: pairs, next)
+  | None ->
+    let (needed, next) = record { fields = extra, tail = None } db
+    ((id, needed) :: pairs, next)
+
+// Match fields by name, then exchange residual fields through a common
+// tail. Solving these equations lowers the fresh tail to the outer level.
+rows : Row -> Row -> List Pair -> State -> Result (List Pair * State) Problem
+let rows left right rest db =
+  let pairs = Dict.foldl (common right.fields) rest left.fields
+  let a = Dict.difference left.fields right.fields
+  let b = Dict.difference right.fields left.fields
+  match (left.tail, right.tail) with
+  | (None, None) -> if Dict.isEmpty a && Dict.isEmpty b then Ok (pairs, db) else Err Mismatch
+  | (Some x, None) -> if Dict.isEmpty a then Ok (extend x b None pairs db) else Err Mismatch
+  | (None, Some y) -> if Dict.isEmpty b then Ok (extend y a None pairs db) else Err Mismatch
+  | (Some x, Some y) ->
+    if x = y then
+      if Dict.isEmpty a && Dict.isEmpty b then Ok (pairs, db) else Err Mismatch
+    else if Dict.isEmpty a then
+      Ok (extend x b (Some y) pairs db)
+    else if Dict.isEmpty b then
+      Ok (extend y a (Some x) pairs db)
+    else
+      let (tail, state) = fresh 2147483647 db
+      let (more, next) = extend x b (Some tail) pairs state
+      Ok (extend y a (Some tail) more next)
+
+let matchRows l xs r ys rest db =
+  match (FieldRow.decode l xs, FieldRow.decode r ys) with
+  | (Some first, Some second) ->
+    match flatten first db with
+    | Err reason -> Err reason
+    | Ok (a, one) ->
+      match flatten second one with
+      | Err reason -> Err reason
+      | Ok (b, two) -> rows a b rest two
+  | _ -> Err Mismatch
 
 // Structural equality is a worklist of equations over representatives.
 // Remembering equal node pairs prevents exponential work on shared DAGs.
 equations : List Pair -> Set Pair -> State -> Result State Problem
 let equations pending seen state =
   match pending with
-  | [] -> Ok state
+  | [] -> if state.invalidRow then Err Mismatch else Ok state
   | (a, b) :: rest ->
     let (x, left, first) = resolve a state
     let (y, right, next) = resolve b first
@@ -144,7 +281,11 @@ let equations pending seen state =
     else
       match (left, right) with
       | (Node name args, Node other fields) ->
-        if name <> other || List.length args <> List.length fields then
+        if FieldRow.record name || FieldRow.record other then
+          match matchRows name args other fields rest checked with
+          | Err reason -> Err reason
+          | Ok (more, updated) -> equations more (Set.insert (x, y) seen) updated
+        else if name <> other || List.length args <> List.length fields then
           Err Mismatch
         else
           equations (List.append (List.zip args fields) rest) (Set.insert (x, y) seen) checked
@@ -245,9 +386,13 @@ let freeze level pending frozen state =
         let work = List.append (List.map Read args) (Finish id name (List.length args) :: rest)
         freeze level work frozen next
       | Free depth ->
-        let result =
-          if depth > level then quantify id frozen else remember id (leaf (Poly.Shared id)) frozen
-        freeze level rest result next
+        if depth > level && Set.member id next.numeric then
+          let stable = write id (Node "Int" []) next
+          freeze level rest (remember id (leaf Poly.int) frozen) stable
+        else
+          let result =
+            if depth > level then quantify id frozen else remember id (leaf (Poly.Shared id)) frozen
+          freeze level rest result next
       | Rigid _ ->
         let result =
           if level < 0 then quantify id frozen else remember id (leaf (Poly.Shared id)) frozen
@@ -262,7 +407,7 @@ let freeze level pending frozen state =
     if size > 131072 || depth > 512 then
       Err Limit
     else
-      let ty = Poly.Apply name (List.map (fun entry -> entry.ty) args)
+      let ty = Poly.application name (List.map (fun entry -> entry.ty) args)
       let value = { depth = depth, size = size, ty = ty }
       let result = remember id value { frozen with stack = List.drop count frozen.stack }
       freeze level rest result state
@@ -272,4 +417,4 @@ let freeze level pending frozen state =
 internal generalize : Int -> List Poly.Id -> State -> Result (List Poly.Ty * State) Problem
 let generalize level ids state =
   let initial = { names = Dict.empty, seen = Dict.empty, stack = [] }
-  freeze level (List.map Read ids) initial state
+  if state.invalidRow then Err Mismatch else freeze level (List.map Read ids) initial state

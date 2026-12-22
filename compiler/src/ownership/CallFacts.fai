@@ -29,7 +29,7 @@ let inputs table op =
     match Dict.get callee table with
     | Some sig -> apply sig.borrowed args
     | None -> all Consume args
-  | Anf.Closure _ _ | Anf.Apply _ _ | Anf.Make _ _ | Anf.Intrinsic _ _ ->
+  | Anf.Closure _ _ | Anf.Apply _ _ | Anf.Make _ _ | Anf.Update _ _ _ | Anf.Intrinsic _ _ ->
     all Consume (Anf.inputs op)
   | _ -> all Read (Anf.inputs op)
 

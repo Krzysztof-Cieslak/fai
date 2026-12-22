@@ -37,6 +37,9 @@ let operation ctx state binding reuse =
     NativeOps.comparison raw name (reg a) (reg b) builder
   | Anf.Tag base -> NativeOps.tag (reg base) builder
   | Anf.Field base index _ -> NativeOps.field (reg base) index builder
+  | Anf.Update base index replacement ->
+    let (offset, next) = NativeOps.constant (index * 2 + 1) builder
+    NativeOps.call "fai_record_update" [reg base, offset, reg replacement] next
   | Anf.Make tag fields -> NativeOps.data tag (List.map reg fields) reuse builder
   | Anf.GlobalValue id -> NativeOps.address (NativeLayout.closureName id) builder
   | Anf.Closure index captures ->

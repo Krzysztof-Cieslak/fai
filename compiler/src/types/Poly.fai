@@ -41,6 +41,28 @@ let function inputs effect output =
 internal list : Ty -> Ty
 let list element = Apply "List" [element]
 
+internal record : FieldRow.Row Ty -> Ty
+let record row =
+  let (name, args) = FieldRow.encode row
+  Apply name args
+
+internal fields : Ty -> Option (FieldRow.Row Ty)
+let fields ty =
+  match ty with
+  | Apply name args -> FieldRow.decode name args
+  | _ -> None
+
+// Flatten solved row tails before comparison or layout selection. The
+// solver checks disjointness when a row variable acquires fields.
+internal application : String -> List Ty -> Ty
+let application name args =
+  match FieldRow.decode name args with
+  | Some row ->
+    match Option.andThen fields row.tail with
+    | Some more -> record { fields = Dict.union row.fields more.fields, tail = more.tail }
+    | None -> Apply name args
+  | None -> Apply name args
+
 internal split : Int -> Ty -> Option (List Ty * Ty * Ty)
 let split arity ty = splitAt arity [] ty
 
@@ -94,6 +116,18 @@ let suffix rows effect =
   | Apply "!Console" [] -> " / { Console }"
   | _ -> " / " ++ render rows 0 effect
 
+let field rows pair =
+  match pair with
+  | (label, value) -> label ++ " : " ++ render rows 0 value
+
+let rowText rows row =
+  let entries = String.join ", " (List.map (field rows) (Dict.toList row.fields))
+  let more =
+    match row.tail with
+    | None -> ""
+    | Some tail -> " | " ++ render rows 0 tail
+  "{ " ++ entries ++ more ++ " }"
+
 render : List Int -> Int -> Ty -> String
 let render rows precedence ty =
   match ty with
@@ -104,10 +138,15 @@ let render rows precedence ty =
     parenthesize (precedence > 0) body
   | Apply "*" fields ->
     parenthesize (precedence > 1) (String.join " * " (List.map (render rows 2) fields))
-  | Apply name [] -> name
   | Apply name fields ->
-    let text = String.join " " (name :: List.map (render rows 3) fields)
-    parenthesize (precedence > 2) text
+    match FieldRow.decode name fields with
+    | Some row -> rowText rows row
+    | None ->
+      if List.isEmpty fields then
+        name
+      else
+        let text = String.join " " (name :: List.map (render rows 3) fields)
+        parenthesize (precedence > 2) text
 
 internal show : Ty -> String
 let show ty = render (effects [ty]) 0 ty
@@ -126,7 +165,7 @@ internal substitute : List Ty -> Ty -> Ty
 let substitute arguments ty =
   match ty with
   | Parameter index -> Option.withDefault ty (List.head (List.drop index arguments))
-  | Apply name fields -> Apply name (List.map (substitute arguments) fields)
+  | Apply name fields -> application name (List.map (substitute arguments) fields)
   | Shared _ -> ty
 
 let descend level ty = (level + 1, ty)

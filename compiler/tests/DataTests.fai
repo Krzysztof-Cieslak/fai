@@ -1,0 +1,74 @@
+module DataTests
+
+internal source : String -> FunctionalBackend.Database
+let source text =
+  let db = FunctionalBackend.members ["M"] (FunctionalBackend.empty 2048)
+  FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+
+internal check : String -> FunctionalWorkspace.Run
+let check text = FunctionalWorkspace.run ScalarWorkspace.Check ["M"] (source text)
+
+internal compile : String -> FunctionalWorkspace.Run
+let compile text = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] (source text)
+
+internal typed : String -> String -> Test.Check
+let typed text expected =
+  let output = (check text).output
+  match Dict.get (Global.name "M" "f") output.signatures with
+  | None -> Expect.fail (String.join "; " (List.map (fun d -> d.issue.message) output.diagnostics))
+  | Some sig ->
+    let actual = Poly.show sig.scheme
+    Expect.isTrue ("expected " ++ expected ++ ", observed " ++ actual) (expected = actual && List.isEmpty output.diagnostics)
+
+internal rejected : String -> String -> Test.Check
+let rejected text expected =
+  let result = (check text).output
+  let codes = List.map (fun d -> d.issue.code) result.diagnostics
+  Expect.isTrue ("expected " ++ expected ++ ", observed " ++ String.join " " codes) (List.member expected codes)
+
+let labels _ =
+  let a = compile "let f = { z = 1, a = 2 }"
+  let b = compile "let f = { a = 2, z = 1 }"
+  Expect.isTrue "same shape, different evaluation order" (List.isEmpty a.output.diagnostics && a.output.signatures = b.output.signatures && a.output.objects <> b.output.objects)
+
+let residual _ =
+  let (tail, a) = Unify.fresh 1 Unify.empty
+  let (value, b) = Unify.atom "Int" a
+  let (_, c) = Unify.record { fields = Dict.singleton "x" value, tail = Some tail } b
+  let (extra, d) = Unify.record { fields = Dict.singleton "x" value, tail = None } c
+  Expect.isTrue "an existing label cannot reappear in the tail" (Unify.unify tail extra d = Err Unify.Mismatch)
+
+let rowOrder _ =
+  let text = "type Point = { x : Int, y : Int, z : Int }\nf : Point -> Int\nlet f p = p.y + p.x"
+  let run = compile text
+  Expect.isTrue "two open requirements unify with a closed parameter" (List.isEmpty run.output.diagnostics && Dict.size run.output.objects = 1)
+
+let diagram _ =
+  let text =
+    "let f item =\n  match item with\n  | (true, Some x) -> x\n  | (false, _) -> 0\n  | (_, None) -> 1"
+  let result = compile text
+  Expect.isTrue "tuple column coverage" (List.isEmpty result.output.diagnostics && Dict.size result.output.objects = 1)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "product data" [
+  Test.test "canonical label order" labels,
+  Test.test "row tails exclude existing labels" residual,
+  Test.test "close disjoint inferred field requirements" rowOrder,
+  Test.test "specialize tuple pattern columns independently" diagram,
+  Test.test "stable tuple projection types" (fun _ ->
+    typed "let f (x, y) = (y, x)" "'a * 'b -> 'b * 'a"),
+  Test.test "record fields retain their types" (fun _ ->
+    typed "let f = { beta = true, alpha = 42 }" "{ alpha : Int, beta : Bool }"),
+  Test.test "type-changing update preserves unrelated labels" (fun _ ->
+    typed "let f = { { y = true, x = 1 } with x = \"new\" }" "{ x : String, y : Bool }"),
+  Test.test "reject missing field" (fun _ -> rejected "let f = { x = 42 }.y" "FAI3001"),
+  Test.test "reject duplicate field" (fun _ -> rejected "let f = { x = 1, x = 2 }" "FAI3010"),
+  Test.test "reject duplicate update" (fun _ ->
+    rejected "let f a = { a with x = 1, x = 2 }" "FAI3010"),
+  Test.test "reject an incomplete closed pattern" (fun _ ->
+    rejected "let f =\n  let { x } = { x = 1, y = true }\n  x" "FAI3001"),
+  Test.test "open pattern keeps unmentioned fields" (fun _ ->
+    typed "let f =\n  let { x | _ } = { x = 1, y = true }\n  x" "Int"),
+  Test.test "reject partially covered tuple" (fun _ ->
+    rejected "let f p =\n  match p with\n  | (true, _) -> 1\n  | (_, false) -> 2" "FAI4001")
+]

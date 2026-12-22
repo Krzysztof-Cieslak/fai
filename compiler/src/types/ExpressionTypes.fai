@@ -40,6 +40,39 @@ let arms ctx input output cases state =
     let (ty, next) = infer ctx first.body bound
     arms ctx input output rest (Constraints.same ctx first.body ty output next)
 
+tuple : Context -> List Int -> List Poly.Id -> State -> Poly.Id * State
+let tuple ctx ids reversed state =
+  match ids with
+  | [] -> Constraints.node "*" (List.reverse reversed) state
+  | first :: rest ->
+    let (ty, next) = infer ctx first state
+    tuple ctx rest (ty :: reversed) next
+
+fields : Context -> List (String * Int) -> Dict String Poly.Id -> State -> Dict String Poly.Id * State
+let fields ctx entries values state =
+  match entries with
+  | [] -> (values, state)
+  | (label, id) :: rest ->
+    let (ty, next) = infer ctx id state
+    fields ctx rest (Dict.insert label ty values) next
+
+let oldFields ctx remaining types state =
+  match remaining with
+  | [] -> (types, state)
+  | label :: rest ->
+    let (ty, next) = Constraints.fresh ctx state
+    oldFields ctx rest (Dict.insert label ty types) next
+
+record : Dict String Poly.Id -> Option Poly.Id -> State -> Poly.Id * State
+let record fields tail state =
+  let (ty, solver) = Unify.record { fields = fields, tail = tail } state.solver
+  (ty, { state with solver = solver })
+
+let numeric ctx site ty state =
+  match Unify.number ty state.solver with
+  | Ok solver -> { state with solver = solver }
+  | Err reason -> Constraints.problem ctx site "FAI3001" reason state
+
 lambda : Context -> Int -> List Functional.Pattern -> Int -> State -> Poly.Id * State
 let lambda ctx site parameters body state =
   let (entry, solver) = Constraints.entry ctx.level (List.length parameters) state.solver
@@ -63,8 +96,8 @@ let binary ctx site symbol left right state =
     let checked = Constraints.expect ctx site "Bool" a next
     (a, Constraints.expect ctx site "Bool" b checked)
   | "+" | "-" | "*" | "/" | "%" ->
-    let checked = Constraints.expect ctx site "Int" a next
-    (a, Constraints.expect ctx site "Int" b checked)
+    let checked = numeric ctx site a next
+    (a, Constraints.same ctx site a b checked)
   | _ ->
     let checked = Constraints.same ctx site a b next
     Constraints.atom "Bool" { checked with comparisons = (site, a) :: checked.comparisons }
@@ -86,11 +119,29 @@ let expression ctx site op state =
     Constraints.instance ctx site scheme next
   | Functional.Unary _ inner ->
     let (ty, next) = infer ctx inner state
-    (ty, Constraints.expect ctx site "Int" ty next)
+    (ty, numeric ctx site ty next)
   | Functional.Binary symbol a b -> binary ctx site symbol a b state
   | Functional.ListValue items ->
     let (ty, first) = Constraints.fresh ctx state
     Constraints.node "List" [ty] (elements ctx ty items first)
+  | Functional.Tuple ids -> tuple ctx ids [] state
+  | Functional.Record entries ->
+    let (members, next) = fields ctx entries Dict.empty state
+    record members None next
+  | Functional.Field base label ->
+    let (source, first) = infer ctx base state
+    let (field, second) = Constraints.fresh ctx first
+    let (tail, third) = Constraints.fresh ctx second
+    let (shape, last) = record (Dict.singleton label field) (Some tail) third
+    (field, Constraints.same ctx site source shape last)
+  | Functional.Update base entries ->
+    let (source, a) = infer ctx base state
+    let (members, b) = fields ctx entries Dict.empty a
+    let (previous, c) = oldFields ctx (Dict.keys members) Dict.empty b
+    let (tail, d) = Constraints.fresh ctx c
+    let (shape, e) = record previous (Some tail) d
+    let checked = Constraints.same ctx site source shape e
+    record members (Some tail) checked
   | Functional.Lambda parameters body -> lambda ctx site parameters body state
   | Functional.Application callee args ->
     let (ty, first) = infer ctx callee state

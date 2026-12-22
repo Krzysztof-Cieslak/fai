@@ -20,6 +20,7 @@ internal type Operator =
   | Negate Int
   | Tag Int
   | Field Int Int Int
+  | Update Int Int Int
   | Make Int (List Int)
   | GlobalValue Global.Name
   | Closure Int (List Int)
@@ -85,7 +86,7 @@ let inputs op =
   match op with
   | Literal _ | Immediate _ | StringValue _ | GlobalValue _ -> []
   | Box id | Unbox id | Negate id | Tag id | Field id _ _ -> [id]
-  | Arithmetic _ x y | Compare _ x y -> [x, y]
+  | Arithmetic _ x y | Compare _ x y | Update x _ y -> [x, y]
   | Make _ args | Closure _ args | Direct _ args | Intrinsic _ args -> args
   | Apply head args -> head :: args
 

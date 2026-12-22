@@ -1,0 +1,54 @@
+module FieldRow
+
+// Record labels are identifiers, so a comma never appears inside a label.
+// An open row has one final argument for the rest of the record.
+internal type Row 'a = { fields : Dict String 'a, tail : Option 'a }
+
+internal name : List String -> Bool -> String
+let name labels open = (if open then "#+" else "#=") ++ String.join "," labels
+
+internal record : String -> Bool
+let record name = String.contains name "#"
+
+internal labels : String -> List String
+let labels name =
+  let text = String.drop 2 name
+  if text = "" then [] else String.split "," text
+
+internal openRow : String -> Bool
+let openRow name = String.contains name "#+"
+
+internal encode : Row 'a -> String * List 'a
+let encode row =
+  let values = Dict.values row.fields
+  match row.tail with
+  | Some tail -> (name (Dict.keys row.fields) true, List.append values [tail])
+  | None -> (name (Dict.keys row.fields) false, values)
+
+internal decode : String -> List 'a -> Option (Row 'a)
+let decode key args =
+  if record key then
+    let names = labels key
+    let arity = List.length names
+    let fields = Dict.fromList (List.zip names args)
+    let rest = List.drop arity args
+    if Dict.size fields <> arity then
+      None
+    else
+      match (openRow key, rest) with
+      | (false, []) -> Some { fields = fields, tail = None }
+      | (true, [tail]) -> Some { fields = fields, tail = Some tail }
+      | _ -> None
+  else
+    None
+
+internal disjoint : Dict String 'a -> Dict String 'b -> Bool
+let disjoint left right = not (List.any (fun key -> Dict.member key right) (Dict.keys left))
+
+let find label index keys =
+  match keys with
+  | [] -> None
+  | key :: rest -> if key = label then Some index else find label (index + 1) rest
+
+internal offset : String -> List String -> Option Int
+let offset label labels = find label 0 labels

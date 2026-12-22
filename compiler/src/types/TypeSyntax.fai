@@ -9,8 +9,9 @@ type Variables = Dict String Int
 internal builtin : String -> Option Int
 let builtin name =
   match name with
-  | "Int" | "Bool" | "Unit" | "String" | "Char" | "Runtime" | "!Console" | "!" -> Some 0
-  | "List" -> Some 1
+  | "Int" | "Float" | "Bool" | "Unit" | "String" | "Char" | "Bytes" | "Runtime" | "!Console" | "!" ->
+    Some 0
+  | "List" | "Array" -> Some 1
   | "->" -> Some 3
   | _ -> None
 
@@ -40,6 +41,37 @@ let effect annotation variables =
     | ([], Ast.Named name) -> Ok (variable name variables)
     | _ -> Err (Scalar.unsupported row.span "unsupported capability row")
 
+types : Context -> List Ast.TypeId -> Variables -> List Poly.Ty -> Result (List Poly.Ty * Variables) Syntax.Issue
+let types ctx pending variables reversed =
+  match pending with
+  | [] -> Ok (List.reverse reversed, variables)
+  | first :: rest ->
+    match read ctx first variables with
+    | Err e -> Err e
+    | Ok (ty, next) -> types ctx rest next (ty :: reversed)
+
+record : Context -> List Ast.FieldType -> Ast.Tail -> Variables -> Dict String Poly.Ty -> Result (Poly.Ty * Variables) Syntax.Issue
+let record ctx pending tail variables fields =
+  match pending with
+  | [] ->
+    let (rest, next) =
+      match tail with
+      | Ast.Closed -> (None, variables)
+      | Ast.Open ->
+        let (param, more) = variable ("#row" ++ Int.toString (Dict.size variables)) variables
+        (Some param, more)
+      | Ast.Named name ->
+        let (param, more) = variable name variables
+        (Some param, more)
+    Ok (Poly.record { fields = fields, tail = rest }, next)
+  | field :: rest ->
+    if Dict.member field.name fields then
+      Err (Syntax.issue "FAI3010" field.span.start field.span.finish ("duplicate field `" ++ field.name ++ "`"))
+    else
+      match read ctx field.ty variables with
+      | Err e -> Err e
+      | Ok (ty, next) -> record ctx rest tail next (Dict.insert field.name ty fields)
+
 read : Context -> Ast.TypeId -> Variables -> Result (Poly.Ty * Variables) Syntax.Issue
 let read ctx id variables =
   let item = Ast.ty ctx.tree id
@@ -48,6 +80,11 @@ let read ctx id variables =
   | Ast.TyCon name -> Ok (Poly.atom (resolve ctx name), variables)
   | Ast.TyUnit -> Ok (Poly.unit, variables)
   | Ast.TyParen inner -> read ctx inner variables
+  | Ast.TyTuple ids ->
+    match types ctx ids variables [] with
+    | Ok (items, next) -> Ok (Poly.Apply "*" items, next)
+    | Err e -> Err e
+  | Ast.TyRecord fields tail -> record ctx fields tail variables Dict.empty
   | Ast.TyApp head arg ->
     match read ctx head variables with
     | Err e -> Err e
