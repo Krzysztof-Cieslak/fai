@@ -143,6 +143,7 @@ fn prim_name(op: Prim) -> &'static str {
         Prim::TextPairsRenderList => "textPairsRenderList",
         Prim::TextPairsRenderRows => "textPairsRenderRows",
         Prim::BytesSlice => "bytesSlice",
+        Prim::BytesSliceOwned => "bytesSliceOwned",
         Prim::BytesFromList => "bytesFromList",
         Prim::BytesToList => "bytesToList",
         Prim::BytesFromString => "bytesFromString",

@@ -83,6 +83,15 @@ pub fn borrow_signature(db: &dyn Db, file: SourceFile, name: Symbol) -> BorrowSi
     if n == 0 {
         return BorrowSig(Vec::new());
     }
+    // Saturated calls to the primitive wrapper are inlined, so their
+    // ownership is decided in the caller. Its first-class entry receives
+    // owned arguments and can pass the buffer straight through to the slice.
+    if matches!(entry.body.kind, K::Prim { op: Prim::BytesSlice, .. })
+        && file.is_std(db)
+        && fai_core::prim_wrapper(db, file, name).is_some()
+    {
+        return BorrowSig(vec![false; n]);
+    }
     // Row-polymorphic functions take leading offset-evidence parameters and are
     // only ever called curried (through `apply_n`), never as a saturated direct
     // call, so borrowing them would never be exploited; keep them all-owned.

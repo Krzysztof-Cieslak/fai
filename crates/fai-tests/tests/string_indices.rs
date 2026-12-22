@@ -7,6 +7,19 @@ const SOURCE: &str = r#"module Main
 apply : ('a -> 'b) -> 'a -> 'b
 let apply f x = f x
 
+twice : (Bytes -> Bytes) -> Bytes -> Bytes
+let twice f bytes = f (f bytes)
+
+transfers : String -> Bool
+let transfers text =
+  let bytes = Bytes.fromString text
+  let prefix = Bytes.slice 0 1 bytes
+  let full = Bytes.slice 0x8000000000000000 9223372036854775807 bytes
+  let suffix = Bytes.slice 1 3 full
+  let copy = twice (Bytes.slice 0 9223372036854775807) (Bytes.fromString text)
+  let empty = Bytes.slice 2 0 (Bytes.fromString text)
+  Bytes.concat prefix suffix = copy && Bytes.isEmpty empty
+
 uniform : { text : String, bytes : Bytes | 'r } -> Int -> Int -> Bool
 let uniform input lo hi =
   let a = String.take hi input.text
@@ -25,9 +38,23 @@ let main r =
   let d = String.substring 9223372036854775807 1 "abc"
   let part = apply (String.substring (-1) 3) "é🙂z"
   let payload = apply (Bytes.slice 1 9223372036854775807) input.bytes
-  let ok = uniform input 0x8000000000000000 9223372036854775807 && part = "é🙂" && Bytes.toList payload = [255]
+  let ok = uniform input 0x8000000000000000 9223372036854775807 && part = "é🙂" && Bytes.toList payload = [255] && transfers "aé"
   r.console.writeLine (if ok && a = "abc" && b = "abc" && c = "abc" && d = "" then "ok" else "wrong")
 "#;
+
+#[test]
+fn first_class_byte_slice_keeps_the_callers_transferred_owner() {
+    let mut db = FaiDatabase::new();
+    let file = fai_types::std_lib::load_std(&mut db)
+        .into_iter()
+        .filter_map(|id| db.source_file(id))
+        .find(|file| file.path(&db).ends_with("/Bytes.fai"))
+        .unwrap();
+    let name = Symbol::intern("slice");
+    let entry = fai_rc::rc(&db, file, name);
+    assert_eq!(entry.entry_borrowed, [false, false, false]);
+    assert!(fai_core::pretty_def(&entry).contains("bytesSliceOwned"));
+}
 
 #[test]
 fn byte_slicing_borrows_the_buffer_through_a_forwarding_module() {

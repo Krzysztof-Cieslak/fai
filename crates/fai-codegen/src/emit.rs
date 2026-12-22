@@ -4341,10 +4341,12 @@ impl<M: Module> Translator<'_, M> {
     }
 
     /// Slices consume their scalar bounds. Decode a uniform index once, including
-    /// its drop, or use an existing raw Int. Only the byte slice borrows its input.
+    /// its drop, or use an existing raw Int. A byte slice can borrow or consume
+    /// its input according to the ownership chosen at the call.
     fn slice_prim(&mut self, op: Prim, args: &[CExpr]) -> Option<Value> {
         let symbol = match op {
             Prim::BytesSlice => "fai_bytes_slice_raw_borrowed",
+            Prim::BytesSliceOwned => "fai_bytes_slice_raw",
             Prim::StringSubstring => "fai_string_substring_raw",
             Prim::StringTake => "fai_string_take_raw",
             Prim::StringDrop => "fai_string_drop_raw",

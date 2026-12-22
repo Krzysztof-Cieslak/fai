@@ -615,8 +615,8 @@ pub enum Lit {
     Unit,
 }
 
-/// A primitive operation, lowered to a runtime call. Every primitive consumes
-/// its operands.
+/// A primitive operation. Operands are consumed unless [`Prim::borrows_argument`]
+/// specifies a loan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Prim {
     /// `+`
@@ -779,8 +779,7 @@ pub enum Prim {
     BytesConcat,
     /// Concatenate an owned list of byte buffers into one checked result.
     BytesConcatMany,
-    /// `Bytes` slice `start end b` — the bytes in `[start, end)`, clamped. A complete
-    /// range transfers the input; a partial range copies.
+    /// `Bytes` slice `start end b` — borrow the buffer for the clamped range.
     BytesSlice,
     /// Build `Bytes` from a `List Int` (each element truncated to a byte).
     BytesFromList,
@@ -859,6 +858,9 @@ pub enum Prim {
     StringByteAt,
     /// The byte offset of the next delimiter at or after an offset, or the byte length.
     StringByteEnd,
+    /// Final use of an owned buffer in `Bytes.slice`. A full range takes its
+    /// reference directly, and a partial range releases it after the copy.
+    BytesSliceOwned,
 }
 
 /// Whether values of `ty` are boxed, reference-counted heap values, so lending
@@ -1131,7 +1133,7 @@ impl Prim {
             Prim::TextPairsIsEmpty => "fai_text_pairs_is_empty",
             Prim::TextPairsRenderList => "fai_text_pairs_render_list",
             Prim::TextPairsRenderRows => "fai_text_pairs_render_rows",
-            Prim::BytesSlice => "fai_bytes_slice",
+            Prim::BytesSlice | Prim::BytesSliceOwned => "fai_bytes_slice",
             Prim::BytesFromList => "fai_bytes_from_list",
             Prim::BytesToList => "fai_bytes_to_list",
             Prim::BytesFromString => "fai_bytes_from_string",
@@ -1193,6 +1195,7 @@ impl Prim {
             | Prim::ArrayPut
             | Prim::StringSubstring
             | Prim::BytesSlice
+            | Prim::BytesSliceOwned
             | Prim::PathOperation
             | Prim::RegexFindText
             | Prim::RegexFindBytes

@@ -38,7 +38,7 @@
 
 use std::sync::Arc;
 
-use fai_core::ir::{CExpr, CoreFn, ExprKind as K, FieldIndex, FnAbi, LoweredDef};
+use fai_core::ir::{CExpr, CoreFn, ExprKind as K, FieldIndex, FnAbi, LoweredDef, Prim};
 use fai_core::{NicheKind, fuse_def, reassociate_concat};
 use fai_db::{Db, SourceFile};
 use fai_resolve::{DefId, LocalId};
@@ -687,6 +687,18 @@ impl Rc<'_> {
                 if self.is_capture(x) || live.contains(&x) { dup_(x, used) } else { used }
             }
             K::Prim { op, args } => {
+                // At a buffer's last use, give the slice the reference that
+                // would otherwise be dropped immediately after the call.
+                let op = if op == Prim::BytesSlice
+                    && let [_, _, src] = args.as_slice()
+                    && let K::Local(x) = src.kind
+                    && !self.is_capture(x)
+                    && !live.contains(&x)
+                {
+                    Prim::BytesSliceOwned
+                } else {
+                    op
+                };
                 let borrows = prim_borrows(op, &args);
                 let rebuilt = |args| CExpr::new(K::Prim { op, args }, ty.clone());
                 self.operands_rc(args, &borrows, live, rebuilt)
@@ -1003,7 +1015,7 @@ impl Rc<'_> {
 /// Per-argument ownership under the native convention selected by codegen.
 /// A borrowed buffer does not imply borrowed scalar indices: the runtime may
 /// release their full-width integer boxes while retaining the buffer's owner.
-fn prim_borrows(op: fai_core::ir::Prim, args: &[CExpr]) -> Vec<bool> {
+fn prim_borrows(op: Prim, args: &[CExpr]) -> Vec<bool> {
     args.iter().enumerate().map(|(index, _)| op.borrows_argument(index, &args[0].ty)).collect()
 }
 
