@@ -70,7 +70,7 @@ let uses op =
   | Machine.Store value base _ -> [value, base]
   | Machine.Call _ args -> args
   | Machine.Indirect ptr _ _ args -> ptr :: args
-  | Machine.Bitcast _ raw -> [raw]
+  | Machine.Bitcast _ raw | Machine.UnaryOp _ raw -> [raw]
   | _ -> []
 
 let liveBefore live instruction =
@@ -113,6 +113,7 @@ let translate numbering op =
   | Machine.Indirect ptr params returns args ->
     Machine.Indirect (slot ptr) params returns (List.map slot args)
   | Machine.Bitcast ty raw -> Machine.Bitcast ty (slot raw)
+  | Machine.UnaryOp op raw -> Machine.UnaryOp op (slot raw)
   | _ -> op
 
 let translateEdge captures numbering target =

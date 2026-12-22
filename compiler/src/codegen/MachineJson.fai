@@ -39,10 +39,18 @@ let binary op =
   | Machine.Greater -> "gt"
   | Machine.AtLeast -> "ge"
 
+let unary op =
+  match op with
+  | Machine.SignedToFloat -> "signedToFloat"
+  | Machine.TruncateSigned -> "truncateSigned"
+  | Machine.SquareRoot -> "squareRoot"
+  | Machine.ExtendByte -> "extendByte"
+
 let operation op =
   match op with
   | Machine.Const kind bits -> tagged "const" (array [ty kind, number bits])
   | Machine.Bin kind a b -> tagged "bin" (array [string (binary kind), number a, number b])
+  | Machine.UnaryOp kind a -> tagged (unary kind) (number a)
   | Machine.Load kind base offset -> tagged "load" (array [ty kind, number base, number offset])
   | Machine.Store value base offset -> tagged "store" (numbers [value, base, offset])
   | Machine.Stack slot -> tagged "stack" (number slot)

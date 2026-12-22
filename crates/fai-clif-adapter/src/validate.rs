@@ -89,6 +89,22 @@ fn operation(op: &Op, values: &mut Vec<Ty>, symbols: &Symbols<'_>, slots: &[u32]
                 _ => ty,
             });
         }
+        Op::SignedToFloat(id) => {
+            expect(values, *id, Ty::I64)?;
+            values.push(Ty::F64);
+        }
+        Op::TruncateSigned(id) => {
+            expect(values, *id, Ty::F64)?;
+            values.push(Ty::I64);
+        }
+        Op::SquareRoot(id) => {
+            expect(values, *id, Ty::F64)?;
+            values.push(Ty::F64);
+        }
+        Op::ExtendByte(id) => {
+            expect(values, *id, Ty::I8)?;
+            values.push(Ty::I64);
+        }
         Op::Load(ty, address, _) => {
             expect(values, *address, Ty::I64)?;
             values.push(*ty);

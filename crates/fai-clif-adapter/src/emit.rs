@@ -91,6 +91,10 @@ fn operation(
         Op::Const(Ty::F64, bits) => builder.ins().f64const(Ieee64::with_bits(*bits as u64)),
         Op::Const(ty, n) => builder.ins().iconst(machine(*ty), *n),
         Op::Bin(op, a, b) => binary(builder, *op, values[*a], values[*b]),
+        Op::SignedToFloat(id) => builder.ins().fcvt_from_sint(types::F64, values[*id]),
+        Op::TruncateSigned(id) => builder.ins().fcvt_to_sint_sat(types::I64, values[*id]),
+        Op::SquareRoot(id) => builder.ins().sqrt(values[*id]),
+        Op::ExtendByte(id) => builder.ins().uextend(types::I64, values[*id]),
         Op::Load(ty, pointer, offset) => {
             builder.ins().load(machine(*ty), MemFlags::new(), values[*pointer], *offset)
         }
