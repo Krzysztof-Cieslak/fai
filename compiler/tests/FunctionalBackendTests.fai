@@ -45,10 +45,10 @@ let topology _ =
   compareEdit text loop ["M.a", "M.b"]
 
 let inspected =
-  "public get : List Int -> Int\nlet get xs =\n  match xs with\n  | [] -> 0\n  | x :: _ -> x"
+  "public get : List Int -> Int\nlet get xs =\n  match xs with\n  | [] -> 0\n  | x :: _ -> x + 1"
 
 let consumed =
-  "public get : List Int -> Int\nlet get xs =\n  let _ = Some xs\n  match xs with\n  | [] -> 0\n  | x :: _ -> x"
+  "public get : List Int -> Int\nlet get xs =\n  let _ = Some xs\n  match xs with\n  | [] -> 0\n  | x :: _ -> x + 1"
 
 let forward text =
   let caller = "public pass : List Int -> Int\nlet pass xs = Helper.get xs"

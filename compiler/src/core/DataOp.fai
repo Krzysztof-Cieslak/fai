@@ -16,11 +16,16 @@ internal type Bounds =
 internal type Code =
   | Length
   | ByteLength
+  | TextLength
   | TagInteger Bounds
+  | ImmediateCompare String
+  | UnsignedPower Bool Int Bounds
   | ByteAt Bounds
   | Get Element Bounds
   | SetAt Element Bounds
   | Push Element
+  | PushImmediate Bounds
+  | PushReserved Element Bounds
   | Reserve
   | Repeat
   | CheckCapacity
@@ -49,15 +54,22 @@ let element ty =
 internal borrowed : Code -> List Bool
 let borrowed op =
   match op with
-  | Length | ByteLength -> [true]
+  | Length | ByteLength | TextLength -> [true]
   | StoreProduct width _ -> List.map (fun _ -> false) (List.range 0 (width + 2))
-  | ByteAt _ | Get _ _ -> [true, true]
+  | ByteAt _ | Get _ _ | ImmediateCompare _ -> [true, true]
   | Slice -> [false, false, true]
   | SetAt _ _ | Substring -> [false, false, false]
-  | Take | Drop | Push _ | Repeat -> [false, false]
+  | Take | Drop | Push _ | PushImmediate _ | PushReserved _ _ | Repeat -> [false, false]
   | Bits "complement" -> [false]
   | Bits _ -> [false, false]
   | _ -> [false]
 
 internal checked : Bool -> Bool -> Bounds
 let checked enabled shadow = if not enabled then Checked else if shadow then Shadow else Proven
+
+// Only positive divisors qualify. In particular the high bit alone is
+// the minimum signed integer, even though its population count is one.
+internal power : Int -> Option Int
+let power n = if n > 0 && Int.and n (n - 1) = 0 then Some (exponent n 0) else None
+
+let exponent n count = if n = 1 then count else exponent (Int.shiftRightLogical n 1) (count + 1)

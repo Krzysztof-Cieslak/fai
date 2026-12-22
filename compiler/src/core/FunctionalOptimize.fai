@@ -84,19 +84,34 @@ let aggregate sig =
     effect = Poly.pure && floatProduct result && List.all floatProduct inputs
   | None -> false
 
-internal constantType : FunctionInfo.Signature -> Bool
-let constantType sig =
-  sig.arity = 0 && sig.forcing = Poly.pure && (scalar sig.scheme || floatProduct sig.scheme)
+let literalType fuel ty =
+  if scalar ty then
+    true
+  else if fuel = 0 then
+    false
+  else
+    match ty with
+    | Poly.Apply name fields ->
+      let closed = name = "*" || (FieldRow.record name && not (FieldRow.openRow name))
+      closed && List.length fields <= 8 && List.all (literalType (fuel - 1)) fields
+    | _ -> false
 
-let fixed op =
+internal constantType : FunctionInfo.Signature -> Bool
+let constantType sig = sig.arity = 0 && sig.forcing = Poly.pure && literalType 6 sig.scheme
+
+let fixed typed op =
   match op with
   | Functional.Constant _ | Functional.Record _ | Functional.Tuple _ | Functional.Alias _ | Functional.Unary _ _ ->
     true
   | Functional.Binary symbol _ _ -> List.member symbol ["+", "-", "*"]
+  | Functional.Reference name ->
+    match Dict.get name typed.targets with
+    | Some (FunctionInfo.Function sig) -> name.scope = typed.body.id.scope && constantType sig
+    | _ -> false
   | _ -> false
 
 let constant typed =
-  constantType typed.signature && Dict.size typed.body.nodes <= 32 && Dict.isEmpty typed.targets && List.all fixed (Dict.values typed.body.nodes)
+  constantType typed.signature && Dict.size typed.body.nodes <= 32 && List.all (fixed typed) (Dict.values typed.body.nodes)
 
 // The eligibility query returns only the small bodies that can be used.
 // A rejected body can change without invalidating a candidate caller.
@@ -105,7 +120,10 @@ let eligible typed =
   if Dict.member typed.body.id typed.targets then
     None
   else if typed.signature.arity = 0 then
-    if constant typed || Option.isSome (stages typed) then Some typed else None
+    if constant typed || StaticMethods.eligible typed || Option.isSome (stages typed) then
+      Some typed
+    else
+      None
   else
     let size = Dict.size typed.body.nodes
     let small = size <= 16 || (size <= 64 && aggregate typed.signature)

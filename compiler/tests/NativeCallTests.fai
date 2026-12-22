@@ -1,0 +1,110 @@
+module NativeCallTests
+
+// Keep local resets and turn off the extra caller-supplied token so a
+// fresh construction and a local rebuild exercise different entries.
+let inspect = ScalarCodeTests.configured { FunctionalOptimize.enabled with tokens = false }
+
+let operations = ScalarCodeTests.operations
+
+let calls = ScalarCodeTests.calls
+
+let stores entry =
+  let spill op =
+    match op with
+    | Machine.StackStore _ _ offset -> [offset]
+    | _ -> []
+  List.concatMap spill (operations entry)
+
+let compact source symbol width header =
+  let build op =
+    match op with
+    | Machine.Call sig args ->
+      sig.name = symbol && List.length sig.params = width && List.length args = width
+    | _ -> false
+  inspect source (fun entry ->
+    List.isEmpty (stores entry) && List.any build (operations entry) && List.member (Machine.Const Machine.I64 header) (operations entry))
+
+let ordinary source symbol slots =
+  inspect source (fun entry -> List.member symbol (calls entry) && stores entry = slots)
+
+let closure code =
+  let lifted symbol = String.take 7 symbol = "lambda_"
+  inspect code (fun entry ->
+    List.length (List.filter lifted (calls entry)) = 2 && not (List.any (fun name ->
+      name = "fai_apply_one" || name = "fai_apply_n") (calls entry)))
+
+let captured = "let f k =\n  let add = fun x -> x + k\n  add 10 + add 20"
+
+let immediate = "let f k =\n  let sub x y = x - y\n  sub k 1 + sub k 2"
+
+let short _ =
+  inspect "let f n =\n  let add a b = a + b + n\n  add 2" (fun entry ->
+    List.member "fai_apply_one" (calls entry))
+
+let long _ =
+  inspect "let f k =\n  let add a = fun b -> a + b + k\n  add 2 4" (fun entry ->
+    List.member "fai_apply_n" (calls entry))
+
+let oversizeTag _ =
+  let (_, start) = Flow.begin [Machine.I64]
+  let (result, finish) = NativeOps.data 2048 [0] None start
+  let blocks = Flow.finish (Flow.close (Machine.Return [result]) finish)
+  match blocks with
+  | Ok [block] ->
+    let general op =
+      match op with
+      | Machine.Call sig _ -> sig.name = "fai_make_data"
+      | _ -> false
+    Expect.isTrue "an extended tag cannot be truncated into the compact header" (List.any general block.ops)
+  | _ -> Expect.fail "invalid extended constructor"
+
+let wrapped _ =
+  let source =
+    "f : Bool -> Result (String * Int) String\nlet f b = if b then Ok (\"x\", 7) else Err \"e\""
+  let output = (DataTests.compile source).output
+  match Dict.get "M.f" output.objects with
+  | Some { functions = _ :: wrapper :: _ | _ } ->
+    Expect.isTrue "the Result tag and the payload's two fields are passed directly" (List.isEmpty wrapper.slots && List.isEmpty (stores wrapper) && List.member "fai_make_compact1" (calls wrapper) && List.member "fai_make_compact2" (calls wrapper))
+  | _ -> Expect.fail "missing Result wrapper"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native calls and uniform slots" [
+  Test.test "a unary callback passes one owned word" (fun _ -> ordinary "let f g x = g x" "fai_apply_one" []),
+  Test.test "a binary callback stores its arguments in order" (fun _ -> ordinary "let f g x y = g x y" "fai_apply_n" [
+    0,
+    8
+  ]),
+  Test.test "a captured local lambda calls the lifted entry" (fun _ -> closure captured),
+  Test.test "a closed local lambda calls the lifted entry" (fun _ -> closure immediate),
+  Test.test "a partial application retains the owned prefix" short,
+  Test.test "an over-application invokes the returned function" long,
+  Test.test "a single field follows the exact constructor header" (fun _ ->
+    compact "type B = | Zero | Box Int\nlet f x = Box x" "fai_make_compact1" 2 0x8800010000000001),
+  Test.test "a generic pair passes both fields directly" (fun _ ->
+    compact "let f x y = (x, y)" "fai_make_compact2" 3 0x9000000000000001),
+  Test.test "a three-field cell uses four arguments" (fun _ ->
+    compact "let f x y z = (x, y, z)" "fai_make_compact3" 4 0x9800000000000001),
+  Test.test "a four-field cell uses five arguments" (fun _ ->
+    compact "let f a b c d = (a, b, c, d)" "fai_make_compact4" 5 0xa000000000000001),
+  Test.test "a pair rebuild passes its reset token" (fun _ ->
+    compact "let f (a, b) = (b, a)" "fai_reuse_compact2" 4 0x9000000000000001),
+  Test.test "a three-field rebuild passes its reset token" (fun _ ->
+    compact "let f (a, b, c) = (c, a, b)" "fai_reuse_compact3" 5 0x9800000000000001),
+  Test.test "a four-field rebuild passes its reset token" (fun _ ->
+    compact "let f (a, b, c, d) = (d, a, b, c)" "fai_reuse_compact4" 6 0xa000000000000001),
+  Test.test "a five-field construction keeps its slot array" (fun _ -> ordinary "let f a b c d e = (a, b, c, d, e)" "fai_make_data" [
+    0,
+    8,
+    16,
+    24,
+    32
+  ]),
+  Test.test "a Float in the fourth position retains its descriptor" (fun _ -> ordinary "let f a b c d = (a, b, c, d + 1.0)" "fai_make_data_scalar" [
+    0,
+    8,
+    16,
+    24
+  ]),
+  Test.test "an extended constructor tag needs the general entry" oversizeTag,
+  Test.test "a Result wrapper rebuilds without spilling fields" wrapped
+]

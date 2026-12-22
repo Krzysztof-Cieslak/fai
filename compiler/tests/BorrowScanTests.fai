@@ -1,0 +1,147 @@
+module BorrowScanTests
+
+let name = Global.name "M" "f"
+
+let enabled = FunctionalOptimize.enabled
+
+let sum = "let f acc xs = match xs with | [] -> acc | x :: rest -> f (acc + x) rest"
+
+let total = "let f xs = match xs with | [] -> 0 | x :: rest -> x + f rest"
+
+let count = "let f xs = match xs with | [] -> 0 | _ :: rest -> 1 + f rest"
+
+let each = "let f xs = match xs with | [] -> true | x :: r -> if x > 0 then f r else false"
+
+let pair =
+  "let f xs = match xs with | [] -> true | _ :: r -> g r\nlet g xs = match xs with | [] -> false | _ :: r -> f r"
+
+let checked source options =
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  let (_, result) = Query.get (FunctionalBackend.OwnershipOf name) db
+  match result.result with
+  | Ok (FunctionalBackend.Function def) ->
+    if OwnershipVerify.check def = Ok () then Some def else None
+  | _ -> None
+
+let peek def =
+  match NativeBatch.emit def with
+  | Ok batch -> List.any (fun sig -> sig.name = "fai_data_peek") batch.imports
+  | _ -> false
+
+let borrowed source mask =
+  match (checked source enabled, checked source { enabled with borrow = false }) with
+  | (Some def, Some owned) ->
+    Expect.isTrue source (def.entry.signature.borrowed = mask && Set.size def.entry.cursors > 1 && peek def && not (peek owned) && Set.isEmpty owned.entry.cursors)
+  | _ -> Expect.fail ("cannot compile " ++ source)
+
+let ordinary source expected =
+  match checked source enabled with
+  | None -> Expect.fail ("cannot compile " ++ source)
+  | Some def ->
+    Expect.isTrue source (def.entry.signature.borrowed = expected && Set.isEmpty def.entry.cursors && not (peek def))
+
+let malformed _ =
+  match checked sum enabled with
+  | None -> Expect.fail "missing sum"
+  | Some def ->
+    let step action =
+      match action with
+      | Owned.Eval binding token ->
+        match binding.op with
+        | Anf.Field list 1 2 -> Owned.Eval { binding with op = Anf.Field list 0 2 } token
+        | _ -> action
+      | _ -> action
+    let alter b = { b with steps = List.map step b.steps }
+    let broken = { def.entry with blocks = List.map alter def.entry.blocks }
+    Expect.isTrue "reject a borrowed head" (OwnershipVerify.function def.calls broken = Err "borrowed cursor is not a tail of its owner")
+
+let missingOwner _ =
+  match checked each enabled with
+  | None -> Expect.fail "missing scalar traversal"
+  | Some def ->
+    let sig = { def.entry.signature with borrowed = [false] }
+    let broken = { def.entry with signature = sig }
+    Expect.isTrue "a borrowed cursor must originate at a retained argument" (OwnershipVerify.function def.calls broken = Err "invalid cursor or parameter loans")
+
+let edit _ =
+  let first = DataTests.compile sum
+  let after = "let f acc xs = match xs with | [] -> acc | _ :: rest -> f (acc + 1) rest"
+  let compile source db =
+    let next = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source)) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] next
+  let warm = compile after first.db
+  let clean = DataTests.compile after
+  let restored = compile sum warm.db
+  let signature result =
+    let (_, info) = Query.get (FunctionalBackend.Borrow name) result.db
+    info.result
+  Expect.isTrue "element types and borrowing change together" (signature first = Ok (FunctionalBackend.Borrowed [
+    false,
+    true
+  ]) && signature warm = Ok (FunctionalBackend.Borrowed [
+    false,
+    false
+  ]) && warm.output = clean.output && restored.output = first.output)
+
+let forward text expected =
+  let source = "let length xs = match xs with | [] -> 0 | _ :: r -> 1 + length r\n" ++ text
+  ordinary source expected
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "borrowed list cursors" [
+  Test.test "reading a matched head for arithmetic lends its parent" (fun _ -> ordinary "let f xs = match xs with | [] -> 0 | x :: _ -> x + 1" [
+    true
+  ]),
+  Test.test "borrow the root and each tail of an explicit sum" (fun _ -> borrowed sum [
+    false,
+    true
+  ]),
+  Test.test "an accumulator join keeps the original list loan" (fun _ -> borrowed total [true]),
+  Test.test "a length scan never observes its element type" (fun _ -> borrowed count [true]),
+  Test.test "a short-circuit scan releases only the original root" (fun _ -> borrowed each [true]),
+  Test.test "a mutual traversal can forward a list tail" (fun _ -> borrowed pair [true]),
+  Test.test "a generic tail recurrence keeps its ordinary release schedule" (fun _ -> ordinary "let f acc xs = match xs with | [] -> acc | _ :: r -> f (acc + 1) r" [
+    false,
+    false
+  ]),
+  Test.test "a returned tail owns its list" (fun _ -> ordinary "let f n xs = if n = 0 then xs else match xs with | [] -> [] | _ :: r -> f (n - 1) r" [
+    false,
+    false
+  ]),
+  Test.test "a rebuilt spine cannot borrow its next iteration" (fun _ -> ordinary "let f n xs = if n = 0 then xs else f (n - 1) (n :: xs)" [
+    false,
+    false
+  ]),
+  Test.test "a callback can retain an element" (fun _ -> ordinary "let f p xs = match xs with | [] -> 0 | x :: r -> if p x then x else f p r" [
+    false,
+    false
+  ]),
+  Test.test "a returned pattern binder consumes its matched input" (fun _ -> ordinary "let f xs = match xs with | [] -> 0 | x :: _ -> x" [
+    false
+  ]),
+  Test.test "the selected union payload consumes its input" (fun _ -> ordinary "type T = | A Int | B Int Int\nlet f t = match t with | A x -> x | B x _ -> x" [
+    false
+  ]),
+  Test.test "reading a closed field lends its parent" (fun _ -> ordinary "f : { x : Int, y : String } -> Int\nlet f p = p.x" [
+    true
+  ]),
+  Test.test "row evidence retains the uniform ownership boundary" (fun _ -> ordinary "f : { x : Int | 'r } -> Int\nlet f p = p.x" [
+    false,
+    false
+  ]),
+  Test.test "forward a read without an extra owner" (fun _ -> forward "let f xs = length xs" [
+    true
+  ]),
+  Test.test "forward through a chain of small wrappers" (fun _ -> forward "let g xs = length xs\nlet f xs = g xs" [
+    true
+  ]),
+  Test.test "forward into the direct prefix of an over-application" (fun _ -> forward "let a x = x + 1\nlet b x = x + 2\nlet g xs = if length xs > 1 then a else b\nlet f xs = g xs 5" [
+    true
+  ]),
+  Test.test "a second use that escapes still owns its input" (fun _ -> forward "let f xs = (length xs, xs)" [
+    false
+  ]),
+  Test.test "reject a forged tail projection" malformed,
+  Test.test "reject a forged loan without a caller" missingOwner,
+  Test.test "restore a primitive scan after an element type edit" edit
+]

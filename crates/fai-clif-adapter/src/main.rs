@@ -34,7 +34,7 @@ fn read(input: &Path) -> Result<Vec<u8>> {
     Ok(source)
 }
 
-fn run(input: &Path, output: &Path) -> Result<Value> {
+fn run(input: &Path, output: &Path, inspect: bool) -> Result<Value> {
     let start = Instant::now();
     let source = read(input)?;
     let read = start.elapsed();
@@ -42,7 +42,8 @@ fn run(input: &Path, output: &Path) -> Result<Value> {
     let symbols = validate::check(&batch)?;
     let validated = start.elapsed().as_nanos();
     let start = Instant::now();
-    let object = emit::object(&batch)?;
+    let mut inspection = inspect.then(Vec::new);
+    let object = emit::object(&batch, inspection.as_mut())?;
     let compiled = start.elapsed().as_nanos();
     let start = Instant::now();
     let mut file =
@@ -54,11 +55,15 @@ fn run(input: &Path, output: &Path) -> Result<Value> {
     }
     drop(file);
     let written = start.elapsed().as_nanos();
-    Ok(json!({
+    let mut response = json!({
         "version": VERSION, "ok": true, "objectBytes": object.len(), "symbols": symbols,
         "inputBytes": source.len(), "readAndValidateNs": validated, "compileNs": compiled,
         "readNs": read.as_nanos(), "validateNs": validated - read.as_nanos(), "writeNs": written
-    }))
+    });
+    if let Some(text) = inspection {
+        response["ir"] = json!(text);
+    }
+    Ok(response)
 }
 
 // Keep a separate object and validation context for every definition.
@@ -81,7 +86,7 @@ fn requests(args: &[OsString]) -> Result<Vec<Value>> {
                 .par_chunks_exact(2)
                 .enumerate()
                 .map(|(i, paths)| {
-                    run(Path::new(&paths[0]), Path::new(&paths[1])).map_err(|mut error| {
+                    run(Path::new(&paths[0]), Path::new(&paths[1]), false).map_err(|mut error| {
                         error.message = format!("batch {i}: {}", error.message);
                         error
                     })
@@ -89,7 +94,10 @@ fn requests(args: &[OsString]) -> Result<Vec<Value>> {
                 .collect();
             results.into_iter().collect()
         }
-        [input, output] => run(Path::new(input), Path::new(output)).map(|value| vec![value]),
+        [flag, input, output] if flag == "--inspect-ir" => {
+            run(Path::new(input), Path::new(output), true).map(|value| vec![value])
+        }
+        [input, output] => run(Path::new(input), Path::new(output), false).map(|value| vec![value]),
         _ => Err(Fault::new("expected BATCH.json OUTPUT.o")),
     }
 }

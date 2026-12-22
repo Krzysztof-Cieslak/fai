@@ -38,6 +38,7 @@ let binary op =
   | Machine.AtMost -> "le"
   | Machine.Greater -> "gt"
   | Machine.AtLeast -> "ge"
+  | Machine.UnsignedLess -> "ult"
 
 let unary op =
   match op with
@@ -50,10 +51,16 @@ let operation op =
   match op with
   | Machine.Const kind bits -> tagged "const" (array [ty kind, number bits])
   | Machine.Bin kind a b -> tagged "bin" (array [string (binary kind), number a, number b])
+  | Machine.Imm kind a n -> tagged "imm" (array [string (binary kind), number a, number n])
+  | Machine.Select flag yes no -> tagged "select" (numbers [flag, yes, no])
+  | Machine.AddOverflow x y -> tagged "addOverflow" (numbers [x, y])
   | Machine.UnaryOp kind a -> tagged (unary kind) (number a)
   | Machine.Load kind base offset -> tagged "load" (array [ty kind, number base, number offset])
+  | Machine.Readonly base offset -> tagged "readonly" (numbers [base, offset])
+  | Machine.LoadByte base offset -> tagged "loadByte" (numbers [base, offset])
   | Machine.AtomicLoad base -> tagged "atomicLoad" (number base)
   | Machine.Store value base offset -> tagged "store" (numbers [value, base, offset])
+  | Machine.StackStore id slot offset -> tagged "stackStore" (numbers [id, slot, offset])
   | Machine.Stack slot -> tagged "stack" (number slot)
   | Machine.Address symbol -> tagged "address" (string symbol)
   | Machine.Call signature args -> tagged "call" (array [string signature.name, numbers args])

@@ -1,0 +1,63 @@
+module Scalars
+
+public divide : { value : Int | _ } -> Int -> Int
+let divide row divisor = row.value / divisor
+
+public positive : Int -> Int -> Int
+let positive n count = if n <= 0 then count else positive (n / 2) (count + n % 2)
+
+let signed n = [
+  n / (-1),
+  n % (-1),
+  n / 8,
+  n % 8,
+  n / 4611686018427387904,
+  n % 4611686018427387904,
+  if n % 8 = 0 then 1 else 0,
+  if 0 <> n % 8 then 1 else 0,
+  3 * n + n * 5 - 9 * n,
+  positive n 0,
+  if n > 0 then (n + 1) / 2 else n
+]
+
+let floats bits =
+  let x = Float.fromBits bits
+  let lower = x < 0.0
+  if lower then
+    if x < -0.0 then 1 else 2
+  else if lower = (0.0 <= x) then 3 else if 4.0 < x then 4 else 5
+
+let read f q = f { a = "before", value = -9223372036854775808, z = 42 } q
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let show n = rt.console.writeLine (Int.toString n)
+  let values = [
+    -9223372036854775808,
+    -9223372036854775807,
+    -16,
+    -15,
+    -1,
+    0,
+    1,
+    9,
+    9223372036854775807
+  ]
+  let _ = List.foldl (fun _ x -> List.foldl (fun _ n -> show n) () (signed x)) () values
+  let bits = [
+    0xfff8000000000011,
+    0xfff0000000000000,
+    0x8000000000000000,
+    0,
+    1,
+    0x4010000000000000,
+    0x7ff8000000000001
+  ]
+  let _ = List.foldl (fun _ x -> show (floats x)) () bits
+  let _ = show (read divide (-1))
+  let _ = show (divide { value = -7 } 2)
+  let half = divide { before = "offset", value = 84 }
+  let _ = show (half 2)
+  let _ = show (if 'λ' <> '🌍' && 'λ' < '🌍' then 1 else 0)
+  let _ = show (if 2.0 * (-0.0) = -0.0 then 1 else 0)
+  show (if false then 1 / 0 else 17)

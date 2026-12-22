@@ -1,0 +1,50 @@
+module Searches
+
+let repeat n acc =
+  if n <= 0 then
+    acc
+  else
+    let value = List.sum (List.map (fun x -> x + n) [1, 2, 3])
+    repeat (n - 1) (acc + value)
+
+mark : Console -> Int -> Int / { Console }
+let mark console i =
+  let _ = console.writeLine (Int.toString i)
+  i
+
+let choose xs =
+  match List.find (fun x -> x < 0) xs with
+  | Some value -> value
+  | None -> 0
+
+let firstFloat xs =
+  match Array.find (fun x -> x < 0.0) xs with
+  | Some value -> Float.toBits value
+  | None -> 0
+
+let nested xs =
+  match Array.find (fun x -> x = None) xs with
+  | Some None -> 1
+  | _ -> 0
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let show value = rt.console.writeLine (Int.toString value)
+  let trace = mark rt.console
+  let test value = show (if value then 1 else 0)
+  let _ = show (repeat 10000 0)
+  let _ = show (List.sum (List.map String.length ["λ🌍", "ascii", ""]))
+  let _ = show (List.foldl (fun a b -> 10 * a + b) (trace 0) [trace 1, trace 2, trace 3])
+  let _ = test (List.any (fun n -> n = 1 || 1 / (n - 2) < 0) [1, 2])
+  let _ = test (Array.all (fun x -> x > 0 && x / (x - 1) > 0) [| 0, 1 |])
+  let _ = test (List.all (fun x -> x < 0) [])
+  let _ = test (Array.any (fun n -> n > 0) [||])
+  let _ = test (List.member (trace 4) (List.map (fun n -> n + 1) [2, 3, 4]))
+  let _ = test (Array.member (trace 9) (Array.filter (fun n -> n < 3) [| 1, 9 |]))
+  let _ = show (choose [7, -9223372036854775808, -1])
+  let _ = show (choose [])
+  let _ = show (firstFloat [| 1.0, -0.0, -1.0 |])
+  let _ = show (nested [| Some 42, None |])
+  let _ = show (nested [| Some 42 |])
+  let mapped = Array.map (fun x -> trace x) [| 11, 12, 13 |]
+  test (Array.any (fun x -> trace x = 12) mapped)

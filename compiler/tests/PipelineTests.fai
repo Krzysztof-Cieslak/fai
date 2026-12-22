@@ -15,6 +15,9 @@ let compile text db =
   let source = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
   FunctionalWorkspace.run ScalarWorkspace.Objects ["M", path] source
 
+internal range : FunctionalOptimize.Options -> String -> FunctionalWorkspace.Run
+let range options text = compile text (initial options)
+
 let generated name = String.contains name "$loop$"
 
 let loops result = List.filter generated (Dict.keys result.output.objects)
@@ -50,7 +53,9 @@ let controls _ =
 let callback _ =
   let specialized = compile pure (initial enabled)
   let uniform = compile pure (initial { enabled with callbacks = false })
-  Expect.isTrue "one loop, two callback conventions" (loops specialized = loops uniform && not (List.member "fai_apply_n" (imports specialized)) && List.member "fai_apply_n" (imports uniform))
+  let indirect result =
+    List.any (fun name -> name = "fai_apply_one" || name = "fai_apply_n") (imports result)
+  Expect.isTrue "one loop, two callback conventions" (loops specialized = loops uniform && not (indirect specialized) && indirect uniform)
 
 let helper body =
   "let shift n = " ++ body ++ "\nlet f n = Array.sum (Array.map shift (Array.range 0 n))"
@@ -95,8 +100,40 @@ let shadow _ =
     Expect.isTrue "one ordinary check and one shadow check" (List.member "fai_array_index_panic" (calls batch) && List.member "fai_bce_unsound_panic" (calls batch))
   | None -> Expect.fail (report result)
 
+let reserved _ =
+  let text = "let f n = Array.range 0 n"
+  let ordinary = compile text (initial enabled)
+  let guards =
+    compile text (FunctionalBackend.configure { enabled with bounds = false } ordinary.db)
+  let checked = compile text (FunctionalBackend.configure { enabled with shadow = true } guards.db)
+  let restored = compile text (FunctionalBackend.configure enabled checked.db)
+  let has name result = List.member name (imports result)
+  let one result = List.length (loops result) = 1 && List.isEmpty result.output.diagnostics
+  Expect.isTrue "only a reserved, private output may skip its length and ownership guards" (List.all one [
+    ordinary,
+    guards,
+    checked
+  ] && not (has "fai_array_push" ordinary) && has "fai_array_push" guards && has "fai_bce_unsound_panic" checked && ordinary.output = restored.output)
+
+let sharedBuilder _ =
+  let text = "let f n x = Array.map (fun _ -> x) (Array.range 0 n)"
+  let result = compile text (initial enabled)
+  Expect.isTrue "a type variable can still be a raw Float array" (List.length (loops result) = 1 && List.member "fai_array_push" (imports result))
+
+let rangeEdit _ =
+  let build = "let f n = Array.range 0 n"
+  let collect = "let f n = Array.sum (Array.range 0 n)"
+  let before = compile build (initial enabled)
+  let next = compile collect before.db
+  let clean = compile collect (initial enabled)
+  let back = compile build next.db
+  Expect.isTrue "materializing or consuming a range changes the loop and restores its original identity" (List.length (loops next) = 1 && next.output = clean.output && back.output = before.output && List.member "fai_array_with_capacity" (callerImports before) && not (List.member "fai_array_with_capacity" (callerImports next)))
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "generated collection loops" [
+  Test.test "a counted builder uses only its private reservation" reserved,
+  Test.test "generic map output retains the layout check" sharedBuilder,
+  Test.test "a range builder and a consuming loop match fresh revisions" rangeEdit,
   Test.test "pure nested map and range" (fun _ -> count pure 1),
   Test.test "a let-bound source stays materialized" (fun _ -> count shared 3),
   Test.test "unknown divisor is a barrier" (fun _ -> count (program "n / x") 2),

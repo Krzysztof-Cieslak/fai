@@ -152,6 +152,8 @@ let validCall ctx binding =
   | Anf.External spec args ->
     reps table args = List.map (fun ty ->
       Some (Anf.rep ty)) spec.inputs && Dict.get binding.id table = Some (Anf.rep spec.output)
+  | Anf.Native (DataOp.PushReserved DataOp.Dynamic _) _ | Anf.Native (DataOp.PushReserved _ DataOp.Checked) _ ->
+    false
   | Anf.Native code args ->
     let sig = NativeRule.shape code
     List.length args = List.length (DataOp.borrowed code) && reps table args = List.map Some sig.inputs && Dict.get binding.id table = Some sig.output
@@ -185,7 +187,14 @@ let execute ctx state step =
   | Owned.Drop id -> release state id
   | Owned.Reset id -> reset state id
   | Owned.Eval binding token ->
-    if not (validCall ctx binding) then
+    let cursor id = Set.member id ctx.fn.cursors
+    let validCursor =
+      match binding.op with
+      | Anf.Field base 1 2 -> cursor base
+      | _ -> false
+    if cursor binding.id && not validCursor then
+      failure state "borrowed cursor is not a tail of its owner"
+    else if not (validCall ctx binding) then
       failure state "invalid argument or result representation"
     else
       let table = ctx.ownership.calls
@@ -193,12 +202,26 @@ let execute ctx state step =
       let after = access ctx prepared (CallFacts.inputs table binding.op)
       define ctx (projected after binding.op) binding.id
 
-finish : Context -> State -> Set Int -> Option String
-let finish ctx state inherited =
+let tokens storage =
+  match storage with
+  | None -> Dict.empty
+  | Some (key, size) -> Dict.singleton key size
+
+let discard state token =
+  match token with
+  | None -> state
+  | Some key ->
+    if Dict.member key state.tokens then
+      { state with tokens = Dict.remove key state.tokens }
+    else
+      failure state "free of an unavailable reuse token"
+
+finish : Context -> State -> Set Int -> Option (Owned.Token * Int) -> Option String
+let finish ctx state inherited storage =
   let expected = List.filter (Owned.owned ctx.ownership) (Set.toList inherited)
   if Option.isSome state.error then
     state.error
-  else if not (Dict.isEmpty state.tokens) then
+  else if state.tokens <> tokens storage then
     Some "unconsumed reuse token"
   else if not (List.all (available ctx state) (Set.toList inherited)) then
     Some "missing successor value"
@@ -213,23 +236,24 @@ let edge ctx state dest args drops =
   | None -> Some "missing branch target"
   | Some next ->
     let table = ctx.fn.original.repr
-    if reps table next.label.params <> reps table args then
+    let cursor id = Set.member id ctx.fn.cursors
+    if reps table next.label.params <> reps table args || List.map cursor next.label.params <> List.map cursor args then
       Some "successor argument mismatch"
     else
-      finish ctx (List.foldl release state drops) next.inherited
+      finish ctx (List.foldl release state drops) next.inherited next.storage
 
 let both left right = if Option.isSome left then left else right
 
-let validLoan pair =
+let validLoan cursors pair =
   match pair with
-  | (true, (param, arg)) -> param = arg
+  | (true, (param, arg)) -> param = arg || (Set.member param cursors && Set.member arg cursors)
   | _ -> true
 
 loop : Context -> List Int -> Bool
 let loop ctx args =
   let fn = ctx.fn.original
   let forwarded = List.zip ctx.fn.signature.borrowed (List.zip fn.arguments args)
-  reps fn.repr args = List.map Some fn.shape.inputs && List.all validLoan forwarded
+  reps fn.repr args = List.map Some fn.shape.inputs && List.all (validLoan ctx.fn.cursors) forwarded
 
 // Linking writes through a field address. Prove that every destination is
 // a distinct, unpublished compact cell, and that replacing its placeholder
@@ -281,42 +305,65 @@ let links ctx steps holes args =
 
 block : Context -> Option String -> Owned.Block -> Option String
 let block ctx previous source =
+  let two =
+    match source.exit with
+    | Anf.Branch _ _ _ -> true
+    | _ -> false
   if Option.isSome previous then
     previous
+  else if not two && Option.isSome source.freeNo then
+    Some "unexpected second token cleanup"
   else
-    let tokens =
-      match ctx.fn.signature.reuse with
-      | Some width -> Dict.singleton Owned.Incoming width
-      | None -> Dict.empty
     let initial = {
       cells = Dict.empty,
       defined = Set.empty,
       error = None,
       owners = Dict.empty,
-      tokens = tokens
+      tokens = tokens source.storage
     }
     let incoming = List.append source.label.params (Set.toList source.inherited)
     let start = List.foldl (define ctx) initial incoming
     let result = List.foldl (execute ctx) start source.steps
-    let next = access ctx result (CallFacts.outgoing ctx.fn.signature.borrowed source.exit)
+    let moved =
+      access ctx result (Owned.outgoing ctx.fn.cursors ctx.fn.signature.borrowed source.exit)
+    let next = discard moved source.freeYes
     match source.exit with
-    | Anf.Branch _ yes no -> both (edge ctx next yes [] source.yes) (edge ctx next no [] source.no)
+    | Anf.Branch _ yes no ->
+      both (edge ctx next yes [] source.yes) (edge ctx (discard moved source.freeNo) no [] source.no)
     | Anf.Jump dest args -> edge ctx next dest args []
     | Anf.Link holes args ->
       if not (links ctx source.steps holes args) then
         Some "invalid recursive construction destination"
       else if loop ctx args then
-        finish ctx next Set.empty
+        finish ctx next Set.empty None
       else
         Some "invalid loop argument transfer"
     | Anf.Recur args ->
-      if loop ctx args then finish ctx next Set.empty else Some "invalid loop argument transfer"
+      if loop ctx args then
+        finish ctx next Set.empty None
+      else
+        Some "invalid loop argument transfer"
     | Anf.Return id ->
       if Dict.get id ctx.fn.original.repr = Some ctx.fn.signature.shape.output then
-        finish ctx next Set.empty
+        finish ctx next Set.empty None
       else
         Some "invalid return representation"
-    | Anf.Trap -> finish ctx next Set.empty
+    | Anf.Trap -> finish ctx next Set.empty None
+
+let validLoans fn =
+  let add known entry =
+    match entry with
+    | (slot, true) -> Set.insert slot known
+    | _ -> known
+  let external =
+    List.foldl add (Set.fromList fn.original.captures) (List.zip fn.original.arguments fn.signature.borrowed)
+  let cursors = fn.cursors
+  let matched = Set.intersection cursors (Set.fromList fn.original.arguments)
+  let word id = Dict.get id fn.original.repr = Some Anf.Word
+  let single = Set.size matched = 1 && Set.isEmpty (Set.difference matched external)
+  let valid =
+    Set.isEmpty cursors || (single && List.isEmpty fn.original.captures && List.all word (Set.toList cursors))
+  valid && Set.union cursors external = fn.loans
 
 internal function : CallFacts.Table -> Owned.Function -> Result Unit String
 let function calls fn =
@@ -324,17 +371,28 @@ let function calls fn =
   let ctx = {
     blocks = table,
     fn = fn,
-    ownership = { calls = calls, fn = fn.original, loans = fn.loans, signature = fn.signature }
+    ownership = {
+      calls = calls,
+      cursors = fn.cursors,
+      fn = fn.original,
+      loans = fn.loans,
+      signature = fn.signature
+    }
   }
   match fn.blocks with
   | [] -> Err "function has no entry"
   | first :: _ ->
     if first.label.id <> 0 || not (Set.isEmpty first.inherited) then
       Err "entry requires unavailable values"
+    else if first.storage <> Option.map (fun width ->
+      (Owned.Incoming, width)) fn.signature.reuse then
+      Err "entry storage does not match reuse signature"
     else if Dict.size table <> List.length fn.blocks then
       Err "duplicate control-flow label"
     else if List.length fn.signature.borrowed <> List.length fn.original.arguments then
       Err "invalid borrow signature"
+    else if not (validLoans fn) then
+      Err "invalid cursor or parameter loans"
     else
       match List.foldl (block ctx) None fn.blocks with
       | None -> Ok ()

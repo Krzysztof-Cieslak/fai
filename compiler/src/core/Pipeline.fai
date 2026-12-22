@@ -21,6 +21,9 @@ internal type Consumer =
   | Sum
   | Count
   | Fold Callback Int
+  | Test Bool Callback
+  | Find Callback
+  | Member Int
   | BuildList
   | Collect DataOp.Element
   | Replace DataOp.Element Anf.Rep
@@ -47,7 +50,7 @@ internal callbacks : Loop -> List Callback
 let callbacks loop =
   let stages = List.reverse (List.map stageCallback loop.stages)
   match loop.consumer with
-  | Fold f _ -> f :: stages
+  | Fold f _ | Test _ f | Find f -> f :: stages
   | _ -> stages
 
 let capture known f =
@@ -115,6 +118,7 @@ let tree typed strict fuel pending =
 let total ctx f =
   match f with
   | Literal _ lambda -> tree ctx.typed true 64 [lambda.body]
+  | Named _ { binding = "length", scope = "String" } -> true
   | Named _ name ->
     match Dict.get name ctx.helpers with
     | Some helper -> tree helper true 64 [helper.body.root]
@@ -148,6 +152,11 @@ let element ctx id =
 
 let stage name f = if name = "filter" then Keep f else Map f
 
+let safeInput ty f =
+  match f with
+  | Named _ { binding = "length", scope = "String" } -> ty = Poly.atom "String"
+  | _ -> scalar ty
+
 let material ctx array id = if array then Buffer id (DataOp.element (element ctx id)) else Spine id
 
 let chain ctx scope site remaining stages =
@@ -168,10 +177,10 @@ let chain ctx scope site remaining stages =
         match resolve ctx 1 second with
         | Some f -> if total ctx f then (Indices first, Map f :: stages) else retained
         | None -> retained
-      else if (name = "map" || name = "filter") && scalar (element ctx second) && scalar (element ctx site) then
+      else if (name = "map" || name = "filter") && scalar (element ctx site) then
         match resolve ctx 1 first with
         | Some f ->
-          if total ctx f then
+          if safeInput (element ctx second) f && total ctx f then
             chain ctx scope second (remaining - 1) (stage name f :: stages)
           else
             retained
@@ -200,9 +209,20 @@ let builder ctx site name f source =
     | _ -> ordinary
   Some { consumer = consumer, source = input, stages = stages }
 
-// Range has no callback: its two bounds are evaluated once. The final
-// map still invokes its element function strictly in ascending order.
-let mapRange ctx callback source =
+let parameter body site =
+  match node body site with
+  | Some (Functional.Local slot) ->
+    let binds pattern =
+      match pattern with
+      | Functional.Pattern _ (Functional.Bind id) -> slot = id
+      | _ -> false
+    List.any binds body.parameters
+  | _ -> false
+
+// A range has no callback and evaluates both bounds once. A direct input
+// parameter is already a materialized spine: its scalar map can walk and
+// recycle it without duplicating a producer or changing effect order.
+let mapList ctx site callback source =
   if not ctx.options.fusion then
     None
   else
@@ -212,6 +232,11 @@ let mapRange ctx callback source =
       source = Range false low high,
       stages = [Map f]
     }
+    | (_, Some f) ->
+      if parameter ctx.typed.body source && scalar (element ctx site) && safeInput (element ctx source) f && total ctx f then
+        Some { consumer = BuildList, source = Spine source, stages = [Map f] }
+      else
+        None
     | _ -> None
 
 // Length observes only the number of matches. There is no later element
@@ -231,6 +256,23 @@ let countList ctx source =
         | None -> ordinary
         | Some f -> Some { consumer = Count, source = Spine input, stages = [Keep f] }
     | _ -> ordinary
+
+let pure ctx arity id =
+  match Poly.split arity (typeAt ctx id) with
+  | Some (_, effect, _) -> effect = Poly.pure
+  | None -> false
+
+let search ctx scope name callback source =
+  if name = "member" then
+    consume ctx scope (Member callback) source
+  else if name = "all" || name = "any" || name = "find" then
+    match resolve ctx 1 callback with
+    | Some f ->
+      let consumer = if name = "find" then Find f else Test (name = "any") f
+      consume ctx scope consumer source
+    | None -> None
+  else
+    None
 
 internal identify : Context -> Int -> Option Loop
 let identify ctx site =
@@ -257,9 +299,9 @@ let identify ctx site =
         | Some f -> builder ctx site name f source
         | None -> None
       else
-        None
+        search ctx "Array" name callback source
     | Some (scope, "foldl", [callback, initial, source]) ->
-      if scope = "Array" || scope = "List" then
+      if scope = "Array" || (scope = "List" && pure ctx 2 callback) then
         match resolve ctx 2 callback with
         | Some f -> consume ctx scope (Fold f initial) source
         | None -> None
@@ -267,13 +309,49 @@ let identify ctx site =
         None
     | Some (scope, "sum", [source]) ->
       if scope = "Array" || scope = "List" then consume ctx scope Sum source else None
-    | Some ("List", "map", [callback, source]) -> mapRange ctx callback source
+    | Some ("List", "map", [callback, source]) -> mapList ctx site callback source
+    | Some ("List", name, [callback, source]) -> search ctx "List" name callback source
     | Some ("List", "length", [source]) -> countList ctx source
     | Some ("Array", "length", [source]) ->
       match chain ctx "Array" source 8 [] with
       | (Buffer _ _, []) -> None
       | (input, stages) -> Some { consumer = Count, source = input, stages = stages }
     | _ -> None
+
+let straight stage =
+  match stage with
+  | Map _ -> true
+  | Keep _ -> false
+
+// The unrolled body binds every strict initializer before the first
+// consumer step. Limit both the number of items and the copies of each
+// callback. Large or resource-bearing literals keep their original spine.
+internal unroll : Context -> Loop -> Int -> Option (List Int * Int)
+let unroll ctx loop budget =
+  let eligible =
+    match loop.consumer with
+    | Sum | Count | Fold _ _ -> true
+    | _ -> false
+  match loop.source with
+  | Spine source ->
+    if not (eligible && ctx.options.fusion && ctx.options.callbacks && List.all straight loop.stages) then
+      None
+    else
+      match node ctx.typed.body source with
+      | Some (Functional.ListValue items) ->
+        let count = List.length items
+        let steps = callbacks loop
+        let cost = count * (2 + 16 * List.length steps)
+        let small callback =
+          match callback with
+          | Named _ _ -> true
+          | Literal _ fn -> tree ctx.typed false 16 [fn.body]
+        if count <= 8 && cost <= budget && List.all small steps && Anf.resourceFree (element ctx source) then
+          Some (items, cost)
+        else
+          None
+      | _ -> None
+  | _ -> None
 
 // A loop is keyed by its original definition and expression index. Moving
 // just its source expression to an inline site would lose that entry.

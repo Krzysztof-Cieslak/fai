@@ -1,0 +1,153 @@
+module ReusePathTests
+
+let filter =
+  "let keep xs = match xs with | [] -> [] | x :: rest -> if x > 0 then x :: keep rest else keep rest"
+
+let tree = "type Tree = | Leaf | Node Tree Int Tree\n"
+
+let choose =
+  "let choose l n r =\n  match l with\n  | Leaf -> Node l n r\n  | Node a x b -> if x < n then Node a x (Node b n r) else r\n"
+
+let remove =
+  "let remove n t =\n  match t with\n  | Leaf -> Leaf\n  | Node l v r ->\n    if n < v then Node (remove n l) v r\n    else if n > v then Node l v (remove n r)\n    else l\n"
+
+let rebuild =
+  "let insert n t =\n  match t with\n  | Leaf -> Node Leaf n Leaf\n  | Node l k r ->\n    if n < k then\n      let l2 = insert n l\n      if k > 3 then choose l2 k r else Node l2 k r\n    else Node l k (insert n r)\n"
+
+let settings = { FunctionalOptimize.enabled with inline = false }
+
+let compile options name source =
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  let (_, result) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" name)) db
+  match result.result with
+  | Ok (FunctionalBackend.Function def) ->
+    if OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def) then
+      Some def
+    else
+      None
+  | _ -> None
+
+let released block = Option.isSome block.freeYes || Option.isSome block.freeNo
+
+let recycled step =
+  match step with
+  | Owned.Eval _ (Some (Owned.Recycled _)) -> true
+  | _ -> false
+
+let resets step =
+  match step with
+  | Owned.Reset _ -> true
+  | _ -> false
+
+let kept _ =
+  match compile settings "keep" filter with
+  | None -> Expect.fail "unable to compile filter"
+  | Some def ->
+    let blocks = def.entry.blocks
+    let branch block = List.any resets block.steps && released block
+    let build block = Option.isSome block.storage && List.any recycled block.steps
+    Expect.isTrue "reset before the choice, then reuse or free on the selected edge" (List.length (List.filter branch blocks) = 1 && List.length (List.filter build blocks) = 1)
+
+let control _ =
+  match compile { settings with reuse = false } "keep" filter with
+  | None -> Expect.fail "unable to compile filter"
+  | Some def ->
+    let ordinary block =
+      not (released block || Option.isSome block.storage || List.any resets block.steps)
+    Expect.isTrue "no raw storage with recycling disabled" (List.all ordinary def.entry.blocks)
+
+let broken transform =
+  match compile settings "keep" filter with
+  | None -> Expect.fail "unable to compile filter"
+  | Some def ->
+    let blocks = List.map transform def.entry.blocks
+    let fn = { def.entry with blocks = blocks }
+    Expect.isTrue "corrupt ownership path reached code generation" (blocks <> def.entry.blocks && Result.isErr (OwnershipVerify.function def.calls fn))
+
+let dropped _ = broken (fun b -> { b with freeNo = None, freeYes = None })
+
+let width _ =
+  let change block =
+    match block.storage with
+    | Some (key, n) -> { block with storage = Some (key, n + 1) }
+    | _ -> block
+  broken change
+
+let extra _ =
+  let change block =
+    match block.freeNo with
+    | Some key -> { block with freeYes = Some key }
+    | None -> block
+  broken change
+
+let beforeCall name def =
+  let steps = List.concatMap (fun b -> b.steps) def.entry.blocks
+  let first step =
+    match step with
+    | Owned.Reset _ -> [true]
+    | Owned.Eval { op = Anf.Direct callee _ | _ } _ -> if callee.binding = name then [false] else []
+    | _ -> []
+  match List.concatMap first steps with
+  | true :: rest -> List.member false rest
+  | _ -> false
+
+let deletion _ =
+  match compile settings "remove" (tree ++ remove) with
+  | None -> Expect.fail "unable to compile deletion"
+  | Some def ->
+    let consumers = List.filter (fun b -> List.any recycled b.steps) def.entry.blocks
+    Expect.isTrue "both updates recycle the old node, deletion releases it" (beforeCall "remove" def && List.length consumers = 2 && List.any released def.entry.blocks)
+
+let forward _ =
+  match compile settings "insert" (tree ++ choose ++ rebuild) with
+  | None -> Expect.fail "unable to compile insertion"
+  | Some def ->
+    let forwarded step =
+      match step with
+      | Owned.Eval { op = Anf.Direct callee _ | _ } (Some (Owned.Recycled _)) ->
+        callee.binding = "choose"
+      | _ -> false
+    Expect.isTrue "release the old root before recursion and forward its storage to the builder" (beforeCall "insert" def && List.any (fun b ->
+      List.any forwarded b.steps) def.entry.blocks)
+
+let received _ =
+  match compile settings "choose" (tree ++ choose) with
+  | None -> Expect.fail "unable to compile builder"
+  | Some def ->
+    let incoming step =
+      match step with
+      | Owned.Eval _ (Some Owned.Incoming) -> true
+      | _ -> false
+    Expect.isTrue "the caller's token is consumed or explicitly freed on every exit" (def.entry.signature.reuse = Some 3 && List.any released def.entry.blocks && List.any (fun b ->
+      List.any incoming b.steps) def.entry.blocks)
+
+let separate _ =
+  match compile { settings with tokens = false } "choose" (tree ++ choose) with
+  | None -> Expect.fail "unable to compile builder"
+  | Some def ->
+    Expect.isTrue "disable interprocedural forwarding" (def.entry.signature.reuse = None)
+
+let alternatives _ =
+  let body =
+    "type Input = | Left Int | Right Int\ntype Output = | Output Int\nlet f input = match input with | Left x | Right x -> Output x"
+  match compile settings "f" body with
+  | Some def ->
+    let blocks = def.entry.blocks
+    let sources = List.filter (fun block -> List.any resets block.steps) blocks
+    let receivers = List.filter (fun block -> List.any recycled block.steps) blocks
+    Expect.isTrue "distinct branch resets need a token parameter at their shared destination" (List.length sources = 2 && List.length receivers = 1)
+  | None -> Expect.fail "a branch-local token escaped before the join"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "reuse across control-flow edges" [
+  Test.test "alternative pattern resets meet in one constructor" alternatives,
+  Test.test "a filtered cell can reach the selected construction" kept,
+  Test.test "disabled reuse leaves ordinary drops" control,
+  Test.test "a skipped construction must free its token" dropped,
+  Test.test "a forwarded token keeps its field count" width,
+  Test.test "a branch cannot free storage that its successor still needs" extra,
+  Test.test "deleting a root releases the unclaimed token" deletion,
+  Test.test "reset precedes recursion and survives a later call" forward,
+  Test.test "a branching builder can accept a caller's cell" received,
+  Test.test "disable a branching builder's extra argument" separate
+]

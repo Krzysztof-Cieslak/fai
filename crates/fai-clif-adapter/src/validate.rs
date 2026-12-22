@@ -92,11 +92,38 @@ fn operation(op: &Op, values: &mut Vec<Ty>, symbols: &Symbols<'_>, slots: &[u32]
                 return Err(Fault::new("unsupported floating-point operation"));
             }
             values.push(match kind {
-                Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
-                    Ty::I8
-                }
+                Binary::Eq
+                | Binary::Ne
+                | Binary::Lt
+                | Binary::Le
+                | Binary::Gt
+                | Binary::Ge
+                | Binary::Ult => Ty::I8,
                 _ => ty,
             });
+        }
+        Op::Imm(kind, id, literal) => {
+            use crate::ir::Immediate as Imm;
+
+            expect(values, *id, Ty::I64)?;
+            if matches!(kind, Imm::Shl | Imm::Shr | Imm::Ushr) && !(0..64).contains(literal) {
+                return Err(Fault::new("shift amount is outside the word"));
+            }
+            values.push(match kind {
+                Imm::Eq | Imm::Ne | Imm::Lt | Imm::Le | Imm::Gt | Imm::Ge => Ty::I8,
+                _ => Ty::I64,
+            });
+        }
+        Op::Select(flag, yes, no) => {
+            expect(values, *flag, Ty::I8)?;
+            expect(values, *yes, Ty::I64)?;
+            expect(values, *no, Ty::I64)?;
+            values.push(Ty::I64);
+        }
+        Op::AddOverflow(left, right) => {
+            expect(values, *left, Ty::I64)?;
+            expect(values, *right, Ty::I64)?;
+            values.extend([Ty::I64, Ty::I8]);
         }
         Op::SignedToFloat(id) => {
             expect(values, *id, Ty::I64)?;
@@ -118,13 +145,23 @@ fn operation(op: &Op, values: &mut Vec<Ty>, symbols: &Symbols<'_>, slots: &[u32]
             expect(values, *address, Ty::I64)?;
             values.push(*ty);
         }
-        Op::AtomicLoad(address) => {
+        Op::AtomicLoad(address) | Op::Readonly(address, _) | Op::LoadByte(address, _) => {
             expect(values, *address, Ty::I64)?;
             values.push(Ty::I64);
         }
         Op::Store(source, address, _) => {
             value(values, *source)?;
             expect(values, *address, Ty::I64)?;
+        }
+        Op::StackStore(source, slot, offset) => {
+            if !matches!(value(values, *source)?, Ty::I64 | Ty::F64) {
+                return Err(Fault::new("stack store needs a full word"));
+            }
+            let size = *slots.get(*slot).ok_or_else(|| Fault::new("undefined stack slot"))?;
+            let end = u32::try_from(*offset).ok().and_then(|n| n.checked_add(8));
+            if offset % 8 != 0 || end.is_none_or(|n| n > size) {
+                return Err(Fault::new("stack store outside aligned slot range"));
+            }
         }
         Op::Stack(slot) => {
             if *slot >= slots.len() {

@@ -55,3 +55,140 @@ let insert calls steps =
     let empty = { needs = Dict.empty, reset = Set.empty, targets = Dict.empty }
     let result = List.foldl (require calls sizes) empty (List.reverse steps)
     List.map (assign result) steps
+
+// Carry at most one additional token across a control-flow edge. This is
+// storage with no live children: the reset stays at the original drop, even
+// when the branch predicate calls a function or the branch returns early.
+type Storage = Option (Owned.Token * Int)
+
+type Needs = Dict Int (Set Int)
+
+let final exit id =
+  match exit with
+  | Anf.Return result -> id = result
+  | Anf.Link holes _ -> List.any (fun field -> field.cell = id) holes
+  | _ -> false
+
+let sink calls exit step =
+  match step with
+  | Owned.Eval binding None ->
+    if final exit binding.id then Owned.tokenSize calls binding.op else None
+  | _ -> None
+
+let needed calls block known =
+  let successor widths label = Set.union widths (Dict.getOr Set.empty label known)
+  let later = List.foldl successor Set.empty (Anf.targets block.exit)
+  let add widths step =
+    match sink calls block.exit step with
+    | Some width -> Set.insert width widths
+    | None -> widths
+  Dict.insert block.label.id (List.foldl add later block.steps) known
+
+type Path = { reversed : List Owned.Step, storage : Storage }
+
+let place calls exit state step =
+  match (state.storage, step) with
+  | (Some (token, width), Owned.Eval binding None) ->
+    if sink calls exit step = Some width then
+      { reversed = Owned.Eval binding (Some token) :: state.reversed, storage = None }
+    else
+      { state with reversed = step :: state.reversed }
+  | _ -> { state with reversed = step :: state.reversed }
+
+let supply demand sizes state step =
+  match (state.storage, step) with
+  | (None, Owned.Drop id) ->
+    match Dict.get id sizes with
+    | Some width ->
+      if Set.member width demand then
+        { reversed = Owned.Reset id :: state.reversed, storage = Some (Owned.Recycled id, width) }
+      else
+        { state with reversed = step :: state.reversed }
+    | None -> { state with reversed = step :: state.reversed }
+  | _ -> { state with reversed = step :: state.reversed }
+
+// Only identical incoming tokens may cross a join. A back-edge into an
+// already visited block cannot introduce an additional live register.
+type Routing = {
+  entries : Dict Int Storage,
+  pending : Dict Int Int,
+  reversed : List (Owned.Block * Storage)
+}
+
+let count counts target = Dict.insert target (Dict.getOr 0 target counts + 1) counts
+
+let inputs counts block = List.foldl count counts (Anf.targets block.exit)
+
+let arrive storage state target =
+  let previous = Dict.getOr storage target state.entries
+  let kept = if previous = storage then storage else None
+  let left = Dict.getOr 0 target state.pending - 1
+  { state with
+    entries = Dict.insert target kept state.entries,
+    pending = Dict.insert target left state.pending
+  }
+
+let incoming state needs id =
+  let available = Dict.getOr None id state.entries
+  if id = 0 then
+    available
+  else if Dict.getOr 0 id state.pending <> 0 then
+    None
+  else
+    match available with
+    | Some (_, width) ->
+      if Set.member width (Dict.getOr Set.empty id needs) then available else None
+    | _ -> None
+
+forward : CallFacts.Table -> Needs -> Routing -> Owned.Block -> Routing
+let forward calls needs state block =
+  let id = block.label.id
+  let start = incoming state needs id
+  let targets = Anf.targets block.exit
+  let path =
+    match start with
+    | Some _ -> List.foldl (place calls block.exit) { reversed = [], storage = start } block.steps
+    | None ->
+      if List.isEmpty targets || Set.isEmpty (Dict.getOr Set.empty id needs) then
+        { reversed = List.reverse block.steps, storage = None }
+      else
+        let sizes = List.foldl inspect Dict.empty block.steps
+        let demand = Dict.getOr Set.empty id needs
+        List.foldl (supply demand sizes) { reversed = [], storage = None } block.steps
+  let revised = { block with steps = List.reverse path.reversed, storage = start }
+  let next = List.foldl (arrive path.storage) state targets
+  { next with reversed = (revised, path.storage) :: state.reversed }
+
+let complete starts item result =
+  let (block, remaining) = item
+  let discard target =
+    if Dict.getOr None target starts = remaining then None else Option.map first remaining
+  let (yes, no) =
+    match block.exit with
+    | Anf.Branch _ left right -> (discard left, discard right)
+    | Anf.Jump dest _ -> (discard dest, None)
+    | _ -> (Option.map first remaining, None)
+  { block with freeNo = no, freeYes = yes } :: result
+
+let first pair =
+  let (key, _) = pair
+  key
+
+internal route : CallFacts.Table -> Option Int -> List Owned.Block -> List Owned.Block
+let route calls width blocks =
+  let needs = List.foldr (needed calls) Dict.empty blocks
+  if Option.isNone width && Set.isEmpty (Dict.getOr Set.empty 0 needs) then
+    blocks
+  else
+    let entry = Option.map (fun size -> (Owned.Incoming, size)) width
+    let start = {
+      entries = Dict.singleton 0 entry,
+      pending = List.foldl inputs Dict.empty blocks,
+      reversed = []
+    }
+    let result = List.foldl (forward calls needs) start blocks
+    let saved acc item =
+      let (block, _) = item
+      Dict.insert block.label.id block.storage acc
+    let starts = List.foldl saved Dict.empty result.reversed
+    List.foldl (fun acc item -> complete starts item acc) [] result.reversed

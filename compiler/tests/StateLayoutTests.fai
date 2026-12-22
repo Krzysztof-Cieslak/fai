@@ -30,7 +30,9 @@ let abi _ =
     Expect.isTrue "bridge assembles two slots" (direct.signature.returns = [
       Machine.I64,
       Machine.I64
-    ] && wrapper.signature.returns = [Machine.I64] && wrapper.slots = [16])
+    ] && wrapper.signature.returns = [
+      Machine.I64
+    ] && List.isEmpty wrapper.slots && List.member "fai_make_compact2" (ScalarCodeTests.calls wrapper))
   | _ -> Expect.fail "missing native entry"
 
 let invalid _ =

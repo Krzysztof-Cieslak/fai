@@ -241,6 +241,21 @@ class CostTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "skipped"):
             measure.profile_answer({"schemaVersion": 1, "ok": True, "phases": phases}, {})
 
+    def test_saturated_memo_table_cannot_mask_repeated_inference(self):
+        with self.assertRaisesRegex(ValueError, "evicted"):
+            measure.resident_build(65_536, [{"evictions": 0}, {"evictions": 4_245}])
+
+    def test_a_full_build_must_report_evictions_for_each_stage(self):
+        with self.assertRaisesRegex(ValueError, "evicted"):
+            measure.resident_build(69_781, [{"evictions": 0}, {"executions": 0}])
+
+    def test_an_uncapped_working_set_is_not_accepted(self):
+        with self.assertRaisesRegex(ValueError, "invalid compiler profile state"):
+            measure.resident_build(131_073, [{"evictions": 0}])
+
+    def test_retained_compiler_queries_include_the_backend(self):
+        measure.resident_build(69_781, [{"evictions": 0}, {"evictions": 0}])
+
     def test_unknown_counter_output(self):
         with self.assertRaisesRegex(ValueError, "unexpected runtime output"):
             measure.resource_usage(b"fai-peak-rss-kib: 1\nunrelated\nfake\n")

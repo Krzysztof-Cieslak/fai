@@ -45,6 +45,20 @@ let invoke body fn args builder = body.context.hooks.invoke body.failure body.en
 
 let proof ctx = DataOp.checked ctx.options.bounds ctx.options.shadow
 
+// Collect starts with a private buffer reserved to the counted source's
+// limit. Every iteration appends at most once and the callbacks see only
+// the source element. A filter can shorten the initialized prefix.
+let append ctx elem =
+  let counted =
+    match ctx.loop.source with
+    | Pipeline.Indices _ | Pipeline.Copies _ _ | Pipeline.Range true _ _ | Pipeline.Buffer _ _ ->
+      true
+    | _ -> false
+  if counted && ctx.options.bounds && elem <> DataOp.Dynamic then
+    DataOp.PushReserved elem (proof ctx)
+  else
+    DataOp.Push elem
+
 let again body next acc builder =
   let args = next :: body.limit :: body.source :: acc :: body.extras
   Anf.finish (Anf.Recur args) builder
@@ -65,6 +79,24 @@ let components site group width i reversed builder =
     let (part, a) = Anf.project site group i width builder
     components site group width (i + 1) (part :: reversed) a
 
+let found ctx item builder =
+  let (value, next) = Anf.coerce ctx.site Anf.Word item builder
+  if ctx.output = Anf.Niche then
+    Anf.add ctx.site Anf.Niche (Anf.Tagged 1 value) next
+  else
+    Anf.add ctx.site Anf.Word (Anf.Make 1 [value]) next
+
+let decide body next item stop flag builder =
+  let (done, a) = Anf.reserve [] builder
+  let (more, b) = Anf.reserve [] a
+  let c = if stop then Anf.branch flag done more b else Anf.branch flag more done b
+  let d = Anf.enter done c
+  let (answer, e) =
+    match body.context.loop.consumer with
+    | Pipeline.Find _ -> found body.context item d
+    | _ -> (flag, d)
+  again body next body.acc (Anf.enter more (Anf.finish (Anf.Return answer) e))
+
 consume : Body -> Int -> Int -> Build -> Build
 let consume body next item builder =
   let ctx = body.context
@@ -75,14 +107,21 @@ let consume body next item builder =
       let (raw, first) = Anf.coerce site Anf.Raw item builder
       plus site body.acc raw first
     | Pipeline.Count -> oneMore site body.acc builder
+    | Pipeline.Test _ f | Pipeline.Find f -> invoke body f [item] builder
+    | Pipeline.Member _ ->
+      let key = Option.withDefault (-1) (List.head body.extras)
+      let (word, a) = Anf.coerce site Anf.Word item builder
+      Anf.add site Anf.Word (Anf.Compare "=" key word) a
     | Pipeline.BuildList ->
       let (word, a) = Anf.coerce site Anf.Word item builder
       let (empty, b) = Anf.add site Anf.Word (Anf.Immediate 1) a
       Anf.add site Anf.Word (Anf.Make 1 [word, empty]) b
     | Pipeline.Fold f _ -> invoke body f [body.acc, item] builder
-    | Pipeline.Collect elem -> NativeRule.emit site (DataOp.Push elem) [body.acc, item] builder
+    | Pipeline.Collect elem -> NativeRule.emit site (append ctx elem) [body.acc, item] builder
     | Pipeline.Replace elem layout -> replace ctx elem layout body.acc body.cursor item builder
   match ctx.loop.consumer with
+  | Pipeline.Test stop _ -> decide body next item stop value a
+  | Pipeline.Member _ | Pipeline.Find _ -> decide body next item true value a
   | Pipeline.BuildList ->
     // The loop carries the empty terminator. The destination pointer
     // advances to the newly constructed cons cell's tail on every edge.
@@ -114,6 +153,23 @@ let test body builder =
     let (zero, b) = literal site 0 a
     Anf.add site Anf.Word (Anf.Compare "<>" tag zero) b
   | _ -> Anf.add site Anf.Word (Anf.Compare "<" body.cursor body.limit) builder
+
+// Searches carry no result while walking the input. Construct the
+// default only on exhaustion, with the result's own Option layout.
+let exhausted body builder =
+  let ctx = body.context
+  let boolean value = Anf.add ctx.site Anf.Word (Anf.Immediate (if value then 3 else 1)) builder
+  let (value, next) =
+    match ctx.loop.consumer with
+    | Pipeline.Test stop _ -> boolean (not stop)
+    | Pipeline.Member _ -> boolean false
+    | Pipeline.Find _ ->
+      if ctx.output = Anf.Niche then
+        Anf.add ctx.site Anf.Niche Anf.EmptyOption builder
+      else
+        Anf.add ctx.site Anf.Word (Anf.Immediate 1) builder
+    | _ -> (body.acc, builder)
+  Anf.finish (Anf.Return value) next
 
 let input body builder =
   let ctx = body.context
@@ -149,7 +205,7 @@ let generate ctx keys shape =
       acc = acc,
       context = ctx,
       cursor = cursor,
-      env = Dict.fromList (List.zip keys extras),
+      env = Dict.fromList (List.zip keys (List.drop (List.length extras - List.length keys) extras)),
       extras = extras,
       failure = failure,
       limit = limit,
@@ -159,7 +215,7 @@ let generate ctx keys shape =
     let (advance, c) = Anf.reserve [] b
     let (stop, d) = Anf.reserve [] c
     let e = Anf.branch flag advance stop d
-    let f = Anf.finish (Anf.Return acc) (Anf.enter stop e)
+    let f = exhausted body (Anf.enter stop e)
     let (item, next, g) = input body (Anf.enter advance f)
     let h = stages body next item ctx.loop.stages g
     let completed = Anf.finish Anf.Trap (Anf.enter failure h)
@@ -210,7 +266,7 @@ let closures read pending reversed builder =
     let (value, next) = read key builder
     closures read rest (value :: reversed) next
 
-let invariants ctx names builder =
+let captured ctx names builder =
   if ctx.options.callbacks then
     let keys = List.append ctx.hooks.hidden (Pipeline.captures ctx.loop)
     (keys, List.map (fun id -> Dict.getOr (-1) id names) keys, builder)
@@ -218,6 +274,15 @@ let invariants ctx names builder =
     let keys = List.map Pipeline.site (Pipeline.callbacks ctx.loop)
     let (values, next) = closures ctx.hooks.read keys [] builder
     (keys, values, next)
+
+let invariants ctx names builder =
+  let (keys, extra, first) = captured ctx names builder
+  match ctx.loop.consumer with
+  | Pipeline.Member id ->
+    let (key, a) = ctx.hooks.read id first
+    let (word, b) = Anf.coerce ctx.site Anf.Word key a
+    (keys, word :: extra, b)
+  | _ -> (keys, extra, first)
 
 let start ctx zero seed input builder =
   match ctx.loop.consumer with
@@ -243,7 +308,10 @@ let lower owner site options output hooks names loop builder =
     | _ -> (zero, a)
   let (values, c) = prepare ctx zero b
   let (source, acc, d) = start ctx zero seed values c
-  let (state, e) = Anf.coerce site output acc d
+  let (state, e) =
+    match loop.consumer with
+    | Pipeline.Test _ _ | Pipeline.Member _ | Pipeline.Find _ -> (zero, d)
+    | _ -> Anf.coerce site output acc d
   let args = values.cursor :: values.limit :: source :: state :: extra
   let inputs = List.map (fun id -> Dict.getOr Anf.Word id e.repr) args
   let shape = { inputs = inputs, output = output }

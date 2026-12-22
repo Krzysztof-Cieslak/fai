@@ -71,10 +71,16 @@ let summarize reps e binding =
     active = true,
     roots = Dict.insert id (root e xs) e.roots
   }
-  | Anf.Native (DataOp.Get _ _) _ | Anf.Native (DataOp.ByteAt _) _ -> { e with active = true }
+  | Anf.Native (DataOp.Get _ _) _ | Anf.Native (DataOp.ByteAt _) _ | Anf.Native (DataOp.Push DataOp.Integer) _ -> { e with
+    active = true
+  }
   | Anf.Compare op a b ->
     if raw a && raw b then { e with tests = Dict.insert id (op, a, b) e.tests } else e
-  | Anf.Arithmetic _ _ _ -> if raw id then { e with raw = Set.insert id e.raw } else e
+  | Anf.Arithmetic op _ _ ->
+    if raw id then
+      { e with active = e.active || op = "/" || op = "%", raw = Set.insert id e.raw }
+    else
+      e
   | Anf.Box value ->
     if raw value then
       remember { e with active = true, raw = Set.insert value e.raw } id (index e value)
@@ -120,7 +126,7 @@ let transfer e binding facts =
   match binding.op with
   | Anf.Native DataOp.Reserve _ -> Bounds.repeated size (Bounds.Literal 0) facts
   | Anf.Native DataOp.Repeat [count, _] -> Bounds.repeated size (index e count) facts
-  | Anf.Native (DataOp.Push _) [xs, _] ->
+  | Anf.Native (DataOp.Push _) [xs, _] | Anf.Native (DataOp.PushImmediate _) [xs, _] | Anf.Native (DataOp.PushReserved _ _) [xs, _] ->
     Bounds.arithmetic "+" size (length e xs) (Bounds.Literal 1) facts
   | Anf.Native (DataOp.Bits "and") [x, y] ->
     Bounds.arithmetic "and" value (index e x) (index e y) facts
@@ -132,6 +138,23 @@ let transfer e binding facts =
   | _ -> facts
 
 type Context = { collect : Bool, evidence : Evidence, known : Proof, policy : DataOp.Bounds }
+
+// Division and remainder by a positive power of two can use a logical
+// shift or a low-bit mask on a path proving the dividend nonnegative.
+unsigned : Context -> Scan -> Anf.Binding -> String -> Int -> Int -> Anf.Binding
+let unsigned ctx state binding op x y =
+  let e = ctx.evidence
+  match index e y with
+  | Bounds.Literal n ->
+    if ctx.collect || not (Set.member binding.id e.raw) || not (Bounds.nonnegative state.facts (index e x)) then
+      binding
+    else
+      match DataOp.power n with
+      | Some shift -> { binding with
+        op = Anf.Native (DataOp.UnsignedPower (op = "/") shift ctx.policy) [x]
+      }
+      | None -> binding
+  | _ -> binding
 
 step : Context -> Scan -> Anf.Binding -> Scan
 let step ctx state binding =
@@ -166,6 +189,13 @@ let step ctx state binding =
       id,
       value
     ])
+  | Anf.Native (DataOp.Push DataOp.Integer) [xs, value] ->
+    let item =
+      if not ctx.collect && Bounds.tagged state.facts (index e value) then
+        { binding with op = Anf.Native (DataOp.PushImmediate proof) [xs, value] }
+      else
+        binding
+    { state with facts = transfer e binding state.facts, reversed = item :: state.reversed }
   | Anf.Box raw ->
     let item =
       if Set.member raw e.raw && Bounds.tagged state.facts (index e raw) then
@@ -173,6 +203,9 @@ let step ctx state binding =
       else
         binding
     { state with reversed = item :: state.reversed }
+  | Anf.Arithmetic op x y ->
+    let item = if op = "/" || op = "%" then unsigned ctx state binding op x y else binding
+    { state with facts = transfer e binding state.facts, reversed = item :: state.reversed }
   | _ -> { state with facts = transfer e binding state.facts, reversed = binding :: state.reversed }
 
 let propagate target facts entries =

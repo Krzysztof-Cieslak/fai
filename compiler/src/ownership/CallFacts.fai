@@ -98,8 +98,12 @@ let observeRaw repr facts id =
 
 let uses repr reconstruct facts binding =
   match binding.op with
+  | Anf.Direct { binding = "map", scope = "Array" } [callback, source] ->
+    // The builder may move elements from an owned source.
+    forward (Global.name "Array" "map") 0 [callback] (consumes facts source)
   | Anf.Direct target args -> forward target 0 args facts
   | Anf.Field base _ _ -> if reconstruct then consumes facts base else facts
+  | Anf.FieldAt base offset -> consumes (consumes facts base) offset
   | op ->
     let used = List.foldl ordinary facts (inputs Dict.empty op)
     List.foldl (observeRaw repr) used (Anf.inputs op)
@@ -121,20 +125,91 @@ let blockFacts params repr reconstruct facts block =
 
 let requirement facts slot = Dict.getOr (ScalarBorrow.Forward []) slot facts
 
+// Returning a pattern binder transfers the selected field. The source
+// match owns its parent; a fixed record read used only for inspection
+// retains the ordinary borrowing rule.
+let matched tags binding =
+  match binding.op with
+  | Anf.Tag id -> Set.insert id tags
+  | _ -> tags
+
+let transferred tags facts block =
+  match (block.exit, List.head (List.reverse block.bindings)) with
+  | (Anf.Return result, Some last) ->
+    match last.op with
+    | Anf.Unbox from ->
+      if result <> last.id then
+        facts
+      else
+        let field current binding =
+          match binding.op with
+          | Anf.Field base _ _ ->
+            if binding.id = from && Set.member base tags then consumes current base else current
+          | _ -> current
+        List.foldl field facts block.bindings
+    | _ -> facts
+  | _ -> facts
+
 internal summarize : Anf.Definition -> ScalarBorrow.Summary
 let summarize definition =
   let fn = definition.entry
   let reconstruct = List.any (fun block -> List.any builder block.bindings) fn.blocks
-  let facts = List.foldl (blockFacts fn.arguments fn.repr reconstruct) Dict.empty fn.blocks
+  let used = List.foldl (blockFacts fn.arguments fn.repr reconstruct) Dict.empty fn.blocks
+  let tags = List.foldl (fun s b -> List.foldl matched s b.bindings) Set.empty fn.blocks
+  let facts = if Set.isEmpty tags then used else List.foldl (transferred tags) used fn.blocks
+  let observed =
+    match definition.scan with
+    | Some scan -> Dict.insert scan.root (ScalarBorrow.Forward scan.forward) facts
+    | None -> facts
   let parameter id =
     if Anf.special (Dict.getOr Anf.Word id fn.repr) then
       ScalarBorrow.Observed
     else
-      requirement facts id
+      requirement observed id
   { id = definition.id, requirements = List.map parameter fn.arguments }
 
-// A single-block constructor helper can consume a spare cell supplied
-// by its caller. Both direct and first-class entries accept a null token.
+// For a branching builder, look for a return that retains every projected
+// input of that size as a field. Such a branch needs fresh storage even if
+// the other paths can rebuild in place. Ordinary destructors and traversals
+// that consume their input at every construction keep their existing ABI.
+let parent parameters known binding =
+  match binding.op with
+  | Anf.Field id _ width ->
+    if Set.member id parameters then
+      Dict.insert width (Set.insert id (Dict.getOr Set.empty width known)) known
+    else
+      known
+  | _ -> known
+
+let fresh parents fields =
+  let width = List.length fields
+  let matched = Dict.getOr Set.empty width parents
+  if width > 0 && not (Set.isEmpty matched) && Set.isEmpty (Set.difference matched (Set.fromList fields)) then
+    [width]
+  else
+    []
+
+returned : Dict Int (Set Int) -> Anf.Block -> List Int
+let returned parents block =
+  match (block.exit, List.head (List.reverse block.bindings)) with
+  | (Anf.Return result, Some { id, op = Anf.Make _ fields, origin = _ }) ->
+    if result = id then fresh parents fields else []
+  | _ -> []
+
+let iterates block =
+  match block.exit with
+  | Anf.Recur _ | Anf.Link _ _ -> true
+  | _ -> false
+
+let branching fn =
+  if fn.shape.output <> Anf.Word || List.length fn.blocks > 160 || List.any iterates fn.blocks then
+    None
+  else
+    let inspect = parent (Set.fromList fn.arguments)
+    let parents = List.foldl (fun acc b -> List.foldl inspect acc b.bindings) Dict.empty fn.blocks
+    if Dict.isEmpty parents then None else List.head (List.concatMap (returned parents) fn.blocks)
+
+// Both direct and first-class entries accept a null token.
 internal reuse : Anf.Function -> Option Int
 let reuse fn =
   match fn.blocks with
@@ -146,7 +221,7 @@ let reuse fn =
         if result = binding.id && not (List.isEmpty fields) then Some (List.length fields) else None
       | _ -> None
     | _ -> None
-  | _ -> None
+  | _ -> branching fn
 
 internal signature : FunctionalOptimize.Options -> Anf.Definition -> List Bool -> Signature
 let signature options definition loans =

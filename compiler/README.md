@@ -24,6 +24,12 @@ all results. Persistent ordered dictionaries share unchanged paths between
 snapshots. An explicit work stack handles deep dependency chains. A trace
 belongs to one request and records executions, hits, cutoffs and edge checks.
 
+Full program sessions and package workspaces each retain up to 131,072
+query results. Storage grows on demand. The self-build checks for zero
+evictions across the complete front end, ownership and code generation,
+then checks that an unchanged request executes zero queries. A hit in the
+native object cache alone cannot establish either property.
+
 `QuerySession` runs readers on immutable snapshots, rechecks the current input
 revision at publication and between chunks of 128 engine transitions, and
 restarts obsolete reads. A single evaluator step, including a file parse, can

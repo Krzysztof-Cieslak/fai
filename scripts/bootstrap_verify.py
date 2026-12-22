@@ -17,7 +17,31 @@ import bootstrap_services as services
 import compiler
 
 
+def scalar_answers():
+    """Use exact integer arithmetic independent of either native compiler."""
+    def signed(n):
+        return (n + (1 << 63)) % (1 << 64) - (1 << 63)
+
+    def quot(n, divisor):
+        return (-1 if n < 0 else 1) * (abs(n) // divisor)
+
+    values = []
+    for n in (-(1 << 63), 1 - (1 << 63), -16, -15, -1, 0, 1, 9, (1 << 63) - 1):
+        values.extend([signed(-n), 0])
+        for divisor in (8, 1 << 62):
+            q = quot(n, divisor)
+            values.extend([q, n - q * divisor])
+        values.extend([int(n % 8 == 0), int(n % 8 != 0), signed(-n), max(0, n).bit_count(),
+                       quot(signed(n + 1), 2) if n > 0 else n])
+    values.extend([1, 1, 2, 5, 5, 5, 4, -(1 << 63), -3, 42, 1, 1, 17])
+    return "".join(f"{v}\n" for v in values)
+
+
 CASES = {
+    "Scalars": (scalar_answers(), "shadow-bounds"),
+    "Searches": ("150075000\n7\n0\n1\n2\n3\n123\n1\n0\n1\n0\n4\n1\n9\n0\n"
+                 "-9223372036854775808\n0\n-9223372036854775808\n1\n0\n"
+                 "11\n12\n13\n11\n12\n1\n", "no-fusion"),
     "CallbackStorage": ("300150000\n171172:171172:17\n2\n-9223372036854775808\n42\n42\n", "no-stack"),
     "CheckedIndices": ("5\n-4\n-3\n-1\n5\n-1\n42\n-1\n9\n-2\n3\n", "shadow-bounds"),
     "Construction": ("10000100000\n250500\n125250\n14999950000\n1\n2\n3\n6\n"
@@ -82,7 +106,20 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "CallbackStorage":
+    if name == "Scalars":
+        on = enabled["native"]["Scalars.positive"]["imports"]
+        shadow = disabled["native"]["Scalars.positive"]["imports"]
+        check({"fai_int_div", "fai_int_rem", "fai_bce_unsound_panic"}.isdisjoint(on)
+              and "fai_bce_unsound_panic" in shadow, "missing positive division proof or shadow")
+        check(enabled["native"]["Scalars.divide"]["entry"]["params"] == ["i64"] * 3,
+              "the raw offset, record, and divisor must use separate native arguments")
+    elif name == "Searches":
+        checks = enabled["native"]["Searches.repeat"]
+        check(savings >= 30_000 and {"fai_make_data", "fai_make_compact2", "fai_reuse_compact2",
+                                     "fai_apply_n", "fai_apply_one"}.isdisjoint(checks["imports"])
+              and not any(n.startswith("Searches.repeat$loop$") for n in enabled["native"]),
+              "the strict literal fold was not unrolled")
+    elif name == "CallbackStorage":
         for counter in ("closureAllocations", "partialAllocations"):
             delta = disabled["counters"][counter] - enabled["counters"][counter]
             check(10_000 <= delta <= 10_010, f"{counter}: expected one confined callback per iteration")

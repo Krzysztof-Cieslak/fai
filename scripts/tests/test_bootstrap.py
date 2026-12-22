@@ -462,6 +462,11 @@ class AppliedValueControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "generated loop"):
             bootstrap_services.applied_values(self.runs)
 
+    def test_remaining_unary_callback_rejected(self):
+        self.runs["default"]["native"]["FoldPipeline.run$loop$1"]["imports"] = ["fai_apply_one"]
+        with self.assertRaisesRegex(ValueError, "generated loop"):
+            bootstrap_services.applied_values(self.runs)
+
     def test_remaining_direct_helper_rejected(self):
         self.runs["default"]["native"]["FoldPipeline.shift"] = {}
         with self.assertRaisesRegex(ValueError, "generated loop"):

@@ -2,7 +2,11 @@ module Ranges
 
 let pair i = (i, Int.toString i)
 
-let length rows = List.length (List.filter (fun row -> keep row) rows)
+let length rows =
+  let n = List.length (List.filter (fun row -> keep row) rows)
+  // Keep the input shared while filtering so the materialized control
+  // must allocate a fresh spine even when recycling is enabled.
+  if List.isEmpty rows then 0 else n
 
 keep : (Int * String) -> Bool
 let keep item =

@@ -33,6 +33,18 @@ let retained _ =
   let compiled = run source enabled initial
   Expect.isTrue "the shared input is still materialized" (List.isEmpty compiled.output.diagnostics && List.isEmpty (loop compiled))
 
+let parameter _ =
+  let source = "let f xs = List.map (fun x -> x + 1) xs"
+  let plain = run source disabled initial
+  let direct = run source enabled plain.db
+  let changed = run "let f xs = List.map (fun x -> 2 / x) xs" enabled direct.db
+  let fresh = run source enabled initial
+  let symbols result =
+    match Dict.get "M.f" result.output.objects with
+    | None -> []
+    | Some batch -> List.map (fun sig -> sig.name) batch.imports
+  Expect.isTrue "a scalar input uses one direct map loop; a possible trap retains the ordinary call" (List.isEmpty (loop plain) && List.length (loop direct) = 1 && List.isEmpty (loop changed) && direct.output = fresh.output && List.length (symbols direct) = 1 && not (List.member "fai_apply_one" (symbols direct)))
+
 let filterCalls text expected =
   let base = run text enabled initial
   let (_, result) = Query.get (FunctionalBackend.Calls (Global.name "M" "f")) base.db
@@ -57,6 +69,7 @@ let nested _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "compiler list pipelines" [
+  Test.test "a parameter map calls its generated entry directly" parameter,
   Test.test "an inlined caller cannot lose a helper's generated builder" nested,
   Test.test "range map emits a direct builder" changed,
   Test.test "a bound range remains materialized" retained,

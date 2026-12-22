@@ -61,8 +61,48 @@ let matrix _ =
     Expect.isTrue "expanded matrix arithmetic exposes both fixed-state checks" (List.isEmpty (CallFacts.calls def) && List.length (List.filter again def.entry.blocks) = 2)
   | _ -> Expect.fail "missing register loop"
 
+let product n =
+  "type Point = { x : Float, y : Float }\npoint : Point\nlet point = { x = 1.0, y = 0.0 - " ++ n ++ " }\nlet pair = (point, 7)\nlet f u = pair"
+
+let nested _ =
+  let (_, result) = lower (product "2.0") (FunctionalBackend.empty 4096)
+  match result.result with
+  | Ok (FunctionalBackend.Body def) ->
+    Expect.isTrue "both literal aggregate dependencies should disappear" (List.isEmpty (CallFacts.calls def))
+  | _ -> Expect.fail "missing nested product"
+
+let instance n =
+  "interface F = apply : Int -> Int\nlet value = { F with apply x = x + " ++ n ++ " }\nlet f u = value"
+
+let methods source expected =
+  let (_, answer) = lower source (FunctionalBackend.empty 4096)
+  match answer.result with
+  | Ok (FunctionalBackend.Body def) ->
+    let closed fn = List.isEmpty fn.captures
+    Expect.isTrue "all relocated methods must have distinct, capture-free lifted entries" (Dict.size def.lambdas = expected && List.all closed (Dict.values def.lambdas) && List.isEmpty (CallFacts.calls def))
+  | _ -> Expect.fail source
+
+let two =
+  "interface F =\n  down : Int -> Int\n  up : Int -> Int\nlet value = { F with up x = x + 1, down x = x - 1 }\nlet f u = (value, value)"
+
+let local =
+  "interface F = apply : Int -> Int\nlet value = { F with apply x = x + 1 }\nlet f u = (value, fun x -> x * 2)"
+
+let dynamic =
+  "interface F = apply : Int -> Int\nlet make n = { F with apply x = x + n }\nlet value = make 1\nlet f u = value"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "bounded numeric initializer expansion" [
+  Test.test "a nested tuple and record expand through an alias" nested,
+  Test.test "a nested constant edit rechecks its user" (fun _ ->
+    edit (product "2.0") (product "3.0") true),
+  Test.test "a static instance moves its method to the caller" (fun _ -> methods (instance "1") 1),
+  Test.test "multiple uses share the same relocated method entries" (fun _ -> methods two 2),
+  Test.test "the caller's own lambda keeps a distinct identity" (fun _ -> methods local 2),
+  Test.test "a method edit changes the relocated body" (fun _ ->
+    edit (instance "1") (instance "2") true),
+  Test.test "a factory with a captured argument stays a call" (fun _ ->
+    Expect.isTrue "no relocation for dynamic dictionaries" (scalar dynamic = Some true)),
   Test.test "a scalar literal reaches its arithmetic caller" disabled,
   Test.test "a division keeps its forcing point" (fun _ ->
     Expect.isTrue "trapping value" (scalar (source "1 / 0") = Some true)),

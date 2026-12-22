@@ -18,6 +18,7 @@ let run source db =
   let next = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source ++ "\n")) db
   FunctionalWorkspace.run ScalarWorkspace.Objects ["M", arrays, ints] next
 
+internal build : String -> FunctionalWorkspace.Run
 let build source = run source base
 
 let facts name result =
@@ -126,8 +127,19 @@ let stable _ =
   let affected key = key = FunctionalBackend.Object (Global.name "M" "at")
   Expect.isTrue "a stable projected range cuts off before emission" (checks next "at" = Some false && not (List.any affected next.trace.runs) && facts "at" before = facts "at" next)
 
+let wrappingEdit _ =
+  let unsafe = worker ++ difference
+  let safe = String.join "let j = 0" (String.split "let j = i + 1" unsafe)
+  let original = build unsafe
+  let changed = run safe original.db
+  let clean = build safe
+  let restored = run unsafe changed.db
+  let same a b = facts "at" a = facts "at" b && a.output = b.output
+  Expect.isTrue "a wrapping call must lose the nonnegative entry proof again after a revert" (checks original "at" = Some true && checks changed "at" = Some false && same changed clean && same restored original)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "private entry and result bounds" [
+  Test.test "a wrapping caller edit and revert match fresh facts and objects" wrappingEdit,
   Test.test "dominating external zero and an ascending loop" (fun _ -> verify dot "dot" false),
   Test.test "preserve masked buckets across recursive probes" (fun _ -> verify probe "probe" false),
   Test.test "a growing counter has no invented upper bound" growing,

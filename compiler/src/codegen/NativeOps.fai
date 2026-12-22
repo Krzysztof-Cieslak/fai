@@ -95,12 +95,16 @@ let loadAt ptr count index values builder =
     let (value, next) = Flow.emit Machine.I64 (Machine.Load Machine.I64 ptr (index * 8)) builder
     loadAt ptr count (index + 1) (value :: values) next
 
-let spill args builder =
-  let (ptr, next) = stack 0 builder
-  (ptr, stores ptr 0 args next)
+let spillAt offset args builder =
+  match args with
+  | [] -> stack 0 builder
+  | value :: rest ->
+    let (_, next) = Flow.apply [] (Machine.StackStore value 0 offset) builder
+    spillAt (offset + 8) rest next
 
-internal dataWith : Int -> Int -> List Int -> Option Int -> Flow.Builder -> Emission
-let dataWith mask tag fields token builder =
+let spill args builder = spillAt 0 args builder
+
+let spilledData mask tag fields token builder =
   let (ptr, a) = spill fields builder
   let (kind, b) = constant tag a
   let (count, c) = constant (List.length fields) b
@@ -113,6 +117,18 @@ let dataWith mask tag fields token builder =
     match token with
     | None -> call "fai_make_data_scalar" [desc, kind, count, ptr] d
     | Some raw -> call "fai_reuse_scalar" [desc, raw, kind, count, ptr] d
+
+internal dataWith : Int -> Int -> List Int -> Option Int -> Flow.Builder -> Emission
+let dataWith mask tag fields token builder =
+  let count = List.length fields
+  if mask = 0 && NativeLayout.compact tag count then
+    let (header, a) = constant (NativeLayout.header tag count) builder
+    let suffix = Int.toString count
+    match token with
+    | None -> call ("fai_make_compact" ++ suffix) (header :: fields) a
+    | Some raw -> call ("fai_reuse_compact" ++ suffix) (raw :: header :: fields) a
+  else
+    spilledData mask tag fields token builder
 
 internal data : Int -> List Int -> Option Int -> Flow.Builder -> Emission
 let data tag fields token builder = dataWith 0 tag fields token builder
@@ -153,9 +169,10 @@ let boxedPayload kind ok error values builder =
     (Option.withDefault (-1) (List.head join.params), Flow.enter join (Flow.jump join [right] d))
 
 let result kind owner builder =
-  let (ptr, a) = spill [owner] builder
-  let (count, b) = constant 1 a
-  call "fai_make_data" [kind, count, ptr] b
+  let (bits, a) = Flow.emit Machine.I64 (Machine.Imm Machine.Shl kind 40) builder
+  let (header, b) =
+    Flow.emit Machine.I64 (Machine.Imm Machine.BitOr bits (NativeLayout.header 0 1)) a
+  call "fai_make_compact1" [header, owner] b
 
 internal wrap : Anf.Rep -> List Int -> Flow.Builder -> Emission
 let wrap rep values builder =
@@ -177,9 +194,23 @@ let wrap rep values builder =
 
 internal apply : Int -> List Int -> Flow.Builder -> Emission
 let apply callee args builder =
+  match args with
+  | [arg] -> call "fai_apply_one" [callee, arg] builder
+  | _ ->
+    let (ptr, a) = spill args builder
+    let (count, b) = constant (List.length args) a
+    call "fai_apply_n" [callee, count, ptr] b
+
+// The uniform lifted entry borrows its environment for the entire call
+// and takes ownership of each argument. Release the matching closure
+// owner only after return, including when the callback suspends.
+internal lifted : Int -> Bool -> Int -> List Int -> Flow.Builder -> Emission
+let lifted index closed callee args builder =
   let (ptr, a) = spill args builder
-  let (count, b) = constant (List.length args) a
-  call "fai_apply_n" [callee, count, ptr] b
+  let (env, b) = Flow.emit Machine.I64 (Machine.Imm Machine.Add callee 48) a
+  let sig = NativeLayout.uniform (NativeLayout.lifted index)
+  let (result, c) = ScalarMachine.call sig [env, ptr] b
+  (result, if closed then c else drop callee c)
 
 // A partial has one static closure target and an owned prefix of uniform
 // arguments. Its final drop scans the prefix and leaves the frame intact.
@@ -242,33 +273,20 @@ let predicate flag builder =
   let (one, next) = constant 1 builder
   Flow.emit Machine.I8 (Machine.Bin Machine.Different flag one) next
 
+internal boolean : Int -> Flow.Builder -> Emission
 let boolean predicate builder =
-  let (yes, a) = Flow.reserve [] builder
-  let (no, b) = Flow.reserve [] a
-  let (join, c) = Flow.reserve [Machine.I64] b
-  let d = Flow.branch predicate yes no c
-  let (one, e) = constant 3 (Flow.enter yes d)
-  let (zero, f) = constant 1 (Flow.enter no (Flow.jump join [one] e))
-  (Option.withDefault (-1) (List.head join.params), Flow.enter join (Flow.jump join [zero] f))
+  let (bit, a) = Flow.emit Machine.I64 (Machine.UnaryOp Machine.ExtendByte predicate) builder
+  let (one, b) = constant 1 a
+  let (shifted, c) = Flow.emit Machine.I64 (Machine.Bin Machine.Shl bit one) b
+  Flow.emit Machine.I64 (Machine.Bin Machine.BitOr shifted one) c
 
 let rawCompare symbol x y builder =
   let (condition, next) = ScalarMachine.binary Machine.I8 symbol x y builder
   boolean condition next
 
-internal comparison : Anf.Rep -> String -> Int -> Int -> Flow.Builder -> Emission
-let comparison rep symbol x y builder =
-  if rep = Anf.Real then
-    let (a, first) = bits x builder
-    let (b, second) = bits y first
-    if symbol = "=" || symbol = "<>" then
-      rawCompare symbol a b second
-    else
-      let (ordering, third) = call "fai_float_compare_bits" [a, b] second
-      let (zero, last) = constant 1 third
-      rawCompare symbol ordering zero last
-  else if rep = Anf.Raw then
-    rawCompare symbol x y builder
-  else if symbol = "=" then
+internal structural : String -> Int -> Int -> Flow.Builder -> Emission
+let structural symbol x y builder =
+  if symbol = "=" then
     call "fai_equal_borrowed" [x, y] builder
   else if symbol = "<>" then
     let (equal, next) = call "fai_equal_borrowed" [x, y] builder
