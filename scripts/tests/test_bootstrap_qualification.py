@@ -60,10 +60,14 @@ class EvidenceTests(unittest.TestCase):
 
 class IndependentTests(unittest.TestCase):
     def setUp(self):
+        suite = "package:" + "a" * 64 + ":M"
+        source = {"file": "tests/M.fai", "origin": "user"}
+        path = ["group", "π:λ"]
         self.seed = {"schemaVersion": 2, "ok": True, "total": 1, "diagnostics": [],
                      "config": {"seed": 42, "trials": 128, "maxSize": 100},
-                     "events": [{"suite": "M", "path": ["group", "π:λ"],
-                                 "status": "passed", "kind": "test"}]}
+                     "events": [{"suite": suite, "path": path, "source": source,
+                                 "id": json.dumps([source, suite, "tests", path]),
+                                  "status": "passed", "kind": "test"}]}
         self.candidate = {"schemaVersion": 1, "ok": True, **self.seed["config"],
                           "compilation": {"schemaVersion": 1, "ok": True,
                                           "diagnostics": [], "objects": []},
@@ -80,6 +84,31 @@ class IndependentTests(unittest.TestCase):
         self.candidate["results"][0]["id"] = "5:other3:π:λ"
         with self.assertRaisesRegex(ValueError, "identities"):
             verify.candidate_cases(self.candidate, verify.seed_cases(self.seed))
+
+    def test_missing_package_identity(self):
+        self.seed["events"][0]["suite"] = "M"
+        with self.assertRaisesRegex(ValueError, "invalid seed"):
+            verify.seed_cases(self.seed)
+
+    def test_different_source_cannot_share_a_module(self):
+        self.seed["events"][0]["source"]["file"] = "tests/Other.fai"
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            verify.seed_cases(self.seed)
+
+    def test_validate_group_path_against_seed_id(self):
+        self.seed["events"][0]["path"][0] = "renamed"
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            verify.seed_cases(self.seed)
+
+    def test_reject_a_second_package_or_role(self):
+        other = deepcopy(self.seed["events"][0])
+        other["suite"] = "package:" + "b" * 64 + ":M"
+        other["path"] = ["different"]
+        other["id"] = json.dumps([other["source"], other["suite"], "tests", other["path"]])
+        self.seed["events"].append(other)
+        self.seed["total"] = 2
+        with self.assertRaisesRegex(ValueError, "one compiler test package"):
+            verify.seed_cases(self.seed)
 
     def test_omitted_case(self):
         self.candidate["results"].clear()

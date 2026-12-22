@@ -3,6 +3,7 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -214,16 +215,29 @@ def mutations(seed, inputs, binaries, baseline, folder):
 
 
 def seed_cases(reference):
-    """Compare full group paths, including repeated leaf names in distinct suites."""
+    """Validate package-scoped seed IDs before comparing file-list compiler roots."""
     check(reference["schemaVersion"] == 2 and reference["ok"] and not reference["diagnostics"]
           and reference["config"] == {"seed": 42, "trials": 128, "maxSize": 100},
           "seed failed the compiler tests or used different generation settings")
     expected = set()
+    owners = set()
     for case in reference["events"]:
-        check(case["kind"] == "test" and case["status"] == "passed" and case["path"],
+        check(case["kind"] == "test" and case["status"] == "passed" and case["path"]
+              and all(isinstance(part, str) and part for part in case["path"]),
               "expected a passing named seed case")
+        # The seed loads the private package, while each candidate receives the
+        # same sources as one file group. Only the package/role prefix differs.
+        suite = re.fullmatch(r"package:([a-f0-9]{64}):([A-Z][A-Za-z0-9_]*)", case["suite"])
+        check(suite is not None, f"invalid seed compiler suite: {case['suite']}")
+        owner, module = suite.groups()
+        owners.add(owner)
+        source = {"file": f"tests/{module}.fai", "origin": "user"}
+        check(case.get("source") == source
+              and json.loads(case["id"]) == [source, case["suite"], "tests", case["path"]],
+              f"seed test identity disagrees with its declaration: {module}")
         identity = "".join(f"{len(piece)}:{piece}" for piece in case["path"])
-        expected.add((case["suite"], identity, case["path"][-1]))
+        expected.add((module, identity, case["path"][-1]))
+    check(len(owners) == 1, "expected one compiler test package and role")
     check(len(expected) == reference["total"] == len(reference["events"]) > 0,
           "missing or duplicate seed test")
     return expected
@@ -284,4 +298,5 @@ def suites(root, seed, inputs, binaries, folder):
         check(names[key] == names["one"], f"{key}: test or semantic observations differ")
     check(files == rebuild.inventory(project), "compiler tests altered their sources")
     return {"inputs": files, "count": len(cases), "identities": rebuild.digest(sorted(cases)),
+            "seedReport": compiler.file_digest(folder / "seed.json"),
             "candidates": names}
