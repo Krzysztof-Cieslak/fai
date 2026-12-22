@@ -1677,8 +1677,9 @@ compiler requirements, and `changelog.md` sections must already be committed and
 merged. Native Linux/macOS/Windows qualification uses the same exact published
 compiler and the existing external-consumer publisher validation. Publication
 pushes only immutable package tags, never a new main commit; package releases
-never replace the compiler's Latest channel. The initial package series is
-0.1.0 and requires Fai 0.1.x. Only the 27 libraries are published. The six example
+never replace the compiler's Latest channel. Package releases at 0.1.1 support
+Fai 0.1.x and 0.2.x; `web` 0.2.0 uses Fai 0.2.x. Only the 27 libraries are
+published. The six example
 projects set `[package] publish = false` and retain their tests in the workspace;
 published libraries do not depend on them. The CLI rejects publication and
 planning for private projects independently of source-level visibility.

@@ -5,14 +5,14 @@ on:
   workflow_dispatch:
     inputs:
       packages:
-        description: 'Public package versions as JSON, e.g. {"json":"0.1.0"}, or all publishable libraries'
+        description: 'Public package versions as JSON, e.g. {"json":"0.1.1"}, or all publishable libraries'
         required: true
         default: all
         type: string
       compiler_version:
         description: Exact published compiler version (never built from checkout)
         required: true
-        default: '0.1.0'
+        default: '0.2.0'
         type: string
       source_ref:
         description: Prepared source commit already merged into main

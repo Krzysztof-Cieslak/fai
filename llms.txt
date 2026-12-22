@@ -23,11 +23,12 @@ Use `fai toolchain install VERSION` and `fai toolchain pin VERSION` for an exact
 project compiler, and `fai toolchain which` to explain selection. Missing compilers
 are installed explicitly; ordinary compilation never downloads a toolchain.
 
-The maintained source packages' initial 0.1.0 series requires Fai 0.1.x. Once
-published, add one with, for example, `fai add https://github.com/Krzysztof-Cieslak/fai.git
---subdir packages/json --as json --version '^0.1.0'`; import `json.Json` rather
-than copying its sources. Each package README and changelog describes its own
-version. Compiler and source-package releases are independent.
+For Fai 0.2.x use `web` 0.2.0 and the other maintained source packages at
+0.1.1. Those 0.1.1 releases also support Fai 0.1.x. Add one with, for example,
+`fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json
+--as json --version '^0.1.1'`, then `import json.Json`. Each package's README
+and changelog describe its version. Compiler and source-package releases are
+independent.
 An example or application can set `[package] publish = false` to remain a private
 workspace project. It still supports check/test/run, but cannot be published;
 this setting does not change source-level `public` or `internal` visibility.

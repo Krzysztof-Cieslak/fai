@@ -97,7 +97,7 @@ not need to clone the Fai repository:
 ```sh
 fai init hello-json
 cd hello-json
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json --as json --version '^0.1.0'
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json --as json --version '^0.1.1'
 ```
 
 `--subdir packages/json` selects the JSON package inside the **remote repository**,
@@ -234,8 +234,9 @@ file I/O, networking, HTTP/TLS, and date/time types. Optional
 - [Command-line parsing](packages/cli/) and [terminal interfaces](packages/tui/).
 - [LLM clients and a coding-assistant example](packages/llm/README.md#coding-assistant).
 
-Packages are declared in `fai.toml` and imported explicitly; they are not embedded
-in the compiler. The initial package releases require Fai 0.1.x. See the
+Packages are declared in `fai.toml` and imported explicitly. For Fai 0.2.x,
+use `web` 0.2.0 and the other libraries' 0.1.1 releases. Projects on Fai 0.1.x
+can use `web` 0.1.0 and the other libraries at 0.1.1. See the
 [package guide](docs/PACKAGES.md) to add dependencies and each package's README
 for its installation command and changelog.
 
