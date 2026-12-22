@@ -11,7 +11,7 @@ let named pair =
   match pair with
   | (id, signature) -> (Scalar.text id, JsonText.string (Scalar.signatureText signature))
 
-diagnostic : ScalarWorkspace.Diagnostic -> String
+internal diagnostic : ScalarWorkspace.Diagnostic -> String
 let diagnostic diagnostic =
   let issue = diagnostic.issue
   JsonText.object [
@@ -44,11 +44,19 @@ let work trace = JsonText.object [
   ("events", JsonText.array (List.concatMap event trace.runs))
 ]
 
-artifact : Artifact -> String
+internal artifact : Artifact -> String
 let artifact item =
   let fields =
     ("name", JsonText.string item.name) :: ("memory", JsonText.boolean item.memory) :: ObjectStore.fields item.file
   JsonText.object fields
+
+internal wall : Times -> String
+let wall times = JsonText.object [
+  ("encode", Int.toString times.encode),
+  ("stage", Int.toString times.stage),
+  ("native", Int.toString times.native),
+  ("link", Int.toString times.link)
+]
 
 internal render : ScalarWorkspace.Run -> List Artifact -> Option String -> Times -> String
 let render run objects program times = JsonText.object [
@@ -59,12 +67,7 @@ let render run objects program times = JsonText.object [
   ("diagnostics", JsonText.array (List.map diagnostic run.output.diagnostics)),
   ("signatures", JsonText.object (List.map named (Dict.toList run.output.signatures))),
   ("work", work run.trace),
-  ("wallMs", JsonText.object [
-    ("encode", Int.toString times.encode),
-    ("stage", Int.toString times.stage),
-    ("native", Int.toString times.native),
-    ("link", Int.toString times.link)
-  ]),
+  ("wallMs", wall times),
   ("objects", JsonText.array (List.map artifact objects)),
   ("program", JsonText.option JsonText.string program)
 ]

@@ -1,0 +1,294 @@
+module FunctionalBackend
+
+internal type Input =
+  | Front ScalarQueries.Input
+  | Controls
+
+internal type Setting =
+  | Source ScalarQueries.Setting
+  | Configuration FunctionalOptimize.Options
+
+internal type Key =
+  | Frontend FunctionalQueries.Key
+  | Lowering
+  | Storage
+  | Names String
+  | Eligible Global.Name
+  | Lower Global.Name
+  | Calls Global.Name
+  | Graph
+  | Component Global.Name
+  | Analyze (List Global.Name)
+  | Borrow Global.Name
+  | Convention Global.Name
+  | OwnershipOf Global.Name
+  | Object Global.Name
+  | Launcher Global.Name
+  | Reachable Global.Name
+
+internal type Value =
+  | Semantic FunctionalQueries.Value
+  | Options FunctionalOptimize.Options
+  | Definitions (List Global.Name)
+  | Helper (Option FunctionInfo.Typed)
+  | Body Anf.Definition
+  | Components (Dict Global.Name (List Global.Name))
+  | Loans ScalarBorrow.Signatures
+  | Borrowed (List Bool)
+  | Abi CallFacts.Signature
+  | Function Owned.Definition
+  | Native Machine.Batch
+  | Failed String
+
+internal type Database = Query.Database Input Key Setting Value
+
+type Step = Query.Step Input Key Setting Value
+
+let source input =
+  match input with
+  | Source setting -> Some setting
+  | _ -> None
+
+let semantic value =
+  match value with
+  | Semantic result -> result
+  | _ -> FunctionalQueries.Absent
+
+let embedding = { input = Front, key = Frontend, read = source, unwrap = semantic, wrap = Semantic }
+
+let failed message = Query.Done (Failed message)
+
+let settings key input =
+  let defaults = FunctionalOptimize.enabled
+  let opts =
+    match input with
+    | Some (Configuration supplied) -> supplied
+    | _ -> defaults
+  if key = Lowering then
+    Query.Done (Options { defaults with
+      constructors = opts.constructors,
+      inline = opts.inline,
+      loops = opts.loops
+    })
+  else
+    Query.Done (Options { defaults with
+      borrow = opts.borrow,
+      reuse = opts.reuse,
+      stack = opts.stack,
+      tokens = opts.tokens
+    })
+
+let names value =
+  match semantic value with
+  | FunctionalQueries.Collected file -> Query.Done (Definitions (Dict.keys file.headers))
+  | _ -> Query.Done (Definitions [])
+
+let eligible value =
+  match semantic value with
+  | FunctionalQueries.Checked typed -> Query.Done (Helper (FunctionalOptimize.eligible typed))
+  | _ -> Query.Done (Helper None)
+
+helpers : FunctionalOptimize.Options -> FunctionInfo.Typed -> List Global.Name -> FunctionalOptimize.Helpers -> Step
+let helpers controls typed pending known =
+  match pending with
+  | [] ->
+    match FunctionalLower.definition controls known typed with
+    | Ok definition -> Query.Done (Body definition)
+    | Err why -> failed why
+  | id :: rest ->
+    Query.Demand (Eligible id) (fun result ->
+      match result with
+      | Helper (Some candidate) -> helpers controls typed rest (Dict.insert id candidate known)
+      | _ -> helpers controls typed rest known)
+
+let candidate caller id target =
+  match target with
+  | FunctionInfo.Function sig -> id.scope = caller.scope && id <> caller && sig.arity > 0
+  | _ -> false
+
+let lower result options =
+  match (semantic result, options) with
+  | (FunctionalQueries.Checked typed, Options controls) ->
+    let potential =
+      if controls.inline then
+        Dict.keys (Dict.filter (candidate typed.body.id) typed.targets)
+      else
+        []
+    helpers controls typed potential Dict.empty
+  | _ -> failed "missing typed definition"
+
+let calls result =
+  match result with
+  | Body def -> Query.Done (Definitions (CallFacts.calls def))
+  | _ -> Query.Done result
+
+edges : List Global.Name -> Dict Global.Name (List Global.Name) -> Step
+let edges ids graph =
+  match ids with
+  | [] -> Query.Done (Components (Components.groups graph))
+  | id :: rest ->
+    Query.Demand (Calls id) (fun answer ->
+      match answer with
+      | Definitions targets -> edges rest (Dict.insert id targets graph)
+      | _ -> Query.Done answer)
+
+paths : List String -> List Global.Name -> Step
+let paths files keys =
+  match files with
+  | [] -> edges keys Dict.empty
+  | path :: rest ->
+    Query.Demand (Names path) (fun answer ->
+      match answer with
+      | Definitions names -> paths rest (List.append names keys)
+      | _ -> Query.Done answer)
+
+let graph setting =
+  match setting with
+  | Some (Source (ScalarQueries.Paths files)) -> paths files []
+  | _ -> failed "missing workspace membership"
+
+let component id answer =
+  match answer with
+  | Components groups -> Query.Done (Definitions (Dict.getOr [id] id groups))
+  | _ -> Query.Done answer
+
+let select id answer =
+  match answer with
+  | Loans signatures ->
+    match Dict.get id signatures with
+    | Some loans -> Query.Done (Borrowed loans)
+    | None -> failed "missing borrow result"
+  | _ -> Query.Done answer
+
+let borrow id answer =
+  match answer with
+  | Definitions members -> Query.Demand (Analyze members) (select id)
+  | _ -> Query.Done answer
+
+external : List ScalarBorrow.Summary -> List Global.Name -> ScalarBorrow.Signatures -> Step
+let external local pending signatures =
+  match pending with
+  | [] -> Query.Done (Loans (ScalarBorrow.solve local signatures))
+  | id :: rest ->
+    Query.Demand (Borrow id) (fun answer ->
+      match answer with
+      | Borrowed mask -> external local rest (Dict.insert id mask signatures)
+      | _ -> Query.Done answer)
+
+analyze : Set Global.Name -> List Global.Name -> List ScalarBorrow.Summary -> Set Global.Name -> Step
+let analyze members pending local targets =
+  match pending with
+  | [] -> external local (Set.toList (Set.difference targets members)) Dict.empty
+  | id :: rest -> Query.Demand (Lower id) (summary members rest local targets)
+
+let summary members rest local targets result =
+  match result with
+  | Body def ->
+    let fact = CallFacts.summarize def
+    analyze members rest (fact :: local) (Set.union targets (ScalarBorrow.targets fact))
+  | _ -> Query.Done result
+
+let convention body options =
+  match (body, options) with
+  | (Body definition, Options controls) ->
+    if controls.borrow then
+      Query.Demand (Borrow definition.id) (fun answer ->
+        match answer with
+        | Borrowed loans -> Query.Done (Abi (CallFacts.signature controls definition loans))
+        | _ -> Query.Done answer)
+    else
+      Query.Done (Abi (CallFacts.signature controls definition []))
+  | _ -> Query.Done body
+
+entries : Anf.Definition -> FunctionalOptimize.Options -> List Global.Name -> CallFacts.Table -> Step
+let entries def controls ids known =
+  match ids with
+  | [] ->
+    match Ownership.insert controls known def with
+    | Ok owned ->
+      match OwnershipVerify.check owned with
+      | Ok _ -> Query.Done (Function owned)
+      | Err reason -> failed reason
+    | Err why -> failed why
+  | id :: rest ->
+    Query.Demand (Convention id) (fun result ->
+      match result with
+      | Abi signature -> entries def controls rest (Dict.insert id signature known)
+      | _ -> Query.Done result)
+
+let owned body options =
+  match (body, options) with
+  | (Body definition, Options controls) ->
+    let external = List.filter (fun name -> name <> definition.id) (CallFacts.calls definition)
+    entries definition controls (definition.id :: external) Dict.empty
+  | _ -> Query.Done body
+
+let native result =
+  match result with
+  | Ok batch -> Query.Done (Native batch)
+  | Err problem -> failed problem
+
+let object answer =
+  match answer with
+  | Function code -> native (NativeBatch.emit code)
+  | _ -> Query.Done answer
+
+let launcher id answer =
+  match semantic answer with
+  | FunctionalQueries.Checked typed ->
+    Query.Demand (Convention id) (fun result ->
+      match result with
+      | Abi facts -> native (NativeBatch.launcher id typed.signature facts)
+      | _ -> Query.Done result)
+  | _ -> failed "invalid main definition"
+
+reachable : List Global.Name -> Set Global.Name -> Step
+let reachable pending visited =
+  match pending with
+  | [] -> Query.Done (Definitions (Set.toList visited))
+  | first :: rest ->
+    if Set.member first visited then
+      reachable rest visited
+    else
+      Query.Demand (Calls first) (fun result ->
+        match result with
+        | Definitions ids -> reachable (List.append ids rest) (Set.insert first visited)
+        | _ -> Query.Done result)
+
+evaluate : Key -> Step
+let evaluate key =
+  match key with
+  | Frontend request -> QueryLift.lift embedding (FunctionalQueries.evaluate request)
+  | Lowering | Storage -> Query.Input Controls (settings key)
+  | Names path -> Query.Demand (Frontend (FunctionalQueries.File path)) names
+  | Eligible id -> Query.Demand (Frontend (FunctionalQueries.Typed id)) eligible
+  | Lower id ->
+    Query.Demand (Frontend (FunctionalQueries.Typed id)) (fun result ->
+      Query.Demand Lowering (lower result))
+  | Calls id -> Query.Demand (Lower id) calls
+  | Graph -> Query.Input (Front ScalarQueries.Members) graph
+  | Component id -> Query.Demand Graph (component id)
+  | Analyze members -> analyze (Set.fromList members) members [] Set.empty
+  | Borrow id -> Query.Demand (Component id) (borrow id)
+  | Convention id -> Query.Demand (Lower id) (fun body -> Query.Demand Storage (convention body))
+  | OwnershipOf id -> Query.Demand (Lower id) (fun body -> Query.Demand Storage (owned body))
+  | Object id -> Query.Demand (OwnershipOf id) object
+  | Launcher id -> Query.Demand (Frontend (FunctionalQueries.Typed id)) (launcher id)
+  | Reachable id -> reachable [id] Set.empty
+
+internal configure : FunctionalOptimize.Options -> Database -> Database
+let configure options db = Query.set Controls (Configuration options) db
+
+internal empty : Int -> Database
+let empty capacity = Query.indexed capacity evaluate (fun left right -> left = right)
+
+internal members : List String -> Database -> Database
+let members files db =
+  Query.set (Front ScalarQueries.Members) (Source (ScalarQueries.Paths (List.sort files))) db
+
+internal put : String -> Bytes -> Database -> Database
+let put path bytes db =
+  Query.set (Front (ScalarQueries.Source path)) (Source (ScalarQueries.Content bytes)) db
+
+internal remove : String -> Database -> Database
+let remove path db = Query.remove (Front (ScalarQueries.Source path)) db

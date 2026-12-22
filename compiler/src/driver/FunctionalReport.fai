@@ -1,0 +1,72 @@
+module FunctionalReport
+
+let list ids = JsonText.array (List.map (fun id -> JsonText.string (Global.text id)) ids)
+
+let event key =
+  match key with
+  | FunctionalBackend.Frontend (FunctionalQueries.Infer group) -> [("infer", list group)]
+  | FunctionalBackend.Analyze members -> [("borrow", list members)]
+  | FunctionalBackend.Lower id -> [("lower", JsonText.string (Global.text id))]
+  | FunctionalBackend.OwnershipOf id -> [("ownership", JsonText.string (Global.text id))]
+  | FunctionalBackend.Object id -> [("object", JsonText.string (Global.text id))]
+  | _ -> []
+
+let eventName name pair =
+  match pair with
+  | (key, _) -> name = key
+
+let count name events = Int.toString (List.length (List.filter (eventName name) events))
+
+work : Query.Trace FunctionalBackend.Key -> String
+let work trace =
+  let events = List.concatMap event trace.runs
+  JsonText.object [
+    ("executions", Int.toString (List.length trace.runs)),
+    ("edges", Int.toString trace.edges),
+    ("hits", Int.toString trace.hits),
+    ("unchanged", Int.toString trace.unchanged),
+    ("evictions", Int.toString trace.evictions),
+    ("inference", count "infer" events),
+    ("borrow", count "borrow" events),
+    ("objects", count "object" events),
+    ("events", JsonText.array (List.map (fun item -> JsonText.object [item]) events))
+  ]
+
+let signature pair =
+  match pair with
+  | (id, info) -> (Global.text id, JsonText.string (Poly.show info.scheme))
+
+let local rows pair =
+  match pair with
+  | (name, ty) -> JsonText.array [JsonText.string name, JsonText.string (Poly.showWith rows ty)]
+
+let localType pair =
+  match pair with
+  | (_, ty) -> ty
+
+bindings : Dict Global.Name FunctionInfo.Signature -> (Global.Name * List (String * Poly.Ty)) -> String * String
+let bindings signatures pair =
+  match pair with
+  | (id, items) ->
+    let scheme =
+      Option.withDefault Poly.unit (Option.map (fun sig -> sig.scheme) (Dict.get id signatures))
+    let rows = Poly.effects (scheme :: List.map localType items)
+    (Global.text id, JsonText.array (List.map (local rows) items))
+
+internal render : FunctionalWorkspace.Run -> List ScalarReport.Artifact -> Option String -> ScalarReport.Times -> String
+let render run objects program times =
+  let signatures = run.output.signatures
+  let locals = List.map (bindings signatures) (Dict.toList run.output.locals)
+  JsonText.object [
+    ("schemaVersion", "1"),
+    ("ok", JsonText.boolean (List.isEmpty run.output.diagnostics)),
+    ("revision", Int.toString (Query.revision run.db)),
+    ("retained", Int.toString (Query.retained run.db)),
+    ("diagnostics", JsonText.array (List.map ScalarReport.diagnostic run.output.diagnostics)),
+    ("signatures", JsonText.object (List.map signature (Dict.toList signatures))),
+    ("locals", JsonText.object locals),
+    ("work", work run.trace),
+    ("wallMs", ScalarReport.wall times),
+    ("objects", JsonText.array (List.map ScalarReport.artifact objects)),
+    ("program", JsonText.option JsonText.string program)
+  ]

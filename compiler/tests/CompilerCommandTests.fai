@@ -5,7 +5,7 @@ let build = ["scalar", "build", "default", "adapter", "id", "cache", "work", "cc
 let native _ =
   let command = List.append build ["-lm", "-lpthread", "--", "Entry.fai", "Other.fai"]
   match CompilerCommand.parse command with
-  | Ok (CompilerCommand.ScalarCompiler (ScalarDriver.Build tools sources)) ->
+  | Ok (CompilerCommand.Compile NativeDriver.Scalar (NativeDriver.Build tools sources)) ->
     Expect.isTrue "preserve argument order" (tools.flags = [
       "-lm",
       "-lpthread"
