@@ -62,6 +62,40 @@ fn compile(batch: Value) -> Vec<u8> {
 }
 
 #[test]
+fn explicit_private_signature_returns_eight_components() {
+    let mut batch = sample();
+    let sig = &mut batch["functions"][0]["signature"];
+    sig["tail"] = json!(true);
+    sig["returns"] = json!(vec!["f64"; 8]);
+    let body = &mut batch["functions"][0]["blocks"][0];
+    body["ops"] = json!([{"bitcast":["f64",0]}]);
+    body["exit"] = json!({"return":vec![1; 8]});
+    compile(batch);
+}
+
+#[test]
+fn private_signature_rejects_too_many_results() {
+    let mut batch = sample();
+    batch["functions"][0]["signature"]["tail"] = json!(true);
+    batch["functions"][0]["signature"]["returns"] = json!(vec!["f64"; 9]);
+    reject(batch, "eight f64");
+}
+
+#[test]
+fn private_signature_rejects_integer_results() {
+    let mut batch = sample();
+    batch["functions"][0]["signature"]["tail"] = json!(true);
+    reject(batch, "eight f64");
+}
+
+#[test]
+fn wide_results_require_an_explicit_private_signature() {
+    let mut batch = sample();
+    batch["functions"][0]["signature"]["returns"] = json!(vec!["f64"; 3]);
+    reject(batch, "System V");
+}
+
+#[test]
 fn emits_deterministic_elf() {
     let bytes = compile(sample());
     assert_eq!(bytes, compile(sample()));

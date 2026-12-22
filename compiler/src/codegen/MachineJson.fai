@@ -64,11 +64,13 @@ let terminator exit =
   | Machine.Trap -> string "trap"
 
 signature : Machine.Signature -> String
-let signature sig = JsonText.object [
-  ("name", string sig.name),
-  ("params", types sig.params),
-  ("returns", types sig.returns)
-]
+let signature sig =
+  let fields = [
+    ("name", string sig.name),
+    ("params", types sig.params),
+    ("returns", types sig.returns)
+  ]
+  JsonText.object (if List.length sig.returns > 2 then ("tail", "true") :: fields else fields)
 
 block : Machine.Block -> String
 let block b = JsonText.object [

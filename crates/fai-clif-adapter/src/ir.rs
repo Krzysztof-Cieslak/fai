@@ -21,6 +21,10 @@ pub(crate) struct Signature {
     pub name: String,
     pub params: Vec<Ty>,
     pub returns: Vec<Ty>,
+    /// Explicit private Cranelift calling convention. Foreign and indirect
+    /// calls keep the host convention.
+    #[serde(default)]
+    pub tail: bool,
 }
 
 #[derive(Deserialize)]
