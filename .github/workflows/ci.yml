@@ -200,6 +200,10 @@ jobs:
       - name: Exercise the private compiler and its reference measurements
         if: needs.changes.outputs.compiler == 'true'
         run: |
+          # Cargo's dependency cache can restore SDK directories without their
+          # manifests. Keep the entire private run out of that cache in both directions.
+          rm -rf -- target/bootstrap
+          trap 'rm -rf -- target/bootstrap' EXIT
           python scripts/bootstrap.py check --fai '${{ steps.compiler.outputs.binary }}'
           python scripts/bootstrap.py queries --fai '${{ steps.compiler.outputs.binary }}'
           python scripts/bootstrap.py sdk

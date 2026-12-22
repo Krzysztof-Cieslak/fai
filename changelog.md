@@ -16,7 +16,8 @@
 ### Deferred
 - Rebuild the Fai compiler with the pinned Rust seed and two isolated
   Linux x86-64 self-builds. Compare typed and ownership IR, native
-  instructions, objects, link inputs and executable bytes.
+  instructions, objects, link inputs and executable bytes. Keep private
+  compiler outputs separate from the Rust dependency cache in CI.
 - Carry integer cursors and owned state in separate registers in the
   experimental compiler, including across branch joins and direct returns.
   Build mapped integer ranges directly and count filtered, resource-free

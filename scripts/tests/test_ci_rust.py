@@ -111,6 +111,15 @@ class CiBuildConfigurationTests(unittest.TestCase):
         self.assertIn("prefix-key: fai-rust-v1", action)
         self.assertIn("cache-bin: false", action)
 
+    def test_private_compiler_outputs_do_not_cross_the_rust_cache_boundary(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        step = workflow.split("- name: Exercise the private compiler", 1)[1].split("\n      - ", 1)[0]
+        before, checks = step.split("python scripts/bootstrap.py check", 1)
+        self.assertIn("\n          rm -rf -- target/bootstrap\n", before)
+        self.assertIn("trap 'rm -rf -- target/bootstrap' EXIT", before)
+        self.assertIn("python scripts/bootstrap.py sdk", checks)
+        self.assertIn("python scripts/bootstrap_ci.py", checks)
+
     def test_required_workflow_and_compiler_misses_use_shared_cache_action(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         compiler = (ROOT / ".github/actions/compiler/action.yml").read_text()
