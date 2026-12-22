@@ -243,8 +243,9 @@ The manual **Compiler qualification** workflow runs the same commands and
 keeps raw artifacts for 14 days. While the workflow is outside the default
 branch, a push to `bootstrap/self-build-qualification` requests this run
 only when the head commit includes `Fai-Qualification=isolated` in its
-message. This selects the exact pushed source. The job checks that the host supports
-Bubblewrap's `--disable-userns` isolation. The compiler and SDK in an archive are
+message. This selects the exact pushed source. The job builds a checksum-pinned
+Bubblewrap on Ubuntu 22.04 and checks that nested user namespaces are disabled
+inside the isolated build. The compiler and SDK in an archive are
 executable native code; only execute trusted artifacts. To recover from a
 failed comparison, keep the failed run, verify the original seed and build
 in a new directory. Neither installation nor the public release channel is

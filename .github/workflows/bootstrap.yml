@@ -23,7 +23,7 @@ jobs:
   self-build:
     name: Reproduce and measure the compiler on Linux x86-64
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'Fai-Qualification=isolated')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
@@ -37,12 +37,22 @@ jobs:
       - name: Prepare the isolated build tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends bubblewrap strace
-          bwrap --version
-          bwrap --help | grep -- --disable-userns
-          bwrap --unshare-all --unshare-user --disable-userns --new-session --cap-drop ALL \
+          sudo apt-get install --yes --no-install-recommends libcap-dev meson ninja-build strace
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 3 -o bubblewrap.tar.xz \
+            https://github.com/containers/bubblewrap/releases/download/v0.13.1/bubblewrap-0.13.1.tar.xz
+          echo "0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d  bubblewrap.tar.xz" | sha256sum --check
+          tar -xf bubblewrap.tar.xz
+          meson setup build-bwrap bubblewrap-0.13.1 -Dtests=false -Dman=disabled
+          ninja -C build-bwrap bwrap
+          sudo install -m 0755 build-bwrap/bwrap /usr/bin/bwrap
+          /usr/bin/bwrap --version
+          /usr/bin/bwrap --help | grep -- --disable-userns
+          /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --new-session --cap-drop ALL \
             --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 /usr/bin/true
           strace --version
+      - name: Verify the pinned toolchain
+        run: |
           rustc --version
       - name: Verify the harness
         run: python -B -m unittest discover -s scripts/tests -p 'test_bootstrap*.py'
@@ -53,12 +63,15 @@ jobs:
       - name: Summarize verified observations
         run: python -B scripts/bootstrap_report.py >> "$GITHUB_STEP_SUMMARY"
       - name: Retain raw artifacts and failed comparisons
+        id: evidence
         if: always() && !cancelled()
         run: |
+          if [[ ! -d target/bootstrap/rebuilds ]]; then exit 0; fi
           tar -C target/bootstrap --exclude=seed-cache -czf "$RUNNER_TEMP/self-build.tar.gz" \
             seed reports sdk rebuilds
+          echo "ready=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
-        if: always() && !cancelled()
+        if: always() && !cancelled() && steps.evidence.outputs.ready == 'true'
         with:
           name: self-build-${{ github.sha }}
           path: ${{ runner.temp }}/self-build.tar.gz
