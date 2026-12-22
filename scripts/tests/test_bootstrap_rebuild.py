@@ -38,6 +38,24 @@ class SandboxTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unaccounted"):
             isolation.processes(self.root, {"/host/compiler"})
 
+    def test_trace_preserves_each_argument_and_its_position(self):
+        (self.root / "exec.1").write_text(
+            'execve("/host/compiler", ["/host/compiler", "program", "/src/More data.fai"], '
+            '["HOME=/tmp"]) = 0\n')
+        self.assertEqual(isolation.requests(self.root, "/host/compiler"),
+                         [["program", "/src/More data.fai"]])
+
+    def test_reject_truncated_argument_vectors(self):
+        (self.root / "exec.1").write_text(
+            'execve("/host/compiler", ["/host/compiler", "program", ...], []) = 0\n')
+        with self.assertRaises(ValueError):
+            isolation.requests(self.root, "/host/compiler")
+
+    def test_reject_trace_link(self):
+        (self.root / "exec.1").symlink_to("missing")
+        with self.assertRaisesRegex(ValueError, "invalid execution log"):
+            isolation.processes(self.root, {"/host/compiler"})
+
     def test_extra_link_input(self):
         layout = self.root / "link.map"
         layout.write_text("LOAD /out/one.o\nLOAD /out/old.o\nLOAD /sdk/lib/libfai_runtime.a\n")
