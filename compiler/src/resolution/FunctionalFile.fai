@@ -1,0 +1,171 @@
+module FunctionalFile
+
+type Binding = {
+  params : List Ast.PatId,
+  root : Ast.ExprId,
+  span : Syntax.Span,
+  visibility : Ast.Visibility
+}
+
+type Annotation = { scheme : Poly.Ty, span : Syntax.Span, visibility : Ast.Visibility }
+
+type Declarations = {
+  annotations : Dict String Annotation,
+  bindings : Dict String Binding,
+  definitions : Algebra.Definitions,
+  errors : List Syntax.Issue,
+  names : Set String,
+  typeSpans : Dict Global.Name Syntax.Span
+}
+
+let typeName tree names id =
+  match (Ast.item tree id).kind with
+  | Ast.TypeDecl _ _ name _ _ -> Set.insert name names
+  | _ -> names
+
+addError : Syntax.Span -> String -> String -> { errors : List Syntax.Issue | 'r } -> { errors : List Syntax.Issue | 'r }
+let addError span code text acc = { acc with
+  errors = Syntax.issue code span.start span.finish text :: acc.errors
+}
+
+addName : String -> Syntax.Span -> Declarations -> String -> Declarations
+let addName scope span acc name =
+  if Set.member name acc.names then
+    addError span "FAI2004" ("duplicate definition `" ++ name ++ "` in " ++ scope) acc
+  else
+    { acc with names = Set.insert name acc.names }
+
+variantName : String -> Syntax.Span -> Declarations -> Algebra.Variant -> Declarations
+let variantName scope span acc variant = addName scope span acc variant.name.binding
+
+declare : TypeSyntax.Context -> Declarations -> Ast.ItemId -> Declarations
+let declare ctx acc id =
+  let node = Ast.item ctx.tree id
+  let span = node.span
+  match node.kind with
+  | Ast.Binding visibility name params body ->
+    let entry = { params = params, root = body, span = span, visibility = visibility }
+    if List.length params > 256 then
+      addError span "FAI7001" "more than 256 parameters" acc
+    else
+      addName ctx.scope span { acc with bindings = Dict.insert name entry acc.bindings } name
+  | Ast.Signature visibility name ty ->
+    if Dict.member name acc.annotations then
+      addError span "FAI2006" ("multiple signatures for `" ++ name ++ "`") acc
+    else
+      match TypeSyntax.signature ctx ty with
+      | Err error -> { acc with errors = error :: acc.errors }
+      | Ok scheme ->
+        let entry = { scheme = scheme, span = span, visibility = visibility }
+        { acc with annotations = Dict.insert name entry acc.annotations }
+  | Ast.TypeDecl _ _ _ _ _ ->
+    match Algebra.read ctx id with
+    | Err issue -> { acc with errors = issue :: acc.errors }
+    | Ok definition ->
+      let key = Global.text definition.id
+      if Dict.member key acc.definitions then
+        addError span "FAI2004" ("duplicate type `" ++ key ++ "`") acc
+      else
+        let updated = { acc with
+          definitions = Dict.insert key definition acc.definitions,
+          typeSpans = Dict.insert definition.id span acc.typeSpans
+        }
+        match definition.form with
+        | Algebra.Alias _ -> updated
+        | Algebra.Union cases -> List.foldl (variantName ctx.scope span) updated cases
+  | _ -> addError span "FAI7001" "unsupported top-level declaration" acc
+
+type Resolved = {
+  bodies : Dict Global.Name Functional.Body,
+  errors : List Syntax.Issue,
+  headers : Dict Global.Name Functional.Header,
+  locations : Dict Global.Name Functional.Locations
+}
+
+resolve : Functional.Context -> Dict String Annotation -> String -> Binding -> Resolved -> Resolved
+let resolve ctx annotations name binding acc =
+  let id = Global.name ctx.scope name
+  let annotation = Dict.get name annotations
+  if binding.visibility <> Ast.Private then
+    if Option.isNone annotation then
+      addError binding.span "FAI3003" ("missing signature for `" ++ name ++ "`") acc
+    else
+      addError binding.span "FAI2009" "place visibility on the signature" acc
+  else
+    let (visibility, signature, at) =
+      match annotation with
+      | None -> (Ast.Private, None, binding.span)
+      | Some entry -> (entry.visibility, Some entry.scheme, entry.span)
+    let header = {
+      arity = List.length binding.params,
+      signature = signature,
+      visibility = visibility
+    }
+    match FunctionalResolve.resolve ctx id binding.params binding.root binding.span at with
+    | Err problems -> { acc with errors = List.append problems acc.errors }
+    | Ok (body, sites) -> { acc with
+      bodies = Dict.insert id body acc.bodies,
+      headers = Dict.insert id header acc.headers,
+      locations = Dict.insert id sites acc.locations
+    }
+
+orphan : Dict String Binding -> String -> Annotation -> Resolved -> Resolved
+let orphan bindings name annotation result =
+  if Dict.member name bindings then
+    result
+  else
+    addError annotation.span "FAI2005" ("no definition for `" ++ name ++ "`") result
+
+dependencies : Dict Global.Name Functional.Header -> Global.Name -> Functional.Body -> List Global.Name
+let dependencies headers id body =
+  let needsBody target =
+    match Dict.get target headers with
+    | Some entry ->
+      Option.isNone entry.signature || (entry.arity = 0 && entry.visibility = Ast.Private)
+    | None -> false
+  if needsBody id then List.filter needsBody body.globals else []
+
+internal collect : Ast.Module -> Result Functional.Module (List Syntax.Issue)
+let collect tree =
+  let scope = Option.withDefault "" tree.name
+  let local = List.foldl (typeName tree) Set.empty tree.roots
+  let initial = {
+    annotations = Dict.empty,
+    bindings = Dict.empty,
+    definitions = Dict.empty,
+    errors = [],
+    names = Set.empty,
+    typeSpans = Dict.empty
+  }
+  let declarations =
+    List.foldl (declare { local = local, scope = scope, tree = tree }) initial tree.roots
+  let ctx = { names = declarations.names, scope = scope, tree = tree }
+  let empty = {
+    bodies = Dict.empty,
+    errors = declarations.errors,
+    headers = Dict.empty,
+    locations = Dict.empty
+  }
+  let checked = Dict.foldl (orphan declarations.bindings) empty declarations.annotations
+  let result = Dict.foldl (resolve ctx declarations.annotations) checked declarations.bindings
+  if scope = "" then
+    Err [Scalar.unsupported tree.header "expected a module name"]
+  else if List.member scope ["Prelude", "Prim", "Int", "List", "Console"] then
+    Err [Global.issue tree.header (Global.problem "FAI2016" ("reserved module `" ++ scope ++ "`"))]
+  else if not (List.isEmpty tree.imports) then
+    Err (List.map (fun entry ->
+      Scalar.unsupported entry.span "external package imports require a package scope") tree.imports)
+  else if not (List.isEmpty result.errors) then
+    Err (List.reverse result.errors)
+  else
+    let edges = Dict.map (dependencies result.headers) result.bodies
+    Ok {
+      bodies = result.bodies,
+      definitions = declarations.definitions,
+      groups = Components.groups edges,
+      header = tree.header,
+      headers = result.headers,
+      locations = result.locations,
+      name = scope,
+      typeSpans = declarations.typeSpans
+    }

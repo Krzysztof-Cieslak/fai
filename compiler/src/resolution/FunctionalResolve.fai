@@ -1,0 +1,186 @@
+module FunctionalResolve
+
+type Names = Functional.Locals
+
+type Build = Functional.Builder
+
+type Context = Functional.Context
+
+let reject span message state =
+  Functional.node span (Functional.Constant Functional.Unit) (Functional.issue span "FAI7001" message state)
+
+let reference span target state =
+  Functional.node span (Functional.Reference target) (Functional.global target state)
+
+let spelling tree id =
+  match (Ast.expression tree id).kind with
+  | Ast.Var symbol -> Some symbol
+  | Ast.Get parent name -> Option.map (fun left -> left ++ "." ++ name) (spelling tree parent)
+  | _ -> None
+
+let variable ctx locals span name state =
+  match Dict.get name locals with
+  | Some index -> Functional.node span (Functional.Local index) state
+  | None ->
+    match name with
+    | "true" -> Functional.node span (Functional.Constant (Functional.Boolean true)) state
+    | "false" -> Functional.node span (Functional.Constant (Functional.Boolean false)) state
+    | _ -> reference span (Functional.resolve ctx name) state
+
+let known op =
+  match op with
+  | "+" | "-" | "*" | "/" | "%" | "&&" | "||" | "<" | ">" | "<=" | ">=" | "=" | "<>" | "::" -> true
+  | _ -> false
+
+let flatten tree id args =
+  match (Ast.expression tree id).kind with
+  | Ast.App callee arg -> flatten tree callee (arg :: args)
+  | _ -> (id, args)
+
+expressions : Context -> Names -> List Ast.ExprId -> List Int -> Build -> List Int * Build
+let expressions ctx names ids reversed build =
+  match ids with
+  | [] -> (List.reverse reversed, build)
+  | id :: rest ->
+    let (value, next) = expression ctx names id build
+    expressions ctx names rest (value :: reversed) next
+
+infix : Context -> Names -> Syntax.Span -> Ast.ExprId -> Ast.ExprId -> Ast.ExprId -> Build -> Int * Build
+let infix ctx names span op left right state =
+  let symbol = Option.withDefault "" (spelling ctx.tree op)
+  if known symbol && not (Set.member symbol ctx.names) then
+    let (x, first) = expression ctx names left state
+    let (y, second) = expression ctx names right first
+    let last = if symbol = "::" then Functional.global Global.cons second else second
+    Functional.node span (Functional.Binary symbol x y) last
+  else
+    let (f, first) = expression ctx names op state
+    let (args, last) = expressions ctx names [left, right] [] first
+    Functional.node span (Functional.Application f args) last
+
+get : Context -> Names -> Ast.ExprId -> Ast.ExprId -> String -> Syntax.Span -> Build -> Int * Build
+let get ctx names id parent member span state =
+  match ((Ast.expression ctx.tree parent).kind, member) with
+  | (Ast.Get host "console", "writeLine") ->
+    let (base, next) = expression ctx names host state
+    Functional.node span (Functional.WriteLine base) next
+  | _ ->
+    match spelling ctx.tree id with
+    | Some full ->
+      if Global.upper full then
+        reference span (Global.qualified ctx.scope full) state
+      else
+        reject span "field access requires a record" state
+    | None -> reject span "field access requires a record" state
+
+lambda : Context -> Names -> Syntax.Span -> List Ast.PatId -> Ast.ExprId -> Build -> Int * Build
+let lambda ctx outer span parameters body build =
+  if List.length parameters > 256 then
+    reject span "more than 256 parameters" build
+  else
+    let (patterns, locals, first) = PatternScope.resolve ctx outer parameters build
+    let (index, next) = expression ctx locals body first
+    Functional.node span (Functional.Lambda patterns index) next
+
+bindings : Context -> Names -> Syntax.Span -> List Ast.Statement -> Ast.ExprId -> List Functional.Arm -> Build -> Int * Build
+let bindings ctx names span statements tail reversed build =
+  match statements with
+  | [] ->
+    let (last, next) = expression ctx names tail build
+    Functional.node span (Functional.Sequence (List.reverse reversed) last) next
+  | statement :: rest ->
+    let (value, first) =
+      if List.isEmpty statement.params then
+        expression ctx names statement.value build
+      else
+        lambda ctx names statement.span statement.params statement.value build
+    let (patterns, extended, next) = PatternScope.resolve ctx names [statement.pat] first
+    match patterns with
+    | [pat] ->
+      let binding = { body = value, pattern = pat }
+      bindings ctx extended span rest tail (binding :: reversed) next
+    | _ -> reject statement.span "missing binding pattern" next
+
+branches : Context -> Names -> List Ast.Arm -> List Functional.Arm -> Build -> List Functional.Arm * Build
+let branches ctx outer arms reversed build =
+  match arms with
+  | [] -> (List.reverse reversed, build)
+  | arm :: rest ->
+    let (patterns, names, first) = PatternScope.resolve ctx outer [arm.pat] build
+    let (value, next) = expression ctx names arm.body first
+    match patterns with
+    | [pat] -> branches ctx outer rest ({ body = value, pattern = pat } :: reversed) next
+    | _ ->
+      branches ctx outer rest reversed (Functional.issue arm.span "FAI7001" "missing arm pattern" next)
+
+expression : Context -> Names -> Ast.ExprId -> Build -> Int * Build
+let expression ctx names id build =
+  let node = Ast.expression ctx.tree id
+  let span = node.span
+  match node.kind with
+  | Ast.Integer raw ->
+    match LexNumber.integer raw with
+    | Some n -> Functional.node span (Functional.Constant (Functional.Number n)) build
+    | None -> reject span "invalid numeric literal" build
+  | Ast.Text raw ->
+    match Literal.string raw with
+    | Ok value -> Functional.node span (Functional.Constant (Functional.Text value)) build
+    | Err message -> reject span message build
+  | Ast.UnitValue -> Functional.node span (Functional.Constant Functional.Unit) build
+  | Ast.Var name -> variable ctx names span name build
+  | Ast.Get parent member -> get ctx names id parent member span build
+  | Ast.Paren inner ->
+    let (value, next) = expression ctx names inner build
+    Functional.node span (Functional.Alias value) next
+  | Ast.App _ _ ->
+    let (target, args) = flatten ctx.tree id []
+    let (callee, first) = expression ctx names target build
+    let (arguments, final) = expressions ctx names args [] first
+    Functional.node span (Functional.Application callee arguments) final
+  | Ast.Infix op left right -> infix ctx names span op left right build
+  | Ast.Prefix op arg ->
+    if spelling ctx.tree op = Some "-" then
+      let (value, next) = expression ctx names arg build
+      Functional.node span (Functional.Unary "-" value) next
+    else
+      reject span "unsupported prefix operator" build
+  | Ast.If condition yes no ->
+    let (test, first) = expression ctx names condition build
+    let (left, second) = expression ctx names yes first
+    let (right, final) = expression ctx names no second
+    Functional.node span (Functional.Branch test left right) final
+  | Ast.ListValue ids ->
+    let (items, next) = expressions ctx names ids [] build
+    let withNil = Functional.global Global.nil next
+    let last = if List.isEmpty ids then withNil else Functional.global Global.cons withNil
+    Functional.node span (Functional.ListValue items) last
+  | Ast.Lambda params body -> lambda ctx names span params body build
+  | Ast.Block [] tail -> expression ctx names tail build
+  | Ast.Block statements tail -> bindings ctx names span statements tail [] build
+  | Ast.Match input arms ->
+    let (value, first) = expression ctx names input build
+    let (cases, next) = branches ctx names arms [] first
+    Functional.node span (Functional.Match value cases) next
+  | _ -> reject span "unsupported functional expression" build
+
+internal resolve : Functional.Context -> Global.Name -> List Ast.PatId -> Ast.ExprId -> Syntax.Span -> Syntax.Span -> Result (Functional.Body * Functional.Locations) (List Syntax.Issue)
+let resolve ctx id parameters root declaration annotation =
+  let (patterns, names, initial) = PatternScope.resolve ctx Dict.empty parameters Functional.empty
+  let (value, result) = expression ctx names root initial
+  if List.isEmpty result.errors then
+    let body = {
+      globals = Set.toList result.globals,
+      id = id,
+      nodes = result.nodes,
+      parameters = patterns,
+      root = value
+    }
+    let locations = {
+      binding = declaration,
+      locals = result.locals,
+      positions = result.positions,
+      signature = annotation
+    }
+    Ok (body, locations)
+  else
+    Err (List.reverse result.errors)

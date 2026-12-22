@@ -1,0 +1,172 @@
+module Functional
+
+// Slots are dense within a definition. The same site identifies a typed
+// node, a pattern binder and its eventual diagnostic location. Source
+// coordinates live in a separate table that is never part of a scheme.
+internal type Literal =
+  | Number Int
+  | Boolean Bool
+  | Text String
+  | Unit
+
+internal type Pattern =
+  | Pattern Int Shape
+
+internal type Shape =
+  | Any
+  | Bind Int
+  | As Pattern Int
+  | Test Literal
+  | Case Global.Name (List Pattern)
+  | Either (List Pattern)
+
+internal type Arm = { body : Int, pattern : Pattern }
+
+internal type Op =
+  | Constant Literal
+  | Local Int
+  | Reference Global.Name
+  | Application Int (List Int)
+  | Lambda (List Pattern) Int
+  | Branch Int Int Int
+  | Match Int (List Arm)
+  | Sequence (List Arm) Int
+  | ListValue (List Int)
+  | Binary String Int Int
+  | Unary String Int
+  | WriteLine Int
+  | Alias Int
+
+internal type Body = {
+  globals : List Global.Name,
+  id : Global.Name,
+  nodes : Dict Int Op,
+  parameters : List Pattern,
+  root : Int
+}
+
+internal type Header = { arity : Int, signature : Option Poly.Ty, visibility : Ast.Visibility }
+
+internal type Member = { body : Body, header : Header }
+
+internal type Locations = {
+  binding : Syntax.Span,
+  locals : Dict Int String,
+  positions : Dict Int Syntax.Span,
+  signature : Syntax.Span
+}
+
+internal type Module = {
+  bodies : Dict Global.Name Body,
+  definitions : Algebra.Definitions,
+  groups : Dict Global.Name (List Global.Name),
+  header : Syntax.Span,
+  headers : Dict Global.Name Header,
+  locations : Dict Global.Name Locations,
+  name : String,
+  typeSpans : Dict Global.Name Syntax.Span
+}
+
+internal type Problem = { id : Global.Name, origin : Int, reason : Global.Problem }
+
+internal error : Global.Name -> Int -> String -> String -> Problem
+let error id origin code message = {
+  id = id,
+  origin = origin,
+  reason = Global.problem code message
+}
+
+internal locate : Module -> Problem -> Syntax.Issue
+let locate file problem =
+  let span =
+    match Dict.get problem.id file.locations with
+    | Some locations ->
+      if problem.origin = -2 then
+        locations.signature
+      else
+        Dict.getOr locations.binding problem.origin locations.positions
+    | None -> Dict.getOr file.header problem.id file.typeSpans
+  Global.issue span problem.reason
+
+internal type Context = { names : Set String, scope : String, tree : Ast.Module }
+
+internal type Locals = Dict String Int
+
+internal type Builder = {
+  errors : List Syntax.Issue,
+  globals : Set Global.Name,
+  locals : Dict Int String,
+  next : Int,
+  nodes : Dict Int Op,
+  positions : Dict Int Syntax.Span
+}
+
+internal empty : Builder
+let empty = {
+  errors = [],
+  globals = Set.empty,
+  locals = Dict.empty,
+  next = 0,
+  nodes = Dict.empty,
+  positions = Dict.empty
+}
+
+internal issue : Syntax.Span -> String -> String -> Builder -> Builder
+let issue span code message state =
+  let problem = Syntax.issue code span.start span.finish message
+  { state with errors = problem :: state.errors }
+
+internal position : Syntax.Span -> Builder -> Int * Builder
+let position span state =
+  let index = state.next
+  (index, { state with next = index + 1, positions = Dict.insert index span state.positions })
+
+internal node : Syntax.Span -> Op -> Builder -> Int * Builder
+let node span op state =
+  let (index, next) = position span state
+  (index, { next with nodes = Dict.insert index op next.nodes })
+
+internal global : Global.Name -> Builder -> Builder
+let global id state = { state with globals = Set.insert id state.globals }
+
+internal resolve : Context -> String -> Global.Name
+let resolve ctx name =
+  if not (Set.member name ctx.names) && List.member name [
+    "Some",
+    "None",
+    "Ok",
+    "Err",
+    "identity",
+    "const",
+    "not",
+    "compare"
+  ] then
+    Global.name "Prelude" name
+  else
+    Global.qualified ctx.scope name
+
+internal site : Pattern -> Int
+let site pattern =
+  match pattern with
+  | Pattern id _ -> id
+
+internal literalType : Literal -> String
+let literalType literal =
+  match literal with
+  | Number _ -> "Int"
+  | Boolean _ -> "Bool"
+  | Text _ -> "String"
+  | Unit -> "Unit"
+
+internal children : Op -> List Int
+let children op =
+  match op with
+  | Application f args -> f :: args
+  | Lambda _ body -> [body]
+  | Branch test yes no -> [test, yes, no]
+  | Match root arms -> root :: List.map (fun arm -> arm.body) arms
+  | Sequence bindings result -> List.append (List.map (fun item -> item.body) bindings) [result]
+  | ListValue ids -> ids
+  | Binary _ a b -> [a, b]
+  | Unary _ arg | WriteLine arg | Alias arg -> [arg]
+  | _ -> []

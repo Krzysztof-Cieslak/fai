@@ -1,0 +1,112 @@
+module PatternScope
+
+type Scope = { bound : Functional.Locals, build : Functional.Builder, shared : Functional.Locals }
+
+let error span code message scope = { scope with
+  build = Functional.issue span code message scope.build
+}
+
+bind : Syntax.Span -> Int -> String -> Scope -> Int * Scope
+let bind span id name scope =
+  if Dict.member name scope.bound then
+    (id, error span "FAI2011" ("duplicate binder `" ++ name ++ "`") scope)
+  else
+    let slot = Dict.getOr id name scope.shared
+    let build = scope.build
+    let next = { build with locals = Dict.insert slot name build.locals }
+    (slot, { scope with bound = Dict.insert name slot scope.bound, build = next })
+
+let constructor ctx name scope =
+  let id = Functional.resolve ctx name
+  (id, { scope with build = Functional.global id scope.build })
+
+let signed raw =
+  if String.take 1 raw = "-" then
+    Option.map (fun n -> 0 - n) (LexNumber.integer (String.drop 1 raw))
+  else
+    LexNumber.integer raw
+
+let cons slot first rest = Functional.Pattern slot (Functional.Case Global.cons [first, rest])
+
+let listPattern slot items =
+  let nil = Functional.Pattern slot (Functional.Case Global.nil [])
+  List.foldr (cons slot) nil items
+
+patterns : Functional.Context -> List Ast.PatId -> List Functional.Pattern -> Scope -> List Functional.Pattern * Scope
+let patterns ctx ids reversed scope =
+  match ids with
+  | [] -> (List.reverse reversed, scope)
+  | id :: rest ->
+    let (item, next) = pattern ctx id scope
+    patterns ctx rest (item :: reversed) next
+
+// All alternatives start with exactly the bindings outside the choice.
+// Reuse the first alternative's slots to give the arm one environment.
+alternatives : Functional.Context -> Syntax.Span -> Functional.Locals -> List Ast.PatId -> List Functional.Pattern -> Scope -> List Functional.Pattern * Scope
+let alternatives ctx span outer ids reversed first =
+  match ids with
+  | [] -> (List.reverse reversed, first)
+  | id :: rest ->
+    let fresh = { first with bound = outer, shared = Dict.union first.bound first.shared }
+    let (item, next) = pattern ctx id fresh
+    let checked =
+      if Dict.toList next.bound = Dict.toList first.bound then
+        next
+      else
+        error span "FAI2025" "pattern alternatives must bind the same names" next
+    alternatives ctx span outer rest (item :: reversed) { first with build = checked.build }
+
+pattern : Functional.Context -> Ast.PatId -> Scope -> Functional.Pattern * Scope
+let pattern ctx pid before =
+  let pat = Ast.pattern ctx.tree pid
+  let span = pat.span
+  let (id, build) = Functional.position span before.build
+  let scope = { before with build = build }
+  let make shape state = (Functional.Pattern id shape, state)
+  match pat.kind with
+  | Ast.Bind name ->
+    let (slot, next) = bind span id name scope
+    make (Functional.Bind slot) next
+  | Ast.Wildcard -> make Functional.Any scope
+  | Ast.PatUnit -> make (Functional.Test Functional.Unit) scope
+  | Ast.PatBool value -> make (Functional.Test (Functional.Boolean value)) scope
+  | Ast.PatInt raw ->
+    match signed raw with
+    | Some n -> make (Functional.Test (Functional.Number n)) scope
+    | None -> make Functional.Any (error span "FAI1005" "invalid integer" scope)
+  | Ast.PatString raw ->
+    match Literal.string raw with
+    | Ok text -> make (Functional.Test (Functional.Text text)) scope
+    | Err why -> make Functional.Any (error span "FAI7001" why scope)
+  | Ast.PatParen inner -> pattern ctx inner scope
+  | Ast.Constructor name fields ->
+    let (target, start) = constructor ctx name scope
+    let (args, result) = patterns ctx fields [] start
+    make (Functional.Case target args) result
+  | Ast.Cons head tail ->
+    let (a, one) = pattern ctx head scope
+    let (b, two) = pattern ctx tail one
+    (cons id a b, { two with build = Functional.global Global.cons two.build })
+  | Ast.PatList elements ->
+    if List.length elements > 256 then
+      make Functional.Any (error span "FAI7001" "list pattern exceeds 256 elements" scope)
+    else
+      let (items, result) = patterns ctx elements [] scope
+      let next = Functional.global Global.nil result.build
+      let done = if List.isEmpty items then next else Functional.global Global.cons next
+      (listPattern id items, { result with build = done })
+  | Ast.As inner name ->
+    let (value, next) = pattern ctx inner scope
+    let (slot, after) = bind span id name next
+    make (Functional.As value slot) after
+  | Ast.Or (first :: rest) ->
+    let (item, initial) = pattern ctx first scope
+    let (options, final) = alternatives ctx span scope.bound rest [item] initial
+    make (Functional.Either options) final
+  | _ -> make Functional.Any (error span "FAI7001" "unsupported pattern" scope)
+
+internal resolve : Functional.Context -> Functional.Locals -> List Ast.PatId -> Functional.Builder -> List Functional.Pattern * Functional.Locals * Functional.Builder
+let resolve ctx outer ids build =
+  let scope = { bound = Dict.empty, build = build, shared = Dict.empty }
+  let (items, final) = patterns ctx ids [] scope
+  (items, Dict.union final.bound outer, final.build)
