@@ -137,6 +137,7 @@ let width repr maximum binding =
     match binding.op with
     | Anf.Make _ args | Anf.Closure _ args | Anf.Apply _ args -> List.length args
     | Anf.Box id -> widthOf (Dict.getOr Anf.Word id repr)
+    | Anf.Native (DataOp.StoreProduct n _) _ -> n
     | _ -> 0
   if n > maximum then n else maximum
 

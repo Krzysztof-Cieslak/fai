@@ -21,6 +21,9 @@ internal type Code =
   | Push Element
   | Reserve
   | Repeat
+  | CheckCapacity
+  | Unique
+  | StoreProduct Int Bounds
   | Bits String
   | ToFloat
   | ToInt
@@ -45,6 +48,7 @@ internal borrowed : Code -> List Bool
 let borrowed op =
   match op with
   | Length -> [true]
+  | StoreProduct width _ -> List.map (fun _ -> false) (List.range 0 (width + 2))
   | ByteAt _ | Get _ _ -> [true, true]
   | Slice -> [false, false, true]
   | SetAt _ _ | Substring -> [false, false, false]

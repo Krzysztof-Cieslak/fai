@@ -1,0 +1,22 @@
+module SharedParticles
+
+type Point = { x : Float, y : Float }
+
+advance : Point -> Point
+let advance p = { p with x = p.x + 1.0 }
+
+total : Array Point -> Float
+let total ps = Array.foldl (fun acc p -> acc + p.x + p.y) 0.0 ps
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let shared = { x = 2.0, y = 3.0 }
+  let original = Array.repeat 10 shared
+  let next = Array.map advance original
+  let _ = rt.console.writeLine (Float.toString (total original))
+  let _ = rt.console.writeLine (Float.toString (total next))
+  let _ = rt.console.writeLine (Float.toString shared.x)
+  let singleton = [| shared |]
+  let another = Array.map (fun p -> { p with x = p.x + (Array.unsafeGet 0 singleton).y }) singleton
+  let _ = rt.console.writeLine (Float.toString (total another))
+  rt.console.writeLine (Float.toString shared.x)

@@ -58,6 +58,7 @@ internal type Function = {
 
 internal type Definition = {
   entry : Function,
+  generated : Dict Global.Name Function,
   id : Global.Name,
   lambdas : Dict Int Function,
   targets : FunctionInfo.Environment
@@ -69,6 +70,7 @@ internal type Builder = {
   closed : List Block,
   current : Label,
   errors : List String,
+  generated : Dict Global.Name Function,
   labels : Int,
   next : Int,
   repr : Dict Int Rep
@@ -162,6 +164,7 @@ let begin args =
     closed = [],
     current = { id = 0, params = params },
     errors = [],
+    generated = Dict.empty,
     labels = 1,
     next = next,
     repr = table
