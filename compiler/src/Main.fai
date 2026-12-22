@@ -1,0 +1,14 @@
+module Main
+
+public type CompilerRuntime = {
+  console : Console,
+  env : Env,
+  fs : FileSystem,
+  process : ProcessHost.Process
+}
+
+let runtime = { console = stdConsole, env = stdEnv, fs = stdFs, process = ProcessHost.native }
+
+public main : CompilerRuntime -> Unit / { Console, Env }
+let main host =
+  host.console.writeLine (CompilerCommand.response (CompilerCommand.parse (host.env.args ())))

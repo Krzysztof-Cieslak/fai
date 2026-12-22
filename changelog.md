@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- Add a private Fai compiler package and a reproducible Rust seed check for
+  self-hosting development.
 - Add `Url.queryValue` for the first decoded value of a case-sensitive query
   key, without building all pairs or copying plain keys.
 - Add read-only diagnostics for fresh-root locality and publication barriers in
