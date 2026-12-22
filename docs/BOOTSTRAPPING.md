@@ -1,0 +1,273 @@
+# Bootstrapping the Fai compiler
+
+**Goal:** a Fai-written incremental, optimizing compiler efficiently and
+reproducibly compiles itself. We also want evidence of what incrementality,
+ownership analysis and optimization contribute when the application is the
+compiler itself.
+
+This is the implementation roadmap following the [feasibility study](SELF_HOSTING.md).
+The study's batch self-build establishes a useful experiment. Qualification here
+also requires warm edits, optimization evidence and bounded space. Keep the Rust
+compiler available as the production tool and an independent reference throughout
+development. The [shipping design](MEMORY.md) applies until a replacement is
+explicitly qualified.
+
+## How to develop the compiler
+
+Limit the **language surface** of early versions. For each supported feature,
+implement its semantics, efficient representation, relevant optimizations and
+invalidation rules together. A cold build evaluates the same queries against an
+empty database. A control that disables an optimization is a test input.
+
+Each numbered section below corresponds to one pull request in a single native
+GitHub stack, in dependency order. Group changes into independently reviewable
+commits within each branch. Document the evidence and remaining limitations as
+the work lands. Keep experimental tools separate from the public `fai` commands,
+published packages and release channel.
+
+### Architecture
+
+- `compiler/` is a private Fai package. Use the standard library initially.
+  Use explicit capabilities for files, environment, console and child processes;
+  `ProcessHost.native` can run a file-based adapter without an extra package.
+  Keep I/O at the edges. Use typed IDs, indexed arenas and explicit worklists for
+  unbounded traversals. Measure copies when threading solver and database state.
+- A long-lived workspace owns source inputs, membership, origins, target,
+  configuration and a revisioned query database. Keep spans available for
+  diagnostics; position-independent item and signature summaries let semantic
+  work survive source movement. Inference runs per definition or recursive
+  group. Stable exported signatures isolate callers from private edits.
+- Fai owns types, typed Core, optimization, ownership, calling conventions,
+  layouts, instruction construction, symbols and reachability. Small summaries
+  for inlining, purity, borrowing, reuse, escape, bounds and ABI let callers
+  depend on exactly the facts they use. Track generated loops, wrappers and
+  specialized entries too. Cache native objects per definition.
+- A private Rust adapter takes versioned batches of **low-level** operations.
+  Include target/settings, signatures, typed blocks and values, stack slots,
+  terminators, imports, data, alignment and relocations. Check references,
+  control flow and signatures, run the Cranelift verifier and return objects
+  or errors indexed by function and operation. Keep the source map in Fai.
+  Validation does not make arbitrary machine programs safe to execute.
+- Keep the existing native runtime and host linker. Start on
+  `x86_64-unknown-linux-gnu`. Account for the runtime archive, its native
+  libraries and ordered flags, ABI, instrumentation and adapter identities.
+  The adapter must work without any Rust compiler phase or query database.
+  Runtime replacement and cross-compilation are independent investigations.
+
+```text
+sources → parse → item summaries → interfaces → resolve → infer group
+        → typed Core → optimized Core → ownership → native IR → object
+                            ↑                ↑          ↑
+                 eligibility and purity     │      representation
+                                   borrow/reuse/escape/bounds
+```
+
+This diagram shows logical dependencies. A request demands the needed results
+from the database. Compilation of independent misses can be batched in parallel;
+collection and linking order must remain deterministic.
+
+## 0. Reference implementation and measurements
+
+1. Pin an exact Rust seed revision, compiler inputs, Rust toolchain, lockfile,
+   target and profile. Rebuild or verify the seed using the existing
+   [bundle tooling](../scripts/compiler.py) and `fai build-info`. Retain
+   checksums, link settings and reproducible invocations.
+2. Establish a private compiler executable, shared source conventions and tests.
+   A failed request must be distinguishable from a successful `Unit`-returning
+   invocation. Check both process termination and structured results.
+3. Create a reference harness and deterministic corpus discovery. Include
+   `std/`, `samples/`, `packages/`, compiler sources and compiler fixtures.
+   Parse individual files; check and execute programs in their real source
+   scopes. Treat negative fixtures as expected diagnostics. Preserve seeds,
+   inputs and useful differences. Add observations for each phase as it lands.
+4. Extract a relocatable SDK with the runtime archive, native dependencies,
+   standard-library **sources** and compatibility metadata. The trusted loader
+   alone grants access to `Prim.*` and raw host declarations. A disk path that
+   looks like `<std>/…` grants no privileges. Reject incompatible kits.
+5. Inventory language features, intrinsics, optimization mechanisms and their
+   tests. Distinguish parsing, typechecking and reachable native requirements.
+   Record reference query work, allocation/space and timing baselines. Keep
+   generated tools, caches and machine-specific reports under `target/bootstrap/`.
+
+**Exit:** reproduce the seed, run the private package, link outside Cargo's
+build directories, replay references and demonstrate that the harness detects
+a deliberate mismatch. Record the inputs and scope of each measurement.
+
+## 1. Three architectural experiments
+
+### Incremental computation in Fai
+
+Build the query engine alongside the first consumers. Use Salsa's observable
+behavior as a reference. Review the replacement against the risks documented in
+[MEMORY.md](MEMORY.md#L629) before relying on it.
+
+1. Stable input, query and revision identities; typed memo tables.
+2. Automatic dependency recording, including removal of obsolete edges on
+   re-evaluation. Separate the last verification revision from the last change
+   to a result. Stop propagation when re-evaluation yields an equivalent result.
+3. Revision-correct diagnostics and event traces. Replay additions, removal,
+   replacement, failing inputs, repairs and reverts against a fresh database.
+4. Recursive query convergence with analysis-specific initial values, monotone
+   updates, finite bounds and conservative recovery. Type inference groups and
+   call-graph cycles differ: borrowing can cross explicit signatures and files.
+5. Bounded eviction, immutable snapshots, concurrent reads, cancellation on
+   edits and retry without publishing a stale revision. Measure dependency
+   visits, table copies, snapshot retention and memory over thousands of edits.
+6. Persistent artifact identity and safe publication. Include emit-ready IR,
+   consumed callee facts, target, compiler/adapter/runtime identities, settings
+   and instrumentation. Test cold-process hits, stale entries and eviction.
+
+### Incremental syntax and formatting
+
+Implement UTF-8 byte sources, half-open spans, scalar columns, symbols, trivia,
+diagnostics and arenas. Follow with lexer, offside layout, Pratt expressions,
+declarations, patterns, type and effect grammar, interfaces, imports, foreign
+declarations and contracts. Preserve literal spellings, integer range checks,
+Unicode escapes, nesting limits and recovery at the next declaration.
+
+Expose parsing and span-free item summaries as queries from their first use.
+Compare tokens, layout, comments, trees and diagnostics across the corpus,
+malformed generated inputs and the compiler's own source. Check exact formatter
+output and idempotence on clean inputs; preserve erroneous text. Verify comment
+edits move diagnostics while unchanged summaries cut off downstream work.
+
+### Optimizing native backend
+
+Implement the instruction protocol, Cranelift adapter and Fai emitter. Start
+with arithmetic, branches, calls, loops and data. Use Rust-produced typed Core
+fixtures to test Fai optimization and ownership. The existing
+[worker format](../crates/fai-core/src/wire.rs) is a useful post-ownership
+emitter input; it erases nominal identities and field labels. Keep both fixture
+paths outside the self-build.
+
+Exercise raw integer register calls, stack-safe recursion, A-normal evaluation
+order, duplication, last-use drops, borrowed captures and projections, per-argument
+primitive ownership, reset/reuse and object caching. Check corresponding Core
+with [the ownership verifier](../crates/fai-rc/src/verify.rs). For the
+[50-element list test](../crates/fai-codegen/src/reuse_tests.rs#L76), require
+1,325 for the unique case and 2,600 for the shared case, with exactly 50 more
+allocations when shared. Disable reuse as a control. Measure encoding, transfer,
+compilation and linking separately.
+
+**Exit:** demonstrate all three experiments. Address excessive copying,
+unbounded stack or retained memory, invalidation errors and costly transport
+before expanding the language. Reassess effort from measurements.
+
+## 2. First end-to-end incremental optimizing compiler
+
+Compile modules, integer and Boolean values, functions, local bindings,
+conditionals and recursion. Implement stable module and definition identities,
+signature pairing, scope/visibility checks, dependency groups, basic inference,
+typed Core, optimization, ownership, native emission, entry validation and
+linking. Reject unsupported inputs with located diagnostics.
+
+**Exit:** direct register calls, raw integer arithmetic, constant-stack tail
+loops and allocation-free scalar loops work from source. Unchanged warm checks
+run no inference. Private edits have workspace-size-independent work. In the
+two-function [borrowing fixture](../crates/fai-tests/tests/perf_guards.rs#L620),
+`x + 1` → `x + 2` recompiles one object; `x + 1` → `0` changes the borrowing
+summary and recompiles two. Verify with five and fifty unrelated modules.
+
+## 3. Functional core and ownership
+
+Add Hindley–Milner polymorphism, recursive groups, higher-order functions,
+closures, partial application, unions, aliases, pattern checking and lists.
+Implement path compression, occurs checking and level-based generalization with
+solver work counters. Compare inferred locals as well as exported schemes;
+canonicalize fresh variables while retaining sharing. Preserve strict initializer
+and argument order, including traps.
+
+Implement direct saturation, bounded helper inlining, escape analysis, static
+and stack closures, constructor elimination, compact data, tail recursion
+modulo constructors, interprocedural borrowing and reuse-token forwarding.
+Verify ownership in Fai and cross-check against Rust during development.
+
+**Exit:** type and diagnostic fixtures agree. Re-run edits that preserve and
+change each summary. Demonstrate list reuse, stack safety, independent ownership
+of shared snapshots, bounded live and backing storage, and full release.
+
+## 4. Efficient data processing
+
+Add tuples, records, arrays, strings, bytes, Floats and collection combinators.
+Develop canonical field layouts, scalar replacement, specialized argument and
+return conventions, unique updates, buffer growth, borrowed reads, array
+representations, bounds proofs, fusion and callback specialization together.
+Keep full-width integers, IEEE bit patterns and generic boundaries correct.
+Prevent transformations from changing effects, traps or termination.
+
+**Exit:** verify generated loops and their dependencies against clean builds.
+Exercise shadow bounds checks, source-identical allocation controls and the
+relevant [algorithm workloads](BENCHMARK.md). Review throughput and memory
+separately.
+
+## 5. Language coverage and compiler services
+
+Complete row polymorphism and offset evidence, effect rows and subsumption,
+capability instances, dictionary elimination, opacity, foreign calls and
+specialized options/results. Keep source opacity separate from physical layout.
+Cover every construct required by the compiler and transitive library sources.
+
+Implement contract checking, generation, shrinking, supervised execution,
+JIT support, parallel compilation and long-lived sessions. Share semantic
+queries across requests. Exercise real edit-to-diagnostic and edit-to-test
+workloads including errors, cancellation and recovery.
+
+**Exit:** the compiler checks its own sources, can emit its complete reachable
+program, passes independent semantic and native tests, and demonstrates the
+required optimization and incremental behavior for each supported construct.
+
+## 6. Self-build and architectural qualification
+
+| Generation | Producer | Inputs |
+|---|---|---|
+| 0 | Pinned Rust toolchain | Rust seed sources and locked dependencies |
+| 1 | Rust seed | Fai compiler and its standard-library sources |
+| 2 | Generation 1 | Same Fai sources, SDK and build settings |
+| 3 | Generation 2 | Same Fai sources, SDK and build settings |
+
+Use fresh directories and isolated caches for the two rebuilds. Record every
+executed tool and linked input. Exclude the seed, Cargo outputs, Rust reference
+tools and precompiled Fai modules. Reject missing inputs. Change a diagnostic
+and a reachable helper in controls, then verify the expected changed behavior.
+An intentional type error must stop the build.
+
+Compare generations **2 and 3**: inputs, reachable definitions, canonical typed
+and ownership IR, layouts, ABI, low-level instructions, object bytes and linked
+executables. Preserve raw artifacts and document any normalization of paths,
+timestamps or linker identifiers. Unexplained differences block qualification.
+Run independent tests against the seed and each candidate.
+
+Separately replay warm edits to the compiler itself. Measure generation 2:
+generation 1's executable was optimized by Rust. Rebuild the same compiler
+sources with one mechanism disabled at a time (reuse, borrowing, fusion,
+scalar replacement, inlining), then run the same workload and compare with
+the enabled build. Compare incremental work against fresh evaluation. Require
+equal answers and record costs as well as savings, including the cost of the
+analyses. Retain the seed and source history for recovery. Once a release can
+serve as seed, keep the compiler buildable with a pinned previous release.
+
+## 7. Production migration
+
+Qualify package graphs, locks, native inputs, CLI and JSON compatibility,
+daemon transport, editor overlays, LSP, test reporting, distribution and
+recovery. Run native qualification on [all six targets](../scripts/release-targets.json).
+Keep a single semantic implementation across clients. Switch the production
+channel only after compatibility, performance and reproducibility review.
+
+## Evidence required throughout
+
+| Property | Evidence |
+|---|---|
+| Semantics | Independent answers, reference comparisons, malformed-input recovery and precise byte spans |
+| Incremental correctness | Every revision agrees with a clean evaluation, including errors and native artifacts |
+| Invalidation precision | [Execution counts](../crates/fai-tests/tests/perf_guards.rs), positive invalidations and unchanged dependents |
+| Optimization | Expected IR or code shape, semantic barriers and [single-control comparisons](../crates/fai-tests/tests/allocation_controls.rs) |
+| Ownership | Path verification, leak checks, unique/shared controls and resource lifetimes |
+| Space | [Live objects](../crates/fai-tests/tests/perceus_space.rs), [retained storage](../crates/fai-tests/tests/perceus_storage.rs), copies and process RSS reported separately |
+| Complexity | Deterministic work counts as input and unrelated workspace size grow |
+| Reproducibility | Stable outputs, recorded source/build identity, settings and replayable invocations |
+| Performance | Cold compilation, warm diagnostics, edit-to-test, native execution and memory measured separately |
+
+Use deterministic guards in CI. Collect wall-clock measurements on identified
+machines with uninstrumented builds, following [BENCHMARK.md](BENCHMARK.md).
+The feasibility study's batch estimates do not cover all these requirements.

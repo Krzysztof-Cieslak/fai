@@ -281,6 +281,8 @@ This document is the orientation guide for anyone — human or AI agent — work
 on the Fai compiler. Read it first. For the design rationale (locked decisions
 and standing risks) see `docs/MEMORY.md`; remaining and proposed work lives in
 the issue tracker; for the language by example see the `samples/` directory.
+For work on the Fai-written compiler, read `docs/BOOTSTRAPPING.md`. Each
+supported feature includes its incremental behavior, optimization and evidence.
 
 ---
 
