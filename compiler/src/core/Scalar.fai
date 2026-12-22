@@ -1,13 +1,13 @@
 module Scalar
 
 // A qualified name is unambiguous in a fixed graph of workspace modules.
-internal type Name = { binding : String, scope : String }
+internal type Name = Global.Name
 
 internal name : String -> String -> Name
-let name scope binding = { binding = binding, scope = scope }
+let name scope binding = Global.name scope binding
 
 internal text : Name -> String
-let text id = id.scope ++ "." ++ id.binding
+let text id = Global.text id
 
 internal type Ty =
   | Integer

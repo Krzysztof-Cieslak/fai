@@ -1,0 +1,79 @@
+module AlgebraTests
+
+let option = Global.name "M" "Choice"
+
+let parsed text =
+  let bytes = Bytes.fromString ("module M\n" ++ text)
+  let raw = Lex.scan bytes
+  (Parser.parse bytes raw (Layout.apply bytes raw)).tree
+
+let read ctx definitions id =
+  match Algebra.read ctx id with
+  | Ok declaration -> Dict.insert (Global.text declaration.id) declaration definitions
+  | Err _ -> definitions
+
+let make source =
+  let tree = parsed source
+  let ctx = { local = Set.fromList ["Choice", "Option", "Id"], scope = "M", tree = tree }
+  List.foldl (read ctx) Algebra.defaults tree.roots
+
+let choice _ =
+  let source = "public type Choice 'a 'b = | Empty | Left 'a | Right 'b | Both 'b 'a"
+  match Algebra.build (make source) with
+  | Err (_, problem) -> Expect.fail problem.message
+  | Ok catalog ->
+    match Dict.get (Global.name "M" "Both") catalog.constructors with
+    | None -> Expect.fail "missing constructor"
+    | Some both ->
+      Expect.isTrue "field order and parameter sharing" (both.head.tag = 3 && both.head.count = 2 && List.length both.family = 4 && Poly.show both.scheme = "'b -> 'a -> M.Choice 'a 'b")
+
+let failure text code =
+  match Algebra.build (make text) with
+  | Err (_, problem) -> Expect.isTrue problem.message (problem.code = code)
+  | Ok _ -> Expect.fail ("expected " ++ code)
+
+let nested _ =
+  let defs = make "public type Id 'a = 'a"
+  let wrapped ty = Poly.Apply "M.Id" [ty]
+  let result = Algebra.normalize defs "M" Ast.Public (wrapped (wrapped Poly.int))
+  Expect.isTrue "nested alias expansion" (result = Ok Poly.int)
+
+let recursive _ =
+  let source = "public type Tree 'a = Leaf 'a | Fork (Tree 'a) (Tree 'a)"
+  match Algebra.build (make source) with
+  | Err (_, problem) -> Expect.fail problem.message
+  | Ok catalog ->
+    match Dict.get (Global.name "M" "Fork") catalog.constructors with
+    | Some fork ->
+      Expect.isTrue "finite nominal fields" (Poly.show fork.scheme = "M.Tree 'a -> M.Tree 'a -> M.Tree 'a")
+    | _ -> Expect.fail "missing fork"
+
+let visibility _ =
+  let defs = make "type Choice = | Private"
+  let ty = Poly.atom (Global.text option)
+  match Algebra.normalize defs "Other" Ast.Private ty with
+  | Err problem -> Expect.isTrue "foreign scope" (problem.code = "FAI2015")
+  | _ -> Expect.fail "private type escaped"
+
+let sameSpelling _ =
+  let defs = make "public type Option 'a = | Present 'a | Absent"
+  let local = Poly.Apply "M.Option" [Poly.int]
+  let std = Poly.Apply "Prelude.Option" [Poly.int]
+  Expect.isTrue "nominal identities survive qualification" (Algebra.normalize defs "M" Ast.Public local = Ok local && Algebra.normalize defs "M" Ast.Public std = Ok std && local <> std)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "algebraic declarations" [
+  Test.test "constructor schemes and family order" choice,
+  Test.test "substitute nested applications" nested,
+  Test.test "recursive union fields" recursive,
+  Test.test "cross-module private alias" visibility,
+  Test.test "distinct user and standard types" sameSpelling,
+  Test.test "reject recursive aliases" (fun _ -> failure "type A = B\ntype B = A" "FAI3013"),
+  Test.test "reject a recursive type in an alias argument" (fun _ ->
+    failure "type A = List A" "FAI3013"),
+  Test.test "reject unknown type" (fun _ -> failure "type A = NoSuchType" "FAI3008"),
+  Test.test "reject a partial type constructor" (fun _ -> failure "type A = List" "FAI3012"),
+  Test.test "reject a duplicate constructor" (fun _ -> failure "type A = | A | A" "FAI2004"),
+  Test.test "reject hidden public field types" (fun _ ->
+    failure "type A = | A\npublic type B = | B A" "FAI2015")
+]

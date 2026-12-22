@@ -1,0 +1,238 @@
+module Algebra
+
+internal type Variant = { fields : List Poly.Ty, name : Global.Name }
+
+internal type Form =
+  | Alias Poly.Ty
+  | Union (List Variant)
+
+internal type Definition = {
+  arity : Int,
+  form : Form,
+  id : Global.Name,
+  visibility : Ast.Visibility
+}
+
+internal type Alternative = { count : Int, name : Global.Name, tag : Int }
+
+internal type Constructor = {
+  family : List Alternative,
+  head : Alternative,
+  scheme : Poly.Ty,
+  visibility : Ast.Visibility
+}
+
+internal type Definitions = Dict String Definition
+
+internal type Catalog = { constructors : Dict Global.Name Constructor, definitions : Definitions }
+
+let a = Poly.Parameter 0
+
+let b = Poly.Parameter 1
+
+let variant name fields = { fields = fields, name = name }
+
+let prelude name arity cases = {
+  arity = arity,
+  form = Union cases,
+  id = Global.name "Prelude" name,
+  visibility = Ast.Public
+}
+
+internal defaults : Definitions
+let defaults =
+  let option = prelude "Option" 1 [
+    variant (Global.name "Prelude" "None") [],
+    variant (Global.name "Prelude" "Some") [a]
+  ]
+  let result = prelude "Result" 2 [
+    variant (Global.name "Prelude" "Ok") [a],
+    variant (Global.name "Prelude" "Err") [b]
+  ]
+  let list = {
+    arity = 1,
+    form = Union [variant Global.nil [], variant Global.cons [a, Poly.list a]],
+    id = Global.name "$List" "List",
+    visibility = Ast.Public
+  }
+  Dict.fromList [("List", list), ("Prelude.Option", option), ("Prelude.Result", result)]
+
+let issue code span message = Syntax.issue code span.start span.finish message
+
+let fields ctx params ids reversed =
+  match ids with
+  | [] -> Ok (List.reverse reversed)
+  | first :: rest ->
+    match TypeSyntax.field ctx params first with
+    | Err problem -> Err problem
+    | Ok ty -> fields ctx params rest (ty :: reversed)
+
+variants : TypeSyntax.Context -> List String -> List Ast.Variant -> List Variant -> Result Form Syntax.Issue
+let variants ctx params ids reversed =
+  match ids with
+  | [] -> Ok (Union (List.reverse reversed))
+  | first :: rest ->
+    if List.length first.fields > 256 then
+      Err (Scalar.unsupported first.span "more than 256 constructor fields")
+    else
+      match fields ctx params first.fields [] with
+      | Err error -> Err error
+      | Ok types ->
+        let entry = variant (Global.name ctx.scope first.name) types
+        variants ctx params rest (entry :: reversed)
+
+internal read : TypeSyntax.Context -> Ast.ItemId -> Result Definition Syntax.Issue
+let read ctx id =
+  let node = Ast.item ctx.tree id
+  match node.kind with
+  | Ast.TypeDecl visibility false name parameters shape ->
+    let arity = List.length parameters
+    let parsed =
+      match shape with
+      | Ast.Alias ty -> Result.map Alias (TypeSyntax.field ctx parameters ty)
+      | Ast.Union cases -> variants ctx parameters cases []
+    if Set.size (Set.fromList parameters) <> arity then
+      Err (issue "FAI2011" node.span "duplicate type parameter")
+    else if Option.isSome (TypeSyntax.builtin name) then
+      Err (issue "FAI2004" node.span ("cannot redefine `" ++ name ++ "`"))
+    else
+      match parsed with
+      | Err e -> Err e
+      | Ok form -> Ok {
+        arity = arity,
+        form = form,
+        id = Global.name ctx.scope name,
+        visibility = visibility
+      }
+  | _ -> Err (Scalar.unsupported node.span "expected a transparent algebraic declaration")
+
+let accessible scope visibility definition =
+  (scope = definition.id.scope || definition.visibility <> Ast.Private) && (visibility = Ast.Private || definition.visibility = Ast.Public || (visibility = Ast.Internal && definition.visibility = Ast.Internal))
+
+type Context = {
+  active : Set String,
+  definitions : Definitions,
+  scope : String,
+  visibility : Ast.Visibility
+}
+
+let failure code message = Err (Global.problem code message)
+
+// Expand an alias in its own lexical scope. Normalize actual arguments
+// first, so Id (Id Int) is a finite use of Id, not a recursive definition.
+expand : Context -> Int -> Poly.Ty -> Result (Poly.Ty * Int) Global.Problem
+let expand ctx budget ty =
+  if budget <= 0 || Set.size ctx.active > 128 then
+    failure "FAI7001" "type expansion limit exceeded"
+  else
+    match ty with
+    | Poly.Parameter _ -> Ok (ty, budget - 1)
+    | Poly.Shared _ -> failure "FAI3008" "unexpected solver variable in a declaration"
+    | Poly.Apply name args ->
+      match arguments ctx (budget - 1) args [] with
+      | Err problem -> Err problem
+      | Ok (values, left) -> apply ctx name values left
+
+arguments : Context -> Int -> List Poly.Ty -> List Poly.Ty -> Result (List Poly.Ty * Int) Global.Problem
+let arguments ctx budget args reversed =
+  match args with
+  | [] -> Ok (List.reverse reversed, budget)
+  | arg :: rest ->
+    match expand ctx budget arg with
+    | Err problem -> Err problem
+    | Ok (ty, next) -> arguments ctx next rest (ty :: reversed)
+
+apply : Context -> String -> List Poly.Ty -> Int -> Result (Poly.Ty * Int) Global.Problem
+let apply ctx name values left =
+  let count = List.length values
+  match Dict.get name ctx.definitions with
+  | None ->
+    match TypeSyntax.builtin name with
+    | Some n ->
+      if count = n then
+        Ok (Poly.Apply name values, left)
+      else
+        failure "FAI3012" ("wrong type arity for `" ++ name ++ "`")
+    | None -> failure "FAI3008" ("unknown type `" ++ name ++ "`")
+  | Some declaration ->
+    if not (accessible ctx.scope ctx.visibility declaration) then
+      failure "FAI2015" ("inaccessible type `" ++ name ++ "`")
+    else if count <> declaration.arity then
+      failure "FAI3012" ("wrong type arity for `" ++ name ++ "`")
+    else
+      match declaration.form with
+      | Union _ -> Ok (Poly.Apply name values, left)
+      | Alias body ->
+        if Set.member name ctx.active then
+          failure "FAI3013" ("recursive type alias `" ++ name ++ "`")
+        else
+          let next = { ctx with active = Set.insert name ctx.active, scope = declaration.id.scope }
+          match expand next left body with
+          | Err e -> Err e
+          | Ok (expanded, remaining) ->
+            let result = Poly.substitute values expanded
+            if Poly.fits result then
+              Ok (result, remaining)
+            else
+              failure "FAI7001" "type expansion limit exceeded"
+
+internal normalize : Definitions -> String -> Ast.Visibility -> Poly.Ty -> Result Poly.Ty Global.Problem
+let normalize definitions scope visibility ty =
+  let ctx = {
+    active = Set.empty,
+    definitions = definitions,
+    scope = scope,
+    visibility = visibility
+  }
+  match expand ctx 65536 ty with
+  | Ok (result, _) ->
+    if Poly.fits result then Ok result else failure "FAI7001" "type expansion limit exceeded"
+  | Err problem -> Err problem
+
+let head pair =
+  match pair with
+  | (tag, entry) -> { count = List.length entry.fields, name = entry.name, tag = tag }
+
+type Constructors = Dict Global.Name Constructor
+
+constructors : Definitions -> Definition -> Poly.Ty -> List Alternative -> List (Alternative * Variant) -> Constructors -> Result Constructors Global.Problem
+let constructors definitions declaration target family cases acc =
+  match cases with
+  | [] -> Ok acc
+  | (alternative, v) :: rest ->
+    if Dict.member v.name acc then
+      failure "FAI2004" ("duplicate constructor `" ++ Global.text v.name ++ "`")
+    else
+      let scheme = Poly.function v.fields Poly.pure target
+      match normalize definitions declaration.id.scope declaration.visibility scheme with
+      | Err problem -> Err problem
+      | Ok ty ->
+        let ctor = {
+          family = family,
+          head = alternative,
+          scheme = ty,
+          visibility = declaration.visibility
+        }
+        constructors definitions declaration target family rest (Dict.insert v.name ctor acc)
+
+construct : Definitions -> String -> Definition -> Result Constructors (Global.Name * Global.Problem) -> Result Constructors (Global.Name * Global.Problem)
+let construct definitions name declaration result =
+  match result with
+  | Err problem -> Err problem
+  | Ok acc ->
+    let target = Poly.Apply name (List.map Poly.Parameter (List.range 0 declaration.arity))
+    let checked =
+      match declaration.form with
+      | Alias _ ->
+        Result.map (fun _ ->
+          acc) (normalize definitions declaration.id.scope declaration.visibility target)
+      | Union cases ->
+        let family = List.map head (List.zip (List.range 0 (List.length cases)) cases)
+        constructors definitions declaration target family (List.zip family cases) acc
+    Result.mapError (fun problem -> (declaration.id, problem)) checked
+
+internal build : Definitions -> Result Catalog (Global.Name * Global.Problem)
+let build definitions =
+  match Dict.foldl (construct definitions) (Ok Dict.empty) definitions with
+  | Err e -> Err e
+  | Ok constructors -> Ok { constructors = constructors, definitions = definitions }
