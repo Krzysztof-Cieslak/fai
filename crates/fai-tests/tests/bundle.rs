@@ -594,6 +594,29 @@ fn integer_state_returns_survive_worker_transport() {
 }
 
 #[test]
+fn forwarded_multi_results_survive_worker_transport() {
+    let dir = workspace(&[
+        ("Producer.fai", include_str!("fixtures/reuse_returns/Producer.fai")),
+        ("Main.fai", include_str!("fixtures/reuse_returns/Main.fai")),
+    ]);
+    let session = Session::open(dir).unwrap();
+    let main = entry(&session, "Main.fai");
+    let producer = entry(&session, "Producer.fai");
+    let db = session.db();
+    let make = fai_syntax::Symbol::intern("make");
+    if fai_core::abi::abi(db, producer, make).spread_return().is_some() {
+        let pass = fai_rc::rc_emit(db, main, fai_syntax::Symbol::intern("pass"));
+        assert!(fai_rc::forwards_to(&pass).iter().any(|callee| callee.name == make));
+    }
+    let bundle = build_run_bundle(db, main).bundle.unwrap();
+    let decoded = fai_driver::bundle_from_slice(&serde_json::to_vec(&bundle).unwrap()).unwrap();
+    let _guard = RUN_LOCK.lock().unwrap();
+    fai_runtime::capture_start();
+    assert_eq!(jit_run_bundle(&decoded), 0);
+    assert_eq!(fai_runtime::capture_take(), "integer\nowners\nresult\n");
+}
+
+#[test]
 fn reuse_entry_option_results_survive_worker_transport() {
     let dir = workspace(&[("Main.fai", include_str!("fixtures/ReuseOptionReturn.fai"))]);
     let session = Session::open(dir).unwrap();

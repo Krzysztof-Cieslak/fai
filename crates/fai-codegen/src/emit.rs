@@ -7123,21 +7123,26 @@ impl<M: Module> Translator<'_, M> {
         if let ExprKind::Global(def) = func.kind {
             let arity = (self.arity_of)(def);
             if arity > 0 && args.len() >= arity {
-                // A forwarded saturated call targets the callee's token-taking
-                // `{base}__reuse` entry, passing the reuse tokens in leading
-                // registers. Reuse is set only at exactly-saturated direct calls.
-                if !reuse.is_empty() && args.len() == arity {
-                    return self.direct_reuse_application(def, args, reuse, result_ty);
-                }
-                // A spread-returning callee reached as a value (rather than bound by
-                // a `LetMany`): the result aggregate crosses into a uniform position,
-                // so reassemble its components into a boxed cell.
-                if args.len() == arity && (self.signature_of)(def).spread_return().is_some() {
-                    let comps = self.spread_call_parts(def, args);
-                    if let Some(widths) = (self.signature_of)(def).tagged_result() {
+                // A forwarding call changes the argument prefix only. At a
+                // uniform result boundary both entries must reassemble every
+                // component, including the tag of a split Result.
+                let abi = (self.signature_of)(def);
+                if args.len() == arity && abi.spread_return().is_some() {
+                    let comps = self.register_call_parts(def, args, reuse);
+                    if let Some(widths) = abi.tagged_result() {
                         return box_tagged_result(self.module, &mut self.builder, widths, &comps);
                     }
                     return self.box_components(&comps);
+                }
+                if !reuse.is_empty() && args.len() == arity {
+                    let result = self.register_call_parts(def, args, reuse)[0];
+                    if abi.int_return() {
+                        self.mark_raw(result);
+                    }
+                    if let Some(niche) = abi.niche_return() {
+                        self.mark_niche(result, niche);
+                    }
+                    return self.as_repr_of(result, result_ty);
                 }
                 return if args.len() == arity {
                     self.direct_application(def, args, result_ty)
@@ -7636,19 +7641,14 @@ impl<M: Module> Translator<'_, M> {
         self.builder.inst_results(call)[0]
     }
 
-    /// A saturated direct call forwarding reuse tokens to the callee's token-taking
-    /// `{base}__reuse` entry: the leading null environment, then one register per
-    /// token slot (a forwarded token value, or the null token `0` for a padded
-    /// slot), then the value arguments in registers per the callee's ABI. The
-    /// result is coerced to `result_ty`'s representation, as for a plain direct
-    /// call.
-    fn direct_reuse_application(
+    /// Marshal an optional reuse-token prefix and the ordinary typed arguments.
+    /// Keep temporary loans live across the call and retain all result lanes.
+    fn register_call_parts(
         &mut self,
         def: DefId,
         args: &[CExpr],
         reuse: &[Option<LocalId>],
-        result_ty: &Ty,
-    ) -> Value {
+    ) -> Vec<Value> {
         let abi = (self.signature_of)(def);
         let borrowed = (self.borrows_of)(def);
         let null_env = self.builder.ins().iconst(types::I64, 0);
@@ -7668,25 +7668,11 @@ impl<M: Module> Translator<'_, M> {
         // The value arguments follow, marshalled exactly as a plain direct call.
         let mut lent_boxes = Vec::new();
         self.marshal_args(&abi, &borrowed, args, &mut call_args, &mut lent_boxes);
-        let name = reuse_symbol(self.namer, def);
-        let sig = reuse_entry_signature(self.module, reuse.len(), args.len(), &abi);
-        let id = self
-            .module
-            .declare_function(&name, Linkage::Import, &sig)
-            .expect("declare reuse entry");
-        let fref = self.module.declare_func_in_func(id, self.builder.func);
-        let call = self.builder.ins().call(fref, &call_args);
-        let result = self.builder.inst_results(call)[0];
+        let results = self.direct_call_n(def, args.len(), &abi, &call_args, reuse.len());
         for b in lent_boxes {
             self.call_drop(b);
         }
-        if abi.int_return() {
-            self.mark_raw(result);
-        }
-        if let Some(niche) = abi.niche_return() {
-            self.mark_niche(result, niche);
-        }
-        self.as_repr_of(result, result_ty)
+        results
     }
 
     // -----------------------------------------------------------------------
@@ -7846,7 +7832,7 @@ impl<M: Module> Translator<'_, M> {
         // function cannot keep this particular call from looping. Borrowed
         // conversions created here still require a release after the call.
         if !lent.is_empty() {
-            let result = self.direct_call_n(self.lowered.def, args.len(), &abi, &values, n);
+            let result = self.direct_call_n(self.lowered.def, args.len(), &abi, &values, 0);
             for value in lent {
                 self.call_drop(value);
             }
@@ -8012,13 +7998,13 @@ impl<M: Module> Translator<'_, M> {
         if let ExprKind::Prim { op, args } = &call.kind {
             return self.native_result_call(*op, args);
         }
-        let ExprKind::App { func, args, .. } = &call.kind else {
+        let ExprKind::App { func, args, reuse, .. } = &call.kind else {
             unreachable!("spread_call on a non-App")
         };
         let ExprKind::Global(def) = func.kind else {
             unreachable!("spread_call on an indirect call")
         };
-        self.spread_call_parts(def, args)
+        self.register_call_parts(def, args, reuse)
     }
 
     /// The native ABI uses an explicit payload pointer so it is independent of
@@ -8042,23 +8028,6 @@ impl<M: Module> Translator<'_, M> {
         self.mark_raw(tag);
         let payload = self.builder.ins().stack_load(types::I64, slot, 0);
         vec![tag, payload]
-    }
-
-    /// Marshals `args` and direct-calls spread-returning `def`, yielding its N `f64`
-    /// result components.
-    fn spread_call_parts(&mut self, def: DefId, args: &[CExpr]) -> Vec<Value> {
-        let abi = (self.signature_of)(def);
-        let borrowed = (self.borrows_of)(def);
-        let null_env = self.builder.ins().iconst(types::I64, 0);
-        let mut call_args = vec![null_env];
-        let mut lent_boxes = Vec::new();
-        self.marshal_args(&abi, &borrowed, args, &mut call_args, &mut lent_boxes);
-        let n = abi.spread_return().map_or(1, <[_]>::len);
-        let results = self.direct_call_n(def, args.len(), &abi, &call_args, n);
-        for b in lent_boxes {
-            self.call_drop(b);
-        }
-        results
     }
 
     /// Reassembles typed spread components into a correctly tagged data cell,
@@ -8156,23 +8125,25 @@ impl<M: Module> Translator<'_, M> {
         }
     }
 
-    /// Direct-calls `def` returning its `n` `f64` result components (the multi-result
-    /// register convention).
+    /// Select the matching register entry and preserve its typed results.
     fn direct_call_n(
         &mut self,
         def: DefId,
         arity: usize,
         abi: &FnAbi,
         call_args: &[Value],
-        n: usize,
+        tokens: usize,
     ) -> Vec<Value> {
         self.unique_float_cells.clear();
-        let name = code_symbol(self.namer, def);
-        let sig = entry_signature(self.module, arity, abi);
+        let (name, sig) = if tokens == 0 {
+            (code_symbol(self.namer, def), entry_signature(self.module, arity, abi))
+        } else {
+            (reuse_symbol(self.namer, def), reuse_entry_signature(self.module, tokens, arity, abi))
+        };
         let id = self.module.declare_function(&name, Linkage::Import, &sig).expect("declare code");
         let fref = self.module.declare_func_in_func(id, self.builder.func);
         let call = self.builder.ins().call(fref, call_args);
-        let mut values = self.builder.inst_results(call)[..n].to_vec();
+        let mut values = self.builder.inst_results(call).to_vec();
         for (value, repr) in values.iter_mut().zip(abi.spread_return().into_iter().flatten()) {
             if matches!(repr, Repr::ScalarInt) {
                 *value = self.mark_raw(*value);

@@ -1,0 +1,10 @@
+module Producer
+
+public make : Int -> String -> (Int * List String)
+let make n s = (n, [s])
+
+public owners : String -> (String * List String)
+let owners s = (s, [s])
+
+public checked : Int -> String -> Result (Int * List String) (List String)
+let checked n s = if n < 0 then Err [s] else Ok (n, [s])
