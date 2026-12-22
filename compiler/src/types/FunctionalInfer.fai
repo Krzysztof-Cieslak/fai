@@ -69,7 +69,12 @@ let check surface targets group acc member =
     let initial = Constraints.start acc.solver
     let bound = PatternTypes.parameters ctx body.parameters entry.inputs initial
     let (ty, inferred) = ExpressionTypes.infer ctx body.root bound
-    let state = Constraints.same ctx body.root ty entry.result inferred
+    let unified = Constraints.same ctx body.root ty entry.result inferred
+    let state =
+      if Global.contract body.id then
+        Constraints.expect ctx body.root "Bool" ty unified
+      else
+        unified
     let draft = {
       binders = state.binders,
       comparisons = state.comparisons,
@@ -112,7 +117,9 @@ let annotation state draft =
   let (_, effect, solver) = Unify.resolve entry.effect state.solver
   let used = effect <> Unify.Node "!" []
   let checked =
-    if draft.header.arity = 0 && draft.header.visibility <> Ast.Private && used then
+    if Global.contract ctx.body.id && used then
+      Constraints.error ctx (-1) "FAI6004" "a contract must have an empty execution effect" state
+    else if draft.header.arity = 0 && draft.header.visibility <> Ast.Private && used then
       Constraints.error ctx (-1) "FAI5001" "exported initializers must be pure" state
     else
       { state with solver = solver }

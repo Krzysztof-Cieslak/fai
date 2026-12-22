@@ -1,0 +1,163 @@
+module ContractHarness
+
+// Test workers use the same launcher as a user program. The manifest is
+// evaluated without invoking a case, and each selected case has a fresh
+// process. Generation and shrinking are calls to the authenticated library.
+let text = ContractTerm.text
+
+let invoke = ContractTerm.invoke
+
+let field = ContractTerm.field
+
+let join = ContractTerm.join
+
+let at = ContractTerm.at
+
+let call = ContractTerm.call
+
+let cases = ContractTerm.cases
+
+let variable = ContractTerm.Variable
+
+let arm scope name count =
+  ContractTerm.Constructor (Global.name scope name) (ContractTerm.variables count)
+
+let pass = text "pass"
+
+let fail why = join [text "fail:", why]
+
+let render value = invoke "Int" "toString" [value]
+
+let length value = render (invoke "String" "length" [value])
+
+// The final length covers only the result, so a test may also write to
+// stdout. A killed worker cannot produce a passing result by omission.
+let publish result =
+  let writer = field (ContractTerm.reference (Global.name "Prelude" "stdConsole")) "write"
+  ContractTerm.once result (fun message -> call writer [
+    join [message, text "\nFAI-TEST:", length message]
+  ])
+
+let number argument = invoke "Option" "withDefault" [
+  ContractTerm.number 0,
+  invoke "Int" "fromString" [argument]
+]
+
+let argumentList count =
+  if count = 0 then
+    ContractTerm.Constructor Global.nil []
+  else
+    ContractTerm.Constructor Global.cons [variable, argumentList (count - 1)]
+
+let arguments body =
+  let reader = field (ContractTerm.reference (Global.name "Prelude" "stdEnv")) "args"
+  cases (call reader [
+    ContractTerm.unit
+  ]) [(argumentList 5, body), (ContractTerm.Ignore, fun _ -> text "invalid worker arguments")]
+
+let report result = cases result [
+  (arm "Test" "Passed" 0, fun _ -> pass),
+  (arm "Test" "Failed" 1, fun values -> fail (at 0 values))
+]
+
+let exampleBody subject _ = publish (report (invoke "Test" "checkExample" [subject]))
+
+let propertyBody subject count generator _ =
+  let predicate =
+    if count = 1 then
+      subject
+    else
+      ContractTerm.lambda [ContractTerm.Product (ContractTerm.variables count)] (call subject)
+  let run args =
+    let options = List.map number (List.take 3 args)
+    report (invoke "Test" "checkForall" (List.append options [generator, predicate]))
+  publish (arguments run)
+
+let flag condition = ContractTerm.branch condition (text "1") (text "0")
+
+let sized value = join [length value, text ":", value]
+
+let metadata args =
+  let entry = at 0 args
+  let record = join [
+    flag (field entry "focused"),
+    flag (field entry "skipped"),
+    sized (field entry "id"),
+    sized (field entry "name"),
+    sized (field entry "reason")
+  ]
+  ContractTerm.branch (ContractTerm.binary "=" (field entry "kind") (text "case")) record (text "")
+
+let mapped transform values = invoke "List" "map" [ContractTerm.lambda [variable] transform, values]
+
+let discover suite _ =
+  let entries = mapped metadata (invoke "Test" "manifest" [suite])
+  publish (join [text "cases:", invoke "String" "join" [text "", entries]])
+
+let describe args =
+  let issue = at 0 args
+  join [
+    field issue "kind",
+    text ": ",
+    field issue "message",
+    text "\nexpected: ",
+    field issue "expected",
+    text "\nactual: ",
+    field issue "actual",
+    text "\n",
+    invoke "String" "join" [text "\n", field issue "context"]
+  ]
+
+let detail result =
+  let issues = invoke "Test" "issues" [result]
+  let message = invoke "String" "join" [text "\n", mapped describe issues]
+  ContractTerm.branch (invoke "Test" "successful" [result]) pass (fail message)
+
+let execute suite runtime =
+  let run args =
+    let id = at 3 args
+    let result = invoke "Test" "execute" [
+      suite,
+      id,
+      id,
+      runtime,
+      number (at 0 args),
+      number (at 1 args),
+      number (at 2 args),
+      at 4 args
+    ]
+    ContractTerm.once result detail
+  publish (arguments run)
+
+internal create : Algebra.Catalog -> Global.Name -> FunctionInfo.Typed -> Result Functional.Module Global.Problem
+let create catalog id typed =
+  let sig = typed.signature
+  let subject = ContractTerm.reference typed.body.id
+  let file = ContractTerm.empty id.scope
+  let entry body = Ok (ContractTerm.define id None body file)
+  match Global.subject id with
+  | Some (Global.Contract, _) ->
+    match Poly.split sig.arity sig.scheme with
+    | Some ([], _, _) -> entry (exampleBody subject)
+    | Some (types, _, _) ->
+      let ty =
+        match types with
+        | [single] -> single
+        | _ -> Poly.Apply "*" types
+      match ContractArbitrary.generate catalog id ty file with
+      | Ok (generator, helpers) ->
+        Ok (ContractTerm.define id None (propertyBody subject sig.arity generator) helpers)
+      | Err reason -> Err reason
+    | _ -> Err (Global.problem "FAI6002" "invalid property type")
+  | Some (kind, _) ->
+    match sig.scheme with
+    | Poly.Apply "Test.Suite" [context, Poly.Apply effect []] ->
+      let expected =
+        Algebra.normalize catalog.definitions id.scope Ast.Private (Poly.atom "Test.Context")
+      if sig.arity <> 0 || sig.forcing <> Poly.pure || sig.visibility <> Ast.Private then
+        Err (Global.problem "FAI6007" "tests must be a private, pure suite value")
+      else if expected <> Ok context || not (EffectRow.isRow effect) then
+        Err (Global.problem "FAI6007" "tests must take Test.Context with a closed effect row")
+      else if kind = Global.Discover then entry (discover subject) else entry (execute subject)
+    | _ -> Err (Global.problem "FAI6007" "expected a Test.Suite Test.Context value")
+  | None -> Err (Global.problem "FAI6002" "unknown test entry")

@@ -1,0 +1,134 @@
+module ContractProtocol
+
+internal type Options = {
+  denyFocused : Bool,
+  examples : Bool,
+  filter : String,
+  list : Bool,
+  seed : Int,
+  size : Int,
+  timeout : Int,
+  trials : Int
+}
+
+internal defaults : Options
+let defaults = {
+  denyFocused = false,
+  examples = false,
+  filter = "",
+  list = false,
+  seed = 1,
+  size = 100,
+  timeout = 30000,
+  trials = 100
+}
+
+let integer raw =
+  match Int.fromString raw with
+  | Some n -> if Int.toString n = raw then Some n else None
+  | None -> None
+
+let parseOption key value options =
+  match (key, integer value) with
+  | ("--seed", Some n) -> Some { options with seed = n }
+  | ("--trials", Some n) -> if n > 0 && n <= 1000000 then Some { options with trials = n } else None
+  | ("--size", Some n) -> if n >= 0 && n <= 1000000 then Some { options with size = n } else None
+  | ("--timeout-ms", Some n) ->
+    if n > 0 && n <= 2147483647 then Some { options with timeout = n } else None
+  | _ -> None
+
+internal parse : Options -> List String -> Result (Options * List String) String
+let parse options args =
+  match args with
+  | [] | ["--"] -> Err "test requires source paths"
+  | "--" :: paths -> Ok (options, paths)
+  | "--deny-focused" :: rest -> parse { options with denyFocused = true } rest
+  | "--list" :: rest -> parse { options with list = true } rest
+  | "--examples" :: rest -> parse { options with examples = true } rest
+  | "--filter" :: value :: rest -> parse { options with filter = value } rest
+  | key :: rest ->
+    if String.take 2 key <> "--" then
+      Ok (options, args)
+    else
+      match rest with
+      | [] -> Err ("missing test option value: " ++ key)
+      | value :: tail ->
+        match parseOption key value options with
+        | Some next -> parse next tail
+        | None -> Err ("invalid test option: " ++ key ++ " " ++ value)
+
+internal type Leaf = { focused : Bool, id : String, name : String, reason : String, skipped : Bool }
+
+// Frame lengths are Unicode scalar counts, exactly as in the generated
+// program. Field text can contain newlines, colons and the trailer itself.
+internal unpack : String -> Result (String * String) String
+let unpack output =
+  let marker = "\nFAI-TEST:"
+  let invalid = Err "missing or malformed test result"
+  match List.reverse (String.split marker output) with
+  | raw :: _ :: _ ->
+    match integer raw with
+    | Some n ->
+      let end = String.length output - String.length marker - String.length raw
+      if n < 0 || n > end then
+        invalid
+      else
+        Ok (String.take (end - n) output, String.substring (end - n) n output)
+    | _ -> invalid
+  | _ -> invalid
+
+let sized text =
+  match String.splitOnce ":" text with
+  | Some (raw, rest) ->
+    match integer raw with
+    | Some n ->
+      if n >= 0 && n <= String.length rest then
+        Some (String.take n rest, String.drop n rest)
+      else
+        None
+    | None -> None
+  | None -> None
+
+let leaf text =
+  let flags = String.take 2 text
+  if not (List.member flags ["00", "01", "10", "11"]) then
+    None
+  else
+    match sized (String.drop 2 text) with
+    | None -> None
+    | Some (id, a) ->
+      match sized a with
+      | None -> None
+      | Some (name, b) ->
+        match sized b with
+        | None -> None
+        | Some (reason, rest) ->
+          let item = {
+            focused = String.take 1 flags = "1",
+            id = id,
+            name = name,
+            reason = reason,
+            skipped = String.drop 1 flags = "1"
+          }
+          Some (item, rest)
+
+let leaves text seen reversed =
+  if text = "" then
+    Ok (List.reverse reversed)
+  else
+    match leaf text with
+    | None -> Err "invalid test manifest"
+    | Some (item, rest) ->
+      if item.name = "" || item.id = "" || (item.skipped && item.reason = "") then
+        Err "empty test name, identity or skip reason"
+      else if Set.member item.id seen then
+        Err ("duplicate test identity: " ++ item.id)
+      else
+        leaves rest (Set.insert item.id seen) (item :: reversed)
+
+internal manifest : String -> Result (List Leaf) String
+let manifest output =
+  if String.take 6 output = "cases:" then
+    leaves (String.drop 6 output) Set.empty []
+  else
+    Err "invalid discovery response"

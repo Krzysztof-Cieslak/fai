@@ -17,6 +17,7 @@ internal type Key =
   | Lower Global.Name
   | Calls Global.Name
   | Graph
+  | HarnessGraph Global.Name
   | Component Global.Name
   | Analyze (List Global.Name)
   | Borrow Global.Name
@@ -175,6 +176,14 @@ let graph setting =
   match setting with
   | Some (Source (ScalarQueries.Paths files)) -> paths files []
   | _ -> failed "missing workspace membership"
+
+// Generated tests can call source definitions but are unreachable from
+// source. Keep their recursive components outside the ordinary program.
+let harnessGraph result =
+  match semantic result with
+  | FunctionalQueries.Collected file -> edges (Dict.keys file.headers) Dict.empty
+  | FunctionalQueries.Problem problem -> failed problem.reason.message
+  | _ -> failed "missing test definitions"
 
 let component id answer =
   match answer with
@@ -338,7 +347,10 @@ let evaluate key =
         Query.Demand Lowering (lower result))
   | Calls id -> Query.Demand (Lower id) calls
   | Graph -> Query.Input (Front ScalarQueries.Members) graph
-  | Component id -> Query.Demand Graph (component id)
+  | HarnessGraph root -> Query.Demand (Frontend (FunctionalQueries.Harness root)) harnessGraph
+  | Component id ->
+    let group = Option.withDefault Graph (Option.map HarnessGraph (Global.harness id))
+    Query.Demand group (component id)
   | Analyze members -> analyze (Set.fromList members) members [] Set.empty
   | Borrow id -> Query.Demand (Component id) (borrow id)
   | Convention id -> Query.Demand (Lower id) (fun body -> Query.Demand Storage (convention body))

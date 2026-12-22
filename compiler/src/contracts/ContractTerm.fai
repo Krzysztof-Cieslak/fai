@@ -1,0 +1,179 @@
+module ContractTerm
+
+// Build resolved expressions directly in a fresh local arena. Supplying
+// local references to a continuation avoids invented source names or
+// reparsing user text. Every generated node is located at its contract.
+internal type Term = Functional.Builder -> Int * Functional.Builder
+
+internal type Pattern =
+  | Variable
+  | Ignore
+  | Product (List Pattern)
+  | Constructor Global.Name (List Pattern)
+
+internal type Arm = Pattern * (List Term -> Term)
+
+let span = Syntax.span 0 0
+
+let node op = Functional.node span op
+
+internal reference : Global.Name -> Term
+let reference id state = node (Functional.Reference id) (Functional.global id state)
+
+internal test : String -> Term
+let test member = reference (Global.name "Test" member)
+
+internal constant : Functional.Literal -> Term
+let constant literal = node (Functional.Constant literal)
+
+internal text : String -> Term
+let text value = constant (Functional.Text value)
+
+internal number : Int -> Term
+let number value = constant (Functional.Number value)
+
+internal unit : Term
+let unit = constant Functional.Unit
+
+let terms pending reversed state =
+  match pending with
+  | [] -> (List.reverse reversed, state)
+  | build :: rest ->
+    let (id, next) = build state
+    terms rest (id :: reversed) next
+
+internal call : Term -> List Term -> Term
+let call function args state =
+  let (f, first) = function state
+  let (ids, next) = terms args [] first
+  if List.isEmpty args then (f, next) else node (Functional.Application f ids) next
+
+internal invoke : String -> String -> List Term -> Term
+let invoke scope name args = call (reference (Global.name scope name)) args
+
+internal field : Term -> String -> Term
+let field base label state =
+  let (id, next) = base state
+  node (Functional.Field id label) next
+
+internal binary : String -> Term -> Term -> Term
+let binary symbol a b state =
+  let (left, first) = a state
+  let (right, last) = b first
+  node (Functional.Binary symbol left right) last
+
+internal join : List Term -> Term
+let join items =
+  match items with
+  | [] -> text ""
+  | [one] -> one
+  | first :: rest -> binary "++" first (join rest)
+
+internal branch : Term -> Term -> Term -> Term
+let branch condition yes no state =
+  let (test, a) = condition state
+  let (left, b) = yes a
+  let (right, c) = no b
+  node (Functional.Branch test left right) c
+
+internal list : List Term -> Term
+let list items state =
+  let (ids, next) = terms items [] state
+  node (Functional.ListValue ids) next
+
+internal tuple : List Term -> Term
+let tuple items state =
+  let (ids, next) = terms items [] state
+  node (Functional.Tuple ids) next
+
+internal record : List (String * Term) -> Term
+let record fields state =
+  let (ids, next) = terms (List.map Functional.fieldValue fields) [] state
+  node (Functional.Record (List.zip (RecordLayout.names fields) ids)) next
+
+let pattern shape state =
+  let (id, first) = Functional.position span state
+  match shape with
+  | Ignore -> (Functional.Pattern id Functional.Any, [], first)
+  | Variable -> (Functional.Pattern id (Functional.Bind id), [node (Functional.Local id)], first)
+  | Product fields ->
+    let (items, refs, last) = patterns fields [] [] first
+    (Functional.Pattern id (Functional.TuplePattern items), refs, last)
+  | Constructor name fields ->
+    let (items, refs, last) = patterns fields [] [] (Functional.global name first)
+    (Functional.Pattern id (Functional.Case name items), refs, last)
+
+let patterns pending reversed bound state =
+  match pending with
+  | [] -> (List.reverse reversed, List.reverse bound, state)
+  | first :: rest ->
+    let (pat, refs, next) = pattern first state
+    patterns rest (pat :: reversed) (List.append (List.reverse refs) bound) next
+
+internal bind : Pattern -> Term -> (List Term -> Term) -> Term
+let bind shape value thenBuild state =
+  let (init, first) = value state
+  let (pat, refs, second) = pattern shape first
+  let (result, third) = thenBuild refs second
+  node (Functional.Sequence [{ body = init, pattern = pat }] result) third
+
+internal at : Int -> List Term -> Term
+let at index values = Option.withDefault unit (List.head (List.drop index values))
+
+internal once : Term -> (Term -> Term) -> Term
+let once value next = bind Variable value (fun locals -> next (at 0 locals))
+
+internal variables : Int -> List Pattern
+let variables count = List.map (fun _ -> Variable) (List.range 0 count)
+
+internal lambda : List Pattern -> (List Term -> Term) -> Term
+let lambda args body state =
+  let (params, refs, first) = patterns args [] [] state
+  let (root, last) = body refs first
+  node (Functional.Lambda params root) last
+
+let branches pending reversed state =
+  match pending with
+  | [] -> (List.reverse reversed, state)
+  | (shape, body) :: rest ->
+    let (pat, refs, first) = pattern shape state
+    let (id, next) = body refs first
+    branches rest ({ body = id, pattern = pat } :: reversed) next
+
+internal cases : Term -> List Arm -> Term
+let cases value arms state =
+  let (root, first) = value state
+  let (items, next) = branches arms [] first
+  node (Functional.Match root items) next
+
+internal empty : String -> Functional.Module
+let empty scope = {
+  bodies = Dict.empty,
+  definitions = Dict.empty,
+  groups = Dict.empty,
+  header = span,
+  headers = Dict.empty,
+  locations = Dict.empty,
+  name = scope,
+  typeSpans = Dict.empty
+}
+
+// Signed generator helpers can refer back to each other. As with regular
+// signed definitions, callers need only the header to type-check.
+internal define : Global.Name -> Option Poly.Ty -> (Term -> Term) -> Functional.Module -> Functional.Module
+let define id signature build file =
+  let (param, refs, first) = pattern Variable Functional.empty
+  let (root, state) = build (at 0 refs) first
+  let body = {
+    globals = Set.toList state.globals,
+    id = id,
+    nodes = state.nodes,
+    parameters = [param],
+    root = root
+  }
+  let header = { arity = 1, native = None, signature = signature, visibility = Ast.Private }
+  { file with
+    bodies = Dict.insert id body file.bodies,
+    groups = Dict.insert id [id] file.groups,
+    headers = Dict.insert id header file.headers
+  }

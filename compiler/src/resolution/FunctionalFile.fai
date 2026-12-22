@@ -16,6 +16,7 @@ type Annotation = { scheme : Poly.Ty, span : Syntax.Span, visibility : Ast.Visib
 type Declarations = {
   annotations : Dict String Annotation,
   bindings : Dict String Binding,
+  contracts : Int,
   definitions : Algebra.Definitions,
   errors : List Syntax.Issue,
   names : Set String,
@@ -79,13 +80,18 @@ let declare ctx acc id =
         let entry = { scheme = scheme, span = span, visibility = visibility }
         { acc with annotations = Dict.insert name entry acc.annotations }
   | Ast.Example body ->
-    let name = "$example" ++ Int.toString (Ast.itemIndex id)
+    let name = "$example" ++ Int.toString acc.contracts
     let entry = { params = [], root = Expression body, span = span, visibility = Ast.Private }
     let annotation = { scheme = Poly.bool, span = span, visibility = Ast.Private }
     { acc with
       annotations = Dict.insert name annotation acc.annotations,
-      bindings = Dict.insert name entry acc.bindings
+      bindings = Dict.insert name entry acc.bindings,
+      contracts = acc.contracts + 1
     }
+  | Ast.Forall binders body ->
+    let name = "$forall" ++ Int.toString acc.contracts
+    let entry = { params = binders, root = Expression body, span = span, visibility = Ast.Private }
+    { acc with bindings = Dict.insert name entry acc.bindings, contracts = acc.contracts + 1 }
   | Ast.TypeDecl _ _ _ _ _ | Ast.Interface _ _ _ _ ->
     match Algebra.read ctx id with
     | Err issue -> { acc with errors = issue :: acc.errors }
@@ -188,6 +194,7 @@ let collectAt prelude path tree =
   let initial = {
     annotations = Dict.empty,
     bindings = Dict.empty,
+    contracts = 0,
     definitions = Dict.empty,
     errors = [],
     names = Set.empty,
