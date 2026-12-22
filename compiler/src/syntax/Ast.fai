@@ -1,0 +1,202 @@
+module Ast
+
+// References carry the depth needed for incremental tree construction.
+// Categories have distinct index types so e.g. a type cannot index a pattern.
+internal type ExprId =
+  | E Int Int
+
+internal type TypeId =
+  | T Int Int
+
+internal type PatId =
+  | P Int
+
+internal type ItemId =
+  | I Int
+
+internal type Node 'a = { kind : 'a, span : Syntax.Span }
+
+internal type Tail =
+  | Closed
+  | Open
+  | Named String
+
+internal type Effect = { labels : List String, span : Syntax.Span, tail : Tail }
+
+internal type FieldType = { name : String, span : Syntax.Span, ty : TypeId }
+
+internal type Type =
+  | TyVar String
+  | TyCon String
+  | TyApp TypeId TypeId
+  | Arrow TypeId TypeId (Option Effect)
+  | TyTuple (List TypeId)
+  | TyRecord (List FieldType) Tail
+  | EffectRow (List String) Tail
+  | TyUnit
+  | TyParen TypeId
+  | TyError
+
+internal type FieldPat = { name : String, pat : PatId, punned : Bool, span : Syntax.Span }
+
+internal type Pattern =
+  | Bind String
+  | Wildcard
+  | PatUnit
+  | PatTuple (List PatId)
+  | PatParen PatId
+  | Constructor String (List PatId)
+  | PatInt String
+  | PatFloat String
+  | PatString String
+  | PatChar String
+  | PatBool Bool
+  | PatList (List PatId)
+  | Cons PatId PatId
+  | Or (List PatId)
+  | As PatId String
+  | PatRecord (List FieldPat) Bool
+  | PatError
+
+internal type Arm = { body : ExprId, pat : PatId, span : Syntax.Span }
+
+internal type Field = { name : String, span : Syntax.Span, value : ExprId }
+
+internal type Method = { body : ExprId, name : String, params : List PatId, span : Syntax.Span }
+
+internal type Statement = { params : List PatId, pat : PatId, span : Syntax.Span, value : ExprId }
+
+internal type Expr =
+  | Integer String
+  | Floating String
+  | Text String
+  | Character String
+  | Var String
+  | UnitValue
+  | App ExprId ExprId
+  | Infix ExprId ExprId ExprId
+  | Prefix ExprId ExprId
+  | If ExprId ExprId ExprId
+  | Lambda (List PatId) ExprId
+  | Match ExprId (List Arm)
+  | Block (List Statement) ExprId
+  | Get ExprId String
+  | Record (List Field)
+  | Update ExprId (List Field)
+  | Instance String (List Method)
+  | Paren ExprId
+  | Tuple (List ExprId)
+  | ListValue (List ExprId)
+  | ArrayValue (List ExprId)
+  | ExprError
+
+internal type Visibility =
+  | Private
+  | Internal
+  | Public
+
+internal type Import = {
+  alias : Option String,
+  aliasSpan : Option Syntax.Span,
+  path : List String,
+  pathSpans : List Syntax.Span,
+  span : Syntax.Span,
+  visibility : Visibility
+}
+
+internal type Variant = { fields : List TypeId, name : String, span : Syntax.Span }
+
+internal type Definition =
+  | Alias TypeId
+  | Union (List Variant)
+
+internal type MethodSig = { name : String, span : Syntax.Span, ty : TypeId }
+
+internal type Item =
+  | Signature Visibility String TypeId
+  | Binding Visibility String (List PatId) ExprId
+  | Foreign Visibility String String TypeId
+  | TypeDecl Visibility Bool String (List String) Definition
+  | Interface Visibility String (List String) (List MethodSig)
+  | Nested String (List ItemId)
+  | Example ExprId
+  | Forall (List PatId) ExprId
+  | ItemError
+
+internal type Module = {
+  expressions : Array (Node Expr),
+  header : Syntax.Span,
+  imports : List Import,
+  items : Array (Node Item),
+  name : Option String,
+  patterns : Array (Node Pattern),
+  roots : List ItemId,
+  types : Array (Node Type)
+}
+
+internal type Parsed = { diagnostics : List Syntax.Issue, tree : Module }
+
+internal exprIndex : ExprId -> Int
+let exprIndex id =
+  match id with
+  | E index _ -> index
+
+internal typeIndex : TypeId -> Int
+let typeIndex id =
+  match id with
+  | T index _ -> index
+
+internal patIndex : PatId -> Int
+let patIndex id =
+  match id with
+  | P index -> index
+
+internal itemIndex : ItemId -> Int
+let itemIndex id =
+  match id with
+  | I index -> index
+
+internal expression : Module -> ExprId -> Node Expr
+let expression tree id = Array.unsafeGet (exprIndex id) tree.expressions
+
+internal pattern : Module -> PatId -> Node Pattern
+let pattern tree id = Array.unsafeGet (patIndex id) tree.patterns
+
+internal ty : Module -> TypeId -> Node Type
+let ty tree id = Array.unsafeGet (typeIndex id) tree.types
+
+internal item : Module -> ItemId -> Node Item
+let item tree id = Array.unsafeGet (itemIndex id) tree.items
+
+let depth id =
+  match id with
+  | E _ d -> d
+
+let height id =
+  match id with
+  | T _ d -> d
+
+let max a b = if a > b then a else b
+
+internal exprDepth : Expr -> Int
+let exprDepth form =
+  match form with
+  | App a b | Prefix a b -> 1 + max (depth a) (depth b)
+  | Infix a b c | If a b c -> 1 + max (depth a) (max (depth b) (depth c))
+  | Lambda _ body | Paren body | Get body _ -> 1 + depth body
+  | Match root arms -> 1 + List.foldl (fun d a -> max d (depth a.body)) (depth root) arms
+  | Block stmts tail -> List.foldl (fun d s -> max d (depth s.value)) (depth tail) stmts
+  | Record fields -> 1 + List.foldl (fun d f -> max d (depth f.value)) 0 fields
+  | Update base fields -> 1 + List.foldl (fun d f -> max d (depth f.value)) (depth base) fields
+  | Instance _ methods -> 1 + List.foldl (fun d m -> max d (depth m.body)) 0 methods
+  | ListValue xs | ArrayValue xs | Tuple xs -> 1 + List.foldl (fun d x -> max d (depth x)) 0 xs
+  | _ -> 1
+
+internal typeDepth : Type -> Int
+let typeDepth form =
+  match form with
+  | TyApp a b | Arrow a b _ -> 1 + max (height a) (height b)
+  | TyTuple xs -> 1 + List.foldl (fun d x -> max d (height x)) 0 xs
+  | TyRecord fields _ -> 1 + List.foldl (fun d f -> max d (height f.ty)) 0 fields
+  | TyParen x -> 1 + height x
+  | _ -> 1

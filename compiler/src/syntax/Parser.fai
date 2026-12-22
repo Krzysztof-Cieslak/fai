@@ -1,0 +1,185 @@
+module Parser
+
+let imported start visibility count names spans state =
+  if Cursor.peek state = Syntax.Dot then
+    let next = Cursor.bump state
+    if Cursor.peek next <> Syntax.UpperIdent then
+      (None, Cursor.error "expected an upper-case module name in the import path" next)
+    else if count >= 256 then
+      let after = Cursor.bump next
+      (None, Cursor.report "FAI1023" (Cursor.range start after) "import path exceeds the syntax depth limit" after)
+    else
+      imported start visibility (count + 1) (Cursor.spelling next :: names) ((Cursor.current next).span :: spans) (Cursor.bump next)
+  else if count < 2 then
+    let message = "an import needs a dependency alias and module, e.g. `import json.Json`"
+    (None, Cursor.report "FAI1020" (Cursor.range start state) message state)
+  else
+    let hasAlias = Cursor.peek state = Syntax.As
+    let next = Cursor.take Syntax.As state
+    if hasAlias && Cursor.peek next <> Syntax.UpperIdent then
+      (None, Cursor.error "expected an upper-case module alias after `as`" next)
+    else
+      let last = if hasAlias then Cursor.bump next else next
+      let item = {
+        alias = if hasAlias then Some (Cursor.spelling next) else None,
+        aliasSpan = if hasAlias then Some (Cursor.current next).span else None,
+        path = List.reverse names,
+        pathSpans = List.reverse spans,
+        span = Cursor.range start last,
+        visibility = visibility
+      }
+      (Some item, last)
+
+let parseImport start visibility state =
+  let next = Cursor.bump state
+  match Cursor.peek next with
+  | Syntax.LowerIdent | Syntax.UpperIdent ->
+    imported start visibility 1 [
+      Cursor.spelling next
+    ] [(Cursor.current next).span] (Cursor.bump next)
+  | _ -> (None, Cursor.error "expected a dependency alias after `import`" next)
+
+let advance before next =
+  let recovered = Cursor.endDeclaration before.issues next
+  if recovered.pos = before.pos then Cursor.bump recovered else recovered
+
+let nestedBody acc state =
+  let next = Cursor.skipSeparators state
+  if Cursor.peek next = Syntax.LayoutClose || Cursor.peek next = Syntax.Eof then
+    (List.reverse acc, Cursor.expect Syntax.LayoutClose "the end of the nested module" next)
+  else
+    let (id, after) = item next
+    nestedBody (id :: acc) (advance next after)
+
+let singleItem state =
+  if Cursor.boundary state then
+    ([], state)
+  else
+    let (id, next) = item state
+    ([id], next)
+
+let nested state =
+  let (name, next) =
+    Cursor.name Syntax.UpperIdent "expected an upper-case module name after `module`" (Cursor.bump state)
+  let after = Cursor.expect Syntax.Equals "`=` in the nested module declaration" next
+  let (items, last) =
+    if Cursor.peek after = Syntax.LayoutOpen then
+      nestedBody [] (Cursor.bump after)
+    else
+      singleItem after
+  if name = "" then (Ast.ItemError, last) else (Ast.Nested name items, last)
+
+let hidden visibility prefix state =
+  let (reach, next) =
+    if visibility = Ast.Private then
+      (Ast.Public, Cursor.error "an `opaque` type must be `public` or `internal`; write `public opaque type`" state)
+    else
+      (visibility, state)
+  let after = Cursor.bump next
+  if Cursor.peek after = Syntax.Type then
+    ParseDecl.typeDecl reach true after
+  else
+    (Ast.ItemError, Cursor.error ("expected `type` after `" ++ prefix ++ "opaque`") after)
+
+let declaration visibility keyword state =
+  let exported = visibility <> Ast.Private
+  match Cursor.peek state with
+  | Syntax.Let -> ParseDecl.binding visibility state
+  | Syntax.Type -> ParseDecl.typeDecl visibility false state
+  | Syntax.Interface -> ParseDecl.interfaceDecl visibility state
+  | Syntax.Foreign -> ParseDecl.foreignDecl visibility state
+  | Syntax.Opaque -> hidden visibility (if exported then keyword ++ " " else "") state
+  | Syntax.Module ->
+    if exported then
+      let message =
+        "a nested module cannot be marked `" ++ keyword ++ "`; mark its members `" ++ keyword ++ "` to expose them across files"
+      nested (Cursor.error message state)
+    else
+      nested state
+  | Syntax.Import ->
+    let message =
+      if exported then
+        "only file-level `import` and `public import` are permitted"
+      else
+        "imports are file-level declarations before ordinary items"
+    let (_, after) = parseImport (Cursor.start state) visibility (Cursor.error message state)
+    (Ast.ItemError, after)
+  | kind ->
+    if kind = Syntax.LowerIdent || Cursor.opName state then
+      ParseDecl.signature visibility state
+    else if exported then
+      let message =
+        "expected `let`, a signature, `type`, `opaque type`, or `interface` after `" ++ keyword ++ "`"
+      (Ast.ItemError, Cursor.error message state)
+    else if kind = Syntax.Example || kind = Syntax.Forall then
+      ParseDecl.contract state
+    else
+      (Ast.ItemError, Cursor.bump (Cursor.error "expected a declaration" state))
+
+item : Cursor.State -> Ast.ItemId * Cursor.State
+let item state =
+  let next = Cursor.enter state
+  if next.recovering then
+    Cursor.item (Cursor.current state).span Ast.ItemError next
+  else
+    let (form, after) =
+      match Cursor.peek next with
+      | Syntax.Public -> declaration Ast.Public "public" (Cursor.bump next)
+      | Syntax.Internal -> declaration Ast.Internal "internal" (Cursor.bump next)
+      | _ -> declaration Ast.Private "" next
+    Cursor.item (Cursor.range (Cursor.start state) after) form (Cursor.leave after)
+
+let header state =
+  if Cursor.peek state = Syntax.Module then
+    let next = Cursor.bump state
+    if Cursor.peek next = Syntax.UpperIdent then
+      (Some (Cursor.spelling next), Cursor.bump next)
+    else
+      (None, Cursor.report "FAI1022" (Cursor.current next).span "expected a module name after `module`" next)
+  else
+    (None, Cursor.report "FAI1022" (Cursor.current state).span "expected a module header (`module Name`) at the start of the file" state)
+
+let top imports roots state =
+  let next = Cursor.skipSeparators state
+  let kind = Cursor.peek next
+  if kind = Syntax.Eof then
+    (List.reverse imports, List.reverse roots, next)
+  else if kind = Syntax.Import || (kind = Syntax.Public && Cursor.look 1 next = Syntax.Import) then
+    let checked =
+      if List.isEmpty roots then
+        next
+      else
+        Cursor.error "imports must precede ordinary declarations" next
+    let visibility = if kind = Syntax.Public then Ast.Public else Ast.Private
+    let (result, after) =
+      parseImport (Cursor.start next) visibility (Cursor.take Syntax.Public checked)
+    let all =
+      match result with
+      | None -> imports
+      | Some entry -> entry :: imports
+    top all roots (advance next after)
+  else
+    let (id, after) = item next
+    let finished = advance next after
+    top imports (id :: roots) { finished with recovering = false }
+
+internal parse : Bytes -> Syntax.Lexed -> Syntax.Layout -> Ast.Parsed
+let parse bytes lexed layout =
+  let initial = Cursor.begin bytes layout
+  let (name, state) = header initial
+  let area = Cursor.range (Cursor.start initial) state
+  let (imports, roots, last) = top [] [] state
+  let tree = {
+    expressions = Cursor.finish last.expressions,
+    header = area,
+    imports = imports,
+    items = Cursor.finish last.items,
+    name = name,
+    patterns = Cursor.finish last.patterns,
+    roots = roots,
+    types = Cursor.finish last.types
+  }
+  {
+    diagnostics = List.concat [lexed.diagnostics, layout.diagnostics, List.reverse last.errors],
+    tree = tree
+  }

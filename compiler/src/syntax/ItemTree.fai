@@ -1,0 +1,62 @@
+module ItemTree
+
+// The structural summary deliberately excludes body IDs, offsets and
+// annotations. Consumers that need a signature depend on it separately.
+internal type Kind =
+  | Signature
+  | Binding
+  | Foreign
+  | Union (List String)
+  | Alias
+  | Interface (List String)
+  | Nested (List Item)
+  | Example
+  | Forall
+  | Invalid
+
+internal type Item =
+  | Item Ast.Visibility String Kind
+
+internal type Import = { name : String, path : List String, visibility : Ast.Visibility }
+
+internal type Tree = { imports : List Import, items : List Item, name : Option String }
+
+let imported entry =
+  let name =
+    match entry.alias with
+    | Some alias -> alias
+    | None -> Option.withDefault "" (List.head (List.reverse entry.path))
+  { name = name, path = entry.path, visibility = entry.visibility }
+
+let summarize tree id =
+  match (Ast.item tree id).kind with
+  | Ast.Signature vis name _ -> Item vis name Signature
+  | Ast.Binding vis name _ _ -> Item vis name Binding
+  | Ast.Foreign vis _ name _ -> Item vis name Foreign
+  | Ast.TypeDecl vis _ name _ (Ast.Alias _) -> Item vis name Alias
+  | Ast.TypeDecl vis _ name _ (Ast.Union variants) ->
+    Item vis name (Union (List.map (fun v -> v.name) variants))
+  | Ast.Interface vis name _ methods ->
+    Item vis name (Interface (List.map (fun m -> m.name) methods))
+  | Ast.Nested name ids -> Item Ast.Private name (Nested (List.map (summarize tree) ids))
+  | Ast.Example _ -> Item Ast.Private "" Example
+  | Ast.Forall _ _ -> Item Ast.Private "" Forall
+  | Ast.ItemError -> Item Ast.Private "" Invalid
+
+internal collect : Ast.Module -> Tree
+let collect tree = {
+  imports = List.map imported tree.imports,
+  items = List.map (summarize tree) tree.roots,
+  name = tree.name
+}
+
+internal publicCount : Tree -> Int
+let publicCount tree =
+  let exposed = List.filter isPublic tree.items
+  let imports = List.filter (fun d -> d.visibility = Ast.Public) tree.imports
+  List.length exposed + List.length imports
+
+let isPublic item =
+  match item with
+  | Item Ast.Public _ _ -> true
+  | _ -> false

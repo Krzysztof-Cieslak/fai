@@ -1,0 +1,162 @@
+module ParsePattern
+
+let starts kind =
+  match kind with
+  | Syntax.LowerIdent | Syntax.Underscore | Syntax.UpperIdent | Syntax.Integer | Syntax.Floating | Syntax.Text | Syntax.Character | Syntax.LParen | Syntax.LBracket | Syntax.LBrace ->
+    true
+  | _ -> false
+
+internal parse : Cursor.State -> Ast.PatId * Cursor.State
+let parse state =
+  let start = Cursor.start state
+  let (first, next) = cons state
+  let (pat, after) =
+    if Cursor.peek next = Syntax.Pipe then alternatives start [first] next else (first, next)
+  if Cursor.peek after = Syntax.As then
+    let (name, last) =
+      Cursor.name Syntax.LowerIdent "expected a lower-case name after `as`" (Cursor.bump after)
+    Cursor.pat start (Ast.As pat name) last
+  else
+    (pat, after)
+
+let alternatives start acc state =
+  if Cursor.peek state = Syntax.Pipe then
+    let (pat, next) = cons (Cursor.bump state)
+    alternatives start (pat :: acc) next
+  else
+    Cursor.pat start (Ast.Or (List.reverse acc)) state
+
+cons : Cursor.State -> Ast.PatId * Cursor.State
+let cons state =
+  let entered = Cursor.enter state
+  if entered.recovering then
+    Cursor.patAt (Cursor.current state).span Ast.PatError entered
+  else
+    let start = Cursor.start state
+    let (head, next) =
+      if Cursor.peek entered = Syntax.UpperIdent then
+        let (name, after) = Cursor.upper entered
+        arguments start name [] after
+      else
+        atom entered
+    if Cursor.peek next = Syntax.ColonColon then
+      let (tail, after) = cons (Cursor.bump next)
+      Cursor.pat start (Ast.Cons head tail) (Cursor.leave after)
+    else
+      (head, Cursor.leave next)
+
+let arguments start name acc state =
+  if starts (Cursor.peek state) then
+    let (arg, next) = atom state
+    arguments start name (arg :: acc) next
+  else
+    Cursor.pat start (Ast.Constructor name (List.reverse acc)) state
+
+let elements acc state =
+  if Cursor.peek state = Syntax.Comma then
+    let (item, next) = parse (Cursor.bump state)
+    elements (item :: acc) next
+  else
+    (List.reverse acc, state)
+
+let paren start state =
+  if Cursor.peek state = Syntax.RParen then
+    Cursor.pat start Ast.PatUnit (Cursor.bump state)
+  else
+    let (first, next) = parse state
+    if Cursor.peek next = Syntax.Comma then
+      let (items, after) = elements [first] next
+      Cursor.pat start (Ast.PatTuple items) (Cursor.expect Syntax.RParen "`)` to close the tuple pattern" after)
+    else
+      Cursor.pat start (Ast.PatParen first) (Cursor.expect Syntax.RParen "`)`" next)
+
+let list start state =
+  if Cursor.peek state = Syntax.RBracket then
+    Cursor.pat start (Ast.PatList []) (Cursor.bump state)
+  else
+    let (first, next) = parse state
+    let (items, after) = elements [first] next
+    Cursor.pat start (Ast.PatList items) (Cursor.expect Syntax.RBracket "`]` to close the list pattern" after)
+
+let fields acc state =
+  match Cursor.peek state with
+  | Syntax.Eof | Syntax.RBrace | Syntax.Pipe -> (List.reverse acc, state)
+  | _ ->
+    let start = Cursor.start state
+    let (name, next) =
+      Cursor.name Syntax.LowerIdent "expected a field name in the record pattern" state
+    let punned = Cursor.peek next <> Syntax.Equals
+    let (pat, after) =
+      if punned then Cursor.pat start (Ast.Bind name) next else cons (Cursor.bump next)
+    let field = { name = name, pat = pat, punned = punned, span = Cursor.range start after }
+    if Cursor.peek after = Syntax.Comma then
+      fields (field :: acc) (Cursor.bump after)
+    else
+      (List.reverse (field :: acc), after)
+
+let record start state =
+  let (items, next) = fields [] state
+  let (open, after) =
+    if Cursor.peek next = Syntax.Pipe then
+      let rest = Cursor.bump next
+      if Cursor.peek rest = Syntax.Underscore then
+        (true, Cursor.bump rest)
+      else
+        (false, Cursor.error "expected `_` after `|` in the record pattern" rest)
+    else
+      (false, next)
+  Cursor.pat start (Ast.PatRecord items open) (Cursor.expect Syntax.RBrace "`}` to close the record pattern" after)
+
+let negative start state =
+  match Cursor.peek state with
+  | Syntax.Integer ->
+    Cursor.pat start (Ast.PatInt ("-" ++ Cursor.spelling state)) (Cursor.bump state)
+  | Syntax.Floating ->
+    Cursor.pat start (Ast.PatFloat ("-" ++ Cursor.spelling state)) (Cursor.bump state)
+  | _ ->
+    Cursor.pat start Ast.PatError (Cursor.error "expected a number after `-` in a pattern" state)
+
+atom : Cursor.State -> Ast.PatId * Cursor.State
+let atom state =
+  let start = Cursor.start state
+  match Cursor.peek state with
+  | Syntax.LowerIdent ->
+    let form =
+      match Cursor.spelling state with
+      | "true" -> Ast.PatBool true
+      | "false" -> Ast.PatBool false
+      | name -> Ast.Bind name
+    Cursor.pat start form (Cursor.bump state)
+  | Syntax.Underscore -> Cursor.pat start Ast.Wildcard (Cursor.bump state)
+  | Syntax.UpperIdent ->
+    let (name, next) = Cursor.upper state
+    Cursor.pat start (Ast.Constructor name []) next
+  | Syntax.Integer -> Cursor.pat start (Ast.PatInt (Cursor.spelling state)) (Cursor.bump state)
+  | Syntax.Floating -> Cursor.pat start (Ast.PatFloat (Cursor.spelling state)) (Cursor.bump state)
+  | Syntax.Text -> Cursor.pat start (Ast.PatString (Cursor.spelling state)) (Cursor.bump state)
+  | Syntax.Character -> Cursor.pat start (Ast.PatChar (Cursor.spelling state)) (Cursor.bump state)
+  | Syntax.LParen -> paren start (Cursor.bump state)
+  | Syntax.LBracket -> list start (Cursor.bump state)
+  | Syntax.LBrace -> record start (Cursor.bump state)
+  | kind ->
+    if Cursor.op "-" state then
+      negative start (Cursor.bump state)
+    else
+      let failed = Cursor.error "expected a pattern" state
+      if Cursor.boundary state || kind = Syntax.Equals || kind = Syntax.Arrow then
+        Cursor.pat start Ast.PatError failed
+      else
+        Cursor.pat start Ast.PatError (Cursor.bump failed)
+
+let gather stop acc state =
+  if Cursor.boundary state || stop (Cursor.peek state) then
+    (List.reverse acc, state)
+  else
+    let (param, next) = parse state
+    if next.pos = state.pos then
+      (List.reverse (param :: acc), next)
+    else
+      gather stop (param :: acc) next
+
+internal params : (Syntax.Kind -> Bool) -> Cursor.State -> List Ast.PatId * Cursor.State
+let params stop state = gather stop [] state

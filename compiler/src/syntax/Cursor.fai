@@ -1,0 +1,230 @@
+module Cursor
+
+// A reversed list gives constant-time allocation even when a parser frame
+// retains the old cursor. Finish each arena with one contiguous conversion.
+internal type Arena 'a = { nodes : List (Ast.Node 'a), size : Int }
+
+internal type State = {
+  errors : List Syntax.Issue,
+  expressions : Arena Ast.Expr,
+  issues : Int,
+  items : Arena Ast.Item,
+  last : Int,
+  layout : Int,
+  nesting : Int,
+  patterns : Arena Ast.Pattern,
+  pos : Int,
+  recovering : Bool,
+  text : Bytes,
+  tokens : Array Syntax.Token,
+  types : Arena Ast.Type
+}
+
+let empty = { nodes = [], size = 0 }
+
+internal begin : Bytes -> Syntax.Layout -> State
+let begin bytes layout = {
+  errors = [],
+  expressions = empty,
+  issues = 0,
+  items = empty,
+  last = 0,
+  layout = 0,
+  nesting = 0,
+  patterns = empty,
+  pos = 0,
+  recovering = false,
+  text = bytes,
+  tokens = layout.tokens,
+  types = empty
+}
+
+internal finish : Arena 'a -> Array (Ast.Node 'a)
+let finish arena = Array.fromList (List.reverse arena.nodes)
+
+internal current : State -> Syntax.Token
+let current state =
+  if state.recovering then
+    Syntax.token Syntax.Eof state.last state.last
+  else
+    Array.unsafeGet state.pos state.tokens
+
+internal peek : State -> Syntax.Kind
+let peek state = (current state).kind
+
+internal look : Int -> State -> Syntax.Kind
+let look n state =
+  if state.recovering || state.pos + n >= Array.length state.tokens then
+    Syntax.Eof
+  else
+    (Array.unsafeGet (state.pos + n) state.tokens).kind
+
+internal start : State -> Int
+let start state = (current state).span.start
+
+internal range : Int -> State -> Syntax.Span
+let range first state = Syntax.span first (if first > state.last then first else state.last)
+
+internal spelling : State -> String
+let spelling state = Syntax.spelling state.text (current state).span
+
+internal boundary : State -> Bool
+let boundary state =
+  match peek state with
+  | Syntax.LayoutClose | Syntax.LayoutSep | Syntax.Eof -> true
+  | _ -> false
+
+internal bump : State -> State
+let bump state =
+  let token = current state
+  let depth =
+    match token.kind with
+    | Syntax.LayoutOpen -> state.layout + 1
+    | Syntax.LayoutClose -> state.layout - 1
+    | _ -> state.layout
+  let next = if token.kind = Syntax.Eof then state.pos else state.pos + 1
+  { state with last = token.span.finish, layout = depth, pos = next }
+
+internal take : Syntax.Kind -> State -> State
+let take kind state = if peek state = kind then bump state else state
+
+internal report : String -> Syntax.Span -> String -> State -> State
+let report code span message state =
+  if state.recovering then
+    state
+  else
+    { state with
+      errors = { code = code, message = message, span = span } :: state.errors,
+      issues = state.issues + 1
+    }
+
+internal error : String -> State -> State
+let error message state = report "FAI1020" (current state).span message state
+
+internal expect : Syntax.Kind -> String -> State -> State
+let expect kind what state =
+  if peek state = kind then bump state else error ("expected " ++ what) state
+
+internal separator : Syntax.Kind -> Syntax.Kind -> String -> State -> State
+let separator kind mistaken what state =
+  if peek state = kind then bump state else take mistaken (error ("expected " ++ what) state)
+
+internal name : Syntax.Kind -> String -> State -> String * State
+let name kind message state =
+  if peek state = kind then (spelling state, bump state) else ("", error message state)
+
+internal infix : Syntax.Kind -> Bool
+let infix kind = kind = Syntax.Operator || kind = Syntax.Equals || kind = Syntax.ColonColon
+
+internal op : String -> State -> Bool
+let op text state = peek state = Syntax.Operator && spelling state = text
+
+internal opName : State -> Bool
+let opName state =
+  peek state = Syntax.LParen && infix (look 1 state) && look 2 state = Syntax.RParen
+
+internal bindingName : String -> State -> String * State
+let bindingName message state =
+  if opName state then
+    let middle = bump state
+    (spelling middle, bump (bump middle))
+  else
+    name Syntax.LowerIdent message state
+
+let path reversed state =
+  if peek state = Syntax.Dot && look 1 state = Syntax.UpperIdent then
+    let segment = bump state
+    path (spelling segment :: reversed) (bump segment)
+  else
+    (String.join "." (List.reverse reversed), state)
+
+internal upper : State -> String * State
+let upper state = path [spelling state] (bump state)
+
+let skipDeclaration state =
+  if peek state = Syntax.Eof || (state.layout = 0 && peek state = Syntax.LayoutSep) then
+    { state with recovering = true }
+  else
+    skipDeclaration (bump state)
+
+let tooDeep span description state =
+  if state.recovering then
+    state
+  else
+    skipDeclaration (report "FAI1023" span ("syntax nesting exceeds " ++ description ++ " levels") state)
+
+internal enter : State -> State
+let enter state =
+  if state.recovering then
+    state
+  else if state.nesting >= 128 then
+    tooDeep (current state).span "128 recursive grammar" state
+  else
+    { state with nesting = state.nesting + 1 }
+
+internal leave : State -> State
+let leave state = { state with nesting = state.nesting - 1 }
+
+let add kind span arena = {
+  nodes = { kind = kind, span = span } :: arena.nodes,
+  size = arena.size + 1
+}
+
+internal exprAt : Syntax.Span -> Ast.Expr -> State -> Ast.ExprId * State
+let exprAt span form state =
+  let depth = Ast.exprDepth form
+  if depth > 256 then
+    exprAt span Ast.ExprError (tooDeep span "256 expression tree" state)
+  else
+    (Ast.E state.expressions.size depth, { state with
+      expressions = add form span state.expressions
+    })
+
+internal expr : Int -> Ast.Expr -> State -> Ast.ExprId * State
+let expr first form state = exprAt (range first state) form state
+
+internal patAt : Syntax.Span -> Ast.Pattern -> State -> Ast.PatId * State
+let patAt span form state =
+  (Ast.P state.patterns.size, { state with patterns = add form span state.patterns })
+
+internal pat : Int -> Ast.Pattern -> State -> Ast.PatId * State
+let pat first form state = patAt (range first state) form state
+
+internal tyAt : Syntax.Span -> Ast.Type -> State -> Ast.TypeId * State
+let tyAt span form state =
+  let depth = Ast.typeDepth form
+  if depth > 256 then
+    tyAt span Ast.TyError (tooDeep span "256 type tree" state)
+  else
+    (Ast.T state.types.size depth, { state with types = add form span state.types })
+
+internal ty : Int -> Ast.Type -> State -> Ast.TypeId * State
+let ty first form state = tyAt (range first state) form state
+
+internal item : Syntax.Span -> Ast.Item -> State -> Ast.ItemId * State
+let item span form state =
+  (Ast.I state.items.size, { state with items = add form span state.items })
+
+internal skipSeparators : State -> State
+let skipSeparators state =
+  if peek state = Syntax.LayoutSep then skipSeparators (bump state) else state
+
+let skip depth state =
+  match peek state with
+  | Syntax.Eof -> state
+  | Syntax.LayoutOpen -> skip (depth + 1) (bump state)
+  | Syntax.LayoutClose -> if depth = 0 then state else skip (depth - 1) (bump state)
+  | Syntax.LayoutSep -> if depth = 0 then state else skip depth (bump state)
+  | _ -> skip depth (bump state)
+
+internal resync : State -> State
+let resync state = skip 0 state
+
+internal endDeclaration : Int -> State -> State
+let endDeclaration before state =
+  if boundary state then
+    state
+  else if state.issues = before then
+    resync (error "unexpected token after declaration" state)
+  else
+    resync state
