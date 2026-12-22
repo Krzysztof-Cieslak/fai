@@ -8,6 +8,16 @@ let name scope binding = { binding = binding, scope = scope }
 internal text : Name -> String
 let text id = id.scope ++ "." ++ id.binding
 
+// The separator cannot occur inside a source identifier or operator.
+internal loop : Name -> Int -> Name
+let loop owner site = name owner.scope (owner.binding ++ "$loop$" ++ Int.toString site)
+
+internal owner : Name -> Option Name
+let owner id =
+  match String.splitOnce "$loop$" id.binding with
+  | Some (binding, _) -> Some (name id.scope binding)
+  | None -> None
+
 internal upper : String -> Bool
 let upper value =
   let first = String.take 1 value

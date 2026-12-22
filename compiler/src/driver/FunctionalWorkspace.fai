@@ -113,7 +113,11 @@ let run mode paths db =
     if List.isEmpty checked.output.diagnostics then
       match mode with
       | ScalarWorkspace.Check -> checked
-      | ScalarWorkspace.Objects -> objects (Dict.keys checked.output.signatures) checked
+      | ScalarWorkspace.Objects ->
+        let (next, graph) = demand FunctionalBackend.Graph checked
+        match graph with
+        | FunctionalBackend.Components groups -> objects (Dict.keys groups) next
+        | _ -> failed "workspace" graph next
       | ScalarWorkspace.Executable path -> executable path checked
     else
       checked

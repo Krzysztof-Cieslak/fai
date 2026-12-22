@@ -1,0 +1,240 @@
+module CollectionLower
+
+// The generated entry takes a cursor, limit, source, accumulator and any
+// invariant callback inputs. Its recursive edge carries every slot explicitly.
+// It goes through the same borrowing, ownership and instruction queries as
+// a source function.
+internal type Build = Anf.Builder
+
+internal type Hooks = {
+  invoke : Anf.Label -> Dict Int Int -> Pipeline.Callback -> List Int -> Build -> Int * Build,
+  read : Int -> Build -> Int * Build
+}
+
+type Context = {
+  hooks : Hooks,
+  loop : Pipeline.Loop,
+  options : FunctionalOptimize.Options,
+  output : Anf.Rep,
+  site : Int
+}
+
+type Input = { cursor : Int, limit : Int, source : Int }
+
+type Body = {
+  acc : Int,
+  context : Context,
+  cursor : Int,
+  env : Dict Int Int,
+  extras : List Int,
+  failure : Anf.Label,
+  limit : Int,
+  source : Int
+}
+
+let literal site n = Anf.add site Anf.Raw (Anf.Literal n)
+
+let plus site x y = Anf.add site Anf.Raw (Anf.Arithmetic "+" x y)
+
+let oneMore site value builder =
+  let (one, a) = literal site 1 builder
+  plus site value one a
+
+let invoke body fn args builder = body.context.hooks.invoke body.failure body.env fn args builder
+
+let proof ctx = DataOp.checked ctx.options.bounds ctx.options.shadow
+
+let again body next acc builder =
+  let args = next :: body.limit :: body.source :: acc :: body.extras
+  Anf.finish (Anf.Recur args) builder
+
+let replace ctx elem layout array cursor item builder =
+  let policy = proof ctx
+  match layout with
+  | Anf.Spread width ->
+    let (group, a) = Anf.coerce ctx.site layout item builder
+    let (fields, b) = components ctx.site group width 0 [] a
+    NativeRule.emit ctx.site (DataOp.StoreProduct width policy) (array :: cursor :: fields) b
+  | _ -> NativeRule.emit ctx.site (DataOp.SetAt elem policy) [array, cursor, item] builder
+
+let components site group width i reversed builder =
+  if i = width then
+    (List.reverse reversed, builder)
+  else
+    let (part, a) = Anf.project site group i width builder
+    components site group width (i + 1) (part :: reversed) a
+
+consume : Body -> Int -> Int -> Build -> Build
+let consume body next item builder =
+  let ctx = body.context
+  let site = ctx.site
+  let (value, a) =
+    match ctx.loop.consumer with
+    | Pipeline.Sum ->
+      let (raw, first) = Anf.coerce site Anf.Raw item builder
+      plus site body.acc raw first
+    | Pipeline.Count -> oneMore site body.acc builder
+    | Pipeline.Fold f _ -> invoke body f [body.acc, item] builder
+    | Pipeline.Collect elem -> NativeRule.emit site (DataOp.Push elem) [body.acc, item] builder
+    | Pipeline.Replace elem layout -> replace ctx elem layout body.acc body.cursor item builder
+  let (acc, b) = Anf.coerce site ctx.output value a
+  again body next acc b
+
+let stages body next item pending builder =
+  match pending with
+  | [] -> consume body next item builder
+  | Pipeline.Map callback :: rest ->
+    let (result, a) = invoke body callback [item] builder
+    stages body next result rest a
+  | Pipeline.Keep callback :: rest ->
+    let (flag, a) = invoke body callback [item] builder
+    let (yes, b) = Anf.reserve [] a
+    let (no, c) = Anf.reserve [] b
+    let d = Anf.branch flag yes no c
+    let e = again body next body.acc (Anf.enter no d)
+    stages body next item rest (Anf.enter yes e)
+
+let test body builder =
+  let site = body.context.site
+  match body.context.loop.source with
+  | Pipeline.Spine _ ->
+    let (tag, a) = Anf.add site Anf.Raw (Anf.Tag body.cursor) builder
+    let (zero, b) = literal site 0 a
+    Anf.add site Anf.Word (Anf.Compare "<>" tag zero) b
+  | _ -> Anf.add site Anf.Word (Anf.Compare "<" body.cursor body.limit) builder
+
+let input body builder =
+  let ctx = body.context
+  let i = body.cursor
+  match ctx.loop.source with
+  | Pipeline.Spine _ ->
+    let (head, a) = Anf.project ctx.site i 0 2 builder
+    let (tail, b) = Anf.project ctx.site i 1 2 a
+    (head, tail, b)
+  | source ->
+    let (item, a) =
+      match source with
+      | Pipeline.Buffer _ elem ->
+        let values =
+          match ctx.loop.consumer with
+          | Pipeline.Replace _ _ -> body.acc
+          | _ -> body.source
+        NativeRule.emit ctx.site (DataOp.Get elem (proof ctx)) [values, i] builder
+      | Pipeline.Range true _ _ -> plus ctx.site body.source i builder
+      | Pipeline.Copies _ _ -> (body.source, builder)
+      | _ -> (i, builder)
+    let (next, b) = oneMore ctx.site i a
+    (item, next, b)
+
+generate : Context -> List Int -> Anf.Shape -> Result Anf.Function String
+let generate ctx keys shape =
+  let start = Anf.begin shape.inputs
+  let slots = start.current.params
+  match slots with
+  | cursor :: limit :: source :: acc :: extras ->
+    let (failure, a) = Anf.reserve [] start
+    let body = {
+      acc = acc,
+      context = ctx,
+      cursor = cursor,
+      env = Dict.fromList (List.zip keys extras),
+      extras = extras,
+      failure = failure,
+      limit = limit,
+      source = source
+    }
+    let (flag, b) = test body a
+    let (advance, c) = Anf.reserve [] b
+    let (stop, d) = Anf.reserve [] c
+    let e = Anf.branch flag advance stop d
+    let f = Anf.finish (Anf.Return acc) (Anf.enter stop e)
+    let (item, next, g) = input body (Anf.enter advance f)
+    let h = stages body next item ctx.loop.stages g
+    let completed = Anf.finish Anf.Trap (Anf.enter failure h)
+    Result.map (IndexProof.optimize ctx.options) (Anf.function (-1) shape [] slots completed)
+  | _ -> Err "missing collection loop state"
+
+// A fused producer still validates the allocation range at the original
+// construction site. Range subtraction follows the Array API's wrapping
+// count; a List range compares its signed cursor directly to the end.
+let counted ctx zero count source builder =
+  let (limit, next) =
+    match ctx.loop.consumer with
+    | Pipeline.Collect _ -> (count, builder)
+    | _ -> NativeRule.emit ctx.site DataOp.CheckCapacity [count] builder
+  ({ cursor = zero, limit = limit, source = source }, next)
+
+prepare : Context -> Int -> Build -> Input * Build
+let prepare ctx zero builder =
+  let read = ctx.hooks.read
+  match ctx.loop.source with
+  | Pipeline.Range array low high ->
+    let (lo, a) = read low builder
+    let (hi, b) = read high a
+    if array then
+      let (n, c) = Anf.add ctx.site Anf.Raw (Anf.Arithmetic "-" hi lo) b
+      counted ctx zero n lo c
+    else
+      ({ cursor = lo, limit = hi, source = zero }, b)
+  | Pipeline.Indices n ->
+    let (count, a) = read n builder
+    counted ctx zero count zero a
+  | Pipeline.Copies n item ->
+    let (count, a) = read n builder
+    let (value, b) = read item a
+    counted ctx zero count value b
+  | Pipeline.Spine id ->
+    let (xs, a) = read id builder
+    ({ cursor = xs, limit = zero, source = zero }, a)
+  | Pipeline.Buffer id _ ->
+    let (xs, a) = read id builder
+    let (n, b) = NativeRule.emit ctx.site DataOp.Length [xs] a
+    ({ cursor = zero, limit = n, source = xs }, b)
+
+let closures read pending reversed builder =
+  match pending with
+  | [] -> (List.reverse reversed, builder)
+  | key :: rest ->
+    let (value, next) = read key builder
+    closures read rest (value :: reversed) next
+
+let invariants ctx names builder =
+  if ctx.options.callbacks then
+    let keys = Pipeline.captures ctx.loop
+    (keys, List.map (fun id -> Dict.getOr (-1) id names) keys, builder)
+  else
+    let keys = List.map Pipeline.site (Pipeline.callbacks ctx.loop)
+    let (values, next) = closures ctx.hooks.read keys [] builder
+    (keys, values, next)
+
+let start ctx zero seed input builder =
+  match ctx.loop.consumer with
+  | Pipeline.Collect _ ->
+    let (array, a) = NativeRule.emit ctx.site DataOp.Reserve [input.limit] builder
+    (input.source, array, a)
+  | Pipeline.Replace _ _ ->
+    let (array, a) = NativeRule.emit ctx.site DataOp.Unique [input.source] builder
+    (zero, array, a)
+  | _ -> (input.source, seed, builder)
+
+internal lower : Global.Name -> Int -> FunctionalOptimize.Options -> Anf.Rep -> Hooks -> Dict Int Int -> Pipeline.Loop -> Build -> Int * Build
+let lower owner site options output hooks names loop builder =
+  let ctx = { hooks = hooks, loop = loop, options = options, output = output, site = site }
+  let (keys, extra, first) = invariants ctx names builder
+  let (zero, a) = literal site 0 first
+  let (seed, b) =
+    match loop.consumer with
+    | Pipeline.Fold _ initial -> hooks.read initial a
+    | _ -> (zero, a)
+  let (values, c) = prepare ctx zero b
+  let (source, acc, d) = start ctx zero seed values c
+  let (state, e) = Anf.coerce site output acc d
+  let args = values.cursor :: values.limit :: source :: state :: extra
+  let inputs = List.map (fun id -> Dict.getOr Anf.Word id e.repr) args
+  let shape = { inputs = inputs, output = output }
+  match generate ctx keys shape with
+  | Err reason -> Anf.error reason e
+  | Ok fn ->
+    let id = Global.loop owner site
+    let ready = { e with generated = Dict.insert id fn e.generated }
+    Anf.add site output (Anf.Direct id args) ready

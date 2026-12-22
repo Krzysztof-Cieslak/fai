@@ -70,9 +70,13 @@ let settings key input =
   if key = Lowering then
     Query.Done (Options { defaults with
       bounds = opts.bounds,
+      callbacks = opts.callbacks,
+      collections = opts.collections,
       constructors = opts.constructors,
+      fusion = opts.fusion,
       inline = opts.inline,
       loops = opts.loops,
+      mapReuse = opts.mapReuse,
       native = opts.native,
       shadow = opts.shadow,
       spread = opts.spread
@@ -124,6 +128,20 @@ let lower result options =
     helpers controls typed potential Dict.empty
   | _ -> failed "missing typed definition"
 
+let generated id result =
+  match result with
+  | Body parent ->
+    match Dict.get id parent.generated with
+    | None -> failed ("missing generated loop " ++ Global.text id)
+    | Some entry ->
+      Query.Done (Body { parent with
+        entry = entry,
+        generated = Dict.empty,
+        id = id,
+        lambdas = Dict.empty
+      })
+  | _ -> Query.Done result
+
 let calls result =
   match result with
   | Body def -> Query.Done (Definitions (CallFacts.calls def))
@@ -133,11 +151,14 @@ edges : List Global.Name -> Dict Global.Name (List Global.Name) -> Step
 let edges ids graph =
   match ids with
   | [] -> Query.Done (Components (Components.groups graph))
-  | id :: rest ->
-    Query.Demand (Calls id) (fun answer ->
-      match answer with
-      | Definitions targets -> edges rest (Dict.insert id targets graph)
-      | _ -> Query.Done answer)
+  | id :: rest -> Query.Demand (Calls id) (follow id rest graph)
+
+let follow id rest graph answer =
+  match answer with
+  | Definitions targets ->
+    let loops = List.filter (fun target -> Global.owner target = Some id) targets
+    edges (List.append loops rest) (Dict.insert id targets graph)
+  | _ -> Query.Done answer
 
 paths : List String -> List Global.Name -> Step
 let paths files keys =
@@ -298,8 +319,11 @@ let evaluate key =
   | Names path -> Query.Demand (Frontend (FunctionalQueries.File path)) names
   | Eligible id -> Query.Demand (Frontend (FunctionalQueries.Typed id)) eligible
   | Lower id ->
-    Query.Demand (Frontend (FunctionalQueries.Typed id)) (fun result ->
-      Query.Demand Lowering (lower result))
+    match Global.owner id with
+    | Some owner -> Query.Demand (Lower owner) (generated id)
+    | None ->
+      Query.Demand (Frontend (FunctionalQueries.Typed id)) (fun result ->
+        Query.Demand Lowering (lower result))
   | Calls id -> Query.Demand (Lower id) calls
   | Graph -> Query.Input (Front ScalarQueries.Members) graph
   | Component id -> Query.Demand Graph (component id)

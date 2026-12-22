@@ -1,0 +1,32 @@
+module Combinators
+
+let plusThree x = x + 3
+
+let sum n k =
+  Array.foldl (fun acc y ->
+    acc + y) 1 (Array.map plusThree (Array.filter (fun x ->
+    x % 2 = 0) (Array.map (fun x -> x + k) (Array.range 0 n))))
+
+let linked n =
+  List.sum (List.filter (fun k -> k % 3 = 0) (List.map (fun i -> i - 1) (List.range 1 (n + 1))))
+
+let repeat n = Array.sum (Array.map (fun i -> i + 1) (Array.repeat n 41))
+
+let shared source =
+  let captured = Array.map (fun i -> i + Array.unsafeGet 0 source) source
+  Array.sum captured + Array.sum source
+
+let literal = List.foldl (fun acc x -> acc + x) 0 (List.map (fun n -> n + 1) [1, 2, 3])
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let emit x = rt.console.writeLine (Int.toString x)
+  let _ = emit (sum 100000 5)
+  let _ = emit (linked 100000)
+  let _ = emit (repeat 100000)
+  let _ = emit (repeat (-1))
+  let _ = emit (shared [| 8, 9, 10 |])
+  let _ = emit literal
+  let _ = emit (Array.sum (Array.range (-1) 9223372036854775807))
+  let _ = emit (List.sum (List.range 9223372036854775805 9223372036854775807))
+  emit (Array.sum (Array.map (fun x -> x * 2) (Array.init 4 (fun i -> i + 1))))

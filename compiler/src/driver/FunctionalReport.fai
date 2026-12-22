@@ -91,6 +91,10 @@ internal audit : List String -> FunctionalBackend.Database -> String
 let audit paths db =
   let checked = FunctionalWorkspace.run ScalarWorkspace.Check paths db
   if List.isEmpty checked.output.diagnostics then
-    ownership (Dict.keys checked.output.signatures) checked.db []
+    let (next, graph) = Query.get FunctionalBackend.Graph checked.db
+    match graph.result with
+    | Ok (FunctionalBackend.Components groups) -> ownership (Dict.keys groups) next []
+    | Ok (FunctionalBackend.Failed why) -> SourceDriver.failure why
+    | _ -> SourceDriver.failure "missing checked call graph"
   else
     render checked [] None ScalarReport.empty

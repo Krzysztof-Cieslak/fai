@@ -55,7 +55,7 @@ let targets names fn = List.foldl blockTargets names fn.blocks
 let user env id =
   match Dict.get id env with
   | Some (FunctionInfo.Function _) -> true
-  | _ -> false
+  | _ -> Option.isSome (Global.owner id)
 
 internal calls : Anf.Definition -> List Global.Name
 let calls definition =

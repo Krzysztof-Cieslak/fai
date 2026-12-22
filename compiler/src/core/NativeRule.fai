@@ -20,6 +20,9 @@ let shape op =
   | DataOp.SetAt elem _ -> sig [v, i, rep elem] v
   | DataOp.Push elem -> sig [v, rep elem] v
   | DataOp.Reserve -> sig [i] v
+  | DataOp.CheckCapacity -> sig [i] i
+  | DataOp.Unique -> sig [v] v
+  | DataOp.StoreProduct width _ -> sig (v :: i :: List.map (fun _ -> f) (List.range 0 width)) v
   | DataOp.Repeat -> sig [i, v] v
   | DataOp.Bits "complement" -> sig [i] i
   | DataOp.Bits _ -> sig [i, i] i

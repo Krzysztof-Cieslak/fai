@@ -1,0 +1,26 @@
+module SequenceOrder
+
+note : Runtime -> Int -> Int / { Console }
+let note rt x =
+  let _ = rt.console.writeLine (Int.toString x)
+  x
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let xs =
+    Array.map (fun x ->
+      note rt (x + 30)) (Array.filter (fun x ->
+      note rt (x + 20) % 2 = 1) (Array.init (note rt 3) (fun i -> note rt (i + 1))))
+  let _ = note rt (Array.sum xs)
+  let _ =
+    note rt (Array.foldl (fun acc x ->
+      note rt (x + acc)) (note rt 10) (Array.range (note rt 0) (note rt 2)))
+  let _ =
+    note rt (Array.sum (Array.map (fun x ->
+      note rt (x + 10)) (Array.map (fun i -> note rt i) (Array.range 4 7))))
+  let _ =
+    note rt (List.sum (List.map (fun x ->
+      note rt (x + 10)) (List.map (fun i -> note rt i) (List.range 4 7))))
+  let _ = note rt (Array.length (Array.init 0 (fun i -> note rt (1 / i))))
+  let _ = note rt (Array.sum (Array.repeat 0 (note rt 99)))
+  rt.console.writeLine "done"

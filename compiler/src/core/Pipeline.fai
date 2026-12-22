@@ -1,0 +1,242 @@
+module Pipeline
+
+// Recognize only resolved, saturated standard combinators. A local name or
+// an already bound input is a materialized sequence, even at a single use.
+internal type Callback =
+  | Literal Int FreeVariables.Lambda
+  | Named Int Global.Name
+
+internal type Stage =
+  | Map Callback
+  | Keep Callback
+
+internal type Source =
+  | Buffer Int DataOp.Element
+  | Spine Int
+  | Range Bool Int Int
+  | Indices Int
+  | Copies Int Int
+
+internal type Consumer =
+  | Sum
+  | Count
+  | Fold Callback Int
+  | Collect DataOp.Element
+  | Replace DataOp.Element Anf.Rep
+
+internal type Loop = { consumer : Consumer, source : Source, stages : List Stage }
+
+internal type Context = {
+  helpers : FunctionalOptimize.Helpers,
+  lambdas : Dict Int FreeVariables.Lambda,
+  options : FunctionalOptimize.Options,
+  typed : FunctionInfo.Typed
+}
+
+internal site : Callback -> Int
+let site callback =
+  match callback with
+  | Literal i _ | Named i _ -> i
+
+let stageCallback stage =
+  match stage with
+  | Map f | Keep f -> f
+
+internal callbacks : Loop -> List Callback
+let callbacks loop =
+  let stages = List.reverse (List.map stageCallback loop.stages)
+  match loop.consumer with
+  | Fold f _ -> f :: stages
+  | _ -> stages
+
+let capture known f =
+  match f with
+  | Literal _ lambda -> Set.union known (Set.fromList lambda.captures)
+  | Named _ _ -> known
+
+internal captures : Loop -> List Int
+let captures loop = Set.toList (List.foldl capture Set.empty (callbacks loop))
+
+let node body id = Dict.get (FunctionalOptimize.bare body id) body.nodes
+
+let application typed id =
+  match node typed.body id with
+  | Some (Functional.Application callee args) ->
+    match FunctionalOptimize.direct typed.body callee with
+    | None -> None
+    | Some name ->
+      match Dict.get name typed.targets with
+      | Some (FunctionInfo.Function sig) ->
+        if sig.arity = List.length args then Some (name.scope, name.binding, args) else None
+      | _ -> None
+  | _ -> None
+
+// Reordering two stages is legal only if the inner one cannot observe
+// another call, fail, or diverge. Keep arbitrary calls, partial division,
+// higher-order values and data with resource lifetimes as barriers.
+let scalar ty =
+  match ty with
+  | Poly.Apply name [] -> List.member name ["Int", "Float", "Char", "Bool", "Unit"]
+  | _ -> false
+
+let nonzero body id =
+  match node body id with
+  | Some (Functional.Constant (Functional.Number n)) -> n <> 0
+  | _ -> false
+
+let safe typed id op =
+  let ty = Dict.getOr Poly.unit id typed.types
+  if not (scalar ty) then
+    false
+  else
+    match op with
+    | Functional.Constant _ | Functional.Local _ | Functional.Alias _ | Functional.Unary _ _ | Functional.Branch _ _ _ ->
+      true
+    | Functional.Binary symbol _ rhs ->
+      if symbol = "/" || symbol = "%" then
+        ty = Poly.atom "Float" || nonzero typed.body rhs
+      else
+        true
+    | _ -> false
+
+let tree typed strict fuel pending =
+  match pending with
+  | [] -> true
+  | id :: rest ->
+    match Dict.get id typed.body.nodes with
+    | None | Some (Functional.Lambda _ _) -> false
+    | Some op ->
+      if fuel <= 0 || (strict && not (safe typed id op)) then
+        false
+      else
+        tree typed strict (fuel - 1) (List.append (Functional.children op) rest)
+
+let total ctx f =
+  match f with
+  | Literal _ lambda -> tree ctx.typed true 64 [lambda.body]
+  | Named _ name ->
+    match Dict.get name ctx.helpers with
+    | Some helper -> tree helper true 64 [helper.body.root]
+    | None -> false
+
+resolve : Context -> Int -> Int -> Option Callback
+let resolve ctx arity id =
+  let body = ctx.typed.body
+  let index = FunctionalOptimize.bare body id
+  match Dict.get index ctx.lambdas with
+  | Some lambda ->
+    if List.length lambda.parameters = arity && tree ctx.typed false 128 [lambda.body] then
+      Some (Literal index lambda)
+    else
+      None
+  | None ->
+    match FunctionalOptimize.direct body index with
+    | None -> None
+    | Some name ->
+      match Dict.get name ctx.typed.targets with
+      | Some (FunctionInfo.Function sig) ->
+        if sig.arity = arity then Some (Named index name) else None
+      | _ -> None
+
+let typeAt ctx id = Dict.getOr Poly.unit id ctx.typed.types
+
+let element ctx id =
+  match typeAt ctx id with
+  | Poly.Apply _ [ty] -> ty
+  | _ -> Poly.Parameter 0
+
+let stage name f = if name = "filter" then Keep f else Map f
+
+let material ctx array id = if array then Buffer id (DataOp.element (element ctx id)) else Spine id
+
+let chain ctx scope site remaining stages =
+  let array = scope = "Array"
+  let retained = (material ctx array site, stages)
+  if remaining <= 0 || not ctx.options.fusion then
+    retained
+  else
+    match application ctx.typed site with
+    | Some (owner, name, [first, second]) ->
+      if owner <> scope then
+        retained
+      else if name = "range" then
+        (Range array first second, stages)
+      else if array && name = "repeat" && scalar (typeAt ctx second) then
+        (Copies first second, stages)
+      else if array && name = "init" && scalar (element ctx site) then
+        match resolve ctx 1 second with
+        | Some f -> if total ctx f then (Indices first, Map f :: stages) else retained
+        | None -> retained
+      else if (name = "map" || name = "filter") && scalar (element ctx second) && scalar (element ctx site) then
+        match resolve ctx 1 first with
+        | Some f ->
+          if total ctx f then
+            chain ctx scope second (remaining - 1) (stage name f :: stages)
+          else
+            retained
+        | None -> retained
+      else
+        retained
+    | _ -> retained
+
+let consume ctx scope consumer source =
+  let (input, stages) = chain ctx scope source 8 []
+  Some { consumer = consumer, source = input, stages = stages }
+
+let builder ctx site name f source =
+  let result = element ctx site
+  let kind = DataOp.element result
+  let (input, stages) = chain ctx "Array" source 8 [stage name f]
+  let ordinary = Collect kind
+  let consumer =
+    match (input, stages) with
+    | (Buffer _ _, [Map _]) ->
+      let rep = Anf.representation ctx.options.spread result
+      if ctx.options.mapReuse && rep <> Anf.Word && element ctx source = result then
+        Replace kind rep
+      else
+        ordinary
+    | _ -> ordinary
+  Some { consumer = consumer, source = input, stages = stages }
+
+internal identify : Context -> Int -> Option Loop
+let identify ctx site =
+  if not ctx.options.collections || not ctx.options.loops || Library.reserved ctx.typed.body.id.scope then
+    None
+  else
+    match application ctx.typed site with
+    | Some ("Array", "range", [low, high]) -> Some {
+      consumer = Collect DataOp.Integer,
+      source = Range true low high,
+      stages = []
+    }
+    | Some ("Array", "init", [count, callback]) ->
+      match resolve ctx 1 callback with
+      | None -> None
+      | Some f -> Some {
+        consumer = Collect (DataOp.element (element ctx site)),
+        source = Indices count,
+        stages = [Map f]
+      }
+    | Some ("Array", name, [callback, source]) ->
+      if name = "map" || name = "filter" then
+        match resolve ctx 1 callback with
+        | Some f -> builder ctx site name f source
+        | None -> None
+      else
+        None
+    | Some (scope, "foldl", [callback, initial, source]) ->
+      if scope = "Array" || scope = "List" then
+        match resolve ctx 2 callback with
+        | Some f -> consume ctx scope (Fold f initial) source
+        | None -> None
+      else
+        None
+    | Some (scope, "sum", [source]) ->
+      if scope = "Array" || scope = "List" then consume ctx scope Sum source else None
+    | Some ("List", "length", [source]) -> consume ctx "List" Count source
+    | Some ("Array", "length", [source]) ->
+      match chain ctx "Array" source 8 [] with
+      | (Buffer _ _, []) -> None
+      | (input, stages) -> Some { consumer = Count, source = input, stages = stages }
+    | _ -> None

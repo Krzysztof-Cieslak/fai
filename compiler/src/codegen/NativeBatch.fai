@@ -153,6 +153,7 @@ let scalarSlots repr masks binding =
   | Anf.Make _ fields ->
     let mask = NativeLayout.bitmap repr fields
     if mask = 0 then masks else Set.insert mask masks
+  | Anf.Native (DataOp.StoreProduct width _) _ -> Set.insert (NativeLayout.fullMask width) masks
   | Anf.Box id ->
     match Dict.get id repr with
     | Some (Anf.Spread width) -> Set.insert (NativeLayout.fullMask width) masks
@@ -177,7 +178,7 @@ let build definition entry =
   let data = List.append layouts (List.map NativeLayout.text (Set.toList texts))
   let base = { data = data, functions = [entry] }
   let user =
-    if List.isEmpty definition.entry.original.arguments then
+    if List.isEmpty definition.entry.original.arguments || Option.isSome (Global.owner definition.id) then
       Ok base
     else
       wrap definition.id (User definition.entry.signature) base

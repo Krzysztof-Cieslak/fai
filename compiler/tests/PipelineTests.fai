@@ -1,0 +1,110 @@
+module PipelineTests
+
+// A small typed standard surface keeps these query tests independent of
+// file I/O. Native execution tests use the SDK's complete library sources.
+let path = Library.key "Array"
+
+let standard =
+  "module Array\npublic range : Int -> Int -> Array Int\nlet range lo hi = [| lo, hi |]\npublic map : ('a -> 'b / 'e) -> Array 'a -> Array 'b / 'e\nlet map f xs = [| f (Prim.arrayGet xs 0) |]\npublic sum : Array Int -> Int\nlet sum xs = Prim.arrayGet xs 0\npublic length : Array 'a -> Int\nlet length xs = Prim.arrayLength xs\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i xs = Prim.arrayGet xs i\n"
+
+let initial options =
+  let base = FunctionalBackend.configure options (FunctionalBackend.empty 4096)
+  FunctionalBackend.put path (Bytes.fromString standard) base
+
+let compile text db =
+  let source = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M", path] source
+
+let generated name = String.contains name "$loop$"
+
+let loops result = List.filter generated (Dict.keys result.output.objects)
+
+let calls batch = List.map (fun sig -> sig.name) batch.imports
+
+let imports result =
+  List.concatMap calls (Dict.values (Dict.filter (fun name _ ->
+    generated name) result.output.objects))
+
+let enabled = FunctionalOptimize.enabled
+
+let report result = String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics)
+
+let count text n =
+  let result = compile text (initial enabled)
+  Expect.isTrue (report result ++ String.join ", " (loops result)) (List.isEmpty result.output.diagnostics && List.length (loops result) = n)
+
+let program body = "let f n = Array.sum (Array.map (fun x -> " ++ body ++ ") (Array.range 0 n))"
+
+let pure = program "x * 2"
+
+let controls _ =
+  let start = compile pure (initial enabled)
+  let off = { enabled with fusion = false }
+  let edit = compile pure (FunctionalBackend.configure off start.db)
+  let clean = compile pure (initial off)
+  Expect.isTrue (report edit) (List.length (loops start) = 1 && List.length (loops edit) = 3 && clean.output = edit.output && List.member "fai_array_with_capacity" (imports edit) && not (List.member "fai_array_with_capacity" (imports start)))
+
+let callback _ =
+  let specialized = compile pure (initial enabled)
+  let uniform = compile pure (initial { enabled with callbacks = false })
+  Expect.isTrue "one loop, two callback conventions" (loops specialized = loops uniform && not (List.member "fai_apply_n" (imports specialized)) && List.member "fai_apply_n" (imports uniform))
+
+let helper body =
+  "let shift n = " ++ body ++ "\nlet f n = Array.sum (Array.map shift (Array.range 0 n))"
+
+let changed _ =
+  let start = compile (helper "n + 1") (initial enabled)
+  let text = helper "n + 2"
+  let warm = compile text start.db
+  let fresh = compile text (initial enabled)
+  let reverted = compile (helper "n + 1") warm.db
+  let edited key =
+    match key with
+    | FunctionalBackend.Object id -> generated id.binding
+    | _ -> false
+  Expect.isTrue (report warm) (List.length (loops warm) = 1 && List.any edited warm.trace.runs && warm.output = fresh.output && start.output = reverted.output && warm.output.objects <> start.output.objects)
+
+let transition _ =
+  let before = compile pure (initial enabled)
+  let after = compile (program "10 / x") before.db
+  let fresh = compile (program "10 / x") (initial enabled)
+  let restored = compile pure after.db
+  Expect.isTrue "recover all split dependencies" (after.output = fresh.output && List.length (loops after) = 2 && restored.output = before.output)
+
+let movement _ =
+  let before = compile pure (initial enabled)
+  let edited = compile ("// β\n" ++ pure) before.db
+  let semantic key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.Infer _) | FunctionalBackend.Object _ -> true
+    | _ -> false
+  Expect.isTrue "stable generated identity" (List.length (loops before) = 1 && before.output = edited.output && not (List.any semantic edited.trace.runs))
+
+let shared =
+  "let f n =\n  let xs = Array.range 0 n\n  Array.sum (Array.map (fun x -> x + 1) xs) + Array.sum xs"
+
+let unchecked = "let f i xs = Array.unsafeGet i xs + Array.unsafeGet i xs"
+
+let shadow _ =
+  let result = compile unchecked (initial { enabled with shadow = true })
+  match Dict.get "M.f" result.output.objects with
+  | Some batch ->
+    Expect.isTrue "one ordinary check and one shadow check" (List.member "fai_array_index_panic" (calls batch) && List.member "fai_bce_unsound_panic" (calls batch))
+  | None -> Expect.fail (report result)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "generated collection loops" [
+  Test.test "pure nested map and range" (fun _ -> count pure 1),
+  Test.test "a let-bound source stays materialized" (fun _ -> count shared 3),
+  Test.test "unknown divisor is a barrier" (fun _ -> count (program "n / x") 2),
+  Test.test "literal zero divisor is a barrier" (fun _ -> count (program "x / 0") 2),
+  Test.test "known nonzero remainder is total" (fun _ -> count (program "x % 3") 1),
+  Test.test "recursive callback stays ordered" (fun _ ->
+    count (helper "if n = 0 then n else shift (n - 1)") 2),
+  Test.test "cross-stage control keeps typed individual loops" controls,
+  Test.test "callback control retains dispatch" callback,
+  Test.test "inlined callback edits rebuild a generated object" changed,
+  Test.test "lose and restore a totality proof" transition,
+  Test.test "moving a generated loop preserves the cache" movement,
+  Test.test "shadow probes are distinct from ordinary bounds faults" shadow
+]

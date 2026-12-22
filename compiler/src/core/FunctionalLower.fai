@@ -164,8 +164,46 @@ let indirect ctx names site head args builder =
   let (arguments, last) = values ctx names args [] first
   apply site callee arguments last
 
+invoke : Context -> Anf.Label -> EnvMap -> Pipeline.Callback -> List Int -> Build -> Int * Build
+let invoke ctx failure env callback args builder =
+  let id = Pipeline.site callback
+  if not ctx.options.callbacks then
+    apply id (argument env id) args builder
+  else
+    let nested = { ctx with failure = failure, self = false }
+    match callback with
+    | Pipeline.Literal _ lambda ->
+      let (bound, next) = MatchLower.parameters (matching nested) env lambda.parameters args builder
+      value nested bound lambda.body next
+    | Pipeline.Named _ name ->
+      let ty = Dict.getOr Poly.unit id ctx.typed.types
+      let result =
+        match Poly.split (List.length args) ty with
+        | Some (_, _, output) -> output
+        | None -> Poly.Parameter 0
+      let builtin = if ctx.options.native then NativeRule.select name result args else None
+      match (builtin, Dict.get name ctx.typed.targets) with
+      | (Some (code, ordered), _) -> NativeRule.emit id code ordered builder
+      | (None, Some target) -> direct nested id name target args builder
+      | _ -> Anf.error "missing sequence callback" builder
+
 application : Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
 let application ctx names site head args builder =
+  let environment = {
+    helpers = ctx.helpers,
+    lambdas = ctx.lambdas,
+    options = ctx.options,
+    typed = ctx.typed
+  }
+  let loop = if ctx.self then Pipeline.identify environment site else None
+  match loop with
+  | Some recipe ->
+    let hooks = { invoke = invoke ctx, read = value ctx names }
+    CollectionLower.lower ctx.typed.body.id site ctx.options (representation ctx site) hooks names recipe builder
+  | None -> call ctx names site head args builder
+
+call : Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
+let call ctx names site head args builder =
   let body = ctx.typed.body
   let bare = FunctionalOptimize.bare body head
   match Dict.get bare body.nodes with
@@ -393,7 +431,7 @@ let into ctx names dest site builder =
       Anf.finish (Anf.Recur next) final
     | _ -> ordinary ctx names dest site builder
 
-lower : Context -> Int -> List Int -> List Functional.Pattern -> Int -> Result Anf.Function String
+lower : Context -> Int -> List Int -> List Functional.Pattern -> Int -> Result (Anf.Function * Dict Global.Name Anf.Function) String
 let lower ctx index captures params root =
   let count = List.length captures
   let builder = Anf.begin (List.append (Anf.words count) ctx.shape.inputs)
@@ -406,7 +444,8 @@ let lower ctx index captures params root =
   let (locals, next) = MatchLower.parameters (matching active) outer params args first
   let completed = into active locals Finish root next
   let final = Anf.finish Anf.Trap (Anf.enter failure completed)
-  Result.map (IndexProof.optimize ctx.options) (Anf.function index ctx.shape env args final)
+  Result.map (fun fn ->
+    (IndexProof.optimize ctx.options fn, final.generated)) (Anf.function index ctx.shape env args final)
 
 lift : Context -> Int -> FreeVariables.Lambda -> Result (Dict Int Anf.Function) String -> Result (Dict Int Anf.Function) String
 let lift ctx index info acc =
@@ -415,10 +454,31 @@ let lift ctx index info acc =
   | Ok functions ->
     let shape = { inputs = Anf.words (List.length info.parameters), output = Anf.Word }
     let nested = { ctx with self = false, shape = shape }
-    Result.map (fun fn ->
-      Dict.insert index fn functions) (lower nested index info.captures info.parameters info.body)
+    Result.map (fun result ->
+      match result with
+      | (fn, _) ->
+        Dict.insert index fn functions) (lower nested index info.captures info.parameters info.body)
 
 let merge _ helper targets = Dict.union helper.targets targets
+
+let defined binding =
+  match binding.op with
+  | Anf.Closure site _ -> [site]
+  | _ -> []
+
+let closures fn = List.concatMap (fun block -> List.concatMap defined block.bindings) fn.blocks
+
+let reachable functions pending kept =
+  match pending with
+  | [] -> kept
+  | id :: rest ->
+    match Dict.get id functions with
+    | None -> reachable functions rest kept
+    | Some fn ->
+      if Dict.member id kept then
+        reachable functions rest kept
+      else
+        reachable functions (List.append (closures fn) rest) (Dict.insert id fn kept)
 
 internal definition : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
 let definition options helpers typed =
@@ -434,10 +494,17 @@ let definition options helpers typed =
   }
   match lower ctx (-1) [] typed.body.parameters typed.body.root with
   | Err message -> Err message
-  | Ok entry ->
+  | Ok (entry, generated) ->
     match Dict.foldl (lift ctx) (Ok Dict.empty) lambdas with
     | Err message -> Err message
     | Ok lifted ->
       let targets = Dict.foldl merge typed.targets helpers
       let complete = Dict.insert write (FunctionInfo.Primitive FunctionInfo.Write) targets
-      Ok { entry = entry, id = typed.body.id, lambdas = lifted, targets = complete }
+      let live = reachable lifted (closures entry) Dict.empty
+      Ok {
+        entry = entry,
+        generated = generated,
+        id = typed.body.id,
+        lambdas = live,
+        targets = complete
+      }
