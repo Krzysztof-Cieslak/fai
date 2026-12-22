@@ -21,6 +21,7 @@ import bootstrap_scalar
 import bootstrap_functional
 import bootstrap_data
 import bootstrap_services
+import bootstrap_rebuild
 
 ROOT = compiler.ROOT
 OUT = ROOT / "target/bootstrap"
@@ -320,11 +321,29 @@ def programs(action, profile, candidate, reference):
     print(path)
 
 
+def rebuild_inputs(profile, no_build):
+    binary = seed(profile, no_build)
+    manifest = json.loads((OUT / "seed" / profile / "manifest.json").read_bytes())
+    adapter = rust_tools(profile)["fai-clif-adapter"]
+    kit = sdk(profile)
+    metadata = validate_sdk(kit, kit.name, pin()["target"], profile)
+    linker = json.loads((OUT / "reports" / f"sdk-{profile}.json").read_text())["linker"]
+    return binary, manifest, adapter, kit, metadata, linker
+
+
+def rebuild(profile, no_build):
+    inputs = rebuild_inputs(profile, no_build)
+    report = bootstrap_rebuild.create(ROOT, OUT, *inputs)
+    destination = OUT / "reports" / f"self-build-{profile}.json"
+    write_json(destination, report)
+    print(destination)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["seed", "check", "sdk", "reference", "compare",
                                             "inventory", "baseline", "syntax", "native", "queries",
-                                             "scalar", "functional", "data", "services"])
+                                             "scalar", "functional", "data", "services", "self-build"])
     parser.add_argument("files", nargs="*", help="Fai sources for reference, two reports for compare")
     parser.add_argument("--profile", choices=compiler.PROFILES, default="ci")
     parser.add_argument("--no-build", action="store_true", help="require a cached seed")
@@ -356,6 +375,9 @@ def main():
         return
     if args.files:
         parser.error("unexpected file arguments")
+    if args.action == "self-build":
+        rebuild(args.profile, args.no_build)
+        return
     if args.action == "sdk":
         print(sdk(args.profile))
         return
