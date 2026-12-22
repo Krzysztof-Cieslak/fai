@@ -1,7 +1,13 @@
 # Private native object protocol
 
-`fai-clif-adapter BATCH.json OUTPUT.o` accepts one trusted compiler batch per
-invocation. Version 1 targets x86-64 System V on Linux. The adapter has no Fai
+`fai-clif-adapter BATCH.json OUTPUT.o` accepts a trusted compiler batch.
+`fai-clif-adapter --many IN1 OUT1 IN2 OUT2 ...` accepts 1–32 independent
+input/output pairs, each producing a separate object. Each pair has its own
+symbol and validation context. Successful results are newline-delimited JSON
+in input order. A failed invocation returns just one error with the failing
+zero-based batch index in its message. Earlier outputs in the temporary
+work directory must be discarded on failure. Version 1 targets x86-64
+System V on Linux. The adapter has no Fai
 crate dependencies. Fai decides representations, ownership, direct versus
 indirect calls, symbols, static bytes and relocations. Cranelift selects and
 encodes machine instructions. Treat the input as native code: validation checks
@@ -63,7 +69,8 @@ Only ASCII letters, digits and underscores are allowed in symbol names.
 The adapter accepts up to 64 MiB, validates the complete request, then runs
 Cranelift verification for every function. It creates a new object exclusively.
 On success, one JSON line includes `version`, `ok`, exported `symbols`,
-`objectBytes`, `inputBytes`, `readAndValidateNs` and `compileNs`. Failure exits
+`objectBytes`, `inputBytes`, `readNs`, `validateNs`, `readAndValidateNs`,
+`compileNs` and `writeNs`. The validation interval includes decoding. Failure exits
 nonzero with `ok: false` and `error.message`. Where applicable `error.function`,
 `error.block` and `error.operation` identify the original instruction; the
 terminator index equals the number of operations. Indices start at zero.
