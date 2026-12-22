@@ -269,6 +269,7 @@ thin client for the `fai lsp` language server plus syntax highlighting.
 - [`docs/CLI.md`](docs/CLI.md) — the command-line and daemon reference.
 - [`docs/ERROR_CODES.md`](docs/ERROR_CODES.md) — the catalog of `FAInnnn` diagnostics.
 - [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md) — a feasibility study on bootstrapping the compiler in Fai.
+- [`docs/BOOTSTRAPPING.md`](docs/BOOTSTRAPPING.md) — implementation order and evidence required for a self-hosted incremental, optimizing compiler.
 
 ## Contributing
 

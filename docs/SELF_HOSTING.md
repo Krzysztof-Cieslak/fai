@@ -4,6 +4,10 @@
 The shipping compiler is written in Rust. This report describes an experiment;
 the [current design decisions](MEMORY.md) still apply.
 
+See [Bootstrapping the Fai compiler](BOOTSTRAPPING.md) for the implementation
+sequence and qualification criteria. Incremental evaluation and optimization
+start with the first supported language features.
+
 **Recommendation:** Write the compiler in Fai, including the optimizer,
 Perceus ownership analysis and the code that constructs low-level instructions.
 Keep a Rust adapter to Cranelift and the existing native runtime for the first
