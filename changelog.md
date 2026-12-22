@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+- Refresh the published JSON example to use `json` 0.1.1 on Fai 0.1.x and
+  0.2.x. Check that the README command matches the sample's dependency.
+
 ### Fixed
 - Isolate TCP, UDP and regex tests that allocate Fai values so parallel
   runtime tests can check live objects and bytes reliably.

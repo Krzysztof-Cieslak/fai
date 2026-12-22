@@ -1,11 +1,10 @@
 # Published JSON dependency example
 
-A private runnable project using the published `json` library, not this
-repository's workspace overrides or copied library sources. The manifest requests
-the `0.1.x` package series; the committed `fai.lock` pins the actual `0.1.0` Git
-release and source checksum.
+A private runnable project using the published `json` library. The manifest
+requests `^0.1.1`; the committed `fai.lock` pins the `0.1.1` Git release and
+its source checksum on all six supported platforms.
 
-Install Fai 0.1.x and Git, then run from this directory:
+Install Fai 0.1.x or 0.2.x and Git, then run from this directory:
 
 ```sh
 fai resolve --locked
