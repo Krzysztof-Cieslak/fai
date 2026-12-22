@@ -1,0 +1,57 @@
+module DataOp
+
+// Concrete slot operations keep scalar values in registers. Generic reads
+// still consult the array descriptor, including for a boxed Float result.
+internal type Element =
+  | Integer
+  | FloatSlot
+  | Uniform
+  | Dynamic
+
+internal type Bounds =
+  | Checked
+  | Proven
+  | Shadow
+
+internal type Code =
+  | Length
+  | ByteAt Bounds
+  | Get Element Bounds
+  | SetAt Element Bounds
+  | Push Element
+  | Reserve
+  | Repeat
+  | Bits String
+  | ToFloat
+  | ToInt
+  | SquareRoot
+  | FromBits
+  | ToBits
+  | ShowInt
+  | Substring
+  | Take
+  | Drop
+  | Slice
+
+internal element : Poly.Ty -> Element
+let element ty =
+  match ty with
+  | Poly.Apply "Int" [] -> Integer
+  | Poly.Apply "Float" [] -> FloatSlot
+  | Poly.Apply _ _ -> Uniform
+  | _ -> Dynamic
+
+internal borrowed : Code -> List Bool
+let borrowed op =
+  match op with
+  | Length -> [true]
+  | ByteAt _ | Get _ _ -> [true, true]
+  | Slice -> [false, false, true]
+  | SetAt _ _ | Substring -> [false, false, false]
+  | Take | Drop | Push _ | Repeat -> [false, false]
+  | Bits "complement" -> [false]
+  | Bits _ -> [false, false]
+  | _ -> [false]
+
+internal checked : Bool -> Bool -> Bounds
+let checked enabled shadow = if not enabled then Checked else if shadow then Shadow else Proven

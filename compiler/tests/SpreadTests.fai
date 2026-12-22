@@ -65,7 +65,8 @@ let tests = Test.describe "scalar replacement" [
   Test.test "four-register private return" direct,
   Test.test "eight-field limit" (fun _ -> shape (width 8) (f 8) (f 8)),
   Test.test "wider products stay boxed" (fun _ -> shape (width 9) [word] [word]),
-  Test.test "generic pairs use uniform fields" (fun _ -> shape "let f (a, b) = (b, a)" [
+  Test.test "generic pairs keep their owner and reuse token" (fun _ -> shape "let f (a, b) = (b, a)" [
+    word,
     word
   ] [word]),
   Test.test "literal data slots carry Float masks" mixed,

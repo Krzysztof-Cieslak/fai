@@ -1,0 +1,176 @@
+module NativeData
+
+let word kind a b = Flow.emit Machine.I64 (Machine.Bin kind a b)
+
+let test kind a b = Flow.emit Machine.I8 (Machine.Bin kind a b)
+
+let load base offset = Flow.emit Machine.I64 (Machine.Load Machine.I64 base offset)
+
+let first label = Option.withDefault (-1) (List.head label.params)
+
+let guard valid fault builder =
+  let (yes, a) = Flow.reserve [] builder
+  let (no, b) = Flow.reserve [] a
+  let c = Flow.enter no (Flow.branch valid yes no b)
+  let (_, d) = Flow.apply [] (Machine.Call (Machine.signature fault [] []) []) c
+  Flow.enter yes (Flow.close Machine.Trap d)
+
+// Both Bytes and Array have a raw, signed-representable length at byte
+// offset 24. Compare before doing any pointer arithmetic or tagging.
+let checked bounds bytes buffer index builder =
+  if bounds = DataOp.Proven then
+    builder
+  else
+    let (n, a) = load buffer 24 builder
+    let (zero, b) = NativeOps.constant 0 a
+    let (lower, c) = test Machine.AtLeast index zero b
+    let (upper, d) = test Machine.Less index n c
+    let (valid, e) = Flow.emit Machine.I8 (Machine.Bin Machine.BitAnd lower upper) d
+    let panic =
+      if bounds = DataOp.Shadow then
+        "fai_bce_unsound_panic"
+      else if bytes then "fai_bytes_index_panic" else "fai_array_index_panic"
+    guard valid panic e
+
+let address array index builder =
+  let (three, a) = NativeOps.constant 3 builder
+  let (offset, b) = word Machine.Shl index three a
+  word Machine.Add array offset b
+
+let byteAt bounds buffer index builder =
+  let a = checked bounds true buffer index builder
+  let (base, b) = word Machine.Add buffer index a
+  let (byte, c) = Flow.emit Machine.I8 (Machine.Load Machine.I8 base 32) b
+  Flow.emit Machine.I64 (Machine.UnaryOp Machine.ExtendByte byte) c
+
+// Every valid array index fits the immediate payload. A generic read
+// still needs the runtime's self-tag check and may return a Float box.
+let tag index builder =
+  let (one, a) = NativeOps.constant 1 builder
+  let (shifted, b) = word Machine.Shl index one a
+  word Machine.BitOr shifted one b
+
+let get elem bounds array index builder =
+  let a = checked bounds false array index builder
+  match elem with
+  | DataOp.Dynamic ->
+    let (slot, b) = tag index a
+    NativeOps.call "fai_array_get_borrowed" [array, slot] b
+  | _ ->
+    let (base, b) = address array index a
+    if elem = DataOp.FloatSlot then
+      Flow.emit Machine.F64 (Machine.Load Machine.F64 base 32) b
+    else
+      let (value, c) = load base 32 b
+      if elem = DataOp.Integer then
+        NativeOps.unbox Anf.Raw value c
+      else
+        NativeOps.call "fai_dup" [value] c
+
+let uniform elem value builder =
+  match elem with
+  | DataOp.Integer -> NativeOps.box Anf.Raw value builder
+  | DataOp.FloatSlot -> NativeOps.box Anf.Real value builder
+  | _ -> (value, builder)
+
+let fallback append elem array index value builder =
+  let (item, a) = uniform elem value builder
+  if append then
+    NativeOps.call "fai_array_push" [array, item] a
+  else
+    let (tagged, b) = tag index a
+    NativeOps.call "fai_array_set" [array, tagged, item] b
+
+let permitted append array index builder =
+  let (count, a) = load array 0 builder
+  let (one, b) = NativeOps.constant 1 a
+  let (unique, c) = test Machine.Equal count one b
+  if not append then
+    (unique, c)
+  else
+    let (size, d) = load array 16 c
+    let (start, e) = NativeOps.constant 32 d
+    let (space, f) = word Machine.Sub size start e
+    let (three, g) = NativeOps.constant 3 f
+    let (capacity, h) = word Machine.Ushr space three g
+    let (room, i) = test Machine.Less index capacity h
+    Flow.emit Machine.I8 (Machine.Bin Machine.BitAnd unique room) i
+
+let write append elem array index value builder =
+  let (base, a) = address array index builder
+  let (item, b) = if elem = DataOp.Integer then NativeOps.box Anf.Raw value a else (value, a)
+  let c =
+    if append || elem = DataOp.FloatSlot then
+      NativeOps.store item base 32 b
+    else
+      let (previous, next) = load base 32 b
+      NativeOps.drop previous (NativeOps.store item base 32 next)
+  if not append then
+    c
+  else
+    let d =
+      if elem = DataOp.FloatSlot then
+        let (desc, next) = NativeOps.address "FAI_FLOAT_ARRAY_DESC" c
+        NativeOps.store desc array 8 next
+      else
+        c
+    let (one, e) = NativeOps.constant 1 d
+    let (length, f) = word Machine.Add index one e
+    NativeOps.store length array 24 f
+
+// The ownership pass supplies one owner of the array and one of any
+// boxed element. Only a sole local reference can take the direct store.
+let modify append elem array index value builder =
+  if elem = DataOp.Dynamic then
+    fallback append elem array index value builder
+  else
+    let (fast, a) = Flow.reserve [] builder
+    let (slow, b) = Flow.reserve [] a
+    let (join, c) = Flow.reserve [Machine.I64] b
+    let (ok, d) = permitted append array index c
+    let e = write append elem array index value (Flow.enter fast (Flow.branch ok fast slow d))
+    let (copy, f) =
+      fallback append elem array index value (Flow.enter slow (Flow.jump join [array] e))
+    (first join, Flow.enter join (Flow.jump join [copy] f))
+
+let bitwise name =
+  match name with
+  | "and" -> Machine.BitAnd
+  | "or" -> Machine.BitOr
+  | "xor" -> Machine.BitXor
+  | "shiftLeft" -> Machine.Shl
+  | "shiftRight" -> Machine.Shr
+  | _ -> Machine.Ushr
+
+internal operation : DataOp.Code -> List Int -> Flow.Builder -> NativeOps.Emission
+let operation op args builder =
+  match (op, args) with
+  | (DataOp.Length, [buffer]) -> load buffer 24 builder
+  | (DataOp.ByteAt proof, [buffer, i]) -> byteAt proof buffer i builder
+  | (DataOp.Get elem proof, [array, i]) -> get elem proof array i builder
+  | (DataOp.SetAt elem proof, [array, i, item]) ->
+    modify false elem array i item (checked proof false array i builder)
+  | (DataOp.Push elem, [array, item]) ->
+    let (index, a) = load array 24 builder
+    modify true elem array index item a
+  | (DataOp.Reserve, [size]) ->
+    let (count, a) = NativeOps.box Anf.Raw size builder
+    NativeOps.call "fai_array_with_capacity" [count] a
+  | (DataOp.Repeat, [size, item]) ->
+    let (count, a) = NativeOps.box Anf.Raw size builder
+    NativeOps.call "fai_array_repeat" [count, item] a
+  | (DataOp.Bits "complement", [x]) ->
+    let (mask, a) = NativeOps.constant (-1) builder
+    word Machine.BitXor x mask a
+  | (DataOp.Bits name, [x, y]) -> word (bitwise name) x y builder
+  | (DataOp.ToFloat, [x]) -> Flow.emit Machine.F64 (Machine.UnaryOp Machine.SignedToFloat x) builder
+  | (DataOp.ToInt, [x]) -> Flow.emit Machine.I64 (Machine.UnaryOp Machine.TruncateSigned x) builder
+  | (DataOp.SquareRoot, [x]) -> Flow.emit Machine.F64 (Machine.UnaryOp Machine.SquareRoot x) builder
+  | (DataOp.FromBits, [x]) -> NativeOps.float x builder
+  | (DataOp.ToBits, [x]) -> NativeOps.bits x builder
+  | (DataOp.ShowInt, _) -> NativeOps.call "fai_int_to_string_raw" args builder
+  | (DataOp.Substring, _) -> NativeOps.call "fai_string_substring_raw" args builder
+  | (DataOp.Take, _) -> NativeOps.call "fai_string_take_raw" args builder
+  | (DataOp.Drop, _) -> NativeOps.call "fai_string_drop_raw" args builder
+  | (DataOp.Slice, _) -> NativeOps.call "fai_bytes_slice_raw_borrowed" args builder
+  | _ -> (-1, builder)

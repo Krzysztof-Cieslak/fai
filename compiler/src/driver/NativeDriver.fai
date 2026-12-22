@@ -52,6 +52,9 @@ let control language mode =
     "no-inline",
     "no-constructors",
     "no-spread",
+    "no-native",
+    "no-bounds",
+    "shadow-bounds",
     "no-reuse",
     "no-tokens",
     "no-stack"
@@ -102,10 +105,13 @@ let scalarDb selection =
 let functionalDb selection =
   let options = {
     borrow = selection <> "no-borrow",
+    bounds = selection <> "no-bounds",
     constructors = selection <> "no-constructors",
     inline = selection <> "no-inline",
     loops = selection <> "no-loops",
+    native = selection <> "no-native",
     reuse = selection <> "no-reuse",
+    shadow = selection = "shadow-bounds",
     spread = selection <> "no-spread",
     stack = selection <> "no-stack",
     tokens = selection <> "no-tokens"

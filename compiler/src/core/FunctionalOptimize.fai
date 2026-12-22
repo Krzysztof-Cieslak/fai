@@ -2,10 +2,13 @@ module FunctionalOptimize
 
 internal type Options = {
   borrow : Bool,
+  bounds : Bool,
   constructors : Bool,
   inline : Bool,
   loops : Bool,
+  native : Bool,
   reuse : Bool,
+  shadow : Bool,
   spread : Bool,
   stack : Bool,
   tokens : Bool
@@ -14,10 +17,13 @@ internal type Options = {
 internal enabled : Options
 let enabled = {
   borrow = true,
+  bounds = true,
   constructors = true,
   inline = true,
   loops = true,
+  native = true,
   reuse = true,
+  shadow = false,
   spread = true,
   stack = true,
   tokens = true

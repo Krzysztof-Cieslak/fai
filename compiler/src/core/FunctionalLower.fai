@@ -60,10 +60,21 @@ let append site result element =
   match result with
   | (array, builder) -> primitive site "arrayPush" [array, element] builder
 
-let array site inputs builder =
+let array ctx site inputs builder =
   let (count, first) = Anf.add site Anf.Raw (Anf.Literal (List.length inputs)) builder
-  let initial = primitive site "arrayWithCapacity" [count] first
-  List.foldl (append site) initial inputs
+  if ctx.options.native then
+    let initial = NativeRule.emit site DataOp.Reserve [count] first
+    let element =
+      match Dict.get site ctx.typed.types with
+      | Some (Poly.Apply "Array" [ty]) -> DataOp.element ty
+      | _ -> DataOp.Dynamic
+    let push result item =
+      match result with
+      | (xs, next) -> NativeRule.emit site (DataOp.Push element) [xs, item] next
+    List.foldl push initial inputs
+  else
+    let initial = primitive site "arrayWithCapacity" [count] first
+    List.foldl (append site) initial inputs
 
 let arity target =
   match target with
@@ -173,7 +184,18 @@ let application ctx names site head args builder =
         indirect ctx names site head args builder
       else
         let (inputs, first) = values ctx names args [] builder
-        let (result, next) = direct ctx site name target (List.take count inputs) first
+        let specialized =
+          match target with
+          | FunctionInfo.Function _ ->
+            if ctx.options.native && List.length args = count then
+              NativeRule.select name (Dict.getOr Poly.unit site ctx.typed.types) inputs
+            else
+              None
+          | _ -> None
+        let (result, next) =
+          match specialized with
+          | Some (code, ordered) -> NativeRule.emit site code ordered first
+          | None -> direct ctx site name target (List.take count inputs) first
         apply site result (List.drop count inputs) next
   | _ -> indirect ctx names site head args builder
 
@@ -228,7 +250,7 @@ let expression ctx names site op builder =
     list site inputs next
   | Functional.ArrayValue ids ->
     let (inputs, next) = values ctx names ids [] builder
-    array site inputs next
+    array ctx site inputs next
   | Functional.Tuple ids ->
     let (inputs, next) = values ctx names ids [] builder
     Anf.product site (representation ctx site) inputs next
@@ -384,7 +406,7 @@ let lower ctx index captures params root =
   let (locals, next) = MatchLower.parameters (matching active) outer params args first
   let completed = into active locals Finish root next
   let final = Anf.finish Anf.Trap (Anf.enter failure completed)
-  Anf.function index ctx.shape env args final
+  Result.map (IndexProof.optimize ctx.options) (Anf.function index ctx.shape env args final)
 
 lift : Context -> Int -> FreeVariables.Lambda -> Result (Dict Int Anf.Function) String -> Result (Dict Int Anf.Function) String
 let lift ctx index info acc =
