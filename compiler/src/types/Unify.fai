@@ -1,0 +1,275 @@
+module Unify
+
+// Solver cells live in a persistent arena. The local worklists below hold
+// indices only; they never retain earlier snapshots of the arena.
+internal type Cell =
+  | Free Int
+  | Rigid Int
+  | Node String (List Poly.Id)
+  | Link Poly.Id
+
+internal type Work = {
+  compressed : Int,
+  generalized : Int,
+  instantiated : Int,
+  lowered : Int,
+  occurs : Int,
+  resolved : Int,
+  unified : Int
+}
+
+internal opaque type State = { cells : Dict Poly.Id Cell, next : Int, work : Work }
+
+internal type Problem =
+  | Infinite
+  | Mismatch
+  | Limit
+
+internal empty : State
+let empty = {
+  cells = Dict.empty,
+  next = 0,
+  work = {
+    compressed = 0,
+    generalized = 0,
+    instantiated = 0,
+    lowered = 0,
+    occurs = 0,
+    resolved = 0,
+    unified = 0
+  }
+}
+
+internal work : State -> Work
+let work state = state.work
+
+internal size : State -> Int
+let size state = state.next
+
+internal allocate : Cell -> State -> Poly.Id * State
+let allocate cell state =
+  let id = Poly.Id state.next
+  (id, { state with cells = Dict.insert id cell state.cells, next = state.next + 1 })
+
+internal fresh : Int -> State -> Poly.Id * State
+let fresh level state = allocate (Free level) state
+
+internal node : String -> List Poly.Id -> State -> Poly.Id * State
+let node name fields state = allocate (Node name fields) state
+
+internal atom : String -> State -> Poly.Id * State
+let atom name state = node name [] state
+
+internal arrow : Poly.Id -> Poly.Id -> Poly.Id -> State -> Poly.Id * State
+let arrow input effect output state = node "->" [input, effect, output] state
+
+let write id cell state = { state with cells = Dict.insert id cell state.cells }
+
+let follow id trail cells =
+  match Dict.get id cells with
+  | Some (Link parent) -> follow parent (id :: trail) cells
+  | Some cell -> (id, cell, trail)
+  | None -> (id, Rigid (-1), trail)
+
+internal resolve : Poly.Id -> State -> Poly.Id * Cell * State
+let resolve id state =
+  let (root, cell, trail) = follow id [] state.cells
+  let count = List.length trail
+  let stats = state.work
+  let compressed = if count < 2 then 0 else count - 1
+  let work = { stats with
+    compressed = stats.compressed + compressed,
+    resolved = stats.resolved + count + 1
+  }
+  let next =
+    // The final link already points at the representative.
+    List.foldl (fun db key -> write key (Link root) db) { state with work = work } (List.tail trail)
+  (root, cell, next)
+
+// When an outer variable acquires a structure, free variables in that
+// structure can no longer be generalized at the inner binding. Visit shared
+// descendants once even for repeated, deeply nested application arguments.
+occurs : Poly.Id -> Int -> List Poly.Id -> Set Poly.Id -> State -> Result State Problem
+let occurs needle level pending seen state =
+  match pending with
+  | [] -> Ok state
+  | first :: rest ->
+    let (id, cell, next) = resolve first state
+    if id = needle then
+      Err Infinite
+    else if Set.member id seen then
+      occurs needle level rest seen next
+    else
+      let visited = Set.insert id seen
+      let stats = next.work
+      let steps = { stats with occurs = stats.occurs + 1 }
+      let updated = { next with work = steps }
+      match cell with
+      | Node _ children -> occurs needle level (List.append children rest) visited updated
+      | Free depth ->
+        let lowered =
+          if depth > level then
+            write id (Free level) { updated with work = { steps with lowered = steps.lowered + 1 } }
+          else
+            updated
+        occurs needle level rest visited lowered
+      | _ -> occurs needle level rest visited updated
+
+let bind id level other cell state =
+  match cell with
+  | Node _ fields ->
+    match occurs id level fields Set.empty state with
+    | Ok next -> Ok (write id (Link other) next)
+    | Err problem -> Err problem
+  | Free depth ->
+    if depth < level then Ok (write id (Link other) state) else Ok (write other (Link id) state)
+  | Rigid _ -> Ok (write id (Link other) state)
+  | Link _ -> Err Mismatch
+
+type Pair = Poly.Id * Poly.Id
+
+// Structural equality is a worklist of equations over representatives.
+// Remembering equal node pairs prevents exponential work on shared DAGs.
+equations : List Pair -> Set Pair -> State -> Result State Problem
+let equations pending seen state =
+  match pending with
+  | [] -> Ok state
+  | (a, b) :: rest ->
+    let (x, left, first) = resolve a state
+    let (y, right, next) = resolve b first
+    let stats = next.work
+    let checked = { next with work = { stats with unified = stats.unified + 1 } }
+    if x = y || Set.member (x, y) seen then
+      equations rest seen checked
+    else
+      match (left, right) with
+      | (Node name args, Node other fields) ->
+        if name <> other || List.length args <> List.length fields then
+          Err Mismatch
+        else
+          equations (List.append (List.zip args fields) rest) (Set.insert (x, y) seen) checked
+      | (Free level, _) ->
+        match bind x level y right checked with
+        | Ok updated -> equations rest seen updated
+        | Err problem -> Err problem
+      | (_, Free level) ->
+        match bind y level x left checked with
+        | Ok updated -> equations rest seen updated
+        | Err problem -> Err problem
+      | _ -> Err Mismatch
+
+internal unify : Poly.Id -> Poly.Id -> State -> Result State Problem
+let unify left right state = equations [(left, right)] Set.empty state
+
+type Copy =
+  | Expand Poly.Ty
+  | Construct String Int
+
+type Copies = { parameters : Dict Int Poly.Id, stack : List Poly.Id }
+
+let pushed value copies = { copies with stack = value :: copies.stack }
+
+copy : Bool -> Int -> List Copy -> Copies -> State -> Result (Poly.Id * State) Problem
+let copy rigid level pending copies state =
+  match pending with
+  | [] ->
+    match copies.stack with
+    | [id] -> Ok (id, state)
+    | _ -> Err Mismatch
+  | Expand ty :: rest ->
+    let stats = state.work
+    let next = { state with work = { stats with instantiated = stats.instantiated + 1 } }
+    match ty with
+    | Poly.Shared id -> copy rigid level rest (pushed id copies) next
+    | Poly.Apply name args ->
+      let work = List.append (List.map Expand args) (Construct name (List.length args) :: rest)
+      copy rigid level work copies next
+    | Poly.Parameter index ->
+      match Dict.get index copies.parameters with
+      | Some previous -> copy rigid level rest (pushed previous copies) next
+      | None ->
+        let (id, updated) = allocate (if rigid then Rigid index else Free level) next
+        let values = {
+          parameters = Dict.insert index id copies.parameters,
+          stack = id :: copies.stack
+        }
+        copy rigid level rest values updated
+  | Construct name count :: rest ->
+    let args = List.reverse (List.take count copies.stack)
+    let (id, next) = node name args state
+    copy rigid level rest { copies with stack = id :: List.drop count copies.stack } next
+
+internal instantiate : Int -> Poly.Ty -> State -> Result (Poly.Id * State) Problem
+let instantiate level ty state =
+  copy false level [Expand ty] { parameters = Dict.empty, stack = [] } state
+
+internal rigid : Poly.Ty -> State -> Result (Poly.Id * State) Problem
+let rigid ty state = copy true 0 [Expand ty] { parameters = Dict.empty, stack = [] } state
+
+type Visit =
+  | Read Poly.Id
+  | Finish Poly.Id String Int
+
+type Template = { depth : Int, size : Int, ty : Poly.Ty }
+
+type Freeze = { names : Dict Poly.Id Int, seen : Dict Poly.Id Template, stack : List Template }
+
+let remember id value frozen = { frozen with
+  seen = Dict.insert id value frozen.seen,
+  stack = value :: frozen.stack
+}
+
+let leaf ty = { depth = 1, size = 1, ty = ty }
+
+let quantify id frozen =
+  let index = Dict.size frozen.names
+  remember id (leaf (Poly.Parameter index)) { frozen with
+    names = Dict.insert id index frozen.names
+  }
+
+let taller maximum arg = if arg.depth > maximum then arg.depth else maximum
+
+freeze : Int -> List Visit -> Freeze -> State -> Result (List Poly.Ty * State) Problem
+let freeze level pending frozen state =
+  match pending with
+  | [] -> Ok (List.map (fun entry -> entry.ty) (List.reverse frozen.stack), state)
+  | Read start :: rest ->
+    let (id, cell, resolved) = resolve start state
+    match Dict.get id frozen.seen with
+    | Some ty -> freeze level rest { frozen with stack = ty :: frozen.stack } resolved
+    | None ->
+      let stats = resolved.work
+      let next = { resolved with work = { stats with generalized = stats.generalized + 1 } }
+      match cell with
+      | Node name args ->
+        let work = List.append (List.map Read args) (Finish id name (List.length args) :: rest)
+        freeze level work frozen next
+      | Free depth ->
+        let result =
+          if depth > level then quantify id frozen else remember id (leaf (Poly.Shared id)) frozen
+        freeze level rest result next
+      | Rigid _ ->
+        let result =
+          if level < 0 then quantify id frozen else remember id (leaf (Poly.Shared id)) frozen
+        freeze level rest result next
+      | Link _ -> Err Mismatch
+  | Finish id name count :: rest ->
+    let args = List.reverse (List.take count frozen.stack)
+    let size = List.foldl (fun n entry -> n + entry.size) 1 args
+    let depth = 1 + List.foldl taller 0 args
+    // A small shared solver graph can describe an exponentially large
+    // printed or instantiated type. Account for that expansion before use.
+    if size > 131072 || depth > 512 then
+      Err Limit
+    else
+      let ty = Poly.Apply name (List.map (fun entry -> entry.ty) args)
+      let value = { depth = depth, size = size, ty = ty }
+      let result = remember id value { frozen with stack = List.drop count frozen.stack }
+      freeze level rest result state
+
+/// Use one renaming and memo table for all types of a binding. Starting
+/// with the signature makes exported parameter names stable across edits.
+internal generalize : Int -> List Poly.Id -> State -> Result (List Poly.Ty * State) Problem
+let generalize level ids state =
+  let initial = { names = Dict.empty, seen = Dict.empty, stack = [] }
+  freeze level (List.map Read ids) initial state
