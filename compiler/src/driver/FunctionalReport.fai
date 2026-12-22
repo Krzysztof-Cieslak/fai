@@ -101,3 +101,63 @@ let audit paths db =
     | _ -> SourceDriver.failure "missing checked call graph"
   else
     render checked [] None ScalarReport.empty
+
+// Keep the generalized binder and every instantiation available for
+// comparison. The expression's position comes from the checked revision;
+// binder IDs and solved types belong to the position-independent body.
+use : List Int -> FunctionInfo.Typed -> Functional.Locations -> Int -> Functional.Op -> List String -> List String
+let use rows typed sites site op found =
+  match (op, Dict.get site typed.types, Dict.get site sites.positions) with
+  | (Functional.Local slot, Some ty, Some span) ->
+    let info = JsonText.object [
+      ("name", JsonText.string (Dict.getOr "_" slot sites.locals)),
+      ("slot", Int.toString slot),
+      ("type", JsonText.string (Poly.showWith rows ty)),
+      ("span", TreeReport.span span)
+    ]
+    info :: found
+  | _ -> found
+
+observeBody : Functional.Locations -> FunctionInfo.Typed -> String
+let observeBody sites typed =
+  let sig = typed.signature
+  let rows =
+    Poly.effects (sig.scheme :: List.append (Dict.values typed.locals) (Dict.values typed.types))
+  let uses = Dict.foldl (use rows typed sites) [] typed.body.nodes
+  JsonText.object [
+    ("arity", Int.toString sig.arity),
+    ("forcing", JsonText.string (Poly.showWith rows sig.forcing)),
+    ("uses", JsonText.array (List.reverse uses))
+  ]
+
+type Observations = { db : FunctionalBackend.Database, rows : List (String * String) }
+
+observeOne : Global.Name -> Functional.Locations -> Observations -> Observations
+let observeOne id sites state =
+  let (next, result) = Query.get (FunctionalBackend.Frontend (FunctionalQueries.Typed id)) state.db
+  match result.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Checked typed)) ->
+    let fields = (Global.text id, observeBody sites typed)
+    { db = next, rows = fields :: state.rows }
+  | _ -> { state with db = next }
+
+observeFile : Observations -> String -> Observations
+let observeFile state path =
+  let (next, result) = Query.get (FunctionalBackend.Frontend (FunctionalQueries.File path)) state.db
+  match result.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Collected file)) ->
+    Dict.foldl observeOne { state with db = next } file.locations
+  | _ -> { state with db = next }
+
+internal observe : List String -> List String -> FunctionalBackend.Database -> String
+let observe standard paths db =
+  let checked = FunctionalWorkspace.run ScalarWorkspace.Check (List.append standard paths) db
+  let clean = List.isEmpty checked.output.diagnostics
+  let initial = { db = checked.db, rows = [] }
+  let observed = if clean then List.foldl observeFile initial (List.sort paths) else initial
+  JsonText.object [
+    ("schemaVersion", "1"),
+    ("ok", JsonText.boolean clean),
+    ("compilation", render checked [] None ScalarReport.empty),
+    ("definitions", JsonText.object (List.reverse observed.rows))
+  ]
