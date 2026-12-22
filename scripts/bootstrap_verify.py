@@ -1,0 +1,285 @@
+"""Independent execution and negative controls for compiler generations."""
+
+from dataclasses import replace
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+import bootstrap_data as data
+import bootstrap_measure as measure
+from bootstrap_native import check, tool_identity
+import bootstrap_rebuild as rebuild
+import bootstrap_scalar as scalar
+import bootstrap_services as services
+import compiler
+
+
+CASES = {
+    "Ranges": ("lo\nhi\n1\n2\n3\n6\n0\n4\n1\n50000\n", "no-fusion"),
+    "State": ("9223372036854775807:9223372036854775807\n"
+              "-9223372036854775808:-9223372036854775808\n5:five\nshared\n"
+              "9223372036854775807:owned\n1000000\n", "no-spread"),
+}
+
+MISSING = b"module Negative\n// \xce\xbb\nlet problem = Absent.value\n"
+ARITHMETIC = (b"module Arithmetic\nlet add x y = x + y\n"
+              b"public main : Runtime -> Unit / { Console }\n"
+              b"let main rt = rt.console.writeLine (Int.toString (add 40 2))\n")
+
+
+def rust_error(seed, file):
+    args = [seed, "--no-daemon", "--no-local", "--offline", "--message-format=json",
+            "check", "--no-examples", file]
+    result = subprocess.run(args, capture_output=True, timeout=120)
+    check(result.returncode == 1, "seed accepted the negative control")
+    [error] = json.loads(result.stdout)["diagnostics"]
+    check(error["severity"] == "error", "expected a seed error")
+    return {"code": error["code"], "message": error["message"],
+            "span": [error["primary"]["byteStart"], error["primary"]["byteEnd"]]}
+
+
+def diagnostic(tools, file):
+    args = [tools.candidate, "program", "check", tools.sdk, file]
+    row = scalar.validated(json.loads(subprocess.check_output(args, timeout=180)))
+    check(not row["ok"] and len(row["diagnostics"]) == 1, "missing diagnostic control")
+    observed = dict(row["diagnostics"][0])
+    check(observed.pop("path") == str(file), "diagnostic points to the wrong source")
+    return observed
+
+
+def seed_run(seed, file, expected):
+    args = [seed, "--no-daemon", "--no-local", "--offline", "run", file]
+    response = subprocess.run(args, capture_output=True, timeout=150)
+    check(response.returncode == 0 and response.stdout == expected.encode() and not response.stderr,
+          f"unexpected seed result for {file.name}: {response.stdout!r} {response.stderr[:300]!r}")
+
+
+def native(tools, folder, file, expected, mode="default"):
+    row, evidence = services.build(tools, folder, [file], mode)
+    output, usage = services.execute(row["program"])
+    check(output == expected.encode(), f"unexpected {mode} result for {file.name}: {output!r}")
+    return {"executable": compiler.file_digest(Path(row["program"])), "output": output.decode(),
+            "objects": {k: o["sha256"] for k, o in evidence["objects"].items()},
+            "signatures": rebuild.digest(row["signatures"]), "locals": rebuild.digest(row["locals"]),
+            "native": evidence["native"], **usage}
+
+
+def controls(name, enabled, disabled):
+    check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
+          f"{name}: control changed inference")
+    savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
+    if name == "State":
+        on = enabled["native"]["State.make"]["entry"]
+        off = disabled["native"]["State.make"]["entry"]
+        check(on["name"].endswith("_p") and on["returns"] == ["i64", "i64"]
+              and off["returns"] == ["i64"] and savings >= 999_900,
+              "missing register transfer or state allocation savings")
+    else:
+        loops = data.generated(enabled["native"])
+        materialized = {"List.range", "List.filter", "List.map"}
+        check(any(n.startswith("Ranges.count$loop$") for n in loops)
+              and any(n.startswith("Ranges.length$loop$") for n in loops)
+              and materialized.isdisjoint(enabled["native"])
+              and materialized <= disabled["native"].keys() and savings >= 50_000,
+              "missing range or count loop, or materialized filtered list")
+
+
+def programs(root, seed, inputs, binaries, folder):
+    """Require explicit answers, seed execution and independent candidate runs."""
+    folder.mkdir()
+    fixtures = root / "bootstrap/fixtures/qualification"
+    check({p.stem for p in fixtures.glob("*.fai")} == CASES.keys(), "untested qualification fixture")
+    negative = folder / "Negative.fai"
+    negative.write_bytes(MISSING)
+    error = rust_error(seed, negative)
+    check(error["code"] == "FAI2008" and error["span"] == [36, 42], "seed diagnostic changed")
+    result = {"error": error, "programs": {}, "generations": {}}
+    for name, (expected, _) in CASES.items():
+        path = fixtures / f"{name}.fai"
+        seed_run(seed, path, expected)
+        result["programs"][name] = {"source": compiler.file_digest(path), "answer": expected}
+    for generation, binary in binaries.items():
+        print(f"Checking native programs with compiler {generation}", flush=True)
+        tools = measure.workspace_tools(inputs, binary)
+        check(diagnostic(tools, negative) == error, f"{generation}: different diagnostic")
+        cases = {}
+        for name, (expected, mode) in CASES.items():
+            path = fixtures / f"{name}.fai"
+            prefix = folder / f"{generation}-{name}"
+            row = native(tools, prefix, path, expected)
+            jit = tools.worker("run", prefix.with_suffix(".jit"), [path])
+            check(jit["ok"] and jit["stdout"] == expected and not jit["stderr"],
+                  f"{generation}: {name} JIT and native answers differ")
+            if generation != "one":
+                prior = result["generations"]["one"][name]
+                for key in ("signatures", "locals", "objects", "executable", "native"):
+                    check(row[key] == prior[key], f"{generation}: {name} {key} differs")
+            if generation == "two":
+                control = native(tools, prefix.with_suffix(".disabled"), path, expected, mode)
+                controls(name, row, control)
+                row["control"] = {mode: control}
+            cases[name] = row
+        result["generations"][generation] = cases
+    return result
+
+
+def refused(folder, inputs, compiler_exe):
+    """Invoke a full build. A failed input must never reach the adapter or linker."""
+    _, identity = tool_identity(compiler_exe, inputs.adapter, inputs.sdk)
+    row, trace = inputs.toolchain(compiler_exe).execute(folder, inputs.command(identity))
+    check(not row.get("ok") and not row.get("program") and not row.get("objects")
+          and len(trace["tools"]) == 2 and not any((folder / "cache").iterdir())
+          and not any((folder / "out").rglob("*.o")) and not (folder / "out/link.map").exists(),
+          "rejected inputs reached native emission")
+    return row, trace
+
+
+def invalid_inputs(seed, inputs, producer, folder):
+    folder.mkdir()
+    missing = folder / "incomplete"
+    shutil.copytree(inputs.sources, missing)
+    (missing / "Main.fai").unlink()
+    row, absent = refused(folder / "missing", replace(inputs, sources=missing), producer)
+    check("/src/Main.fai" in row["error"], f"wrong missing source: {row['error']}")
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        kit = Path(tmp) / inputs.sdk.name
+        shutil.copytree(inputs.sdk, kit)
+        source = kit / "std/core/Prelude.fai"
+        source.write_bytes(source.read_bytes() + b"\n// changed\n")
+        row, sdk_trace = refused(folder / "modified", replace(inputs, sdk=kit), producer)
+        check(row["error"] == "incompatible standard source: std/core/Prelude.fai",
+              "compiler accepted unauthenticated standard sources")
+    bad = b"\nlet invalid = 1 + true\n"
+    invalid = inputs.edited(folder / "invalid", "Main.fai", b"module Main\n", b"module Main\n" + bad)
+    row, trace = refused(folder / "error", invalid, producer)
+    check(not scalar.validated(row)["ok"], "type error was not reported")
+    control = folder / "Invalid.fai"
+    control.write_bytes(b"module Main\n" + bad)
+    expected = rust_error(seed, control)
+    check(expected["code"] == "FAI3001" and len(row["diagnostics"]) == 1,
+          "unexpected type diagnostic count or code")
+    [error] = row["diagnostics"]
+    check(error["path"] == "/src/Main.fai" and error["code"] == expected["code"]
+          and error["span"] == expected["span"], f"wrong compiler diagnostic: {error}")
+    inputs.verify()
+    return {"missing": absent, "modifiedSdk": sdk_trace, "typeError": trace,
+            "diagnostic": error, "reference": expected}
+
+
+def changed_definition(base, modified, name):
+    """Mutations below preserve the function's signature and its dependencies' ABI."""
+    before, after = base["output"], modified["output"]
+    check(before["executable"] != after["executable"] and before["signatures"] == after["signatures"]
+          and before["objects"].keys() == after["objects"].keys(), "unexpected mutation reach")
+    changed = [key for key, obj in before["objects"].items()
+               if obj["object"] != after["objects"][key]["object"]]
+    check(changed == [name], f"{name}: unexpected changed objects: {changed}")
+    return {"name": name, "before": before["objects"][name], "after": after["objects"][name],
+            "executable": after["executable"], "sources": modified["sources"]}
+
+
+def mutations(seed, inputs, binaries, baseline, folder):
+    folder.mkdir()
+    producer = binaries["two"]
+    negative = folder / "Negative.fai"
+    negative.write_bytes(MISSING)
+    original = measure.workspace_tools(inputs, producer)
+    expected = rust_error(seed, negative)
+    check(diagnostic(original, negative) == expected, "initial compiler diagnostic is incorrect")
+    altered = inputs.edited(folder / "messages", "types/FunctionalQueries.fai",
+                            b'"no module named `"', b'"could not locate module `"')
+    exe, changed = altered.build(producer, folder / "message", detailed=False)
+    first = changed_definition(baseline, changed, "FunctionalQueries.absent")
+    actual = diagnostic(measure.workspace_tools(inputs, exe), negative)
+    check(actual == {**expected, "message": "could not locate module `Absent` in scope"},
+          "modified compiler did not produce the new diagnostic")
+    source = folder / "Arithmetic.fai"
+    source.write_bytes(ARITHMETIC)
+    seed_run(seed, source, "42\n")
+    normal = native(original, folder / "ordinary", source, "42\n")
+    altered = inputs.edited(folder / "instructions", "codegen/ScalarMachine.fai",
+                            b'| "+" -> Machine.Add', b'| "+" -> Machine.Sub')
+    exe, changed = altered.build(producer, folder / "operation", detailed=False)
+    second = changed_definition(baseline, changed, "ScalarMachine.instruction")
+    different = native(measure.workspace_tools(inputs, exe), folder / "changed", source, "38\n")
+    check(normal["objects"]["Arithmetic.add"] != different["objects"]["Arithmetic.add"],
+          "changed arithmetic did not reach the selected program")
+    inputs.verify()
+    return {"diagnostic": {**first, "reference": expected, "observed": actual},
+            "helper": {**second, "reference": normal, "observed": different}}
+
+
+def seed_cases(reference):
+    """Compare full group paths, including repeated leaf names in distinct suites."""
+    check(reference["schemaVersion"] == 2 and reference["ok"] and not reference["diagnostics"]
+          and reference["config"] == {"seed": 42, "trials": 128, "maxSize": 100},
+          "seed failed the compiler tests or used different generation settings")
+    expected = set()
+    for case in reference["events"]:
+        check(case["kind"] == "test" and case["status"] == "passed" and case["path"],
+              "expected a passing named seed case")
+        identity = "".join(f"{len(piece)}:{piece}" for piece in case["path"])
+        expected.add((case["suite"], identity, case["path"][-1]))
+    check(len(expected) == reference["total"] == len(reference["events"]) > 0,
+          "missing or duplicate seed test")
+    return expected
+
+
+def candidate_cases(report, expected):
+    services.worker(report)
+    failures = [case for case in report["results"] if case["status"] != "passed"]
+    check(report["ok"] and not failures and report["seed"] == 42 and report["trials"] == 128
+          and report["maxSize"] == 100, f"candidate failed compiler tests: {failures[:2]}")
+    actual = set()
+    for case in report["results"]:
+        module = Path(case["path"]).stem
+        check(case["kind"] == "case" and case["subject"] == module + ".tests",
+              f"unexpected compiler test root {case['subject']}")
+        actual.add((module, case["id"], case["name"]))
+    check(len(actual) == len(report["results"]) and actual == expected,
+          f"compiler case identities differ: {sorted(actual ^ expected)[:4]}")
+
+
+def suites(root, seed, inputs, binaries, folder):
+    folder.mkdir()
+    project = folder / "compiler"
+    shutil.copytree(inputs.sources, project / "src")
+    for name in ("fai.toml", "fai.lock"):
+        shutil.copyfile(rebuild.regular(root / "compiler" / name), project / name)
+    for name in ("tests", "bench"):
+        for file in sorted((root / "compiler" / name).rglob("*.fai")):
+            target = project / file.relative_to(root / "compiler")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(rebuild.regular(file), target)
+    files = rebuild.inventory(project)
+    print("Running compiler tests with the pinned seed", flush=True)
+    args = [seed, "--no-daemon", "--no-local", "--frozen", "--message-format=json",
+            "-C", project, "test", "--deny-focused", "--seed", "42", "--count", "128",
+            "--max-size", "100"]
+    seed_result = subprocess.run(args, capture_output=True, timeout=3600)
+    (folder / "seed.json").write_bytes(seed_result.stdout)
+    check(seed_result.returncode == 0, f"compiler tests failed with the seed: {seed_result.stderr[:400]!r}")
+    cases = seed_cases(json.loads(seed_result.stdout))
+    roots = sorted((project / "tests").rglob("*.fai"))
+    check({name for name, _, _ in cases} == {p.stem for p in roots},
+          "compiler test suites missing from seed discovery")
+    sources = [*services.compiler_files(folder), *roots]
+    names = {}
+    for key, exe in binaries.items():
+        print(f"Running {len(cases)} compiler tests with compiler {key}", flush=True)
+        args = [exe, "program", "test", "default", inputs.adapter, folder / key, inputs.sdk,
+                "--deny-focused", "--timeout-ms", "120000", "--seed", "42", "--trials", "128",
+                "--size", "100", *sources]
+        result = subprocess.run(args, check=True, capture_output=True, timeout=5400)
+        (folder / f"{key}.json").write_bytes(result.stdout)
+        check(not result.stderr, f"{key}: unexpected worker output: {result.stderr[:300]!r}")
+        report = json.loads(result.stdout)
+        candidate_cases(report, cases)
+        names[key] = {"results": rebuild.digest(report["results"]),
+                      "semantics": rebuild.digest(services.semantic(report["compilation"]))}
+        check(names[key] == names["one"], f"{key}: test or semantic observations differ")
+    check(files == rebuild.inventory(project), "compiler tests altered their sources")
+    return {"inputs": files, "count": len(cases), "identities": rebuild.digest(sorted(cases)),
+            "candidates": names}
