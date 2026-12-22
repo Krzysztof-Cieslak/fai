@@ -201,10 +201,12 @@ jobs:
         if: needs.changes.outputs.compiler == 'true'
         run: |
           python scripts/bootstrap.py check --fai '${{ steps.compiler.outputs.binary }}'
+          python scripts/bootstrap.py queries --fai '${{ steps.compiler.outputs.binary }}'
           python scripts/bootstrap.py sdk
           python scripts/bootstrap.py inventory
           python scripts/bootstrap.py baseline
           python scripts/bootstrap.py syntax --candidate target/bootstrap/stage1/fai-boot
+          python scripts/bootstrap.py native --candidate target/bootstrap/stage1/fai-boot
       - name: Native package checks
         if: needs.changes.outputs.package_checks != '[]'
         run: |
