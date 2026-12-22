@@ -31,6 +31,7 @@ let inputs table op =
     | None -> all Consume args
   | Anf.Intrinsic (FunctionInfo.Builtin spec) args -> apply spec.borrowed args
   | Anf.Native code args -> apply (DataOp.borrowed code) args
+  | Anf.Tagged _ id | Anf.Payload id | Anf.Encode id | Anf.Decode id -> [(id, Consume)]
   | Anf.UpdateAt _ _ _ -> all Consume (Anf.inputs op)
   | Anf.Closure _ _ | Anf.Apply _ _ | Anf.Make _ _ | Anf.Update _ _ _ | Anf.Intrinsic _ _ ->
     all Consume (Anf.inputs op)
@@ -118,7 +119,12 @@ let summarize definition =
   let fn = definition.entry
   let reconstruct = List.any (fun block -> List.any builder block.bindings) fn.blocks
   let facts = List.foldl (blockFacts fn.arguments fn.repr reconstruct) Dict.empty fn.blocks
-  { id = definition.id, requirements = List.map (requirement facts) fn.arguments }
+  let parameter id =
+    if Anf.special (Dict.getOr Anf.Word id fn.repr) then
+      ScalarBorrow.Observed
+    else
+      requirement facts id
+  { id = definition.id, requirements = List.map parameter fn.arguments }
 
 // A single-block constructor helper can consume a spare cell supplied
 // by its caller. Both direct and first-class entries accept a null token.

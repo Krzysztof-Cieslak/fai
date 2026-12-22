@@ -27,8 +27,7 @@ matching : Context -> MatchLower.Context
 let matching ctx = { failure = ctx.failure, keys = ctx.keys, typed = ctx.typed }
 
 representation : Context -> Int -> Anf.Rep
-let representation ctx site =
-  Anf.representation ctx.options.spread (Dict.getOr Poly.unit site ctx.typed.types)
+let representation ctx site = Anf.layout ctx.options (Dict.getOr Poly.unit site ctx.typed.types)
 
 let argument names slot = Dict.getOr (-1) slot names
 
@@ -42,6 +41,16 @@ let make site tag args builder =
   else
     let (fields, next) = boxed site args builder
     Anf.add site Anf.Word (Anf.Make tag fields) next
+
+variant : Context -> Int -> Algebra.Alternative -> List Int -> Build -> Int * Build
+let variant ctx site head args builder =
+  let rep = representation ctx site
+  match (rep, args) with
+  | (Anf.Niche, []) -> Anf.add site rep Anf.EmptyOption builder
+  | (Anf.Niche, [arg]) | (Anf.Outcome, [arg]) ->
+    let (owner, next) = Anf.coerce site Anf.Word arg builder
+    Anf.add site rep (Anf.Tagged head.tag owner) next
+  | _ -> make site head.tag args builder
 
 let apply site callee args builder =
   if List.isEmpty args then
@@ -95,13 +104,13 @@ let reference ctx names site name builder =
     let (offsets, first) =
       RecordLayout.supply ctx.typed (evidence ctx names) site sig.scheme builder
     if sig.arity = 0 then
-      Anf.add site (Anf.shapeWith ctx.options.spread sig).output (Anf.Direct name offsets) first
+      Anf.add site (Anf.shapeWith ctx.options sig).output (Anf.Direct name offsets) first
     else
       let (callee, next) = Anf.add site Anf.Word (Anf.GlobalValue name) first
       apply site callee offsets next
   | Some (FunctionInfo.Variant ctor) ->
     if ctor.head.count = 0 then
-      immediate site ctor.head.tag builder
+      variant ctx site ctor.head [] builder
     else
       Anf.add site Anf.Word (Anf.GlobalValue name) builder
   | Some (FunctionInfo.Primitive _) -> Anf.add site Anf.Word (Anf.GlobalValue name) builder
@@ -143,7 +152,7 @@ let inlineBody ctx helper args builder =
     keys = [],
     local = LocalEvidence.analyze helper,
     self = false,
-    shape = Anf.shapeWith ctx.options.spread helper.signature,
+    shape = Anf.shapeWith ctx.options helper.signature,
     typed = helper
   }
   let charged = { builder with budget = builder.budget - Dict.size helper.body.nodes }
@@ -155,10 +164,10 @@ let inlineBody ctx helper args builder =
 direct : Context -> EnvMap -> Int -> Int -> Global.Name -> FunctionInfo.Target -> List Int -> Build -> Int * Build
 let direct ctx names site reference name target args builder =
   match target with
-  | FunctionInfo.Variant ctor -> make site ctor.head.tag args builder
+  | FunctionInfo.Variant ctor -> variant ctx site ctor.head args builder
   | FunctionInfo.Primitive op -> intrinsic site op args builder
   | FunctionInfo.Function sig ->
-    let shape = Anf.shapeWith ctx.options.spread sig
+    let shape = Anf.shapeWith ctx.options sig
     let (offsets, first) =
       RecordLayout.supply ctx.typed (evidence ctx names) reference sig.scheme builder
     let (inputs, next) = Anf.adapt site shape.inputs (List.append offsets args) first
@@ -318,7 +327,7 @@ let binary ctx names site op left right builder =
     Anf.add site (representation ctx site) (Anf.Arithmetic op a b) second
   | _ ->
     match Dict.get a second.repr with
-    | Some (Anf.Spread _) ->
+    | Some (Anf.Spread _) | Some Anf.Niche | Some Anf.Outcome ->
       let (x, third) = Anf.coerce site Anf.Word a second
       let (y, final) = Anf.coerce site Anf.Word b third
       Anf.add site Anf.Word (Anf.Compare op x y) final
@@ -649,7 +658,7 @@ let specialize options helpers factories typed =
     local = local,
     options = options,
     self = true,
-    shape = Anf.shapeWith options.spread typed.signature,
+    shape = Anf.shapeWith options typed.signature,
     typed = typed
   }
   match lower ctx (-1) [] typed.body.parameters typed.body.root with

@@ -64,7 +64,7 @@ let listLoop _ =
 
 let elimination _ =
   let text = "let f x =\n  match Some (1 / x) with\n  | Some _ -> 0\n  | None -> 1"
-  let enabled = FunctionalOptimize.enabled
+  let enabled = { FunctionalOptimize.enabled with niche = false }
   match (build text enabled, build text { enabled with constructors = false }) with
   | (Ok normal, Ok reference) ->
     let operations = ops normal.entry

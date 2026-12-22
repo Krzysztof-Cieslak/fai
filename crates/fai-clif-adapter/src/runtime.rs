@@ -55,6 +55,8 @@ pub(crate) fn functions() -> Addresses {
         fai_make_data_scalar,
         fai_data_tag,
         fai_data_field,
+        fai_std_to_niche_b,
+        fai_niche_b_to_std,
         fai_data_peek,
         fai_string_concat,
         fai_int_to_string,

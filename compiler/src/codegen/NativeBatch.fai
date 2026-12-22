@@ -7,7 +7,8 @@ let convert args reps loans reversed cleanup builder =
   | (arg :: rest, rep :: more, borrowed :: masks) ->
     if rep <> Anf.Word then
       let (raw, next) = NativeOps.unwrap rep arg builder
-      convert rest more masks (raw :: reversed) cleanup (NativeOps.drop arg next)
+      let consumed = if Anf.special rep then next else NativeOps.drop arg next
+      convert rest more masks (raw :: reversed) cleanup consumed
     else
       let after = if borrowed then arg :: cleanup else cleanup
       convert rest more masks ([arg] :: reversed) after builder
@@ -65,6 +66,7 @@ let wrap id wrapper product =
       | User facts ->
         match facts.shape.output with
         | Anf.Spread width -> [8 * width]
+        | Anf.Outcome -> [8]
         | _ -> []
       | _ -> []
     let export =

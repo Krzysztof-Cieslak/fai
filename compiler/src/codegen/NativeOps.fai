@@ -120,6 +120,11 @@ let data tag fields token builder = dataWith 0 tag fields token builder
 internal wrap : Anf.Rep -> List Int -> Flow.Builder -> Emission
 let wrap rep values builder =
   match (rep, values) with
+  | (Anf.Niche, [owner]) -> call "fai_niche_b_to_std" [owner] builder
+  | (Anf.Outcome, [owner, tag]) ->
+    let (ptr, a) = spill [owner] builder
+    let (count, b) = constant 1 a
+    call "fai_make_data" [tag, count, ptr] b
   | (Anf.Spread n, _) -> dataWith (NativeLayout.fullMask n) 0 values None builder
   | (Anf.Word, [value]) -> (value, builder)
   | (_, [value]) -> box rep value builder
@@ -222,6 +227,12 @@ let tag value builder =
   let (one, b) = constant 1 a
   Flow.emit Machine.I64 (Machine.Bin Machine.Shr word one) b
 
+internal optionTag : Int -> Flow.Builder -> Emission
+let optionTag value builder =
+  let (sentinel, a) = address "FAI_NONE_VALUE" builder
+  let (present, b) = Flow.emit Machine.I8 (Machine.Bin Machine.Different value sentinel) a
+  Flow.emit Machine.I64 (Machine.UnaryOp Machine.ExtendByte present) b
+
 internal field : Int -> Int -> Flow.Builder -> Emission
 let field base index builder =
   let (rawIndex, next) = constant index builder
@@ -264,6 +275,13 @@ let unwrap rep value builder =
   match rep with
   | Anf.Spread width -> explode value width builder
   | Anf.Word -> ([value], builder)
+  | Anf.Niche ->
+    let (owner, next) = call "fai_std_to_niche_b" [value] builder
+    ([owner], next)
+  | Anf.Outcome ->
+    let (kind, a) = tag value builder
+    let (payload, b) = field value 0 a
+    ([payload, kind], drop value b)
   | _ ->
     let (raw, next) = unbox rep value builder
     ([raw], next)
