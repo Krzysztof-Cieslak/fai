@@ -16,15 +16,19 @@ class PublishedJsonSampleTests(unittest.TestCase):
         self.assertNotIn("overrides", manifest)
         self.assertEqual(manifest["dependencies"], {
             "json": {"git": "https://github.com/Krzysztof-Cieslak/fai.git",
-                     "subdir": "packages/json", "version": "^0.1.0"},
+                     "subdir": "packages/json", "version": "^0.1.1"},
         })
+
+    def test_sample_accepts_both_compiler_lines_supported_by_json(self):
+        manifest = tomllib.loads((SAMPLE / "fai.toml").read_text())
+        self.assertEqual(manifest["package"]["fai-version"], "^0.1.0 || ^0.2.0")
 
     def test_lock_pins_a_released_git_source_not_a_checkout_path(self):
         lock = tomllib.loads((SAMPLE / "fai.lock").read_text())
         dependencies = [package for package in lock["packages"] if "git" in package["logical"]]
         self.assertEqual(len(dependencies), 1)
         dependency = dependencies[0]
-        self.assertEqual(dependency["version"], "0.1.0")
+        self.assertEqual(dependency["version"], "0.1.1")
         self.assertIs(dependency["released"], True)
         self.assertEqual(dependency["source"]["subdir"], "packages/json")
         self.assertEqual(dependency["source"]["git"], dependency["logical"]["git"])
@@ -46,6 +50,9 @@ class PublishedJsonSampleTests(unittest.TestCase):
         readme = (ROOT / "README.md").read_text()
         section = readme.split("### Use a published package", 1)[1].split("## Design ideas", 1)[0]
         self.assertIn("fai init hello-json\ncd hello-json\nfai add https://", section)
+        dependency = tomllib.loads((SAMPLE / "fai.toml").read_text())["dependencies"]["json"]
+        self.assertIn(f"fai add {dependency['git']} --subdir {dependency['subdir']} "
+                      f"--as json --version '{dependency['version']}'", section)
         self.assertNotIn("-C hello-json", section)
         self.assertIn("Replace `src/Main.fai`", section)
         self.assertIn("Run `fai run`", section)
