@@ -2,12 +2,15 @@ name: Compiler qualification
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [bootstrap/compiler-services]
+    types: [labeled]
 
 permissions:
   contents: read
 
 concurrency:
-  group: compiler-qualification-${{ github.ref }}
+  group: compiler-qualification-${{ github.event.pull_request.head.sha || github.sha }}
   cancel-in-progress: false
 
 env:
@@ -20,11 +23,17 @@ env:
 jobs:
   self-build:
     name: Reproduce and measure the compiler on Linux x86-64
-    runs-on: ubuntu-22.04
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.label.name == 'bootstrap-qualify' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.head_ref == 'bootstrap/self-build-qualification')
+    runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -35,6 +44,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends bubblewrap strace
           bwrap --version
+          bwrap --help | grep -- --disable-userns
+          bwrap --unshare-all --unshare-user --disable-userns --new-session --cap-drop ALL \
+            --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 /usr/bin/true
           strace --version
           rustc --version
       - name: Verify the harness
@@ -53,7 +65,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && !cancelled()
         with:
-          name: self-build-${{ github.sha }}
+          name: self-build-${{ github.event.pull_request.head.sha || github.sha }}
           path: ${{ runner.temp }}/self-build.tar.gz
           retention-days: 14
           compression-level: 0
