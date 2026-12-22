@@ -1,0 +1,6 @@
+module LiteralRecovery
+
+/// λ😀 shifts every subsequent byte offset.
+let huge = 18446744073709551616
+let invalid = "\u{D800}"
+let after = 0xFFFF_FFFF_FFFF_FFFF

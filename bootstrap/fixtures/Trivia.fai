@@ -1,0 +1,8 @@
+module Trivia
+
+(* outer (* nested *) comment *)
+let pair = (1, // previous
+  2)
+
+let op = ( * )
+let array = [| "///", "(*" |]
