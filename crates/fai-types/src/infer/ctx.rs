@@ -1292,10 +1292,13 @@ impl InferCtx {
                 Ty::Tuple(elems.iter().map(|e| self.reify_inner(e, renumber)).collect())
             }
             SolveTy::Record(row) => {
-                let row = self.expand_row(&row);
-                let mut fields: Vec<(Symbol, Ty)> =
+                // Reification assigns variable IDs on first use. Visit the
+                // expanded fields in label order so discovering a projection
+                // earlier cannot change the scheme seen by callers.
+                let mut row = self.expand_row(&row);
+                row.fields.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+                let fields =
                     row.fields.iter().map(|(l, t)| (*l, self.reify_inner(t, renumber))).collect();
-                fields.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
                 let tail = match row.tail {
                     RowTail::Closed => RowEnd::Closed,
                     RowTail::Open(v) => RowEnd::Open(renumber.map_row(v)),

@@ -41,9 +41,12 @@ let decode name args =
     | [inner] -> Some { labels = labels name, tail = Some inner }
     | _ -> None
 
-internal text : Set String -> Option String -> String
-let text labels tail =
-  let fields = String.join ", " (Set.toList labels)
+internal format : List String -> Option String -> String
+let format labels tail =
+  let fields = String.join ", " labels
   match tail with
   | None -> if fields = "" then "{}" else "{ " ++ fields ++ " }"
   | Some last -> if fields = "" then last else "{ " ++ fields ++ " | " ++ last ++ " }"
+
+internal text : Set String -> Option String -> String
+let text labels tail = format (Set.toList labels) tail

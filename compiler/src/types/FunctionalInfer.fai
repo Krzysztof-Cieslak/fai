@@ -177,8 +177,6 @@ let annotation results draft =
   let checked =
     if Global.contract ctx.body.id && used then
       Constraints.error ctx (-1) "FAI6004" "a contract must have an empty execution effect" state
-    else if draft.header.arity = 0 && draft.header.visibility <> Ast.Private && used then
-      Constraints.error ctx (-1) "FAI5001" "exported initializers must be pure" state
     else
       { state with solver = solver }
   match draft.header.signature with
@@ -209,6 +207,33 @@ let comparison ctx state pair =
     | _ -> { state with solver = solver }
 
 let comparisons state draft = List.foldl (comparison draft.ctx) state draft.comparisons
+
+// A written type can quantify a producer's otherwise unconstrained row.
+// Wait until the whole recursive group has satisfied its declarations.
+defaultEffects : Constraints.State -> Draft -> Constraints.State
+let defaultEffects state draft =
+  let solver =
+    match draft.header.signature with
+    | Some _ -> state.solver
+    | None -> Unify.defaultEffects draft.entry.value state.solver
+  if draft.header.arity > 0 then
+    { state with solver = solver }
+  else
+    // Forcing has no caller-supplied arguments. Default only the open
+    // tail and keep every concrete capability incurred by the initializer.
+    let effect = draft.entry.effect
+    match Unify.closeResidual [] effect solver with
+    | Err reason -> Constraints.problem draft.ctx (-1) "FAI5001" reason state
+    | Ok next ->
+      let ready = { state with solver = next }
+      let pure row =
+        match Unify.effects row next with
+        | Ok (used, _) -> used.tail = None && Set.isEmpty used.labels
+        | Err _ -> false
+      if draft.header.visibility = Ast.Private || pure effect then
+        ready
+      else
+        Constraints.error draft.ctx (-1) "FAI5001" "exported initializers must be pure" ready
 
 type Output = {
   definitions : Dict Global.Name FunctionInfo.Typed,
@@ -279,7 +304,8 @@ let implementation surface members targets =
   else
     let initialChecks = { declarations = Dict.empty, state = effects pending }
     let checked = List.foldl annotation initialChecks pending.drafts
-    let state = List.foldl comparisons checked.state pending.drafts
+    let complete = List.foldl defaultEffects checked.state pending.drafts
+    let state = List.foldl comparisons complete pending.drafts
     if not (List.isEmpty state.errors) then
       failed state.errors state.solver
     else

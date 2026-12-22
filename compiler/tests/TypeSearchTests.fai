@@ -9,6 +9,16 @@ let generic = Poly.Parameter 7
 
 let row = Poly.record { fields = Dict.fromList [("x", Poly.int), ("y", Poly.bool)], tail = None }
 
+let localEffects _ =
+  let effects = Poly.effect (Set.fromList ["Source.Write", "Target.Read", "Console"]) (Some generic)
+  let ty = Poly.arrow (Poly.atom "Source.Write") effects Poly.unit
+  Expect.equal identity "Write -> () / { Console, Read, Write | 'e }" (TypeDisplay.show ty)
+
+let distinctEffects _ =
+  let effects = Poly.effect (Set.fromList ["Source.Read", "Target.Read"]) None
+  let ty = Poly.Apply "Output.Pending" [effects]
+  Expect.equal identity "Pending { Read, Read }" (TypeDisplay.show ty)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "type pattern search" [
   Test.test "rename variables" (fun _ ->
@@ -19,6 +29,8 @@ let tests = Test.describe "type pattern search" [
     comparePattern "'n -> 'n" (Poly.arrow Poly.int Poly.pure Poly.bool) None),
   Test.test "ignore arrow effects" (fun _ ->
     comparePattern "Int -> Bool" (Poly.arrow Poly.int Poly.console Poly.bool) (Some 10)),
+  Test.test "sort effect labels by their displayed interface name" localEffects,
+  Test.test "preserve distinct effects with the same display name" distinctEffects,
   Test.test "match open records with extra fields" (fun _ ->
     comparePattern "{ x : Int | _ }" row (Some 6)),
   Test.test "check closed record width" (fun _ -> comparePattern "{ x : Int }" row None),

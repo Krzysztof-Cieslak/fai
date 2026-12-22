@@ -53,7 +53,9 @@ impl Analysis<'_> {
             .iter()
             .enumerate()
             .filter_map(|(i, entry)| {
-                if entry.key.rsplit_once('.')?.0 != scope {
+                // Foreign declarations have a symbol and signature, but no
+                // binding body in the document outline.
+                if entry.foreign || entry.key.rsplit_once('.')?.0 != scope {
                     return None;
                 }
                 Some(OutlineNode { symbol: self.symbol((id, i))?, children: vec![] })
@@ -198,7 +200,7 @@ impl Analysis<'_> {
                 }
             }
             pending.extend(
-                entry.references.iter().filter_map(|site| self.index.definitions.get(&site.2)),
+                entry.dependencies.iter().filter_map(|key| self.index.definitions.get(key)),
             );
         }
         found.into_values().collect()

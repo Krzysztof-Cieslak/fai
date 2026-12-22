@@ -221,6 +221,25 @@ let reachedFile _ =
     Expect.isTrue issue.message (path = "Other" && issue.code = "FAI2001" && Syntax.spelling (Bytes.fromString ("module Other\n" ++ helper)) issue.span = "missing" && Dict.isEmpty selected.output.objects && selected.output = clean.output && Dict.member "$launcher" original.output.objects && not (List.member expected original.trace.runs) && List.member expected selected.trace.runs && restored.output = original.output)
   | _ -> Expect.fail "a reached file must report errors in its other declarations"
 
+let warningReach _ =
+  let other = "let compare x y = x - y\npublic g : Runtime -> Unit\nlet g _ = ()"
+  let base = put "Other" other (FunctionalBackend.empty 2048)
+  let entry body = "public main : Runtime -> Unit\nlet main rt = " ++ body
+  let compile body db =
+    FunctionalWorkspace.run (ScalarWorkspace.Executable "M") [
+      "M",
+      "Other"
+    ] (put "M" (entry body) db)
+  let original = compile "()" base
+  let reached = compile "Other.g rt" original.db
+  let clean = compile "Other.g rt" base
+  let restored = compile "()" reached.db
+  let checked = FunctionalWorkspace.run ScalarWorkspace.Check ["M", "Other"] restored.db
+  let codes result = List.map (fun item -> (item.path, item.issue.code)) result.output.warnings
+  Expect.isTrue "checks retain all warnings; executable warnings follow file reachability" (codes original = [] && codes reached = [
+    ("Other", "FAI2010")
+  ] && codes checked = codes reached && reached.output = clean.output && restored.output = original.output && Dict.member "$launcher" restored.output.objects)
+
 let invalidEntry _ =
   let db = source "public main : Int -> Unit\nlet main n = ()"
   let result = FunctionalWorkspace.run (ScalarWorkspace.Executable "M") ["M"] db
@@ -277,6 +296,7 @@ let tests = Test.describe "functional incremental compiler" [
   Test.test "an unselected body becomes necessary at a call" reachability,
   Test.test "locate a reached dependency error after a source move" location,
   Test.test "check the entire reached file until its last call disappears" reachedFile,
+  Test.test "report a warning only while its module is linked" warningReach,
   Test.test "distinguish main signature errors from lowering failures" invalidEntry,
   Test.test "preserve the first lowering failure" originalFailure,
   Test.test "regroup cross-file cycles after a private body edit" cycle,

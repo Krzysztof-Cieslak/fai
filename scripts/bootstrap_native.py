@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -149,17 +150,22 @@ def run(root, out, candidate, adapter, sdk, metadata, cc, oracle):
             "domain": "fai-object-storage-v1", "experiments": scenarios}
 
 
-def query_work(program, count, fillers, *, scalar=False):
+def query_work(program, count, fillers, *, scalar=False, environment=None):
     mode = ["scalar"] if scalar else []
+    env = os.environ if environment is None else environment
     run = subprocess.run([program, *mode, str(count), str(fillers)], capture_output=True,
-                         env={**os.environ, "FAI_REPORT_ALLOCATIONS": "1", "FAI_REPORT_RSS": "1"},
+                         env={**env, "FAI_REPORT_ALLOCATIONS": "1", "FAI_REPORT_RSS": "1"},
                          timeout=60, check=True, text=True)
     work = json.loads(run.stdout)
     stats = [json.loads(line.removeprefix("fai-allocation-stats: "))
              for line in run.stderr.splitlines() if line.startswith("fai-allocation-stats: ")]
     rss = [int(line.removeprefix("fai-peak-rss-kib: "))
            for line in run.stderr.splitlines() if line.startswith("fai-peak-rss-kib: ")]
-    check(len(stats) == len(rss) == 1, f"missing query-work observations: {run.stderr}")
+    # The runtime uses Linux's VmHWM for process residency. All hosts must
+    # report exactly one allocation window owned by the benchmark.
+    check(len(stats) == 1 and len(rss) == int(sys.platform == "linux")
+          and len(run.stderr.splitlines()) == 1 + len(rss) and all(n > 0 for n in rss),
+          f"unexpected query-work observations: {run.stderr}")
     counters = stats[0]
     check(counters["domain"] == "fai-object-storage-v1" and counters["arrayCopies"] == 0
           and counters["finalLiveObjects"] == counters["baselineLiveObjects"]
@@ -172,7 +178,7 @@ def query_work(program, count, fillers, *, scalar=False):
     check(work == expected,
           f"unexpected query work after {count} edits with {fillers} fillers: {work}")
     return {"edits": count, "unrelated": fillers, "work": work, "counters": counters,
-            "processPeakRssKiB": rss[0]}
+            "processPeakRssKiB": rss[0] if rss else None}
 
 
 def query_series(program, scalar):

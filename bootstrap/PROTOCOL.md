@@ -187,7 +187,13 @@ and sends the next request as a complete set of reads.
 `describe` returns `[sourceKey, digest, document]` triples. `document`
 is null only if the caller supplied its exact digest. The digest covers
 the complete document, including the key, source ranges and observed
-callee types. Standard-library entries normally omit expression detail.
+callee types. The `foreign` flag on a definition distinguishes a native
+declaration from a binding. Native declarations remain available to symbol
+and reference queries; file outlines contain bindings and nested modules.
+Standard-library entries normally omit expression detail.
+Every definition includes `dependencies`, the distinct global references in
+resolution order. Capability queries can traverse compact documents without
+requesting the source ranges of the individual occurrences.
 `search` returns pairs of definition keys and ranked type matches.
 
 With `events`, a `tests` response starts with a `progress.header` record

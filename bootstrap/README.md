@@ -104,9 +104,23 @@ description, cancel a sleeping case, retain its fixture's output and cleanup
 failure, and verify that the next case can still run. An application-reported
 error containing the word “deadline” must remain an operation error.
 The top-level language samples share one source group so cross-module
-references resolve. Both clients check and format that group and run the
-stream pipeline with its known result. They also run the row-polymorphic
-sum over an empty list and over concrete records with extra fields.
+references resolve. Both clients check and format that group, compare all
+symbol signatures and run the stream pipeline with its known result.
+Separate inputs check pure stream initialization and mixed effects in
+conditional branches. Both clients also run the row-polymorphic sum over
+an empty list and over concrete records with extra fields.
+The store sample runs through JIT and AOT. Its product label uses three
+infix concatenations. Symbol, reference and call queries must preserve the
+locations of all three `Prelude.++` uses after direct operator lowering.
+Both clients run the complete top-level and store sample suites, including
+the named filesystem case and the intentional skip, with seed 42 and 128
+trials per property. Only elapsed time is removed from the JSON results.
+File outlines exclude foreign declarations while symbol queries retain
+them. The editor comparison adds and removes a nested native declaration
+in an unsaved buffer and verifies that its wrapper remains in the outline.
+Capability queries preserve nested interface names and the order of distinct
+dependencies after a source edit. Traversing an embedded module gives the
+same result before and after a request for its detailed call sites.
 Startup diagnostics cover missing and invalid entries, custom builder arity
 and mismatched arguments, including the selected runtime's declaration.
 Both JIT and native code apply a function-valued `main` to a custom record
@@ -117,12 +131,19 @@ file. An unsuccessful build must preserve the previous executable.
 
 The frozen compiler project contains the complete library, both executable
 entries and all compiler test modules. Both clients check the test directory
-in its package role and execute a named document edit test. They build the
+in its package role and execute a named document edit test. They compare
+the complete symbol results, including inferred variables shared between
+record fields and function results. Both clients build the
 `fai-boot` executable through its manifest.
 Each resulting compiler checks its own sources against the relocated SDK.
 The checks must agree on signatures, local types and query work. The package
 builds use different producing compilers, so their two binary digests are
 reported separately from the byte-for-byte generation comparison above.
+Both clients also build `query-work`. Each executable measures 64 syntax
+edits and 64 scalar edits with five unrelated modules. Each invocation must
+report one explicit allocation interval, balanced owners and identical query
+work. `compatibility/query-measurements.json` records each executable's
+counters separately, including peak RSS on Linux.
 Each host also copies the tracked source-package manifests and Fai files,
 including the workspace's path replacements. Both clients resolve the entire
 workspace offline for that host. They must produce identical locks covering

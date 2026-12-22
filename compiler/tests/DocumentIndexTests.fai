@@ -4,13 +4,14 @@ let put text db = FunctionalBackend.put "a" (Bytes.fromString ("module A\n" ++ t
 
 let query detailed = FunctionalBackend.Frontend (FunctionalQueries.Document "a" detailed)
 
-let index detailed text db =
-  let loaded = FunctionalBackend.members ["a"] (put text db)
-  let (next, answer) = Query.get (query detailed) loaded
+let document detailed db =
+  let (next, answer) = Query.get (query detailed) db
   match answer.result with
   | Ok (FunctionalBackend.Semantic (FunctionalQueries.Indexed _ body)) ->
     (next, answer.trace.runs, body)
   | _ -> (next, answer.trace.runs, "")
+
+let index detailed text db = document detailed (FunctionalBackend.members ["a"] (put text db))
 
 let fresh text = index true text (FunctionalBackend.empty 1024)
 
@@ -95,6 +96,59 @@ let operator _ =
   let (_, _, body) = fresh "let add = (+)"
   Expect.isTrue body (String.contains body "\"type\":\"Int -> Int -> Int\"" && String.contains body "\"locals\":[]" && String.contains body "\"references\":[]" && not (String.contains body "$local$"))
 
+let withPrelude text db =
+  let key = Library.key "Prelude"
+  let standard =
+    Bytes.fromString "module Prelude\npublic (++) : String -> String -> String\nlet (++) a b = a"
+  let input = FunctionalBackend.put key standard (put text db)
+  document true (FunctionalBackend.members ["a", key] input)
+
+let concatenation _ =
+  let source = "let join x = x (* λ *) ++ \":\" ++ x"
+  let empty = FunctionalBackend.empty 1024
+  let (before, _, initial) = withPrelude source empty
+  let changed = "// λ\n" ++ source
+  let (_, work, warm) = withPrelude changed before
+  let (_, _, clean) = withPrelude changed empty
+  let inferred key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.Infer _) -> true
+    | _ -> false
+  Expect.isTrue initial (String.contains initial "[[33,35],[33,35],\"Prelude.++\",\"++\"]" && String.contains initial "[[40,42],[40,42],\"Prelude.++\",\"++\"]" && String.contains warm "[[39,41],[39,41],\"Prelude.++\",\"++\"]" && warm = clean && not (List.any inferred work))
+
+let shadow _ =
+  let source = "let (++) x y = x + y\nlet f = 1 ++ 2"
+  let (_, _, body) = withPrelude source (FunctionalBackend.empty 1024)
+  Expect.isTrue body (String.contains body "[[40,42],[40,42],\"A.++\",\"++\"]" && not (String.contains body "Prelude.++"))
+
+let declarationKind _ =
+  let native = "foreign \"clock_tick\" tick : Unit -> Int / { Clock }"
+  let binding = "let tick u = 1"
+  let (db, _, first) = fresh native
+  let (edit, _, warm) = index true binding db
+  let (_, _, cold) = fresh binding
+  let (_, _, restored) = index true native edit
+  let (_, _, compact) = index false native db
+  let declared json = String.contains json "\"A.tick\"" && String.contains json "\"foreign\":true"
+  Expect.isTrue "foreign symbols must retain their declaration kind across edits" (declared first && declared compact && String.contains warm "\"foreign\":false" && warm = cold && first = restored)
+
+let dependencyOrder _ =
+  let prefix = "let left x = x\nlet right x = x\nlet both x = "
+  let initial = prefix ++ "(right x, left x, right x)"
+  let changed = prefix ++ "(left x, right x, right x)"
+  let (before, _, small) = index false initial (FunctionalBackend.empty 1024)
+  let (after, _, warm) = index false changed before
+  let (_, _, cold) = index false changed (FunctionalBackend.empty 1024)
+  let (_, _, full) = index true changed after
+  let order = "\"dependencies\":[\"A.left\",\"A.right\"]"
+  Expect.isTrue "both views keep distinct dependencies in first-use order" (String.contains small "\"dependencies\":[\"A.right\",\"A.left\"]" && String.contains warm order && String.contains full order && warm = cold)
+
+let nestedCapability _ =
+  let source =
+    "module Inner =\n  interface Sink = send : Int -> Unit\n  write : Sink -> Unit\n  let write sink = sink.send 1\nlet forward r = Inner.write r.sink"
+  let (_, _, body) = fresh source
+  Expect.isTrue body (String.contains body "\"capabilities\":[[\"Inner.Sink\",\"Inner.Sink\"]]" && String.contains body "\"capabilities\":[[\"sink\",\"Inner.Sink\"]]")
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "editor document queries" [
   Test.test "refresh byte coordinates without re-inferring" revision,
@@ -105,6 +159,11 @@ let tests = Test.describe "editor document queries" [
   Test.test "a callee signature refreshes a consumer without a text edit" dependsOnTypes,
   Test.test "preserve a signature spelling and renumber the local independently" variables,
   Test.test "operator expansion introduces no editor binders" operator,
+  Test.test "concatenation sites move without changing inference" concatenation,
+  Test.test "a shadowed concatenation operator keeps its own binding" shadow,
+  Test.test "distinguish foreign declarations from let bindings" declarationKind,
+  Test.test "retain dependency order across edits of compact and full documents" dependencyOrder,
+  Test.test "keep nested capability names on direct and record parameters" nestedCapability,
   Test.test "syntax failures never retain previous definitions" repaired,
   Test.test "switching package origins replaces semantic identities" origins
 ]

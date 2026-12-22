@@ -1106,6 +1106,65 @@ fn record_literal_infers_closed() {
 }
 
 #[test]
+fn record_fields_number_fresh_variables_in_label_order() {
+    let src = "module M\nlet make = { zebra = fun x -> x, apple = fun y -> y }\n";
+    let (db, files) = db_with(&[("M.fai", src)]);
+    assert!(check_codes(&db, files[0]).is_empty());
+    assert_eq!(type_of(&db, files[0], "make"), "{ apple : 'a -> 'a, zebra : 'b -> 'b }");
+}
+
+#[test]
+fn inferred_open_rows_keep_projection_results_linked_to_their_labels() {
+    let src = "module M\nlet pair r = (r.span.start, r.span.finish, r.span.start)\n";
+    let (db, files) = db_with(&[("M.fai", src)]);
+    assert!(check_codes(&db, files[0]).is_empty());
+    assert_eq!(
+        type_of(&db, files[0], "pair"),
+        "{ span : { finish : 'a, start : 'b | _ } | _ } -> 'b * 'a * 'b"
+    );
+}
+
+#[test]
+fn canonical_field_order_preserves_written_variable_names() {
+    let src = indoc! {r#"
+        module M
+        public pair : { z : 'last, a : 'first | 'row } -> 'last * 'first
+        let pair r = (r.z, r.a)
+    "#};
+    let (db, files) = db_with(&[("M.fai", src)]);
+    assert!(check_codes(&db, files[0]).is_empty());
+    assert_eq!(
+        type_of(&db, files[0], "pair"),
+        "{ a : 'first, z : 'last | 'row } -> 'last * 'first"
+    );
+}
+
+#[salsa::tracked]
+fn observed_record_type(db: &dyn Db, file: SourceFile) -> String {
+    type_of(db, file, "make")
+}
+
+#[test]
+fn reordered_record_fields_do_not_invalidate_an_inferred_type_observer() {
+    let original = "module M\nlet make = { z = [], a = [] }\n";
+    let reordered = "module M\nlet make = { a = [], z = [] }\n";
+    let (mut db, files) = db_with(&[("M.fai", original)]);
+    let before = observed_record_type(&db, files[0]);
+    db.enable_event_log();
+    db.add_source("M.fai".into(), reordered.into());
+    let warm = observed_record_type(&db, files[0]);
+    let events = db.take_events();
+    let (clean, fresh) = db_with(&[("M.fai", reordered)]);
+    assert_eq!(warm, observed_record_type(&clean, fresh[0]));
+    assert_eq!(warm, before);
+    assert!(events.iter().any(|event| event.contains("infer_scc_query")), "{events:?}");
+    assert!(!events.iter().any(|event| event.contains("observed_record_type")), "{events:?}");
+    db.add_source("M.fai".into(), "module M\nlet make = { a = [], z = true }\n".into());
+    assert_eq!(observed_record_type(&db, files[0]), "{ a : List 'a, z : Bool }");
+    assert!(db.take_events().iter().any(|event| event.contains("observed_record_type")));
+}
+
+#[test]
 fn field_access_is_row_polymorphic() {
     let (db, f) = db_with(&[("M.fai", "module M\n\nlet getX r = r.x\n")]);
     assert_eq!(type_of(&db, f[0], "getX"), "{ x : 'a | _ } -> 'a");

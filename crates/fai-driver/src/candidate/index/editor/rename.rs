@@ -184,9 +184,9 @@ mod tests {
             json!({
                 "key": key, "name": [start, start+1], "span": [start, start+8],
                 "signature": [start, start], "annotation": [start, start],
-                "function": false, "visibility": "private", "doc": "",
+                "foreign": false, "function": false, "visibility": "private", "doc": "",
                 "locals": [], "references": references, "calls": [], "expressions": [],
-                "contracts": [], "capabilities": []
+                "contracts": [], "capabilities": [], "dependencies": []
             })
         };
         let mut entries = vec![
