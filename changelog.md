@@ -3,7 +3,9 @@
 ## [Unreleased]
 
 ### Added
-- Add revisioned, demand-driven queries to the experimental Fai compiler.
+- Add revisioned, demand-driven queries, syntax analysis and canonical
+  formatting to the experimental Fai compiler. Compare its output with Rust
+  across tracked source files, generated malformed inputs and edit sequences.
 - Add a private Fai compiler package and a reproducible Rust seed check for
   self-hosting development.
 - Add `Url.queryValue` for the first decoded value of a case-sensitive query
