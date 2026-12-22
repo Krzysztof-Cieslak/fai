@@ -1,0 +1,153 @@
+module Syntax
+
+internal type Span = { finish : Int, start : Int }
+
+internal type Issue = { code : String, message : String, span : Span }
+
+internal type Kind =
+  | LowerIdent
+  | UpperIdent
+  | TypeVar
+  | Underscore
+  | Integer
+  | Floating
+  | Text
+  | Character
+  | Module
+  | Let
+  | Type
+  | Interface
+  | Match
+  | With
+  | If
+  | Then
+  | Else
+  | Fun
+  | Public
+  | Internal
+  | Opaque
+  | Example
+  | Forall
+  | As
+  | Foreign
+  | Import
+  | LParen
+  | RParen
+  | LBracket
+  | RBracket
+  | LArrayBracket
+  | RArrayBracket
+  | LBrace
+  | RBrace
+  | Comma
+  | Dot
+  | Colon
+  | Arrow
+  | Equals
+  | Pipe
+  | ColonColon
+  | Operator
+  | LayoutOpen
+  | LayoutSep
+  | LayoutClose
+  | Eof
+
+internal type CommentKind =
+  | Line
+  | Block
+  | Doc
+
+internal type Token = { kind : Kind, span : Span }
+
+internal type Comment = { kind : CommentKind, span : Span }
+
+internal type Lexed = { comments : List Comment, diagnostics : List Issue, tokens : Array Token }
+
+internal type Layout = { diagnostics : List Issue, tokens : Array Token }
+
+internal span : Int -> Int -> Span
+let span start finish = { finish = finish, start = start }
+
+internal token : Kind -> Int -> Int -> Token
+let token kind start finish = { kind = kind, span = span start finish }
+
+internal issue : String -> Int -> Int -> String -> Issue
+let issue code start finish message = { code = code, message = message, span = span start finish }
+
+internal spelling : Bytes -> Span -> String
+let spelling bytes range =
+  Option.withDefault "" (Bytes.toString (Bytes.slice range.start range.finish bytes))
+
+internal name : Kind -> String
+let name kind =
+  match kind with
+  | LowerIdent -> "LowerIdent"
+  | UpperIdent -> "UpperIdent"
+  | TypeVar -> "TypeVar"
+  | Underscore -> "Underscore"
+  | Integer -> "Int"
+  | Floating -> "Float"
+  | Text -> "String"
+  | Character -> "Char"
+  | Module -> "Module"
+  | Let -> "Let"
+  | Type -> "Type"
+  | Interface -> "Interface"
+  | Match -> "Match"
+  | With -> "With"
+  | If -> "If"
+  | Then -> "Then"
+  | Else -> "Else"
+  | Fun -> "Fun"
+  | Public -> "Public"
+  | Internal -> "Internal"
+  | Opaque -> "Opaque"
+  | Example -> "Example"
+  | Forall -> "Forall"
+  | As -> "As"
+  | Foreign -> "Foreign"
+  | Import -> "Import"
+  | LParen -> "LParen"
+  | RParen -> "RParen"
+  | LBracket -> "LBracket"
+  | RBracket -> "RBracket"
+  | LArrayBracket -> "LArrayBracket"
+  | RArrayBracket -> "RArrayBracket"
+  | LBrace -> "LBrace"
+  | RBrace -> "RBrace"
+  | Comma -> "Comma"
+  | Dot -> "Dot"
+  | Colon -> "Colon"
+  | Arrow -> "Arrow"
+  | Equals -> "Equals"
+  | Pipe -> "Pipe"
+  | ColonColon -> "ColonColon"
+  | Operator -> "Operator"
+  | LayoutOpen -> "LayoutOpen"
+  | LayoutSep -> "LayoutSep"
+  | LayoutClose -> "LayoutClose"
+  | Eof -> "Eof"
+
+internal keyword : String -> Kind
+let keyword text =
+  match text with
+  | "_" -> Underscore
+  | "module" -> Module
+  | "let" -> Let
+  | "type" -> Type
+  | "interface" -> Interface
+  | "match" -> Match
+  | "with" -> With
+  | "if" -> If
+  | "then" -> Then
+  | "else" -> Else
+  | "fun" -> Fun
+  | "public" -> Public
+  | "internal" -> Internal
+  | "opaque" -> Opaque
+  | "example" -> Example
+  | "forall" -> Forall
+  | "as" -> As
+  | "foreign" -> Foreign
+  | "import" -> Import
+  | _ -> LowerIdent

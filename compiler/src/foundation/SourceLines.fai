@@ -1,0 +1,40 @@
+module SourceLines
+
+// Byte offsets are zero-based. Lines and Unicode-scalar columns are one-based.
+internal opaque type Index = { bytes : Bytes, starts : Array Int }
+
+internal type Position = { column : Int, line : Int }
+
+let offsets bytes i starts =
+  if i >= Bytes.length bytes then
+    starts
+  else if Bytes.unsafeGet i bytes = 10 then
+    offsets bytes (i + 1) (Array.push (i + 1) starts)
+  else
+    offsets bytes (i + 1) starts
+
+internal index : Bytes -> Index
+let index bytes = { bytes = bytes, starts = offsets bytes 0 [| 0 |] }
+
+let line starts offset lo hi =
+  if hi - lo <= 1 then
+    lo
+  else
+    let mid = lo + (hi - lo) / 2
+    if Array.unsafeGet mid starts <= offset then
+      line starts offset mid hi
+    else
+      line starts offset lo mid
+
+let column bytes i end count =
+  if i >= end then
+    count
+  else
+    let byte = Bytes.unsafeGet i bytes
+    column bytes (i + 1) end (if byte < 128 || byte >= 192 then count + 1 else count)
+
+internal at : Int -> Index -> Position
+let at offset source =
+  let end = if offset > Bytes.length source.bytes then Bytes.length source.bytes else offset
+  let row = line source.starts end 0 (Array.length source.starts)
+  { column = column source.bytes (Array.unsafeGet row source.starts) end 1, line = row + 1 }

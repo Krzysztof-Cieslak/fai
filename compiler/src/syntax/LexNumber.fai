@@ -1,0 +1,88 @@
+module LexNumber
+
+let at bytes i = if i < Bytes.length bytes then Bytes.unsafeGet i bytes else (-1)
+
+internal digit : Int -> Int
+let digit byte =
+  if byte >= 48 && byte <= 57 then
+    byte - 48
+  else if byte >= 65 && byte <= 70 then
+    byte - 55
+  else if byte >= 97 && byte <= 102 then byte - 87 else 16
+
+let decimal b = b >= 48 && b <= 57
+
+internal identifierStart : Int -> Bool
+let identifierStart b = b = 95 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+internal identifierEnd : Bytes -> Int -> Int
+let identifierEnd bytes i =
+  let b = at bytes i
+  if identifierStart b || decimal b then identifierEnd bytes (i + 1) else i
+
+let radix bytes start =
+  if at bytes start = 48 then
+    match at bytes (start + 1) with
+    | 120 | 88 -> 16
+    | 111 | 79 -> 8
+    | 98 | 66 -> 2
+    | _ -> 10
+  else
+    10
+
+// Divide the maximum unsigned word by the radix before accumulating.
+// A negative partial value has already used bit 63, so another digit
+// overflows. Separators and leading zeroes do not consume any bits.
+let cutoff base =
+  match base with
+  | 16 -> 0x0fff_ffff_ffff_ffff
+  | 8 -> 0x1fff_ffff_ffff_ffff
+  | 2 -> 0x7fff_ffff_ffff_ffff
+  | _ -> 1844674407370955161
+
+let magnitude bytes base limit i current any overflow =
+  let b = at bytes i
+  let d = digit b
+  if b = 95 then
+    magnitude bytes base limit (i + 1) current any overflow
+  else if d < base then
+    let full = overflow || current < 0 || current > limit || (base = 10 && current = limit && d > 5)
+    magnitude bytes base limit (i + 1) (current * base + d) true full
+  else
+    (i, current, any, overflow)
+
+let digits bytes i =
+  let b = at bytes i
+  if decimal b || b = 95 then digits bytes (i + 1) else i
+
+let exponent bytes i =
+  let b = at bytes i
+  if b = 101 || b = 69 then
+    let sign = at bytes (i + 1)
+    let first = if sign = 43 || sign = 45 then i + 2 else i + 1
+    if decimal (at bytes first) then digits bytes first else i
+  else
+    i
+
+internal scan : Bytes -> Int -> Syntax.Token * Option Syntax.Issue
+let scan bytes start =
+  let base = radix bytes start
+  let first = if base = 10 then start else start + 2
+  let (whole, _, any, overflow) = magnitude bytes base (cutoff base) first 0 false false
+  let fraction =
+    if base = 10 && at bytes whole = 46 && decimal (at bytes (whole + 1)) then
+      digits bytes (whole + 1)
+    else
+      whole
+  let end = if base = 10 then exponent bytes fraction else whole
+  let finish = identifierEnd bytes end
+  let isFloat = end <> whole
+  let issue =
+    if not any || end <> finish then
+      Some (Syntax.issue "FAI1005" start finish "invalid numeric literal")
+    else if overflow && not isFloat then
+      Some (Syntax.issue "FAI1005" start finish "integer literal magnitude exceeds 64 bits")
+    else
+      None
+  let kind = if isFloat then Syntax.Floating else Syntax.Integer
+  (Syntax.token kind start finish, issue)
