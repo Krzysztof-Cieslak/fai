@@ -1,0 +1,50 @@
+module MutualLoopsTests
+
+let source =
+  "module M\nlet even n = if n = 0 then true else odd (n - 1) false\nlet odd n x = if n = 0 then x else even (n - 1)"
+
+let compile text options =
+  let db = FunctionalBackend.configure options (FunctionalBackend.empty 1024)
+  let run =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.put "M" (Bytes.fromString text) db)
+  Dict.get "M.even" run.output.objects
+
+let direct op =
+  match op with
+  | Machine.Call signature _ -> String.take 3 signature.name = "ff_"
+  | _ -> false
+
+let calls batch =
+  match batch.functions with
+  | first :: _ -> List.any (fun block -> List.any direct block.ops) first.blocks
+  | _ -> true
+
+let flattened _ =
+  let options = FunctionalOptimize.enabled
+  match (compile source options, compile source { options with loops = false }) with
+  | (Some loop, Some control) ->
+    Expect.isTrue "mutual tail calls" (not (calls loop) && calls control)
+  | _ -> Expect.fail "missing native functions"
+
+let retained _ =
+  let text =
+    "module M\nlet even n = if n = 0 then 1 else odd (n - 1) + 1\nlet odd n = if n = 0 then 0 else even (n - 1)"
+  match compile text FunctionalOptimize.enabled with
+  | Some batch -> Expect.isTrue "post-call work" (calls batch)
+  | _ -> Expect.fail "missing native functions"
+
+let stack _ =
+  let text =
+    "module M\nlet even n =\n  let f x = n + x\n  if n = 0 then 1 else odd (f (-1))\nlet odd n = if n = 0 then 0 else even (n - 1)"
+  match compile text FunctionalOptimize.enabled with
+  | Some batch -> Expect.isTrue "frame-dependent code" (calls batch)
+  | _ -> Expect.fail "missing native functions"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "mutual native loops" [
+  Test.test "combine different arities" flattened,
+  Test.test "retain non-tail calls" retained,
+  Test.test "keep ordinary frames for captured closures" stack
+]

@@ -1,0 +1,111 @@
+module MutualLoops
+
+// A tail transfer is a call whose only result is returned immediately.
+// Ownership has already released every temporary that does not cross the
+// edge. A call followed by even one cleanup cannot be converted.
+type Entry = { base : Int, fn : Machine.Function }
+
+type Entries = Dict String Entry
+
+let available op =
+  match op with
+  | Machine.Stack _ | Machine.Address _ -> false
+  | _ -> true
+
+let eligible fn = List.all (fun block -> List.all available block.ops) fn.blocks
+
+let size fn = List.foldl (fun n block -> n + 1 + List.length block.ops) 0 fn.blocks
+
+let resultCount block =
+  List.foldl (fun n op -> n + Machine.width op) (List.length block.params) block.ops
+
+tail : Entries -> Machine.Block -> Option (String * List Int * List Machine.Op)
+let tail entries block =
+  match (block.exit, List.reverse block.ops) with
+  | (Machine.Return [value], Machine.Call signature args :: rest) ->
+    match Dict.get signature.name entries with
+    | Some other ->
+      if other.fn.signature = signature && List.length signature.returns = 1 && value + 1 = resultCount block then
+        Some (signature.name, args, List.reverse rest)
+      else
+        None
+    | None -> None
+  | _ -> None
+
+let transfer entries block =
+  match tail entries block with
+  | Some (name, _, _) -> [name]
+  | None -> []
+
+let edge base target =
+  match target with
+  | (index, values) -> (base + index, values)
+
+let rebase base exit =
+  match exit with
+  | Machine.Jump dest -> Machine.Jump (edge base dest)
+  | Machine.Branch condition yes no -> Machine.Branch condition (edge base yes) (edge base no)
+  | _ -> exit
+
+rewrite : Entries -> Int -> Machine.Block -> Machine.Block
+let rewrite entries base block =
+  match tail entries block with
+  | Some (name, args, ops) ->
+    match Dict.get name entries with
+    | Some target -> { block with exit = Machine.Jump (target.base, args), ops = ops }
+    | None -> { block with exit = rebase base block.exit }
+  | None -> { block with exit = rebase base block.exit }
+
+let build entries entry = List.map (rewrite entries entry.base) entry.fn.blocks
+
+// Give every function its own parameters and block numbering. The
+// synthetic entry keeps the host ABI and is never itself a jump target.
+let replace entries blocks batch =
+  match batch.functions with
+  | [] -> batch
+  | fn :: rest ->
+    match Dict.get fn.signature.name entries with
+    | None -> batch
+    | Some start ->
+      let params = fn.signature.params
+      let first = {
+        exit = Machine.Jump (start.base, List.range 0 (List.length params)),
+        ops = [],
+        params = params
+      }
+      let combined = { fn with blocks = first :: blocks, slots = [] }
+      NativeBatch.batch (combined :: rest) batch.data
+
+index : List Machine.Function -> List Machine.Ty -> Int -> Int -> Entries -> Option Entries
+let index functions returns next budget entries =
+  match functions with
+  | [] -> Some entries
+  | fn :: rest ->
+    let cost = size fn
+    if cost > budget || fn.signature.returns <> returns || not (eligible fn) then
+      None
+    else
+      let entry = { base = next, fn = fn }
+      index rest returns (next + List.length fn.blocks) (budget - cost) (Dict.insert fn.signature.name entry entries)
+
+let first batch = List.take 1 batch.functions
+
+internal combine : Dict Global.Name Machine.Batch -> Dict Global.Name Machine.Batch
+let combine batches =
+  let functions = List.concatMap first (Dict.values batches)
+  match functions with
+  | [] | [_] -> batches
+  | fn :: _ ->
+    match index functions fn.signature.returns 1 256 Dict.empty with
+    | None -> batches
+    | Some entries ->
+      let edges =
+        Dict.map (fun _ entry -> List.concatMap (transfer entries) entry.fn.blocks) entries
+      let groups = Components.groups edges
+      if List.length functions <> Dict.size batches || not (List.all (fun group ->
+        List.length group = Dict.size batches) (Dict.values groups)) then
+        batches
+      else
+        let ordered = List.sortBy (fun a b -> compare a.base b.base) (Dict.values entries)
+        let blocks = List.concatMap (build entries) ordered
+        Dict.map (fun _ batch -> replace entries blocks batch) batches
