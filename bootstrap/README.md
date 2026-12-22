@@ -13,6 +13,7 @@ python3 scripts/bootstrap.py reference
 python3 scripts/bootstrap.py syntax
 python3 scripts/bootstrap.py queries
 python3 scripts/bootstrap.py native
+python3 scripts/bootstrap.py scalar
 python3 scripts/bootstrap.py inventory
 python3 scripts/bootstrap.py baseline
 ```
@@ -83,7 +84,10 @@ identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
   warm workspace with an outstanding reader snapshot. It checks work counts
   with five and fifty unrelated files, then bounds live space, allocator
   backing and array copies as revisions grow from 64 to 10,000. Process RSS is
-  reported independently in `queries.json`. Use the assertion-enabled seed or
+  reported independently in `queries.json`. A second series edits a signed
+  scalar function and demands a forwarding caller's machine code. It retains
+  an old reader and checks that execution and edge counts stay independent of
+  unrelated modules. Use the assertion-enabled seed or
   `--fai` with an instrumented compiler.
 - `native` exercises the [object protocol](PROTOCOL.md) through the Fai
   `list-kernel` command. `--candidate` can reuse a checked binary. The Rust
@@ -99,6 +103,16 @@ identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
   corrupt-entry recovery and compiler identity isolation. `native.json` keeps
   total process, adapter read/validation, machine compilation and linking times.
   This experiment still uses Rust for source-to-Core translation.
+- `scalar` starts from Fai source. The Fai compiler itself parses, resolves,
+  infers, optimizes, verifies, emits and links. The Python harness supplies
+  paths and checks results against known answers and the independent Rust
+  compiler. It checks inferred types (expanding the `Runtime` alias in both
+  implementations), error codes and byte spans, full-width division,
+  short-circuiting, strict effects, direct calls and allocation-free tail
+  recursion. It compares every warm revision with an isolated cold build,
+  including object identities and bytes. `scalar.json` retains the low-level
+  programs, counters, edit events and timings. Use `--candidate` to select
+  an already built `fai-boot` and `--fai` for a local Rust reference.
 - `inventory` loads the compiler through its frozen package session, checks
   the package and embedded standard library, and enumerates the actual native
   definitions, primitives and foreign calls in the entry's worker bundle.

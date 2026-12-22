@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bootstrap
 import bootstrap_corpus
+import bootstrap_scalar
 
 
 class SeedTests(unittest.TestCase):
@@ -220,3 +221,49 @@ class ControlTests(unittest.TestCase):
     def test_missing_control(self):
         with self.assertRaisesRegex(bootstrap.BootstrapError, "incomplete"):
             bootstrap.validate_controls(self.rows[1:])
+
+
+class ScalarEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.row = {"schemaVersion": 1, "ok": True, "diagnostics": [],
+                    "objects": [], "signatures": {"Probe.probe": "Int -> Int"}, "program": None}
+
+    def test_error_status_without_diagnostic(self):
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            bootstrap_scalar.validated({**self.row, "ok": False})
+
+    def test_error_published_a_program(self):
+        with self.assertRaisesRegex(ValueError, "published"):
+            bootstrap_scalar.validated({**self.row, "ok": False, "diagnostics": ["error"],
+                                        "program": "old"})
+
+    def test_obsolete_signature(self):
+        with self.assertRaisesRegex(ValueError, "diverged"):
+            bootstrap_scalar.same_revision(self.row, {**self.row, "signatures": {}})
+
+    def test_obsolete_object_content(self):
+        with tempfile.TemporaryDirectory() as temp:
+            def result(name):
+                path = Path(temp) / name
+                path.write_bytes(name.encode())
+                return {**self.row, "objects": [{"name": "probe", "key": "same", "object": path}]}
+
+            with self.assertRaisesRegex(ValueError, "diverged"):
+                bootstrap_scalar.same_revision(result("left"), result("right"))
+
+    def test_dependencies_grow_despite_equal_execution_counts(self):
+        def cases(edges):
+            work = dict(executions=18, edges=edges, inference=1, borrow=1, objects=1, events=[])
+            return {n: {"work": work} for n in ("warm", "body", "comment", "loan", "revert")}
+
+        with self.assertRaisesRegex(ValueError, "edges grew"):
+            bootstrap_scalar.compare_work(cases(28), cases(100))
+
+    def test_leaking_scalar_program(self):
+        report = {"domain": "fai-object-storage-v1", "baselineLiveObjects": 0, "finalLiveObjects": 1}
+        with self.assertRaisesRegex(ValueError, "unbalanced"):
+            bootstrap_scalar.allocation_report(b"fai-allocation-stats: " + json.dumps(report).encode())
+
+    def test_missing_allocation_window(self):
+        with self.assertRaisesRegex(ValueError, "allocation window"):
+            bootstrap_scalar.allocation_report(b"")

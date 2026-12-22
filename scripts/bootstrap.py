@@ -17,6 +17,7 @@ import tomllib
 import compiler
 import bootstrap_corpus
 import bootstrap_native
+import bootstrap_scalar
 
 ROOT = compiler.ROOT
 OUT = ROOT / "target/bootstrap"
@@ -283,20 +284,32 @@ def native(profile, candidate):
     print(path)
 
 
+def scalar(profile, candidate, reference):
+    adapter = rust_tools(profile)["fai-clif-adapter"]
+    directory = sdk(profile)
+    metadata = validate_sdk(directory, directory.name, pin()["target"], profile)
+    linker = json.loads((OUT / "reports" / f"sdk-{profile}.json").read_text())["linker"]
+    result = bootstrap_scalar.run(ROOT, OUT, candidate, adapter, directory, metadata, linker, reference)
+    path = OUT / "reports/scalar.json"
+    write_json(path, result)
+    print(path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["seed", "check", "sdk", "reference", "compare",
-                                            "inventory", "baseline", "syntax", "native", "queries"])
+                                            "inventory", "baseline", "syntax", "native", "queries",
+                                            "scalar"])
     parser.add_argument("files", nargs="*", help="Fai sources for reference, two reports for compare")
     parser.add_argument("--profile", choices=compiler.PROFILES, default="ci")
     parser.add_argument("--no-build", action="store_true", help="require a cached seed")
     parser.add_argument("--fai", type=Path, help="check the private package with another compiler")
     parser.add_argument("--candidate", type=Path, help="already checked fai-boot executable")
     args = parser.parse_args()
-    if args.fai and args.action not in {"check", "queries"}:
-        parser.error("--fai is only valid with check or queries")
-    if args.candidate and args.action not in {"syntax", "native"}:
-        parser.error("--candidate is only valid with syntax or native")
+    if args.fai and args.action not in {"check", "queries", "scalar"}:
+        parser.error("--fai is only valid with check, queries or scalar")
+    if args.candidate and args.action not in {"syntax", "native", "scalar"}:
+        parser.error("--candidate is only valid with syntax, native or scalar")
     if args.action in {"syntax", "native"}:
         if args.action == "native" and args.files:
             parser.error("unexpected file arguments")
@@ -325,6 +338,10 @@ def main():
         print(report(args.profile, args.action))
         return
     binary = args.fai.resolve(strict=True) if args.fai else seed(args.profile, args.no_build)
+    if args.action == "scalar":
+        candidate = args.candidate.resolve(strict=True) if args.candidate else check_package(binary)
+        scalar(args.profile, candidate, binary)
+        return
     if args.action == "queries":
         path = OUT / "reports/queries.json"
         write_json(path, bootstrap_native.queries(ROOT, OUT, binary))
