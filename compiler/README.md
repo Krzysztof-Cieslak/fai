@@ -115,3 +115,49 @@ rendering all results and invoking external tools. These operations still
 cost time proportional to input or output size. The session retains only its
 latest successful artifact selection in memory. Its external work directories
 and persistent objects are owned by the harness.
+
+## Functional compiler
+
+Use `fai-boot functional check FILE...` or substitute `functional` for
+`scalar` in the build and session commands above. The checks report the
+inferred types of local binders as well as definition signatures. The
+`functional audit MODE FILE...` command exposes ownership operations to
+the Rust test oracle. Modes are `default`, `no-inline`, `no-constructors`,
+`no-loops`, `no-borrow`, `no-tokens`, `no-stack` and `no-reuse`.
+
+`FunctionalFile` gives expression and pattern slots stable identities within
+each definition. `Algebra` resolves nominal constructor families and expands
+transparent aliases. `Unify` solves shared type graphs with levels, path
+compression and an iterative occurs check. Generalization names all the
+types within a binding together. Readback checks expansion bounds before a
+large inferred type reaches a renderer. `PatternMatrix` specializes the
+current column, including alternatives, for coverage and usefulness.
+
+`FunctionalLower` sequences field and argument evaluation, lifts lambdas,
+separates saturated direct calls from partial and indirect applications,
+eliminates directly matched constructors, and inlines small, same-file leaf
+helpers. `Anf` records native integer and uniform representations. The
+control-flow graph has explicit join arguments; backwards liveness determines
+the other values needed on each edge. `Ownership` inserts acquire and release
+operations, including distinct cleanup on each branch. Borrowing propagates
+over recursive call components and respects changing loop arguments. `Reset`
+pairs dead projected cells with later constructions and eligible calls.
+`OwnershipVerify` checks ownership counts, loan lifetimes, calling conventions,
+token consumers and outgoing transfers before native emission.
+
+`NativeBatch` emits a direct register entry, a static closure and uniform
+bridge for each named function. Lifted closures are static when capture-free,
+stack-resident when used only as saturated callees in their frame, and
+heap-allocated otherwise. A recursive list constructor can pass its tail
+destination through the loop. Small mutually tail-recursive groups can share
+control flow when all rewritten calls return directly and the bodies have
+no frame-local addresses. Other calls retain normal native frames. The
+launcher uses the runtime's entry shim, including leak checks and optional
+RSS reporting.
+
+The functional target currently understands explicit local source groups,
+the core primitive types, `List`, `Option`, `Result`, user-declared unions
+and transparent aliases, and a small set of primitive operations. It
+supports pure and Console-using programs plus forwarded callback effects.
+The full standard-library source graph, general capability rows, opaque
+definitions and package imports still require additional language coverage.

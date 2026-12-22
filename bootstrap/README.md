@@ -14,6 +14,7 @@ python3 scripts/bootstrap.py syntax
 python3 scripts/bootstrap.py queries
 python3 scripts/bootstrap.py native
 python3 scripts/bootstrap.py scalar
+python3 scripts/bootstrap.py functional
 python3 scripts/bootstrap.py inventory
 python3 scripts/bootstrap.py baseline
 ```
@@ -118,6 +119,17 @@ identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
   nanoseconds. Each invocation processes up to 32 independent objects.
   Use `--candidate` to select
   an already built `fai-boot` and `--fai` for a local Rust reference.
+- `functional` uses the same source-to-native path for generic programs,
+  closures, recursive unions, matches and lists. The reference tool checks
+  signatures and jointly rendered local types, preserving variable sharing;
+  the harness verifies the names before normalizing variable spelling and
+  unambiguous nominal qualifiers. It runs Rust's reference-count interpreter
+  on the reference definitions and on a per-block projection of the Fai
+  compiler's actual ownership actions. Removing one reset must fail.
+  `functional.json` also records negative fixture ranges, native outputs,
+  the compiler's edit work, adapter transport, object bytes by digest, live
+  and backing storage, and process RSS. The C probe calls the Fai-generated
+  list function directly, keeping console formatting outside the measurement.
 - `inventory` loads the compiler through its frozen package session, checks
   the package and embedded standard library, and enumerates the actual native
   definitions, primitives and foreign calls in the entry's worker bundle.
