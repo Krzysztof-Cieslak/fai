@@ -35,6 +35,7 @@ let standard = List.append modules [
   item "io" "Path" "0a8e7c58355230ee57858c7398509e513344d91d7447bdb18ec5c9731809cafd",
   item "io" "Io" "764c92dea4d3cc1e94066fba4e5e4530a3d0f31dba36bc111c1e760c47abab00",
   item "concurrency" "Concurrency" "dc759ac1953067a733030b2ade6b2cabc0bf81504d03a6702ed9db72cabd3500",
+  item "concurrency" "Async" "5095664f3902850a6940cf0a2a6d41272c60d78ab6771a27fc6f425355e1dc42",
   item "networking" "Net" "cef5ff9d92a503fd03702b0ff20d9fecdc97200523ef9ccd31406b7ffe9f1855",
   item "networking" "Tls" "ec513eb415e306165bb2bf58719378b8f1c00fe81e9479474417492345aade38",
   item "io" "FileSystem" "d31e5e111a2f7eb84b84a3086a2c1ffe3299b3c0f6b8a999fce6faa8f5654f80",
@@ -55,7 +56,9 @@ let standard = List.append modules [
   item "networking" "Url" "f712d76dcce72347523aa0fca34ddbc54b8d47bf63e44ce33111324c831aa693",
   item "networking" "Headers" "3ced5f4e1437380f92d897e4c52feb259a5fea462ee14dbb5b1550f218da9bf1",
   item "io" "Stream" "d854895bfff368032b5cdb95b8edcc30d4417be29e22d30a22a33a16eb653090",
-  item "primitives" "TextPairs" "8bffb0dea96de9400a2a84fa773d6ff013d71b88507bd14cb3dc96b9a9ad3f8e"
+  item "primitives" "TextPairs" "8bffb0dea96de9400a2a84fa773d6ff013d71b88507bd14cb3dc96b9a9ad3f8e",
+  item "testing" "Test" "159f6e753983ce588549fe4194a0f272bd6db2a2b61b1fb1d1302e65b8d87558",
+  item "testing" "Expect" "67dfd8fe51e3f6489eeab0660721ffbc5d8f6f7a7b3018f439d07f0ba5b09633"
 ]
 
 // Prelude re-exports these names. Only the declarations contribute to

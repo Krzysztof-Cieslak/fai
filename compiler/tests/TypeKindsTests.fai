@@ -1,0 +1,55 @@
+module TypeKindsTests
+
+let logger = "interface Logger 'e =\n  write : String -> Unit / 'e\n"
+
+let rejected source = DataTests.rejected (logger ++ source) "FAI3020"
+
+let recursive = "type A 'e = | A (B 'e)\ntype B 'e = | Again (A 'e) | Stop (Unit -> Int / 'e)\n"
+
+let check text =
+  let errors = (DataTests.check text).output.diagnostics
+  Expect.isTrue (String.join "; " (List.map (fun error ->
+    error.issue.message) errors)) (List.isEmpty errors)
+
+let changed _ =
+  let before = "module M\npublic " ++ logger ++ "let f x = x"
+  let after = "module M\npublic interface Logger 'e =\n  write : 'e -> Unit\nlet f x = x"
+  let client = "module Client\nf : M.Logger { Console } -> Unit\nlet f x = ()"
+  let paths = ["M", "Client"]
+  let input =
+    FunctionalBackend.put "Client" (Bytes.fromString client) (FunctionalBackend.empty 2048)
+  let run source db =
+    FunctionalWorkspace.run ScalarWorkspace.Check paths (FunctionalBackend.put "M" (Bytes.fromString source) db)
+  let base = run before input
+  let warm = run after base.db
+  let cold = run after input
+  let restored = run before warm.db
+  let codes = List.map (fun d -> d.issue.code) warm.output.diagnostics
+  Expect.isTrue "definition kinds are revision-local" (List.isEmpty base.output.diagnostics && codes = [
+    "FAI3020"
+  ] && warm.output = cold.output && restored.output = base.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "effect arguments in declarations" [
+  Test.test "empty braces in the effect slot" (fun _ ->
+    DataTests.typed (logger ++ "f : Logger {}\nlet f = { Logger with write s = () }") "M.Logger {}"),
+  Test.test "empty braces in a value slot remain a record" (fun _ ->
+    check "type Empty = {}\nf : Empty -> Empty\nlet f x = x"),
+  Test.test "reject a value in an effect slot" (fun _ ->
+    rejected "f : Logger Int -> Logger Int\nlet f x = x"),
+  Test.test "reject an effect row in an ordinary slot" (fun _ ->
+    rejected "f : List { Console } -> Unit\nlet f xs = ()"),
+  Test.test "reject a parameter with both roles across methods" (fun _ ->
+    DataTests.rejected "interface Both 'a =\n  a : 'a -> Unit\n  b : Int -> Unit / 'a" "FAI3019"),
+  Test.test "reject a method-local parameter with both roles" (fun _ ->
+    DataTests.rejected "interface Both =\n  a : 'a -> Unit / 'a" "FAI3019"),
+  Test.test "quantify different methods independently" (fun _ ->
+    check "interface Both =\n  a : 'a -> Unit\n  b : Int -> Unit / 'b"),
+  Test.test "mutual data types thread effects" (fun _ ->
+    check (recursive ++ "f : A { Console } -> A { Console }\nlet f x = x")),
+  Test.test "reject a value through mutual recursion" (fun _ ->
+    DataTests.rejected (recursive ++ "f : A Int -> Unit\nlet f x = ()") "FAI3020"),
+  Test.test "propagate through aliases" (fun _ ->
+    rejected "type Output 'e = Logger 'e\nf : Output Bool -> Unit\nlet f x = ()"),
+  Test.test "edit and revert" changed
+]

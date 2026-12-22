@@ -42,6 +42,7 @@ internal type Catalog = {
   constructors : Dict Global.Name Constructor,
   definitions : Definitions,
   interfaces : Dict String Interface,
+  kinds : TypeKinds.Table,
   representations : Dict String Poly.Ty
 }
 
@@ -348,8 +349,16 @@ let interfaces definitions name declaration result =
     | (Err issue, _) | (_, Err issue) -> Err (declaration.id, issue)
   | _ -> result
 
-internal build : Definitions -> Result Catalog (Global.Name * Global.Problem)
-let build definitions =
+let describe _ declaration =
+  let types =
+    match declaration.form with
+    | Alias ty -> [ty]
+    | Union cases -> List.concatMap (fun v -> v.fields) cases
+    | Methods methods -> Dict.values methods
+  { arity = declaration.arity, id = declaration.id, types = types }
+
+assemble : Definitions -> TypeKinds.Table -> Result Catalog (Global.Name * Global.Problem)
+let assemble definitions kinds =
   match Dict.foldl (construct definitions) (Ok Dict.empty) definitions with
   | Err e -> Err e
   | Ok constructors ->
@@ -362,5 +371,28 @@ let build definitions =
         constructors = constructors,
         definitions = definitions,
         interfaces = methods,
+        kinds = kinds,
         representations = layouts
       }
+
+let contextual kinds _ declaration =
+  let normalize = TypeKinds.contextual kinds
+  let form =
+    match declaration.form with
+    | Alias body -> Alias (normalize body)
+    | Union cases ->
+      Union (List.map (fun v -> { v with fields = List.map normalize v.fields }) cases)
+    | Methods methods -> Methods (Dict.map (fun _ ty -> normalize ty) methods)
+  { declaration with form = form }
+
+internal build : Definitions -> Result Catalog (Global.Name * Global.Problem)
+let build definitions =
+  match TypeKinds.build (Dict.map describe definitions) with
+  | Err error -> Err error
+  | Ok table -> assemble (Dict.map (contextual table) definitions) table
+
+internal signature : Catalog -> Global.Name -> Ast.Visibility -> Poly.Ty -> Result Poly.Ty Global.Problem
+let signature table id visibility ty =
+  match TypeKinds.check table.kinds ty with
+  | Err issue -> Err issue
+  | Ok _ -> normalize table.definitions id.scope visibility (TypeKinds.contextual table.kinds ty)
