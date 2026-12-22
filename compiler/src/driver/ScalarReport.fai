@@ -2,6 +2,11 @@ module ScalarReport
 
 internal type Artifact = { file : ObjectStore.Artifact, memory : Bool, name : String }
 
+internal type Times = { encode : Int, link : Int, native : Int, stage : Int }
+
+internal empty : Times
+let empty = { encode = 0, link = 0, native = 0, stage = 0 }
+
 let named pair =
   match pair with
   | (id, signature) -> (Scalar.text id, JsonText.string (Scalar.signatureText signature))
@@ -45,8 +50,8 @@ let artifact item =
     ("name", JsonText.string item.name) :: ("memory", JsonText.boolean item.memory) :: ObjectStore.fields item.file
   JsonText.object fields
 
-internal render : ScalarWorkspace.Run -> List Artifact -> Option String -> String
-let render run objects program = JsonText.object [
+internal render : ScalarWorkspace.Run -> List Artifact -> Option String -> Times -> String
+let render run objects program times = JsonText.object [
   ("schemaVersion", "1"),
   ("ok", JsonText.boolean (List.isEmpty run.output.diagnostics)),
   ("revision", Int.toString (Query.revision run.db)),
@@ -54,6 +59,12 @@ let render run objects program = JsonText.object [
   ("diagnostics", JsonText.array (List.map diagnostic run.output.diagnostics)),
   ("signatures", JsonText.object (List.map named (Dict.toList run.output.signatures))),
   ("work", work run.trace),
+  ("wallMs", JsonText.object [
+    ("encode", Int.toString times.encode),
+    ("stage", Int.toString times.stage),
+    ("native", Int.toString times.native),
+    ("link", Int.toString times.link)
+  ]),
   ("objects", JsonText.array (List.map artifact objects)),
   ("program", JsonText.option JsonText.string program)
 ]

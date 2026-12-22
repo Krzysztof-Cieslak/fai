@@ -60,32 +60,33 @@ let load fs id cached =
   | Err _ -> None
   | Ok bytes -> unpack id bytes
 
-build : FileSystem -> ProcessHost.Process -> Tools -> String -> Path -> Path -> String -> String -> Path -> String -> Result Artifact String / { FileSystem, ProcessHost.Process }
-let build fs process tools id cache cached input output file request =
+internal type Miss = {
+  cache : Path,
+  cached : Path,
+  file : Path,
+  id : String,
+  input : String,
+  output : String
+}
+
+internal type Staged =
+  | Hit Artifact
+  | Emit Miss
+
+stage : FileSystem -> Miss -> String -> Result Staged String / { FileSystem }
+let stage fs job request =
+  let input = job.input
   match Path.fromString input with
   | Err e -> Err (Path.errorToString e)
   | Ok source ->
     match fs.writeFile source request with
     | Err e -> Err (FileSystem.errorToString e)
-    | Ok _ ->
-      match Tool.run process tools.adapter [input, output] with
-      | Err e -> Err e
-      | Ok reply ->
-        match fs.readBytes file 67108864 with
-        | Err e -> Err (FileSystem.errorToString e)
-        | Ok bytes ->
-          if not (elf bytes) then
-            Err "adapter produced an invalid object"
-          else
-            match publish fs cache cached (pack id bytes) with
-            | Err e -> Err e
-            | Ok _ -> Ok { hit = false, key = id, object = output, reply = reply }
+    | Ok _ -> Ok (Emit job)
 
 /// The caller supplies a fresh, per-request output directory. The cache
 /// may be shared by separate compiler processes on the same host.
-internal compile : FileSystem -> ProcessHost.Process -> Tools -> String -> Machine.Batch -> Result Artifact String / { FileSystem, ProcessHost.Process }
-let compile fs process tools directory batch =
-  let request = MachineJson.encode batch
+internal prepare : FileSystem -> Tools -> String -> String -> Result Staged String / { FileSystem }
+let prepare fs tools directory request =
   let id = key tools.identity request
   let input = directory ++ "/batch.json"
   let output = directory ++ "/result.o"
@@ -99,12 +100,93 @@ let compile fs process tools directory batch =
       | Err e -> Err (FileSystem.errorToString e)
       | Ok _ ->
         match load fs id cached with
-        | None -> build fs process tools id cache cached input output file request
+        | None ->
+          stage fs {
+            cache = cache,
+            cached = cached,
+            file = file,
+            id = id,
+            input = input,
+            output = output
+          } request
         | Some bytes ->
           match fs.writeBytes file bytes with
           | Err e -> Err (FileSystem.errorToString e)
-          | Ok _ -> Ok { hit = true, key = id, object = output, reply = "" }
+          | Ok _ -> Ok (Hit { hit = true, key = id, object = output, reply = "" })
   | _ -> Err "invalid artifact path"
+
+let paths staged =
+  match staged with
+  | Hit _ -> []
+  | Emit job -> [job.input, job.output]
+
+commit : FileSystem -> Miss -> String -> Result Artifact String / { FileSystem }
+let commit fs job reply =
+  match fs.readBytes job.file 67108864 with
+  | Err e -> Err (FileSystem.errorToString e)
+  | Ok bytes ->
+    if not (elf bytes) then
+      Err "adapter produced an invalid object"
+    else
+      match publish fs job.cache job.cached (pack job.id bytes) with
+      | Err e -> Err e
+      | Ok _ -> Ok { hit = false, key = job.id, object = job.output, reply = reply }
+
+collect : FileSystem -> List Staged -> List String -> List Artifact -> Result (List Artifact) String / { FileSystem }
+let collect fs staged replies reversed =
+  match staged with
+  | [] -> if List.isEmpty replies then Ok reversed else Err "unexpected adapter output"
+  | Hit artifact :: rest -> collect fs rest replies (artifact :: reversed)
+  | Emit job :: rest ->
+    match replies with
+    | [] -> Err "missing adapter response"
+    | reply :: more ->
+      match commit fs job reply with
+      | Err error -> Err error
+      | Ok artifact -> collect fs rest more (artifact :: reversed)
+
+// Keep native objects independent while amortizing process startup. No
+// object from a failed adapter invocation reaches the persistent cache.
+invoke : ProcessHost.Process -> Tools -> List String -> Result (List String) String / { ProcessHost.Process }
+let invoke process tools files =
+  match files with
+  | [] -> Ok []
+  | _ ->
+    let args = if List.length files = 2 then files else "--many" :: files
+    match Tool.run process tools.adapter args with
+    | Err error -> Err error
+    | Ok text ->
+      let lines = String.split "\n" (String.trim text)
+      if List.length lines * 2 = List.length files && List.all (fun line -> line <> "") lines then
+        Ok lines
+      else
+        Err "wrong number of adapter responses"
+
+internal finish : FileSystem -> ProcessHost.Process -> Tools -> List Staged -> Result (List Artifact) String / { FileSystem, ProcessHost.Process }
+let finish fs process tools staged = batches fs process tools staged []
+
+batches : FileSystem -> ProcessHost.Process -> Tools -> List Staged -> List Artifact -> Result (List Artifact) String / { FileSystem, ProcessHost.Process }
+let batches fs process tools pending reversed =
+  match pending with
+  | [] -> Ok (List.reverse reversed)
+  | _ ->
+    let chunk = List.take 32 pending
+    match invoke process tools (List.concatMap paths chunk) with
+    | Err message -> Err message
+    | Ok replies ->
+      match collect fs chunk replies reversed with
+      | Err error -> Err error
+      | Ok next -> batches fs process tools (List.drop 32 pending) next
+
+internal compile : FileSystem -> ProcessHost.Process -> Tools -> String -> Machine.Batch -> Result Artifact String / { FileSystem, ProcessHost.Process }
+let compile fs process tools directory batch =
+  match prepare fs tools directory (MachineJson.encode batch) with
+  | Err error -> Err error
+  | Ok staged ->
+    match finish fs process tools [staged] with
+    | Err error -> Err error
+    | Ok [artifact] -> Ok artifact
+    | Ok _ -> Err "expected one object"
 
 internal fields : Artifact -> List (String * String)
 let fields artifact = [
