@@ -1,0 +1,225 @@
+module Anf
+
+// Every expression with observable evaluation becomes one ordered binding.
+// Register identifiers are function-local and have one definition. A join
+// takes explicit phi arguments; dominating values remain in lexical scope.
+internal type Rep =
+  | Raw
+  | Word
+
+internal type Shape = { inputs : List Rep, output : Rep }
+
+internal type Operator =
+  | Literal Int
+  | Immediate Int
+  | StringValue String
+  | Box Int
+  | Unbox Int
+  | Arithmetic String Int Int
+  | Compare String Int Int
+  | Negate Int
+  | Tag Int
+  | Field Int Int Int
+  | Make Int (List Int)
+  | GlobalValue Global.Name
+  | Closure Int (List Int)
+  | Direct Global.Name (List Int)
+  | Apply Int (List Int)
+  | Intrinsic FunctionInfo.Intrinsic (List Int)
+
+internal type Binding = { id : Int, op : Operator, origin : Int }
+
+internal type Label = { id : Int, params : List Int }
+
+internal type Exit =
+  | Return Int
+  | Jump Int (List Int)
+  | Branch Int Int Int
+  | Recur (List Int)
+  | Link Int (List Int)
+  | Trap
+
+internal type Block = { bindings : List Binding, exit : Exit, label : Label }
+
+internal type Function = {
+  arguments : List Int,
+  blocks : List Block,
+  captures : List Int,
+  id : Int,
+  repr : Dict Int Rep,
+  shape : Shape
+}
+
+internal type Definition = {
+  entry : Function,
+  id : Global.Name,
+  lambdas : Dict Int Function,
+  targets : FunctionInfo.Environment
+}
+
+internal type Builder = {
+  bindings : List Binding,
+  budget : Int,
+  closed : List Block,
+  current : Label,
+  errors : List String,
+  labels : Int,
+  next : Int,
+  repr : Dict Int Rep
+}
+
+internal rep : Poly.Ty -> Rep
+let rep ty = if ty = Poly.int then Raw else Word
+
+internal shape : FunctionInfo.Signature -> Shape
+let shape signature =
+  match Poly.split signature.arity signature.scheme with
+  | Some (args, _, result) -> { inputs = List.map rep args, output = rep result }
+  | None -> { inputs = [], output = Word }
+
+internal words : Int -> List Rep
+let words n = List.map (fun _ -> Word) (List.range 0 n)
+
+internal inputs : Operator -> List Int
+let inputs op =
+  match op with
+  | Literal _ | Immediate _ | StringValue _ | GlobalValue _ -> []
+  | Box id | Unbox id | Negate id | Tag id | Field id _ _ -> [id]
+  | Arithmetic _ x y | Compare _ x y -> [x, y]
+  | Make _ args | Closure _ args | Direct _ args | Intrinsic _ args -> args
+  | Apply head args -> head :: args
+
+internal operands : Exit -> List Int
+let operands exit =
+  match exit with
+  | Return id | Branch id _ _ -> [id]
+  | Recur args | Jump _ args -> args
+  | Link cell args -> cell :: args
+  | Trap -> []
+
+internal targets : Exit -> List Int
+let targets exit =
+  match exit with
+  | Jump dest _ -> [dest]
+  | Branch _ yes no -> [yes, no]
+  | _ -> []
+
+internal fail : String -> Builder -> Builder
+let fail message builder = { builder with errors = message :: builder.errors }
+
+internal error : String -> Builder -> Int * Builder
+let error message builder = (-1, fail message builder)
+
+let fresh reps next table reversed =
+  match reps with
+  | [] -> (List.reverse reversed, next, table)
+  | ty :: rest -> fresh rest (next + 1) (Dict.insert next ty table) (next :: reversed)
+
+internal begin : List Rep -> Builder
+let begin args =
+  let (params, next, table) = fresh args 0 Dict.empty []
+  {
+    bindings = [],
+    budget = 256,
+    closed = [],
+    current = { id = 0, params = params },
+    errors = [],
+    labels = 1,
+    next = next,
+    repr = table
+  }
+
+internal reserve : List Rep -> Builder -> Label * Builder
+let reserve args builder =
+  let (params, next, table) = fresh args builder.next builder.repr []
+  let label = { id = builder.labels, params = params }
+  (label, { builder with labels = builder.labels + 1, next = next, repr = table })
+
+internal enter : Label -> Builder -> Builder
+let enter label builder = { builder with current = label }
+
+internal finish : Exit -> Builder -> Builder
+let finish exit builder =
+  let block = { bindings = List.reverse builder.bindings, exit = exit, label = builder.current }
+  { builder with bindings = [], closed = block :: builder.closed }
+
+internal jump : Label -> List Int -> Builder -> Builder
+let jump dest args builder = finish (Jump dest.id args) builder
+
+internal branch : Int -> Label -> Label -> Builder -> Builder
+let branch test yes no builder = finish (Branch test yes.id no.id) builder
+
+internal add : Int -> Rep -> Operator -> Builder -> Int * Builder
+let add origin kind op builder =
+  let id = builder.next
+  let expression = { id = id, op = op, origin = origin }
+  (id, { builder with
+    bindings = expression :: builder.bindings,
+    next = id + 1,
+    repr = Dict.insert id kind builder.repr
+  })
+
+internal coerce : Int -> Rep -> Int -> Builder -> Int * Builder
+let coerce site wanted value builder =
+  match Dict.get value builder.repr with
+  | None -> error "undefined argument" builder
+  | Some actual ->
+    if actual = wanted then
+      (value, builder)
+    else if wanted = Raw then
+      add site Raw (Unbox value) builder
+    else
+      add site Word (Box value) builder
+
+internal literal : Int -> Functional.Literal -> Builder -> Int * Builder
+let literal site constant builder =
+  match constant with
+  | Functional.Number n -> add site Raw (Literal n) builder
+  | Functional.Boolean b -> add site Word (Immediate (if b then 3 else 1)) builder
+  | Functional.Unit -> add site Word (Immediate 1) builder
+  | Functional.Text text -> add site Word (StringValue text) builder
+
+internal adapt : Int -> List Rep -> List Int -> Builder -> List Int * Builder
+let adapt site reps values builder = adaptAll site reps values [] builder
+
+let adaptAll site reps values reversed builder =
+  match (reps, values) with
+  | ([], []) -> (List.reverse reversed, builder)
+  | (rep :: rest, value :: tail) ->
+    let (argument, next) = coerce site rep value builder
+    adaptAll site rest tail (argument :: reversed) next
+  | _ -> ([], fail "inconsistent direct arity" builder)
+
+let successors table work visited =
+  match work with
+  | [] -> visited
+  | key :: rest ->
+    if Set.member key visited then
+      successors table rest visited
+    else
+      match Dict.get key table with
+      | None -> successors table rest visited
+      | Some block ->
+        successors table (List.append (targets block.exit) rest) (Set.insert key visited)
+
+// An irrefutable final pattern can leave its failure continuation
+// disconnected. Only reachable blocks contribute to ownership and code.
+internal function : Int -> Shape -> List Int -> List Int -> Builder -> Result Function String
+let function id shape captures arguments builder =
+  match builder.errors with
+  | message :: _ -> Err message
+  | [] ->
+    let table = Dict.fromList (List.map (fun b -> (b.label.id, b)) builder.closed)
+    let reachable = successors table [0] Set.empty
+    let live = List.filter (fun b -> Set.member b.label.id reachable) (List.reverse builder.closed)
+    if Dict.size table <> builder.labels || List.length builder.closed <> builder.labels then
+      Err "incomplete control flow"
+    else
+      Ok {
+        arguments = arguments,
+        blocks = live,
+        captures = captures,
+        id = id,
+        repr = builder.repr,
+        shape = shape
+      }

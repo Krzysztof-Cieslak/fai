@@ -1,0 +1,36 @@
+module FreeVariables
+
+internal type Lambda = { body : Int, captures : List Int, parameters : List Functional.Pattern }
+
+type Info = { free : Dict Int (Set Int), lambdas : Dict Int Lambda }
+
+let removePattern names pattern =
+  List.foldl (fun acc slot -> Set.remove slot acc) names (PatternTypes.slots pattern)
+
+let removeBinding names arm = removePattern names arm.pattern
+
+let combine table acc id = Set.union acc (Dict.getOr Set.empty id table)
+
+// Nodes were assigned in postorder, so nested closure requirements are
+// known when the enclosing lambda's free variables are computed.
+analyze : Int -> Functional.Op -> Info -> Info
+let analyze id op state =
+  let inputs = List.foldl (combine state.free) Set.empty (Functional.children op)
+  let values =
+    match op with
+    | Functional.Local slot -> Set.singleton slot
+    | Functional.Lambda patterns _ -> List.foldl removePattern inputs patterns
+    | Functional.Match _ arms | Functional.Sequence arms _ -> List.foldl removeBinding inputs arms
+    | _ -> inputs
+  let lambdas =
+    match op with
+    | Functional.Lambda params body ->
+      let lambda = { body = body, captures = Set.toList values, parameters = params }
+      Dict.insert id lambda state.lambdas
+    | _ -> state.lambdas
+  { free = Dict.insert id values state.free, lambdas = lambdas }
+
+internal collect : Functional.Body -> Dict Int Lambda
+let collect body =
+  let result = Dict.foldl analyze { free = Dict.empty, lambdas = Dict.empty } body.nodes
+  result.lambdas

@@ -1,0 +1,87 @@
+module FunctionalOptimize
+
+internal type Options = {
+  borrow : Bool,
+  constructors : Bool,
+  inline : Bool,
+  loops : Bool,
+  reuse : Bool,
+  stack : Bool,
+  tokens : Bool
+}
+
+internal enabled : Options
+let enabled = {
+  borrow = true,
+  constructors = true,
+  inline = true,
+  loops = true,
+  reuse = true,
+  stack = true,
+  tokens = true
+}
+
+internal type Helpers = Dict Global.Name FunctionInfo.Typed
+
+let simple op =
+  match op with
+  | Functional.Lambda _ _ -> false
+  | _ -> true
+
+let leaf target =
+  match target with
+  | FunctionInfo.Primitive _ | FunctionInfo.Variant _ -> true
+  | _ -> false
+
+// The eligibility query returns only the small bodies that can be used.
+// A rejected body can change without invalidating a candidate caller.
+internal eligible : FunctionInfo.Typed -> Option FunctionInfo.Typed
+let eligible typed =
+  if typed.signature.arity > 0 && Dict.size typed.body.nodes <= 16 && List.all simple (Dict.values typed.body.nodes) && List.all leaf (Dict.values typed.targets) then
+    Some typed
+  else
+    None
+
+internal bare : Functional.Body -> Int -> Int
+let bare body id =
+  match Dict.get id body.nodes with
+  | Some (Functional.Alias inner) -> bare body inner
+  | _ -> id
+
+internal direct : Functional.Body -> Int -> Option Global.Name
+let direct body id =
+  match Dict.get (bare body id) body.nodes with
+  | Some (Functional.Reference name) -> Some name
+  | _ -> None
+
+let flat pattern =
+  match pattern with
+  | Functional.Pattern _ Functional.Any | Functional.Pattern _ (Functional.Bind _) -> true
+  | _ -> false
+
+select : Global.Name -> List Functional.Arm -> Option (List Functional.Pattern * Int)
+let select ctor arms =
+  match arms with
+  | [] -> None
+  | arm :: rest ->
+    match arm.pattern with
+    | Functional.Pattern _ (Functional.Case id fields) ->
+      if id <> ctor then
+        select ctor rest
+      else if List.all flat fields then Some (fields, arm.body) else None
+    | _ -> None
+
+// Only the constructor cell disappears. Lower all actual arguments before
+// installing the selected bindings, including an ignored or trapping field.
+internal eliminate : FunctionInfo.Typed -> Int -> List Functional.Arm -> Option (List Int * List Functional.Pattern * Int)
+let eliminate typed root arms =
+  match Dict.get (bare typed.body root) typed.body.nodes with
+  | Some (Functional.Application head args) ->
+    match direct typed.body head with
+    | Some id ->
+      match (Dict.get id typed.targets, select id arms) with
+      | (Some (FunctionInfo.Variant ctor), Some (binders, result)) ->
+        if ctor.head.count = List.length args then Some (args, binders, result) else None
+      | _ -> None
+    | _ -> None
+  | _ -> None
