@@ -6,7 +6,15 @@
 #include <string.h>
 
 typedef int64_t Word;
+#ifdef FAI_LIST_DIRECT
+extern Word FAI_LIST_DIRECT(Word list);
+static Word inc(Word env, Word list) {
+    (void)env;
+    return FAI_LIST_DIRECT(list);
+}
+#else
 extern Word inc(Word env, Word list);
+#endif
 extern Word fai_box_int(int64_t);
 extern int64_t fai_marshal_int(Word);
 extern Word fai_dup(Word);

@@ -36,6 +36,7 @@ def validated(row):
 
 def evidence(row):
     return {"ok": row["ok"], "signatures": row["signatures"], "diagnostics": row["diagnostics"],
+            "locals": row.get("locals"),
             "objects": {o["name"]: {"key": o["key"], "sha256": compiler.file_digest(Path(o["object"]))}
                         for o in row["objects"]}}
 

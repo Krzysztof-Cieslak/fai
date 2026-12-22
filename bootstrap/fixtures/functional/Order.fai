@@ -1,0 +1,20 @@
+module Order
+
+emit : Runtime -> Int -> Int / { Console }
+let emit rt number =
+  let _ = rt.console.writeLine (Int.toString number)
+  number
+
+let choose x y = x
+
+let mapper rt x = emit rt (x + 10)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let items = [emit rt 1, emit rt 2, emit rt 3]
+  let results = Lists.map (mapper rt) items
+  let _ = emit rt (Lists.sum 0 results)
+  let _ = emit rt (choose (emit rt 4) (emit rt 5))
+  let closure = fun value -> emit rt value
+  let _ = closure 6
+  ()
