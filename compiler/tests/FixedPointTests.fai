@@ -1,0 +1,68 @@
+module FixedPointTests
+
+let borrowing = {
+  fallback = false,
+  initial = true,
+  limit = 8,
+  monotone = fun before after -> before || not after,
+  transfer = fun inspect calls -> inspect && List.all identity calls
+}
+
+let reuse = {
+  fallback = 0,
+  initial = 0,
+  limit = 8,
+  monotone = fun before after -> before <= after,
+  transfer = fun size calls -> List.foldl (fun a b -> if a > b then a else b) size calls
+}
+
+let graph policy a b =
+  Query.create 0 (FixedPoint.solve policy) (fun x y ->
+    x.value = y.value) |> Query.set "A" {
+    calls = ["B"],
+    local = a
+  } |> Query.set "B" { calls = ["A"], local = b }
+
+let descending _ =
+  let (warm, first) = Query.get "A" (graph borrowing true true)
+  let changed = Query.set "B" { calls = ["A"], local = false } warm
+  let (_, second) = Query.get "A" changed
+  Expect.isTrue "consume in B changes A" (first.result = Ok {
+    converged = true,
+    rounds = 1,
+    value = true
+  } && second.result = Ok { converged = true, rounds = 3, value = false })
+
+let ascending _ =
+  let (_, answer) = Query.get "A" (graph reuse 0 2)
+  Expect.isTrue "use B's token" (answer.result = Ok { converged = true, rounds = 3, value = 2 })
+
+let bounded _ =
+  let (_, answer) = Query.get "A" (graph { reuse with limit = 1 } 0 2)
+  Expect.isTrue "no partial fact" (answer.result = Ok { converged = false, rounds = 1, value = 0 })
+
+let oscillating _ =
+  let invalid = { borrowing with transfer = fun local calls -> not (List.all identity calls) }
+  let (_, answer) = Query.get "A" (graph invalid true true)
+  Expect.isTrue "reject oscillation" (answer.result = Ok {
+    converged = false,
+    rounds = 2,
+    value = false
+  })
+
+let missing _ =
+  let (_, answer) = Query.get "A" (Query.remove "B" (graph borrowing true true))
+  Expect.isTrue "unavailable callee" (answer.result = Ok {
+    converged = false,
+    rounds = 0,
+    value = false
+  })
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "recursive facts" [
+  Test.test "borrowing descends from all borrowed" descending,
+  Test.test "reuse ascends from no tokens" ascending,
+  Test.test "iteration bound yields fallback" bounded,
+  Test.test "wrong direction yields fallback" oscillating,
+  Test.test "missing input yields fallback" missing
+]

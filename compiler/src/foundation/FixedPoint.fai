@@ -1,0 +1,76 @@
+module FixedPoint
+
+// Each input describes one equation. Read the reachable equations through
+// Query.Input so edits to a recursive group invalidate its dependents and
+// obsolete edges disappear automatically when the group changes.
+internal type Equation 'k 'a = { calls : List 'k, local : 'a }
+
+internal type Policy 'a 'v = {
+  fallback : 'v,
+  initial : 'v,
+  limit : Int,
+  monotone : 'v -> 'v -> Bool,
+  transfer : 'a -> List 'v -> 'v
+}
+
+internal type Answer 'v = { converged : Bool, rounds : Int, value : 'v }
+
+valueAt : Policy 'a 'v -> Dict 'k 'v -> 'k -> 'v
+let valueAt policy values key = Dict.getOr policy.fallback key values
+
+update : Policy 'a 'v -> Dict 'k 'v -> Option (Dict 'k 'v) -> 'k -> Equation 'k 'a -> Option (Dict 'k 'v)
+let update policy values result key equation =
+  match result with
+  | None -> None
+  | Some next ->
+    let old = valueAt policy values key
+    let incoming = List.map (valueAt policy values) equation.calls
+    let value = policy.transfer equation.local incoming
+    if policy.monotone old value then Some (Dict.insert key value next) else None
+
+failed : Policy 'a 'v -> Int -> Answer 'v
+let failed policy rounds = { converged = false, rounds = rounds, value = policy.fallback }
+
+// Compare each logical value: two equal dictionaries can have different
+// internal balancing shapes.
+let same values next key _ unchanged = unchanged && Dict.get key values = Dict.get key next
+
+iterate : Policy 'a 'v -> 'k -> Dict 'k (Equation 'k 'a) -> Int -> Dict 'k 'v -> Answer 'v
+let iterate policy root equations rounds values =
+  if rounds >= policy.limit then
+    failed policy rounds
+  else
+    let result =
+      Dict.foldl (fun k eq acc -> update policy values acc k eq) (Some Dict.empty) equations
+    match result with
+    | None -> failed policy (rounds + 1)
+    | Some next ->
+      if Dict.foldl (same values next) true equations then
+        { converged = true, rounds = rounds + 1, value = valueAt policy next root }
+      else
+        iterate policy root equations (rounds + 1) next
+
+visit : Policy 'a 'v -> 'k -> List 'k -> Dict 'k (Equation 'k 'a) -> Query.Step 'k 'k (Equation 'k 'a) (Answer 'v)
+let visit policy root pending equations =
+  match pending with
+  | [] ->
+    let initial = Dict.map (fun _ _ -> policy.initial) equations
+    Query.Done (iterate policy root equations 0 initial)
+  | key :: rest ->
+    if Dict.member key equations then
+      visit policy root rest equations
+    else
+      Query.Input key (receive policy root key rest equations)
+
+receive : Policy 'a 'v -> 'k -> 'k -> List 'k -> Dict 'k (Equation 'k 'a) -> Option (Equation 'k 'a) -> Query.Step 'k 'k (Equation 'k 'a) (Answer 'v)
+let receive policy root key rest equations input =
+  match input with
+  | None -> Query.Done (failed policy 0)
+  | Some equation ->
+    visit policy root (List.append equation.calls rest) (Dict.insert key equation equations)
+
+/// Supply the top and descending order for borrowing, or bottom and
+/// ascending order for reuse. Missing equations and nonmonotone steps
+/// produce the conservative fallback, never a partially solved fact.
+internal solve : Policy 'a 'v -> 'k -> Query.Step 'k 'k (Equation 'k 'a) (Answer 'v)
+let solve policy root = visit policy root [root] Dict.empty

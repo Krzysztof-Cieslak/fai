@@ -1,0 +1,91 @@
+module QuerySession
+
+type Head 'i 'q 'a 'v = { database : Query.Database 'i 'q 'a 'v, serial : Int }
+
+internal opaque type Session 'i 'q 'a 'v =
+  | Session Concurrency (Channel (Head 'i 'q 'a 'v))
+
+internal opaque type Read 'i 'q 'a 'v =
+  | Read (Session 'i 'q 'a 'v) 'q Int Int (Query.Progress 'i 'q 'a 'v)
+
+internal type Outcome 'q 'v = { answer : Query.Answer 'q 'v, retries : Int, revision : Int }
+
+internal create : Concurrency -> Query.Database 'i 'q 'a 'v -> Session 'i 'q 'a 'v / { Concurrency }
+let create c db =
+  let slot = c.channel 1
+  let _ = put c slot { database = db, serial = 0 }
+  Session c slot
+
+// The slot has just been emptied. Cancellation may stop a reader before
+// acquisition, but must never discard the only handle to the current head.
+put : Concurrency -> Channel 'a -> 'a -> Unit / { Concurrency }
+let put c slot value = Wire.cleanup c (fun _ -> c.send slot value)
+
+snapshot : Session 'i 'q 'a 'v -> Option (Head 'i 'q 'a 'v) / { Concurrency }
+let snapshot session =
+  match session with
+  | Session c slot ->
+    match c.recv slot with
+    | None -> None
+    | Some head ->
+      let _ = put c slot head
+      Some head
+
+internal edit : Session 'i 'q 'a 'v -> 'i -> Option 'a -> Option Int / { Concurrency }
+let edit session key value =
+  match session with
+  | Session c slot ->
+    match c.recv slot with
+    | None -> None
+    | Some head ->
+      let db =
+        match value with
+        | None -> Query.remove key head.database
+        | Some input -> Query.set key input head.database
+      let _ = put c slot { database = db, serial = head.serial + 1 }
+      Some (Query.revision db)
+
+start : Session 'i 'q 'a 'v -> 'q -> Head 'i 'q 'a 'v -> Read 'i 'q 'a 'v
+let start session key head =
+  Read session key head.serial (Query.revision head.database) (Query.begin key head.database)
+
+internal begin : Session 'i 'q 'a 'v -> 'q -> Option (Read 'i 'q 'a 'v) / { Concurrency }
+let begin session key = Option.map (start session key) (snapshot session)
+
+// Publish and check the revision under the same gate. Evaluation, including
+// restarting an obsolete continuation, always happens outside the gate.
+finish : Read 'i 'q 'a 'v -> Int -> Option (Outcome 'q 'v) / { Concurrency }
+let finish request retries =
+  match request with
+  | Read (Session c slot as session) key serial revision progress ->
+    match c.recv slot with
+    | None -> None
+    | Some head ->
+      if Query.revision head.database <> revision then
+        let _ = put c slot head
+        finish (start session key head) (retries + 1)
+      else
+        match progress with
+        | Query.Pause resume ->
+          let _ = put c slot head
+          finish (Read session key serial revision (resume ())) retries
+        | Query.Complete db answer ->
+          if head.serial = serial then
+            let _ = put c slot { database = db, serial = head.serial + 1 }
+            Some { answer = answer, retries = retries, revision = revision }
+          else if List.isEmpty answer.trace.runs then
+            let _ = put c slot head
+            Some { answer = answer, retries = retries, revision = revision }
+          else
+            let _ = put c slot head
+            let merged = Query.merge answer.trace.runs db head.database
+            finish (Read session key head.serial revision (Query.Complete merged answer)) retries
+
+internal awaitRead : Read 'i 'q 'a 'v -> Option (Outcome 'q 'v) / { Concurrency }
+let awaitRead read = finish read 0
+
+internal get : Session 'i 'q 'a 'v -> 'q -> Option (Outcome 'q 'v) / { Concurrency }
+let get session key =
+  match begin session key with
+  | None -> None
+  | Some read -> awaitRead read
