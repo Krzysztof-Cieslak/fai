@@ -203,6 +203,21 @@ let expression ctx names site op builder =
   | Functional.ListValue ids ->
     let (inputs, next) = values ctx names ids [] builder
     list site inputs next
+  | Functional.Tuple ids ->
+    let (inputs, next) = values ctx names ids [] builder
+    make site 0 inputs next
+  | Functional.Record entries ->
+    let (inputs, next) = values ctx names (List.map Functional.fieldValue entries) [] builder
+    make site 0 (RecordLayout.ordered entries inputs) next
+  | Functional.Field base label ->
+    let (source, next) = value ctx names base builder
+    RecordLayout.select ctx.typed site base source label next
+  | Functional.Update base entries ->
+    let (source, first) = value ctx names base builder
+    let (inputs, next) = values ctx names (List.map Functional.fieldValue entries) [] first
+    match RecordLayout.labels ctx.typed base with
+    | Some labels -> RecordLayout.update site labels (RecordLayout.names entries) inputs source next
+    | None -> Anf.error "an open update requires offset evidence" next
   | Functional.Binary op x y -> binary ctx names site op x y builder
   | Functional.Unary _ inner ->
     let (raw, next) = value ctx names inner builder

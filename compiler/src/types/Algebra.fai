@@ -145,6 +145,13 @@ let arguments ctx budget args reversed =
 apply : Context -> String -> List Poly.Ty -> Int -> Result (Poly.Ty * Int) Global.Problem
 let apply ctx name values left =
   let count = List.length values
+  if name = "*" || FieldRow.record name then
+    Ok (Poly.application name values, left)
+  else
+    named ctx name values count left
+
+named : Context -> String -> List Poly.Ty -> Int -> Int -> Result (Poly.Ty * Int) Global.Problem
+let named ctx name values count left =
   match Dict.get name ctx.definitions with
   | None ->
     match TypeSyntax.builtin name with

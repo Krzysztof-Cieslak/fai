@@ -6,6 +6,7 @@ module PatternMatrix
 type Head =
   | Constructor Global.Name
   | Literal Functional.Literal
+  | Product Int
 
 type Row = List Functional.Pattern
 
@@ -34,7 +35,34 @@ let split pattern =
   match head pattern with
   | Functional.Case name args -> Some (Constructor name, args)
   | Functional.Test literal -> Some (Literal literal, [])
+  | Functional.TuplePattern children -> Some (Product (List.length children), children)
   | _ -> None
+
+// Each record column uses the union of labels inspected in that column.
+// An omitted field in an open pattern is an independent wildcard.
+let labels set pattern =
+  match head pattern with
+  | Functional.RecordPattern entries _ ->
+    Set.union set (Set.fromList (Dict.keys (Dict.fromList entries)))
+  | _ -> set
+
+let includeRow set row =
+  match row with
+  | first :: _ -> labels set first
+  | [] -> set
+
+let normalize keys pattern =
+  match head pattern with
+  | Functional.RecordPattern entries _ ->
+    let table = Dict.fromList entries
+    let values = List.map (fun label -> Dict.getOr wildcard label table) keys
+    Functional.Pattern (Functional.site pattern) (Functional.TuplePattern values)
+  | _ -> pattern
+
+let normalizeRow keys row =
+  match row with
+  | first :: rest -> normalize keys first :: rest
+  | [] -> []
 
 let choices pending rows =
   match pending with
@@ -78,6 +106,7 @@ let family catalog symbols =
     (Literal (Functional.Boolean true), 0)
   ]
   | Literal Functional.Unit :: _ -> [(Literal Functional.Unit, 0)]
+  | Product count :: _ -> [(Product count, count)]
   | _ -> []
 
 let column matrix tail entry =
@@ -125,7 +154,9 @@ let useful catalog fuel pending =
       | [] -> useful catalog (fuel - 1) rest
       | first :: tail ->
         let rows = choices test.matrix []
-        let next = candidates catalog rows first tail
+        let keys = Set.toList (List.foldl includeRow (labels Set.empty first) rows)
+        let next =
+          candidates catalog (List.map (normalizeRow keys) rows) (normalize keys first) tail
         useful catalog (fuel - List.length rows - 1) (List.append next rest)
 
 let checkRows catalog matrix fuel patterns =

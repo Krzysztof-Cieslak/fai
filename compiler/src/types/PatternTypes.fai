@@ -11,7 +11,10 @@ let slotsIn pending acc =
     match shape with
     | Functional.Bind id -> slotsIn rest (Set.insert id acc)
     | Functional.As inner id -> slotsIn (inner :: rest) (Set.insert id acc)
-    | Functional.Case _ args | Functional.Either args -> slotsIn (List.append args rest) acc
+    | Functional.Case _ args | Functional.Either args | Functional.TuplePattern args ->
+      slotsIn (List.append args rest) acc
+    | Functional.RecordPattern entries _ ->
+      slotsIn (List.append (List.map Functional.fieldValue entries) rest) acc
     | _ -> slotsIn rest acc
 
 internal slots : Functional.Pattern -> List Int
@@ -41,8 +44,17 @@ let fields ctx site expected scheme patterns state =
       fields ctx site expected result rest checked
     | _ -> constructorError ctx site state
 
+components : Context -> List Functional.Pattern -> List Poly.Id -> State -> List Poly.Id * State
+let components ctx patterns reversed state =
+  match patterns with
+  | [] -> (List.reverse reversed, state)
+  | first :: rest ->
+    let (ty, next) = Constraints.fresh ctx state
+    components ctx rest (ty :: reversed) (check ctx first ty next)
+
 internal check : Context -> Functional.Pattern -> Poly.Id -> State -> State
-let check ctx pattern expected state =
+let check ctx pattern expected before =
+  let state = { before with terms = Dict.insert (Functional.site pattern) expected before.terms }
   match pattern with
   | Functional.Pattern site shape ->
     match shape with
@@ -53,6 +65,25 @@ let check ctx pattern expected state =
       Constraints.expect ctx site (Functional.literalType literal) expected state
     | Functional.Either alternatives ->
       List.foldl (fun current arm -> check ctx arm expected current) state alternatives
+    | Functional.TuplePattern children ->
+      let (types, next) = components ctx children [] state
+      let (tuple, last) = Constraints.node "*" types next
+      Constraints.same ctx site expected tuple last
+    | Functional.RecordPattern entries open ->
+      let (types, next) = components ctx (List.map Functional.fieldValue entries) [] state
+      let names =
+        List.map (fun pair ->
+          match pair with
+          | (name, _) -> name) entries
+      let (tail, more) =
+        if open then
+          let (fresh, db) = Constraints.fresh ctx next
+          (Some fresh, db)
+        else
+          (None, next)
+      let row = { fields = Dict.fromList (List.zip names types), tail = tail }
+      let (record, solver) = Unify.record row more.solver
+      Constraints.same ctx site expected record { more with solver = solver }
     | Functional.Case name args ->
       match Dict.get name ctx.targets with
       | Some (FunctionInfo.Variant ctor) ->

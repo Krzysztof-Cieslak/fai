@@ -1,0 +1,41 @@
+module RecordLayout
+
+// Field order is canonical; initializer order follows the source. Only
+// already evaluated values may be permuted into layout order.
+internal labels : FunctionInfo.Typed -> Int -> Option (List String)
+let labels typed id =
+  match Option.andThen Poly.fields (Dict.get id typed.types) with
+  | Some { fields, tail = None } -> Some (Dict.keys fields)
+  | _ -> None
+
+internal names : List (String * 'a) -> List String
+let names entries = List.map label entries
+
+let label pair =
+  match pair with
+  | (name, _) -> name
+
+internal ordered : List (String * Int) -> List Int -> List Int
+let ordered entries ids = Dict.values (Dict.fromList (List.zip (names entries) ids))
+
+internal select : FunctionInfo.Typed -> Int -> Int -> Int -> String -> Anf.Builder -> Int * Anf.Builder
+let select typed site owner value name builder =
+  match labels typed owner with
+  | Some fields ->
+    match FieldRow.offset name fields with
+    | None -> Anf.error "unknown field in a closed record" builder
+    | Some offset -> Anf.add site Anf.Word (Anf.Field value offset (List.length fields)) builder
+  | None -> Anf.error "an open record requires offset evidence" builder
+
+internal update : Int -> List String -> List String -> List Int -> Int -> Anf.Builder -> Int * Anf.Builder
+let update site fields labels values base builder =
+  match (labels, values) with
+  | ([], []) -> (base, builder)
+  | (name :: rest, value :: more) ->
+    match FieldRow.offset name fields with
+    | None -> Anf.error "unknown update field" builder
+    | Some offset ->
+      let (word, next) = Anf.coerce site Anf.Word value builder
+      let (record, last) = Anf.add site Anf.Word (Anf.Update base offset word) next
+      update site fields rest more record last
+  | _ -> Anf.error "incomplete record update" builder

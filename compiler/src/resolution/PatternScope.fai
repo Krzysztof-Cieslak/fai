@@ -79,6 +79,16 @@ let pattern ctx pid before =
     | Ok text -> make (Functional.Test (Functional.Text text)) scope
     | Err why -> make Functional.Any (error span "FAI7001" why scope)
   | Ast.PatParen inner -> pattern ctx inner scope
+  | Ast.PatTuple fields ->
+    let (items, next) = patterns ctx fields [] scope
+    make (Functional.TuplePattern items) next
+  | Ast.PatRecord fields open ->
+    let labels = List.map (fun item -> item.name) fields
+    let (items, next) = patterns ctx (List.map (fun item -> item.pat) fields) [] scope
+    if Set.size (Set.fromList labels) <> List.length labels then
+      make Functional.Any (error span "FAI3010" "duplicate record pattern field" next)
+    else
+      make (Functional.RecordPattern (List.zip labels items) open) next
   | Ast.Constructor name fields ->
     let (target, start) = constructor ctx name scope
     let (args, result) = patterns ctx fields [] start

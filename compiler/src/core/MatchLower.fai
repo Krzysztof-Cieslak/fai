@@ -63,6 +63,16 @@ let pattern ctx locals pat value builder =
     | Functional.Bind name -> (Dict.insert name value locals, builder)
     | Functional.As inner name -> pattern ctx (Dict.insert name value locals) inner value builder
     | Functional.Test literal -> (locals, test site value literal ctx.failure builder)
+    | Functional.TuplePattern items ->
+      fields ctx locals site value (List.length items) 0 items builder
+    | Functional.RecordPattern entries _ ->
+      match RecordLayout.labels ctx.typed site with
+      | None -> (locals, Anf.fail "an open record pattern requires offset evidence" builder)
+      | Some labels ->
+        let selected = Dict.fromList entries
+        let ignored = Functional.Pattern (-1) Functional.Any
+        let items = List.map (fun key -> Dict.getOr ignored key selected) labels
+        fields ctx locals site value (List.length labels) 0 items builder
     | Functional.Either cases ->
       let names = PatternTypes.slots pat
       let (join, a) = Anf.reserve (Anf.words (List.length names)) builder
