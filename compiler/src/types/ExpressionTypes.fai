@@ -107,7 +107,7 @@ let expression ctx site op state =
     let (result, second) = Constraints.fresh ctx first
     let checked = arms ctx input result cases second
     let patterns = List.map (fun arm -> arm.pattern) cases
-    (result, PatternTypes.coverage ctx site patterns checked)
+    (result, PatternTypes.coverage ctx scrutinee patterns checked)
 
 internal infer : Context -> Int -> State -> Poly.Id * State
 let infer ctx id state =

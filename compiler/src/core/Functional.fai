@@ -53,6 +53,7 @@ internal type Locations = {
   binding : Syntax.Span,
   locals : Dict Int String,
   positions : Dict Int Syntax.Span,
+  related : Dict Int Syntax.Span,
   signature : Syntax.Span
 }
 
@@ -84,7 +85,10 @@ let locate file problem =
       if problem.origin = -2 then
         locations.signature
       else
-        Dict.getOr locations.binding problem.origin locations.positions
+        let primary = Dict.getOr locations.binding problem.origin locations.positions
+        match problem.reason.code with
+        | "FAI2008" | "FAI4002" -> Dict.getOr primary problem.origin locations.related
+        | _ -> primary
     | None -> Dict.getOr file.header problem.id file.typeSpans
   Global.issue span problem.reason
 
@@ -98,7 +102,8 @@ internal type Builder = {
   locals : Dict Int String,
   next : Int,
   nodes : Dict Int Op,
-  positions : Dict Int Syntax.Span
+  positions : Dict Int Syntax.Span,
+  related : Dict Int Syntax.Span
 }
 
 internal empty : Builder
@@ -108,8 +113,12 @@ let empty = {
   locals = Dict.empty,
   next = 0,
   nodes = Dict.empty,
-  positions = Dict.empty
+  positions = Dict.empty,
+  related = Dict.empty
 }
+
+internal related : Int -> Syntax.Span -> Builder -> Builder
+let related site span state = { state with related = Dict.insert site span state.related }
 
 internal issue : Syntax.Span -> String -> String -> Builder -> Builder
 let issue span code message state =

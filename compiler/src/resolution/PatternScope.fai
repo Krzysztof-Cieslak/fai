@@ -53,7 +53,7 @@ let alternatives ctx span outer ids reversed first =
       if Dict.toList next.bound = Dict.toList first.bound then
         next
       else
-        error span "FAI2025" "pattern alternatives must bind the same names" next
+        error (Ast.pattern ctx.tree id).span "FAI2025" "pattern alternatives must bind the same names" next
     alternatives ctx span outer rest (item :: reversed) { first with build = checked.build }
 
 pattern : Functional.Context -> Ast.PatId -> Scope -> Functional.Pattern * Scope

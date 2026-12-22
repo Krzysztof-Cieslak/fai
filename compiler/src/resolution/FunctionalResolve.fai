@@ -68,7 +68,8 @@ let get ctx names id parent member span state =
     match spelling ctx.tree id with
     | Some full ->
       if Global.upper full then
-        reference span (Global.qualified ctx.scope full) state
+        let (index, next) = reference span (Global.qualified ctx.scope full) state
+        (index, Functional.related index (Ast.expression ctx.tree parent).span next)
       else
         reject span "field access requires a record" state
     | None -> reject span "field access requires a record" state
@@ -109,7 +110,9 @@ let branches ctx outer arms reversed build =
     let (patterns, names, first) = PatternScope.resolve ctx outer [arm.pat] build
     let (value, next) = expression ctx names arm.body first
     match patterns with
-    | [pat] -> branches ctx outer rest ({ body = value, pattern = pat } :: reversed) next
+    | [pat] ->
+      let located = Functional.related (Functional.site pat) arm.span next
+      branches ctx outer rest ({ body = value, pattern = pat } :: reversed) located
     | _ ->
       branches ctx outer rest reversed (Functional.issue arm.span "FAI7001" "missing arm pattern" next)
 
@@ -179,6 +182,7 @@ let resolve ctx id parameters root declaration annotation =
       binding = declaration,
       locals = result.locals,
       positions = result.positions,
+      related = result.related,
       signature = annotation
     }
     Ok (body, locations)

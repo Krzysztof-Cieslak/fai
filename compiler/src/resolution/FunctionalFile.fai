@@ -58,7 +58,7 @@ let declare ctx acc id =
       | Ok scheme ->
         let entry = { scheme = scheme, span = span, visibility = visibility }
         { acc with annotations = Dict.insert name entry acc.annotations }
-  | Ast.TypeDecl _ _ _ _ _ ->
+  | Ast.TypeDecl _ _ _ _ shape ->
     match Algebra.read ctx id with
     | Err issue -> { acc with errors = issue :: acc.errors }
     | Ok definition ->
@@ -66,9 +66,13 @@ let declare ctx acc id =
       if Dict.member key acc.definitions then
         addError span "FAI2004" ("duplicate type `" ++ key ++ "`") acc
       else
+        let area =
+          match shape with
+          | Ast.Alias ty -> (Ast.ty ctx.tree ty).span
+          | _ -> span
         let updated = { acc with
           definitions = Dict.insert key definition acc.definitions,
-          typeSpans = Dict.insert definition.id span acc.typeSpans
+          typeSpans = Dict.insert definition.id area acc.typeSpans
         }
         match definition.form with
         | Algebra.Alias _ -> updated
