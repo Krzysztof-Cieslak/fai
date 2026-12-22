@@ -72,6 +72,6 @@ let tests = Test.describe "native data library" [
   Test.test "infer all array elements together" (fun _ ->
     DataTests.typed "let f = [| 1, 2.0 |]" "Array Float"),
   Test.test "reject fixed Int added to Float" (fun _ ->
-    DataTests.rejected "f : Int -> Float\nlet f x = x + 2.0" "FAI3001"),
+    DataTests.rejected "fixed : Int\nlet fixed = 1\nlet f = fixed + 2.0" "FAI3001"),
   Test.test "check example result type" (fun _ -> DataTests.rejected "example: 42" "FAI3004")
 ]
