@@ -1,0 +1,53 @@
+module FlowTests
+
+let join _ =
+  let (_, first) = Flow.begin [Machine.I64, Machine.I8]
+  let (yes, a) = Flow.reserve [] first
+  let (no, b) = Flow.reserve [] a
+  let (last, c) = Flow.reserve [Machine.I64] b
+  let d = Flow.branch 1 yes no c
+  let (value, e) = ScalarMachine.constant 3 (Flow.enter yes d)
+  let f = Flow.jump last [value] e
+  let g = Flow.jump last [0] (Flow.enter no f)
+  let (sum, h) = Flow.emit Machine.I64 (Machine.Bin Machine.Add 0 2) (Flow.enter last g)
+  let blocks = Flow.finish (Flow.close (Machine.Return [sum]) h)
+  match blocks with
+  | Ok [entry, left, right, end] ->
+    Expect.isTrue "pass the surviving operand through both arms" (entry.exit = Machine.Branch 1 (1, [
+      0
+    ]) (2, [
+      0
+    ]) && left.exit = Machine.Jump (3, [
+      1,
+      0
+    ]) && right.exit = Machine.Jump (3, [
+      0,
+      0
+    ]) && end.params = [
+      Machine.I64,
+      Machine.I64
+    ] && end.ops = [Machine.Bin Machine.Add 1 0] && end.exit = Machine.Return [2])
+  | _ -> Expect.fail "expected four blocks"
+
+let unbound _ =
+  let (_, builder) = Flow.begin []
+  let result = Flow.finish (Flow.close (Machine.Return [999]) builder)
+  Expect.isTrue "invalid read" (result = Err "unbound virtual register at function entry")
+
+let missing _ =
+  let (_, builder) = Flow.begin []
+  let (_, next) = Flow.reserve [] builder
+  Expect.isTrue "unterminated" (Result.isErr (Flow.finish (Flow.close Machine.Trap next)))
+
+let duplicate _ =
+  let (_, builder) = Flow.begin []
+  let next = Flow.close Machine.Trap (Flow.close Machine.Trap builder)
+  Expect.isTrue "duplicate terminator" (Result.isErr (Flow.finish next))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native block parameters" [
+  Test.test "supply implicit join arguments" join,
+  Test.test "reject a missing register" unbound,
+  Test.test "reject an unfinished block" missing,
+  Test.test "reject duplicate termination" duplicate
+]

@@ -1,0 +1,161 @@
+module Flow
+
+// Use virtual registers while building a function. Joins declare the
+// values selected by the incoming edges. A backwards walk supplies the
+// other live registers as block arguments, then numbers values locally.
+internal type Label = { id : Int, params : List Int }
+
+type Instruction = { op : Machine.Op, results : List Int }
+
+type Block = { exit : Machine.Exit, label : Label, reversed : List Instruction }
+
+internal opaque type Builder = {
+  closed : List Block,
+  current : Label,
+  labels : Int,
+  next : Int,
+  reversed : List Instruction,
+  types : Dict Int Machine.Ty
+}
+
+let allocate types next table reversed =
+  match types with
+  | [] -> (List.reverse reversed, next, table)
+  | ty :: rest -> allocate rest (next + 1) (Dict.insert next ty table) (next :: reversed)
+
+internal reserve : List Machine.Ty -> Builder -> Label * Builder
+let reserve types builder =
+  let (params, next, table) = allocate types builder.next builder.types []
+  let label = { id = builder.labels, params = params }
+  (label, { builder with labels = builder.labels + 1, next = next, types = table })
+
+internal begin : List Machine.Ty -> Label * Builder
+let begin types =
+  let (params, next, table) = allocate types 0 Dict.empty []
+  let entry = { id = 0, params = params }
+  (entry, { closed = [], current = entry, labels = 1, next = next, reversed = [], types = table })
+
+internal apply : List Machine.Ty -> Machine.Op -> Builder -> List Int * Builder
+let apply types op builder =
+  let (values, next, table) = allocate types builder.next builder.types []
+  let instruction = { op = op, results = values }
+  (values, { builder with next = next, reversed = instruction :: builder.reversed, types = table })
+
+internal emit : Machine.Ty -> Machine.Op -> Builder -> Int * Builder
+let emit ty op builder =
+  let (_, next) = apply [ty] op builder
+  (builder.next, next)
+
+internal close : Machine.Exit -> Builder -> Builder
+let close exit builder =
+  let block = { exit = exit, label = builder.current, reversed = builder.reversed }
+  { builder with closed = block :: builder.closed, reversed = [] }
+
+internal enter : Label -> Builder -> Builder
+let enter label builder = { builder with current = label }
+
+internal edge : Label -> List Int -> Machine.Edge
+let edge label args = (label.id, args)
+
+internal jump : Label -> List Int -> Builder -> Builder
+let jump label args builder = close (Machine.Jump (edge label args)) builder
+
+internal branch : Int -> Label -> Label -> Builder -> Builder
+let branch flag yes no builder = close (Machine.Branch flag (edge yes []) (edge no [])) builder
+
+let uses op =
+  match op with
+  | Machine.Bin _ a b -> [a, b]
+  | Machine.Load _ base _ -> [base]
+  | Machine.Store value base _ -> [value, base]
+  | Machine.Call _ args -> args
+  | Machine.Indirect ptr _ _ args -> ptr :: args
+  | Machine.Bitcast _ raw -> [raw]
+  | _ -> []
+
+let liveBefore live instruction =
+  let rest = List.foldl (fun acc id -> Set.remove id acc) live instruction.results
+  List.foldl (fun acc id -> Set.insert id acc) rest (uses instruction.op)
+
+let supply captures target =
+  match target with
+  | (label, args) -> (label, List.append args (Dict.getOr [] label captures))
+
+let edgeUses captures target =
+  match supply captures target with
+  | (_, args) -> args
+
+let liveOut captures exit =
+  match exit with
+  | Machine.Return ids -> ids
+  | Machine.Jump target -> edgeUses captures target
+  | Machine.Branch flag yes no -> flag :: List.append (edgeUses captures yes) (edgeUses captures no)
+  | Machine.Trap -> []
+
+// Branches are sealed before their continuations. A loop header has no
+// implicit arguments: each back-edge supplies the complete next state.
+capture : Dict Int (List Int) -> Block -> Dict Int (List Int)
+let capture captures block =
+  let values = Set.fromList (liveOut captures block.exit)
+  let live = List.foldl liveBefore values block.reversed
+  let inherited = List.foldl (fun acc id -> Set.remove id acc) live block.label.params
+  Dict.insert block.label.id (Set.toList inherited) captures
+
+let local numbering id = Dict.getOr (-1) id numbering
+
+let translate numbering op =
+  let slot = local numbering
+  match op with
+  | Machine.Bin kind a b -> Machine.Bin kind (slot a) (slot b)
+  | Machine.Load ty base offset -> Machine.Load ty (slot base) offset
+  | Machine.Store value base offset -> Machine.Store (slot value) (slot base) offset
+  | Machine.Call sig args -> Machine.Call sig (List.map slot args)
+  | Machine.Indirect ptr params returns args ->
+    Machine.Indirect (slot ptr) params returns (List.map slot args)
+  | Machine.Bitcast ty raw -> Machine.Bitcast ty (slot raw)
+  | _ -> op
+
+let translateEdge captures numbering target =
+  match supply captures target with
+  | (label, args) -> (label, List.map (local numbering) args)
+
+let terminate captures numbering exit =
+  let dest = translateEdge captures numbering
+  match exit with
+  | Machine.Return args -> Machine.Return (List.map (local numbering) args)
+  | Machine.Jump target -> Machine.Jump (dest target)
+  | Machine.Branch flag yes no -> Machine.Branch (local numbering flag) (dest yes) (dest no)
+  | Machine.Trap -> Machine.Trap
+
+let number ids next numbering =
+  match ids with
+  | [] -> (next, numbering)
+  | id :: rest -> number rest (next + 1) (Dict.insert id next numbering)
+
+let emitOps instructions next numbering reversed =
+  match instructions with
+  | [] -> (numbering, List.reverse reversed)
+  | first :: rest ->
+    let op = translate numbering first.op
+    let (after, updated) = number first.results next numbering
+    emitOps rest after updated (op :: reversed)
+
+lower : Dict Int Machine.Ty -> Dict Int (List Int) -> Dict Int Machine.Block -> Block -> Dict Int Machine.Block
+let lower types captures blocks block =
+  let id = block.label.id
+  let ids = List.append block.label.params (Dict.getOr [] id captures)
+  let params = List.map (fun value -> Dict.getOr Machine.I64 value types) ids
+  let (next, locals) = number ids 0 Dict.empty
+  let (numbering, ops) = emitOps (List.reverse block.reversed) next locals []
+  let exit = terminate captures numbering block.exit
+  Dict.insert id { exit = exit, ops = ops, params = params } blocks
+
+internal finish : Builder -> Result (List Machine.Block) String
+let finish builder =
+  let captures = List.foldl capture Dict.empty builder.closed
+  if Dict.size captures <> builder.labels || List.length builder.closed <> builder.labels || not (List.isEmpty builder.reversed) then
+    Err "each block must be terminated exactly once"
+  else if Dict.get 0 captures <> Some [] then
+    Err "unbound virtual register at function entry"
+  else
+    Ok (Dict.values (List.foldl (lower builder.types captures) Dict.empty builder.closed))
