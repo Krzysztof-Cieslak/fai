@@ -53,7 +53,7 @@ let leaf target =
 // A rejected body can change without invalidating a candidate caller.
 internal eligible : FunctionInfo.Typed -> Option FunctionInfo.Typed
 let eligible typed =
-  if typed.signature.arity > 0 && Dict.size typed.body.nodes <= 16 && List.all simple (Dict.values typed.body.nodes) && List.all leaf (Dict.values typed.targets) then
+  if typed.signature.arity > 0 && Dict.size typed.body.nodes <= 16 && List.all simple (Dict.values typed.body.nodes) && List.all leaf (Dict.values typed.targets) && List.isEmpty (OffsetEvidence.keys typed.signature.scheme) then
     Some typed
   else
     None

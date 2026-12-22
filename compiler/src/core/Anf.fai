@@ -25,6 +25,8 @@ internal type Operator =
   | Tag Int
   | Field Int Int Int
   | Update Int Int Int
+  | FieldAt Int Int
+  | UpdateAt Int Int Int
   | Make Int (List Int)
   | GlobalValue Global.Name
   | Closure Int (List Int)
@@ -110,7 +112,8 @@ let shapeWith enabled signature =
   match Poly.split signature.arity signature.scheme with
   | Some (args, _, result) ->
     let layout = representation enabled
-    { inputs = List.map layout args, output = layout result }
+    let offsets = List.map (fun _ -> Raw) (OffsetEvidence.keys signature.scheme)
+    { inputs = List.append offsets (List.map layout args), output = layout result }
   | None -> { inputs = [], output = Word }
 
 internal shape : FunctionInfo.Signature -> Shape
@@ -125,6 +128,8 @@ let inputs op =
   | Literal _ | Immediate _ | StringValue _ | GlobalValue _ -> []
   | Box id | Unbox id | Negate id | Tag id | Field id _ _ | Component id _ -> [id]
   | Arithmetic _ x y | Compare _ x y | Update x _ y -> [x, y]
+  | FieldAt base index -> [base, index]
+  | UpdateAt base index value -> [base, index, value]
   | Bundle args | Make _ args | Closure _ args | Direct _ args | Intrinsic _ args | Native _ args ->
     args
   | Apply head args -> head :: args

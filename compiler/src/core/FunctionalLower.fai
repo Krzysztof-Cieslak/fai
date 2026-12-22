@@ -3,7 +3,9 @@ module FunctionalLower
 type Context = {
   failure : Anf.Label,
   helpers : FunctionalOptimize.Helpers,
+  keys : List OffsetEvidence.Key,
   lambdas : Dict Int FreeVariables.Lambda,
+  local : LocalEvidence.Info,
   options : FunctionalOptimize.Options,
   self : Bool,
   shape : Anf.Shape,
@@ -21,7 +23,7 @@ type Build = Anf.Builder
 let write = Global.name "$Runtime" "writeLine"
 
 matching : Context -> MatchLower.Context
-let matching ctx = { failure = ctx.failure, typed = ctx.typed }
+let matching ctx = { failure = ctx.failure, keys = ctx.keys, typed = ctx.typed }
 
 representation : Context -> Int -> Anf.Rep
 let representation ctx site =
@@ -83,14 +85,19 @@ let arity target =
   | FunctionInfo.Primitive op -> FunctionInfo.arity op
   | FunctionInfo.Missing _ -> 0
 
-reference : Context -> Int -> Global.Name -> Build -> Int * Build
-let reference ctx site name builder =
+let evidence ctx names = RecordLayout.scope ctx.keys names
+
+reference : Context -> EnvMap -> Int -> Global.Name -> Build -> Int * Build
+let reference ctx names site name builder =
   match Dict.get name ctx.typed.targets with
   | Some (FunctionInfo.Function sig) ->
+    let (offsets, first) =
+      RecordLayout.supply ctx.typed (evidence ctx names) site sig.scheme builder
     if sig.arity = 0 then
-      Anf.add site (Anf.shapeWith ctx.options.spread sig).output (Anf.Direct name []) builder
+      Anf.add site (Anf.shapeWith ctx.options.spread sig).output (Anf.Direct name offsets) first
     else
-      Anf.add site Anf.Word (Anf.GlobalValue name) builder
+      let (callee, next) = Anf.add site Anf.Word (Anf.GlobalValue name) first
+      apply site callee offsets next
   | Some (FunctionInfo.Variant ctor) ->
     if ctor.head.count = 0 then
       immediate site ctor.head.tag builder
@@ -131,6 +138,8 @@ inlineBody : Context -> FunctionInfo.Typed -> List Int -> Build -> Int * Build
 let inlineBody ctx helper args builder =
   let inline = { ctx with
     helpers = Dict.empty,
+    keys = [],
+    local = LocalEvidence.analyze helper,
     self = false,
     shape = Anf.shapeWith ctx.options.spread helper.signature,
     typed = helper
@@ -141,14 +150,16 @@ let inlineBody ctx helper args builder =
   let (result, last) = value inline locals helper.body.root first
   Anf.coerce helper.body.root inline.shape.output result last
 
-direct : Context -> Int -> Global.Name -> FunctionInfo.Target -> List Int -> Build -> Int * Build
-let direct ctx site name target args builder =
+direct : Context -> EnvMap -> Int -> Int -> Global.Name -> FunctionInfo.Target -> List Int -> Build -> Int * Build
+let direct ctx names site reference name target args builder =
   match target with
   | FunctionInfo.Variant ctor -> make site ctor.head.tag args builder
   | FunctionInfo.Primitive op -> intrinsic site op args builder
   | FunctionInfo.Function sig ->
     let shape = Anf.shapeWith ctx.options.spread sig
-    let (inputs, next) = Anf.adapt site shape.inputs args builder
+    let (offsets, first) =
+      RecordLayout.supply ctx.typed (evidence ctx names) reference sig.scheme builder
+    let (inputs, next) = Anf.adapt site shape.inputs (List.append offsets args) first
     match Dict.get name ctx.helpers with
     | Some helper ->
       if ctx.options.inline && helper.body.id.scope = ctx.typed.body.id.scope && Dict.size helper.body.nodes <= next.budget then
@@ -184,7 +195,7 @@ let invoke ctx failure env callback args builder =
       let builtin = if ctx.options.native then NativeRule.select name result args else None
       match (builtin, Dict.get name ctx.typed.targets) with
       | (Some (code, ordered), _) -> NativeRule.emit id code ordered builder
-      | (None, Some target) -> direct nested id name target args builder
+      | (None, Some target) -> direct nested env id id name target args builder
       | _ -> Anf.error "missing sequence callback" builder
 
 application : Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
@@ -198,7 +209,11 @@ let application ctx names site head args builder =
   let loop = if ctx.self then Pipeline.identify environment site else None
   match loop with
   | Some recipe ->
-    let hooks = { invoke = invoke ctx, read = value ctx names }
+    let hooks = {
+      hidden = OffsetEvidence.slots ctx.keys,
+      invoke = invoke ctx,
+      read = value ctx names
+    }
     CollectionLower.lower ctx.typed.body.id site ctx.options (representation ctx site) hooks names recipe builder
   | None -> call ctx names site head args builder
 
@@ -233,7 +248,7 @@ let call ctx names site head args builder =
         let (result, next) =
           match specialized with
           | Some (code, ordered) -> NativeRule.emit site code ordered first
-          | None -> direct ctx site name target (List.take count inputs) first
+          | None -> direct ctx names site bare name target (List.take count inputs) first
         apply site result (List.drop count inputs) next
   | _ -> indirect ctx names site head args builder
 
@@ -254,12 +269,48 @@ let binary ctx names site op left right builder =
       Anf.add site Anf.Word (Anf.Compare op x y) final
     | _ -> Anf.add site Anf.Word (Anf.Compare op a b) second
 
+let saved site owner width index reversed builder =
+  if index = width then
+    (List.reverse reversed, builder)
+  else
+    let (field, next) = Anf.project site owner index width builder
+    saved site owner width (index + 1) (field :: reversed) next
+
+local : Context -> EnvMap -> Int -> Int -> Build -> Int * Build
+let local ctx names site slot builder =
+  let stored = argument names slot
+  match Dict.get slot ctx.local.bindings with
+  | None -> (stored, builder)
+  | Some entry ->
+    match LocalEvidence.instantiate entry (Dict.getOr Poly.unit site ctx.typed.types) with
+    | None -> Anf.error "missing local record instantiation" builder
+    | Some args ->
+      let (offsets, a) = RecordLayout.offsets (evidence ctx names) site args [] builder
+      match entry.source with
+      | LocalEvidence.Lambda -> apply site stored offsets a
+      | LocalEvidence.Prefix name prefix ->
+        let (callee, b) = Anf.add site Anf.Word (Anf.GlobalValue name) a
+        let (fields, c) = saved site stored (List.length prefix) 0 [] b
+        apply site callee (List.append offsets fields) c
+
+initializer : Context -> EnvMap -> Functional.Arm -> Build -> Int * Build
+let initializer ctx names binding builder =
+  let deferred =
+    match binding.pattern with
+    | Functional.Pattern _ (Functional.Bind slot) -> Dict.get slot ctx.local.bindings
+    | _ -> None
+  match deferred with
+  | Some { source = LocalEvidence.Prefix _ prefix | _ } ->
+    let (arguments, next) = values ctx names prefix [] builder
+    make binding.body 0 arguments next
+  | _ -> value ctx names binding.body builder
+
 bindings : Context -> EnvMap -> List Functional.Arm -> Build -> EnvMap * Build
 let bindings ctx locals statements builder =
   match statements with
   | [] -> (locals, builder)
   | first :: rest ->
-    let (id, a) = value ctx locals first.body builder
+    let (id, a) = initializer ctx locals first builder
     let (names, b) = MatchLower.pattern (matching ctx) locals first.pattern id a
     bindings ctx names rest b
 
@@ -278,8 +329,8 @@ let expression ctx names site op builder =
     else
       Anf.literal site (Functional.Number n) builder
   | Functional.Constant literal -> Anf.literal site literal builder
-  | Functional.Local slot -> (argument names slot, builder)
-  | Functional.Reference name -> reference ctx site name builder
+  | Functional.Local slot -> local ctx names site slot builder
+  | Functional.Reference name -> reference ctx names site name builder
   | Functional.Application callee args -> application ctx names site callee args builder
   | Functional.Alias inner -> value ctx names inner builder
   | Functional.Lambda _ _ -> lambda ctx names site builder
@@ -302,14 +353,19 @@ let expression ctx names site op builder =
     Anf.product site (representation ctx site) (RecordLayout.ordered entries inputs) next
   | Functional.Field base label ->
     let (source, next) = value ctx names base builder
-    RecordLayout.select ctx.typed site base source label next
+    RecordLayout.select ctx.typed (evidence ctx names) site base source label next
   | Functional.Update base entries ->
     let (source, first) = value ctx names base builder
     let (inputs, next) = values ctx names (List.map Functional.fieldValue entries) [] first
     match RecordLayout.labels ctx.typed base with
     | Some labels ->
       RecordLayout.replace site (representation ctx site) labels (RecordLayout.names entries) inputs source next
-    | None -> Anf.error "an open update requires offset evidence" next
+    | None ->
+      match Option.andThen Poly.fields (Dict.get base ctx.typed.types) with
+      | None -> Anf.error "missing update layout" next
+      | Some row ->
+        let ordered = List.zip (RecordLayout.names entries) inputs
+        RecordLayout.dynamicUpdate (evidence ctx names) site row ordered source next
   | Functional.Binary op x y -> binary ctx names site op x y builder
   | Functional.Unary _ inner ->
     let (raw, next) = value ctx names inner builder
@@ -366,7 +422,7 @@ let cases ctx names dest input arms builder =
   | [] -> Anf.finish Anf.Trap builder
   | first :: rest ->
     let (failure, a) = if List.isEmpty rest then (ctx.failure, builder) else Anf.reserve [] builder
-    let test = { failure = failure, typed = ctx.typed }
+    let test = { failure = failure, keys = ctx.keys, typed = ctx.typed }
     let (locals, b) = MatchLower.pattern test names first.pattern input a
     let c = into ctx locals dest first.body b
     if List.isEmpty rest then c else cases ctx names dest input rest (Anf.enter failure c)
@@ -397,7 +453,8 @@ let recursive ctx site =
 
 let nextState ctx names site args builder =
   let (raw, first) = values ctx names args [] builder
-  Anf.adapt site ctx.shape.inputs raw first
+  let offsets = List.map (argument names) (OffsetEvidence.slots ctx.keys)
+  Anf.adapt site ctx.shape.inputs (List.append offsets raw) first
 
 // A recursive cons tail has only a pure reconstruction after the call.
 // Pass the next destination through the loop instead of growing the stack.
@@ -445,8 +502,14 @@ let lower ctx index captures params root =
   let args = List.drop count slots
   let (failure, first) = Anf.reserve [] builder
   let active = { ctx with failure = failure }
-  let outer = Dict.fromList (List.zip captures env)
-  let (locals, next) = MatchLower.parameters (matching active) outer params args first
+  let inherited =
+    if index < 0 then 0 else List.length (LocalEvidence.frame ctx.local index).captured
+  let evidence = List.drop inherited (OffsetEvidence.slots ctx.keys)
+  let prefix = List.length evidence
+  let slots = List.append captures evidence
+  let outer = Dict.fromList (List.zip slots (List.append env (List.take prefix args)))
+  let (locals, next) =
+    MatchLower.parameters (matching active) outer params (List.drop prefix args) first
   let completed = into active locals Finish root next
   let final = Anf.finish Anf.Trap (Anf.enter failure completed)
   Result.map (fun fn ->
@@ -457,8 +520,14 @@ let lift ctx index info acc =
   match acc with
   | Err e -> Err e
   | Ok functions ->
-    let shape = { inputs = Anf.words (List.length info.parameters), output = Anf.Word }
-    let nested = { ctx with self = false, shape = shape }
+    let frame = LocalEvidence.frame ctx.local index
+    let arity = List.length frame.own + List.length info.parameters
+    let shape = { inputs = Anf.words arity, output = Anf.Word }
+    let nested = { ctx with
+      keys = List.append frame.captured frame.own,
+      self = false,
+      shape = shape
+    }
     Result.map (fun result ->
       match result with
       | (fn, _) ->
@@ -485,13 +554,20 @@ let reachable functions pending kept =
       else
         reachable functions (List.append (closures fn) rest) (Dict.insert id fn kept)
 
+let capture local id fn =
+  let offsets = OffsetEvidence.slots (LocalEvidence.frame local id).captured
+  { fn with captures = List.append offsets fn.captures }
+
 internal definition : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
 let definition options helpers typed =
-  let lambdas = FreeVariables.collect typed.body
+  let local = LocalEvidence.analyze typed
+  let lambdas = Dict.map (capture local) (FreeVariables.collect typed.body)
   let ctx = {
     failure = { id = -1, params = [] },
     helpers = helpers,
+    keys = local.root,
     lambdas = lambdas,
+    local = local,
     options = options,
     self = true,
     shape = Anf.shapeWith options.spread typed.signature,
