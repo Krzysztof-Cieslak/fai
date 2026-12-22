@@ -18,6 +18,8 @@ internal type Tools = {
 internal type Request =
   | Check (List String)
   | Observe String (List String)
+  | Snapshot String String (List String)
+  | Profile String String (List String)
   | Audit String (List String)
   | Build Tools (List String)
   | Session Tools
@@ -108,6 +110,16 @@ let parse language args =
 
 let ordinary language args =
   match args with
+  | "profile" :: mode :: sdk :: first :: rest ->
+    if language = Program && control language mode then
+      Ok (Profile mode sdk (first :: rest))
+    else
+      Err "invalid compiler profile"
+  | "snapshot" :: mode :: sdk :: first :: rest ->
+    if language = Program && control language mode then
+      Ok (Snapshot mode sdk (first :: rest))
+    else
+      Err "invalid compiler snapshot"
   | "observe" :: sdk :: first :: rest ->
     if language = Program then
       Ok (Observe sdk (first :: rest))
@@ -529,20 +541,34 @@ let inspect host language mode audit files =
       let output = evaluate ScalarWorkspace.Check paths loaded.db
       host.console.writeLine (output.render [] None ScalarReport.empty)
 
+type View =
+  | Occurrences
+  | Core
+  | Timings
+
+inspectProgram : Host -> Language -> String -> String -> List String -> View -> Unit / { Clock, Console, FileSystem }
+let inspectProgram host language mode sdk paths view =
+  let selected = initial host.fs language mode sdk
+  let loaded =
+    match selected with
+    | Err error -> Err error
+    | Ok state -> read host.fs paths state
+  match (loaded, paths) with
+  | (Err error, _) -> host.console.writeLine (SourceDriver.failure error)
+  | (Ok { db = WithLibrary standard db | _ }, first :: _) ->
+    match view with
+    | Core -> CompilerSnapshot.write host.console first (List.append standard paths) db
+    | Occurrences -> host.console.writeLine (FunctionalReport.observe standard paths db)
+    | Timings ->
+      host.console.writeLine (BackendProfile.profile host.clock (List.append standard paths) db)
+  | _ -> host.console.writeLine (SourceDriver.failure "expected a program workspace")
+
 internal run : Host -> Language -> Request -> Unit / { Clock, Console, FileSystem, ProcessHost.Process }
 let run host language action =
   match action with
-  | Observe sdk paths ->
-    let selected = initial host.fs language "default" sdk
-    let loaded =
-      match selected with
-      | Err error -> Err error
-      | Ok state -> read host.fs paths state
-    match loaded with
-    | Err error -> host.console.writeLine (SourceDriver.failure error)
-    | Ok { db = WithLibrary standard db | _ } ->
-      host.console.writeLine (FunctionalReport.observe standard paths db)
-    | _ -> host.console.writeLine (SourceDriver.failure "expected a program workspace")
+  | Observe sdk paths -> inspectProgram host language "default" sdk paths Occurrences
+  | Snapshot mode sdk paths -> inspectProgram host language mode sdk paths Core
+  | Profile mode sdk paths -> inspectProgram host language mode sdk paths Timings
   | Audit mode paths -> inspect host language mode true paths
   | Check paths -> inspect host language "default" false paths
   | Execute tools paths | Tests tools paths ->

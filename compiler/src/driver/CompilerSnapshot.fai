@@ -1,0 +1,59 @@
+module CompilerSnapshot
+
+// Stream one record per linked definition. A generated loop names the
+// source function containing its typed expression. All records come from
+// the checked database and use the same options as native emission.
+type Db = FunctionalBackend.Database
+
+let lookup request db =
+  let (next, answer) = Query.get request db
+  (next, answer.result)
+
+let semantic id db =
+  match Global.owner id with
+  | Some owner -> (db, Ok (JsonText.object [("generatedBy", CoreSnapshot.global owner)]))
+  | None ->
+    let (a, typed) = lookup (FunctionalBackend.Frontend (FunctionalQueries.Typed id)) db
+    let (b, physical) = lookup (FunctionalBackend.Frontend (FunctionalQueries.Represented id)) a
+    match (typed, physical) with
+    | (Ok (FunctionalBackend.Semantic (FunctionalQueries.Checked source)), Ok (FunctionalBackend.Semantic (FunctionalQueries.Checked layout))) ->
+      (b, Ok (CoreSnapshot.typed source layout))
+    | _ -> (b, Err ("missing typed input " ++ Global.text id))
+
+let emit name typed owned batch = JsonText.object [
+  ("name", JsonText.string name),
+  ("typed", typed),
+  ("owned", OwnershipSnapshot.definition owned),
+  ("instructions", JsonText.string (SourceDriver.digest (Bytes.fromString (MachineJson.encode batch))))
+]
+
+definitions : Console -> List (String * Machine.Batch) -> Db -> Unit / { Console }
+let definitions console remaining db =
+  match remaining with
+  | [] -> ()
+  | (name, batch) :: rest ->
+    let id = Global.qualified "" name
+    let (a, typed) = semantic id db
+    let (b, owned) = lookup (FunctionalBackend.OwnershipOf id) a
+    match (typed, owned) with
+    | (Ok tree, Ok (FunctionalBackend.Function code)) ->
+      let _ = console.writeLine (emit name tree code batch)
+      definitions console rest b
+    | (Err problem, _) -> console.writeLine (SourceDriver.failure problem)
+    | _ -> console.writeLine (SourceDriver.failure ("missing owned function " ++ name))
+
+internal write : Console -> String -> List String -> FunctionalBackend.Database -> Unit / { Console }
+let write console first files db =
+  let run = FunctionalWorkspace.run (ScalarWorkspace.Executable first) files db
+  match Dict.get "$launcher" run.output.objects with
+  | None -> console.writeLine (FunctionalReport.render run [] None ScalarReport.empty)
+  | Some launcher ->
+    let selected = Dict.remove "$launcher" run.output.objects
+    let header = JsonText.object [
+      ("schemaVersion", "1"),
+      ("ok", "true"),
+      ("count", Int.toString (Dict.size selected)),
+      ("launcher", JsonText.string (SourceDriver.digest (Bytes.fromString (MachineJson.encode launcher))))
+    ]
+    let _ = console.writeLine header
+    definitions console (Dict.toList selected) run.db
