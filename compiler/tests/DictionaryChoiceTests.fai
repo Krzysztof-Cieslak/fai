@@ -1,0 +1,85 @@
+module DictionaryChoiceTests
+
+let preamble = "interface Score =\n  score : Int -> Int\n"
+
+let target = Global.name "M" "f"
+
+let lower source options =
+  let db = FunctionalBackend.configure options (DataTests.source (preamble ++ source))
+  let (_, result) = Query.get (FunctionalBackend.Lower target) db
+  match result.result with
+  | Ok (FunctionalBackend.Body def) -> Ok def
+  | Ok (FunctionalBackend.Failed why) -> Err why
+  | _ -> Err "missing lowering"
+
+let dispatch binding =
+  match binding.op with
+  | Anf.Apply _ _ | Anf.Closure _ _ | Anf.Make _ _ -> true
+  | _ -> false
+
+let specialized source =
+  let options = FunctionalOptimize.enabled
+  let observed def = List.any dispatch (List.concatMap (fun b -> b.bindings) def.entry.blocks)
+  match (lower source options, lower source { options with dictionaries = false }) with
+  | (Ok enabled, Ok disabled) ->
+    Expect.isTrue "control retains the indirect method" (not (observed enabled) && observed disabled && Dict.isEmpty enabled.lambdas && List.isEmpty (CallFacts.calls enabled))
+  | (Err why, _) | (_, Err why) -> Expect.fail why
+
+let dynamic source =
+  match lower source FunctionalOptimize.enabled with
+  | Ok def ->
+    Expect.isTrue "unknown dictionary stays live" (List.any dispatch (List.concatMap (fun b ->
+      b.bindings) def.entry.blocks))
+  | Err why -> Expect.fail why
+
+let literal = "{ Score with score x = x + 1 }"
+
+let choice k =
+  "let plus = { Score with score x = x + " ++ k ++ " }\nlet minus = { Score with score x = x - 2 }\nlet pick n = if n > 0 then plus else minus\nlet f n = (pick n).score n"
+
+let changed _ =
+  let before = preamble ++ choice "1"
+  let after = preamble ++ choice "2"
+  let run text db =
+    let fresh = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] fresh
+  let db = FunctionalBackend.empty 4096
+  let base = run before db
+  let edit = run after base.db
+  let clean = run after db
+  let revert = run before edit.db
+  let emitted name = List.member (FunctionalBackend.Object (Global.name "M" name)) edit.trace.runs
+  Expect.isTrue "only the method and its reducing caller change" (List.isEmpty base.output.diagnostics && edit.output = clean.output && revert.output = base.output && emitted "f" && emitted "plus" && not (emitted "pick") && not (emitted "minus"))
+
+let crossFile _ =
+  let provider body =
+    "module A\npublic interface Score =\n  score : Int -> Int\npublic choice : Score\nlet choice = { Score with score x = " ++ body ++ " }"
+  let caller = Bytes.fromString "module M\nlet f n = A.choice.score n"
+  let initial = FunctionalBackend.put "M" caller (FunctionalBackend.empty 4096)
+  let run body db =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M",
+      "A"
+    ] (FunctionalBackend.put "A" (Bytes.fromString (provider body)) db)
+  let base = run "x" initial
+  let edit = run "x + 1" base.db
+  let fresh = run "x + 1" initial
+  Expect.isTrue "foreign factory bodies stay behind the signature" (List.isEmpty base.output.diagnostics && edit.output = fresh.output && not (List.member (FunctionalBackend.Lower target) edit.trace.runs))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "dictionary choice reduction" [
+  Test.test "direct instance" (fun _ -> specialized ("let f n = " ++ literal ++ ".score n")),
+  Test.test "one local receiver" (fun _ ->
+    specialized ("let f n =\n  let d = " ++ literal ++ "\n  d.score n")),
+  Test.test "bounded same-file choice" (fun _ -> specialized (choice "1")),
+  Test.test "capture and substitute factory arguments" (fun _ ->
+    specialized "let mk n = { Score with score x = x + n }\nlet f a = (mk a).score 2"),
+  Test.test "unknown parameter" (fun _ ->
+    dynamic "f : Score -> Int -> Int\nlet f scorer n = scorer.score n"),
+  Test.test "receiver used twice" (fun _ ->
+    dynamic ("let f n =\n  let d = " ++ literal ++ "\n  d.score n + d.score n")),
+  Test.test "one unknown branch" (fun _ ->
+    dynamic ("f : Score -> Int -> Int\nlet f d n = (if n = 0 then d else " ++ literal ++ ").score n")),
+  Test.test "one method changes the reducing caller" changed,
+  Test.test "a provider edit keeps its consumer" crossFile
+]
