@@ -272,8 +272,9 @@ def replay_builds(inputs, binary, folder):
           rows["unchanged"]["buildWork"]["executions"] == 0, "an unchanged compiler rebuilt queries")
     check(rows["comment"]["checkWork"]["inference"] == 0 and not rows["comment"]["memoryMisses"],
           "a comment changed compiler objects")
-    check(rows["instruction"]["cacheMisses"] == ["ScalarMachine.instruction"] and
-          rows["instruction"]["checkWork"]["inference"] == 1, "private edit escaped its definition")
+    check(rows["instruction"]["cacheMisses"] == ["ScalarMachine.binary"] and
+          rows["instruction"]["checkWork"]["events"] == [{"infer": ["ScalarMachine.instruction"]}],
+          "private edit must recheck the selector and emit just its inlining caller")
     check(rows["error"]["diagnostics"] and rows["moved"]["checkWork"]["inference"] == 0 and
           [n + len("// λ\n".encode()) for n in rows["error"]["diagnostics"][0]["span"]]
           == rows["moved"]["diagnostics"][0]["span"],

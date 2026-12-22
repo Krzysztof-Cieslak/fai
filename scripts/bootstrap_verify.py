@@ -117,7 +117,8 @@ def programs(root, seed, inputs, binaries, folder):
                 for key in ("signatures", "locals", "objects", "executable", "native"):
                     check(row[key] == prior[key], f"{generation}: {name} {key} differs")
             if generation == "two":
-                control = native(tools, prefix.with_suffix(".disabled"), path, expected, mode)
+                # Tools derives a cache name by replacing the work suffix.
+                control = native(tools, folder / f"{generation}-{name}-disabled", path, expected, mode)
                 controls(name, row, control)
                 row["control"] = {mode: control}
             cases[name] = row
@@ -202,10 +203,11 @@ def mutations(seed, inputs, binaries, baseline, folder):
     altered = inputs.edited(folder / "instructions", "codegen/ScalarMachine.fai",
                             b'| "+" -> Machine.Add', b'| "+" -> Machine.Sub')
     exe, changed = altered.build(producer, folder / "operation", detailed=False)
-    second = changed_definition(baseline, changed, "ScalarMachine.instruction")
+    # The private instruction selector is inlined into its single caller.
+    second = changed_definition(baseline, changed, "ScalarMachine.binary")
     different = native(measure.workspace_tools(inputs, exe), folder / "changed", source, "38\n")
-    check(normal["objects"]["Arithmetic.add"] != different["objects"]["Arithmetic.add"],
-          "changed arithmetic did not reach the selected program")
+    check(normal["objects"]["Arithmetic.main"] != different["objects"]["Arithmetic.main"],
+          "changed arithmetic did not reach the program entry")
     inputs.verify()
     return {"diagnostic": {**first, "reference": expected, "observed": actual},
             "helper": {**second, "reference": normal, "observed": different}}

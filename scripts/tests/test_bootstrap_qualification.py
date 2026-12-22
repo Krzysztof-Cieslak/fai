@@ -118,6 +118,20 @@ class CostTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "integer/state"):
             measure.activated(self.baseline, self.control, "no-spread")
 
+    def test_count_loop_survives_materializing_its_input(self):
+        enabled = {"native": {"Ranges.count$loop$10": {}, "Ranges.length$loop$12": {}},
+                   "counters": {"allocations": 400061}, "signatures": "t", "locals": "l"}
+        disabled = {**enabled, "native": {"List.map": {}, "List.filter": {}, "List.range": {},
+                                           "Ranges.length$loop$12": {}},
+                    "counters": {"allocations": 450069}}
+        verify.controls("Ranges", enabled, disabled)
+
+    def test_private_edit_must_change_its_emitted_caller(self):
+        self.baseline["output"]["objects"]["M.f"]["object"] = "original"
+        self.fn["object"] = "updated"
+        with self.assertRaisesRegex(ValueError, "unexpected changed objects"):
+            verify.changed_definition(self.baseline, self.control, "M.other")
+
     def test_source_identical(self):
         self.control["sources"]["M"] = "other"
         with self.assertRaisesRegex(ValueError, "different sources"):
