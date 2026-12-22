@@ -8,11 +8,16 @@ use crate::ir::{
 
 type Symbols<'a> = BTreeMap<&'a str, Option<&'a Signature>>;
 
-fn signature(params: &[Ty], returns: &[Ty]) -> Result<()> {
-    if params.len() > 256 || returns.len() > 2 {
-        return Err(Fault::new(
-            "signature exceeds the supported System V register or argument limits",
-        ));
+fn signature(params: &[Ty], returns: &[Ty], tail: bool) -> Result<()> {
+    if params.len() > 256 {
+        return Err(Fault::new("signature exceeds the supported argument limit"));
+    }
+    if tail {
+        if returns.len() > 8 || returns.iter().any(|ty| *ty != Ty::F64) {
+            return Err(Fault::new("private return convention requires at most eight f64 results"));
+        }
+    } else if returns.len() > 2 {
+        return Err(Fault::new("signature exceeds the supported System V register limit"));
     }
     Ok(())
 }
@@ -28,7 +33,7 @@ fn declare<'a>(symbols: &mut Symbols<'a>, name: &'a str, sig: Option<&'a Signatu
         return Err(Fault::new("duplicate native symbol").at(name));
     }
     if let Some(sig) = sig {
-        signature(&sig.params, &sig.returns).map_err(|e| e.at(name))?;
+        signature(&sig.params, &sig.returns, sig.tail).map_err(|e| e.at(name))?;
     }
     Ok(())
 }
@@ -114,7 +119,7 @@ fn operation(op: &Op, values: &mut Vec<Ty>, symbols: &Symbols<'_>, slots: &[u32]
             values.extend(&sig.returns);
         }
         Op::Indirect(pointer, params, returns, indices) => {
-            signature(params, returns)?;
+            signature(params, returns, false)?;
             expect(values, *pointer, Ty::I64)?;
             args(values, indices, params)?;
             values.extend(returns);

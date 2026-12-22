@@ -39,6 +39,14 @@ fn signature(module: &ObjectModule, params: &[Ty], returns: &[Ty]) -> Signature 
     sig
 }
 
+fn direct_signature(module: &ObjectModule, spec: &crate::ir::Signature) -> Signature {
+    let mut sig = signature(module, &spec.params, &spec.returns);
+    if spec.tail {
+        sig.call_conv = isa::CallConv::Tail;
+    }
+    sig
+}
+
 fn binary(builder: &mut FunctionBuilder<'_>, op: Binary, a: Value, b: Value) -> Value {
     let float = builder.func.dfg.value_type(a) == types::F64;
     let ins = builder.ins();
@@ -121,7 +129,7 @@ fn operation(
 
 fn function(module: &mut ObjectModule, symbols: &Symbols<'_>, f: &Function) -> Result<()> {
     let mut ctx = module.make_context();
-    ctx.func.signature = signature(module, &f.signature.params, &f.signature.returns);
+    ctx.func.signature = direct_signature(module, &f.signature);
     let mut context = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut context);
     let slots: Vec<_> = f
@@ -195,7 +203,7 @@ pub(crate) fn object(batch: &Batch) -> Result<Vec<u8>> {
     let externs = batch.imports.iter().map(|s| (s, Linkage::Import));
     let definitions = batch.functions.iter().map(|f| (&f.signature, linkage(f.export)));
     for (sig, visibility) in externs.chain(definitions) {
-        let signature = signature(&module, &sig.params, &sig.returns);
+        let signature = direct_signature(&module, sig);
         let id = module.declare_function(&sig.name, visibility, &signature).map_err(Fault::new)?;
         symbols.functions.insert(&sig.name, id);
     }
