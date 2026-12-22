@@ -9,7 +9,7 @@ public type CompilerRuntime = {
 
 let runtime = { console = stdConsole, env = stdEnv, fs = stdFs, process = ProcessHost.native }
 
-public main : CompilerRuntime -> Unit / { Console, Env, FileSystem }
+public main : CompilerRuntime -> Unit / { Console, Env, FileSystem, ProcessHost.Process }
 let main host =
   match CompilerCommand.parse (host.env.args ()) with
   | Err message -> host.console.writeLine (SourceDriver.failure message)
@@ -17,3 +17,5 @@ let main host =
     host.console.writeLine "{\"schemaVersion\":1,\"compiler\":\"fai-boot\"}"
   | Ok (CompilerCommand.Observe paths) -> SourceDriver.syntax host.fs host.console paths
   | Ok (CompilerCommand.Render path) -> host.console.writeLine (SourceDriver.format host.fs path)
+  | Ok (CompilerCommand.Kernel request) ->
+    host.console.writeLine (KernelDriver.run host.fs host.process request)

@@ -4,6 +4,7 @@ internal type Request =
   | Identify
   | Observe (List String)
   | Render String
+  | Kernel KernelDriver.Request
 
 internal parse : List String -> Result Request String
 let parse arguments =
@@ -11,4 +12,14 @@ let parse arguments =
   | ["identify"] -> Ok Identify
   | "syntax" :: first :: rest -> Ok (Observe (first :: rest))
   | ["format", path] -> Ok (Render path)
+  | ["list-kernel", input, mode, adapter, identity, work, cache] ->
+    if mode = "reuse" || mode = "fresh" then
+      Ok (Kernel {
+        directory = work,
+        input = input,
+        reuse = mode = "reuse",
+        tools = { adapter = adapter, cache = cache, identity = identity }
+      })
+    else
+      Err "invalid allocation mode"
   | _ -> Err "invalid command"

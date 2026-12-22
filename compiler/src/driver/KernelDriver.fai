@@ -1,0 +1,24 @@
+module KernelDriver
+
+internal type Request = {
+  directory : String,
+  input : String,
+  reuse : Bool,
+  tools : ObjectStore.Tools
+}
+
+internal run : FileSystem -> ProcessHost.Process -> Request -> String / { FileSystem, ProcessHost.Process }
+let run fs process request =
+  match SourceDriver.load fs request.input with
+  | Err error -> SourceDriver.failure error
+  | Ok bytes ->
+    match Bytes.toString bytes with
+    | None -> SourceDriver.failure "invalid UTF-8"
+    | Some text ->
+      match KernelQueries.prepare request.reuse text with
+      | Err error -> SourceDriver.failure error
+      | Ok (batch, owned) ->
+        match ObjectStore.compile fs process request.tools request.directory batch with
+        | Err error -> SourceDriver.failure error
+        | Ok artifact ->
+          JsonText.object (("schemaVersion", "1") :: ("owned", owned) :: ObjectStore.fields artifact)

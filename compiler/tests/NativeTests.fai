@@ -1,0 +1,105 @@
+module NativeTests
+
+let source =
+  "list-int-v1 f 0\nlocal 0\nlocal 3\ntag\nint 0\nprim Eq\ndata 0 0\nlocal 3\ntag\nint 1\nprim Eq\nlocal 3\nfield 0\nlocal 3\nfield 1\nlocal 1\nint 1\nprim IntAdd\nlocal 2\nself\ndata 1 2\nlet 2\nlet 1\nerror\nif\nif\nlet 3"
+
+let arguments = [ListLoop.Project ListLoop.head 0, ListLoop.Project ListLoop.tail 1]
+
+checked : List ListLoop.Action -> Option Int -> Test.Check
+let checked actions token =
+  let loop = { actions = actions, element = ListLoop.Slot ListLoop.head, name = "f", token = token }
+  Expect.isTrue "invalid IR must not be emitted" (Result.isErr (ListEmit.emit loop))
+
+let reuse _ =
+  match (KernelQueries.prepare true source, KernelQueries.prepare false source) with
+  | (Ok (enabled, first), Ok (disabled, second)) ->
+    Expect.isTrue "independent emission and ownership" (enabled <> disabled && String.contains first "\"Reset\"" && not (String.contains second "\"Reset\""))
+  | _ -> Expect.fail "list lowering failed"
+
+let duplicate _ =
+  let expression = String.join "local 1\nprim IntMul" (String.split "int 1\nprim IntAdd" source)
+  match KernelQueries.prepare true expression with
+  | Err error -> Expect.fail error
+  | Ok (_, ownership) -> Expect.isTrue "two consuming uses" (String.contains ownership "\"Dup\"")
+
+let unsupported _ =
+  let changed = String.join "IntDiv" (String.split "IntAdd" source)
+  Expect.isTrue "unproven arithmetic" (Result.isErr (KernelQueries.prepare true changed))
+
+let malformed _ =
+  Expect.isTrue "missing operand" (Result.isErr (ListCore.read "list-int-v1 f 0\nlocal 0\nprim IntAdd"))
+
+let badDecision _ =
+  let changed = String.join "tag\nint 2" (String.split "tag\nint 1" source)
+  Expect.isTrue "tag must prove a cons" (Result.isErr (KernelQueries.prepare true changed))
+
+let control _ =
+  let db = Query.set (KernelQueries.Core "f") (KernelQueries.Body source) KernelQueries.empty
+  let enabled = Query.set KernelQueries.Reuse (KernelQueries.Enabled true) db
+  let key = KernelQueries.Native "f"
+  let (warm, first) = Query.get key enabled
+  let (changed, second) =
+    Query.get key (Query.set KernelQueries.Reuse (KernelQueries.Enabled false) warm)
+  let (_, restored) =
+    Query.get key (Query.set KernelQueries.Reuse (KernelQueries.Enabled true) changed)
+  Expect.isTrue "ownership and emission observe the control" (first.result <> second.result && restored.result = first.result && second.trace.runs = [
+    KernelQueries.Ownership "f",
+    key
+  ])
+
+let aliases _ =
+  let named = String.join "local 7" (String.split "local 3" source)
+  let changed = String.join "let 7" (String.split "let 3" named)
+  let db = Query.set KernelQueries.Reuse (KernelQueries.Enabled true) KernelQueries.empty
+  let input = KernelQueries.Core "f"
+  let key = KernelQueries.Native "f"
+  let (warm, first) = Query.get key (Query.set input (KernelQueries.Body source) db)
+  let (_, second) = Query.get key (Query.set input (KernelQueries.Body changed) warm)
+  let (_, clean) = Query.get key (Query.set input (KernelQueries.Body changed) db)
+  Expect.isTrue "alias renumbering stops at normalized ownership" (first.result = second.result && second.result = clean.result && second.trace.runs = [
+    KernelQueries.Decode "f",
+    KernelQueries.Ownership "f"
+  ])
+
+let object =
+  Bytes.concat (Bytes.fromList [127, 69, 76, 70, 2, 1]) (Bytes.fromList (List.range 0 64))
+
+let roundTrip _ =
+  Expect.isTrue "object round trip" (ObjectStore.unpack "key" (ObjectStore.pack "key" object) = Some object)
+
+let wrongKey _ =
+  Expect.isTrue "wrong cache key" (ObjectStore.unpack "other" (ObjectStore.pack "key" object) = None)
+
+let corrupt _ =
+  let entry = ObjectStore.pack "key" object
+  Expect.isTrue "truncated object" (ObjectStore.unpack "key" (Bytes.slice 0 (Bytes.length entry - 1) entry) = None)
+
+let slots _ =
+  let first = Machine.begin [Machine.I64, Machine.I64]
+  let (a, second) = Machine.emit (Machine.Const Machine.I64 1) first
+  let third = Machine.push (Machine.Store a 0 0) second
+  let (b, _) = Machine.emit (Machine.Bin Machine.Add 1 a) third
+  Expect.isTrue "stores produce no new value" (a = 2 && b = 3)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native emission" [
+  Test.test "allocation settings invalidate affected queries" control,
+  Test.test "renumbering leaves the object warm" aliases,
+  Test.test "reuse controls change the emitted loop" reuse,
+  Test.test "duplicate a shared arithmetic operand" duplicate,
+  Test.test "decline unsupported instructions" unsupported,
+  Test.test "prevent stack underflow in the Core reader" malformed,
+  Test.test "retain checks on list decisions" badDecision,
+  Test.test "reject unconsumed tokens" (fun _ ->
+    checked (List.append arguments [ListLoop.Reset 0 3]) None),
+  Test.test "reject projection after release" (fun _ ->
+    checked (ListLoop.Release 0 :: arguments) None),
+  Test.test "reject duplicate releases" (fun _ ->
+    checked (List.append arguments [ListLoop.Release 0, ListLoop.Release 0]) None),
+  Test.test "reject extra owners at the back-edge" (fun _ ->
+    checked (List.append arguments [ListLoop.Release 0, ListLoop.Duplicate 1]) None),
+  Test.test "preserve object contents" roundTrip,
+  Test.test "reject substituted cache entries" wrongKey,
+  Test.test "reject truncated cache entries" corrupt,
+  Test.test "count only value-producing operations" slots
+]
