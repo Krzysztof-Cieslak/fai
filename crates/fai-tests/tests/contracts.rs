@@ -361,8 +361,13 @@ fn an_incomplete_contract_match_is_still_rejected() {
 }
 
 #[test]
-fn a_real_unsupported_parameter_is_still_not_runnable() {
-    let outcome = run(&[("C.fai", "module C\nexample: (fun (x, y) -> x = y) (1, 1)\n")]);
+fn parameter_pattern_executes_inside_a_contract_lambda() {
+    passing_match_contract("module C\nexample: (fun (x, y) -> x = y) (1, 1)\n");
+}
+
+#[test]
+fn an_open_projection_without_offset_evidence_is_not_runnable() {
+    let outcome = run(&[("C.fai", "module C\nexample: const true (fun r -> r.value)\n")]);
     assert!(!outcome.ok);
     assert_eq!(outcome.not_run, 1);
     assert!(outcome.diagnostics.iter().any(|d| d.code.as_str() == "FAI6002"));
@@ -372,7 +377,7 @@ fn a_real_unsupported_parameter_is_still_not_runnable() {
 fn editing_contract_lowering_status_matches_clean_preparation() {
     let supported =
         "module C\nexample: (match Some 1 with\n| None -> false\n| Some value -> value = 1)\n";
-    let unsupported = "module C\nexample: (fun (x, y) -> x = y) (1, 1)\n";
+    let unsupported = "module C\nexample: const true (fun r -> r.value)\n";
     let prepare = |db: &FaiDatabase, file: SourceFile| {
         let plan = fai_driver::build_test_plan(db, &[file], None, TestConfig::default());
         (serde_json::to_value(&plan.bundle).unwrap(), plan.not_runnable.len(), plan.pre_diagnostics)
