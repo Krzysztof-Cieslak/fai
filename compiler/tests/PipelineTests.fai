@@ -25,6 +25,9 @@ let imports result =
   List.concatMap calls (Dict.values (Dict.filter (fun name _ ->
     generated name) result.output.objects))
 
+let callerImports result =
+  Option.withDefault [] (Option.map calls (Dict.get "M.f" result.output.objects))
+
 let enabled = FunctionalOptimize.enabled
 
 let report result = String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics)
@@ -42,7 +45,7 @@ let controls _ =
   let off = { enabled with fusion = false }
   let edit = compile pure (FunctionalBackend.configure off start.db)
   let clean = compile pure (initial off)
-  Expect.isTrue (report edit) (List.length (loops start) = 1 && List.length (loops edit) = 3 && clean.output = edit.output && List.member "fai_array_with_capacity" (imports edit) && not (List.member "fai_array_with_capacity" (imports start)))
+  Expect.isTrue (report edit ++ String.join " " (loops edit)) (List.length (loops start) = 1 && List.length (loops edit) = 3 && clean.output = edit.output && List.member "fai_array_with_capacity" (callerImports edit) && not (List.member "fai_array_with_capacity" (callerImports start)))
 
 let callback _ =
   let specialized = compile pure (initial enabled)

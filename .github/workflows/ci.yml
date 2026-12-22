@@ -209,6 +209,7 @@ jobs:
           python scripts/bootstrap.py native --candidate target/bootstrap/stage1/fai-boot
           python scripts/bootstrap.py scalar --candidate target/bootstrap/stage1/fai-boot --fai '${{ steps.compiler.outputs.binary }}'
           python scripts/bootstrap.py functional --candidate target/bootstrap/stage1/fai-boot --fai '${{ steps.compiler.outputs.binary }}'
+          python scripts/bootstrap.py data --candidate target/bootstrap/stage1/fai-boot --fai '${{ steps.compiler.outputs.binary }}'
       - name: Native package checks
         if: needs.changes.outputs.package_checks != '[]'
         run: |

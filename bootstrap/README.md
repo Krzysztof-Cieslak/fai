@@ -15,6 +15,7 @@ python3 scripts/bootstrap.py queries
 python3 scripts/bootstrap.py native
 python3 scripts/bootstrap.py scalar
 python3 scripts/bootstrap.py functional
+python3 scripts/bootstrap.py data
 python3 scripts/bootstrap.py inventory
 python3 scripts/bootstrap.py baseline
 ```
@@ -130,6 +131,21 @@ identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
   the compiler's edit work, adapter transport, object bytes by digest, live
   and backing storage, and process RSS. The C probe calls the Fai-generated
   list function directly, keeping console formatting outside the measurement.
+- `data` uses an SDK with authenticated collection, primitive, Option and
+  Result sources. The default builds the candidate with the pinned seed and
+  compares it with the **current** Rust compiler. The current reference has
+  corrections for parameter patterns, row identity and numeric literals.
+  `--candidate` and `--fai` select already built binaries. The independent
+  compiler, semantic oracle and SDK must have matching source identities.
+  `data.json` retains shape and ownership checks, negative locations, native
+  output, object identities, resource counters and timings for the fixtures
+  and twelve algorithm programs. The generated-loop edit sequence compares
+  every revision with an isolated clean build, including executable bytes.
+  A helper body edit should replace just the loop that contains its arithmetic.
+  Shadow checks re-run elided bounds tests with a distinct runtime failure.
+  The controls use identical program text; short runs separately check live
+  and backing storage as iteration counts increase. Instrumented elapsed
+  times include process startup and provide local diagnostic information.
 - `inventory` loads the compiler through its frozen package session, checks
   the package and embedded standard library, and enumerates the actual native
   definitions, primitives and foreign calls in the entry's worker bundle.
