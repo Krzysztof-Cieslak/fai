@@ -270,6 +270,11 @@ pub fn rc_lowered(db: &dyn Db, lowered: &LoweredDef, self_sig: &BorrowSig) -> Lo
 /// A-normal-form temporaries and projection results — never collide).
 pub(crate) fn next_free_local(lowered: &LoweredDef) -> usize {
     let mut max = 0usize;
+    // Unread incoming components still have native parameter slots. Reserve
+    // them before allocating a reuse entry's leading token parameters.
+    for component in lowered.entry_spread_params.iter().flatten().flatten() {
+        max = max.max(component.index() + 1);
+    }
     for f in &lowered.fns {
         for &p in &f.params {
             max = max.max(p.index() + 1);

@@ -10,6 +10,29 @@ use indoc::indoc;
 use crate::tests::{check_program, rc_checked};
 
 #[test]
+fn spread_entry_components_survive_an_update() {
+    sound(
+        "module M\ntype P = { x : Float, y : Float }\nstep : P -> P\nlet step p = { p with x = p.x + 1.0 }\n",
+        "step",
+    );
+}
+
+#[test]
+fn spread_entry_allows_an_unread_component() {
+    sound("module M\nfirst : Float * Float -> Float\nlet first (x, _) = x\n", "first");
+}
+
+#[test]
+fn spread_entry_reserves_unused_slots_for_reuse_tokens() {
+    let src = "module M\nf : Float * Float -> List Int\nlet f _ = [42]\n";
+    let (db, file) = crate::tests::db_with(src);
+    let def = crate::rc_emit(&db, file, fai_syntax::Symbol::intern("f"));
+    crate::check_rc(&def, &|_, _| vec![]).unwrap();
+    let reuse = def.reuse_entry.as_ref().unwrap();
+    assert!(!def.entry_spread_params.iter().flatten().flatten().any(|c| reuse.params.contains(c)));
+}
+
+#[test]
 fn parameter_pattern_projects_before_ownership() {
     sound("module M\nlet swap (a, b) = (b, a)\n", "swap");
 }

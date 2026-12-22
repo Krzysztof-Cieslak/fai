@@ -13,8 +13,33 @@
 
 use std::collections::HashMap;
 
-use fai_core::ir::{CExpr, ExprKind, FieldIndex, LoweredDef};
+use fai_core::ir::{CExpr, CoreFn, ExprKind, FieldIndex, LoweredDef};
 use fai_resolve::{DefId, LocalId};
+
+/// A spread anchor has no runtime owner. Used components follow the usual
+/// linear discipline; unused scalar registers need no entry drop. Keep the
+/// anchor unbound so an accidental read of it remains a verification error.
+fn bind_spread(
+    def: &LoweredDef,
+    function: &CoreFn,
+    refs: &mut HashMap<LocalId, i64>,
+) -> Result<(), String> {
+    if def.entry_spread_params.is_empty() {
+        return Ok(());
+    }
+    let used = crate::fv_owned(&function.body, &crate::Locals::default());
+    let mut bound: crate::Locals =
+        function.params.iter().chain(&function.captures).copied().collect();
+    for &component in def.entry_spread_params.iter().flatten().flatten() {
+        if !bound.insert(component) {
+            return Err(format!("rebound spread component %{}", component.index()));
+        }
+        if used.contains(&component) {
+            refs.insert(component, 1);
+        }
+    }
+    Ok(())
+}
 
 /// Verifies the reference-count soundness invariants on every function of `def`.
 ///
@@ -27,12 +52,19 @@ pub fn check_rc(
     def: &LoweredDef,
     arg_borrows: &dyn Fn(DefId, usize) -> Vec<bool>,
 ) -> Result<(), String> {
+    let spread = |pos| def.entry_spread_params.get(pos).is_some_and(Option::is_some);
     for (i, f) in def.fns.iter().enumerate() {
         // Borrowed slots (captures, and the entry's borrowed parameters) are read
         // but never owned/dropped by this function.
         let mut captures: std::collections::HashSet<LocalId> = f.captures.iter().copied().collect();
         let mut refs: HashMap<LocalId, i64> = HashMap::new();
+        if i == 0 {
+            bind_spread(def, f, &mut refs)?;
+        }
         for (pos, &p) in f.params.iter().enumerate() {
+            if i == 0 && spread(pos) {
+                continue;
+            }
             if i == 0 && def.entry_param_borrowed(pos) {
                 captures.insert(p); // borrowed: lent by the caller, not owned here
             } else {
@@ -63,9 +95,13 @@ pub fn check_rc(
         let mut captures: std::collections::HashSet<LocalId> =
             re.captures.iter().copied().collect();
         let mut refs: HashMap<LocalId, i64> = HashMap::new();
+        bind_spread(def, re, &mut refs)?;
         for (pos, &p) in re.params.iter().enumerate() {
             // The source parameters begin after the leading token parameters and
             // carry the entry's borrow flags.
+            if pos >= tokens && spread(pos - tokens) {
+                continue;
+            }
             if pos >= tokens && def.entry_param_borrowed(pos - tokens) {
                 captures.insert(p);
             } else {

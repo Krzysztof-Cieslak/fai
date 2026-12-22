@@ -17,6 +17,8 @@
 - Compile tuples, structural records, Floats, arrays and text and byte
   operations in the private Fai compiler. Load verified standard-library
   sources from the runtime SDK and track borrowing per native argument.
+- Reserve unused incoming Float component slots when allocating reuse tokens
+  and verify ownership of the actual spread parameters in native entries.
 - Keep row variables shared between parameter patterns and expression types.
   Multiple open records now select the correct field offsets even when read
   in reverse parameter order or passed through partially applied functions.
