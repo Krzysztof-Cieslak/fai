@@ -1,0 +1,113 @@
+module TypeKinds
+
+// A parameter may be threaded through mutually recursive declarations
+// before reaching an arrow's effect position. Propagate such positions to
+// a fixed point, then check ordinary uses against the completed table.
+internal type Table = Dict String (Set Int)
+
+internal type Declaration = { arity : Int, id : Global.Name, types : List Poly.Ty }
+
+type Uses = { conflict : Bool, effects : Set Int, invalid : Bool, values : Set Int }
+
+let empty = { conflict = false, effects = Set.empty, invalid = false, values = Set.empty }
+
+let roles table name =
+  if EffectRow.isRow name then
+    Set.singleton 0
+  else if name = "->" then Set.singleton 1 else Dict.getOr Set.empty name table
+
+// Empty braces are parsed as an empty record. The enclosing type
+// constructor decides whether they denote the closed, empty effect row.
+let normalize table effect ty =
+  match ty with
+  | Poly.Apply "#=" [] -> if effect then Poly.pure else ty
+  | Poly.Apply _ [] -> ty
+  | Poly.Apply name args ->
+    let expected = roles table name
+    Poly.Apply name (arguments table expected args 0 [])
+  | _ -> ty
+
+let arguments table expected args i reversed =
+  match args with
+  | [] -> List.reverse reversed
+  | ty :: rest ->
+    let value = normalize table (Set.member i expected) ty
+    arguments table expected rest (i + 1) (value :: reversed)
+
+internal contextual : Table -> Poly.Ty -> Poly.Ty
+let contextual table ty = normalize table false ty
+
+let classify roles args index rest =
+  match args with
+  | [] -> rest
+  | ty :: tail -> classify roles tail (index + 1) ((Set.member index roles, ty) :: rest)
+
+visit : Table -> List (Bool * Poly.Ty) -> Uses -> Uses
+let visit table tasks uses =
+  match tasks with
+  | [] -> uses
+  | (_, Poly.Shared _) :: rest -> visit table rest uses
+  | (effect, Poly.Parameter key) :: rest ->
+    if effect then
+      visit table rest { uses with effects = Set.insert key uses.effects }
+    else
+      visit table rest { uses with values = Set.insert key uses.values }
+  | (effect, Poly.Apply name args) :: rest ->
+    let row = EffectRow.isRow name
+    let known = roles table name
+    let next =
+      if row = effect || (name = "#=" && List.isEmpty args) then
+        uses
+      else
+        { uses with invalid = true }
+    visit table (classify known args 0 rest) next
+
+let uses table ty = visit table [(false, ty)] empty
+
+let merge arity info ty =
+  let present id = id < arity
+  let add id acc = if present id then Set.insert id acc else acc
+  let conflict = not (Set.isEmpty (Set.intersection ty.effects ty.values))
+  {
+    conflict = info.conflict || conflict,
+    effects = Set.foldl add info.effects ty.effects,
+    invalid = info.invalid || ty.invalid,
+    values = Set.foldl add info.values ty.values
+  }
+
+let analyze table declaration =
+  List.foldl (merge declaration.arity) empty (List.map (uses table) declaration.types)
+
+let extend name declaration table =
+  let info = analyze table declaration
+  if Set.isEmpty info.effects then table else Dict.insert name info.effects table
+
+let size table = Dict.foldl (fun _ fields n -> Set.size fields + n) 0 table
+
+let solve definitions table =
+  let next = Dict.foldl extend table definitions
+  if size next = size table then next else solve definitions next
+
+let validate info =
+  if info.conflict || not (Set.isEmpty (Set.intersection info.effects info.values)) then
+    Err (Global.problem "FAI3019" "a parameter cannot be both a type and an effect")
+  else if info.invalid then
+    Err (Global.problem "FAI3020" "expected a different kind of type argument")
+  else
+    Ok ()
+
+let verify table _ declaration result =
+  match result with
+  | Err issue -> Err issue
+  | Ok _ ->
+    match validate (analyze table declaration) with
+    | Err issue -> Err (declaration.id, issue)
+    | Ok _ -> result
+
+internal build : Dict String Declaration -> Result Table (Global.Name * Global.Problem)
+let build definitions =
+  let table = solve definitions Dict.empty
+  Dict.foldl (verify table) (Ok table) definitions
+
+internal check : Table -> Poly.Ty -> Result Unit Global.Problem
+let check table ty = validate (uses table ty)

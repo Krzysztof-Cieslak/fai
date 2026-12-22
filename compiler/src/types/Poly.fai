@@ -111,11 +111,6 @@ let indices pending rows ordinary =
   | Parameter id :: rest -> indices rest rows (Set.insert id ordinary)
   | Shared _ :: rest -> indices rest rows ordinary
 
-internal kindsAgree : Ty -> Bool
-let kindsAgree ty =
-  let (effects, ordinary) = indices [ty] Set.empty Set.empty
-  Set.isEmpty (Set.intersection effects ordinary)
-
 internal effects : List Ty -> List Int
 let effects types =
   let (rows, _) = indices types Set.empty Set.empty
