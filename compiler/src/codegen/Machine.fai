@@ -1,0 +1,120 @@
+module Machine
+
+// Every block starts with its own numbered parameters. Subsequent values
+// are the concatenation of instruction results in source order.
+internal type Ty =
+  | I8
+  | I32
+  | I64
+  | F64
+
+internal type Binary =
+  | Add
+  | Sub
+  | Mul
+  | Div
+  | Rem
+  | BitAnd
+  | BitOr
+  | BitXor
+  | Shl
+  | Shr
+  | Ushr
+  | Equal
+  | Different
+  | Less
+  | AtMost
+  | Greater
+  | AtLeast
+
+internal type Signature = { name : String, params : List Ty, returns : List Ty }
+
+internal type Op =
+  | Const Ty Int
+  | Bin Binary Int Int
+  | Load Ty Int Int
+  | Store Int Int Int
+  | Stack Int
+  | Address String
+  | Call Signature (List Int)
+  | Indirect Int (List Ty) (List Ty) (List Int)
+  | Bitcast Ty Int
+
+internal type Edge = Int * List Int
+
+internal type Exit =
+  | Jump Edge
+  | Branch Int Edge Edge
+  | Return (List Int)
+  | Trap
+
+internal type Block = { exit : Exit, ops : List Op, params : List Ty }
+
+internal type Function = {
+  blocks : List Block,
+  export : Bool,
+  signature : Signature,
+  slots : List Int
+}
+
+internal type Data = {
+  align : Int,
+  bytes : Bytes,
+  export : Bool,
+  name : String,
+  relocations : List (Int * String),
+  writable : Bool
+}
+
+internal type Batch = {
+  data : List Data,
+  dataImports : List String,
+  functions : List Function,
+  imports : List Signature
+}
+
+internal type Builder = { next : Int, params : List Ty, reversed : List Op }
+
+internal begin : List Ty -> Builder
+let begin params = { next = List.length params, params = params, reversed = [] }
+
+let width op =
+  match op with
+  | Store _ _ _ -> 0
+  | Call sig _ -> List.length sig.returns
+  | Indirect _ _ returns _ -> List.length returns
+  | _ -> 1
+
+internal push : Op -> Builder -> Builder
+let push op builder = {
+  next = builder.next + width op,
+  params = builder.params,
+  reversed = op :: builder.reversed
+}
+
+internal emit : Op -> Builder -> Int * Builder
+let emit op builder = (builder.next, push op builder)
+
+internal finish : Exit -> Builder -> Block
+let finish exit builder = {
+  exit = exit,
+  ops = List.reverse builder.reversed,
+  params = builder.params
+}
+
+internal signature : String -> List Ty -> List Ty -> Signature
+let signature name params returns = { name = name, params = params, returns = returns }
+
+internal word : String -> Int -> Signature
+let word name arity = signature name (List.map (fun _ -> I64) (List.range 0 arity)) [I64]
+
+internal function : Signature -> List Int -> List Block -> Function
+let function sig slots blocks = { blocks = blocks, export = true, signature = sig, slots = slots }
+
+internal batch : List Signature -> List Function -> Batch
+let batch imports functions = {
+  data = [],
+  dataImports = [],
+  functions = functions,
+  imports = imports
+}

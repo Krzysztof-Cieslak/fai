@@ -1,0 +1,111 @@
+module MachineJson
+
+let number n = Int.toString n
+
+let string value = JsonText.string value
+
+let array values = JsonText.array values
+
+let numbers values = array (List.map number values)
+
+let tagged name value = JsonText.object [(name, value)]
+
+let ty value =
+  match value with
+  | Machine.I8 -> "\"i8\""
+  | Machine.I32 -> "\"i32\""
+  | Machine.I64 -> "\"i64\""
+  | Machine.F64 -> "\"f64\""
+
+let types values = array (List.map ty values)
+
+let binary op =
+  match op with
+  | Machine.Add -> "add"
+  | Machine.Sub -> "sub"
+  | Machine.Mul -> "mul"
+  | Machine.Div -> "div"
+  | Machine.Rem -> "rem"
+  | Machine.BitAnd -> "and"
+  | Machine.BitOr -> "or"
+  | Machine.BitXor -> "xor"
+  | Machine.Shl -> "shl"
+  | Machine.Shr -> "shr"
+  | Machine.Ushr -> "ushr"
+  | Machine.Equal -> "eq"
+  | Machine.Different -> "ne"
+  | Machine.Less -> "lt"
+  | Machine.AtMost -> "le"
+  | Machine.Greater -> "gt"
+  | Machine.AtLeast -> "ge"
+
+let operation op =
+  match op with
+  | Machine.Const kind bits -> tagged "const" (array [ty kind, number bits])
+  | Machine.Bin kind a b -> tagged "bin" (array [string (binary kind), number a, number b])
+  | Machine.Load kind base offset -> tagged "load" (array [ty kind, number base, number offset])
+  | Machine.Store value base offset -> tagged "store" (numbers [value, base, offset])
+  | Machine.Stack slot -> tagged "stack" (number slot)
+  | Machine.Address symbol -> tagged "address" (string symbol)
+  | Machine.Call signature args -> tagged "call" (array [string signature.name, numbers args])
+  | Machine.Indirect pointer params results args ->
+    tagged "indirect" (array [number pointer, types params, types results, numbers args])
+  | Machine.Bitcast kind index -> tagged "bitcast" (array [ty kind, number index])
+
+let edge pair =
+  match pair with
+  | (target, args) -> array [number target, numbers args]
+
+let terminator exit =
+  match exit with
+  | Machine.Jump target -> tagged "jump" (edge target)
+  | Machine.Branch test yes no -> tagged "branch" (array [number test, edge yes, edge no])
+  | Machine.Return ids -> tagged "return" (numbers ids)
+  | Machine.Trap -> string "trap"
+
+signature : Machine.Signature -> String
+let signature sig = JsonText.object [
+  ("name", string sig.name),
+  ("params", types sig.params),
+  ("returns", types sig.returns)
+]
+
+block : Machine.Block -> String
+let block b = JsonText.object [
+  ("params", types b.params),
+  ("ops", array (List.map operation b.ops)),
+  ("exit", terminator b.exit)
+]
+
+function : Machine.Function -> String
+let function f = JsonText.object [
+  ("signature", signature f.signature),
+  ("export", JsonText.boolean f.export),
+  ("slots", numbers f.slots),
+  ("blocks", array (List.map block f.blocks))
+]
+
+let relocation reference =
+  match reference with
+  | (offset, symbol) -> array [number offset, string symbol]
+
+data : Machine.Data -> String
+let data d = JsonText.object [
+  ("name", string d.name),
+  ("export", JsonText.boolean d.export),
+  ("writable", JsonText.boolean d.writable),
+  ("align", number d.align),
+  ("bytes", numbers (Bytes.toList d.bytes)),
+  ("relocations", array (List.map relocation d.relocations))
+]
+
+internal encode : Machine.Batch -> String
+let encode batch = JsonText.object [
+  ("version", "1"),
+  ("target", string "x86_64-unknown-linux-gnu"),
+  ("settings", "{\"optLevel\":\"speed\",\"pic\":true}"),
+  ("imports", array (List.map signature batch.imports)),
+  ("dataImports", array (List.map string batch.dataImports)),
+  ("data", array (List.map data batch.data)),
+  ("functions", array (List.map function batch.functions))
+]
