@@ -17,6 +17,7 @@ internal type Tools = {
 
 internal type Request =
   | Check (List String)
+  | Observe String (List String)
   | Audit String (List String)
   | Build Tools (List String)
   | Session Tools
@@ -107,6 +108,11 @@ let parse language args =
 
 let ordinary language args =
   match args with
+  | "observe" :: sdk :: first :: rest ->
+    if language = Program then
+      Ok (Observe sdk (first :: rest))
+    else
+      Err "expected a program workspace"
   | "check" :: first :: rest -> Ok (Check (first :: rest))
   | "audit" :: mode :: first :: rest ->
     if language <> Scalar && control language mode then
@@ -525,6 +531,17 @@ let inspect host language mode audit files =
 internal run : Host -> Language -> Request -> Unit / { Clock, Console, FileSystem, ProcessHost.Process }
 let run host language action =
   match action with
+  | Observe sdk paths ->
+    let selected = initial host.fs language "default" sdk
+    let loaded =
+      match selected with
+      | Err error -> Err error
+      | Ok state -> read host.fs paths state
+    match loaded with
+    | Err error -> host.console.writeLine (SourceDriver.failure error)
+    | Ok { db = WithLibrary standard db | _ } ->
+      host.console.writeLine (FunctionalReport.observe standard paths db)
+    | _ -> host.console.writeLine (SourceDriver.failure "expected a program workspace")
   | Audit mode paths -> inspect host language mode true paths
   | Check paths -> inspect host language "default" false paths
   | Execute tools paths | Tests tools paths ->
