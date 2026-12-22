@@ -139,7 +139,7 @@ def compare_inputs(row, target, folder, identity):
         info = json.loads(wire)
         obj = file.read_bytes()
         check(info["version"] == 1 and info["target"] == target
-              and info["settings"] == {"optLevel": "speed", "pic": True}
+              and info["settings"] == {"optLevel": "speed", "pic": target != "aarch64-pc-windows-msvc"}
               and object_bytes(target, obj), f"{name}: wrong machine object or request")
         key = hashlib.sha256(b'["fai-object-v1","' + identity.encode() + b'",' + wire + b"]").hexdigest()
         check(item["key"] == key, f"{name}: inconsistent batch identity")
@@ -316,11 +316,19 @@ def recovery(cli, reference):
     return info
 
 
-def run(target, no_build):
-    host = configure(target)
-    commit = rebuild.history(ROOT)
+def source_revision(root):
+    """Keep local edits and untracked sources out of revision-labelled evidence."""
+    commit = rebuild.history(root)
+    changes = subprocess.check_output(["git", "status", "--porcelain", "-z"], cwd=root)
+    check(not changes, "native qualification requires a clean committed checkout")
     if os.environ.get("GITHUB_ACTIONS") == "true":
         check(commit == os.environ.get("BOOTSTRAP_REVISION"), "checkout differs from requested source")
+    return commit
+
+
+def run(target, no_build):
+    host = configure(target)
+    commit = source_revision(ROOT)
     folder = rebuild.new_run(OUT, "native")
     print(f"Native artifacts: {folder}", flush=True)
     seed = bootstrap.seed("ci", no_build, native=True)
@@ -361,7 +369,7 @@ def run(target, no_build):
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
         failures.append(f"clients: {error}")
     check(not failures, "\n".join(failures))
-    check(rebuild.history(ROOT) == commit and compiler.source_id() == metadata["compiler"]["sourceId"]
+    check(source_revision(ROOT) == commit and compiler.source_id() == metadata["compiler"]["sourceId"]
           and compiler.file_digest(seed) == pin["sha256"] and rebuild.inventory(ROOT / "compiler/src") == files,
           "tool or source changed during qualification")
     summary = {
@@ -370,6 +378,7 @@ def run(target, no_build):
         "third": b["executable"], "snapshot": b["snapshot"]["sha256"], "objects": len(b["objects"]),
         "semantics": semantics(b), "manifest": manifest, "client": info,
         "packageProducts": package_results(folder / "compatibility", observations, b),
+        "catalog": rebuild.digest(json.loads((folder / "compatibility/catalog-inputs.json").read_bytes())),
         "archive": compiler.file_digest(folder / "candidate.zip"),
         "compatibility": observations, "host": metadata["compiler"], "linker": a["linker"],
         "workspace": incremental,
@@ -395,6 +404,7 @@ def verify_reports(folder, commit):
     seed = tomllib.loads((ROOT / "bootstrap/seed.toml").read_text())
     expected = rebuild.inventory(ROOT / "compiler/src")
     sources = compiler.source_id()
+    catalog = rebuild.digest(compatibility.catalog_inputs())
     print("## Native compiler qualification\n")
     print(f"Source `{commit}` · Rust seed `{seed['revision']}`\n")
     print("| Native host | Objects | Client comparisons | Identical executable SHA-256 | Archive SHA-256 |")
@@ -403,7 +413,8 @@ def verify_reports(folder, commit):
     for host in names:
         row = json.loads(paths[f"native-{host}.json"].read_bytes())
         check(row["schemaVersion"] == 1 and row["commit"] == commit and row["target"] == host
-              and row["inputs"] == expected and row["seed"]["pin"] == {**seed, "target": host}
+              and row["inputs"] == expected and row["catalog"] == catalog
+              and row["seed"]["pin"] == {**seed, "target": host}
               and row["seed"]["buildInfo"]["sourceId"] == seed["source-id"]
               and row["seed"]["buildInfo"]["target"] == host and row["host"]["sourceId"] == sources
               and row["host"]["target"] == row["client"]["target"] == row["manifest"]["target"] == host,

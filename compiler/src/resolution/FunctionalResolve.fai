@@ -18,6 +18,29 @@ let spelling tree id =
   | Ast.Get parent name -> Option.map (fun left -> left ++ "." ++ name) (spelling tree parent)
   | _ -> None
 
+let known op =
+  match op with
+  | "++" -> true
+  | "+" | "-" | "*" | "/" | "%" | "&&" | "||" | "<" | ">" | "<=" | ">=" | "=" | "<>" | "::" -> true
+  | _ -> false
+
+builtin : Context -> String -> Bool
+let builtin ctx symbol =
+  known symbol && not (Set.member symbol ctx.names) && not (Dict.member symbol ctx.space.values)
+
+// A built-in used as a value has the same body as its two-argument
+// lambda. Leave its operands unconstrained until the surrounding call or
+// signature supplies their types. Neither binder has a source name.
+let operator span symbol build =
+  let (a, one) = Functional.position span build
+  let (b, two) = Functional.position span one
+  let (x, three) = Functional.node span (Functional.Local a) two
+  let (y, four) = Functional.node span (Functional.Local b) three
+  let (body, next) = Functional.node span (Functional.Binary symbol x y) four
+  let params = [Functional.Pattern a (Functional.Bind a), Functional.Pattern b (Functional.Bind b)]
+  let ready = if symbol = "::" then Functional.global Global.cons next else next
+  Functional.node span (Functional.Lambda params body) ready
+
 let variable ctx locals span name state =
   match Dict.get name locals with
   | Some index -> Functional.node span (Functional.Local index) state
@@ -25,13 +48,11 @@ let variable ctx locals span name state =
     match name with
     | "true" -> Functional.node span (Functional.Constant (Functional.Boolean true)) state
     | "false" -> Functional.node span (Functional.Constant (Functional.Boolean false)) state
-    | _ -> reference span (Functional.resolve ctx name) state
-
-let known op =
-  match op with
-  | "++" -> true
-  | "+" | "-" | "*" | "/" | "%" | "&&" | "||" | "<" | ">" | "<=" | ">=" | "=" | "<>" | "::" -> true
-  | _ -> false
+    | _ ->
+      if builtin ctx name && (name <> "++" || not ctx.prelude) then
+        operator span name state
+      else
+        reference span (Functional.resolve ctx name) state
 
 let flatten tree id args =
   match (Ast.expression tree id).kind with
@@ -49,7 +70,7 @@ let expressions ctx names ids reversed build =
 infix : Context -> Names -> Syntax.Span -> Ast.ExprId -> Ast.ExprId -> Ast.ExprId -> Build -> Int * Build
 let infix ctx names span op left right state =
   let symbol = Option.withDefault "" (spelling ctx.tree op)
-  if known symbol && not (Set.member symbol ctx.names) && not (Dict.member symbol ctx.space.values) then
+  if builtin ctx symbol then
     let (x, first) = expression ctx names left state
     let (y, second) = expression ctx names right first
     let last = if symbol = "::" then Functional.global Global.cons second else second

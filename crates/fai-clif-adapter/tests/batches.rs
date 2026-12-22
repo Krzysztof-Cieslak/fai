@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 fn sample() -> Value {
     json!({
         "version": 1, "target": target_lexicon::HOST.to_string(),
-        "settings": {"optLevel": "speed", "pic": true},
+        "settings": {"optLevel": "speed", "pic": !cfg!(all(windows, target_arch = "aarch64"))},
         "imports": [], "dataImports": [], "data": [],
         "functions": [{
             "signature": {"name":"answer", "params":["i64"], "returns":["i64"]},
@@ -57,6 +57,13 @@ fn compile(batch: Value) -> Vec<u8> {
     assert_eq!(result["objectBytes"], bytes.len());
     assert_eq!(result["symbols"][0], "answer");
     bytes
+}
+
+#[test]
+fn rejects_the_wrong_native_relocation_model() {
+    let mut batch = sample();
+    batch["settings"]["pic"] = json!(!batch["settings"]["pic"].as_bool().unwrap());
+    reject(batch, "code generation settings");
 }
 
 #[test]

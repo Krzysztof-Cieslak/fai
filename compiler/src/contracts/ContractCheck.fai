@@ -27,13 +27,15 @@ let capabilities interfaces pending found =
     capabilities interfaces (List.append args rest) more
   | _ :: rest -> capabilities interfaces rest found
 
-let reference interfaces pending =
+let reference interfaces nodes pending =
   match pending with
   | [] -> None
   | (site, ty) :: rest ->
-    match capabilities interfaces [ty] Set.empty with
-    | [] -> reference interfaces rest
-    | names -> Some (site, String.join ", " names)
+    let names = if Dict.member site nodes then capabilities interfaces [ty] Set.empty else []
+    match names with
+    | [] -> reference interfaces nodes rest
+    | [name] -> Some (site, "the `" ++ name ++ "` capability")
+    | _ -> Some (site, "capabilities (`" ++ String.join "`, `" names ++ "`)")
 
 let execution solver pending =
   match pending with
@@ -41,11 +43,8 @@ let execution solver pending =
   | (site, id) :: rest ->
     match Unify.effects id solver with
     | Ok (row, next) ->
-      if Set.isEmpty row.labels && Option.isNone row.tail then
-        execution next rest
-      else
-        Some (site, EffectRow.text row.labels (Option.map (fun _ -> "_") row.tail))
-    | Err _ -> Some (site, "unknown")
+      if Set.isEmpty row.labels && Option.isNone row.tail then execution next rest else Some site
+    | Err _ -> Some site
 
 let boolean ctx actual rendered state =
   let (expected, next) = Constraints.atom "Bool" state
@@ -54,20 +53,48 @@ let boolean ctx actual rendered state =
   | Err _ ->
     Constraints.error ctx (-1) "FAI3007" ("a contract must have type `Bool`, but this has type `" ++ rendered ++ "`") state
 
-internal check : Constraints.Context -> Poly.Id -> Constraints.State -> Constraints.State
-let check ctx ty state =
+impure : Constraints.Context -> Int -> String -> String -> Constraints.State -> Constraints.State
+let impure ctx site why hint state =
+  let reason = {
+    code = "FAI6004",
+    help = Some hint,
+    message = "a contract must be pure, but " ++ why
+  }
+  let entry = { id = ctx.body.id, origin = site, reason = reason }
+  { state with errors = entry :: state.errors }
+
+let describe row =
+  if Set.isEmpty row.labels && Option.isSome row.tail then
+    "{ | _ }"
+  else
+    EffectRow.text row.labels (Option.map (fun _ -> "_") row.tail)
+
+pure : Constraints.Context -> List Poly.Id -> Poly.Id -> Poly.Ty -> Constraints.State -> Constraints.State
+let pure ctx inputs ty body state =
+  let (effect, first) = Constraints.effect ctx (-1) Set.empty state
+  match Unify.closeResidual inputs effect first.solver with
+  | Err problem -> Constraints.problem ctx (-1) "FAI6004" problem first
+  | Ok solver ->
+    let next = { first with solver = solver }
+    match execution solver (List.reverse state.performed) with
+    | None -> boolean ctx ty (Poly.show body) next
+    | Some site ->
+      let rendered =
+        match Unify.effects effect solver with
+        | Ok (row, _) -> describe row
+        | Err _ -> "unknown"
+      impure ctx site ("evaluating this performs the effect `" ++ rendered ++ "`") "Move effectful calls outside the contract and state the law over their pure results. An open execution-effect row cannot establish purity." next
+
+internal check : Constraints.Context -> List Poly.Id -> Poly.Id -> Constraints.State -> Constraints.State
+let check ctx inputs ty state =
   if not (List.isEmpty state.errors) then
     state
   else
     match Unify.generalize (-1) (ty :: Dict.values state.terms) state.solver with
     | Ok (body :: terms, _) ->
       let observed = List.zip (Dict.keys state.terms) terms
-      match reference ctx.interfaces observed with
+      match reference ctx.interfaces ctx.body.nodes observed with
       | Some (site, names) ->
-        Constraints.error ctx site "FAI6004" ("a contract must be pure, but this references the `" ++ names ++ "` capability") state
-      | None ->
-        match execution state.solver (List.reverse state.performed) with
-        | Some (site, row) ->
-          Constraints.error ctx site "FAI6004" ("a contract must be pure, but evaluating this performs the effect `" ++ row ++ "`") state
-        | None -> boolean ctx ty (Poly.show body) state
+        impure ctx site ("this references " ++ names) "Contracts are checked by `fai check` and run by `fai test`, so they must be deterministic and pure — they cannot use the host capabilities (Console, Clock, Random, FileSystem, Env) or the `Runtime` that bundles them. Express the law over pure values instead." state
+      | None -> pure ctx inputs ty body state
     | _ -> Constraints.error ctx (-1) "FAI7001" "contract type exceeds the expansion limit" state

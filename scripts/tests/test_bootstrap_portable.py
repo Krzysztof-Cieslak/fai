@@ -22,6 +22,25 @@ import bootstrap_rebuild as rebuild
 
 
 class NativeObjects(unittest.TestCase):
+    def test_revision_requires_all_changes_to_be_committed(self):
+        with (patch.object(rebuild, "history", return_value="a" * 40),
+              patch.object(portable.subprocess, "check_output", return_value=b" M compiler/src/Main.fai\0")):
+            with self.assertRaisesRegex(ValueError, "clean committed checkout"):
+                portable.source_revision(portable.ROOT)
+
+    def test_untracked_compiler_file_cannot_enter_the_recorded_revision(self):
+        with (patch.object(rebuild, "history", return_value="a" * 40),
+              patch.object(portable.subprocess, "check_output", return_value=b"?? compiler/src/Local.fai\0")):
+            with self.assertRaisesRegex(ValueError, "clean committed checkout"):
+                portable.source_revision(portable.ROOT)
+
+    def test_workflow_source_must_equal_requested_commit(self):
+        with (patch.object(rebuild, "history", return_value="a" * 40),
+              patch.object(portable.subprocess, "check_output", return_value=b""),
+              patch.dict(os.environ, GITHUB_ACTIONS="true", BOOTSTRAP_REVISION="b" * 40)):
+            with self.assertRaisesRegex(ValueError, "differs from requested source"):
+                portable.source_revision(portable.ROOT)
+
     def test_all_release_targets_use_the_declared_runners(self):
         with redirect_stdout(io.StringIO()) as out:
             portable.matrix()
@@ -156,6 +175,7 @@ class CombinedReports(unittest.TestCase):
         self.digest = "a" * 64
         self.files = {"Main.fai": self.digest}
         self.enterContext(patch.object(rebuild, "inventory", return_value=self.files))
+        self.enterContext(patch.object(compatibility, "catalog_inputs", return_value=self.files))
         self.enterContext(patch.object(portable.compiler, "source_id", return_value=self.digest))
         source_id = rebuild.digest([self.digest, self.files])
         pin = tomllib.loads((portable.ROOT / "bootstrap/seed.toml").read_text())
@@ -167,6 +187,7 @@ class CombinedReports(unittest.TestCase):
             identity = hashlib.sha256(rebuild.canonical(manifest) + b"\n").hexdigest()
             report = {
                 "schemaVersion": 1, "target": host, "commit": self.commit, "inputs": self.files,
+                "catalog": rebuild.digest(self.files),
                 "seed": {"pin": {**pin, "target": host}, "sha256": self.digest,
                          "buildInfo": {**settings, "sourceId": pin["source-id"]}},
                 "semantics": {"definitions": 4, "blocks": 20, **dict.fromkeys(portable.SEMANTIC_DIGESTS, self.digest)},
@@ -217,6 +238,13 @@ class CombinedReports(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete client"):
             self.verify()
 
+    def test_reject_different_source_library_inventory(self):
+        row = json.loads(self.path.read_bytes())
+        row["catalog"] = "c" * 64
+        rebuild.write(self.path, row)
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            self.verify()
+
     def test_reject_different_local_inference_despite_host_self_reproduction(self):
         row = json.loads(self.path.read_bytes())
         row["semantics"]["locals"] = "c" * 64
@@ -261,6 +289,27 @@ class CombinedReports(unittest.TestCase):
 
 
 class Clients(unittest.TestCase):
+    def test_every_published_source_library_is_a_required_comparison(self):
+        members, libraries = compatibility.catalog()
+        self.assertIn("postgres/examples", members)
+        self.assertNotIn("postgres-examples", libraries)
+        self.assertIn("catalog-postgres", compatibility.required())
+        self.assertIn("catalog-llm", compatibility.required())
+
+    def test_catalog_rejects_another_platforms_graph(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "fai.lock"
+            lock.write_text('[[graphs]]\nroot="pkg"\ntarget="other"\n')
+            with self.assertRaisesRegex(ValueError, "incomplete native package"):
+                compatibility.check_graphs(lock, "host", {"pkg"})
+
+    def test_catalog_rejects_duplicate_root_graphs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "fai.lock"
+            lock.write_text('[[graphs]]\nroot="pkg"\ntarget="host"\n' * 2)
+            with self.assertRaisesRegex(ValueError, "incomplete native package"):
+                compatibility.check_graphs(lock, "host", {"pkg"})
+
     def test_review_every_comparison_before_rejecting_a_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -20,8 +20,12 @@ let prepend ty = Poly.function [string] Poly.pure ty
 instrument : Int -> Int -> Global.Name -> List Int -> FunctionInfo.Signature -> FunctionInfo.Typed -> FunctionInfo.Typed
 let instrument site head name args signature typed =
   let body = typed.body
-  let synthetic = -1 - site
-  let source = Functional.Constant (Functional.Text (key body.id site))
+  let synthetic =
+    // A direct call takes the key before its existing arguments. A standalone
+    // reference partially applies just the key and keeps its original type.
+    -1 - 2 * head
+  let reference = if site = head then synthetic - 1 else head
+  let source = Functional.Constant (Functional.Text (key body.id head))
   let located = Global.name name.scope (name.binding ++ "At")
   let entry = { signature with
     arity = signature.arity + 1,
@@ -30,10 +34,10 @@ let instrument site head name args signature typed =
   }
   let targets = Dict.insert located (FunctionInfo.Function entry) typed.targets
   let first = Dict.insert synthetic source body.nodes
-  let next = Dict.insert head (Functional.Reference located) first
-  let nodes = Dict.insert site (Functional.Application head (synthetic :: args)) next
+  let next = Dict.insert reference (Functional.Reference located) first
+  let nodes = Dict.insert site (Functional.Application reference (synthetic :: args)) next
   let headType = Dict.getOr signature.scheme head typed.types
-  let types = Dict.insert head (prepend headType) (Dict.insert synthetic string typed.types)
+  let types = Dict.insert reference (prepend headType) (Dict.insert synthetic string typed.types)
   { typed with
     body = { body with globals = located :: body.globals, nodes = nodes },
     targets = targets,
@@ -53,12 +57,23 @@ let application site op typed =
     | _ -> typed
   | _ -> typed
 
+value : Int -> Functional.Op -> FunctionInfo.Typed -> FunctionInfo.Typed
+let value site op typed =
+  match op with
+  | Functional.Reference name ->
+    match Dict.get name typed.targets with
+    | Some (FunctionInfo.Function signature) ->
+      if tracked name then instrument site site name [] signature typed else typed
+    | _ -> typed
+  | _ -> typed
+
 internal annotate : FunctionInfo.Typed -> FunctionInfo.Typed
 let annotate typed =
   if Library.reserved (Global.file typed.body.id.scope) || not (List.any tracked typed.body.globals) then
     typed
   else
-    Dict.foldl application typed typed.body.nodes
+    let calls = Dict.foldl application typed typed.body.nodes
+    Dict.foldl value calls calls.body.nodes
 
 locations : String -> Functional.Module -> Global.Name -> Functional.Body -> Dict String String -> Dict String String
 let locations path file id body acc =
@@ -70,17 +85,14 @@ let locations path file id body acc =
     | Some positions ->
       let record site op rows =
         match (op, Dict.get site positions.positions) with
-        | (Functional.Application head _, Some span) ->
-          match Dict.get head body.nodes with
-          | Some (Functional.Reference name) ->
-            if tracked name then
-              Dict.insert (key id site) (JsonText.array [
-                JsonText.string path,
-                TreeReport.span span
-              ]) rows
-            else
-              rows
-          | _ -> rows
+        | (Functional.Reference name, Some span) ->
+          if tracked name then
+            Dict.insert (key id site) (JsonText.array [
+              JsonText.string path,
+              TreeReport.span span
+            ]) rows
+          else
+            rows
         | _ -> rows
       Dict.foldl record acc body.nodes
 

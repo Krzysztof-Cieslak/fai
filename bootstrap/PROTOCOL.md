@@ -70,7 +70,10 @@ x86-64). A signature
 with `tail: true` uses Cranelift's private `Tail` convention for up to eight
 `f64` results or, on Windows x86-64, two `i64` results. Imports use the
 same convention as their definitions. Version 1 supports `speed` and `none` optimization and
-64-byte minimum function alignment. Object requests require `pic: true`.
+64-byte minimum function alignment. Object requests require `pic: true`
+except for Windows ARM64, which requires `pic: false`. ARM64 COFF uses
+loader-relocated `ADDR64` slots for local and imported symbol addresses.
+Darwin hosts emit the macOS platform number in Mach-O `LC_BUILD_VERSION`.
 
 `imports` contains function signatures; `dataImports` holds data names.
 Each data definition supplies `name`, `export`, `writable`, `align` (power

@@ -7,6 +7,21 @@ let contract text =
   Expect.isTrue (String.join "; " (List.map (fun d ->
     d.issue.message) output.diagnostics)) (List.isEmpty output.diagnostics && Dict.size output.signatures = 1)
 
+let suspended =
+  "type Step 'e = | Empty | Step (Unit -> Bool / 'e)\nforce : Step 'e -> Bool / 'e\nlet force step =\n  match step with\n  | Empty -> true\n  | Step f -> f ()\n"
+
+let residual _ =
+  let output = check (suspended ++ "example: force Empty")
+  Expect.isTrue "empty data introduces no execution effect" (output.diagnostics = [] && Dict.size output.signatures = 2)
+
+let arbitrary _ =
+  let text = suspended ++ "forall step: force step"
+  let source = Bytes.fromString ("module M\n" ++ text)
+  match (check text).diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue issue.message (issue.code = "FAI6004" && Syntax.spelling source issue.span = "force step" && Option.isSome issue.help && String.contains issue.message "{ | _ }")
+  | _ -> Expect.fail "the binder's effect must remain open"
+
 let changed _ =
   let before = "let f n = n + 1\nforall n: f n > n"
   let after = "// μ\nlet f n = n + 1\nforall n: f n"
@@ -24,6 +39,29 @@ let changed _ =
     let location = Syntax.spelling input diagnostic.issue.span
     Expect.isTrue location (location = "forall n: f n" && warm.output = cold.output && restored.output = base.output && not (List.member events warm.trace.runs))
   | _ -> Expect.fail "expected a located contract error"
+
+let assertionSites prefix suffix =
+  let bytes = Bytes.fromString (prefix ++ "Expect.equal" ++ suffix)
+  let lexed = Lex.scan bytes
+  let parsed = Parser.parse bytes lexed (Layout.apply bytes lexed)
+  match FunctionalFile.collect parsed.tree with
+  | Err _ -> Dict.empty
+  | Ok file -> TestSite.collect "file" file Dict.empty
+
+let assertionRange _ =
+  let prefix = "module M\nlet check = "
+  let suffix = " Int.toString 41 42"
+  let initial = assertionSites prefix suffix
+  let moved = assertionSites ("// π\n" ++ prefix) suffix
+  Expect.isTrue "source key survives movement; arguments stay outside the range" (Dict.keys initial = Dict.keys moved && Dict.values initial = [
+    "[\"file\",[21,33]]"
+  ] && Dict.values moved = ["[\"file\",[27,39]]"])
+
+let bareAssertion _ =
+  let sites = assertionSites "module M\nlet check = " ""
+  Expect.isTrue "first-class assertion carries its own site" (Dict.values sites = [
+    "[\"file\",[21,33]]"
+  ])
 
 let rejected args =
   Expect.isTrue "expected invalid arguments" (Result.isErr (ContractProtocol.parse ContractProtocol.defaults args))
@@ -84,8 +122,14 @@ let tests = Test.describe "native contract execution" [
     DataTests.rejected "forall r: const true (r.console.writeLine \"x\")" "FAI6004"),
   Test.test "reject an open execution effect" (fun _ ->
     DataTests.rejected "forall f: f ()" "FAI6004"),
+  Test.test "default only an unconstrained producer effect" residual,
+  Test.test "a suspension from a property binder keeps its effect" arbitrary,
+  Test.test "a concrete suspension cannot become pure" (fun _ ->
+    DataTests.rejected (suspended ++ "foreign \"ready\" ready : Unit -> Bool / { Clock }\nexample: force (Step ready)") "FAI6004"),
   Test.test "reject duplicate binders" (fun _ -> DataTests.rejected "forall a a: a = a" "FAI2011"),
   Test.test "a contract edit preserves other inferred definitions" changed,
+  Test.test "assertion spans cover only the resolved reference" assertionRange,
+  Test.test "a standalone assertion value has a source key" bareAssertion,
   Test.test "separate generated identities" generatedNames,
   Test.test "preserve marker text and application output" framed,
   Test.test "reject a truncated result" (fun _ ->

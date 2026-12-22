@@ -5,14 +5,15 @@ use std::collections::BTreeMap;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::{
-    AbiParam, BlockArg, InstBuilder, MemFlags, Signature, StackSlot, StackSlotData, StackSlotKind,
-    TrapCode, Type, Value, types,
+    AbiParam, BlockArg, GlobalValueData, InstBuilder, MemFlags, Signature, StackSlot,
+    StackSlotData, StackSlotKind, TrapCode, Type, Value, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{isa, verify_function};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
+use target_lexicon::{DeploymentTarget, OperatingSystem, Triple};
 
 use crate::ir::{Batch, Binary, Exit, Fault, Function, Op, Result, Ty};
 
@@ -134,7 +135,12 @@ fn operation(
     values.push(word);
 }
 
-fn function(module: &mut impl Module, symbols: &Symbols<'_>, f: &Function) -> Result<()> {
+fn function(
+    module: &mut impl Module,
+    symbols: &Symbols<'_>,
+    f: &Function,
+    absolute: bool,
+) -> Result<()> {
     let mut ctx = module.make_context();
     ctx.func.signature = direct_signature(module, &f.signature);
     let mut context = FunctionBuilderContext::new();
@@ -183,6 +189,19 @@ fn function(module: &mut impl Module, symbols: &Symbols<'_>, f: &Function) -> Re
     }
     builder.seal_all_blocks();
     builder.finalize();
+    if absolute {
+        // Even non-PIC references to nearby symbols can still use page
+        // relocations unavailable in Cranelift's ARM64 COFF writer. Use
+        // ADDR64 address slots for local symbols as well as imports.
+        for global in ctx.func.global_values.values_mut() {
+            if let GlobalValueData::Symbol { colocated, .. } = global {
+                *colocated = false;
+            }
+        }
+        for reference in ctx.func.dfg.ext_funcs.values_mut() {
+            reference.colocated = false;
+        }
+    }
     verify_function(&ctx.func, module.isa()).map_err(Fault::new)?;
     module
         .define_function(symbols.functions[f.signature.name.as_str()], &mut ctx)
@@ -193,16 +212,13 @@ fn linkage(export: bool) -> Linkage {
     if export { Linkage::Export } else { Linkage::Local }
 }
 
-pub(crate) fn isa(pic: bool, opt_level: &str) -> Result<isa::OwnedTargetIsa> {
+pub(crate) fn isa(target: Triple, pic: bool, opt_level: &str) -> Result<isa::OwnedTargetIsa> {
     let mut flags = settings::builder();
     flags.set("is_pic", if pic { "true" } else { "false" }).map_err(Fault::new)?;
     flags.set("use_colocated_libcalls", "false").map_err(Fault::new)?;
     flags.set("opt_level", opt_level).map_err(Fault::new)?;
     flags.set("log2_min_function_alignment", "6").map_err(Fault::new)?;
-    isa::lookup(target_lexicon::HOST)
-        .map_err(Fault::new)?
-        .finish(settings::Flags::new(flags))
-        .map_err(Fault::new)
+    isa::lookup(target).map_err(Fault::new)?.finish(settings::Flags::new(flags)).map_err(Fault::new)
 }
 
 /// Private symbols are local to a native object. Give them independent identities
@@ -249,17 +265,94 @@ pub(crate) fn define(module: &mut impl Module, batch: &Batch, anonymous: bool) -
         }
         module.define_data(symbols.data[data.name.as_str()], &desc).map_err(Fault::new)?;
     }
+    let absolute = !anonymous && !batch.settings.pic;
     for f in &batch.functions {
-        function(module, &symbols, f).map_err(|e| e.at(&f.signature.name))?;
+        function(module, &symbols, f, absolute).map_err(|e| e.at(&f.signature.name))?;
     }
     Ok(())
 }
 
 pub(crate) fn object(batch: &Batch) -> Result<Vec<u8>> {
-    let isa = isa(true, &batch.settings.opt_level)?;
+    object_for(target_lexicon::HOST, batch)
+}
+
+fn object_for(mut target: Triple, batch: &Batch) -> Result<Vec<u8>> {
+    // Target-lexicon reports Darwin on a Mac. Mach-O requires the macOS
+    // platform number in LC_BUILD_VERSION for the native linker.
+    if let OperatingSystem::Darwin(version) = target.operating_system {
+        target.operating_system = OperatingSystem::MacOSX(version.or(Some(DeploymentTarget {
+            major: 11,
+            minor: 0,
+            patch: 0,
+        })));
+    }
+    let isa = isa(target, batch.settings.pic, &batch.settings.opt_level)?;
     let mut module = ObjectModule::new(
         ObjectBuilder::new(isa, "fai", default_libcall_names()).map_err(Fault::new)?,
     );
     define(&mut module, batch, false)?;
     module.finish().emit().map_err(Fault::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use object::{Object, ObjectSection};
+    use serde_json::json;
+
+    use super::*;
+
+    // Inspect the real object writer on all test hosts without permitting
+    // cross-target requests at the public process boundary.
+    fn addresses(target: &str, pic: bool) -> Vec<u8> {
+        let batch: Batch = serde_json::from_value(json!({
+            "version":1, "target":target, "settings":{"optLevel":"speed", "pic":pic},
+            "imports":[], "dataImports":["external"],
+            "data":[{"name":"cell","export":false,"writable":false,"align":8,
+                     "bytes":[0,0,0,0,0,0,0,0],"relocations":[]}],
+            "functions":[
+                {"signature":{"name":"local","params":[],"returns":["i64"]},
+                 "export":false,"slots":[],
+                 "blocks":[{"params":[],"ops":[{"const":["i64",7]}],"exit":{"return":[0]}}]},
+                {"signature":{"name":"entry","params":[],"returns":["i64"]},
+                 "export":true,"slots":[], "blocks":[{"params":[],
+                    "ops":[{"address":"cell"},{"address":"external"},{"address":"local"},
+                           {"call":["local",[]]},{"bin":["add",0,1]},{"bin":["add",2,3]},
+                           {"bin":["add",4,5]}],
+                    "exit":{"return":[6]}}]}
+            ]
+        }))
+        .unwrap();
+        object_for(target.parse().unwrap(), &batch).unwrap()
+    }
+
+    #[test]
+    fn arm64_coff_uses_absolute_local_and_imported_symbol_slots() {
+        let bytes = addresses("aarch64-pc-windows-msvc", false);
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        assert_eq!(file.format(), object::BinaryFormat::Coff);
+        assert_eq!(file.architecture(), object::Architecture::Aarch64);
+        let slots = file
+            .sections()
+            .flat_map(|section| section.relocations())
+            .filter(|(_, reloc)| {
+                reloc.kind() == object::RelocationKind::Absolute && reloc.size() == 64
+            })
+            .count();
+        assert!(slots >= 3, "only {slots} absolute symbol slots");
+    }
+
+    #[test]
+    fn darwin_objects_record_the_macos_platform() {
+        let bytes = addresses("aarch64-apple-darwin", true);
+        let file =
+            object::read::macho::MachOFile64::<object::LittleEndian>::parse(bytes.as_slice())
+                .unwrap();
+        let version = file
+            .macho_load_commands()
+            .unwrap()
+            .find_map(|cmd| cmd.unwrap().build_version().unwrap())
+            .unwrap();
+        assert_eq!(version.platform.get(file.endian()), object::macho::PLATFORM_MACOS);
+        assert_eq!(version.minos.get(file.endian()), 11 << 16);
+    }
 }

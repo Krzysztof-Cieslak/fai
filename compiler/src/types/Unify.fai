@@ -501,6 +501,25 @@ let reachable pending seen state =
         | _ -> rest
       reachable more (Set.insert id seen) next
 
+// A pure producer may be instantiated at any effect. Default a residual
+// left over from consuming it only if no input can supply that effect.
+internal closeResidual : List Poly.Id -> Poly.Id -> State -> Result State Problem
+let closeResidual parameters effect state =
+  match effects effect state with
+  | Err problem -> Err problem
+  | Ok ({ tail = None | _ }, next) -> Ok next
+  | Ok ({ tail = Some id | _ }, next) ->
+    let (keep, a) = reachable parameters Set.empty next
+    let (_, cell, b) = resolve id a
+    match cell with
+    | Free _ ->
+      if Set.member id keep || quantified id b then
+        Ok b
+      else
+        let (pure, c) = atom "!" b
+        unify id pure c
+    | _ -> Ok b
+
 // A remaining callback argument can still contribute to its shared effect
 // bound. The result alone does not make the bound open.
 internal futureInputs : Poly.Id -> State -> Set Poly.Id * State

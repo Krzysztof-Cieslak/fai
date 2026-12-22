@@ -117,7 +117,7 @@ let use rows typed sites site op found =
       ("type", JsonText.string (Poly.showWith rows ty)),
       ("span", TreeReport.span span)
     ]
-    info :: found
+    if Dict.member slot sites.locals then info :: found else found
   | _ -> found
 
 observeBody : Functional.Locations -> FunctionInfo.Typed -> String

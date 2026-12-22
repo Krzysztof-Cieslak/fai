@@ -125,7 +125,10 @@ let encodeWith target pic batch = JsonText.object [
 ]
 
 internal encodeFor : NativeTarget.Target -> Machine.Batch -> String
-let encodeFor target batch = encodeWith target true batch
+let encodeFor target batch =
+  // ARM64 COFF uses loader-relocated address slots. Include that choice
+  // in the serialized settings used for object and snapshot identity.
+  encodeWith target (target <> NativeTarget.WindowsArm64) batch
 
 internal encode : Machine.Batch -> String
 let encode batch = encodeFor NativeTarget.LinuxX64 batch
