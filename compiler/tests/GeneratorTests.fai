@@ -1,0 +1,80 @@
+module GeneratorTests
+
+let name = Global.name "M" "$forall0"
+
+let driver = Global.runner Global.Contract name
+
+let key = FunctionalBackend.Frontend (FunctionalQueries.Harness driver)
+
+let harness text db =
+  let source = Bytes.fromString ("module M\n" ++ text)
+  let base = FunctionalBackend.members ["M"] db
+  Query.get key (FunctionalBackend.put "M" source base)
+
+let fresh text = harness text (FunctionalBackend.empty 2048)
+
+let size text n =
+  let (_, answer) = fresh text
+  match answer.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Collected file)) ->
+    Expect.equal Int.toString n (Dict.size file.headers)
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Problem problem)) ->
+    Expect.fail problem.reason.message
+  | _ -> Expect.fail "missing generated definitions"
+
+let rejected text code =
+  let (_, answer) = fresh text
+  match answer.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Problem problem)) ->
+    Expect.isTrue problem.reason.message (problem.id = name && problem.reason.code = code)
+  | _ -> Expect.fail ("expected " ++ code)
+
+let tree =
+  "type Tree = Leaf | Node Tree Tree\nlet root x =\n  match x with\n  | Leaf -> true\n  | Node _ _ -> false\n"
+
+let edit _ =
+  let before = tree ++ "forall t: root t"
+  let after = tree ++ "forall t: not (root t)"
+  let changed = tree ++ "forall t: t + 1 > t"
+  let (db, first) = fresh before
+  let (a, same) = harness after db
+  let (b, different) = harness changed a
+  let (_, cold) = fresh changed
+  let (_, restored) = harness before b
+  Expect.isTrue "only a binder type change regenerates the driver" (first.result = same.result && not (List.member key same.trace.runs) && List.member key different.trace.runs && different.result = cold.result && first.result = restored.result && first.result <> different.result)
+
+let custom _ =
+  let ordinary = tree ++ "forall t: root t"
+  let generator =
+    "let arb = { gen = fun size seed -> (Leaf, seed + size), show = fun tree -> if root tree then \"L\" else \"N\", shrink = fun tree -> if root tree then [Leaf] else [Leaf] }\n"
+  let start =
+    "arb : { gen : Int -> Int -> (Tree * Int), show : Tree -> String, shrink : Tree -> List Tree }\n"
+  let selected = tree ++ start ++ generator ++ "forall t: root t"
+  let duplicate = selected ++ "\nlet another = arb"
+  let (db, normal) = fresh ordinary
+  let (a, overridden) = harness selected db
+  let (b, conflict) = harness duplicate a
+  let (_, repaired) = harness ordinary b
+  match conflict.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Problem error)) ->
+    Expect.isTrue error.reason.message (error.reason.code = "FAI6006" && normal.result <> overridden.result && normal.result = repaired.result)
+  | _ -> Expect.fail "ambiguous arbitrary"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "property generators" [
+  Test.test "unconstrained binders default to integers" (fun _ -> size "forall x: x = x" 1),
+  Test.test "one generator per applied type" (fun _ ->
+    size (tree ++ "forall a b: root a = root b") 2),
+  Test.test "recursion through arrays" (fun _ ->
+    size "type Tree = | Node (Array Tree)\nlet check (Node xs) = true\nforall x: check x" 2),
+  Test.test "mutual recursion reaches the smallest finite case" (fun _ ->
+    size "type Left = | L Right\ntype Right = R Left | End\nlet check (L x) = true\nforall x: check x" 3),
+  Test.test "recursive family without a base" (fun _ ->
+    rejected "type Left = | L Right\ntype Right = | R Left\nlet check (L x) = true\nforall x: check x" "FAI6005"),
+  Test.test "reject function-valued generators" (fun _ ->
+    rejected "accept : (Int -> Int) -> Bool\nlet accept f = true\nforall f: accept f" "FAI6002"),
+  Test.test "reject unbounded specializing recursion" (fun _ ->
+    rejected "type T 'a = Zero | More (T (List 'a))\nf : T Int -> Bool\nlet f x = true\nforall x: f x" "FAI6002"),
+  Test.test "reuse the generated driver on a body-only edit" edit,
+  Test.test "add, duplicate and remove a custom generator" custom
+]

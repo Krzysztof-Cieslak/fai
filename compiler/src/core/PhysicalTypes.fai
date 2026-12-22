@@ -12,6 +12,7 @@ let expand layouts ty =
     | Some body -> Poly.substitute values body
   | _ -> ty
 
+internal target : Dict String Poly.Ty -> Global.Name -> FunctionInfo.Target -> FunctionInfo.Target
 let target layouts _ value =
   match value with
   | FunctionInfo.Function signature -> FunctionInfo.Function { signature with

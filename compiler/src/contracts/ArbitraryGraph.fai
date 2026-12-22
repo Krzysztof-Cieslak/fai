@@ -1,0 +1,224 @@
+module ArbitraryGraph
+
+// Work over applied, ground types. Visiting a recursive use records an
+// edge to the existing node. A non-regular type may grow at every use;
+// bound both the number and the expanded size of those applications.
+internal type Overrides = Dict Poly.Ty (List Global.Name)
+
+internal type Shape =
+  | Builtin String (List Poly.Ty)
+  | Custom Global.Name
+  | Record (List (String * Poly.Ty))
+  | Union (List Algebra.Variant)
+
+internal type Shapes = Dict Poly.Ty Shape
+
+internal type Graph = {
+  helpers : Dict Poly.Ty Global.Name,
+  ranks : Dict Poly.Ty Int,
+  root : Poly.Ty,
+  shapes : Shapes
+}
+
+let combinator name count =
+  match (name, count) with
+  | ("Int", 0) -> Some "int"
+  | ("Unit", 0) -> Some "unit"
+  | ("Bool", 0) -> Some "bool"
+  | ("String", 0) -> Some "string"
+  | ("Char", 0) -> Some "char"
+  | ("Float", 0) -> Some "float"
+  | ("List", 1) -> Some "list"
+  | ("Array", 1) -> Some "array"
+  | ("Prelude.Option", 1) -> Some "option"
+  | ("Prelude.Result", 2) -> Some "result"
+  | ("*", 2) -> Some "tuple2"
+  | ("*", 3) -> Some "tuple3"
+  | ("*", 4) -> Some "tuple4"
+  | _ -> None
+
+let mono ty =
+  match ty with
+  | Poly.Apply _ args -> List.all mono args
+  | _ -> false
+
+internal arbitrary : Poly.Ty -> Poly.Ty
+let arbitrary ty =
+  let generator = Poly.function [Poly.int, Poly.int] Poly.pure (Poly.Apply "*" [ty, Poly.int])
+  let show = Poly.arrow ty Poly.pure (Poly.atom "String")
+  let shrink = Poly.arrow ty Poly.pure (Poly.list ty)
+  Poly.record {
+    fields = Dict.fromList [("gen", generator), ("show", show), ("shrink", shrink)],
+    tail = None
+  }
+
+internal override : Global.Name -> FunctionInfo.Signature -> Overrides -> Overrides
+let override id sig entries =
+  match sig.scheme with
+  | Poly.Apply "#=gen,show,shrink" [_, Poly.Apply "->" [ty, _, _], _] ->
+    if sig.arity = 0 && sig.forcing = Poly.pure && mono ty && arbitrary ty = sig.scheme then
+      Dict.insert ty (id :: Dict.getOr [] ty entries) entries
+    else
+      entries
+  | _ -> entries
+
+let ground ty =
+  match ty with
+  | Poly.Parameter _ -> Poly.int
+  | Poly.Apply name args -> Poly.application name (List.map ground args)
+  | _ -> ty
+
+let unsupported ty =
+  Err (Global.problem "FAI6002" ("cannot generate values of type `" ++ Poly.show ty ++ "`"))
+
+// Keep nominal custom generators distinct even for two opaque aliases
+// with identical representations. Only the generator implementation sees
+// the representation when there is no user override.
+let expand layouts overrides ty =
+  if Dict.member ty overrides then
+    ty
+  else
+    match ty with
+    | Poly.Apply name args ->
+      let parameters = List.map (expand layouts overrides) args
+      match Dict.get name layouts with
+      | None -> Poly.application name parameters
+      | Some body -> Poly.substitute parameters body
+    | _ -> ty
+
+let limit = Global.problem "FAI6002" "generator type graph exceeds the expansion limit"
+
+let variants catalog overrides arguments pending reversed =
+  match pending with
+  | [] -> Ok (Union (List.reverse reversed))
+  | first :: rest ->
+    match Dict.get first.name catalog.constructors with
+    | Some ctor ->
+      match Poly.split ctor.head.count ctor.scheme with
+      | Some (inputs, _, _) ->
+        let instances = List.map (Poly.substitute arguments) inputs
+        if List.length instances <= 32 && List.all Poly.fits instances then
+          let fields = List.map (expand catalog.representations overrides) instances
+          variants catalog overrides arguments rest ({
+            fields = fields,
+            name = first.name
+          } :: reversed)
+        else
+          Err limit
+      | _ -> Err limit
+    | None -> Err (Global.problem "FAI6002" "missing generator constructor")
+
+let structural catalog overrides ty name args =
+  match (Poly.fields ty, Dict.get name catalog.definitions) with
+  | (Some { fields, tail = None }, _) ->
+    if Dict.size fields <= 32 then Ok (Record (Dict.toList fields)) else Err limit
+  | (_, Some { form = Algebra.Union cases | _ }) ->
+    if List.length cases <= 64 then variants catalog overrides args cases [] else Err limit
+  | _ -> unsupported ty
+
+let inspect catalog overrides ty =
+  match ty with
+  | Poly.Apply name args ->
+    match combinator name (List.length args) with
+    | Some member -> Ok (Builtin member args)
+    | None ->
+      match Dict.getOr [] ty overrides with
+      | [] -> structural catalog overrides ty name args
+      | [id] -> Ok (Custom id)
+      | _ -> Err (Global.problem "FAI6006" ("more than one Arbitrary for `" ++ Poly.show ty ++ "`"))
+  | _ -> unsupported ty
+
+let children shape =
+  match shape with
+  | Builtin _ args -> args
+  | Custom _ -> []
+  | Record fields -> List.map Functional.fieldValue fields
+  | Union cases -> List.concatMap (fun c -> c.fields) cases
+
+let collect catalog overrides pending shapes budget =
+  match pending with
+  | [] -> Ok shapes
+  | first :: rest ->
+    if Dict.member first shapes then
+      collect catalog overrides rest shapes budget
+    else if budget <= 0 || Dict.size shapes >= 128 then
+      Err limit
+    else
+      match inspect catalog overrides first with
+      | Err why -> Err why
+      | Ok shape ->
+        let more = children shape
+        collect catalog overrides (List.append more rest) (Dict.insert first shape shapes) (budget - List.length more - 1)
+
+let walk target shapes pending visited =
+  match pending with
+  | [] -> false
+  | first :: rest ->
+    if first = target then
+      true
+    else if Set.member first visited then
+      walk target shapes rest visited
+    else
+      let more = Option.withDefault [] (Option.map children (Dict.get first shapes))
+      walk target shapes (List.append more rest) (Set.insert first visited)
+
+internal recursive : Graph -> Poly.Ty -> Poly.Ty -> Bool
+let recursive graph target field = walk target graph.shapes [field] Set.empty
+
+// A missing rank is infinity. An empty collection is finite regardless
+// of the element rank. At size zero Test.result chooses its Ok side.
+let maximum ranks pending worst =
+  match pending with
+  | [] -> Some worst
+  | first :: rest ->
+    match Dict.get first ranks with
+    | None -> None
+    | Some rank -> maximum ranks rest (if rank > worst then rank else worst)
+
+let alternative ranks item = Option.map (fun n -> n + 1) (maximum ranks item.fields 0)
+
+let minimum a b =
+  match (a, b) with
+  | (Some x, Some y) -> Some (if x < y then x else y)
+  | (Some _, _) -> a
+  | _ -> b
+
+let improve ty shape ranks =
+  let proposed =
+    match shape with
+    | Builtin "result" (ok :: _) -> Dict.get ok ranks
+    | Builtin "list" _ | Builtin "array" _ | Builtin "option" _ | Custom _ -> Some 0
+    | Union cases -> List.foldl minimum None (List.map (alternative ranks) cases)
+    | _ -> maximum ranks (children shape) 0
+  match proposed with
+  | None -> ranks
+  | Some n -> if Dict.get ty ranks = Some n then ranks else Dict.insert ty n ranks
+
+let rank shapes previous =
+  let next = Dict.foldl improve previous shapes
+  if previous = next then next else rank shapes next
+
+internal minimal : Graph -> Poly.Ty -> Algebra.Variant -> Bool
+let minimal graph ty ctor = Dict.get ty graph.ranks = alternative graph.ranks ctor
+
+let assign entry key shape helpers =
+  match shape with
+  | Record _ | Union _ -> Dict.insert key (Global.generator entry (Dict.size helpers)) helpers
+  | _ -> helpers
+
+internal build : Algebra.Catalog -> Overrides -> Global.Name -> Poly.Ty -> Result Graph Global.Problem
+let build catalog overrides id ty =
+  let root = expand catalog.representations overrides (ground ty)
+  match collect catalog overrides [root] Dict.empty 1024 with
+  | Err why -> Err why
+  | Ok shapes ->
+    let ranks = rank shapes Dict.empty
+    match List.find (fun key -> not (Dict.member key ranks)) (Dict.keys shapes) with
+    | Some key ->
+      Err (Global.problem "FAI6005" ("no finite value of type `" ++ Poly.show key ++ "`"))
+    | None -> Ok {
+      helpers = Dict.foldl (assign id) Dict.empty shapes,
+      ranks = ranks,
+      root = root,
+      shapes = shapes
+    }

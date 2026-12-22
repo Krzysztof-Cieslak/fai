@@ -16,6 +16,8 @@ internal type Key =
   | Infer (List Global.Name)
   | Typed Global.Name
   | Represented Global.Name
+  | Subject Global.Name
+  | Generators String
   | Harness Global.Name
   | Check String
 
@@ -41,6 +43,7 @@ internal type Value =
   | Target FunctionInfo.Target
   | Inferred FunctionInfo.Inferred
   | Checked FunctionInfo.Typed
+  | GeneratorTable ArbitraryGraph.Overrides
   | Reported Report
 
 internal type Step = Query.Step ScalarQueries.Input Key ScalarQueries.Setting Value
@@ -145,9 +148,9 @@ let normalize id header ty result =
 let header id result =
   match result with
   | Declared declaration ->
-    match declaration.signature with
-    | None -> Query.Done result
-    | Some ty -> Query.Demand Catalog (normalize id declaration ty)
+    match (Global.harness id, declaration.signature) with
+    | (None, Some ty) -> Query.Demand Catalog (normalize id declaration ty)
+    | _ -> Query.Done result
   | _ -> Query.Done result
 
 let target value = Query.Done (Target value)
@@ -277,22 +280,40 @@ let lookup caller id =
         target (FunctionInfo.Primitive builtin)
     | None -> Query.Demand declaration (function caller id)
 
+let synthesized group =
+  match group with
+  | [member] -> Global.subject member.body.id
+  | _ -> None
+
+// A property has already been checked in the user's scope. Only its
+// compiler-generated driver and generator helpers consume the physical
+// signatures, so opaque values remain abstract in the property itself.
+let property group env result =
+  match result with
+  | Defined catalog ->
+    let layouts = catalog.representations
+    let surface = { hidden = Dict.empty, interfaces = catalog.interfaces }
+    let physical = Dict.map (PhysicalTypes.target layouts) env
+    Query.Done (Inferred (FunctionalInfer.group surface group physical))
+  | _ -> Query.Done result
+
 dependencies : String -> List Functional.Member -> List Global.Name -> FunctionInfo.Environment -> Step
 let dependencies caller group targets env =
   match targets with
   | [] ->
-    Query.Demand Surface (fun information ->
-      match information with
-      | PublicTypes hidden -> Query.Done (Inferred (FunctionalInfer.group hidden group env))
-      | _ -> Query.Done information)
+    match synthesized group with
+    | Some (Global.Contract, _) -> Query.Demand Catalog (property group env)
+    | _ ->
+      Query.Demand Surface (fun information ->
+        match information with
+        | PublicTypes hidden -> Query.Done (Inferred (FunctionalInfer.group hidden group env))
+        | _ -> Query.Done information)
   | id :: rest ->
     let observer =
-      match group with
-      | [member] ->
-        if id.scope = "Test" && Option.isSome (Global.subject member.body.id) then
-          "Test"
-        else
-          caller
+      match synthesized group with
+      | Some (Global.Contract, _) ->
+        if id.scope = "Test" || Global.upper id.binding then id.scope else caller
+      | Some _ -> if id.scope = "Test" then "Test" else caller
       | _ -> caller
     Query.Demand (Interface observer id) (fun result ->
       match result with
@@ -404,17 +425,46 @@ let check result =
   | Invalid issues -> failed issues
   | _ -> Query.Done Absent
 
-let synthesize id typed table =
+let subject result =
+  match result with
+  | Checked typed -> target (FunctionInfo.Function typed.signature)
+  | _ -> Query.Done result
+
+let overrides pending found =
+  match pending with
+  | [] -> Query.Done (GeneratorTable found)
+  | id :: rest ->
+    Query.Demand (Subject id) (fun answer ->
+      match answer with
+      | Target (FunctionInfo.Function sig) -> overrides rest (ArbitraryGraph.override id sig found)
+      | _ -> overrides rest found)
+
+let generators result =
+  match result with
+  | Collected file ->
+    let value id header =
+      header.arity = 0 && not (Global.contract id) && Option.isNone header.native
+    overrides (Dict.keys (Dict.filter value file.headers)) Dict.empty
+  | _ -> Query.Done result
+
+let synthesize id original sig entries table =
   match table with
   | Defined catalog ->
-    match ContractHarness.create catalog id typed with
+    match ContractHarness.create catalog entries id original sig with
     | Ok file -> Query.Done (Collected file)
-    | Err reason -> Query.Done (Problem { id = typed.body.id, origin = -1, reason = reason })
+    | Err reason -> Query.Done (Problem { id = original, origin = -1, reason = reason })
   | _ -> Query.Done table
 
-let harness id result =
+let harness id original result =
   match result with
-  | Checked typed -> Query.Demand Catalog (synthesize id typed)
+  | Target (FunctionInfo.Function sig) ->
+    if sig.arity > 0 && Global.contract original then
+      Query.Demand (Generators original.scope) (fun answer ->
+        match answer with
+        | GeneratorTable entries -> Query.Demand Catalog (synthesize id original sig entries)
+        | _ -> Query.Done answer)
+    else
+      Query.Demand Catalog (synthesize id original sig Dict.empty)
   | _ -> Query.Done result
 
 internal evaluate : Key -> Step
@@ -433,9 +483,11 @@ let evaluate key =
     match Global.harness id with
     | None -> Query.Demand (Module id.scope) (project key id)
     | Some root -> Query.Demand (Harness root) (project key id)
+  | Subject id -> Query.Demand (Typed id) subject
+  | Generators scope -> Query.Demand (Module scope) generators
   | Harness id ->
     match Global.subject id with
-    | Some (_, subject) -> Query.Demand (Typed subject) (harness id)
+    | Some (_, original) -> Query.Demand (Subject original) (harness id original)
     | None -> Query.Done Absent
   | Header id -> Query.Demand (Written id) (header id)
   | Interface caller id -> lookup caller id

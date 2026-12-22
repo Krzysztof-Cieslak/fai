@@ -1,41 +1,203 @@
 module ContractArbitrary
 
-let combinator name count =
-  match (name, count) with
-  | ("Int", 0) -> Some "int"
-  | ("Unit", 0) -> Some "unit"
-  | ("Bool", 0) -> Some "bool"
-  | ("String", 0) -> Some "string"
-  | ("Char", 0) -> Some "char"
-  | ("Float", 0) -> Some "float"
-  | ("List", 1) -> Some "list"
-  | ("Array", 1) -> Some "array"
-  | ("Prelude.Option", 1) -> Some "option"
-  | ("Prelude.Result", 2) -> Some "result"
-  | ("*", 2) -> Some "tuple2"
-  | ("*", 3) -> Some "tuple3"
-  | ("*", 4) -> Some "tuple4"
-  | _ -> None
+// A generated helper returns a record of three functions. Child
+// arbitraries are requested inside their bodies, so constructing a
+// recursive generator never immediately constructs itself again.
+type Term = ContractTerm.Term
 
-let unsupported ty =
-  Err (Global.problem "FAI6002" ("cannot generate values of type `" ++ Poly.show ty ++ "`"))
+type Graph = ArbitraryGraph.Graph
 
-let builtin ty =
-  match ty with
-  | Poly.Parameter _ -> Ok (ContractTerm.test "int")
-  | Poly.Apply name args ->
-    match combinator name (List.length args) with
-    | Some key -> arguments key args []
-    | None -> unsupported ty
-  | _ -> unsupported ty
+type Field = { arb : Term, nested : Bool, same : Bool, variant : Bool }
 
-let arguments key pending reversed =
+type Build = List Term -> Term
+
+let at = ContractTerm.at
+
+let number = ContractTerm.number
+
+let text = ContractTerm.text
+
+let join = ContractTerm.join
+
+let invoke = ContractTerm.invoke
+
+let call = ContractTerm.call
+
+let field = ContractTerm.field
+
+let binary = ContractTerm.binary
+
+let choose = ContractTerm.branch
+
+let pair = ContractTerm.Product (ContractTerm.variables 2)
+
+let lambda n body = ContractTerm.lambda (ContractTerm.variables n) body
+
+let unary function = lambda 1 (fun args -> function (at 0 args))
+
+let map function values = invoke "List" "map" [unary function, values]
+
+let append xs ys = invoke "List" "append" [xs, ys]
+
+arbitrary : Graph -> Bool -> Poly.Ty -> Term
+let arbitrary graph recursive ty =
+  match (Dict.get ty graph.helpers, Dict.get ty graph.shapes) with
+  | (Some id, _) -> call (ContractTerm.reference id) [ContractTerm.unit]
+  | (_, Some (ArbitraryGraph.Custom id)) -> ContractTerm.reference id
+  | (_, Some (ArbitraryGraph.Builtin name args)) ->
+    let function =
+      if recursive && name = "list" then
+        "recList"
+      else if recursive && name = "array" then "recArray" else name
+    invoke "Test" function (List.map (arbitrary graph recursive) args)
+  | _ -> ContractTerm.unit
+
+let variant graph ty =
+  match Dict.get ty graph.shapes with
+  | Some (ArbitraryGraph.Union _) | Some (ArbitraryGraph.Builtin "option" _) | Some (ArbitraryGraph.Builtin "result" _) ->
+    true
+  | _ -> false
+
+fields : Graph -> Poly.Ty -> List Poly.Ty -> List Field
+let fields graph parent types =
+  let describeField ty =
+    let recurs = ArbitraryGraph.recursive graph parent ty
+    {
+      arb = arbitrary graph recurs ty,
+      nested = recurs,
+      same = parent = ty,
+      variant = variant graph ty
+    }
+  List.map describeField types
+
+let budget size count =
+  let remaining = binary "-" size (number 1)
+  if count <= 1 then remaining else binary "/" remaining (number count)
+
+draw : Build -> Term -> Term -> List Field -> List Term -> Term -> Term
+let draw build size share pending reversed seed =
   match pending with
-  | [] -> Ok (ContractTerm.invoke "Test" key (List.reverse reversed))
+  | [] -> ContractTerm.tuple [build (List.reverse reversed), seed]
   | first :: rest ->
-    match builtin first with
-    | Ok term -> arguments key rest (term :: reversed)
-    | Err reason -> Err reason
+    let fuel = if first.nested then share else size
+    let generated = call (field first.arb "gen") [fuel, seed]
+    ContractTerm.bind pair generated (fun values ->
+      draw build size share rest (at 0 values :: reversed) (at 1 values))
 
-internal generate : Algebra.Catalog -> Global.Name -> Poly.Ty -> Functional.Module -> Result (ContractTerm.Term * Functional.Module) Global.Problem
-let generate _ _ ty file = Result.map (fun value -> (value, file)) (builtin ty)
+let construct build fields size seed =
+  let count = List.length (List.filter (fun item -> item.nested) fields)
+  draw build size (budget size count) fields [] seed
+
+let rebuild build values index replacement =
+  build (List.concat [List.take index values, [replacement], List.drop (index + 1) values])
+
+let shrinks build values item =
+  match item with
+  | (index, spec) ->
+    let candidates = call (field spec.arb "shrink") [at index values]
+    map (rebuild build values index) candidates
+
+let subterm pair =
+  match pair with
+  | (spec, value) -> if spec.same then [value] else []
+
+// Equal-typed subterms come first. The remaining candidates vary one
+// field at a time, in constructor or canonical record order.
+let smaller build fields values =
+  let immediate = List.concatMap subterm (List.zip fields values)
+  let indexed = List.zip (List.range 0 (List.length fields)) fields
+  let lists = List.map (shrinks build values) indexed
+  let more = List.foldr append (ContractTerm.list []) lists
+  if List.isEmpty immediate then more else append (ContractTerm.list immediate) more
+
+let kit gen show shrink = ContractTerm.record [
+  ("gen", lambda 2 (fun params -> gen (at 0 params) (at 1 params))),
+  ("show", unary show),
+  ("shrink", unary shrink)
+]
+
+let display spec value = call (field spec.arb "show") [value]
+
+let recordPart input pair =
+  match pair with
+  | (name, spec) -> join [text (name ++ " = "), display spec (field input name)]
+
+let record graph ty entries =
+  let names = RecordLayout.names entries
+  let specs = fields graph ty (List.map Functional.fieldValue entries)
+  let build values = ContractTerm.record (List.zip names values)
+  let show input =
+    let parts = List.map (recordPart input) (List.zip names specs)
+    join [text "{ ", invoke "String" "join" [text ", ", ContractTerm.list parts], text " }"]
+  let shrink input = smaller build specs (List.map (field input) names)
+  kit (construct build specs) show shrink
+
+type Alternative = { base : Bool, build : Build, fields : List Field, name : Global.Name }
+
+let describe graph parent ctor = {
+  base = ArbitraryGraph.minimal graph parent ctor,
+  build = call (ContractTerm.reference ctor.name),
+  fields = fields graph parent ctor.fields,
+  name = ctor.name
+}
+
+let pick size seed selected index pending =
+  match pending with
+  | [] -> ContractTerm.unit
+  | [last] -> construct last.build last.fields size seed
+  | first :: rest ->
+    let value = construct first.build first.fields size seed
+    choose (binary "=" selected (number index)) value (pick size seed selected (index + 1) rest)
+
+let among options size seed =
+  match options with
+  | [only] -> construct only.build only.fields size seed
+  | _ ->
+    let choice = invoke "Test" "choose" [number (List.length options), seed]
+    ContractTerm.bind pair choice (fun values -> pick size (at 1 values) (at 0 values) 0 options)
+
+let render pair =
+  match pair with
+  | (spec, value) ->
+    let shown = display spec value
+    let part = if spec.variant then invoke "Test" "parenIfSpaced" [shown] else shown
+    [text " ", part]
+
+let showCase ctor args =
+  let parts = List.concatMap render (List.zip ctor.fields args)
+  join (text ctor.name.binding :: parts)
+
+let arm transform ctor =
+  let binders = ContractTerm.variables (List.length ctor.fields)
+  (ContractTerm.Constructor ctor.name binders, transform ctor)
+
+let union graph ty cases =
+  let all = List.map (describe graph ty) cases
+  let base = List.filter (fun item -> item.base) all
+  let gen size seed =
+    let any = among all size seed
+    if List.length base = List.length all then
+      any
+    else
+      choose (binary "<=" size (number 0)) (among base size seed) any
+  let show input = ContractTerm.cases input (List.map (arm showCase) all)
+  let shrinkCase ctor = smaller ctor.build ctor.fields
+  let shrink input = ContractTerm.cases input (List.map (arm shrinkCase) all)
+  kit gen show shrink
+
+let helper layouts graph ty id file =
+  let physical = PhysicalTypes.expand layouts ty
+  let scheme = Poly.arrow Poly.unit Poly.pure (ArbitraryGraph.arbitrary physical)
+  let add value = ContractTerm.define id (Some scheme) (fun _ -> value) file
+  match Dict.get ty graph.shapes with
+  | Some (ArbitraryGraph.Record entries) -> add (record graph ty entries)
+  | Some (ArbitraryGraph.Union cases) -> add (union graph ty cases)
+  | _ -> file
+
+internal generate : Algebra.Catalog -> ArbitraryGraph.Overrides -> Global.Name -> Poly.Ty -> Functional.Module -> Result (ContractTerm.Term * Functional.Module) Global.Problem
+let generate catalog overrides id ty file =
+  match ArbitraryGraph.build catalog overrides id ty with
+  | Err issue -> Err issue
+  | Ok graph ->
+    let helpers = Dict.foldl (helper catalog.representations graph) file graph.helpers
+    Ok (arbitrary graph false graph.root, helpers)

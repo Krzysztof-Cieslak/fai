@@ -1,0 +1,59 @@
+module Derived
+
+type Tree 'a =
+  | Leaf 'a
+  | Pair (Tree 'a) (Tree 'a)
+
+let mirror tree =
+  match tree with
+  | Leaf n -> Leaf n
+  | Pair l r -> Pair (mirror r) (mirror l)
+forall tree: mirror (mirror tree) = tree
+
+type Row = { code : Char, label : String, x : Float }
+
+copy : Row -> Row
+let copy row = { row with x = row.x }
+forall row: copy row = row
+
+type Rose =
+  | Rose (List Rose)
+
+let count (Rose children) = List.foldl (fun n child -> n + count child) 1 children
+forall tree: count tree > 0
+
+type Outer =
+  | Nested Inner
+
+type Inner =
+  | End
+  | More (Array Outer)
+
+let valid (Nested value) =
+  match value with
+  | End -> true
+  | More children -> Array.all valid children
+forall tree: valid tree
+
+type Option 'a =
+  | Missing
+  | Value 'a
+
+let tag value =
+  match value with
+  | Missing -> 0
+  | Value _ -> 1
+forall value: tag value >= 0
+
+type Special =
+  | Special Int
+
+only : Test.Arbitrary Special
+let only = {
+  gen = fun _ seed -> (Special 42, seed),
+  show = fun _ -> "special",
+  shrink = fun _ -> []
+}
+
+let unwrap (Special n) = n
+forall special: unwrap special = 42

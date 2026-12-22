@@ -5,6 +5,9 @@ let list ids = JsonText.array (List.map (fun id -> JsonText.string (Global.text 
 let event key =
   match key with
   | FunctionalBackend.Frontend (FunctionalQueries.Infer group) -> [("infer", list group)]
+  | FunctionalBackend.Frontend (FunctionalQueries.Harness id) -> [
+    ("harness", JsonText.string (Global.text id))
+  ]
   | FunctionalBackend.Analyze members -> [("borrow", list members)]
   | FunctionalBackend.Lower id -> [("lower", JsonText.string (Global.text id))]
   | FunctionalBackend.OwnershipOf id -> [("ownership", JsonText.string (Global.text id))]

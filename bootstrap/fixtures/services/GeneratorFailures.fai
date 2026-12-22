@@ -1,0 +1,41 @@
+module GeneratorFailures
+
+type Nat =
+  | Zero
+  | Succ Nat
+
+let depth n =
+  match n with
+  | Zero -> 0
+  | Succ other -> depth other + 1
+forall n: depth n = 0
+
+type Row = { a : Int, b : Bool }
+
+bad : Row -> Bool
+let bad row = row.a <> 0
+forall row: bad row
+
+type Loop =
+  | Roll Loop
+
+use : Loop -> Bool
+let use _ = true
+forall value: use value
+
+type Fixed =
+  | Fixed Int
+
+one : Test.Arbitrary Fixed
+let one = { gen = fun _ seed -> (Fixed 1, seed), show = fun _ -> "one", shrink = fun _ -> [] }
+
+two : Test.Arbitrary Fixed
+let two = one
+
+let accepts (Fixed n) = n = 1
+forall value: accepts value
+
+ignoreFunction : (Int -> Bool) -> Bool
+let ignoreFunction f = true
+forall f: ignoreFunction f
+example: true
