@@ -47,6 +47,56 @@ pub(crate) fn run(src: &str) -> (i32, String) {
 }
 
 #[test]
+fn parameter_pattern_returns_swapped_owned_fields() {
+    let src = indoc! {r#"
+        module M
+        let swap (x, y) = (y, x)
+        public main : Runtime -> Unit / { Console }
+        let main r =
+          let (a, b) = swap (Int.toString 42, Int.toString 7)
+          r.console.writeLine (a ++ b)
+    "#};
+    assert_eq!(run(src), (0, "742\n".into()));
+}
+
+#[test]
+fn parameter_pattern_in_a_lifted_function_keeps_only_outer_captures() {
+    let src = indoc! {r#"
+        module M
+        let make n = fun (a, b) -> n + a + b
+        public main : Runtime -> Unit / { Console }
+        let main r =
+          let f = make 3
+          r.console.writeLine (Int.toString (f (10, 29)))
+    "#};
+    assert_eq!(run(src), (0, "42\n".into()));
+}
+
+#[test]
+fn parameter_pattern_uses_canonical_row_offsets() {
+    let src = indoc! {r#"
+        module M
+        let select { z, c | _ } = c ++ z
+        public main : Runtime -> Unit / { Console }
+        let main r =
+          r.console.writeLine (select { a = true, c = "first", n = 100, z = "last" })
+    "#};
+    assert_eq!(run(src), (0, "firstlast\n".into()));
+}
+
+#[test]
+fn parameter_pattern_destructures_a_nested_float_pair() {
+    let src = indoc! {r#"
+        module M
+        pair : Float * Float -> Float
+        let pair (x, y) = x + y
+        public main : Runtime -> Unit / { Console }
+        let main r = r.console.writeLine (Float.toString (pair (1.25, 2.5)))
+    "#};
+    assert_eq!(run(src), (0, "3.75\n".into()));
+}
+
+#[test]
 fn inlined_generic_float_pattern_releases_its_boundary_box() {
     let source = "module M\nlet read value =\n  match value with\n  | (_ as result) -> result\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (Float.toString (read 3.5))\n";
     assert_eq!(run(source), (0, "3.5\n".into()));

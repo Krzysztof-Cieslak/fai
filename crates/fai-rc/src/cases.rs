@@ -9,6 +9,21 @@ use indoc::indoc;
 
 use crate::tests::{check_program, rc_checked};
 
+#[test]
+fn parameter_pattern_projects_before_ownership() {
+    sound("module M\nlet swap (a, b) = (b, a)\n", "swap");
+}
+
+#[test]
+fn parameter_pattern_binders_are_not_lambda_captures() {
+    sound("module M\nlet swap n = fun (x, y) -> (y, x + n)\n", "swap");
+}
+
+#[test]
+fn parameter_pattern_projects_an_open_record() {
+    sound("module M\nlet choose { key, value | _ } = (value, key)\n", "choose");
+}
+
 /// Asserts `name` in `src` typechecks and is reference-count sound.
 #[track_caller]
 fn sound(src: &str, name: &str) {

@@ -544,8 +544,11 @@ public divMod : Int -> Int -> Int * Int
 let divMod a b = (a / b, a % b)
 ```
 
-`*` binds tighter than `->`. Destructure with a tuple pattern (in `match` or a
-local `let`).
+`*` binds tighter than `->`. Destructure with a tuple pattern in `match`, a
+local `let`, or a function parameter: `let swap (x, y) = (y, x)`. The tuple
+is one argument. Parameters of functions, lambdas and interface methods must
+cover every value of the argument type (`FAI4001`). To handle only one
+constructor, name the argument and use an exhaustive `match` in the body.
 
 ### Row polymorphism (open records)
 

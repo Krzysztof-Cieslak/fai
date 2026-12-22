@@ -9,6 +9,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use indoc::{formatdoc, indoc};
 
 #[test]
+fn parameter_pattern_projects_inside_instance_methods_and_local_functions() {
+    let source = indoc! {r#"
+        module Main
+        interface Join =
+          combine : String * String -> String
+        let make separator = { Join with combine (a, b) = a ++ separator ++ b }
+        public main : Runtime -> Unit / { Console }
+        let main r =
+          let pair = (Int.toString 42, Int.toString 7)
+          let swap (x, y) = (y, x)
+          let join = make ":"
+          r.console.writeLine (join.combine (swap pair))
+    "#};
+    assert_eq!(build_and_run(source), ("7:42\n".into(), Some(0)));
+}
+
+#[test]
 fn invariant_array_layout_keeps_native_shared_and_float_values() {
     assert_eq!(
         build_and_run(include_str!("fixtures/ArrayLayoutLoop.fai")),

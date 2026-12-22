@@ -53,6 +53,40 @@ fn infers_identity() {
 }
 
 #[test]
+fn parameter_pattern_rejects_uncovered_alternatives() {
+    let source = "module M\n// π\nlet get (Some value) = value\n";
+    let (db, files) = db_with_std(&[("M.fai", source)]);
+    let errors = check_diags(&db, files[0]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let problem = &errors[0];
+    assert_eq!(problem.code, crate::NON_EXHAUSTIVE_MATCH);
+    assert_eq!(problem.message, "this parameter pattern does not cover every case");
+    let span = problem.primary.range();
+    assert_eq!(&source[span.start().raw() as usize..span.end().raw() as usize], "(Some value)");
+}
+
+#[test]
+fn parameter_pattern_supports_exhaustive_alternatives() {
+    let source = "module M\nlet get (Ok value | Err value) = value\n";
+    let (db, files) = db_with_std(&[("M.fai", source)]);
+    assert!(check_diags(&db, files[0]).is_empty());
+}
+
+#[test]
+fn parameter_pattern_checks_partial_cases_inside_local_functions() {
+    let source = "module M\nlet f arg =\n  let g (true, n) = n\n  g arg\n";
+    let (db, files) = db_with(&[("M.fai", source)]);
+    assert_eq!(check_codes(&db, files[0]), ["FAI4001"]);
+}
+
+#[test]
+fn parameter_pattern_checks_lambdas_in_contracts() {
+    let source = "module M\nexample: (fun [x] -> x) [true]\n";
+    let (db, files) = db_with_std(&[("M.fai", source)]);
+    assert_eq!(check_codes(&db, files[0]), ["FAI4001"]);
+}
+
+#[test]
 fn missing_export_signatures_do_not_form_cross_file_inference_cycles() {
     let a = "module A\npublic let x = B.y\n";
     let b = "module B\npublic let y = A.x\n";

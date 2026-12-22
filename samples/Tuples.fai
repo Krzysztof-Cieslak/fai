@@ -10,6 +10,11 @@ let swap pair =
   let (x, y) = pair // destructuring
   (y, x)
 
+/// A tuple pattern in the parameter list still takes a single argument.
+public first : 'a * 'b -> 'a
+let first (value, _) = value
+example: first (42, "answer") = 42
+
 /// Keep a list together with its element count.
 public counted : List 'a -> Int * List 'a
 let counted values = (List.length values, values)
