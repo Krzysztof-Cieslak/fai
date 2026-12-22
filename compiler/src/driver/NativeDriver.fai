@@ -423,16 +423,61 @@ let launch action host tools args state =
   | Err why -> (state, SourceDriver.failure why)
   | Ok (selected, files) -> action host selected files state
 
-// Each line selects a complete snapshot of the workspace. Missing paths
-// remove inputs. A failed read leaves the previous snapshot intact.
-session : Host -> Tools -> SessionState -> Unit / { Clock, Console, FileSystem, ProcessHost.Process }
-let session host tools state =
-  match host.console.readLine () with
-  | Err error -> host.console.writeLine (SourceDriver.failure error)
-  | Ok None -> ()
-  | Ok (Some line) ->
+type Reading = Option WorkspaceRead.Pending
+
+type SessionReply = Reading * SessionState * String
+
+rejected : Reading -> SessionState -> String -> SessionReply
+let rejected pending state why = (pending, state, SourceDriver.failure why)
+
+beginCheck : Host -> SessionState -> Reading -> String -> List String -> SessionReply / { FileSystem }
+let beginCheck host state pending first rest =
+  let paths = first :: rest
+  match pending with
+  | Some _ -> rejected pending state "a check is already pending"
+  | None ->
+    match read host.fs paths state with
+    | Err why -> rejected pending state why
+    | Ok loaded ->
+      match loaded.db with
+      | WithLibrary keys db ->
+        let snapshot = FunctionalBackend.members (List.append keys paths) db
+        let request = WorkspaceRead.begin first loaded.request snapshot
+        (Some request, { loaded with
+          db = WithLibrary keys snapshot
+        }, WorkspaceRead.started request)
+      | _ -> rejected pending state "a resumable check needs a library workspace"
+
+finishCheck : Host -> SessionState -> Reading -> List String -> SessionReply / { FileSystem }
+let finishCheck host state pending paths =
+  match pending with
+  | None -> rejected pending state "no check is pending"
+  | Some request ->
+    match read host.fs paths state with
+    | Err why -> rejected pending state why
+    | Ok loaded ->
+      match loaded.db with
+      | WithLibrary keys db ->
+        let result = WorkspaceRead.finish request loaded.request (List.append keys paths) db
+        let next = { loaded with db = WithLibrary keys result.run.db, request = loaded.request + 1 }
+        (None, next, WorkspaceRead.render result)
+      | _ -> rejected pending state "a resumable check needs a library workspace"
+
+scheduled : Host -> Tools -> SessionState -> Reading -> List String -> SessionReply / { Clock, FileSystem, ProcessHost.Process }
+let scheduled host tools state pending command =
+  match command with
+  | "begin-check" :: first :: rest -> beginCheck host state pending first rest
+  | "finish-check" :: paths -> finishCheck host state pending paths
+  | ["cancel"] ->
+    let cancelled = JsonText.boolean (Option.isSome pending)
+    (None, state, JsonText.object [
+      ("schemaVersion", "1"),
+      ("ok", "true"),
+      ("cancelled", cancelled)
+    ])
+  | _ ->
     let (next, reply) =
-      match String.split "\t" line with
+      match command with
       | "check" :: paths -> request host tools ScalarWorkspace.Check paths state
       | "objects" :: paths -> request host tools ScalarWorkspace.Objects paths state
       | "run" :: paths -> launch jit host (workerTools tools) paths state
@@ -440,8 +485,19 @@ let session host tools state =
       | "build" :: first :: rest ->
         request host tools (ScalarWorkspace.Executable first) (first :: rest) state
       | _ -> (state, SourceDriver.failure "invalid session command")
+    (pending, next, reply)
+
+// Each line selects a complete snapshot of the workspace. Missing paths
+// remove inputs. A failed read leaves the previous snapshot intact.
+session : Host -> Tools -> SessionState -> Reading -> Unit / { Clock, Console, FileSystem, ProcessHost.Process }
+let session host tools state pending =
+  match host.console.readLine () with
+  | Err error -> host.console.writeLine (SourceDriver.failure error)
+  | Ok None -> ()
+  | Ok (Some line) ->
+    let (waiting, next, reply) = scheduled host tools state pending (String.split "\t" line)
     let _ = host.console.writeLine reply
-    session host tools next
+    session host tools next waiting
 
 inspect : Host -> Language -> String -> Bool -> List String -> Unit / { Console, FileSystem }
 let inspect host language mode audit files =
@@ -496,5 +552,5 @@ let run host language action =
           let (_, reply) =
             request host tools (ScalarWorkspace.Executable first) (first :: rest) state
           host.console.writeLine reply
-        | Session _ -> session host tools state
+        | Session _ -> session host tools state None
         | _ -> host.console.writeLine (SourceDriver.failure "expected an entry source")
