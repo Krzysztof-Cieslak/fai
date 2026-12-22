@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- Compile a first subset of Fai directly from source in the experimental
+  compiler, including scalar inference, direct register calls, native tail
+  loops and incremental object reuse across workspace edits.
 - Add revisioned, demand-driven queries, syntax analysis and canonical
   formatting to the experimental Fai compiler. Compare its output with Rust
   across tracked source files, generated malformed inputs and edit sequences.

@@ -34,6 +34,15 @@ cycles return the offending key. The experiments cover both descending borrow
 facts and ascending reuse facts; the compiler's general call graph is still
 under development.
 
+`Query.indexed` adds a reverse index for repeated requests over a resident
+workspace. Completion order supplies a topological order. A changed input
+enqueues its immediate readers. A changed result enqueues its own readers;
+equivalent results stop propagation. A priority queue coalesces changes and
+stops at the requested key. If a new dependency breaks the established order,
+the ordinary demand stack revalidates the remaining work. Eviction and
+concurrent publication discard the affected index and retain ordinary memo
+validation. Standalone `Query.create` retains the pull-only behavior.
+
 ## Front end
 
 `SyntaxQueries` connects source bytes, positions, tokens, layout, parsing,
@@ -60,3 +69,49 @@ adapter and SDK. `ObjectStore` combines that identity with the full batch
 and stores a verified object using an atomic temporary-file replacement.
 `list-kernel` is for this bounded compiler experiment only; arbitrary Fai
 sources cannot yet be compiled by this path.
+
+## Scalar compiler
+
+`fai-boot scalar check FILE...` checks a single local source group. Every file
+declares one module. Definitions support explicit public/internal/private
+signatures, private inference, local bindings, direct saturated calls,
+recursion, `Int`, `Bool`, `Unit`, `if`, unary negation, `not`, arithmetic,
+comparison and short-circuit operators. `Runtime` makes the default console
+available for `writeLine` of a literal or `Int.toString` expression. Unsupported
+syntax produces a located diagnostic. No user file receives intrinsic access.
+The Rust compiler remains the reference for the full language.
+
+`ScalarQueries` embeds `SyntaxQueries` in the same database. Positions live
+in each file's site table; a definition uses root-relative node IDs. Explicit
+signatures cut the type inference graph. `ScalarBackend` computes a separate
+decomposition for calls across module and signature boundaries, with a small
+query for each definition's outgoing edges. An observed scalar parameter
+propagates back through direct forwarding calls. The direct ABI omits only
+unobserved parameters; every actual still evaluates in order. `ScalarAbi`
+checks this proof and the typed calls. `Flow` computes implicit arguments for
+control-flow joins and keeps self-tail arguments in registers. General
+recursion uses ordinary calls. The launcher only supports the default runtime
+and `main : Runtime -> Unit` with an optional Console effect.
+
+The native driver takes trusted absolute tool paths from the harness:
+
+```text
+fai-boot scalar build MODE ADAPTER IDENTITY CACHE WORK CC SDK [FLAGS...] -- ENTRY [FILE...]
+fai-boot scalar session MODE ADAPTER IDENTITY CACHE WORK CC SDK [FLAGS...]
+```
+
+The first form selects the entry file, checks all files, then links just the
+reachable definitions and the launcher. `WORK` must be fresh. `MODE` is
+`default`, `no-fold`, `no-borrow` or `no-loops`. A session reads a command
+and the complete set of paths on each line, separated by tabs. `check`
+checks all files, `objects` demands every definition, and `build` selects
+the first path as the executable entry. The private text protocol excludes
+tabs and newlines in paths. The tool configuration and cache identity are
+fixed during a session. Each response includes a version and explicit success
+or failure; failures never return a stale executable.
+
+The measured query work excludes enumerating files, reading their bytes,
+rendering all results and invoking external tools. These operations still
+cost time proportional to input or output size. The session retains only its
+latest successful artifact selection in memory. Its external work directories
+and persistent objects are owned by the harness.
