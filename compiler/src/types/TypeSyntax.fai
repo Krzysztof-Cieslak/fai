@@ -23,6 +23,8 @@ let resolve ctx name =
     ctx.scope ++ "." ++ name
   else if name = "Option" || name = "Result" then
     "Prelude." ++ name
+  else if List.member name EffectRow.hosts then
+    "Prelude." ++ name
   else if List.member name [
     "Dict",
     "Set",
@@ -59,15 +61,21 @@ let variable name variables =
     let index = Dict.size variables
     (Poly.Parameter index, Dict.insert name index variables)
 
-let effect annotation variables =
+let row ctx labels tail variables =
+  let atoms = Set.fromList (List.map (EffectRow.label ctx.scope) labels)
+  match tail with
+  | Ast.Closed -> (Poly.effect atoms None, variables)
+  | Ast.Named name ->
+    let (value, next) = variable name variables
+    (Poly.effect atoms (Some value), next)
+  | Ast.Open ->
+    let (value, next) = variable ("#effect" ++ Int.toString (Dict.size variables)) variables
+    (Poly.effect atoms (Some value), next)
+
+let effect ctx annotation variables =
   match annotation with
-  | None -> Ok (Poly.pure, variables)
-  | Some row ->
-    match (row.labels, row.tail) with
-    | ([], Ast.Closed) -> Ok (Poly.pure, variables)
-    | (["Console"], Ast.Closed) -> Ok (Poly.console, variables)
-    | ([], Ast.Named name) -> Ok (variable name variables)
-    | _ -> Err (Scalar.unsupported row.span "unsupported capability row")
+  | None -> (Poly.pure, variables)
+  | Some annotation -> row ctx annotation.labels annotation.tail variables
 
 types : Context -> List Ast.TypeId -> Variables -> List Poly.Ty -> Result (List Poly.Ty * Variables) Syntax.Issue
 let types ctx pending variables reversed =
@@ -113,6 +121,7 @@ let read ctx id variables =
     | Ok (items, next) -> Ok (Poly.Apply "*" items, next)
     | Err e -> Err e
   | Ast.TyRecord fields tail -> record ctx fields tail variables Dict.empty
+  | Ast.EffectRow labels tail -> Ok (row ctx labels tail variables)
   | Ast.TyApp head arg ->
     match read ctx head variables with
     | Err e -> Err e
@@ -129,9 +138,8 @@ let read ctx id variables =
       match read ctx b first with
       | Err e -> Err e
       | Ok (output, second) ->
-        match effect annotation second with
-        | Err e -> Err e
-        | Ok (row, last) -> Ok (Poly.arrow input row output, last)
+        let (row, last) = effect ctx annotation second
+        Ok (Poly.arrow input row output, last)
   | _ -> Err (Scalar.unsupported item.span "unsupported type expression")
 
 internal signature : Context -> Ast.TypeId -> Result Poly.Ty Syntax.Issue

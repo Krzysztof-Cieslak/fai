@@ -1,0 +1,49 @@
+module EffectRow
+
+// Effect labels are canonical qualified names. The row operator holds
+// sorted labels; an optional child represents the residual effect.
+internal type Row 'a = { labels : Set String, tail : Option 'a }
+
+internal hosts : List String
+let hosts = ["Clock", "Console", "Env", "FileSystem", "Random", "Concurrency", "Net", "Tls"]
+
+internal label : String -> String -> String
+let label scope name =
+  if List.member name hosts then
+    name
+  else if String.contains name "." then
+    match String.splitOnce "." name with
+    | Some ("Prelude", key) -> if List.member key hosts then key else name
+    | _ -> name
+  else
+    scope ++ "." ++ name
+
+internal interfaceName : String -> String
+let interfaceName name = if List.member name hosts then "Prelude." ++ name else name
+
+internal isRow : String -> Bool
+let isRow name = String.contains name "!"
+
+internal name : Set String -> String
+let name labels = "!" ++ String.join "," (Set.toList labels)
+
+internal labels : String -> Set String
+let labels name =
+  if name = "!" then Set.empty else Set.fromList (String.split "," (String.drop 1 name))
+
+internal decode : String -> List 'a -> Option (Row 'a)
+let decode name args =
+  if not (isRow name) then
+    None
+  else
+    match args with
+    | [] -> Some { labels = labels name, tail = None }
+    | [inner] -> Some { labels = labels name, tail = Some inner }
+    | _ -> None
+
+internal text : Set String -> Option String -> String
+let text labels tail =
+  let fields = String.join ", " (Set.toList labels)
+  match tail with
+  | None -> if fields = "" then "{}" else "{ " ++ fields ++ " }"
+  | Some last -> if fields = "" then last else "{ " ++ fields ++ " | " ++ last ++ " }"

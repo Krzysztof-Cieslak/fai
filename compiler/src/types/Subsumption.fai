@@ -1,0 +1,104 @@
+module Subsumption
+
+// During application, collect all effect comparisons before assigning any
+// shared parameter. In particular the first argument of composition cannot
+// fix the row before the second argument contributes its effects.
+internal type Demands = List Unify.Pair
+
+internal type ResultState = Result (Demands * Unify.State) Unify.Problem
+
+let strict a b rest seen effects solver =
+  match Unify.unify a b solver with
+  | Ok next -> walk rest seen effects next
+  | Err reason -> Err reason
+
+walk : List Unify.Pair -> Set Unify.Pair -> Demands -> Unify.State -> ResultState
+let walk pending seen effects state =
+  match pending with
+  | [] -> Ok (effects, state)
+  | (actual, expected) :: rest ->
+    let (x, left, a) = Unify.resolve actual state
+    let (y, right, b) = Unify.resolve expected a
+    if x = y || Set.member (x, y) seen then
+      walk rest seen effects b
+    else
+      let visited = Set.insert (x, y) seen
+      match (left, right) with
+      | (Unify.Node "->" [p, incurred, result], Unify.Node "->" [q, allowed, required]) ->
+        walk ((q, p) :: (result, required) :: rest) visited ((incurred, allowed) :: effects) b
+      | (Unify.Node name xs, Unify.Node other ys) ->
+        if name = other && (name = "*" || name = "List") && List.length xs = List.length ys then
+          walk (List.append (List.zip xs ys) rest) visited effects b
+        else if FieldRow.record name && FieldRow.record other then
+          match Unify.matchRows name xs other ys rest b with
+          | Ok (more, next) -> walk more visited effects next
+          | Err reason -> Err reason
+        else
+          strict x y rest visited effects b
+      | _ -> strict x y rest visited effects b
+
+internal collect : Poly.Id -> Poly.Id -> Demands -> Unify.State -> ResultState
+let collect actual expected demands state = walk [(actual, expected)] Set.empty demands state
+
+type Bounds = Dict Poly.Id (List Poly.Id)
+
+let resolve key contributions result =
+  match result with
+  | Err reason -> Err reason
+  | Ok state ->
+    match Unify.unionEffects Set.empty contributions state with
+    | Err reason -> Err reason
+    | Ok (row, next) -> Unify.unify key row next
+
+let close lower upper bounds solver =
+  if not (Set.isEmpty (Set.difference lower.labels upper.labels)) then
+    Err Unify.Mismatch
+  else
+    match lower.tail with
+    | None -> Ok (bounds, solver)
+    | Some id ->
+      let (rest, a) = Unify.effectNode (Set.difference upper.labels lower.labels) None solver
+      match Unify.unify id rest a with
+      | Ok next -> Ok (bounds, next)
+      | Err reason -> Err reason
+
+relate : Unify.Effects -> Unify.Effects -> Bounds -> Unify.State -> Result (Bounds * Unify.State) Unify.Problem
+let relate lower upper bounds solver =
+  match upper.tail with
+  | None -> close lower upper bounds solver
+  | Some id ->
+    let missing = Set.difference lower.labels upper.labels
+    let (_, cell, a) = Unify.resolve id solver
+    if lower.tail = Some id then
+      if Set.isEmpty missing then Ok (bounds, a) else Err Unify.Mismatch
+    else
+      match cell with
+      | Unify.Rigid _ ->
+        if Set.isEmpty missing && lower.tail = None then Ok (bounds, a) else Err Unify.Mismatch
+      | _ ->
+        let (value, b) = Unify.effectNode missing lower.tail a
+        Ok (Dict.insert id (value :: Dict.getOr [] id bounds) bounds, b)
+
+solve : Demands -> Bounds -> Unify.State -> Result Unify.State Unify.Problem
+let solve demands bounds solver =
+  match demands with
+  | [] -> Dict.foldl resolve (Ok solver) bounds
+  | (lower, upper) :: rest ->
+    match Unify.effects lower solver with
+    | Err problem -> Err problem
+    | Ok (used, first) ->
+      match Unify.effects upper first with
+      | Err problem -> Err problem
+      | Ok (allowed, second) ->
+        match relate used allowed bounds second with
+        | Err problem -> Err problem
+        | Ok (more, next) -> solve rest more next
+
+internal finish : Demands -> Unify.State -> Result Unify.State Unify.Problem
+let finish demands state = solve demands Dict.empty state
+
+internal check : Poly.Id -> Poly.Id -> Unify.State -> Result Unify.State Unify.Problem
+let check actual expected state =
+  match collect actual expected [] state with
+  | Err reason -> Err reason
+  | Ok (demands, next) -> finish demands next

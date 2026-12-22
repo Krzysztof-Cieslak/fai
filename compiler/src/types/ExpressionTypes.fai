@@ -4,14 +4,28 @@ internal type Context = Constraints.Context
 
 internal type State = Constraints.State
 
-applications : Context -> Int -> Poly.Id -> List Int -> State -> Poly.Id * State
-let applications ctx site callee args state =
+applications : Context -> Int -> Poly.Id -> List Int -> Subsumption.Demands -> State -> Poly.Id * State
+let applications ctx site callee args demands state =
   match args with
-  | [] -> (callee, state)
+  | [] ->
+    match Subsumption.finish demands state.solver with
+    | Ok solver -> (callee, { state with solver = solver })
+    | Err reason -> (callee, Constraints.problem ctx site "FAI3001" reason state)
   | first :: rest ->
     let (argument, a) = infer ctx first state
-    let (result, b) = Constraints.apply ctx site (List.isEmpty rest) callee argument a
-    applications ctx site result rest b
+    let (_, cell, solver) = Unify.resolve callee a.solver
+    match cell with
+    | Unify.Node "->" [parameter, effect, result] ->
+      match Subsumption.collect argument parameter demands solver with
+      | Err problem -> (result, Constraints.problem ctx site "FAI3001" problem a)
+      | Ok (more, next) ->
+        let used = Constraints.perform effect { a with solver = next }
+        applications ctx site result rest more used
+    | _ ->
+      let (result, b) = Constraints.apply ctx site (List.isEmpty rest) callee argument { a with
+        solver = solver
+      }
+      applications ctx site result rest demands b
 
 elements : Context -> Poly.Id -> List Int -> State -> State
 let elements ctx element items state =
@@ -154,7 +168,7 @@ let expression ctx site op state =
   | Functional.Lambda parameters body -> lambda ctx site parameters body state
   | Functional.Application callee args ->
     let (ty, first) = infer ctx callee state
-    applications ctx site ty args first
+    applications ctx site ty args [] first
   | Functional.Branch test yes no ->
     let (condition, first) = infer ctx test state
     let checked = Constraints.expect ctx test "Bool" condition first

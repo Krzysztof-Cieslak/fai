@@ -1,0 +1,75 @@
+module EffectRowTests
+
+let row labels = Poly.effect (Set.fromList labels) None
+
+let clock = row ["Clock"]
+
+let both = row ["Console", "Clock"]
+
+let action effect = Poly.arrow Poly.unit effect Poly.unit
+
+let product values = Poly.Apply "*" values
+
+let related actual expected =
+  match Unify.instantiate 1 actual Unify.empty with
+  | Err _ -> false
+  | Ok (left, a) ->
+    match Unify.instantiate 1 expected a with
+    | Err _ -> false
+    | Ok (right, b) -> Result.isOk (Subsumption.check left right b)
+
+let shared _ =
+  let parameter = Poly.Parameter 0
+  let actual = product [action clock, action Poly.console]
+  let expected = product [action parameter, action parameter]
+  match Unify.instantiate 1 actual Unify.empty with
+  | Err _ -> Expect.fail "invalid source"
+  | Ok (left, a) ->
+    match Unify.instantiate 1 expected a with
+    | Err _ -> Expect.fail "invalid target"
+    | Ok (right, b) ->
+      match Subsumption.check left right b with
+      | Err _ -> Expect.fail "incompatible operands"
+      | Ok c ->
+        match Unify.generalize (-1) [right] c with
+        | Ok ([result], _) ->
+          Expect.isTrue (Poly.show result) (result = product [action both, action both])
+        | _ -> Expect.fail "could not reify joined effects"
+
+let invokes row = Poly.arrow (action row) Poly.pure Poly.unit
+
+let nested row =
+  Poly.list (Poly.record { fields = Dict.singleton "action" (action row), tail = None })
+
+let strict _ =
+  let (a, one) = Unify.atom "!Console" Unify.empty
+  let (b, two) = Unify.atom "!" one
+  Expect.isTrue "ordinary unification is exact" (Unify.unify a b two = Err Unify.Mismatch)
+
+let residual _ =
+  let ty = Poly.effect (Set.singleton "Console") (Some (Poly.Parameter 0))
+  Expect.isTrue "substitution flattens and sorts" (Poly.substitute [both] ty = both)
+
+let context _ =
+  DataTests.typed "let f r g =\n  let _ = r.console.writeLine \"hello\"\n  g ()" "Runtime -> (Unit -> 'a / 'e) -> 'a / { Console | 'e }"
+
+let hidden _ = DataTests.rejected "public f : (Unit -> Unit / 'e) -> Unit\nlet f g = g ()" "FAI3004"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "effect rows" [
+  Test.test "union all arguments sharing a row" shared,
+  Test.test "nested covariance" (fun _ ->
+    Expect.isTrue "admit fewer effects" (related (nested Poly.pure) (nested both))),
+  Test.test "nested effect cannot disappear" (fun _ ->
+    Expect.isTrue "reject additional effects" (not (related (nested both) (nested clock)))),
+  Test.test "callback inputs are contravariant" (fun _ ->
+    Expect.isTrue "general callback" (related (invokes both) (invokes clock))),
+  Test.test "reject a narrow callback input" (fun _ ->
+    Expect.isTrue "narrow callback" (not (related (invokes clock) (invokes both)))),
+  Test.test "strict branch equations" strict,
+  Test.test "open row substitution" residual,
+  Test.test "combine a latent callback and a concrete capability" context,
+  Test.test "a signature cannot erase a forwarded row" hidden,
+  Test.test "reject an unused concrete effect" (fun _ ->
+    DataTests.rejected "public f : Unit -> Unit / { Clock }\nlet f x = x" "FAI5001")
+]

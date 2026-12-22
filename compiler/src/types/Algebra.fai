@@ -158,7 +158,7 @@ let arguments ctx budget args reversed =
 apply : Context -> String -> List Poly.Ty -> Int -> Result (Poly.Ty * Int) Global.Problem
 let apply ctx name values left =
   let count = List.length values
-  if name = "*" || FieldRow.record name then
+  if name = "*" || FieldRow.record name || EffectRow.isRow name then
     Ok (Poly.application name values, left)
   else
     named ctx name values count left

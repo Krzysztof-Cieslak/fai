@@ -18,13 +18,36 @@ type GroupState = {
   solver : Unify.State
 }
 
+// An annotation supplies receiver types before a method selection or
+// a destructuring pattern is checked. The rigid signature check below
+// still verifies that every written variable stayed arbitrary.
+let seedInput pending declared solver =
+  match pending with
+  | [] -> solver
+  | id :: rest ->
+    let (_, cell, next) = Unify.resolve declared solver
+    match cell with
+    | Unify.Node "->" [input, _, output] ->
+      match Unify.unify id input next with
+      | Ok checked -> seedInput rest output checked
+      | Err _ -> solver
+    | _ -> solver
+
+let seed header entry solver =
+  match header.signature with
+  | None -> solver
+  | Some scheme ->
+    match Unify.instantiate 1 scheme solver with
+    | Ok (declared, next) -> seedInput entry.inputs declared next
+    | Err _ -> solver
+
 declare : List Functional.Member -> Group -> Unify.State -> Group * Unify.State
 let declare members group solver =
   match members with
   | [] -> (group, solver)
   | member :: rest ->
     let (entry, next) = Constraints.entry 1 member.header.arity solver
-    declare rest (Dict.insert member.body.id entry group) next
+    declare rest (Dict.insert member.body.id entry group) (seed member.header entry next)
 
 check : FunctionInfo.Environment -> Group -> GroupState -> Functional.Member -> GroupState
 let check targets group acc member =
@@ -96,7 +119,10 @@ let annotation state draft =
     let mismatch =
       match Poly.split draft.header.arity scheme with
       | Some (_, written, _) ->
-        draft.header.arity > 0 && ((written = Poly.pure && effect = Unify.Node "!Console" []) || (written = Poly.console && not used))
+        match (written, Unify.effects entry.effect solver) with
+        | (Poly.Apply name [], Ok (actual, _)) ->
+          draft.header.arity > 0 && EffectRow.isRow name && actual.tail = None && EffectRow.labels name <> actual.labels
+        | _ -> false
       | None -> false
     if mismatch then
       Constraints.error ctx (-1) "FAI5001" "declared effects do not match the body" checked
