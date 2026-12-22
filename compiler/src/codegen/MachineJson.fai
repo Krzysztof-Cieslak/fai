@@ -52,6 +52,7 @@ let operation op =
   | Machine.Bin kind a b -> tagged "bin" (array [string (binary kind), number a, number b])
   | Machine.UnaryOp kind a -> tagged (unary kind) (number a)
   | Machine.Load kind base offset -> tagged "load" (array [ty kind, number base, number offset])
+  | Machine.AtomicLoad base -> tagged "atomicLoad" (number base)
   | Machine.Store value base offset -> tagged "store" (numbers [value, base, offset])
   | Machine.Stack slot -> tagged "stack" (number slot)
   | Machine.Address symbol -> tagged "address" (string symbol)
@@ -109,13 +110,43 @@ let data d = JsonText.object [
   ("relocations", array (List.map relocation d.relocations))
 ]
 
-internal encode : Machine.Batch -> String
-let encode batch = JsonText.object [
+encodeWith : Bool -> Machine.Batch -> String
+let encodeWith pic batch = JsonText.object [
   ("version", "1"),
   ("target", string "x86_64-unknown-linux-gnu"),
-  ("settings", "{\"optLevel\":\"speed\",\"pic\":true}"),
+  ("settings", "{\"optLevel\":\"speed\",\"pic\":" ++ JsonText.boolean pic ++ "}"),
   ("imports", array (List.map signature batch.imports)),
   ("dataImports", array (List.map string batch.dataImports)),
   ("data", array (List.map data batch.data)),
   ("functions", array (List.map function batch.functions))
 ]
+
+internal encode : Machine.Batch -> String
+let encode batch = encodeWith true batch
+
+let expose entry builder cell =
+  if cell.name = entry || cell.name = builder then { cell with export = true } else cell
+
+let jitUnit entry builder name batch =
+  if name = "$launcher" then
+    encodeWith false { batch with data = List.map (expose entry builder) batch.data }
+  else
+    encodeWith false batch
+
+internal image : Dict String Machine.Batch -> List String -> Result String String
+let image units arguments =
+  match Dict.get "$launcher" units with
+  | None -> Err "missing program launcher"
+  | Some launch ->
+    let entry = "program_entry_cell"
+    let builder = "program_builder_cell"
+    let concurrent = List.any (fun sig -> sig.name = "fai_run_main_concurrent") launch.imports
+    let batches = Dict.map (jitUnit entry builder) units
+    Ok (JsonText.object [
+      ("version", "1"),
+      ("entry", string entry),
+      ("builder", string builder),
+      ("concurrent", JsonText.boolean concurrent),
+      ("arguments", array (List.map string arguments)),
+      ("units", array (Dict.values batches))
+    ])

@@ -67,6 +67,7 @@ let uses op =
   match op with
   | Machine.Bin _ a b -> [a, b]
   | Machine.Load _ base _ -> [base]
+  | Machine.AtomicLoad base -> [base]
   | Machine.Store value base _ -> [value, base]
   | Machine.Call _ args -> args
   | Machine.Indirect ptr _ _ args -> ptr :: args
@@ -108,6 +109,7 @@ let translate numbering op =
   match op with
   | Machine.Bin kind a b -> Machine.Bin kind (slot a) (slot b)
   | Machine.Load ty base offset -> Machine.Load ty (slot base) offset
+  | Machine.AtomicLoad base -> Machine.AtomicLoad (slot base)
   | Machine.Store value base offset -> Machine.Store (slot value) (slot base) offset
   | Machine.Call sig args -> Machine.Call sig (List.map slot args)
   | Machine.Indirect ptr params returns args ->

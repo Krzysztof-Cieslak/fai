@@ -1,4 +1,4 @@
-//! Construct Cranelift functions from validated block-local SSA and emit one ELF object.
+//! Construct Cranelift functions from validated block-local SSA for object and JIT modules.
 
 use std::collections::BTreeMap;
 
@@ -31,7 +31,7 @@ fn machine(ty: Ty) -> Type {
     }
 }
 
-fn signature(module: &ObjectModule, params: &[Ty], returns: &[Ty]) -> Signature {
+fn signature(module: &impl Module, params: &[Ty], returns: &[Ty]) -> Signature {
     let mut sig = module.make_signature();
     let param = |&ty| AbiParam::new(machine(ty));
     sig.params.extend(params.iter().map(param));
@@ -39,7 +39,7 @@ fn signature(module: &ObjectModule, params: &[Ty], returns: &[Ty]) -> Signature 
     sig
 }
 
-fn direct_signature(module: &ObjectModule, spec: &crate::ir::Signature) -> Signature {
+fn direct_signature(module: &impl Module, spec: &crate::ir::Signature) -> Signature {
     let mut sig = signature(module, &spec.params, &spec.returns);
     if spec.tail {
         sig.call_conv = isa::CallConv::Tail;
@@ -80,7 +80,7 @@ fn arguments(indices: &[usize], values: &[Value]) -> Vec<Value> {
 }
 
 fn operation(
-    module: &mut ObjectModule,
+    module: &mut impl Module,
     symbols: &Symbols<'_>,
     builder: &mut FunctionBuilder<'_>,
     slots: &[StackSlot],
@@ -97,6 +97,9 @@ fn operation(
         Op::ExtendByte(id) => builder.ins().uextend(types::I64, values[*id]),
         Op::Load(ty, pointer, offset) => {
             builder.ins().load(machine(*ty), MemFlags::new(), values[*pointer], *offset)
+        }
+        Op::AtomicLoad(address) => {
+            builder.ins().atomic_load(types::I64, MemFlags::new(), values[*address])
         }
         Op::Store(source, address, offset) => {
             builder.ins().store(MemFlags::new(), values[*source], values[*address], *offset);
@@ -131,7 +134,7 @@ fn operation(
     values.push(word);
 }
 
-fn function(module: &mut ObjectModule, symbols: &Symbols<'_>, f: &Function) -> Result<()> {
+fn function(module: &mut impl Module, symbols: &Symbols<'_>, f: &Function) -> Result<()> {
     let mut ctx = module.make_context();
     ctx.func.signature = direct_signature(module, &f.signature);
     let mut context = FunctionBuilderContext::new();
@@ -190,25 +193,32 @@ fn linkage(export: bool) -> Linkage {
     if export { Linkage::Export } else { Linkage::Local }
 }
 
-pub(crate) fn object(batch: &Batch) -> Result<Vec<u8>> {
+pub(crate) fn isa(pic: bool, opt_level: &str) -> Result<isa::OwnedTargetIsa> {
     let mut flags = settings::builder();
-    flags.set("is_pic", "true").map_err(Fault::new)?;
+    flags.set("is_pic", if pic { "true" } else { "false" }).map_err(Fault::new)?;
     flags.set("use_colocated_libcalls", "false").map_err(Fault::new)?;
-    flags.set("opt_level", &batch.settings.opt_level).map_err(Fault::new)?;
+    flags.set("opt_level", opt_level).map_err(Fault::new)?;
     flags.set("log2_min_function_alignment", "6").map_err(Fault::new)?;
-    let isa = isa::lookup(target_lexicon::HOST)
+    isa::lookup(target_lexicon::HOST)
         .map_err(Fault::new)?
         .finish(settings::Flags::new(flags))
-        .map_err(Fault::new)?;
-    let mut module = ObjectModule::new(
-        ObjectBuilder::new(isa, "fai", default_libcall_names()).map_err(Fault::new)?,
-    );
+        .map_err(Fault::new)
+}
+
+/// Private symbols are unit-local in ELF. Give them independent identities
+/// when multiple units share one in-memory module.
+pub(crate) fn define(module: &mut impl Module, batch: &Batch, anonymous: bool) -> Result<()> {
     let mut symbols = Symbols::default();
     let externs = batch.imports.iter().map(|s| (s, Linkage::Import));
     let definitions = batch.functions.iter().map(|f| (&f.signature, linkage(f.export)));
     for (sig, visibility) in externs.chain(definitions) {
-        let signature = direct_signature(&module, sig);
-        let id = module.declare_function(&sig.name, visibility, &signature).map_err(Fault::new)?;
+        let signature = direct_signature(module, sig);
+        let id = if anonymous && visibility == Linkage::Local {
+            module.declare_anonymous_function(&signature)
+        } else {
+            module.declare_function(&sig.name, visibility, &signature)
+        }
+        .map_err(Fault::new)?;
         symbols.functions.insert(&sig.name, id);
     }
     for name in &batch.data_imports {
@@ -216,9 +226,12 @@ pub(crate) fn object(batch: &Batch) -> Result<Vec<u8>> {
         symbols.data.insert(name, id);
     }
     for data in &batch.data {
-        let id = module
-            .declare_data(&data.name, linkage(data.export), data.writable, false)
-            .map_err(Fault::new)?;
+        let id = if anonymous && !data.export {
+            module.declare_anonymous_data(data.writable, false)
+        } else {
+            module.declare_data(&data.name, linkage(data.export), data.writable, false)
+        }
+        .map_err(Fault::new)?;
         symbols.data.insert(&data.name, id);
     }
     for data in &batch.data {
@@ -237,7 +250,16 @@ pub(crate) fn object(batch: &Batch) -> Result<Vec<u8>> {
         module.define_data(symbols.data[data.name.as_str()], &desc).map_err(Fault::new)?;
     }
     for f in &batch.functions {
-        function(&mut module, &symbols, f).map_err(|e| e.at(&f.signature.name))?;
+        function(module, &symbols, f).map_err(|e| e.at(&f.signature.name))?;
     }
+    Ok(())
+}
+
+pub(crate) fn object(batch: &Batch) -> Result<Vec<u8>> {
+    let isa = isa(true, &batch.settings.opt_level)?;
+    let mut module = ObjectModule::new(
+        ObjectBuilder::new(isa, "fai", default_libcall_names()).map_err(Fault::new)?,
+    );
+    define(&mut module, batch, false)?;
     module.finish().emit().map_err(Fault::new)
 }

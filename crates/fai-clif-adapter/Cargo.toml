@@ -10,8 +10,11 @@ license.workspace = true
 [dependencies]
 cranelift-codegen.workspace = true
 cranelift-frontend.workspace = true
+cranelift-jit.workspace = true
 cranelift-module.workspace = true
 cranelift-object.workspace = true
+fai-runtime.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 target-lexicon.workspace = true

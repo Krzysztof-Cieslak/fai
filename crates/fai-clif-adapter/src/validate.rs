@@ -109,6 +109,10 @@ fn operation(op: &Op, values: &mut Vec<Ty>, symbols: &Symbols<'_>, slots: &[u32]
             expect(values, *address, Ty::I64)?;
             values.push(*ty);
         }
+        Op::AtomicLoad(address) => {
+            expect(values, *address, Ty::I64)?;
+            values.push(Ty::I64);
+        }
         Op::Store(source, address, _) => {
             value(values, *source)?;
             expect(values, *address, Ty::I64)?;
@@ -213,13 +217,17 @@ fn function(f: &Function, symbols: &Symbols<'_>) -> Result<()> {
 }
 
 pub(crate) fn check(batch: &Batch) -> Result<Vec<&str>> {
+    check_mode(batch, true)
+}
+
+pub(crate) fn check_mode(batch: &Batch, pic: bool) -> Result<Vec<&str>> {
     if batch.version != VERSION
         || batch.target != TARGET
         || target_lexicon::HOST.to_string() != TARGET
     {
         return Err(Fault::new("unsupported adapter version or target"));
     }
-    if !batch.settings.pic || !matches!(batch.settings.opt_level.as_str(), "speed" | "none") {
+    if batch.settings.pic != pic || !matches!(batch.settings.opt_level.as_str(), "speed" | "none") {
         return Err(Fault::new("unsupported code generation settings"));
     }
     if batch.functions.is_empty() && batch.data.is_empty() {

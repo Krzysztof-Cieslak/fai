@@ -1,7 +1,9 @@
-//! Private AOT adapter. Only trusted compiler processes may supply instructions.
+//! Private native adapter. Only trusted compiler processes may supply instructions.
 
 mod emit;
 mod ir;
+mod jit;
+mod runtime;
 mod validate;
 
 use std::ffi::OsString;
@@ -12,13 +14,13 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use ir::{Batch, Fault, Result, VERSION};
+use rayon::prelude::*;
 use serde_json::{Value, json};
 
 const MAX_BYTES: u64 = 64 << 20;
 const MAX_BATCHES: usize = 32;
 
-fn run(input: &Path, output: &Path) -> Result<Value> {
-    let start = Instant::now();
+fn read(input: &Path) -> Result<Vec<u8>> {
     let mut source = Vec::new();
     fs::File::open(input)
         .map_err(Fault::new)?
@@ -28,6 +30,12 @@ fn run(input: &Path, output: &Path) -> Result<Value> {
     if source.len() as u64 > MAX_BYTES {
         return Err(Fault::new("batch exceeds 64 MiB"));
     }
+    Ok(source)
+}
+
+fn run(input: &Path, output: &Path) -> Result<Value> {
+    let start = Instant::now();
+    let source = read(input)?;
     let read = start.elapsed();
     let batch: Batch = serde_json::from_slice(&source).map_err(Fault::new)?;
     let symbols = validate::check(&batch)?;
@@ -60,8 +68,16 @@ fn requests(args: &[OsString]) -> Result<Vec<Value>> {
             if pairs.is_empty() || !pairs.len().is_multiple_of(2) || pairs.len() > MAX_BATCHES * 2 {
                 return Err(Fault::new("expected 1 to 32 input/output pairs after --many"));
             }
-            pairs
-                .chunks_exact(2)
+            let mut outputs = std::collections::BTreeSet::new();
+            if !pairs.chunks_exact(2).all(|pair| outputs.insert(&pair[1]))
+                || pairs.chunks_exact(2).any(|pair| outputs.contains(&pair[0]))
+            {
+                return Err(Fault::new("conflicting batch paths"));
+            }
+            // Complete the indexed jobs before selecting the first error.
+            // The reply order and reported batch are independent of scheduling.
+            let results: Vec<Result<Value>> = pairs
+                .par_chunks_exact(2)
                 .enumerate()
                 .map(|(i, paths)| {
                     run(Path::new(&paths[0]), Path::new(&paths[1])).map_err(|mut error| {
@@ -69,7 +85,8 @@ fn requests(args: &[OsString]) -> Result<Vec<Value>> {
                         error
                     })
                 })
-                .collect()
+                .collect();
+            results.into_iter().collect()
         }
         [input, output] => run(Path::new(input), Path::new(output)).map(|value| vec![value]),
         _ => Err(Fault::new("expected BATCH.json OUTPUT.o")),
@@ -78,6 +95,17 @@ fn requests(args: &[OsString]) -> Result<Vec<Value>> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [flag, request] = args.as_slice()
+        && flag == "--jit"
+    {
+        return match read(Path::new(request)).and_then(|bytes| jit::run(&bytes)) {
+            Ok(status) => ExitCode::from(u8::try_from(status).unwrap_or(1)),
+            Err(error) => {
+                eprintln!("{}", json!({"version": VERSION, "ok": false, "error": error}));
+                ExitCode::FAILURE
+            }
+        };
+    }
     match requests(&args) {
         Ok(responses) => {
             for response in responses {

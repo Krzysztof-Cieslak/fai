@@ -14,6 +14,10 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Let the private Fai compiler check and emit its own source modules, resolve
+  capability instances, and use the native runtime. The standalone adapter
+  compiles independent object requests in parallel and runs verified
+  instruction batches in an isolated JIT worker.
 - Compile tuples, structural records, Floats, arrays and text and byte
   operations in the private Fai compiler. Load verified standard-library
   sources from the runtime SDK and track borrowing per native argument.

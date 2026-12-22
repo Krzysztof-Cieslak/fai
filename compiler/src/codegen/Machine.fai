@@ -40,6 +40,7 @@ internal type Op =
   | Bin Binary Int Int
   | UnaryOp Unary Int
   | Load Ty Int Int
+  | AtomicLoad Int
   | Store Int Int Int
   | Stack Int
   | Address String

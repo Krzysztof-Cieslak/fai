@@ -41,8 +41,8 @@ let drain host session total out errors =
     else
       drain host session size (chunk.bytes :: out) errors
 
-internal run : ProcessHost.Process -> String -> List String -> Result String String / { ProcessHost.Process }
-let run host exe arguments =
+internal capture : ProcessHost.Process -> String -> List String -> Result (String * String) String / { ProcessHost.Process }
+let capture host exe arguments =
   match host.start [command exe arguments] options with
   | Err failure -> Err failure.message
   | Ok session ->
@@ -52,5 +52,11 @@ let run host exe arguments =
     | (Err message, _, _, _) -> Err message
     | (_, Some failure, _, _) -> Err failure.message
     | (_, _, failure :: _, _) -> Err failure.message
-    | (Ok (stdout, _), None, [], [Some (ProcessHost.Exited 0)]) -> Ok stdout
+    | (Ok streams, None, [], [Some (ProcessHost.Exited 0)]) -> Ok streams
     | (Ok (stdout, stderr), _, _, _) -> Err (exe ++ " failed: " ++ stderr ++ stdout)
+
+internal run : ProcessHost.Process -> String -> List String -> Result String String / { ProcessHost.Process }
+let run host exe arguments =
+  match capture host exe arguments with
+  | Ok (out, _) -> Ok out
+  | Err problem -> Err problem

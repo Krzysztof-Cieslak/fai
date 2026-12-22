@@ -82,7 +82,7 @@ let fallback append elem array index value builder =
     NativeOps.call "fai_array_set" [array, tagged, item] b
 
 let permitted append array index builder =
-  let (count, a) = load array 0 builder
+  let (count, a) = Flow.emit Machine.I64 (Machine.AtomicLoad array) builder
   let (one, b) = NativeOps.constant 1 a
   let (unique, c) = test Machine.Equal count one b
   if not append then
@@ -148,7 +148,7 @@ let storeProduct width proof array index fields builder =
   let (join, c) = Flow.reserve [Machine.I64] b
   let (base, d) = address array index c
   let (owner, e) = load base 32 d
-  let (header, f) = load owner 0 e
+  let (header, f) = Flow.emit Machine.I64 (Machine.AtomicLoad owner) e
   let (unique, g) = permitted false array index f
   let mask = Int.shiftLeft (NativeLayout.fullMask width) 51
   let shape = Int.or 0x8000000000000001 (Int.or mask (Int.shiftLeft width 59))

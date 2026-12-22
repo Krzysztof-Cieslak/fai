@@ -15,7 +15,7 @@ pub(crate) enum Ty {
     F64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Signature {
     pub name: String,
@@ -106,6 +106,7 @@ pub(crate) enum Op {
     SquareRoot(usize),
     ExtendByte(usize),
     Load(Ty, usize, i32),
+    AtomicLoad(usize),
     Store(usize, usize, i32),
     Stack(usize),
     Address(String),
