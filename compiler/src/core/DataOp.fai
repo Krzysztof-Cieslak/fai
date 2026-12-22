@@ -19,6 +19,8 @@ internal type Code =
   | TextLength
   | TagInteger Bounds
   | ImmediateCompare String
+  | Structural String ValueShape.Comparison
+  | RawOrder
   | UnsignedPower Bool Int Bounds
   | ByteAt Bounds
   | Get Element Bounds
@@ -38,6 +40,7 @@ internal type Code =
   | FromBits
   | ToBits
   | ShowInt
+  | AppendInt
   | Substring
   | Take
   | Drop
@@ -56,9 +59,9 @@ let borrowed op =
   match op with
   | Length | ByteLength | TextLength -> [true]
   | StoreProduct width _ -> List.map (fun _ -> false) (List.range 0 (width + 2))
-  | ByteAt _ | Get _ _ | ImmediateCompare _ -> [true, true]
+  | ByteAt _ | Get _ _ | ImmediateCompare _ | Structural _ _ | RawOrder -> [true, true]
   | Slice -> [false, false, true]
-  | SetAt _ _ | Substring -> [false, false, false]
+  | SetAt _ _ | Substring | AppendInt -> [false, false, false]
   | Take | Drop | Push _ | PushImmediate _ | PushReserved _ _ | Repeat -> [false, false]
   | Bits "complement" -> [false]
   | Bits _ -> [false, false]

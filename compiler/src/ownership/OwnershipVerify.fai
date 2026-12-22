@@ -107,8 +107,13 @@ let validCall ctx binding =
   let special id = Anf.special (Dict.getOr Anf.Word id table)
   let word id = Dict.get id table = Some Anf.Word
   let result = Dict.get binding.id table
+  let optional = result = Some Anf.Niche || result = Some Anf.PointerOption
   match binding.op with
-  | Anf.EmptyOption -> result = Some Anf.Niche
+  | Anf.EmptyOption -> optional
+  | Anf.OptionCast id ->
+    match (Dict.get id table, result) with
+    | (Some Anf.Niche, Some Anf.PointerOption) | (Some Anf.PointerOption, Some Anf.Niche) -> true
+    | _ -> false
   | Anf.Pair cursor owner ->
     result = Some Anf.IntState && Dict.get cursor table = Some Anf.Raw && word owner
   | Anf.First id -> Dict.get id table = Some Anf.IntState && result = Some Anf.Raw
@@ -127,18 +132,19 @@ let validCall ctx binding =
     match result with
     | Some (Anf.Split ok error) ->
       (tag = 0 || tag = 1) && Dict.get id table = Some (Anf.payload ok error tag)
-    | _ ->
-      word id && ((result = Some Anf.Niche && tag = 1) || (result = Some Anf.Outcome && (tag = 0 || tag = 1)))
+    | _ -> word id && ((optional && tag = 1) || (result = Some Anf.Outcome && (tag = 0 || tag = 1)))
   | Anf.Payload id ->
     match Dict.get id table with
-    | Some Anf.Niche | Some Anf.Outcome | Some Anf.IntState -> word binding.id
+    | Some Anf.Niche | Some Anf.PointerOption | Some Anf.Outcome | Some Anf.IntState ->
+      word binding.id
     | _ -> false
   | Anf.Encode id -> special id && word binding.id
   | Anf.Decode id -> word id && special binding.id
-  | Anf.Tag id ->
+  | Anf.Tag id layout ->
     match Dict.get id table with
-    | Some Anf.Word | Some Anf.Niche | Some Anf.Outcome | Some (Anf.Split _ _) ->
-      result = Some Anf.Raw
+    | Some Anf.Word -> result = Some Anf.Raw
+    | Some Anf.Niche | Some Anf.PointerOption | Some Anf.Outcome | Some (Anf.Split _ _) ->
+      result = Some Anf.Raw && layout = TagLayout.General
     | _ -> false
   | Anf.FieldAt base index ->
     reps table [base, index, binding.id] = [Some Anf.Word, Some Anf.Raw, Some Anf.Word]
@@ -350,6 +356,16 @@ let block ctx previous source =
         Some "invalid return representation"
     | Anf.Trap -> finish ctx next Set.empty None
 
+let validCounts fn =
+  let verify id kind valid =
+    let slot = Dict.get id fn.original.repr = Some Anf.Word && List.member id fn.original.arguments
+    let shape =
+      match kind with
+      | ValueShape.Fixed fields -> not (List.isEmpty fields)
+      | _ -> true
+    valid && slot && shape
+  Dict.foldl verify true fn.original.counts
+
 let validLoans fn =
   let add known entry =
     match entry with
@@ -391,6 +407,8 @@ let function calls fn =
       Err "duplicate control-flow label"
     else if List.length fn.signature.borrowed <> List.length fn.original.arguments then
       Err "invalid borrow signature"
+    else if not (validCounts fn) then
+      Err "invalid parameter ownership class"
     else if not (validLoans fn) then
       Err "invalid cursor or parameter loans"
     else

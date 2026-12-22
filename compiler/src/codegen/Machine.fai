@@ -4,6 +4,7 @@ module Machine
 // are the concatenation of instruction results in source order.
 internal type Ty =
   | I8
+  | I16
   | I32
   | I64
   | F64
@@ -37,17 +38,20 @@ internal type Unary =
 internal type Signature = { name : String, params : List Ty, returns : List Ty }
 
 internal type Op =
+  | Cold
   | Const Ty Int
   | Bin Binary Int Int
   | Imm Binary Int Int
   | Select Int Int Int
   | AddOverflow Int Int
+  | SubOverflow Int Int
   | UnaryOp Unary Int
   | Load Ty Int Int
   | Readonly Int Int
   | LoadByte Int Int
   | AtomicLoad Int
   | Store Int Int Int
+  | StoreInBounds Int Int Int
   | StackStore Int Int Int
   | Stack Int
   | Address String
@@ -96,8 +100,8 @@ let begin params = { next = List.length params, params = params, reversed = [] }
 internal width : Op -> Int
 let width op =
   match op with
-  | Store _ _ _ | StackStore _ _ _ -> 0
-  | AddOverflow _ _ -> 2
+  | Cold | Store _ _ _ | StoreInBounds _ _ _ | StackStore _ _ _ -> 0
+  | AddOverflow _ _ | SubOverflow _ _ -> 2
   | Call sig _ -> List.length sig.returns
   | Indirect _ _ returns _ -> List.length returns
   | _ -> 1

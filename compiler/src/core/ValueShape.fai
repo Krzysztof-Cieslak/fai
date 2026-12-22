@@ -1,0 +1,112 @@
+module ValueShape
+
+// These facts describe a uniform slot, after expanding physical aliases.
+// An unknown field can contain raw Float bits. A nested product, even
+// one containing Floats, occupies one ordinary owned slot in its parent.
+internal type Field =
+  | Immediate
+  | Integer
+  | Uniform
+  | Dynamic
+
+internal type Count =
+  | Skip
+  | CheckTag
+  | CheckHeader
+  | CheckBoth
+  | Boxed
+  | LeafArray
+  | Fixed (List Field)
+
+internal type Comparison =
+  | Words
+  | Guard
+  | Structural
+  | Fields (List Field)
+
+let immediate name = name = "Bool" || name = "Char" || name = "Unit"
+
+internal field : Poly.Ty -> Field
+let field ty =
+  match ty with
+  | Poly.Apply "Int" [] -> Integer
+  | Poly.Apply "Float" [] -> Dynamic
+  | Poly.Apply name _ ->
+    if immediate name then
+      Immediate
+    else if FieldRow.record name || List.member name [
+      "*",
+      "->",
+      "String",
+      "Bytes",
+      "List",
+      "Array",
+      "Prelude.Option",
+      "Prelude.Result"
+    ] then
+      Uniform
+    else
+      Dynamic
+  | _ -> Dynamic
+
+let fields ty =
+  match ty with
+  | Poly.Apply "*" args -> args
+  | Poly.Apply name args -> if FieldRow.record name && not (FieldRow.openRow name) then args else []
+  | _ -> []
+
+// A release costs work only for possible child owners. A comparison
+// examines every slot and therefore bounds its total width separately.
+internal release : Int -> Poly.Ty -> Option (List Field)
+let release budget ty =
+  let slots = List.map field (fields ty)
+  let owners = List.length (List.filter (fun slot -> slot <> Immediate) slots)
+  if List.isEmpty slots || owners > budget then None else Some slots
+
+internal comparable : Int -> Poly.Ty -> Option (List Field)
+let comparable budget ty =
+  let items = fields ty
+  if List.isEmpty items || List.length items > budget then
+    None
+  else
+    let slots = List.map field items
+    if List.member Dynamic slots then None else Some slots
+
+internal count : Set String -> Poly.Ty -> Count
+let count boxed ty =
+  match ty with
+  | Poly.Apply "Array" [Poly.Apply name []] ->
+    if immediate name || name = "Float" then LeafArray else Boxed
+  | Poly.Apply name _ ->
+    if immediate name then
+      Skip
+    else if name = "String" || name = "Bytes" || name = "->" then
+      CheckHeader
+    else if name = "Array" || name = "Float" || name = "Prelude.Result" || Set.member name boxed then
+      Boxed
+    else if name = "*" || FieldRow.record name then
+      match release 8 ty with
+      | Some slots -> Fixed slots
+      | None -> if name = "*" || not (List.isEmpty (FieldRow.labels name)) then Boxed else CheckTag
+    else
+      CheckTag
+  | _ -> CheckBoth
+
+internal comparison : Set String -> Poly.Ty -> Comparison
+let comparison boxed ty =
+  match comparable 8 ty with
+  | Some slots -> Fields slots
+  | None ->
+    match count boxed ty with
+    | Skip -> Words
+    | CheckTag | CheckBoth -> Guard
+    | _ -> Structural
+
+// Only a complete compact product may transfer all of its slots at once.
+// A scalar-only product is cheaper to inspect through its original owner.
+internal transferable : Count -> Bool
+let transferable kind =
+  match kind with
+  | Fixed fields ->
+    List.length fields <= 8 && not (List.member Dynamic fields) && List.member Uniform fields
+  | _ -> false

@@ -1,0 +1,31 @@
+module MutualState
+
+let choose n k = if n <= 0 then k 40 else apply (n - 1) "payload" k
+
+let apply n s k = if s = "" then 0 else choose n k
+
+let flags n flag =
+  if n <= 0 then 42 else if flag then pair (n - 1) ("x", "y") else pair n ("x", "z")
+
+let pair n state = if n <= 0 then 42 else flags (n - 1) (state = ("x", "y"))
+
+let start n = if n <= 0 then 42 else middle n 9223372036854775807
+
+let middle n x = finish n (x, "s") 3.5
+
+let finish n state y = if state = (0, "") || y < 0.0 then 0 else start (n - 1)
+
+let endValue = String.length "done"
+
+let left n = if n <= 0 then endValue else right (n - 1)
+
+let right n = if n <= 0 then 0 else left (n - 1)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let show n = rt.console.writeLine (Int.toString n)
+  let _ = show (choose 100000 (fun n -> n + 2))
+  let _ = show (flags 100000 false)
+  let _ = show (start 100000)
+  let _ = show (left 100000)
+  show (right 100000)

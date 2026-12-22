@@ -28,6 +28,7 @@ let rep value =
   | Anf.Real -> text "float"
   | Anf.Spread width -> tag "spread" [number width]
   | Anf.Niche -> text "option"
+  | Anf.PointerOption -> text "pointerOption"
   | Anf.Outcome -> text "result"
   | Anf.IntState -> text "intState"
   | Anf.Fields n -> tag "fields" [number n]
@@ -54,6 +55,13 @@ let bounds value =
   | DataOp.Proven -> text "proven"
   | DataOp.Shadow -> text "shadow"
 
+let comparison how =
+  match how with
+  | ValueShape.Words -> text "words"
+  | ValueShape.Guard -> text "guard"
+  | ValueShape.Structural -> text "structural"
+  | ValueShape.Fields slots -> tag "fields" (List.map field slots)
+
 let native value =
   match value with
   | DataOp.Length -> tag "length" []
@@ -61,6 +69,8 @@ let native value =
   | DataOp.TextLength -> tag "textLength" []
   | DataOp.TagInteger policy -> tag "tagInteger" [bounds policy]
   | DataOp.ImmediateCompare op -> tag "immediateCompare" [text op]
+  | DataOp.Structural op how -> tag "structural" [text op, comparison how]
+  | DataOp.RawOrder -> tag "rawOrder" []
   | DataOp.UnsignedPower divide shift policy -> tag "unsignedPower" [
     bool divide,
     number shift,
@@ -84,10 +94,37 @@ let native value =
   | DataOp.FromBits -> tag "fromBits" []
   | DataOp.ToBits -> tag "toBits" []
   | DataOp.ShowInt -> tag "showInt" []
+  | DataOp.AppendInt -> tag "appendInt" []
   | DataOp.Substring -> tag "substring" []
   | DataOp.Take -> tag "take" []
   | DataOp.Drop -> tag "drop" []
   | DataOp.Slice -> tag "slice" []
+
+let discriminator layout =
+  match layout with
+  | TagLayout.General -> tag "general" []
+  | TagLayout.Constant ordinal -> tag "constant" [number ordinal]
+  | TagLayout.Bit ordinal -> tag "bit" [number ordinal]
+  | TagLayout.Immediate -> tag "immediate" []
+  | TagLayout.Compact -> tag "compact" []
+  | TagLayout.Mixed -> tag "mixed" []
+
+let field kind =
+  match kind with
+  | ValueShape.Immediate -> text "immediate"
+  | ValueShape.Integer -> text "int"
+  | ValueShape.Uniform -> text "uniform"
+  | ValueShape.Dynamic -> text "dynamic"
+
+let count kind =
+  match kind with
+  | ValueShape.Skip -> text "skip"
+  | ValueShape.CheckTag -> text "tag"
+  | ValueShape.CheckHeader -> text "header"
+  | ValueShape.CheckBoth -> text "both"
+  | ValueShape.Boxed -> text "boxed"
+  | ValueShape.LeafArray -> text "arrayLeaf"
+  | ValueShape.Fixed slots -> tag "fixed" (List.map field slots)
 
 let opcode op =
   match op with
@@ -97,6 +134,7 @@ let opcode op =
   | Anf.Box _ -> tag "box" []
   | Anf.Unbox _ -> tag "unbox" []
   | Anf.EmptyOption -> tag "empty" []
+  | Anf.OptionCast _ -> tag "optionCast" []
   | Anf.Tagged kind _ -> tag "tagged" [number kind]
   | Anf.Pair _ _ -> tag "pair" []
   | Anf.Pack _ -> tag "pack" []
@@ -111,7 +149,7 @@ let opcode op =
   | Anf.Negate _ -> tag "negate" []
   | Anf.Bundle _ -> tag "bundle" []
   | Anf.Component _ index -> tag "component" [number index]
-  | Anf.Tag _ -> tag "tag" []
+  | Anf.Tag _ layout -> tag "tag" [discriminator layout]
   | Anf.Field _ index width -> tag "field" [number index, number width]
   | Anf.Update _ index _ -> tag "update" [number index]
   | Anf.FieldAt _ _ -> tag "fieldAt" []
@@ -189,6 +227,7 @@ let function fn = object [
   ("registers", table number rep fn.original.repr),
   ("parameters", ids fn.original.arguments),
   ("captures", ids fn.original.captures),
+  ("counts", table number count fn.original.counts),
   ("loans", ids (Set.toList fn.loans)),
   ("cursors", ids (Set.toList fn.cursors)),
   ("closures", table number placement fn.closures),

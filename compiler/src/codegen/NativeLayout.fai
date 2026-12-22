@@ -2,11 +2,13 @@ module NativeLayout
 
 // These offsets come from runtime-abi.json. The driver verifies the
 // corresponding SDK on each supported little-endian 64-bit host.
+internal immortal : Int
 let immortal = 0x4000000000
 
 let word value =
   List.map (fun i -> Int.and 255 (Int.shiftRightLogical value (8 * i))) (List.range 0 8)
 
+internal bytes : List Int -> Bytes
 let bytes words = Bytes.fromList (List.concatMap word words)
 
 let digest name = SourceDriver.digest (Bytes.fromString name)
@@ -102,6 +104,7 @@ let slot ty =
   | Anf.Real -> "f"
   | Anf.Spread n -> "s" ++ Int.toString n
   | Anf.Niche -> "n"
+  | Anf.PointerOption -> "q"
   | Anf.Outcome -> "z"
   | Anf.IntState -> "p"
   | Anf.Fields n -> "w" ++ Int.toString n

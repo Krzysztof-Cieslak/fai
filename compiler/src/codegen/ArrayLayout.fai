@@ -1,0 +1,89 @@
+module ArrayLayout
+
+// SSA names keep unrelated branches disjoint. Updates and private copies
+// preserve a buffer's element representation; growth can set the Float
+// descriptor for the first time, so it never inherits an earlier fact.
+type Scan = {
+  accessed : Set Int,
+  invariant : Set Int,
+  origins : Dict Int Int,
+  seen : Bool,
+  valid : Bool
+}
+
+internal type Analysis = { accessed : Set Int, invariant : Set Int }
+
+let empty = { accessed = Set.empty, invariant = Set.empty }
+
+let source origins id = Dict.getOr (-1) id origins
+
+let preserve scan base id =
+  let original = source scan.origins base
+  if original < 0 then scan else { scan with origins = Dict.insert id original scan.origins }
+
+let accessed scan array =
+  let root = source scan.origins array
+  if root < 0 then scan else { scan with accessed = Set.insert root scan.accessed }
+
+visit : Scan -> Anf.Binding -> Scan
+let visit state instruction =
+  match instruction.op with
+  | Anf.Native (DataOp.Get DataOp.Dynamic _) [array, _] -> accessed state array
+  | Anf.Native (DataOp.SetAt elem _) [array, _, _] ->
+    let next = if elem = DataOp.Dynamic then accessed state array else state
+    preserve next array instruction.id
+  | Anf.Native DataOp.Unique [array] -> preserve state array instruction.id
+  | _ -> state
+
+let keep origins invariant edge =
+  let (before, arg) = edge
+  if source origins arg = before then invariant else Set.remove before invariant
+
+block : List Int -> Scan -> Anf.Block -> Scan
+let block params scan body =
+  let next = List.foldl visit scan body.bindings
+  match body.exit with
+  | Anf.Recur args ->
+    let valid = next.valid && List.length params = List.length args
+    let kept = List.foldl (keep next.origins) next.invariant (List.zip params args)
+    { next with invariant = kept, seen = true, valid = valid }
+  | Anf.Link _ _ -> { next with valid = false }
+  | _ -> next
+
+internal analyze : Anf.Function -> Analysis
+let analyze fn =
+  let cost n b = n + 1 + List.length b.bindings
+  if List.foldl cost 0 fn.blocks > 1024 then
+    empty
+  else
+    let start = {
+      accessed = Set.empty,
+      invariant = Set.fromList fn.arguments,
+      origins = Dict.fromList (List.map (fun id -> (id, id)) fn.arguments),
+      seen = false,
+      valid = true
+    }
+    let result = List.foldl (block fn.arguments) start fn.blocks
+    if result.seen && result.valid then
+      { accessed = result.accessed, invariant = result.invariant }
+    else
+      empty
+
+// Hoisting is limited to copy and merge loops. A single array keeps a
+// short-lived predicate near its first use. No implicit captures of the
+// loop header or ownership information are needed.
+internal carried : Anf.Function -> List Int
+let carried fn =
+  let dynamic instruction =
+    match instruction.op with
+    | Anf.Native (DataOp.Get DataOp.Dynamic _) _ | Anf.Native (DataOp.SetAt DataOp.Dynamic _) _ ->
+      true
+    | _ -> false
+  if fn.id >= 0 || not (List.any (fun b -> List.any dynamic b.bindings) fn.blocks) then
+    []
+  else
+    let facts = analyze fn
+    let stable id =
+      Set.member id facts.accessed && Set.member id facts.invariant && Dict.get id fn.repr = Some Anf.Word
+    let inputs = List.filter stable fn.arguments
+    if List.length inputs >= 2 && List.length inputs <= 8 then inputs else []

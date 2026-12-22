@@ -20,6 +20,7 @@ internal type Options = {
   shadow : Bool,
   spread : Bool,
   stack : Bool,
+  staticData : Bool,
   tokens : Bool
 }
 
@@ -44,6 +45,7 @@ let enabled = {
   shadow = false,
   spread = true,
   stack = true,
+  staticData = true,
   tokens = true
 }
 

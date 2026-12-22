@@ -17,6 +17,9 @@ let shape op =
   | DataOp.Length | DataOp.ByteLength | DataOp.TextLength -> sig [v] i
   | DataOp.TagInteger _ -> sig [i] v
   | DataOp.ImmediateCompare _ -> sig [v, v] v
+  | DataOp.Structural "compare" _ -> sig [v, v] i
+  | DataOp.Structural _ _ -> sig [v, v] v
+  | DataOp.RawOrder -> sig [i, i] i
   | DataOp.UnsignedPower _ _ _ -> sig [i] i
   | DataOp.ByteAt _ -> sig [v, i] i
   | DataOp.Get elem _ -> sig [v, i] (rep elem)
@@ -34,6 +37,7 @@ let shape op =
   | DataOp.ToInt | DataOp.ToBits -> sig [f] i
   | DataOp.SquareRoot -> sig [f] f
   | DataOp.ShowInt -> sig [i] v
+  | DataOp.AppendInt -> sig [v, i, v] v
   | DataOp.Substring | DataOp.Slice -> sig [i, i, v] v
   | DataOp.Take | DataOp.Drop -> sig [i, v] v
 

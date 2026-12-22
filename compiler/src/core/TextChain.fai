@@ -1,0 +1,49 @@
+module TextChain
+
+// The operands of a concatenation chain are evaluated once, from left to
+// right. Only literal suffixes are absorbed into a decimal append. A local
+// naming the result of an earlier conversion keeps its separate String.
+internal type Part =
+  | Value Int
+  | Decimal Int Int String
+
+let flatten body pending reversed =
+  match pending with
+  | [] -> List.reverse reversed
+  | id :: rest ->
+    match Dict.get (FunctionalOptimize.bare body id) body.nodes with
+    | Some (Functional.Binary "++" left right) -> flatten body (left :: right :: rest) reversed
+    | _ -> flatten body rest (id :: reversed)
+
+let suffix body ids =
+  match ids with
+  | [] -> ("", [])
+  | id :: rest ->
+    match Dict.get (FunctionalOptimize.bare body id) body.nodes with
+    | Some (Functional.Constant (Functional.Text literal)) -> (literal, rest)
+    | _ -> ("", ids)
+
+let decimal body site =
+  match Dict.get (FunctionalOptimize.bare body site) body.nodes with
+  | Some (Functional.Application callee [number]) ->
+    if FunctionalOptimize.direct body callee = Some (Global.name "Int" "toString") then
+      Some number
+    else
+      None
+  | _ -> None
+
+let collect body ids reversed =
+  match ids with
+  | [] -> List.reverse reversed
+  | id :: rest ->
+    match decimal body id with
+    | Some number ->
+      let (literal, after) = suffix body rest
+      collect body after (Decimal id number literal :: reversed)
+    | None -> collect body rest (Value id :: reversed)
+
+internal parts : Functional.Body -> Int -> Int -> Int * List Part
+let parts body left right =
+  match flatten body [left, right] [] with
+  | first :: rest -> (first, collect body rest [])
+  | [] -> (left, [Value right])

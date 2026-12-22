@@ -38,6 +38,26 @@ def scalar_answers():
 
 
 CASES = {
+    "ArrayLayouts": ("1\n1\n1\n1\n1\n-9223372036854775808\n1\n-9223372036854775808\n1\n"
+                     "9223372036854775807\n42\n0\n1\n20000\n", "no-native"),
+    "CallbackEntries": ("200001\n13\n2\n0\n1\n2\n3\n42\n4\n6\n10\n1.25\n-4611686018427387905\n"
+                        "4611686018427387904\n-9223372036854775808\n9223372036854775807\n42\n52\n",
+                        "no-callbacks"),
+    "LiteralText": ("20000\n0!9!8!7!\n4!3!2!1!\n40000\n1\n0\n0\n0\n0\n1\n"
+                    "abcdefghijklmnopqrstuvwxyz012345λx\nabcdefghijklmnopqrstuvwxyz012345\n"
+                    "1\nfirst\nsecond\nthird\np42!\n[-9223372036854775808]\n"
+                    "[9223372036854775807]\n", "no-inline"),
+    "Constants": ("-20000\na!.b!.c!\na.b.c\n140000\nsecondfirst:secondfirst:firstsecond\n",
+                  "no-static"),
+    "MutualState": ("42\n42\n42\n4\n0\n", "no-borrow"),
+    "FieldTransfers": ("right4:left3\nleft3:right4\nright4:left3\nleft3right4/left3right4\n"
+                       "left3right4\nright4\nordinary\n-9223372036854775808\nleft3:right4\n",
+                       "no-reuse"),
+    "StorageClasses": ("-1\n-1\n1\n-1\n1\n0\n0\n1\n1\n-1\n1\n0\n1\n1\n0\n1\n1\n"
+                       "20000\n1\n31\n5\n5\n1\n9223372036854775807\nλ1234\n", "no-borrow"),
+    "OptionalPayloads": ("24000\nthrough a closure\nempty\n-9223372036854775808\n11\n12\n"
+                         "text\ninside\noutside\n3\n42\n0\n7\n9223372036854775807\n0\n"
+                         "42\n1\nshared\n1\n1\n1\n", "no-options"),
     "Scalars": (scalar_answers(), "shadow-bounds"),
     "Searches": ("150075000\n7\n0\n1\n2\n3\n123\n1\n0\n1\n0\n4\n1\n9\n0\n"
                  "-9223372036854775808\n0\n-9223372036854775808\n1\n0\n"
@@ -89,7 +109,8 @@ def seed_run(seed, file, expected):
     args = [seed, "--no-daemon", "--no-local", "--offline", "run", file]
     response = subprocess.run(args, capture_output=True, timeout=150)
     check(response.returncode == 0 and response.stdout == expected.encode() and not response.stderr,
-          f"unexpected seed result for {file.name}: {response.stdout!r} {response.stderr[:300]!r}")
+          f"unexpected seed result for {file.name}: exit {response.returncode}, "
+          f"{response.stdout!r} {response.stderr[:300]!r}")
 
 
 def native(tools, folder, file, expected, mode="default"):
@@ -106,7 +127,65 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "Scalars":
+    if name == "ArrayLayouts":
+        for key in ("copy", "through"):
+            name = f"ArrayLayouts.{key}"
+            optimized = enabled["native"][name]
+            check("fai_array_get_borrowed" not in optimized["imports"]
+                  and {"fai_box_float", "fai_array_set"} <= set(optimized["imports"])
+                  and optimized["entry"]["name"] not in optimized["imports"]
+                  and enabled["objects"][name] != disabled["objects"][name],
+                  f"{key}: missing generic array loop with Float and shared fallbacks")
+    elif name == "CallbackEntries":
+        for key in ("walk", "fold"):
+            fn = f"CallbackEntries.{key}"
+            on, off = enabled["native"][fn], disabled["native"][fn]
+            check(on["blocks"] > off["blocks"] and enabled["objects"][fn] != disabled["objects"][fn],
+                  f"{key}: missing invariant callback guard")
+            check(on["entry"]["name"] not in on["imports"], f"{key}: callback prevented loop lowering")
+    elif name == "LiteralText":
+        symbol = "fai_string_append_int_raw"
+        check(symbol in enabled["native"]["LiteralText.decimal"]["imports"]
+              and symbol not in disabled["native"]["LiteralText.decimal"]["imports"]
+              and savings >= 10_000, "a per-iteration number String was retained")
+        for key in ("short", "long"):
+            check("fai_equal_borrowed" not in enabled["native"][f"LiteralText.{key}"]["imports"],
+                  f"{key}: short literal comparison used a structural call")
+    elif name == "Constants":
+        check(savings >= 100_000, "constant constructors or wide numbers still allocate")
+        for key in ("literal", "signed"):
+            imports = enabled["native"][f"Constants.{key}"]["imports"]
+            check(not any(s.startswith(("fai_make", "fai_reuse", "fai_box_int")) for s in imports),
+                  f"{key}: expected a graph of permanent data")
+        check("fai_make_compact2" in enabled["native"]["Constants.list"]["imports"],
+              "a recursive spine still needs writable storage")
+    elif name == "MutualState":
+        for version in (enabled, disabled):
+            for group in (("choose", "apply"), ("flags", "pair"), ("start", "middle", "finish"),
+                          ("left", "right")):
+                members = [version["native"][f"MutualState.{key}"] for key in group]
+                internal = {fn["entry"]["name"] for fn in members}
+                check(all(internal.isdisjoint(fn["imports"]) for fn in members),
+                      f"unflattened calls between {group}")
+    elif name == "FieldTransfers":
+        check(savings >= 20_000, "pair reconstruction did not recycle the transferred owner")
+        loop = enabled["native"]["FieldTransfers.loop"]["imports"]
+        check("fai_reset_fields" in loop or
+              "fai_reset_fields" in enabled["native"].get("FieldTransfers.swap", {}).get("imports", []),
+              "missing in-order field reset in the reconstruction loop")
+    elif name == "StorageClasses":
+        for function in ("StorageClasses.measure", "StorageClasses.inspect"):
+            check("fai_free" not in enabled["native"][function]["imports"] and
+                  "fai_free" in disabled["native"][function]["imports"],
+                  f"{function}: a borrowed owner must not take the direct free path")
+        check("fai_compare_borrowed" in enabled["native"]["StorageClasses.comparePair"]["imports"],
+              "integer fields must retain the full-width comparison fallback")
+    elif name == "OptionalPayloads":
+        generic = enabled["native"]["OptionalPayloads.keep"]["entry"]["name"]
+        concrete = enabled["native"]["OptionalPayloads.pick"]["entry"]["name"]
+        check(generic.endswith("_n") and concrete.endswith("_q") and savings >= 11_990,
+              "generic and boxed payloads must cross without allocating an Option")
+    elif name == "Scalars":
         on = enabled["native"]["Scalars.positive"]["imports"]
         shadow = disabled["native"]["Scalars.positive"]["imports"]
         check({"fai_int_div", "fai_int_rem", "fai_bce_unsound_panic"}.isdisjoint(on)

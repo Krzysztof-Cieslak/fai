@@ -1,0 +1,156 @@
+module NativeFieldTests
+
+let pair = [ValueShape.Uniform, ValueShape.Uniform]
+
+let pick owner index width id =
+  Owned.Eval { id = id, op = Anf.Field owner index width, origin = 0 } None
+
+let a = pick 0 0 2 1
+
+let b = pick 0 1 2 2
+
+let release = Owned.Drop 0
+
+let read slots loans steps =
+  NativeFields.group (Dict.singleton 0 (ValueShape.Fixed slots)) loans steps
+
+let ordinary steps =
+  Expect.isTrue "ordinary projections" (Option.isNone (read pair Set.empty steps))
+
+let moved _ =
+  let more = [Owned.Drop 1, Owned.Drop 2]
+  let result = read pair Set.empty (a :: b :: release :: more)
+  Expect.isTrue "transfer exactly the two fields and one parent" (result = Some {
+    fields = [1, 2],
+    owner = 0,
+    reset = false,
+    rest = more
+  })
+
+let retained _ =
+  let outcome = read [ValueShape.Integer, ValueShape.Uniform] Set.empty [a, b, Owned.Reset 0]
+  Expect.isTrue "the uniform Int word moves before any conversion" (outcome = Some {
+    fields = [1, 2],
+    owner = 0,
+    reset = true,
+    rest = []
+  })
+
+let mixed _ =
+  let source = "f : Int * String * Int -> String\nlet f (x, s, y) = if x + y > 0 then s else \"\""
+  let inspect entry =
+    let facts op =
+      match op with
+      | Machine.Load Machine.I64 _ n -> [n]
+      | Machine.Call { name = "fai_take_fields" | _ } _ -> [-1]
+      | Machine.Imm Machine.Shr _ 1 -> [-2]
+      | _ -> []
+    let ops = List.concatMap facts (ScalarCodeTests.operations entry)
+    List.take 4 ops = [8, 16, 24, -1] && List.length (List.filter (fun n -> n = -2) ops) = 2
+  ScalarCodeTests.inspect source inspect
+
+let count name entry = List.length (List.filter (fun x -> x = name) (ScalarCodeTests.calls entry))
+
+let transfer text expected =
+  ScalarCodeTests.inspect text (fun fn ->
+    count "fai_take_fields" fn = expected && count "fai_data_field" fn = 0)
+
+let branch _ =
+  let source =
+    "f : Bool -> String * String -> String\nlet f flag p =\n  if flag then\n    let (a,b) = p\n    a ++ b\n  else\n    let (c,d) = p\n    d ++ c"
+  transfer source 2
+
+let earlier _ =
+  let text =
+    "f : { a : String, b : String } -> String\nlet f p =\n  if p.a = \"\" then p.b else\n    let {a,b} = p\n    a ++ b"
+  ScalarCodeTests.inspect text (fun fn ->
+    count "fai_take_fields" fn = 1 && count "fai_data_field" fn = 2)
+
+let returned _ =
+  let text =
+    "f : Bool -> String * String -> String * String\nlet f flag p =\n  if flag then p else\n    let (x,y) = p\n    (y,x)"
+  ScalarCodeTests.inspect text (fun fn ->
+    count "fai_reset_fields" fn = 1 && count "fai_reuse_compact2" fn = 1 && count "fai_data_field" fn = 0)
+
+let swapped _ =
+  let text = "f : String * String -> String * String\nlet f (x,y) = (y,x)"
+  ScalarCodeTests.inspect text (fun fn ->
+    List.length fn.signature.params = 1 && ScalarCodeTests.calls fn = [
+      "fai_reset_fields",
+      "fai_reuse_compact2"
+    ])
+
+let unknown _ =
+  let text = "let f (x, y) = (y, x)"
+  ScalarCodeTests.inspect text (fun fn ->
+    count "fai_reset_fields" fn = 0 && count "fai_data_field" fn = 2)
+
+let limit n permitted =
+  let slots = List.map (fun _ -> ValueShape.Uniform) (List.range 0 n)
+  let fields = List.map (fun i -> pick 0 i n (i + 1)) (List.range 0 n)
+  let result = read slots Set.empty (List.append fields [release])
+  Expect.isTrue "bounded complete transfer" (Option.isSome result = permitted)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "field transfers" [
+  Test.test "distinct consecutive reads move before release" moved,
+  Test.test "retain the complete parent for reconstruction" retained,
+  Test.test "full-width integers convert after transfer" mixed,
+  Test.test "a callback receives both fields after one transfer" (fun _ ->
+    transfer "f : (String -> String -> String) -> String * String -> String\nlet f k (x,y) = k x y" 1),
+  Test.test "a wide callback receives all four fields" (fun _ ->
+    transfer "f : (String -> String -> String -> String -> String) -> String * String * String * String -> String\nlet f k (a,b,c,d) = k a b c d" 1),
+  Test.test "a singleton record transfers its only field" (fun _ ->
+    transfer "f : { text : String } -> String\nlet f p = p.text" 1),
+  Test.test "two disjoint branches can both consume a product" branch,
+  Test.test "a condition read retains ordinary ownership" earlier,
+  Test.test "the branch returning the parent keeps its contents" returned,
+  Test.test "a reversed pair consumes its own cell without another token" swapped,
+  Test.test "generic projections retain descriptor checks" unknown,
+  Test.test "a repeated field cannot be transferred twice" (fun _ -> ordinary [
+    a,
+    pick 0 0 2 2,
+    release
+  ]),
+  Test.test "an integer conversion cannot disguise a repeated read" (fun _ ->
+    Expect.isTrue "repeated offset" (Option.isNone (read [
+      ValueShape.Integer,
+      ValueShape.Uniform
+    ] Set.empty [a, pick 0 0 2 2, release]))),
+  Test.test "a returned parent has no release" (fun _ -> ordinary [a, b]),
+  Test.test "an operation between two reads prevents transfer" (fun _ -> ordinary [
+    a,
+    Owned.Dup 1,
+    b,
+    release
+  ]),
+  Test.test "an operation before parent death prevents transfer" (fun _ -> ordinary [
+    a,
+    b,
+    Owned.Drop 1,
+    release
+  ]),
+  Test.test "all projections must name one parent" (fun _ -> ordinary [a, pick 3 1 2 2, release]),
+  Test.test "only a release of the same parent can finish a transfer" (fun _ -> ordinary [
+    a,
+    b,
+    Owned.Reset 3
+  ]),
+  Test.test "an incomplete field set cannot move" (fun _ -> ordinary [a, release]),
+  Test.test "a reordered field set cannot move" (fun _ -> ordinary [b, a, release]),
+  Test.test "all projections must agree on width" (fun _ -> ordinary [a, pick 0 1 3 2, release]),
+  Test.test "a borrowed parent cannot transfer its children" (fun _ ->
+    Expect.isTrue "borrowed" (Option.isNone (read pair (Set.singleton 0) [a, b, release]))),
+  Test.test "a raw Float requires its descriptor" (fun _ ->
+    Expect.isTrue "mixed representation" (Option.isNone (read [
+      ValueShape.Uniform,
+      ValueShape.Dynamic
+    ] Set.empty [a, b, release]))),
+  Test.test "pure scalar reads retain their parent" (fun _ ->
+    Expect.isTrue "no movable owners" (Option.isNone (read [
+      ValueShape.Integer,
+      ValueShape.Immediate
+    ] Set.empty [a, b, release]))),
+  Test.test "eight uniform fields still fit" (fun _ -> limit 8 true),
+  Test.test "the ninth field requires ordinary reads" (fun _ -> limit 9 false)
+]

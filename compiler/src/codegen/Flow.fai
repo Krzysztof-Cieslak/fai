@@ -54,6 +54,11 @@ let close exit builder =
 internal enter : Label -> Builder -> Builder
 let enter label builder = { builder with current = label }
 
+internal cold : Label -> Builder -> Builder
+let cold label builder =
+  let (_, next) = apply [] Machine.Cold (enter label builder)
+  next
+
 internal edge : Label -> List Int -> Machine.Edge
 let edge label args = (label.id, args)
 
@@ -65,12 +70,12 @@ let branch flag yes no builder = close (Machine.Branch flag (edge yes []) (edge 
 
 let uses op =
   match op with
-  | Machine.Bin _ a b | Machine.AddOverflow a b -> [a, b]
+  | Machine.Bin _ a b | Machine.AddOverflow a b | Machine.SubOverflow a b -> [a, b]
   | Machine.Imm _ a _ | Machine.StackStore a _ _ -> [a]
   | Machine.Select flag yes no -> [flag, yes, no]
   | Machine.Load _ base _ | Machine.Readonly base _ | Machine.LoadByte base _ -> [base]
   | Machine.AtomicLoad base -> [base]
-  | Machine.Store value base _ -> [value, base]
+  | Machine.Store value base _ | Machine.StoreInBounds value base _ -> [value, base]
   | Machine.Call _ args -> args
   | Machine.Indirect ptr _ _ args -> ptr :: args
   | Machine.Bitcast _ raw | Machine.UnaryOp _ raw -> [raw]
@@ -113,12 +118,14 @@ let translate numbering op =
   | Machine.Imm kind a n -> Machine.Imm kind (slot a) n
   | Machine.Select flag yes no -> Machine.Select (slot flag) (slot yes) (slot no)
   | Machine.AddOverflow x y -> Machine.AddOverflow (slot x) (slot y)
+  | Machine.SubOverflow x y -> Machine.SubOverflow (slot x) (slot y)
   | Machine.StackStore id base offset -> Machine.StackStore (slot id) base offset
   | Machine.Load ty base offset -> Machine.Load ty (slot base) offset
   | Machine.Readonly base offset -> Machine.Readonly (slot base) offset
   | Machine.LoadByte base offset -> Machine.LoadByte (slot base) offset
   | Machine.AtomicLoad base -> Machine.AtomicLoad (slot base)
   | Machine.Store value base offset -> Machine.Store (slot value) (slot base) offset
+  | Machine.StoreInBounds value base offset -> Machine.StoreInBounds (slot value) (slot base) offset
   | Machine.Call sig args -> Machine.Call sig (List.map slot args)
   | Machine.Indirect ptr params returns args ->
     Machine.Indirect (slot ptr) params returns (List.map slot args)

@@ -75,8 +75,10 @@ fn args(values: &[Ty], indices: &[usize], expected: &[Ty]) -> Result<()> {
 
 fn operation(op: &Op, values: &mut Vec<Ty>, symbols: &Symbols<'_>, slots: &[u32]) -> Result<()> {
     match op {
+        Op::Cold => {}
         Op::Const(ty, payload) => {
             if (*ty == Ty::I8 && i8::try_from(*payload).is_err())
+                || (*ty == Ty::I16 && i16::try_from(*payload).is_err())
                 || (*ty == Ty::I32 && i32::try_from(*payload).is_err())
             {
                 return Err(Fault::new("integer constant is out of range"));
@@ -120,7 +122,7 @@ fn operation(op: &Op, values: &mut Vec<Ty>, symbols: &Symbols<'_>, slots: &[u32]
             expect(values, *no, Ty::I64)?;
             values.push(Ty::I64);
         }
-        Op::AddOverflow(left, right) => {
+        Op::AddOverflow(left, right) | Op::SubOverflow(left, right) => {
             expect(values, *left, Ty::I64)?;
             expect(values, *right, Ty::I64)?;
             values.extend([Ty::I64, Ty::I8]);
@@ -149,7 +151,7 @@ fn operation(op: &Op, values: &mut Vec<Ty>, symbols: &Symbols<'_>, slots: &[u32]
             expect(values, *address, Ty::I64)?;
             values.push(Ty::I64);
         }
-        Op::Store(source, address, _) => {
+        Op::Store(source, address, _) | Op::StoreInBounds(source, address, _) => {
             value(values, *source)?;
             expect(values, *address, Ty::I64)?;
         }
@@ -239,6 +241,10 @@ fn function(f: &Function, symbols: &Symbols<'_>) -> Result<()> {
         }
         let mut values = block.params.clone();
         for (position, op) in block.ops.iter().enumerate() {
+            if matches!(op, Op::Cold) && (position != 0 || index == 0) {
+                return Err(Fault::new("cold marker must start a non-entry block")
+                    .in_block(index, position));
+            }
             operation(op, &mut values, symbols, &f.slots)
                 .map_err(|e| e.in_block(index, position))?;
         }

@@ -23,6 +23,7 @@ pub(crate) fn native_target(name: &str) -> bool {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Ty {
     I8,
+    I16,
     I32,
     I64,
     F64,
@@ -132,11 +133,13 @@ pub(crate) enum Immediate {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Op {
+    Cold,
     Const(Ty, i64),
     Bin(Binary, usize, usize),
     Imm(Immediate, usize, i64),
     Select(usize, usize, usize),
     AddOverflow(usize, usize),
+    SubOverflow(usize, usize),
     SignedToFloat(usize),
     TruncateSigned(usize),
     SquareRoot(usize),
@@ -146,6 +149,7 @@ pub(crate) enum Op {
     LoadByte(usize, i32),
     AtomicLoad(usize),
     Store(usize, usize, i32),
+    StoreInBounds(usize, usize, i32),
     StackStore(usize, usize, i32),
     Stack(usize),
     Address(String),

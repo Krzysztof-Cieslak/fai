@@ -41,7 +41,7 @@ inspect : Context -> Anf.Exit -> State -> Anf.Binding -> Option State
 let inspect ctx exit state binding =
   let allowed condition = if condition then Some state else None
   match binding.op with
-  | Anf.Tag base -> allowed (cursor state base)
+  | Anf.Tag base _ -> allowed (cursor state base)
   | Anf.Field base 0 2 -> allowed (ctx.primitive && cursor state base)
   | Anf.Field base 1 2 -> if cursor state base then Some (derived state binding.id) else None
   | Anf.Direct name args ->

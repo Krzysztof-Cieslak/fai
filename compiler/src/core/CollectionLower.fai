@@ -81,8 +81,8 @@ let components site group width i reversed builder =
 
 let found ctx item builder =
   let (value, next) = Anf.coerce ctx.site Anf.Word item builder
-  if ctx.output = Anf.Niche then
-    Anf.add ctx.site Anf.Niche (Anf.Tagged 1 value) next
+  if Anf.niche ctx.output then
+    Anf.add ctx.site ctx.output (Anf.Tagged 1 value) next
   else
     Anf.add ctx.site Anf.Word (Anf.Make 1 [value]) next
 
@@ -149,9 +149,9 @@ let test body builder =
   let site = body.context.site
   match body.context.loop.source with
   | Pipeline.Spine _ ->
-    let (tag, a) = Anf.add site Anf.Raw (Anf.Tag body.cursor) builder
+    let (tag, a) = Anf.add site Anf.Raw (Anf.Tag body.cursor (TagLayout.Bit 0)) builder
     let (zero, b) = literal site 0 a
-    Anf.add site Anf.Word (Anf.Compare "<>" tag zero) b
+    Anf.add site Anf.Word (Anf.Compare "=" tag zero) b
   | _ -> Anf.add site Anf.Word (Anf.Compare "<" body.cursor body.limit) builder
 
 // Searches carry no result while walking the input. Construct the
@@ -164,8 +164,8 @@ let exhausted body builder =
     | Pipeline.Test stop _ -> boolean (not stop)
     | Pipeline.Member _ -> boolean false
     | Pipeline.Find _ ->
-      if ctx.output = Anf.Niche then
-        Anf.add ctx.site Anf.Niche Anf.EmptyOption builder
+      if Anf.niche ctx.output then
+        Anf.add ctx.site ctx.output Anf.EmptyOption builder
       else
         Anf.add ctx.site Anf.Word (Anf.Immediate 1) builder
     | _ -> (body.acc, builder)

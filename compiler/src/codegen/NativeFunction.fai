@@ -1,21 +1,30 @@
 module NativeFunction
 
 type Context = {
+  callback : Option (NativeCallback.Target * Int),
   choices : Dict Int ScalarSelect.Choice,
   definition : Owned.Definition,
   fn : Owned.Function,
   frame : NativeLayout.Frame,
   header : Flow.Label,
   hole : Int,
+  invariant : Dict Int Int,
   labels : Dict Int Flow.Label,
   lifted : Dict Int Int,
+  literals : Dict Int NativeLiterals.Reference,
+  locals : Dict Int NativeCount.Local,
   permanent : Set Int,
+  prefix : List Int,
+  scalarCalls : Set Int,
   scalars : NativeScalar.Facts,
-  storage : Dict Int Owned.Token
+  storage : Dict Int Owned.Token,
+  texts : Dict Int Bytes,
+  traps : Set Int
 }
 
 type State = {
   builder : Flow.Builder,
+  layouts : Dict Int Int,
   registers : Dict Int (List Int),
   tokens : Dict Owned.Token Int
 }
@@ -43,6 +52,14 @@ let supply ctx state target args =
   | Some key -> Dict.getOr (-1) key state.tokens :: args
   | None -> args
 
+callback : Context -> Int -> Option Int
+let callback ctx id =
+  match ctx.callback with
+  | Some (target, code) -> if target.parameter = id then Some code else None
+  | None -> None
+
+let again ctx values builder = Flow.jump ctx.header (List.append ctx.prefix values) builder
+
 operation : Context -> State -> Anf.Binding -> Option Int -> List Int * Flow.Builder
 let operation ctx state binding reuse =
   let builder = state.builder
@@ -57,7 +74,9 @@ let operation ctx state binding reuse =
   | Anf.StringValue text -> one (NativeOps.address (NativeLayout.textName text) builder)
   | Anf.Box raw -> one (NativeOps.wrap (rep raw) (group raw) builder)
   | Anf.Unbox word -> NativeOps.unwrap (rep binding.id) (reg word) builder
-  | Anf.EmptyOption -> one (NativeOps.address "FAI_NONE_VALUE" builder)
+  | Anf.EmptyOption -> one (NativeOps.absent (rep binding.id) builder)
+  | Anf.OptionCast value ->
+    one (NativeOps.optionCast (rep value) (rep binding.id) (reg value) builder)
   | Anf.Pair cursor owner -> ([reg owner, reg cursor], builder)
   | Anf.Pack fields -> (List.map reg fields, builder)
   | Anf.Part id index ->
@@ -78,17 +97,24 @@ let operation ctx state binding reuse =
     one (NativeScalar.arithmetic ctx.scalars (rep a) binding.id name a b (reg a) (reg b) builder)
   | Anf.Negate a -> one (NativeOps.negate (rep a) (reg a) builder)
   | Anf.Compare name a b ->
-    one (NativeScalar.comparison ctx.scalars (rep a) binding.id name a b (reg a) (reg b) builder)
+    match NativeText.comparison ctx.texts name a b (reg a) (reg b) builder with
+    | Some result -> one result
+    | None ->
+      one (NativeScalar.comparison ctx.scalars (rep a) binding.id name a b (reg a) (reg b) builder)
+  | Anf.Native (DataOp.Structural op how) [a, b] ->
+    match NativeText.comparison ctx.texts op a b (reg a) (reg b) builder with
+    | Some result -> one result
+    | None -> one (NativeCompare.emit op how (reg a) (reg b) builder)
   | Anf.Native (DataOp.ImmediateCompare name) [a, b] ->
     one (NativeScalar.comparison ctx.scalars Anf.Raw binding.id name a b (reg a) (reg b) builder)
   | Anf.Bundle ids -> (List.map reg ids, builder)
   | Anf.Component id index -> ([first (List.drop index (group id))], builder)
-  | Anf.Tag base ->
+  | Anf.Tag base layout ->
     match rep base with
     | Anf.Outcome | Anf.Split _ _ ->
       ([first (List.drop (Anf.owners (rep base)) (group base))], builder)
-    | Anf.Niche -> one (NativeOps.optionTag (reg base) builder)
-    | _ -> one (NativeOps.tag (reg base) builder)
+    | Anf.Niche | Anf.PointerOption -> one (NativeOps.optionTag (rep base) (reg base) builder)
+    | _ -> one (NativeOps.discriminant layout (reg base) builder)
   | Anf.Field base index _ ->
     if Set.member binding.id ctx.fn.cursors then
       let (slot, a) = NativeOps.constant (2 * index + 1) builder
@@ -125,11 +151,21 @@ let operation ctx state binding reuse =
           one (NativeOps.lifted fn.original.id (List.isEmpty fn.original.captures) (reg callee) inputs builder)
         else
           one (NativeOps.apply (reg callee) inputs builder)
-      | None -> one (NativeOps.apply (reg callee) inputs builder)
+      | None ->
+        match callback ctx callee with
+        | Some code -> one (NativeCallback.invoke code (reg callee) inputs builder)
+        | None ->
+          if Set.member binding.id ctx.scalarCalls then
+            let (code, next) = NativeCallback.resolve (reg callee) (List.length inputs) builder
+            one (NativeCallback.invoke code (reg callee) inputs next)
+          else
+            one (NativeOps.apply (reg callee) inputs builder)
   | Anf.Direct name args ->
     match Dict.get name ctx.definition.calls with
     | None -> ([], builder)
     | Some signature -> NativeOps.direct name signature (List.map group args) reuse builder
+  | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_string_concat" | _ }) [a, b] ->
+    one (NativeText.append ctx.texts a b (reg a) (reg b) builder)
   | Anf.Intrinsic builtin args -> one (NativeOps.intrinsic builtin (List.map reg args) builder)
   | Anf.Native code args ->
     let borrowed = Set.member (first args) ctx.fn.loans
@@ -146,35 +182,97 @@ let permanent known binding =
   | Anf.Native (DataOp.TagInteger DataOp.Proven) _ | Anf.Native (DataOp.TagInteger DataOp.Shadow) _ ->
     Set.insert binding.id known
   | Anf.Native (DataOp.ImmediateCompare _) _ -> Set.insert binding.id known
+  | Anf.Native (DataOp.Structural op _) _ ->
+    if op = "compare" then known else Set.insert binding.id known
   | Anf.EmptyOption | Anf.Immediate _ | Anf.StringValue _ | Anf.GlobalValue _ | Anf.Closure _ [] | Anf.Compare _ _ _ ->
     Set.insert binding.id known
   | _ -> known
 
 // No raw tag, cursor or Float component may be passed to a reference
 // count operation. Release payload words in the same order as a data cell.
-account : Context -> Dict Int (List Int) -> (Int -> Flow.Builder -> Flow.Builder) -> Flow.Builder -> Int -> Flow.Builder
-let account ctx reg action builder id =
+account : Context -> Dict Int (List Int) -> Bool -> Flow.Builder -> Int -> Flow.Builder
+let account ctx reg duplicate builder id =
   if Set.member id ctx.permanent then
     builder
   else
     let count = Anf.owners (Dict.getOr Anf.Word id ctx.fn.original.repr)
     if count = 1 then
-      action (slot reg id) builder
+      match (callback ctx id, Dict.get id ctx.fn.original.counts) with
+      | (Some code, _) -> NativeCallback.account duplicate code (slot reg id) builder
+      | (_, Some shape) -> NativeCount.account duplicate shape (slot reg id) builder
+      | _ ->
+        if duplicate then
+          NativeOps.dup (slot reg id) builder
+        else
+          match Dict.get id ctx.locals with
+          | Some shape -> NativeCount.discard ctx.permanent shape (slot reg id) builder
+          | None -> NativeOps.drop (slot reg id) builder
     else
+      let action = if duplicate then NativeOps.dup else NativeOps.drop
       List.foldr action builder (List.take count (lanes reg id))
+
+representation : State -> Int -> Int * State
+let representation state array =
+  match Dict.get array state.layouts with
+  | Some raw -> (raw, state)
+  | None ->
+    let (raw, next) = NativeData.layout (slot state.registers array) state.builder
+    (raw, { state with builder = next, layouts = Dict.insert array raw state.layouts })
+
+computed : State -> Int -> NativeOps.Emission -> State
+let computed state id result =
+  let (value, next) = result
+  { state with builder = next, registers = Dict.insert id [value] state.registers }
 
 step : Context -> State -> Owned.Step -> State
 let step ctx state action =
   let rc = account ctx state.registers
   match action with
-  | Owned.Dup id -> { state with builder = rc NativeOps.dup state.builder id }
-  | Owned.Drop id -> { state with builder = rc NativeOps.drop state.builder id }
+  | Owned.Dup id -> { state with builder = rc true state.builder id }
+  | Owned.Drop id -> { state with builder = rc false state.builder id }
   | Owned.Reset id ->
     let (ptr, next) = NativeOps.call "fai_drop_reuse" [slot state.registers id] state.builder
     { state with builder = next, tokens = Dict.insert (Owned.Recycled id) ptr state.tokens }
+  | Owned.Eval { id, op = Anf.Native (DataOp.Get DataOp.Dynamic proof) [array, i] | _ } None ->
+    let (raw, next) = representation state array
+    let reg = slot state.registers
+    let borrowed = Set.member array ctx.fn.loans
+    computed next id (NativeData.genericRead raw proof borrowed (reg array) (reg i) next.builder)
+  | Owned.Eval { id, op = Anf.Native (DataOp.SetAt DataOp.Dynamic proof) [array, i, item] | _ } None ->
+    let (raw, next) = representation state array
+    let reg = slot state.registers
+    let result = NativeData.genericWrite raw proof (reg array) (reg i) (reg item) next.builder
+    computed { next with layouts = Dict.insert id raw next.layouts } id result
   | Owned.Eval binding storage ->
-    let (value, next) = operation ctx state binding (token state storage)
+    let (value, next) =
+      match Dict.get binding.id ctx.literals with
+      | Some (NativeLiterals.Word n) -> one (NativeOps.constant n state.builder)
+      | Some (NativeLiterals.Address name) -> one (NativeOps.address name state.builder)
+      | None -> operation ctx state binding (token state storage)
     { state with builder = next, registers = Dict.insert binding.id value state.registers }
+
+steps : Context -> State -> List Owned.Step -> State
+let steps ctx state remaining =
+  match remaining with
+  | [] -> state
+  | first :: rest ->
+    let fn = ctx.fn.original
+    match NativeFields.group fn.counts ctx.fn.loans remaining with
+    | Some group ->
+      let owner = slot state.registers group.owner
+      let (reg, tokens, next) =
+        NativeFields.transfer group owner state.registers state.tokens state.builder
+      steps ctx { state with builder = next, registers = reg, tokens = tokens } group.rest
+    | None ->
+      match (first, rest) with
+      | (Owned.Eval { id, op = Anf.Unbox from | _ } None, Owned.Drop released :: tail) ->
+        if from = released && Dict.get id fn.repr = Some Anf.Raw then
+          let (value, next) = NativeData.readInteger true (slot state.registers from) state.builder
+          let reg = Dict.insert id [value] state.registers
+          steps ctx { state with builder = next, registers = reg } tail
+        else
+          steps ctx (step ctx state first) rest
+      | _ -> steps ctx (step ctx state first) rest
 
 let label labels id = Dict.getOr { id = -1, params = [] } id labels
 
@@ -221,14 +319,11 @@ selected : Context -> State -> Int -> ScalarSelect.Choice -> Flow.Builder
 let selected ctx state condition choice =
   let both = List.foldl (step ctx) state choice.steps
   let (args, next) = List.foldr (select both.registers condition) ([], both.builder) choice.args
-  if choice.again then
-    Flow.jump ctx.header (if ctx.frame.linked then ctx.hole :: args else args) next
-  else
-    returned ctx args next
+  if choice.again then again ctx args next else returned ctx args next
 
 branch : Context -> State -> Owned.Block -> Int -> Int -> Int -> Flow.Builder
 let branch ctx state block flag yes no =
-  let drop = account ctx state.registers NativeOps.drop
+  let drop = account ctx state.registers false
   let left = label ctx.labels yes
   let right = label ctx.labels no
   let yesArgs = supply ctx state yes []
@@ -246,11 +341,15 @@ let branch ctx state block flag yes no =
     | None ->
       Flow.close (Machine.Branch condition (Flow.edge left yesArgs) (Flow.edge right noArgs)) cleaned
   else
-    let (l, b) = cleanup left block.yes block.freeYes a
-    let (r, c) = cleanup right block.no block.freeNo b
+    // An uncovered match edge is retained as a terminal trap. There are
+    // no subsequent owners or observers to prepare for on that edge.
+    let onYes = if Set.member yes ctx.traps then [] else block.yes
+    let onNo = if Set.member no ctx.traps then [] else block.no
+    let (l, b) = cleanup left onYes block.freeYes a
+    let (r, c) = cleanup right onNo block.freeNo b
     let d = Flow.close (Machine.Branch condition (route l left yesArgs) (route r right noArgs)) c
-    let e = trampoline state drop l left yesArgs block.yes block.freeYes d
-    trampoline state drop r right noArgs block.no block.freeNo e
+    let e = trampoline state drop l left yesArgs onYes block.freeYes d
+    trampoline state drop r right noArgs onNo block.freeNo e
 
 returned : Context -> List Int -> Flow.Builder -> Flow.Builder
 let returned ctx values builder =
@@ -282,10 +381,7 @@ let exit ctx state block =
   | Anf.Link holes args ->
     let (next, built) = List.foldl (link state.registers) (ctx.hole, state.builder) holes
     Flow.jump ctx.header (next :: arguments args) built
-  | Anf.Recur args ->
-    let values = arguments args
-    let next = if ctx.frame.linked then ctx.hole :: values else values
-    Flow.jump ctx.header next state.builder
+  | Anf.Recur args -> again ctx (arguments args) state.builder
   | Anf.Trap -> Flow.close Machine.Trap state.builder
 
 let install repr table ids values =
@@ -301,32 +397,41 @@ let emitBlock ctx state block =
   let entry = label ctx.labels block.label.id
   let (params, tokens) =
     if block.label.id = 0 then
-      let args = if ctx.frame.linked then List.tail entry.params else entry.params
-      (args, state.tokens)
+      (List.drop (List.length ctx.prefix) entry.params, state.tokens)
     else
       match block.storage with
       | Some (key, _) -> (List.tail entry.params, Dict.singleton key (first entry.params))
       | None -> (entry.params, Dict.empty)
   let table = install ctx.fn.original.repr state.registers block.label.params params
-  let initial = { builder = Flow.enter entry state.builder, registers = table, tokens = tokens }
-  let code = List.foldl (step ctx) initial block.steps
+  let initial =
+    // Facts computed inside a branch expire at its end. Only explicitly
+    // carried header parameters dominate the complete loop body.
+    {
+      builder = Flow.enter entry state.builder,
+      layouts = ctx.invariant,
+      registers = table,
+      tokens = tokens
+    }
+  let code = steps ctx initial block.steps
   let cleaned =
     match block.exit with
     | Anf.Branch _ _ _ -> code
     | _ -> { code with builder = release code block.freeYes code.builder }
   { cleaned with builder = exit ctx cleaned block }
 
-reserve : Dict Int Anf.Rep -> Bool -> List Owned.Block -> Dict Int Flow.Label -> Flow.Builder -> Dict Int Flow.Label * Flow.Builder
-let reserve repr linked blocks table builder =
+reserve : Dict Int Anf.Rep -> List Machine.Ty -> List Owned.Block -> Dict Int Flow.Label -> Flow.Builder -> Dict Int Flow.Label * Flow.Builder
+let reserve repr prefix blocks table builder =
   match blocks with
   | [] -> (table, builder)
   | block :: rest ->
     let args =
       List.concatMap (fun id -> NativeLayout.lanes (Dict.getOr Anf.Word id repr)) block.label.params
-    let extra = if block.label.id = 0 then linked else Option.isSome block.storage
-    let params = if extra then Machine.I64 :: args else args
+    let params =
+      if block.label.id = 0 then
+        List.append prefix args
+      else if Option.isSome block.storage then Machine.I64 :: args else args
     let (label, next) = Flow.reserve params builder
-    reserve repr linked rest (Dict.insert block.label.id label table) next
+    reserve repr prefix rest (Dict.insert block.label.id label table) next
 
 let restore mask values reversed builder =
   match (mask, values) with
@@ -361,7 +466,20 @@ let storage slots block =
   | Some (key, _) -> if block.label.id = 0 then slots else Dict.insert block.label.id key slots
   | None -> slots
 
-internal emit : Owned.Definition -> Owned.Function -> Result Machine.Function String
+let trap labels block =
+  if block.exit = Anf.Trap && List.isEmpty block.steps && Option.isNone block.storage then
+    Set.insert block.label.id labels
+  else
+    labels
+
+let layouts incoming arrays args builder =
+  match arrays with
+  | [] -> (args, builder)
+  | id :: rest ->
+    let (raw, next) = NativeData.layout (slot incoming id) builder
+    layouts incoming rest (raw :: args) next
+
+internal emit : Owned.Definition -> Owned.Function -> Result (Machine.Function * List Machine.Data) String
 let emit definition fn =
   let global = fn.original.id < 0
   let signature =
@@ -370,34 +488,78 @@ let emit definition fn =
     else
       NativeLayout.uniform (NativeLayout.lifted fn.original.id)
   let frame = NativeLayout.frame fn
+  let literals =
+    if definition.staticData then
+      NativeLiterals.collect signature.name fn
+    else
+      NativeLiterals.disabled
   let all = List.concatMap (fun block -> block.bindings) fn.original.blocks
   let scalars = NativeScalar.inspect fn.original all
   let selection = ScalarSelect.analyze scalars fn
+  let target =
+    if definition.callbacks && not frame.linked then NativeCallback.invariant fn.original else None
+  let arrays = if frame.linked then [] else ArrayLayout.carried fn.original
+  let flags = List.map (fun _ -> Machine.I8) arrays
+  let prefix = if frame.linked || Option.isSome target then Machine.I64 :: flags else flags
   let (entry, first) = Flow.begin signature.params
-  let (labels, a) = reserve fn.original.repr frame.linked selection.blocks Dict.empty first
+  let (labels, a) = reserve fn.original.repr prefix selection.blocks Dict.empty first
   let header = label labels 0
   let (params, tokens, b) = parameters fn entry a
   let (input, c) =
     if frame.linked then
       let (ptr, next) = NativeOps.stack 1 b
       (ptr :: params, next)
-    else
+    else if List.isEmpty prefix then
       (params, b)
+    else
+      let incoming = install fn.original.repr Dict.empty fn.original.arguments params
+      let (args, ready) = layouts incoming (List.reverse arrays) params b
+      match target with
+      | None -> (args, ready)
+      | Some info ->
+        let (code, next) = NativeCallback.resolve (slot incoming info.parameter) info.arity ready
+        (code :: args, next)
+  let carried = List.take (List.length prefix) header.params
+  let bits = if Option.isSome target then List.tail carried else carried
+  let invariant = Dict.fromList (List.zip arrays bits)
   let context = {
+    callback = Option.map (fun info ->
+      (info, Option.withDefault (-1) (List.head header.params))) target,
     choices = selection.choices,
     definition = definition,
     fn = fn,
     frame = frame,
     header = header,
     hole = Option.withDefault (-1) (List.head header.params),
+    invariant = invariant,
     labels = labels,
     lifted = List.foldl lifted Dict.empty all,
-    permanent = List.foldl permanent Set.empty all,
+    literals = literals.slots,
+    locals = List.foldl (NativeCount.local fn.original.repr) Dict.empty all,
+    permanent = List.foldl permanent (Set.fromList (Dict.keys literals.slots)) all,
+    prefix = carried,
+    scalarCalls = if definition.callbacks then
+      NativeCallback.scalarCalls fn.original
+    else
+      Set.empty,
     scalars = scalars,
-    storage = List.foldl storage Dict.empty fn.blocks
+    storage = List.foldl storage Dict.empty fn.blocks,
+    texts = List.foldl NativeText.collect Dict.empty all,
+    traps = List.foldl trap Set.empty fn.blocks
   }
-  let initial = { builder = Flow.jump header input c, registers = Dict.empty, tokens = tokens }
+  let initial = {
+    builder = Flow.jump header input c,
+    layouts = Dict.empty,
+    registers = Dict.empty,
+    tokens = tokens
+  }
   let result = List.foldl (emitBlock context) initial selection.blocks
   match Flow.finish result.builder with
   | Err why -> Err why
-  | Ok blocks -> Ok { blocks = blocks, export = global, signature = signature, slots = frame.sizes }
+  | Ok blocks ->
+    Ok ({
+      blocks = blocks,
+      export = global,
+      signature = signature,
+      slots = frame.sizes
+    }, literals.data)

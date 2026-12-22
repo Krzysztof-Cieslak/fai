@@ -1,0 +1,113 @@
+module NativeLiteralTests
+
+let limit = 4611686018427387904
+
+let wide n expected =
+  let (arg, a) = Anf.add 0 Anf.Raw (Anf.Literal n) (Anf.begin [])
+  let (id, b) = Anf.coerce 0 Anf.Word arg a
+  let slots = List.foldl (ConstantData.observe b.repr) Dict.empty (List.reverse b.bindings)
+  Expect.isTrue "uniform constant" (Dict.get id slots = Some expected)
+
+let compact width tag expected =
+  let (arg, a) = Anf.literal 0 Functional.Unit (Anf.begin [])
+  let (id, b) = Anf.add 0 Anf.Word (Anf.Make tag (List.map (fun _ -> arg) (List.range 0 width))) a
+  Expect.isTrue "compact data limits" (ConstantData.closed b.repr (List.reverse b.bindings) id = expected)
+
+let cell =
+  "type Row = | Empty | Row String Int Bool Char Unit\nlet f x = Row \"λ\" 9223372036854775807 true '€' ()"
+
+let literal item = String.take 4 item.name = "lit_"
+
+let program text condition =
+  let run = DataTests.compile text
+  match Dict.get "M.f" run.output.objects with
+  | Some { data, functions = entry :: _ | _ } ->
+    let objects = List.filter literal data
+    let private item = not item.export && not item.writable && item.align = 8
+    Expect.isTrue text (List.all private objects && condition entry objects)
+  | _ -> Expect.fail text
+
+let row _ =
+  let inspect entry objects =
+    let header = Int.or (NativeLayout.header 1 5 - 1) NativeLayout.immortal
+    let expected = NativeLayout.bytes [header, 0, 0, 3, 16729, 1]
+    match (List.find (fun data ->
+      Bytes.length data.bytes = 32) objects, List.find (fun data ->
+      data.bytes = expected) objects) with
+    | (Some number, Some stored) ->
+      ScalarCodeTests.calls entry = [] && List.length objects = 2 && number.bytes = NativeLayout.bytes [
+        NativeLayout.immortal,
+        0,
+        32,
+        9223372036854775807
+      ] && number.relocations = [
+        (8, "FAI_INT_DESC")
+      ] && stored.relocations = [(8, NativeLayout.textName "λ"), (16, number.name)]
+    | _ -> false
+  program cell inspect
+
+let signed _ =
+  let text = "let f x = (-1, -9223372036854775808, 0x7fffffffffffffff, 1)"
+  let inspect entry objects =
+    let words = List.map (fun data -> data.bytes) objects
+    let wide n = List.member (NativeLayout.bytes [NativeLayout.immortal, 0, 32, n]) words
+    List.isEmpty (ScalarCodeTests.calls entry) && List.length words = 3 && wide (-9223372036854775808) && wide 9223372036854775807
+  program text inspect
+
+let dynamic _ =
+  program "let f x = (true, x, 5)" (fun entry objects ->
+    List.isEmpty objects && List.length (ScalarCodeTests.calls entry) = 1)
+
+let linked _ =
+  program "let f n = if n <= 0 then [] else 7 :: f (n - 1)" (fun entry objects ->
+    List.isEmpty objects && List.member "fai_make_compact2" (ScalarCodeTests.calls entry))
+
+let retained _ =
+  let text =
+    "f : String * String -> String * String\nlet f (x, y) =\n  let _ = x = y\n  (\"a\", \"b\")"
+  program text (fun entry objects ->
+    List.isEmpty objects && List.member "fai_reuse_compact2" (ScalarCodeTests.calls entry))
+
+let branch _ =
+  program "let f flag =\n  let x = if flag then 1 else 2\n  (x, false)" (fun entry objects ->
+    List.isEmpty objects && not (List.isEmpty (ScalarCodeTests.calls entry)))
+
+let changed _ =
+  let initial = DataTests.compile cell
+  let off = { FunctionalOptimize.enabled with staticData = false }
+  let run db = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+  let warm = run (FunctionalBackend.configure off initial.db)
+  let clean = run (FunctionalBackend.configure off (DataTests.source cell))
+  let restored = run (FunctionalBackend.configure FunctionalOptimize.enabled warm.db)
+  let storage result =
+    match Dict.get "M.f" result.output.objects with
+    | Some batch -> List.length (List.filter literal batch.data)
+    | None -> -1
+  let id = Global.name "M" "f"
+  Expect.isTrue "a storage-only edit retains the typed body" (storage initial = 2 && storage warm = 0 && warm.output = clean.output && restored.output = initial.output && not (List.member (FunctionalBackend.Lower id) warm.trace.runs))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "permanent data" [
+  Test.test "the largest positive immediate is tagged" (fun _ ->
+    wide (limit - 1) (ConstantData.Immediate 9223372036854775807)),
+  Test.test "the smallest negative immediate is tagged" (fun _ ->
+    wide (0 - limit) (ConstantData.Immediate (-9223372036854775807))),
+  Test.test "a positive overflow owns a full-width constant" (fun _ ->
+    wide limit (ConstantData.Wide limit)),
+  Test.test "a negative overflow owns a full-width constant" (fun _ ->
+    wide (0 - limit - 1) (ConstantData.Wide (0 - limit - 1))),
+  Test.test "the last compact slot and tag still fit" (fun _ -> compact 15 2047 true),
+  Test.test "sixteen fields need a descriptor" (fun _ -> compact 16 0 false),
+  Test.test "an extended tag needs a descriptor" (fun _ -> compact 1 2048 false),
+  Test.test "nullary values have no stored fields" (fun _ -> compact 0 0 false),
+  Test.test "a closed constructor relocates its text and full-width number" row,
+  Test.test "signed constants include wrapping negation" signed,
+  Test.test "a dynamic field keeps the allocation" dynamic,
+  Test.test "a raw Float field is not a uniform literal" (fun _ ->
+    program "let f x = (1.0, true)" (fun entry objects ->
+      List.isEmpty objects && List.member "fai_reuse_scalar" (ScalarCodeTests.calls entry))),
+  Test.test "a merged field keeps its runtime value" branch,
+  Test.test "a recursive destination stays writable" linked,
+  Test.test "a token-taking reconstruction keeps the local cell" retained,
+  Test.test "disabling permanent data changes storage and restores cleanly" changed
+]

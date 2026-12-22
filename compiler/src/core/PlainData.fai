@@ -120,18 +120,45 @@ let eligible catalog ty =
   | Poly.Apply "*" [a, b] -> uniform a && uniform b && plain ty
   | _ -> false
 
-// Store only positive facts that require declarations. A user of a
-// signature sees the same decisions as its definition, while unrelated
-// declaration edits stop before lowering.
-prove : Algebra.Catalog -> FunctionInfo.Signature -> Set Poly.Ty -> Set Poly.Ty
+// Store only positive facts that require declarations. A union has a
+// pointer in every case exactly when no constructor is nullary.
+pointer : Algebra.Catalog -> Set String -> Poly.Ty -> Set String
+let pointer table names ty =
+  match ty with
+  | Poly.Apply name _ ->
+    if Set.member name names then
+      names
+    else
+      match Dict.get name table.definitions with
+      | Some { form = Algebra.Union variants | _ } ->
+        if not (List.isEmpty variants) && List.all (fun c ->
+          not (List.isEmpty c.fields)) variants then
+          Set.insert name names
+        else
+          names
+      | _ -> names
+  | _ -> names
+
+let boxed table names ty =
+  match ty with
+  | Poly.Apply "Prelude.Option" [payload] -> pointer table names payload
+  | _ -> names
+
+prove : Algebra.Catalog -> FunctionInfo.Signature -> FunctionInfo.Layouts -> FunctionInfo.Layouts
 let prove table signature known =
   match Poly.split signature.arity signature.scheme with
-  | Some (_, _, (Poly.Apply "Prelude.Result" _ as result)) | Some (_, _, (Poly.Apply "*" [_, _] as result)) ->
-    if Set.member result known || eligible None result || not (eligible (Some table) result) then
-      known
-    else
-      Set.insert result known
-  | _ -> known
+  | None -> known
+  | Some (inputs, _, result) ->
+    let pointers = List.foldl (boxed table) known.boxed (result :: inputs)
+    let plain =
+      match result with
+      | Poly.Apply "Prelude.Result" _ | Poly.Apply "*" [_, _] ->
+        if Set.member result known.plain || eligible None result || not (eligible (Some table) result) then
+          known.plain
+        else
+          Set.insert result known.plain
+      | _ -> known.plain
+    { boxed = pointers, plain = plain }
 
 internal annotate : Algebra.Catalog -> FunctionInfo.Typed -> FunctionInfo.Typed
 let annotate table typed =
@@ -139,5 +166,11 @@ let annotate table typed =
     match target with
     | FunctionInfo.Function sig -> prove table sig known
     | _ -> known
-  let facts = Dict.foldl collect (prove table typed.signature Set.empty) typed.targets
-  { typed with plain = facts }
+  let initial = prove table typed.signature FunctionInfo.unknownLayouts
+  let facts = Dict.foldl collect initial typed.targets
+  let parameters =
+    match Poly.split typed.signature.arity typed.signature.scheme with
+    | Some (args, _, _) -> List.foldl (pointer table) facts.boxed args
+    | _ -> facts.boxed
+  let pointers = Dict.foldl (fun _ ty names -> boxed table names ty) parameters typed.types
+  { typed with layouts = { facts with boxed = pointers } }

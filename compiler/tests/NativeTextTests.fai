@@ -1,0 +1,213 @@
+module NativeTextTests
+
+let operations = ScalarCodeTests.operations
+
+let calls = ScalarCodeTests.calls
+
+let spans windows = List.map (fun w -> (w.offset, w.ty)) windows
+
+let reads text expected =
+  Expect.isTrue text (spans (NativeText.reads (Bytes.fromString text)) = expected)
+
+let writes text expected =
+  Expect.isTrue text (spans (NativeText.writes (Bytes.fromString text)) = expected)
+
+let signed _ =
+  let bytes = Bytes.fromList [255, 128, 255]
+  let actual = List.map (fun w -> w.value) (NativeText.reads bytes)
+  Expect.isTrue "little-endian signed halfwords" (actual = [-32513, -128])
+
+let emitted source ty offsets =
+  let find op =
+    match op with
+    | Machine.Load kind _ offset -> if kind = ty then [offset] else []
+    | _ -> []
+  ScalarCodeTests.inspect source (fun entry ->
+    List.isEmpty (calls entry) && List.concatMap find (operations entry) = offsets)
+
+let both _ =
+  let source = "let f a = a <> \"0123456789abcdef\""
+  let bytes op =
+    match op with
+    | Machine.Load Machine.I64 _ offset -> if offset >= 32 then [offset] else []
+    | _ -> []
+  ScalarCodeTests.inspect source (fun entry ->
+    List.isEmpty (calls entry) && List.concatMap bytes (operations entry) = [32, 40, 32, 40])
+
+let fallback source =
+  ScalarCodeTests.inspect source (fun entry -> calls entry = ["fai_equal_borrowed"])
+
+let append _ =
+  let source = "let f text = text ++ \"ab\""
+  let stored op =
+    match op with
+    | Machine.StoreInBounds _ _ 32 -> true
+    | _ -> false
+  let guarded op =
+    match op with
+    | Machine.AtomicLoad _ -> true
+    | _ -> false
+  let check entry =
+    let ops = operations entry
+    List.any guarded ops && List.any stored ops && List.member (Machine.Const Machine.I16 25185) ops && calls entry = [
+      "fai_string_concat"
+    ]
+  ScalarCodeTests.inspect source check
+
+let unicode _ =
+  let clear op =
+    match op with
+    | Machine.Store _ _ 8 -> true
+    | _ -> false
+  ScalarCodeTests.inspect "let f text = text ++ \"λ🌍\"" (fun entry ->
+    List.any clear (operations entry))
+
+let concat binding =
+  match binding.op with
+  | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_string_concat" | _ }) args -> [
+    (binding.id, args)
+  ]
+  | _ -> []
+
+let lowered source check =
+  match FunctionalLowerTests.build source FunctionalOptimize.enabled with
+  | Ok def ->
+    let blocks = def.entry.blocks
+    Expect.isTrue source (check (List.concatMap (fun block -> block.bindings) blocks))
+  | Err why -> Expect.fail why
+
+let linked value args pairs =
+  match (args, pairs) with
+  | ([], []) -> true
+  | (arg :: rest, (id, [left, right]) :: more) -> value = left && arg = right && linked id rest more
+  | _ -> false
+
+let chain source args =
+  lowered source (fun bindings -> linked 0 args (List.concatMap concat bindings))
+
+let separate _ =
+  let text = "let f a b c d e f =\n  let x = a ++ (b ++ c)\n  d ++ (e ++ f) ++ x"
+  lowered text (fun bindings ->
+    match List.concatMap concat bindings with
+    | [(p, [0, 1]), (x, [a, 2]), (q, [3, 4]), (r, [b, 5]), (_, [c, d])] ->
+      a = p && b = q && c = r && d = x
+    | _ -> false)
+
+let branch _ =
+  let text = "let f a b c d flag = if flag then a ++ (b ++ c) else d"
+  chain text [1, 2]
+
+let nested _ =
+  let text = "let f a b c d e flag = a ++ ((if flag then b ++ (c ++ d) else d) ++ e)"
+  lowered text (fun bindings ->
+    match List.concatMap concat bindings with
+    | [(p, [1, 2]), (_, [inner, 3]), (q, [0, merged]), (_, [outer, 4])] ->
+      inner = p && outer = q && merged > 5
+    | _ -> false)
+
+let formatted source literal computed =
+  let capture facts binding =
+    match binding.op with
+    | Anf.StringValue text -> Dict.insert binding.id text facts
+    | _ -> facts
+  let decimal binding =
+    match binding.op with
+    | Anf.Native DataOp.AppendInt [0, 1, suffix] -> [(binding.id, suffix)]
+    | _ -> []
+  let check bindings =
+    let literals = List.foldl capture Dict.empty bindings
+    match (List.concatMap decimal bindings, List.concatMap concat bindings) with
+    | ([(_, suffix)], []) -> not computed && Dict.get suffix literals = Some literal
+    | ([(id, suffix)], [(_, [prefix, 2])]) ->
+      computed && id = prefix && Dict.get suffix literals = Some literal
+    | _ -> false
+  lowered source check
+
+let bound _ =
+  let source = "let f i =\n  let text = Int.toString i\n  text ++ text"
+  let converted binding =
+    match binding.op with
+    | Anf.Native DataOp.ShowInt _ | Anf.Intrinsic FunctionInfo.ShowInt _ -> [binding.id]
+    | _ -> []
+  lowered source (fun instructions ->
+    match (List.concatMap converted instructions, List.concatMap concat instructions) with
+    | ([id], [(_, [a, b])]) -> id = a && id = b
+    | _ -> false)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native literal operations" [
+  Test.test "empty text reads no bytes" (fun _ -> reads "" []),
+  Test.test "one byte uses one byte" (fun _ -> reads "x" [(0, Machine.I8)]),
+  Test.test "two UTF-8 bytes use one halfword" (fun _ -> reads "λ" [(0, Machine.I16)]),
+  Test.test "three bytes use two overlapping halfwords" (fun _ -> reads "λx" [
+    (0, Machine.I16),
+    (1, Machine.I16)
+  ]),
+  Test.test "four UTF-8 bytes use one word" (fun _ -> reads "🌍" [(0, Machine.I32)]),
+  Test.test "five bytes overlap without reading padding" (fun _ -> reads "🌍x" [
+    (0, Machine.I32),
+    (1, Machine.I32)
+  ]),
+  Test.test "eight bytes use one wide load" (fun _ -> reads "🌍🌍" [(0, Machine.I64)]),
+  Test.test "nine bytes end at offset nine" (fun _ -> reads "🌍🌍z" [
+    (0, Machine.I64),
+    (1, Machine.I64)
+  ]),
+  Test.test "sixteen bytes are two full loads" (fun _ -> reads "0123456789abcdef" [
+    (0, Machine.I64),
+    (8, Machine.I64)
+  ]),
+  Test.test "seventeen bytes use the runtime" (fun _ -> reads "0123456789abcdefg" []),
+  Test.test "a high bit preserves the exact literal bytes" signed,
+  Test.test "stores partition an odd short literal" (fun _ -> writes "0123456789abcde" [
+    (0, Machine.I64),
+    (8, Machine.I32),
+    (12, Machine.I16),
+    (14, Machine.I8)
+  ]),
+  Test.test "the length is enough for the empty literal" (fun _ -> emitted "let f s = s = \"\"" Machine.I64 [
+    24
+  ]),
+  Test.test "a left literal checks two halfwords" (fun _ -> emitted "let f s = \"λx\" = s" Machine.I16 [
+    32,
+    33
+  ]),
+  Test.test "sixteen bytes can compare inline text or a view" both,
+  Test.test "long text retains structural equality" (fun _ ->
+    fallback "let f s = s = \"0123456789abcdefg\""),
+  Test.test "computed Strings retain structural equality" (fun _ ->
+    fallback "f : String -> String -> Bool\nlet f a b = a = b"),
+  Test.test "an empty suffix transfers the left owner" (fun _ ->
+    ScalarCodeTests.inspect "let f s = s ++ \"\"" (fun fn -> List.isEmpty (calls fn))),
+  Test.test "an empty prefix transfers the right owner" (fun _ ->
+    ScalarCodeTests.inspect "let f s = \"\" ++ s" (fun fn -> List.isEmpty (calls fn))),
+  Test.test "a fitting suffix needs one guarded store and a fallback" append,
+  Test.test "Unicode appends clear ASCII evidence" unicode,
+  Test.test "one concatenation preserves its inputs" (fun _ -> chain "let f a b = a ++ b" [1]),
+  Test.test "a right chain feeds its left buffer" (fun _ -> chain "let f a b c = a ++ (b ++ c)" [
+    1,
+    2
+  ]),
+  Test.test "a deep chain keeps operand order" (fun _ -> chain "let f a b c d e = a ++ (b ++ (c ++ (d ++ e)))" [
+    1,
+    2,
+    3,
+    4
+  ]),
+  Test.test "balanced append trees flatten in order" (fun _ -> chain "let f a b c d = (a ++ b) ++ (c ++ d)" [
+    1,
+    2,
+    3
+  ]),
+  Test.test "a chain stays inside its chosen branch" branch,
+  Test.test "a local value and its continuation have separate chains" separate,
+  Test.test "a branching operand has its own append order" nested,
+  Test.test "a decimal absorbs a following literal" (fun _ ->
+    formatted "let f s n = s ++ (Int.toString n ++ \"!\")" "!" false),
+  Test.test "a computed suffix runs after the decimal append" (fun _ ->
+    formatted "let f s n x = s ++ Int.toString n ++ x" "" true),
+  Test.test "a shared decimal retains one standalone conversion" bound,
+  Test.test "one runtime call accepts both the number and suffix" (fun _ ->
+    ScalarCodeTests.inspect "let f s n = s ++ Int.toString n ++ \"!\"" (fun fn ->
+      calls fn = ["fai_string_append_int_raw"]))
+]

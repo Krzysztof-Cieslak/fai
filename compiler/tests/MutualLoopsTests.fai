@@ -49,14 +49,146 @@ let pair _ =
     // Exercise only a frame-independent pair of entries.
     "module M\neven : Int -> List Int -> (Int * List Int)\nlet even n xs = if n = 0 then (n, xs) else odd (n - 1) xs\nodd : Int -> List Int -> (Int * List Int)\nlet odd n xs = if n = 0 then (n + 1, xs) else even (n - 1) xs"
   match (compile same FunctionalOptimize.enabled, compile text FunctionalOptimize.enabled) with
-  | (Some loop, Some boxed) ->
-    Expect.isTrue "all result lanes pass through" (not (calls loop) && calls boxed)
+  | (Some loop, Some cons) ->
+    let multi batch =
+      match batch.functions with
+      | entry :: _ -> not (calls batch) && entry.signature.returns = [Machine.I64, Machine.I64]
+      | _ -> false
+    Expect.isTrue "a compact cons no longer needs a temporary field array" (multi loop && multi cons && List.any (fun sig ->
+      sig.name = "fai_make_compact2") cons.imports)
   | _ -> Expect.fail "missing pair entries"
+
+let wide _ =
+  let text =
+    "module M\nlet even n xs = if n = 0 then (n, xs) else odd (n - 1) xs\nlet odd n xs = if n = 0 then (n, (n, 2, 3, 4, 5) :: xs) else even (n - 1) xs"
+  match compile text FunctionalOptimize.enabled with
+  | Some batch -> Expect.isTrue "a five-field array needs its original frame" (calls batch)
+  | None -> Expect.fail "missing wide constructor"
+
+let closed _ =
+  let text =
+    "module M\nlet even n xs = if n = 0 then (n, xs) else odd (n - 1) xs\nlet odd n xs = if n = 0 then (n, (1, 2, 3, 4, 5) :: xs) else even (n - 1) xs"
+  let options = FunctionalOptimize.enabled
+  match (compile text options, compile text { options with staticData = false }) with
+  | (Some loop, Some control) ->
+    let stored item = String.take 7 item.name = "lit_ff_" && Bytes.length item.bytes = 48
+    Expect.isTrue "each member owns its copy of the constant tuple" (not (calls loop) && calls control && List.any stored loop.data)
+  | _ -> Expect.fail "missing constant field group"
+
+let noCycle _ =
+  let text =
+    "module M\nlet even xs = match xs with | [] -> [] | x :: rest -> x :: odd rest\nlet odd xs = match xs with | [] -> [] | x :: rest -> x :: even rest"
+  match compile text FunctionalOptimize.enabled with
+  | Some batch -> Expect.isTrue "both calls must return before construction" (calls batch)
+  | None -> Expect.fail "missing mutual list producer"
+
+let textCycle _ =
+  let program =
+    "module M\nlet even n flag = if n <= 0 then 42 else if flag then odd (n - 1) (\"x\", \"y\") else odd n (\"x\", \"z\")\nlet odd n pair = if n <= 0 then 42 else even (n - 1) (pair = (\"x\", \"y\"))"
+  match compile program FunctionalOptimize.enabled with
+  | Some batch ->
+    let literals = List.map NativeLayout.textName ["x", "y", "z"]
+    let included name =
+      List.any (fun item -> item.name = name && not item.export && not item.writable) batch.data
+    Expect.isTrue "the immediate and boxed arguments have distinct block parameters" (not (calls batch) && List.all included literals)
+  | None -> Expect.fail "missing string literals in combined entry"
+
+let widths _ =
+  let program =
+    "module M\nlet even n = if n <= 0 then 42 else b n 9223372036854775807\nlet b n x = c n (x, \"s\") 3.5\nlet c n pair y = if pair = (0, \"\") || y < 0.0 then 0 else even (n - 1)"
+  match compile program FunctionalOptimize.enabled with
+  | Some ({ functions = first :: _ | _ } as batch) ->
+    let typed block = List.member Machine.F64 block.params && List.length block.params = 3
+    Expect.isTrue "a three-way loop keeps each member's own slots" (List.any typed first.blocks && not (calls batch))
+  | None | Some _ -> Expect.fail "missing three-member loop"
+
+let unequal _ =
+  let program =
+    "module M\nlet even n k = if n <= 0 then k 40 else odd (n - 1) \"payload\" k\nlet odd n s k = if s = \"\" then 0 else even n k"
+  match compile program FunctionalOptimize.enabled with
+  | Some batch ->
+    Expect.isTrue "a function parameter cannot occupy the temporary text slot" (not (calls batch))
+  | _ -> Expect.fail "missing callback loop"
+
+let straight _ =
+  let program =
+    "module M\nlet even n = if n <= 0 then 0 else b (n - 1)\nlet b n = if n <= 0 then 1 else c (n - 1)\nlet c n = if n <= 0 then 2 else even (n - 1)"
+  match compile program FunctionalOptimize.enabled with
+  | Some batch -> Expect.isTrue "three tail transfers become local branches" (not (calls batch))
+  | None -> Expect.fail "missing cycle"
+
+let component body members =
+  let db = DataTests.source body
+  let names = List.map (Global.name "M") members
+  let check id =
+    let (_, answer) = Query.get (FunctionalBackend.Component id) db
+    answer.result = Ok (FunctionalBackend.Definitions names)
+  Expect.isTrue "exact recursive component" (List.all check names)
+
+let binary =
+  "let even n = if n <= 0 then true else odd (n - 1)\nlet odd n = if n <= 0 then false else even (n - 1)"
+
+let verify body =
+  let run = DataTests.compile body
+  let member name =
+    let id = Global.name "M" name
+    let (_, owner) = Query.get (FunctionalBackend.OwnershipOf id) run.db
+    let (_, original) = Query.get (FunctionalBackend.Emitted id) run.db
+    match (owner.result, original.result, Dict.get (Global.text id) run.output.objects) with
+    | (Ok (FunctionalBackend.Function def), Ok (FunctionalBackend.Native before), Some batch) ->
+      let shapes = List.map (fun fn -> fn.signature)
+      OwnershipVerify.check def = Ok () && def.entry.signature.reuse = None && calls before && not (calls batch) && shapes before.functions = shapes batch.functions && List.tail before.functions = List.tail batch.functions
+    | _ -> false
+  Expect.isTrue "checked members transfer directly and keep their uniform entries" (List.isEmpty run.output.diagnostics && member "even" && member "odd")
+
+let selfOnly _ =
+  let body = "let even n = if n <= 0 then 0 else even (n - 1)"
+  let result = DataTests.compile body
+  let combined key =
+    match key with
+    | FunctionalBackend.Combined _ -> true
+    | _ -> false
+  match Dict.get "M.even" result.output.objects with
+  | Some batch ->
+    Expect.isTrue "only the ordinary loop is emitted" (not (calls batch) && not (List.any combined result.trace.runs))
+  | None -> Expect.fail "missing single loop"
+
+let force _ =
+  let body =
+    "let endValue = 16 / 4\nlet even n = if n <= 0 then endValue else odd (n - 1)\nlet odd n = if n <= 0 then 0 else even (n - 1)"
+  let output = (DataTests.compile body).output
+  match (Dict.get "M.even" output.objects, Dict.get "M.endValue" output.objects) with
+  | (Some { functions = first :: _ | _ }, Some { functions = forced :: _ | _ }) ->
+    Expect.isTrue "only the chosen branch forces the initializer" (ScalarCodeTests.calls first = [
+      forced.signature.name
+    ] && List.length (ScalarCodeTests.branches first) = 2)
+  | _ -> Expect.fail "missing effect-free initializer or combined entry"
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "mutual native loops" [
+  Test.test "the two predicate entries form one component" (fun _ -> component binary [
+    "even",
+    "odd"
+  ]),
+  Test.test "the three tail members form one exact component" (fun _ -> component "let a n = if n <= 0 then 0 else b (n - 1)\nlet b n = if n <= 0 then 1 else c (n - 1)\nlet c n = if n <= 0 then 2 else a (n - 1)" [
+    "a",
+    "b",
+    "c"
+  ]),
+  Test.test "both loop members retain their checked uniform bridges" (fun _ -> verify binary),
+  Test.test "terminal constructors need no incoming reuse convention" (fun _ ->
+    verify "type Cell = | Cell Int Int\nlet even n = if n <= 0 then Cell 11 31 else odd (n - 1)\nlet odd n = if n <= 0 then Cell 20 22 else even (n - 1)"),
+  Test.test "a forced global does not hide the sibling transfer" force,
+  Test.test "a self call stays outside mutual grouping" selfOnly,
   Test.test "combine different arities" flattened,
   Test.test "combine a complete multi-register transfer" pair,
+  Test.test "a wide result construction needs its field array" wide,
+  Test.test "a closed wide tuple crosses a mutual transfer without a field array" closed,
+  Test.test "mutual construction retains post-call work" noCycle,
+  Test.test "three members form a tail cycle" straight,
+  Test.test "a callback and a wider text-carrying member keep their own slots" unequal,
+  Test.test "pair and immediate members keep distinct layouts" textCycle,
+  Test.test "three members can carry different argument widths" widths,
   Test.test "retain non-tail calls" retained,
   Test.test "keep ordinary frames for captured closures" stack
 ]

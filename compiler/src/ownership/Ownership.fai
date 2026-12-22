@@ -142,10 +142,12 @@ let insertWith options calls analysis profiles definition =
     let entry = function options calls analysis profiles definition.scan signature definition.entry
     let lambdas = Dict.map (lifted options calls analysis profiles) definition.lambdas
     Ok {
+      callbacks = options.callbacks,
       calls = calls,
       entry = entry,
       id = definition.id,
       lambdas = lambdas,
+      staticData = options.staticData,
       targets = definition.targets
     }
 

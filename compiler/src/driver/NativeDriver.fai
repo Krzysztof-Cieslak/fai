@@ -71,6 +71,7 @@ let control language mode =
     "no-map-reuse",
     "no-reuse",
     "no-tokens",
+    "no-static",
     "no-stack"
   ]
 
@@ -182,6 +183,7 @@ let configured capacity language selection =
     shadow = selection = "shadow-bounds",
     spread = selection <> "no-spread",
     stack = selection <> "no-stack",
+    staticData = language = Program && selection <> "no-static",
     tokens = selection <> "no-tokens"
   }
   FunctionalBackend.configure options (FunctionalBackend.empty capacity)

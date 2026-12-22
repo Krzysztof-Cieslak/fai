@@ -1,0 +1,140 @@
+module NativeCallbackTests
+
+let repeated = "let f g n x = if n <= 0 then x else f g (n - 1) (g x)"
+
+let typed = "f : (Int -> Int) -> Int -> Int -> Int\n" ++ repeated
+
+let once = "f : (Int -> Int) -> Int -> Int\nlet f k x = k x"
+
+let target source expected =
+  let id = Global.name "M" "f"
+  let (_, answer) = Query.get (FunctionalBackend.Lower id) (DataTests.source source)
+  match answer.result with
+  | Ok (FunctionalBackend.Body def) ->
+    Expect.isTrue source (NativeCallback.invariant def.entry = expected)
+  | _ -> Expect.fail source
+
+let atomic op =
+  match op with
+  | Machine.AtomicLoad _ -> true
+  | _ -> false
+
+let address op =
+  match op with
+  | Machine.Load Machine.I64 _ 24 -> true
+  | _ -> false
+
+let indirect op =
+  match op with
+  | Machine.Indirect _ [Machine.I64, Machine.I64] [Machine.I64] [_, _] -> true
+  | _ -> false
+
+let optimized source =
+  let check entry =
+    let ops = ScalarCodeTests.operations entry
+    let count predicate = List.length (List.filter predicate ops)
+    count atomic = 1 && count address >= 1 && count indirect = 1 && List.member "fai_apply_one" (ScalarCodeTests.calls entry)
+  ScalarCodeTests.inspect source check
+
+let guard _ =
+  let check entry =
+    let ops = ScalarCodeTests.operations entry
+    let claim op =
+      match op with
+      | Machine.Imm Machine.Equal _ n -> [n]
+      | _ -> []
+    let checks = List.concatMap claim ops
+    List.member NativeLayout.immortal checks && List.member 3 checks && List.member 1 checks && List.any indirect ops
+  ScalarCodeTests.inspect once check
+
+let cached _ =
+  let check entry =
+    let loops block =
+      match block.exit with
+      | Machine.Jump (1, args) -> List.length args = 4
+      | _ -> false
+    let guarded block = List.any atomic block.ops
+    List.length (List.filter loops entry.blocks) = 2 && List.length (List.filter guarded entry.blocks) = 1 && List.any indirect (ScalarCodeTests.operations entry)
+  ScalarCodeTests.inspect typed check
+
+let disabled _ =
+  let controls = { FunctionalOptimize.enabled with callbacks = false }
+  ScalarCodeTests.configured controls typed (fun entry ->
+    not (List.any indirect (ScalarCodeTests.operations entry)) && List.member "fai_apply_one" (ScalarCodeTests.calls entry))
+
+let leaf body check =
+  let text = "let f k = fun a b -> " ++ body
+  match Dict.get "M.f" (DataTests.compile text).output.objects with
+  | Some { functions = _ :: code :: wrapper :: _ | _ } ->
+    Expect.isTrue text (String.take 7 code.signature.name = "lambda_" && wrapper.signature.name = NativeLayout.wrapper (Global.name "M" "f") && check code)
+  | _ -> Expect.fail text
+
+let combined body subtract =
+  let check code =
+    let checked op =
+      match op with
+      | Machine.AddOverflow _ _ -> not subtract
+      | Machine.SubOverflow _ _ -> subtract
+      | _ -> false
+    let operations = ScalarCodeTests.operations code
+    let fallback = if subtract then "fai_int_sub" else "fai_int_add"
+    List.any checked operations && List.member Machine.Cold operations && not (List.member Machine.Shr (ScalarCodeTests.binary code)) && ScalarCodeTests.calls code = [
+      fallback
+    ]
+  leaf body check
+
+let ordinary body =
+  let check code =
+    let calls = ScalarCodeTests.calls code
+    not (List.member "fai_int_add" calls || List.member "fai_int_sub" calls)
+  leaf body check
+
+let revised _ =
+  let other = "let f g n x = if n <= 0 then x else f g (n - 1) (g (g x))"
+  let run text db =
+    let revision = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] revision
+  let first = DataTests.compile repeated
+  let next = run other first.db
+  let restored = run repeated next.db
+  let count result =
+    match Dict.get "M.f" result.output.objects with
+    | Some { functions = first :: _ | _ } ->
+      let all = ScalarCodeTests.operations first
+      (List.length (List.filter atomic all), List.length (List.filter indirect all))
+    | _ -> (0, 0)
+  Expect.isTrue "one validated address can serve both calls" (count first = (1, 1) && count next = (1, 2) && next.output = (DataTests.compile other).output && restored.output = first.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native callback entries" [
+  Test.test "a stable loop callback has one arity" (fun _ ->
+    target repeated (Some { arity = 1, parameter = 0 })),
+  Test.test "a stable binary callback has two inputs" (fun _ ->
+    target "let f n g x = if n <= 0 then x else f (n - 1) g (g x 1)" (Some {
+      arity = 2,
+      parameter = 1
+    })),
+  Test.test "alternating functions cannot share an entry" (fun _ ->
+    target "let f g h n x = if n <= 0 then x else f h g (n - 1) (g x)" None),
+  Test.test "partial and complete calls cannot share an arity" (fun _ ->
+    target "let f g n x = if n <= 0 then g x 0 else\n  let h = g x\n  f g (n - 1) (h 1)" None),
+  Test.test "a nonrecursive call has no loop parameter" (fun _ -> target once None),
+  Test.test "one changed back-edge invalidates the callback" (fun _ ->
+    target "let f g h n x = if n <= 0 then x else if x < 0 then f h h (n - 1) x else f g h (n - 1) (g x)" None),
+  Test.test "a raw-result application can enter the uniform function directly" (fun _ ->
+    optimized once),
+  Test.test "a loop checks its callback header once" (fun _ -> optimized typed),
+  Test.test "loop entries and back-edges carry the address" cached,
+  Test.test "the guard requires permanence kind and arity" guard,
+  Test.test "dynamic dispatch remains available as a control" disabled,
+  Test.test "a body edit retains one address check" revised,
+  Test.test "the uniform subtraction leaf combines its operand checks" (fun _ ->
+    combined "a - b" true),
+  Test.test "the uniform addition leaf combines its operand checks" (fun _ ->
+    combined "a + b" false),
+  Test.test "reversing operands preserves checked subtraction" (fun _ -> combined "b - a" true),
+  Test.test "a repeated operand retains its original releases" (fun _ -> ordinary "a - a"),
+  Test.test "a captured addition needs the ordinary entry" (fun _ -> ordinary "a + k"),
+  Test.test "a second operation needs the ordinary entry" (fun _ -> ordinary "a - b + 1"),
+  Test.test "a floating operand keeps its own representation" (fun _ -> ordinary "a + b + 1.0")
+]

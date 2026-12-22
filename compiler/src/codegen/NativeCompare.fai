@@ -1,0 +1,77 @@
+module NativeCompare
+
+// Return tagged equality or a raw three-way ordering. In both cases
+// operands are borrowed until the last field of the comparison.
+let direct equality left right builder =
+  let flag op = Flow.emit Machine.I8 (Machine.Bin op left right)
+  if equality then
+    let (same, next) = flag Machine.Equal builder
+    NativeOps.boolean same next
+  else
+    let (lt, a) = flag Machine.Less builder
+    let (gt, b) = flag Machine.Greater a
+    let (low, c) = Flow.emit Machine.I64 (Machine.UnaryOp Machine.ExtendByte lt) b
+    let (high, d) = Flow.emit Machine.I64 (Machine.UnaryOp Machine.ExtendByte gt) c
+    Flow.emit Machine.I64 (Machine.Bin Machine.Sub high low) d
+
+let general equality left right builder =
+  if equality then
+    NativeOps.call "fai_equal_borrowed" [left, right] builder
+  else
+    let (order, next) = NativeOps.call "fai_compare_borrowed" [left, right] builder
+    Flow.emit Machine.I64 (Machine.Imm Machine.Shr order 1) next
+
+let result join = Option.withDefault (-1) (List.head join.params)
+
+let guarded equality left right builder =
+  let (fast, a) = Flow.reserve [] builder
+  let (slow, b) = Flow.reserve [] a
+  let (join, c) = Flow.reserve [Machine.I64] b
+  let (both, d) = Flow.emit Machine.I64 (Machine.Bin Machine.BitAnd left right) c
+  let (bit, e) = Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd both 1) d
+  let (small, f) = Flow.emit Machine.I8 (Machine.Imm Machine.Different bit 0) e
+  let (yes, g) = direct equality left right (Flow.enter fast (Flow.branch small fast slow f))
+  let (no, h) = general equality left right (Flow.enter slow (Flow.jump join [yes] g))
+  (result join, Flow.enter join (Flow.jump join [no] h))
+
+// A compact tag-zero product of at most eight statically uniform slots
+// has the same offsets under generic and concrete construction.
+let fields equality join left right offset slots builder =
+  match slots with
+  | [] -> Flow.close Machine.Trap builder
+  | first :: rest ->
+    let (x, a) = Flow.emit Machine.I64 (Machine.Load Machine.I64 left offset) builder
+    let (y, b) = Flow.emit Machine.I64 (Machine.Load Machine.I64 right offset) a
+    let (verdict, c) =
+      match first with
+      | ValueShape.Immediate -> direct equality x y b
+      | ValueShape.Integer -> guarded equality x y b
+      | _ -> general equality x y b
+    if List.isEmpty rest then
+      Flow.jump join [verdict] c
+    else
+      let (more, d) = Flow.reserve [] c
+      let equal = if equality then 3 else 0
+      let (same, e) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal verdict equal) d
+      let f = Flow.close (Machine.Branch same (Flow.edge more []) (Flow.edge join [verdict])) e
+      fields equality join left right (offset + 8) rest (Flow.enter more f)
+
+internal emit : String -> ValueShape.Comparison -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let emit op how x y builder =
+  let equality = op = "=" || op = "<>"
+  let (value, next) =
+    match how with
+    | ValueShape.Words -> direct equality x y builder
+    | ValueShape.Guard -> guarded equality x y builder
+    | ValueShape.Structural -> general equality x y builder
+    | ValueShape.Fields slots ->
+      let (join, first) = Flow.reserve [Machine.I64] builder
+      (result join, Flow.enter join (fields equality join x y 8 slots first))
+  if op = "compare" || op = "=" then
+    (value, next)
+  else if op = "<>" then
+    Flow.emit Machine.I64 (Machine.Imm Machine.BitXor value 2) next
+  else
+    let (zero, a) = NativeOps.constant 0 next
+    let (flag, b) = ScalarMachine.binary Machine.I8 op value zero a
+    NativeOps.boolean flag b

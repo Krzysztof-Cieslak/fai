@@ -51,11 +51,14 @@ let variable ctx locals span name state =
     | _ ->
       if builtin ctx name && (name <> "++" || not ctx.prelude) then
         operator span name state
-      else if Global.upper name && Dict.member name ctx.space.modules && not (Set.member name ctx.names || Dict.member name ctx.space.values) then
-        let message = "`" ++ name ++ "` is a module, not a value"
-        Functional.node span (Functional.Constant Functional.Unit) (Functional.issue span "FAI2017" message state)
       else
-        reference span (Functional.resolve ctx name) state
+        // A bare constructor is resolved before diagnosing a module used
+        // as a value. The same spelling can still qualify a module member.
+        if Global.upper name && Dict.member name ctx.space.modules && not (Set.member name ctx.names || Dict.member name ctx.space.values || Functional.preludeValue name) then
+          let message = "`" ++ name ++ "` is a module, not a value"
+          Functional.node span (Functional.Constant Functional.Unit) (Functional.issue span "FAI2017" message state)
+        else
+          reference span (Functional.resolve ctx name) state
 
 let flatten tree id args =
   match (Ast.expression tree id).kind with

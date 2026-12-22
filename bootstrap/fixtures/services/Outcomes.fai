@@ -5,10 +5,10 @@ let increment n = n + 1
 lookup : Int -> Option Int
 let lookup n = if n % 2 = 0 then Some (increment n) else None
 
-checked : Int -> Result Int String
-let checked n = if n % 2 = 0 then Ok (increment n) else Err "missing"
+checked : String -> Int -> Result Int String
+let checked message n = if n % 2 = 0 then Ok (increment n) else Err message
 
-let walk n acc =
+let walk message n acc =
   if n <= 0 then
     acc
   else
@@ -16,9 +16,9 @@ let walk n acc =
       match lookup n with
       | Some found -> acc + found
       | None -> acc
-    match checked n with
-    | Ok found -> walk (n - 1) (value + found)
-    | Err _ -> walk (n - 1) value
+    match checked message n with
+    | Ok found -> walk message (n - 1) (value + found)
+    | Err _ -> walk message (n - 1) value
 
 public main : Runtime -> Unit / { Console }
-let main runtime = runtime.console.writeLine (Int.toString (walk 200000 0))
+let main runtime = runtime.console.writeLine (Int.toString (walk "missing" 200000 0))

@@ -17,7 +17,7 @@ let inspect source =
 
 let tag op =
   match op with
-  | Anf.Tag value -> [value]
+  | Anf.Tag value _ -> [value]
   | _ -> []
 
 let tags source count =
@@ -77,8 +77,73 @@ let linear source =
     Expect.isTrue (Int.toString small ++ " -> " ++ Int.toString large) (large > small && large <= small * 2 + 8)
   | _ -> Expect.fail (source 3)
 
+let header op =
+  match op with
+  | Machine.AtomicLoad _ -> true
+  | _ -> false
+
+let bit op =
+  match op with
+  | Machine.Imm Machine.BitAnd _ 1 -> true
+  | _ -> false
+
+let immediate source predicate =
+  let check entry =
+    let ops = ScalarCodeTests.operations entry
+    let test op =
+      match op with
+      | Machine.Imm kind _ 0 -> kind = predicate
+      | _ -> false
+    Expect.isTrue source (List.isEmpty (ScalarCodeTests.calls entry) && List.any bit ops && not (List.any header ops) && List.any test ops)
+  match Dict.get "M.f" (DataTests.compile source).output.objects with
+  | Some { functions = first :: _ | _ } -> check first
+  | _ -> Expect.fail source
+
+let inspectHeader source guard =
+  let check entry =
+    let ops = ScalarCodeTests.operations entry
+    List.length (List.filter header ops) = 1 && List.any bit ops = guard && not (List.member "fai_data_tag" (ScalarCodeTests.calls entry))
+  ScalarCodeTests.inspect source check
+
+let family width ordinal =
+  let other = { count = 1, name = Global.name "M" "A", tag = 0 }
+  let large = { count = width, name = Global.name "M" "B", tag = ordinal }
+  TagLayout.classify [other, large]
+
+let edit _ =
+  let source field pattern =
+    "module M\ntype T = | A " ++ field ++ " | B Int\nlet f x = match x with | A " ++ pattern ++ " -> true | B _ -> false"
+  let run text db =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.put "M" (Bytes.fromString text) db)
+  let empty = FunctionalBackend.empty 2048
+  let before = run (source "" "") empty
+  let next = run (source "Int" "_") before.db
+  let fresh = run (source "Int" "_") empty
+  let restored = run (source "" "") next.db
+  Expect.isTrue "the constructor domain controls tag lowering" (List.isEmpty next.output.diagnostics && List.isEmpty before.output.diagnostics && next.output = fresh.output && next.output.objects <> before.output.objects && restored.output = before.output)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "lowering match tests and continuations" [
+  Test.test "list emptiness uses the immediate bit" (fun _ ->
+    immediate "let f xs = match xs with | [] -> true | _ :: _ -> false" Machine.Different),
+  Test.test "a boxed first case tests the clear bit" (fun _ ->
+    immediate "type T = | Full Int | Empty\nlet f t = match t with | Full _ -> false | Empty -> true" Machine.Equal),
+  Test.test "a closed constructor family reads one compact tag" (fun _ ->
+    inspectHeader "type T = | A Int | B String | C Int\nlet f x = match x with | A _ -> 1 | B _ -> 2 | C _ -> 3" false),
+  Test.test "a mixed constructor family guards its one tag read" (fun _ ->
+    inspectHeader "type T = | A | B String | C Int\nlet f x = match x with | A -> 1 | B _ -> 2 | C _ -> 3" true),
+  Test.test "an enumeration needs no header read" (fun _ ->
+    ScalarCodeTests.inspect "type T = | A | B | C\nlet f x = match x with | A -> 1 | B -> 2 | C -> 3" (fun entry ->
+      List.isEmpty (ScalarCodeTests.calls entry) && not (List.any header (ScalarCodeTests.operations entry)))),
+  Test.test "eight fields and tag 2047 still fit" (fun _ ->
+    Expect.isTrue "compact header" (family 8 2047 = TagLayout.Compact)),
+  Test.test "a possible ninth scalar slot keeps the general reader" (fun _ ->
+    Expect.isTrue "wide bitmap" (family 9 1 = TagLayout.General)),
+  Test.test "tag 2048 keeps the general reader" (fun _ ->
+    Expect.isTrue "extended tag" (family 1 2048 = TagLayout.General)),
+  Test.test "a constructor edit changes the tag observation and restores it on revert" edit,
   Test.test "share one tag across ordinary union arms" (fun _ ->
     tags "type T = | A Int | B Int | C Int\nlet f t = match t with | A _ -> 1 | B _ -> 2 | C _ -> 3" 1),
   Test.test "keep nested scrutinee tags separate" nested,
