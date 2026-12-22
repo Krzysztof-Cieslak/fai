@@ -1708,7 +1708,8 @@ include compiler/launcher archives, `release.json`, `SHA256SUMS`, `install.sh`, 
 1. Start with an explicit version or bump intent. Create a feature branch from
    current `origin/main`, then run `python3 scripts/release.py prepare VERSION`.
    This updates Cargo versions/lock entries and promotes Unreleased notes into a
-   dated release section while leaving a fresh Unreleased section.
+   dated release section. A single `### Deferred` subsection stays under
+   `[Unreleased]` until its entries move to an ordinary release category.
 2. Review and commit those edits. Run `python3 scripts/release.py validate
    --version VERSION`. Open the release-preparation PR and require the normal
    protected checks before merging. Never commit release preparation directly to main.

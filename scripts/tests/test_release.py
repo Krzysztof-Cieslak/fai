@@ -47,6 +47,11 @@ class ChangelogTests(unittest.TestCase):
         with self.assertRaises(release.ReleaseError):
             release.notes("## [Unreleased]\n## [1.0.0] - 2026-10-13\n### Added\n", "1.0.0")
 
+    def test_dated_notes_cannot_contain_a_deferred_section(self):
+        text = "## [Unreleased]\n\n## [1.0.0] - 2026-10-13\n- Ready.\n\n### Deferred\n- Pending.\n"
+        with self.assertRaisesRegex(release.ReleaseError, "Deferred"):
+            release.notes(text, "1.0.0")
+
     def test_prerelease_versions_sort_by_semver(self):
         self.assertLess(release.version_key("1.0.0-rc.2"), release.version_key("1.0.0-rc.10"))
         self.assertLess(release.version_key("1.0.0-rc.10"), release.version_key("1.0.0"))
@@ -318,6 +323,59 @@ class RepositoryTests(unittest.TestCase):
         self.git("switch", "main")
         with self.assertRaisesRegex(release.ReleaseError, "feature branch"):
             release.prepare("0.2.0", self.root)
+
+    def commit_changelog(self, body):
+        self.write("changelog.md", "# Changelog\n\n## [Unreleased]\n\n" + body)
+        self.git("commit", "-am", "Record pending changes")
+
+    def test_deferred_notes_stay_unreleased_across_releases(self):
+        deferred = "### Deferred\n- Work in progress.\n  Additional detail.\n- Another item."
+        ready = "### Added\n- First feature.\n\n### Fixed\n- First fix."
+        self.commit_changelog("### Added\n- First feature.\n\n" + deferred + "\n\n### Fixed\n- First fix.\n")
+        release.prepare("0.2.0", self.root)
+        self.git("commit", "-am", "Prepare compiler release")
+        self.assertEqual(release.validate("0.2.0", root=self.root)["notes"], ready + "\n")
+        text = (self.root / "changelog.md").read_text()
+        self.assertEqual(release.sections(text)["Unreleased"][0], deferred)
+        self.write("changelog.md", text.replace(deferred, "### Changed\n- Another change.\n\n" + deferred))
+        self.git("commit", "-am", "Record the next change")
+        release.prepare("patch", self.root)
+        self.git("commit", "-am", "Prepare the next release")
+        self.assertEqual(release.validate("0.2.1", root=self.root)["notes"], "### Changed\n- Another change.\n")
+        text = (self.root / "changelog.md").read_text()
+        self.assertEqual(release.sections(text)["Unreleased"][0], deferred)
+        self.assertEqual(release.notes(text, "0.2.0"), ready + "\n")
+
+    def test_only_deferred_entries_cannot_make_a_release(self):
+        self.commit_changelog("### Deferred\n- Work in progress.\n")
+        with self.assertRaisesRegex(release.ReleaseError, "needs new Unreleased entries"):
+            release.prepare("0.2.0", self.root)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_validation_still_blocks_an_ordinary_unreleased_entry_after_deferred_notes(self):
+        release.prepare("0.2.0", self.root)
+        text = (self.root / "changelog.md").read_text()
+        entries = "## [Unreleased]\n\n### Deferred\n- Pending.\n\n### Fixed\n- Unpromoted."
+        self.write("changelog.md", text.replace("## [Unreleased]", entries))
+        self.git("commit", "-am", "Add unpromoted release notes")
+        with self.assertRaisesRegex(release.ReleaseError, "Unreleased"):
+            release.validate("0.2.0", root=self.root)
+
+    def test_duplicate_deferred_groups_are_rejected(self):
+        self.commit_changelog("### Deferred\n- A.\n### Added\n- B.\n### Deferred\n- C.\n")
+        with self.assertRaisesRegex(release.ReleaseError, "duplicate"):
+            release.prepare("0.2.0", self.root)
+
+    def test_an_empty_deferred_heading_does_not_consume_the_next_group(self):
+        self.commit_changelog("### Deferred\n\n### Changed\n- Ready.\n")
+        with self.assertRaisesRegex(release.ReleaseError, "at least one"):
+            release.prepare("0.2.0", self.root)
+
+    def test_a_similar_heading_is_an_ordinary_release_section(self):
+        self.commit_changelog("### Deferred evaluation\n- Lazy sequences.\n")
+        release.prepare("0.2.0", self.root)
+        text = (self.root / "changelog.md").read_text()
+        self.assertEqual(release.notes(text, "0.2.0"), "### Deferred evaluation\n- Lazy sequences.\n")
 
     def test_prepare_resumes_an_interrupted_multi_file_edit(self):
         original = release.atomic_write

@@ -110,6 +110,12 @@ class PreparedMetadataTests(PackageFixture):
         with self.assertRaisesRegex(release.ReleaseError, "Unreleased"):
             package_release.prepared_packages("all", self.root)
 
+    def test_compiler_deferrals_do_not_apply_to_package_releases(self):
+        self.write("packages/alpha/changelog.md",
+                   "## [Unreleased]\n### Deferred\n- Pending.\n\n## [0.1.0] - 2026-10-15\n- Initial.\n")
+        with self.assertRaisesRegex(release.ReleaseError, "Unreleased"):
+            package_release.prepared_packages("all", self.root)
+
     def test_empty_release_notes_are_rejected(self):
         self.write("packages/alpha/changelog.md", "## [Unreleased]\n\n## [0.1.0] - 2026-10-15\n")
         with self.assertRaisesRegex(release.ReleaseError, "nonempty release"):
