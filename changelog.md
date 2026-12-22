@@ -18,6 +18,8 @@
   retained query storage over repeated source edits.
 - Add a private Fai compiler package and a reproducible Rust seed check for
   self-hosting development.
+- Allow release preparation to keep explicitly deferred changelog entries
+  under `[Unreleased]` across compiler releases.
 - Add `Url.queryValue` for the first decoded value of a case-sensitive query
   key, without building all pairs or copying plain keys.
 - Add read-only diagnostics for fresh-root locality and publication barriers in

@@ -20,11 +20,18 @@ python3 scripts/release.py prepare 0.2.0
 ```
 
 `prepare` also accepts `major`, `minor`, or `patch` from a stable workspace version.
-Prerelease transitions require an exact version. It updates the workspace version
-and internal Cargo.lock entries, moves Unreleased notes into a dated version
-section, and leaves a fresh Unreleased section. Changes are journaled under the
+Prerelease transitions require an exact version. Preparation updates the workspace
+version and internal Cargo.lock entries and moves release notes into a dated
+version section. Changes are journaled under the
 Git directory; after interruption rerun the same exact version. Conflicting user
 edits are retained and reported.
+
+To keep work out of a compiler release, put its entries under a single
+`### Deferred` heading in `[Unreleased]`. This subsection ends at the next
+level-three heading or the end of `[Unreleased]`. Preparation leaves it in
+place across releases. Move an entry into Added, Changed, Fixed, or Removed
+when it is ready. Dated sections cannot contain `### Deferred`. Source-package
+releases still require all Unreleased entries to be promoted.
 
 Review and commit the edits, then validate:
 
@@ -33,7 +40,7 @@ python3 scripts/release.py validate --version 0.2.0
 ```
 
 Validation requires a clean checkout, matching Cargo versions and lock records,
-an exact nonempty dated changelog section, and an empty Unreleased section.
+an exact nonempty dated changelog section, and no ordinary Unreleased entries.
 Publish the preparation PR and require all protected checks before merging.
 Prerelease compiler compatibility follows the package requirement rules: source
 packages exercised by full CI must explicitly accept the candidate prerelease.

@@ -23,6 +23,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z")
 HEADING = re.compile(r"^## \[([^\]]+)\](?: - (\d{4}-\d{2}-\d{2}))?\s*$", re.MULTILINE)
+DEFERRED = re.compile(r"^### Deferred[ \t]*(?:\n|\Z).*?(?=^###[ \t]|\Z)", re.MULTILINE | re.DOTALL)
 
 
 class ReleaseError(RuntimeError):
@@ -90,11 +91,26 @@ def has_entries(body):
     return bool(re.search(r"^[-*] \S", body, re.MULTILINE))
 
 
+def split_unreleased(body):
+    """Keep one explicitly deferred subsection in the compiler changelog."""
+    groups = list(DEFERRED.finditer(body))
+    if not groups:
+        return body, ""
+    if len(groups) > 1:
+        raise ReleaseError("duplicate Deferred subsection in Unreleased")
+    group = groups[0]
+    if not has_entries(group.group()):
+        raise ReleaseError("Deferred needs at least one changelog entry")
+    return (body[:group.start()] + body[group.end():]).strip(), group.group().strip()
+
+
 def notes(text, version):
     version_key(version)
     parsed = sections(text)
     if version not in parsed or not has_entries(parsed[version][0]):
         raise ReleaseError(f"changelog has no nonempty release section for {version}")
+    if DEFERRED.search(parsed[version][0]):
+        raise ReleaseError("Deferred entries belong under Unreleased")
     return parsed[version][0] + "\n"
 
 
@@ -149,8 +165,8 @@ def validate(version, source_ref="HEAD", root=ROOT, ancestry=False, build_only=F
     changelog = (root / "changelog.md").read_text(encoding="utf-8")
     parsed = sections(changelog)
     release_notes = "" if build_only else notes(changelog, version)
-    if not build_only and has_entries(parsed["Unreleased"][0]):
-        raise ReleaseError("move all Unreleased entries into the release section before publishing")
+    if not build_only and has_entries(split_unreleased(parsed["Unreleased"][0])[0]):
+        raise ReleaseError("move all non-deferred Unreleased entries into the release section before publishing")
     tag = f"v{version}"
     if not build_only:
         existing = subprocess.run(["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"], cwd=root, capture_output=True, text=True)
@@ -231,11 +247,14 @@ def prepare(version, root=ROOT):
         lock = re.sub(r'\[\[package\]\][\s\S]*?(?=\[\[package\]\]|\Z)', replace_lock, lock)
         changelog = (root / "changelog.md").read_text(encoding="utf-8")
         parsed = sections(changelog)
-        if version in parsed or not has_entries(parsed["Unreleased"][0]):
-            raise ReleaseError("release needs new Unreleased entries and a new version heading")
         body, start, end = parsed["Unreleased"]
+        body, deferred = split_unreleased(body)
+        if version in parsed or not has_entries(body):
+            raise ReleaseError("release needs new Unreleased entries and a new version heading")
         date = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
-        changelog = changelog[:start] + f"## [Unreleased]\n\n## [{version}] - {date}\n\n{body}\n\n" + changelog[end:]
+        retained = f"{deferred}\n\n" if deferred else ""
+        changelog = (changelog[:start] + f"## [Unreleased]\n\n{retained}"
+                     + f"## [{version}] - {date}\n\n{body}\n\n" + changelog[end:])
         sections(changelog)
         pending = {"version": version, "files": {name: {"before": sha(root / name), "after": content}
                     for name, content in {"Cargo.toml": cargo, "Cargo.lock": lock, "changelog.md": changelog}.items()}}
