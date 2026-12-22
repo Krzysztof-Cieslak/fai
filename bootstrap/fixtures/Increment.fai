@@ -1,0 +1,7 @@
+module Increment
+
+public inc : List Int -> List Int
+let inc xs =
+  match xs with
+  | [] -> []
+  | x :: rest -> (x + 1) :: inc rest

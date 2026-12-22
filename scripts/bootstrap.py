@@ -16,6 +16,7 @@ import tomllib
 
 import compiler
 import bootstrap_corpus
+import bootstrap_native
 
 ROOT = compiler.ROOT
 OUT = ROOT / "target/bootstrap"
@@ -117,19 +118,22 @@ def check_package(binary):
     return destination / "fai-boot"
 
 
-def rust_example(name, profile, *args, **kwargs):
+def rust_tools(profile):
     # Build both tools under the same Cargo feature selection. Their shared
     # dependencies include a large embedded native archive.
     command = ["cargo", "build", "--locked", "--profile", profile, "--message-format",
                "json-render-diagnostics", "-p", "fai-driver", "-p", "fai-tests",
+               "-p", "fai-clif-adapter", "--bin", "fai-clif-adapter",
                "--example", "bootstrap_sdk", "--example", "bootstrap_oracle"]
     output = subprocess.check_output(command, cwd=ROOT,
                                      env={**os.environ, "FAI_BUILD_PROFILE": profile})
     messages = (json.loads(line) for line in output.splitlines())
-    artifacts = [m["executable"] for m in messages if m["reason"] == "compiler-artifact"
-                 and m["target"]["name"] == name and m.get("executable")]
-    require(len(artifacts) == 1, f"expected one {name} executable from Cargo")
-    return subprocess.run([artifacts[0], *args], cwd=ROOT, check=True, **kwargs)
+    return {m["target"]["name"]: Path(m["executable"]) for m in messages
+            if m["reason"] == "compiler-artifact" and m.get("executable")}
+
+
+def rust_example(name, profile, *args, **kwargs):
+    return subprocess.run([rust_tools(profile)[name], *args], cwd=ROOT, check=True, **kwargs)
 
 
 def contents(directory):
@@ -266,10 +270,23 @@ def syntax(profile, paths, candidate):
     print(f"{count} matching syntax observations; {formatted} formatting round trips")
 
 
+def native(profile, candidate):
+    tools = rust_tools(profile)
+    directory = sdk(profile)
+    metadata = validate_sdk(directory, directory.name, pin()["target"], profile)
+    linker = json.loads((OUT / "reports" / f"sdk-{profile}.json").read_text())["linker"]
+    result = bootstrap_native.run(ROOT, OUT, candidate, tools["fai-clif-adapter"],
+                                  directory, metadata, linker["path"], tools["bootstrap_oracle"])
+    result["linker"] = linker
+    path = OUT / "reports/native.json"
+    write_json(path, result)
+    print(path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["seed", "check", "sdk", "reference", "compare",
-                                            "inventory", "baseline", "syntax"])
+                                            "inventory", "baseline", "syntax", "native"])
     parser.add_argument("files", nargs="*", help="Fai sources for reference, two reports for compare")
     parser.add_argument("--profile", choices=compiler.PROFILES, default="ci")
     parser.add_argument("--no-build", action="store_true", help="require a cached seed")
@@ -278,12 +295,17 @@ def main():
     args = parser.parse_args()
     if args.fai and args.action != "check":
         parser.error("--fai is only valid with check")
-    if args.candidate and args.action != "syntax":
-        parser.error("--candidate is only valid with syntax")
-    if args.action == "syntax":
+    if args.candidate and args.action not in {"syntax", "native"}:
+        parser.error("--candidate is only valid with syntax or native")
+    if args.action in {"syntax", "native"}:
+        if args.action == "native" and args.files:
+            parser.error("unexpected file arguments")
         candidate = (args.candidate.resolve(strict=True) if args.candidate else
                      check_package(seed(args.profile, args.no_build)))
-        syntax(args.profile, args.files, candidate)
+        if args.action == "syntax":
+            syntax(args.profile, args.files, candidate)
+        else:
+            native(args.profile, candidate)
         return
     if args.action == "compare":
         if len(args.files) != 2:

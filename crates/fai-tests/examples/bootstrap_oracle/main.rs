@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod measurements;
+mod native;
 mod syntax;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -130,6 +131,8 @@ fn main() -> Result<()> {
             println!("{}", measurements::baseline()?);
             Ok(())
         }
-        _ => Err("expected syntax, inventory or baseline".into()),
+        Some("kernel") => native::export(),
+        Some("verify-rc") => native::verify(),
+        _ => Err("expected syntax, inventory, baseline, kernel or verify-rc".into()),
     }
 }
