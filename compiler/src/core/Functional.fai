@@ -160,34 +160,37 @@ let node span op state =
 internal global : Global.Name -> Builder -> Builder
 let global id state = { state with globals = Set.insert id state.globals }
 
+internal preludeValue : String -> Bool
+let preludeValue name = List.member name [
+  "Some",
+  "None",
+  "Ok",
+  "Err",
+  "identity",
+  "const",
+  "not",
+  "compare",
+  "stdClock",
+  "stdConsole",
+  "stdConcurrency",
+  "stdEnv",
+  "stdFs",
+  "stdNet",
+  "stdRandom",
+  "stdTls",
+  "defaultRuntime",
+  ">>",
+  "|>",
+  "++"
+]
+
 internal resolve : Context -> String -> Global.Name
 let resolve ctx name =
   if String.contains name "." then
     Global.qualified ctx.scope (ModuleSpace.qualified ctx.space name)
   else if Dict.member name ctx.space.values then
     Global.name (Dict.getOr ctx.scope name ctx.space.values) name
-  else if not (Set.member name ctx.names) && List.member name [
-    "Some",
-    "None",
-    "Ok",
-    "Err",
-    "identity",
-    "const",
-    "not",
-    "compare",
-    "stdClock",
-    "stdConsole",
-    "stdConcurrency",
-    "stdEnv",
-    "stdFs",
-    "stdNet",
-    "stdRandom",
-    "stdTls",
-    "defaultRuntime",
-    ">>",
-    "|>",
-    "++"
-  ] then
+  else if not (Set.member name ctx.names) && preludeValue name then
     Global.name "Prelude" name
   else
     Global.name ctx.scope name

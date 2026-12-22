@@ -2,7 +2,14 @@ module Syntax
 
 internal type Span = { finish : Int, start : Int }
 
-internal type Issue = { code : String, message : String, span : Span }
+internal type Issue = {
+  code : String,
+  help : Option String,
+  message : String,
+  related : List (Span * String),
+  signature : Option String,
+  span : Span
+}
 
 internal type Kind =
   | LowerIdent
@@ -72,7 +79,14 @@ internal token : Kind -> Int -> Int -> Token
 let token kind start finish = { kind = kind, span = span start finish }
 
 internal issue : String -> Int -> Int -> String -> Issue
-let issue code start finish message = { code = code, message = message, span = span start finish }
+let issue code start finish message = {
+  code = code,
+  help = None,
+  message = message,
+  related = [],
+  signature = None,
+  span = span start finish
+}
 
 internal spelling : Bytes -> Span -> String
 let spelling bytes range =

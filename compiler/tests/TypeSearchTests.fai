@@ -1,0 +1,35 @@
+module TypeSearchTests
+
+let comparePattern raw ty expected =
+  match TypeSearch.parse raw with
+  | None -> Expect.fail ("invalid query: " ++ raw)
+  | Some query -> Expect.isTrue raw (TypeSearch.score query ty = expected)
+
+let generic = Poly.Parameter 7
+
+let row = Poly.record { fields = Dict.fromList [("x", Poly.int), ("y", Poly.bool)], tail = None }
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "type pattern search" [
+  Test.test "rename variables" (fun _ ->
+    comparePattern "'n -> 'n" (Poly.arrow generic Poly.pure generic) (Some 10)),
+  Test.test "specialize a hole" (fun _ ->
+    comparePattern "'n -> 'n" (Poly.arrow Poly.int Poly.pure Poly.int) (Some 6)),
+  Test.test "keep repeated holes equal" (fun _ ->
+    comparePattern "'n -> 'n" (Poly.arrow Poly.int Poly.pure Poly.bool) None),
+  Test.test "ignore arrow effects" (fun _ ->
+    comparePattern "Int -> Bool" (Poly.arrow Poly.int Poly.console Poly.bool) (Some 10)),
+  Test.test "match open records with extra fields" (fun _ ->
+    comparePattern "{ x : Int | _ }" row (Some 6)),
+  Test.test "check closed record width" (fun _ -> comparePattern "{ x : Int }" row None),
+  Test.test "canonical field order" (fun _ -> comparePattern "{ y : Bool, x : Int }" row (Some 10)),
+  Test.test "checked nested tuple" (fun _ ->
+    comparePattern "List (Int * Bool)" (Poly.list (Poly.Apply "*" [
+      Poly.int,
+      Poly.bool
+    ])) (Some 10)),
+  Test.test "a malformed type is not a wildcard" (fun _ ->
+    Expect.isTrue "missing arrow target" (Option.isNone (TypeSearch.parse "Int ->"))),
+  Test.test "reject an additional declaration" (fun _ ->
+    Expect.isTrue "trailing binding" (Option.isNone (TypeSearch.parse "Int\nlet y = 0")))
+]

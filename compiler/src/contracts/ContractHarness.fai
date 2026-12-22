@@ -53,7 +53,7 @@ let arguments body =
   let reader = field (ContractTerm.reference (Global.name "Prelude" "stdEnv")) "args"
   cases (call reader [
     ContractTerm.unit
-  ]) [(argumentList 5, body), (ContractTerm.Ignore, fun _ -> text "invalid worker arguments")]
+  ]) [(argumentList 6, body), (ContractTerm.Ignore, fun _ -> text "invalid worker arguments")]
 
 let report result = cases result [
   (arm "Test" "Passed" 0, fun _ -> pass),
@@ -79,39 +79,38 @@ let sized value = join [length value, text ":", value]
 
 let metadata args =
   let entry = at 0 args
-  let record = join [
+  join [
+    sized (field entry "kind"),
     flag (field entry "focused"),
     flag (field entry "skipped"),
     sized (field entry "id"),
     sized (field entry "name"),
-    sized (field entry "reason")
+    sized (field entry "reason"),
+    sized (field entry "source")
   ]
-  ContractTerm.branch (ContractTerm.binary "=" (field entry "kind") (text "case")) record (text "")
 
 let mapped transform values = invoke "List" "map" [ContractTerm.lambda [variable] transform, values]
 
 let discover suite _ =
   let entries = mapped metadata (invoke "Test" "manifest" [suite])
-  publish (join [text "cases:", invoke "String" "join" [text "", entries]])
+  publish (join [text "sites:", invoke "String" "join" [text "", entries]])
 
 let describe args =
   let issue = at 0 args
+  let context = mapped (fun items -> sized (at 0 items)) (field issue "context")
   join [
-    field issue "kind",
-    text ": ",
-    field issue "message",
-    text "\nexpected: ",
-    field issue "expected",
-    text "\nactual: ",
-    field issue "actual",
-    text "\n",
-    invoke "String" "join" [text "\n", field issue "context"]
+    sized (field issue "kind"),
+    sized (field issue "message"),
+    sized (field issue "expected"),
+    sized (field issue "actual"),
+    sized (field issue "source"),
+    sized (invoke "String" "join" [text "", context])
   ]
 
 let detail result =
   let issues = invoke "Test" "issues" [result]
-  let message = invoke "String" "join" [text "\n", mapped describe issues]
-  ContractTerm.branch (invoke "Test" "successful" [result]) pass (fail message)
+  let message = invoke "String" "join" [text "", mapped describe issues]
+  ContractTerm.branch (invoke "Test" "successful" [result]) pass (join [text "issues:", message])
 
 let execute suite runtime =
   let run args =
@@ -119,7 +118,7 @@ let execute suite runtime =
     let result = invoke "Test" "execute" [
       suite,
       id,
-      id,
+      at 5 args,
       runtime,
       number (at 0 args),
       number (at 1 args),

@@ -750,13 +750,22 @@ fn validate_code(
     contracts: bool,
     name: &str,
 ) -> Result<(), DriverError> {
-    let checked = crate::build_library(session.db(), files);
+    let checked = if crate::candidate::active() {
+        crate::candidate::library(session, files)
+    } else {
+        crate::build_library(session.db(), files)
+    };
     if !checked.ok {
         return Err(validation_error(session, &checked.diagnostics, name));
     }
     if contracts {
         for &file in files {
             if matches!(file.role(session.db()), fai_db::SourceRole::Executable(_)) {
+                if crate::candidate::active() {
+                    crate::candidate::image(session, file, &[])
+                        .map_err(|error| code_error(fai_package::PUBLISH_VALIDATION, error))?;
+                    continue;
+                }
                 let bundle = crate::build_run_bundle_with_deps(
                     session.db(),
                     file,
@@ -767,12 +776,28 @@ fn validate_code(
                 }
             }
         }
+        let options = crate::TestOptions { list: false, deny_focused: true };
+        if crate::candidate::active() {
+            let run = crate::prepare_candidate_tests(
+                session,
+                files,
+                None,
+                crate::TestConfig::default(),
+                options,
+            )?
+            .execute()
+            .map_err(|error| code_error(fai_package::PUBLISH_VALIDATION, error))?;
+            if !run.outcome.ok {
+                return Err(located_validation_error(&run.map, &run.outcome.diagnostics, name));
+            }
+            return Ok(());
+        }
         let mut plan = crate::build_test_plan_with_options(
             session.db(),
             files,
             None,
             crate::TestConfig::default(),
-            crate::TestOptions { list: false, deny_focused: true },
+            options,
         );
         crate::configure_test_plan(&mut plan, session);
         let execution = crate::execute_tests(&plan, &mut |_| {});
@@ -789,6 +814,14 @@ fn validation_error(
     diagnostics: &[fai_diagnostics::Diagnostic],
     name: &str,
 ) -> DriverError {
+    located_validation_error(&session.resolver(), diagnostics, name)
+}
+
+fn located_validation_error(
+    resolver: &dyn fai_span::SpanResolver,
+    diagnostics: &[fai_diagnostics::Diagnostic],
+    name: &str,
+) -> DriverError {
     let mut all = vec![fai_diagnostics::Diagnostic::error(
         fai_package::PUBLISH_VALIDATION,
         format!("release candidate {name} failed validation"),
@@ -798,9 +831,9 @@ fn validation_error(
     DriverError::Project(Box::new(crate::ProjectError {
         human: format!(
             "release candidate {name} failed validation\n{}",
-            fai_diagnostics::render_human(diagnostics, &session.resolver(), false)
+            fai_diagnostics::render_human(diagnostics, resolver, false)
         ),
-        diagnostics: fai_diagnostics::wire::to_wire(&all, &session.resolver()),
+        diagnostics: fai_diagnostics::wire::to_wire(&all, resolver),
     }))
 }
 

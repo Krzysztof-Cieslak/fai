@@ -1,0 +1,459 @@
+module DocumentIndex
+
+// The editor and query command consume the same declaration and occurrence
+// identities as code generation. Coordinates stay in this presentation query.
+let text = JsonText.string
+
+let array = JsonText.array
+
+let object = JsonText.object
+
+let span = TreeReport.span
+
+let number = Int.toString
+
+internal type Context = {
+  bytes : Bytes,
+  contracts : Dict Int (List String),
+  detailed : Bool,
+  docs : Dict Int (List String),
+  interfaces : Dict String Algebra.Interface,
+  kinds : TypeKinds.Table,
+  puns : Set Int,
+  signatures : Dict Int (Dict Int String),
+  tokens : Array Syntax.Token
+}
+
+first : Array Syntax.Token -> Int -> Int -> Int -> Int
+let first tokens offset lo hi =
+  if lo >= hi then
+    lo
+  else
+    let mid = lo + (hi - lo) / 2
+    let token = Array.unsafeGet mid tokens
+    if token.span.start < offset then
+      first tokens offset (mid + 1) hi
+    else
+      first tokens offset lo mid
+
+let at tokens offset = first tokens offset 0 (Array.length tokens)
+
+findName : Context -> String -> Syntax.Span -> Int -> Int -> Syntax.Span
+let findName ctx name fallback index left =
+  if left = 0 || index >= Array.length ctx.tokens then
+    fallback
+  else
+    let token = Array.unsafeGet index ctx.tokens
+    if token.span.finish > fallback.finish then
+      fallback
+    else if Syntax.spelling ctx.bytes token.span = name then
+      token.span
+    else
+      findName ctx name fallback (index + 1) (left - 1)
+
+let identifier ctx name range = findName ctx name range (at ctx.tokens range.start) 7
+
+comment : Context -> Dict Int (List String) -> Syntax.Comment -> Dict Int (List String)
+let comment ctx seen item =
+  if item.kind = Syntax.Doc then
+    match Array.get (at ctx.tokens item.span.finish) ctx.tokens with
+    | Some next ->
+      let start = next.span.start
+      let raw = Syntax.spelling ctx.bytes item.span
+      let line = String.drop (if String.take 4 raw = "/// " then 4 else 3) (String.trim raw)
+      Dict.insert start (line :: Dict.getOr [] start seen) seen
+    | None -> seen
+  else
+    seen
+
+puns : Ast.Module -> Set Int -> Ast.Node Ast.Pattern -> Set Int
+let puns tree known node =
+  match node.kind with
+  | Ast.PatRecord fields _ ->
+    List.foldl (fun seen field ->
+      if field.punned then
+        Set.insert (Ast.pattern tree field.pat).span.start seen
+      else
+        seen) known fields
+  | _ -> known
+
+signatureNames : Ast.Module -> Dict Int (Dict Int String) -> Ast.Node Ast.Item -> Dict Int (Dict Int String)
+let signatureNames tree names item =
+  match item.kind with
+  | Ast.Signature _ _ id | Ast.Foreign _ _ _ id ->
+    Dict.insert item.span.start (TypeSyntax.spellings tree id) names
+  | _ -> names
+
+// Read examples from syntax, including those excluded from compilation in
+// authenticated standard modules. Every nested scope has its own subject.
+let contractBinder tree id =
+  match (Ast.pattern tree id).kind with
+  | Ast.Bind name -> [text name]
+  | _ -> []
+
+let attach subject kind names site found =
+  match subject with
+  | None -> found
+  | Some start ->
+    let entry = array [text kind, array names, span site]
+    Dict.insert start (entry :: Dict.getOr [] start found) found
+
+contracts : Ast.Module -> List Ast.ItemId -> Option Int -> Dict Int (List String) -> Dict Int (List String)
+let contracts tree pending subject found =
+  match pending with
+  | [] -> found
+  | id :: rest ->
+    let item = Ast.item tree id
+    match item.kind with
+    | Ast.Binding _ _ _ _ -> contracts tree rest (Some item.span.start) found
+    | Ast.Example _ -> contracts tree rest subject (attach subject "example" [] item.span found)
+    | Ast.Forall params _ ->
+      let names = List.concatMap (contractBinder tree) params
+      contracts tree rest subject (attach subject "forall" names item.span found)
+    | Ast.Nested _ children -> contracts tree rest subject (contracts tree children None found)
+    | _ -> contracts tree rest subject found
+
+internal context : Bytes -> Ast.Module -> Syntax.Lexed -> Bool -> Dict String Algebra.Interface -> TypeKinds.Table -> Context
+let context bytes tree lexed detailed interfaces kinds =
+  let initial = {
+    bytes = bytes,
+    contracts = contracts tree tree.roots None Dict.empty,
+    detailed = detailed,
+    docs = Dict.empty,
+    interfaces = interfaces,
+    kinds = kinds,
+    puns = if detailed then Array.foldl (puns tree) Set.empty tree.patterns else Set.empty,
+    signatures = Array.foldl (signatureNames tree) Dict.empty tree.items,
+    tokens = lexed.tokens
+  }
+  { initial with docs = List.foldl (comment initial) Dict.empty lexed.comments }
+
+prose : Context -> Functional.Locations -> String
+let prose ctx site =
+  let before = Dict.getOr [] site.signature.start ctx.docs
+  let lines = if List.isEmpty before then Dict.getOr [] site.binding.start ctx.docs else before
+  String.join "\n" (List.reverse lines)
+
+let visibility value =
+  match value with
+  | Ast.Private -> text "private"
+  | Ast.Public -> text "public"
+  | Ast.Internal -> text "internal"
+
+let display value = text (TypeDisplay.show value)
+
+let local owner index = Global.text owner ++ "$local$" ++ number index
+
+let namedSpan bytes range name =
+  let size = Bytes.length (Bytes.fromString name)
+  let suffix = Syntax.span (range.finish - size) range.finish
+  if suffix.start >= range.start && Syntax.spelling bytes suffix = name then suffix else range
+
+type Patterns = { bindings : List String, references : List String }
+
+type Scope = {
+  ctx : Context,
+  owner : Global.Name,
+  sites : Functional.Locations,
+  types : Dict Int Poly.Ty
+}
+
+binder : Scope -> Syntax.Span -> Syntax.Span -> Bool -> Int -> Patterns -> Patterns
+let binder scope range window editable slot found =
+  let name = Dict.getOr "" slot scope.sites.locals
+  let entry = array [
+    span (namedSpan scope.ctx.bytes range name),
+    text (local scope.owner slot),
+    text name,
+    JsonText.option display (Dict.get slot scope.types),
+    span window,
+    JsonText.boolean (editable && not (Set.member range.start scope.ctx.puns))
+  ]
+  { found with bindings = entry :: found.bindings }
+
+area : Scope -> Int -> Syntax.Span
+let area scope id = Dict.getOr scope.sites.binding id scope.sites.positions
+
+pattern : Scope -> Syntax.Span -> Patterns -> Functional.Pattern -> Patterns
+let pattern scope window found value =
+  match value with
+  | Functional.Pattern site shape ->
+    let range = area scope site
+    let visit = pattern scope window
+    match shape with
+    | Functional.Bind slot -> binder scope range window true slot found
+    | Functional.As inner slot -> binder scope range window false slot (visit found inner)
+    | Functional.TuplePattern items | Functional.Either items -> List.foldl visit found items
+    | Functional.RecordPattern fields _ ->
+      List.foldl visit found (List.map Functional.fieldValue fields)
+    | Functional.Case key items ->
+      let after = List.foldl visit found items
+      if key.scope = "$List" then
+        after
+      else
+        let name = findName scope.ctx key.binding range (at scope.ctx.tokens range.start) 514
+        let reference = array [span name, span name, text (Global.text key), text key.binding]
+        { after with references = reference :: after.references }
+    | _ -> found
+
+let scopes scope id op acc =
+  match op with
+  | Functional.Lambda params body -> List.foldl (pattern scope (area scope body)) acc params
+  | Functional.Match _ arms ->
+    List.foldl (fun found arm -> pattern scope (area scope arm.body) found arm.pattern) acc arms
+  | Functional.Sequence bindings _ ->
+    let finish = (area scope id).finish
+    let bind found binding =
+      let window = Syntax.span (area scope binding.body).finish finish
+      pattern scope window found binding.pattern
+    List.foldl bind acc bindings
+  | _ -> acc
+
+patterns : Context -> Functional.Body -> Functional.Locations -> Dict Int Poly.Ty -> Patterns
+let patterns ctx body sites types =
+  let empty = { bindings = [], references = [] }
+  if ctx.detailed then
+    let scope = { ctx = ctx, owner = body.id, sites = sites, types = types }
+    let initial = List.foldl (pattern scope sites.binding) empty body.parameters
+    Dict.foldl (scopes scope) initial body.nodes
+  else
+    empty
+
+let parameters ty reversed =
+  match ty with
+  | Poly.Apply "->" [input, _, result] ->
+    let name = TypeDisplay.show input
+    let label = if arrow input then "(" ++ name ++ ")" else name
+    parameters result (text label :: reversed)
+  | _ -> (List.reverse reversed, display ty)
+
+let call site head key name ty args =
+  let (inputs, output) = parameters ty []
+  array [span site, span head, text key, text name, output, array inputs, array args]
+
+let recordFields value =
+  match Poly.fields value with
+  | Some row -> Dict.toList (Dict.map (fun _ ty -> TypeDisplay.show ty) row.fields)
+  | None -> []
+
+target : Functional.Body -> Dict Int String -> Int -> String * String
+let target body names id =
+  match Dict.get id body.nodes with
+  | Some (Functional.Local slot) -> (local body.id slot, Dict.getOr "" slot names)
+  | Some (Functional.Reference key) -> (Global.text key, key.binding)
+  | Some (Functional.Alias inner) -> target body names inner
+  | _ -> ("", "")
+
+type Details = { calls : List String, references : List String, types : List String }
+
+term : Context -> Functional.Body -> Functional.Locations -> Dict Int Poly.Ty -> Int -> Functional.Op -> Details -> Details
+let term ctx body sites types index op acc =
+  match Dict.get index sites.positions with
+  | None -> acc
+  | Some location ->
+    let observed = Dict.get index types
+    let rows =
+      match observed with
+      | None -> acc.types
+      | Some ty ->
+        let parts = recordFields ty
+        let fields = List.map namedPair parts
+        array [span location, display ty, array fields] :: acc.types
+    match op with
+    | Functional.Reference _ | Functional.Local _ ->
+      let (key, name) = target body sites.locals index
+      let record = array [
+        span location,
+        span (namedSpan ctx.bytes location name),
+        text key,
+        text name
+      ]
+      let calls =
+        match observed with
+        | Some (Poly.Apply "->" _ as ty) -> call location location key name ty [] :: acc.calls
+        | _ -> acc.calls
+      { acc with calls = calls, references = record :: acc.references, types = rows }
+    | Functional.Application head args ->
+      let (key, name) = target body sites.locals head
+      match (Dict.get head types, Dict.get head sites.positions) with
+      | (Some ty, Some callee) ->
+        let bounds = List.map (fun arg -> span (Dict.getOr location arg sites.positions)) args
+        let record = call location callee key name ty bounds
+        { acc with calls = record :: acc.calls, types = rows }
+      | _ -> { acc with types = rows }
+    | _ -> { acc with types = rows }
+
+let namedPair entry =
+  match entry with
+  | (key, name) -> array [text key, text name]
+
+let emptyDetails = { calls = [], references = [], types = [] }
+
+symbol : Context -> Functional.Module -> Dict Global.Name FunctionInfo.Typed -> Global.Name -> Functional.Header -> List String -> List String
+let symbol ctx file checked id header acc =
+  match (Dict.get id file.locations, Dict.get id file.bodies) with
+  | (Some sites, Some body) ->
+    let solved = Dict.get id checked
+    let scheme =
+      match solved with
+      | Some typed -> Some typed.signature.scheme
+      | None -> header.signature
+    let locals = Option.withDefault Dict.empty (Option.map (fun typed -> typed.locals) solved)
+    let types = Option.withDefault Dict.empty (Option.map (fun typed -> typed.types) solved)
+    let details =
+      if ctx.detailed then
+        Dict.foldl (term ctx body sites types) emptyDetails body.nodes
+      else
+        emptyDetails
+    let lexical = patterns ctx body sites locals
+    let site = identifier ctx id.binding sites.binding
+    let signature = identifier ctx id.binding sites.signature
+    let names = Dict.getOr Dict.empty sites.signature.start ctx.signatures
+    let presented ty = text (TypeDisplay.render ctx.kinds names ty)
+    let row = object [
+      ("key", text (Global.text id)),
+      ("visibility", visibility header.visibility),
+      ("function", JsonText.boolean (header.arity > 0 || Option.withDefault false (Option.map arrow scheme))),
+      ("span", span sites.binding),
+      ("name", span site),
+      ("signature", span sites.signature),
+      ("annotation", span signature),
+      ("type", JsonText.option presented scheme),
+      ("doc", text (prose ctx sites)),
+      ("locals", array lexical.bindings),
+      ("references", array (List.append lexical.references details.references)),
+      ("calls", array details.calls),
+      ("expressions", array details.types),
+      ("contracts", array (List.reverse (Dict.getOr [] sites.binding.start ctx.contracts))),
+      ("capabilities", array (Option.withDefault [] (Option.map (fun ty -> capabilities ctx.interfaces ty []) scheme)))
+    ]
+    row :: acc
+  | _ -> acc
+
+let arrow ty =
+  match ty with
+  | Poly.Apply "->" _ -> true
+  | _ -> false
+
+let host interfaces value =
+  match value with
+  | Poly.Apply name [] ->
+    let member = (Global.qualified "" name).binding
+    if Dict.member name interfaces then Some member else None
+  | _ -> None
+
+let capability interfaces name value found =
+  match host interfaces value with
+  | None -> found
+  | Some kind -> array [text name, text kind] :: found
+
+let capabilities interfaces scheme acc =
+  match scheme with
+  | Poly.Apply "->" [input, _, rest] ->
+    let more =
+      match Poly.fields input with
+      | Some fields -> Dict.foldl (capability interfaces) acc fields.fields
+      | None ->
+        match host interfaces input with
+        | Some kind -> array [text kind, text kind] :: acc
+        | None -> acc
+    capabilities interfaces rest more
+  | _ -> acc
+
+let modules tree prefix acc id =
+  let item = Ast.item tree id
+  match item.kind with
+  | Ast.Nested name children ->
+    let scope = prefix ++ "." ++ name
+    let row = array [text scope, span item.span]
+    List.foldl (modules tree scope) (row :: acc) children
+  | _ -> acc
+
+token : Syntax.Token -> String
+let token tok = array [span tok.span, text (Syntax.name tok.kind)]
+
+commentToken : Syntax.Comment -> String
+let commentToken item = array [span item.span, text "Comment"]
+
+let exported root pair value acc =
+  match pair with
+  | (scope, name) -> if scope = root then array [text name, text value] :: acc else acc
+
+importSite : ModuleSpace.Names -> Ast.Import -> String
+let importSite names entry =
+  let alias =
+    Option.withDefault (Option.withDefault "" (List.head (List.reverse entry.path))) entry.alias
+  let parts =
+    match entry.aliasSpan with
+    | None -> entry.pathSpans
+    | Some site -> site :: entry.pathSpans
+  array [
+    span entry.span,
+    text alias,
+    text (Dict.getOr "" alias names.modules),
+    array (List.map span parts)
+  ]
+
+constructor : Context -> Functional.Module -> String -> String -> Ast.Visibility -> Bool -> List String -> Ast.Variant -> List String
+let constructor ctx file scope ty access hidden found variant =
+  let id = Global.name scope variant.name
+  let member = Global.text id
+  let detail =
+    match Dict.get (scope ++ "." ++ ty) file.definitions with
+    | Some definition ->
+      match definition.form with
+      | Algebra.Union cases ->
+        let value =
+          Poly.Apply (Global.text definition.id) (List.map Poly.Parameter (List.range 0 definition.arity))
+        Option.map (fun item ->
+          Poly.function item.fields Poly.pure value) (List.find (fun item -> item.name = id) cases)
+      | _ -> None
+    | _ -> None
+  let entry = array [
+    text member,
+    span variant.span,
+    span (identifier ctx variant.name variant.span),
+    visibility (if hidden then Ast.Private else access),
+    JsonText.option display detail
+  ]
+  entry :: found
+
+let constructors ctx file tree scope acc id =
+  match (Ast.item tree id).kind with
+  | Ast.Nested name children ->
+    List.foldl (constructors ctx file tree (scope ++ "." ++ name)) acc children
+  | Ast.TypeDecl access hidden ty _ (Ast.Union cases) ->
+    List.foldl (constructor ctx file scope ty access hidden) acc cases
+  | _ -> acc
+
+internal render : String -> Context -> Ast.Module -> Syntax.Lexed -> ModuleSpace.Names -> Option Functional.Module -> Dict Global.Name FunctionInfo.Typed -> String
+let render path ctx tree lexed names collected checked =
+  let root =
+    match collected with
+    | Some file -> file.name
+    | None -> Option.withDefault "" tree.name
+  let definitions =
+    match collected with
+    | Some file -> Dict.foldl (symbol ctx file checked) [] file.headers
+    | None -> []
+  let variants =
+    match collected with
+    | Some file -> List.foldl (constructors ctx file tree root) [] tree.roots
+    | None -> []
+  let tokens =
+    if ctx.detailed then
+      List.append (List.map token (Array.toList lexed.tokens)) (List.map commentToken lexed.comments)
+    else
+      []
+  object [
+    ("path", text path),
+    ("root", text root),
+    ("header", span tree.header),
+    ("definitions", array definitions),
+    ("constructors", array variants),
+    ("imports", array (List.map (importSite names) tree.imports)),
+    ("tokens", array tokens),
+    ("nested", array (List.foldl (modules tree root) [] tree.roots)),
+    ("modules", array (List.map namedPair (Dict.toList names.modules))),
+    ("exports", array (Dict.foldl (exported root) [] names.publicAliases))
+  ]

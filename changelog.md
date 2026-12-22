@@ -14,6 +14,9 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Exercise an opt-in native client for the Fai-written compiler with package
+  graphs, editor overlays, typed queries, test events and JUnit. Verify
+  relocated compiler archives independently on each release host.
 - Let the private native adapter and runtime SDK target Linux, macOS and
   Windows on x86-64 and ARM64. Reject machine batches for other hosts.
 - Rebuild the Fai compiler with the pinned Rust seed and two isolated

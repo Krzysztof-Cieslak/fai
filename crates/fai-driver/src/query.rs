@@ -53,7 +53,7 @@ pub struct QueryResult {
 }
 
 impl QueryResult {
-    fn from_serializable<T: Serialize>(value: &T, ok: bool) -> Self {
+    pub(crate) fn from_serializable<T: Serialize>(value: &T, ok: bool) -> Self {
         let json = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned());
         // The human rendering is the JSON for now (agents consume JSON); a richer
         // textual form can be added without changing the wire schema.
@@ -64,6 +64,9 @@ impl QueryResult {
 /// Runs a query against `session`.
 #[must_use]
 pub fn run_query(session: &Session, request: &QueryRequest) -> QueryResult {
+    if crate::candidate::active() {
+        return crate::candidate::query(session, request);
+    }
     let db = session.db();
     let files = session.select_files(None);
     let resolver = session.resolver();

@@ -58,18 +58,22 @@ impl TestSummary {
             ..Self::default()
         };
         for event in events {
-            match event.status {
-                ContractStatus::Passed => summary.passed += 1,
-                ContractStatus::Failed => summary.failed += 1,
-                ContractStatus::Crashed => summary.crashed += 1,
-                ContractStatus::TimedOut => summary.timed_out += 1,
-                ContractStatus::NotRun => summary.not_run += 1,
-                ContractStatus::Errored => summary.errored += 1,
-                ContractStatus::Skipped => summary.skipped += 1,
-                ContractStatus::Listed => summary.listed += 1,
-            }
+            summary.observe(event.status);
         }
         summary
+    }
+
+    pub(super) fn observe(&mut self, status: ContractStatus) {
+        match status {
+            ContractStatus::Passed => self.passed += 1,
+            ContractStatus::Failed => self.failed += 1,
+            ContractStatus::Crashed => self.crashed += 1,
+            ContractStatus::TimedOut => self.timed_out += 1,
+            ContractStatus::NotRun => self.not_run += 1,
+            ContractStatus::Errored => self.errored += 1,
+            ContractStatus::Skipped => self.skipped += 1,
+            ContractStatus::Listed => self.listed += 1,
+        }
     }
 }
 
@@ -85,47 +89,66 @@ impl TestPlan {
     /// Renders the selection and generator settings before execution starts.
     #[must_use]
     pub fn render_header(&self) -> String {
-        if !self.suites.is_empty() {
-            return format!(
-                "discovering {} named suite{}; {} contracts selected\n\n",
-                self.suites.len(),
-                if self.suites.len() == 1 { "" } else { "s" },
-                self.total
-            );
-        }
-        let examples = self.example_count();
-        let properties = self.total - examples;
-        let mut out = format!(
-            "{} {} {} ({examples} {}, {properties} {})\n",
-            if self.options.list {
-                "listing"
-            } else if self.blocked {
-                "selected"
-            } else {
-                "running"
-            },
+        header(
+            self.suites.len(),
             self.total,
-            if self.total == 1 { "contract" } else { "contracts" },
-            if examples == 1 { "example" } else { "examples" },
-            if properties == 1 { "property" } else { "properties" },
-        );
-        if self.total > examples {
-            let _ = writeln!(
-                out,
-                "seed: {}; trials per property: {}; max size: {}",
-                self.config.seed, self.config.trials, self.config.max_size
-            );
-        }
-        if self.total == 0 {
-            out.push_str(if self.filtered_out > 0 {
-                "no contracts matched the filter\n"
-            } else {
-                "no contracts found in the selected files\n"
-            });
-        }
-        out.push('\n');
-        out
+            self.example_count(),
+            self.filtered_out,
+            self.options.list,
+            self.blocked,
+            self.config,
+        )
     }
+}
+
+pub(super) fn header(
+    suites: usize,
+    total: usize,
+    examples: usize,
+    filtered: usize,
+    list: bool,
+    blocked: bool,
+    config: super::TestConfig,
+) -> String {
+    if suites > 0 {
+        return format!(
+            "discovering {} named suite{}; {} contracts selected\n\n",
+            suites,
+            if suites == 1 { "" } else { "s" },
+            total
+        );
+    }
+    let properties = total - examples;
+    let mut out = format!(
+        "{} {} {} ({examples} {}, {properties} {})\n",
+        if list {
+            "listing"
+        } else if blocked {
+            "selected"
+        } else {
+            "running"
+        },
+        total,
+        if total == 1 { "contract" } else { "contracts" },
+        if examples == 1 { "example" } else { "examples" },
+        if properties == 1 { "property" } else { "properties" },
+    );
+    if total > examples {
+        let _ = writeln!(
+            out,
+            "seed: {}; trials per property: {}; max size: {}",
+            config.seed, config.trials, config.max_size
+        );
+    }
+    if total == 0 {
+        out.push_str(if filtered > 0 {
+            "no contracts matched the filter\n"
+        } else {
+            "no contracts found in the selected files\n"
+        });
+    }
+    out.push('\n');
+    out
 }
 
 fn styled(text: &str, codes: &str, color: bool) -> String {

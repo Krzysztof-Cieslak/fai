@@ -160,6 +160,17 @@ let read ctx id variables =
 internal signature : Context -> Ast.TypeId -> Result Poly.Ty Syntax.Issue
 let signature ctx id = method ctx [] id
 
+// Reconstruct only the presentation names of a written signature. Using the
+// same type traversal preserves allocation order for anonymous row tails.
+internal spellings : Ast.Module -> Ast.TypeId -> Dict Int String
+let spellings tree id =
+  let ctx = { local = Set.empty, scope = "", space = ModuleSpace.empty, tree = tree }
+  let record name index known =
+    Dict.insert index (if String.take 1 name = "#" then "_" else name) known
+  match read ctx id Dict.empty with
+  | Ok (_, variables) -> Dict.foldl record Dict.empty variables
+  | Err _ -> Dict.empty
+
 // Declared interface parameters occupy a shared prefix. Other variables
 // are quantified independently by each method.
 internal method : Context -> List String -> Ast.TypeId -> Result Poly.Ty Syntax.Issue

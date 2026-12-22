@@ -4,7 +4,8 @@ internal type Output = {
   diagnostics : List ScalarWorkspace.Diagnostic,
   locals : Dict Global.Name (List (String * Poly.Ty)),
   objects : Dict String Machine.Batch,
-  signatures : Dict Global.Name FunctionInfo.Signature
+  signatures : Dict Global.Name FunctionInfo.Signature,
+  warnings : List ScalarWorkspace.Diagnostic
 }
 
 internal type Run = {
@@ -13,7 +14,13 @@ internal type Run = {
   trace : Query.Trace FunctionalBackend.Key
 }
 
-let empty = { diagnostics = [], locals = Dict.empty, objects = Dict.empty, signatures = Dict.empty }
+let empty = {
+  diagnostics = [],
+  locals = Dict.empty,
+  objects = Dict.empty,
+  signatures = Dict.empty,
+  warnings = []
+}
 
 internal demand : FunctionalBackend.Key -> Run -> Run * FunctionalBackend.Value
 let demand key run =
@@ -59,7 +66,8 @@ let check run path =
       output = { output with
         diagnostics = List.append issues output.diagnostics,
         locals = Dict.union report.locals output.locals,
-        signatures = Dict.union report.signatures output.signatures
+        signatures = Dict.union report.signatures output.signatures,
+        warnings = List.append (List.map (located path) report.warnings) output.warnings
       }
     }
   | _ -> failed path result next
@@ -162,20 +170,60 @@ let test path id run =
   | FunctionalBackend.Semantic (FunctionalQueries.Problem problem) -> (next, Err problem.reason)
   | _ -> (next, missingTest "missing test entry")
 
+// Library builds start at the exported definitions of the selected files.
+// A private helper and a generated loop enter the cache through reachability.
+roots : String -> Global.Name -> Functional.Header -> Set Global.Name -> Set Global.Name
+let roots scope id header found =
+  if header.visibility = Ast.Private || Global.file id.scope <> scope then
+    found
+  else
+    Set.insert id found
+
+exports : List String -> Set Global.Name -> Run -> Run
+let exports pending found run =
+  match pending with
+  | [] -> dependencies (Set.toList found) Set.empty run
+  | path :: rest ->
+    let (next, answer) = demand (FunctionalBackend.Frontend (FunctionalQueries.File path)) run
+    match answer with
+    | FunctionalBackend.Semantic (FunctionalQueries.Collected file) ->
+      exports rest (Dict.foldl (roots file.name) found file.headers) next
+    | _ -> failed path answer next
+
+dependencies : List Global.Name -> Set Global.Name -> Run -> Run
+let dependencies pending visited run =
+  match pending with
+  | [] -> objects (Set.toList visited) run
+  | id :: rest ->
+    if Set.member id visited then
+      dependencies rest visited run
+    else
+      let (next, answer) = demand (FunctionalBackend.Calls id) run
+      match answer with
+      | FunctionalBackend.Definitions ids ->
+        dependencies (List.append ids rest) (Set.insert id visited) next
+      | _ -> failed (Global.text id) answer next
+
 internal run : ScalarWorkspace.Mode -> List String -> FunctionalBackend.Database -> Run
-let run mode paths db =
+let run mode paths db = selected mode paths paths None db
+
+internal selected : ScalarWorkspace.Mode -> List String -> List String -> Option (List String) -> FunctionalBackend.Database -> Run
+let selected mode paths validation libraries db =
   let trace = { edges = 0, evictions = 0, hits = 0, runs = [], unchanged = 0 }
   let initial = { db = FunctionalBackend.members paths db, output = empty, trace = trace }
-  let checked = List.foldl check initial (List.sort paths)
+  let checked = List.foldl check initial (List.sort validation)
   let ready =
     if List.isEmpty checked.output.diagnostics then
       match mode with
       | ScalarWorkspace.Check -> checked
       | ScalarWorkspace.Objects ->
-        let (next, graph) = demand FunctionalBackend.Graph checked
-        match graph with
-        | FunctionalBackend.Components groups -> objects (Dict.keys groups) next
-        | _ -> failed "workspace" graph next
+        match libraries with
+        | Some roots -> exports roots Set.empty checked
+        | None ->
+          let (next, graph) = demand FunctionalBackend.Graph checked
+          match graph with
+          | FunctionalBackend.Components groups -> objects (Dict.keys groups) next
+          | _ -> failed "workspace" graph next
       | ScalarWorkspace.Executable path -> executable path checked
     else
       checked

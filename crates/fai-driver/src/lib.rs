@@ -13,6 +13,7 @@ mod build_identity;
 #[cfg(test)]
 mod build_tests;
 mod cache;
+pub mod candidate;
 mod command;
 mod contracts;
 mod entry;
@@ -51,12 +52,13 @@ pub use command::{
     RenderOpts, Rendered, render_workspace_error, run_command,
 };
 pub use contracts::{
-    ContractEvent, ContractLocation, ContractResult, ContractSource, ContractSourceOrigin,
-    ContractStatus, TestConfig, TestExecution, TestFailure, TestOptions, TestOutcome, TestOutput,
-    TestPlan, TestSummary, assemble_execution, assemble_outcome, build_example_plan,
-    build_test_plan, build_test_plan_with_options, check_examples, check_examples_in_process,
-    configure_test_plan, example_failures, execute_tests, jit_test_bundle, junit_error_report,
-    named_suite_worker, render_junit, render_test_event_line, run_test_workers,
+    CandidateProgress, CandidateRun, CandidateTests, ContractEvent, ContractLocation,
+    ContractResult, ContractSource, ContractSourceOrigin, ContractStatus, TestConfig,
+    TestExecution, TestFailure, TestOptions, TestOutcome, TestOutput, TestPlan, TestSummary,
+    assemble_execution, assemble_outcome, build_example_plan, build_test_plan,
+    build_test_plan_with_options, check_examples, check_examples_in_process, configure_test_plan,
+    example_failures, execute_tests, jit_test_bundle, junit_error_report, named_suite_worker,
+    prepare_candidate_tests, render_junit, render_test_event_line, run_test_workers,
     run_test_workers_with_timeout, run_tests,
 };
 pub use fai_core::{TestWireBundle, WireBundle};
@@ -81,7 +83,7 @@ pub use project::{
 
 /// Human-readable notice when personal package overrides are active.
 pub const LOCAL_CONTEXT_NOTICE: &str = "using personal package overrides (local context)\n";
-pub use tool::{BuildInfo, TOOL_BUILD_ID, build_info};
+pub use tool::{BuildInfo, TOOL_BUILD_ID, build_info, running_tool_id};
 
 /// A command is not implemented yet.
 pub const NOT_IMPLEMENTED: DiagnosticCode = DiagnosticCode::new("FAI0001");

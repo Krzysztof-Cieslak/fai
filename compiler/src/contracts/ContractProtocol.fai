@@ -28,6 +28,7 @@ let integer raw =
   | Some n -> if Int.toString n = raw then Some n else None
   | None -> None
 
+parseOption : String -> String -> Options -> Option Options
 let parseOption key value options =
   match (key, integer value) with
   | ("--seed", Some n) -> Some { options with seed = n }
@@ -57,7 +58,14 @@ let parse options args =
         | Some next -> parse next tail
         | None -> Err ("invalid test option: " ++ key ++ " " ++ value)
 
-internal type Leaf = { focused : Bool, id : String, name : String, reason : String, skipped : Bool }
+internal type Leaf = {
+  focused : Bool,
+  id : String,
+  name : String,
+  reason : String,
+  skipped : Bool,
+  source : String
+}
 
 // Frame lengths are Unicode scalar counts, exactly as in the generated
 // program. Field text can contain newlines, colons and the trailer itself.
@@ -108,27 +116,106 @@ let leaf text =
             id = id,
             name = name,
             reason = reason,
-            skipped = String.drop 1 flags = "1"
+            skipped = String.drop 1 flags = "1",
+            source = ""
           }
           Some (item, rest)
 
-let leaves text seen reversed =
+let entry located text =
+  if located then
+    match sized text with
+    | None -> None
+    | Some (kind, body) ->
+      match leaf body with
+      | None -> None
+      | Some (item, rest) ->
+        match sized rest with
+        | None -> None
+        | Some (site, more) -> Some (kind, { item with source = site }, more)
+  else
+    match leaf text with
+    | Some (item, rest) -> Some ("case", item, rest)
+    | None -> None
+
+let leaves located denyFocused text seen reversed =
   if text = "" then
     Ok (List.reverse reversed)
   else
-    match leaf text with
+    match entry located text with
     | None -> Err "invalid test manifest"
-    | Some (item, rest) ->
-      if item.name = "" || item.id = "" || (item.skipped && item.reason = "") then
+    | Some (kind, item, rest) ->
+      if item.name = "" || (item.skipped && String.trim item.reason = "") then
         Err "empty test name, identity or skip reason"
+      else if denyFocused && item.focused then
+        Err "focused tests are forbidden by --deny-focused"
+      else if kind = "skip" && item.id = "" && item.skipped then
+        leaves located denyFocused rest seen reversed
+      else if kind <> "case" && kind <> "group" then
+        Err "unknown test node"
+      else if item.id = "" || List.isEmpty (path item.id) || List.any (fun name ->
+        name = "") (path item.id) then
+        Err "empty or malformed test identity"
       else if Set.member item.id seen then
         Err ("duplicate test identity: " ++ item.id)
       else
-        leaves rest (Set.insert item.id seen) (item :: reversed)
+        leaves located denyFocused rest (Set.insert item.id seen) (if kind = "case" then
+          item :: reversed
+        else
+          reversed)
 
 internal manifest : String -> Result (List Leaf) String
-let manifest output =
+let manifest output = discover false output
+
+internal discover : Bool -> String -> Result (List Leaf) String
+let discover denyFocused output =
   if String.take 6 output = "cases:" then
-    leaves (String.drop 6 output) Set.empty []
+    leaves false denyFocused (String.drop 6 output) Set.empty []
+  else if String.take 6 output = "sites:" then
+    leaves true denyFocused (String.drop 6 output) Set.empty []
   else
     Err "invalid discovery response"
+
+let segments text reversed =
+  if text = "" then
+    Some (List.reverse reversed)
+  else
+    match sized text with
+    | None -> None
+    | Some (head, rest) -> segments rest (head :: reversed)
+
+internal path : String -> List String
+let path id = Option.withDefault [] (segments id [])
+
+internal type Issue = {
+  actual : String,
+  context : List String,
+  expected : String,
+  kind : String,
+  message : String,
+  source : String
+}
+
+decodeIssues : List String -> List Issue -> Result (List Issue) String
+let decodeIssues remaining reversed =
+  match remaining with
+  | [] -> if List.isEmpty reversed then Err "empty issue list" else Ok (List.reverse reversed)
+  | kind :: message :: expected :: actual :: site :: notes :: rest ->
+    match segments notes [] with
+    | None -> Err "invalid failure context"
+    | Some context ->
+      let item = {
+        actual = actual,
+        context = context,
+        expected = expected,
+        kind = kind,
+        message = message,
+        source = site
+      }
+      decodeIssues rest (item :: reversed)
+  | _ -> Err "invalid failure fields"
+
+internal issues : String -> Result (List Issue) String
+let issues text =
+  match segments text [] with
+  | None -> Err "invalid failure payload"
+  | Some values -> decodeIssues values []

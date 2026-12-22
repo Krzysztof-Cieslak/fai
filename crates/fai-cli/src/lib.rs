@@ -768,12 +768,55 @@ fn run_test_in_process(
             return emit_error(&error, format, color, out, err);
         }
     };
+    let options = fai_driver::TestOptions { list: args.list, deny_focused: args.deny_focused };
+    if fai_driver::candidate::active() {
+        let prepared = fai_driver::prepare_candidate_tests(
+            &session,
+            &files,
+            args.r#match.as_deref(),
+            config,
+            options,
+        );
+        drop(session);
+        let mut notify = |update: fai_driver::CandidateProgress<'_>| {
+            if matches!(format, MessageFormat::Human) {
+                let text = match update {
+                    fai_driver::CandidateProgress::Header(text) => text,
+                    fai_driver::CandidateProgress::Event(event) => {
+                        fai_driver::render_test_event_line(event, color)
+                    }
+                };
+                let _ = out.write_all(text.as_bytes());
+                let _ = out.flush();
+            }
+        };
+        let run = match prepared
+            .map_err(|e| e.to_string())
+            .and_then(|tests| tests.execute_streamed(&mut notify))
+        {
+            Ok(run) => run,
+            Err(problem) => {
+                if args.junit.is_some() {
+                    *junit = Some(fai_driver::junit_error_report(&problem));
+                }
+                let _ = writeln!(err, "error: {problem}");
+                return EXIT_WORKSPACE;
+            }
+        };
+        if args.junit.is_some() {
+            *junit = Some(run.junit());
+        }
+        let rendered = run.render(RenderOpts { format: to_output_format(format), color });
+        let _ = out.write_all(rendered.stdout.as_bytes());
+        let _ = err.write_all(rendered.stderr.as_bytes());
+        return rendered.exit;
+    }
     let mut plan = fai_driver::build_test_plan_with_options(
         session.db(),
         &files,
         args.r#match.as_deref(),
         config,
-        fai_driver::TestOptions { list: args.list, deny_focused: args.deny_focused },
+        options,
     );
     fai_driver::configure_test_plan(&mut plan, &session);
     if matches!(format, MessageFormat::Human) {
@@ -1040,6 +1083,15 @@ fn run_in_process_worker(
             return EXIT_WORKSPACE;
         }
     };
+    if fai_driver::candidate::active() {
+        return match fai_driver::candidate::image(&session, entry, program_args) {
+            Ok(image) => spawn_worker(&image, program_args, &[], err),
+            Err(problem) => {
+                let _ = writeln!(err, "{problem}");
+                EXIT_COMPILE_ERROR
+            }
+        };
+    }
     if session.is_package_project() {
         let checked = fai_driver::check(session.db(), &[entry]);
         if !checked.ok {
@@ -1091,8 +1143,11 @@ fn spawn_worker(
             return EXIT_WORKSPACE;
         }
     };
-    let mut command = std::process::Command::new(exe);
-    command.arg("__run-worker").arg(bundle_path).arg("--").args(program_args);
+    let mut command = fai_driver::candidate::worker_command(bundle_path).unwrap_or_else(|| {
+        let mut command = std::process::Command::new(exe);
+        command.arg("__run-worker").arg(bundle_path).arg("--").args(program_args);
+        command
+    });
     for (key, value) in env {
         command.env(key, value);
     }

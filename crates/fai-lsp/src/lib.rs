@@ -14,7 +14,7 @@ use std::error::Error;
 
 use camino::Utf8PathBuf;
 use fai_db::SourceFile;
-use fai_driver::{Session, check, check_examples, fmt};
+use fai_driver::{Session, candidate, check, check_examples, fmt};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
     CodeAction as LspCodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams,
@@ -676,10 +676,29 @@ impl Server {
         }
     }
 
+    fn index(&self) -> Result<Option<candidate::Analysis<'_>>, String> {
+        candidate::active().then(|| candidate::analysis(&self.session)).transpose()
+    }
+
+    fn index_at(&self, file: SourceFile) -> Result<Option<candidate::Analysis<'_>>, String> {
+        candidate::active().then(|| candidate::document(&self.session, file)).transpose()
+    }
+
+    fn format_buffer(&self, file: SourceFile) -> fai_driver::FmtResult {
+        if candidate::active() {
+            candidate::format(&self.session, &[file])
+        } else {
+            fmt(self.session.db(), &[file])
+        }
+    }
+
     fn hover(&self, params: &HoverParams) -> Option<Hover> {
         let pos = &params.text_document_position_params;
         let (file, offset) = self.locate(&pos.text_document.uri, pos.position)?;
-        let result = fai_ide::hover_at(self.session.db(), file, offset, &self.session.resolver());
+        let result = match self.index_at(file).ok()? {
+            Some(index) => index.hover(file, offset)?,
+            None => fai_ide::hover_at(self.session.db(), file, offset, &self.session.resolver()),
+        };
         let ty = result.ty?;
         // The type, labelled with the referenced name when there is one, …
         let signature = match &result.name {
@@ -711,8 +730,12 @@ impl Server {
     fn definition(&self, params: &GotoDefinitionParams) -> Option<GotoDefinitionResponse> {
         let pos = &params.text_document_position_params;
         let (file, offset) = self.locate(&pos.text_document.uri, pos.position)?;
-        let result =
-            fai_ide::definition_at(self.session.db(), file, offset, &self.session.resolver());
+        let result = match self.index_at(file).ok()? {
+            Some(index) => index.definition(file, offset)?,
+            None => {
+                fai_ide::definition_at(self.session.db(), file, offset, &self.session.resolver())
+            }
+        };
         let locations: Vec<LspLocation> =
             result.definitions.iter().filter_map(|d| self.to_lsp_location(&d.span)).collect();
         (!locations.is_empty()).then_some(GotoDefinitionResponse::Array(locations))
@@ -729,7 +752,7 @@ impl Server {
         }
         // The open buffer is already overlaid into the database, so the warm
         // formatter sees the unsaved text.
-        let result = fmt(self.session.db(), &[*file]);
+        let result = self.format_buffer(*file);
         let formatted = result.files.first()?.formatted.clone();
         let lines = self.line_map(text);
         let range = Range { start: Position { line: 0, character: 0 }, end: lines.end() };
@@ -765,7 +788,7 @@ impl Server {
         if self.session.is_read_only(file) {
             return None;
         }
-        let result = fmt(self.session.db(), &[file]);
+        let result = self.format_buffer(file);
         let formatted = &result.files.first()?.formatted;
         Some(range_formatting_edits(original, formatted, range))
     }
@@ -774,42 +797,57 @@ impl Server {
         let uri = &params.text_document.uri;
         let rel = self.relative(uri)?;
         let file = *self.session.analysis_files(Some(&rel)).first()?;
-        let result = fai_ide::document_symbols(self.session.db(), file, &self.session.resolver());
+        let result = match self.index().ok()? {
+            Some(index) => index.outline(file),
+            None => fai_ide::document_symbols(self.session.db(), file, &self.session.resolver()),
+        };
         let symbols: Vec<DocumentSymbol> =
             result.outline.iter().filter_map(|n| self.to_document_symbol(n)).collect();
         Some(DocumentSymbolResponse::Nested(symbols))
     }
 
     fn workspace_symbols(&self, params: &WorkspaceSymbolParams) -> Option<Vec<SymbolInformation>> {
-        let files = self.session.user_files();
-        let result = fai_ide::workspace_symbols(
-            self.session.db(),
-            &files,
-            &params.query,
-            &self.session.resolver(),
-            fai_ide::ListOpts::default(),
-        );
+        let result = match self.index().ok()? {
+            Some(index) => index.symbols(None, &params.query, None),
+            None => fai_ide::workspace_symbols(
+                self.session.db(),
+                &self.session.user_files(),
+                &params.query,
+                &self.session.resolver(),
+                fai_ide::ListOpts::default(),
+            ),
+        };
         Some(result.symbols.iter().filter_map(|s| self.to_symbol_information(s)).collect())
     }
 
     fn references(&self, params: &ReferenceParams) -> Option<Vec<LspLocation>> {
         let pos = &params.text_document_position;
         let (file, offset) = self.locate(&pos.text_document.uri, pos.position)?;
-        let locations = fai_ide::references_at(
-            self.session.db(),
-            &self.session.analysis_files(None),
-            file,
-            offset,
-            &self.session.resolver(),
-            params.context.include_declaration,
-        );
+        let locations = match self.index_at(file).ok()? {
+            Some(index) => index.references(file, offset, params.context.include_declaration),
+            None => fai_ide::references_at(
+                self.session.db(),
+                &self.session.analysis_files(None),
+                file,
+                offset,
+                &self.session.resolver(),
+                params.context.include_declaration,
+            ),
+        };
         Some(locations.iter().filter_map(|l| self.to_lsp_location(&l.span)).collect())
     }
 
     fn prepare_rename(&self, params: &TextDocumentPositionParams) -> Option<PrepareRenameResponse> {
         let (file, offset) = self.locate(&params.text_document.uri, params.position)?;
-        let target =
-            fai_ide::prepare_rename_at(self.session.db(), file, offset, &self.session.resolver())?;
+        let target = match self.index_at(file).ok()? {
+            Some(index) => index.prepare_rename(file, offset),
+            None => fai_ide::prepare_rename_at(
+                self.session.db(),
+                file,
+                offset,
+                &self.session.resolver(),
+            ),
+        }?;
         if self
             .session
             .db()
@@ -827,14 +865,17 @@ impl Server {
         let (file, offset) = self
             .locate(&pos.text_document.uri, pos.position)
             .ok_or_else(|| "no renameable symbol at this position".to_owned())?;
-        let locations = fai_ide::checked_rename_at(
-            self.session.db(),
-            &self.session.analysis_files(None),
-            file,
-            offset,
-            &params.new_name,
-            &self.session.resolver(),
-        )
+        let locations = match self.index_at(file)? {
+            Some(index) => index.rename(file, offset, &params.new_name),
+            None => fai_ide::checked_rename_at(
+                self.session.db(),
+                &self.session.analysis_files(None),
+                file,
+                offset,
+                &params.new_name,
+                &self.session.resolver(),
+            ),
+        }
         .map_err(|error| error.to_string())?;
         // Group the per-occurrence replacements by file into a workspace edit.
         let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
@@ -866,7 +907,10 @@ impl Server {
     fn completion(&self, params: &CompletionParams) -> Option<CompletionResponse> {
         let pos = &params.text_document_position;
         let (file, offset) = self.locate(&pos.text_document.uri, pos.position)?;
-        let result = fai_ide::completions_at(self.session.db(), file, offset);
+        let result = match self.index_at(file).ok()? {
+            Some(index) => index.completions(file, offset)?,
+            None => fai_ide::completions_at(self.session.db(), file, offset),
+        };
         let items: Vec<CompletionItem> = result
             .items
             .into_iter()
@@ -889,12 +933,19 @@ impl Server {
     fn resolve_completion(&self, mut item: CompletionItem) -> CompletionItem {
         let Some(raw) = item.data.clone() else { return item };
         let Ok(data) = serde_json::from_value::<fai_ide::CompletionData>(raw) else { return item };
-        let resolved = fai_ide::completion_docs(
-            self.session.db(),
-            data.file,
-            &data.name,
-            &self.session.resolver(),
-        );
+        let resolved = match self.index() {
+            Ok(Some(index)) => match index.completion_docs(&data) {
+                Some(result) => result,
+                None => return item,
+            },
+            Ok(None) => fai_ide::completion_docs(
+                self.session.db(),
+                data.file,
+                &data.name,
+                &self.session.resolver(),
+            ),
+            Err(_) => return item,
+        };
         // The type signature, then the doc prose, then the contracts — the same
         // composition as hover, except the type comes from the item's own detail
         // (its general scheme) since completion has no use-site instantiation.
@@ -931,7 +982,10 @@ impl Server {
     fn signature_help(&self, params: &SignatureHelpParams) -> Option<LspSignatureHelp> {
         let pos = &params.text_document_position_params;
         let (file, offset) = self.locate(&pos.text_document.uri, pos.position)?;
-        let help = fai_ide::signature_help_at(self.session.db(), file, offset)?;
+        let help = match self.index_at(file).ok()? {
+            Some(index) => index.signature_help(file, offset),
+            None => fai_ide::signature_help_at(self.session.db(), file, offset),
+        }?;
         let parameters = help
             .parameters
             .iter()
@@ -961,14 +1015,17 @@ impl Server {
         let lines = self.line_map(text);
         let start = lines.offset(params.range.start) as u32;
         let end = lines.offset(params.range.end) as u32;
-        let actions = fai_ide::code_actions_at(
-            self.session.db(),
-            &self.session.user_files(),
-            file,
-            start,
-            end,
-            &self.session.resolver(),
-        );
+        let actions = match self.index_at(file).ok()? {
+            Some(index) => index.code_actions(file, start, end),
+            None => fai_ide::code_actions_at(
+                self.session.db(),
+                &self.session.user_files(),
+                file,
+                start,
+                end,
+                &self.session.resolver(),
+            ),
+        };
         let response: CodeActionResponse = actions
             .into_iter()
             .map(|action| {
@@ -1006,7 +1063,10 @@ impl Server {
         let lines = self.line_map(text);
         let start = lines.offset(params.range.start) as u32;
         let end = lines.offset(params.range.end) as u32;
-        let hints = fai_ide::inlay_hints(self.session.db(), file, start, end);
+        let hints = match self.index_at(file).ok()? {
+            Some(index) => index.inlay_hints(file, start, end),
+            None => fai_ide::inlay_hints(self.session.db(), file, start, end),
+        };
         Some(
             hints
                 .into_iter()
@@ -1030,7 +1090,10 @@ impl Server {
         let file = *self.session.analysis_files(Some(&rel)).first()?;
         let text = self.open.get(uri)?;
         let lines = self.line_map(text);
-        let tokens = fai_ide::semantic_tokens(self.session.db(), file);
+        let tokens = match self.index_at(file).ok()? {
+            Some(index) => index.tokens(file),
+            None => fai_ide::semantic_tokens(self.session.db(), file),
+        };
         let data = encode_semantic_tokens(text, &lines, &tokens);
         Some(SemanticTokensResult::Tokens(SemanticTokens { result_id: None, data }))
     }
@@ -1175,6 +1238,16 @@ impl Server {
         }
         let failures = match self.relative(uri) {
             Some(rel) => match self.session.analysis_files(Some(&rel)).first() {
+                Some(&file) if candidate::active() => {
+                    candidate::check(&self.session, &[file], true)
+                        .diagnostics
+                        .into_iter()
+                        .filter(|d| {
+                            d.primary.source() == file.source(self.session.db())
+                                && d.code.as_str().starts_with("FAI6")
+                        })
+                        .collect()
+                }
                 Some(&file) => check_examples(self.session.db(), &[file]),
                 None => Vec::new(),
             },
@@ -1193,6 +1266,7 @@ impl Server {
         if self.restoring {
             return;
         }
+        let index = self.index();
         for (uri, text) in &self.open {
             if self.manifest_document(uri) {
                 self.publish_manifest(conn, uri);
@@ -1201,10 +1275,29 @@ impl Server {
             let diagnostics = match self.relative(uri) {
                 Some(rel) => match self.session.analysis_files(Some(&rel)).first() {
                     Some(&file) => {
-                        let result = check(self.session.db(), &[file]);
+                        let result;
+                        let diagnostics = match &index {
+                            Ok(Some(index)) => index.diagnostics(),
+                            Ok(None) => {
+                                result = check(self.session.db(), &[file]);
+                                &result.diagnostics
+                            }
+                            Err(problem) => {
+                                self.publish(
+                                    conn,
+                                    uri,
+                                    vec![LspDiagnostic {
+                                        message: problem.clone(),
+                                        severity: Some(DiagnosticSeverity::ERROR),
+                                        source: Some("fai".into()),
+                                        ..LspDiagnostic::default()
+                                    }],
+                                );
+                                continue;
+                            }
+                        };
                         let lines = self.line_map(text);
-                        let mut diags: Vec<LspDiagnostic> = result
-                            .diagnostics
+                        let mut diags: Vec<LspDiagnostic> = diagnostics
                             .iter()
                             .filter(|diagnostic| {
                                 diagnostic.primary.source() == file.source(self.session.db())

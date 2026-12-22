@@ -1,5 +1,22 @@
 module ProjectReply
 
+let related pair =
+  match pair with
+  | (site, label) -> JsonText.array [TreeReport.span site, JsonText.string label]
+
+diagnostic : ScalarWorkspace.Diagnostic -> String
+let diagnostic located =
+  let issue = located.issue
+  JsonText.object [
+    ("path", JsonText.string located.path),
+    ("span", TreeReport.span issue.span),
+    ("code", JsonText.string issue.code),
+    ("message", JsonText.string issue.message),
+    ("help", JsonText.option JsonText.string issue.help),
+    ("related", JsonText.array (List.map related issue.related)),
+    ("signature", JsonText.option JsonText.string issue.signature)
+  ]
+
 // Ordinary editor and CLI requests need locations in the current revision.
 // Avoid transmitting all solved types and the full execution trace unless
 // a client actually requests a symbol index.
@@ -13,11 +30,41 @@ let fields run =
     ("retained", Int.toString (Query.retained run.db)),
     ("executions", Int.toString (List.length run.trace.runs)),
     ("edges", Int.toString run.trace.edges),
-    ("diagnostics", JsonText.array (List.map ScalarReport.diagnostic diagnostics))
+    ("diagnostics", JsonText.array (List.map diagnostic diagnostics)),
+    ("warnings", JsonText.array (List.map ScalarReport.diagnostic run.output.warnings))
   ]
 
 internal checked : FunctionalWorkspace.Run -> String
 let checked run = JsonText.object (fields run)
+
+type Search = { matches : List String, run : FunctionalWorkspace.Run }
+
+hit : TypeSearch.Shape -> Global.Name -> FunctionInfo.Signature -> Search -> Search
+let hit pattern id signature state =
+  if Global.contract id then
+    state
+  else
+    let query = FunctionalBackend.Frontend (FunctionalQueries.DisplayType id)
+    let (run, result) = FunctionalWorkspace.demand query state.run
+    let ty =
+      match result with
+      | FunctionalBackend.Semantic (FunctionalQueries.Displayed value) -> value
+      | _ -> signature.scheme
+    let matches =
+      match TypeSearch.score pattern ty with
+      | None -> state.matches
+      | Some score ->
+        JsonText.array [JsonText.string (Global.text id), Int.toString score] :: state.matches
+    { matches = matches, run = run }
+
+internal search : String -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String
+let search query run =
+  let initial = { matches = [], run = run }
+  let result =
+    match TypeSearch.parse query with
+    | None -> initial
+    | Some pattern -> Dict.foldl (hit pattern) initial run.output.signatures
+  (result.run.db, JsonText.object (("matches", JsonText.array result.matches) :: fields result.run))
 
 artifact : ScalarReport.Artifact -> String
 let artifact file = JsonText.object [
@@ -87,3 +134,26 @@ let formatFiles pending db results errors =
 
 internal format : List String -> FunctionalBackend.Database -> FunctionalBackend.Database * String
 let format paths db = formatFiles paths db [] []
+
+// The digest covers the complete rendered view, including source identity,
+// positions and observed callee types. Unchanged source text alone cannot
+// justify reusing a document after an edit in a different module.
+describeFiles : List String -> Set String -> Set String -> FunctionalWorkspace.Run -> List String -> FunctionalBackend.Database * String
+let describeFiles pending detailed known run reversed =
+  match pending with
+  | [] ->
+    let documents = ("documents", JsonText.array (List.reverse reversed))
+    (run.db, JsonText.object (documents :: fields run))
+  | path :: rest ->
+    let request =
+      FunctionalBackend.Frontend (FunctionalQueries.Document path (Set.member path detailed))
+    let (next, answer) = FunctionalWorkspace.demand request run
+    match answer with
+    | FunctionalBackend.Semantic (FunctionalQueries.Indexed digest json) ->
+      let body = if Set.member digest known then "null" else json
+      let row = JsonText.array [JsonText.string path, JsonText.string digest, body]
+      describeFiles rest detailed known next (row :: reversed)
+    | _ -> (next.db, SourceDriver.failure "missing document index")
+
+internal describe : List String -> Set String -> Set String -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String
+let describe paths detailed known run = describeFiles paths detailed known run []
