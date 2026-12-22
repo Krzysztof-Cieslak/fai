@@ -1,0 +1,7 @@
+schema = 1
+revision = "41a02ceef724e5aa2db37b5e93b4e4281dd235dc"
+source-id = "83d77b0f81cf53355152695255e00b305a2e4ebd2ccff69db65ac55a8aba7c7b"
+lock-sha256 = "b8ae21e12fca60073c2d2c438e0cdc6fb98a765d9b213cf7a84db47ec1c51866"
+rust = "1.96.0"
+cranelift = "0.132.0"
+target = "x86_64-unknown-linux-gnu"
