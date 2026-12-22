@@ -1,0 +1,100 @@
+module Poly
+
+// A solver ID belongs to one inference group. Shared IDs may appear in
+// local schemes, but a module interface contains only canonical parameters.
+internal type Id =
+  | Id Int
+
+internal type Ty =
+  | Shared Id
+  | Parameter Int
+  | Apply String (List Ty)
+
+internal atom : String -> Ty
+let atom name = Apply name []
+
+internal unit : Ty
+let unit = atom "Unit"
+
+internal int : Ty
+let int = atom "Int"
+
+internal bool : Ty
+let bool = atom "Bool"
+
+internal pure : Ty
+let pure = atom "!"
+
+internal console : Ty
+let console = atom "!Console"
+
+internal arrow : Ty -> Ty -> Ty -> Ty
+let arrow input effect output = Apply "->" [input, effect, output]
+
+internal function : List Ty -> Ty -> Ty -> Ty
+let function inputs effect output =
+  match inputs with
+  | [] -> output
+  | [input] -> arrow input effect output
+  | input :: rest -> arrow input pure (function rest effect output)
+
+internal list : Ty -> Ty
+let list element = Apply "List" [element]
+
+internal split : Int -> Ty -> Option (List Ty * Ty * Ty)
+let split arity ty = splitAt arity [] ty
+
+let splitAt arity reversed ty =
+  if arity = 0 then
+    Some (List.reverse reversed, pure, ty)
+  else
+    match ty with
+    | Apply "->" [input, effect, result] ->
+      if arity = 1 then
+        Some (List.reverse (input :: reversed), effect, result)
+      else if effect = pure then splitAt (arity - 1) (input :: reversed) result else None
+    | _ -> None
+
+let variable id =
+  let letter = Char.toString (Option.withDefault 'a' (Char.fromCode (97 + id % 26)))
+  "'" ++ letter ++ (if id < 26 then "" else Int.toString (id / 26))
+
+let parenthesize needed value = if needed then "(" ++ value ++ ")" else value
+
+let suffix effect =
+  match effect with
+  | Apply "!" [] -> ""
+  | Apply "!Console" [] -> " / { Console }"
+  | _ -> " / " ++ render 0 effect
+
+render : Int -> Ty -> String
+let render precedence ty =
+  match ty with
+  | Parameter id -> variable id
+  | Shared (Id i) -> "?" ++ Int.toString i
+  | Apply "->" [arg, effect, result] ->
+    let body = render 1 arg ++ " -> " ++ render 0 result ++ suffix effect
+    parenthesize (precedence > 0) body
+  | Apply "*" fields ->
+    parenthesize (precedence > 1) (String.join " * " (List.map (render 2) fields))
+  | Apply name [] -> name
+  | Apply name fields ->
+    let text = String.join " " (name :: List.map (render 3) fields)
+    parenthesize (precedence > 2) text
+
+internal show : Ty -> String
+let show ty = render 0 ty
+
+internal closed : Ty -> Bool
+let closed ty =
+  match ty with
+  | Parameter _ -> true
+  | Shared _ -> false
+  | Apply _ children -> List.all closed children
+
+internal substitute : List Ty -> Ty -> Ty
+let substitute arguments ty =
+  match ty with
+  | Parameter index -> Option.withDefault ty (List.head (List.drop index arguments))
+  | Apply name fields -> Apply name (List.map (substitute arguments) fields)
+  | Shared _ -> ty

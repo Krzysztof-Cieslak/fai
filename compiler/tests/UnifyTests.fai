@@ -1,0 +1,128 @@
+module UnifyTests
+
+let idScheme = Poly.arrow (Poly.Parameter 0) Poly.pure (Poly.Parameter 0)
+
+let occurs _ =
+  let (a, db) = Unify.fresh 1 Unify.empty
+  let (b, next) = Unify.fresh 1 db
+  let (fn, last) = Unify.node "->" [a, b, a] next
+  Expect.isTrue "self application" (Unify.unify a fn last = Err Unify.Infinite)
+
+let lower _ =
+  let (outer, one) = Unify.fresh 0 Unify.empty
+  let (inner, two) = Unify.fresh 1 one
+  let (ty, three) = Unify.node "List" [inner] two
+  match Unify.unify outer ty three with
+  | Err _ -> Expect.fail "expected unification"
+  | Ok state ->
+    match Unify.generalize 0 [outer, inner] state with
+    | Ok (types, db) ->
+      Expect.isTrue "inner variable remains monomorphic" (types = [
+        Poly.list (Poly.Shared inner),
+        Poly.Shared inner
+      ] && (Unify.work db).lowered = 1)
+    | _ -> Expect.fail "failed to generalize"
+
+let sharing _ =
+  let (a, first) = Unify.fresh 1 Unify.empty
+  let (b, second) = Unify.fresh 1 first
+  let (pair, state) = Unify.node "Pair" [a, b] second
+  match Unify.generalize 0 [pair, a, b, pair] state with
+  | Ok (types, after) ->
+    let x = Poly.Parameter 0
+    let y = Poly.Parameter 1
+    let ty = Poly.Apply "Pair" [x, y]
+    Expect.isTrue "shared canonical numbering" (types = [
+      ty,
+      x,
+      y,
+      ty
+    ] && (Unify.work after).generalized = 3)
+  | _ -> Expect.fail "failed to reify shared types"
+
+let independent _ =
+  match Unify.instantiate 1 idScheme Unify.empty with
+  | Err _ -> Expect.fail "first instantiation"
+  | Ok (first, one) ->
+    match Unify.instantiate 1 idScheme one with
+    | Err _ -> Expect.fail "second instantiation"
+    | Ok (second, two) ->
+      match Unify.generalize 0 [first, second] two with
+      | Ok (types, _) ->
+        let other = Poly.arrow (Poly.Parameter 1) Poly.pure (Poly.Parameter 1)
+        Expect.isTrue "fresh per use, shared within one use" (types = [idScheme, other])
+      | _ -> Expect.fail "failed to reify instantiations"
+
+let rigid _ =
+  match Unify.rigid (Poly.Parameter 0) Unify.empty with
+  | Err _ -> Expect.fail "failed to instantiate"
+  | Ok (param, db) ->
+    let (integer, state) = Unify.atom "Int" db
+    Expect.isTrue "do not specialize an annotation" (Unify.unify param integer state = Err Unify.Mismatch)
+
+let wrongArity _ =
+  let (a, one) = Unify.fresh 1 Unify.empty
+  let (b, two) = Unify.node "T" [a] one
+  let (c, three) = Unify.node "T" [a, a] two
+  Expect.isTrue "constructor arity" (Unify.unify b c three = Err Unify.Mismatch)
+
+let chain n last db =
+  if n = 0 then
+    Ok (last, db)
+  else
+    let (new, next) = Unify.fresh 1 db
+    match Unify.unify new last next with
+    | Err e -> Err e
+    | Ok updated -> chain (n - 1) new updated
+
+let compress _ =
+  let (a, initial) = Unify.fresh 1 Unify.empty
+  match chain 10000 a initial with
+  | Err _ -> Expect.fail "chain"
+  | Ok (last, before) ->
+    let (root, _, first) = Unify.resolve a before
+    let (_, _, next) = Unify.resolve a first
+    Expect.isTrue "compress the full path" (root = last && (Unify.work first).compressed = 9999 && (Unify.work next).resolved - (Unify.work first).resolved = 2)
+
+let dag n leaf state =
+  if n <= 0 then
+    (leaf, state)
+  else
+    let (pair, next) = Unify.node "Pair" [leaf, leaf] state
+    dag (n - 1) pair next
+
+let sharedOccurs _ =
+  let (a, first) = Unify.fresh 1 Unify.empty
+  let (leaf, second) = Unify.atom "Bool" first
+  let (head, state) = dag 1000 leaf second
+  match Unify.unify a head state with
+  | Ok result -> Expect.isTrue "linear visits" ((Unify.work result).occurs = 1000)
+  | Err _ -> Expect.fail "unexpected cycle"
+
+let sharedUnify _ =
+  let (a, first) = Unify.atom "Int" Unify.empty
+  let (b, second) = Unify.atom "Int" first
+  let (left, third) = dag 1000 a second
+  let (right, state) = dag 1000 b third
+  match Unify.unify left right state with
+  | Ok result -> Expect.isTrue "linear equations" ((Unify.work result).unified = 2001)
+  | Err _ -> Expect.fail "equal shared types"
+
+let expansion _ =
+  let (a, first) = Unify.atom "Int" Unify.empty
+  let (head, state) = dag 1000 a first
+  Expect.isTrue "bound exponential types" (Unify.generalize 0 [head] state = Err Unify.Limit)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "polymorphic solver" [
+  Test.test "reject an infinite type" occurs,
+  Test.test "lower free variables reachable from an outer level" lower,
+  Test.test "canonicalize all locals together" sharing,
+  Test.test "instantiate independently" independent,
+  Test.test "rigid parameters are arbitrary" rigid,
+  Test.test "distinguish arities" wrongArity,
+  Test.test "compress ten thousand links" compress,
+  Test.test "visit each occurs-check descendant once" sharedOccurs,
+  Test.test "unify shared graphs linearly" sharedUnify,
+  Test.test "decline unprintably large inferred schemes" expansion
+]
