@@ -1,0 +1,145 @@
+module PatternMatrix
+
+// Each column describes the same value in all rows. Split an or-pattern
+// only at the column currently being tested. This avoids constructing the
+// Cartesian product of independent alternatives when collecting arms.
+type Head =
+  | Constructor Global.Name
+  | Literal Functional.Literal
+
+type Row = List Functional.Pattern
+
+type Matrix = List Row
+
+type Question = { matrix : Matrix, row : Row }
+
+type Families = Dict Global.Name Algebra.Constructor
+
+internal type Coverage =
+  | Complete
+  | Redundant Int
+  | Incomplete
+  | TooLarge
+
+let wildcard = Functional.Pattern (-1) Functional.Any
+
+let fields n = List.map (fun _ -> wildcard) (List.range 0 n)
+
+let head pattern =
+  match pattern with
+  | Functional.Pattern _ (Functional.As sub _) -> head sub
+  | Functional.Pattern _ shape -> shape
+
+let split pattern =
+  match head pattern with
+  | Functional.Case name args -> Some (Constructor name, args)
+  | Functional.Test literal -> Some (Literal literal, [])
+  | _ -> None
+
+let choices pending rows =
+  match pending with
+  | [] -> rows
+  | [] :: rest -> choices rest ([] :: rows)
+  | (first :: tail) :: rest ->
+    match head first with
+    | Functional.Either options ->
+      let alternatives = List.map (fun candidate -> candidate :: tail) options
+      choices (List.append alternatives rest) rows
+    | _ -> choices rest ((first :: tail) :: rows)
+
+let specialize target width out row =
+  match row with
+  | [] -> out
+  | first :: rest ->
+    match split first with
+    | None -> List.append (fields width) rest :: out
+    | Some (value, children) ->
+      if target = Some value then List.append children rest :: out else out
+
+let heads acc row =
+  match row with
+  | [] -> acc
+  | first :: _ ->
+    match split first with
+    | Some (symbol, _) -> Set.insert symbol acc
+    | None -> acc
+
+let alternative item = (Constructor item.name, item.count)
+
+family : Families -> List Head -> List (Head * Int)
+let family catalog symbols =
+  match symbols with
+  | Constructor name :: _ ->
+    match Dict.get name catalog with
+    | Some ctor -> List.map alternative ctor.family
+    | None -> []
+  | Literal (Functional.Boolean _) :: _ -> [
+    (Literal (Functional.Boolean false), 0),
+    (Literal (Functional.Boolean true), 0)
+  ]
+  | Literal Functional.Unit :: _ -> [(Literal Functional.Unit, 0)]
+  | _ -> []
+
+let column matrix tail entry =
+  match entry with
+  | (symbol, count) -> {
+    matrix = List.foldl (specialize (Some symbol) count) [] matrix,
+    row = List.append (fields count) tail
+  }
+
+let member symbols pair =
+  match pair with
+  | (symbol, _) -> Set.member symbol symbols
+
+let candidates catalog matrix first tail =
+  match head first with
+  | Functional.Either options ->
+    List.map (fun item -> { matrix = matrix, row = item :: tail }) options
+  | _ ->
+    match split first with
+    | Some (symbol, children) -> [
+      {
+        matrix = List.foldl (specialize (Some symbol) (List.length children)) [] matrix,
+        row = List.append children tail
+      }
+    ]
+    | None ->
+      let present = List.foldl heads Set.empty matrix
+      let all = family catalog (Set.toList present)
+      if List.isEmpty all || not (List.all (member present) all) then
+        [{ matrix = List.foldl (specialize None 0) [] matrix, row = tail }]
+      else
+        List.map (column matrix tail) all
+
+useful : Families -> Int -> List Question -> Option (Bool * Int)
+let useful catalog fuel pending =
+  match pending with
+  | [] -> Some (false, fuel)
+  | test :: rest ->
+    if fuel <= 0 then
+      None
+    else if List.isEmpty test.matrix then
+      Some (true, fuel - 1)
+    else
+      match test.row with
+      | [] -> useful catalog (fuel - 1) rest
+      | first :: tail ->
+        let rows = choices test.matrix []
+        let next = candidates catalog rows first tail
+        useful catalog (fuel - List.length rows - 1) (List.append next rest)
+
+let checkRows catalog matrix fuel patterns =
+  match patterns with
+  | [] ->
+    match useful catalog fuel [{ matrix = matrix, row = [wildcard] }] with
+    | None -> TooLarge
+    | Some (true, _) -> Incomplete
+    | Some (false, _) -> Complete
+  | pattern :: rest ->
+    match useful catalog fuel [{ matrix = matrix, row = [pattern] }] with
+    | None -> TooLarge
+    | Some (false, _) -> Redundant (Functional.site pattern)
+    | Some (true, remaining) -> checkRows catalog ([pattern] :: matrix) remaining rest
+
+internal check : Dict Global.Name Algebra.Constructor -> List Functional.Pattern -> Coverage
+let check catalog patterns = checkRows catalog [] 1000000 patterns

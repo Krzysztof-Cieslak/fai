@@ -1,0 +1,91 @@
+module FunctionalFileTests
+
+let parsed text =
+  let bytes = Bytes.fromString ("module M\n" ++ text)
+  let lexed = Lex.scan bytes
+  let result = Parser.parse bytes lexed (Layout.apply bytes lexed)
+  if List.isEmpty result.diagnostics then
+    FunctionalFile.collect result.tree
+  else
+    Err result.diagnostics
+
+let invalid source code =
+  match parsed source with
+  | Err [issue] -> Expect.isTrue issue.message (issue.code = code)
+  | _ -> Expect.fail ("expected a single " ++ code)
+
+let moved _ =
+  let body = "let f xs =\n  match xs with\n  | [] -> None\n  | x :: _ -> Some x"
+  match (parsed body, parsed ("let helper n = [n]\n// λ\n" ++ body)) with
+  | (Ok a, Ok b) ->
+    let id = Global.name "M" "f"
+    Expect.isTrue "local arena indices" (Dict.get id a.bodies = Dict.get id b.bodies && Dict.get id a.locations <> Dict.get id b.locations && Dict.member id b.bodies)
+  | _ -> Expect.fail "expected two successful parses"
+
+let shadow _ =
+  let text = "let f x =\n  let inner x = x\n  inner x"
+  match parsed text with
+  | Err _ -> Expect.fail "expected a local function"
+  | Ok file ->
+    let id = Global.name "M" "f"
+    match (Dict.get id file.bodies, Dict.get id file.locations) with
+    | (Some body, Some sites) ->
+      Expect.isTrue "each binder uses its own slot" (List.sort (Dict.values sites.locals) = [
+        "inner",
+        "x",
+        "x"
+      ] && body.globals = [])
+    | _ -> Expect.fail "missing binder map"
+
+let coverage source expected =
+  match parsed ("let f xs =\n  match xs with\n" ++ source) with
+  | Err issues -> Expect.fail (SyntaxReport.issues issues)
+  | Ok file ->
+    match (Dict.get (Global.name "M" "f") file.bodies, Algebra.build Algebra.defaults) with
+    | (Some body, Ok catalog) ->
+      match Dict.get body.root body.nodes with
+      | Some (Functional.Match _ arms) ->
+        let actual = PatternMatrix.check catalog.constructors (List.map (fun a -> a.pattern) arms)
+        match (actual, expected) with
+        | (PatternMatrix.Redundant site, PatternMatrix.Redundant index) ->
+          let pattern =
+            Option.map (fun a -> Functional.site a.pattern) (List.head (List.drop index arms))
+          Expect.isTrue "redundant arm position" (pattern = Some site)
+        | _ -> Expect.isTrue "matrix result" (actual = expected)
+      | _ -> Expect.fail "missing match"
+    | _ -> Expect.fail "missing definition"
+
+let choices _ =
+  let text = "let f input =\n  match input with\n  | Ok x | Err x -> x"
+  match parsed text with
+  | Err problems -> Expect.fail (SyntaxReport.issues problems)
+  | Ok file ->
+    match Dict.get (Global.name "M" "f") file.locations with
+    | Some sites -> Expect.isTrue "one slot for x" (Dict.values sites.locals = ["input", "x"])
+    | None -> Expect.fail "missing locations"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "functional resolution" [
+  Test.test "survive movement of an entire function" moved,
+  Test.test "local parameters shadow outer names" shadow,
+  Test.test "or-patterns share binders" choices,
+  Test.test "reject mismatched alternative binders" (fun _ ->
+    invalid "let f x =\n  match x with\n  | Some x | None -> x" "FAI2025"),
+  Test.test "reject duplicate binders" (fun _ -> invalid "let f x x = x" "FAI2011"),
+  Test.test "reject duplicate declarations" (fun _ -> invalid "let f = 1\nlet f = 2" "FAI2004"),
+  Test.test "reject orphan signatures" (fun _ -> invalid "f : Int" "FAI2005"),
+  Test.test "list lengths leave an open tail" (fun _ ->
+    coverage "  | [] -> 0\n  | [x] -> 1" PatternMatrix.Incomplete),
+  Test.test "cover all list lengths" (fun _ ->
+    coverage "  | [] -> 0\n  | [x] -> 1\n  | x :: y :: rest -> 2" PatternMatrix.Complete),
+  Test.test "nested constructor payload" (fun _ ->
+    coverage "  | None -> 0\n  | Some true -> 1\n  | Some false -> 2" PatternMatrix.Complete),
+  Test.test "preserve a missing constructor payload" (fun _ ->
+    coverage "  | None -> 0\n  | Some true -> 1" PatternMatrix.Incomplete),
+  Test.test "redundancy across patterns" (fun _ ->
+    coverage "  | None -> 0\n  | Some _ -> 1\n  | Some false -> 2" (PatternMatrix.Redundant 2)),
+  Test.test "normalize radix variants" (fun _ ->
+    coverage "  | 0x1 -> 0\n  | 1 -> 1\n  | _ -> 2" (PatternMatrix.Redundant 1)),
+  Test.test "nested alternatives" (fun _ ->
+    coverage "  | Some (true | false) -> 1\n  | None -> 0" PatternMatrix.Complete)
+]
