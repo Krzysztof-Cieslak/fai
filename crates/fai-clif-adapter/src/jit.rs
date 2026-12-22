@@ -18,6 +18,8 @@ struct Request {
     entry: String,
     builder: String,
     concurrent: bool,
+    #[serde(default)]
+    libraries: Vec<String>,
     arguments: Vec<String>,
 }
 
@@ -36,17 +38,19 @@ fn closure(batch: &Batch, data: &Data, arity: u64) -> Result<()> {
     Ok(())
 }
 
-fn validate_request(
-    request: &Request,
+fn validate_request<'a>(
+    request: &'a Request,
     functions: &runtime::Addresses,
     data: &runtime::Addresses,
-) -> Result<()> {
+) -> Result<BTreeSet<&'a str>> {
     if request.version != VERSION || request.units.is_empty() || request.entry == request.builder {
         return Err(Fault::new("invalid JIT request"));
     }
     let mut exports = BTreeSet::new();
     let mut signatures = BTreeMap::new();
     let mut values = BTreeSet::new();
+    let mut external = BTreeSet::new();
+    let mut imports = BTreeMap::new();
     for batch in &request.units {
         let names = validate::check_mode(batch, false)?;
         if batch.settings.opt_level != request.units[0].settings.opt_level {
@@ -69,12 +73,21 @@ fn validate_request(
     }
     for batch in &request.units {
         for sig in &batch.imports {
+            if imports.insert(&sig.name, sig).is_some_and(|earlier| earlier != sig) {
+                return Err(Fault::new("inconsistent imported signatures").at(&sig.name));
+            }
             if let Some(provided) = signatures.get(sig.name.as_str()) {
                 if *provided != sig {
                     return Err(Fault::new("incompatible JIT import signature").at(&sig.name));
                 }
             } else if !functions.contains_key(sig.name.as_str()) {
-                return Err(Fault::new("unresolved JIT function").at(&sig.name));
+                if sig.tail
+                    || values.contains(sig.name.as_str())
+                    || data.contains_key(sig.name.as_str())
+                {
+                    return Err(Fault::new("unresolved JIT function").at(&sig.name));
+                }
+                external.insert(sig.name.as_str());
             }
         }
         for name in &batch.data_imports {
@@ -86,7 +99,10 @@ fn validate_request(
     if !values.contains(request.entry.as_str()) || !values.contains(request.builder.as_str()) {
         return Err(Fault::new("missing JIT entry or runtime builder"));
     }
-    Ok(())
+    if request.libraries.iter().any(|name| !std::path::Path::new(name).is_absolute()) {
+        return Err(Fault::new("JIT libraries require absolute paths"));
+    }
+    Ok(external)
 }
 
 fn address(module: &JITModule, name: &str) -> Result<fai_runtime::Value> {
@@ -100,10 +116,18 @@ pub(crate) fn run(bytes: &[u8]) -> Result<i32> {
     let request: Request = serde_json::from_slice(bytes).map_err(Fault::new)?;
     let functions = runtime::functions();
     let data = runtime::data();
-    validate_request(&request, &functions, &data)?;
+    let external = validate_request(&request, &functions, &data)?;
+    let resolver = fai_runtime::native_libraries::load(&request.libraries).map_err(Fault::new)?;
     let isa = emit::isa(false, &request.units[0].settings.opt_level)?;
     let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
     for (name, pointer) in functions.into_iter().chain(data) {
+        builder.symbol(name, pointer);
+    }
+    for name in external {
+        let pointer = resolver
+            .as_ref()
+            .and_then(|lookup| lookup(name))
+            .ok_or_else(|| Fault::new("unresolved JIT function").at(name))?;
         builder.symbol(name, pointer);
     }
     let mut module = JITModule::new(builder);
