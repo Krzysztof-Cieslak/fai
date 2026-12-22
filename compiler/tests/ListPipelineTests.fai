@@ -1,0 +1,55 @@
+module ListPipelineTests
+
+let key = Library.key "List"
+
+let library =
+  "module List\npublic range : Int -> Int -> List Int\nlet range lo hi = if lo < hi then lo :: range (lo + 1) hi else []\npublic map : ('a -> 'b / 'e) -> List 'a -> List 'b / 'e\nlet map f xs =\n  match xs with\n  | [] -> []\n  | x :: rest -> f x :: map f rest\npublic length : List 'a -> Int\nlet length xs = 0\npublic filter : ('a -> Bool / 'e) -> List 'a -> List 'a / 'e\nlet filter f xs =\n  match xs with\n  | [] -> []\n  | x :: rest -> if f x then x :: filter f rest else filter f rest"
+
+let initial = FunctionalBackend.put key (Bytes.fromString library) (FunctionalBackend.empty 4096)
+
+let run text options db =
+  let source = Bytes.fromString ("module M\n" ++ text)
+  let loaded = FunctionalBackend.put "M" source (FunctionalBackend.configure options db)
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M", key] loaded
+
+let loop result =
+  List.filter (fun id -> String.contains id "$loop$") (Dict.keys result.output.objects)
+
+let enabled = FunctionalOptimize.enabled
+
+let disabled = { enabled with fusion = false }
+
+let mapped = "let f n = List.map (fun i -> i + 2) (List.range 0 n)"
+
+let changed _ =
+  let first = run mapped enabled initial
+  let next = run mapped disabled first.db
+  let fresh = run mapped disabled initial
+  let again = run mapped enabled next.db
+  Expect.isTrue "one generated list builder" (List.isEmpty first.output.diagnostics && List.length (loop first) = 1 && List.isEmpty (loop next) && next.output = fresh.output && first.output = again.output)
+
+let retained _ =
+  let source = "let f n =\n  let xs = List.range 0 n\n  List.map (fun i -> i + 1) xs"
+  let compiled = run source enabled initial
+  Expect.isTrue "the shared input is still materialized" (List.isEmpty compiled.output.diagnostics && List.isEmpty (loop compiled))
+
+let filterCalls text expected =
+  let base = run text enabled initial
+  let (_, result) = Query.get (FunctionalBackend.Calls (Global.name "M" "f")) base.db
+  match result.result with
+  | Ok (FunctionalBackend.Definitions ids) ->
+    Expect.isTrue "release order" (List.member (Global.name "List" "filter") ids = expected && List.isEmpty base.output.diagnostics)
+  | _ -> Expect.fail "missing caller"
+
+let count = "let f xs = List.length (List.filter (fun x -> true) xs)"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "compiler list pipelines" [
+  Test.test "range map emits a direct builder" changed,
+  Test.test "a bound range remains materialized" retained,
+  Test.test "count string pairs without a temporary list" (fun _ ->
+    filterCalls ("f : List (String * String) -> Int\n" ++ count) false),
+  Test.test "keep generic elements alive through filtering" (fun _ -> filterCalls count true),
+  Test.test "keep opaque handles alive through filtering" (fun _ ->
+    filterCalls ("type Handle = | Resource Int\nf : List Handle -> Int\n" ++ count) true)
+]
