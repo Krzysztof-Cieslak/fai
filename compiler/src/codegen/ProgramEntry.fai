@@ -1,0 +1,111 @@
+module ProgramEntry
+
+// Treat startup as a typed application of main to the value of the
+// selected runtime builder. Checking uses the source views of the types;
+// register conventions come from the separate physical layout queries.
+internal type Entry = {
+  facts : CallFacts.Signature,
+  id : Global.Name,
+  signature : FunctionInfo.Signature
+}
+
+type Startup = { concurrent : Bool, offsets : List Int }
+
+let scheduled labels = Set.member "Concurrency" labels || Set.member "Net" labels
+
+let concrete offset = if Option.isNone offset.inherited then [offset.base] else []
+
+let launch scheme runtime solver effect =
+  let (_, cell, next) = Unify.resolve effect solver
+  let actual = Poly.arrow runtime.scheme Poly.pure Poly.unit
+  match (OffsetEvidence.arguments scheme actual, Unify.effects effect next) with
+  | (Some offsets, Ok (row, _)) ->
+    let values = List.concatMap concrete offsets
+    let forces =
+      match runtime.forcing with
+      | Poly.Apply name _ -> scheduled (EffectRow.labels name)
+      | _ -> false
+    if List.length values <> List.length offsets then
+      Err "the selected runtime has an unresolved field offset"
+    else
+      Ok { concurrent = forces || scheduled row.labels, offsets = values }
+  | _ -> Err "invalid entry evidence or effects"
+
+check : FunctionInfo.Signature -> FunctionInfo.Signature -> Result Startup String
+let check entry runtime =
+  let invalid = "main must accept the selected runtime and return Unit"
+  if entry.arity <> 1 || runtime.arity <> 0 then
+    Err "expected a unary main and a zero-argument runtime builder"
+  else
+    match Unify.instantiate 1 entry.scheme Unify.empty with
+    | Err _ -> Err invalid
+    | Ok (main, a) ->
+      let (_, shape, b) = Unify.resolve main a
+      match (shape, Unify.instantiate 1 runtime.scheme b) with
+      | (Unify.Node "->" [parameter, effect, result], Ok (argument, c)) ->
+        match Subsumption.check argument parameter c with
+        | Err _ -> Err invalid
+        | Ok d ->
+          let (unit, e) = Unify.atom "Unit" d
+          match Unify.unify result unit e with
+          | Err _ -> Err invalid
+          | Ok f -> launch entry.scheme runtime f effect
+      | _ -> Err invalid
+
+let literals offsets reversed builder =
+  match offsets with
+  | [] -> (List.reverse reversed, builder)
+  | offset :: rest ->
+    let (word, a) = NativeOps.constant (2 * offset + 1) builder
+    literals rest (word :: reversed) a
+
+wrapper : String -> Entry -> List Int -> Int -> Result Machine.Function String
+let wrapper name entry offsets arity =
+  let sig = NativeLayout.uniform name
+  let (_, a) = Flow.begin sig.params
+  let (prefix, b) = literals offsets [] a
+  let (args, c) = NativeOps.loads 1 arity b
+  let (result, d) = NativeBatch.bridge entry.id entry.facts (List.append prefix args) c
+  let slots =
+    match entry.facts.shape.output with
+    | Anf.Spread width -> [width * 8]
+    | _ -> []
+  match Flow.finish (Flow.close (Machine.Return [result]) d) with
+  | Err why -> Err why
+  | Ok blocks -> Ok { blocks = blocks, export = false, signature = sig, slots = slots }
+
+let launcher concurrent =
+  let sig = Machine.signature "main" [Machine.I32, Machine.I64] [Machine.I32]
+  let (_, a) = Flow.begin sig.params
+  let (unit, b) = NativeOps.constant 1 a
+  let (_, c) = NativeOps.call "fai_benchmark_begin" [unit] b
+  let (entry, d) = NativeOps.address "program_entry_cell" c
+  let (runtime, e) = NativeOps.address "program_builder_cell" d
+  let symbol = if concurrent then "fai_run_main_concurrent" else "fai_run_main"
+  let invoke = Machine.signature symbol [Machine.I64, Machine.I64] [Machine.I32]
+  let (status, f) = ScalarMachine.call invoke [entry, runtime] e
+  let (_, last) = NativeOps.call "fai_benchmark_end" [unit] f
+  Result.map (Machine.function sig []) (Flow.finish (Flow.close (Machine.Return [status]) last))
+
+internal emit : Entry -> Entry -> Result Machine.Batch String
+let emit main runtime =
+  match check main.signature runtime.signature with
+  | Err reason -> Err reason
+  | Ok startup ->
+    if List.length main.facts.shape.inputs <> List.length startup.offsets + 1 || not (List.isEmpty runtime.facts.shape.inputs) then
+      Err "runtime application does not match the native parameter slots"
+    else
+      let entry = wrapper "program_entry" main startup.offsets 1
+      let builder = wrapper "program_builder" runtime [] 0
+      match (launcher startup.concurrent, entry, builder) with
+      | (Ok native, Ok run, Ok create) ->
+        let cells = [
+          NativeLayout.closure false "program_entry_cell" run.signature.name 1,
+          NativeLayout.closure false "program_builder_cell" create.signature.name 0
+        ]
+        let data =
+          match runtime.facts.shape.output with
+          | Anf.Spread width -> NativeLayout.descriptor (NativeLayout.fullMask width) :: cells
+          | _ -> cells
+        Ok (NativeBatch.batch [native, run, create] data)
+      | (Err why, _, _) | (_, Err why, _) | (_, _, Err why) -> Err why

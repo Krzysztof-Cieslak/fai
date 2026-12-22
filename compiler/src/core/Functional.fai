@@ -40,6 +40,7 @@ internal type Op =
   | Tuple (List Int)
   | Record (List (String * Int))
   | Instance String (List (String * Int))
+  | External NativeSignature.Target (List Int)
   | Update Int (List (String * Int))
   | Field Int String
   | Binary String Int Int
@@ -55,7 +56,12 @@ internal type Body = {
   root : Int
 }
 
-internal type Header = { arity : Int, signature : Option Poly.Ty, visibility : Ast.Visibility }
+internal type Header = {
+  arity : Int,
+  native : Option NativeSignature.Target,
+  signature : Option Poly.Ty,
+  visibility : Ast.Visibility
+}
 
 internal type Member = { body : Body, header : Header }
 
@@ -102,7 +108,7 @@ let locate file problem =
     | None -> Dict.getOr file.header problem.id file.typeSpans
   Global.issue span problem.reason
 
-internal type Context = { names : Set String, scope : String, tree : Ast.Module }
+internal type Context = { names : Set String, prelude : Bool, scope : String, tree : Ast.Module }
 
 internal type Locals = Dict String Int
 
@@ -158,7 +164,19 @@ let resolve ctx name =
     "identity",
     "const",
     "not",
-    "compare"
+    "compare",
+    "stdClock",
+    "stdConsole",
+    "stdConcurrency",
+    "stdEnv",
+    "stdFs",
+    "stdNet",
+    "stdRandom",
+    "stdTls",
+    "defaultRuntime",
+    ">>",
+    "|>",
+    "++"
   ] then
     Global.name "Prelude" name
   else

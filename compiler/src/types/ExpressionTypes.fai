@@ -224,6 +224,8 @@ let expression ctx site op state =
     let (members, next) = fields ctx entries Dict.empty state
     record members None next
   | Functional.Instance name entries -> instance ctx site name entries state
+  | Functional.External _ _ ->
+    Constraints.fresh ctx (Constraints.error ctx site "FAI5003" "a foreign declaration must stand alone" state)
   | Functional.Field base label ->
     let (source, first) = infer ctx base state
     projection ctx site source label first

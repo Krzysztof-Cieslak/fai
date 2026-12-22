@@ -2,6 +2,7 @@ module FunctionalQueries
 
 internal type Key =
   | Source ScalarQueries.Key
+  | Standard
   | File String
   | Module String
   | Types String
@@ -25,6 +26,7 @@ internal type Report = {
 
 internal type Value =
   | Absent
+  | HostPrelude Bool
   | SourceValue ScalarQueries.Value
   | Invalid (List Syntax.Issue)
   | Collected Functional.Module
@@ -51,11 +53,17 @@ let unwrap result =
 
 let embedding = { input = identity, key = Source, read = Some, unwrap = unwrap, wrap = SourceValue }
 
-let collect path result =
+let prelude input =
+  match input with
+  | Some (ScalarQueries.Paths paths) ->
+    Query.Done (HostPrelude (List.member (Library.key "Prelude") paths))
+  | _ -> Query.Done (HostPrelude false)
+
+let collect path standard result =
   match unwrap result with
   | ScalarQueries.SyntaxValue (SyntaxQueries.Parsed parsed) ->
     if List.isEmpty parsed.diagnostics then
-      match FunctionalFile.collectAt path parsed.tree with
+      match FunctionalFile.collectAt (standard = HostPrelude true) path parsed.tree with
       | Ok file -> Query.Done (Collected file)
       | Err issues -> Query.Done (Invalid issues)
     else
@@ -121,7 +129,14 @@ let normalize id header ty result =
   match result with
   | Defined table ->
     match Algebra.normalize table.definitions id.scope header.visibility ty with
-    | Ok scheme -> Query.Done (Declared { header with signature = Some scheme })
+    | Ok scheme ->
+      let checked = { header with signature = Some scheme }
+      match header.native with
+      | None -> Query.Done (Declared checked)
+      | Some native ->
+        match NativeSignature.validate native scheme with
+        | Ok arity -> Query.Done (Declared { checked with arity = arity })
+        | Err reason -> Query.Done (Problem { id = id, origin = -1, reason = reason })
     | Err reason -> Query.Done (Problem { id = id, origin = -2, reason = reason })
   | _ -> Query.Done result
 
@@ -245,7 +260,7 @@ let lookup caller id =
   else
     match FunctionInfo.primitive id with
     | Some builtin ->
-      if id.scope = "Int" then
+      if id.scope = "Int" || id.scope = "Prelude" then
         Query.Demand (Source ScalarQueries.Index) (fun index ->
           if provider id.scope index then
             Query.Demand declaration (function caller id)
@@ -378,8 +393,10 @@ internal evaluate : Key -> Step
 let evaluate key =
   match key with
   | Source request -> QueryLift.lift embedding (ScalarQueries.evaluate request)
+  | Standard -> Query.Input ScalarQueries.Members prelude
   | File path ->
-    Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path))) (collect path)
+    Query.Demand Standard (fun standard ->
+      Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path))) (collect path standard))
   | Module scope -> Query.Demand (Source ScalarQueries.Index) (resolve scope)
   | Types path -> Query.Demand (File path) types
   | Catalog -> Query.Input ScalarQueries.Members gather

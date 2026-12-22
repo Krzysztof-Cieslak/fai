@@ -202,8 +202,7 @@ let failed errors solver = {
   work = Unify.work solver
 }
 
-internal group : Algebra.Surface -> List Functional.Member -> FunctionInfo.Environment -> FunctionInfo.Inferred
-let group surface members targets =
+let implementation surface members targets =
   let initialSolver =
     match members with
     | first :: _ -> Unify.observe first.body.id.scope surface.hidden Unify.empty
@@ -226,3 +225,33 @@ let group surface members targets =
         errors = List.reverse output.errors,
         work = Unify.work output.solver
       }
+
+external : Functional.Member -> NativeSignature.Target -> Poly.Ty -> FunctionInfo.Inferred
+let external member native scheme =
+  let arity = member.header.arity
+  let id = member.body.id
+  match Poly.split arity scheme with
+  | None -> failed [Functional.error id (-1) "FAI5003" "invalid foreign function type"] Unify.empty
+  | Some (inputs, _, output) ->
+    let slots = List.range 0 arity
+    let parameters = List.map (fun i -> Functional.Pattern i (Functional.Bind i)) slots
+    let nodes = Dict.singleton arity (Functional.External native slots)
+    let body = { member.body with nodes = nodes, parameters = parameters, root = arity }
+    let result = {
+      body = body,
+      locals = Dict.empty,
+      selections = Dict.empty,
+      signature = { arity = arity, forcing = Poly.pure, scheme = scheme, visibility = Ast.Private },
+      targets = Dict.empty,
+      types = Dict.insert arity output (Dict.fromList (List.zip slots inputs))
+    }
+    { definitions = Dict.singleton id result, errors = [], work = Unify.work Unify.empty }
+
+internal group : Algebra.Surface -> List Functional.Member -> FunctionInfo.Environment -> FunctionInfo.Inferred
+let group surface members targets =
+  match members with
+  | [member] ->
+    match (member.header.native, member.header.signature) with
+    | (Some native, Some scheme) -> external member native scheme
+    | _ -> implementation surface members targets
+  | _ -> implementation surface members targets

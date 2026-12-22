@@ -20,7 +20,7 @@ let releaseLoan builder pair =
   | (true, value) -> NativeOps.drop value builder
   | _ -> builder
 
-bridge : Global.Name -> CallFacts.Signature -> List Int -> Flow.Builder -> NativeOps.Emission
+internal bridge : Global.Name -> CallFacts.Signature -> List Int -> Flow.Builder -> NativeOps.Emission
 let bridge id facts inputs builder =
   let (args, cleanup, first) = convert inputs facts.shape.inputs facts.borrowed [] [] builder
   let (result, next) = NativeOps.direct id facts args None first

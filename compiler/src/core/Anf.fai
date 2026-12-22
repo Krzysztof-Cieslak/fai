@@ -34,6 +34,7 @@ internal type Operator =
   | Apply Int (List Int)
   | Intrinsic FunctionInfo.Intrinsic (List Int)
   | Native DataOp.Code (List Int)
+  | External NativeSignature.Call (List Int)
 
 internal type Binding = { id : Int, op : Operator, origin : Int }
 
@@ -133,6 +134,7 @@ let inputs op =
   | Bundle args | Make _ args | Closure _ args | Direct _ args | Intrinsic _ args | Native _ args ->
     args
   | Apply head args -> head :: args
+  | External _ args -> args
 
 internal operands : Exit -> List Int
 let operands exit =
