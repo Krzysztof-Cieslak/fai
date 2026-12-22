@@ -21,6 +21,8 @@
 - Preserve forwarded callback effects in Rust local, pattern and expression
   type queries for functions with explicit effect-polymorphic signatures.
 
+## [0.2.0] - 2026-12-22
+
 ### Highlights
 
 - HTTP/1.1 servers now keep connections open across requests and send

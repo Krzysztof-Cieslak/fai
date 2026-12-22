@@ -1,13 +1,13 @@
 # Source packages
 
-The initial package versions are **0.1.0**, requiring **Fai 0.1.x**. Their
-READMEs contain installation commands and link to individual changelogs. Publish
-the compiler before the initial package batch; repository source alone does not
-make a version available to `fai add`.
+For **Fai 0.2.x**, use **web 0.2.0** and **0.1.1** of the other 26 libraries.
+Those 0.1.1 releases also support Fai 0.1.x. For a Fai 0.1.x project, keep
+`web` at 0.1.0. Each library's README has an installation command and a link
+to its changelog.
 
 Packages are released independently through the manual
 [package release workflow](../docs/RELEASING_PACKAGES.md). A package tag looks like
-`packages/json/v0.1.0`; the initial `all` batch includes the 27 public libraries.
+`packages/json/v0.1.1`; `all` selects the 27 public libraries.
 The six nested example/test projects set `publish = false`: they are ordinary
 workspace projects for development, not independently released dependencies.
 
@@ -15,7 +15,7 @@ After publication, add a library to an application using its repository and
 subdirectory, rather than copying sources:
 
 ```sh
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json --as json --version '^0.1.0'
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json --as json --version '^0.1.1'
 ```
 
 These libraries are ordinary Fai packages. Each `fai.toml` declares its public

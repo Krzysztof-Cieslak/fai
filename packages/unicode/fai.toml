@@ -2,8 +2,8 @@ manifest-version = 1
 
 [package]
 name = "unicode"
-version = "0.1.0"
-fai-version = "^0.1.0"
+version = "0.1.1"
+fai-version = "^0.1.0 || ^0.2.0"
 test-dir = "."
 
 [[bin]]

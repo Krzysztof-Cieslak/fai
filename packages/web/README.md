@@ -1,17 +1,15 @@
 # web — a micro web framework for Fai
 
-Version **0.1.0** · Requires **Fai 0.1.x** · [Changelog](changelog.md)
+Version **0.2.0** · Requires **Fai 0.2.x** · [Changelog](changelog.md)
 
 ```sh
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/web --as web --version '^0.1.0'
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/web --as web --version '^0.2.0'
 ```
 
 A small, [Giraffe](https://github.com/giraffe-fsharp/Giraffe)-inspired web
 framework built on Fai's networking stack (`std/networking/Http.fai`), with
 [TokenRouter](https://github.com/giraffe-fsharp/Giraffe.TokenRouter)-style
-routing. It is an ordinary Fai library — not part of the embedded standard
-library — and is intended to move to its own repository once Fai grows a
-packaging story.
+routing. The `web` package ships separately from the compiler.
 
 ```
 packages/web/
@@ -25,11 +23,9 @@ packages/web/
 
 ## Using it today
 
-This library depends on the sibling `packages/json` and `packages/sse` source
-libraries. There is no package manager yet, so a consuming app and its libraries must live
-under one workspace root (every `.fai` file beneath the root is compiled, and
-modules find each other by their `module` header — there are no imports). Point
-`fai` at that root:
+After running `fai add` in your project, use `import web.Web` and
+`import web.Router`. Fai resolves the `json` and `sse` dependencies for you.
+To run the examples from a checkout of the Fai repository:
 
 ```sh
 fai run -C packages web/examples/Main.fai

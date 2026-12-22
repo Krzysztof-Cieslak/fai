@@ -1,6 +1,6 @@
 # Diff examples
 
-Private example/test project · Requires **Fai 0.1.x**
+Private example/test project · Requires **Fai 0.1.x or 0.2.x**
 
 This runnable example project is not independently published (`publish = false`).
 Applications should normally depend on the [diff library](../README.md) instead.

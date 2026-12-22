@@ -1,9 +1,9 @@
 # Structured logging
 
-Version **0.1.0** · Requires **Fai 0.1.x** · [Changelog](changelog.md)
+Version **0.1.1** · Requires **Fai 0.1.x or 0.2.x** · [Changelog](changelog.md)
 
 ```sh
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/logging --as logging --version '^0.1.0'
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/logging --as logging --version '^0.1.1'
 ```
 
 `logging` is a source package depending on `json`. Its record model, field merging,
