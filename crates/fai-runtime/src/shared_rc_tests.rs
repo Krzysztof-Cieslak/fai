@@ -15,6 +15,8 @@ fn state(value: Value) -> u64 {
     unsafe { rc_load(as_obj(value)) }
 }
 
+// A native test thread has no Fai task to park. The sender must have
+// filled the channel before this thread can try to receive.
 fn receive(channel: Value) -> Value {
     let received = scheduler::fai_recv(channel);
     assert!(is_boxed(received));
@@ -64,6 +66,7 @@ fn a_byte_buffer_moves_between_threads_and_keeps_its_local_count() {
     let channel = fai_mark_shared(scheduler::fai_channel(make_int(1)));
     let receiver = fai_dup(channel);
     let input = make_bytes(&[0, 255]);
+    scheduler::fai_send(channel, input);
     let task = std::thread::spawn(move || {
         let buffer = receive(receiver);
         assert_eq!(state(buffer), 1);
@@ -73,7 +76,6 @@ fn a_byte_buffer_moves_between_threads_and_keeps_its_local_count() {
         assert_eq!(unsafe { bytes_bytes(output) }, [0, 255, 1]);
         fai_drop(output);
     });
-    scheduler::fai_send(channel, input);
     task.join().unwrap();
     assert_eq!((live_count(), live_bytes()), before);
 }
@@ -160,6 +162,7 @@ fn a_receiver_cannot_append_into_the_senders_retained_buffer() {
     let channel = fai_mark_shared(scheduler::fai_channel(make_int(1)));
     let receiver = fai_dup(channel);
     let bytes = make_bytes(&[17, 19]);
+    scheduler::fai_send(channel, message(&[fai_dup(bytes)]));
     let task = std::thread::spawn(move || {
         let packet = receive(receiver);
         let field = fai_data_field(packet, 0);
@@ -171,7 +174,6 @@ fn a_receiver_cannot_append_into_the_senders_retained_buffer() {
         assert_eq!(unsafe { bytes_bytes(updated) }, [17, 19, 23]);
         fai_drop(updated);
     });
-    scheduler::fai_send(channel, message(&[fai_dup(bytes)]));
     // SAFETY: the sender retains a separate owner for the entire exchange.
     assert_eq!(unsafe { bytes_bytes(bytes) }, [17, 19]);
     task.join().unwrap();
