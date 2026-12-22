@@ -1,0 +1,11 @@
+module CompilerCommandTests
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "compiler commands" [
+  Test.test "identify the compiler" (fun _ ->
+    Expect.isTrue "identify" (CompilerCommand.parse ["identify"] = Ok CompilerCommand.Identify)),
+  Test.test "require a command" (fun _ ->
+    Expect.isTrue "empty" (Result.isErr (CompilerCommand.parse []))),
+  Test.test "reject surplus arguments" (fun _ ->
+    Expect.isTrue "surplus" (Result.isErr (CompilerCommand.parse ["identify", "extra"])))
+]

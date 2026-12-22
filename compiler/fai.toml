@@ -1,0 +1,12 @@
+manifest-version = 1
+lock-targets = ["x86_64-unknown-linux-gnu"]
+
+[package]
+name = "fai-boot"
+version = "0.1.0"
+publish = false
+auto-main = false
+
+[[bin]]
+name = "fai-boot"
+path = "src/Main.fai"
