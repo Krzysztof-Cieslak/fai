@@ -59,7 +59,7 @@ pub fn socket_path(root: &Utf8Path) -> Option<PathBuf> {
     {
         Some(runtime_dir().join(format!(
             "{}.sock",
-            endpoint_stem(&workspace_id(root), fai_driver::TOOL_BUILD_ID)
+            endpoint_stem(&workspace_id(root), fai_driver::running_tool_id())
         )))
     }
     #[cfg(not(unix))]
@@ -78,7 +78,7 @@ fn endpoint_name(root: &Utf8Path) -> io::Result<Name<'static>> {
     }
     #[cfg(not(unix))]
     {
-        format!("fai-{}.sock", endpoint_stem(&workspace_id(root), fai_driver::TOOL_BUILD_ID))
+        format!("fai-{}.sock", endpoint_stem(&workspace_id(root), fai_driver::running_tool_id()))
             .to_ns_name::<GenericNamespaced>()
     }
 }

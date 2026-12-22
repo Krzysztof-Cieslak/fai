@@ -36,7 +36,7 @@ let addError span code text acc = { acc with
 addName : String -> Syntax.Span -> Declarations -> String -> Declarations
 let addName scope span acc name =
   if Set.member name acc.names then
-    addError span "FAI2004" ("duplicate definition `" ++ name ++ "` in " ++ scope) acc
+    addError span "FAI2004" ("`" ++ name ++ "` is defined more than once") acc
   else
     { acc with names = Set.insert name acc.names }
 
@@ -140,15 +140,12 @@ resolve : Bool -> Functional.Context -> Dict String Annotation -> String -> Bind
 let resolve trusted ctx annotations name binding acc =
   let id = Global.name ctx.scope name
   let annotation = Dict.get name annotations
-  if binding.visibility <> Ast.Private then
-    if Option.isNone annotation then
-      addError binding.span "FAI3003" ("missing signature for `" ++ name ++ "`") acc
-    else
-      addError binding.span "FAI2009" "place visibility on the signature" acc
+  if binding.visibility <> Ast.Private && Option.isSome annotation then
+    addError binding.span "FAI2009" "place visibility on the signature" acc
   else
     let (visibility, signature, at) =
       match annotation with
-      | None -> (Ast.Private, None, binding.span)
+      | None -> (binding.visibility, None, binding.span)
       | Some entry -> (entry.visibility, Some entry.scheme, entry.span)
     let (native, result) =
       match binding.root with
@@ -262,12 +259,16 @@ let collectScope prelude trusted tree scope roots parent acc =
       collectScope prelude trusted tree (scope ++ "." ++ name) ids inherited previous
     Dict.foldl nested here children.entries
 
-internal scoped : Bool -> String -> String -> ModuleSpace.Names -> Ast.Module -> Result Functional.Module (List Syntax.Issue)
-let scoped prelude path scope environment tree =
+internal scoped : Bool -> Bool -> String -> String -> ModuleSpace.Names -> Ast.Module -> Result Functional.Module (List Syntax.Issue)
+let scoped complete prelude path scope environment tree =
   let written = Option.withDefault "" tree.name
   let trusted = Library.trusted written path && written = scope
   let roots =
-    if trusted then List.filter (ordinary (Library.typesOnly scope) tree) tree.roots else tree.roots
+    if trusted then
+      let declarationsOnly = not complete && Library.typesOnly scope
+      List.filter (ordinary declarationsOnly tree) tree.roots
+    else
+      tree.roots
   let empty = {
     definitions = Dict.empty,
     resolved = { bodies = Dict.empty, errors = [], headers = Dict.empty, locations = Dict.empty },
@@ -299,7 +300,7 @@ let scoped prelude path scope environment tree =
 internal collectAt : Bool -> String -> Ast.Module -> Result Functional.Module (List Syntax.Issue)
 let collectAt prelude path tree =
   if List.isEmpty tree.imports then
-    scoped prelude path (Option.withDefault "" tree.name) ModuleSpace.empty tree
+    scoped false prelude path (Option.withDefault "" tree.name) ModuleSpace.empty tree
   else
     Err (List.map (fun entry ->
       Scalar.unsupported entry.span "external package imports require a package scope") tree.imports)

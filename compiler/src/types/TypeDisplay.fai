@@ -1,0 +1,68 @@
+module TypeDisplay
+
+// Keep presentation names out of the solver. Written signatures retain
+// their spellings, while a standalone hover starts numbering variables anew.
+type Names = { effects : Set Int, nextEffect : Int, nextValue : Int, spelling : Dict Int String }
+
+let variable base count =
+  let width = 123 - base
+  let letter = Char.toString (Option.withDefault 'a' (Char.fromCode (base + count % width)))
+  "'" ++ letter ++ (if count < width then "" else Int.toString (count / width))
+
+bind : Names -> Int -> String -> Names
+let bind names id label = { names with spelling = Dict.insert id label names.spelling }
+
+allocate : Names -> Int -> Names
+let allocate names id =
+  if Dict.member id names.spelling then
+    names
+  else if Set.member id names.effects then
+    bind { names with nextEffect = names.nextEffect + 1 } id (variable 101 names.nextEffect)
+  else
+    bind { names with nextValue = names.nextValue + 1 } id (variable 97 names.nextValue)
+
+collect : List Poly.Ty -> Names -> Names
+let collect pending names =
+  match pending with
+  | [] -> names
+  | Poly.Shared _ :: rest -> collect rest names
+  | Poly.Parameter id :: rest -> collect rest (allocate names id)
+  | Poly.Apply "->" [input, effect, result] :: rest ->
+    collect (input :: result :: effect :: rest) names
+  | Poly.Apply label fields :: rest ->
+    match FieldRow.decode label fields with
+    | Some { tail = Some (Poly.Parameter id) | _ } ->
+      let next = if Dict.member id names.spelling then names else bind names id "_"
+      collect (List.append fields rest) next
+    | _ -> collect (List.append fields rest) names
+
+let local name =
+  if name = "Unit" then
+    "()"
+  else if String.contains name "." && not (EffectRow.isRow name) && not (FieldRow.record name) then
+    Option.withDefault name (Option.map Functional.fieldValue (String.splitOnce "." name))
+  else
+    name
+
+let rename names ty =
+  match ty with
+  | Poly.Apply name args -> Poly.Apply (local name) (List.map (rename names) args)
+  | Poly.Parameter id -> Poly.atom (Dict.getOr "_" id names)
+  | Poly.Shared _ -> Poly.atom "{unknown}"
+
+internal render : TypeKinds.Table -> Dict Int String -> Poly.Ty -> String
+let render table spelling ty =
+  match ty with
+  | Poly.Apply name [] -> Poly.show (Poly.atom (local name))
+  | _ ->
+    let initial = {
+      effects = TypeKinds.effects table ty,
+      nextEffect = 0,
+      nextValue = 0,
+      spelling = spelling
+    }
+    let names = collect [ty] initial
+    Poly.show (rename names.spelling ty)
+
+internal show : Poly.Ty -> String
+let show ty = render Dict.empty Dict.empty ty

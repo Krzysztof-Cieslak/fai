@@ -1,0 +1,88 @@
+module TestSite
+
+// A test value can be defined in another module or moved by an edit.
+// Carries a source-independent expression identity through its native
+// constructor. The reporting side resolves the current byte range.
+internal key : Global.Name -> Int -> String
+let key definition site = Global.text definition ++ ":" ++ Int.toString site
+
+tracked : Global.Name -> Bool
+let tracked id =
+  match (id.scope, id.binding) with
+  | ("Test", "test") | ("Test", "property") | ("Test", "describe") | ("Test", "error") | ("Expect", "equal") | ("Expect", "fail") | ("Expect", "isTrue") ->
+    true
+  | _ -> false
+
+let string = Poly.atom "String"
+
+let prepend ty = Poly.function [string] Poly.pure ty
+
+instrument : Int -> Int -> Global.Name -> List Int -> FunctionInfo.Signature -> FunctionInfo.Typed -> FunctionInfo.Typed
+let instrument site head name args signature typed =
+  let body = typed.body
+  let synthetic = -1 - site
+  let source = Functional.Constant (Functional.Text (key body.id site))
+  let located = Global.name name.scope (name.binding ++ "At")
+  let entry = { signature with
+    arity = signature.arity + 1,
+    scheme = prepend signature.scheme,
+    visibility = Ast.Internal
+  }
+  let targets = Dict.insert located (FunctionInfo.Function entry) typed.targets
+  let first = Dict.insert synthetic source body.nodes
+  let next = Dict.insert head (Functional.Reference located) first
+  let nodes = Dict.insert site (Functional.Application head (synthetic :: args)) next
+  let headType = Dict.getOr signature.scheme head typed.types
+  let types = Dict.insert head (prepend headType) (Dict.insert synthetic string typed.types)
+  { typed with
+    body = { body with globals = located :: body.globals, nodes = nodes },
+    targets = targets,
+    types = types
+  }
+
+application : Int -> Functional.Op -> FunctionInfo.Typed -> FunctionInfo.Typed
+let application site op typed =
+  match op with
+  | Functional.Application head args ->
+    match Dict.get head typed.body.nodes with
+    | Some (Functional.Reference id) ->
+      match Dict.get id typed.targets with
+      | Some (FunctionInfo.Function signature) ->
+        if tracked id then instrument site head id args signature typed else typed
+      | _ -> typed
+    | _ -> typed
+  | _ -> typed
+
+internal annotate : FunctionInfo.Typed -> FunctionInfo.Typed
+let annotate typed =
+  if Library.reserved (Global.file typed.body.id.scope) || not (List.any tracked typed.body.globals) then
+    typed
+  else
+    Dict.foldl application typed typed.body.nodes
+
+locations : String -> Functional.Module -> Global.Name -> Functional.Body -> Dict String String -> Dict String String
+let locations path file id body acc =
+  if not (List.any tracked body.globals) then
+    acc
+  else
+    match Dict.get id file.locations with
+    | None -> acc
+    | Some positions ->
+      let record site op rows =
+        match (op, Dict.get site positions.positions) with
+        | (Functional.Application head _, Some span) ->
+          match Dict.get head body.nodes with
+          | Some (Functional.Reference name) ->
+            if tracked name then
+              Dict.insert (key id site) (JsonText.array [
+                JsonText.string path,
+                TreeReport.span span
+              ]) rows
+            else
+              rows
+          | _ -> rows
+        | _ -> rows
+      Dict.foldl record acc body.nodes
+
+internal collect : String -> Functional.Module -> Dict String String -> Dict String String
+let collect path file acc = Dict.foldl (locations path file) acc file.bodies

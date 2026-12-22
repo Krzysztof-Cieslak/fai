@@ -27,9 +27,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+mod candidate;
 mod junit;
 mod named;
 mod report;
+pub use candidate::{CandidateProgress, CandidateRun, CandidateTests, prepare_candidate_tests};
 pub use junit::{junit_error_report, render_junit};
 pub use named::{TestOptions, worker as named_suite_worker};
 pub use report::{TestSummary, render_test_event_line};
@@ -553,24 +555,7 @@ pub fn execute_tests(plan: &TestPlan, on_event: &mut dyn FnMut(&ContractEvent)) 
                     .resolve(span)
                     .map(|s| s.path.as_str().replace(std::path::MAIN_SEPARATOR, "/"))
                     .unwrap_or_else(|| suite.source.file.clone());
-                let code = if issue.kind == "assertion" {
-                    fai_contracts::NAMED_TEST_FAILED
-                } else {
-                    fai_contracts::NAMED_TEST_ERROR
-                };
-                let mut help = issue.context.join("\n");
-                if !issue.expected.is_empty() || !issue.actual.is_empty() {
-                    help.push_str(&format!(
-                        "\nexpected: {}\nactual: {}",
-                        issue.expected, issue.actual
-                    ));
-                }
-                let mut diagnostic = Diagnostic::error(code, issue.message.clone(), span);
-                if !help.is_empty() {
-                    diagnostic = diagnostic.with_help(help);
-                }
-                diagnostics.push(diagnostic);
-                failures.push(TestFailure {
+                let failure = TestFailure {
                     kind: issue.kind,
                     message: issue.message,
                     expected: issue.expected,
@@ -578,7 +563,9 @@ pub fn execute_tests(plan: &TestPlan, on_event: &mut dyn FnMut(&ContractEvent)) 
                     context: issue.context,
                     file,
                     location: at,
-                });
+                };
+                diagnostics.push(assertion_diagnostic(&failure, span));
+                failures.push(failure);
             }
             let event = ContractEvent {
                 source,
@@ -607,6 +594,20 @@ pub fn execute_tests(plan: &TestPlan, on_event: &mut dyn FnMut(&ContractEvent)) 
         }
     }
     TestExecution { contracts, named: named_results, selection, suppressed, listed }
+}
+
+fn assertion_diagnostic(failure: &TestFailure, span: Span) -> Diagnostic {
+    let code = if failure.kind == "assertion" {
+        fai_contracts::NAMED_TEST_FAILED
+    } else {
+        fai_contracts::NAMED_TEST_ERROR
+    };
+    let mut help = failure.context.join("\n");
+    if !failure.expected.is_empty() || !failure.actual.is_empty() {
+        help.push_str(&format!("\nexpected: {}\nactual: {}", failure.expected, failure.actual));
+    }
+    let diagnostic = Diagnostic::error(code, failure.message.clone(), span);
+    if help.is_empty() { diagnostic } else { diagnostic.with_help(help) }
 }
 
 /// Combine both test kinds into a single versioned report.
@@ -1312,7 +1313,7 @@ fn test_timeout() -> Duration {
 }
 
 /// The eager-example-check wall-clock limit (`FAI_CHECK_TIMEOUT_MS`, default 10s).
-fn check_timeout() -> Duration {
+pub(crate) fn check_timeout() -> Duration {
     let ms = std::env::var("FAI_CHECK_TIMEOUT_MS")
         .ok()
         .and_then(|v| v.parse().ok())

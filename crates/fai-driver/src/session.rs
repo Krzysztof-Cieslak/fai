@@ -33,6 +33,8 @@ struct FileStat {
 
 /// A workspace root, its populated query database, and disk-sync bookkeeping.
 pub struct Session {
+    /// A private compiler shares one incremental workspace across session snapshots.
+    pub(crate) candidate: crate::candidate::Connection,
     db: FaiDatabase,
     root: Utf8PathBuf,
     /// Per-file stats keyed by workspace-relative path (user files only).
@@ -120,6 +122,7 @@ impl Session {
         // synthetic files, so their module names are reserved and rarely-changing.
         fai_types::std_lib::load_std(&mut db);
         let mut session = Self {
+            candidate: crate::candidate::Connection::open(),
             db,
             root: update.root.clone(),
             stats: FxHashMap::default(),
@@ -158,6 +161,7 @@ impl Session {
         let mut db = FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         Ok(Self {
+            candidate: crate::candidate::Connection::open(),
             db,
             root,
             stats: FxHashMap::default(),
@@ -185,6 +189,7 @@ impl Session {
         let mut db = FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let mut session = Self {
+            candidate: crate::candidate::Connection::open(),
             db,
             root,
             stats: FxHashMap::default(),
@@ -723,6 +728,7 @@ impl Session {
     #[must_use]
     pub fn snapshot(&self) -> Session {
         Session {
+            candidate: self.candidate.clone(),
             db: self.db.clone(),
             root: self.root.clone(),
             // Stats drive disk-sync (a write); a read-only snapshot never syncs,

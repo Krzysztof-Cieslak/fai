@@ -8,17 +8,42 @@ type Settings = {
   host : Host,
   options : ContractProtocol.Options,
   ordinal : Int,
+  project : Option ProjectInput.Request,
   tools : JitWorker.Tools
 }
 
-type Site = { id : Global.Name, kind : String, path : String, signed : Bool, span : Syntax.Span }
+type Site = {
+  binders : List String,
+  id : Global.Name,
+  kind : String,
+  ordinal : Int,
+  path : String,
+  signed : Bool,
+  span : Syntax.Span,
+  symbol : Option String
+}
 
 type Item = { leaf : ContractProtocol.Leaf, site : Site }
 
-type ResultRow = { code : String, item : Item, message : String, output : String, status : String }
+type ResultRow = {
+  code : String,
+  failures : List ContractProtocol.Issue,
+  item : Item,
+  message : String,
+  output : String,
+  status : String
+}
 
 type State = { results : List ResultRow, run : FunctionalWorkspace.Run }
 
+let moduleName scope = Option.withDefault scope (List.head (List.reverse (String.split "$" scope)))
+
+let binding names pattern =
+  match pattern with
+  | Functional.Pattern _ (Functional.Bind slot) -> Dict.getOr "_" slot names
+  | _ -> "_"
+
+subject : Bool -> String -> Functional.Module -> Global.Name -> List Site
 let subject allowSuite path file id =
   let kind =
     if String.take 7 id.binding = "$forall" then
@@ -29,19 +54,47 @@ let subject allowSuite path file id =
     if Global.contract id || (allowSuite && id.binding = "tests" && id.scope = file.name) then
       [
         {
+          binders = match Dict.get id file.bodies with
+          | Some body -> List.map (binding location.locals) body.parameters
+          | None -> [],
           id = id,
           kind = kind,
+          ordinal = 0,
           path = path,
           signed = Option.isSome header.signature,
-          span = location.binding
+          span = location.binding,
+          symbol = None
         }
       ]
     else
       []
   | _ -> []
 
-let order left right = compare left.span.start right.span.start
+let start file id = (Dict.getOr (Syntax.span 0 0) id file).start
 
+// Only locations depend on the current revision. The subjects and ordinal
+// are determined here, independently of dictionary traversal and filtering.
+bySource : Bool -> String -> Functional.Module -> List Site
+let bySource allowSuite path file =
+  let positions = Dict.map (fun _ site -> site.binding) file.locations
+  let order left right = compare (start positions left) (start positions right)
+  let collect acc id =
+    let (ordinal, previous, entries) = acc
+    let next =
+      if Global.contract id then
+        previous
+      else
+        Dict.insert id.scope (moduleName id.scope ++ "." ++ id.binding) previous
+    match subject allowSuite path file id with
+    | [site] ->
+      let entry = { site with ordinal = ordinal, symbol = Dict.get id.scope previous }
+      (ordinal + (if site.kind = "case" then 0 else 1), next, entry :: entries)
+    | _ -> (ordinal, next, entries)
+  let (_, _, reversed) =
+    List.foldl collect (0, Dict.empty, []) (List.sortBy order (Dict.keys file.headers))
+  List.reverse reversed
+
+sources : Option ProjectInput.Request -> List String -> List Site -> FunctionalWorkspace.Run -> List Site * FunctionalWorkspace.Run
 let sources tests pending reversed run =
   match pending with
   | [] -> (List.reverse reversed, run)
@@ -50,19 +103,35 @@ let sources tests pending reversed run =
     let (next, answer) = FunctionalWorkspace.demand key run
     match answer with
     | FunctionalBackend.Semantic (FunctionalQueries.Collected file) ->
-      let allowSuite = Option.withDefault true (Option.map (Set.member path) tests)
-      let cases = List.concatMap (subject allowSuite path file) (Dict.keys file.headers)
-      let sorted = List.sortBy order cases
+      let allowSuite =
+        Option.withDefault true (Option.map (fun req -> Set.member path req.tests) tests)
+      let sorted = bySource allowSuite path file
       sources tests rest (List.append (List.reverse sorted) reversed) next
     | _ -> sources tests rest reversed next
 
+single : Site -> Item
 let single site =
   let label = Global.text site.id
-  let leaf = { focused = false, id = label, name = label, reason = "", skipped = false }
+  let leaf = {
+    focused = false,
+    id = label,
+    name = label,
+    reason = "",
+    skipped = false,
+    source = ""
+  }
   { leaf = leaf, site = site }
 
+record : Item -> String -> String -> String -> String -> State -> State
 let record item status code message output state =
-  let row = { code = code, item = item, message = message, output = output, status = status }
+  let row = {
+    code = code,
+    failures = [],
+    item = item,
+    message = message,
+    output = output,
+    status = status
+  }
   { state with results = row :: state.results }
 
 failed : Item -> Global.Problem -> State -> State
@@ -70,8 +139,8 @@ let failed item reason state = record item "failed" reason.code reason.message "
 
 let error item code why state = failed item (Global.problem code why) state
 
-worker : Settings -> String -> String -> Dict String Machine.Batch -> Result (String * String) String / { FileSystem, ProcessHost.Process }
-let worker settings id directory objects =
+worker : Settings -> String -> String -> String -> Dict String Machine.Batch -> Result (String * String) String / { FileSystem, ProcessHost.Process }
+let worker settings id directory publicId objects =
   let host = settings.host
   let options = settings.options
   let args = [
@@ -79,13 +148,47 @@ let worker settings id directory objects =
     Int.toString options.trials,
     Int.toString options.size,
     id,
-    directory
+    directory,
+    publicId
   ]
   match JitWorker.bounded host.fs host.process settings.tools settings.ordinal options.timeout objects args with
-  | Ok streams -> ContractProtocol.unpack streams.stdout
+  | Ok streams ->
+    match ContractProtocol.unpack streams.stdout with
+    | Ok (out, data) -> Ok (out ++ streams.stderr, data)
+    | Err reason -> Err reason
   | Err message -> Err message
 
 let fsError error = Err (FileSystem.errorToString error)
+
+display : Settings -> Site -> String
+let display settings site =
+  match settings.project with
+  | Some req -> Dict.getOr site.path site.path req.names
+  | None -> site.path
+
+suite : Settings -> Site -> String
+let suite settings site =
+  let prefix =
+    match settings.project with
+    | None -> ""
+    | Some req -> Dict.getOr "" site.path req.prefixes
+  prefix ++ moduleName site.id.scope
+
+publicId : Settings -> Item -> String
+let publicId settings item =
+  if Option.isNone settings.project || item.site.kind <> "case" then
+    item.leaf.id
+  else
+    let source = JsonText.object [
+      ("file", JsonText.string (display settings item.site)),
+      ("origin", JsonText.string "user")
+    ]
+    JsonText.array [
+      source,
+      JsonText.string (suite settings item.site),
+      JsonText.string "tests",
+      JsonText.array (List.map JsonText.string (ContractProtocol.path item.leaf.id))
+    ]
 
 isolated : Settings -> Item -> Dict String Machine.Batch -> Result (String * String) String / { FileSystem, ProcessHost.Process }
 let isolated settings item objects =
@@ -102,7 +205,7 @@ let isolated settings item objects =
         | Ok path ->
           match Path.toString path with
           | Err e -> Err (Path.errorToString e)
-          | Ok directory -> worker settings item.leaf.id directory objects
+          | Ok directory -> worker settings item.leaf.id directory (publicId settings item) objects
       match (outcome, fs.closeTemporary resource) with
       | (Ok _, Ok _) -> outcome
       | (Err why, Ok _) -> Err why
@@ -120,9 +223,9 @@ let discover settings site state =
     | Err why -> ([], failed (single site) why next)
     | Ok objects ->
       let result =
-        match worker settings "" "" objects with
+        match worker settings "" "" "" objects with
         | Err message -> Err message
-        | Ok (_, output) -> ContractProtocol.manifest output
+        | Ok (_, output) -> ContractProtocol.discover settings.options.denyFocused output
       match result with
       | Err why -> ([], error (single site) "FAI6008" why next)
       | Ok entries -> (List.map (fun leaf -> { leaf = leaf, site = site }) entries, next)
@@ -140,6 +243,10 @@ let gather settings pending reversed state =
     else
       gather settings rest (single site :: reversed) state
 
+issueText : ContractProtocol.Issue -> String
+let issueText issue =
+  issue.kind ++ ": " ++ issue.message ++ "\nexpected: " ++ issue.expected ++ "\nactual: " ++ issue.actual ++ "\n" ++ String.join "\n" issue.context
+
 let runItem settings item state =
   let named = item.site.kind = "case"
   let runner = if named then Global.Execute else Global.Contract
@@ -154,32 +261,71 @@ let runItem settings item state =
     | Ok (stdout, payload) ->
       if payload = "pass" then
         record item "passed" "" "" stdout next
+      else if named && String.take 7 payload = "issues:" then
+        match ContractProtocol.issues (String.drop 7 payload) with
+        | Err why -> error item "FAI6010" why next
+        | Ok failures ->
+          let operation = List.any (fun issue -> issue.kind = "operation") failures
+          let result = {
+            code = if operation then "FAI6010" else "FAI6009",
+            failures = failures,
+            item = item,
+            message = String.join "\n" (List.map issueText failures),
+            output = stdout,
+            status = "failed"
+          }
+          { next with results = result :: next.results }
       else if String.take 5 payload = "fail:" then
         let code = if named then "FAI6009" else "FAI6001"
         record item "failed" code (String.drop 5 payload) stdout next
       else
         error item "FAI6003" "invalid worker result" next
 
-let chosen filter item =
-  filter = "" || String.contains (Global.text item.site.id) filter || String.contains item.leaf.id filter
+chosen : Settings -> Item -> Bool
+let chosen settings item =
+  let filter = settings.options.filter
+  if filter = "" then
+    true
+  else if item.site.kind = "case" then
+    let label = String.join "::" (ContractProtocol.path item.leaf.id)
+    String.contains label filter || String.contains (display settings item.site) filter
+  else
+    String.contains (moduleName item.site.id.scope) filter || String.contains (Option.withDefault "" item.site.symbol) filter
 
-let select settings focus state item =
+let execute settings state item =
   let options = settings.options
-  if item.leaf.focused && options.denyFocused then
-    error item "FAI6007" "focused tests are forbidden" state
-  else if not (chosen options.filter item) then
-    state
-  else if options.list then
+  if options.list then
     record item "listed" "" item.leaf.reason "" state
-  else if item.leaf.skipped || (focus && not item.leaf.focused) then
+  else if item.leaf.skipped then
     record item "skipped" "" item.leaf.reason "" state
   else
     runItem settings item state
 
-let row item = JsonText.object [
+let strings items = JsonText.array (List.map JsonText.string items)
+
+issue : ContractProtocol.Issue -> String
+let issue value = JsonText.object [
+  ("kind", JsonText.string value.kind),
+  ("message", JsonText.string value.message),
+  ("expected", JsonText.string value.expected),
+  ("actual", JsonText.string value.actual),
+  ("context", strings value.context),
+  ("source", JsonText.string value.source)
+]
+
+row : Settings -> ResultRow -> String
+let row settings item = JsonText.object [
   ("path", JsonText.string item.item.site.path),
   ("span", TreeReport.span item.item.site.span),
   ("subject", JsonText.string (Global.text item.item.site.id)),
+  ("suite", JsonText.string (suite settings item.item.site)),
+  ("identity", JsonText.string (publicId settings item.item)),
+  ("symbol", JsonText.option JsonText.string item.item.site.symbol),
+  ("ordinal", Int.toString item.item.site.ordinal),
+  ("binders", strings item.item.site.binders),
+  ("source", JsonText.string item.item.leaf.source),
+  ("names", strings (ContractProtocol.path item.item.leaf.id)),
+  ("failures", JsonText.array (List.map issue item.failures)),
   ("kind", JsonText.string item.item.site.kind),
   ("id", JsonText.string item.item.leaf.id),
   ("name", JsonText.string item.item.leaf.name),
@@ -189,17 +335,86 @@ let row item = JsonText.object [
   ("stdout", JsonText.string item.output)
 ]
 
-report : Bool -> ContractProtocol.Options -> State -> String
-let report compact options state =
+let locations pending cache run =
+  match pending with
+  | [] -> (run, JsonText.object (Dict.toList cache))
+  | path :: rest ->
+    let (next, answer) =
+      FunctionalWorkspace.demand (FunctionalBackend.Frontend (FunctionalQueries.File path)) run
+    match answer with
+    | FunctionalBackend.Semantic (FunctionalQueries.Collected file) ->
+      locations rest (TestSite.collect path file cache) next
+    | _ -> locations rest cache next
+
+streaming : Settings -> Bool
+let streaming settings =
+  match settings.project with
+  | Some request -> request.events
+  | None -> false
+
+let frame field payload =
+  let data = JsonText.object [(field, payload)]
+  JsonText.object [("schemaVersion", "1"), ("progress", data)]
+
+declaration : Site -> String
+let declaration site = JsonText.object [
+  ("path", JsonText.string site.path),
+  ("span", TreeReport.span site.span),
+  ("ordinal", Int.toString site.ordinal),
+  ("kind", JsonText.string site.kind),
+  ("binders", strings site.binders),
+  ("symbol", JsonText.option JsonText.string site.symbol)
+]
+
+header : (String -> Unit / 'e) -> Settings -> List Site -> Bool -> String -> Unit / 'e
+let header send settings sites blocked locations =
+  if streaming settings then
+    let named = List.filter (fun site -> site.kind = "case") sites
+    let inline = List.filter (fun site -> site.kind <> "case") sites
+    let selected = List.filter (fun site -> chosen settings (single site)) inline
+    let examples = List.filter (fun site -> site.kind = "example") selected
+    send (frame "header" (JsonText.object [
+      ("suites", Int.toString (List.length named)),
+      ("total", Int.toString (List.length selected)),
+      ("examples", Int.toString (List.length examples)),
+      ("filtered", Int.toString (List.length inline - List.length selected)),
+      ("blocked", JsonText.boolean blocked),
+      ("declarations", JsonText.array (List.map declaration selected)),
+      ("locations", locations)
+    ]))
+  else
+    ()
+
+// Publish completed cases before invoking the next worker. The final
+// report carries the same ordered cases for an independent consistency check.
+select : (String -> Unit / 'e) -> Settings -> Bool -> State -> Item -> State / { FileSystem, ProcessHost.Process | 'e }
+let select send settings focus state item =
+  if not (chosen settings item) || (focus && not item.leaf.focused) then
+    state
+  else
+    let next = execute settings state item
+    match next.results with
+    | result :: _ ->
+      let _ = if streaming settings then send (frame "event" (row settings result)) else ()
+      next
+    | [] -> next
+
+report : Settings -> Bool -> Int -> String -> State -> FunctionalBackend.Database * String
+let report settings focused count sites state =
+  let options = settings.options
+  let compact = Option.isSome settings.project
   let run = state.run
   let results = List.reverse state.results
   let success =
     List.isEmpty run.output.diagnostics && not (List.any (fun r -> r.status = "failed") results)
   let trace = run.trace
   let final = { run with trace = { trace with runs = List.reverse trace.runs } }
-  JsonText.object [
+  let reply = JsonText.object [
     ("schemaVersion", "1"),
     ("ok", JsonText.boolean success),
+    ("focused", JsonText.boolean focused),
+    ("filtered", Int.toString (count - List.length results)),
+    ("locations", sites),
     ("seed", Int.toString options.seed),
     ("trials", Int.toString options.trials),
     ("maxSize", Int.toString options.size),
@@ -207,24 +422,43 @@ let report compact options state =
       ProjectReply.checked final
     else
       FunctionalReport.render final [] None ScalarReport.empty),
-    ("results", JsonText.array (List.map row results))
+    ("results", JsonText.array (List.map (row settings) results))
   ]
+  (final.db, reply)
 
 internal run : Host -> JitWorker.Tools -> Int -> ContractProtocol.Options -> List String -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String / { FileSystem, ProcessHost.Process }
 let run host tools ordinal options paths checked =
-  selected host tools ordinal options None (List.sort paths) checked
+  selected (fun _ -> ()) host tools ordinal options None (List.sort paths) checked
 
-internal selected : Host -> JitWorker.Tools -> Int -> ContractProtocol.Options -> Option (Set String) -> List String -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String / { FileSystem, ProcessHost.Process }
-let selected host tools ordinal options tests paths checked =
-  let config = { host = host, options = options, ordinal = ordinal, tools = tools }
+internal selected : (String -> Unit / 'e) -> Host -> JitWorker.Tools -> Int -> ContractProtocol.Options -> Option ProjectInput.Request -> List String -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String / { FileSystem, ProcessHost.Process | 'e }
+let selected send host tools ordinal options tests paths checked =
+  let config = { host = host, options = options, ordinal = ordinal, project = tests, tools = tools }
   let trace = checked.trace
   let initial = { checked with trace = { trace with runs = List.reverse trace.runs } }
-  let state =
-    if not (List.isEmpty checked.output.diagnostics) then
-      { results = [], run = initial }
-    else
-      let (sites, ready) = sources tests paths [] initial
-      let (items, discovered) = gather config sites [] { results = [], run = ready }
-      let focus = List.any (fun item -> item.leaf.focused) items
-      List.foldl (select config focus) discovered items
-  (state.run.db, report (Option.isSome tests) options state)
+  let (sites, prepared) = sources tests paths [] initial
+  if not (List.isEmpty checked.output.diagnostics) then
+    let _ = header send config sites true "{}"
+    report config false 0 "{}" { results = [], run = prepared }
+  else
+    let (ready, positions) =
+      match tests with
+      | Some project -> locations (Dict.keys project.owners) Dict.empty prepared
+      | None -> (prepared, "{}")
+    let _ = header send config sites false positions
+    let (items, discovered) = gather config sites [] { results = [], run = ready }
+    let focus =
+      List.any (fun item -> item.leaf.focused && not item.leaf.skipped && chosen config item) items
+    let count =
+      if List.isEmpty discovered.results then
+        List.length items
+      else
+        List.length discovered.results + List.length (List.filter (fun item ->
+          not (chosen config item)) items)
+    let state =
+      if List.isEmpty discovered.results then
+        let inline = List.filter (fun item -> item.site.kind <> "case") items
+        let named = List.filter (fun item -> item.site.kind = "case") items
+        List.foldl (select send config focus) discovered (List.append inline named)
+      else
+        discovered
+    report config focus count positions state

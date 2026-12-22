@@ -6,6 +6,8 @@ internal type Key =
   | Directory
   | Index
   | Scope String
+  | Document String Bool
+  | DisplayType Global.Name
   | File String
   | Module String
   | Types String
@@ -27,7 +29,8 @@ internal type Key =
 internal type Report = {
   errors : List Syntax.Issue,
   locals : Dict Global.Name (List (String * Poly.Ty)),
-  signatures : Dict Global.Name FunctionInfo.Signature
+  signatures : Dict Global.Name FunctionInfo.Signature,
+  warnings : List Syntax.Issue
 }
 
 internal type Value =
@@ -35,6 +38,8 @@ internal type Value =
   | HostPrelude Bool
   | DirectoryOf PackageScope.Directory
   | Scoped PackageScope.Scope
+  | Indexed String String
+  | Displayed Poly.Ty
   | SourceValue ScalarQueries.Value
   | Invalid (List Syntax.Issue)
   | Collected Functional.Module
@@ -112,7 +117,7 @@ let collect path standard selected result =
         match selected with
         | Scoped view ->
           if List.isEmpty view.errors then
-            FunctionalFile.scoped prelude path view.root view.names parsed.tree
+            FunctionalFile.scoped true prelude path view.root view.names parsed.tree
           else
             Err (PackageScope.diagnostics parsed.tree view)
         | _ -> FunctionalFile.collectAt prelude path parsed.tree
@@ -407,7 +412,12 @@ let typed id result =
   | _ -> Query.Done result
 
 let failed issues =
-  Query.Done (Reported { errors = issues, locals = Dict.empty, signatures = Dict.empty })
+  Query.Done (Reported {
+    errors = issues,
+    locals = Dict.empty,
+    signatures = Dict.empty,
+    warnings = []
+  })
 
 let binder names slot ty = (Dict.getOr "_" slot names, ty)
 
@@ -417,34 +427,94 @@ let locals file id typed =
   | None -> []
   | Some sites -> Dict.values (Dict.map (binder sites.locals) typed.locals)
 
+let memberName id =
+  let prefix = Global.file id.scope
+  String.drop (String.length prefix + 1) (Global.text id)
+
+// The checker can infer an unsigned exported binding for the editor. It
+// remains a compilation error and cannot publish any native artifact.
+unsigned : Functional.Module -> Global.Name -> Functional.Header -> Report -> Report
+let unsigned file id header report =
+  match (header.visibility, header.signature, Dict.get id file.locations) with
+  | (Ast.Private, _, _) -> report
+  | (_, None, Some sites) ->
+    let keyword = if header.visibility = Ast.Internal then "internal" else "public"
+    let name = memberName id
+    let message = keyword ++ " binding `" ++ name ++ "` needs a signature"
+    let problem = Global.issue sites.binding (Global.problem "FAI3003" message)
+    let issue =
+      match Dict.get id report.signatures with
+      | None -> problem
+      | Some signature ->
+        let ty = TypeDisplay.show signature.scheme
+        { problem with
+          help = Some ("add a signature, e.g. `" ++ name ++ " : " ++ ty ++ "`"),
+          signature = Some (keyword ++ " " ++ id.binding ++ " : " ++ ty)
+        }
+    { report with errors = issue :: report.errors }
+  | _ -> report
+
+located : Functional.Module -> Functional.Problem -> Syntax.Issue
+let located file problem =
+  let issue = Functional.locate file problem
+  if issue.code <> "FAI3004" then
+    issue
+  else
+    match (Dict.get problem.id file.headers, Dict.get problem.id file.locations) with
+    | (Some { signature = Some scheme | _ }, Some sites) ->
+      let name = memberName problem.id
+      { issue with
+        message = "the body of `" ++ name ++ "` does not match its declared type `" ++ TypeDisplay.show scheme ++ "`",
+        related = [(sites.signature, "declared here")]
+      }
+    | _ -> issue
+
 groups : Functional.Module -> List (List Global.Name) -> Report -> Step
 let groups file pending report =
   match pending with
-  | [] -> Query.Done (Reported report)
+  | [] -> Query.Done (Reported (Dict.foldl (unsigned file) report file.headers))
   | ids :: rest -> Query.Demand (Infer ids) (checkedGroup file rest report)
 
 checkedGroup : Functional.Module -> List (List Global.Name) -> Report -> Value -> Step
 let checkedGroup file rest report result =
   match result with
   | Inferred info ->
-    let errors = List.map (Functional.locate file) info.errors
+    let errors = List.map (located file) info.errors
     let signatures = Dict.map (fun _ typed -> typed.signature) info.definitions
-    groups file rest {
+    groups file rest { report with
       errors = List.append errors report.errors,
       locals = Dict.union (Dict.map (locals file) info.definitions) report.locals,
       signatures = Dict.union signatures report.signatures
     }
   | Problem problem -> groups file rest { report with
-    errors = Functional.locate file problem :: report.errors
+    errors = located file problem :: report.errors
   }
   | _ -> failed [Scalar.unsupported file.header "missing inference group"]
+
+shadow : Functional.Module -> Global.Name -> Functional.Header -> List Syntax.Issue -> List Syntax.Issue
+let shadow file id header found =
+  if Functional.preludeValue id.binding && Option.isNone header.native then
+    match Dict.get id file.locations with
+    | Some sites ->
+      let message = "`" ++ id.binding ++ "` shadows a prelude name"
+      Global.issue sites.binding (Global.problem "FAI2010" message) :: found
+    | None -> found
+  else
+    found
 
 checkTypes : Functional.Module -> Value -> Step
 let checkTypes file result =
   match result with
   | Defined _ ->
     let components = Set.toList (Set.fromList (Dict.values file.groups))
-    groups file components { errors = [], locals = Dict.empty, signatures = Dict.empty }
+    let warnings =
+      if Library.reserved file.name then [] else Dict.foldl (shadow file) [] file.headers
+    groups file components {
+      errors = [],
+      locals = Dict.empty,
+      signatures = Dict.empty,
+      warnings = warnings
+    }
   | Problem problem ->
     if Global.sameFile problem.id.scope file.name then
       failed [Functional.locate file problem]
@@ -457,7 +527,8 @@ let represented result =
   | Checked definition ->
     Query.Demand Catalog (fun value ->
       match value with
-      | Defined table -> Query.Done (Checked (PhysicalTypes.apply table.representations definition))
+      | Defined table ->
+        Query.Done (Checked (TestSite.annotate (PhysicalTypes.apply table.representations definition)))
       | _ -> Query.Done value)
   | _ -> Query.Done result
 
@@ -476,6 +547,82 @@ let check result =
   match result with
   | Collected file -> Query.Demand Index (unique file)
   | Invalid issues -> failed issues
+  | _ -> Query.Done Absent
+
+type DocumentInput = {
+  ctx : DocumentIndex.Context,
+  file : Option Functional.Module,
+  lexed : Syntax.Lexed,
+  names : ModuleSpace.Names,
+  path : String,
+  tree : Ast.Module
+}
+
+// A source API observes a declaration from outside its file, even if it is
+// being displayed in the file that owns a private representation.
+externalType : Global.Name -> Ast.Visibility -> Poly.Ty -> Value -> Step
+let externalType id visibility raw catalog =
+  match catalog with
+  | Defined table ->
+    let shape = TypeKinds.contextual table.kinds raw
+    match Algebra.observe table.definitions id.scope (Some "$viewer") visibility shape with
+    | Ok ty -> Query.Done (Displayed ty)
+    | Err _ -> Query.Done Absent
+  | _ -> Query.Done Absent
+
+let displayType id declaration =
+  match declaration with
+  | Declared { signature = Some raw, visibility | _ } ->
+    Query.Demand Catalog (externalType id visibility raw)
+  | _ -> Query.Done Absent
+
+presentation : FunctionInfo.Typed -> Value -> FunctionInfo.Typed
+let presentation typed result =
+  match result with
+  | Displayed ty ->
+    let signature = typed.signature
+    { typed with signature = { signature with scheme = ty } }
+  | _ -> typed
+
+definitions : DocumentInput -> List Global.Name -> Dict Global.Name FunctionInfo.Typed -> Step
+let definitions input remaining checked =
+  match remaining with
+  | [] ->
+    let json =
+      DocumentIndex.render input.path input.ctx input.tree input.lexed input.names input.file checked
+    Query.Done (Indexed (SourceDriver.digest (Bytes.fromString json)) json)
+  | id :: rest ->
+    Query.Demand (Typed id) (fun answer ->
+      match answer with
+      | Checked typed ->
+        Query.Demand (DisplayType id) (fun result ->
+          definitions input rest (Dict.insert id (presentation typed result) checked))
+      | _ -> definitions input rest checked)
+
+let document path detailed bytes syntax tokens space result surface =
+  match (bytes, unwrap syntax, unwrap tokens) with
+  | (Some (ScalarQueries.Content source), ScalarQueries.SyntaxValue (SyntaxQueries.Parsed parsed), ScalarQueries.SyntaxValue (SyntaxQueries.Lexed lexed)) ->
+    let names =
+      match space with
+      | Scoped view -> view.names
+      | _ -> ModuleSpace.empty
+    let (file, ids) =
+      match result with
+      | Collected contents -> (Some contents, Dict.keys contents.headers)
+      | _ -> (None, [])
+    let (interfaces, kinds) =
+      match surface with
+      | PublicTypes data -> (data.interfaces, data.kinds)
+      | _ -> (Dict.empty, Dict.empty)
+    let input = {
+      ctx = DocumentIndex.context source parsed.tree lexed detailed interfaces kinds,
+      file = file,
+      lexed = lexed,
+      names = names,
+      path = path,
+      tree = parsed.tree
+    }
+    definitions input ids Dict.empty
   | _ -> Query.Done Absent
 
 let subject result =
@@ -528,6 +675,14 @@ let evaluate key =
   | Directory -> Query.Input ScalarQueries.Packages workspace
   | Index -> Query.Demand Directory index
   | Scope path -> Query.Demand Directory (scope path)
+  | DisplayType id -> Query.Demand (Written id) (displayType id)
+  | Document path detailed ->
+    Query.Input (ScalarQueries.Source path) (fun bytes ->
+      Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path))) (fun parsed ->
+        Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Tokens path))) (fun tokens ->
+          Query.Demand (Scope path) (fun space ->
+            Query.Demand (File path) (fun file ->
+              Query.Demand Surface (document path detailed bytes parsed tokens space file))))))
   | File path ->
     Query.Demand Standard (fun standard ->
       Query.Demand (Scope path) (fun selected ->

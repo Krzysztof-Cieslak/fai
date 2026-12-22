@@ -39,10 +39,125 @@ let flags _ =
   | Err e -> Expect.fail e
   | Ok value -> Expect.isTrue "order" (value.flags = ["/tmp/π name.o", "-lfoo"])
 
+let display _ =
+  let records = List.append source ["name", file, "tests/λ file.fai", "package:key:"]
+  match ProjectInput.parse (frame "describe" "" records) with
+  | Err message -> Expect.fail message
+  | Ok request ->
+    Expect.isTrue "stable key with separate presentation" (Dict.get file request.names = Some "tests/λ file.fai" && Dict.get file request.prefixes = Some "package:key:")
+
+let legacy _ =
+  let records = ["source", file, "read", "", "", "selected"]
+  match ProjectInput.parse (frame "tests" "" records) with
+  | Err message -> Expect.fail message
+  | Ok request -> Expect.isTrue "unpackaged suites" (Set.member file request.tests)
+
+let exported _ =
+  let raw =
+    "module Lib\nlet helper n = if n <= 0 then 42 else helper (n - 1)\nlet unrelated n = n + 2\npublic answer : Int -> Int\nlet answer n = helper n"
+  let db = FunctionalBackend.put "m" (Bytes.fromString raw) (FunctionalBackend.empty 500)
+  let build sources =
+    FunctionalWorkspace.selected ScalarWorkspace.Objects ["m"] ["m"] (Some ["m"]) sources
+  let cold = build db
+  let warm = build cold.db
+  let names = Dict.keys cold.output.objects
+  Expect.isTrue (String.join "," names) (names = [
+    "Lib.answer",
+    "Lib.helper"
+  ] && warm.output = cold.output && warm.trace.runs = [])
+
+let selected _ =
+  let db = FunctionalBackend.empty 500
+  let source = FunctionalBackend.put "a" (Bytes.fromString "module A\nlet k = B.k") db
+  let loaded =
+    FunctionalBackend.put "b" (Bytes.fromString "module B\npublic k : Int\nlet k = 1\nlet issue = missing") source
+  let run paths = FunctionalWorkspace.selected ScalarWorkspace.Check ["a", "b"] paths None loaded
+  let one = run ["a"]
+  let all = run ["a", "b"]
+  Expect.isTrue "other sources stay visible without selecting their diagnostics" (one.output.diagnostics = [] && List.map (fun item ->
+    item.path) all.output.diagnostics = ["b"])
+
+let warning _ =
+  let source = "module A\nlet compare a b = a - b"
+  let put text db = FunctionalBackend.put "a" (Bytes.fromString text) db
+  let build db = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] db
+  let db = FunctionalBackend.empty 500
+  let initial = build (put source db)
+  let latest = "// λ\n" ++ source
+  let moved = build (put latest initial.db)
+  let clean = build (put latest db)
+  match moved.output.warnings with
+  | [{ issue, path }] ->
+    Expect.isTrue issue.message (issue.code = "FAI2010" && path = "a" && issue.span.start = 15 && moved.output = clean.output && moved.output.diagnostics = [] && moved.output.objects = initial.output.objects)
+  | _ -> Expect.fail "expected a single located warning"
+
+let missingSignature _ =
+  let text = "module A\nmodule B =\n  public let f x = x + 1"
+  let db = FunctionalBackend.put "a" (Bytes.fromString text) (FunctionalBackend.empty 500)
+  let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] db
+  match result.output.diagnostics with
+  | [{ issue, path }] ->
+    Expect.isTrue issue.message (path = "a" && issue.code = "FAI3003" && issue.message = "public binding `B.f` needs a signature" && issue.signature = Some "public f : Int -> Int" && Dict.isEmpty result.output.objects)
+  | _ -> Expect.fail "missing signature diagnostic"
+
+let related _ =
+  let content = "module A\npublic v : Int\nlet v = \"x\""
+  let run text db =
+    FunctionalWorkspace.run ScalarWorkspace.Check [
+      "a"
+    ] (FunctionalBackend.put "a" (Bytes.fromString text) db)
+  let empty = FunctionalBackend.empty 500
+  let initial = run content empty
+  let next = "// λ\n" ++ content
+  let edited = run next initial.db
+  let clean = run next empty
+  match edited.output.diagnostics with
+  | [{ issue, path }] ->
+    Expect.isTrue issue.message (path = "a" && issue.code = "FAI3004" && issue.span = Syntax.span 30 41 && issue.related = [
+      (Syntax.span 15 29, "declared here")
+    ] && edited.output = clean.output)
+  | _ -> Expect.fail "expected a signature mismatch"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "workspace requests" [
   Test.test "typed source scope, bindings, and opaque argument text" project,
   Test.test "preserve the declared linker order" flags,
+  Test.test "separate file labels and test identities" display,
+  Test.test "legacy files may contain named suites" legacy,
+  Test.test "only exports and their reachable helpers warm the object cache" exported,
+  Test.test "validation selection is separate from membership" selected,
+  Test.test "warnings move without blocking native artifacts" warning,
+  Test.test "infer a missing nested signature while blocking emission" missingSignature,
+  Test.test "secondary signature spans move with the binding" related,
+  Test.test "reject a label without a source" (fun _ -> rejected "describe" [
+    "name",
+    file,
+    "M.fai",
+    ""
+  ]),
+  Test.test "reject repeated labels" (fun _ ->
+    rejected "describe" (List.append source [
+      "name",
+      file,
+      "M.fai",
+      "",
+      "name",
+      file,
+      "N.fai",
+      ""
+    ])),
+  Test.test "reject search without a pattern" (fun _ -> rejected "search" source),
+  Test.test "reject a malformed retained document identity" (fun _ ->
+    rejected "describe" (List.append source ["known", "bad"])),
+  Test.test "reject unknown embedded document requests" (fun _ ->
+    rejected "describe" (List.append source ["argument", "Local"])),
+  Test.test "a check cannot suppress any documents" (fun _ ->
+    rejected "check" (List.append source ["known", owner])),
+  Test.test "only a test request may emit live events" (fun _ -> rejected "check" ["events"]),
+  Test.test "choose the test event stream once" (fun _ ->
+    rejected "tests" (List.append source ["events", "events"])),
+  Test.test "reject two search patterns" (fun _ ->
+    rejected "search" (List.append source ["argument", "Int", "argument", "Bool"])),
   Test.test "a file key cannot address a parent directory" (fun _ -> rejected "check" [
     "source",
     "../other",

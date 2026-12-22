@@ -1,0 +1,105 @@
+module DocumentIndexTests
+
+let put text db = FunctionalBackend.put "a" (Bytes.fromString ("module A\n" ++ text)) db
+
+let query detailed = FunctionalBackend.Frontend (FunctionalQueries.Document "a" detailed)
+
+let index detailed text db =
+  let loaded = FunctionalBackend.members ["a"] (put text db)
+  let (next, answer) = Query.get (query detailed) loaded
+  match answer.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Indexed _ body)) ->
+    (next, answer.trace.runs, body)
+  | _ -> (next, answer.trace.runs, "")
+
+let fresh text = index true text (FunctionalBackend.empty 1024)
+
+let docs = "/// Add λ.\npublic inc : Int -> Int\nlet inc x = x + 1\nexample: inc 1 = 2"
+
+let revision _ =
+  let (first, _, base) = fresh docs
+  let (same, hits, cached) = index true docs first
+  let edit = "// λ\n" ++ docs
+  let (next, work, moved) = index true edit same
+  let (_, _, cold) = fresh edit
+  let (_, _, restored) = index true docs next
+  let stale key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.Infer _) | FunctionalBackend.Object _ -> true
+    | _ -> false
+  Expect.isTrue "moving source ranges must preserve type work" (base <> "" && cached = base && hits = [] && moved <> base && moved = cold && restored = base && not (List.any stale work))
+
+let detail _ =
+  let (db, _, body) = fresh docs
+  let (_, _, small) = index false docs db
+  Expect.isTrue body (String.contains body "\"doc\":\"Add λ.\"" && String.contains body "\"type\":\"Int -> Int\"" && String.contains body "A.$example0" && String.contains body "A.inc$local$0" && String.contains small "\"tokens\":[]" && not (String.contains small "$local$"))
+
+let nested _ =
+  let (_, _, result) =
+    fresh "module Inner =\n  type T = | Tag Int\n  let read (Tag n) = n\nlet call x = Inner.read (Inner.Tag x)"
+  Expect.isTrue result (String.contains result "\"A.Inner.Tag\"" && String.contains result "\"A.Inner.read\"" && String.contains result "A.Inner.read$local$" && String.contains result "\"constructors\":[[")
+
+let repaired _ =
+  let (db, _, valid) = fresh docs
+  let bad = "let inc = ("
+  let (next, _, broken) = index true bad db
+  let (_, _, cold) = fresh bad
+  let (_, _, restored) = index true docs next
+  Expect.isTrue broken (String.contains broken "\"definitions\":[]" && not (String.contains broken "A.inc") && cold = broken && valid = restored)
+
+let origins _ =
+  let env key = Dict.singleton "a" { dependencies = Dict.empty, package = key, role = "L" }
+  let input = FunctionalBackend.packages (env "one") (FunctionalBackend.empty 1024)
+  let (before, _, first) = index true docs input
+  let (_, _, edited) = index true docs (FunctionalBackend.packages (env "two") before)
+  let (_, _, clean) =
+    index true docs (FunctionalBackend.packages (env "two") (FunctionalBackend.empty 1024))
+  Expect.isTrue edited (String.contains first "Pone$L$A.inc" && String.contains edited "Ptwo$L$A.inc" && not (String.contains edited "Pone$L$") && edited = clean)
+
+let hiddenType _ =
+  let raw = "public opaque type Handle = Int\npublic create : Int -> Handle\nlet create x = x"
+  let (db, _, body) = fresh raw
+  let run = FunctionalWorkspace.run ScalarWorkspace.Check ["a"] db
+  let (_, hits) = ProjectReply.search "Int -> Int" run
+  Expect.isTrue body (String.contains body "\"type\":\"Int -> Handle\"" && String.contains hits "\"matches\":[]")
+
+let patch _ =
+  let (db, _, json) = fresh docs
+  let prior = Set.singleton (SourceDriver.digest (Bytes.fromString json))
+  let describe workspace =
+    let run = FunctionalWorkspace.run ScalarWorkspace.Check ["a"] workspace
+    ProjectReply.describe ["a"] (Set.singleton "a") prior run
+  let (same, unchanged) = describe db
+  let (_, moved) = describe (put ("// λ\n" ++ docs) same)
+  Expect.isTrue "only a matching rendered view can be retained" (String.contains unchanged ",null]]" && not (String.contains unchanged "\"definitions\"") && String.contains moved "\"definitions\"")
+
+let dependsOnTypes _ =
+  let view declared db =
+    let provider = "public item : " ++ declared ++ "\nlet item = 1"
+    let user = FunctionalBackend.put "b" (Bytes.fromString "module B\nlet seen = A.item") db
+    let sources = FunctionalBackend.members ["a", "b"] (put provider user)
+    let request = FunctionalBackend.Frontend (FunctionalQueries.Document "b" true)
+    let (next, answer) = Query.get request sources
+    (next, answer.result)
+  let empty = FunctionalBackend.empty 2000
+  let (initial, first) = view "Int" empty
+  let (_, latest) = view "Float" initial
+  let (_, clean) = view "Float" empty
+  Expect.isTrue "a provider edit changes the unedited consumer's document" (first <> latest && latest = clean)
+
+let variables _ =
+  let (_, _, body) = fresh "public id : 'item -> 'item\nlet id value = value"
+  Expect.isTrue body (String.contains body "\"type\":\"'item -> 'item\"" && String.contains body "\"'a\"")
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "editor document queries" [
+  Test.test "refresh byte coordinates without re-inferring" revision,
+  Test.test "full and compact indexes keep separate dependencies" detail,
+  Test.test "nested declarations and constructor references" nested,
+  Test.test "opaque declarations stay abstract in both symbols and type search" hiddenType,
+  Test.test "retain matching document views" patch,
+  Test.test "a callee signature refreshes a consumer without a text edit" dependsOnTypes,
+  Test.test "preserve a signature spelling and renumber the local independently" variables,
+  Test.test "syntax failures never retain previous definitions" repaired,
+  Test.test "switching package origins replaces semantic identities" origins
+]

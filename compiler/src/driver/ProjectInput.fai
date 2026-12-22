@@ -10,6 +10,7 @@ internal type Action =
   | Image
   | Tests
   | Describe
+  | Search
   | Objects
 
 internal type Request = {
@@ -17,9 +18,13 @@ internal type Request = {
   arguments : List String,
   changed : Set String,
   entry : String,
+  events : Bool,
   flags : List String,
+  known : Set String,
   libraries : List String,
+  names : Dict String String,
   owners : PackageScope.Environment,
+  prefixes : Dict String String,
   selected : List String,
   tests : Set String
 }
@@ -32,6 +37,7 @@ let action name =
   | "image" -> Some Image
   | "tests" -> Some Tests
   | "describe" -> Some Describe
+  | "search" -> Some Search
   | "objects" -> Some Objects
   | _ -> None
 
@@ -56,13 +62,21 @@ let absolute path =
   | Err _ -> false
   | Ok location -> Path.isAbsolute location
 
+finalize : Request -> Result Request String
 let finalize request =
   if request.action = Build || request.action = Image then
     if Dict.member request.entry request.owners && List.member request.entry request.selected then
       Ok request
     else
       Err "entry is outside the selected workspace"
-  else if request.entry <> "" then Err "unexpected entry for workspace operation" else Ok request
+  else if request.entry <> "" then
+    Err "unexpected entry for workspace operation"
+  else if request.action = Search && List.length request.arguments <> 1 then
+    Err "expected one type pattern"
+  else if request.action = Describe && List.length request.arguments > 1 then
+    Err "expected at most one detailed standard module"
+  else
+    Ok request
 
 fields : List String -> Request -> Result Request String
 let fields remaining request =
@@ -85,7 +99,7 @@ let fields remaining request =
       let owner = { dependencies = Dict.empty, package = package, role = role }
       let selected = if selection = "selected" then path :: request.selected else request.selected
       let changed = if content = "read" then Set.insert path request.changed else request.changed
-      let tests = if role = "T" then Set.insert path request.tests else request.tests
+      let tests = if role = "T" || role = "" then Set.insert path request.tests else request.tests
       fields tail { request with
         changed = changed,
         owners = Dict.insert path owner request.owners,
@@ -101,6 +115,24 @@ let fields remaining request =
       else
         let updated = { owner with dependencies = Dict.insert alias target owner.dependencies }
         fields tail { request with owners = Dict.insert path updated request.owners }
+  | "name" :: path :: label :: prefix :: tail ->
+    if label = "" || not (Dict.member path request.owners) || Dict.member path request.names then
+      Err "invalid workspace display path"
+    else
+      fields tail { request with
+        names = Dict.insert path label request.names,
+        prefixes = Dict.insert path prefix request.prefixes
+      }
+  | "known" :: digest :: tail ->
+    if request.action <> Describe || not (key digest) || Set.member digest request.known then
+      Err "invalid document fingerprint"
+    else
+      fields tail { request with known = Set.insert digest request.known }
+  | "events" :: tail ->
+    if request.action <> Tests || request.events then
+      Err "unexpected test event request"
+    else
+      fields tail { request with events = true }
   | "flag" :: value :: tail ->
     if request.action = Build then
       fields tail { request with flags = value :: request.flags }
@@ -112,7 +144,7 @@ let fields remaining request =
     else
       Err "expected an absolute shared library input"
   | "argument" :: value :: tail ->
-    if request.action = Image || request.action = Tests then
+    if request.action = Image || request.action = Tests || request.action = Search || (request.action = Describe && List.member (Library.key value) Library.keys) then
       fields tail { request with arguments = value :: request.arguments }
     else
       Err "unexpected operation argument"
@@ -129,9 +161,13 @@ let parse text =
       arguments = [],
       changed = Set.empty,
       entry = entry,
+      events = false,
       flags = [],
+      known = Set.empty,
       libraries = [],
+      names = Dict.empty,
       owners = Dict.empty,
+      prefixes = Dict.empty,
       selected = [],
       tests = Set.empty
     }

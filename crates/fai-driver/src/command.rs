@@ -177,11 +177,15 @@ fn run_check(
         Ok(files) => files,
         Err(error) => return render_workspace_error(&error, opts),
     };
-    let mut result = check(session.db(), &files);
+    let mut result = if crate::candidate::active() {
+        crate::candidate::check(session, &files, examples)
+    } else {
+        check(session.db(), &files)
+    };
     // Once the selection type-checks cleanly, evaluate its closed `example`
     // contracts and fold in any failures (located `FAI6001`). A type error skips
     // this (the examples could not be compiled soundly anyway).
-    if examples && result.ok {
+    if examples && result.ok && !crate::candidate::active() {
         let failures = check_examples(session.db(), &files);
         if !failures.is_empty() {
             result.diagnostics.extend(failures);
@@ -220,7 +224,11 @@ fn run_fmt(
         Ok(files) => files,
         Err(error) => return render_workspace_error(&error, opts),
     };
-    let result = fmt(session.db(), &files);
+    let result = if crate::candidate::active() {
+        crate::candidate::format(session, &files)
+    } else {
+        fmt(session.db(), &files)
+    };
     let mut r = Rendered::default();
 
     if !check_only {
@@ -276,7 +284,7 @@ fn run_build(
         Ok(entry) => entry,
         Err(error) => return render_workspace_error(&error, opts),
     };
-    let checked = if session.is_package_project() {
+    let checked = if session.is_package_project() && !crate::candidate::active() {
         check(session.db(), &[entry])
     } else {
         crate::CommandResult { diagnostics: Vec::new(), ok: true }
@@ -330,7 +338,11 @@ fn run_build(
         Ok(deps) => deps,
         Err(error) => return render_workspace_error(&error, opts),
     };
-    let outcome = build_native_with_deps(session.db(), entry, &artifact, &native);
+    let outcome = if crate::candidate::active() {
+        crate::candidate::build(session, entry, &artifact, &native)
+    } else {
+        build_native_with_deps(session.db(), entry, &artifact, &native)
+    };
     let resolver = session.resolver();
     match opts.format {
         OutputFormat::Json => match serde_json::to_string_pretty(&outcome.to_output(&resolver)) {
@@ -396,7 +408,11 @@ fn build_project(
         .into_iter()
         .filter(|file| !matches!(file.role(session.db()), fai_db::SourceRole::Test))
         .collect();
-    let mut result = crate::build_library(session.db(), &files);
+    let mut result = if crate::candidate::active() {
+        crate::candidate::library(session, &files)
+    } else {
+        crate::build_library(session.db(), &files)
+    };
     let mut artifacts = Vec::new();
     if result.ok {
         for entry in entries {
@@ -419,7 +435,11 @@ fn build_project(
                 Ok(native) => native,
                 Err(error) => return render_workspace_error(&error, opts),
             };
-            let built = build_native_with_deps(session.db(), entry, &target, &native);
+            let built = if crate::candidate::active() {
+                crate::candidate::build(session, entry, &target, &native)
+            } else {
+                build_native_with_deps(session.db(), entry, &target, &native)
+            };
             result.ok &= built.ok;
             result.diagnostics.extend(built.diagnostics);
             artifacts.extend(built.artifact);

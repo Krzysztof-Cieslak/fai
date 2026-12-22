@@ -117,7 +117,8 @@ let executable path run =
 
 internal order : Diagnostic -> Diagnostic -> Int
 let order left right =
-  compare (left.path, left.issue.span.start, left.issue.span.finish, left.issue.code, left.issue.message) (right.path, right.issue.span.start, right.issue.span.finish, right.issue.code, right.issue.message)
+  // Ties retain parser emission order, including multiple recovery errors at EOF.
+  compare (left.path, left.issue.span.start, left.issue.code) (right.path, right.issue.span.start, right.issue.code)
 
 // Check every definition in the selected workspace before emitting any
 // objects. Executable builds demand only the entry's optimized call graph.

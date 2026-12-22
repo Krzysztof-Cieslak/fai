@@ -90,6 +90,7 @@ let register owners path tree acc =
     index = Dict.insert root (path :: Dict.getOr [] root acc.index) acc.index
   }
 
+visible : Table -> Owner -> Dict String String
 let visible table owner =
   let local = Dict.getOr Dict.empty (owner.package, owner.role) table.automatic
   if owner.role = "L" || owner.package = "" then
@@ -102,6 +103,7 @@ let failure message = Err (Global.problem "FAI2022" message)
 let conflict name =
   Err (Global.problem "FAI2023" ("module import `" ++ name ++ "` conflicts with an existing name; choose another alias with `as`"))
 
+unique : Table -> String -> Option Header
 let unique table root =
   match Dict.get root table.index with
   | Some [path] -> Dict.get path table.headers
@@ -186,6 +188,7 @@ let bindings table _ header =
   let initial = { errors = [], exported = Dict.empty, modules = visible table header.owner }
   bind table header header.imports 0 initial
 
+exports : String -> Bindings -> Dict (String * String) String -> Dict (String * String) String
 let exports _ entry all = Dict.union entry.exported all
 
 scope : Table -> Dict (String * String) String -> String -> Bindings -> Scope
@@ -207,6 +210,7 @@ let directory owners trees =
   let exported = Dict.foldl exports Dict.empty selections
   { files = Dict.map (scope table exported) selections, index = table.index }
 
+importSpan : Ast.Import -> String -> Syntax.Span
 let importSpan entry code =
   match code with
   | "FAI2021" -> Option.withDefault entry.span (List.head entry.pathSpans)

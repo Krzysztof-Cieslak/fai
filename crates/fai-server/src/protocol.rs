@@ -19,7 +19,7 @@ pub const PROTOCOL_VERSION: u32 = 7;
 pub(crate) fn compatible(protocol: u32, version: &str, build: &str) -> bool {
     protocol == PROTOCOL_VERSION
         && version == env!("CARGO_PKG_VERSION")
-        && build == fai_driver::TOOL_BUILD_ID
+        && build == fai_driver::running_tool_id()
 }
 
 /// Maximum stdin payload granted by one input credit.

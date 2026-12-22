@@ -32,17 +32,22 @@ struct Case {
 /// Counts describe emitted cases, including any synthetic run-level error case.
 #[must_use]
 pub fn render_junit(plan: &TestPlan, outcome: &TestOutcome) -> String {
+    let metadata = plan.runnable_meta.iter().chain(plan.not_runnable.iter().map(|(m, _, _)| m));
+    render_cases(metadata, &plan.render_spans, outcome)
+}
+
+pub(super) fn render_cases<'a>(
+    contracts: impl Iterator<Item = &'a super::ContractMeta>,
+    resolver: &dyn SpanResolver,
+    outcome: &TestOutcome,
+) -> String {
     let events: BTreeMap<_, _> =
         outcome.events.iter().map(|e| ((&e.source, e.ordinal), e)).collect();
     let mut by_span = FxHashMap::<_, Vec<&Diagnostic>>::default();
     for diagnostic in &outcome.diagnostics {
         by_span.entry(diagnostic.primary).or_default().push(diagnostic);
     }
-    let mut metadata = plan
-        .runnable_meta
-        .iter()
-        .chain(plan.not_runnable.iter().map(|(m, _, _)| m))
-        .collect::<Vec<_>>();
+    let mut metadata = contracts.collect::<Vec<_>>();
     metadata.sort_by_key(|m| (&m.source, m.ordinal));
     let mut cases = Vec::with_capacity(metadata.len());
     for meta in metadata.into_iter().filter(|_| !outcome.contracts_suppressed) {
@@ -62,7 +67,7 @@ pub fn render_junit(plan: &TestPlan, outcome: &TestOutcome) -> String {
             None => (Status::Error, "contract blocked before execution"),
         };
         let diagnostics = diagnostics.into_iter().cloned().collect::<Vec<_>>();
-        let details = render_human(&diagnostics, &plan.render_spans, false);
+        let details = render_human(&diagnostics, resolver, false);
         let error = diagnostics.iter().find(|d| d.severity == Severity::Error);
         cases.push(Case {
             name: format!(
@@ -116,7 +121,7 @@ pub fn render_junit(plan: &TestPlan, outcome: &TestOutcome) -> String {
             .keys()
             .copied()
             .filter(|span| {
-                plan.render_spans.resolve(*span).is_some_and(|s| {
+                resolver.resolve(*span).is_some_and(|s| {
                     event.failures.iter().any(|f| {
                         f.file == s.path.as_str().replace(std::path::MAIN_SEPARATOR, "/")
                             && f.location.is_some_and(|at| {
@@ -153,7 +158,7 @@ pub fn render_junit(plan: &TestPlan, outcome: &TestOutcome) -> String {
         .cloned()
         .collect::<Vec<_>>();
     if remaining.iter().any(|d| d.severity == Severity::Error) {
-        cases.push(run_error(&render_human(&remaining, &plan.render_spans, false)));
+        cases.push(run_error(&render_human(&remaining, resolver, false)));
     } else if !outcome.ok && cases.iter().all(|case| case.status == Status::Passed) {
         cases.push(run_error("test run did not complete successfully"));
     }

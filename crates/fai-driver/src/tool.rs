@@ -5,6 +5,12 @@ use serde::Serialize;
 /// Complete executable identity, including CLI, formatter, IDE, and daemon code.
 pub const TOOL_BUILD_ID: &str = env!("FAI_TOOL_BUILD_ID");
 
+/// Identity of the full active toolchain, including any private compiler image.
+#[must_use]
+pub fn running_tool_id() -> &'static str {
+    crate::candidate::current().map_or(TOOL_BUILD_ID, |kit| kit.identity.as_str())
+}
+
 /// Portable compiler metadata, emitted by `fai build-info`.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,12 +41,14 @@ pub struct BuildInfo {
 /// Returns metadata without opening a workspace or connecting to a daemon.
 #[must_use]
 pub fn build_info() -> BuildInfo {
+    let candidate = crate::candidate::current();
     BuildInfo {
         schema_version: 1,
         version: env!("CARGO_PKG_VERSION"),
-        source_id: env!("FAI_TOOL_SOURCE_ID"),
-        tool_build_id: TOOL_BUILD_ID,
-        backend_build_id: env!("FAI_COMPILER_BUILD_ID"),
+        source_id: candidate.map_or(env!("FAI_TOOL_SOURCE_ID"), |kit| kit.sources.as_str()),
+        tool_build_id: running_tool_id(),
+        backend_build_id: candidate
+            .map_or(env!("FAI_COMPILER_BUILD_ID"), |kit| kit.identity.as_str()),
         target: env!("FAI_TOOL_TARGET"),
         profile: env!("FAI_TOOL_PROFILE"),
         debug_assertions: cfg!(debug_assertions),

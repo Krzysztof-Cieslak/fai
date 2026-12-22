@@ -94,7 +94,7 @@ let report code span message state =
     state
   else
     { state with
-      errors = { code = code, message = message, span = span } :: state.errors,
+      errors = Syntax.issue code span.start span.finish message :: state.errors,
       issues = state.issues + 1
     }
 

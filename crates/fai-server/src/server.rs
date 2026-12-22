@@ -288,6 +288,13 @@ fn shutdown(daemon: &Daemon) -> ! {
     if let Some(path) = &daemon.socket_path {
         let _ = std::fs::remove_file(path);
     }
+    // Process exit bypasses destructors. Release idle compiler processes and
+    // their private staging directories while the workspace is still available.
+    if fai_driver::candidate::active() {
+        for session in lock_session(daemon).values() {
+            fai_driver::candidate::close_idle(session);
+        }
+    }
     std::process::exit(0);
 }
 
@@ -410,12 +417,12 @@ fn handle_connection(stream: Stream, daemon: &Daemon, id: u64) {
                     Response::Initialized(InitResult {
                         protocol_version: PROTOCOL_VERSION,
                         compiler_version: VERSION.to_owned(),
-                        compiler_build_id: fai_driver::TOOL_BUILD_ID.to_owned(),
+                        compiler_build_id: fai_driver::running_tool_id().to_owned(),
                     })
                 } else {
                     Response::Error(format!(
                         "compiler mismatch: daemon {VERSION}/{PROTOCOL_VERSION}/{}, client {}/{}/{}",
-                        fai_driver::TOOL_BUILD_ID,
+                        fai_driver::running_tool_id(),
                         params.compiler_version,
                         params.protocol_version,
                         params.compiler_build_id
@@ -431,7 +438,7 @@ fn handle_connection(stream: Stream, daemon: &Daemon, id: u64) {
             Request::Status => Response::Status(StatusInfo {
                 pid: std::process::id(),
                 compiler_version: VERSION.to_owned(),
-                compiler_build_id: fai_driver::TOOL_BUILD_ID.to_owned(),
+                compiler_build_id: fai_driver::running_tool_id().to_owned(),
                 protocol_version: PROTOCOL_VERSION,
                 uptime_secs: daemon.start.elapsed().as_secs(),
                 commands_served: daemon.commands.load(Ordering::Relaxed),
@@ -509,6 +516,16 @@ fn sync_error(message: &str) -> Rendered {
 fn handle_run(conn: &mut Conn, request: &RunRequest) -> std::io::Result<()> {
     let (bundle, notices) = match prepare_run(conn.daemon, request) {
         Prepared::Bundle(bundle, notices) => (bundle, notices),
+        Prepared::Image(path, notices) => {
+            if !notices.is_empty() {
+                conn.send(&ServerMessage::Output {
+                    stream: OutputStream::Stderr,
+                    chunk: notices.into_bytes(),
+                })?;
+            }
+            let exit = supervise(conn, &path, &request.args)?;
+            return conn.send(&ServerMessage::Result(Response::RunExit(exit)));
+        }
         Prepared::Failed(message) => {
             if !message.is_empty() {
                 conn.send(&ServerMessage::Output {
@@ -546,6 +563,7 @@ fn handle_run(conn: &mut Conn, request: &RunRequest) -> std::io::Result<()> {
 /// The result of preparing a run: a ready bundle, or rendered failure text.
 enum Prepared {
     Bundle(WireBundle, String),
+    Image(tempfile::TempPath, String),
     Failed(String),
 }
 
@@ -559,6 +577,12 @@ fn prepare_run(daemon: &Daemon, request: &RunRequest) -> Prepared {
                 Ok(entry) => entry,
                 Err(error) => return Prepared::Failed(format!("error: {error}\n")),
             };
+            if fai_driver::candidate::active() {
+                return match fai_driver::candidate::image(snapshot, entry, &request.args) {
+                    Ok(path) => Prepared::Image(path, package_notices(snapshot)),
+                    Err(reason) => Prepared::Failed(reason),
+                };
+            }
             if snapshot.is_package_project() {
                 let checked = fai_driver::check(snapshot.db(), &[entry]);
                 if !checked.ok {
@@ -591,6 +615,9 @@ fn prepare_run(daemon: &Daemon, request: &RunRequest) -> Prepared {
 /// concurrent edit is never blocked; a crashing contract is a separate process,
 /// so the daemon always survives.
 fn handle_test(conn: &mut Conn, request: &TestRequest) -> std::io::Result<()> {
+    if fai_driver::candidate::active() {
+        return candidate_test(conn, request);
+    }
     let (plan, notices) = match prepare_test(conn.daemon, request) {
         Ok(plan) => plan,
         Err(rendered) => {
@@ -646,22 +673,99 @@ fn prepare_test(daemon: &Daemon, request: &TestRequest) -> Result<(TestPlan, Str
         let files = snapshot
             .select_files_checked(request.path.as_deref().map(Utf8Path::new))
             .map_err(|error| fai_driver::render_workspace_error(&error, request.opts))?;
-        let defaults = TestConfig::default();
-        let config = TestConfig {
-            seed: request.seed.unwrap_or(defaults.seed),
-            trials: request.count.unwrap_or(defaults.trials),
-            max_size: request.max_size.unwrap_or(defaults.max_size),
-        };
         let mut plan = fai_driver::build_test_plan_with_options(
             snapshot.db(),
             &files,
             request.r#match.as_deref(),
-            config,
+            test_config(request),
             fai_driver::TestOptions { list: request.list, deny_focused: request.deny_focused },
         );
         fai_driver::configure_test_plan(&mut plan, snapshot);
         Ok((plan, package_notices(snapshot)))
     })?
+}
+
+fn test_config(request: &TestRequest) -> TestConfig {
+    let defaults = TestConfig::default();
+    TestConfig {
+        seed: request.seed.unwrap_or(defaults.seed),
+        trials: request.count.unwrap_or(defaults.trials),
+        max_size: request.max_size.unwrap_or(defaults.max_size),
+    }
+}
+
+fn candidate_test(conn: &mut Conn, request: &TestRequest) -> std::io::Result<()> {
+    let prepared = with_fresh_snapshot(
+        conn.daemon,
+        &request.dirty,
+        &request.project,
+        Some(request.opts),
+        |snapshot| {
+            let files =
+                snapshot.select_files_checked(request.path.as_deref().map(Utf8Path::new))?;
+            let job = fai_driver::prepare_candidate_tests(
+                snapshot,
+                &files,
+                request.r#match.as_deref(),
+                test_config(request),
+                fai_driver::TestOptions { list: request.list, deny_focused: request.deny_focused },
+            )?;
+            Ok::<_, fai_driver::DriverError>((job, package_notices(snapshot)))
+        },
+    );
+    let compiled = prepared
+        .and_then(|row| row.map_err(|e| fai_driver::render_workspace_error(&e, request.opts)));
+    let result = match compiled {
+        Ok((job, notices)) => {
+            if !notices.is_empty() {
+                conn.send(&ServerMessage::Output {
+                    stream: OutputStream::Stderr,
+                    chunk: notices.into_bytes(),
+                })?;
+            }
+            let mut sent = Ok(());
+            let run = job.execute_streamed(&mut |update| {
+                if sent.is_err() {
+                    return;
+                }
+                sent = match update {
+                    fai_driver::CandidateProgress::Event(event) => {
+                        conn.send(&ServerMessage::TestEvent(Box::new(event.clone())))
+                    }
+                    fai_driver::CandidateProgress::Header(text)
+                        if matches!(request.opts.format, OutputFormat::Human) =>
+                    {
+                        conn.send(&ServerMessage::Output {
+                            stream: OutputStream::Stdout,
+                            chunk: text.into_bytes(),
+                        })
+                    }
+                    _ => Ok(()),
+                };
+            });
+            sent?;
+            run.map_err(|message| sync_error(&message))
+        }
+        Err(failure) => Err(failure),
+    };
+    let rendered = match result {
+        Err(failure) => {
+            if request.junit {
+                conn.send(&ServerMessage::JunitReport(fai_driver::junit_error_report(&format!(
+                    "{}{}",
+                    failure.stdout, failure.stderr
+                ))))?;
+            }
+            failure
+        }
+        Ok(run) => {
+            if request.junit {
+                conn.send(&ServerMessage::JunitReport(run.junit()))?;
+            }
+            run.render(request.opts)
+        }
+    };
+    conn.send(&ServerMessage::Result(Response::Test(rendered)))
 }
 
 fn package_notices(session: &Session) -> String {
@@ -710,11 +814,12 @@ fn supervise(conn: &mut Conn, bundle_path: &Path, program_args: &[String]) -> st
     let cpu_secs = timeout.as_secs().max(1);
 
     let exe = std::env::current_exe()?;
-    let mut child = Command::new(exe)
-        .arg("__run-worker")
-        .arg(bundle_path)
-        .arg("--")
-        .args(program_args)
+    let mut command = fai_driver::candidate::worker_command(bundle_path).unwrap_or_else(|| {
+        let mut command = Command::new(exe);
+        command.arg("__run-worker").arg(bundle_path).arg("--").args(program_args);
+        command
+    });
+    let mut child = command
         .env("FAI_RUN_CPU_SECS", cpu_secs.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -1,0 +1,129 @@
+module TypeSearch
+
+// Search compares type shapes. Query variables are holes with one consistent
+// substitution; the parameters of the candidate's scheme remain distinct.
+internal type Shape =
+  | Variable String
+  | Name String
+  | Apply Shape Shape
+  | Arrow Shape Shape
+  | Fields (List (String * Shape)) Bool
+  | Tuple (List Shape)
+  | UnitShape
+  | Other
+
+pattern : Ast.Module -> Ast.TypeId -> Shape
+let pattern tree id =
+  let child = pattern tree
+  match (Ast.ty tree id).kind with
+  | Ast.TyVar name -> Variable name
+  | Ast.TyCon name -> Name name
+  | Ast.TyApp base arg -> Apply (child base) (child arg)
+  | Ast.Arrow input output _ -> Arrow (child input) (child output)
+  | Ast.TyTuple items -> Tuple (List.map child items)
+  | Ast.TyRecord fields tail ->
+    let entry field = (field.name, child field.ty)
+    Fields (List.sort (List.map entry fields)) (tail <> Ast.Closed)
+  | Ast.TyUnit -> UnitShape
+  | Ast.TyParen inner -> child inner
+  | _ -> Other
+
+internal parse : String -> Option Shape
+let parse input =
+  let bytes = Bytes.fromString ("module Query\n\nq : " ++ input ++ "\n")
+  let tokens = Lex.scan bytes
+  let parsed = Parser.parse bytes tokens (Layout.apply bytes tokens)
+  let tree = parsed.tree
+  match (parsed.diagnostics, tree.roots) with
+  | ([], [item]) ->
+    match (Ast.item tree item).kind with
+    | Ast.Signature _ _ id -> Some (pattern tree id)
+    | _ -> None
+  | _ -> None
+
+let short name = (Global.qualified "" name).binding
+
+shape : Poly.Ty -> Shape
+let shape ty =
+  match ty with
+  | Poly.Parameter id -> Variable (Int.toString id)
+  | Poly.Apply "->" [input, _, output] -> Arrow (shape input) (shape output)
+  | Poly.Apply "*" types -> Tuple (List.map shape types)
+  | Poly.Apply "Unit" [] -> UnitShape
+  | Poly.Apply name args ->
+    match FieldRow.decode name args with
+    | Some row ->
+      Fields (Dict.toList (Dict.map (fun _ field ->
+        shape field) row.fields)) (Option.isSome row.tail)
+    | None ->
+      if EffectRow.isRow name then
+        Other
+      else
+        List.foldl (fun head arg -> Apply head (shape arg)) (Name (short name)) args
+  | _ -> Other
+
+type State = { exact : Bool, holes : Dict String Shape }
+
+less : State -> State
+let less state = { state with exact = false }
+
+variable : State -> String -> Shape -> Option State
+let variable state name value =
+  let result =
+    match value with
+    | Variable _ -> state
+    | _ -> less state
+  match Dict.get name state.holes with
+  | None -> Some { result with holes = Dict.insert name value state.holes }
+  | Some original -> if original = value then Some result else None
+
+fields : State -> List (String * Shape) -> Dict String Shape -> Option State
+let fields state remaining values =
+  match remaining with
+  | [] -> Some state
+  | (name, query) :: rest ->
+    match Dict.get name values with
+    | None -> None
+    | Some value ->
+      match compareShape state query value with
+      | Some next -> fields next rest values
+      | None -> None
+
+items : State -> List Shape -> List Shape -> Option State
+let items state queries values =
+  match (queries, values) with
+  | ([], []) -> Some state
+  | (query :: more, value :: rest) ->
+    match compareShape state query value with
+    | None -> None
+    | Some next -> items next more rest
+  | _ -> None
+
+compareShape : State -> Shape -> Shape -> Option State
+let compareShape state query candidate =
+  match (query, candidate) with
+  | (Variable key, value) -> variable state key value
+  | (Name left, Name right) ->
+    if left = right then
+      Some state
+    else if short left = short right then Some (less state) else None
+  | (Apply a b, Apply x y) | (Arrow a b, Arrow x y) ->
+    match compareShape state a x with
+    | Some next -> compareShape next b y
+    | None -> None
+  | (Tuple left, Tuple right) -> items state left right
+  | (Fields left open, Fields right actual) ->
+    let equalSize = List.length left = List.length right
+    if not open && not equalSize then
+      None
+    else
+      let next = if open = actual && equalSize then state else less state
+      fields next left (Dict.fromList right)
+  | (UnitShape, UnitShape) -> Some state
+  | _ -> None
+
+internal score : Shape -> Poly.Ty -> Option Int
+let score query ty =
+  match compareShape { exact = true, holes = Dict.empty } query (shape ty) with
+  | None -> None
+  | Some state -> Some (if state.exact then 10 else 6)

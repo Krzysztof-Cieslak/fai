@@ -384,7 +384,7 @@ impl Client {
         let params = InitParams {
             protocol_version: PROTOCOL_VERSION,
             compiler_version: VERSION.to_owned(),
-            compiler_build_id: fai_driver::TOOL_BUILD_ID.to_owned(),
+            compiler_build_id: fai_driver::running_tool_id().to_owned(),
             workspace_root: root.as_str().to_owned(),
         };
         match self.request(&Request::Initialize(params))? {

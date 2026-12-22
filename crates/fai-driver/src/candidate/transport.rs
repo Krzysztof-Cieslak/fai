@@ -1,0 +1,608 @@
+//! A private workspace process and its file-based snapshot protocol. The
+//! producer sees a coherent set of source bytes from the session, including
+//! unsaved buffers. Sending an unchanged file requires no disk access.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use fai_db::{Db, SourceFile, SourceOrigin, SourceRole};
+use fai_span::{SourceId, SourceMap};
+use serde_json::Value;
+
+use super::installation::Installation;
+use crate::{NativeDeps, Session};
+
+#[derive(Clone)]
+pub(crate) struct Connection(Option<Arc<Channel>>);
+
+#[derive(Default)]
+struct Channel {
+    worker: Mutex<Option<Worker>>,
+    index: super::index::Cache,
+}
+
+impl Connection {
+    pub(crate) fn open() -> Self {
+        Self(super::current().map(|_| Arc::default()))
+    }
+
+    fn worker(&self) -> Result<&Mutex<Option<Worker>>, String> {
+        self.0.as_ref().map(|c| &c.worker).ok_or_else(|| "no compiler workspace".into())
+    }
+
+    pub(super) fn index(&self) -> Result<&super::index::Cache, String> {
+        self.0.as_ref().map(|c| &c.index).ok_or_else(|| "candidate analysis is disabled".into())
+    }
+}
+
+/// Reap a session's idle native process before the daemon exits. Busy
+/// operations remain owned by their supervisor until they complete.
+pub fn close_idle(session: &Session) {
+    if let Ok(slot) = session.candidate.worker()
+        && let Ok(mut held) = slot.try_lock()
+    {
+        held.take();
+    }
+}
+
+pub(crate) struct Request<'a> {
+    pub kind: &'static str,
+    pub selection: &'a [SourceFile],
+    pub entry: Option<SourceFile>,
+    pub args: &'a [String],
+    pub native: Option<&'a NativeDeps>,
+    pub known: Vec<&'a str>,
+    pub events: bool,
+}
+
+impl<'a> Request<'a> {
+    pub fn new(kind: &'static str, selection: &'a [SourceFile]) -> Self {
+        Self { kind, selection, entry: None, args: &[], native: None, known: vec![], events: false }
+    }
+}
+
+pub(super) struct Response {
+    pub data: Value,
+    pub sources: BTreeMap<String, SourceFile>,
+    pub product: Option<Vec<u8>>,
+}
+
+struct Input<'a> {
+    key: String,
+    label: String,
+    prefix: String,
+    file: SourceFile,
+    text: &'a str,
+    selected: bool,
+    package: String,
+    role: String,
+    dependencies: BTreeMap<String, String>,
+}
+
+fn key(value: &str) -> String {
+    blake3::hash(value.as_bytes()).to_hex().to_string()
+}
+
+fn package_key(db: &dyn Db, id: fai_db::PackageId) -> Result<String, String> {
+    fai_db::package_environment(db, id)
+        .map(|package| key(package.key(db)))
+        .ok_or_else(|| "missing source package".into())
+}
+
+fn input(db: &dyn Db, file: SourceFile, selected: bool) -> Result<Input<'_>, String> {
+    let mut dependencies = BTreeMap::new();
+    let (package, role) = match file.origin(db) {
+        SourceOrigin::User => (String::new(), String::new()),
+        SourceOrigin::StandardLibrary => {
+            return Err("user selection contains a standard input".into());
+        }
+        SourceOrigin::Package(id) => {
+            let package = fai_db::package_environment(db, id).ok_or("missing package metadata")?;
+            for (alias, &other) in package.dependencies(db) {
+                dependencies.insert(alias.clone(), package_key(db, other)?);
+            }
+            let role = match file.role(db) {
+                SourceRole::Library => "L".into(),
+                SourceRole::Executable(name) => format!("E{}", key(name)),
+                SourceRole::Test => {
+                    for (alias, &other) in package.development(db) {
+                        dependencies.entry(alias.clone()).or_insert(package_key(db, other)?);
+                    }
+                    "T".into()
+                }
+            };
+            (key(package.key(db)), role)
+        }
+    };
+    let key = key(&format!("{package}\0{role}\0{}", file.path(db)));
+    Ok(Input {
+        key,
+        file,
+        text: file.text(db),
+        selected,
+        package,
+        role,
+        dependencies,
+        label: file.path(db).replace(std::path::MAIN_SEPARATOR, "/"),
+        prefix: crate::backend::module_prefix(db, file),
+    })
+}
+
+fn sources<'a>(session: &'a Session, request: &Request<'_>) -> Result<Vec<Input<'a>>, String> {
+    let db = session.db();
+    let files = if session.is_package_project() {
+        let mut selected = request.selection.to_vec();
+        // Sibling sources in a selected test or executable scope are visible to
+        // that scope, without giving production modules development dependencies.
+        for file in session.user_files() {
+            if !matches!(file.role(db), SourceRole::Library)
+                && request
+                    .selection
+                    .iter()
+                    .any(|f| f.origin(db) == file.origin(db) && f.role(db) == file.role(db))
+                && !selected.contains(&file)
+            {
+                selected.push(file);
+            }
+        }
+        session.validation_files(&selected)
+    } else {
+        session.user_files()
+    };
+    files.into_iter().map(|file| input(db, file, request.selection.contains(&file))).collect()
+}
+
+pub(super) fn fingerprint(
+    session: &Session,
+    request: &Request<'_>,
+) -> Result<blake3::Hash, String> {
+    let mut digest = blake3::Hasher::new();
+    for source in sources(session, request)? {
+        digest.update(source.key.as_bytes());
+        digest.update(&source.file.source(session.db()).raw().to_le_bytes());
+        digest.update(blake3::hash(source.text.as_bytes()).as_bytes());
+        digest.update(&[u8::from(source.selected)]);
+        for (alias, provider) in source.dependencies {
+            digest.update(&[1]);
+            digest.update(alias.as_bytes());
+            digest.update(&[0]);
+            digest.update(provider.as_bytes());
+        }
+        digest.update(&[0]);
+    }
+    Ok(digest.finalize())
+}
+
+fn field(frame: &mut Vec<u8>, value: &str) -> Result<(), String> {
+    if value.contains('\0') {
+        return Err("embedded NUL in workspace metadata".into());
+    }
+    frame.extend_from_slice(value.as_bytes());
+    frame.push(0);
+    Ok(())
+}
+
+fn native_args(request: &Request<'_>, frame: &mut Vec<u8>) -> Result<(), String> {
+    let Some(native) = request.native else { return Ok(()) };
+    if request.kind == "build" {
+        let mut flags = Vec::new();
+        for object in &native.objects {
+            flags.push(object.to_str().ok_or("non-UTF-8 object path")?.to_owned());
+        }
+        if cfg!(target_env = "msvc") {
+            flags.extend(native.lib_dirs.iter().map(|dir| format!("/LIBPATH:{}", dir.display())));
+            flags.extend(native.libs.iter().map(|lib| format!("{lib}.lib")));
+        } else {
+            flags.extend(crate::backend::native_lib_flags(native));
+        }
+        for flag in flags {
+            field(frame, "flag")?;
+            field(frame, &flag)?;
+        }
+    } else {
+        for path in native.dynamic_library_paths() {
+            field(frame, "library")?;
+            field(frame, &path)?;
+        }
+    }
+    Ok(())
+}
+
+struct Worker {
+    process: Child,
+    stdin: ChildStdin,
+    responses: mpsc::Receiver<io::Result<Vec<u8>>>,
+    _dir: tempfile::TempDir,
+    work: PathBuf,
+    retained: BTreeMap<String, blake3::Hash>,
+    objects: BTreeSet<PathBuf>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+const RESPONSE_LIMIT: u64 = 128 << 20;
+
+type Progress<'a> = &'a mut dyn FnMut(Value) -> Result<(), String>;
+
+fn pump(stream: impl Read, results: mpsc::SyncSender<io::Result<Vec<u8>>>) {
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = Vec::new();
+        match reader.by_ref().take(RESPONSE_LIMIT + 1).read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(n) if n as u64 > RESPONSE_LIMIT || !line.ends_with(b"\n") => {
+                let _ = results.send(Err(io::Error::other("invalid compiler response length")));
+                break;
+            }
+            Err(error) => {
+                let _ = results.send(Err(error));
+                break;
+            }
+            Ok(_) if results.send(Ok(line)).is_err() => break,
+            Ok(_) => {}
+        }
+    }
+}
+
+impl Worker {
+    fn spawn(kit: &Installation, session: &Session) -> io::Result<Self> {
+        let dir = tempfile::Builder::new().prefix("fai-workspace-").tempdir()?;
+        let work = dir.path().join("work");
+        let cache = crate::cache::cache_dir()
+            .unwrap_or_else(|| dir.path().to_owned())
+            .join("candidate")
+            .join(&kit.identity);
+        let mut process = Command::new(&kit.compiler)
+            .current_dir(session.root())
+            .args(["program", "--target", &kit.target, "workspace", "default"])
+            .arg(&kit.adapter)
+            .arg(&kit.identity)
+            .arg(cache)
+            .arg(&work)
+            .arg(crate::backend::host_linker())
+            .arg(&kit.sdk)
+            .args(&kit.flags)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdin = process.stdin.take().expect("piped compiler input");
+        let stdout = process.stdout.take().expect("piped compiler output");
+        let (sender, responses) = mpsc::sync_channel(1);
+        let mut worker = Self {
+            process,
+            stdin,
+            responses,
+            _dir: dir,
+            work,
+            retained: BTreeMap::new(),
+            objects: BTreeSet::new(),
+        };
+        std::thread::Builder::new()
+            .name("fai-compiler-output".into())
+            .spawn(move || pump(stdout, sender))?;
+        // The worker creates the directory as part of its session. A harmless
+        // round trip also distinguishes failed SDK loading from a live server.
+        let ready = worker.exchange("cancel", Duration::from_secs(60), None)?;
+        if ready["ok"] != true || ready["cancelled"] != false {
+            return Err(io::Error::other("compiler did not initialize the workspace"));
+        }
+        Ok(worker)
+    }
+
+    fn exchange(
+        &mut self,
+        command: &str,
+        timeout: Duration,
+        mut progress: Option<Progress<'_>>,
+    ) -> io::Result<Value> {
+        let started = Instant::now();
+        writeln!(self.stdin, "{command}")?;
+        self.stdin.flush()?;
+        loop {
+            let remaining = timeout
+                .checked_sub(started.elapsed())
+                .ok_or_else(|| io::Error::other("compiler deadline expired"))?;
+            let line = self
+                .responses
+                .recv_timeout(remaining)
+                .map_err(|error| io::Error::other(format!("compiler session: {error}")))??;
+            let mut data: Value = serde_json::from_slice(&line)?;
+            if data["schemaVersion"] != 1 {
+                return Err(io::Error::other("incompatible compiler reply"));
+            }
+            if let Some(error) = data.get("error").and_then(Value::as_str) {
+                return Err(io::Error::other(error.to_owned()));
+            }
+            if let Some(event) = data.get_mut("progress") {
+                let callback =
+                    progress.as_mut().ok_or_else(|| io::Error::other("unexpected test event"))?;
+                callback(event.take()).map_err(io::Error::other)?;
+                continue;
+            }
+            if !data["ok"].is_boolean() {
+                return Err(io::Error::other("missing compiler status"));
+            }
+            return Ok(data);
+        }
+    }
+
+    fn output(&self, value: &Value) -> Result<PathBuf, String> {
+        let path = PathBuf::from(value.as_str().ok_or("missing compiler output path")?);
+        if !path.starts_with(&self.work)
+            || path.components().any(|part| part == std::path::Component::ParentDir)
+            || !path.symlink_metadata().is_ok_and(|m| m.is_file())
+        {
+            return Err("invalid compiler output path".into());
+        }
+        Ok(path)
+    }
+
+    fn collect(&mut self, data: &Value) -> Result<Option<Vec<u8>>, String> {
+        if let Some(files) =
+            data.get("objects").and_then(Value::as_array).filter(|row| !row.is_empty())
+        {
+            let mut live = BTreeSet::new();
+            for record in files {
+                let path = self.output(&record["file"])?;
+                if record["memory"] == false {
+                    let _ = fs::remove_file(path.with_file_name("batch.json"));
+                }
+                live.insert(path);
+            }
+            for previous in self.objects.difference(&live) {
+                let _ = fs::remove_file(previous);
+                if let Some(parent) = previous.parent() {
+                    let _ = fs::remove_dir(parent);
+                    if let Some(request) = parent.parent() {
+                        let _ = fs::remove_dir(request);
+                    }
+                }
+            }
+            self.objects = live;
+        }
+        let product = data.get("program").or_else(|| data.get("image"));
+        if let Some(value) = product.filter(|v| !v.is_null()) {
+            let path = self.output(value)?;
+            let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+            fs::remove_file(&path).map_err(|e| e.to_string())?;
+            if let Some(directory) = path.parent().filter(|p| *p != self.work) {
+                let _ = fs::remove_file(directory.join("link.rsp"));
+                let _ = fs::remove_dir(directory);
+            }
+            return Ok(Some(bytes));
+        }
+        Ok(None)
+    }
+
+    fn stage(&mut self, request: &Request<'_>, inputs: Vec<Input<'_>>) -> Result<Staged, String> {
+        let mut frame = Vec::new();
+        field(&mut frame, "fai-workspace-1")?;
+        field(&mut frame, request.kind)?;
+        let entry = match request.entry {
+            Some(file) => inputs
+                .iter()
+                .find(|input| input.file == file)
+                .ok_or("entry missing from source graph")?
+                .key
+                .as_str(),
+            None => "",
+        };
+        field(&mut frame, entry)?;
+        let mut sources = BTreeMap::new();
+        let mut retained = BTreeMap::new();
+        let mut staged = Vec::new();
+        for input in inputs {
+            let hash = blake3::hash(input.text.as_bytes());
+            let changed = self.retained.get(&input.key) != Some(&hash);
+            if changed {
+                let path = self.work.join(format!("{}.fai", input.key));
+                fs::write(&path, input.text).map_err(|error| error.to_string())?;
+                staged.push(path);
+            }
+            for value in [
+                "source",
+                &input.key,
+                if changed { "read" } else { "keep" },
+                &input.package,
+                &input.role,
+                if input.selected { "selected" } else { "dependency" },
+            ] {
+                field(&mut frame, value)?;
+            }
+            for (alias, target) in input.dependencies {
+                for value in ["use", &input.key, &alias, &target] {
+                    field(&mut frame, value)?;
+                }
+            }
+            field(&mut frame, "name")?;
+            field(&mut frame, &input.key)?;
+            field(&mut frame, &input.label)?;
+            field(&mut frame, &input.prefix)?;
+            retained.insert(input.key.clone(), hash);
+            sources.insert(input.key, input.file);
+        }
+        native_args(request, &mut frame)?;
+        if request.events {
+            field(&mut frame, "events")?;
+        }
+        for digest in &request.known {
+            field(&mut frame, "known")?;
+            field(&mut frame, digest)?;
+        }
+        for arg in request.args {
+            field(&mut frame, "argument")?;
+            field(&mut frame, arg)?;
+        }
+        frame.extend_from_slice(b"end");
+        fs::write(self.work.join("request"), frame).map_err(|error| error.to_string())?;
+        let seconds = if request.kind == "tests" { 5400 } else { 900 };
+        Ok(Staged { sources, retained, files: staged, timeout: Duration::from_secs(seconds) })
+    }
+
+    fn perform(&mut self, job: Staged, progress: Option<Progress<'_>>) -> Result<Response, String> {
+        let data = self.exchange("request", job.timeout, progress).map_err(|e| e.to_string())?;
+        for file in job.files {
+            fs::remove_file(file).map_err(|e| e.to_string())?;
+        }
+        let product = self.collect(&data)?;
+        self.retained = job.retained;
+        Ok(Response { data, sources: job.sources, product })
+    }
+}
+
+struct Staged {
+    sources: BTreeMap<String, SourceFile>,
+    retained: BTreeMap<String, blake3::Hash>,
+    files: Vec<PathBuf>,
+    timeout: Duration,
+}
+
+/// A test invocation detached before executing any user code. An edit can
+/// immediately acquire another process while this one runs its workers.
+pub(crate) struct Detached {
+    connection: Connection,
+    worker: Worker,
+    job: Staged,
+}
+
+pub(crate) struct Locations {
+    pub map: SourceMap,
+    pub keys: BTreeMap<String, SourceId>,
+}
+
+pub(crate) fn detach(
+    session: &Session,
+    request: Request<'_>,
+) -> Result<(Detached, Locations), String> {
+    let kit = super::current().ok_or("no active Fai compiler")?;
+    let connection = session.candidate.clone();
+    let inputs = sources(session, &request)?;
+    let mut map = SourceMap::new();
+    let mut keys = BTreeMap::new();
+    for input in &inputs {
+        let path = input.file.path(session.db()).to_owned();
+        let id = map.add(path.into(), input.text.to_owned());
+        keys.insert(input.key.clone(), id);
+    }
+    let held = connection.worker()?.lock().map_err(|_| "candidate workspace interrupted")?.take();
+    let mut worker = match held {
+        Some(worker) => worker,
+        None => Worker::spawn(kit, session).map_err(|e| e.to_string())?,
+    };
+    let job = worker.stage(&request, inputs)?;
+    Ok((Detached { connection, worker, job }, Locations { map, keys }))
+}
+
+impl Detached {
+    pub fn execute(mut self, progress: Progress<'_>) -> Result<Value, String> {
+        let result = self.worker.perform(self.job, Some(progress))?;
+        if let Ok(channel) = self.connection.worker()
+            && let Ok(mut slot) = channel.lock()
+            && slot.is_none()
+        {
+            *slot = Some(self.worker);
+        }
+        Ok(result.data)
+    }
+}
+
+pub(super) fn request(session: &Session, request: Request<'_>) -> Result<Response, String> {
+    with_overlays(session, request, &BTreeMap::new())
+}
+
+pub(super) fn with_overlays(
+    session: &Session,
+    request: Request<'_>,
+    overlays: &BTreeMap<SourceId, String>,
+) -> Result<Response, String> {
+    let kit = super::current().ok_or("no active Fai compiler")?;
+    let slot = session.candidate.worker()?;
+    // Read every overlay before taking the process lock. Cancellation during
+    // snapshot collection cannot publish half a request or poison the channel.
+    let mut inputs = sources(session, &request)?;
+    for input in &mut inputs {
+        if let Some(text) = overlays.get(&input.file.source(session.db())) {
+            input.text = text;
+        }
+    }
+    let mut slot = slot.lock().map_err(|_| "compiler workspace was interrupted")?;
+    if slot.is_none() {
+        *slot = Some(Worker::spawn(kit, session).map_err(|e| e.to_string())?);
+    }
+    let worker = slot.as_mut().ok_or("compiler failed to start")?;
+    let result = worker.stage(&request, inputs).and_then(|job| worker.perform(job, None));
+    if result.is_err() {
+        // Never retry a request that could already have executed user code.
+        // Reconstructing the next revision from its full snapshot is safe.
+        *slot = None;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use camino::Utf8Path;
+
+    fn setup() -> (tempfile::TempDir, Session) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        fs::write(root.join("Main.fai"), "module Main\nlet n = 1\n").unwrap();
+        let session = Session::open(root.to_owned()).unwrap();
+        (directory, session)
+    }
+
+    #[test]
+    fn a_source_edit_retains_its_key_and_changes_the_revision() {
+        let (_root, mut session) = setup();
+        let files = session.user_files();
+        let job = Request::new("describe", &files);
+        let before = fingerprint(&session, &job).unwrap();
+        let name = sources(&session, &job).unwrap().pop().unwrap().key;
+        session.set_overlay(Utf8Path::new("Main.fai"), "module Main\nlet n = 2\n".into()).unwrap();
+        assert_ne!(before, fingerprint(&session, &job).unwrap());
+        assert_eq!(name, sources(&session, &job).unwrap().pop().unwrap().key);
+        session.clear_overlay(Utf8Path::new("Main.fai")).unwrap();
+        assert_eq!(before, fingerprint(&session, &job).unwrap());
+    }
+
+    #[test]
+    fn the_implicit_standard_library_cannot_be_a_client_source() {
+        let (_root, session) = setup();
+        let db = session.db();
+        let file = db.all_source_files().into_iter().find(|file| file.is_std(db)).unwrap();
+        assert!(input(db, file, true).is_err());
+    }
+
+    #[test]
+    fn reject_nul_before_writing_a_field() {
+        let mut encoded = vec![];
+        assert!(field(&mut encoded, "body\0end").is_err());
+        assert!(encoded.is_empty());
+    }
+
+    #[test]
+    fn tabs_newlines_and_empty_arguments_have_distinct_frames() {
+        let mut encoded = vec![];
+        field(&mut encoded, "x\t\ny").unwrap();
+        field(&mut encoded, "").unwrap();
+        assert_eq!(encoded, b"x\t\ny\0\0");
+    }
+
+    #[test]
+    fn partial_worker_reply_is_an_error() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        pump(&b"{\"ok\":true}"[..], tx);
+        assert!(rx.recv().unwrap().is_err());
+    }
+}

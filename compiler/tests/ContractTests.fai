@@ -46,6 +46,28 @@ let generatedNames _ =
   let helper = Global.generator entry 5
   Expect.isTrue "generated IDs retain their owner" (Global.subject entry = Some (Global.Contract, subject) && Global.harness helper = Some entry && Global.harness (Global.loop helper 4) = Some entry && Global.harness subject = None)
 
+let skipMarker _ =
+  let encoded = "sites:4:skip010:4:skip3:why0:4:case013:1:x1:x3:why3:A:1"
+  match ContractProtocol.manifest encoded with
+  | Ok [leaf] ->
+    Expect.isTrue leaf.id (leaf.skipped && leaf.source = "A:1" && leaf.reason = "why" && ContractProtocol.path leaf.id = [
+      "x"
+    ])
+  | _ -> Expect.fail "skip marker must not introduce a test case"
+
+let structured _ =
+  let frame value = Int.toString (String.length value) ++ ":" ++ value
+  let context = frame "outer" ++ frame "inner: \nλ"
+  let message =
+    String.join "" (List.map frame ["assertion", "wrong", "2", "3", "M.test:4", context])
+  match ContractProtocol.issues message with
+  | Ok [issue] ->
+    Expect.isTrue message (issue.context = [
+      "outer",
+      "inner: \nλ"
+    ] && issue.kind = "assertion" && issue.source = "M.test:4" && issue.expected = "2" && issue.actual = "3")
+  | _ -> Expect.fail "expected one structured failure"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native contract execution" [
   Test.test "example expression" (fun _ -> contract "example: 1 + 2 = 3"),
@@ -71,6 +93,16 @@ let tests = Test.describe "native contract execution" [
   Test.test "reject a missing result" (fun _ ->
     Expect.isTrue "trailer required" (Result.isErr (ContractProtocol.unpack "pass"))),
   Test.test "Unicode and embedded delimiters" manifest,
+  Test.test "skip markers and source locations" skipMarker,
+  Test.test "preserve structured assertion fields and nested contexts" structured,
+  Test.test "a truncated issue cannot pass" (fun _ ->
+    Expect.isTrue "fields" (Result.isErr (ContractProtocol.issues "9:assertion"))),
+  Test.test "an empty issue list cannot pass as a failing result" (fun _ ->
+    Expect.isTrue "empty" (Result.isErr (ContractProtocol.issues ""))),
+  Test.test "reject focus on an empty group when prohibited" (fun _ ->
+    Expect.isTrue "focus" (Result.isErr (ContractProtocol.discover true "sites:5:group103:1:a1:a0:0:"))),
+  Test.test "validate the identity of every group" (fun _ ->
+    Expect.isTrue "malformed" (Result.isErr (ContractProtocol.manifest "sites:5:group003:4:x1:x0:0:"))),
   Test.test "reject duplicate case identities" (fun _ ->
     Expect.isTrue "duplicate" (Result.isErr (ContractProtocol.manifest "cases:003:1:a1:a0:003:1:a1:a0:"))),
   Test.test "reject a malformed length" (fun _ ->
