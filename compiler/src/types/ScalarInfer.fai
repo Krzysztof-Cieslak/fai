@@ -1,0 +1,188 @@
+module ScalarInfer
+
+// Solver variables are scoped to a definition in one recursive group.
+// Only closed signatures and typed node tables leave the group.
+internal type Known = { signature : Scalar.Signature, visibility : Ast.Visibility }
+
+internal type Lookup =
+  | Found Known
+  | Missing String String
+
+internal type Member = { body : Scalar.Body, declaration : Scalar.Declaration }
+
+type Signatures = Dict Scalar.Name Lookup
+
+type State = { console : Bool, errors : List Scalar.Error, links : Dict Scalar.Ty Scalar.Ty }
+
+let report id index code message state = { state with
+  errors = Scalar.error code id index message :: state.errors
+}
+
+let find links ty =
+  match ty with
+  | Scalar.Meta _ _ ->
+    match Dict.get ty links with
+    | None -> ty
+    | Some target -> find links target
+  | _ -> ty
+
+let compress links ty value =
+  match Dict.get ty links with
+  | Some next -> if next = value then links else compress (Dict.insert ty value links) next value
+  | None -> links
+
+let unify id index code a b state =
+  let left = find state.links a
+  let right = find state.links b
+  if left = right then
+    { state with links = compress (compress state.links a left) b right }
+  else
+    match (left, right) with
+    | (Scalar.Meta _ _, _) -> { state with
+      links = compress (Dict.insert left right state.links) a right
+    }
+    | (_, Scalar.Meta _ _) -> { state with
+      links = compress (Dict.insert right left state.links) b left
+    }
+    | _ ->
+      let message = "type mismatch: " ++ Scalar.show left ++ " and " ++ Scalar.show right
+      report id index code message state
+
+let same id index a b state = unify id index "FAI3001" a b state
+
+let hasType id index ty state = same id index (Scalar.Meta id index) ty state
+
+let arguments id index code actual expected state =
+  match (actual, expected) with
+  | ([], []) -> state
+  | (arg :: rest, ty :: types) ->
+    arguments id index code rest types (unify id index code (Scalar.Meta id arg) ty state)
+  | _ -> report id index code "expected a fully applied scalar function" state
+
+call : Signatures -> Scalar.Name -> Int -> Scalar.Name -> List Int -> State -> State
+let call env id index callee args state =
+  match Dict.get callee env with
+  | None -> report id index "FAI2001" ("unbound name `" ++ Scalar.text callee ++ "`") state
+  | Some (Missing code message) -> report id index code message state
+  | Some (Found target) ->
+    if target.visibility = Ast.Private && callee.scope <> id.scope then
+      report id index "FAI2003" ("private definition `" ++ Scalar.text callee ++ "`") state
+    else
+      let sig = target.signature
+      let applied = arguments id index "FAI3001" args sig.inputs state
+      let result = hasType id index sig.result applied
+      { result with console = result.console || sig.console }
+
+let binary id index symbol a b state =
+  match symbol with
+  | "&&" | "||" ->
+    let inputs = hasType id b Scalar.Boolean (hasType id a Scalar.Boolean state)
+    hasType id index Scalar.Boolean inputs
+  | "+" | "-" | "*" | "/" | "%" ->
+    let inputs = hasType id b Scalar.Integer (hasType id a Scalar.Integer state)
+    hasType id index Scalar.Integer inputs
+  | _ ->
+    let inputs = same id index (Scalar.Meta id a) (Scalar.Meta id b) state
+    hasType id index Scalar.Boolean inputs
+
+let constrain env id index op state =
+  match op with
+  | Scalar.Number _ -> hasType id index Scalar.Integer state
+  | Scalar.Flag _ -> hasType id index Scalar.Boolean state
+  | Scalar.Unit -> hasType id index Scalar.UnitValue state
+  | Scalar.Alias slot | Scalar.Local slot | Scalar.Sequence _ slot ->
+    hasType id index (Scalar.Meta id slot) state
+  | Scalar.Unary name arg ->
+    let ty = if name = "not" then Scalar.Boolean else Scalar.Integer
+    hasType id index ty (hasType id arg ty state)
+  | Scalar.Binary name left right -> binary id index name left right state
+  | Scalar.Branch test yes no ->
+    let checked = hasType id test Scalar.Boolean state
+    let joined = same id index (Scalar.Meta id yes) (Scalar.Meta id no) checked
+    hasType id index (Scalar.Meta id yes) joined
+  | Scalar.Call callee args -> call env id index callee args state
+  | Scalar.PrintText host _ ->
+    let checked = hasType id host Scalar.RuntimeValue { state with console = true }
+    hasType id index Scalar.UnitValue checked
+  | Scalar.PrintInt host value ->
+    let checked = hasType id host Scalar.RuntimeValue { state with console = true }
+    hasType id index Scalar.UnitValue (hasType id value Scalar.Integer checked)
+
+let parameters arity = List.map Scalar.parameter (List.range 0 arity)
+
+let unknown id decl = {
+  console = false,
+  inputs = List.map (Scalar.Meta id) (parameters decl.arity),
+  result = Scalar.Meta id 0
+}
+
+extend : Signatures -> Member -> Signatures
+let extend env member =
+  let id = member.body.id
+  let sig = unknown id member.declaration
+  Dict.insert id (Found { signature = sig, visibility = member.declaration.visibility }) env
+
+infer : Signatures -> State -> Member -> State
+let infer env state member =
+  let id = member.body.id
+  match member.declaration.signature with
+  | None -> Dict.foldr (constrain env id) state member.body.nodes
+  | Some sig ->
+    // A signature constrains each parameter before its uses are checked.
+    // The body result is checked against the written result afterwards.
+    let typed = arguments id (-1) "FAI3004" (parameters member.declaration.arity) sig.inputs state
+    let checked = Dict.foldr (constrain env id) typed member.body.nodes
+    unify id (-1) "FAI3004" (Scalar.Meta id 0) sig.result checked
+
+let openType ty =
+  match ty with
+  | Scalar.Meta _ _ -> true
+  | _ -> false
+
+let firstUnsupported types index op found =
+  match op with
+  | Scalar.Binary _ left _ ->
+    if Dict.get left types = Some Scalar.RuntimeValue then Some index else found
+  | _ -> found
+
+freeze : State -> Member -> Result Scalar.Typed Scalar.Error
+let freeze state member =
+  let decl = member.declaration
+  let body = member.body
+  let id = body.id
+  let typeAt slot = find state.links (Scalar.Meta id slot)
+  let types = Dict.map (fun k _ -> typeAt k) body.nodes
+  let inputs = List.map typeAt (parameters decl.arity)
+  let sig = { console = state.console, inputs = inputs, result = typeAt 0 }
+  let mismatch =
+    match decl.signature with
+    | Some written -> written.console <> state.console
+    | None -> false
+  if mismatch || (state.console && decl.arity = 0 && decl.visibility <> Ast.Private) then
+    Err (Scalar.error "FAI5001" id (-1) "declared effects do not match the use of Console")
+  else if List.any openType inputs || List.any openType (Dict.values types) then
+    Err (Scalar.error "FAI7001" id (-1) "polymorphic function requires a generic representation")
+  else
+    match Dict.foldl (firstUnsupported types) None body.nodes with
+    | Some index -> Err (Scalar.error "FAI3006" id index "cannot compare a runtime capability")
+    | None -> Ok { body = body, signature = sig, types = types }
+
+let gather state members results errors =
+  match members with
+  | [] -> if List.isEmpty errors then Ok results else Err (List.reverse errors)
+  | member :: rest ->
+    match freeze state member with
+    | Err e -> gather state rest results (e :: errors)
+    | Ok checked -> gather state rest (Dict.insert checked.body.id checked results) errors
+
+/// Every member reaches every other member, so a Console use within
+/// a recursive group is a use by the whole group.
+internal group : List Member -> Dict Scalar.Name Lookup -> Result (Dict Scalar.Name Scalar.Typed) (List Scalar.Error)
+let group members external =
+  let env = List.foldl extend external members
+  let initial = { console = false, errors = [], links = Dict.empty }
+  let state = List.foldl (infer env) initial members
+  if List.isEmpty state.errors then
+    gather state members Dict.empty []
+  else
+    Err (List.reverse state.errors)

@@ -1,0 +1,24 @@
+module QueryLift
+
+// An embedding keeps the child evaluator's reads in the same revision and
+// dependency graph as the parent. No separate cache or snapshot is involved.
+internal type Embedding 'i 'q 'a 'v 'j 'k 'b 'w = {
+  input : 'i -> 'j,
+  key : 'q -> 'k,
+  read : 'b -> Option 'a,
+  unwrap : 'w -> 'v,
+  wrap : 'v -> 'w
+}
+
+internal lift : Embedding 'i 'q 'a 'v 'j 'k 'b 'w -> Query.Step 'i 'q 'a 'v -> Query.Step 'j 'k 'b 'w
+let lift embedding step =
+  match step with
+  | Query.Done answer -> Query.Done (embedding.wrap answer)
+  | Query.Input key resume ->
+    Query.Input (embedding.input key) (fun result ->
+      match result with
+      | None -> lift embedding (resume None)
+      | Some value -> lift embedding (resume (embedding.read value)))
+  | Query.Demand key resume ->
+    Query.Demand (embedding.key key) (fun result ->
+      lift embedding (resume (embedding.unwrap result)))
