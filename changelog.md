@@ -35,6 +35,10 @@
 - Compile tuples, structural records, Floats, arrays and text and byte
   operations in the private Fai compiler. Load verified standard-library
   sources from the runtime SDK and track borrowing per native argument.
+- Check effects throughout interface method values, including aliases and
+  partially applied functions. Declare any effects used to construct an entry
+  on the builder and the stored function's effects on its method. Pooled HTTP
+  body readers now account for the scoped concurrency gate.
 - Offer each quick fix once per source location when the same diagnostic
   reaches the editor through both name resolution and type checking.
 - Preserve every native return register when forwarding reusable storage

@@ -2,7 +2,13 @@ module Constraints
 
 // A recursive group shares its solver. Each member has its own node and
 // binder spaces, and an initial monomorphic entry for calls in the group.
-internal type Entry = { effect : Poly.Id, inputs : List Poly.Id, result : Poly.Id, value : Poly.Id }
+internal type Entry = {
+  call : Poly.Id,
+  effect : Poly.Id,
+  inputs : List Poly.Id,
+  result : Poly.Id,
+  value : Poly.Id
+}
 
 internal type Context = {
   body : Functional.Body,
@@ -108,7 +114,7 @@ let reference ctx site name state =
   match Dict.get name ctx.recursive with
   | Some entry ->
     let next = if List.isEmpty entry.inputs then perform site entry.effect state else state
-    (entry.value, next)
+    (entry.call, next)
   | None ->
     match Dict.get name ctx.targets with
     | Some (FunctionInfo.Function sig) ->
@@ -149,7 +155,7 @@ let entry level arity solver =
   let (effect, b) = Unify.fresh level a
   let (result, c) = Unify.fresh level b
   let (value, last) = arrow inputs effect result c
-  ({ effect = effect, inputs = inputs, result = result, value = value }, last)
+  ({ call = value, effect = effect, inputs = inputs, result = result, value = value }, last)
 
 let performedRow item =
   match item with

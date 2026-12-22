@@ -103,6 +103,33 @@ class Reproduction(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "executable"):
             portable.identical(self.second, self.third)
 
+    def test_semantic_comparison_retains_the_owner_of_each_layout(self):
+        entry = {"typed": "input", "owned": "body", "blocks": 8, "representations": "first"}
+        entries = {"A.f": entry, "A.g": {**entry, "representations": "second"}}
+        record = {"snapshot": {"definitions": entries}, "objects": {"$launcher", *entries},
+                  "observations": {"locals": "names", "signatures": "types"}}
+        original = portable.semantics(record)
+        entries["A.f"], entries["A.g"] = entries["A.g"], entries["A.f"]
+        self.assertEqual(original["blocks"], 16)
+        self.assertNotEqual(portable.semantics(record)["representations"], original["representations"])
+
+    def test_unaccounted_object_cannot_disappear_from_semantic_comparison(self):
+        record = {"snapshot": {"definitions": {}}, "objects": {"$launcher", "A.extra"}}
+        with self.assertRaisesRegex(ValueError, "incomplete semantic"):
+            portable.semantics(record)
+
+    def test_package_producers_cannot_agree_on_a_different_program(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rebuild.write(root / "package-products.json", {"rust": "a" * 64, "fai": "b" * 64})
+            data = {"signatures": {"A.x": "Int"}, "locals": {"A.x": []}}
+            rebuild.write(root / "compiler-package-self-check.json", {"reference": data, "candidate": data})
+            observed = {"compiler-package-self-check": rebuild.digest(data)}
+            build = {"observations": {"signatures": rebuild.digest(data["signatures"]),
+                                      "locals": rebuild.digest({"A.x": [["x", "Int"]]})}}
+            with self.assertRaisesRegex(ValueError, "package and direct compiler locals"):
+                portable.package_results(root, observed, build)
+
     def test_repacking_is_independent_of_file_times_and_input_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -133,18 +160,22 @@ class CombinedReports(unittest.TestCase):
         source_id = rebuild.digest([self.digest, self.files])
         pin = tomllib.loads((portable.ROOT / "bootstrap/seed.toml").read_text())
         for host in portable.targets():
-            manifest = {"compiler": self.digest, "hostToolBuildId": self.digest,
+            settings = {"schemaVersion": 1, "target": host, "profile": "ci", "debugAssertions": True}
+            manifest = {"schemaVersion": 1, "compiler": self.digest, "hostToolBuildId": self.digest,
+                        "client": self.digest, "adapter": self.digest, "sdk": self.digest,
                         "sources": source_id, "target": host}
             identity = hashlib.sha256(rebuild.canonical(manifest) + b"\n").hexdigest()
             report = {
                 "schemaVersion": 1, "target": host, "commit": self.commit, "inputs": self.files,
-                "seed": {"pin": {**pin, "target": host},
-                         "buildInfo": {"sourceId": pin["source-id"], "target": host}},
+                "seed": {"pin": {**pin, "target": host}, "sha256": self.digest,
+                         "buildInfo": {**settings, "sourceId": pin["source-id"]}},
+                "semantics": {"definitions": 4, "blocks": 20, **dict.fromkeys(portable.SEMANTIC_DIGESTS, self.digest)},
                 "manifest": manifest, "objects": 5, "first": self.digest, "second": self.digest,
+                "packageProducts": {"rust": self.digest, "fai": self.digest},
                 "third": self.digest, "snapshot": self.digest, "archive": self.digest,
                 "linker": self.digest, "reports": {"two": self.digest, "three": self.digest},
-                "host": {"sourceId": self.digest, "target": host, "toolBuildId": self.digest},
-                "client": {"sourceId": source_id, "target": host, "toolBuildId": identity},
+                "host": {**settings, "sourceId": self.digest, "toolBuildId": self.digest},
+                "client": {**settings, "sourceId": source_id, "toolBuildId": identity, "backendBuildId": identity},
                 "compatibility": dict.fromkeys(compatibility.required(), self.digest),
                 "workspace": {
                     "check": {"cold": 10, "warm": 0},
@@ -165,7 +196,9 @@ class CombinedReports(unittest.TestCase):
         return output.getvalue()
 
     def test_valid_native_summary(self):
-        self.assertEqual(self.verify().count("| `"), 12)
+        report = self.verify()
+        self.assertEqual(sum(line.startswith("| `") for line in report.splitlines()), 6)
+        self.assertIn("20 ownership blocks", report)
 
     def test_five_reports_cannot_qualify(self):
         self.path.unlink()
@@ -184,6 +217,34 @@ class CombinedReports(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete client"):
             self.verify()
 
+    def test_reject_different_local_inference_despite_host_self_reproduction(self):
+        row = json.loads(self.path.read_bytes())
+        row["semantics"]["locals"] = "c" * 64
+        rebuild.write(self.path, row)
+        with self.assertRaisesRegex(ValueError, "different compiler semantics: locals"):
+            self.verify()
+
+    def test_reject_incomplete_ownership_coverage(self):
+        row = json.loads(self.path.read_bytes())
+        row["semantics"]["blocks"] = 3
+        rebuild.write(self.path, row)
+        with self.assertRaisesRegex(ValueError, "incomplete semantic inventory"):
+            self.verify()
+
+    def test_require_assertions_on_every_tool(self):
+        row = json.loads(self.path.read_bytes())
+        row["host"]["debugAssertions"] = False
+        rebuild.write(self.path, row)
+        with self.assertRaisesRegex(ValueError, "unverified build settings"):
+            self.verify()
+
+    def test_backend_cache_is_specific_to_the_installed_compiler(self):
+        row = json.loads(self.path.read_bytes())
+        row["client"]["backendBuildId"] = row["host"]["toolBuildId"]
+        rebuild.write(self.path, row)
+        with self.assertRaisesRegex(ValueError, "identity differs"):
+            self.verify()
+
     def test_reject_a_report_for_an_unrelated_installation(self):
         row = json.loads(self.path.read_bytes())
         row["client"]["toolBuildId"] = "0" * 64
@@ -200,6 +261,32 @@ class CombinedReports(unittest.TestCase):
 
 
 class Clients(unittest.TestCase):
+    def test_review_every_comparison_before_rejecting_a_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clients = compatibility.Clients(None, None, {}, root)
+            with patch.object(compatibility.sys, "stderr", io.StringIO()), redirect_stdout(io.StringIO()):
+                clients.record("different", [{"type": "Bool"}, {"type": "Int"}])
+                clients.record("later", [True, True])
+            self.assertIn("different", json.loads((root / "failures.json").read_bytes()))
+            self.assertIn("later", clients.observations)
+            self.assertNotIn("different", clients.observations)
+            with self.assertRaisesRegex(ValueError, "failed native comparisons: different"):
+                clients.verified()
+
+    def test_record_a_failed_process_and_still_stop_both_daemons(self):
+        def failed(clients, project):
+            raise ValueError("unexpected exit")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clients = compatibility.Clients(None, None, {}, root)
+            with patch.object(compatibility.sys, "stderr", io.StringIO()), patch.object(clients, "stop") as stop:
+                clients.run("project", failed, root)
+            stop.assert_called_once()
+            self.assertEqual(clients.failures, {"project": "unexpected exit"})
+            with self.assertRaisesRegex(ValueError, "failed native comparisons"):
+                clients.verified()
+
     def test_preserve_counterexample_across_time_normalization(self):
         report = {"schemaVersion": 2, "summary": {"elapsedMs": 3}, "events": [{"counterexample": "x = 3"}]}
         self.assertEqual(compatibility.normalize(report, "test"),

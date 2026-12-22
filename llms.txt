@@ -1240,8 +1240,8 @@ and declare `/ { SqliteHost.Sqlite }` where it accesses a database. The optional
 
 An **interface** is a named set of method signatures. An **interface instance**
 `{ Name with ... }` is its only constructor and produces an existential,
-dynamically dispatched value. Method definitions in an instance name the method
-and its parameters directly (no `fun`):
+dynamically dispatched value. Define a method with its parameters directly,
+or supply a function value:
 
 ```fai
 public interface Renderer =
@@ -1250,12 +1250,20 @@ public interface Renderer =
 public boxRenderer : Renderer
 let boxRenderer = { Renderer with render shape = describe shape }
 
+let anotherRenderer = { Renderer with render = describe }
+
 // dispatch: value.method args
 let line = boxRenderer.render someShape
 ```
 
 An instance must implement exactly the interface's methods — no more, no fewer
 (`FAI3014` / `FAI3015`).
+
+`log = console.writeLine` and `log = fun msg -> console.writeLine msg` both
+require the same `Console` effect as `log msg = console.writeLine msg`.
+All arrows in the stored value are checked, including returned functions.
+Evaluating the right-hand side of `log = makeLogger ()` happens when building
+the instance; any effects of that call belong to the builder.
 
 The name can be qualified: `{ Library.Inner.Renderer with render shape = ... }`.
 Inside nested modules, a bare name selects the nearest enclosing interface,

@@ -81,6 +81,43 @@ let hidden _ =
     source "Library" (library "lib" []) "module Library\ninternal secret : Int\nlet secret = 42"
   problem [secret, app [("lib", "lib")] "import lib.Library\nlet answer = Library.secret"] "FAI2020"
 
+let localNames _ =
+  let secret =
+    source "Library" (library "lib" []) "module Library\ninternal secret : Int\nlet secret = 42"
+  let sources alias = [
+    secret,
+    app [
+      ("lib", "lib")
+    ] ("import lib.Library as " ++ alias ++ "\nlet answer = " ++ alias ++ ".secret")
+  ]
+  let before = cold (sources "First")
+  let after = run (sources "Next") before.db
+  let clean = cold (sources "Next")
+  let stale key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.Infer _) -> true
+    | _ -> false
+  match (before.output.diagnostics, after.output.diagnostics) with
+  | ([a], [b]) ->
+    Expect.isTrue b.issue.message (a.issue.help = Some "use the public API of `First` instead" && b.issue.help = Some "use the public API of `Next` instead" && b.issue.message = "`secret` is internal to its package" && b.issue.span.start = a.issue.span.start - 1 && after.output = clean.output && not (List.any stale after.trace.runs))
+  | _ -> Expect.fail "expected one located internal value error in both revisions"
+
+let internalOpaque _ =
+  let secret =
+    source "Library" (library "lib" []) "module Library\ninternal opaque type Hidden = | Seal Int"
+  let imported = app [("lib", "lib")] "import lib.Library as L\nlet answer = L.Seal 7"
+  match (cold [secret, imported]).output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue issue.message (issue.code = "FAI2020" && issue.message = "constructor `Seal` is internal to its package" && issue.help = Some "use the public API of `L` instead")
+  | _ -> Expect.fail "the origin boundary must precede the opacity check"
+
+let missingThroughAlias _ =
+  let text = "import web.Web as W\nlet answer = W.Data.missing"
+  match (cold [app [("web", "web")] text, root, facade "public "]).output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue issue.message (issue.code = "FAI2001" && issue.message = "module `W` has no member `missing`" && Syntax.spelling (Bytes.fromString ("module App\n" ++ text)) issue.span = "W.Data.missing")
+  | _ -> Expect.fail "missing re-exported name"
+
 let internalUse _ =
   let owner = library "lib" []
   let executable = { owner with role = "Eapp" }
@@ -137,6 +174,9 @@ let tests = Test.describe "package module resolution" [
   Test.test "dependencies require import declarations" noImplicit,
   Test.test "do not follow a private import" privateAlias,
   Test.test "internal values stay in their package" hidden,
+  Test.test "renaming an import moves the hint without re-inferring" localNames,
+  Test.test "internal constructors hide even the opaque type" internalOpaque,
+  Test.test "re-export diagnostics name the written alias" missingThroughAlias,
   Test.test "a package executable sees its own internal library API" internalUse,
   Test.test "alias conflicts with an automatic module" collision,
   Test.test "reject re-export cycles" cyclic,

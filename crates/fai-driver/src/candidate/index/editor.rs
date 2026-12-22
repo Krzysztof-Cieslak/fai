@@ -19,6 +19,21 @@ struct Occurrence<'a> {
     ty: Option<&'a str>,
 }
 
+// A qualified expression's member is classified by its resolution. Only a
+// bare module immediately followed by that member gets a namespace token.
+fn direct_qualifier(tokens: &[(Range, String)], full: Range, member: Range) -> bool {
+    if full.0 == member.0 {
+        return false;
+    }
+    let start = tokens.partition_point(|token| token.0.0 < full.0);
+    tokens[start..]
+        .iter()
+        .take_while(|token| token.0.0 < member.0)
+        .map(|token| token.1.as_str())
+        .filter(|kind| *kind != "Comment")
+        .eq(["UpperIdent", "Dot"])
+}
+
 impl Analysis<'_> {
     /// Front-end diagnostics on the exact snapshot used for the editor answers.
     #[must_use]
@@ -204,7 +219,8 @@ impl Analysis<'_> {
                 (start <= offset && offset <= end).then_some(InlayHint { offset, label })
             })
             .collect::<Vec<_>>();
-        rows.sort_by_key(|hint| hint.offset);
+        rows.sort_by(|a, b| (a.offset, &a.label).cmp(&(b.offset, &b.label)));
+        rows.dedup();
         rows
     }
 
@@ -267,21 +283,16 @@ impl Analysis<'_> {
         }
         for def in &doc.definitions {
             for Use(full, last, key, _) in &def.references {
-                if full.0 != last.0 {
-                    classes.insert(full.0, SemKind::Namespace);
-                }
                 let kind = if self.index.constructors.contains_key(key) {
                     SemKind::EnumMember
-                } else if self
-                    .index
-                    .definitions
-                    .get(key)
-                    .is_some_and(|&pos| self.entry(pos).function)
-                {
-                    SemKind::Function
+                } else if let Some(&pos) = self.index.definitions.get(key) {
+                    if self.entry(pos).function { SemKind::Function } else { SemKind::Variable }
                 } else {
-                    SemKind::Variable
+                    continue;
                 };
+                if direct_qualifier(&doc.tokens, *full, *last) {
+                    classes.insert(full.0, SemKind::Namespace);
+                }
                 classes.insert(last.0, kind);
             }
         }
@@ -305,5 +316,33 @@ impl Analysis<'_> {
                 Some(SemToken { offset: range.0, length: range.len(), kind })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_module_qualifier_ignores_intervening_comments() {
+        let tokens = [
+            (Range(1, 2), "UpperIdent".to_owned()),
+            (Range(3, 8), "Comment".to_owned()),
+            (Range(8, 9), "Dot".to_owned()),
+            (Range(9, 12), "LowerIdent".to_owned()),
+        ];
+        assert!(direct_qualifier(&tokens, Range(1, 12), Range(9, 12)));
+    }
+
+    #[test]
+    fn a_nested_path_has_no_bare_module_receiver() {
+        let tokens = [
+            (Range(0, 1), "UpperIdent".to_owned()),
+            (Range(1, 2), "Dot".to_owned()),
+            (Range(2, 3), "UpperIdent".to_owned()),
+            (Range(3, 4), "Dot".to_owned()),
+            (Range(4, 5), "LowerIdent".to_owned()),
+        ];
+        assert!(!direct_qualifier(&tokens, Range(0, 5), Range(4, 5)));
     }
 }

@@ -69,6 +69,7 @@ internal type Locations = {
   binding : Syntax.Span,
   locals : Dict Int String,
   positions : Dict Int Syntax.Span,
+  qualified : Dict Int String,
   related : Dict Int Syntax.Span,
   signature : Syntax.Span
 }
@@ -125,6 +126,7 @@ internal type Builder = {
   next : Int,
   nodes : Dict Int Op,
   positions : Dict Int Syntax.Span,
+  qualified : Dict Int String,
   related : Dict Int Syntax.Span
 }
 
@@ -136,8 +138,14 @@ let empty = {
   next = 0,
   nodes = Dict.empty,
   positions = Dict.empty,
+  qualified = Dict.empty,
   related = Dict.empty
 }
+
+// A client can import the same module more than once under different names.
+// Keep the written path with its site, outside the resolved body and its keys.
+internal qualified : Int -> String -> Builder -> Builder
+let qualified site name state = { state with qualified = Dict.insert site name state.qualified }
 
 internal related : Int -> Syntax.Span -> Builder -> Builder
 let related site span state = { state with related = Dict.insert site span state.related }

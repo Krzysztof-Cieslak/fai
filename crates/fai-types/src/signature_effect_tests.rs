@@ -88,6 +88,63 @@ fn effect_parameterized_interface_cannot_claim_purity() {
 }
 
 #[test]
+fn method_alias_forwards_its_effect() {
+    rejected(
+        "public interface Logger 'e = log : String -> Unit / 'e\npublic f : Console -> Logger {}\nlet f c = { Logger with log = c.writeLine }",
+    );
+}
+
+#[test]
+fn method_lambda_forwards_its_effect() {
+    rejected(
+        "public interface Logger 'e = log : String -> Unit / 'e\npublic f : Console -> Logger {}\nlet f c = { Logger with log = fun s -> c.writeLine s }",
+    );
+}
+
+#[test]
+fn partially_applied_method_keeps_the_remaining_arrow_effect() {
+    rejected(
+        "public interface Logger 'e = log : String -> Unit / 'e\nwrite : Console -> String -> Unit / { Console }\nlet write c s = c.writeLine s\npublic f : Console -> Logger {}\nlet f c = { Logger with log = write c }",
+    );
+}
+
+#[test]
+fn method_result_cannot_hide_its_effect() {
+    let method = "get u = c.writeLine";
+    let (source, errors) = diagnostics(&format!(
+        "public interface Factory = get : Unit -> (String -> Unit)\npublic f : Console -> Factory\nlet f c = {{ Factory with {method} }}"
+    ));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code, crate::EFFECT_MISMATCH);
+    let range = errors[0].primary.range();
+    assert_eq!(&source[range.start().raw() as usize..range.end().raw() as usize], method);
+    assert!(errors[0].message.contains("Console"), "{errors:?}");
+}
+
+#[test]
+fn method_initializer_runs_when_building_the_instance() {
+    let (_, errors) = diagnostics(
+        "public interface Counter = count : Int\npublic f : Random -> Counter\nlet f r = { Counter with count = r.nextInt 10 }",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code, crate::EFFECT_MISMATCH);
+}
+
+#[test]
+fn method_initializer_and_stored_callback_have_separate_effects() {
+    accepted(
+        "public interface Logger 'e = log : String -> Unit / 'e\nmake : Random -> Console -> (String -> Unit / { Console }) / { Random }\nlet make r c =\n  let _ = r.nextInt 10\n  c.writeLine\npublic f : Random -> Console -> Logger { Console } / { Random }\nlet f r c = { Logger with log = make r c }",
+    );
+}
+
+#[test]
+fn shared_method_effects_include_every_value() {
+    accepted(
+        "public interface Services 'e =\n  log : String -> Unit / 'e\n  count : Int -> Int / 'e\npublic f : Console -> Random -> Services { Console, Random }\nlet f c r = { Services with log = c.writeLine, count = r.nextInt }",
+    );
+}
+
+#[test]
 fn distinct_quantified_effects_cannot_collapse() {
     rejected(
         "public f : (Unit -> Unit / 'e) -> (Unit -> Unit / 'f) -> Unit / 'e\nlet f a b = const (a ()) (b ())",

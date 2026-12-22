@@ -230,6 +230,11 @@ let missing code message = target (FunctionInfo.Missing (Global.problem code mes
 let privateName id =
   missing "FAI2003" ("`" ++ id.binding ++ "` is private to module `" ++ id.scope ++ "`")
 
+let restricted prefix id =
+  let owner =
+    if Library.reserved (Global.file id.scope) then "the standard library" else "its package"
+  missing "FAI2020" (prefix ++ "`" ++ id.binding ++ "` is internal to " ++ owner)
+
 let inferred result =
   match result with
   | Checked typed -> target (FunctionInfo.Function typed.signature)
@@ -252,7 +257,7 @@ let function caller id result =
     if not (Global.sameFile caller id.scope) && decl.visibility = Ast.Private then
       privateName id
     else if decl.visibility = Ast.Internal && not (Library.sameOrigin caller id.scope) then
-      missing "FAI2020" ("internal definition `" ++ Global.text id ++ "` belongs to a different origin")
+      restricted "" id
     else if decl.arity = 0 && decl.visibility = Ast.Private then
       Query.Demand (Typed id) inferred
     else
@@ -281,10 +286,15 @@ let constructor caller id result =
   | Defined table ->
     match Dict.get id table.constructors with
     | Some ctor ->
-      if not (Global.sameFile caller id.scope) && ctor.hidden then
-        missing "FAI2018" ("constructor `" ++ Global.text id ++ "` is hidden by an opaque type")
-      else if ctor.visibility = Ast.Internal && not (Library.sameOrigin caller id.scope) then
-        missing "FAI2020" ("internal constructor `" ++ Global.text id ++ "` belongs to a different origin")
+      if ctor.visibility = Ast.Internal && not (Library.sameOrigin caller id.scope) then
+        restricted "constructor " id
+      else if not (Global.sameFile caller id.scope) && ctor.hidden then
+        let owner =
+          match Poly.split ctor.head.count ctor.declared with
+          | Some (_, _, Poly.Apply name _) ->
+            String.drop (String.length (Global.file name) + 1) name
+          | _ -> id.binding
+        missing "FAI2018" ("`" ++ id.binding ++ "` is a constructor of the opaque type `" ++ owner ++ "`")
       else if not (Global.sameFile caller id.scope) && ctor.visibility = Ast.Private then
         privateName id
       else if not (Global.sameFile caller id.scope) then
@@ -293,7 +303,11 @@ let constructor caller id result =
         | Err issue -> target (FunctionInfo.Missing issue)
       else
         target (FunctionInfo.Variant ctor)
-    | None -> missing "FAI2012" ("unknown constructor `" ++ Global.text id ++ "`")
+    | None ->
+      if Global.sameFile caller id.scope then
+        missing "FAI2012" ("unknown constructor `" ++ Global.text id ++ "`")
+      else
+        Query.Demand Index (absent id)
   | _ -> Query.Done result
 
 let denied = "the intrinsics module `Prim` is only available inside standard-library modules"
@@ -454,11 +468,35 @@ let unsigned file id header report =
     { report with errors = issue :: report.errors }
   | _ -> report
 
+qualifiedIssue : Functional.Locations -> Int -> Syntax.Issue -> Syntax.Issue
+let qualifiedIssue sites origin issue =
+  match Dict.get origin sites.qualified with
+  | None -> issue
+  | Some written ->
+    let head = Global.file written
+    let name = (Global.qualified "" written).binding
+    match issue.code with
+    | "FAI2001" -> { issue with message = "module `" ++ head ++ "` has no member `" ++ name ++ "`" }
+    | "FAI2003" ->
+      let prefix = if Global.upper name then "constructor " else ""
+      { issue with message = prefix ++ "`" ++ name ++ "` is private to module `" ++ head ++ "`" }
+    | "FAI2008" -> { issue with
+      message = "no module named `" ++ head ++ "` in scope",
+      span = Syntax.span issue.span.start (issue.span.start + Bytes.length (Bytes.fromString head))
+    }
+    | "FAI2018" -> { issue with
+      help = Some ("the type is opaque outside its module; build and match values through `" ++ head ++ "`'s operations instead")
+    }
+    | "FAI2020" -> { issue with help = Some ("use the public API of `" ++ head ++ "` instead") }
+    | _ -> issue
+
 located : Functional.Module -> Functional.Problem -> Syntax.Issue
 let located file problem =
   let issue = Functional.locate file problem
   if issue.code <> "FAI3004" then
-    issue
+    match Dict.get problem.id file.locations with
+    | None -> issue
+    | Some sites -> qualifiedIssue sites problem.origin issue
   else
     match (Dict.get problem.id file.headers, Dict.get problem.id file.locations) with
     | (Some { signature = Some scheme | _ }, Some sites) ->

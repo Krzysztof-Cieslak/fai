@@ -55,6 +55,27 @@ let context _ =
 
 let hidden _ = DataTests.rejected "public f : (Unit -> Unit / 'e) -> Unit\nlet f g = g ()" "FAI3004"
 
+let suspension = "type Suspended 'e = | Delay (Unit -> Suspended 'e / 'e)\n"
+
+let recursiveSuspension _ =
+  DataTests.typed (suspension ++ "f : (Unit -> Unit / 'e) -> Suspended 'e\nlet f g = Delay (fun u -> const (f g) (g u))") "(Unit -> Unit / 'e) -> M.Suspended 'e"
+
+let recursiveConsole _ =
+  let constructors =
+    "type Suspended 'e = | Delay (Unit -> Step 'e / 'e)\ntype Step 'e = | Done | Yield (Suspended 'e)\n"
+  DataTests.typed (constructors ++ "f : Runtime -> Suspended { Console }\nlet f r = Delay (fun _ -> const (Yield (f r)) (r.console.writeLine \"step\"))") "Runtime -> M.Suspended { Console }"
+
+let distinctExecutions _ =
+  let text =
+    "let f r = fun x -> step r x\nlet step r x =\n  let _ = f r\n  r.console.writeLine \"step\""
+  DataTests.typed text "Runtime -> 'a -> Unit / { Console }"
+
+let delayedMismatch _ =
+  DataTests.rejected (suspension ++ "f : Runtime -> Suspended {}\nlet f r = Delay (fun _ -> const (f r) (r.console.writeLine \"step\"))") "FAI3004"
+
+let recursiveEffects _ =
+  DataTests.typed "let f r = next r\nlet next r = if true then r.console.writeLine \"end\" else f r" "Runtime -> Unit / { Console }"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "effect rows" [
   Test.test "union all arguments sharing a row" shared,
@@ -70,6 +91,11 @@ let tests = Test.describe "effect rows" [
   Test.test "open row substitution" residual,
   Test.test "combine a latent callback and a concrete capability" context,
   Test.test "a signature cannot erase a forwarded row" hidden,
+  Test.test "a suspended recursive call keeps its callback row" recursiveSuspension,
+  Test.test "a concrete recursive suspension remains pure to build" recursiveConsole,
+  Test.test "mutual recursion distinguishes building and running a callback" distinctExecutions,
+  Test.test "a hidden effect in a recursive suspension is rejected" delayedMismatch,
+  Test.test "unannotated mutual calls still propagate performed effects" recursiveEffects,
   Test.test "reject an unused concrete effect" (fun _ ->
     DataTests.rejected "public f : Unit -> Unit / { Clock }\nlet f x = x" "FAI5001")
 ]

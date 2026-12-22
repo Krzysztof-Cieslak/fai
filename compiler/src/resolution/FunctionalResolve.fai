@@ -70,7 +70,8 @@ let get ctx names id parent member span state =
     | (Some prefix, Some full) ->
       if List.all Global.upper (String.split "." prefix) then
         let (index, next) = reference span (Functional.resolve ctx full) state
-        (index, Functional.related index (Ast.expression ctx.tree parent).span next)
+        let written = Functional.qualified index full next
+        (index, Functional.related index (Ast.expression ctx.tree parent).span written)
       else
         field ctx names parent member span state
     | _ -> field ctx names parent member span state
@@ -235,6 +236,7 @@ let resolve ctx id parameters root declaration annotation =
       binding = declaration,
       locals = result.locals,
       positions = result.positions,
+      qualified = result.qualified,
       related = result.related,
       signature = annotation
     }

@@ -3188,6 +3188,12 @@ Editor integration:
     it. At dispatch the value's effect argument is unified into the method's effect
     parameter, so calling the method incurs it. Effects are erased before codegen,
     so a parameterized interface compiles to the same dictionary as any other.
+    An entry without explicit parameters evaluates its initializer at dictionary
+    construction. The method check relates the full stored type by deep
+    subsumption, so function aliases, partial applications and returned callbacks
+    preserve the same effects as explicit lambdas. In particular a scoped HTTP
+    body reader can use `Concurrency` to enter its read gate as well as the
+    underlying `Net` and `Tls` operations. The public response effect is unchanged.
   - **Future work.** Subsumption is applied at *argument* positions only; *joining*
     differently-effecting `if`/`match` branches to their union (a least-upper-bound
     at merge points) is a separate, deferred feature (#107), as is subsumption

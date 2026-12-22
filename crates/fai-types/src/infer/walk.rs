@@ -875,17 +875,18 @@ impl<E: Env> Walker<'_, E> {
         for m in methods {
             let param_tys: Vec<SolveTy> =
                 m.params.iter().map(|&p| self.bind_pattern_into(p)).collect();
-            // A method body's effect belongs to the *dictionary entry*, not to
-            // the code building the instance, so it is scoped (like a lambda):
-            // constructing an interface value is pure even if its methods are
-            // effectful. The method's own effect rides its arrow so it is checked
-            // against the interface's declared method effect.
-            let saved = std::mem::replace(&mut self.cur_effect, SolveEffect::pure());
-            let saved_sites = self.effect_sites.take();
-            let body_ty = self.infer_expr(m.body);
-            self.effect_sites = saved_sites;
-            let method_eff = std::mem::replace(&mut self.cur_effect, saved);
-            let impl_ty = SolveTy::arrows_solver_eff(param_tys, body_ty, method_eff.clone());
+            // A value initializer runs during construction. Only a method with
+            // explicit parameters introduces another lambda around its body.
+            let impl_ty = if m.params.is_empty() {
+                self.infer_expr(m.body)
+            } else {
+                let saved = std::mem::replace(&mut self.cur_effect, SolveEffect::pure());
+                let saved_sites = self.effect_sites.take();
+                let body_ty = self.infer_expr(m.body);
+                self.effect_sites = saved_sites;
+                let method_eff = std::mem::replace(&mut self.cur_effect, saved);
+                SolveTy::arrows_solver_eff(param_tys, body_ty, method_eff)
+            };
             match build_interface_method_scheme_observed(self.db, iref, m.name, Some(self.file)) {
                 Some(scheme) => {
                     let expected = self.cx.instantiate_sharing(&scheme, &type_prefix, &eff_prefix);
@@ -893,24 +894,28 @@ impl<E: Env> Walker<'_, E> {
                     // effects set aside; the effect is constrained separately by
                     // subsumption below.
                     self.cx.set_ignore_effects(true);
-                    self.unify_at(m.span, &impl_ty, &expected, "an interface method");
+                    let shape = self.cx.unify(&impl_ty, &expected);
                     self.cx.set_ignore_effects(false);
-                    // The body's effect must be admitted by the declared method
-                    // effect (`body ⊆ declared`): performing *fewer* is fine (the
-                    // declared effect is an upper bound), performing *more* than a
-                    // concrete declared effect is an error, and an effect
-                    // *parameter* grows to admit it — forwarding the body's effect.
-                    if let Some(declared_eff) =
-                        self.saturating_arrow_effect(&expected, m.params.len())
-                        && self.cx.subsume_effects(&method_eff, &declared_eff) != UnifyResult::Ok
-                    {
-                        let used =
-                            crate::ty::render_effect(&self.cx.reify_effect_standalone(&method_eff));
+                    if shape != UnifyResult::Ok {
+                        self.report_unify_failure(
+                            m.span,
+                            shape,
+                            &impl_ty,
+                            &expected,
+                            "an interface method",
+                        );
+                    } else if self.cx.subsume_types(&impl_ty, &expected, true) != UnifyResult::Ok {
+                        // The entire value must satisfy the promise. A method
+                        // can be a function alias, partial application or a
+                        // closure returning another effectful function.
+                        let used = crate::ty::render(
+                            &self.cx.reify(&impl_ty),
+                            &crate::ty::VarNames::new(),
+                        );
                         self.emit(Diagnostic::error(
                             crate::EFFECT_MISMATCH,
                             format!(
-                                "the body of method `{}` performs the effect `{used}`, which \
-                                     `{name}` does not declare",
+                                "the effects of method `{}` with type `{used}` are incompatible with `{name}`",
                                 m.name
                             ),
                             self.span(m.span),
@@ -962,25 +967,6 @@ impl<E: Env> Walker<'_, E> {
             t = SolveTy::App(Rc::new(t), Rc::new(arg));
         }
         t
-    }
-
-    /// The effect on the `n`th arrow of `ty` — the saturating arrow of an
-    /// `n`-parameter method. `None` for `n == 0` or a shorter chain.
-    fn saturating_arrow_effect(&self, ty: &SolveTy, n: usize) -> Option<SolveEffect> {
-        if n == 0 {
-            return None;
-        }
-        let mut cur = self.cx.resolve_shallow(ty);
-        for _ in 0..n - 1 {
-            match cur {
-                SolveTy::Arrow(_, to, _) => cur = self.cx.resolve_shallow(&to),
-                _ => return None,
-            }
-        }
-        match cur {
-            SolveTy::Arrow(_, _, e) => Some(e),
-            _ => None,
-        }
     }
 
     /// Emits [`crate::DUPLICATE_FIELD`] for any repeated label among `fields`.

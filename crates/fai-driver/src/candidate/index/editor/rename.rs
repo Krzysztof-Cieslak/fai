@@ -23,6 +23,8 @@ fn renamed(key: &str, old: &str, new: &str) -> String {
 }
 
 fn same_bindings(before: &Document, after: &Document, old: &str, new: &str) -> bool {
+    // Update::resolve restores source order after the compiler enumerates
+    // definitions by key. A renamed declaration can cross siblings by key.
     before.root == after.root
         && before.definitions.len() == after.definitions.len()
         && before
@@ -43,18 +45,18 @@ fn same_bindings(before: &Document, after: &Document, old: &str, new: &str) -> b
         })
 }
 
+struct Speculation {
+    valid: bool,
+    files: BTreeMap<SourceId, Arc<Document>>,
+}
+
 impl Analysis<'_> {
-    fn speculative(
-        &self,
-        edits: &BTreeMap<SourceId, String>,
-    ) -> Option<BTreeMap<SourceId, Arc<Document>>> {
+    fn speculative(&self, edits: &BTreeMap<SourceId, String>) -> Option<Speculation> {
         let files = self.session.user_files();
         let mut job = Request::new("describe", &files);
         job.known = self.index.files.values().map(|doc| doc.digest.as_str()).collect();
         let mut result = with_overlays(self.session, job, edits).ok()?;
-        if result.data["ok"] != true {
-            return None;
-        }
+        let valid = result.data["ok"].as_bool()?;
         let docs: Vec<Update> = serde_json::from_value(result.data["documents"].take()).ok()?;
         let mut changed = BTreeMap::new();
         for update in docs {
@@ -67,7 +69,7 @@ impl Analysis<'_> {
                 return None;
             }
         }
-        Some(changed)
+        Some(Speculation { valid, files: changed })
     }
 
     /// Validate the selected token before exposing a rename affordance.
@@ -142,9 +144,25 @@ impl Analysis<'_> {
             format!("{parent}.{name}")
         };
         let checked = self.speculative(&edits).ok_or(RenameError::ResolutionChanged)?;
+        // The first occurrence has no previous replacement in its file.
+        // Its unchanged start lets us use the Fai lexer even when a reserved
+        // word made the speculative declaration unparsable.
+        let first = &sites.first().ok_or(RenameError::NotRenameable)?.span;
+        let doc = checked.files.get(&first.source).ok_or(RenameError::ResolutionChanged)?;
+        if !doc.tokens.iter().any(|(range, kind)| {
+            range.0 == first.byte_start
+                && range.len() as usize == name.len()
+                && matches!(kind.as_str(), "LowerIdent" | "UpperIdent")
+        }) {
+            return Err(RenameError::InvalidName);
+        }
+        if !checked.valid {
+            return Err(RenameError::ResolutionChanged);
+        }
         for (&id, before) in &self.index.files {
             if !before.path.starts_with('\0')
                 && !checked
+                    .files
                     .get(&id)
                     .is_some_and(|after| same_bindings(before, after, hit.key, &replacement))
             {
@@ -152,5 +170,51 @@ impl Analysis<'_> {
             }
         }
         Ok(sites)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn document(first: &str, use_key: &str, reversed: bool) -> Arc<Document> {
+        let definition = |key: &str, start: usize, references: serde_json::Value| {
+            json!({
+                "key": key, "name": [start, start+1], "span": [start, start+8],
+                "signature": [start, start], "annotation": [start, start],
+                "function": false, "visibility": "private", "doc": "",
+                "locals": [], "references": references, "calls": [], "expressions": [],
+                "contracts": [], "capabilities": []
+            })
+        };
+        let mut entries = vec![
+            definition(first, 10, json!([])),
+            definition("A.middle", 22, json!([[[27, 28], [27, 28], use_key, "n"]])),
+        ];
+        if reversed {
+            entries.reverse();
+        }
+        let doc = serde_json::from_value(json!({
+            "path":"p", "root":"A", "header":[0,8], "definitions":entries, "imports":[],
+            "constructors":[], "tokens":[], "modules":[], "exports":[], "nested":[]
+        }))
+        .unwrap();
+        Update("p".into(), "a".repeat(64), Some(doc)).resolve(None).unwrap()
+    }
+
+    #[test]
+    fn rename_can_change_the_sorted_order_of_definition_keys() {
+        let before = document("A.a", "A.a", true);
+        let after = document("A.z", "A.z", false);
+        assert!(same_bindings(&before, &after, "A.a", "A.z"));
+    }
+
+    #[test]
+    fn reordering_still_checks_captured_references() {
+        let before = document("A.a", "A.a", true);
+        let after = document("A.z", "A.middle$local$0", false);
+        assert!(!same_bindings(&before, &after, "A.a", "A.z"));
     }
 }

@@ -1393,8 +1393,9 @@ let releaseToPool env client origin reusable t buffered =
 // Pooled body readers (Content-Length, chunked, until-EOF): like the
 // connection-per-request readers, but at the natural end they hand the connection to
 // `release` (back to the pool) instead of dropping it; an error or an early drop still
-// drops the transport, closing the connection. (Effects inferred.)
-pooledBody : (Bytes -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }) -> Transport { Net, Tls } -> Bytes -> BodyFraming -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }
+// drops the transport, closing the connection. A scoped transport also
+// acquires the response's read gate before accessing the connection.
+pooledBody : (Bytes -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }) -> Transport { Concurrency, Net, Tls } -> Bytes -> BodyFraming -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }
 let pooledBody release t leftover framing =
   match framing with
   | NoBody -> release leftover
@@ -1402,7 +1403,7 @@ let pooledBody release t leftover framing =
   | Chunked -> chunkedWith release t leftover
   | UntilEof -> pooledEof release t leftover
 
-pooledSized : (Bytes -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }) -> Transport { Net, Tls } -> Bytes -> Int -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }
+pooledSized : (Bytes -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }) -> Transport { Concurrency, Net, Tls } -> Bytes -> Int -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }
 let pooledSized release t buf remaining =
   if remaining <= 0 then
     release buf
@@ -1412,7 +1413,7 @@ let pooledSized release t buf remaining =
   else
     Stream.defer (fun u -> pooledSizedRecv release t remaining)
 
-pooledSizedRecv : (Bytes -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }) -> Transport { Net, Tls } -> Int -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency, Net, Tls }
+pooledSizedRecv : (Bytes -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }) -> Transport { Concurrency, Net, Tls } -> Int -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency, Net, Tls }
 let pooledSizedRecv release t remaining =
   match t.recv 16384 with
   | Err e -> Stream.failed e
@@ -1422,14 +1423,14 @@ let pooledSizedRecv release t remaining =
     else
       pooledSized release t got remaining
 
-pooledEof : (Bytes -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }) -> Transport { Net, Tls } -> Bytes -> Stream Bytes { Concurrency, Net, Tls }
+pooledEof : (Bytes -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }) -> Transport { Concurrency, Net, Tls } -> Bytes -> Stream Bytes { Concurrency, Net, Tls }
 let pooledEof release t buf =
   if Bytes.length buf > 0 then
     Stream.cons buf (pooledEof release t Bytes.empty)
   else
     Stream.defer (fun u -> pooledEofRecv release t)
 
-pooledEofRecv : (Bytes -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }) -> Transport { Net, Tls } -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency, Net, Tls }
+pooledEofRecv : (Bytes -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency }) -> Transport { Concurrency, Net, Tls } -> Stream Bytes { Concurrency, Net, Tls } / { Concurrency, Net, Tls }
 let pooledEofRecv release t =
   match t.recv 16384 with
   | Err e -> Stream.failed e

@@ -127,6 +127,7 @@ def scenario(tool, root, env, encoding):
     other = Path(root, "Arithmetic.fai")
     disk = doc.read_bytes()
     text = disk.decode() + """
+// Coordinates after 🙂 and λ use the negotiated encoding.
 let sample = ("🙂λ", Arithmetic.inc 41)
 let point = { x = 1, y = 2 }
 let readX = point.x
@@ -174,7 +175,11 @@ let   messy    = 4+5
         observations["prepare"] = request("prepareRename", use, cursor)
         observations["rename"] = request("rename", use, cursor, newName="increment")
         check(len(observations["rename"]["changes"]) == 2, "rename omitted a module")
+        observations["reordered"] = request("rename", use, cursor, newName="successor")
+        check(len(observations["reordered"]["changes"]) == 2, "rename changed declaration order")
+        observations["keyword"] = request("rename", use, cursor, newName="let", error=True)
         observations["conflict"] = request("rename", use, cursor, newName="log", error=True)
+        check(observations["keyword"] != observations["conflict"], "invalid names and collisions conflated")
         observations["hoverAfterRename"] = request("hover", use, cursor)
         check(observations["hover"] == observations["hoverAfterRename"], "speculation mutated an overlay")
         observations["symbols"] = request("documentSymbol")

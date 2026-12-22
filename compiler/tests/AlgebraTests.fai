@@ -73,6 +73,10 @@ let tests = Test.describe "algebraic declarations" [
   Test.test "recursive union fields" recursive,
   Test.test "cross-module private alias" visibility,
   Test.test "distinct user and standard types" sameSpelling,
+  Test.test "a library can name its own runtime bundle" (fun _ ->
+    DataTests.typed "public type Runtime = { count : Int }\npublic f : Runtime -> Int\nlet f r = r.count" "{ count : Int } -> Int"),
+  Test.test "lexical runtime types are visible in nested signatures" (fun _ ->
+    DataTests.typed "type Runtime = { item : String }\nmodule Nested =\n  get : Runtime -> String\n  let get r = r.item\nlet f = Nested.get" "{ item : String } -> String"),
   Test.test "reject recursive aliases" (fun _ -> failure "type A = B\ntype B = A" "FAI3013"),
   Test.test "reject a recursive type in an alias argument" (fun _ ->
     failure "type A = List A" "FAI3013"),

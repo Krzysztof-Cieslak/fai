@@ -61,6 +61,12 @@ let tests = Test.describe "capability typing and dispatch" [
     DataTests.typed (logger ++ "f : Logger { Console }\nlet f = { Logger with log _ = () }") "M.Logger { Console }"),
   Test.test "a dictionary cannot hide a capability" (fun _ ->
     DataTests.rejected (logger ++ "f : Runtime -> Logger {}\nlet f r = { Logger with log s = r.console.writeLine s }") "FAI3004"),
+  Test.test "a stored method alias retains its effect" (fun _ ->
+    DataTests.rejected (logger ++ "f : Runtime -> Logger {}\nlet f r = { Logger with log = r.console.writeLine }") "FAI3004"),
+  Test.test "a stored lambda retains its effect" (fun _ ->
+    DataTests.rejected (logger ++ "f : Runtime -> Logger {}\nlet f r = { Logger with log = fun s -> r.console.writeLine s }") "FAI3004"),
+  Test.test "a method initializer performs its own effects" (fun _ ->
+    DataTests.rejected (clock ++ "interface Counter = count : Int\nf : Unit -> Counter\nlet f u = { Counter with count = now u }") "FAI5001"),
   Test.test "method diagnostics use the exact method" violation,
   Test.test "a returned closure can have a wider declared effect" (fun _ ->
     DataTests.typed "f : Unit -> (Unit -> Unit / { Console })\nlet f u = fun v -> ()" "Unit -> Unit -> Unit / { Console }"),

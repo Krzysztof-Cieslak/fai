@@ -848,6 +848,10 @@ source-level type checking.
 Interface instances accept qualified names (`{ Library.Inner.Service with … }`).
 Bare instance names resolve from the innermost module outward, matching type
 annotations and preserving public/internal/private visibility across files.
+An instance entry written `method = expression` evaluates the expression at
+construction. The stored value's complete type must satisfy the method's
+effect bounds, including aliases, partial applications and nested callbacks.
+Pooled HTTP readers accept the `Concurrency` effect of a scoped read gate.
 
 `Offset` constructors validate before arithmetic: seconds stay within ±64800,
 hours within ±18, and `ofHoursMinutes` requires minutes within ±59 and matching
