@@ -22,10 +22,12 @@ internal opaque type State = {
   cells : Dict Poly.Id Cell,
   hidden : Dict String String,
   invalidRow : Bool,
+  kinds : TypeKinds.Table,
   lacks : Dict Poly.Id (Set String),
   next : Int,
   numeric : Set Poly.Id,
   observer : String,
+  quantified : Set Poly.Id,
   work : Work
 }
 
@@ -40,10 +42,12 @@ let empty = {
   cells = Dict.empty,
   hidden = Dict.empty,
   invalidRow = false,
+  kinds = Dict.empty,
   lacks = Dict.empty,
   next = 0,
   numeric = Set.empty,
   observer = "",
+  quantified = Set.empty,
   work = {
     compressed = 0,
     generalized = 0,
@@ -58,8 +62,18 @@ let empty = {
 internal work : State -> Work
 let work state = state.work
 
-internal observe : String -> Dict String String -> State -> State
-let observe observer hidden state = { state with hidden = hidden, observer = observer }
+internal observe : String -> Dict String String -> TypeKinds.Table -> State -> State
+let observe observer hidden kinds state = { state with
+  hidden = hidden,
+  kinds = kinds,
+  observer = observer
+}
+
+internal effectParameters : String -> State -> Set Int
+let effectParameters name state = Dict.getOr Set.empty name state.kinds
+
+internal quantified : Poly.Id -> State -> Bool
+let quantified id state = Set.member id state.quantified
 
 let inaccessible state name =
   match Dict.get name state.hidden with
@@ -177,10 +191,15 @@ let number id state =
   | _ -> Err Mismatch
 
 let connect id other state =
+  let retained =
+    if quantified id state then
+      { state with quantified = Set.insert other state.quantified }
+    else
+      state
   let next =
     match Dict.get id state.lacks with
-    | Some labels -> forbid other labels state
-    | None -> state
+    | Some labels -> forbid other labels retained
+    | None -> retained
   if next.invalidRow then
     Err Mismatch
   else if Set.member id next.numeric then
@@ -454,6 +473,44 @@ let copy rigid level pending copies state =
 internal instantiate : Int -> Poly.Ty -> State -> Result (Poly.Id * State) Problem
 let instantiate level ty state =
   copy false level [Expand ty] { parameters = Dict.empty, stack = [] } state
+
+let markEffect index pending =
+  let (parameters, state) = pending
+  let (id, next) = fresh 1 state
+  (Dict.insert index id parameters, { next with quantified = Set.insert id next.quantified })
+
+// A callback declared with an arbitrary effect can receive a pure
+// argument without specializing its row to the empty effect.
+internal seed : Poly.Ty -> State -> Result (Poly.Id * State) Problem
+let seed ty state =
+  let rows = TypeKinds.effects state.kinds ty
+  let (parameters, next) = Set.foldl markEffect (Dict.empty, state) rows
+  copy false 1 [Expand ty] { parameters = parameters, stack = [] } next
+
+let reachable pending seen state =
+  match pending with
+  | [] -> (seen, state)
+  | first :: rest ->
+    let (id, cell, next) = resolve first state
+    if Set.member id seen then
+      reachable rest seen next
+    else
+      let more =
+        match cell with
+        | Node _ args -> List.append args rest
+        | _ -> rest
+      reachable more (Set.insert id seen) next
+
+// A remaining callback argument can still contribute to its shared effect
+// bound. The result alone does not make the bound open.
+internal futureInputs : Poly.Id -> State -> Set Poly.Id * State
+let futureInputs id state = inputs id [] state
+
+let inputs id pending state =
+  let (_, cell, next) = resolve id state
+  match cell with
+  | Node "->" [parameter, _, result] -> inputs result (parameter :: pending) next
+  | _ -> reachable pending Set.empty next
 
 internal rigid : Poly.Ty -> State -> Result (Poly.Id * State) Problem
 let rigid ty state = copy true 0 [Expand ty] { parameters = Dict.empty, stack = [] } state

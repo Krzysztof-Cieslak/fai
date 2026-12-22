@@ -12,6 +12,19 @@ let strict a b rest seen effects solver =
   | Ok next -> walk rest seen effects next
   | Err reason -> Err reason
 
+// Ordinary data parameters are invariant. Only the positions inferred
+// to carry effect rows participate in directional effect comparisons.
+let arguments roles index args rest seen effects solver =
+  match args with
+  | [] -> walk rest seen effects solver
+  | (x, y) :: tail ->
+    if Set.member index roles then
+      arguments roles (index + 1) tail rest seen ((x, y) :: effects) solver
+    else
+      match Unify.unify x y solver with
+      | Ok next -> arguments roles (index + 1) tail rest seen effects next
+      | Err reason -> Err reason
+
 walk : List Unify.Pair -> Set Unify.Pair -> Demands -> Unify.State -> ResultState
 let walk pending seen effects state =
   match pending with
@@ -33,6 +46,12 @@ let walk pending seen effects state =
           match Unify.matchRows name xs other ys rest b with
           | Ok (more, next) -> walk more visited effects next
           | Err reason -> Err reason
+        else if name = other && not (List.isEmpty xs) && List.length xs = List.length ys then
+          let roles = Unify.effectParameters name b
+          if Set.isEmpty roles then
+            strict x y rest visited effects b
+          else
+            arguments roles 0 (List.zip xs ys) rest visited effects b
         else
           strict x y rest visited effects b
       | _ -> strict x y rest visited effects b
@@ -42,13 +61,31 @@ let collect actual expected demands state = walk [(actual, expected)] Set.empty 
 
 type Bounds = Dict Poly.Id (List Poly.Id)
 
-let resolve key contributions result =
+let satisfy openInputs key row state =
+  match Unify.effects row state with
+  | Err issue -> Err issue
+  | Ok (lower, next) ->
+    let pending = Set.member key openInputs
+    if lower.tail = None && Set.isEmpty lower.labels && (pending || Unify.quantified key next) then
+      Ok next
+    else if lower.tail = None && pending then
+      let (_, cell, a) = Unify.resolve key next
+      match cell with
+      | Unify.Free level ->
+        let (tail, b) = Unify.fresh level a
+        let (openRow, c) = Unify.effectNode lower.labels (Some tail) b
+        Unify.unify key openRow c
+      | _ -> Unify.unify key row a
+    else
+      Unify.unify key row next
+
+let resolve openInputs key contributions result =
   match result with
   | Err reason -> Err reason
   | Ok state ->
     match Unify.unionEffects Set.empty contributions state with
     | Err reason -> Err reason
-    | Ok (row, next) -> Unify.unify key row next
+    | Ok (row, next) -> satisfy openInputs key row next
 
 let close lower upper bounds solver =
   if not (Set.isEmpty (Set.difference lower.labels upper.labels)) then
@@ -87,10 +124,15 @@ let relate lower upper bounds solver =
         let (value, b) = Unify.effectNode missing lower.tail a
         Ok (Dict.insert id (value :: Dict.getOr [] id bounds) bounds, b)
 
-solve : Demands -> Bounds -> Unify.State -> Result Unify.State Unify.Problem
-let solve demands bounds solver =
+solve : Option Poly.Id -> Demands -> Bounds -> Unify.State -> Result Unify.State Unify.Problem
+let solve residual demands bounds solver =
   match demands with
-  | [] -> Dict.foldl resolve (Ok solver) bounds
+  | [] ->
+    let (openInputs, next) =
+      match residual with
+      | Some id -> if Dict.isEmpty bounds then (Set.empty, solver) else Unify.futureInputs id solver
+      | None -> (Set.empty, solver)
+    Dict.foldl (resolve openInputs) (Ok next) bounds
   | (lower, upper) :: rest ->
     match Unify.effects lower solver with
     | Err problem -> Err problem
@@ -100,10 +142,47 @@ let solve demands bounds solver =
       | Ok (allowed, second) ->
         match relate used allowed bounds second with
         | Err problem -> Err problem
-        | Ok (more, next) -> solve rest more next
+        | Ok (more, next) -> solve residual rest more next
+
+// A callback parameter and its result can require opposite inequalities
+// between the same two open rows. Resolve that equality before collecting
+// lower bounds. Otherwise e <= { Console | f } followed by the reverse
+// can accidentally produce the recursive equation e = { Console | e }.
+let key row = (Set.toList row.labels, row.tail)
+
+let equalities pending seen state =
+  match pending with
+  | [] -> Ok state
+  | (lower, upper) :: rest ->
+    match Unify.effects lower state with
+    | Err why -> Err why
+    | Ok (left, a) ->
+      match Unify.effects upper a with
+      | Err why -> Err why
+      | Ok (right, b) ->
+        if Option.isNone left.tail || Option.isNone right.tail || left.tail = right.tail then
+          equalities rest seen b
+        else if Set.member (key right, key left) seen then
+          match Unify.unify lower upper b with
+          | Err why -> Err why
+          | Ok next -> equalities rest seen next
+        else
+          equalities rest (Set.insert (key left, key right) seen) b
+
+let complete result demands state =
+  match demands with
+  | [] -> Ok state
+  | [_] -> solve result demands Dict.empty state
+  | _ ->
+    match equalities demands Set.empty state with
+    | Err why -> Err why
+    | Ok next -> solve result demands Dict.empty next
+
+internal application : Poly.Id -> Demands -> Unify.State -> Result Unify.State Unify.Problem
+let application result demands state = complete (Some result) demands state
 
 internal finish : Demands -> Unify.State -> Result Unify.State Unify.Problem
-let finish demands state = solve demands Dict.empty state
+let finish demands state = complete None demands state
 
 internal check : Poly.Id -> Poly.Id -> Unify.State -> Result Unify.State Unify.Problem
 let check actual expected state =

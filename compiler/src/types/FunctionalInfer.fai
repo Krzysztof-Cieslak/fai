@@ -38,7 +38,7 @@ let seed header entry solver =
   match header.signature with
   | None -> solver
   | Some scheme ->
-    match Unify.instantiate 1 scheme solver with
+    match Unify.seed scheme solver with
     | Ok (declared, next) -> seedInput entry.inputs declared next
     | Err _ -> solver
 
@@ -104,10 +104,37 @@ let effects group =
     List.foldl (fun db draft ->
       Constraints.unify draft.ctx (-1) "FAI5001" row draft.entry.effect db) state group.drafts
 
-// Check annotations with fresh rigid variables. An inferred variable can
-// specialize to the declared type; a written parameter must stay arbitrary.
-annotation : Constraints.State -> Draft -> Constraints.State
-let annotation state draft =
+type Checked = { declarations : Dict Global.Name Poly.Id, state : Constraints.State }
+
+// Keep the declared type as the root for generalization. Latent effects
+// may be widened by the signature; quantified parameters still have one
+// shared identity across the signature, expression types and local binders.
+promise : Checked -> Draft -> Constraints.State -> Poly.Ty -> Bool -> Checked
+let promise results draft state scheme mismatch =
+  let ctx = draft.ctx
+  let entry = draft.entry
+  let fail reason = { results with state = Constraints.problem ctx (-1) "FAI3004" reason state }
+  match Unify.rigid scheme state.solver with
+  | Err reason -> fail reason
+  | Ok (required, first) ->
+    let (actual, next) =
+      if mismatch then
+        // The saturating effect already has a diagnostic. Continue to
+        // check the other arrows (including callbacks in the result).
+        let (pure, a) = Unify.atom "!" first
+        Constraints.arrow entry.inputs pure entry.result a
+      else
+        (entry.value, first)
+    match Subsumption.check actual required next with
+    | Err reason -> fail reason
+    | Ok solver -> {
+      declarations = Dict.insert ctx.body.id required results.declarations,
+      state = { state with solver = solver }
+    }
+
+annotation : Checked -> Draft -> Checked
+let annotation results draft =
+  let state = results.state
   let ctx = draft.ctx
   let entry = draft.entry
   let (_, effect, solver) = Unify.resolve entry.effect state.solver
@@ -120,7 +147,7 @@ let annotation state draft =
     else
       { state with solver = solver }
   match draft.header.signature with
-  | None -> checked
+  | None -> { results with state = checked }
   | Some scheme ->
     let mismatch =
       match Poly.split draft.header.arity scheme with
@@ -130,14 +157,12 @@ let annotation state draft =
           draft.header.arity > 0 && EffectRow.isRow name && actual.tail = None && EffectRow.labels name <> actual.labels
         | _ -> false
       | None -> false
-    if mismatch then
-      Constraints.error ctx (-1) "FAI5001" "declared effects do not match the body" checked
-    else
-      match Unify.rigid scheme checked.solver with
-      | Err problem -> Constraints.problem ctx (-1) "FAI3004" problem checked
-      | Ok (required, next) -> Constraints.unify ctx (-1) "FAI3004" entry.value required { checked with
-        solver = next
-      }
+    let diagnosed =
+      if mismatch then
+        Constraints.error ctx (-1) "FAI5001" "declared effects do not match the body" checked
+      else
+        checked
+    promise results draft diagnosed scheme mismatch
 
 let comparison ctx state pair =
   match pair with
@@ -156,12 +181,13 @@ type Output = {
   solver : Unify.State
 }
 
-freeze : Output -> Draft -> Output
-let freeze acc draft =
+freeze : Dict Global.Name Poly.Id -> Output -> Draft -> Output
+let freeze declarations acc draft =
   let body = draft.ctx.body
   let entry = draft.entry
+  let root = Dict.getOr entry.value body.id declarations
   let roots =
-    entry.value :: entry.effect :: List.append (Dict.values draft.terms) (Dict.values draft.binders)
+    root :: entry.effect :: List.append (Dict.values draft.terms) (Dict.values draft.binders)
   match Unify.generalize (-1) roots acc.solver with
   | Ok (scheme :: effect :: nodes, solver) ->
     let signature = {
@@ -208,7 +234,7 @@ let failed errors solver = {
 let implementation surface members targets =
   let initialSolver =
     match members with
-    | first :: _ -> Unify.observe first.body.id.scope surface.hidden Unify.empty
+    | first :: _ -> Unify.observe first.body.id.scope surface.hidden surface.kinds Unify.empty
     | _ -> Unify.empty
   let (entries, solver) = declare members Dict.empty initialSolver
   let initial = { drafts = [], errors = [], performed = [], solver = solver }
@@ -216,13 +242,14 @@ let implementation surface members targets =
   if not (List.isEmpty pending.errors) then
     failed pending.errors pending.solver
   else
-    let checked = List.foldl annotation (effects pending) pending.drafts
-    let state = List.foldl comparisons checked pending.drafts
+    let initialChecks = { declarations = Dict.empty, state = effects pending }
+    let checked = List.foldl annotation initialChecks pending.drafts
+    let state = List.foldl comparisons checked.state pending.drafts
     if not (List.isEmpty state.errors) then
       failed state.errors state.solver
     else
       let empty = { definitions = Dict.empty, errors = [], solver = state.solver }
-      let output = List.foldl freeze empty pending.drafts
+      let output = List.foldl (freeze checked.declarations) empty pending.drafts
       {
         definitions = Dict.map (attach output.definitions targets) output.definitions,
         errors = List.reverse output.errors,

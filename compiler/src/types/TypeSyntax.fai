@@ -62,7 +62,12 @@ let variable name variables =
     (Poly.Parameter index, Dict.insert name index variables)
 
 let row ctx labels tail variables =
-  let atoms = Set.fromList (List.map (EffectRow.label ctx.scope) labels)
+  let label name =
+    if ctx.scope <> "Prelude" && Set.member name ctx.local then
+      ctx.scope ++ "." ++ name
+    else
+      EffectRow.label ctx.scope name
+  let atoms = Set.fromList (List.map label labels)
   match tail with
   | Ast.Closed -> (Poly.effect atoms None, variables)
   | Ast.Named name ->

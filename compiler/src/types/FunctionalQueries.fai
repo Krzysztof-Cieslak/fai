@@ -106,7 +106,8 @@ let publicTypes result =
     let hidden = Dict.filter (fun _ declaration -> declaration.hidden) table.definitions
     Query.Done (PublicTypes {
       hidden = Dict.map (fun _ d -> d.id.scope) hidden,
-      interfaces = table.interfaces
+      interfaces = table.interfaces,
+      kinds = table.kinds
     })
   | _ -> Query.Done result
 
@@ -292,7 +293,7 @@ let property group env result =
   match result with
   | Defined catalog ->
     let layouts = catalog.representations
-    let surface = { hidden = Dict.empty, interfaces = catalog.interfaces }
+    let surface = { hidden = Dict.empty, interfaces = catalog.interfaces, kinds = catalog.kinds }
     let physical = Dict.map (PhysicalTypes.target layouts) env
     Query.Done (Inferred (FunctionalInfer.group surface group physical))
   | _ -> Query.Done result

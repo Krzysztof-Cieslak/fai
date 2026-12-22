@@ -36,7 +36,11 @@ internal type Interface = {
   visibility : Ast.Visibility
 }
 
-internal type Surface = { hidden : Dict String String, interfaces : Dict String Interface }
+internal type Surface = {
+  hidden : Dict String String,
+  interfaces : Dict String Interface,
+  kinds : TypeKinds.Table
+}
 
 internal type Catalog = {
   constructors : Dict Global.Name Constructor,
@@ -169,6 +173,25 @@ type Context = {
 
 let failure code message = Err (Global.problem code message)
 
+effectAtoms : Context -> List String -> Set String -> Result (Set String) Global.Problem
+let effectAtoms ctx pending found =
+  match pending with
+  | [] -> Ok found
+  | label :: rest ->
+    let key = EffectRow.interfaceName label
+    match Dict.get key ctx.definitions with
+    | Some ({ form = Methods _ | _ } as declaration) ->
+      if declaration.visibility = Ast.Internal && Library.reserved ctx.scope <> Library.reserved declaration.id.scope then
+        failure "FAI2020" ("internal effect `" ++ key ++ "` belongs to a different origin")
+      else if not (accessible ctx.scope ctx.visibility declaration) then
+        failure "FAI2015" ("inaccessible effect `" ++ key ++ "`")
+      else
+        effectAtoms ctx rest (Set.insert label found)
+    | _ ->
+      let builtin =
+        List.member label EffectRow.hosts && not (Dict.member "Prelude.Runtime" ctx.definitions)
+      effectAtoms ctx rest (if builtin then Set.insert label found else found)
+
 // Expand an alias in its own lexical scope. Normalize actual arguments
 // first, so Id (Id Int) is a finite use of Id, not a recursive definition.
 expand : Context -> Int -> Poly.Ty -> Result (Poly.Ty * Int) Global.Problem
@@ -198,7 +221,11 @@ let apply ctx name values left =
   let count = List.length values
   if name = "Runtime" && Dict.member "Prelude.Runtime" ctx.definitions then
     named ctx "Prelude.Runtime" values count left
-  else if name = "*" || FieldRow.record name || EffectRow.isRow name then
+  else if EffectRow.isRow name then
+    match effectAtoms ctx (Set.toList (EffectRow.labels name)) Set.empty with
+    | Ok labels -> Ok (Poly.effect labels (List.head values), left)
+    | Err problem -> Err problem
+  else if name = "*" || FieldRow.record name then
     Ok (Poly.application name values, left)
   else
     named ctx name values count left
@@ -215,7 +242,9 @@ let named ctx name values count left =
         failure "FAI3012" ("wrong type arity for `" ++ name ++ "`")
     | None -> failure "FAI3008" ("unknown type `" ++ name ++ "`")
   | Some declaration ->
-    if not (accessible ctx.scope ctx.visibility declaration) then
+    if declaration.visibility = Ast.Internal && Library.reserved ctx.scope <> Library.reserved declaration.id.scope then
+      failure "FAI2020" ("internal type `" ++ name ++ "` belongs to a different origin")
+    else if not (accessible ctx.scope ctx.visibility declaration) then
       failure "FAI2015" ("inaccessible type `" ++ name ++ "`")
     else if count <> declaration.arity then
       failure "FAI3012" ("wrong type arity for `" ++ name ++ "`")

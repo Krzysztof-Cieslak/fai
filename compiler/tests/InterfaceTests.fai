@@ -1,0 +1,85 @@
+module InterfaceTests
+
+let report = "interface Report 'e =\n  put : String -> Unit / 'e\n  tick : Unit -> Int / 'e\n"
+
+let clock = "foreign \"clock_value\" now : Unit -> Int / { Clock }\n"
+
+let logger = "interface Logger 'e =\n  log : String -> Unit / 'e\n"
+
+let both =
+  "both : (Unit -> Unit / 'e) -> (Unit -> Unit / 'e) -> Unit / 'e\nlet both a b = const (a ()) (b ())\n"
+
+let partial effects =
+  both ++ "f : Runtime -> Unit" ++ effects ++ "\nlet f r =\n  let once = both (fun _ -> ())\n  once (fun _ -> r.console.writeLine \"ok\")"
+
+let dual _ =
+  let text =
+    "f : Runtime -> (Unit -> Unit) / { Clock }\nlet f r = fun _ -> r.console.writeLine \"x\""
+  let input = Bytes.fromString ("module M\n" ++ text)
+  let errors = (DataTests.check text).output.diagnostics
+  let codes = List.map (fun issue -> issue.issue.code) errors
+  let exact issue =
+    Syntax.spelling input issue.issue.span = "let f r = fun _ -> r.console.writeLine \"x\""
+  Expect.isTrue (String.join " " codes) (List.sort codes = [
+    "FAI3004",
+    "FAI5001"
+  ] && List.all exact errors)
+
+let violation _ =
+  let source =
+    "interface Service =\n  done : Unit -> Unit\n  run : Unit -> Int\n" ++ clock ++ "let f = { Service with done _ = (), run x = now x }"
+  let bytes = Bytes.fromString ("module M\n" ++ source)
+  match (DataTests.check source).output.diagnostics with
+  | [item] ->
+    let snippet = Syntax.spelling bytes item.issue.span
+    Expect.isTrue snippet (item.issue.code = "FAI5001" && snippet = "run x = now x")
+  | _ -> Expect.fail "expected one method violation"
+
+let edits _ =
+  let declarations tail =
+    "module M\ninterface Printer =\n  print : String -> Unit" ++ tail ++ "\nf : Printer -> Unit\nlet f p = p.print \"x\""
+  let check tail db =
+    let bytes = Bytes.fromString (declarations tail)
+    FunctionalWorkspace.run ScalarWorkspace.Check ["M"] (FunctionalBackend.put "M" bytes db)
+  let start = FunctionalBackend.empty 4096
+  let a = check "" start
+  let b = check " / { Console }" a.db
+  let fresh = check " / { Console }" start
+  let repair = check "" b.db
+  let errors = List.map (fun d -> d.issue.code) b.output.diagnostics
+  Expect.isTrue "the method effect reaches the caller" (List.isEmpty a.output.diagnostics && errors = [
+    "FAI5001"
+  ] && fresh.output = b.output && repair.output = a.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "capability typing and dispatch" [
+  Test.test "forward the dictionary's effect" (fun _ ->
+    DataTests.typed (logger ++ "f : Logger 'e -> String -> Unit / 'e\nlet f logger value = logger.log value") "M.Logger 'e -> String -> Unit / 'e"),
+  Test.test "combine multiple methods sharing one row" (fun _ ->
+    DataTests.typed (report ++ clock ++ "let f rt = { Report with put s = rt.console.writeLine s, tick u = now u }") "Runtime -> M.Report { Clock, Console }"),
+  Test.test "a silent service can satisfy a wider bound" (fun _ ->
+    DataTests.typed (logger ++ "f : Logger { Console }\nlet f = { Logger with log _ = () }") "M.Logger { Console }"),
+  Test.test "a dictionary cannot hide a capability" (fun _ ->
+    DataTests.rejected (logger ++ "f : Runtime -> Logger {}\nlet f r = { Logger with log s = r.console.writeLine s }") "FAI3004"),
+  Test.test "method diagnostics use the exact method" violation,
+  Test.test "a returned closure can have a wider declared effect" (fun _ ->
+    DataTests.typed "f : Unit -> (Unit -> Unit / { Console })\nlet f u = fun v -> ()" "Unit -> Unit -> Unit / { Console }"),
+  Test.test "retain a quantified callback bound when applying a pure function" (fun _ ->
+    DataTests.typed "f : ((Unit -> Unit / 'e) -> Unit / 'e) -> Unit / 'e\nlet f call = call (fun _ -> ())" "((Unit -> Unit / 'e) -> Unit / 'e) -> Unit / 'e"),
+  Test.test "partial application leaves room for a later argument" (fun _ ->
+    DataTests.typed (partial " / { Console }") "Runtime -> Unit / { Console }"),
+  Test.test "a later callback effect still reaches its caller" (fun _ ->
+    DataTests.rejected (partial "") "FAI5001"),
+  Test.test "nested and direct mismatches remain independent" dual,
+  Test.test "missing method" (fun _ ->
+    DataTests.rejected (report ++ "let f = { Report with put _ = () }") "FAI3015"),
+  Test.test "extra method" (fun _ ->
+    DataTests.rejected (logger ++ "let f = { Logger with log _ = (), more _ = true }") "FAI3014"),
+  Test.test "only an interface admits an instance" (fun _ ->
+    DataTests.rejected "let f = { Option with get x = x }" "FAI3016"),
+  Test.test "foreign declarations must name a real capability" (fun _ ->
+    DataTests.rejected "foreign \"clock_value\" native : Int -> Int / { Missing }" "FAI5002"),
+  Test.test "a user declaration cannot use a native list" (fun _ ->
+    DataTests.rejected "foreign \"echo\" echo : List Int -> Int / { Console }" "FAI5003"),
+  Test.test "a method edit invalidates use and repairs cleanly" edits
+]

@@ -64,6 +64,9 @@ let visit table tasks uses =
 
 let uses table ty = visit table [(false, ty)] empty
 
+internal effects : Table -> Poly.Ty -> Set Int
+let effects table ty = (uses table ty).effects
+
 merge : Int -> Uses -> Uses -> Uses
 let merge arity info ty =
   let present id = id < arity
