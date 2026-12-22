@@ -114,3 +114,34 @@ fn local_body_types_preserve_the_effect_and_update_incrementally() {
     let clean_id = clean.add_source("M.fai".into(), changed);
     assert_eq!(after, crate::body_types(&clean, clean.source_file(clean_id).unwrap(), name));
 }
+
+const FORWARD: &str = "module M\n\
+    public run : ('a -> 'b / 'e) -> 'a -> 'b / 'e\n\
+    let run action input = action input\n";
+
+#[test]
+fn declared_forwarded_effect_survives_local_type_collection() {
+    let mut db = FaiDatabase::new();
+    let id = db.add_source("M.fai".into(), FORWARD.into());
+    let file = db.source_file(id).unwrap();
+    let name = fai_syntax::Symbol::intern("run");
+    let locals = crate::def_local_types(&db, file, name);
+    let (_, action) = locals.iter().find(|(name, _)| name == "action").unwrap();
+    assert_eq!(crate::render_canonical(action), "'a -> 'b / 'e");
+}
+
+#[test]
+fn body_type_query_preserves_a_forwarded_effect_across_edits() {
+    let mut db = FaiDatabase::new();
+    let id = db.add_source("M.fai".into(), FORWARD.replace(" / 'e", ""));
+    let file = db.source_file(id).unwrap();
+    let run = fai_syntax::Symbol::intern("run");
+    let before = crate::body_types(&db, file, run);
+    db.add_source("M.fai".into(), FORWARD.into());
+    let after = crate::body_types(&db, file, run);
+    assert_ne!(before, after);
+    assert!(after.pat_types.values().any(|ty| crate::render_canonical(ty) == "'a -> 'b / 'e"));
+    let mut clean = FaiDatabase::new();
+    let fresh = clean.add_source("M.fai".into(), FORWARD.into());
+    assert_eq!(after, crate::body_types(&clean, clean.source_file(fresh).unwrap(), run));
+}
