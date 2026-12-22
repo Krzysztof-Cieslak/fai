@@ -1,0 +1,215 @@
+module ScalarDriver
+
+internal type Tools = {
+  cc : String,
+  control : String,
+  flags : List String,
+  native : ObjectStore.Tools,
+  sdk : String,
+  work : String
+}
+
+internal type Request =
+  | Check (List String)
+  | Build Tools (List String)
+  | Session Tools
+
+internal type Host = { console : Console, fs : FileSystem, process : ProcessHost.Process }
+
+type Saved = Dict String (Machine.Batch * ObjectStore.Artifact)
+
+type SessionState = {
+  db : ScalarBackend.Database,
+  paths : Set String,
+  request : Int,
+  saved : Saved
+}
+
+let control mode = List.member mode ["default", "no-fold", "no-borrow", "no-loops"]
+
+let tools mode adapter identity cache work cc sdk flags = {
+  cc = cc,
+  control = mode,
+  flags = flags,
+  native = { adapter = adapter, cache = cache, identity = identity },
+  sdk = sdk,
+  work = work
+}
+
+let buildArguments setup reversed args =
+  match args with
+  | "--" :: first :: rest -> Ok (Build (setup (List.reverse reversed)) (first :: rest))
+  | "--" :: [] | [] -> Err "expected -- and an entry source"
+  | flag :: rest -> buildArguments setup (flag :: reversed) rest
+
+internal parse : List String -> Result Request String
+let parse args =
+  match args with
+  | "check" :: first :: rest -> Ok (Check (first :: rest))
+  | command :: mode :: adapter :: identity :: cache :: work :: cc :: sdk :: rest ->
+    let setup = tools mode adapter identity cache work cc sdk
+    if not (control mode) then
+      Err "unknown optimization control"
+    else if command = "session" then
+      Ok (Session (setup rest))
+    else if command = "build" then buildArguments setup [] rest else Err "invalid command"
+  | _ -> Err "invalid command"
+
+initial : String -> SessionState
+let initial selection =
+  let db = ScalarBackend.empty 16384
+  let folding = Query.set ScalarBackend.Folding (ScalarBackend.Enabled (selection <> "no-fold")) db
+  let borrowing =
+    Query.set ScalarBackend.Borrowing (ScalarBackend.Enabled (selection <> "no-borrow")) folding
+  let loops =
+    Query.set ScalarBackend.Loops (ScalarBackend.Enabled (selection <> "no-loops")) borrowing
+  { db = loops, paths = Set.empty, request = 0, saved = Dict.empty }
+
+load : FileSystem -> List String -> ScalarBackend.Database -> Result ScalarBackend.Database String / { FileSystem }
+let load fs paths db =
+  match paths with
+  | [] -> Ok db
+  | path :: rest ->
+    match SourceDriver.load fs path with
+    | Err message -> Err message
+    | Ok bytes ->
+      if Bytes.isValidUtf8 bytes then
+        load fs rest (ScalarBackend.put path bytes db)
+      else
+        Err (path ++ ": invalid UTF-8")
+
+read : FileSystem -> List String -> SessionState -> Result SessionState String / { FileSystem }
+let read fs paths state =
+  let current = Set.fromList paths
+  if List.isEmpty paths || List.length paths <> Set.size current || Set.member "" current then
+    Err "expected distinct source paths"
+  else
+    let removed = Set.difference state.paths current
+    let db = Set.foldl ScalarBackend.remove state.db removed
+    match load fs paths db with
+    | Err message -> Err message
+    | Ok next -> Ok { state with db = next, paths = current }
+
+directory : FileSystem -> String -> Result Unit String / { FileSystem }
+let directory fs name =
+  match Path.fromString name with
+  | Err _ -> Err "invalid work directory"
+  | Ok path -> Result.mapError FileSystem.errorToString (fs.createDirectory path)
+
+buildOne : Host -> Tools -> String -> String -> Machine.Batch -> Saved -> Result ScalarReport.Artifact String / { FileSystem, ProcessHost.Process }
+let buildOne host tools work name batch saved =
+  let previous =
+    match Dict.get name saved with
+    | Some (old, file) -> if old = batch then Some file else None
+    | None -> None
+  match previous with
+  | Some file -> Ok { file = { file with hit = true, reply = "" }, memory = true, name = name }
+  | None ->
+    match ObjectStore.compile host.fs host.process tools.native work batch with
+    | Err message -> Err message
+    | Ok file -> Ok { file = file, memory = false, name = name }
+
+type Prepared = { artifacts : List ScalarReport.Artifact, saved : Saved }
+
+compile : Host -> Tools -> String -> Saved -> List (String * Machine.Batch) -> Prepared -> Result Prepared String / { FileSystem, ProcessHost.Process }
+let compile host tools root saved pending prepared =
+  match pending with
+  | [] -> Ok { prepared with artifacts = List.reverse prepared.artifacts }
+  | (name, batch) :: rest ->
+    let work = root ++ "/" ++ Int.toString (Dict.size prepared.saved)
+    match buildOne host tools work name batch saved with
+    | Err message -> Err (name ++ ": " ++ message)
+    | Ok artifact ->
+      let next = {
+        artifacts = artifact :: prepared.artifacts,
+        saved = Dict.insert name (batch, artifact.file) prepared.saved
+      }
+      compile host tools root saved rest next
+
+link : ProcessHost.Process -> Tools -> String -> List ScalarReport.Artifact -> Result String String / { ProcessHost.Process }
+let link process tools root artifacts =
+  let objects = List.map (fun artifact -> artifact.file.object) artifacts
+  let program = root ++ "/program"
+  let libraries = tools.sdk ++ "/lib"
+  let flags = [
+    libraries ++ "/libfai_runtime.a",
+    "-o",
+    program,
+    "-Wl,--gc-sections",
+    "-L" ++ libraries
+  ]
+  let args = List.concat [objects, flags, tools.flags]
+  match Tool.run process tools.cc args with
+  | Ok _ -> Ok program
+  | Err why -> Err ("link failed: " ++ why)
+
+publish : Host -> Tools -> ScalarWorkspace.Mode -> ScalarWorkspace.Run -> SessionState -> SessionState * String / { FileSystem, ProcessHost.Process }
+let publish host tools mode run state =
+  let root = tools.work ++ "/" ++ Int.toString state.request
+  let next = { state with db = run.db, request = state.request + 1 }
+  if Dict.isEmpty run.output.objects then
+    (next, ScalarReport.render run [] None)
+  else
+    match directory host.fs root with
+    | Err error -> (next, SourceDriver.failure error)
+    | Ok _ ->
+      let batches = Dict.toList run.output.objects
+      let empty = { artifacts = [], saved = Dict.empty }
+      match compile host tools root state.saved batches empty with
+      | Err error -> (next, SourceDriver.failure error)
+      | Ok output ->
+        let complete = { next with saved = output.saved }
+        match mode with
+        | ScalarWorkspace.Executable _ ->
+          match link host.process tools root output.artifacts with
+          | Err error -> (complete, SourceDriver.failure error)
+          | Ok path -> (complete, ScalarReport.render run output.artifacts (Some path))
+        | _ -> (complete, ScalarReport.render run output.artifacts None)
+
+request : Host -> Tools -> ScalarWorkspace.Mode -> List String -> SessionState -> SessionState * String / { FileSystem, ProcessHost.Process }
+let request host tools mode paths state =
+  match read host.fs paths state with
+  | Err message -> (state, SourceDriver.failure message)
+  | Ok loaded ->
+    let run = ScalarWorkspace.run mode paths loaded.db
+    publish host tools mode run loaded
+
+// Each line selects a complete snapshot of the workspace. Missing paths
+// remove inputs. A failed read leaves the previous snapshot intact.
+session : Host -> Tools -> SessionState -> Unit / { Console, FileSystem, ProcessHost.Process }
+let session host tools state =
+  match host.console.readLine () with
+  | Err error -> host.console.writeLine (SourceDriver.failure error)
+  | Ok None -> ()
+  | Ok (Some line) ->
+    let (next, reply) =
+      match String.split "\t" line with
+      | "check" :: paths -> request host tools ScalarWorkspace.Check paths state
+      | "objects" :: paths -> request host tools ScalarWorkspace.Objects paths state
+      | "build" :: first :: rest ->
+        request host tools (ScalarWorkspace.Executable first) (first :: rest) state
+      | _ -> (state, SourceDriver.failure "invalid session command")
+    let _ = host.console.writeLine reply
+    session host tools next
+
+internal run : Host -> Request -> Unit / { Console, FileSystem, ProcessHost.Process }
+let run host action =
+  match action with
+  | Check paths ->
+    match read host.fs paths (initial "default") with
+    | Err error -> host.console.writeLine (SourceDriver.failure error)
+    | Ok loaded ->
+      let output = ScalarWorkspace.run ScalarWorkspace.Check paths loaded.db
+      host.console.writeLine (ScalarReport.render output [] None)
+  | Build tools (first :: rest) ->
+    match directory host.fs tools.work with
+    | Err error -> host.console.writeLine (SourceDriver.failure error)
+    | Ok _ ->
+      let (_, reply) =
+        request host tools (ScalarWorkspace.Executable first) (first :: rest) (initial tools.control)
+      host.console.writeLine reply
+  | Build _ [] -> host.console.writeLine (SourceDriver.failure "expected an entry source")
+  | Session tools ->
+    match directory host.fs tools.work with
+    | Err error -> host.console.writeLine (SourceDriver.failure error)
+    | Ok _ -> session host tools (initial tools.control)

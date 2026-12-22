@@ -1,0 +1,20 @@
+module Arithmetic
+
+public quotient : Int -> Int -> Int
+let quotient x y = x / y
+
+public remainder : Int -> Int -> Int
+let remainder x y = x % y
+
+public alternating : Int -> Int -> Int -> Int
+let alternating remaining left right =
+  if remaining <= 0 then
+    left
+  else
+    alternating (remaining - 1) right (left + 1)
+
+public select : Bool -> Int -> Int -> Int
+let select flag x y =
+  let z = if flag then x * 2 else y - 3
+  let w = if x = y then z else x - y
+  x + z * w + y

@@ -1,0 +1,32 @@
+module ConsoleProgram
+
+let fibonacci n =
+  if n <= 1 then n else fibonacci (n - 1) + fibonacci (n - 2)
+
+emit : Runtime -> Int -> Int / { Console }
+let emit rt n =
+  let _ = rt.console.writeLine (Int.toString n)
+  n
+
+discard : Int -> Int
+let discard ignored = 7
+
+let subtract left right = left - right
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let _ = rt.console.writeLine "λ\u{1F600}\0"
+  let _ = rt.console.writeLine ""
+  let _ = rt.console.writeLine (Int.toString (Arithmetic.alternating 2000001 41 82))
+  let _ = rt.console.writeLine (Int.toString (Arithmetic.select true 10 13))
+  let _ = rt.console.writeLine (Int.toString (Arithmetic.select false 8 8))
+  let _ = rt.console.writeLine (Int.toString (Arithmetic.quotient (-9223372036854775808) (-1)))
+  let _ = rt.console.writeLine (Int.toString (Arithmetic.remainder (-9223372036854775808) (-1)))
+  let _ = rt.console.writeLine (Int.toString (Arithmetic.quotient (-17) 4))
+  let _ = rt.console.writeLine (Int.toString (Arithmetic.remainder 17 (-4)))
+  let _ = rt.console.writeLine (Int.toString (fibonacci 16))
+  let _ = rt.console.writeLine (Int.toString (discard (emit rt 57)))
+  let _ = rt.console.writeLine (Int.toString (subtract (emit rt 14) (emit rt 2)))
+  let yes = true || Arithmetic.quotient 10 0 = 0
+  let no = false && Arithmetic.remainder 10 0 = 0
+  if not no && yes then rt.console.writeLine "done" else rt.console.writeLine "wrong"
