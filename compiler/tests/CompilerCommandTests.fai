@@ -6,6 +6,12 @@ let tests = Test.describe "compiler commands" [
     Expect.isTrue "identify" (CompilerCommand.parse ["identify"] = Ok CompilerCommand.Identify)),
   Test.test "require a command" (fun _ ->
     Expect.isTrue "empty" (Result.isErr (CompilerCommand.parse []))),
+  Test.test "syntax requires a source" (fun _ ->
+    Expect.isTrue "source" (Result.isErr (CompilerCommand.parse ["syntax"]))),
+  Test.test "source identities use hexadecimal byte digests" (fun _ ->
+    Expect.equal identity "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" (SourceDriver.digest (Bytes.fromString "abc"))),
+  Test.test "control bytes are escaped" (fun _ ->
+    Expect.equal identity "\"é\\u0000\\u000a\\\"\\\\\"" (JsonText.string "é\0\n\"\\")),
   Test.test "reject surplus arguments" (fun _ ->
     Expect.isTrue "surplus" (Result.isErr (CompilerCommand.parse ["identify", "extra"])))
 ]

@@ -1,0 +1,79 @@
+module SourceDriver
+
+let hex n = if n < 10 then 48 + n else 87 + n
+
+let pair byte = [hex (byte / 16), hex (byte % 16)]
+
+internal digest : Bytes -> String
+let digest bytes =
+  let encoded = Bytes.fromList (List.concatMap pair (Bytes.toList (Crypto.sha256 bytes)))
+  Option.withDefault "" (Bytes.toString encoded)
+
+internal failure : String -> String
+let failure message = JsonText.object [("schemaVersion", "1"), ("error", JsonText.string message)]
+
+internal load : FileSystem -> String -> Result Bytes String / { FileSystem }
+let load fs path =
+  match Path.fromString path with
+  | Err _ -> Err "invalid source path"
+  | Ok file ->
+    match fs.readBytes file 16777216 with
+    | Err problem -> Err (FileSystem.errorToString problem)
+    | Ok bytes -> Ok bytes
+
+let failed path message = JsonText.object [
+  ("path", JsonText.string path),
+  ("error", JsonText.string message)
+]
+
+let observe path bytes db =
+  match SyntaxQueries.put path bytes db with
+  | Err error -> (db, failed path error)
+  | Ok loaded ->
+    let (next, result) = SyntaxReport.observe path loaded
+    match result with
+    | Err message -> (next, failed path message)
+    | Ok observation ->
+      let row = JsonText.object [
+        ("path", JsonText.string path),
+        ("sha256", JsonText.string (digest bytes)),
+        ("observation", observation)
+      ]
+      (next, row)
+
+// Files in a syntax batch are independent, including duplicate module
+// names. Bound retained syntax while processing arbitrarily many files.
+batch : FileSystem -> Console -> List String -> SyntaxQueries.Database -> Unit / { Console, FileSystem }
+let batch fs console paths db =
+  match paths with
+  | [] -> ()
+  | path :: rest ->
+    let (next, row) =
+      match load fs path with
+      | Err error -> (db, failed path error)
+      | Ok bytes -> observe path bytes db
+    let _ = console.writeLine row
+    batch fs console rest (Query.remove path next)
+
+internal syntax : FileSystem -> Console -> List String -> Unit / { Console, FileSystem }
+let syntax fs console paths =
+  let _ = console.writeLine "{\"schemaVersion\":1,\"compiler\":\"fai-boot\"}"
+  batch fs console paths (SyntaxQueries.empty 8)
+
+internal format : FileSystem -> String -> String / { FileSystem }
+let format fs path =
+  match load fs path with
+  | Err message -> failure message
+  | Ok bytes ->
+    match SyntaxQueries.put path bytes (SyntaxQueries.empty 0) with
+    | Err message -> failure message
+    | Ok db ->
+      let (checked, parsed) = Query.get (SyntaxQueries.Parse path) db
+      let (_, output) = Query.get (SyntaxQueries.Format path) checked
+      match (parsed.result, output.result) with
+      | (Ok (SyntaxQueries.Parsed tree), Ok (SyntaxQueries.Formatted value)) -> JsonText.object [
+        ("schemaVersion", "1"),
+        ("diagnostics", SyntaxReport.issues tree.diagnostics),
+        ("formatted", JsonText.option JsonText.string value)
+      ]
+      | _ -> failure "no formatter result"

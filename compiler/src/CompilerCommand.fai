@@ -2,15 +2,13 @@ module CompilerCommand
 
 internal type Request =
   | Identify
+  | Observe (List String)
+  | Render String
 
 internal parse : List String -> Result Request String
 let parse arguments =
   match arguments with
   | ["identify"] -> Ok Identify
+  | "syntax" :: first :: rest -> Ok (Observe (first :: rest))
+  | ["format", path] -> Ok (Render path)
   | _ -> Err "invalid command"
-
-internal response : Result Request String -> String
-let response result =
-  match result with
-  | Ok Identify -> "{\"schemaVersion\":1,\"compiler\":\"fai-boot\"}"
-  | Err _ -> "{\"schemaVersion\":1,\"error\":\"invalid command\"}"
