@@ -19,7 +19,7 @@ on:
         required: true
         type: string
       publish:
-        description: Publish package tags and immutable releases after all native checks
+        description: Publish package tags and immutable releases after Linux qualification
         default: false
         type: boolean
 
@@ -73,6 +73,14 @@ jobs:
           --packages "$PACKAGE_SELECTION" --compiler-version "$COMPILER_VERSION"
           --source-ref "$SOURCE_REF" --output "$RUNNER_TEMP/package-request/request.json"
           --github-output
+      - name: Check required hosts before starting qualification
+        shell: python
+        run: |
+          import json, os
+          from pathlib import Path
+          request = Path(os.environ["RUNNER_TEMP"]) / "package-request/request.json"
+          if json.loads(request.read_text())["targets"] != ["x86_64-unknown-linux-gnu"]:
+              raise SystemExit("This source requires a different host set. Rerun its original package release workflow.")
       - uses: actions/upload-artifact@v4
         with:
           name: package-release-request
@@ -80,20 +88,10 @@ jobs:
           if-no-files-found: error
 
   validate:
-    name: Qualify packages (${{ matrix.target }})
+    name: Qualify packages (x86_64-unknown-linux-gnu)
     needs: prepare
     timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - runner: macos-15
-            target: aarch64-apple-darwin
-          - runner: windows-2022
-            target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-22.04
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -105,27 +103,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows'
-        with:
-          arch: amd64
       - uses: actions/download-artifact@v4
         with:
           name: package-release-request
           path: ${{ runner.temp }}/package-request
       - name: Validate consumers and package tests with the exact released compiler
-        shell: python
-        run: |
-          import os, subprocess, sys
-          from pathlib import Path
-          temporary = Path(os.environ["RUNNER_TEMP"])
-          subprocess.run([sys.executable, "scripts/package_release.py", "validate",
-                          "--request", str(temporary / "package-request/request.json"),
-                          "--compiler-home", str(temporary / "fai-package-compiler"),
-                          "--output", str(temporary / "package-qualification/qualification.json")], check=True)
+        run: >-
+          python3 scripts/package_release.py validate
+          --request "$RUNNER_TEMP/package-request/request.json"
+          --compiler-home "$RUNNER_TEMP/fai-package-compiler"
+          --output "$RUNNER_TEMP/package-qualification/qualification.json"
       - uses: actions/upload-artifact@v4
         with:
-          name: package-qualification-${{ matrix.target }}
+          name: package-qualification-x86_64-unknown-linux-gnu
           path: ${{ runner.temp }}/package-qualification/qualification.json
           if-no-files-found: error
 
@@ -156,7 +146,7 @@ jobs:
           path: ${{ runner.temp }}/package-request
       - uses: actions/download-artifact@v4
         with:
-          pattern: package-qualification-*
+          name: package-qualification-x86_64-unknown-linux-gnu
           path: ${{ runner.temp }}/package-qualifications
       - name: Publish only the already-committed source and verified package tags
         run: >-

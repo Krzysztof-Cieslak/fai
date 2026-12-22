@@ -1674,8 +1674,11 @@ output schemas, and the daemon (MessagePack JSON-RPC) protocol.
 Source packages use `.github/workflows/package-release.yml`, a manual-only
 workflow documented in `docs/RELEASING_PACKAGES.md`. Their versions, READMEs,
 compiler requirements, and `changelog.md` sections must already be committed and
-merged. Native Linux/macOS/Windows qualification uses the same exact published
-compiler and the existing external-consumer publisher validation. Publication
+merged. Package publication runs `fai publish --plan` once on Linux x86-64
+using the exact published compiler. The plan checks macOS ARM64 and Windows
+x86-64 dependency metadata. Native checks on those platforms remain in PR and
+compiler CI. The publisher verifies the Linux report against the immutable
+compiler release before creating tags. Publication
 pushes only immutable package tags, never a new main commit; package releases
 never replace the compiler's Latest channel. Package releases at 0.1.1 support
 Fai 0.1.x and 0.2.x; `web` 0.2.0 uses Fai 0.2.x. Only the 27 libraries are

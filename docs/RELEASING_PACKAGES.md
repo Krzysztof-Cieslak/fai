@@ -63,30 +63,32 @@ another maintainer's run with your dispatch: check the source commit and inputs.
 
 ## Qualification
 
-The workflow runs natively on Linux x86-64, macOS ARM64, and Windows x86-64. Each
-host installs the same exact published compiler and runs `fai publish --plan`
-against the same source commit and version batch. The publisher checks:
+The workflow installs the exact published compiler on **Linux x86-64** and
+runs `fai publish --plan` once for the selected commit and batch. The publisher
+checks:
 
 - Fresh external-consumer graphs, without development locks, local overrides,
   or vendor substitutions.
 - Production libraries separately from each package's development/test graph.
 - Named tests and inline contracts, with committed focus markers rejected.
-- Executable preparation and the declared platform metadata graphs.
+- Executable preparation on Linux and dependency metadata for macOS ARM64 and
+  Windows x86-64, as declared in `packages/fai.toml`.
 - An advisory public API difference against previous releases, where available.
 
-The first batch has no prior API baseline. The workflow is not a replacement
-for provisioned database/terminal integration tests in normal CI, and does not
-claim native execution on the three additional compiler release architectures.
-Private example/test projects retain their own workspace checks and integration
-programs in CI, but never receive package release tags.
-Validation artifacts retain the request, compiler build information, complete
-plans, and API differences. No publication job runs unless every host succeeds.
+The plan records Linux in `validatedHost` and the other two platforms in
+`metadataTargets`. Metadata checks resolve dependencies without executing
+code on those platforms. Required PR checks and full compiler CI continue to
+run native package tests and integrations on Linux, macOS and Windows.
+[Compiler releases](RELEASING.md) still qualify all six native targets.
+Private example projects keep their workspace checks and integration programs
+in CI and receive no package tags.
 
 ## Publish and verify
 
-Dispatch the same request with `-F publish=true`. This reruns native qualification;
-it does not trust an unrelated prior run. The final job compares all three reports
-with the checked-out commit and tree before writing anything.
+Dispatch the same request with `-F publish=true`. This reruns Linux qualification.
+The final job requires exactly one Linux report from that run, checks the source
+commit, tree, package versions and metadata targets, and independently verifies
+the compiler build against the immutable release manifest before creating tags.
 
 It creates annotated package tags and pushes the batch atomically. GitHub releases
 use the package changelog as their notes and are explicitly **not Latest**, leaving
@@ -110,3 +112,7 @@ release pages are completed. A conflicting tag or release is an error, never an
 excuse to rewrite it. Atomic tag publication prevents a partially advertised
 dependency batch, although GitHub release pages are necessarily created one at
 a time. Correct a published defect with a new version and a new preparation PR.
+
+For a run created under the earlier three-host policy, use `gh run rerun RUN_ID`
+to retain its original workflow and evidence requirements. The Linux-only
+workflow applies to source commits containing the updated publisher.

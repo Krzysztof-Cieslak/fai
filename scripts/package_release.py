@@ -14,11 +14,8 @@ import packages
 import release
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGETS = (
-    "x86_64-unknown-linux-gnu",
-    "aarch64-apple-darwin",
-    "x86_64-pc-windows-msvc",
-)
+NATIVE_TARGET = "x86_64-unknown-linux-gnu"
+METADATA_TARGETS = ("aarch64-apple-darwin", "x86_64-pc-windows-msvc")
 
 
 def read_json(path):
@@ -98,7 +95,7 @@ def request(selection, compiler_version, source_ref="HEAD", root=ROOT):
     release.version_key(compiler_version)
     commit, tree = source_identity(source_ref, root)
     return {"schemaVersion": 1, "commit": commit, "tree": tree, "compilerVersion": compiler_version,
-            "targets": list(TARGETS), "packages": prepared_packages(selection, root)}
+            "targets": [NATIVE_TARGET], "packages": prepared_packages(selection, root)}
 
 
 def verify_request(value, root=ROOT):
@@ -116,47 +113,49 @@ def prepare(selection, compiler_version, source_ref, output, root=ROOT):
     return value
 
 
+def published_build(version, files, root=ROOT):
+    """Verify the immutable compiler release and return its Linux build identity."""
+    release.run("gh", "release", "download", f"v{version}", "--repo", release.config(root)["repository"],
+                "--dir", str(files), "--pattern", "release.json", "--pattern", "SHA256SUMS",
+                "--pattern", "install.sh", "--pattern", "install.ps1", root=root)
+    release.verify(version, files, root)
+    return read_json(files / "release.json")["targets"][NATIVE_TARGET]["buildInfo"]
+
+
 def install_compiler(value, destination, root=ROOT):
     """Verify published bootstrap bytes before installing an exact compiler."""
     verify_request(value, root)
     version = value["compilerVersion"]
     destination = Path(destination).resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    windows = os.name == "nt"
-    script = "install.ps1" if windows else "install.sh"
     with tempfile.TemporaryDirectory(prefix="fai-package-compiler-") as temporary:
         files = Path(temporary)
-        release.run("gh", "release", "download", f"v{version}", "--repo", release.config(root)["repository"],
-                    "--dir", str(files), "--pattern", "release.json", "--pattern", "SHA256SUMS",
-                    "--pattern", "install.sh", "--pattern", "install.ps1", root=root)
-        release.verify(version, files, root)
-        manifest = read_json(files / "release.json")
+        expected = published_build(version, files, root)
         environment = {**os.environ, "FAI_HOME": str(destination),
                        "FAI_TOOLCHAIN_DIR": str(destination / "toolchains")}
         environment.pop("FAI_RELEASE_BASE_URL", None)
-        if windows:
-            command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
-                       str(files / script), "-Version", version, "-HomeDirectory", str(destination), "-NoModifyPath"]
-        else:
-            command = ["sh", str(files / script), "--version", version, "--home", str(destination), "--no-modify-path"]
+        command = ["sh", str(files / "install.sh"), "--version", version, "--home", str(destination), "--no-modify-path"]
         subprocess.run(command, cwd=root, env=environment, check=True, timeout=600)
-        launcher = destination / "bin" / ("fai.exe" if windows else "fai")
+        launcher = destination / "bin" / "fai"
         info = json.loads(release.run(str(launcher), f"+{version}", "build-info", root=root, env=environment))
-        target = info.get("target")
-        if target not in value["targets"] or info != manifest["targets"][target]["buildInfo"]:
+        if info != expected:
             raise release.ReleaseError("installed compiler does not match the exact published build")
-    write_json(destination / "release.json", manifest)
+        release.atomic_write(destination / "release.json", (files / "release.json").read_bytes())
     return launcher, environment, info
 
 
-def verify_plan(value, plan, target):
+def verify_plan(value, plan):
     expected = {(item["name"], item["path"], item["version"], item["tag"]) for item in value["packages"]}
     actual = [(item["name"], item["path"], item["version"], item["tag"]) for item in plan.get("packages", [])]
     if (plan.get("schemaVersion") != 1 or plan.get("ok") is not True or plan.get("status") != "planned"
             or plan.get("commit") != value["commit"] or plan.get("tree") != value["tree"]
-            or plan.get("validatedHost") != target or plan.get("remote") != "origin" or plan.get("branch") != "main"
+            or plan.get("validatedHost") != NATIVE_TARGET or plan.get("remote") != "origin" or plan.get("branch") != "main"
             or len(actual) != len(expected) or set(actual) != expected):
         raise release.ReleaseError("compiler release plan disagrees with the prepared source, packages, or validation host")
+    metadata = plan.get("metadataTargets")
+    if (not isinstance(metadata, list) or len(metadata) != len(METADATA_TARGETS)
+            or any(platform not in metadata for platform in METADATA_TARGETS)):
+        raise release.ReleaseError("compiler release plan must validate macOS and Windows metadata")
 
 
 def validate(value, destination, output, root=ROOT):
@@ -172,7 +171,7 @@ def validate(value, destination, output, root=ROOT):
     if completed.returncode:
         raise release.ReleaseError(f"candidate validation failed:\n{completed.stdout}\n{completed.stderr}")
     plan = json.loads(completed.stdout)
-    verify_plan(value, plan, info["target"])
+    verify_plan(value, plan)
     verify_request(value, root)
     report = {"schemaVersion": 1, "request": value, "compiler": info, "plan": plan}
     write_json(output, report)
@@ -180,22 +179,19 @@ def validate(value, destination, output, root=ROOT):
 
 
 def verify_reports(value, reports):
-    found = {}
-    source_ids = set()
-    for report in reports:
-        if report.get("schemaVersion") != 1 or report.get("request") != value:
-            raise release.ReleaseError("qualification report belongs to a different release request")
-        info = report["compiler"]
-        target = info.get("target")
-        if target not in value["targets"] or target in found:
-            raise release.ReleaseError("duplicate or unexpected qualification host")
-        if info.get("version") != value["compilerVersion"] or info.get("profile") != "release" or info.get("debugAssertions") is not False:
-            raise release.ReleaseError("qualification must use the requested optimized published compiler")
-        source_ids.add(info["sourceId"])
-        verify_plan(value, report["plan"], target)
-        found[target] = report
-    if set(found) != set(value["targets"]) or len(source_ids) != 1:
-        raise release.ReleaseError("all three native qualifications must use the same compiler source identity")
+    if len(reports) != 1 or value.get("targets") != [NATIVE_TARGET]:
+        raise release.ReleaseError(f"expected exactly one {NATIVE_TARGET} qualification report")
+    report = reports[0]
+    if report.get("schemaVersion") != 1 or report.get("request") != value:
+        raise release.ReleaseError("qualification report belongs to a different release request")
+    info = report["compiler"]
+    if info.get("target") != NATIVE_TARGET:
+        raise release.ReleaseError(f"qualification must run on {NATIVE_TARGET}")
+    if (info.get("version") != value["compilerVersion"] or info.get("profile") != "release"
+            or info.get("debugAssertions") is not False):
+        raise release.ReleaseError("qualification must use the requested optimized published compiler")
+    verify_plan(value, report["plan"])
+    return info
 
 
 def release_body(item, compiler_version):
@@ -215,7 +211,10 @@ def publish(value, reports, output, root=ROOT):
         raise release.ReleaseError("publish runs only in the manually dispatched package workflow on main")
     verify_request(value, root)
     require_merged(value["commit"], root)
-    verify_reports(value, reports)
+    qualified = verify_reports(value, reports)
+    with tempfile.TemporaryDirectory(prefix="fai-package-publish-") as temporary:
+        if qualified != published_build(value["compilerVersion"], Path(temporary), root):
+            raise release.ReleaseError("qualification does not match the exact published build")
     repo = release.config(root)["repository"]
     existing = {}
     for item in value["packages"]:
