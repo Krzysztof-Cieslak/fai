@@ -2,7 +2,26 @@ module JitWorker
 
 // Only an isolated child executes machine code. The compiler owns the
 // image, workspace and diagnostics; the child never opens a source path.
-internal type Tools = { adapter : String, control : String, sdk : String, work : String }
+internal type Tools = {
+  adapter : String,
+  control : String,
+  libraries : List String,
+  sdk : String,
+  work : String
+}
+
+// Libraries are explicit request inputs. Resolve no paths from a worker's
+// working directory, and do not carry them into the next session command.
+internal options : Tools -> List String -> Result (Tools * List String) String
+let options tools args =
+  match args with
+  | "--library" :: path :: rest ->
+    if String.take 1 path = "/" && not (String.contains path "\0") then
+      options { tools with libraries = path :: tools.libraries } rest
+    else
+      Err "a JIT library needs an absolute path"
+  | ["--library"] -> Err "expected a shared library path"
+  | _ -> Ok ({ tools with libraries = List.reverse tools.libraries }, args)
 
 internal type Output = { stderr : String, stdout : String }
 
@@ -13,7 +32,7 @@ let execute fs host tools ordinal objects arguments =
 internal bounded : FileSystem -> ProcessHost.Process -> Tools -> Int -> Int -> Dict String Machine.Batch -> List String -> Result Output String / { FileSystem, ProcessHost.Process }
 let bounded fs host tools ordinal timeout objects arguments =
   let name = tools.work ++ "/jit-" ++ Int.toString ordinal ++ ".json"
-  match (Path.fromString name, MachineJson.image objects arguments) with
+  match (Path.fromString name, MachineJson.image objects tools.libraries arguments) with
   | (Err reason, _) -> Err (Path.errorToString reason)
   | (_, Err message) -> Err message
   | (Ok file, Ok text) ->

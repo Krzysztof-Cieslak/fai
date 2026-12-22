@@ -133,8 +133,8 @@ let jitUnit entry builder name batch =
   else
     encodeWith false batch
 
-internal image : Dict String Machine.Batch -> List String -> Result String String
-let image units arguments =
+internal image : Dict String Machine.Batch -> List String -> List String -> Result String String
+let image units libraries arguments =
   match Dict.get "$launcher" units with
   | None -> Err "missing program launcher"
   | Some launch ->
@@ -147,6 +147,7 @@ let image units arguments =
       ("entry", string entry),
       ("builder", string builder),
       ("concurrent", JsonText.boolean concurrent),
+      ("libraries", array (List.map string libraries)),
       ("arguments", array (List.map string arguments)),
       ("units", array (Dict.values batches))
     ])

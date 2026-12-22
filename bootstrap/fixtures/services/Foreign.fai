@@ -1,0 +1,31 @@
+module Foreign
+
+type Text = String
+
+type Scalar = Int
+
+foreign "boot_offset" offset : Scalar -> Scalar -> Scalar / { Console }
+
+foreign "boot_scale" scale : Float -> Float / { Console }
+
+foreign "boot_flip" flip : Bool -> Bool / { Console }
+
+foreign "boot_suffix" suffix : Text -> Text / { Console }
+
+foreign "boot_mark" mark : Unit -> Unit / { Console }
+
+foreign "boot_count" count : Unit -> Int / { Console }
+
+let apply f x = f x
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let print s = rt.console.writeLine s
+  let add = offset 2
+  let _ = print (Int.toString (apply add 40))
+  let _ = print (Float.toString (apply scale 1.25))
+  let _ = print (if flip false then "true" else "wrong")
+  let _ = print (apply suffix ("!" ++ Int.toString 42 ++ " λ"))
+  let _ = mark ()
+  let _ = apply mark ()
+  print (Int.toString (count ()))

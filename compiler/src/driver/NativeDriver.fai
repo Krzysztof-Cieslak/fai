@@ -92,7 +92,13 @@ let parse language args =
     if command = "run" || command = "test" then
       let kind = if command = "run" then Execute else Tests
       if language = Program && control language mode && (first <> "--" || command = "test") then
-        Ok (kind { adapter = adapter, control = mode, sdk = sdk, work = work } (first :: rest))
+        Ok (kind {
+          adapter = adapter,
+          control = mode,
+          libraries = [],
+          sdk = sdk,
+          work = work
+        } (first :: rest))
       else
         Err "invalid worker request"
     else
@@ -407,9 +413,15 @@ let runTests host tools args state =
 let workerTools tools = {
   adapter = tools.native.adapter,
   control = tools.control,
+  libraries = [],
   sdk = tools.sdk,
   work = tools.work
 }
+
+let launch action host tools args state =
+  match JitWorker.options tools args with
+  | Err why -> (state, SourceDriver.failure why)
+  | Ok (selected, files) -> action host selected files state
 
 // Each line selects a complete snapshot of the workspace. Missing paths
 // remove inputs. A failed read leaves the previous snapshot intact.
@@ -423,8 +435,8 @@ let session host tools state =
       match String.split "\t" line with
       | "check" :: paths -> request host tools ScalarWorkspace.Check paths state
       | "objects" :: paths -> request host tools ScalarWorkspace.Objects paths state
-      | "run" :: paths -> jit host (workerTools tools) paths state
-      | "test" :: paths -> runTests host (workerTools tools) paths state
+      | "run" :: paths -> launch jit host (workerTools tools) paths state
+      | "test" :: paths -> launch runTests host (workerTools tools) paths state
       | "build" :: first :: rest ->
         request host tools (ScalarWorkspace.Executable first) (first :: rest) state
       | _ -> (state, SourceDriver.failure "invalid session command")
@@ -470,7 +482,7 @@ let run host language action =
           match action with
           | Tests _ _ -> runTests
           | _ -> jit
-        let (_, reply) = execute host tools paths state
+        let (_, reply) = launch execute host tools paths state
         host.console.writeLine reply
   | Build tools _ | Session tools ->
     match initial host.fs language tools.control tools.sdk with

@@ -1366,40 +1366,7 @@ pub fn build_run_bundle_with_deps(
     RunBundleResult { bundle: Some(bundle), diagnostics }
 }
 
-/// Loads the bundle's native shared libraries and returns a symbol resolver for
-/// the JIT (the user `foreign` symbols), or `None` when there are none. The
-/// returned closure owns the library handles, so they stay loaded as long as the
-/// JIT image that may call into them. A library that cannot be loaded is an error.
-#[allow(unsafe_code)]
-pub(crate) fn load_foreign_libraries(
-    paths: &[String],
-) -> Result<Option<fai_codegen::ForeignLookup>, String> {
-    if paths.is_empty() {
-        return Ok(None);
-    }
-    let mut libs: Vec<libloading::Library> = Vec::with_capacity(paths.len());
-    for path in paths {
-        // SAFETY: loading a user-declared native library by path; its initializers
-        // run, as for any `dlopen`. The handle is kept alive by the closure below.
-        let lib = unsafe { libloading::Library::new(path) }
-            .map_err(|e| format!("could not load native library `{path}`: {e}"))?;
-        libs.push(lib);
-    }
-    let lookup: fai_codegen::ForeignLookup = Box::new(move |name: &str| {
-        let mut symbol = name.as_bytes().to_vec();
-        symbol.push(0); // NUL-terminate for `dlsym`
-        for lib in &libs {
-            // SAFETY: resolving a symbol by name in a loaded library; the returned
-            // pointer is to that library's code/data, valid while `libs` is alive
-            // (this closure owns it).
-            if let Ok(sym) = unsafe { lib.get::<*const u8>(&symbol) } {
-                return Some(*sym);
-            }
-        }
-        None
-    });
-    Ok(Some(lookup))
-}
+pub(crate) use fai_runtime::native_libraries::load as load_foreign_libraries;
 
 /// Deserializes a [`WireBundle`] from the JSON bytes the parent wrote, with
 /// serde_json's recursion-depth guard disabled.

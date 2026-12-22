@@ -25,7 +25,7 @@ fai-ide.workspace = true
 fai-core.workspace = true
 fai-rc.workspace = true
 fai-codegen.workspace = true
-fai-runtime.workspace = true
+fai-runtime = { workspace = true, features = ["native-libraries"] }
 fai-contracts.workspace = true
 salsa.workspace = true
 rustc-hash.workspace = true
@@ -40,7 +40,6 @@ blake3.workspace = true
 target-lexicon.workspace = true
 wait-timeout.workspace = true
 toml.workspace = true
-libloading.workspace = true
 tempfile.workspace = true
 glob.workspace = true
 url.workspace = true

@@ -6220,6 +6220,8 @@ pub mod allocation_stats;
 mod data_header;
 mod large_pages;
 mod local_time;
+#[cfg(feature = "native-libraries")]
+pub mod native_libraries;
 #[cfg(test)]
 mod prefix_tests;
 mod random;

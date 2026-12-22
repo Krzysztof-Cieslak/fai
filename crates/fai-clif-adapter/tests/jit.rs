@@ -74,6 +74,29 @@ fn different_targets_cannot_share_an_image() {
 }
 
 #[test]
+fn a_relative_library_never_uses_the_worker_directory() {
+    let mut program = image();
+    program["libraries"] = json!(["./example.so"]);
+    reject(&program, "JIT libraries require absolute paths");
+}
+
+#[test]
+fn an_explicit_missing_library_fails_even_if_unused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut program = image();
+    program["libraries"] = json!([dir.path().join("absent.so")]);
+    reject(&program, "could not load native library");
+}
+
+#[test]
+fn units_must_agree_on_imported_native_signatures() {
+    let mut program = image();
+    program["units"][0]["imports"] = json!([{"name":"helper","params":[],"returns":[]}]);
+    program["units"][1]["imports"] = json!([{"name":"helper","params":["i64"],"returns":[]}]);
+    reject(&program, "inconsistent imported signatures");
+}
+
+#[test]
 fn unresolved_function_is_a_structured_error() {
     let mut program = image();
     program["units"][0]["imports"] = json!([{"name":"missing","params":[],"returns":[]}]);
