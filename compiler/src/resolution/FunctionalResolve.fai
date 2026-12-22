@@ -61,8 +61,8 @@ let infix ctx names span op left right state =
 
 get : Context -> Names -> Ast.ExprId -> Ast.ExprId -> String -> Syntax.Span -> Build -> Int * Build
 let get ctx names id parent member span state =
-  match ((Ast.expression ctx.tree parent).kind, member) with
-  | (Ast.Get host "console", "writeLine") ->
+  match (ctx.prelude, (Ast.expression ctx.tree parent).kind, member) with
+  | (false, Ast.Get host "console", "writeLine") ->
     let (base, next) = expression ctx names host state
     Functional.node span (Functional.WriteLine base) next
   | _ ->

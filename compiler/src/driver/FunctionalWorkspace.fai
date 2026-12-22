@@ -79,23 +79,43 @@ let objects names run =
     | FunctionalBackend.Native batch -> objects rest (store (Global.text id) batch next)
     | _ -> failed (Global.text id) result next
 
+linked : String -> Global.Name -> Option Global.Name -> Run -> Run
+let linked path main runtime run =
+  let (reached, result) = demand (FunctionalBackend.Reachable main) run
+  match result with
+  | FunctionalBackend.Definitions ids ->
+    match runtime with
+    | None -> objects ids reached
+    | Some builder ->
+      let (ready, dependencies) = demand (FunctionalBackend.Reachable builder) reached
+      match dependencies with
+      | FunctionalBackend.Definitions extras ->
+        objects (Set.toList (Set.fromList (List.append ids extras))) ready
+      | _ -> failed path dependencies ready
+  | _ -> failed path result reached
+
 entry : String -> Functional.Module -> Run -> Run
 let entry path file run =
   let main = Global.name file.name "main"
   let runtime = Global.name file.name "runtime"
-  match (Dict.get main file.locations, Dict.get runtime file.locations) with
-  | (None, _) -> diagnose path file.header "FAI0004" "this module has no main definition" run
-  | (_, Some site) ->
+  let (base, mode) = demand (FunctionalBackend.Frontend FunctionalQueries.Standard) run
+  let standard = mode = FunctionalBackend.Semantic (FunctionalQueries.HostPrelude true)
+  match (Dict.get main file.locations, Dict.get runtime file.locations, standard) with
+  | (None, _, _) -> diagnose path file.header "FAI0004" "this module has no main definition" base
+  | (_, Some site, false) ->
     diagnose path site.binding "FAI7001" "custom runtime requires capability lowering" run
-  | (Some site, None) ->
-    let (next, launch) = demand (FunctionalBackend.Launcher main) run
+  | (Some site, custom, _) ->
+    let builder = if Option.isSome custom then runtime else Global.name "Prelude" "defaultRuntime"
+    let query =
+      if standard then
+        FunctionalBackend.ProgramLauncher main builder
+      else
+        FunctionalBackend.Launcher main
+    let (next, launch) = demand query base
     match launch with
     | FunctionalBackend.Failed why -> diagnose path site.binding "FAI0007" why next
     | FunctionalBackend.Native batch ->
-      let (ready, result) = demand (FunctionalBackend.Reachable main) next
-      match result with
-      | FunctionalBackend.Definitions ids -> objects ids (store "$launcher" batch ready)
-      | _ -> failed path result ready
+      linked path main (if standard then Some builder else None) (store "$launcher" batch next)
     | _ -> failed path launch next
 
 let executable path run =

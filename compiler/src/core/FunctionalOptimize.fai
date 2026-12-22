@@ -41,7 +41,7 @@ internal type Helpers = Dict Global.Name FunctionInfo.Typed
 
 let simple op =
   match op with
-  | Functional.Lambda _ _ -> false
+  | Functional.Lambda _ _ | Functional.External _ _ -> false
   | _ -> true
 
 let leaf target =

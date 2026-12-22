@@ -354,6 +354,21 @@ let expression ctx names site op builder =
   | Functional.Instance _ entries ->
     let (inputs, next) = values ctx names (List.map Functional.fieldValue entries) [] builder
     make site 0 (RecordLayout.ordered entries inputs) next
+  | Functional.External target slots ->
+    let inputs = List.map (fun id -> Dict.getOr Poly.unit id ctx.typed.types) slots
+    let output = Dict.getOr Poly.unit site ctx.typed.types
+    let values = List.map (argument names) slots
+    if target.trusted then
+      let spec = {
+        borrowed = List.map (fun _ -> false) inputs,
+        inputs = inputs,
+        output = output,
+        symbol = target.symbol
+      }
+      intrinsic site (FunctionInfo.Builtin spec) values builder
+    else
+      let spec = { inputs = inputs, output = output, symbol = target.symbol }
+      Anf.add site (Anf.rep output) (Anf.External spec values) builder
   | Functional.Field base label ->
     let (source, next) = value ctx names base builder
     match Dict.get site ctx.typed.selections with

@@ -26,6 +26,7 @@ internal type Key =
   | Combined (List Global.Name)
   | Object Global.Name
   | Launcher Global.Name
+  | ProgramLauncher Global.Name Global.Name
   | Reachable Global.Name
 
 internal type Value =
@@ -298,6 +299,17 @@ let launcher id answer =
       | _ -> Query.Done result)
   | _ -> failed "invalid main definition"
 
+entry : Global.Name -> (ProgramEntry.Entry -> Step) -> Step
+let entry id done =
+  Query.Demand (Frontend (FunctionalQueries.Typed id)) (fun answer ->
+    match semantic answer with
+    | FunctionalQueries.Checked typed ->
+      Query.Demand (Convention id) (fun result ->
+        match result with
+        | Abi facts -> done { facts = facts, id = id, signature = typed.signature }
+        | _ -> Query.Done result)
+    | _ -> failed ("invalid entry declaration " ++ Global.text id))
+
 reachable : List Global.Name -> Set Global.Name -> Step
 let reachable pending visited =
   match pending with
@@ -335,6 +347,9 @@ let evaluate key =
   | Combined members -> combine members Dict.empty
   | Object id -> Query.Demand (Component id) (fun group -> Query.Demand Lowering (choose id group))
   | Launcher id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) (launcher id)
+  | ProgramLauncher main runtime ->
+    entry main (fun start ->
+      entry runtime (fun builder -> native (ProgramEntry.emit start builder)))
   | Reachable id -> reachable [id] Set.empty
 
 internal configure : FunctionalOptimize.Options -> Database -> Database

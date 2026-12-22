@@ -1,0 +1,37 @@
+module NativeSignature
+
+// Authenticated library declarations transfer owned runtime values to the
+// host. User declarations have a separate, explicitly marshalled C ABI.
+internal type Target = { symbol : String, trusted : Bool }
+
+internal type Call = { inputs : List Poly.Ty, output : Poly.Ty, symbol : String }
+
+let count ty n =
+  match ty with
+  | Poly.Apply "->" [_, _, result] -> count result (n + 1)
+  | _ -> n
+
+let portable ty =
+  match ty with
+  | Poly.Apply name [] -> List.member name ["Int", "Float", "Bool", "String", "Unit"]
+  | _ -> false
+
+let capability effect =
+  match effect with
+  | Poly.Apply name _ -> EffectRow.isRow name && name <> "!"
+  | _ -> false
+
+internal validate : Target -> Poly.Ty -> Result Int Global.Problem
+let validate target scheme =
+  let n = count scheme 0
+  match Poly.split n scheme with
+  | Some (inputs, effect, result) ->
+    if n = 0 || not (capability effect) then
+      Err (Global.problem "FAI5002" "a foreign declaration must name its capability")
+    else if not target.trusted && not (List.all portable (result :: inputs)) then
+      Err (Global.problem "FAI5003" "unsupported value type at a native boundary")
+    else if target.symbol = "" || String.contains target.symbol "\0" then
+      Err (Global.problem "FAI7001" "invalid native symbol")
+    else
+      Ok n
+  | None -> Err (Global.problem "FAI5003" "a foreign declaration needs one saturating arrow")

@@ -1,8 +1,12 @@
 module FunctionalFile
 
+type Source =
+  | Expression Ast.ExprId
+  | External String
+
 type Binding = {
   params : List Ast.PatId,
-  root : Ast.ExprId,
+  root : Source,
   span : Syntax.Span,
   visibility : Ast.Visibility
 }
@@ -44,11 +48,27 @@ let declare ctx acc id =
   let span = node.span
   match node.kind with
   | Ast.Binding visibility name params body ->
-    let entry = { params = params, root = body, span = span, visibility = visibility }
+    let entry = { params = params, root = Expression body, span = span, visibility = visibility }
     if List.length params > 256 then
       addError span "FAI7001" "more than 256 parameters" acc
     else
       addName ctx.scope span { acc with bindings = Dict.insert name entry acc.bindings } name
+  | Ast.Foreign visibility raw name ty ->
+    if visibility <> Ast.Private then
+      addError span "FAI2019" "foreign declarations cannot be exported" acc
+    else if Dict.member name acc.annotations then
+      addError span "FAI2006" ("multiple signatures for `" ++ name ++ "`") acc
+    else
+      match (Literal.string raw, TypeSyntax.signature ctx ty) with
+      | (Err why, _) -> addError span "FAI7001" why acc
+      | (_, Err issue) -> { acc with errors = issue :: acc.errors }
+      | (Ok symbol, Ok scheme) ->
+        let entry = { params = [], root = External symbol, span = span, visibility = visibility }
+        let signature = { scheme = scheme, span = span, visibility = visibility }
+        addName ctx.scope span { acc with
+          annotations = Dict.insert name signature acc.annotations,
+          bindings = Dict.insert name entry acc.bindings
+        } name
   | Ast.Signature visibility name ty ->
     if Dict.member name acc.annotations then
       addError span "FAI2006" ("multiple signatures for `" ++ name ++ "`") acc
@@ -60,7 +80,7 @@ let declare ctx acc id =
         { acc with annotations = Dict.insert name entry acc.annotations }
   | Ast.Example body ->
     let name = "$example" ++ Int.toString (Ast.itemIndex id)
-    let entry = { params = [], root = body, span = span, visibility = Ast.Private }
+    let entry = { params = [], root = Expression body, span = span, visibility = Ast.Private }
     let annotation = { scheme = Poly.bool, span = span, visibility = Ast.Private }
     { acc with
       annotations = Dict.insert name annotation acc.annotations,
@@ -94,8 +114,8 @@ type Resolved = {
   locations : Dict Global.Name Functional.Locations
 }
 
-resolve : Functional.Context -> Dict String Annotation -> String -> Binding -> Resolved -> Resolved
-let resolve ctx annotations name binding acc =
+resolve : Bool -> Functional.Context -> Dict String Annotation -> String -> Binding -> Resolved -> Resolved
+let resolve trusted ctx annotations name binding acc =
   let id = Global.name ctx.scope name
   let annotation = Dict.get name annotations
   if binding.visibility <> Ast.Private then
@@ -108,12 +128,27 @@ let resolve ctx annotations name binding acc =
       match annotation with
       | None -> (Ast.Private, None, binding.span)
       | Some entry -> (entry.visibility, Some entry.scheme, entry.span)
+    let (native, result) =
+      match binding.root with
+      | Expression root ->
+        (None, FunctionalResolve.resolve ctx id binding.params root binding.span at)
+      | External symbol ->
+        let stub = { globals = [], id = id, nodes = Dict.empty, parameters = [], root = 0 }
+        let sites = {
+          binding = binding.span,
+          locals = Dict.empty,
+          positions = Dict.empty,
+          related = Dict.empty,
+          signature = at
+        }
+        (Some { symbol = symbol, trusted = trusted }, Ok (stub, sites))
     let header = {
       arity = List.length binding.params,
+      native = native,
       signature = signature,
       visibility = visibility
     }
-    match FunctionalResolve.resolve ctx id binding.params binding.root binding.span at with
+    match result with
     | Err problems -> { acc with errors = List.append problems acc.errors }
     | Ok (body, sites) -> { acc with
       bodies = Dict.insert id body acc.bodies,
@@ -133,20 +168,22 @@ let dependencies headers id body =
   let needsBody target =
     match Dict.get target headers with
     | Some entry ->
-      Option.isNone entry.signature || (entry.arity = 0 && entry.visibility = Ast.Private)
+      Option.isNone entry.signature || (entry.arity = 0 && entry.visibility = Ast.Private && Option.isNone entry.native)
     | None -> false
   if needsBody id then List.filter needsBody body.globals else []
 
-let ordinary tree id =
+let ordinary typesOnly tree id =
   match (Ast.item tree id).kind with
   | Ast.Example _ | Ast.Forall _ _ -> false
-  | _ -> true
+  | Ast.TypeDecl _ _ _ _ _ | Ast.Interface _ _ _ _ -> true
+  | _ -> not typesOnly
 
-internal collectAt : String -> Ast.Module -> Result Functional.Module (List Syntax.Issue)
-let collectAt path tree =
+internal collectAt : Bool -> String -> Ast.Module -> Result Functional.Module (List Syntax.Issue)
+let collectAt prelude path tree =
   let scope = Option.withDefault "" tree.name
   let trusted = Library.trusted scope path
-  let roots = if trusted then List.filter (ordinary tree) tree.roots else tree.roots
+  let roots =
+    if trusted then List.filter (ordinary (Library.typesOnly scope) tree) tree.roots else tree.roots
   let local = List.foldl (typeName tree) Set.empty tree.roots
   let initial = {
     annotations = Dict.empty,
@@ -158,7 +195,7 @@ let collectAt path tree =
   }
   let declarations =
     List.foldl (declare { local = local, scope = scope, tree = tree }) initial roots
-  let ctx = { names = declarations.names, scope = scope, tree = tree }
+  let ctx = { names = declarations.names, prelude = prelude, scope = scope, tree = tree }
   let empty = {
     bodies = Dict.empty,
     errors = declarations.errors,
@@ -166,7 +203,8 @@ let collectAt path tree =
     locations = Dict.empty
   }
   let checked = Dict.foldl (orphan declarations.bindings) empty declarations.annotations
-  let result = Dict.foldl (resolve ctx declarations.annotations) checked declarations.bindings
+  let result =
+    Dict.foldl (resolve trusted ctx declarations.annotations) checked declarations.bindings
   if scope = "" then
     Err [Scalar.unsupported tree.header "expected a module name"]
   else if Library.reserved scope && not trusted then
@@ -190,4 +228,4 @@ let collectAt path tree =
     }
 
 internal collect : Ast.Module -> Result Functional.Module (List Syntax.Issue)
-let collect tree = collectAt "" tree
+let collect tree = collectAt false "" tree

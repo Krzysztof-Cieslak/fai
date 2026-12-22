@@ -49,6 +49,7 @@ let lookup name =
   | "compare" -> read "compare" [a, a] int
   | "hash" -> read "hash" [a] int
   | "not" -> owned "not" [Poly.bool] Poly.bool
+  | "stringConcat" -> Some concat
   | "pathOperation" -> owned "path_operation" [int, bytes, bytes] (Poly.Apply "*" [int, bytes])
   | "pathComponents" -> owned "path_components" [bytes] (array bytes)
   | "cryptoSha256" -> owned "crypto_sha256" [bytes] bytes

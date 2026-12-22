@@ -1,0 +1,40 @@
+module NativeForeign
+
+// String arguments remain borrowed until the return bytes have been copied.
+// The caller's ownership steps release them only after this operation.
+let marshal types args native values builder =
+  match (types, args) with
+  | (ty :: rest, arg :: more) ->
+    match ty with
+    | Poly.Apply "Unit" [] -> marshal rest more native values builder
+    | Poly.Apply "String" [] ->
+      let (ptr, a) = NativeOps.call "fai_marshal_string_ptr" [arg] builder
+      let (len, b) = NativeOps.call "fai_marshal_string_len" [arg] a
+      marshal rest more (Machine.I64 :: Machine.I64 :: native) (len :: ptr :: values) b
+    | Poly.Apply "Bool" [] ->
+      let (bit, a) = NativeOps.call "fai_marshal_bool" [arg] builder
+      marshal rest more (Machine.I64 :: native) (bit :: values) a
+    | _ -> marshal rest more (NativeLayout.machine (Anf.rep ty) :: native) (arg :: values) builder
+  | _ -> (List.reverse native, List.reverse values, builder)
+
+internal call : NativeSignature.Call -> List Int -> Flow.Builder -> NativeOps.Emission
+let call spec args builder =
+  let (params, inputs, first) = marshal spec.inputs args [] [] builder
+  match spec.output with
+  | Poly.Apply "Unit" [] ->
+    let sig = Machine.signature spec.symbol params []
+    let (_, a) = Flow.apply [] (Machine.Call sig inputs) first
+    NativeOps.constant 1 a
+  | Poly.Apply "String" [] ->
+    let (slot, a) = NativeOps.stack 0 first
+    let sig = Machine.signature spec.symbol (List.append params [Machine.I64]) [Machine.I64]
+    let (ptr, b) = ScalarMachine.call sig (List.append inputs [slot]) a
+    let (len, c) = Flow.emit Machine.I64 (Machine.Load Machine.I64 slot 0) b
+    NativeOps.call "fai_marshal_string_result" [ptr, len] c
+  | Poly.Apply "Bool" [] ->
+    let sig = Machine.signature spec.symbol params [Machine.I64]
+    let (bit, a) = ScalarMachine.call sig inputs first
+    NativeOps.call "fai_marshal_bool_result" [bit] a
+  | _ ->
+    let result = NativeLayout.machine (Anf.rep spec.output)
+    ScalarMachine.call (Machine.signature spec.symbol params [result]) inputs first

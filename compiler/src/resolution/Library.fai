@@ -36,8 +36,32 @@ let standard = List.append modules [
   item "io" "Io" "764c92dea4d3cc1e94066fba4e5e4530a3d0f31dba36bc111c1e760c47abab00",
   item "concurrency" "Concurrency" "dc759ac1953067a733030b2ade6b2cabc0bf81504d03a6702ed9db72cabd3500",
   item "networking" "Net" "cef5ff9d92a503fd03702b0ff20d9fecdc97200523ef9ccd31406b7ffe9f1855",
-  item "networking" "Tls" "ec513eb415e306165bb2bf58719378b8f1c00fe81e9479474417492345aade38"
+  item "networking" "Tls" "ec513eb415e306165bb2bf58719378b8f1c00fe81e9479474417492345aade38",
+  item "io" "FileSystem" "d31e5e111a2f7eb84b84a3086a2c1ffe3299b3c0f6b8a999fce6faa8f5654f80",
+  item "io" "ProcessHost" "7e2730c26711f64209ed13bc3cc47e72e95b5a926c3028daaa716866a951cdc2",
+  item "primitives" "Crypto" "4700e4497bcd31a81bab584552b415b361be09dc9b5c985fd8d72b47c44ad183",
+  item "networking" "Wire" "078e1dd297ebe564db779384a00a6c96b0e7a63f6ad6b3921bdaa8fb2b69f685",
+  item "core" "Prelude" "475bddf466e8743ed84e52701e6c6bf248010e9795981cbbe531702bedca52bf",
+  item "datetime" "Instant" "7e5c6b579c288f1c1c6c442e8c688f83d83a685648d0bddd9d2edcd2e72e5e9c",
+  item "datetime" "Duration" "3f2f6f81e58688e00ce23cdcf3a3e7a112bd34c40bf8cc8c5b25267e7bc41116",
+  item "datetime" "DayOfWeek" "54bc893228bd75890c2570b3261da459f387033e5ff61c9a577a29b6ea91cfdc",
+  item "datetime" "LocalDate" "18514aca2ef3b350b95bf5df7ac944764a0fd0d00c6e3289f6665bed27569f06",
+  item "datetime" "LocalTime" "27d359e7a7942b18db24794c69452c73a2b81a83f93771286807b25c20ae79e8",
+  item "datetime" "LocalDateTime" "36161252543092d16ddd5384f6a838a75d5e007936732e575ee36169598f4c60",
+  item "datetime" "Month" "d46c870dbe06609b972d25f108f59da883fa10cf97379c6385f7c546f55b44b0",
+  item "datetime" "Offset" "225db8ed79048ff651acd971102ef5fa6cb2913bdf588a8d1881a6a696b121c1",
+  item "datetime" "OffsetDateTime" "f9bcd9dc679120d8ddad987a9fb3b3e4d5fcf557271eee4c3f1455ab24cac2c6",
+  item "datetime" "Period" "ab020dbe03c78c9298e5fb35f2985f6f04bf012634b5251dc17b3dfcce73dc4b",
+  item "networking" "Url" "f712d76dcce72347523aa0fca34ddbc54b8d47bf63e44ce33111324c831aa693",
+  item "networking" "Headers" "3ced5f4e1437380f92d897e4c52feb259a5fea462ee14dbb5b1550f218da9bf1",
+  item "io" "Stream" "d854895bfff368032b5cdb95b8edcc30d4417be29e22d30a22a33a16eb653090",
+  item "primitives" "TextPairs" "8bffb0dea96de9400a2a84fa773d6ff013d71b88507bd14cb3dc96b9a9ad3f8e"
 ]
+
+// Prelude re-exports these names. Only the declarations contribute to
+// the current runtime surface; unused operations introduce no dependencies.
+internal typesOnly : String -> Bool
+let typesOnly name = List.member name ["Headers", "Url", "Stream", "TextPairs"]
 
 internal keys : List String
 let keys = List.map (fun entry -> key entry.name) standard
