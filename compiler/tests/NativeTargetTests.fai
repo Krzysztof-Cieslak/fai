@@ -40,6 +40,13 @@ let privateAbi _ =
   let other = MachineJson.encodeFor NativeTarget.WindowsArm64 batch
   Expect.isTrue "import and definition convention" (List.length (String.split "\"tail\":true" windows) = 3 && List.length (String.split "\"tail\":true" other) = 1)
 
+let coffAddressing _ =
+  let batch = Machine.batch [] [Machine.function (Machine.word "address" 0) [] []]
+  let arm = MachineJson.encodeFor NativeTarget.WindowsArm64 batch
+  let x64 = MachineJson.encodeFor NativeTarget.WindowsX64 batch
+  let elf = MachineJson.encodeFor NativeTarget.LinuxArm64 batch
+  Expect.isTrue "only ARM64 COFF needs absolute symbol addressing" (String.contains arm "\"pic\":false" && String.contains x64 "\"pic\":true" && String.contains elf "\"pic\":true")
+
 let response args expected =
   Expect.isTrue "exact little endian units" (NativeLink.msvcResponse args = Ok (Bytes.fromList expected))
 
@@ -64,6 +71,7 @@ let tests = Test.describe "native targets" [
     ]))),
   Test.test "include the triple in object identities" identityDiffers,
   Test.test "select the private pair ABI on Windows x64" privateAbi,
+  Test.test "choose the relocation model by architecture and object format" coffAddressing,
   Test.test "ARM64 ELF" (fun _ -> target NativeTarget.LinuxArm64 NativeTarget.LinuxX64 [
     127,
     69,

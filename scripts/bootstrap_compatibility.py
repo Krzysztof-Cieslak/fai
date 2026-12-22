@@ -1,6 +1,7 @@
 """Exercise a relocated candidate and the independent Rust client on the same inputs."""
 
 import difflib
+from functools import cache
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import xml.etree.ElementTree as xml
 
 import bootstrap_editor
@@ -115,7 +117,9 @@ let probe =
   let result = RegexEngine.slice "Aé🙂B" 3 7
   let encoded = Transport.encode (Bytes.fromString "Fai!")
   let codec = CompressionEngine.create [| 1, 2, 6, 1024, 1024, 64, 1024, 16 |]
-  if Result.isOk codec && result = Ok "🙂" && TextCells.width false "界" = 2 then
+  let sum = List.foldl (+) 0 [10, 12, 20]
+  let addHalf = (+) 0.5
+  if sum = 42 && addHalf 1.5 = 2.0 && Result.isOk codec && result = Ok "🙂" && TextCells.width false "界" = 2 then
     encoded
   else
     "bad host"
@@ -143,6 +147,9 @@ ERRORS = {
     "integer": ("let x = 18446744073709551616", ["FAI1005"]),
     "intrinsic": ("let a = Prim.hash 42", ["FAI2014"]),
     "contract": ("example: 42", ["FAI3007"]),
+    "contract-open-effect": ("forall f: f ()", ["FAI6004"]),
+    "contract-clock": ('foreign "ready" ready : Unit -> Bool / { Clock }\nexample: ready ()', ["FAI6004"]),
+    "contract-capability": ("example: const true stdConsole", ["FAI6004"]),
     "duplicate": ("let x = 1\nlet x = 2", ["FAI2004"]),
     "parse": ("let value = (", ["FAI1020", "FAI1020"]),
 }
@@ -158,6 +165,25 @@ PACKAGE_ERRORS = {
 }
 
 
+@cache
+def catalog():
+    """Select every published source library from the actual workspace."""
+    root = compiler.ROOT / "packages"
+    members = tomllib.loads((root / "fai.toml").read_text(encoding="utf-8"))["workspace"]["members"]
+    libraries = {}
+    for member in members:
+        directory = root / member
+        package = tomllib.loads((directory / "fai.toml").read_text(encoding="utf-8"))["package"]
+        if package.get("publish", True):
+            name = package["name"]
+            source = package.get("source-dir", "src")
+            check(name not in libraries and any((directory / source).rglob("*.fai")),
+                  f"empty or duplicate source library: {name}")
+            libraries[name] = source
+    check(libraries and len(members) == len(set(members)), "empty or duplicate workspace members")
+    return frozenset(members), libraries
+
+
 def required():
     return {
         "check-cold", "check", "query-absent", "query-moved", "diagnostic", "check-repaired",
@@ -166,14 +192,17 @@ def required():
         "format-check", "format", "format-idempotent", "jit-daemon", "jit-cold", "build",
         "run-error-daemon", "run-error-cold", "build-error", "stdio-daemon", "stdio-cold",
         "test-list", "test-pass", "test-human", "test-filter", "test-focus", "test-deny", "test-blocked",
-        "test-crash", "test-property", "test-failure", "junit-failure",
+        "test-crash", "test-property", "test-failure", "test-aliased-assertion", "junit-failure",
         "test-active-edit", "test-active-repair",
+        "pure-stream-check", "pure-stream-test",
         "example-failure", "skip-examples", "resolve", "package-check", "package-identity",
         "package-tests", "package-run", "package-build", "invalid-lock", "lock-repaired",
         "native-run", "native-build", "editor-utf-8", "editor-utf-16", "recovery",
         "libraries-check", "libraries-jit", "libraries-aot", "standard-docs", "standard-signature",
         "compiler-project", "compiler-query", "compiler-edit-test",
         "compiler-package-build", "compiler-package-self-check",
+        "sample-check", "sample-format", "sample-stream", "sample-row-offsets",
+        "catalog-resolve", *("catalog-" + name for name in catalog()[1]),
         *("query-" + query[0] for query in QUERIES),
         *("error-" + name for name in ERRORS),
         *("package-error-" + name for name in PACKAGE_ERRORS),
@@ -447,6 +476,16 @@ def test_reports(clients, project):
     clients.record("junit-failure", reports)
     check(results[1]["summary"]["failed"] == 1 and results[1]["diagnostics"][0]["code"] == "FAI6009",
           "expected one structured assertion failure")
+    assertion = results[1]["diagnostics"][0]["primary"]
+    check(cases.read_bytes()[assertion["byteStart"]:assertion["byteEnd"]] == b"Expect.equal",
+          "assertion span must cover the reference")
+    write(cases, 'module Cases\n// λ\nlet equal = Expect.equal\n'
+          'tests : Test.Suite Test.Context { }\n'
+          'let tests = Test.test "aliased" (fun _ -> equal Int.toString 41 42)\n')
+    alias = clients.pair("test-aliased-assertion", project, *options, status=1)
+    site = alias["diagnostics"][0]["primary"]
+    check(cases.read_bytes()[site["byteStart"]:site["byteEnd"]] == b"Expect.equal",
+          "first-class assertion lost its original range")
     write(cases, CASES)
     write(project / "Arithmetic.fai", ARITHMETIC.replace("inc 1 = 2", "inc 1 = 3"))
     clients.pair("example-failure", project, "check", status=1)
@@ -463,6 +502,13 @@ def test_reports(clients, project):
     failed = clients.pair("test-property", project, *options, status=1)
     [counterexample] = [event["counterexample"] for event in failed["events"] if "counterexample" in event]
     check(counterexample == "x = 0", "incorrect shrunk counterexample")
+    write(project / "Arithmetic.fai", ARITHMETIC)
+    write(project / "Streams.fai", "module Streams\n"
+          "example: Stream.toList (Stream.cons 1 (Stream.fromList [2, 3])) = Ok [1, 2, 3]\n"
+          'example: Http.bodyText (Stream.fromList [Bytes.fromString "λ"]) = Ok "λ"\n')
+    clients.pair("pure-stream-check", project, "check", "Streams.fai")
+    streams = clients.pair("pure-stream-test", project, *options, "Streams.fai")
+    check(streams["passed"] == streams["total"] == 2, "incomplete pure stream checks")
 
 
 def active_edit(clients, project):
@@ -587,6 +633,51 @@ def packages(clients, base):
     clients.pair("lock-repaired", project, "check", "--no-examples", frozen=True)
 
 
+def check_graphs(path, target, members):
+    graphs = tomllib.loads(path.read_text(encoding="utf-8"))["graphs"]
+    check(len(graphs) == len(members) and {(g["root"], g["target"]) for g in graphs} ==
+          {(member, target) for member in members}, "incomplete native package lock")
+
+
+def catalog_inputs():
+    selected = subprocess.check_output(["git", "ls-files", "-z", "--", "packages/*.fai",
+                                        "packages/*fai.toml"], cwd=compiler.ROOT).decode().split("\0")
+    return {name: compiler.file_digest(rebuild.regular(compiler.ROOT / name)) for name in selected if name}
+
+
+def package_catalog(clients, base):
+    """Create one offline native graph per real workspace member, then freeze it."""
+    members, libraries = catalog()
+    inputs = catalog_inputs()
+    for name in inputs:
+        destination = base / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(compiler.ROOT / name, destination)
+    project = base / "packages"
+    lock = project / "fai.lock"
+    target = compiler.host()[0]
+    locks = []
+    for tool in clients.tools:
+        lock.unlink(missing_ok=True)
+        clients.invoke(tool, project, ["resolve", "--target", target], direct=True, structured=False)
+        check_graphs(lock, target, members)
+        locks.append(compiler.file_digest(lock))
+    clients.record("catalog-resolve", locks)
+    for name, source in sorted(libraries.items()):
+        label = "catalog-" + name
+        try:
+            result = clients.pair(label, project, "check", "--no-examples", "--package", name, source,
+                                  direct=True, frozen=True)
+            check(result["ok"] is True, f"{name} library did not check")
+        except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
+            clients.failed(label, error)
+    check(compiler.file_digest(lock) == locks[0], "frozen library checks modified the workspace lock")
+    check(inputs == {name: compiler.file_digest(rebuild.regular(base / name)) for name in inputs},
+          "a frozen library check changed its inputs")
+    rebuild.write(clients.output / "catalog-inputs.json", inputs)
+    shutil.copyfile(lock, clients.output / "catalog.lock")
+
+
 def native_inputs(clients, project):
     package(project, "native-app", '[native]\nlibrary-dirs = ["native code"]\nlibraries = ["answer"]\n')
     write(project / "src/Main.fai", 'module Main\nforeign "native_answer" increment : Int -> Int / { Console }\n'
@@ -686,6 +777,25 @@ def compiler_build(clients, project):
     clients.record("compiler-package-self-check", checks)
 
 
+def samples(clients, project):
+    """Keep the language tour together so opaque consumers can see their providers."""
+    project.mkdir()
+    for file in sorted((compiler.ROOT / "samples").glob("*.fai")):
+        shutil.copyfile(rebuild.regular(file), project / file.name)
+    inventory = rebuild.inventory(project)
+    check({"Streams.fai", "Opaque.fai", "OpaqueClient.fai", "Operators.fai"} <= inventory.keys(),
+          "missing language samples")
+    clients.pair("sample-check", project, "check", "--no-examples")
+    result = clients.pair("sample-format", project, "fmt", "--check")
+    check(result["changed"] == [], "language samples are not canonical")
+    answer = clients.pair("sample-stream", project, "run", "Streams.fai", structured=False)
+    check(answer == "120\n", "incorrect stream example output")
+    tests = clients.pair("sample-row-offsets", project, "test", "--seed", "42", "--match",
+                         "sumWeights", "TailLoops.fai")
+    check(tests["total"] == tests["passed"] == 2, "missing empty or concrete row invocation")
+    check(rebuild.inventory(project) == inventory, "sample sources changed during comparison")
+
+
 def editor_scenario(clients, project, encoding):
     write(project / "Arithmetic.fai", ARITHMETIC)
     write(project / "Client.fai", CLIENT)
@@ -703,7 +813,8 @@ def qualify(reference, candidate, folder):
         clients = Clients(reference, candidate, environment(root), output)
         for run, name in ((commands, "workspace"), (test_reports, "tests"), (active_edit, "active"),
                           (packages, "packages"), (native_inputs, "native"), (libraries, "libraries"),
-                          (compiler_project, "compiler"), (compiler_build, "compiler-build")):
+                          (samples, "samples"), (compiler_project, "compiler"), (compiler_build, "compiler-build"),
+                          (package_catalog, "catalog")):
             clients.run(name, run, root / name)
         project = root / "editor"
         for encoding in ("utf-8", "utf-16"):

@@ -433,13 +433,16 @@ let failed issues =
     warnings = []
   })
 
-let binder names slot ty = (Dict.getOr "_" slot names, ty)
+let binder names slot ty found =
+  match Dict.get slot names with
+  | Some name -> (name, ty) :: found
+  | None -> found
 
 locals : Functional.Module -> Global.Name -> FunctionInfo.Typed -> List (String * Poly.Ty)
 let locals file id typed =
   match Dict.get id file.locations with
   | None -> []
-  | Some sites -> Dict.values (Dict.map (binder sites.locals) typed.locals)
+  | Some sites -> List.reverse (Dict.foldl (binder sites.locals) [] typed.locals)
 
 let memberName id =
   let prefix = Global.file id.scope

@@ -250,6 +250,14 @@ can still contribute. Instances check their complete method sets and
 effect bounds. Source declarations retain opaque names outside the provider;
 physical signatures use the expanded representations.
 
+Recursive references use their declared monomorphic type when available.
+Execution effects follow actual applications and forced values, so constructing
+a suspended recursive call keeps the callback effect on its arrow. A contract
+can consume a pure stream at the empty effect, while an effect supplied by a
+property binder stays open. Built-in operator values such as `(+)` become
+typed, capture-free functions; their generated binders do not appear in
+source queries. A local type called `Runtime` shadows the default bundle.
+
 Open records receive leading integer offsets. The experimental backend
 can also abstract the offsets of certain local lambdas, aliases and partial
 applications. It evaluates an already supplied argument once and stores it

@@ -221,7 +221,7 @@ fn function(f: &Function, symbols: &Symbols<'_>) -> Result<()> {
 }
 
 pub(crate) fn check(batch: &Batch) -> Result<Vec<&str>> {
-    check_mode(batch, true)
+    check_mode(batch, batch.target != "aarch64-pc-windows-msvc")
 }
 
 pub(crate) fn check_mode(batch: &Batch, pic: bool) -> Result<Vec<&str>> {

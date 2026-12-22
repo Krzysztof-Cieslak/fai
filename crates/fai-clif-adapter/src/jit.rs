@@ -118,7 +118,7 @@ pub(crate) fn run(bytes: &[u8]) -> Result<i32> {
     let data = runtime::data();
     let external = validate_request(&request, &functions, &data)?;
     let resolver = fai_runtime::native_libraries::load(&request.libraries).map_err(Fault::new)?;
-    let isa = emit::isa(false, &request.units[0].settings.opt_level)?;
+    let isa = emit::isa(target_lexicon::HOST, false, &request.units[0].settings.opt_level)?;
     let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
     for (name, pointer) in functions.into_iter().chain(data) {
         builder.symbol(name, pointer);

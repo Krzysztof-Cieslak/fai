@@ -39,12 +39,25 @@ let offset evidence site argument builder =
         let (base, b) = Anf.add site Anf.Raw (Anf.Literal argument.base) a
         Anf.add site Anf.Raw (Anf.Arithmetic "+" base raw) b
 
+let callerRow row pair =
+  match pair with
+  | (key, _) -> key = row
+
 internal offsets : Scope -> Int -> List OffsetEvidence.Argument -> List Int -> Anf.Builder -> List Int * Anf.Builder
 let offsets evidence site pending reversed builder =
   match pending with
   | [] -> (List.reverse reversed, builder)
   | arg :: rest ->
-    let (value, next) = offset evidence site arg builder
+    // A call such as `sumWeights 0 []` leaves the record tail entirely
+    // local to the instantiation. Choose the empty extension for that tail,
+    // retaining the known preceding fields. Caller rows still need their
+    // exact evidence, as do all actual field projections and updates.
+    let supplied =
+      match arg.inherited with
+      | Some (row, _) ->
+        if List.any (callerRow row) evidence.keys then arg else { arg with inherited = None }
+      | None -> arg
+    let (value, next) = offset evidence site supplied builder
     offsets evidence site rest (value :: reversed) next
 
 internal supply : FunctionInfo.Typed -> Scope -> Int -> Poly.Ty -> Anf.Builder -> List Int * Anf.Builder

@@ -91,6 +91,10 @@ let variables _ =
   let (_, _, body) = fresh "public id : 'item -> 'item\nlet id value = value"
   Expect.isTrue body (String.contains body "\"type\":\"'item -> 'item\"" && String.contains body "\"'a\"")
 
+let operator _ =
+  let (_, _, body) = fresh "let add = (+)"
+  Expect.isTrue body (String.contains body "\"type\":\"Int -> Int -> Int\"" && String.contains body "\"locals\":[]" && String.contains body "\"references\":[]" && not (String.contains body "$local$"))
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "editor document queries" [
   Test.test "refresh byte coordinates without re-inferring" revision,
@@ -100,6 +104,7 @@ let tests = Test.describe "editor document queries" [
   Test.test "retain matching document views" patch,
   Test.test "a callee signature refreshes a consumer without a text edit" dependsOnTypes,
   Test.test "preserve a signature spelling and renumber the local independently" variables,
+  Test.test "operator expansion introduces no editor binders" operator,
   Test.test "syntax failures never retain previous definitions" repaired,
   Test.test "switching package origins replaces semantic identities" origins
 ]

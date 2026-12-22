@@ -98,11 +98,22 @@ A supervised test pauses on a loopback socket after the first live event.
 The same daemon must diagnose a new edit while that test waits. Once released,
 the test reports its original assertion coordinates and the daemon accepts a
 repair. Piped execution checks UTF-8, CRLF input, EOF and separate stderr.
+The top-level language samples share one source group so cross-module
+references resolve. Both clients check and format that group and run the
+stream pipeline with its known result.
+
 Both clients build the frozen `fai-boot` executable through its manifest.
 Each resulting compiler checks its own sources against the relocated SDK.
 The checks must agree on signatures, local types and query work. The package
 builds use different producing compilers, so their two binary digests are
 reported separately from the byte-for-byte generation comparison above.
+Each host also copies the tracked source-package manifests and Fai files,
+including the workspace's path replacements. Both clients resolve the entire
+workspace offline for that host. They must produce identical locks covering
+every member. With those pins frozen, every publishable library's source
+directory must typecheck with matching diagnostics, including warnings.
+The comparison retains the native lock and source checksums. This check
+does not run the libraries' own test or integration programs.
 
 The **Private compiler compatibility** workflow reads the release host
 catalog. While the workflow is outside the default branch, push a reviewed

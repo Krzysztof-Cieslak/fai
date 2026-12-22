@@ -71,7 +71,8 @@ let check surface targets group acc member =
     let bound = PatternTypes.parameters ctx body.parameters entry.inputs initial
     let (ty, inferred) = ExpressionTypes.infer ctx body.root bound
     let unified = Constraints.same ctx body.root ty entry.result inferred
-    let state = if Global.contract body.id then ContractCheck.check ctx ty unified else unified
+    let state =
+      if Global.contract body.id then ContractCheck.check ctx entry.inputs ty unified else unified
     let draft = {
       binders = state.binders,
       comparisons = state.comparisons,

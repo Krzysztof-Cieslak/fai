@@ -169,7 +169,7 @@ let binder scope range window editable slot found =
     span window,
     JsonText.boolean (editable && not (Set.member range.start scope.ctx.puns))
   ]
-  { found with bindings = entry :: found.bindings }
+  if name = "" then found else { found with bindings = entry :: found.bindings }
 
 area : Scope -> Int -> Syntax.Span
 let area scope id = Dict.getOr scope.sites.binding id scope.sites.positions
@@ -272,7 +272,10 @@ let term ctx body sites types index op acc =
         match observed with
         | Some (Poly.Apply "->" _ as ty) -> call location location key name ty [] :: acc.calls
         | _ -> acc.calls
-      { acc with calls = calls, references = record :: acc.references, types = rows }
+      if name = "" then
+        acc
+      else
+        { acc with calls = calls, references = record :: acc.references, types = rows }
     | Functional.Application head args ->
       let (key, name) = target body sites.locals head
       match (Dict.get head types, Dict.get head sites.positions) with

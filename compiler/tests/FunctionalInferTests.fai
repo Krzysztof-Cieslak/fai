@@ -99,6 +99,21 @@ let signedCaller _ =
   let key = FunctionalQueries.Infer [Global.name "M" "value"]
   Expect.isTrue "signed callers depend only on the scheme" (errors first.result = [] && edited.result = first.result && not (List.member key edited.trace.runs))
 
+display : Global.Name -> FunctionalQueries.Report -> Option String
+let display id data = Option.map (fun sig -> Poly.show sig.scheme) (Dict.get id data.signatures)
+
+let operator _ =
+  let initial = file "let f = (+)"
+  let (warm, first) = check initial
+  let changed = "let (+) x y = (x, y)\nlet f = (+)"
+  let (_, second) = check (put "M" (source changed) warm)
+  let (_, clean) = check (file changed)
+  let id = Global.name "M" "f"
+  match (report first.result, report second.result) with
+  | (Some before, Some after) ->
+    Expect.isTrue "new operator binding replaces the built-in closure" (List.isEmpty before.errors && List.isEmpty after.errors && Dict.get id before.locals = Some [] && display id before = Some "Int -> Int -> Int" && display id after = Some "'a -> 'b -> 'a * 'b" && second.result = clean.result)
+  | _ -> Expect.fail "missing operator types"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "functional inference" [
   Test.test "identity" (fun _ -> expected "let id x = x" "id" "'a -> 'a"),
@@ -107,6 +122,13 @@ let tests = Test.describe "functional inference" [
   Test.test "a captured parameter remains monomorphic" (fun _ ->
     problem "let bad f =\n  let use = f\n  let a = use 1\n  use true" "FAI3001"),
   Test.test "partial application" partial,
+  Test.test "operator values respect a shadowing edit" operator,
+  Test.test "numeric operator specializes to Float at the caller" (fun _ ->
+    expected "let f = (+) 1.5" "f" "Float -> Float"),
+  Test.test "comparison operator retains shared argument types" (fun _ ->
+    expected "let f = (=)" "f" "'a -> 'a -> Bool"),
+  Test.test "reject mixed numeric operands through an operator value" (fun _ ->
+    problem "let f = (-) 1.5 true" "FAI3001"),
   Test.test "effect-polymorphic recursive map" recursion,
   Test.test "recursive algebraic value" tree,
   Test.test "polymorphic empty list" (fun _ -> expected "let nil = []" "nil" "List 'a"),

@@ -89,10 +89,12 @@ let nil = name "$List" "Nil"
 internal cons : Name
 let cons = name "$List" "Cons"
 
-internal type Problem = { code : String, message : String }
+internal type Problem = { code : String, help : Option String, message : String }
 
 internal problem : String -> String -> Problem
-let problem code message = { code = code, message = message }
+let problem code message = { code = code, help = None, message = message }
 
 internal issue : Syntax.Span -> Problem -> Syntax.Issue
-let issue span error = Syntax.issue error.code span.start span.finish error.message
+let issue span error =
+  let base = Syntax.issue error.code span.start span.finish error.message
+  { base with help = error.help }
