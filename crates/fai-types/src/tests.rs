@@ -53,6 +53,19 @@ fn infers_identity() {
 }
 
 #[test]
+fn duplicate_record_update_points_to_the_whole_update() {
+    let source = "module M\n// λ\nlet f r = { r with x = 1, x = 2 }\n";
+    let (db, files) = db_with(&[("M.fai", source)]);
+    let errors = check_diags(&db, files[0]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let error = &errors[0];
+    assert_eq!(error.code, crate::DUPLICATE_FIELD);
+    assert_eq!(error.message, "record field `x` is given more than once");
+    assert_eq!(error.primary.start().to_usize(), source.find('{').unwrap());
+    assert_eq!(error.primary.end().to_usize(), source.trim_end().len());
+}
+
+#[test]
 fn body_variable_identity_links_each_parameter_to_its_use() {
     use fai_syntax::ast::{ExprKind, ItemKind};
     let (db, files) = db_with(&[("M.fai", "module M\nlet swap a b = (b, a)\n")]);

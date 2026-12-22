@@ -80,18 +80,18 @@ let field ctx names parent member span state =
   let (base, next) = expression ctx names parent state
   Functional.node span (Functional.Field base member) next
 
-fields : Context -> Names -> List Ast.Field -> Set String -> List (String * Int) -> Build -> List (String * Int) * Build
-let fields ctx names remaining labels reversed state =
+fields : Context -> Names -> Syntax.Span -> List Ast.Field -> Set String -> List (String * Int) -> Build -> List (String * Int) * Build
+let fields ctx names span remaining labels reversed state =
   match remaining with
   | [] -> (List.reverse reversed, state)
   | first :: rest ->
     let checked =
       if Set.member first.name labels then
-        Functional.issue first.span "FAI3010" ("duplicate field `" ++ first.name ++ "`") state
+        Functional.issue span "FAI3010" ("record field `" ++ first.name ++ "` is given more than once") state
       else
         state
     let (value, next) = expression ctx names first.value checked
-    fields ctx names rest (Set.insert first.name labels) ((first.name, value) :: reversed) next
+    fields ctx names span rest (Set.insert first.name labels) ((first.name, value) :: reversed) next
 
 lambda : Context -> Names -> Syntax.Span -> List Ast.PatId -> Ast.ExprId -> Build -> Int * Build
 let lambda ctx outer span parameters body build =
@@ -184,11 +184,11 @@ let expression ctx names id build =
     let (items, next) = expressions ctx names ids [] build
     Functional.node span (Functional.ArrayValue items) next
   | Ast.Record entries ->
-    let (items, next) = fields ctx names entries Set.empty [] build
+    let (items, next) = fields ctx names span entries Set.empty [] build
     Functional.node span (Functional.Record items) next
   | Ast.Update base entries ->
     let (original, start) = expression ctx names base build
-    let (items, next) = fields ctx names entries Set.empty [] start
+    let (items, next) = fields ctx names span entries Set.empty [] start
     Functional.node span (Functional.Update original items) next
   | Ast.ListValue ids ->
     let (items, next) = expressions ctx names ids [] build
