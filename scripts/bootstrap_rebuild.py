@@ -148,7 +148,20 @@ def artifacts(folder, row, trace, identity, linker, sdk):
     check(Counter(trace["tools"]) == expected_tools, "execution trace differs from native batches")
     objects = {item["name"]: identify_object(directory, item, identity) for item in row["objects"]}
     paths = [item["object"] for item in row["objects"]]
-    check(len(set(paths)) == len(paths), "two definitions alias the same file")
+    check(paths == [f"/out/work/0/{i}/result.o" for i in range(len(paths))]
+          and row["program"] == "/out/work/0/program", "incorrect artifact names or order")
+    invocations = []
+    for i in range(0, len(paths), 32):
+        batch = ["--many"]
+        for name in paths[i:i + 32]:
+            batch.extend([str(PurePosixPath(name).with_name("batch.json")), name])
+        invocations.append(batch)
+    check(sorted(isolation.requests(folder / "trace", "/host/adapter")) == sorted(invocations),
+          "adapter input and output pairs differ from compiler report")
+    link = [*paths, "/sdk/lib/libfai_runtime.a", "-o", row["program"], "-Wl,--gc-sections",
+            "-L/sdk/lib", *sdk["nativeFlags"], "-Wl,-Map=/out/link.map"]
+    check(isolation.requests(folder / "trace", "/usr/bin/cc") == [link],
+          "unexpected linker flags or object order")
     linked = isolation.linked_inputs(directory / "link.map", paths, linker, sdk)
     executable = safe_file(directory, row["program"])
     native_inputs = {**linker.hashes, **{"/sdk/" + path: sha for path, sha in sdk["files"].items()},
@@ -253,26 +266,36 @@ class Inputs:
     def toolchain(self, producer):
         return isolation.Sandbox(producer, self.adapter, self.sdk, self.sources, self.linker)
 
+    def command(self, identity, mode="default"):
+        return ["program", "build", mode, "/host/adapter", identity, "/cache", "/out/work",
+                "/usr/bin/cc", "/sdk", *self.metadata["nativeFlags"], "-Wl,-Map=/out/link.map",
+                "--", *source_args(self.files)]
+
     def build(self, producer, folder, mode="default", *, detailed=True):
         self.verify()
         isolation.ensure_empty(folder)
         tools, identity = tool_identity(producer, self.adapter, self.sdk)
-        files = source_args(self.files)
-        args = ["program", "build", mode, "/host/adapter", identity, "/cache", "/out/work",
-                "/usr/bin/cc", "/sdk", *self.metadata["nativeFlags"], "-Wl,-Map=/out/link.map",
-                "--", *files]
+        args = self.command(identity, mode)
         isolated = self.toolchain(producer)
         row, trace = isolated.execute(folder / "build", args)
+        return self.inspect(producer, folder, mode, detailed, tools, identity, row, trace)
+
+    def inspect(self, producer, folder, mode, detailed, tools, identity, row, trace):
+        """Preserve a completed native build independently of the IR traversal."""
         check("error" not in row, f"isolated build failed: {row.get('error')}")
+        check(trace["args"] == self.command(identity, mode) and
+              isolation.requests(folder / "build/trace", "/host/compiler") == [trace["args"]],
+              "compiler build arguments changed")
         executable, contents = artifacts(folder / "build", row, trace, identity,
                                          self.linker, self.metadata)
         report = {"sources": self.files, "sdk": self.sdk.name, "adapter": tools["adapter"],
                   "linker": self.linker.hashes, "mode": mode, "producer": tools["compiler"],
                   "identity": identity, "output": contents, "trace": trace,
                   "transport": scalar.transport(row)}
+        write(folder / "native.json", report)
         if detailed:
-            request = ["program", "snapshot", mode, "/sdk", *files]
-            _, history = isolated.execute(folder / "core", request, stream=True)
+            request = ["program", "snapshot", mode, "/sdk", *source_args(self.files)]
+            _, history = self.toolchain(producer).execute(folder / "core", request, stream=True)
             check(len(history["tools"]) == 2, "unexpected subprocess producing compiler IR")
             report["snapshotTrace"] = history
             report["snapshot"] = snapshot(folder / "core/stdout.json", contents["objects"])
@@ -354,6 +377,10 @@ def create(root, out, seed, manifest, adapter, sdk, metadata, linker):
     write(folder / "inputs.json", description)
     print(f"Generation 1: {one['binary']}", flush=True)
     second, two = generation(inputs, first, folder / "two")
+    return finish(folder, description, inputs, first, one, second, two)
+
+
+def finish(folder, description, inputs, first, one, second, two):
     check(two["producer"] == one["binary"], "generation 2 used the wrong producer")
     print(f"Generation 2: {two['output']['executable']}", flush=True)
     third, three = generation(inputs, second, folder / "three")
@@ -409,7 +436,9 @@ def restore(root, out, manifest, adapter, sdk, metadata, linker, report):
         allowed = {str(isolation.command("bwrap")), "/host/compiler", "/host/adapter",
                    *native.executables}
         for step, field in (("build", "trace"), ("core", "snapshotTrace")):
-            check(isolation.processes(directory / step / "trace", allowed) == saved[field]["tools"],
+            log = directory / step / "trace"
+            check(isolation.processes(log, allowed) == saved[field]["tools"] and
+                  isolation.requests(log, "/host/compiler") == [saved[field]["args"]],
                   f"changed execution trace for {key}/{step}")
         row = json.loads(regular(directory / "build/stdout.json").read_bytes())
         _, observed = artifacts(directory / "build", row, saved["trace"], saved["identity"],

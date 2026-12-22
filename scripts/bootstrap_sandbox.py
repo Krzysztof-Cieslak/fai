@@ -133,20 +133,39 @@ def linked_inputs(layout, objects, linker, sdk):
     return actual
 
 
-def processes(directory, executables):
-    """Read successful exec calls only. The raw per-process traces are retained."""
-    result = []
+def executions(directory):
+    """Require complete, successful exec records, including argument vectors."""
     for trace in sorted(directory.glob("exec.*")):
+        check(trace.is_file() and not trace.is_symlink(), "invalid execution log")
         for line in trace.read_text().splitlines():
             if not line.startswith(("execve(", "execveat(")):
                 continue
             match = re.fullmatch(r'execve\("([^"\\]+)", (.*)\)\s+= 0', line)
             check(match is not None, f"unaccounted execution: {line[:180]}")
             path = virtual(match[1])
-            check(path in executables, f"unexpected executable in rebuild: {path}")
-            result.append(path)
+            yield path, match[2]
+
+
+def processes(directory, executables):
+    result = []
+    for path, _ in executions(directory):
+        check(path in executables, f"unexpected executable in rebuild: {path}")
+        result.append(path)
     check(result, "execution trace was empty")
     return sorted(result)
+
+
+def requests(directory, tool):
+    """Only decode virtual paths and arguments in the fixed build protocol."""
+    args = []
+    for path, record in executions(directory):
+        if path == tool:
+            argv, end = json.JSONDecoder().raw_decode(record)
+            check(isinstance(argv, list) and argv and argv[0] == tool
+                  and record[end:].startswith(", [") and record.endswith("]"),
+                  f"incomplete arguments for {tool}")
+            args.append(argv[1:])
+    return args
 
 
 def ensure_empty(directory):
@@ -203,6 +222,7 @@ class Sandbox:
         launched = processes(trace, permitted)
         check(launched.count("/host/compiler") == launched.count(str(sandbox[0])) == 1,
               "missing compiler or isolation boundary in execution trace")
+        check(requests(trace, "/host/compiler") == [arguments], "compiler inputs differ from request")
         with (folder / "stdout.json").open("rb") as source:
             observation = json.loads(source.readline() if stream else source.read())
         check(observation.get("schemaVersion") == 1, "unrecognized compiler result")
