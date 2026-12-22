@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bootstrap_measure as measure
 import bootstrap_qualification as qualification
 import bootstrap_rebuild as rebuild
+import bootstrap_report as report
 import bootstrap_verify as verify
 
 
@@ -137,3 +138,67 @@ class CostTests(unittest.TestCase):
                     "finalLiveObjects": 0, "baselineLiveBytes": 0, "finalLiveBytes": 0}
         text = "fai-peak-rss-kib: 7\nfai-allocation-stats: " + json.dumps(counters)
         self.assertEqual(measure.resource_usage(text.encode()), {"peakRssKiB": 7, "counters": counters})
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.reports = self.root / "reports"
+        self.reports.mkdir()
+        self.run = self.root / "rebuilds" / "run-example"
+        self.directory = self.run / "qualification"
+        self.directory.mkdir(parents=True)
+        generations = {}
+        result = {"sources": {}, "sdk": "sdk", "adapter": "adapter", "linker": {},
+                  "mode": "default", "snapshot": {}, "output": {
+                      "signatures": "sig", "locals": "bind", "diagnostics": [],
+                      "work": "work", "objects": {}, "linkedInputs": [], "executable": "exe"}}
+        for name in ("one", "two", "three"):
+            path = self.run / name / "generation.json"
+            path.parent.mkdir()
+            rebuild.write(path, {**result, "producer": name})
+            generations[name] = {"report": rebuild.compiler.file_digest(path)}
+        record = {"schemaVersion": 1, "directory": self.run.name, "generations": generations}
+        rebuild.write(self.run / "rebuild.json", record)
+        rebuild.write(self.reports / "self-build-ci.json", record)
+        fingerprint = rebuild.digest(record)
+        indices = {}
+        for name in qualification.PARTS:
+            path = self.directory / f"{name}.json"
+            group = self.directory / f"{name}-a"
+            group.mkdir()
+            rebuild.write(group / "result.json", {"value": name})
+            rebuild.write(path, {"schemaVersion": 1, "directory": group.name, "part": name,
+                                 "inputs": {"rebuild": fingerprint}, "files": rebuild.inventory(group)})
+            indices[name] = rebuild.compiler.file_digest(path)
+        self.summary = {"schemaVersion": 1, "directory": self.run.name, "rebuild": fingerprint,
+                        "checks": indices}
+        self.path = self.reports / "qualification-ci.json"
+        rebuild.write(self.path, self.summary)
+
+    def test_relocated_observations(self):
+        _, _, rows = report.results(self.root, "ci")
+        self.assertEqual(rows["controls"], {"value": "controls"})
+
+    def test_missing_group(self):
+        del self.summary["checks"]["suites"]
+        rebuild.write(self.path, self.summary)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            report.results(self.root, "ci")
+
+    def test_generation_modified_after_publication(self):
+        rebuild.write(self.run / "three" / "generation.json", {})
+        with self.assertRaisesRegex(ValueError, "generation three changed"):
+            report.results(self.root, "ci")
+
+    def test_mixed_measurements(self):
+        file = self.directory / "edits.json"
+        entry = qualification.read(file)
+        entry["inputs"]["rebuild"] = "other"
+        rebuild.write(file, entry)
+        self.summary["checks"]["edits"] = rebuild.compiler.file_digest(file)
+        rebuild.write(self.path, self.summary)
+        with self.assertRaisesRegex(ValueError, "different compiler"):
+            report.results(self.root, "ci")

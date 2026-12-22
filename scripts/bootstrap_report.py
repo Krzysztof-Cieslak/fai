@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Render a retained self-build comparison without executing a compiler."""
+
+import argparse
+from pathlib import Path
+
+import bootstrap_measure as measure
+from bootstrap_native import check
+import bootstrap_qualification as qualification
+import bootstrap_rebuild as rebuild
+import compiler
+
+
+def results(root, profile):
+    summary = qualification.read(root / "reports" / f"qualification-{profile}.json")
+    report = qualification.read(root / "reports" / f"self-build-{profile}.json")
+    check(summary["schemaVersion"] == report["schemaVersion"] == 1
+          and set(summary["checks"]) == set(qualification.PARTS)
+          and summary["rebuild"] == rebuild.digest(report)
+          and summary["directory"] == report["directory"], "incomplete or stale comparison")
+    run = root / "rebuilds" / report["directory"]
+    check(run.parent == root / "rebuilds" and run == run.resolve(strict=True),
+          "invalid retained directory")
+    check(qualification.read(run / "rebuild.json") == report, "inconsistent generation report")
+    records = {}
+    for name, identity in summary["checks"].items():
+        path = run / "qualification" / f"{name}.json"
+        check(compiler.file_digest(path) == identity, f"{name}: evidence index changed")
+        inputs = qualification.read(path)["inputs"]
+        check(inputs["rebuild"] == summary["rebuild"], f"{name}: different compiler")
+        records[name] = qualification.completed(path, name, inputs)
+    generations = {}
+    for key in ("one", "two", "three"):
+        path = run / key / "generation.json"
+        check(compiler.file_digest(path) == report["generations"][key]["report"],
+              f"generation {key} changed")
+        generations[key] = qualification.read(path)
+    rebuild.same_build(generations["two"], generations["three"])
+    return report, generations, records
+
+
+def seconds(ns):
+    return f"{ns / 1e9:,.3f}"
+
+
+def mib(value):
+    return f"{value / 2**20:,.1f}"
+
+
+def render(report, generations, checks):
+    second = generations["two"]
+    print("## Compiler self-build\n")
+    print(f"Source `{report['sourceRevision']}` · Seed `{report['seed']['pin']['revision']}` · "
+          f"`{report['seed']['pin']['target']}`\n")
+    print(f"Both isolated builds produced **{report['objects']:,} identical objects** "
+          f"from {len(report['sources'])} compiler sources. "
+          f"Link inputs: {len(second['output']['linkedInputs']):,}.\n")
+    print(f"- Executable SHA-256: `{second['output']['executable']}`")
+    print(f"- Typed and owned IR SHA-256: `{report['core']}`")
+    print(f"- Independent ownership checks: {checks['ownership']['two']['blocks']:,} blocks "
+          f"across {checks['ownership']['two']['definitions']:,} definitions per compiler.")
+    print(f"- Compiler tests: {checks['suites']['count']:,} cases with the seed and each generation.")
+    print("- The compiler rejected missing sources, modified standard sources and an intentional "
+          "type error. Separate source changes altered one diagnostic and one generated operation.")
+    print("\n### Identical-source compiler controls\n")
+    controls = checks["controls"]
+    host = controls["host"]
+    print(f"{host['cpu']} · {host['system']} · {len(host['affinity'])} logical CPUs available "
+          f"· process limits `{host['limits']}`\n")
+    print("Each compiler checked, lowered and encoded every compiler definition with ordinary "
+          "settings. Elapsed time includes process startup and shutdown. Allocation counters and "
+          "process peak RSS come from separate executions of the same objects with counters enabled. "
+          "Single observations are descriptive. Negative deltas denote added cost in the default build.\n")
+    print("| Compiler | Time (s) | Allocations | Δ vs default | Allocated MiB | Peak live MiB | "
+          "Peak backing MiB | Retained slabs MiB | Peak RSS MiB |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for name in measure.MODES:
+        item = controls["modes"][name]
+        storage = item["storage"]
+        c = storage["counters"]
+        delta = item.get("disabledMinusEnabled", {}).get("allocations", 0)
+        print(f"| `{name}` | {seconds(item['time']['executionNs'])} | {c['allocations']:,} | "
+              f"{delta:+,} | {mib(c['allocatedBytes'])} | {mib(c['peakLiveBytes'])} | "
+              f"{mib(c['peakBackingBytes'])} | {mib(c['retainedSlabBytes'])} | "
+              f"{mib(storage['peakRssKiB'] * 1024)} |")
+    print("\n### Analysis costs\n")
+    print("| Compiler | " + " | ".join(measure.PHASES) + " |")
+    print("|---|" + "---:|" * len(measure.PHASES))
+    for name in measure.MODES:
+        phases = controls["modes"][name]["time"]["phases"]
+        print(f"| `{name}` | " + " | ".join(f"{phases[p]['wallMs']:,} ms" for p in measure.PHASES) + " |")
+    print("\n### Compiler edits\n")
+    print("| Edit | Check (s) | Build after check (s) | Clean build (s) | Inference groups | "
+          "Object cache misses |")
+    print("|---|---:|---:|---:|---:|---:|")
+    edits = checks["edits"]["observations"]
+    for name in ("initial", "unchanged", "comment", "instruction", "error", "moved", "signature", "repaired"):
+        item = edits[name]
+        print(f"| {name} | {seconds(item['checkNs'])} | {seconds(item['buildAfterCheckNs'])} | "
+              f"{seconds(item['coldBuildNs'])} | {item['checkWork']['inference']:,} | "
+              f"{len(item['cacheMisses']):,} |")
+    print("\n| Test revision | Session (s) | Clean test (s) | Inference groups | Outcome |")
+    print("|---|---:|---:|---:|---|")
+    for name in ("initial", "warm", "changed", "repair"):
+        item = checks["tests"]["observations"][name]
+        print(f"| {name} | {seconds(item['testNs'])} | {seconds(item['coldTestNs'])} | "
+              f"{item['work']['inference']:,} | {item['result']['status']} |")
+    print("\nThe changed test intentionally fails. Every revision agreed with a clean evaluation.\n")
+    print("| Edits | Unrelated modules | Retained queries | Peak live MiB | Peak backing MiB | Peak RSS MiB |")
+    print("|---:|---:|---:|---:|---:|---:|")
+    for key in ("short", "long", "large"):
+        item = checks["space"][key]
+        c = item["storage"]
+        print(f"| {item['edits']} | {item['unrelated']} | {item['retained']:,} | "
+              f"{mib(c['peakLiveBytes'])} | {mib(c['peakBackingBytes'])} | "
+              f"{mib(item['peakRssKiB'] * 1024)} |")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--directory", type=Path, default=compiler.ROOT / "target/bootstrap")
+    parser.add_argument("--profile", choices=compiler.PROFILES, default="ci")
+    args = parser.parse_args()
+    render(*results(args.directory.resolve(strict=True), args.profile))

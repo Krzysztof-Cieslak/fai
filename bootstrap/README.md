@@ -172,6 +172,80 @@ identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
   include tracing and serve as local observations only. Use the separate
   [uninstrumented benchmarks](../docs/BENCHMARK.md) for speed comparisons.
 
+## Compiler self-build
+
+Run on a native Linux x86-64 system with GNU `cc`/`ld`, `ldd`, `strace`
+and Bubblewrap with user namespaces enabled. The full Git history must
+include the revision in `bootstrap/seed.toml`. Python 3.11+ and the pinned
+Rust toolchain prepare the tools. Run the commands serially; each retains
+its evidence under `target/bootstrap/`.
+
+```sh
+python3 -B scripts/bootstrap.py self-build
+python3 -B scripts/bootstrap.py qualify --no-build
+python3 -B scripts/bootstrap_report.py
+```
+
+`self-build` verifies the Rust seed (generation 0), builds generation 1 in a
+frozen copy of the private package with an empty seed cache, and uses the
+Fai-written compilers to build generations 2 and 3. Each rebuild receives a
+new copy of the producer executable, Fai sources, adapter and SDK, an empty
+cache and an empty output directory. The guest sees these paths and a
+specific inventory of host linker tools, startup files, dynamic libraries
+and linker scripts. It has its own process and network namespaces. No
+checkout, seed, Cargo target tree, or prior build directory is mounted. The
+host harness supplies the command and checks the result. The Fai compiler
+itself selects definitions, analyzes ownership, constructs instructions,
+submits batches and invokes the linker.
+
+`strace` records each executed tool and its arguments. A separate C link
+establishes the host input order. The comparison checks the GNU link map,
+the precise adapter requests and replies, cache payload integrity, compiler
+types and diagnostic work, linked definitions, typed and owned IR, machine
+signatures, instructions, object files and executable. The system directory
+aliases `/bin`, `/lib` and `/lib64` resolve to their `/usr` counterparts.
+All guest source and artifact paths are fixed. No timestamps, object sections
+or linker identifiers are stripped. Timings, process IDs, temporary host
+paths and cache keys containing the producer identity vary independently of
+the compared bytes.
+
+`qualify` revalidates the saved rebuild and runs the following checks.
+`--no-build` requires an existing pinned seed; the current adapter, SDK
+exporter and oracle still use Cargo. Use `--part NAME` to run one check
+independently. After separate runs, `--part summary` checks every evidence
+index and its associated input and output digests. The report renderer also
+accepts `--directory PATH` pointing to an extracted evidence archive.
+
+| Name | What it checks |
+|---|---|
+| `programs` | Known answers and seed execution, JIT and AOT through all three compilers, diagnostics, allocation controls and machine signatures |
+| `refusals` | Missing compiler source, modified Prelude and a compiler type error, all before any native output |
+| `mutations` | Changing one diagnostic or a reachable arithmetic helper changes exactly the expected object and the resulting compiler's behavior |
+| `ownership` | Independent Rust interpretation of all projected ownership blocks, including synthesized loops, from each compiler |
+| `controls` | Generation 2 and five copies built with one mechanism disabled, all compiling the same complete compiler sources with default settings |
+| `space` | Repeated fixed-size source edits, with different counts of unrelated modules, measuring work, memo count, allocation, backing and process RSS |
+| `edits` | Warm checks and builds after a comment, a private edit, an error, movement, a signature change and a repair; compare every revision with fresh outputs |
+| `tests` | A compiler command edit breaks a named test, then a repair restores it. Fresh and warm diagnostics and test observations must agree. |
+| `suites` | Run the private compiler tests with the pinned seed and all three compilers, checking the entire set of case identities |
+
+`controls` relinks the same native objects with a release runtime for
+timing. An assertion-enabled runtime reports Fai allocations, copies,
+peak live storage, retained backing and peak RSS in a separate process.
+The emitted instruction identities, types and work must agree between
+executions. Warm build and test timings also use the counter-free runtime.
+Wall times on a shared machine are observations; the guards use equal
+answers, work counts and storage bounds. See the [compiler protocol](../compiler/README.md#comparing-compiler-generations)
+for the checks inside a compiler profile.
+
+`reports/self-build-ci.json` selects the verified run under `rebuilds/`.
+`reports/qualification-ci.json` is published only for a complete comparison.
+The manual **Compiler qualification** workflow runs the same commands and
+keeps raw artifacts for 14 days. The compiler and SDK in an archive are
+executable native code; only execute trusted artifacts. To recover from a
+failed comparison, keep the failed run, verify the original seed and build
+in a new directory. Neither installation nor the public release channel is
+changed by this workflow.
+
 ## Optimization coverage
 
 This table ties the mechanisms in the reference implementation to the independent
@@ -197,5 +271,5 @@ targets in [`crates/fai-tests/tests`](../crates/fai-tests/tests/).
 Run the tooling tests without building Rust:
 
 ```sh
-python3 -m unittest discover -s scripts/tests -p test_bootstrap.py
+python3 -m unittest discover -s scripts/tests -p 'test_bootstrap*.py'
 ```
