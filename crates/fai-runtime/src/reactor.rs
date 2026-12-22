@@ -2679,6 +2679,8 @@ mod tests {
 
     #[test]
     fn tcp_loopback_echo_through_the_net_ops() {
+        let _guard = crate::tests::lock();
+        let before = (crate::live_count(), crate::live_bytes());
         // A full TCP round trip through the runtime `fai_net_*` operations: a server
         // task accepts one connection, reads, and echoes; the client connects,
         // sends, and reads the echo back — all on the scheduler, parking on the
@@ -2711,6 +2713,7 @@ mod tests {
             }
         }));
         assert_eq!(of_imm(result), 1, "the client received the echoed bytes");
+        assert_eq!((crate::live_count(), crate::live_bytes()), before);
     }
 
     /// Reads a `(Bytes, String, Int)` datagram tuple (`udpRecv`'s payload), dupping
@@ -2733,6 +2736,8 @@ mod tests {
 
     #[test]
     fn udp_loopback_roundtrip_through_the_net_ops() {
+        let _guard = crate::tests::lock();
+        let before = (crate::live_count(), crate::live_bytes());
         // A UDP round trip through the runtime `fai_udp_*` operations: a client
         // socket sends a datagram to a server socket, which receives it (with the
         // sender's address) and echoes it back to that address; the client then
@@ -2773,6 +2778,7 @@ mod tests {
             }
         }));
         assert_eq!(of_imm(result), 1, "the client received the echoed datagram");
+        assert_eq!((crate::live_count(), crate::live_bytes()), before);
     }
 
     #[test]

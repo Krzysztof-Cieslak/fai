@@ -640,6 +640,8 @@ mod tests {
     #[test]
     fn structural_operations_ignore_cache_state() {
         let _lock = SERIAL.lock().unwrap();
+        let _guard = crate::tests::lock();
+        let heap = (crate::live_count(), crate::live_bytes());
         let first = compile("a+", TEXT).unwrap();
         let second = compile("a+", TEXT).unwrap();
         let before = storage_counts();
@@ -652,6 +654,7 @@ mod tests {
         crate::fai_drop(a);
         crate::fai_drop(b);
         assert_eq!(storage_counts(), (before.0 - 2, before.1, before.2));
+        assert_eq!((crate::live_count(), crate::live_bytes()), heap);
     }
     #[test]
     fn shared_searches_retain_only_the_configured_scratch_count() {
@@ -676,6 +679,8 @@ mod tests {
     #[test]
     fn invalid_native_requests_are_checked_before_searching() {
         let _lock = SERIAL.lock().unwrap();
+        let _guard = crate::tests::lock();
+        let heap = (crate::live_count(), crate::live_bytes());
         let program = compile(".", TEXT).unwrap();
         let query = array(vec![
             crate::imm_int(1),
@@ -685,6 +690,7 @@ mod tests {
         ]);
         assert_eq!(request(&program, "é".as_bytes(), query, false).err().unwrap().code, 7);
         crate::fai_drop(query);
+        assert_eq!((crate::live_count(), crate::live_bytes()), heap);
     }
 
     #[test]

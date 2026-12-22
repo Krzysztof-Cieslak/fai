@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+- Isolate TCP, UDP and regex tests that allocate Fai values so parallel
+  runtime tests can check live objects and bytes reliably.
+
 ### Deferred
 - Add polymorphic inference, higher-order functions, pattern coverage,
   closure storage, list reuse and interprocedural ownership to the private
