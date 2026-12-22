@@ -27,6 +27,43 @@ let tests = Test.describe "compiler commands" [
   Test.test "reject surplus arguments" (fun _ ->
     Expect.isTrue "surplus" (Result.isErr (CompilerCommand.parse ["identify", "extra"]))),
   Test.test "preserve ordered linker flags and sources" native,
+  Test.test "snapshot selects the entry before its dependencies" (fun _ ->
+    Expect.isTrue "snapshot" (CompilerCommand.parse [
+      "program",
+      "snapshot",
+      "default",
+      "sdk",
+      "Main.fai",
+      "Lib.fai"
+    ] = Ok (CompilerCommand.Compile NativeDriver.Program (NativeDriver.Snapshot "default" "sdk" [
+      "Main.fai",
+      "Lib.fai"
+    ])))),
+  Test.test "a profile can disable one optimization" (fun _ ->
+    Expect.isTrue "profile" (CompilerCommand.parse [
+      "program",
+      "profile",
+      "no-reuse",
+      "sdk",
+      "Main.fai"
+    ] = Ok (CompilerCommand.Compile NativeDriver.Program (NativeDriver.Profile "no-reuse" "sdk" [
+      "Main.fai"
+    ])))),
+  Test.test "reject a snapshot with no entry" (fun _ ->
+    Expect.isTrue "missing" (Result.isErr (CompilerCommand.parse [
+      "program",
+      "snapshot",
+      "default",
+      "sdk"
+    ]))),
+  Test.test "reject profiling an unknown control" (fun _ ->
+    Expect.isTrue "control" (Result.isErr (CompilerCommand.parse [
+      "program",
+      "profile",
+      "unrecognized",
+      "sdk",
+      "Main.fai"
+    ]))),
   Test.test "require a source after the separator" (fun _ ->
     Expect.isTrue "entry" (Result.isErr (CompilerCommand.parse (List.append build ["--"])))),
   Test.test "reject an unknown optimization control" (fun _ ->
