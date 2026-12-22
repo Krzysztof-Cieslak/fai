@@ -251,6 +251,22 @@ let fallback root trace db = drive 128 (Fetch root) [] Set.empty trace { db with
   index = Some QueryIndex.empty
 }
 
+resumeRoot : 'q -> Progress 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
+let resumeRoot root progress =
+  match progress with
+  | Pause resume -> Pause (fun _ -> resumeRoot root (resume ()))
+  | Complete db answer ->
+    let trace = answer.trace
+    drive 128 (Fetch root) [] Set.empty { trace with runs = List.reverse trace.runs } db
+
+// The already evaluated prefix read only earlier, current dependencies.
+// Keep that continuation when a new edge needs normal demand traversal.
+continueUpdate : 'q -> 'q -> Step 'i 'q 'a 'v -> List (Edge 'i 'q) -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
+let continueUpdate root key action deps trace db =
+  let next = { db with index = Some QueryIndex.empty }
+  let progress = drive 128 (Compute key action deps) [] (Set.singleton key) trace next
+  if key = root then progress else resumeRoot root progress
+
 refresh : Int -> 'q -> Refresh 'i 'q 'a 'v -> QueryIndex.Index 'i 'q -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
 let refresh budget root work index trace db =
   if budget <= 0 then
@@ -276,8 +292,8 @@ let refresh budget root work index trace db =
             let task = Update key (resume result.value) (Derived child result.changed :: deps)
             refresh (budget - 1) root task index { trace with edges = trace.edges + 1 } db
           else
-            fallback root trace db
-        | None -> fallback root trace db
+            continueUpdate root key action deps trace db
+        | None -> continueUpdate root key action deps trace db
       | Done value ->
         match Dict.get key db.memos with
         | None -> fallback root trace db
