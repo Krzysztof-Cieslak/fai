@@ -1,0 +1,81 @@
+module Layout
+
+let opener kind =
+  match kind with
+  | Syntax.Equals | Syntax.Arrow | Syntax.Then | Syntax.Else -> true
+  | _ -> false
+
+let continues kind =
+  match kind with
+  | Syntax.Operator | Syntax.ColonColon | Syntax.Pipe -> true
+  | _ -> opener kind
+
+let brackets depth kind =
+  match kind with
+  | Syntax.LParen | Syntax.LBrace | Syntax.LBracket | Syntax.LArrayBracket -> depth + 1
+  | Syntax.RParen | Syntax.RBrace | Syntax.RBracket | Syntax.RArrayBracket ->
+    if depth > 0 then depth - 1 else 0
+  | _ -> depth
+
+// Each byte is visited once. A column counts scalar starts since LF,
+// including trivia. The next token begins on a UTF-8 boundary.
+let advance bytes i end column newline =
+  if i >= end then
+    (column, newline)
+  else
+    let b = Bytes.unsafeGet i bytes
+    if b = 10 then
+      advance bytes (i + 1) end 1 true
+    else
+      advance bytes (i + 1) end (if b < 128 || b >= 192 then column + 1 else column) newline
+
+let close at column contexts tokens =
+  match contexts with
+  | current :: parent :: rest ->
+    if current > column then
+      close at column (parent :: rest) (Syntax.token Syntax.LayoutClose at at :: tokens)
+    else
+      (current, contexts, tokens)
+  | current :: [] -> (current, contexts, tokens)
+  | [] -> (0, contexts, tokens)
+
+transition : Syntax.Token -> Int -> Bool -> List Int -> List Syntax.Token -> List Syntax.Issue -> List Int * List Syntax.Token * List Syntax.Issue
+let transition token column pending contexts tokens errors =
+  let at = token.span.start
+  match contexts with
+  | [] -> ([column], tokens, errors)
+  | current :: _ ->
+    if pending && column > current then
+      (column :: contexts, Syntax.token Syntax.LayoutOpen at at :: tokens, errors)
+    else
+      let issues =
+        if pending then
+          Syntax.issue "FAI1021" at token.span.finish "expected the block body to be indented further" :: errors
+        else
+          errors
+      let (reference, remaining, closed) = close at column contexts tokens
+      if column < reference || (column = reference && not (continues token.kind)) then
+        (remaining, Syntax.token Syntax.LayoutSep at at :: closed, issues)
+      else
+        (remaining, closed, issues)
+
+loop : Bytes -> Array Syntax.Token -> Int -> Int -> Int -> Int -> Bool -> List Int -> List Syntax.Token -> List Syntax.Issue -> Syntax.Layout
+let loop bytes input i offset column depth pending contexts tokens errors =
+  let token = Array.unsafeGet i input
+  let at = token.span.start
+  if token.kind = Syntax.Eof then
+    let (_, _, closed) = close at 0 contexts tokens
+    { diagnostics = List.reverse errors, tokens = Array.fromList (List.reverse (token :: closed)) }
+  else
+    let (col, newline) = advance bytes offset at column false
+    let (stack, before, issues) =
+      if i = 0 || (depth = 0 && newline) then
+        transition token col pending contexts tokens errors
+      else
+        (contexts, tokens, errors)
+    let updated = brackets depth token.kind
+    loop bytes input (i + 1) at col updated (updated = 0 && opener token.kind) stack (token :: before) issues
+
+/// Insert virtual separators and block delimiters into the EOF-terminated token stream.
+internal apply : Bytes -> Syntax.Lexed -> Syntax.Layout
+let apply bytes lexed = loop bytes lexed.tokens 0 0 1 0 false [] [] []

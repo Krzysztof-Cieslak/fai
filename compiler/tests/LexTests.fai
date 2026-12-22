@@ -1,0 +1,113 @@
+module LexTests
+
+let scan text = Lex.scan (Bytes.fromString text)
+
+let kinds text = Array.toList (Array.map (fun token -> token.kind) (scan text).tokens)
+
+let firstError text code start end =
+  match (scan text).diagnostics with
+  | issue :: [] -> issue.code = code && issue.span = Syntax.span start end
+  | _ -> false
+
+let trivia _ =
+  let lexed = scan "/// λ\n////\n(*(*😀*)*)"
+  let comments = List.map (fun c -> c.kind) lexed.comments
+  Expect.isTrue "nested and doc comments" (comments = [
+    Syntax.Doc,
+    Syntax.Line,
+    Syntax.Block
+  ] && lexed.diagnostics = [])
+
+let lines _ =
+  let source = SourceLines.index (Bytes.fromString "aé😀\r\nb\n")
+  Expect.isTrue "scalar positions" (SourceLines.at 7 source = {
+    column = 4,
+    line = 1
+  } && SourceLines.at 8 source = {
+    column = 5,
+    line = 1
+  } && SourceLines.at 9 source = {
+    column = 1,
+    line = 2
+  } && SourceLines.at 100 source = { column = 1, line = 3 })
+
+let layout _ =
+  let bytes = Bytes.fromString "module M\nlet xs =\n  [|\n    1,\n    2\n  |]\nlet y = 3"
+  let laid = Layout.apply bytes (Lex.scan bytes)
+  let values = Array.toList (Array.map (fun t -> t.kind) laid.tokens)
+  Expect.isTrue "brackets suspend layout" (laid.diagnostics = [] && values = [
+    Syntax.Module,
+    Syntax.UpperIdent,
+    Syntax.LayoutSep,
+    Syntax.Let,
+    Syntax.LowerIdent,
+    Syntax.Equals,
+    Syntax.LayoutOpen,
+    Syntax.LArrayBracket,
+    Syntax.Integer,
+    Syntax.Comma,
+    Syntax.Integer,
+    Syntax.RArrayBracket,
+    Syntax.LayoutClose,
+    Syntax.LayoutSep,
+    Syntax.Let,
+    Syntax.LowerIdent,
+    Syntax.Equals,
+    Syntax.Integer,
+    Syntax.Eof
+  ])
+
+let utf8 text =
+  let bytes = Bytes.fromString text
+  let lexed = Lex.scan bytes
+  let laid = Layout.apply bytes lexed
+  let end = Bytes.length bytes
+  let tokens = Array.toList laid.tokens
+  Expect.isTrue "EOF and all ranges are valid" (List.all (valid bytes end) tokens && List.head (List.reverse tokens) = Some (Syntax.token Syntax.Eof end end))
+
+valid : Bytes -> Int -> Syntax.Token -> Bool
+let valid bytes end token =
+  let span = token.span
+  span.start >= 0 && span.start <= span.finish && span.finish <= end && Bytes.isValidUtf8 (Bytes.slice span.start span.finish bytes)
+
+let incremental _ =
+  let db = Query.set "file" (Bytes.fromString "let x = 1") (SyntaxQueries.empty 0)
+  let (warm, _) = Query.get (SyntaxQueries.Layout "file") db
+  let (_, same) = Query.get (SyntaxQueries.Layout "file") (Query.set "other" Bytes.empty warm)
+  Expect.isTrue "no work for an unrelated source" (same.trace.runs = [])
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "lexical analysis" [
+  Test.test "empty input" (fun _ -> Expect.isTrue "EOF" (kinds "" = [Syntax.Eof])),
+  Test.test "distinguish characters from type variables" (fun _ ->
+    Expect.isTrue "ticks" (kinds "'é' 'a '\\n' '_" = [
+      Syntax.Character,
+      Syntax.TypeVar,
+      Syntax.Character,
+      Syntax.TypeVar,
+      Syntax.Eof
+    ])),
+  Test.test "nested block trivia" trivia,
+  Test.test "columns across multibyte characters and CRLF" lines,
+  Test.test "layout around an array literal" layout,
+  Test.test "virtual token depends on indentation" (fun _ ->
+    Expect.isTrue "dedent" (List.length (badIndent ()).diagnostics = 1)),
+  Test.test "maximum magnitude" (fun _ ->
+    Expect.isTrue "all radices" ((scan "18446744073709551615 0xffff_ffff_ffff_ffff 0o1777777777777777777777").diagnostics = [])),
+  Test.test "overflow after Unicode" (fun _ ->
+    Expect.isTrue "bytes" (firstError "// é😀\n18446744073709551616" "FAI1005" 10 30)),
+  Test.test "surrogate" (fun _ ->
+    Expect.isTrue "scalar" (firstError "\"\\u{D800}\"" "FAI1006" 1 9)),
+  Test.test "invalid radix suffix" (fun _ ->
+    Expect.isTrue "suffix" (firstError "0b122" "FAI1005" 0 5)),
+  Test.test "reject invalid input encoding" (fun _ ->
+    Expect.isTrue "encoding" (Result.isErr (SyntaxQueries.put "file" (Bytes.fromList [
+      255
+    ]) (SyntaxQueries.empty 0)))),
+  Test.test "unrelated revisions leave a token stream warm" incremental,
+  Test.property "all ranges stay in bounds at scalar boundaries" Test.string utf8
+]
+
+let badIndent _ =
+  let bytes = Bytes.fromString "let x =\nlet y = 3"
+  Layout.apply bytes (Lex.scan bytes)

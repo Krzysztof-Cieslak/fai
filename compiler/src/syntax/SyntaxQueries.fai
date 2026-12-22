@@ -1,0 +1,40 @@
+module SyntaxQueries
+
+internal type Key =
+  | Tokens String
+  | Layout String
+  | Lines String
+
+internal type Value =
+  | Absent
+  | Lexed Syntax.Lexed
+  | Laid Syntax.Layout
+  | Positions SourceLines.Index
+
+internal type Database = Query.Database String Key Bytes Value
+
+let apply bytes value =
+  match value with
+  | Lexed lexed -> Query.Done (Laid (Layout.apply bytes lexed))
+  | _ -> Query.Done Absent
+
+let fromSource key path source =
+  match source with
+  | None -> Query.Done Absent
+  | Some bytes ->
+    match key with
+    | Tokens _ -> Query.Done (Lexed (Lex.scan bytes))
+    | Layout _ -> Query.Demand (Tokens path) (apply bytes)
+    | Lines _ -> Query.Done (Positions (SourceLines.index bytes))
+
+evaluate : Key -> Query.Step String Key Bytes Value
+let evaluate key =
+  match key with
+  | Tokens path | Layout path | Lines path -> Query.Input path (fromSource key path)
+
+internal empty : Int -> Database
+let empty capacity = Query.create capacity evaluate (fun a b -> a = b)
+
+internal put : String -> Bytes -> Database -> Result Database String
+let put path bytes db =
+  if Bytes.isValidUtf8 bytes then Ok (Query.set path bytes db) else Err "invalid UTF-8"

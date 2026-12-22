@@ -1,0 +1,171 @@
+module Lex
+
+// Cursor positions are UTF-8 byte offsets. ASCII delimiters cannot occur
+// in continuation bytes, so comment and string scans may advance by byte.
+let at bytes i = if i < Bytes.length bytes then Bytes.unsafeGet i bytes else (-1)
+
+let width b = if b < 128 then 1 else if b < 224 then 2 else if b < 240 then 3 else 4
+
+let lineEnd bytes i =
+  match at bytes i with
+  | -1 | 10 | 13 -> i
+  | _ -> lineEnd bytes (i + 1)
+
+let blockEnd bytes i depth =
+  let b = at bytes i
+  if b < 0 then
+    (i, false)
+  else if b = 40 && at bytes (i + 1) = 42 then
+    blockEnd bytes (i + 2) (depth + 1)
+  else if b = 42 && at bytes (i + 1) = 41 then
+    if depth = 1 then (i + 2, true) else blockEnd bytes (i + 2) (depth - 1)
+  else
+    blockEnd bytes (i + 1) depth
+
+let hexEscape bytes start i value =
+  let b = at bytes i
+  let d = LexNumber.digit b
+  if d < 16 then
+    // Consume the entire digit run even after it exceeds the scalar range.
+    let next = if value > 0x10ffff then value else value * 16 + d
+    hexEscape bytes start (i + 1) next
+  else
+    let valid = i > start && b = 125 && value <= 0x10ffff && (value < 0xd800 || value > 0xdfff)
+    (if b = 125 then i + 1 else i, valid)
+
+let escape bytes i errors =
+  match at bytes i with
+  | 110 | 116 | 114 | 48 | 92 | 34 | 39 -> (i + 1, errors)
+  | 117 ->
+    let (end, valid) =
+      if at bytes (i + 1) = 123 then hexEscape bytes (i + 2) (i + 2) 0 else (i + 1, false)
+    if valid then
+      (end, errors)
+    else
+      let message = "invalid unicode escape; expected `\\u{...}` containing a Unicode scalar value"
+      (end, Syntax.issue "FAI1006" (i - 1) end message :: errors)
+  | -1 -> (i, Syntax.issue "FAI1006" (i - 1) i "unterminated escape sequence" :: errors)
+  | byte ->
+    let end = i + width byte
+    (end, Syntax.issue "FAI1006" (i - 1) end "unknown escape sequence" :: errors)
+
+let stringEnd bytes start i errors =
+  match at bytes i with
+  | -1 | 10 -> (i, Syntax.issue "FAI1002" start i "unterminated string literal" :: errors)
+  | 34 -> (i + 1, errors)
+  | 92 ->
+    let (next, issues) = escape bytes (i + 1) errors
+    stringEnd bytes start next issues
+  | _ -> stringEnd bytes start (i + 1) errors
+
+let quote bytes start tokens errors =
+  let first = at bytes (start + 1)
+  let following = start + 1 + width first
+  if first = 39 then
+    (start + 2, tokens, Syntax.issue "FAI1004" start (start + 2) "empty character literal" :: errors)
+  else if first = 92 || (first >= 0 && first <> 10 && at bytes following = 39) then
+    let (end, issues) = if first = 92 then escape bytes (start + 2) errors else (following, errors)
+    if at bytes end = 39 then
+      (end + 1, Syntax.token Syntax.Character start (end + 1) :: tokens, issues)
+    else
+      let message = "unterminated character literal; expected closing `'`"
+      (end, tokens, Syntax.issue "FAI1004" start end message :: issues)
+  else if LexNumber.identifierStart first then
+    let end = LexNumber.identifierEnd bytes (start + 2)
+    (end, Syntax.token Syntax.TypeVar start end :: tokens, errors)
+  else
+    let message = "expected a type-variable name or a character literal after `'`"
+    (start + 1, tokens, Syntax.issue "FAI1004" start (start + 1) message :: errors)
+
+let symbol b =
+  match b with
+  | 33 | 36 | 37 | 38 | 42 | 43 | 45 | 47 | 58 | 60 | 61 | 62 | 63 | 64 | 94 | 124 | 126 -> true
+  | _ -> false
+
+let symbolEnd bytes i = if symbol (at bytes i) then symbolEnd bytes (i + 1) else i
+
+let operator b next size =
+  if size = 1 then
+    match b with
+    | 61 -> Syntax.Equals
+    | 124 -> Syntax.Pipe
+    | 58 -> Syntax.Colon
+    | _ -> Syntax.Operator
+  else if size = 2 && b = 58 && next = 58 then
+    Syntax.ColonColon
+  else if size = 2 && b = 45 && next = 62 then Syntax.Arrow else Syntax.Operator
+
+let punctuation b next =
+  match b with
+  | 40 -> Some (Syntax.LParen, 1)
+  | 41 -> Some (Syntax.RParen, 1)
+  | 91 -> if next = 124 then Some (Syntax.LArrayBracket, 2) else Some (Syntax.LBracket, 1)
+  | 93 -> Some (Syntax.RBracket, 1)
+  | 123 -> Some (Syntax.LBrace, 1)
+  | 125 -> Some (Syntax.RBrace, 1)
+  | 44 -> Some (Syntax.Comma, 1)
+  | 46 -> Some (Syntax.Dot, 1)
+  | 124 -> if next = 93 then Some (Syntax.RArrayBracket, 2) else None
+  | _ -> None
+
+loop : Bytes -> Int -> List Syntax.Token -> List Syntax.Comment -> List Syntax.Issue -> Syntax.Lexed
+let loop bytes i tokens comments errors =
+  let b = at bytes i
+  let next = at bytes (i + 1)
+  if b < 0 then
+    {
+      comments = List.reverse comments,
+      diagnostics = List.reverse errors,
+      tokens = Array.fromList (List.reverse (Syntax.token Syntax.Eof i i :: tokens))
+    }
+  else if b = 32 || b = 9 || b = 10 || b = 13 then
+    loop bytes (i + 1) tokens comments errors
+  else if b = 47 && next = 47 then
+    let end = lineEnd bytes (i + 2)
+    let kind = if at bytes (i + 2) = 47 && at bytes (i + 3) <> 47 then Syntax.Doc else Syntax.Line
+    loop bytes end tokens ({ kind = kind, span = Syntax.span i end } :: comments) errors
+  else if b = 40 && next = 42 then
+    let (end, closed) = blockEnd bytes (i + 2) 1
+    let issues =
+      if closed then errors else Syntax.issue "FAI1003" i end "unterminated block comment" :: errors
+    loop bytes end tokens ({ kind = Syntax.Block, span = Syntax.span i end } :: comments) issues
+  else if b = 34 then
+    let (end, issues) = stringEnd bytes i (i + 1) errors
+    loop bytes end (Syntax.token Syntax.Text i end :: tokens) comments issues
+  else if b = 39 then
+    let (end, output, issues) = quote bytes i tokens errors
+    loop bytes end output comments issues
+  else if b >= 48 && b <= 57 then
+    let (token, error) = LexNumber.scan bytes i
+    let issues =
+      match error with
+      | Some problem -> problem :: errors
+      | None -> errors
+    loop bytes token.span.finish (token :: tokens) comments issues
+  else if LexNumber.identifierStart b then
+    let end = LexNumber.identifierEnd bytes (i + 1)
+    let kind =
+      if b >= 65 && b <= 90 then
+        Syntax.UpperIdent
+      else if end - i > 9 then
+        Syntax.LowerIdent
+      else
+        Syntax.keyword (Syntax.spelling bytes (Syntax.span i end))
+    loop bytes end (Syntax.token kind i end :: tokens) comments errors
+  else
+    match punctuation b next with
+    | Some (kind, n) -> loop bytes (i + n) (Syntax.token kind i (i + n) :: tokens) comments errors
+    | None ->
+      if symbol b then
+        let end = symbolEnd bytes (i + 1)
+        let kind = operator b next (end - i)
+        loop bytes end (Syntax.token kind i end :: tokens) comments errors
+      else
+        let end = i + width b
+        let text = Syntax.spelling bytes (Syntax.span i end)
+        let message = "unexpected character `" ++ text ++ "`"
+        loop bytes end tokens comments (Syntax.issue "FAI1001" i end message :: errors)
+
+/// Source text has passed UTF-8 validation before tokenization.
+internal scan : Bytes -> Syntax.Lexed
+let scan bytes = loop bytes 0 [] [] []
