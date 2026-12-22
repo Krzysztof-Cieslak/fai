@@ -12,6 +12,7 @@ import bootstrap
 import bootstrap_corpus
 import bootstrap_scalar
 import bootstrap_functional
+import bootstrap_data
 
 
 class SeedTests(unittest.TestCase):
@@ -284,6 +285,16 @@ class FunctionalEvidenceTests(unittest.TestCase):
     def test_variable_renumbering(self):
         self.compare()
 
+    def test_tuple_binder_retains_its_grouping_and_shared_variables(self):
+        self.candidate["locals"]["M.f"][1][1] = "Bool * 'x"
+        self.reference["definitions"]["M.f"]["locals"] = "(Bool * 'a) * 'a"
+        self.compare()
+
+    def test_nested_record_fields_do_not_group_the_whole_record(self):
+        self.candidate["locals"]["M.f"][1][1] = "{ f : 'x -> Int, p : Bool * 'x }"
+        self.reference["definitions"]["M.f"]["locals"] = "{ f : 'a -> Int, p : Bool * 'a } * 'a"
+        self.compare()
+
     def test_distinct_signature_variables(self):
         self.candidate["signatures"]["M.f"] = "'c -> 'd"
         with self.assertRaisesRegex(ValueError, "scheme"):
@@ -320,3 +331,42 @@ class FunctionalEvidenceTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "closure layout"):
             bootstrap_functional.validate_layout(incompatible)
+
+
+class DataEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.layout = {
+            "wordBytes": 8, "unit": 1, "float": 24, "int": 24,
+            "compact": {"fields": 8, "bit": 1 << 63, "countShift": 59,
+                        "scalarShift": 51, "tagShift": 40},
+            "header": {"rc": 0, "descriptor": 8, "size": 16, "immortal": 1 << 38},
+            "string": {"length": 24, "bytes": 32},
+            "array": {"length": 24, "elements": 32},
+            "closure": {"arity": 32, "captures": 40, "code": 24, "env": 48},
+        }
+
+    def test_private_runtime_layout(self):
+        bootstrap_data.validate_layout(self.layout)
+
+    def test_wrong_array_payload_offset(self):
+        self.layout["array"]["elements"] = 24
+        with self.assertRaisesRegex(ValueError, "array or scalar"):
+            bootstrap_data.validate_layout(self.layout)
+
+    def test_wrong_scalar_mask(self):
+        self.layout["compact"]["scalarShift"] = 52
+        with self.assertRaisesRegex(ValueError, "array or scalar"):
+            bootstrap_data.validate_layout(self.layout)
+
+    def test_orphan_loop_fails_before_reference_verification(self):
+        data = {"definitions": {"M.f": [], "M.other$loop$2": []}}
+        with patch.object(bootstrap_data, "run_json", return_value=data):
+            with self.assertRaisesRegex(ValueError, "unknown loop owner"):
+                bootstrap_data.audit("compiler", "oracle", "sdk", [], "default", {"M.f"})
+
+    def test_missing_loop_blocks_fail_verification(self):
+        data = {"definitions": {"M.f": [{"blocks": [1]}], "M.f$loop$2": [{"blocks": [1, 2]}]}}
+        reply = {"schemaVersion": 1, "blocks": 1}
+        with patch.object(bootstrap_data, "run_json", side_effect=[data, reply]):
+            with self.assertRaisesRegex(ValueError, "incomplete independent"):
+                bootstrap_data.audit("compiler", "oracle", "sdk", [], "default", {"M.f"})

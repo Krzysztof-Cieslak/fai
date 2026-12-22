@@ -40,11 +40,11 @@ def local_vector(items):
     def field(ty):
         depth = 0
         for i, ch in enumerate(ty):
-            if ch == "(":
+            if ch in "({":
                 depth += 1
-            elif ch == ")":
+            elif ch in ")}":
                 depth -= 1
-            elif depth == 0 and ty.startswith("->", i):
+            elif depth == 0 and (ty.startswith("->", i) or ch == "*"):
                 return f"({ty})"
         return ty
     ordered = sorted(items, key=lambda pair: pair[0])

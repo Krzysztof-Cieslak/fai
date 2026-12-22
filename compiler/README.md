@@ -161,3 +161,52 @@ and transparent aliases, and a small set of primitive operations. It
 supports pure and Console-using programs plus forwarded callback effects.
 The full standard-library source graph, general capability rows, opaque
 definitions and package imports still require additional language coverage.
+
+## Data and generated loops
+
+`fai-boot data check SDK FILE...` authenticates nine standard-library sources
+against the digests in `Library` and adds them under reserved input identities.
+`data audit MODE SDK FILE...` includes those modules and synthesized functions.
+`data build` and `data session` take the same arguments as `functional build`
+and `functional session`, including the SDK after the linker argument. User
+paths cannot name the reserved inputs. A changed standard source requires a
+review of the native rules as well as a digest update.
+
+The solver unifies structural record rows with disjoint label constraints.
+Closed field positions sort by label; initializers still evaluate in source
+order. Integer-spelled expressions use their inferred numeric representation.
+The parser rounds decimal Float spellings by exact midpoint comparison when
+one hardware operation on exact operands is insufficient.
+
+`Anf` represents a scalar Float as a binary64 register. Fixed tuples and
+closed records of up to eight Floats travel as groups of registers through
+branches, recursive edges and direct calls. The low-level signature selects
+the private Cranelift convention above two results. At a uniform boundary the
+group becomes a data cell with raw scalar slots; a generic constructor can
+also supply boxed fields. The reader checks that layout before loading
+components. Mixed products use the runtime's scalar bitmap.
+
+`NativeRule` specializes saturated numeric and buffer readers. `IndexProof`
+tracks signed lower bounds and strict upper bounds for one buffer at a time,
+intersecting evidence at joins. Native array writes require a sole local
+owner and enough capacity. Shared updates and growth use the runtime. A
+same-type map over a materialized numeric array can keep a unique buffer;
+fixed Float record elements additionally require the complete expected
+header and a sole owner before writing a field.
+
+`Pipeline` recognizes direct standard producers, maps, filters and left
+folds, sums and lengths. Literal callbacks and known saturated named
+functions can run directly. Crossing a stage requires a bounded proof of
+totality, purity and scalar element types. A retained source is traversed
+in place; unknown callbacks, nested lifted lambdas and unsupported pipelines
+keep their library calls. `CollectionLower` emits each loop under its
+owner and source site, with independent call, ownership and object queries.
+The loop parameters include its captured inputs. A changed helper body can
+therefore regenerate a loop without replacing the caller's machine code.
+
+Additional controls are `no-native`, `no-spread`, `no-bounds`,
+`shadow-bounds`, `no-collections`, `no-callbacks`, `no-fusion` and
+`no-map-reuse`. Run `python3 scripts/bootstrap.py data` from the repository
+root for the native comparisons. The target still uses a restricted Prelude
+and Console entry. It checks user examples for a Boolean result; running
+contracts and compiling the full compiler require additional work.

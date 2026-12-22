@@ -19,6 +19,7 @@ import bootstrap_corpus
 import bootstrap_native
 import bootstrap_scalar
 import bootstrap_functional
+import bootstrap_data
 
 ROOT = compiler.ROOT
 OUT = ROOT / "target/bootstrap"
@@ -136,6 +137,19 @@ def rust_tools(profile):
 
 def rust_example(name, profile, *args, **kwargs):
     return subprocess.run([rust_tools(profile)[name], *args], cwd=ROOT, check=True, **kwargs)
+
+
+def current_compiler(profile):
+    """Build the independent reference with the same source identity as the SDK."""
+    output = subprocess.check_output(
+        ["cargo", "build", "--locked", "--profile", profile, "--message-format",
+         "json-render-diagnostics", "-p", "fai-cli", "--bin", "fai"], cwd=ROOT,
+        env={**os.environ, "FAI_BUILD_PROFILE": profile})
+    artifacts = (json.loads(line) for line in output.splitlines())
+    binaries = [Path(a["executable"]) for a in artifacts if a.get("reason") == "compiler-artifact"
+                and a["target"]["name"] == "fai" and a.get("executable")]
+    require(len(binaries) == 1, "expected a single reference compiler")
+    return binaries[0]
 
 
 def contents(directory):
@@ -292,7 +306,9 @@ def programs(action, profile, candidate, reference):
     metadata = validate_sdk(directory, directory.name, pin()["target"], profile)
     linker = json.loads((OUT / "reports" / f"sdk-{profile}.json").read_text())["linker"]
     inputs = ROOT, OUT, candidate, adapter, directory, metadata, linker, reference
-    if action == "functional":
+    if action == "data":
+        result = bootstrap_data.run(*inputs, tools["bootstrap_oracle"])
+    elif action == "functional":
         result = bootstrap_functional.run(*inputs, tools["bootstrap_oracle"])
     else:
         result = bootstrap_scalar.run(*inputs)
@@ -305,17 +321,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["seed", "check", "sdk", "reference", "compare",
                                             "inventory", "baseline", "syntax", "native", "queries",
-                                            "scalar", "functional"])
+                                            "scalar", "functional", "data"])
     parser.add_argument("files", nargs="*", help="Fai sources for reference, two reports for compare")
     parser.add_argument("--profile", choices=compiler.PROFILES, default="ci")
     parser.add_argument("--no-build", action="store_true", help="require a cached seed")
     parser.add_argument("--fai", type=Path, help="check the private package with another compiler")
     parser.add_argument("--candidate", type=Path, help="already checked fai-boot executable")
     args = parser.parse_args()
-    if args.fai and args.action not in {"check", "queries", "scalar", "functional"}:
-        parser.error("--fai is only valid with check, queries, scalar or functional")
-    if args.candidate and args.action not in {"syntax", "native", "scalar", "functional"}:
-        parser.error("--candidate is only valid with syntax, native, scalar or functional")
+    if args.fai and args.action not in {"check", "queries", "scalar", "functional", "data"}:
+        parser.error("--fai is only valid with check, queries, scalar, functional or data")
+    if args.candidate and args.action not in {"syntax", "native", "scalar", "functional", "data"}:
+        parser.error("--candidate is only valid with syntax, native, scalar, functional or data")
     if args.action in {"syntax", "native"}:
         if args.action == "native" and args.files:
             parser.error("unexpected file arguments")
@@ -342,6 +358,12 @@ def main():
         return
     if args.action in {"inventory", "baseline"}:
         print(report(args.profile, args.action))
+        return
+    if args.action == "data":
+        candidate = (args.candidate.resolve(strict=True) if args.candidate else
+                     check_package(seed(args.profile, args.no_build)))
+        reference = args.fai.resolve(strict=True) if args.fai else current_compiler(args.profile)
+        programs(args.action, args.profile, candidate, reference)
         return
     binary = args.fai.resolve(strict=True) if args.fai else seed(args.profile, args.no_build)
     if args.action in {"scalar", "functional"}:
