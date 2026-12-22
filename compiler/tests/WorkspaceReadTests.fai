@@ -1,0 +1,59 @@
+module WorkspaceReadTests
+
+let load name body db =
+  FunctionalBackend.put name (Bytes.fromString ("module " ++ name ++ "\n" ++ body)) db
+
+let initial =
+  let start = FunctionalBackend.members ["M", "N"] (FunctionalBackend.empty 4096)
+  let provider = load "N" "public answer : Int\nlet answer = 42" start
+  load "M" "let result = N.answer + 1" provider
+
+let check paths db = FunctionalWorkspace.run ScalarWorkspace.Check paths db
+
+let edit _ =
+  let pending = WorkspaceRead.begin "M" 0 initial
+  let changed = load "N" "public answer : Bool\nlet answer = true" initial
+  let result = WorkspaceRead.finish pending 0 ["M", "N"] changed
+  let fresh = check ["M", "N"] changed
+  Expect.isTrue "the stale answer is never published" (result.retries = 1 && result.started < Query.revision result.run.db && result.run.output = fresh.output && not (List.isEmpty fresh.output.diagnostics))
+
+let removal _ =
+  let warm = check ["M", "N"] initial
+  let pending = WorkspaceRead.begin "M" 1 warm.db
+  let changed = FunctionalBackend.remove "N" warm.db
+  let result = WorkspaceRead.finish pending 1 ["M"] changed
+  let fresh = check ["M"] (FunctionalBackend.remove "N" initial)
+  Expect.isTrue "a completed answer can be superseded too" (result.retries = 1 && result.run.output = fresh.output && not (List.isEmpty fresh.output.diagnostics))
+
+let concurrent _ =
+  let pending = WorkspaceRead.begin "M" 4 initial
+  let key = FunctionalBackend.Object (Global.name "N" "answer")
+  let (published, first) = Query.get key initial
+  let merged = WorkspaceRead.finish pending 5 ["M", "N"] published
+  let (_, second) = Query.get key merged.run.db
+  Expect.isTrue "same-revision publication retains independent results" (Result.isOk first.result && merged.retries = 0 && List.isEmpty merged.run.output.diagnostics && first.result = second.result && List.isEmpty second.trace.runs)
+
+let retry ctx =
+  let session = QuerySession.create ctx.runtime.concurrency initial
+  let key = FunctionalBackend.Frontend (FunctionalQueries.Check "M")
+  match QuerySession.begin session key with
+  | None -> Expect.fail "cancelled before entering the compiler"
+  | Some read ->
+    let input = FunctionalBackend.Front (ScalarQueries.Source "N")
+    let bytes = Bytes.fromString "module N\npublic answer : Bool\nlet answer = true"
+    let value = FunctionalBackend.Source (ScalarQueries.Content bytes)
+    let revision = QuerySession.edit session input (Some value)
+    match QuerySession.awaitRead read with
+    | Some result ->
+      let changed = FunctionalBackend.put "N" bytes initial
+      let (_, fresh) = Query.get key changed
+      Expect.isTrue "actual compiler query restarted once" (result.retries = 1 && Some result.revision = revision && result.answer.result = fresh.result)
+    | None -> Expect.fail "missing retry"
+
+tests : Test.Suite Test.Context { Concurrency }
+let tests = Test.describe "resumable compiler reads" [
+  Test.test "edit a provider" edit,
+  Test.test "remove an imported module" removal,
+  Test.test "merge with a completed object request" concurrent,
+  Test.test "cancel a compiler read through the shared session" retry
+]

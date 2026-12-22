@@ -1,0 +1,78 @@
+module WorkspaceRead
+
+// A client can interleave ordinary commands with a bounded piece of a
+// diagnostic request. At most one extra snapshot is held per client. The
+// compiler checks the revision even for reads which completed immediately.
+type Progress = Query.Progress FunctionalBackend.Input FunctionalBackend.Key FunctionalBackend.Setting FunctionalBackend.Value
+
+internal opaque type Pending = { path : String, progress : Progress, revision : Int, serial : Int }
+
+internal begin : String -> Int -> FunctionalBackend.Database -> Pending
+let begin path serial db = {
+  path = path,
+  progress = Query.begin (FunctionalBackend.Frontend (FunctionalQueries.Check path)) db,
+  revision = Query.revision db,
+  serial = serial
+}
+
+internal started : Pending -> String
+let started read =
+  let paused =
+    match read.progress with
+    | Query.Pause _ -> true
+    | Query.Complete _ _ -> false
+  JsonText.object [
+    ("schemaVersion", "1"),
+    ("ok", "true"),
+    ("startedRevision", Int.toString read.revision),
+    ("path", JsonText.string read.path),
+    ("paused", JsonText.boolean paused)
+  ]
+
+let complete progress =
+  match progress with
+  | Query.Pause resume -> complete (resume ())
+  | Query.Complete snapshot outcome -> (snapshot, outcome.trace)
+
+type Trace = Query.Trace FunctionalBackend.Key
+
+combine : Trace -> Trace -> Trace
+let combine a b = {
+  edges = a.edges + b.edges,
+  evictions = a.evictions + b.evictions,
+  hits = a.hits + b.hits,
+  runs = List.append a.runs b.runs,
+  unchanged = a.unchanged + b.unchanged
+}
+
+internal type Completed = { retries : Int, run : FunctionalWorkspace.Run, started : Int }
+
+internal finish : Pending -> Int -> List String -> FunctionalBackend.Database -> Completed
+let finish read serial paths db =
+  let current = FunctionalBackend.members paths db
+  if Query.revision current <> read.revision then
+    // Dropping the stale continuation also discards all of its provisional
+    // query results. Use the current membership, including source removals.
+    {
+      retries = 1,
+      run = FunctionalWorkspace.run ScalarWorkspace.Check paths current,
+      started = read.revision
+    }
+  else
+    let (snapshot, trace) = complete read.progress
+    let warmed =
+      if serial = read.serial then
+        snapshot
+      else if List.isEmpty trace.runs then current else Query.merge trace.runs snapshot current
+    let run = FunctionalWorkspace.run ScalarWorkspace.Check paths warmed
+    { retries = 0, run = { run with trace = combine trace run.trace }, started = read.revision }
+
+internal render : Completed -> String
+let render result = JsonText.object [
+  ("schemaVersion", "1"),
+  ("ok", JsonText.boolean (List.isEmpty result.run.output.diagnostics)),
+  ("startedRevision", Int.toString result.started),
+  ("revision", Int.toString (Query.revision result.run.db)),
+  ("retries", Int.toString result.retries),
+  ("compilation", FunctionalReport.render result.run [] None ScalarReport.empty)
+]
