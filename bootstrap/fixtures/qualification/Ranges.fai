@@ -5,7 +5,9 @@ let pair i = (i, Int.toString i)
 let length rows = List.length (List.filter (fun row -> keep row) rows)
 
 keep : (Int * String) -> Bool
-let keep (key, value) = key % 2 = 0 && String.length value > 0
+let keep item =
+  let (key, value) = item
+  key % 2 = 0 && String.length value > 0
 
 let count lo hi = length (List.map pair (List.range lo hi))
 
