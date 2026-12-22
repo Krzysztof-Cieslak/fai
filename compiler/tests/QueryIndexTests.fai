@@ -67,7 +67,18 @@ let reorder _ =
   let (both, _) = Query.get (Leaf 2) first
   let (switched, answer) = Query.get Choose (Query.set 0 2 both)
   let (_, updated) = Query.get Choose (Query.set 2 18 switched)
-  Expect.isTrue "a later dependency requires fresh validation" (answer.result = Ok 9 && updated.result = Ok 18)
+  Expect.isTrue "a later dependency requires fresh validation" (answer.result = Ok 9 && answer.trace.runs = [
+    Choose
+  ] && updated.result = Ok 18)
+
+let newRead _ =
+  let (warm, _) = Query.get Diamond (initial 0)
+  let (_, answer) = Query.get Diamond (Query.set 0 2 warm)
+  Expect.isTrue "resume the existing computation exactly once" (answer.result = Ok 23 && answer.trace.runs = [
+    Choose,
+    Leaf 2,
+    Diamond
+  ])
 
 let cycle _ =
   let (cold, _) = Query.get Dynamic (initial 0)
@@ -101,6 +112,7 @@ let tests = Test.describe "indexed query revisions" [
   Test.test "deduplicate scheduled readers" diamond,
   Test.test "replace edges through early cutoff" switch,
   Test.test "change dependency order" reorder,
+  Test.test "avoid duplicate evaluation on an unseen dependency" newRead,
   Test.test "introduce and repair a cycle" cycle,
   Test.test "propagate across ten thousand edges" deep,
   Test.test "vary roots and membership" (fun _ -> checked 0),

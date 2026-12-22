@@ -1,0 +1,118 @@
+module FunctionalBackendTests
+
+let put name text db =
+  FunctionalBackend.put name (Bytes.fromString ("module " ++ name ++ "\n" ++ text)) db
+
+let source text = put "M" text (FunctionalBackend.empty 4096)
+
+let run db = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+
+let event key =
+  match key with
+  | FunctionalBackend.Object id -> [Global.text id]
+  | _ -> []
+
+let emitted result = List.sort (List.concatMap event result.trace.runs)
+
+let inferred key =
+  match key with
+  | FunctionalBackend.Frontend (FunctionalQueries.Infer _) -> true
+  | _ -> false
+
+let compareEdit before after expected =
+  let cold = run (source before)
+  let warm = run cold.db
+  let edit = run (put "M" after warm.db)
+  let clean = run (source after)
+  let revert = run (put "M" before edit.db)
+  Expect.isTrue ("incremental objects: " ++ String.join ", " (emitted edit)) (List.isEmpty cold.output.diagnostics && List.isEmpty edit.output.diagnostics && warm.trace.runs = [] && emitted edit = expected && clean.output = edit.output && revert.output = cold.output)
+
+let dependent text = "let helper n = " ++ text ++ "\nlet f x = helper x"
+
+let constant _ = compareEdit (dependent "n + 1") (dependent "n + 2") ["M.f", "M.helper"]
+
+let recursive _ =
+  let loop value = dependent ("if n <= 0 then " ++ value ++ " else helper (n - 1)")
+  compareEdit (loop "1") (loop "2") ["M.helper"]
+
+let captured _ =
+  let closure op = "f : Int -> Int -> Int\nlet f n = fun x -> x + " ++ op
+  compareEdit (closure "n") (closure "1") ["M.f"]
+
+let topology _ =
+  let text = "let a x = x + 1\nlet b x = a x"
+  let loop = "let a x = if x = 0 then 1 else b (x - 1)\nlet b x = a x"
+  compareEdit text loop ["M.a", "M.b"]
+
+let inspected =
+  "public get : List Int -> Int\nlet get xs =\n  match xs with\n  | [] -> 0\n  | x :: _ -> x"
+
+let consumed =
+  "public get : List Int -> Int\nlet get xs =\n  let _ = Some xs\n  match xs with\n  | [] -> 0\n  | x :: _ -> x"
+
+let forward text =
+  let caller = "public pass : List Int -> Int\nlet pass xs = Helper.get xs"
+  put "Helper" text (put "Probe" caller (FunctionalBackend.empty 1024))
+
+let loan _ =
+  let full = FunctionalWorkspace.run ScalarWorkspace.Objects ["Probe", "Helper"]
+  let cold = full (forward inspected)
+  let edit = full (put "Helper" consumed cold.db)
+  let fresh = full (forward consumed)
+  let (_, before) = Query.get (FunctionalBackend.Borrow (Global.name "Probe" "pass")) cold.db
+  let (_, after) = Query.get (FunctionalBackend.Borrow (Global.name "Probe" "pass")) edit.db
+  Expect.isTrue "only the borrowing ABI propagates" (before.result = Ok (FunctionalBackend.Borrowed [
+    true
+  ]) && after.result = Ok (FunctionalBackend.Borrowed [
+    false
+  ]) && emitted edit = [
+    "Helper.get",
+    "Probe.pass"
+  ] && List.length (List.filter inferred edit.trace.runs) = 1 && edit.output = fresh.output)
+
+let token _ =
+  let cells expr =
+    "public type T = | Pair Int Int\npublic make : Int -> Int -> T\nlet make a b = " ++ expr
+  let caller = "let swap p =\n  match p with\n  | Cells.Pair a b -> Cells.make b a"
+  let workspace expr = put "Cells" (cells expr) (put "M" caller (FunctionalBackend.empty 1024))
+  let full = FunctionalWorkspace.run ScalarWorkspace.Objects ["Cells", "M"]
+  let first = full (workspace "Pair a b")
+  let changed = "if a < b then Pair a b else Pair b a"
+  let edit = full (put "Cells" (cells changed) first.db)
+  let fresh = full (workspace changed)
+  Expect.isTrue "reuse convention reaches the forwarding site" (List.isEmpty edit.output.diagnostics && emitted edit = [
+    "Cells.make",
+    "M.swap"
+  ] && edit.output = fresh.output && List.length (List.filter inferred edit.trace.runs) = 1)
+
+let control _ =
+  let text = "let f xs =\n  match xs with\n  | [] -> []\n  | x :: tail -> x :: f tail"
+  let enabled = FunctionalOptimize.enabled
+  let cold = run (source text)
+  let fresh = run (FunctionalBackend.configure { enabled with reuse = false } cold.db)
+  let restored = run (FunctionalBackend.configure enabled fresh.db)
+  Expect.isTrue "storage settings stay below type inference" (emitted fresh = [
+    "M.f"
+  ] && fresh.output <> cold.output && restored.output = cold.output && not (List.any inferred fresh.trace.runs) && not (List.member (FunctionalBackend.Lower (Global.name "M" "f")) fresh.trace.runs))
+
+let error _ =
+  let text = "let f xs =\n  match xs with\n  | [] -> 0\n  | _ :: rest -> f rest"
+  let broken = "let f xs =\n  match xs with\n  | [] -> 0"
+  let first = run (source text)
+  let invalid = run (put "M" broken first.db)
+  let clean = run (source broken)
+  let repaired = run (put "M" text invalid.db)
+  Expect.isTrue "no previous native result on a failed revision" (invalid.output = clean.output && Dict.isEmpty invalid.output.objects && List.map (fun d ->
+    d.issue.code) invalid.output.diagnostics = ["FAI4001"] && repaired.output = first.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "functional incremental compiler" [
+  Test.test "inline a changed eligible helper" constant,
+  Test.test "reject an edited recursive helper at the eligibility query" recursive,
+  Test.test "recompute escaping closure placement" captured,
+  Test.test "regroup after a new recursive edge" topology,
+  Test.test "propagate changed borrowing across files" loan,
+  Test.test "propagate changed reuse across files" token,
+  Test.test "restore ownership after a control" control,
+  Test.test "repair an incomplete match" error
+]
