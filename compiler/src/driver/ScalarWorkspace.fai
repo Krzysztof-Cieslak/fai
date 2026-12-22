@@ -115,6 +115,7 @@ let executable path run =
   | ScalarBackend.Semantic (ScalarQueries.Collected file) -> entry path file next
   | _ -> failure path result next
 
+internal order : Diagnostic -> Diagnostic -> Int
 let order left right =
   compare (left.path, left.issue.span.start, left.issue.span.finish, left.issue.code, left.issue.message) (right.path, right.issue.span.start, right.issue.span.finish, right.issue.code, right.issue.message)
 

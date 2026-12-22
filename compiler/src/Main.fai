@@ -26,10 +26,10 @@ let main host =
   | Ok (CompilerCommand.Render path) -> host.console.writeLine (SourceDriver.format host.fs path)
   | Ok (CompilerCommand.Kernel request) ->
     host.console.writeLine (KernelDriver.run host.fs host.process request)
-  | Ok (CompilerCommand.ScalarCompiler request) ->
-    ScalarDriver.run {
+  | Ok (CompilerCommand.Compile language request) ->
+    NativeDriver.run {
       clock = host.clock,
       console = host.console,
       fs = host.fs,
       process = host.process
-    } request
+    } language request

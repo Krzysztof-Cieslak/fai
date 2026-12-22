@@ -17,6 +17,7 @@ internal type Key =
 
 internal type Report = {
   errors : List Syntax.Issue,
+  locals : Dict Global.Name (List (String * Poly.Ty)),
   signatures : Dict Global.Name FunctionInfo.Signature
 }
 
@@ -236,7 +237,16 @@ let typed id result =
   | Members ids -> Query.Demand (Infer ids) (select id)
   | _ -> Query.Done result
 
-let failed issues = Query.Done (Reported { errors = issues, signatures = Dict.empty })
+let failed issues =
+  Query.Done (Reported { errors = issues, locals = Dict.empty, signatures = Dict.empty })
+
+let binder names slot ty = (Dict.getOr "_" slot names, ty)
+
+locals : Functional.Module -> Global.Name -> FunctionInfo.Typed -> List (String * Poly.Ty)
+let locals file id typed =
+  match Dict.get id file.locations with
+  | None -> []
+  | Some sites -> Dict.values (Dict.map (binder sites.locals) typed.locals)
 
 groups : Functional.Module -> List (List Global.Name) -> Report -> Step
 let groups file pending report =
@@ -252,6 +262,7 @@ let checkedGroup file rest report result =
     let signatures = Dict.map (fun _ typed -> typed.signature) info.definitions
     groups file rest {
       errors = List.append errors report.errors,
+      locals = Dict.union (Dict.map (locals file) info.definitions) report.locals,
       signatures = Dict.union signatures report.signatures
     }
   | Problem problem -> groups file rest { report with
@@ -264,7 +275,7 @@ let checkTypes file result =
   match result with
   | Defined _ ->
     let components = Set.toList (Set.fromList (Dict.values file.groups))
-    groups file components { errors = [], signatures = Dict.empty }
+    groups file components { errors = [], locals = Dict.empty, signatures = Dict.empty }
   | Problem problem ->
     if problem.id.scope = file.name then failed [Functional.locate file problem] else failed []
   | _ -> Query.Done Absent

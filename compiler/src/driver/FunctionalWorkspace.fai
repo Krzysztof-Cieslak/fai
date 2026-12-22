@@ -1,0 +1,127 @@
+module FunctionalWorkspace
+
+internal type Output = {
+  diagnostics : List ScalarWorkspace.Diagnostic,
+  locals : Dict Global.Name (List (String * Poly.Ty)),
+  objects : Dict String Machine.Batch,
+  signatures : Dict Global.Name FunctionInfo.Signature
+}
+
+internal type Run = {
+  db : FunctionalBackend.Database,
+  output : Output,
+  trace : Query.Trace FunctionalBackend.Key
+}
+
+let empty = { diagnostics = [], locals = Dict.empty, objects = Dict.empty, signatures = Dict.empty }
+
+demand : FunctionalBackend.Key -> Run -> Run * FunctionalBackend.Value
+let demand key run =
+  let (db, answer) = Query.get key run.db
+  let old = run.trace
+  let trace = answer.trace
+  let current = {
+    edges = old.edges + trace.edges,
+    evictions = old.evictions + trace.evictions,
+    hits = old.hits + trace.hits,
+    runs = List.append (List.reverse trace.runs) old.runs,
+    unchanged = old.unchanged + trace.unchanged
+  }
+  let result =
+    match answer.result with
+    | Ok value -> value
+    | Err _ -> FunctionalBackend.Failed "cyclic compiler query"
+  ({ run with db = db, trace = current }, result)
+
+let located path issue = { issue = issue, path = path }
+
+diagnose : String -> Syntax.Span -> String -> String -> Run -> Run
+let diagnose path span code reason run =
+  let item = located path (Syntax.issue code span.start span.finish reason)
+  let output = run.output
+  { run with output = { output with diagnostics = item :: output.diagnostics } }
+
+let failed name result run =
+  let why =
+    match result with
+    | FunctionalBackend.Failed message -> message
+    | _ -> "missing compiler result"
+  diagnose name (Syntax.span 0 0) "FAI7002" why run
+
+check : Run -> String -> Run
+let check run path =
+  let (next, result) = demand (FunctionalBackend.Frontend (FunctionalQueries.Check path)) run
+  match result with
+  | FunctionalBackend.Semantic (FunctionalQueries.Reported report) ->
+    let output = next.output
+    let issues = List.map (located path) report.errors
+    { next with
+      output = { output with
+        diagnostics = List.append issues output.diagnostics,
+        locals = Dict.union report.locals output.locals,
+        signatures = Dict.union report.signatures output.signatures
+      }
+    }
+  | _ -> failed path result next
+
+store : String -> Machine.Batch -> Run -> Run
+let store name batch run =
+  let output = run.output
+  { run with output = { output with objects = Dict.insert name batch output.objects } }
+
+objects : List Global.Name -> Run -> Run
+let objects names run =
+  match names with
+  | [] -> run
+  | id :: rest ->
+    let (next, result) = demand (FunctionalBackend.Object id) run
+    match result with
+    | FunctionalBackend.Native batch -> objects rest (store (Global.text id) batch next)
+    | _ -> failed (Global.text id) result next
+
+entry : String -> Functional.Module -> Run -> Run
+let entry path file run =
+  let main = Global.name file.name "main"
+  let runtime = Global.name file.name "runtime"
+  match (Dict.get main file.locations, Dict.get runtime file.locations) with
+  | (None, _) -> diagnose path file.header "FAI0004" "this module has no main definition" run
+  | (_, Some site) ->
+    diagnose path site.binding "FAI7001" "custom runtime requires capability lowering" run
+  | (Some site, None) ->
+    let (next, launch) = demand (FunctionalBackend.Launcher main) run
+    match launch with
+    | FunctionalBackend.Failed why -> diagnose path site.binding "FAI0007" why next
+    | FunctionalBackend.Native batch ->
+      let (ready, result) = demand (FunctionalBackend.Reachable main) next
+      match result with
+      | FunctionalBackend.Definitions ids -> objects ids (store "$launcher" batch ready)
+      | _ -> failed path result ready
+    | _ -> failed path launch next
+
+let executable path run =
+  let (next, result) = demand (FunctionalBackend.Frontend (FunctionalQueries.File path)) run
+  match result with
+  | FunctionalBackend.Semantic (FunctionalQueries.Collected file) -> entry path file next
+  | _ -> failed path result next
+
+internal run : ScalarWorkspace.Mode -> List String -> FunctionalBackend.Database -> Run
+let run mode paths db =
+  let trace = { edges = 0, evictions = 0, hits = 0, runs = [], unchanged = 0 }
+  let initial = { db = FunctionalBackend.members paths db, output = empty, trace = trace }
+  let checked = List.foldl check initial (List.sort paths)
+  let ready =
+    if List.isEmpty checked.output.diagnostics then
+      match mode with
+      | ScalarWorkspace.Check -> checked
+      | ScalarWorkspace.Objects -> objects (Dict.keys checked.output.signatures) checked
+      | ScalarWorkspace.Executable path -> executable path checked
+    else
+      checked
+  let work = ready.trace
+  let output = ready.output
+  let errors = List.sortBy ScalarWorkspace.order output.diagnostics
+  let batches = if List.isEmpty errors then output.objects else Dict.empty
+  { ready with
+    output = { output with diagnostics = errors, objects = batches },
+    trace = { work with runs = List.reverse work.runs }
+  }
