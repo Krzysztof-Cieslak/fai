@@ -1,0 +1,113 @@
+module Pretty
+
+internal type Doc =
+  | Text String
+  | Suffix String
+  | Line
+  | Soft
+  | Hard
+  | Nest Doc
+  | Cat (List Doc)
+  | Group Doc
+
+type Work = { doc : Doc, flat : Bool, indent : Int }
+
+let push doc indent flat rest = { doc = doc, flat = flat, indent = indent } :: rest
+
+// Keep the unvisited suffix shared. Testing a group should only traverse
+// the available line width, even for a large array or a whole source file.
+let sequence docs indent flat rest =
+  match docs with
+  | [] -> rest
+  | x :: [] -> push x indent flat rest
+  | x :: xs -> push x indent flat (push (Cat xs) indent flat rest)
+
+fits : Int -> List Work -> Bool
+let fits width stack =
+  if width < 0 then
+    false
+  else
+    match stack with
+    | [] -> true
+    | job :: rest ->
+      match job.doc with
+      | Text text ->
+        if String.contains "\n" text then true else fits (width - String.length text) rest
+      | Suffix text -> fits (width - 1 - String.length text) rest
+      | Cat docs -> fits width (sequence docs 0 job.flat rest)
+      | Nest inner -> fits width (push inner 0 job.flat rest)
+      | Group inner -> fits width (push inner 0 true rest)
+      | Line -> if job.flat then fits (width - 1) rest else true
+      | Soft -> if job.flat then fits width rest else true
+      | Hard -> not job.flat
+
+let indent width = String.padStart width " " ""
+
+let flush count values parts =
+  match values with
+  | [] -> parts
+  | _ -> (" " ++ String.join ("\n" ++ indent count) (List.reverse values)) :: parts
+
+let emit pending text parts =
+  if text = "" then
+    parts
+  else if pending > 0 then text :: indent pending :: parts else text :: parts
+
+let advance column text =
+  if String.contains "\n" text then
+    let lines = String.splitArray "\n" text
+    String.length (Array.unsafeGet (Array.length lines - 1) lines)
+  else
+    column + String.length text
+
+render : List Work -> Int -> Int -> List String -> List String -> String
+let render stack column pending suffixes parts =
+  match stack with
+  | [] -> String.join "" (List.reverse (flush 0 suffixes parts))
+  | job :: rest ->
+    match job.doc with
+    | Text text ->
+      let next = if text = "" then pending else 0
+      render rest (advance column text) next suffixes (emit pending text parts)
+    | Suffix text -> render rest column pending (text :: suffixes) parts
+    | Cat docs -> render (sequence docs job.indent job.flat rest) column pending suffixes parts
+    | Nest inner -> render (push inner (job.indent + 2) job.flat rest) column pending suffixes parts
+    | Group inner ->
+      let flat = fits (100 - column) (push inner 0 true rest)
+      render (push inner job.indent flat rest) column pending suffixes parts
+    | line ->
+      if line = Hard || not job.flat || not (List.isEmpty suffixes) then
+        let output = "\n" :: flush job.indent suffixes parts
+        render rest job.indent job.indent [] output
+      else if line = Soft then
+        render rest column pending suffixes parts
+      else
+        render rest (column + 1) 0 suffixes (emit pending " " parts)
+
+internal print : Doc -> String
+let print doc = render (push doc 0 false []) 0 0 [] []
+
+let containsSuffix doc =
+  match doc with
+  | Suffix _ -> true
+  | Cat docs -> List.any containsSuffix docs
+  | Nest child | Group child -> containsSuffix child
+  | _ -> false
+
+internal join : Doc -> List Doc -> Doc
+let join separator docs =
+  match docs with
+  | [] -> Text ""
+  | head :: rest -> Cat (head :: List.concatMap (fun d -> [separator, d]) rest)
+
+internal collection : Doc -> List Doc -> Option Doc -> String -> Bool -> Doc
+let collection open items tail close padded =
+  let commented =
+    List.any containsSuffix items || Option.withDefault false (Option.map containsSuffix tail)
+  let boundary = if commented then Hard else if padded then Line else Soft
+  let ending =
+    match tail with
+    | Some extra -> [Line, extra]
+    | None -> []
+  let content = join (Cat [Text ",", Line]) items
+  Group (Cat [open, Nest (Cat (boundary :: content :: ending)), boundary, Text close])

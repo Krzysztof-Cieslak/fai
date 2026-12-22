@@ -1,0 +1,214 @@
+module Format
+
+type Printer = { map : Trivia.Map, tree : Ast.Module }
+
+let text value = Pretty.Text value
+
+let cat values = Pretty.Cat values
+
+let hard value = Pretty.Nest (cat [Pretty.Hard, value])
+
+let line value = Pretty.Nest (cat [Pretty.Line, value])
+
+let byName a b = compare a.name b.name
+
+let node printer id = (Ast.expression printer.tree id).kind
+
+let owner id = Trivia.Expr (Ast.exprIndex id)
+
+let leading printer id = Trivia.leads printer.map (owner id)
+
+let collapsed printer id =
+  match node printer id with
+  | Ast.Block [] tail -> tail
+  | _ -> id
+
+let multiline printer id =
+  match node printer id with
+  | Ast.Block (_ :: _) _ -> true
+  | _ -> false
+
+let hugs printer id =
+  match node printer id with
+  | Ast.ListValue _ | Ast.ArrayValue _ | Ast.Record _ | Ast.Update _ _ | Ast.Instance _ _ -> true
+  | Ast.App _ arg -> hugs printer arg
+  | _ -> false
+
+let operator printer id =
+  match node printer id with
+  | Ast.Var s -> Trivia.wrap printer.map (owner id) (text s)
+  | _ -> text "?"
+
+body : Printer -> Ast.ExprId -> Pretty.Doc
+let body printer id =
+  let doc = expression printer id
+  let inner = collapsed printer id
+  if multiline printer id then
+    hard doc
+  else if hugs printer inner && not (leading printer id) && not (leading printer inner) then
+    cat [text " ", doc]
+  else
+    Pretty.Group (line doc)
+
+let branch printer id =
+  if multiline printer id then hard (expression printer id) else line (expression printer id)
+
+let conditional printer cond yes no =
+  let tail =
+    match node printer no with
+    | Ast.If _ _ _ ->
+      if leading printer no then branch printer no else cat [text " ", expression printer no]
+    | _ -> branch printer no
+  Pretty.Group (cat [
+    text "if ",
+    expression printer cond,
+    text " then",
+    branch printer yes,
+    Pretty.Line,
+    text "else",
+    tail
+  ])
+
+let arm printer a = cat [
+  Pretty.Hard,
+  text ("| " ++ FormatData.pattern printer.tree a.pat ++ " ->"),
+  body printer a.body
+]
+
+let statement printer s =
+  let prefix =
+    "let " ++ FormatData.pattern printer.tree s.pat ++ FormatData.params printer.tree s.params
+  cat [text (prefix ++ " ="), body printer s.value, Pretty.Hard]
+
+let field printer f = cat [text (f.name ++ " = "), expression printer f.value]
+
+let method printer m =
+  let head = FormatData.variable m.name ++ FormatData.params printer.tree m.params ++ " = "
+  cat [text head, expression printer m.body]
+
+let record printer opening fields =
+  if List.isEmpty fields then
+    cat [opening, text " }"]
+  else
+    let contents = List.map (field printer) (List.sortBy byName fields)
+    Pretty.collection opening contents None "}" true
+
+let tuple printer values =
+  let docs = List.map (expression printer) values
+  if List.any (Trivia.hasComments printer.map printer.tree) values then
+    Pretty.collection (text "(") docs None ")" false
+  else
+    cat [text "(", Pretty.join (text ", ") docs, text ")"]
+
+expression : Printer -> Ast.ExprId -> Pretty.Doc
+let expression printer id = Trivia.wrap printer.map (owner id) (core printer (node printer id))
+
+core : Printer -> Ast.Expr -> Pretty.Doc
+let core printer form =
+  let render = expression printer
+  match form with
+  | Ast.Integer s | Ast.Floating s | Ast.Text s | Ast.Character s -> text s
+  | Ast.Var name -> text (FormatData.variable name)
+  | Ast.UnitValue -> text "()"
+  | Ast.App f x -> cat [render f, text " ", render x]
+  | Ast.Infix op x y -> cat [render x, text " ", operator printer op, text " ", render y]
+  | Ast.Prefix op arg -> cat [operator printer op, render arg]
+  | Ast.If cond yes no -> conditional printer cond yes no
+  | Ast.Lambda args value -> cat [
+    text ("fun" ++ FormatData.params printer.tree args ++ " ->"),
+    body printer value
+  ]
+  | Ast.Match root arms -> cat [
+    text "match ",
+    render root,
+    text " with",
+    cat (List.map (arm printer) arms)
+  ]
+  | Ast.Block stmts tail -> cat [cat (List.map (statement printer) stmts), render tail]
+  | Ast.Get base name -> cat [render base, text ("." ++ name)]
+  | Ast.Record [] -> text "{}"
+  | Ast.Record fields -> record printer (text "{") fields
+  | Ast.Update base fields -> record printer (cat [text "{ ", render base, text " with"]) fields
+  | Ast.Instance name [] -> text ("{ " ++ name ++ " with }")
+  | Ast.Instance name methods ->
+    let docs = List.map (method printer) (List.sortBy byName methods)
+    Pretty.collection (text ("{ " ++ name ++ " with")) docs None "}" true
+  | Ast.Paren x -> tuple printer [x]
+  | Ast.Tuple xs -> tuple printer xs
+  | Ast.ListValue [] -> text "[]"
+  | Ast.ListValue xs -> Pretty.collection (text "[") (List.map render xs) None "]" false
+  | Ast.ArrayValue [] -> text "[||]"
+  | Ast.ArrayValue xs -> Pretty.collection (text "[|") (List.map render xs) None "|]" true
+  | Ast.ExprError -> text ""
+
+let same previous form =
+  match (previous, form) with
+  | (_, Ast.Example _) | (_, Ast.Forall _ _) -> true
+  | (Some (Ast.Signature _ a _), Ast.Binding _ b _ _) -> a = b
+  | _ -> false
+
+let items printer previous ids acc =
+  match ids with
+  | [] -> cat (List.reverse acc)
+  | id :: rest ->
+    let form = (Ast.item printer.tree id).kind
+    let value = Trivia.wrap printer.map (Trivia.Item (Ast.itemIndex id)) (item printer form)
+    let separated =
+      match previous with
+      | None -> acc
+      | Some _ ->
+        if same previous form then Pretty.Hard :: acc else Pretty.Hard :: Pretty.Hard :: acc
+    items printer (Some form) rest (value :: separated)
+
+item : Printer -> Ast.Item -> Pretty.Doc
+let item printer form =
+  let tree = printer.tree
+  match form with
+  | Ast.Signature vis name ty ->
+    text (FormatData.visible vis ++ FormatData.variable name ++ " : " ++ FormatData.ty tree ty)
+  | Ast.Binding vis name args value ->
+    let head =
+      FormatData.visible vis ++ "let " ++ FormatData.variable name ++ FormatData.params tree args
+    cat [text (head ++ " ="), body printer value]
+  | Ast.Foreign vis symbol name ty ->
+    text (FormatData.visible vis ++ "foreign " ++ symbol ++ " " ++ FormatData.variable name ++ " : " ++ FormatData.ty tree ty)
+  | Ast.TypeDecl vis hidden name args def -> FormatData.declaration tree vis hidden name args def
+  | Ast.Interface vis name args methods -> FormatData.interfaceDecl tree vis name args methods
+  | Ast.Nested name [] -> text ("module " ++ name ++ " =")
+  | Ast.Nested name ids -> cat [text ("module " ++ name ++ " ="), hard (items printer None ids [])]
+  | Ast.Example value -> cat [text "example: ", expression printer value]
+  | Ast.Forall args value -> cat [
+    text ("forall" ++ FormatData.params tree args ++ ": "),
+    expression printer value
+  ]
+  | Ast.ItemError -> text ""
+
+let imported map index entry =
+  let suffix = Option.withDefault "" (Option.map (fun name -> " as " ++ name) entry.alias)
+  let contents =
+    FormatData.visible entry.visibility ++ "import " ++ String.join "." entry.path ++ suffix
+  Trivia.wrap map (Trivia.Import index) (text contents)
+
+let imports map index entries acc =
+  match entries with
+  | [] -> Pretty.join Pretty.Hard (List.reverse acc)
+  | first :: rest -> imports map (index + 1) rest (imported map index first :: acc)
+
+let section empty doc = if empty then text "" else cat [Pretty.Hard, Pretty.Hard, doc]
+
+/// Invalid sources do not have a formatter result.
+internal source : Bytes -> Syntax.Lexed -> Ast.Parsed -> Option String
+let source bytes lexed parsed =
+  if List.isEmpty parsed.diagnostics then
+    let tree = parsed.tree
+    let map = Trivia.collect bytes tree lexed.comments
+    let printer = { map = map, tree = tree }
+    let doc = cat [
+      text ("module " ++ Option.withDefault "" tree.name),
+      section (List.isEmpty tree.imports) (imports map 0 tree.imports []),
+      section (List.isEmpty tree.roots) (items printer None tree.roots []),
+      cat (List.concatMap (fun d -> [Pretty.Hard, d]) (List.reverse map.dangling))
+    ]
+    Some (Pretty.print doc ++ "\n")
+  else
+    None
