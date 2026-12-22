@@ -1,0 +1,164 @@
+module ScalarWorkspace
+
+internal type Mode =
+  | Check
+  | Objects
+  | Executable String
+
+internal type Diagnostic = { issue : Syntax.Issue, path : String }
+
+internal type Output = {
+  diagnostics : List Diagnostic,
+  objects : Dict String Machine.Batch,
+  signatures : Dict Scalar.Name Scalar.Signature
+}
+
+internal type Trace = {
+  edges : Int,
+  evictions : Int,
+  hits : Int,
+  runs : List ScalarBackend.Key,
+  unchanged : Int
+}
+
+internal type Run = { db : ScalarBackend.Database, output : Output, trace : Trace }
+
+let emptyOutput = { diagnostics = [], objects = Dict.empty, signatures = Dict.empty }
+
+let emptyTrace = { edges = 0, evictions = 0, hits = 0, runs = [], unchanged = 0 }
+
+demand : ScalarBackend.Key -> Run -> Run * ScalarBackend.Value
+let demand key run =
+  let (db, answer) = Query.get key run.db
+  let before = run.trace
+  let after = answer.trace
+  let trace = {
+    edges = before.edges + after.edges,
+    evictions = before.evictions + after.evictions,
+    hits = before.hits + after.hits,
+    runs = List.append (List.reverse after.runs) before.runs,
+    unchanged = before.unchanged + after.unchanged
+  }
+  let result =
+    match answer.result with
+    | Err _ -> ScalarBackend.Failed "cyclic compiler query"
+    | Ok value -> value
+  ({ run with db = db, trace = trace }, result)
+
+let located path issue = { issue = issue, path = path }
+
+diagnose : String -> Syntax.Span -> String -> String -> Run -> Run
+let diagnose path span code message run =
+  let issue = Syntax.issue code span.start span.finish message
+  let output = run.output
+  let errors = located path issue :: output.diagnostics
+  { run with output = { output with diagnostics = errors } }
+
+failure : String -> ScalarBackend.Value -> Run -> Run
+let failure path result run =
+  let message =
+    match result with
+    | ScalarBackend.Failed detail -> detail
+    | _ -> "missing compiler query result"
+  diagnose path (Syntax.span 0 0) "FAI7002" message run
+
+check : Run -> String -> Run
+let check run path =
+  let (next, result) = demand (ScalarBackend.Frontend (ScalarQueries.Check path)) run
+  match result with
+  | ScalarBackend.Semantic (ScalarQueries.Reported report) ->
+    let output = next.output
+    let errors = List.append (List.map (located path) report.errors) output.diagnostics
+    let signatures = Dict.union report.signatures output.signatures
+    { next with output = { output with diagnostics = errors, signatures = signatures } }
+  | _ -> failure path result next
+
+store : String -> Machine.Batch -> Run -> Run
+let store name batch run =
+  let output = run.output
+  { run with output = { output with objects = Dict.insert name batch output.objects } }
+
+objects : List Scalar.Name -> Run -> Run
+let objects ids run =
+  match ids with
+  | [] -> run
+  | id :: rest ->
+    let (next, result) = demand (ScalarBackend.Object id) run
+    match result with
+    | ScalarBackend.Native batch -> objects rest (store (Scalar.text id) batch next)
+    | _ -> failure (Scalar.text id) result next
+
+let link id path run =
+  let (next, result) = demand (ScalarBackend.Reachable id) run
+  match result with
+  | ScalarBackend.Definitions ids -> objects ids next
+  | _ -> failure path result next
+
+entry : String -> Scalar.File -> Run -> Run
+let entry path file run =
+  let id = Scalar.name file.name "main"
+  let builder = Scalar.name file.name "runtime"
+  match (Dict.get builder file.sites, Dict.get id file.sites) with
+  | (_, None) -> diagnose path file.tree.header "FAI0004" "this module has no main definition" run
+  | (Some site, _) ->
+    diagnose path site.declaration "FAI7001" "a user runtime requires capability lowering" run
+  | (None, Some site) ->
+    let (next, result) = demand (ScalarBackend.Launcher id) run
+    match result with
+    | ScalarBackend.Native batch -> link id path (store "$launcher" batch next)
+    | ScalarBackend.Failed reason -> diagnose path site.declaration "FAI0007" reason next
+    | _ -> failure path result next
+
+let executable path run =
+  let (next, result) = demand (ScalarBackend.Frontend (ScalarQueries.File path)) run
+  match result with
+  | ScalarBackend.Semantic (ScalarQueries.Collected file) -> entry path file next
+  | _ -> failure path result next
+
+let order left right =
+  compare (left.path, left.issue.span.start, left.issue.span.finish, left.issue.code, left.issue.message) (right.path, right.issue.span.start, right.issue.span.finish, right.issue.code, right.issue.message)
+
+// Check every definition in the selected workspace before emitting any
+// objects. Executable builds demand only the entry's optimized call graph.
+internal run : Mode -> List String -> ScalarBackend.Database -> Run
+let run mode paths db =
+  let sorted = List.sort paths
+  let initial = { db = ScalarBackend.members sorted db, output = emptyOutput, trace = emptyTrace }
+  let checked = List.foldl check initial sorted
+  let final =
+    if List.isEmpty checked.output.diagnostics then
+      match mode with
+      | Check -> checked
+      | Objects -> objects (Dict.keys checked.output.signatures) checked
+      | Executable path -> executable path checked
+    else
+      checked
+  let trace = final.trace
+  let output = final.output
+  let errors = List.sortBy order output.diagnostics
+  let batches = if List.isEmpty errors then output.objects else Dict.empty
+  { final with
+    output = { output with diagnostics = errors, objects = batches },
+    trace = { trace with runs = List.reverse trace.runs }
+  }
+
+internal inference : ScalarBackend.Key -> Bool
+let inference key =
+  match key with
+  | ScalarBackend.Frontend (ScalarQueries.Infer _) -> true
+  | _ -> false
+
+internal analysis : ScalarBackend.Key -> Bool
+let analysis key =
+  match key with
+  | ScalarBackend.Analyze _ -> true
+  | _ -> false
+
+internal emission : ScalarBackend.Key -> Bool
+let emission key =
+  match key with
+  | ScalarBackend.Object _ -> true
+  | _ -> false
+
+internal count : (ScalarBackend.Key -> Bool) -> Trace -> Int
+let count predicate trace = List.length (List.filter predicate trace.runs)
