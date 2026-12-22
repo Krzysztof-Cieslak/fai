@@ -22,7 +22,7 @@ let changed _ =
   | [diagnostic] ->
     let input = Bytes.fromString ("module M\n" ++ after)
     let location = Syntax.spelling input diagnostic.issue.span
-    Expect.isTrue location (location = "f n" && warm.output = cold.output && restored.output = base.output && not (List.member events warm.trace.runs))
+    Expect.isTrue location (location = "forall n: f n" && warm.output = cold.output && restored.output = base.output && not (List.member events warm.trace.runs))
   | _ -> Expect.fail "expected a located contract error"
 
 let rejected args =
@@ -49,13 +49,15 @@ let generatedNames _ =
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native contract execution" [
   Test.test "example expression" (fun _ -> contract "example: 1 + 2 = 3"),
-  Test.test "reject a non-Boolean example" (fun _ -> DataTests.rejected "example: 123" "FAI3001"),
+  Test.test "reject a non-Boolean example" (fun _ -> DataTests.rejected "example: 123" "FAI3007"),
   Test.test "polymorphic property expression" (fun _ -> contract "forall n: n = n"),
   Test.test "a multi-binder predicate" (fun _ -> contract "forall a b: a + b = b + a"),
   Test.test "a contract may hold an effectful lambda" (fun _ ->
     contract "example: const true (fun r -> r.console.writeLine \"x\")"),
   Test.test "reject a non-Boolean property" (fun _ ->
-    DataTests.rejected "forall n: n + 1" "FAI3001"),
+    DataTests.rejected "forall n: n + 1" "FAI3007"),
+  Test.test "capability values are excluded even without dispatch" (fun _ ->
+    DataTests.rejected "interface Sink =\n  put : Int -> Unit / { Console }\nlet sink = { Sink with put x = () }\nexample: const true sink" "FAI6004"),
   Test.test "reject an effectful property" (fun _ ->
     DataTests.rejected "forall r: const true (r.console.writeLine \"x\")" "FAI6004"),
   Test.test "reject an open execution effect" (fun _ ->

@@ -1,0 +1,73 @@
+module ContractCheck
+
+// A capability is a value with effect-carrying methods. A plain function
+// with an effect on its arrow is safe to hold; applying it records a
+// separate execution effect at the original call site.
+let performs ty =
+  match ty with
+  | Poly.Apply "->" [input, effect, output] ->
+    effect <> Poly.pure || performs input || performs output
+  | Poly.Apply _ args -> List.any performs args
+  | _ -> false
+
+let capabilities interfaces pending found =
+  match pending with
+  | [] -> Set.toList found
+  | Poly.Apply "->" [input, _, result] :: rest ->
+    capabilities interfaces (input :: result :: rest) found
+  | Poly.Apply name args :: rest ->
+    let more =
+      match Dict.get name interfaces with
+      | Some info ->
+        if List.any performs (Dict.values info.local) then
+          Set.insert info.id.binding found
+        else
+          found
+      | _ -> found
+    capabilities interfaces (List.append args rest) more
+  | _ :: rest -> capabilities interfaces rest found
+
+let reference interfaces pending =
+  match pending with
+  | [] -> None
+  | (site, ty) :: rest ->
+    match capabilities interfaces [ty] Set.empty with
+    | [] -> reference interfaces rest
+    | names -> Some (site, String.join ", " names)
+
+let execution solver pending =
+  match pending with
+  | [] -> None
+  | (site, id) :: rest ->
+    match Unify.effects id solver with
+    | Ok (row, next) ->
+      if Set.isEmpty row.labels && Option.isNone row.tail then
+        execution next rest
+      else
+        Some (site, EffectRow.text row.labels (Option.map (fun _ -> "_") row.tail))
+    | Err _ -> Some (site, "unknown")
+
+let boolean ctx actual rendered state =
+  let (expected, next) = Constraints.atom "Bool" state
+  match Unify.unify expected actual next.solver with
+  | Ok solver -> { next with solver = solver }
+  | Err _ ->
+    Constraints.error ctx (-1) "FAI3007" ("a contract must have type `Bool`, but this has type `" ++ rendered ++ "`") state
+
+internal check : Constraints.Context -> Poly.Id -> Constraints.State -> Constraints.State
+let check ctx ty state =
+  if not (List.isEmpty state.errors) then
+    state
+  else
+    match Unify.generalize (-1) (ty :: Dict.values state.terms) state.solver with
+    | Ok (body :: terms, _) ->
+      let observed = List.zip (Dict.keys state.terms) terms
+      match reference ctx.interfaces observed with
+      | Some (site, names) ->
+        Constraints.error ctx site "FAI6004" ("a contract must be pure, but this references the `" ++ names ++ "` capability") state
+      | None ->
+        match execution state.solver (List.reverse state.performed) with
+        | Some (site, row) ->
+          Constraints.error ctx site "FAI6004" ("a contract must be pure, but evaluating this performs the effect `" ++ row ++ "`") state
+        | None -> boolean ctx ty (Poly.show body) state
+    | _ -> Constraints.error ctx (-1) "FAI7001" "contract type exceeds the expansion limit" state
