@@ -26,6 +26,20 @@ fn parameter_pattern_projects_inside_instance_methods_and_local_functions() {
 }
 
 #[test]
+fn inlined_scalar_result_reaches_native_comparisons_with_its_instantiated_type() {
+    let source = indoc! {r#"
+        module Main
+        let id x = x
+        public main : Runtime -> Unit / { Console }
+        let main r =
+          let x = Float.fromBits 0x7ff800000000007b
+          let ok = id 37 = 37 && id 1.0 = 1.0 && x = id x && compare (id x) x = 0
+          r.console.writeLine (if ok then "yes" else "no")
+    "#};
+    assert_eq!(build_and_run(source), ("yes\n".into(), Some(0)));
+}
+
+#[test]
 fn invariant_array_layout_keeps_native_shared_and_float_values() {
     assert_eq!(
         build_and_run(include_str!("fixtures/ArrayLayoutLoop.fai")),
