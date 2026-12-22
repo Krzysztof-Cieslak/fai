@@ -110,8 +110,9 @@ writing code.
 7. **Pure by default; effects are in the type.** Each arrow may carry an **effect
    row** after a `/`, e.g. `String -> Unit / { Console }`. A bare arrow (no `/`)
    is pure. Public signatures must declare exactly the effects the body performs.
-8. **No implicit `Int`/`Float` coercion.** `1 + 2.0` is a type error. Convert
-   explicitly with `Int.toFloat` / `Float.toInt`.
+8. **No implicit `Int`/`Float` coercion.** A bare numeric literal can take
+   its type from context (`1 + 2.0` is `3.0`). Convert an existing `Int` or
+   `Float` explicitly with `Int.toFloat` / `Float.toInt`.
 9. **`match` must be exhaustive.** A missing case is a compile error (`FAI4001`),
    not a runtime crash. An unreachable arm is also an error (`FAI4002`).
 10. **Negative number literals are parenthesized**: write `(-3)`, or use `0 - n`.
@@ -196,8 +197,9 @@ let nothing = ()         // Unit   (the empty tuple; the "no useful value" value
   separators are allowed. Larger magnitudes are `FAI1005`. The word is interpreted
   as signed (`0xffffffffffffffff = -1`), and unary minus wraps like subtraction,
   including in negative-radix patterns such as `-0x1`.
-- **Float** literals must contain a decimal point (`3.0`, not `3`). `+ - * /` work
-  on `Float` too, but you cannot mix `Int` and `Float` without converting.
+- **Float** literals can contain a decimal point or exponent. An integer spelling
+  in a `Float` context (e.g. `Float.sqrt 9`) rounds the decoded signed word to
+  binary64. An integer pattern still matches `Int` only.
 - **String** escapes: `\n \t \r \0 \\ \" \' \u{...}` (e.g. `"\u{1F600}"`).
   Unicode escapes in strings and chars must be U+0000–U+10FFFF, excluding
   surrogates U+D800–U+DFFF; invalid values are `FAI1006`. Concatenate with `++`.

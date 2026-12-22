@@ -47,6 +47,32 @@ pub(crate) fn run(src: &str) -> (i32, String) {
 }
 
 #[test]
+fn numeric_literal_uses_the_inferred_float_representation() {
+    let source = indoc! {r#"
+        module M
+        public main : Runtime -> Unit / { Console }
+        let main rt =
+          let _ = rt.console.writeLine (Float.toString (1 + 2.0))
+          let _ = rt.console.writeLine (Float.toString (Float.sqrt 9))
+          let _ = rt.console.writeLine (Float.toString (Array.unsafeGet 0 [| 5, 6.0 |]))
+          rt.console.writeLine (Int.toString (Float.toBits (-0)))
+    "#};
+    assert_eq!(run(source), (0, "3.0\n3.0\n5.0\n-9223372036854775808\n".into()));
+}
+
+#[test]
+fn numeric_literal_uses_the_signed_word_before_binary64_rounding() {
+    let source = indoc! {r#"
+        module M
+        public main : Runtime -> Unit / { Console }
+        let main rt =
+          let _ = rt.console.writeLine (Float.toString 0xffffffffffffffff)
+          rt.console.writeLine (Float.toString 9007199254740993)
+    "#};
+    assert_eq!(run(source), (0, "-1.0\n9007199254740992.0\n".into()));
+}
+
+#[test]
 fn row_evidence_follows_parameter_identity_under_reversed_use() {
     let source = indoc! {r#"
         module M
