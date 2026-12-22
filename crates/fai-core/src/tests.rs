@@ -49,8 +49,17 @@ fn a_contract_match_fallthrough_is_not_a_lowering_failure() {
 }
 
 #[test]
-fn unsupported_lambda_parameters_record_a_lowering_failure() {
+fn parameter_pattern_binds_tuple_fields_in_a_contract_lambda() {
     let lowered = contract_lowering("module M\nexample: (fun (x, y) -> x = y) (1, 1)\n");
+    assert!(!lowered.has_errors);
+    assert_eq!(lowered.lifted.len(), 1);
+    assert_eq!(lowered.lifted[0].params.len(), 1);
+    assert!(lowered.lifted[0].captures.is_empty());
+}
+
+#[test]
+fn an_open_projection_without_offset_evidence_records_a_lowering_failure() {
+    let lowered = contract_lowering("module M\nexample: const true (fun r -> r.value)\n");
     assert!(lowered.has_errors);
 }
 
