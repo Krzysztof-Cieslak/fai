@@ -21,6 +21,9 @@
 - Compile tuples, structural records, Floats, arrays and text and byte
   operations in the private Fai compiler. Load verified standard-library
   sources from the runtime SDK and track borrowing per native argument.
+- Preserve every native return register when forwarding reusable storage
+  into a helper. Calls returning an integer and state, a pair, or a `Result`
+  now reconstruct the complete value at a boxed boundary.
 - Report `FAI3010` for repeated field names in a record update. Supply
   each replacement once, using a local binding for any intermediate value.
 - Lower integer-spelled literals inferred as `Float` to binary64 constants,

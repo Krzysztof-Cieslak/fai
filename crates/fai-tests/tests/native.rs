@@ -884,6 +884,17 @@ fn integer_state_returns_preserve_native_tuple_boundaries() {
 }
 
 #[test]
+fn reuse_calls_reconstruct_all_native_result_components() {
+    assert_eq!(
+        build_and_run_files(&[
+            ("Producer.fai", include_str!("fixtures/reuse_returns/Producer.fai")),
+            ("Main.fai", include_str!("fixtures/reuse_returns/Main.fai")),
+        ]),
+        ("integer\nowners\nresult\n".into(), Some(0))
+    );
+}
+
+#[test]
 fn reuse_entry_calls_preserve_option_result_representation() {
     assert_eq!(
         build_and_run(include_str!("fixtures/ReuseOptionReturn.fai")),
