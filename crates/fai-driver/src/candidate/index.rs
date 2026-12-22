@@ -322,31 +322,43 @@ impl Analysis<'_> {
         })
     }
 
-    fn by_file(&self, target: &str) -> Option<SourceId> {
+    fn by_path(&self, path: &str) -> Option<SourceId> {
         let db = self.session.db();
         self.index
             .files
+            .keys()
+            .copied()
+            .find(|&id| db.source_file(id).is_some_and(|file| file.path(db) == path))
+    }
+
+    fn selected_module(&self, module: &str) -> Option<SourceId> {
+        let db = self.session.db();
+        self.index
+            .selected
             .iter()
-            .filter_map(|(&id, doc)| {
-                let file = db.source_file(id)?;
-                (display(&doc.root) == target || file.path(db) == target).then_some(id)
-            })
-            .min_by_key(|id| (!self.index.selected.contains(id), *id))
+            .copied()
+            .filter(|id| self.index.files.get(id).is_some_and(|doc| display(&doc.root) == module))
+            .min_by_key(|&id| db.source_file(id).map(|file| file.path(db)))
     }
 
     fn resolve(&self, name: &str) -> Option<Position> {
         let mut parts = name.rsplitn(3, ':');
         if let (Some(column), Some(line), Some(file)) = (parts.next(), parts.next(), parts.next())
-            && let (Ok(column), Ok(line), Some(id)) =
-                (column.parse(), line.parse(), self.by_file(file))
+            && let (Ok(column), Ok(line)) = (column.parse(), line.parse())
         {
+            let id = self.by_path(file)?;
             let text = self.text(id)?;
             let at = LineIndex::new(text).offset(text, LineCol { line, column })?.raw();
-            return self.file(id).definitions.iter().enumerate().find_map(|(i, entry)| {
-                (entry.contract().is_none()
-                    && (entry.span.contains(at) || entry.signature.contains(at)))
-                .then_some((id, i))
-            });
+            return self
+                .file(id)
+                .definitions
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.contract().is_none())
+                .flat_map(|(i, entry)| [entry.span, entry.signature].map(|range| (i, range)))
+                .filter(|(_, range)| range.contains(at))
+                .min_by_key(|(_, range)| range.len())
+                .map(|(i, _)| (id, i));
         }
         let mut exact = self.entries().filter_map(|(pos, item)| {
             (item.contract().is_none() && display(&item.key) == name).then_some(pos)

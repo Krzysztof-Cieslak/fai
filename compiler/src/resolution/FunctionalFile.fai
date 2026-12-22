@@ -157,6 +157,7 @@ let resolve trusted ctx annotations name binding acc =
           binding = binding.span,
           locals = Dict.empty,
           positions = Dict.empty,
+          qualified = Dict.empty,
           related = Dict.empty,
           signature = at
         }

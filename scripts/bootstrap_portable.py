@@ -199,6 +199,39 @@ def identical(second, third):
         check(second[key] == third[key], f"native generations differ: {key}")
 
 
+SEMANTIC_DIGESTS = {"signatures", "locals", "reachable", "typed", "owned", "representations"}
+
+
+def semantics(generation):
+    """Preserve the target-independent portion of every linked definition."""
+    entries = generation["snapshot"]["definitions"]
+    check(set(entries) | {"$launcher"} == set(generation["objects"]) and "$launcher" not in entries,
+          "incomplete semantic inventory")
+    return {
+        "definitions": len(entries),
+        "blocks": sum(item["blocks"] for item in entries.values()),
+        "signatures": generation["observations"]["signatures"],
+        "locals": generation["observations"]["locals"],
+        "reachable": rebuild.digest(sorted(entries)),
+        **{name: rebuild.digest({key: value[name] for key, value in entries.items()})
+           for name in ("typed", "owned", "representations")},
+    }
+
+
+def package_results(folder, observations, generation):
+    """The packaged producer must infer the same program as the direct rebuild."""
+    products = json.loads(rebuild.regular(folder / "package-products.json").read_bytes())
+    check(set(products) == {"rust", "fai"}, "missing compiler package products")
+    checks = json.loads(rebuild.regular(folder / "compiler-package-self-check.json").read_bytes())
+    comparison = observations["compiler-package-self-check"]
+    check(checks["reference"] == checks["candidate"] and rebuild.digest(checks["candidate"]) == comparison,
+          "different compiler package results")
+    for key in ("signatures", "locals"):
+        check(rebuild.digest(checks["candidate"][key]) == generation["observations"][key],
+              f"package and direct compiler {key} differ")
+    return products
+
+
 def pack(root, inventory, archive):
     """Use fixed file order, timestamps and modes independent of local extraction."""
     with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED) as zipped:
@@ -315,11 +348,19 @@ def run(target, no_build):
         output = folder / (name + SUFFIX)
         command([cli, "--offline", "--no-daemon", "build", fixture, "--out", output])
         check(command([output]).stdout == expected.encode(), f"incorrect {name} output on {target}")
-    observations = compatibility.qualify(tools["fai"], cli, folder)
-    check(set(observations) == compatibility.required(), "missing client observations")
     linker = os.environ.get("FAI_LINKER") if host.endswith("-msvc") else shutil.which(os.environ.get("CC", "cc"))
     check(linker and compiler.file_digest(Path(linker)) == a["linker"], "linker changed before edit replay")
-    incremental = workspace.qualify(cli, folder / "workspace", linker, info)
+    failures = []
+    try:
+        incremental = workspace.qualify(cli, folder / "workspace", linker, info)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+        failures.append(f"workspace: {error}")
+        print(failures[-1], file=sys.stderr, flush=True)
+    try:
+        observations = compatibility.qualify(tools["fai"], cli, folder)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+        failures.append(f"clients: {error}")
+    check(not failures, "\n".join(failures))
     check(rebuild.history(ROOT) == commit and compiler.source_id() == metadata["compiler"]["sourceId"]
           and compiler.file_digest(seed) == pin["sha256"] and rebuild.inventory(ROOT / "compiler/src") == files,
           "tool or source changed during qualification")
@@ -327,7 +368,9 @@ def run(target, no_build):
         "schemaVersion": 1, "target": host, "commit": commit, "directory": folder.name,
         "inputs": files, "seed": pin, "first": compiler.file_digest(first), "second": a["executable"],
         "third": b["executable"], "snapshot": b["snapshot"]["sha256"], "objects": len(b["objects"]),
-        "manifest": manifest, "client": info, "archive": compiler.file_digest(folder / "candidate.zip"),
+        "semantics": semantics(b), "manifest": manifest, "client": info,
+        "packageProducts": package_results(folder / "compatibility", observations, b),
+        "archive": compiler.file_digest(folder / "candidate.zip"),
         "compatibility": observations, "host": metadata["compiler"], "linker": a["linker"],
         "workspace": incremental,
         "reports": {label: compiler.file_digest(folder / label / "generation.json")
@@ -354,8 +397,9 @@ def verify_reports(folder, commit):
     sources = compiler.source_id()
     print("## Native compiler qualification\n")
     print(f"Source `{commit}` · Rust seed `{seed['revision']}`\n")
-    print("| Native host | Objects | Client comparisons | Identical executable SHA-256 |")
-    print("|---|---:|---:|---|")
+    print("| Native host | Objects | Client comparisons | Identical executable SHA-256 | Archive SHA-256 |")
+    print("|---|---:|---:|---|---|")
+    shared = None
     for host in names:
         row = json.loads(paths[f"native-{host}.json"].read_bytes())
         check(row["schemaVersion"] == 1 and row["commit"] == commit and row["target"] == host
@@ -364,12 +408,26 @@ def verify_reports(folder, commit):
               and row["seed"]["buildInfo"]["target"] == host and row["host"]["sourceId"] == sources
               and row["host"]["target"] == row["client"]["target"] == row["manifest"]["target"] == host,
               f"{host}: inconsistent native qualification inputs")
-        check(row["objects"] > len(expected) and row["second"] == row["third"] == row["manifest"]["compiler"]
+        check(all(tool["schemaVersion"] == 1 and tool["profile"] == "ci"
+                  and tool["debugAssertions"] is True
+                  for tool in (row["host"], row["client"], row["seed"]["buildInfo"])),
+              f"{host}: unverified build settings")
+        check(row["manifest"]["schemaVersion"] == 1 and row["objects"] > len(expected)
+              and row["second"] == row["third"] == row["manifest"]["compiler"]
               and row["manifest"]["hostToolBuildId"] == row["host"]["toolBuildId"]
-              and row["client"]["toolBuildId"] == hashlib.sha256(
+              and row["client"]["toolBuildId"] == row["client"]["backendBuildId"] == hashlib.sha256(
                   rebuild.canonical(row["manifest"]) + b"\n").hexdigest()
               and row["client"]["sourceId"] == row["manifest"]["sources"] == rebuild.digest([sources, expected]),
               f"{host}: native generation or installed identity differs")
+        observed = row["semantics"]
+        check(observed.keys() == SEMANTIC_DIGESTS | {"definitions", "blocks"}
+              and observed["definitions"] + 1 == row["objects"] and observed["blocks"] >= observed["definitions"],
+              f"{host}: incomplete semantic inventory")
+        if shared is None:
+            shared = observed
+        else:
+            for field in sorted(shared):
+                check(shared[field] == observed[field], f"{host}: different compiler semantics: {field}")
         check(compatibility.required() == set(row["compatibility"]), f"{host}: incomplete client comparisons")
         work = row["workspace"]
         check(work["check"]["cold"] > work["check"]["warm"] == work["retained"]["recomputed"] == 0
@@ -380,11 +438,18 @@ def verify_reports(folder, commit):
               and work["objects"] == work["warm"] == work["disk"] > 1,
               f"{host}: incremental evidence differs")
         for digest in (row["first"], row["second"], row["archive"], row["snapshot"], row["linker"],
+                       row["seed"]["sha256"], row["manifest"]["adapter"], row["manifest"]["sdk"],
+                       row["manifest"]["client"], row["host"]["toolBuildId"],
+                       row["packageProducts"]["rust"], row["packageProducts"]["fai"],
+                       *(observed[key] for key in SEMANTIC_DIGESTS),
                        row["reports"]["two"], row["reports"]["three"], work["executable"],
                        work["initial"]["index"], *row["compatibility"].values()):
-            check(len(digest) == 64 and all(c in "0123456789abcdef" for c in digest),
+            check(isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest),
                   f"{host}: missing evidence digest")
-        print(f"| `{host}` | {row['objects']:,} | {len(row['compatibility'])} | `{row['third']}` |")
+        print(f"| `{host}` | {row['objects']:,} | {len(row['compatibility'])} | `{row['third']}` | `{row['archive']}` |")
+    print(f"\nAll hosts agree on signatures, local binder types, {shared['definitions']:,} reachable "
+          f"definitions, layouts and {shared['blocks']:,} ownership blocks.")
+    print(f"\nSemantic inventory SHA-256: `{rebuild.digest(shared)}`")
 
 
 if __name__ == "__main__":

@@ -16,6 +16,10 @@ let bannerOverConsole console = { Banner with
   banner title = console.writeLine ("=== " ++ title ++ " ===")
 }
 
+// Assigning an existing function forwards the same effect as a method body.
+public plainBanner : Console -> Banner { Console }
+let plainBanner console = { Banner with banner = console.writeLine }
+
 // The program's own runtime shape: the standard console plus the banner. (Record
 // extension is future work, so this is a fresh record rather than `{ default with
 // … }`.)

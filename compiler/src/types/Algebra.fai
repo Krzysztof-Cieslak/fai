@@ -146,7 +146,7 @@ let read ctx id =
       Err (issue "FAI1020" node.span "an opaque type requires an exported name")
     else if Set.size (Set.fromList parameters) <> arity then
       Err (issue "FAI2011" node.span "duplicate type parameter")
-    else if Option.isSome (TypeSyntax.builtin name) && not (ctx.scope = "Prelude" && name = "Runtime") then
+    else if name <> "Runtime" && Option.isSome (TypeSyntax.builtin name) then
       Err (issue "FAI2004" node.span ("cannot redefine `" ++ name ++ "`"))
     else
       match parsed with

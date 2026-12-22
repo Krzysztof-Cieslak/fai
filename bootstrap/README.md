@@ -94,12 +94,26 @@ libraries, named suites, JUnit and ordinary examples. It also exercises LSP
 over stdio with both position encodings and compares warm edits, declaration
 movement, typed document reuse, native invalidations and disk cache reuse
 across a process restart. Results are under `compatibility/` and `workspace/`.
+A supervised test pauses on a loopback socket after the first live event.
+The same daemon must diagnose a new edit while that test waits. Once released,
+the test reports its original assertion coordinates and the daemon accepts a
+repair. Piped execution checks UTF-8, CRLF input, EOF and separate stderr.
+Both clients build the frozen `fai-boot` executable through its manifest.
+Each resulting compiler checks its own sources against the relocated SDK.
+The checks must agree on signatures, local types and query work. The package
+builds use different producing compilers, so their two binary digests are
+reported separately from the byte-for-byte generation comparison above.
 
 The **Private compiler compatibility** workflow reads the release host
 catalog. While the workflow is outside the default branch, push a reviewed
 revision on `bootstrap/production-compatibility` with `Fai-Qualification=native`
 in the head commit message to request all six runs. The comparison job checks
-the exact source revision and each installed tool identity. To repeat that
+the exact source revision, assertion settings and each installed tool identity.
+The six hosts must agree on compiler signatures, local types, reachable
+definitions, typed IR, representations and ownership, down to the block count.
+Instruction encodings, object bytes and linked executables are compared between
+the two builds on each host. The summary includes the digest of each private
+archive as well as the matching native executable digest. To repeat that
 check, download the six `compiler-report-*` artifacts into one directory and
 run `python3 -B scripts/bootstrap_portable.py --verify-reports DIRECTORY` at
 the recorded commit. The workflow has read-only repository permissions. It

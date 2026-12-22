@@ -8,16 +8,12 @@ type Draft = {
   ctx : Constraints.Context,
   entry : Constraints.Entry,
   header : Functional.Header,
+  performed : List (Int * Poly.Id),
   selections : Dict Int (Int * Int),
   terms : Dict Int Poly.Id
 }
 
-type GroupState = {
-  drafts : List Draft,
-  errors : List Functional.Problem,
-  performed : List (Int * Poly.Id),
-  solver : Unify.State
-}
+type GroupState = { drafts : List Draft, errors : List Functional.Problem, solver : Unify.State }
 
 // An annotation supplies receiver types before a method selection or
 // a destructuring pattern is checked. The rigid signature check below
@@ -34,13 +30,17 @@ let seedInput pending declared solver =
       | Err _ -> solver
     | _ -> solver
 
+// Recursive calls use the monomorphic declaration, including its latent
+// effects. The body still has its own inferred result and execution effect:
+// constructing a suspended call need not perform the callback it stores.
+seed : Functional.Header -> Constraints.Entry -> Unify.State -> Constraints.Entry * Unify.State
 let seed header entry solver =
   match header.signature with
-  | None -> solver
+  | None -> (entry, solver)
   | Some scheme ->
     match Unify.seed scheme solver with
-    | Ok (declared, next) -> seedInput entry.inputs declared next
-    | Err _ -> solver
+    | Ok (declared, next) -> ({ entry with call = declared }, seedInput entry.inputs declared next)
+    | Err _ -> (entry, solver)
 
 declare : List Functional.Member -> Group -> Unify.State -> Group * Unify.State
 let declare members group solver =
@@ -48,7 +48,8 @@ let declare members group solver =
   | [] -> (group, solver)
   | member :: rest ->
     let (entry, next) = Constraints.entry 1 member.header.arity solver
-    declare rest (Dict.insert member.body.id entry group) (seed member.header entry next)
+    let (checked, updated) = seed member.header entry next
+    declare rest (Dict.insert member.body.id checked group) updated
 
 check : Algebra.Surface -> FunctionInfo.Environment -> Group -> GroupState -> Functional.Member -> GroupState
 let check surface targets group acc member =
@@ -77,32 +78,65 @@ let check surface targets group acc member =
       ctx = ctx,
       entry = entry,
       header = member.header,
+      performed = state.performed,
       selections = state.selections,
       terms = state.terms
     }
     {
       drafts = draft :: acc.drafts,
       errors = List.append state.errors acc.errors,
-      performed = List.append state.performed acc.performed,
       solver = state.solver
     }
 
-let excluded solver keys draft =
+// The reference graph includes calls inside lambdas. For execution effects,
+// follow only the unresolved arrows actually applied by this body, including
+// forced initializers. A back-edge alone contributes no capabilities.
+type Calls = Dict Poly.Id (List (Int * Poly.Id))
+
+calls : Unify.State -> Calls -> Draft -> Calls
+let calls solver edges draft =
   let (root, _, _) = Unify.resolve draft.entry.effect solver
-  Set.insert root keys
+  Dict.insert root (List.append draft.performed (Dict.getOr [] root edges)) edges
+
+expand : Calls -> List (Int * Poly.Id) -> Set Poly.Id -> List (Int * Poly.Id) -> Unify.State -> List (Int * Poly.Id) * Unify.State
+let expand edges pending seen rows solver =
+  match pending with
+  | [] -> (rows, solver)
+  | (site, effect) :: rest ->
+    match Unify.effects effect solver with
+    | Ok ({ tail = Some id | _ }, next) ->
+      match Dict.get id edges with
+      | Some more ->
+        if Set.member id seen then
+          expand edges rest seen ((site, effect) :: rows) next
+        else
+          expand edges (List.append more rest) (Set.insert id seen) ((site, effect) :: rows) next
+      | None -> expand edges rest seen ((site, effect) :: rows) next
+    | _ -> expand edges rest seen ((site, effect) :: rows) solver
+
+solve : Calls -> Set Poly.Id -> Constraints.State -> Draft -> Constraints.State
+let solve edges self state draft =
+  let (rows, solver) = expand edges draft.performed Set.empty [] state.solver
+  let (row, next) = Constraints.effect draft.ctx (-1) self { state with
+    performed = rows,
+    solver = solver
+  }
+  Constraints.unify draft.ctx (-1) "FAI5001" row draft.entry.effect next
 
 effects : GroupState -> Constraints.State
 let effects group =
   let initial = Constraints.start group.solver
   match group.drafts with
   | [] -> initial
-  | first :: _ ->
-    let self = List.foldl (excluded group.solver) Set.empty group.drafts
-    let (row, state) = Constraints.effect first.ctx (-1) self { initial with
-      performed = group.performed
+  | [draft] ->
+    let (root, _, _) = Unify.resolve draft.entry.effect group.solver
+    let (row, state) = Constraints.effect draft.ctx (-1) (Set.singleton root) { initial with
+      performed = draft.performed
     }
-    List.foldl (fun db draft ->
-      Constraints.unify draft.ctx (-1) "FAI5001" row draft.entry.effect db) state group.drafts
+    Constraints.unify draft.ctx (-1) "FAI5001" row draft.entry.effect state
+  | _ ->
+    let edges = List.foldl (calls group.solver) Dict.empty group.drafts
+    List.foldl (solve edges (Set.fromList (Dict.keys edges))) initial group.drafts
 
 type Checked = { declarations : Dict Global.Name Poly.Id, state : Constraints.State }
 
@@ -237,7 +271,7 @@ let implementation surface members targets =
     | first :: _ -> Unify.observe first.body.id.scope surface.hidden surface.kinds Unify.empty
     | _ -> Unify.empty
   let (entries, solver) = declare members Dict.empty initialSolver
-  let initial = { drafts = [], errors = [], performed = [], solver = solver }
+  let initial = { drafts = [], errors = [], solver = solver }
   let pending = List.foldl (check surface targets entries) initial members
   if not (List.isEmpty pending.errors) then
     failed pending.errors pending.solver

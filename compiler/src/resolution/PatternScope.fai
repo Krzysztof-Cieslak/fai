@@ -16,9 +16,11 @@ let bind span id name scope =
     let next = { build with locals = Dict.insert slot name build.locals }
     (slot, { scope with bound = Dict.insert name slot scope.bound, build = next })
 
-let constructor ctx name scope =
+let constructor ctx site name scope =
   let id = Functional.resolve ctx name
-  (id, { scope with build = Functional.global id scope.build })
+  let build = Functional.global id scope.build
+  let next = if String.contains name "." then Functional.qualified site name build else build
+  (id, { scope with build = next })
 
 let signed raw =
   if String.take 1 raw = "-" then
@@ -95,7 +97,7 @@ let pattern ctx pid before =
     else
       make (Functional.RecordPattern (List.zip labels items) open) next
   | Ast.Constructor name fields ->
-    let (target, start) = constructor ctx name scope
+    let (target, start) = constructor ctx id name scope
     let (args, result) = patterns ctx fields [] start
     make (Functional.Case target args) result
   | Ast.Cons head tail ->

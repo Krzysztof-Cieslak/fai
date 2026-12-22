@@ -24,12 +24,16 @@ resolve : Context -> String -> String
 let resolve ctx name =
   if String.contains name "." then
     ModuleSpace.qualified ctx.space name
-  else if Option.isSome (builtin name) then
+  else if name <> "Runtime" && Option.isSome (builtin name) then
     name
   else if Set.member name ctx.local then
     ctx.scope ++ "." ++ name
   else if Dict.member name ctx.space.types then
     ModuleSpace.typeReference ctx.space name
+  else if name = "Runtime" then
+    // Local declarations shadow the default bundle. The restricted
+    // compiler also recognizes the bundle without loading Prelude.
+    name
   else if name = "Option" || name = "Result" then
     "Prelude." ++ name
   else if List.member name EffectRow.hosts then

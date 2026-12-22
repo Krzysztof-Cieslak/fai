@@ -92,7 +92,7 @@ impl Analysis<'_> {
     fn api(&self, module: &str) -> ApiResult {
         let mut exports = Vec::new();
         let mut modules = Vec::new();
-        if let Some(id) = self.by_file(module).filter(|id| self.index.selected.contains(id)) {
+        if let Some(id) = self.selected_module(module) {
             for (i, _) in self.file(id).definitions.iter().enumerate() {
                 let Some(symbol) = self.symbol((id, i)) else { continue };
                 if symbol.visibility != Visibility::Private {
@@ -252,7 +252,8 @@ impl Analysis<'_> {
             }
             QueryRequest::Outline { target } => {
                 let outline = self
-                    .by_file(target)
+                    .selected_module(target)
+                    .or_else(|| self.by_path(target).filter(|id| self.index.selected.contains(id)))
                     .map_or_else(Vec::new, |file| self.outline_at(file, &self.file(file).root));
                 return QueryResult::from_serializable(
                     &OutlineResult { schema_version, outline },
