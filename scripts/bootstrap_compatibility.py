@@ -1,5 +1,6 @@
 """Exercise a relocated candidate and the independent Rust client on the same inputs."""
 
+from collections import Counter
 import difflib
 from functools import cache
 import json
@@ -16,7 +17,7 @@ import tomllib
 import xml.etree.ElementTree as xml
 
 import bootstrap_editor
-from bootstrap_native import check
+from bootstrap_native import check, query_work
 import bootstrap_rebuild as rebuild
 import compiler
 
@@ -182,6 +183,31 @@ QUERIES = (
     ("search", "Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int"),
 )
 
+CAPABILITIES = """module Capabilities
+
+module Inner =
+  interface Sink = send : Int -> Unit
+  write : Sink -> Unit
+  let write sink = sink.send 1
+
+let forward r = Inner.write r.sink
+
+left : Console -> Unit / { Console }
+let left c = c.writeLine "left"
+right : Console -> Unit / { Console }
+let right c = c.writeLine "right"
+last : Console -> Unit / { Console }
+let last c = c.writeLine "last"
+
+let emit _ =
+  let _ = right stdConsole
+  let _ = left stdConsole
+  let _ = last stdConsole
+  right stdConsole
+
+let visit _ = Async.iterConcurrent stdConcurrency (fun _ -> ()) [1, 2]
+"""
+
 ERRORS = {
     "unbound": ("let value = missing", ["FAI2001"]),
     "signature": ("public let f x = x + 1", ["FAI3003"]),
@@ -192,6 +218,10 @@ ERRORS = {
     "contract-open-effect": ("forall f: f ()", ["FAI6004"]),
     "contract-clock": ('foreign "ready" ready : Unit -> Bool / { Clock }\nexample: ready ()', ["FAI6004"]),
     "contract-capability": ("example: const true stdConsole", ["FAI6004"]),
+    "residual-result": ("type Packet 'e = | Empty | Delay (Unit -> Unit / 'e)\n"
+                        "let make _ = Empty\n"
+                        "let f r = if true then make () else Delay (fun _ -> stdConsole.writeLine \"go\")",
+                        ["FAI3001"]),
     "interface-closure": ("public interface Factory = get : Unit -> (String -> Unit)\n"
                           "public f : Console -> Factory\nlet f c = { Factory with get u = c.writeLine }",
                           ["FAI5001"]),
@@ -247,7 +277,8 @@ def required():
     return {
         "check-cold", "check", "query-absent", "query-moved", "diagnostic", "check-repaired",
         "outline-standard", "outline-path", "api-path", "type-module-position",
-        "nested-without-root", "malformed-search",
+        "nested-without-root", "malformed-search", "caps-nested", "caps-order", "caps-reordered",
+        "caps-through-standard", "caps-standard-callees", "caps-after-detail",
         "format-check", "format", "format-idempotent", "jit-daemon", "jit-cold", "build",
         "run-error-daemon", "run-error-cold", "build-error", "stdio-daemon", "stdio-cold",
         "entry-alias-jit", "entry-alias-aot", *("entry-error-" + name for name in ENTRY_ERRORS),
@@ -259,11 +290,15 @@ def required():
         "pure-stream-check", "pure-stream-test",
         "example-failure", "skip-examples", "resolve", "package-check", "package-identity",
         "package-tests", "package-run", "package-build", "invalid-lock", "lock-repaired",
+        "package-all-warnings", "package-warning-unlinked", "package-warning-linked",
+        "package-warning-removed",
         "native-run", "native-build", "editor-utf-8", "editor-utf-16", "recovery",
         "libraries-check", "libraries-jit", "libraries-aot", "standard-docs", "standard-signature",
-        "compiler-project", "compiler-tests", "compiler-query", "compiler-edit-test",
-        "compiler-package-build", "compiler-package-self-check",
-        "sample-check", "sample-format", "sample-stream", "sample-row-offsets",
+        "compiler-project", "compiler-tests", "compiler-query", "compiler-symbols", "compiler-edit-test",
+        "compiler-package-build", "compiler-package-self-check", "compiler-query-work",
+        "sample-check", "sample-format", "sample-stream", "sample-row-offsets", "sample-symbols", "sample-tests",
+        "sample-foreign-outline",
+        "store-symbols", "store-operators", "store-references", "store-jit", "store-aot", "store-tests",
         "catalog-resolve", *("catalog-" + name for name in catalog()[1]),
         *("catalog-member-" + name for name in projects()),
         *("query-" + query[0] for query in QUERIES),
@@ -404,6 +439,35 @@ class Clients:
             subprocess.run([tool, "--no-local", "-C", project, "daemon", "stop"],
                            cwd=project, env=self.env, timeout=30, capture_output=True)
         self.daemons.clear()
+
+
+def capability_queries(clients, project):
+    """Order, graph reach and interface paths must survive edits and requests for more detail."""
+    source = project / "Capabilities.fai"
+    write(source, CAPABILITIES)
+
+    def caps(label, name):
+        return clients.pair(label, project, "query", "caps", "Capabilities." + name)["capabilities"]
+
+    nested = caps("caps-nested", "forward")
+    order = caps("caps-order", "emit")
+    compact = caps("caps-through-standard", "visit")
+    clients.pair("caps-standard-callees", project, "query", "callees", "Async.iterConcurrent")
+    expanded = caps("caps-after-detail", "visit")
+    write(source, CAPABILITIES.replace("right stdConsole\n  let _ = left", "left stdConsole\n  let _ = right"))
+    reordered = caps("caps-reordered", "emit")
+    check(nested == [
+        {"name": "Inner.Sink", "type": "Inner.Sink", "origin": "transitive", "via": ["Inner.write"]},
+        {"name": "sink", "type": "Inner.Sink", "origin": "parameter", "via": []},
+    ], "nested capability paths changed")
+    check(order == [{"name": "Console", "type": "Console", "origin": "transitive",
+                     "via": ["last", "left", "right"]}]
+          and reordered == [{**order[0], "via": ["last", "right", "left"]}],
+          "a repeated reference changed the capability traversal")
+    check(compact == expanded == [
+        {"name": "Concurrency", "type": "Concurrency", "origin": "transitive",
+         "via": ["iterConcurrent", "mapConcurrent", "mapConcurrentInScope"]},
+    ], "standard capability dependencies depend on the previous editor request")
 
 
 def commands(clients, project):
@@ -622,11 +686,14 @@ def test_reports(clients, project):
     check(counterexample == "x = 0", "incorrect shrunk counterexample")
     write(project / "Arithmetic.fai", ARITHMETIC)
     write(project / "Streams.fai", "module Streams\n"
+          "public values : Result (List Int) String\n"
+          "let values = Stream.toList (Stream.singleton 42)\n"
+          "example: values = Ok [42]\n"
           "example: Stream.toList (Stream.cons 1 (Stream.fromList [2, 3])) = Ok [1, 2, 3]\n"
           'example: Http.bodyText (Stream.fromList [Bytes.fromString "λ"]) = Ok "λ"\n')
     clients.pair("pure-stream-check", project, "check", "Streams.fai")
     streams = clients.pair("pure-stream-test", project, *options, "Streams.fai")
-    check(streams["passed"] == streams["total"] == 2, "incomplete pure stream checks")
+    check(streams["passed"] == streams["total"] == 3, "incomplete pure stream checks")
 
 
 def deadlines(clients, project):
@@ -753,6 +820,23 @@ def packages(clients, base):
     out = project / ("linked" + SUFFIX)
     clients.pair("package-build", project, "build", "--bin", "app", "--out", out, frozen=True)
     check(process([out], project, clients.env).stdout == b"42\n", "package executable failed")
+    dormant = project / "src/Dormant.fai"
+    write(dormant, "module Dormant\nlet compare x y = x - y\n"
+          "public show : Int -> String\nlet show n = Int.toString n\n")
+    warnings = clients.pair("package-all-warnings", project, "check", "--no-examples", frozen=True)
+    [warning] = warnings["diagnostics"]
+    check(warning["code"] == "FAI2010" and warning["severity"] == "warning",
+          "missing prelude shadow warning from the checked library")
+    main = project / "src/Main.fai"
+    original = main.read_bytes()
+    for action, call, expected in (("unlinked", "Int.toString", []),
+                                   ("linked", "Dormant.show", [warning]),
+                                   ("removed", "Int.toString", [])):
+        write(main, original.decode().replace("Int.toString", call))
+        result = clients.pair("package-warning-" + action, project, "build", "src/Main.fai",
+                              "--out", out, frozen=True)
+        check(result["diagnostics"] == expected, f"incorrect {action} executable warnings")
+    dormant.unlink()
     invalid = project / "src/Bad.fai"
     for label, (body, code) in PACKAGE_ERRORS.items():
         write(invalid, "module Bad\n// λ\n" + body + "\n")
@@ -890,6 +974,11 @@ def compiler_project(clients, project):
     selected = clients.pair("compiler-query", project, "query", "type", "TypeDisplay.show", frozen=True)
     check(selected["target"]["name"] == "show" and selected["type"]["display"] == "Ty -> String",
           "wrong compiler signature")
+    symbols = clients.pair("compiler-symbols", project, "query", "symbols", frozen=True)
+    signatures = {item["path"]: item["signature"] for item in symbols["symbols"]}
+    check(not symbols["truncated"] and len(signatures) == len(symbols["symbols"])
+          and signatures["ProgramEntry.concrete"] == "{ base : 'a, inherited : Option 'b | _ } -> List 'a",
+          "incomplete compiler index or inconsistent record variable numbering")
     test = clients.pair("compiler-edit-test", project, "test", "--seed", "42", "--match",
                          "refresh byte coordinates", "--deny-focused", "tests/DocumentIndexTests.fai",
                          frozen=True)
@@ -925,6 +1014,31 @@ def compiler_build(clients, project):
     clients.record("compiler-package-self-check", checks)
 
 
+def query_benchmark(clients, project):
+    """The compiler's second executable starts its own allocation window around the edits."""
+    copy_compiler(project)
+    inputs = rebuild.inventory(project)
+    out = project.parent / ("query work" + SUFFIX)
+    observations = {}
+    for name, tool in zip(("rust", "fai"), clients.tools, strict=True):
+        out.unlink(missing_ok=True)
+        build = clients.invoke(tool, project, ["build", "--bin", "query-work", "--out", out],
+                               direct=True, frozen=True, timeout=900)
+        check(build["ok"] and not build["diagnostics"], "query-work failed to build")
+        observations[name] = {
+            "executable": compiler.file_digest(rebuild.regular(out)),
+            "syntax": query_work(out, 64, 5, environment=clients.env),
+            "scalar": query_work(out, 64, 5, scalar=True, environment=clients.env),
+        }
+        check(rebuild.inventory(project) == inputs, "query-work build changed its package")
+    # Reference counts and native executable identities can differ between
+    # implementations. The two programs must run the same compiler queries.
+    rebuild.write(clients.output / "query-measurements.json", observations)
+    clients.record("compiler-query-work", [
+        {mode: row[mode]["work"] for mode in ("syntax", "scalar")} for row in observations.values()
+    ])
+
+
 def samples(clients, project):
     """Keep the language tour together so opaque consumers can see their providers."""
     project.mkdir()
@@ -934,6 +1048,17 @@ def samples(clients, project):
     check({"Streams.fai", "Opaque.fai", "OpaqueClient.fai", "Operators.fai"} <= inventory.keys(),
           "missing language samples")
     clients.pair("sample-check", project, "check", "--no-examples")
+    symbols = clients.pair("sample-symbols", project, "query", "symbols")
+    signatures = {row["path"]: row["signature"] for row in symbols["symbols"]}
+    check("Stream Bytes {}" in signatures["HttpDemo.handle"]
+          and signatures["NativeProcess.main"].endswith("/ { Console, Process }"),
+          "incorrect inferred result or effect labels")
+    outline = clients.pair("sample-foreign-outline", project, "query", "outline", "NativeCapability")
+    bindings = {node["symbol"]["path"] for node in outline["outline"]}
+    native = {name for name in signatures if name.startswith("NativeCapability.")}
+    check("NativeCapability.processCapability" in bindings and bindings < native
+          and native - bindings == {"NativeCapability.getProcessId"},
+          "a foreign declaration belongs in symbols but has no binding in the outline")
     result = clients.pair("sample-format", project, "fmt", "--check")
     check(result["changed"] == [], "language samples are not canonical")
     answer = clients.pair("sample-stream", project, "run", "Streams.fai", structured=False)
@@ -941,7 +1066,50 @@ def samples(clients, project):
     tests = clients.pair("sample-row-offsets", project, "test", "--seed", "42", "--match",
                          "sumWeights", "TailLoops.fai")
     check(tests["total"] == tests["passed"] == 2, "missing empty or concrete row invocation")
+    full = clients.pair("sample-tests", project, "test", "--seed", "42", "--count", "128", "--deny-focused")
+    check_sample_tests(full)
     check(rebuild.inventory(project) == inventory, "sample sources changed during comparison")
+
+
+def check_sample_tests(report):
+    """A filtered replay or a lost named suite cannot establish sample coverage."""
+    summary = report["summary"]
+    kinds = Counter(event["kind"] for event in report["events"])
+    statuses = Counter(event["status"] for event in report["events"])
+    skipped = [event.get("reason") for event in report["events"] if event["status"] == "skipped"]
+    check(report["ok"] and summary["total"] == len(report["events"])
+          and summary["examples"] == kinds["example"] >= 159 and summary["properties"] == kinds["forall"] >= 22
+          and summary["named"] == kinds["test"] >= 4 and summary["skipped"] == 1
+          and statuses == {"passed": summary["passed"], "skipped": 1}
+          and summary["filteredOut"] == 0 and skipped == ["demonstrates an intentional skip"],
+          "incomplete language sample results")
+
+
+def store(clients, project):
+    """A direct concatenation must still name its Prelude function in source queries."""
+    project.mkdir()
+    for file in sorted((compiler.ROOT / "samples/store").glob("*.fai")):
+        shutil.copyfile(rebuild.regular(file), project / file.name)
+    catalog = (project / "Catalog.fai").read_bytes()
+    symbols = clients.pair("store-symbols", project, "query", "symbols")
+    check(any(item["path"] == "Catalog.label" for item in symbols["symbols"]), "missing product label")
+    uses = clients.pair("store-operators", project, "query", "callees", "Catalog.label")
+    sites = [site["span"] for edge in uses["edges"] if edge["symbol"]["path"] == "Prelude.++"
+             for site in edge["sites"]]
+    expected = [m.span() for m in re.finditer(rb"\+\+", catalog)]
+    check(len(expected) == 3 and [(s["byteStart"], s["byteEnd"]) for s in sites] == expected,
+          "incorrect operator coordinates")
+    refs = clients.pair("store-references", project, "query", "refs", "Prelude.++")
+    check([item["span"] for item in refs["references"] if item["span"]["file"] == "Catalog.fai"] == sites,
+          "operator references and call sites disagree")
+    answer = clients.pair("store-jit", project, "run", "Storefront.fai", structured=False)
+    check(answer == "Apple (food): 1.8\n", "incorrect store output")
+    output = project / ("store" + SUFFIX)
+    clients.pair("store-aot", project, "build", "Storefront.fai", "--out", output)
+    check(process([output], project, clients.env).stdout == answer.encode(), "store builds disagree")
+    tests = clients.pair("store-tests", project, "test", "--seed", "42", "--count", "128", "--deny-focused")
+    check(tests["total"] == tests["passed"] >= 4 and tests["summary"]["properties"] >= 1,
+          "missing store examples or property")
 
 
 def editor_scenario(clients, project, encoding):
@@ -959,10 +1127,12 @@ def qualify(reference, candidate, folder):
     with tempfile.TemporaryDirectory(prefix="fai-b-", dir=base) as tmp:
         root = Path(tmp).resolve()
         clients = Clients(reference, candidate, environment(root), output)
-        for run, name in ((commands, "workspace"), (entry_points, "entry"), (reachability, "reachability"),
+        for run, name in ((commands, "workspace"), (capability_queries, "capabilities"),
+                          (entry_points, "entry"), (reachability, "reachability"),
                           (test_reports, "tests"), (deadlines, "deadlines"), (active_edit, "active"),
                           (packages, "packages"), (native_inputs, "native"), (libraries, "libraries"),
-                          (samples, "samples"), (compiler_project, "compiler"), (compiler_build, "compiler-build"),
+                          (samples, "samples"), (store, "store"), (compiler_project, "compiler"),
+                          (compiler_build, "compiler-build"), (query_benchmark, "query-work"),
                           (package_catalog, "catalog")):
             clients.run(name, run, root / name)
         project = root / "editor"

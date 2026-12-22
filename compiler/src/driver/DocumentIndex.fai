@@ -260,6 +260,13 @@ let term ctx body sites types index op acc =
         let fields = List.map namedPair parts
         array [span location, display ty, array fields] :: acc.types
     match op with
+    | Functional.Binary "++" _ _ ->
+      let references =
+        match Dict.get index sites.related with
+        | None -> acc.references
+        | Some token ->
+          array [span token, span token, text "Prelude.++", text "++"] :: acc.references
+      { acc with references = references, types = rows }
     | Functional.Reference _ | Functional.Local _ ->
       let (key, name) = target body sites.locals index
       let record = array [
@@ -292,6 +299,20 @@ let namedPair entry =
 
 let emptyDetails = { calls = [], references = [], types = [] }
 
+// The capability walk needs one edge per referenced value, in resolution
+// order, even in a compact standard document. Node IDs preserve that order;
+// the occurrence list also contains locals, repetitions and pattern sites.
+let dependency _ op acc =
+  match op with
+  | Functional.Reference id ->
+    let (seen, reversed) = acc
+    if Set.member id seen then acc else (Set.insert id seen, text (Global.text id) :: reversed)
+  | _ -> acc
+
+let dependencies nodes =
+  let (_, reversed) = Dict.foldl dependency (Set.empty, []) nodes
+  array (List.reverse reversed)
+
 symbol : Context -> Functional.Module -> Dict Global.Name FunctionInfo.Typed -> Global.Name -> Functional.Header -> List String -> List String
 let symbol ctx file checked id header acc =
   match (Dict.get id file.locations, Dict.get id file.bodies) with
@@ -316,6 +337,7 @@ let symbol ctx file checked id header acc =
     let row = object [
       ("key", text (Global.text id)),
       ("visibility", visibility header.visibility),
+      ("foreign", JsonText.boolean (Option.isSome header.native)),
       ("function", JsonText.boolean (header.arity > 0 || Option.withDefault false (Option.map arrow scheme))),
       ("span", span sites.binding),
       ("name", span site),
@@ -324,6 +346,7 @@ let symbol ctx file checked id header acc =
       ("type", JsonText.option presented scheme),
       ("doc", text (prose ctx sites)),
       ("locals", array lexical.bindings),
+      ("dependencies", dependencies body.nodes),
       ("references", array (List.append lexical.references details.references)),
       ("calls", array details.calls),
       ("expressions", array details.types),
@@ -341,8 +364,7 @@ let arrow ty =
 let host interfaces value =
   match value with
   | Poly.Apply name [] ->
-    let member = (Global.qualified "" name).binding
-    if Dict.member name interfaces then Some member else None
+    if Dict.member name interfaces then Some (TypeDisplay.show value) else None
   | _ -> None
 
 let capability interfaces name value found =

@@ -124,16 +124,26 @@ let reachedFile index found id =
 
 emit : Option (Set String) -> List Global.Name -> Run -> Run
 let emit validated names run =
-  match validated with
-  | None -> objects names run
-  | Some prior ->
+  if Option.isNone validated && List.isEmpty run.output.warnings then
+    objects names run
+  else
     let (next, index) = demand (FunctionalBackend.Frontend FunctionalQueries.Index) run
     match index with
     | FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.Modules files)) ->
       let reached = List.foldl (reachedFile files) Set.empty names
-      let more = Set.toList (Set.difference reached prior)
+      let more =
+        match validated with
+        | Some prior -> Set.toList (Set.difference reached prior)
+        | None -> []
       let ready = List.foldl check next more
-      if List.isEmpty ready.output.diagnostics then objects names ready else ready
+      if List.isEmpty ready.output.diagnostics then
+        // Package validation still rejects errors in the selected scope.
+        // A successful executable reports warnings from its linked files.
+        let output = ready.output
+        let warnings = List.filter (fun item -> Set.member item.path reached) output.warnings
+        objects names { ready with output = { output with warnings = warnings } }
+      else
+        ready
     | _ -> failed "workspace" index next
 
 linked : Option (Set String) -> String -> Global.Name -> Option Global.Name -> Run -> Run
@@ -193,17 +203,24 @@ let entry validated path file run =
     let builder = if Option.isSome custom then runtime else Global.name "Prelude" "defaultRuntime"
     let query =
       if standard then
-        FunctionalBackend.ProgramLauncher main builder
+        FunctionalBackend.ProgramLauncher main builder true
       else
         FunctionalBackend.Launcher main
     let (next, launch) = demand query base
     match launch with
     | FunctionalBackend.InvalidEntry error -> invalidEntry path site.binding custom error next
     | FunctionalBackend.Native batch ->
-      linked validated path main (if standard then
-        Some builder
+      // Check the application before walking the program. Select the
+      // uninstrumented launcher only if a reached object uses the counters.
+      let program = linked validated path main (if standard then Some builder else None) next
+      if standard && ProgramEntry.explicitCounters program.output.objects then
+        let (ready, explicit) =
+          demand (FunctionalBackend.ProgramLauncher main builder false) program
+        match explicit with
+        | FunctionalBackend.Native plain -> store "$launcher" plain ready
+        | _ -> failed path explicit ready
       else
-        None) (store "$launcher" batch next)
+        store "$launcher" batch program
     | _ -> failed path launch next
 
 let executable validated path run =
@@ -216,7 +233,7 @@ let missingTest message = Err (Global.problem "FAI6002" message)
 
 let testLaunch path id run =
   let builder = Global.name "Prelude" "defaultRuntime"
-  let (next, launch) = demand (FunctionalBackend.ProgramLauncher id builder) run
+  let (next, launch) = demand (FunctionalBackend.ProgramLauncher id builder false) run
   match launch with
   | FunctionalBackend.Native batch ->
     let done = linked None path id (Some builder) (store "$launcher" batch next)

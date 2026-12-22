@@ -48,7 +48,7 @@ let external _ =
   let clean = build body text (FunctionalBackend.empty 1024)
   let stable key =
     match key with
-    | FunctionalBackend.ProgramLauncher _ _ | FunctionalBackend.Lower _ -> false
+    | FunctionalBackend.ProgramLauncher _ _ _ | FunctionalBackend.Lower _ -> false
     | _ -> true
   only moved (fun path issue ->
     path = "entry" && issue.code = "FAI0007" && issue.related = [
@@ -78,6 +78,38 @@ let runtimeDependency _ =
   only run (fun path issue ->
     path = "provider" && issue.code = "FAI2001" && Syntax.spelling (Bytes.fromString provider) issue.span = "missing")
 
+let ordinary = ["fai_benchmark_begin", "fai_benchmark_end"]
+
+counters : FunctionalWorkspace.Output -> List String
+let counters output =
+  match Dict.get "$launcher" output.objects with
+  | None -> ["missing"]
+  | Some batch ->
+    List.filter (fun name ->
+      List.member name ordinary) (List.map (fun sig -> sig.name) batch.imports)
+
+let marker name = "foreign \"" ++ name ++ "\" measure : Int -> Int / { Console }\n"
+
+let manual _ =
+  let program name =
+    marker name ++ "public main : Int -> Unit / { Console }\nlet main n =\n  let _ = measure n\n  ()"
+  let source = program "ordinary_native"
+  let explicit = program "fai_benchmark_begin"
+  let before = cold source
+  let changed = build explicit defaultBuilder before.db
+  let repeated = build explicit defaultBuilder changed.db
+  let restored = build source defaultBuilder repeated.db
+  Expect.isTrue "a native symbol edit must select the right cached launcher" (counters before.output = ordinary && counters changed.output = [] && changed.output = (cold explicit).output && repeated.trace.runs = [] && restored.output = before.output)
+
+let unused _ =
+  let program = marker "fai_benchmark_begin" ++ "public main : Int -> Unit\nlet main n = ()"
+  Expect.equal (String.join ",") ordinary (counters (cold program).output)
+
+let customMeasurement _ =
+  let program =
+    marker "fai_benchmark_end" ++ "let runtime = measure 0\npublic main : Int -> Unit\nlet main n = ()"
+  Expect.equal (String.join ",") [] (counters (cold program).output)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "program entry validation" [
   Test.test "report a missing main without a fabricated source site" missing,
@@ -89,5 +121,8 @@ let tests = Test.describe "program entry validation" [
   Test.test "label a custom runtime in the entry file" mismatch,
   Test.test "relocate the default runtime label without repeating code generation" external,
   Test.test "check files reached only through the runtime builder" runtimeDependency,
+  Test.test "a reachable explicit interval replaces the automatic one across edits" manual,
+  Test.test "an unused marker leaves automatic reporting active" unused,
+  Test.test "a custom runtime can own the measurement interval" customMeasurement,
   Test.test "apply a function-valued main to the selected runtime" applied
 ]

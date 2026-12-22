@@ -74,7 +74,13 @@ let infix ctx names span op left right state =
     let (x, first) = expression ctx names left state
     let (y, second) = expression ctx names right first
     let last = if symbol = "::" then Functional.global Global.cons second else second
-    Functional.node span (Functional.Binary symbol x y) last
+    let (site, next) = Functional.node span (Functional.Binary symbol x y) last
+    // Concatenation has a direct instruction and a named Prelude binding.
+    // Preserve its token for source queries without adding a native call.
+    if symbol = "++" && ctx.prelude then
+      (site, Functional.related site (Ast.expression ctx.tree op).span next)
+    else
+      (site, next)
   else
     let (f, first) = expression ctx names op state
     let (args, last) = expressions ctx names [left, right] [] first

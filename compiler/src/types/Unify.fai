@@ -531,6 +531,47 @@ let inputs id pending state =
   | Node "->" [parameter, _, result] -> inputs result (parameter :: pending) next
   | _ -> reachable pending Set.empty next
 
+// A producer can leave a free effect deep inside a returned data type.
+// Walk representatives before generalization so closing one tail updates
+// the signature, binders and expression types together.
+residuals : List (Bool * Poly.Id) -> Set Poly.Id -> Set Poly.Id -> State -> Set Poly.Id * State
+let residuals pending seen found state =
+  match pending with
+  | [] -> (found, state)
+  | (effect, key) :: rest ->
+    let (id, cell, next) = resolve key state
+    if Set.member id seen then
+      residuals rest seen found next
+    else
+      match cell with
+      | Node _ [] -> residuals rest seen found next
+      | Node name args ->
+        let more = TypeKinds.children next.kinds name args rest
+        residuals more (Set.insert id seen) found next
+      | Free _ ->
+        let more = if effect && not (quantified id next) then Set.insert id found else found
+        residuals rest seen more next
+      | _ -> residuals rest seen found next
+
+// Only inspect parameter graphs if a result or an arrow has an open row.
+// Walk the whole arrow spine, including parameters of returned functions.
+let outputs value parameters rows state =
+  let (root, cell, next) = resolve value state
+  match cell with
+  | Node "->" [input, effect, result] ->
+    outputs result (input :: parameters) ((true, effect) :: rows) next
+  | _ ->
+    let (open, visited) = residuals ((false, root) :: rows) Set.empty Set.empty next
+    if Set.isEmpty open then
+      visited
+    else
+      let (forwarded, checked) = reachable parameters Set.empty visited
+      let close id db = write id (Node "!" []) db
+      Set.foldl close checked (Set.difference open forwarded)
+
+internal defaultEffects : Poly.Id -> State -> State
+let defaultEffects value state = outputs value [] [] state
+
 internal rigid : Poly.Ty -> State -> Result (Poly.Id * State) Problem
 let rigid ty state = copy true 0 [Expand ty] { parameters = Dict.empty, stack = [] } state
 

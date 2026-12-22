@@ -234,6 +234,17 @@ let   messy    = 4+5
         observations["save"] = editor.diagnostics(document["uri"])
         check([d["code"] for d in observations["save"]] == ["FAI6001"], "save missed a failing example")
         check(change(7, "4+5\nexample: messy = 0", "4+5") == [], "save diagnostic survived repair")
+        nested = ('4+5\nmodule Inner =\n  foreign "clock_tick" tick : Unit -> Int / { Clock }\n'
+                  '  let read u = tick u')
+        check(change(8, "4+5", nested) == [], "a foreign declaration must type-check without linking")
+        outline = request("documentSymbol")
+        inner = [entry for entry in outline if entry["name"] == "Inner"]
+        check(len(inner) == 1 and len(inner[0]["children"]) == 1
+              and inner[0]["children"][0]["name"].split(".")[-1] == "read",
+              "nested outline must include the binding and omit the foreign declaration")
+        observations["nativeOutline"] = outline
+        check(change(9, nested, "4+5") == [], "failed to remove the nested declaration")
+        check(request("documentSymbol") == observations["symbols"], "restored outline differs")
         original = other.read_text(encoding="utf-8")
         opened(other, original.replace("Increment λ.", "Unsaved docs."))
         observations["crossFile"] = request("hover", use, cursor)

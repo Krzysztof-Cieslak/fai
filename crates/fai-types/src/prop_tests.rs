@@ -120,6 +120,25 @@ proptest! {
         prop_assert_eq!(cx.reify(&s), cx.reify(&s));
     }
 
+    #[test]
+    fn record_reification_preserves_sharing_under_field_permutation(
+        entries in prop::collection::vec((0u32..4, any::<u16>()), 2..18)
+    ) {
+        let cx = ctx_with_vars(4);
+        let mut fields: Vec<_> = entries.iter().enumerate().map(|(index, &(id, order))| {
+            let label = fai_syntax::Symbol::intern(&format!("item{index}"));
+            (order, (label, SolveTy::Var(TyVarId(id))))
+        }).collect();
+        let scheme = |fields| crate::infer::generalize(&cx, &SolveTy::Record(crate::infer::ctx::SolveRow {
+            fields,
+            tail: crate::infer::ctx::RowTail::Closed,
+        }));
+        let initial = scheme(fields.iter().map(|(_, pair)| pair.clone()).collect());
+        fields.sort_by_key(|(order, _)| *order);
+        let permuted = scheme(fields.into_iter().map(|(_, pair)| pair).collect());
+        prop_assert_eq!(initial, permuted);
+    }
+
     // Unifying a fresh variable with any type always succeeds and binds it.
     #[test]
     fn fresh_var_unifies_with_anything(ty in ty_strategy()) {

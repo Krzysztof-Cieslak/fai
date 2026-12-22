@@ -240,6 +240,10 @@ contribute type declarations to this selection. The loader omits the standard
 library's inline contracts; user contracts are checked in their own file.
 The program entry can supply a custom runtime. The launcher checks the
 application and starts the scheduler when construction or execution needs it.
+An executable that reaches `fai_benchmark_begin` or `fai_benchmark_end`
+owns its allocation measurement interval. Its launcher omits the automatic
+whole-program interval, including when only the runtime builder reaches
+the marker. Unused foreign declarations leave automatic reporting active.
 For `let main = f`, the launcher forces the binding with its offset arguments
 and applies the resulting function to the runtime. An incompatible argument
 labels the actual runtime declaration, including the standard default.
@@ -257,7 +261,12 @@ Recursive references use their declared monomorphic type when available.
 Execution effects follow actual applications and forced values, so constructing
 a suspended recursive call keeps the callback effect on its arrow. A contract
 can consume a pure stream at the empty effect, while an effect supplied by a
-property binder stays open. Built-in operator values such as `(+)` become
+property binder stays open. After checking the group's signatures, inference
+closes residual effects that occur only in results, including effects stored
+in records and data types. A parameter of a returned function can still supply
+an effect. Reading a pure initializer has no forcing effect; an initializer
+that executes a capability remains effectful.
+Built-in operator values such as `(+)` become
 typed, capture-free functions; their generated binders do not appear in
 source queries. A local type called `Runtime` shadows the default bundle.
 
@@ -385,7 +394,14 @@ name, visibility, type or code-generation rule to supplied text.
 The Fai index contains lexical binding identities and ranges, qualified
 uses, calls, constructors, inferred types, fields, documentation, contracts,
 and module aliases. It keeps display types separate from physical types so a
-public opaque alias stays abstract. `TypeSearch` parses a type pattern and
+public opaque alias stays abstract. Effect labels use the same display names
+as their interfaces. Distinct interfaces that display alike retain separate
+entries. Direct string concatenation retains the `Prelude.++` token range
+in this index without adding a call to the native dependency graph.
+Compact and detailed documents both carry distinct global references in
+first-use order. The capability query follows these edges transitively,
+including through standard modules, and retains nested interface names.
+`TypeSearch` parses a type pattern and
 compares its shape against the visible schemes, including repeated variables
 and open records. The host projects these observations into the existing
 query and LSP response types. A rename is rechecked on a speculative source

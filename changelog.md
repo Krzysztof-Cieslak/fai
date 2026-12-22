@@ -22,8 +22,22 @@
   the selected runtime was defined if its type disagrees with `main`.
   Directory builds validate files reached from the program and its
   runtime, so an error in an independent program stays local.
+  The private client reports infix string concatenations in references
+  and call hierarchies, with the source range of each operator.
+  Its CLI and editor outlines show bindings and nested modules, keeping
+  foreign declarations available separately through symbol queries.
+  Capability queries preserve nested interface names and traversal order
+  through repeated calls and compact standard-library documents.
+  Programs that call the allocation counters directly can measure their
+  own interval without overlapping the launcher's automatic measurement.
+  Inferred result types and pure initializers close unused effect tails;
+  declared and caller-supplied effects stay visible. Interface names in
+  effect rows now display consistently with the Rust client.
   The same source revision can request isolated Linux measurements
   and native comparisons on all six hosts.
+- Number inferred type variables in canonical record field order. Reordering
+  independent fields or projections keeps the same inferred signature and
+  avoids invalidating callers that only read that signature.
 - Respect separate discovery, execution and cleanup deadlines in the
   private test client. Keep foreign libraries unloaded during discovery,
   cancel timed-out cases cooperatively and retain fixture failures.

@@ -60,12 +60,14 @@ struct Definition {
     span: Range,
     signature: Range,
     annotation: Range,
+    foreign: bool,
     function: bool,
     visibility: String,
     #[serde(rename = "type")]
     ty: Option<String>,
     doc: String,
     locals: Vec<Local>,
+    dependencies: Vec<String>,
     references: Vec<Use>,
     calls: Vec<Call>,
     expressions: Vec<Expression>,
@@ -396,7 +398,7 @@ impl Analysis<'_> {
 
 pub(crate) fn query(session: &Session, request: &QueryRequest) -> QueryResult {
     let selected = analysis(session).and_then(|index| {
-        if let QueryRequest::Callees { target } | QueryRequest::Caps { target } = request
+        if let QueryRequest::Callees { target } = request
             && let Some(pos) = index.resolve(target)
             && let Some(file) = session.db().source_file(pos.0)
             && file.is_std(session.db())

@@ -76,6 +76,68 @@ let delayedMismatch _ =
 let recursiveEffects _ =
   DataTests.typed "let f r = next r\nlet next r = if true then r.console.writeLine \"end\" else f r" "Runtime -> Unit / { Console }"
 
+let packet = "type Packet 'e = | Empty | Delay (Unit -> Unit / 'e)\n"
+
+let freshResult _ = DataTests.typed (packet ++ "let f = Empty") "M.Packet {}"
+
+let nestedResult _ =
+  let source =
+    packet ++ "empty : Unit -> Packet 'e\nlet empty _ = Empty\nlet f x = { body = empty (), value = x }"
+  DataTests.typed source "'a -> { body : M.Packet {}, value : 'a }"
+
+let independent _ =
+  DataTests.typed (packet ++ "let f g = (g (), Empty)") "(Unit -> 'a / 'e) -> 'a * M.Packet {} / 'e"
+
+let returnedCallback _ =
+  DataTests.typed (packet ++ "let f = fun g -> Delay g") "(Unit -> Unit / 'e) -> M.Packet 'e"
+
+let annotatedResult _ =
+  let source =
+    packet ++ "empty : Unit -> Packet 'e\nlet empty _ = Empty\nf : Unit -> Packet { Clock }\nlet f _ = empty ()"
+  DataTests.typed source "Unit -> M.Packet { Clock }"
+
+let consume =
+  packet ++ "force : Packet 'e -> Unit / 'e\nlet force p =\n  match p with\n  | Empty -> ()\n  | Delay g -> g ()\n"
+
+let initializer _ =
+  let output = (DataTests.check (consume ++ "let f = force Empty")).output
+  match Dict.get (Global.name "M" "f") output.signatures with
+  | Some sig ->
+    Expect.isTrue "a pure initializer must not carry an open forcing effect" (sig.forcing = Poly.pure && List.isEmpty output.diagnostics)
+  | None -> Expect.fail "missing initializer"
+
+let exported _ = DataTests.typed (consume ++ "public f : Unit\nlet f = force Empty") "Unit"
+
+let performed _ =
+  let foreignCall = "foreign \"tick\" tick : Unit -> Unit / { Clock }\n"
+  DataTests.rejected (consume ++ foreignCall ++ "public f : Unit\nlet f = force (Delay tick)") "FAI5001"
+
+let inconsistent _ =
+  let source =
+    packet ++ "let empty _ = Empty\nlet f r = if true then empty () else Delay (fun _ -> r.console.writeLine \"go\")"
+  let expected = "type mismatch in the branches of an `if`: `Packet {}` vs `Packet { Console }`"
+  match (DataTests.check source).output.diagnostics with
+  | [{ issue, path }] ->
+    Expect.isTrue issue.message (path = "M" && issue.code = "FAI3001" && issue.span = Syntax.span 119 160 && issue.message = expected)
+  | _ -> Expect.fail "expected a single mismatch at the effectful branch"
+
+let changeResult _ =
+  let source text =
+    packet ++ text ++ "\nlet f r = if true then empty () else Delay (fun _ -> r.console.writeLine \"go\")"
+  let open = source "empty : Unit -> Packet 'e\nlet empty _ = Empty"
+  let closed = source "let empty _ = Empty"
+  let run text db =
+    let input = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+    FunctionalWorkspace.run ScalarWorkspace.Check ["M"] input
+  let base = DataTests.check open
+  let warm = run closed base.db
+  let clean = DataTests.check closed
+  let repaired = run open warm.db
+  let codes = List.map (fun d -> d.issue.code) warm.output.diagnostics
+  Expect.isTrue "editing an effect parameter must refresh dependent results" (List.isEmpty base.output.diagnostics && codes = [
+    "FAI3001"
+  ] && warm.output = clean.output && repaired.output = base.output)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "effect rows" [
   Test.test "union all arguments sharing a row" shared,
@@ -96,6 +158,16 @@ let tests = Test.describe "effect rows" [
   Test.test "mutual recursion distinguishes building and running a callback" distinctExecutions,
   Test.test "a hidden effect in a recursive suspension is rejected" delayedMismatch,
   Test.test "unannotated mutual calls still propagate performed effects" recursiveEffects,
+  Test.test "an unconstrained constructor result defaults to pure" freshResult,
+  Test.test "close a producer effect inside a returned record" nestedResult,
+  Test.test "keep an input effect independent of a residual result" independent,
+  Test.test "retain the effects of a returned function's parameters" returnedCallback,
+  Test.test "apply the declared result before closing effects" annotatedResult,
+  Test.test "close a private initializer's residual forcing effect" initializer,
+  Test.test "allow a pure producer in an exported initializer" exported,
+  Test.test "preserve a concrete effect in an exported initializer" performed,
+  Test.test "reject an effectful branch beside an inferred pure result" inconsistent,
+  Test.test "edit and restore a producer's quantified effect" changeResult,
   Test.test "reject an unused concrete effect" (fun _ ->
     DataTests.rejected "public f : Unit -> Unit / { Clock }\nlet f x = x" "FAI5001")
 ]

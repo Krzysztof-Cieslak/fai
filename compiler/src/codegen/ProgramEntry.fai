@@ -104,21 +104,35 @@ let wrapper name entry offsets arity =
   | Err why -> Err why
   | Ok blocks -> Ok { blocks = blocks, export = false, signature = sig, slots = slots }
 
-let launcher concurrent =
+// An explicit measurement interval excludes argument decoding and result
+// formatting. Only code linked into this executable can own that interval.
+internal explicitCounters : Dict String Machine.Batch -> Bool
+let explicitCounters objects =
+  let marker sig = sig.name = "fai_benchmark_begin" || sig.name = "fai_benchmark_end"
+  Dict.foldl (fun _ batch found -> found || List.any marker batch.imports) false objects
+
+let counter enabled symbol unit builder =
+  if enabled then
+    let (_, next) = NativeOps.call symbol [unit] builder
+    next
+  else
+    builder
+
+let launcher concurrent automatic =
   let sig = Machine.signature "main" [Machine.I32, Machine.I64] [Machine.I32]
   let (_, a) = Flow.begin sig.params
   let (unit, b) = NativeOps.constant 1 a
-  let (_, c) = NativeOps.call "fai_benchmark_begin" [unit] b
+  let c = counter automatic "fai_benchmark_begin" unit b
   let (entry, d) = NativeOps.address "program_entry_cell" c
   let (runtime, e) = NativeOps.address "program_builder_cell" d
   let symbol = if concurrent then "fai_run_main_concurrent" else "fai_run_main"
   let invoke = Machine.signature symbol [Machine.I64, Machine.I64] [Machine.I32]
   let (status, f) = ScalarMachine.call invoke [entry, runtime] e
-  let (_, last) = NativeOps.call "fai_benchmark_end" [unit] f
+  let last = counter automatic "fai_benchmark_end" unit f
   Result.map (Machine.function sig []) (Flow.finish (Flow.close (Machine.Return [status]) last))
 
-internal emit : Entry -> Entry -> Result Machine.Batch Error
-let emit main runtime =
+internal emit : Bool -> Entry -> Entry -> Result Machine.Batch Error
+let emit automatic main runtime =
   match check main.signature runtime.signature with
   | Err reason -> Err reason
   | Ok startup ->
@@ -127,7 +141,7 @@ let emit main runtime =
     else
       let entry = wrapper "program_entry" main startup.offsets 1
       let builder = wrapper "program_builder" runtime [] 0
-      match (launcher startup.concurrent, entry, builder) with
+      match (launcher startup.concurrent automatic, entry, builder) with
       | (Ok native, Ok run, Ok create) ->
         let cells = [
           NativeLayout.closure false "program_entry_cell" run.signature.name 1,

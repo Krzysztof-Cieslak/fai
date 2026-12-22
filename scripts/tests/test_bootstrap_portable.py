@@ -17,8 +17,37 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bootstrap_compatibility as compatibility
 import bootstrap_editor as editor
+import bootstrap_native as native
 import bootstrap_portable as portable
 import bootstrap_rebuild as rebuild
+
+
+class QueryMeasurements(unittest.TestCase):
+    stats = "fai-allocation-stats: " + json.dumps({
+        "domain": "fai-object-storage-v1", "arrayCopies": 0, "baselineLiveObjects": 4,
+        "finalLiveObjects": 4, "baselineLiveBytes": 144, "finalLiveBytes": 144,
+    }) + "\n"
+
+    def observation(self, platform, stderr):
+        with patch.object(native.sys, "platform", platform), patch.object(native.subprocess, "run") as run:
+            run.return_value.stdout = '{"runs":194,"edges":320}\n'
+            run.return_value.stderr = stderr
+            return native.query_work("program", 64, 5, environment={})
+
+    def test_linux_records_peak_residency(self):
+        sample = self.observation("linux", self.stats + "fai-peak-rss-kib: 1032\n")
+        self.assertEqual(sample["processPeakRssKiB"], 1032)
+
+    def test_linux_requires_residency(self):
+        with self.assertRaisesRegex(ValueError, "unexpected query-work"):
+            self.observation("linux", self.stats)
+
+    def test_other_hosts_measure_one_allocation_window(self):
+        self.assertIsNone(self.observation("darwin", self.stats)["processPeakRssKiB"])
+
+    def test_repeated_allocation_reports_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "unexpected query-work"):
+            self.observation("win32", self.stats + self.stats)
 
 
 class NativeObjects(unittest.TestCase):
@@ -258,6 +287,20 @@ class CombinedReports(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete client"):
             self.verify()
 
+    def test_a_single_type_query_cannot_replace_the_compiler_symbol_comparison(self):
+        row = json.loads(self.path.read_bytes())
+        del row["compatibility"]["compiler-symbols"]
+        rebuild.write(self.path, row)
+        with self.assertRaisesRegex(ValueError, "incomplete client"):
+            self.verify()
+
+    def test_a_detailed_standard_document_cannot_replace_the_compact_capability_check(self):
+        row = json.loads(self.path.read_bytes())
+        del row["compatibility"]["caps-through-standard"]
+        rebuild.write(self.path, row)
+        with self.assertRaisesRegex(ValueError, "incomplete client"):
+            self.verify()
+
     def test_reject_different_source_library_inventory(self):
         row = json.loads(self.path.read_bytes())
         row["catalog"] = "c" * 64
@@ -309,6 +352,37 @@ class CombinedReports(unittest.TestCase):
 
 
 class Clients(unittest.TestCase):
+    def sample_report(self):
+        events = [{"kind": "example", "status": "passed"} for _ in range(159)]
+        events.extend({"kind": "forall", "status": "passed"} for _ in range(22))
+        events.extend({"kind": "test", "status": "passed"} for _ in range(3))
+        events.append({"kind": "test", "status": "skipped", "reason": "demonstrates an intentional skip"})
+        summary = {"total": 185, "passed": 184, "examples": 159, "properties": 22, "named": 4,
+                   "skipped": 1, "filteredOut": 0}
+        return {"ok": True, "events": events, "summary": summary}
+
+    def test_preserve_the_documented_sample_skip(self):
+        compatibility.check_sample_tests(self.sample_report())
+
+    def test_reject_a_filtered_sample_run(self):
+        report = self.sample_report()
+        report["summary"]["filteredOut"] = 1
+        with self.assertRaisesRegex(ValueError, "incomplete language sample"):
+            compatibility.check_sample_tests(report)
+
+    def test_reject_a_missing_sample_property_even_if_the_clients_agree(self):
+        report = self.sample_report()
+        del report["events"][159]
+        report["summary"].update(total=184, passed=183, properties=21)
+        with self.assertRaisesRegex(ValueError, "incomplete language sample"):
+            compatibility.check_sample_tests(report)
+
+    def test_a_skipped_sample_must_be_the_intentional_skip(self):
+        report = self.sample_report()
+        report["events"][-1]["reason"] = "unavailable"
+        with self.assertRaisesRegex(ValueError, "incomplete language sample"):
+            compatibility.check_sample_tests(report)
+
     def test_deadline_comparisons_use_fresh_processes(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

@@ -113,6 +113,24 @@ let expansion _ =
   let (head, state) = dag 1000 a first
   Expect.isTrue "bound exponential types" (Unify.generalize 0 [head] state = Err Unify.Limit)
 
+let sharedEffects _ =
+  let (item, a) = Unify.atom "Unit" Unify.empty
+  let (effect, b) = Unify.fresh 1 a
+  let (action, c) = Unify.arrow item effect item b
+  let (value, before) = dag 1000 action c
+  let after = Unify.defaultEffects value before
+  let (_, cell, _) = Unify.resolve effect after
+  let visits = (Unify.work after).resolved - (Unify.work before).resolved
+  Expect.isTrue "walk the shared result once" (cell = Unify.Node "!" [] && visits < 2010)
+
+let closedResult _ =
+  let (item, a) = Unify.atom "Unit" Unify.empty
+  let (pure, b) = Unify.atom "!" a
+  let (input, c) = dag 1000 item b
+  let (value, before) = Unify.arrow input pure item c
+  let after = Unify.defaultEffects value before
+  Expect.isTrue "a closed result requires no parameter walk" ((Unify.work after).resolved - (Unify.work before).resolved <= 4)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "polymorphic solver" [
   Test.test "reject an infinite type" occurs,
@@ -124,5 +142,7 @@ let tests = Test.describe "polymorphic solver" [
   Test.test "compress ten thousand links" compress,
   Test.test "visit each occurs-check descendant once" sharedOccurs,
   Test.test "unify shared graphs linearly" sharedUnify,
+  Test.test "close free effects once per shared result" sharedEffects,
+  Test.test "skip large inputs when a result has no residual effects" closedResult,
   Test.test "decline unprintably large inferred schemes" expansion
 ]

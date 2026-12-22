@@ -46,14 +46,22 @@ let local name =
 
 let rename names ty =
   match ty with
-  | Poly.Apply name args -> Poly.Apply (local name) (List.map (rename names) args)
+  | Poly.Apply name args ->
+    if EffectRow.isRow name && String.contains name "." then
+      // Drop the declaring file only for display. Two distinct interfaces
+      // can have the same printed name, so sort the list without merging it.
+      let labels = List.sort (List.map local (Set.toList (EffectRow.labels name)))
+      let tail = Option.map (fun arg -> Poly.show (rename names arg)) (List.head args)
+      Poly.atom (EffectRow.format labels tail)
+    else
+      Poly.Apply (local name) (List.map (rename names) args)
   | Poly.Parameter id -> Poly.atom (Dict.getOr "_" id names)
   | Poly.Shared _ -> Poly.atom "{unknown}"
 
 internal render : TypeKinds.Table -> Dict Int String -> Poly.Ty -> String
 let render table spelling ty =
   match ty with
-  | Poly.Apply name [] -> Poly.show (Poly.atom (local name))
+  | Poly.Apply _ [] -> Poly.show (rename Dict.empty ty)
   | _ ->
     let initial = {
       effects = TypeKinds.effects table ty,

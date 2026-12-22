@@ -248,6 +248,21 @@ let instance ctx site name entries state =
           Option.withDefault site (Option.map Functional.fieldValue (List.head entries))
         Constraints.node key params (Constraints.problem ctx position "FAI5001" problem complete)
 
+// Render both branch types against the common solver, without publishing
+// the temporary variable names or numeric defaults used for the diagnostic.
+branches : Context -> Int -> Poly.Id -> Poly.Id -> State -> State
+let branches ctx site left right state =
+  match Unify.unify left right state.solver with
+  | Ok solver -> { state with solver = solver }
+  | Err Unify.Mismatch ->
+    match Unify.generalize (-1) [left, right] state.solver with
+    | Ok ([a, b], _) ->
+      let why =
+        "type mismatch in the branches of an `if`: `" ++ TypeDisplay.show a ++ "` vs `" ++ TypeDisplay.show b ++ "`"
+      Constraints.error ctx site "FAI3001" why state
+    | _ -> Constraints.problem ctx site "FAI3001" Unify.Mismatch state
+  | Err reason -> Constraints.problem ctx site "FAI3001" reason state
+
 expression : Context -> Int -> Functional.Op -> State -> Poly.Id * State
 let expression ctx site op state =
   match op with
@@ -303,7 +318,7 @@ let expression ctx site op state =
     let checked = Constraints.expect ctx test "Bool" condition first
     let (left, second) = infer ctx yes checked
     let (right, third) = infer ctx no second
-    (left, Constraints.same ctx no left right third)
+    (left, branches ctx no left right third)
   | Functional.Sequence bindings tail -> sequence ctx bindings tail state
   | Functional.Match scrutinee cases ->
     let (input, first) = infer ctx scrutinee state

@@ -42,6 +42,10 @@ let classify roles args index rest =
   | [] -> rest
   | ty :: tail -> classify roles tail (index + 1) ((Set.member index roles, ty) :: rest)
 
+// Solver IDs and reified types use the same argument positions for effects.
+internal children : Table -> String -> List 'a -> List (Bool * 'a) -> List (Bool * 'a)
+let children table name args rest = classify (roles table name) args 0 rest
+
 visit : Table -> List (Bool * Poly.Ty) -> Uses -> Uses
 let visit table tasks uses =
   match tasks with
@@ -54,13 +58,12 @@ let visit table tasks uses =
       visit table rest { uses with values = Set.insert key uses.values }
   | (effect, Poly.Apply name args) :: rest ->
     let row = EffectRow.isRow name
-    let known = roles table name
     let next =
       if row = effect || (name = "#=" && List.isEmpty args) then
         uses
       else
         { uses with invalid = true }
-    visit table (classify known args 0 rest) next
+    visit table (children table name args rest) next
 
 let uses table ty = visit table [(false, ty)] empty
 
