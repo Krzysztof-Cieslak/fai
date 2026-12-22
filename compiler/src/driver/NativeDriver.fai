@@ -481,7 +481,12 @@ let applyProject host tools state keys loaded =
   else
     let legacy = Dict.isEmpty (Dict.filter (fun _ owner -> owner.package <> "") req.owners)
     let validate =
-      if legacy && (req.action = ProjectInput.Check || req.action = ProjectInput.Tests) then
+      if legacy && List.member req.action [
+        ProjectInput.Check,
+        ProjectInput.Tests,
+        ProjectInput.Build,
+        ProjectInput.Image
+      ] then
         List.append keys req.selected
       else
         paths

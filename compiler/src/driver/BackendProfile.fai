@@ -35,6 +35,7 @@ let collect select pending totals =
     match answer.result with
     | Ok (FunctionalBackend.Abi _) | Ok (FunctionalBackend.Function _) ->
       collect select rest (add next answer.trace totals)
+    | Ok (FunctionalBackend.Rejected problem) -> Err (FunctionalReport.rejection problem)
     | Ok (FunctionalBackend.Failed message) -> Err (Global.text id ++ ": " ++ message)
     | _ -> Err ("missing query result for " ++ Global.text id)
 
@@ -92,6 +93,8 @@ let run target clock paths checked first =
           phase "ownership" analyzed verified owned
         ]
         emit target clock paths previous checked owned
+  | Ok (FunctionalBackend.Rejected problem) ->
+    SourceDriver.failure (FunctionalReport.rejection problem)
   | Ok (FunctionalBackend.Failed message) -> SourceDriver.failure message
   | _ -> SourceDriver.failure "could not construct the call graph"
 

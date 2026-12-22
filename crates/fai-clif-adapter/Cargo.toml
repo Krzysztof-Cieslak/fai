@@ -23,6 +23,7 @@ target-lexicon.workspace = true
 cranelift-codegen = { workspace = true, features = ["arm64"] }
 object.workspace = true
 tempfile.workspace = true
+wait-timeout.workspace = true
 
 [lints]
 workspace = true

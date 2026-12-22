@@ -60,6 +60,14 @@ pub(crate) fn display(text: &str) -> String {
     value
 }
 
+/// A label can name another input in the same immutable workspace snapshot.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Related {
+    Local([u32; 2], String),
+    Source(String, [u32; 2], String),
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Issue {
     pub path: String,
@@ -69,22 +77,32 @@ pub(crate) struct Issue {
     help: Option<String>,
     signature: Option<String>,
     #[serde(default)]
-    related: Vec<([u32; 2], String)>,
+    related: Vec<Related>,
 }
 
 impl Issue {
-    pub(crate) fn diagnostic(&self, primary: Span, text: &str) -> Result<Diagnostic, String> {
+    pub(crate) fn diagnostic(
+        &self,
+        primary: Span,
+        text: &str,
+        resolve: impl Fn(&str, [u32; 2]) -> Result<Span, String>,
+    ) -> Result<Diagnostic, String> {
         let mut result = Diagnostic::error(code(&self.code)?, display(&self.message), primary);
         if let Some(help) = &self.help {
             result = result.with_help(display(help));
         }
-        for &([start, end], ref message) in &self.related {
-            if text.get(start as usize..end as usize).is_none() {
-                return Err("invalid related compiler span".into());
-            }
-            let range = TextRange::new(ByteOffset::new(start), ByteOffset::new(end));
-            result =
-                result.with_label(Label::new(Span::new(primary.source(), range), message.clone()));
+        for label in &self.related {
+            let (span, message) = match label {
+                Related::Local([start, end], message) => {
+                    if text.get(*start as usize..*end as usize).is_none() {
+                        return Err("invalid related compiler span".into());
+                    }
+                    let range = TextRange::new(ByteOffset::new(*start), ByteOffset::new(*end));
+                    (Span::new(primary.source(), range), message)
+                }
+                Related::Source(path, offsets, message) => (resolve(path, *offsets)?, message),
+            };
+            result = result.with_label(Label::new(span, message.clone()));
         }
         if let Some(signature) = &self.signature {
             let start = primary.start().to_usize();
@@ -135,16 +153,16 @@ impl Response {
         let mut diagnostics = issues
             .into_iter()
             .map(|issue| {
-                let span = if issue.code.starts_with("FAI7")
-                    && issue.span == [0, 0]
-                    && !self.sources.contains_key(&issue.path)
-                {
+                let unlocated = (issue.code == crate::NO_ENTRY_POINT.as_str()
+                    && issue.path.is_empty())
+                    || (issue.code.starts_with("FAI7") && !self.sources.contains_key(&issue.path));
+                let span = if unlocated && issue.span == [0, 0] {
                     crate::tooling_span()
                 } else {
                     self.span(db, &issue.path, issue.span)?
                 };
                 let text = db.source_file(span.source()).map_or("", |file| file.text(db).as_str());
-                issue.diagnostic(span, text)
+                issue.diagnostic(span, text, |path, offsets| self.span(db, path, offsets))
             })
             .collect::<Result<Vec<_>, String>>()?;
         if let Some(raw) = compilation.get("warnings") {
@@ -398,7 +416,8 @@ mod tests {
             "message": "missing signature", "signature": "public f : Int -> Int",
         }))
         .unwrap();
-        let fix = issue.diagnostic(span, text).unwrap().suggestions.remove(0);
+        let fix =
+            issue.diagnostic(span, text, |_, _| unreachable!()).unwrap().suggestions.remove(0);
         assert_eq!(fix.replacement, "public f : Int -> Int\n  ");
         assert_eq!(&text[fix.span.start().to_usize()..fix.span.end().to_usize()], "public ");
     }
@@ -410,7 +429,38 @@ mod tests {
             "related": [[[0, 1], "declared here"]],
         }))
         .unwrap();
-        assert!(issue.diagnostic(crate::tooling_span(), "λ").is_err());
+        assert!(issue.diagnostic(crate::tooling_span(), "λ", |_, _| unreachable!()).is_err());
+    }
+
+    fn runtime_label() -> Issue {
+        serde_json::from_value(serde_json::json!({
+            "path": "A", "code": "FAI0007", "span": [0, 0], "message": "mismatch",
+            "related": [["\0standard:Prelude", [4, 8], "runtime value selected here"]],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn runtime_selection_uses_its_own_file_and_byte_coordinates() {
+        let site = Span::new(
+            fai_span::SourceId::new(3),
+            TextRange::new(ByteOffset::new(4), ByteOffset::new(8)),
+        );
+        let result = runtime_label()
+            .diagnostic(crate::tooling_span(), "", |path, offsets| {
+                assert_eq!(path, "\0standard:Prelude");
+                assert_eq!(offsets, [4, 8]);
+                Ok(site)
+            })
+            .unwrap();
+        assert_eq!(result.secondary, vec![Label::new(site, "runtime value selected here")]);
+    }
+
+    #[test]
+    fn an_unknown_related_file_rejects_the_report() {
+        let result = runtime_label()
+            .diagnostic(crate::tooling_span(), "", |_, _| Err("absent input".into()));
+        assert_eq!(result.unwrap_err(), "absent input");
     }
 
     #[test]

@@ -195,6 +195,16 @@ class CostTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected changed objects"):
             verify.changed_definition(self.baseline, self.control, "M.other")
 
+    def test_diagnostic_control_selects_the_written_module_name_once(self):
+        path = Path(__file__).resolve().parents[2] / "compiler/src/types/FunctionalQueries.fai"
+        source = path.read_bytes()
+        old, new = verify.MISSING_EDIT
+        self.assertEqual(source.count(old), 1)
+        self.assertNotIn(new, source)
+        edited = source.replace(old, new)
+        self.assertIn(b'missing "FAI2008" ("no module named `" ++ id.scope', edited)
+        self.assertIn(new, edited.split(b"let qualifiedIssue ", 1)[1].split(b"\nlocated :", 1)[0])
+
     def test_source_identical(self):
         self.control["sources"]["M"] = "other"
         with self.assertRaisesRegex(ValueError, "different sources"):

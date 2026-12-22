@@ -25,13 +25,22 @@ type Site = {
 
 type Item = { leaf : ContractProtocol.Leaf, site : Site }
 
+type Termination =
+  | Timeout
+  | Crash
+
+type WorkerResult =
+  | Answer String String
+  | Interrupted Termination String String (List ContractProtocol.Issue)
+
 type ResultRow = {
   code : String,
   failures : List ContractProtocol.Issue,
   item : Item,
   message : String,
   output : String,
-  status : String
+  status : String,
+  termination : Option Termination
 }
 
 type State = { results : List ResultRow, run : FunctionalWorkspace.Run }
@@ -130,7 +139,8 @@ let record item status code message output state =
     item = item,
     message = message,
     output = output,
-    status = status
+    status = status,
+    termination = None
   }
   { state with results = row :: state.results }
 
@@ -139,8 +149,33 @@ let failed item reason state = record item "failed" reason.code reason.message "
 
 let error item code why state = failed item (Global.problem code why) state
 
-worker : Settings -> String -> String -> String -> Dict String Machine.Batch -> Result (String * String) String / { FileSystem, ProcessHost.Process }
-let worker settings id directory publicId objects =
+let stopped item code kind message output failures state =
+  let row = {
+    code = code,
+    failures = failures,
+    item = item,
+    message = message,
+    output = output,
+    status = "failed",
+    termination = Some kind
+  }
+  { state with results = row :: state.results }
+
+// A cancelled case can report fixture cleanup issues. A completely
+// terminated process has no trustworthy result frame to decode.
+let cancelled streams =
+  match ContractProtocol.unpack streams.stdout with
+  | Err _ -> Interrupted Timeout "" "" []
+  | Ok (out, payload) ->
+    let issues =
+      if String.take 7 payload = "issues:" then
+        Result.withDefault [] (ContractProtocol.issues (String.drop 7 payload))
+      else
+        []
+    Interrupted Timeout "test exceeded its deadline" (out ++ streams.stderr) issues
+
+worker : Settings -> JitWorker.Policy -> String -> String -> String -> Dict String Machine.Batch -> Result WorkerResult String / { FileSystem, ProcessHost.Process }
+let worker settings policy id directory publicId objects =
   let host = settings.host
   let options = settings.options
   let args = [
@@ -151,11 +186,15 @@ let worker settings id directory publicId objects =
     directory,
     publicId
   ]
-  match JitWorker.bounded host.fs host.process settings.tools settings.ordinal options.timeout objects args with
-  | Ok streams ->
+  match JitWorker.bounded host.fs host.process settings.tools settings.ordinal policy objects args with
+  | Ok (JitWorker.Completed streams) ->
     match ContractProtocol.unpack streams.stdout with
-    | Ok (out, data) -> Ok (out ++ streams.stderr, data)
+    | Ok (out, data) -> Ok (Answer (out ++ streams.stderr) data)
     | Err reason -> Err reason
+  | Ok (JitWorker.Cancelled streams) -> Ok (cancelled streams)
+  | Ok (JitWorker.Crashed streams) ->
+    Ok (Interrupted Crash (streams.stdout ++ streams.stderr) "" [])
+  | Ok JitWorker.TimedOut -> Ok (Interrupted Timeout "" "" [])
   | Err message -> Err message
 
 let fsError error = Err (FileSystem.errorToString error)
@@ -190,9 +229,15 @@ let publicId settings item =
       JsonText.array (List.map JsonText.string (ContractProtocol.path item.leaf.id))
     ]
 
-isolated : Settings -> Item -> Dict String Machine.Batch -> Result (String * String) String / { FileSystem, ProcessHost.Process }
+isolated : Settings -> Item -> Dict String Machine.Batch -> Result WorkerResult String / { FileSystem, ProcessHost.Process }
 let isolated settings item objects =
   let fs = settings.host.fs
+  let options = settings.options
+  let policy =
+    if item.site.kind = "case" then
+      JitWorker.Supervised (ContractProtocol.discoveryTimeout options) options.timeout options.cleanup
+    else
+      JitWorker.Ordinary options.timeout
   match Path.fromString settings.tools.work with
   | Err e -> Err (Path.errorToString e)
   | Ok parent ->
@@ -205,7 +250,8 @@ let isolated settings item objects =
         | Ok path ->
           match Path.toString path with
           | Err e -> Err (Path.errorToString e)
-          | Ok directory -> worker settings item.leaf.id directory (publicId settings item) objects
+          | Ok directory ->
+            worker settings policy item.leaf.id directory (publicId settings item) objects
       match (outcome, fs.closeTemporary resource) with
       | (Ok _, Ok _) -> outcome
       | (Err why, Ok _) -> Err why
@@ -222,13 +268,15 @@ let discover settings site state =
     match image with
     | Err why -> ([], failed (single site) why next)
     | Ok objects ->
-      let result =
-        match worker settings "" "" "" objects with
-        | Err message -> Err message
-        | Ok (_, output) -> ContractProtocol.discover settings.options.denyFocused output
-      match result with
+      let policy = JitWorker.Pure (ContractProtocol.discoveryTimeout settings.options)
+      match worker settings policy "" "" "" objects with
       | Err why -> ([], error (single site) "FAI6008" why next)
-      | Ok entries -> (List.map (fun leaf -> { leaf = leaf, site = site }) entries, next)
+      | Ok (Interrupted kind message _ _) ->
+        ([], stopped (single site) "FAI6008" kind message "" [] next)
+      | Ok (Answer _ output) ->
+        match ContractProtocol.discover settings.options.denyFocused output with
+        | Err why -> ([], error (single site) "FAI6008" why next)
+        | Ok entries -> (List.map (fun leaf -> { leaf = leaf, site = site }) entries, next)
 
 gather : Settings -> List Site -> List Item -> State -> List Item * State / { FileSystem, ProcessHost.Process }
 let gather settings pending reversed state =
@@ -258,7 +306,10 @@ let runItem settings item state =
   | Ok objects ->
     match isolated settings item objects with
     | Err message -> error item (if named then "FAI6010" else "FAI6003") message next
-    | Ok (stdout, payload) ->
+    | Ok (Interrupted kind message stdout issues) ->
+      let reason = if kind = Timeout && not named then "process deadline exceeded" else message
+      stopped item (if named then "FAI6010" else "FAI6003") kind reason stdout issues next
+    | Ok (Answer stdout payload) ->
       if payload = "pass" then
         record item "passed" "" "" stdout next
       else if named && String.take 7 payload = "issues:" then
@@ -272,7 +323,8 @@ let runItem settings item state =
             item = item,
             message = String.join "\n" (List.map issueText failures),
             output = stdout,
-            status = "failed"
+            status = "failed",
+            termination = None
           }
           { next with results = result :: next.results }
       else if String.take 5 payload = "fail:" then
@@ -313,6 +365,8 @@ let issue value = JsonText.object [
   ("source", JsonText.string value.source)
 ]
 
+let termination kind = JsonText.string (if kind = Timeout then "timeout" else "crash")
+
 row : Settings -> ResultRow -> String
 let row settings item = JsonText.object [
   ("path", JsonText.string item.item.site.path),
@@ -330,6 +384,7 @@ let row settings item = JsonText.object [
   ("id", JsonText.string item.item.leaf.id),
   ("name", JsonText.string item.item.leaf.name),
   ("status", JsonText.string item.status),
+  ("termination", JsonText.option termination item.termination),
   ("code", JsonText.string item.code),
   ("message", JsonText.string item.message),
   ("stdout", JsonText.string item.output)

@@ -114,7 +114,7 @@ let related _ =
   match edited.output.diagnostics with
   | [{ issue, path }] ->
     Expect.isTrue issue.message (path = "a" && issue.code = "FAI3004" && issue.span = Syntax.span 30 41 && issue.related = [
-      (Syntax.span 15 29, "declared here")
+      (None, Syntax.span 15 29, "declared here")
     ] && edited.output = clean.output)
   | _ -> Expect.fail "expected a signature mismatch"
 

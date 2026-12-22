@@ -9,6 +9,7 @@ let lower source options =
   let (_, result) = Query.get (FunctionalBackend.Lower target) db
   match result.result with
   | Ok (FunctionalBackend.Body def) -> Ok def
+  | Ok (FunctionalBackend.Rejected problem) -> Err (FunctionalReport.rejection problem)
   | Ok (FunctionalBackend.Failed why) -> Err why
   | _ -> Err "missing lowering"
 

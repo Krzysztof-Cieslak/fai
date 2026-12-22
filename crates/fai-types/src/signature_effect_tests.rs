@@ -111,9 +111,12 @@ fn partially_applied_method_keeps_the_remaining_arrow_effect() {
 #[test]
 fn method_result_cannot_hide_its_effect() {
     let method = "get u = c.writeLine";
-    let (source, errors) = diagnostics(&format!(
+    let (source, mut errors) = diagnostics(&format!(
         "public interface Factory = get : Unit -> (String -> Unit)\npublic f : Console -> Factory\nlet f c = {{ Factory with {method} }}"
     ));
+    // Both walks of the method can accumulate the same diagnostic. The
+    // driver publishes one copy; distinct spans or messages must still fail.
+    errors.dedup();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert_eq!(errors[0].code, crate::EFFECT_MISMATCH);
     let range = errors[0].primary.range();

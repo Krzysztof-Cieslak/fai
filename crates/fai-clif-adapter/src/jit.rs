@@ -2,6 +2,7 @@
 //! entry closures in this worker process. The caller owns supervision.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc;
 
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncOrDataId, Module, default_libcall_names};
@@ -112,22 +113,38 @@ fn address(module: &JITModule, name: &str) -> Result<fai_runtime::Value> {
     Ok(module.get_finalized_data(id).0 as usize as i64)
 }
 
-pub(crate) fn run(bytes: &[u8]) -> Result<i32> {
+pub(crate) enum Execution {
+    Ordinary,
+    NoForeign,
+    Cancellable { ready: mpsc::Sender<()>, cancellation: mpsc::Receiver<()> },
+}
+
+pub(crate) fn run(bytes: &[u8], execution: Execution) -> Result<i32> {
     let request: Request = serde_json::from_slice(bytes).map_err(Fault::new)?;
     let functions = runtime::functions();
     let data = runtime::data();
     let external = validate_request(&request, &functions, &data)?;
-    let resolver = fai_runtime::native_libraries::load(&request.libraries).map_err(Fault::new)?;
+    // Loading a shared library can run its initializers. A pure probe may
+    // retain a foreign function in an uncalled closure, but cannot invoke it.
+    let resolver = if matches!(execution, Execution::NoForeign) {
+        None
+    } else {
+        fai_runtime::native_libraries::load(&request.libraries).map_err(Fault::new)?
+    };
     let isa = emit::isa(target_lexicon::HOST, false, &request.units[0].settings.opt_level)?;
     let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
     for (name, pointer) in functions.into_iter().chain(data) {
         builder.symbol(name, pointer);
     }
     for name in external {
-        let pointer = resolver
-            .as_ref()
-            .and_then(|lookup| lookup(name))
-            .ok_or_else(|| Fault::new("unresolved JIT function").at(name))?;
+        let pointer = if matches!(execution, Execution::NoForeign) {
+            fai_runtime::discovery_foreign_address()
+        } else {
+            resolver
+                .as_ref()
+                .and_then(|lookup| lookup(name))
+                .ok_or_else(|| Fault::new("unresolved JIT function").at(name))?
+        };
         builder.symbol(name, pointer);
     }
     let mut module = JITModule::new(builder);
@@ -137,11 +154,14 @@ pub(crate) fn run(bytes: &[u8]) -> Result<i32> {
     module.finalize_definitions().map_err(Fault::new)?;
     let entry = address(&module, &request.entry)?;
     let runtime = address(&module, &request.builder)?;
-    Ok(fai_runtime::with_program_args(&request.arguments, || {
-        if request.concurrent {
-            fai_runtime::run_entry_concurrent(entry, runtime)
+    fai_runtime::with_program_args(&request.arguments, || {
+        if let Execution::Cancellable { ready, cancellation } = execution {
+            ready.send(()).map_err(|_| Fault::new("JIT supervisor unavailable"))?;
+            Ok(fai_runtime::run_entry_cancellable(entry, runtime, cancellation))
+        } else if request.concurrent {
+            Ok(fai_runtime::run_entry_concurrent(entry, runtime))
         } else {
-            fai_runtime::run_entry(entry, runtime)
+            Ok(fai_runtime::run_entry(entry, runtime))
         }
-    }))
+    })
 }

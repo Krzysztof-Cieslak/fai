@@ -48,6 +48,7 @@ def configure(expected):
     os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
     os.environ["FAI_CACHE_DIR"] = str(OUT / "host-cache")
     os.environ["FAI_TEST_TIMEOUT_MS"] = "120000"
+    os.environ["FAI_TEST_DISCOVERY_TIMEOUT_MS"] = "120000"
     if os.name == "nt":
         os.environ["FAI_LINKER"] = os.environ[f"CARGO_TARGET_{host.upper().replace('-', '_')}_LINKER"]
     return host

@@ -417,7 +417,10 @@ let extend decl rest acc result =
 let select id result =
   match result with
   | Inferred info ->
-    Query.Done (Option.withDefault Absent (Option.map Checked (Dict.get id info.definitions)))
+    match (Dict.get id info.definitions, info.errors) with
+    | (Some definition, _) -> Query.Done (Checked definition)
+    | (None, problem :: _) -> Query.Done (Problem problem)
+    | _ -> Query.Done Absent
   | _ -> Query.Done result
 
 let typed id result =
@@ -493,8 +496,8 @@ let qualifiedIssue sites origin issue =
     | "FAI2020" -> { issue with help = Some ("use the public API of `" ++ head ++ "` instead") }
     | _ -> issue
 
-located : Functional.Module -> Functional.Problem -> Syntax.Issue
-let located file problem =
+located : Functional.Module -> TypeKinds.Table -> Functional.Problem -> Syntax.Issue
+let located file kinds problem =
   let issue = Functional.locate file problem
   if issue.code <> "FAI3004" then
     match Dict.get problem.id file.locations with
@@ -504,31 +507,32 @@ let located file problem =
     match (Dict.get problem.id file.headers, Dict.get problem.id file.locations) with
     | (Some { signature = Some scheme | _ }, Some sites) ->
       let name = memberName problem.id
+      let written = TypeDisplay.render kinds Dict.empty (TypeKinds.contextual kinds scheme)
       { issue with
-        message = "the body of `" ++ name ++ "` does not match its declared type `" ++ TypeDisplay.show scheme ++ "`",
-        related = [(sites.signature, "declared here")]
+        message = "the body of `" ++ name ++ "` does not match its declared type `" ++ written ++ "`",
+        related = [(None, sites.signature, "declared here")]
       }
     | _ -> issue
 
-groups : Functional.Module -> List (List Global.Name) -> Report -> Step
-let groups file pending report =
+groups : Functional.Module -> TypeKinds.Table -> List (List Global.Name) -> Report -> Step
+let groups file kinds pending report =
   match pending with
   | [] -> Query.Done (Reported (Dict.foldl (unsigned file) report file.headers))
-  | ids :: rest -> Query.Demand (Infer ids) (checkedGroup file rest report)
+  | ids :: rest -> Query.Demand (Infer ids) (checkedGroup file kinds rest report)
 
-checkedGroup : Functional.Module -> List (List Global.Name) -> Report -> Value -> Step
-let checkedGroup file rest report result =
+checkedGroup : Functional.Module -> TypeKinds.Table -> List (List Global.Name) -> Report -> Value -> Step
+let checkedGroup file kinds rest report result =
   match result with
   | Inferred info ->
-    let errors = List.map (located file) info.errors
+    let errors = List.map (located file kinds) info.errors
     let signatures = Dict.map (fun _ typed -> typed.signature) info.definitions
-    groups file rest { report with
+    groups file kinds rest { report with
       errors = List.append errors report.errors,
       locals = Dict.union (Dict.map (locals file) info.definitions) report.locals,
       signatures = Dict.union signatures report.signatures
     }
-  | Problem problem -> groups file rest { report with
-    errors = located file problem :: report.errors
+  | Problem problem -> groups file kinds rest { report with
+    errors = located file kinds problem :: report.errors
   }
   | _ -> failed [Scalar.unsupported file.header "missing inference group"]
 
@@ -546,11 +550,11 @@ let shadow file id header found =
 checkTypes : Functional.Module -> Value -> Step
 let checkTypes file result =
   match result with
-  | Defined _ ->
+  | Defined catalog ->
     let components = Set.toList (Set.fromList (Dict.values file.groups))
     let warnings =
       if Library.reserved file.name then [] else Dict.foldl (shadow file) [] file.headers
-    groups file components {
+    groups file catalog.kinds components {
       errors = [],
       locals = Dict.empty,
       signatures = Dict.empty,

@@ -1,0 +1,93 @@
+module ProgramEntryTests
+
+// A small in-memory standard source lets the launcher exercise both the
+// user's custom builder and an independently located default builder.
+let prelude = Library.key "Prelude"
+
+let source path body db = FunctionalBackend.put path (Bytes.fromString body) db
+
+let defaultBuilder = "module Prelude\npublic defaultRuntime : Int\nlet defaultRuntime = 42"
+
+let build body standard db =
+  let input = source "entry" ("module App\n" ++ body) (source prelude standard db)
+  FunctionalWorkspace.run (ScalarWorkspace.Executable "entry") [prelude, "entry"] input
+
+let cold body = build body defaultBuilder (FunctionalBackend.empty 1024)
+
+let only result verify =
+  match result.output.diagnostics with
+  | [{ issue, path }] ->
+    Expect.isTrue issue.message (Dict.isEmpty result.output.objects && verify path issue)
+  | _ -> Expect.fail "expected one startup diagnostic"
+
+let missing _ =
+  only (cold "let other n = n") (fun path issue ->
+    path = "" && issue.code = "FAI0004" && issue.span = Syntax.span 0 0 && issue.message = "no entry point: define `public main : Runtime -> Unit`")
+
+let builder _ =
+  let body = "let runtime x = x\npublic main : Int -> Unit\nlet main n = ()"
+  only (cold body) (fun path issue ->
+    path = "entry" && issue.code = "FAI0007" && issue.span = Syntax.span 11 28 && issue.message = ProgramEntry.message ProgramEntry.Builder)
+
+let invalid body =
+  only (cold body) (fun path issue ->
+    path = "entry" && issue.code = "FAI0007" && issue.related = [] && issue.message = ProgramEntry.message ProgramEntry.Main)
+
+let mismatch _ =
+  let body = "let runtime = 0\npublic main : String -> Unit\nlet main n = ()"
+  only (cold body) (fun path issue ->
+    path = "entry" && issue.code = "FAI0007" && issue.message = ProgramEntry.message ProgramEntry.Incompatible && issue.related = [
+      (None, Syntax.span 11 26, "runtime value selected here")
+    ])
+
+let external _ =
+  let body = "public main : String -> Unit\nlet main n = ()"
+  let prior = cold body
+  let text = "// λ\n" ++ defaultBuilder
+  let moved = build body text prior.db
+  let clean = build body text (FunctionalBackend.empty 1024)
+  let stable key =
+    match key with
+    | FunctionalBackend.ProgramLauncher _ _ | FunctionalBackend.Lower _ -> false
+    | _ -> true
+  only moved (fun path issue ->
+    path = "entry" && issue.code = "FAI0007" && issue.related = [
+      (Some prelude, Syntax.span 49 72, "runtime value selected here")
+    ] && moved.output = clean.output && prior.output.diagnostics <> moved.output.diagnostics && List.all stable moved.trace.runs)
+
+let applied _ =
+  let body = "go : Int -> Unit\nlet go n = ()\npublic main : Int -> Unit\nlet main = go"
+  let result = cold body
+  match Dict.get "$launcher" result.output.objects with
+  | Some batch ->
+    Expect.isTrue "force and call once" (List.any (fun sig ->
+      sig.name = "fai_apply_n") batch.imports && Dict.member "App.go" result.output.objects)
+  | None -> Expect.fail "missing launcher for a function-valued binding"
+
+let runtimeDependency _ =
+  let provider = "module Provider\npublic value : Int\nlet value = 42\nlet unrelated = missing"
+  let initialized = source prelude defaultBuilder (FunctionalBackend.empty 1024)
+  let input = source "provider" provider initialized
+  let main = "module App\nlet runtime = Provider.value\npublic main : Int -> Unit\nlet main n = ()"
+  let run =
+    FunctionalWorkspace.selected (ScalarWorkspace.Executable "entry") [
+      prelude,
+      "provider",
+      "entry"
+    ] [prelude, "entry"] None (source "entry" main input)
+  only run (fun path issue ->
+    path = "provider" && issue.code = "FAI2001" && Syntax.spelling (Bytes.fromString provider) issue.span = "missing")
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "program entry validation" [
+  Test.test "report a missing main without a fabricated source site" missing,
+  Test.test "report the arity of a custom builder at its own declaration" builder,
+  Test.test "reject a scalar main" (fun _ -> invalid "let main = 0"),
+  Test.test "reject a main with a second parameter" (fun _ -> invalid "let main n x = ()"),
+  Test.test "check the return value before comparing the argument" (fun _ ->
+    invalid "public main : String -> Int\nlet main n = 0"),
+  Test.test "label a custom runtime in the entry file" mismatch,
+  Test.test "relocate the default runtime label without repeating code generation" external,
+  Test.test "check files reached only through the runtime builder" runtimeDependency,
+  Test.test "apply a function-valued main to the selected runtime" applied
+]

@@ -185,7 +185,15 @@ let parameters ctx n reversed state =
     let (id, next) = Constraints.fresh ctx state
     parameters ctx (n - 1) (id :: reversed) next
 
-let implementation ctx methods params pending pair =
+let methodError ctx name label site actual solver why state =
+  match (why, Unify.generalize (-1) [actual] solver) with
+  | (Unify.Mismatch, Ok ([ty], _)) ->
+    let message =
+      "the effects of method `" ++ label ++ "` with type `" ++ TypeDisplay.show ty ++ "` are incompatible with `" ++ name ++ "`"
+    Constraints.error ctx site "FAI5001" message state
+  | _ -> Constraints.problem ctx site "FAI5001" why state
+
+let implementation ctx name methods params pending pair =
   let (state, demands) = pending
   match pair with
   | (label, site) ->
@@ -200,7 +208,7 @@ let implementation ctx methods params pending pair =
         | Err problem -> (Constraints.problem ctx site "FAI3001" problem a, demands)
         | Ok (more, checked) ->
           match Subsumption.finish more checked with
-          | Err why -> (Constraints.problem ctx site "FAI5001" why a, demands)
+          | Err why -> (methodError ctx name label site actual checked why a, demands)
           | Ok _ -> ({ a with solver = checked }, List.append more demands)
 
 instance : Context -> Int -> String -> List (String * Int) -> State -> Poly.Id * State
@@ -224,7 +232,8 @@ let instance ctx site name entries state =
       reject "FAI3017" "built-in operator interfaces are sealed"
     else
       let (params, a) = parameters ctx info.arity [] state
-      let (b, demands) = List.foldl (implementation ctx methods params) (a, []) entries
+      let (b, demands) =
+        List.foldl (implementation ctx info.id.binding methods params) (a, []) entries
       let names = Set.fromList (RecordLayout.names entries)
       let missing = Set.difference (Set.fromList (Dict.keys methods)) names
       let complete =

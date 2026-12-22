@@ -127,6 +127,135 @@ let error _ =
   Expect.isTrue "no previous native result on a failed revision" (invalid.output = clean.output && Dict.isEmpty invalid.output.objects && List.map (fun d ->
     d.issue.code) invalid.output.diagnostics = ["FAI4001"] && repaired.output = first.output)
 
+let selected db =
+  FunctionalWorkspace.selected ScalarWorkspace.Objects ["M", "Other"] ["M"] (Some ["M"]) db
+
+let unrelated _ =
+  let main = "public f : Int -> Int\nlet f n = n + 1"
+  let compile body db = selected (put "Other" body db)
+  let a = compile "let g n = n + 1" (source main)
+  let b = compile "let g n = n + 2" a.db
+  let cold = compile "let g n = n + 2" (source main)
+  let unexpected key =
+    match key with
+    | FunctionalBackend.Lower id -> id.scope = "Other"
+    | FunctionalBackend.Graph -> true
+    | _ -> false
+  Expect.isTrue "only the selected root needs lowering" (Dict.keys a.output.objects = [
+    "M.f"
+  ] && not (List.any unexpected a.trace.runs) && not (List.any unexpected b.trace.runs) && emitted b = [] && b.output = cold.output && b.output = a.output)
+
+let editWork count body =
+  let files = List.map (fun n -> "F" ++ Int.toString n) (List.range 0 count)
+  let load db name = put name "let unused x = x + 1" db
+  let helper rhs db = put "Other" ("public g : Int -> Int\nlet g n = " ++ rhs) db
+  let caller = source "public f : Int -> Int\nlet f n = Other.g n"
+  let base = List.foldl load caller files
+  let compile =
+    FunctionalWorkspace.selected ScalarWorkspace.Objects ("M" :: "Other" :: files) [
+      "M",
+      "Other"
+    ] (Some ["M"])
+  let cold = compile (helper "n + 1" base)
+  let new = compile (helper body cold.db)
+  let clean = compile (helper body base)
+  (new.output = clean.output, emitted new, List.length new.trace.runs, new.trace.edges)
+
+let scales body expected =
+  let small = editWork 5 body
+  let large = editWork 50 body
+  match small with
+  | (clean, objects, runs, edges) ->
+    Expect.isTrue "unchanged modules add no query executions or dependency visits" (clean && objects = expected && runs > 0 && edges > 0 && large = small)
+
+let reachability _ =
+  let needed = "public f : Int -> Int\nlet f n = Other.g n"
+  let unrelated = "public f : Int -> Int\nlet f n = n"
+  let broken = "public g : Int -> Int\nlet g n = missing"
+  let first = selected (put "Other" broken (source unrelated))
+  let invalid = selected (put "M" needed first.db)
+  let clean = selected (put "Other" broken (source needed))
+  let repaired = selected (put "Other" "public g : Int -> Int\nlet g n = n + 2" invalid.db)
+  Expect.isTrue "failure propagates exactly when reached" (Dict.keys first.output.objects = [
+    "M.f"
+  ] && invalid.output = clean.output && not (List.isEmpty invalid.output.diagnostics) && Dict.isEmpty invalid.output.objects && Dict.keys repaired.output.objects = [
+    "M.f",
+    "Other.g"
+  ])
+
+let location _ =
+  let code = "public main : Runtime -> Unit\nlet main r = Other.g r"
+  let broken = "public g : Runtime -> Unit\nlet g n = missing"
+  let compile text db =
+    FunctionalWorkspace.selected (ScalarWorkspace.Executable "M") [
+      "M",
+      "Other"
+    ] ["M"] None (put "Other" text db)
+  let first = compile broken (source code)
+  let moved = compile ("// λ\n" ++ broken) first.db
+  let clean = compile ("// λ\n" ++ broken) (source code)
+  let valid = compile "public g : Runtime -> Unit\nlet g n = ()" moved.db
+  let correct start output =
+    match output.diagnostics with
+    | [d] ->
+      d.path = "Other" && d.issue.code = "FAI2001" && d.issue.message = "cannot find `missing` in scope" && d.issue.span = Syntax.span start (start + 7) && Dict.isEmpty output.objects
+    | _ -> false
+  Expect.isTrue "a dependency failure follows its own source location" (correct 50 first.output && correct 56 moved.output && moved.output = clean.output && not (List.any inferred moved.trace.runs) && List.isEmpty valid.output.diagnostics && Dict.member "$launcher" valid.output.objects)
+
+let reachedFile _ =
+  let helper = "public g : Runtime -> Unit\nlet g x = ()\nlet bad = missing"
+  let db = put "Other" helper (FunctionalBackend.empty 1024)
+  let compile body state =
+    let main = "let hidden x = Other.g x\npublic main : Runtime -> Unit\nlet main r = " ++ body
+    FunctionalWorkspace.selected (ScalarWorkspace.Executable "M") [
+      "M",
+      "Other"
+    ] ["M"] None (put "M" main state)
+  let original = compile "()" db
+  let selected = compile "Other.g r" original.db
+  let clean = compile "Other.g r" db
+  let restored = compile "()" selected.db
+  let expected = FunctionalBackend.Frontend (FunctionalQueries.Check "Other")
+  match selected.output.diagnostics with
+  | [{ issue, path }] ->
+    Expect.isTrue issue.message (path = "Other" && issue.code = "FAI2001" && Syntax.spelling (Bytes.fromString ("module Other\n" ++ helper)) issue.span = "missing" && Dict.isEmpty selected.output.objects && selected.output = clean.output && Dict.member "$launcher" original.output.objects && not (List.member expected original.trace.runs) && List.member expected selected.trace.runs && restored.output = original.output)
+  | _ -> Expect.fail "a reached file must report errors in its other declarations"
+
+let invalidEntry _ =
+  let db = source "public main : Int -> Unit\nlet main n = ()"
+  let result = FunctionalWorkspace.run (ScalarWorkspace.Executable "M") ["M"] db
+  match result.output.diagnostics with
+  | [d] ->
+    Expect.isTrue "invalid entry keeps the main binding span" (d.path = "M" && d.issue.code = "FAI0007" && d.issue.span = Syntax.span 35 50 && d.issue.message = "main must accept Runtime and return Unit" && Dict.isEmpty result.output.objects)
+  | _ -> Expect.fail "expected a single invalid entry error"
+
+let originalFailure _ =
+  let (missing, first) = Anf.error "missing record offset evidence" (Anf.begin [])
+  let (_, next) = Anf.coerce 0 Anf.Raw missing first
+  let result = Anf.function 0 { inputs = [], output = Anf.Raw } [] [] next
+  Expect.isTrue "a cascading coercion failure keeps the original explanation" (result = Err "missing record offset evidence")
+
+let cycle _ =
+  let main = "public f : Int -> Int\nlet f n = if n <= 0 then 0 else Other.g (n - 1)"
+  let other body db = put "Other" ("public g : Int -> Int\nlet g n = " ++ body) db
+  let probe db =
+    Query.get (FunctionalBackend.Component (Global.name "M" "f")) (FunctionalBackend.members [
+      "M",
+      "Other"
+    ] db)
+  let (db, first) = probe (other "M.f n" (source main))
+  let (changed, second) = probe (other "n" db)
+  let (_, clean) = probe (other "n" (source main))
+  let (_, restored) = probe (other "M.f n" changed)
+  let f = Global.name "M" "f"
+  let g = Global.name "Other" "g"
+  Expect.isTrue "cross-file recursive membership follows the actual calls" (first.result = Ok (FunctionalBackend.Definitions [
+    f,
+    g
+  ]) && second.result = Ok (FunctionalBackend.Definitions [
+    f
+  ]) && clean.result = second.result && restored.result = first.result)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "functional incremental compiler" [
   Test.test "inline a changed eligible helper" constant,
@@ -137,5 +266,19 @@ let tests = Test.describe "functional incremental compiler" [
   Test.test "omit unobserved raw arguments" omitted,
   Test.test "propagate changed reuse across files" token,
   Test.test "restore ownership after a control" control,
+  Test.test "skip lowering unrelated source bodies" unrelated,
+  Test.test "keep a stable calling convention local as the workspace grows" (fun _ -> scales "n + 2" [
+    "Other.g"
+  ]),
+  Test.test "rebuild only direct consumers of a changed convention" (fun _ -> scales "0" [
+    "M.f",
+    "Other.g"
+  ]),
+  Test.test "an unselected body becomes necessary at a call" reachability,
+  Test.test "locate a reached dependency error after a source move" location,
+  Test.test "check the entire reached file until its last call disappears" reachedFile,
+  Test.test "distinguish main signature errors from lowering failures" invalidEntry,
+  Test.test "preserve the first lowering failure" originalFailure,
+  Test.test "regroup cross-file cycles after a private body edit" cycle,
   Test.test "repair an incomplete match" error
 ]

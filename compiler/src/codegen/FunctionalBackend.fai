@@ -12,7 +12,9 @@ internal type Key =
   | Frontend FunctionalQueries.Key
   | Lowering
   | Storage
-  | Names String
+  | References String
+  | SourceGroups
+  | CallGroups (List Global.Name)
   | Eligible Global.Name
   | Factory Global.Name
   | Lower Global.Name
@@ -35,6 +37,7 @@ internal type Value =
   | Semantic FunctionalQueries.Value
   | Options FunctionalOptimize.Options
   | Definitions (List Global.Name)
+  | Edges (Dict Global.Name (List Global.Name))
   | Helper (Option FunctionInfo.Typed)
   | Body Anf.Definition
   | Components (Dict Global.Name (List Global.Name))
@@ -44,6 +47,8 @@ internal type Value =
   | Function Owned.Definition
   | Native Machine.Batch
   | Batches (Dict Global.Name Machine.Batch)
+  | InvalidEntry ProgramEntry.Error
+  | Rejected Functional.Problem
   | Failed String
 
 internal type Database = Query.Database Input Key Setting Value
@@ -63,6 +68,8 @@ let semantic value =
 let embedding = { input = Front, key = Frontend, read = source, unwrap = semantic, wrap = Semantic }
 
 let failed message = Query.Done (Failed message)
+
+let rejected id why = Query.Done (Rejected (Functional.error id (-1) "FAI7001" why))
 
 let settings key input =
   let defaults = FunctionalOptimize.enabled
@@ -96,10 +103,11 @@ let settings key input =
       tokens = opts.tokens
     })
 
-let names value =
+let references value =
   match semantic value with
-  | FunctionalQueries.Collected file -> Query.Done (Definitions (Dict.keys file.headers))
-  | _ -> Query.Done (Definitions [])
+  | FunctionalQueries.Collected file ->
+    Query.Done (Edges (Dict.map (fun _ body -> body.globals) file.bodies))
+  | _ -> Query.Done (Edges Dict.empty)
 
 let eligible value =
   match semantic value with
@@ -114,7 +122,7 @@ let factory value =
 let lowered controls helpers typed factories =
   match FunctionalLower.specialize controls helpers factories typed with
   | Ok definition -> Query.Done (Body definition)
-  | Err why -> failed why
+  | Err why -> rejected typed.body.id why
 
 factories : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> List Global.Name -> Set Global.Name -> DictionaryChoice.Table -> Step
 let factories controls helpers typed pending seen known =
@@ -154,7 +162,7 @@ let candidate caller id target =
   | FunctionInfo.Function sig -> id.scope = caller.scope && id <> caller && sig.arity > 0
   | _ -> false
 
-let lower result options =
+let lower id result options =
   match (semantic result, options) with
   | (FunctionalQueries.Checked typed, Options controls) ->
     let potential =
@@ -163,13 +171,14 @@ let lower result options =
       else
         []
     helpers controls typed potential Dict.empty
-  | _ -> failed "missing typed definition"
+  | (FunctionalQueries.Problem problem, _) -> Query.Done (Rejected problem)
+  | _ -> rejected id "missing typed definition"
 
 let generated id result =
   match result with
   | Body parent ->
     match Dict.get id parent.generated with
-    | None -> failed ("missing generated loop " ++ Global.text id)
+    | None -> rejected parent.id ("missing generated loop " ++ Global.text id)
     | Some entry ->
       Query.Done (Body { parent with
         entry = entry,
@@ -197,20 +206,30 @@ let follow id rest graph answer =
     edges (List.append loops rest) (Dict.insert id targets graph)
   | _ -> Query.Done answer
 
-paths : List String -> List Global.Name -> Step
-let paths files keys =
+// A direct call exposed by an optimization follows a path of resolved
+// references. Inlining can remove intermediate nodes, but it cannot form
+// a cycle across two components of that graph. Generated loops belong to
+// their source owner until their actual native edges are available.
+paths : List String -> Dict Global.Name (List Global.Name) -> Step
+let paths files known =
   match files with
-  | [] -> edges keys Dict.empty
+  | [] -> Query.Done (Components (Components.groups known))
   | path :: rest ->
-    Query.Demand (Names path) (fun answer ->
+    Query.Demand (References path) (fun answer ->
       match answer with
-      | Definitions names -> paths rest (List.append names keys)
+      | Edges found -> paths rest (Dict.union found known)
       | _ -> Query.Done answer)
 
-let graph setting =
+let sourceGroups setting =
   match setting with
-  | Some (Source (ScalarQueries.Paths files)) -> paths files []
+  | Some (Source (ScalarQueries.Paths files)) -> paths files Dict.empty
   | _ -> failed "missing workspace membership"
+
+// Only whole-program audit and profiling request every lowered definition.
+let graph result =
+  match result with
+  | Components groups -> edges (Dict.keys groups) Dict.empty
+  | _ -> Query.Done result
 
 // Generated tests can call source definitions but are unreachable from
 // source. Keep their recursive components outside the ordinary program.
@@ -224,6 +243,27 @@ let component id answer =
   match answer with
   | Components groups -> Query.Done (Definitions (Dict.getOr [id] id groups))
   | _ -> Query.Done answer
+
+let singleton id owner result =
+  match result with
+  | Definitions targets ->
+    if List.any (fun name -> Global.owner name = Some owner) targets then
+      Query.Demand (CallGroups [owner]) (component id)
+    else
+      Query.Done (Definitions [id])
+  | _ -> Query.Done result
+
+// Refine just the possible recursive group with the post-optimization
+// calls. A sibling's unrelated body is never needed to determine the ABI.
+let actualGroup id result =
+  match result with
+  | Components groups ->
+    let owner = Option.withDefault id (Global.owner id)
+    match Dict.get owner groups with
+    | Some [only] -> Query.Demand (Calls only) (singleton id only)
+    | Some members -> Query.Demand (CallGroups members) (component id)
+    | None -> failed ("missing source definition " ++ Global.text owner)
+  | _ -> Query.Done result
 
 let select id answer =
   match answer with
@@ -281,8 +321,8 @@ let entries def controls ids known =
     | Ok owned ->
       match OwnershipVerify.check owned with
       | Ok _ -> Query.Done (Function owned)
-      | Err reason -> failed reason
-    | Err why -> failed why
+      | Err reason -> rejected def.id reason
+    | Err why -> rejected def.id why
   | id :: rest ->
     Query.Demand (Convention id) (fun result ->
       match result with
@@ -296,14 +336,18 @@ let owned body options =
     entries definition controls (definition.id :: external) Dict.empty
   | _ -> Query.Done body
 
-let native result =
+let startup result =
   match result with
   | Ok batch -> Query.Done (Native batch)
-  | Err problem -> failed problem
+  | Err (ProgramEntry.Emission why) -> failed why
+  | Err problem -> Query.Done (InvalidEntry problem)
 
 let object answer =
   match answer with
-  | Function code -> native (NativeBatch.emit code)
+  | Function code ->
+    match NativeBatch.emit code with
+    | Ok batch -> Query.Done (Native batch)
+    | Err why -> rejected code.id why
   | _ -> Query.Done answer
 
 combine : List Global.Name -> Dict Global.Name Machine.Batch -> Step
@@ -339,7 +383,8 @@ let launcher id answer =
   | FunctionalQueries.Checked typed ->
     Query.Demand (Convention id) (fun result ->
       match result with
-      | Abi facts -> native (NativeBatch.launcher id typed.signature facts)
+      | Abi facts ->
+        startup (Result.mapError ProgramEntry.Restricted (NativeBatch.launcher id typed.signature facts))
       | _ -> Query.Done result)
   | _ -> failed "invalid main definition"
 
@@ -372,7 +417,9 @@ let evaluate key =
   match key with
   | Frontend request -> QueryLift.lift embedding (FunctionalQueries.evaluate request)
   | Lowering | Storage -> Query.Input Controls (settings key)
-  | Names path -> Query.Demand (Frontend (FunctionalQueries.File path)) names
+  | References path -> Query.Demand (Frontend (FunctionalQueries.File path)) references
+  | SourceGroups -> Query.Input (Front ScalarQueries.Members) sourceGroups
+  | CallGroups members -> edges members Dict.empty
   | Eligible id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) eligible
   | Factory id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) factory
   | Lower id ->
@@ -380,13 +427,14 @@ let evaluate key =
     | Some owner -> Query.Demand (Lower owner) (generated id)
     | None ->
       Query.Demand (Frontend (FunctionalQueries.Represented id)) (fun result ->
-        Query.Demand Lowering (lower result))
+        Query.Demand Lowering (lower id result))
   | Calls id -> Query.Demand (Lower id) calls
-  | Graph -> Query.Input (Front ScalarQueries.Members) graph
+  | Graph -> Query.Demand SourceGroups graph
   | HarnessGraph root -> Query.Demand (Frontend (FunctionalQueries.Harness root)) harnessGraph
   | Component id ->
-    let group = Option.withDefault Graph (Option.map HarnessGraph (Global.harness id))
-    Query.Demand group (component id)
+    match Global.harness id with
+    | Some root -> Query.Demand (HarnessGraph root) (component id)
+    | None -> Query.Demand SourceGroups (actualGroup id)
   | Analyze members -> analyze (Set.fromList members) members [] Set.empty
   | Borrow id -> Query.Demand (Component id) (borrow id)
   | Convention id -> Query.Demand (Lower id) (fun body -> Query.Demand Storage (convention body))
@@ -397,7 +445,7 @@ let evaluate key =
   | Launcher id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) (launcher id)
   | ProgramLauncher main runtime ->
     entry main (fun start ->
-      entry runtime (fun builder -> native (ProgramEntry.emit start builder)))
+      entry runtime (fun builder -> startup (ProgramEntry.emit start builder)))
   | Reachable id -> reachable [id] Set.empty
 
 internal configure : FunctionalOptimize.Options -> Database -> Database

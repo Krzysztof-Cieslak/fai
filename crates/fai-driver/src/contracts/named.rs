@@ -22,7 +22,7 @@ use wait_timeout::ChildExt;
 
 use super::{ContractLocation, ContractSource, ContractSourceOrigin, TestConfig, TestPlan};
 
-fn discovery_timeout() -> Duration {
+pub(super) fn discovery_timeout() -> Duration {
     Duration::from_millis(
         std::env::var("FAI_TEST_DISCOVERY_TIMEOUT_MS")
             .ok()
@@ -31,7 +31,7 @@ fn discovery_timeout() -> Duration {
     )
 }
 
-fn cleanup_timeout() -> Duration {
+pub(super) fn cleanup_timeout() -> Duration {
     Duration::from_millis(
         std::env::var("FAI_TEST_CLEANUP_TIMEOUT_MS")
             .ok()
@@ -164,6 +164,35 @@ pub enum Completion {
     Crashed(String),
     /// Deadline expiration, retaining any checks returned during cleanup grace.
     TimedOut(String, Vec<Issue>),
+}
+
+/// A supervisor outcome is independent of the text printed by a test.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Termination {
+    Crash,
+    Timeout,
+}
+
+impl Termination {
+    pub(super) fn issue(self, source: &str, message: &str) -> Issue {
+        let reason = match self {
+            Self::Crash => "crashed",
+            Self::Timeout => "timed out",
+        };
+        Issue {
+            kind: "operation".to_owned(),
+            message: format!("test worker {reason}: {message}"),
+            actual: String::new(),
+            expected: String::new(),
+            context: Vec::new(),
+            source: source.to_owned(),
+        }
+    }
+}
+
+pub(super) fn discovery_error(completion: &Completion) -> String {
+    format!("could not discover test suite: {completion:?}")
 }
 
 fn std_def(db: &dyn Db, name: &str) -> Option<DefId> {
@@ -365,7 +394,7 @@ pub fn discover(plan: &TestPlan, filter: Option<&str>, options: TestOptions) -> 
             }
             Err(completion) => selection.diagnostics.push(Diagnostic::error(
                 fai_contracts::SUITE_DISCOVERY,
-                format!("could not discover test suite: {completion:?}"),
+                discovery_error(&completion),
                 suite.span,
             )),
         }

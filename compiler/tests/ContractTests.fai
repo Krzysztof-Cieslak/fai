@@ -66,6 +66,19 @@ let bareAssertion _ =
 let rejected args =
   Expect.isTrue "expected invalid arguments" (Result.isErr (ContractProtocol.parse ContractProtocol.defaults args))
 
+let deadlines _ =
+  let arguments = ["--discovery-ms", "300", "--timeout-ms", "5", "--cleanup-ms", "0", "M"]
+  match ContractProtocol.parse ContractProtocol.defaults arguments with
+  | Ok (settings, ["M"]) ->
+    Expect.isTrue "deadline ownership" (settings.timeout = 5 && ContractProtocol.discoveryTimeout settings = 300 && settings.cleanup = 0)
+  | _ -> Expect.fail "expected three separate limits"
+
+let sharedLimit _ =
+  match ContractProtocol.parse ContractProtocol.defaults ["--timeout-ms", "42", "M"] with
+  | Ok (settings, ["M"]) ->
+    Expect.isTrue "ordinary file groups use one limit" (ContractProtocol.discoveryTimeout settings = 42)
+  | _ -> Expect.fail "expected the existing timeout option"
+
 let manifest _ =
   let text = "cases:013:1:λ1:λ5:a:\n:b"
   match ContractProtocol.manifest text with
@@ -158,5 +171,14 @@ let tests = Test.describe "native contract execution" [
     "M"
   ]),
   Test.test "reject a negative timeout" (fun _ -> rejected ["--timeout-ms", "-1", "M"]),
+  Test.test "accept independent preparation and execution limits" deadlines,
+  Test.test "inherit the ordinary timeout for an unspecified preparation limit" sharedLimit,
+  Test.test "reject empty preparation time" (fun _ -> rejected ["--discovery-ms", "0", "M"]),
+  Test.test "reject a negative cleanup interval" (fun _ -> rejected ["--cleanup-ms", "-1", "M"]),
+  Test.test "reject an oversized cleanup interval" (fun _ -> rejected [
+    "--cleanup-ms",
+    "2147483648",
+    "M"
+  ]),
   Test.test "reject a missing file list" (fun _ -> rejected ["--examples"])
 ]

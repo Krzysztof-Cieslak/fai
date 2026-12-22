@@ -71,6 +71,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: bootstrap-native-${{ matrix.target }}
+      - name: Start with an empty evidence directory
+        shell: python
+        run: |
+          from pathlib import Path
+          import shutil
+          output = Path("target/bootstrap")
+          if output.exists():
+              shutil.rmtree(output)
       - name: Verify the native compiler and relocated clients
         run: python -B scripts/bootstrap_portable.py --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
@@ -94,6 +102,12 @@ jobs:
           path: target/bootstrap/reports/native-${{ matrix.target }}.json
           retention-days: 30
           if-no-files-found: error
+      - name: Exclude uploaded evidence from the Cargo dependency cache
+        if: success()
+        shell: python
+        run: |
+          import shutil
+          shutil.rmtree("target/bootstrap")
 
   comparison:
     name: Verify all six native reports

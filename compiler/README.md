@@ -240,6 +240,9 @@ contribute type declarations to this selection. The loader omits the standard
 library's inline contracts; user contracts are checked in their own file.
 The program entry can supply a custom runtime. The launcher checks the
 application and starts the scheduler when construction or execution needs it.
+For `let main = f`, the launcher forces the binding with its offset arguments
+and applies the resulting function to the runtime. An incompatible argument
+labels the actual runtime declaration, including the standard default.
 
 ### Types and representations
 
@@ -257,6 +260,17 @@ can consume a pure stream at the empty effect, while an effect supplied by a
 property binder stays open. Built-in operator values such as `(+)` become
 typed, capture-free functions; their generated binders do not appear in
 source queries. A local type called `Runtime` shadows the default bundle.
+
+The native call graph groups resolved source references first. Lowering
+refines each demanded group with its actual calls and generated loops.
+This keeps unreferenced definitions out of an executable's ownership and
+calling-convention queries. Whole-program audits still request every body.
+Failures in demanded functions preserve the original definition and are
+located against the current source revision. Only launcher validation
+reports an invalid entry signature.
+In a directory workspace, a selected executable checks all declarations in
+each file reached by `main` or its runtime. An independent program's
+diagnostics remain available to a workspace check without blocking this build.
 
 Open records receive leading integer offsets. The experimental backend
 can also abstract the offsets of certain local lambdas, aliases and partial
@@ -331,10 +345,15 @@ library path. The AOT driver takes the native objects in its linker flags.
 User foreign calls marshal scalar, text and Unit values. Only authenticated
 standard declarations use the raw runtime ABI.
 
-`test` accepts `--seed`, `--trials`, `--size`, `--timeout-ms`, `--list`,
-`--filter`, `--deny-focused` and `--examples`. Defaults are seed 1,
+`test` accepts `--seed`, `--trials`, `--size`, `--timeout-ms`, `--discovery-ms`,
+`--cleanup-ms`, `--list`, `--filter`, `--deny-focused` and `--examples`. Defaults are seed 1,
 100 trials, maximum size 100 and 30 seconds per worker. Discovery runs
 separately from named cases. Each leaf gets a private temporary directory.
+The discovery limit also bounds compilation of each named worker; it
+defaults to the worker timeout. A running named case receives cooperative
+cancellation on expiry and up to five seconds of cleanup by default. The
+client forwards the public command's discovery, test and cleanup settings.
+Pure discovery never loads a project's native libraries.
 `example` and `forall` use `Test.checkExample` and `Test.checkForall`.
 Generator construction resolves Prelude types by identity, honors
 module-local overrides, ranks finite cases and splits recursive fuel across

@@ -16,7 +16,17 @@
 ### Deferred
 - Exercise an opt-in native client for the Fai-written compiler with package
   graphs, editor overlays, typed queries, test events and JUnit. Verify
-  relocated compiler archives independently on each release host.
+  relocated compiler archives independently on each release host. Limit
+  native analysis to demanded function groups and locate failures at their
+  source definitions. Support a function-valued `main` and report where
+  the selected runtime was defined if its type disagrees with `main`.
+  Directory builds validate files reached from the program and its
+  runtime, so an error in an independent program stays local.
+  The same source revision can request isolated Linux measurements
+  and native comparisons on all six hosts.
+- Respect separate discovery, execution and cleanup deadlines in the
+  private test client. Keep foreign libraries unloaded during discovery,
+  cancel timed-out cases cooperatively and retain fixture failures.
 - Let the private native adapter and runtime SDK target Linux, macOS and
   Windows on x86-64 and ARM64. Reject machine batches for other hosts.
 - Rebuild the Fai compiler with the pinned Rust seed and two isolated

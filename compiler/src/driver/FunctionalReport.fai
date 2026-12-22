@@ -76,6 +76,9 @@ let render run objects program times =
     ("program", JsonText.option JsonText.string program)
   ]
 
+internal rejection : Functional.Problem -> String
+let rejection problem = Global.text problem.id ++ ": " ++ problem.reason.message
+
 ownership : List Global.Name -> FunctionalBackend.Database -> List (String * String) -> String
 let ownership names db reversed =
   match names with
@@ -89,6 +92,7 @@ let ownership names db reversed =
     | Ok (FunctionalBackend.Function def) ->
       let fields = (Global.text id, OwnershipReport.definition def)
       ownership rest next (fields :: reversed)
+    | Ok (FunctionalBackend.Rejected problem) -> SourceDriver.failure (rejection problem)
     | Ok (FunctionalBackend.Failed why) -> SourceDriver.failure (Global.text id ++ ": " ++ why)
     | _ -> SourceDriver.failure ("missing owned function " ++ Global.text id)
 
@@ -99,6 +103,7 @@ let audit paths db =
     let (next, graph) = Query.get FunctionalBackend.Graph checked.db
     match graph.result with
     | Ok (FunctionalBackend.Components groups) -> ownership (Dict.keys groups) next []
+    | Ok (FunctionalBackend.Rejected problem) -> SourceDriver.failure (rejection problem)
     | Ok (FunctionalBackend.Failed why) -> SourceDriver.failure why
     | _ -> SourceDriver.failure "missing checked call graph"
   else

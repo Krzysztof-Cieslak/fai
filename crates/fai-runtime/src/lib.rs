@@ -5943,14 +5943,22 @@ pub fn run_entry(entry: Value, runtime: Value) -> i32 {
 /// of [`run_entry`] when the program's reachable effects include `Concurrency`.
 #[must_use]
 pub fn run_entry_concurrent(entry: Value, runtime: Value) -> i32 {
-    let result = scheduler::block_on(Box::new(move || {
-        // SAFETY: the validated runtime builder is a closure of arity 0.
-        let runtime_value = unsafe { fai_apply_n(runtime, 0, std::ptr::null()) };
-        let args = [runtime_value];
-        // SAFETY: `entry` is a closure of arity 1; one owned `Runtime` argument.
-        unsafe { fai_apply_n(entry, 1, args.as_ptr()) }
-    }));
-    finish_run(result)
+    finish_run(scheduler::block_on(entry_task(entry, runtime)))
+}
+
+fn entry_task(entry: Value, runtime: Value) -> Box<dyn FnOnce() -> Value + Send> {
+    Box::new(move || apply(entry, &[apply(runtime, &[])]))
+}
+
+/// Run both launch closures in a cancellable root. The worker supervisor
+/// owns the sender. Cleanup runs before the final result and leak check.
+#[must_use]
+pub fn run_entry_cancellable(
+    entry: Value,
+    runtime: Value,
+    cancellation: std::sync::mpsc::Receiver<()>,
+) -> i32 {
+    finish_run(scheduler::block_on_cancellable(entry_task(entry, runtime), Some(cancellation)))
 }
 
 /// Drops a program's result, optionally self-reports peak RSS, and checks for
