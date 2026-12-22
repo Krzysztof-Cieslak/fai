@@ -172,9 +172,13 @@ let failed errors solver = {
   work = Unify.work solver
 }
 
-internal group : List Functional.Member -> FunctionInfo.Environment -> FunctionInfo.Inferred
-let group members targets =
-  let (entries, solver) = declare members Dict.empty Unify.empty
+internal group : Dict String String -> List Functional.Member -> FunctionInfo.Environment -> FunctionInfo.Inferred
+let group hidden members targets =
+  let initialSolver =
+    match members with
+    | first :: _ -> Unify.observe first.body.id.scope hidden Unify.empty
+    | _ -> Unify.empty
+  let (entries, solver) = declare members Dict.empty initialSolver
   let initial = { drafts = [], errors = [], performed = [], solver = solver }
   let pending = List.foldl (check targets entries) initial members
   if not (List.isEmpty pending.errors) then

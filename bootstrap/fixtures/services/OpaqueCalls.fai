@@ -1,0 +1,20 @@
+module OpaqueCalls
+
+type Point = Secrets.Point
+
+through : (Point -> Point) -> Point -> Point
+let through f p = f p
+
+let read package =
+  match package with
+  | Secrets.Packed n p -> Secrets.total (through (Secrets.move n) p)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let x = Secrets.number 12.5
+  let y = Secrets.number 17.0
+  let point = Secrets.create x y
+  let boxed = Secrets.wrap point
+  let first = read (Secrets.Packed x (Secrets.unwrap boxed))
+  let _ = rt.console.writeLine (Float.toString first)
+  rt.console.writeLine (if Secrets.unwrap boxed = point then "same" else "different")

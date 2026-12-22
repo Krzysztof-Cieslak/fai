@@ -317,12 +317,12 @@ let evaluate key =
   | Frontend request -> QueryLift.lift embedding (FunctionalQueries.evaluate request)
   | Lowering | Storage -> Query.Input Controls (settings key)
   | Names path -> Query.Demand (Frontend (FunctionalQueries.File path)) names
-  | Eligible id -> Query.Demand (Frontend (FunctionalQueries.Typed id)) eligible
+  | Eligible id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) eligible
   | Lower id ->
     match Global.owner id with
     | Some owner -> Query.Demand (Lower owner) (generated id)
     | None ->
-      Query.Demand (Frontend (FunctionalQueries.Typed id)) (fun result ->
+      Query.Demand (Frontend (FunctionalQueries.Represented id)) (fun result ->
         Query.Demand Lowering (lower result))
   | Calls id -> Query.Demand (Lower id) calls
   | Graph -> Query.Input (Front ScalarQueries.Members) graph
@@ -334,7 +334,7 @@ let evaluate key =
   | Emitted id -> Query.Demand (OwnershipOf id) object
   | Combined members -> combine members Dict.empty
   | Object id -> Query.Demand (Component id) (fun group -> Query.Demand Lowering (choose id group))
-  | Launcher id -> Query.Demand (Frontend (FunctionalQueries.Typed id)) (launcher id)
+  | Launcher id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) (launcher id)
   | Reachable id -> reachable [id] Set.empty
 
 internal configure : FunctionalOptimize.Options -> Database -> Database

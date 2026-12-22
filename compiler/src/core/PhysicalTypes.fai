@@ -1,0 +1,37 @@
+module PhysicalTypes
+
+// Expand hidden aliases only after the source program has checked. The
+// layout table itself contains fully expanded, parameterized representations.
+internal expand : Dict String Poly.Ty -> Poly.Ty -> Poly.Ty
+let expand layouts ty =
+  match ty with
+  | Poly.Apply name args ->
+    let values = List.map (expand layouts) args
+    match Dict.get name layouts with
+    | None -> Poly.application name values
+    | Some body -> Poly.substitute values body
+  | _ -> ty
+
+let target layouts _ value =
+  match value with
+  | FunctionInfo.Function signature -> FunctionInfo.Function { signature with
+    scheme = expand layouts signature.scheme
+  }
+  | FunctionInfo.Variant ctor -> FunctionInfo.Variant { ctor with
+    scheme = expand layouts ctor.scheme
+  }
+  | _ -> value
+
+internal apply : Dict String Poly.Ty -> FunctionInfo.Typed -> FunctionInfo.Typed
+let apply layouts typed =
+  if Dict.isEmpty layouts then
+    typed
+  else
+    let signature = typed.signature
+    let replace _ ty = expand layouts ty
+    { typed with
+      locals = Dict.map replace typed.locals,
+      signature = { signature with scheme = expand layouts signature.scheme },
+      targets = Dict.map (target layouts) typed.targets,
+      types = Dict.map replace typed.types
+    }

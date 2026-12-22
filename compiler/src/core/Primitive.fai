@@ -47,6 +47,15 @@ internal lookup : String -> Option Spec
 let lookup name =
   match name with
   | "compare" -> read "compare" [a, a] int
+  | "hash" -> read "hash" [a] int
+  | "not" -> owned "not" [Poly.bool] Poly.bool
+  | "pathOperation" -> owned "path_operation" [int, bytes, bytes] (Poly.Apply "*" [int, bytes])
+  | "pathComponents" -> owned "path_components" [bytes] (array bytes)
+  | "cryptoSha256" -> owned "crypto_sha256" [bytes] bytes
+  | "cryptoHmacSha256" -> owned "crypto_hmac_sha256" [bytes, bytes] bytes
+  | "cryptoPbkdf2Sha256" -> owned "crypto_pbkdf2_sha256" [bytes, bytes, int] bytes
+  | "cryptoEqual" -> owned "crypto_equal" [bytes, bytes] Poly.bool
+  | "cryptoScramPassword" -> owned "crypto_scram_password" [text] text
   | "arrayWithCapacity" -> owned "array_with_capacity" [int] (array a)
   | "arrayLength" -> read "array_length" [array a] int
   | "arrayGet" -> read "array_get" [array a, int] a

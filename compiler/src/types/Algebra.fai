@@ -9,6 +9,7 @@ internal type Form =
 internal type Definition = {
   arity : Int,
   form : Form,
+  hidden : Bool,
   id : Global.Name,
   visibility : Ast.Visibility
 }
@@ -16,15 +17,21 @@ internal type Definition = {
 internal type Alternative = { count : Int, name : Global.Name, tag : Int }
 
 internal type Constructor = {
+  declared : Poly.Ty,
   family : List Alternative,
   head : Alternative,
+  hidden : Bool,
   scheme : Poly.Ty,
   visibility : Ast.Visibility
 }
 
 internal type Definitions = Dict String Definition
 
-internal type Catalog = { constructors : Dict Global.Name Constructor, definitions : Definitions }
+internal type Catalog = {
+  constructors : Dict Global.Name Constructor,
+  definitions : Definitions,
+  representations : Dict String Poly.Ty
+}
 
 let a = Poly.Parameter 0
 
@@ -35,6 +42,7 @@ let variant name fields = { fields = fields, name = name }
 let prelude name arity cases = {
   arity = arity,
   form = Union cases,
+  hidden = false,
   id = Global.name "Prelude" name,
   visibility = Ast.Public
 }
@@ -52,6 +60,7 @@ let defaults =
   let list = {
     arity = 1,
     form = Union [variant Global.nil [], variant Global.cons [a, Poly.list a]],
+    hidden = false,
     id = Global.name "$List" "List",
     visibility = Ast.Public
   }
@@ -85,13 +94,15 @@ internal read : TypeSyntax.Context -> Ast.ItemId -> Result Definition Syntax.Iss
 let read ctx id =
   let node = Ast.item ctx.tree id
   match node.kind with
-  | Ast.TypeDecl visibility false name parameters shape ->
+  | Ast.TypeDecl visibility hidden name parameters shape ->
     let arity = List.length parameters
     let parsed =
       match shape with
       | Ast.Alias ty -> Result.map Alias (TypeSyntax.field ctx parameters ty)
       | Ast.Union cases -> variants ctx parameters cases []
-    if Set.size (Set.fromList parameters) <> arity then
+    if hidden && visibility = Ast.Private then
+      Err (issue "FAI1020" node.span "an opaque type requires an exported name")
+    else if Set.size (Set.fromList parameters) <> arity then
       Err (issue "FAI2011" node.span "duplicate type parameter")
     else if Option.isSome (TypeSyntax.builtin name) then
       Err (issue "FAI2004" node.span ("cannot redefine `" ++ name ++ "`"))
@@ -101,10 +112,11 @@ let read ctx id =
       | Ok form -> Ok {
         arity = arity,
         form = form,
+        hidden = hidden,
         id = Global.name ctx.scope name,
         visibility = visibility
       }
-  | _ -> Err (Scalar.unsupported node.span "expected a transparent algebraic declaration")
+  | _ -> Err (Scalar.unsupported node.span "expected an algebraic declaration")
 
 let accessible scope visibility definition =
   (scope = definition.id.scope || definition.visibility <> Ast.Private) && (visibility = Ast.Private || definition.visibility = Ast.Public || (visibility = Ast.Internal && definition.visibility = Ast.Internal))
@@ -112,6 +124,7 @@ let accessible scope visibility definition =
 type Context = {
   active : Set String,
   definitions : Definitions,
+  observer : Option String,
   scope : String,
   visibility : Ast.Visibility
 }
@@ -170,10 +183,16 @@ let named ctx name values count left =
       match declaration.form with
       | Union _ -> Ok (Poly.Apply name values, left)
       | Alias body ->
-        if Set.member name ctx.active then
+        if declaration.hidden && Option.isSome ctx.observer && ctx.observer <> Some declaration.id.scope then
+          Ok (Poly.Apply name values, left)
+        else if Set.member name ctx.active then
           failure "FAI3013" ("recursive type alias `" ++ name ++ "`")
         else
-          let next = { ctx with active = Set.insert name ctx.active, scope = declaration.id.scope }
+          let next = { ctx with
+            active = Set.insert name ctx.active,
+            scope = declaration.id.scope,
+            visibility = if declaration.hidden then Ast.Private else ctx.visibility
+          }
           match expand next left body with
           | Err e -> Err e
           | Ok (expanded, remaining) ->
@@ -183,11 +202,14 @@ let named ctx name values count left =
             else
               failure "FAI7001" "type expansion limit exceeded"
 
-internal normalize : Definitions -> String -> Ast.Visibility -> Poly.Ty -> Result Poly.Ty Global.Problem
-let normalize definitions scope visibility ty =
+// Looking up a name follows the declaring scope; observing an opaque
+// representation follows the caller, including through re-export aliases.
+internal observe : Definitions -> String -> Option String -> Ast.Visibility -> Poly.Ty -> Result Poly.Ty Global.Problem
+let observe definitions scope observer visibility ty =
   let ctx = {
     active = Set.empty,
     definitions = definitions,
+    observer = observer,
     scope = scope,
     visibility = visibility
   }
@@ -195,6 +217,9 @@ let normalize definitions scope visibility ty =
   | Ok (result, _) ->
     if Poly.fits result then Ok result else failure "FAI7001" "type expansion limit exceeded"
   | Err problem -> Err problem
+
+internal normalize : Definitions -> String -> Ast.Visibility -> Poly.Ty -> Result Poly.Ty Global.Problem
+let normalize definitions scope visibility ty = observe definitions scope (Some scope) visibility ty
 
 let head pair =
   match pair with
@@ -211,12 +236,15 @@ let constructors definitions declaration target family cases acc =
       failure "FAI2004" ("duplicate constructor `" ++ Global.text v.name ++ "`")
     else
       let scheme = Poly.function v.fields Poly.pure target
-      match normalize definitions declaration.id.scope declaration.visibility scheme with
+      let visibility = if declaration.hidden then Ast.Private else declaration.visibility
+      match normalize definitions declaration.id.scope visibility scheme with
       | Err problem -> Err problem
       | Ok ty ->
         let ctor = {
+          declared = scheme,
           family = family,
           head = alternative,
+          hidden = declaration.hidden,
           scheme = ty,
           visibility = declaration.visibility
         }
@@ -238,8 +266,27 @@ let construct definitions name declaration result =
         constructors definitions declaration target family (List.zip family cases) acc
     Result.mapError (fun problem -> (declaration.id, problem)) checked
 
+let representation definitions name declaration result =
+  match (result, declaration.form) with
+  | (Ok layouts, Alias _) ->
+    if declaration.hidden then
+      let target = Poly.Apply name (List.map Poly.Parameter (List.range 0 declaration.arity))
+      match observe definitions declaration.id.scope None Ast.Private target with
+      | Err problem -> Err (declaration.id, problem)
+      | Ok ty -> Ok (Dict.insert name ty layouts)
+    else
+      result
+  | _ -> result
+
 internal build : Definitions -> Result Catalog (Global.Name * Global.Problem)
 let build definitions =
   match Dict.foldl (construct definitions) (Ok Dict.empty) definitions with
   | Err e -> Err e
-  | Ok constructors -> Ok { constructors = constructors, definitions = definitions }
+  | Ok constructors ->
+    match Dict.foldl (representation definitions) (Ok Dict.empty) definitions with
+    | Err e -> Err e
+    | Ok layouts -> Ok {
+      constructors = constructors,
+      definitions = definitions,
+      representations = layouts
+    }

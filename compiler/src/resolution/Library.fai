@@ -26,13 +26,26 @@ let modules = [
 internal key : String -> String
 let key name = "\0standard:" ++ name
 
+internal standard : List Module
+let standard = List.append modules [
+  item "collections" "Dict" "42cc2330b8f93711b50b2351a0e857985d80f7c7d1502a99654579e7dba34feb",
+  item "collections" "Set" "3e20e48f69f7b6b690a6fb9fbf08eabe382dad976f5c622a98c6aa71ee4aa52b",
+  item "collections" "HashDict" "20465dbe166aa11987cc95617fec04f1d8f5e7e9da9b89ceb1ded7a5a8e2e365",
+  item "collections" "HashSet" "bed0ade128314b3f13ed79e9752cd87ee809d02a7fde6694d2dea81c76382167",
+  item "io" "Path" "0a8e7c58355230ee57858c7398509e513344d91d7447bdb18ec5c9731809cafd",
+  item "io" "Io" "764c92dea4d3cc1e94066fba4e5e4530a3d0f31dba36bc111c1e760c47abab00",
+  item "concurrency" "Concurrency" "dc759ac1953067a733030b2ade6b2cabc0bf81504d03a6702ed9db72cabd3500",
+  item "networking" "Net" "cef5ff9d92a503fd03702b0ff20d9fecdc97200523ef9ccd31406b7ffe9f1855",
+  item "networking" "Tls" "ec513eb415e306165bb2bf58719378b8f1c00fe81e9479474417492345aade38"
+]
+
 internal keys : List String
-let keys = List.map (fun entry -> key entry.name) modules
+let keys = List.map (fun entry -> key entry.name) standard
 
 internal reserved : String -> Bool
 let reserved name =
   name = "Prim" || name = "Prelude" || name = "Console" || List.any (fun entry ->
-    entry.name = name) modules
+    entry.name = name) standard
 
 internal trusted : String -> String -> Bool
 let trusted name path = path = key name && List.member path keys

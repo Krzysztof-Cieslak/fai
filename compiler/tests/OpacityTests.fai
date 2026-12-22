@@ -1,0 +1,76 @@
+module OpacityTests
+
+let put scope text db =
+  FunctionalBackend.put scope (Bytes.fromString ("module " ++ scope ++ "\n" ++ text)) db
+
+let build sources =
+  let db = Dict.foldl put (FunctionalBackend.empty 8192) sources
+  FunctionalWorkspace.run ScalarWorkspace.Objects (Dict.keys sources) db
+
+let record =
+  "public opaque type Token = { key : Int }\npublic make : Int -> Token\nlet make n = { key = n }\npublic read : Token -> Int\nlet read t = t.key"
+
+let sources text = Dict.fromList [("A", record), ("B", text)]
+
+let rejected sources code =
+  let run = build sources
+  let codes = List.map (fun d -> d.issue.code) run.output.diagnostics
+  Expect.isTrue (String.join " " codes) (List.member code codes && Dict.isEmpty run.output.objects)
+
+let allowed sources =
+  let output = (build sources).output
+  Expect.isTrue (String.join "; " (List.map (fun d ->
+    d.issue.message) output.diagnostics)) (List.isEmpty output.diagnostics && not (Dict.isEmpty output.objects))
+
+let constructor _ =
+  let a = "public opaque type Hidden = | Token Int"
+  rejected (Dict.fromList [("A", a), ("B", "let x = A.Token 1")]) "FAI2018"
+
+let throughAlias _ =
+  let b = "public type Pass = A.Token\npublic keep : Pass -> Pass\nlet keep x = x"
+  let c = "let f x = (B.keep x).key"
+  rejected (Dict.fromList [("A", record), ("B", b), ("C", c)]) "FAI3018"
+
+let wrapping _ =
+  let a = record ++ "\npublic type Wrapper = | Wrap Token"
+  let b = "let f value =\n  match value with\n  | A.Wrap t -> t.key"
+  rejected (Dict.fromList [("A", a), ("B", b)]) "FAI3018"
+
+let abi _ =
+  let a = "public opaque type Count = Int\npublic wrap : Int -> Count\nlet wrap n = n"
+  let b = "public f : A.Count -> A.Count\nlet f n = n"
+  let run = build (Dict.fromList [("A", a), ("B", b)])
+  let scheme = Dict.get (Global.name "B" "f") run.output.signatures
+  match (scheme, Dict.get "B.f" run.output.objects) with
+  | (Some sig, Some { functions = fn :: _ | _ }) ->
+    Expect.isTrue "nominal interface and physical integer slots" (Poly.show sig.scheme = "A.Count -> A.Count" && String.contains fn.signature.name "_i_i")
+  | _ -> Expect.fail "missing caller definition"
+
+let changed _ =
+  let first = "public opaque type Count = Int"
+  let second = "public opaque type Count = Float"
+  let use = "public f : A.Count -> A.Count\nlet f x = x"
+  let sources text = Dict.fromList [("A", text), ("B", use)]
+  let initial = build (sources first)
+  let edit = FunctionalWorkspace.run ScalarWorkspace.Objects ["A", "B"] (put "A" second initial.db)
+  let clean = build (sources second)
+  let inferred key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.Infer _) -> true
+    | _ -> false
+  Expect.isTrue "a hidden layout change preserves the caller scheme" (List.isEmpty edit.output.diagnostics && edit.output = clean.output && initial.output.signatures = edit.output.signatures && initial.output.objects <> edit.output.objects && not (List.any inferred edit.trace.runs))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "opaque representation" [
+  Test.test "construction stays in the owner" (fun _ ->
+    allowed (sources "let f n = A.read (A.make n)")),
+  Test.test "projection across files" (fun _ ->
+    rejected (sources "let leak = (A.make 1).key") "FAI3018"),
+  Test.test "record update across files" (fun _ ->
+    rejected (sources "let leak = { A.make 1 with key = 2 }") "FAI3018"),
+  Test.test "hidden constructor" constructor,
+  Test.test "opacity survives transparent aliases" throughAlias,
+  Test.test "opaque field inside an exported union" wrapping,
+  Test.test "lower a nominal integer to a raw register" abi,
+  Test.test "separate ABI invalidation" changed
+]
