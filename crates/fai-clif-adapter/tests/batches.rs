@@ -96,6 +96,32 @@ fn wide_results_require_an_explicit_private_signature() {
 }
 
 #[test]
+fn scalar_conversions_preserve_the_declared_block_types() {
+    let mut batch = sample();
+    let body = &mut batch["functions"][0]["blocks"][0];
+    body["ops"] = json!([
+        {"signedToFloat":0}, {"squareRoot":1}, {"truncateSigned":2},
+        {"const":["i8",-1]}, {"extendByte":4}, {"bin":["add",3,5]}
+    ]);
+    body["exit"] = json!({"return":[6]});
+    compile(batch);
+}
+
+#[test]
+fn rejects_extension_of_a_word_as_a_byte() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"] = json!([{"extendByte":0}]);
+    reject(batch, "expected I8");
+}
+
+#[test]
+fn rejects_square_root_of_an_integer() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"] = json!([{"squareRoot":0}]);
+    reject(batch, "expected F64");
+}
+
+#[test]
 fn emits_deterministic_elf() {
     let bytes = compile(sample());
     assert_eq!(bytes, compile(sample()));

@@ -27,11 +27,18 @@ internal type Binary =
   | Greater
   | AtLeast
 
+internal type Unary =
+  | SignedToFloat
+  | TruncateSigned
+  | SquareRoot
+  | ExtendByte
+
 internal type Signature = { name : String, params : List Ty, returns : List Ty }
 
 internal type Op =
   | Const Ty Int
   | Bin Binary Int Int
+  | UnaryOp Unary Int
   | Load Ty Int Int
   | Store Int Int Int
   | Stack Int

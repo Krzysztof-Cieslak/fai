@@ -101,6 +101,10 @@ pub(crate) enum Binary {
 pub(crate) enum Op {
     Const(Ty, i64),
     Bin(Binary, usize, usize),
+    SignedToFloat(usize),
+    TruncateSigned(usize),
+    SquareRoot(usize),
+    ExtendByte(usize),
     Load(Ty, usize, i32),
     Store(usize, usize, i32),
     Stack(usize),
