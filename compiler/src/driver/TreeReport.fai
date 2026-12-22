@@ -1,0 +1,170 @@
+module TreeReport
+
+// Flat observations preserve arena order and source spelling without
+// exposing the compiler process's internal symbol identities.
+let string value = JsonText.string value
+
+let list render items = JsonText.array (List.map render items)
+
+let tag name fields = JsonText.array (("\"" ++ name ++ "\"") :: fields)
+
+let expr id = Int.toString (Ast.exprIndex id)
+
+let pat id = Int.toString (Ast.patIndex id)
+
+let ty id = Int.toString (Ast.typeIndex id)
+
+let item id = Int.toString (Ast.itemIndex id)
+
+internal span : Syntax.Span -> String
+let span range = "[" ++ Int.toString range.start ++ "," ++ Int.toString range.finish ++ "]"
+
+let visibility level =
+  match level with
+  | Ast.Private -> "0"
+  | Ast.Internal -> "1"
+  | Ast.Public -> "2"
+
+let row tail =
+  match tail with
+  | Ast.Closed -> "null"
+  | Ast.Open -> "\"_\""
+  | Ast.Named text -> string text
+
+let effect value = JsonText.array [list string value.labels, row value.tail, span value.span]
+
+let fieldType f = JsonText.array [string f.name, ty f.ty, span f.span]
+
+let typeNode node =
+  match node with
+  | Ast.TyVar name -> tag "Var" [string name]
+  | Ast.TyCon name -> tag "Con" [string name]
+  | Ast.TyApp f a -> tag "App" [ty f, ty a]
+  | Ast.Arrow a b eff -> tag "Arrow" [ty a, ty b, JsonText.option effect eff]
+  | Ast.TyTuple xs -> tag "Tuple" [list ty xs]
+  | Ast.TyRecord fields tail -> tag "Record" [row tail, list fieldType fields]
+  | Ast.EffectRow names tail -> tag "EffectRow" [list string names, row tail]
+  | Ast.TyUnit -> tag "Unit" []
+  | Ast.TyParen x -> tag "Paren" [ty x]
+  | Ast.TyError -> tag "Error" []
+
+let fieldPat f = JsonText.array [string f.name, pat f.pat, JsonText.boolean f.punned, span f.span]
+
+let patNode node =
+  match node with
+  | Ast.Bind name -> tag "Var" [string name]
+  | Ast.Wildcard -> tag "Wildcard" []
+  | Ast.PatUnit -> tag "Unit" []
+  | Ast.PatTuple xs -> tag "Tuple" [list pat xs]
+  | Ast.PatParen x -> tag "Paren" [pat x]
+  | Ast.Constructor name xs -> tag "Constructor" [string name, list pat xs]
+  | Ast.PatInt s -> tag "Int" [string s]
+  | Ast.PatFloat s -> tag "Float" [string s]
+  | Ast.PatString s -> tag "String" [string s]
+  | Ast.PatChar s -> tag "Char" [string s]
+  | Ast.PatBool b -> tag "Bool" [JsonText.boolean b]
+  | Ast.PatList xs -> tag "List" [list pat xs]
+  | Ast.Cons x y -> tag "Cons" [pat x, pat y]
+  | Ast.Or xs -> tag "Or" [list pat xs]
+  | Ast.As x name -> tag "As" [pat x, string name]
+  | Ast.PatRecord fields open -> tag "Record" [JsonText.boolean open, list fieldPat fields]
+  | Ast.PatError -> tag "Error" []
+
+let arm a = JsonText.array [pat a.pat, expr a.body, span a.span]
+
+let stmt s = JsonText.array [pat s.pat, list pat s.params, expr s.value, span s.span]
+
+let field f = JsonText.array [string f.name, expr f.value, span f.span]
+
+let method m = JsonText.array [string m.name, list pat m.params, expr m.body, span m.span]
+
+let exprNode node =
+  match node with
+  | Ast.Integer s -> tag "Int" [string s]
+  | Ast.Floating s -> tag "Float" [string s]
+  | Ast.Text s -> tag "String" [string s]
+  | Ast.Character s -> tag "Char" [string s]
+  | Ast.Var s -> tag "Var" [string s]
+  | Ast.UnitValue -> tag "Unit" []
+  | Ast.App f a -> tag "App" [expr f, expr a]
+  | Ast.Infix op x y -> tag "Infix" [expr op, expr x, expr y]
+  | Ast.Prefix op x -> tag "Prefix" [expr op, expr x]
+  | Ast.If c t f -> tag "If" [expr c, expr t, expr f]
+  | Ast.Lambda params body -> tag "Lambda" [list pat params, expr body]
+  | Ast.Match root arms -> tag "Match" [expr root, list arm arms]
+  | Ast.Block stmts tail -> tag "Block" [list stmt stmts, expr tail]
+  | Ast.Get base name -> tag "Field" [expr base, string name]
+  | Ast.Record fields -> tag "Record" [list field fields]
+  | Ast.Update base fields -> tag "RecordUpdate" [expr base, list field fields]
+  | Ast.Instance name methods -> tag "Instance" [string name, list method methods]
+  | Ast.Paren x -> tag "Paren" [expr x]
+  | Ast.Tuple xs -> tag "Tuple" [list expr xs]
+  | Ast.ListValue xs -> tag "List" [list expr xs]
+  | Ast.ArrayValue xs -> tag "Array" [list expr xs]
+  | Ast.ExprError -> tag "Error" []
+
+let variant v = JsonText.array [string v.name, list ty v.fields, span v.span]
+
+let definition value =
+  match value with
+  | Ast.Alias t -> tag "Alias" [ty t]
+  | Ast.Union variants -> tag "Union" [list variant variants]
+
+let itemNode node =
+  match node with
+  | Ast.Signature vis name t -> tag "Signature" [visibility vis, string name, ty t]
+  | Ast.Binding vis name params body -> tag "Binding" [
+    visibility vis,
+    string name,
+    list pat params,
+    expr body
+  ]
+  | Ast.Foreign vis native name t -> tag "Foreign" [
+    visibility vis,
+    string native,
+    string name,
+    ty t
+  ]
+  | Ast.TypeDecl vis hidden name params def -> tag "Type" [
+    visibility vis,
+    JsonText.boolean hidden,
+    string name,
+    list string params,
+    definition def
+  ]
+  | Ast.Interface vis name params sigs -> tag "Interface" [
+    visibility vis,
+    string name,
+    list string params,
+    list fieldType sigs
+  ]
+  | Ast.Nested name items -> tag "Module" [string name, list item items]
+  | Ast.Example body -> tag "Example" [expr body]
+  | Ast.Forall params body -> tag "Forall" [list pat params, expr body]
+  | Ast.ItemError -> tag "Error" []
+
+let imported d = JsonText.array [
+  visibility d.visibility,
+  list string d.path,
+  list span d.pathSpans,
+  JsonText.option string d.alias,
+  JsonText.option span d.aliasSpan,
+  span d.span
+]
+
+arena : ('a -> String) -> Array (Ast.Node 'a) -> String
+let arena render nodes =
+  let entries = Array.map (fun n -> JsonText.array [span n.span, render n.kind]) nodes
+  "[" ++ String.joinArray "," entries ++ "]"
+
+internal tree : Ast.Module -> String
+let tree value = JsonText.object [
+  ("name", JsonText.option string value.name),
+  ("header", span value.header),
+  ("imports", list imported value.imports),
+  ("roots", list item value.roots),
+  ("items", arena itemNode value.items),
+  ("expressions", arena exprNode value.expressions),
+  ("patterns", arena patNode value.patterns),
+  ("types", arena typeNode value.types)
+]

@@ -1,0 +1,50 @@
+module SyntaxReport
+
+let tagged name range = "[\"" ++ name ++ "\"," ++ TreeReport.span range ++ "]"
+
+let token value = tagged (Syntax.name value.kind) value.span
+
+let tokens values = "[" ++ String.joinArray "," (Array.map token values) ++ "]"
+
+let comment c =
+  let name =
+    match c.kind with
+    | Syntax.Line -> "Line"
+    | Syntax.Doc -> "Doc"
+    | Syntax.Block -> "Block"
+  tagged name c.span
+
+let issue d = JsonText.array [
+  JsonText.string d.code,
+  "\"error\"",
+  TreeReport.span d.span,
+  JsonText.string d.message
+]
+
+internal issues : List Syntax.Issue -> String
+let issues diagnostics = JsonText.array (List.map issue diagnostics)
+
+fields : Syntax.Lexed -> Syntax.Layout -> List (String * String)
+let fields lexed laid = [
+  ("tokens", tokens lexed.tokens),
+  ("comments", JsonText.array (List.map comment lexed.comments)),
+  ("lexDiagnostics", issues lexed.diagnostics),
+  ("layout", tokens laid.tokens),
+  ("layoutDiagnostics", issues laid.diagnostics)
+]
+
+internal observe : String -> SyntaxQueries.Database -> SyntaxQueries.Database * Result String String
+let observe path db =
+  let (afterLex, first) = Query.get (SyntaxQueries.Tokens path) db
+  let (afterLayout, second) = Query.get (SyntaxQueries.Layout path) afterLex
+  let (afterParse, third) = Query.get (SyntaxQueries.Parse path) afterLayout
+  let (afterFormat, fourth) = Query.get (SyntaxQueries.Format path) afterParse
+  match (first.result, second.result, third.result, fourth.result) with
+  | (Ok (SyntaxQueries.Lexed lexed), Ok (SyntaxQueries.Laid laid), Ok (SyntaxQueries.Parsed parsed), Ok (SyntaxQueries.Formatted formatted)) ->
+    let result = [
+      ("tree", TreeReport.tree parsed.tree),
+      ("diagnostics", issues parsed.diagnostics),
+      ("formatted", JsonText.option JsonText.string formatted)
+    ]
+    (afterFormat, Ok (JsonText.object (List.append (fields lexed laid) result)))
+  | _ -> (afterFormat, Err "no syntax result")

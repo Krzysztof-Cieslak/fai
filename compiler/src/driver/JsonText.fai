@@ -1,0 +1,47 @@
+module JsonText
+
+// The compiler only writes JSON. Copy ordinary UTF-8 runs intact and
+// escape the ASCII delimiters and C0 control bytes.
+let nibble n = if n < 10 then n + 48 else n + 87
+
+let escape byte =
+  match byte with
+  | 92 -> Bytes.fromString "\\\\"
+  | 34 -> Bytes.fromString "\\\""
+  | _ -> Bytes.fromList [92, 117, 48, 48, nibble (byte / 16), nibble (byte % 16)]
+
+let quoted bytes start i reversed =
+  if i >= Bytes.length bytes then
+    let parts = Bytes.fromString "\"" :: Bytes.slice start i bytes :: reversed
+    Bytes.concatMany (List.reverse parts)
+  else
+    let byte = Bytes.unsafeGet i bytes
+    if byte < 32 || byte = 34 || byte = 92 then
+      quoted bytes (i + 1) (i + 1) (escape byte :: Bytes.slice start i bytes :: reversed)
+    else
+      quoted bytes start (i + 1) reversed
+
+internal string : String -> String
+let string text =
+  Option.withDefault "\"\"" (Bytes.toString (quoted (Bytes.fromString text) 0 0 [
+    Bytes.fromString "\""
+  ]))
+
+internal array : List String -> String
+let array values = "[" ++ String.join "," values ++ "]"
+
+internal object : List (String * String) -> String
+let object fields = "{" ++ String.join "," (List.map field fields) ++ "}"
+
+let field pair =
+  match pair with
+  | (name, value) -> string name ++ ":" ++ value
+
+internal boolean : Bool -> String
+let boolean value = if value then "true" else "false"
+
+internal option : ('a -> String) -> Option 'a -> String
+let option render value =
+  match value with
+  | None -> "null"
+  | Some x -> render x
