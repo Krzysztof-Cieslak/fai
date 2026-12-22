@@ -1,0 +1,87 @@
+module SumLayoutTests
+
+let enabled = FunctionalOptimize.enabled
+
+let option ty = Poly.Apply "Prelude.Option" [ty]
+
+let result a b = Poly.Apply "Prelude.Result" [a, b]
+
+let string = Poly.atom "String"
+
+let expect ty expected = Expect.isTrue (Poly.show ty) (Anf.layout enabled ty = expected)
+
+let source = "f : Int -> Result Int String\nlet f n = if n > 0 then Ok n else Err \"zero\""
+
+let output text options =
+  match FunctionalLowerTests.build text options with
+  | Ok def -> Some def.entry.shape.output
+  | _ -> None
+
+let direct _ =
+  let normal = DataTests.compile source
+  match Dict.get "M.f" normal.output.objects with
+  | Some { functions = direct :: wrapper :: _ | _ } ->
+    Expect.isTrue "direct and first-class results" (direct.signature.returns = [
+      Machine.I64,
+      Machine.I64
+    ] && wrapper.signature.returns = [Machine.I64] && List.isEmpty normal.output.diagnostics)
+  | _ -> Expect.fail "missing function entries"
+
+let argument _ =
+  let id = Global.name "M" "f"
+  let db =
+    DataTests.source "f : Option Int -> Bool\nlet f x =\n  match x with\n  | None -> true\n  | Some _ -> false"
+  let (_, answer) = Query.get (FunctionalBackend.Convention id) db
+  match answer.result with
+  | Ok (FunctionalBackend.Abi facts) ->
+    Expect.isTrue "one owned uniform payload" (facts.borrowed = [
+      false
+    ] && facts.shape.inputs = [Anf.Niche])
+  | _ -> Expect.fail "missing convention"
+
+let omitted _ =
+  let db = DataTests.source "f : Int -> Option Int\nlet f n = Some n"
+  let id = Global.name "M" "f"
+  let (warm, ordinary) = Query.get (FunctionalBackend.Lower id) db
+  let disabled = { enabled with niche = false }
+  let (other, control) =
+    Query.get (FunctionalBackend.Lower id) (FunctionalBackend.configure disabled warm)
+  let (_, restored) =
+    Query.get (FunctionalBackend.Lower id) (FunctionalBackend.configure enabled other)
+  let (_, fresh) = Query.get (FunctionalBackend.Lower id) (FunctionalBackend.configure disabled db)
+  let inferred = FunctionalBackend.Frontend (FunctionalQueries.Infer [id])
+  Expect.isTrue "switching representation reuses inferred types" (ordinary.result <> control.result && ordinary.result = restored.result && control.result = fresh.result && not (List.member inferred control.trace.runs))
+
+let checked text =
+  let errors = (DataTests.compile text).output.diagnostics
+  Expect.isTrue (String.join "; " (List.map (fun d ->
+    d.issue.message) errors)) (List.isEmpty errors)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "specialized sum layout" [
+  Test.test "immediate option" (fun _ -> expect (option Poly.int) Anf.Niche),
+  Test.test "polymorphic option" (fun _ -> expect (option (Poly.Parameter 0)) Anf.Niche),
+  Test.test "concrete float option" (fun _ -> expect (option (Poly.atom "Float")) Anf.Word),
+  Test.test "nested option" (fun _ -> expect (option (option Poly.bool)) Anf.Word),
+  Test.test "structural result payload" (fun _ ->
+    expect (result (Poly.Apply "*" [Poly.int, string]) (Poly.list string)) Anf.Outcome),
+  Test.test "unknown result payload" (fun _ -> expect (result (Poly.Parameter 0) string) Anf.Word),
+  Test.test "resource-bearing result" (fun _ ->
+    expect (result (Poly.atom "Io.Reader") string) Anf.Word),
+  Test.test "user type named Option" (fun _ -> expect (Poly.Apply "M.Option" [Poly.int]) Anf.Word),
+  Test.test "user type named Result" (fun _ ->
+    expect (Poly.Apply "M.Result" [Poly.int, string]) Anf.Word),
+  Test.test "separate direct result and closure bridge" direct,
+  Test.test "niche parameter is owned" argument,
+  Test.test "result switch" (fun _ ->
+    Expect.isTrue "result carrier" (output source enabled = Some Anf.Outcome && output source { enabled with
+      results = false
+    } = Some Anf.Word)),
+  Test.test "toggle the representation without re-inferring" omitted,
+  Test.test "branch merge carries both lanes" (fun _ ->
+    checked (source ++ "\nlet use a b =\n  match (if a then f b else f 0) with\n  | Ok x -> x\n  | Err _ -> 0")),
+  Test.test "structural comparison converts both operands" (fun _ ->
+    checked (source ++ "\nlet compareResults x y = f x = f y")),
+  Test.test "shared payload transferred out of a nested match" (fun _ ->
+    checked "f : Option Int -> Option Int * Int\nlet f x =\n  match x with\n  | Some n -> (x, n)\n  | None -> (x, 0)")
+]

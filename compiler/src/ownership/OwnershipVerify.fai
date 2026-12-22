@@ -104,7 +104,16 @@ let reps table ids = List.map (fun id -> Dict.get id table) ids
 validCall : Context -> Anf.Binding -> Bool
 let validCall ctx binding =
   let table = ctx.fn.original.repr
+  let special id = Anf.special (Dict.getOr Anf.Word id table)
+  let word id = Dict.get id table = Some Anf.Word
+  let result = Dict.get binding.id table
   match binding.op with
+  | Anf.EmptyOption -> result = Some Anf.Niche
+  | Anf.Tagged tag id ->
+    word id && ((result = Some Anf.Niche && tag = 1) || (result = Some Anf.Outcome && (tag = 0 || tag = 1)))
+  | Anf.Payload id | Anf.Encode id -> special id && word binding.id
+  | Anf.Decode id -> word id && special binding.id
+  | Anf.Tag id -> Anf.tracked table id && result = Some Anf.Raw
   | Anf.FieldAt base index ->
     reps table [base, index, binding.id] = [Some Anf.Word, Some Anf.Raw, Some Anf.Word]
   | Anf.UpdateAt base index value ->
@@ -135,13 +144,12 @@ let validCall ctx binding =
     | _ -> false
   | Anf.Make _ ids ->
     List.all (fun id -> Dict.get id table = Some Anf.Word || Dict.get id table = Some Anf.Real) ids
-  | Anf.Compare _ left right -> Dict.get left table = Dict.get right table
+  | Anf.Compare _ left right -> Dict.get left table = Dict.get right table && not (special left)
   | Anf.Arithmetic _ left right ->
-    let result = Dict.get binding.id table
-    result <> Some Anf.Word && reps table [left, right] = [result, result]
-  | Anf.Negate id ->
-    Dict.get id table = Dict.get binding.id table && Dict.get id table <> Some Anf.Word
-  | Anf.Box id -> Dict.get id table <> Some Anf.Word
+    (result = Some Anf.Raw || result = Some Anf.Real) && reps table [left, right] = [result, result]
+  | Anf.Negate id -> (result = Some Anf.Raw || result = Some Anf.Real) && Dict.get id table = result
+  | Anf.Box id -> not (Anf.tracked table id) && word binding.id
+  | Anf.Unbox id -> word id && not (Anf.tracked table binding.id)
   | _ -> List.all (fun id -> Dict.get id table = Some Anf.Word) (Anf.inputs binding.op)
 
 execute : Context -> State -> Owned.Step -> State

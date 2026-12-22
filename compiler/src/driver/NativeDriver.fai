@@ -55,6 +55,8 @@ let control language mode =
     "no-inline",
     "no-constructors",
     "no-dictionaries",
+    "no-options",
+    "no-results",
     "no-spread",
     "no-native",
     "no-bounds",
@@ -123,7 +125,7 @@ let scalarDb selection =
     Query.set ScalarBackend.Loops (ScalarBackend.Enabled (selection <> "no-loops")) borrowing
   Scalars loops
 
-let functionalDb selection =
+let functionalDb language selection =
   let options = {
     borrow = selection <> "no-borrow",
     bounds = selection <> "no-bounds",
@@ -136,6 +138,8 @@ let functionalDb selection =
     loops = selection <> "no-loops",
     mapReuse = selection <> "no-map-reuse",
     native = selection <> "no-native",
+    niche = language = Program && selection <> "no-options",
+    results = language = Program && selection <> "no-results",
     reuse = selection <> "no-reuse",
     shadow = selection = "shadow-bounds",
     spread = selection <> "no-spread",
@@ -164,9 +168,9 @@ let initial fs language selection sdk =
   let result =
     match language with
     | Scalar -> Ok (scalarDb selection)
-    | Functional -> Ok (Functions (functionalDb selection))
-    | Data -> library fs sdk Library.modules [] (functionalDb selection)
-    | Program -> library fs sdk Library.standard [] (functionalDb selection)
+    | Functional -> Ok (Functions (functionalDb language selection))
+    | Data -> library fs sdk Library.modules [] (functionalDb language selection)
+    | Program -> library fs sdk Library.standard [] (functionalDb language selection)
   Result.map (fun db -> { db = db, paths = Set.empty, request = 0, saved = Dict.empty }) result
 
 let put path bytes db =

@@ -82,6 +82,8 @@ let settings key input =
       loops = opts.loops,
       mapReuse = opts.mapReuse,
       native = opts.native,
+      niche = opts.niche,
+      results = opts.results,
       shadow = opts.shadow,
       spread = opts.spread
     })

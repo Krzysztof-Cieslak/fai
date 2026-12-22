@@ -38,12 +38,14 @@ internal widthOf : Anf.Rep -> Int
 let widthOf rep =
   match rep with
   | Anf.Spread n -> n
+  | Anf.Outcome -> 2
   | _ -> 1
 
 internal lanes : Anf.Rep -> List Machine.Ty
 let lanes rep =
   match rep with
   | Anf.Spread n -> List.map (fun _ -> Machine.F64) (List.range 0 n)
+  | Anf.Outcome -> [Machine.I64, Machine.I64]
   | _ -> [machine rep]
 
 internal descriptorName : Int -> String
@@ -79,6 +81,8 @@ let slot ty =
   | Anf.Raw -> "i"
   | Anf.Real -> "f"
   | Anf.Spread n -> "s" ++ Int.toString n
+  | Anf.Niche -> "n"
+  | Anf.Outcome -> "z"
   | Anf.Word -> "v"
 
 let argument pair =

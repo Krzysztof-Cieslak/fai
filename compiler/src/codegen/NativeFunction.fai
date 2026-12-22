@@ -47,12 +47,26 @@ let operation ctx state binding reuse =
   | Anf.StringValue text -> one (NativeOps.address (NativeLayout.textName text) builder)
   | Anf.Box raw -> one (NativeOps.wrap (rep raw) (group raw) builder)
   | Anf.Unbox word -> NativeOps.unwrap (rep binding.id) (reg word) builder
+  | Anf.EmptyOption -> one (NativeOps.address "FAI_NONE_VALUE" builder)
+  | Anf.Tagged tag id ->
+    if rep binding.id = Anf.Outcome then
+      let (kind, next) = NativeOps.constant tag builder
+      ([reg id, kind], next)
+    else
+      ([reg id], builder)
+  | Anf.Payload id -> ([reg id], builder)
+  | Anf.Encode id -> one (NativeOps.wrap (rep id) (group id) builder)
+  | Anf.Decode id -> NativeOps.unwrap (rep binding.id) (reg id) builder
   | Anf.Arithmetic name a b -> one (NativeOps.arithmetic (rep a) name (reg a) (reg b) builder)
   | Anf.Negate a -> one (NativeOps.negate (rep a) (reg a) builder)
   | Anf.Compare name a b -> one (NativeOps.comparison (rep a) name (reg a) (reg b) builder)
   | Anf.Bundle ids -> (List.map reg ids, builder)
   | Anf.Component id index -> ([first (List.drop index (group id))], builder)
-  | Anf.Tag base -> one (NativeOps.tag (reg base) builder)
+  | Anf.Tag base ->
+    match rep base with
+    | Anf.Outcome -> ([first (List.tail (group base))], builder)
+    | Anf.Niche -> one (NativeOps.optionTag (reg base) builder)
+    | _ -> one (NativeOps.tag (reg base) builder)
   | Anf.Field base index _ -> one (NativeOps.field (reg base) index builder)
   | Anf.FieldAt base index -> one (NativeOps.call "fai_data_field" [reg base, reg index] builder)
   | Anf.UpdateAt base index replacement ->
@@ -82,7 +96,7 @@ let operation ctx state binding reuse =
 
 let permanent known binding =
   match binding.op with
-  | Anf.Immediate _ | Anf.StringValue _ | Anf.GlobalValue _ | Anf.Closure _ [] | Anf.Compare _ _ _ ->
+  | Anf.EmptyOption | Anf.Immediate _ | Anf.StringValue _ | Anf.GlobalValue _ | Anf.Closure _ [] | Anf.Compare _ _ _ ->
     Set.insert binding.id known
   | _ -> known
 

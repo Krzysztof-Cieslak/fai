@@ -43,7 +43,7 @@ internal type Context = {
 }
 
 internal tracked : Context -> Int -> Bool
-let tracked ctx id = Dict.get id ctx.fn.repr = Some Anf.Word
+let tracked ctx id = Anf.tracked ctx.fn.repr id
 
 internal owned : Context -> Int -> Bool
 let owned ctx id = tracked ctx id && not (Set.member id ctx.loans)
