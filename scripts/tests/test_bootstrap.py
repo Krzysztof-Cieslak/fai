@@ -13,6 +13,7 @@ import bootstrap_corpus
 import bootstrap_scalar
 import bootstrap_functional
 import bootstrap_data
+import bootstrap_services
 
 
 class SeedTests(unittest.TestCase):
@@ -370,3 +371,74 @@ class DataEvidenceTests(unittest.TestCase):
         with patch.object(bootstrap_data, "run_json", side_effect=[data, reply]):
             with self.assertRaisesRegex(ValueError, "incomplete independent"):
                 bootstrap_data.audit("compiler", "oracle", "sdk", [], "default", {"M.f"})
+
+
+class ServiceEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.compilation = {"schemaVersion": 1, "ok": True, "diagnostics": [], "objects": [],
+                            "program": None}
+        self.case = {"code": "FAI6001", "status": "failed", "kind": "forall",
+                     "span": [12, 20], "message": "Succ Zero"}
+        self.result = {"schemaVersion": 1, "ok": False, "compilation": self.compilation,
+                       "results": [self.case]}
+        self.reference = {
+            "schemaVersion": 2, "config": {"seed": 1, "trials": 100, "maxSize": 100},
+            "total": 1, "ok": False,
+            "events": [{"kind": "forall", "ordinal": 0, "status": "failed",
+                        "counterexample": "n = Succ Zero"}],
+            "diagnostics": [{"severity": "error", "code": "FAI6001",
+                             "primary": {"byteStart": 12, "byteEnd": 20}}],
+        }
+
+    def test_counterexample_matches_unmodified(self):
+        self.assertEqual(bootstrap_services.contract_comparison("Tree", self.reference, self.result),
+                         [self.case])
+
+    def test_wrong_counterexample_rejected(self):
+        self.case["message"] = "Succ (Succ Zero)"
+        with self.assertRaisesRegex(ValueError, "shrunk value"):
+            bootstrap_services.contract_comparison("Tree", self.reference, self.result)
+
+    def test_wrong_failure_location_rejected(self):
+        self.case["span"][0] += 1
+        with self.assertRaisesRegex(ValueError, "reference failures"):
+            bootstrap_services.contract_comparison("Tree", self.reference, self.result)
+
+    def test_dropped_worker_failure_rejected(self):
+        self.result["ok"] = True
+        with self.assertRaisesRegex(ValueError, "inconsistent case summary"):
+            bootstrap_services.worker(self.result)
+
+    def test_failed_compilation_cannot_start_cases(self):
+        self.compilation.update(ok=False, diagnostics=[{"code": "FAI3001"}])
+        with self.assertRaisesRegex(ValueError, "executed tests"):
+            bootstrap_services.worker(self.result)
+
+    def test_success_requires_both_output_streams(self):
+        with self.assertRaisesRegex(ValueError, "execution status"):
+            bootstrap_services.worker({"schemaVersion": 1, "ok": True, "compilation": self.compilation,
+                                       "stdout": "ok"})
+
+    def test_unreviewed_qualifiers_remain_distinct(self):
+        self.assertNotEqual(bootstrap_services.normalized("Client.Option Int"),
+                            bootstrap_services.normalized("Prelude.Option Int"))
+
+    def test_effect_tails_keep_their_identity(self):
+        left = "(Unit -> Unit / 'e) -> Unit / { Clock | 'e }"
+        right = "(Unit -> Unit / 'e) -> Unit / { Clock | 'f }"
+        self.assertNotEqual(bootstrap_services.normalized(left), bootstrap_services.normalized(right))
+
+    def test_record_tails_use_the_reference_spelling(self):
+        self.assertEqual(bootstrap_services.normalized("{ key : 'a | 'r } -> 'a"),
+                         bootstrap_services.normalized("{ key : 'a | _ } -> 'a"))
+
+    def test_lost_result_allocations_rejected(self):
+        def run(n):
+            return {"counters": {"allocations": n}}
+        cases = {
+            "InterfaceDispatch": {"runs": {"default": run(10), "no-dictionaries": run(400010)}},
+            "Outcomes": {"runs": {"default": run(10), "no-options": run(100010),
+                                  "no-results": run(200009)}},
+        }
+        with self.assertRaisesRegex(ValueError, "result allocations"):
+            bootstrap_services.controls(cases)

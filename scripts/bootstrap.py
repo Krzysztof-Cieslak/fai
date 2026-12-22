@@ -20,6 +20,7 @@ import bootstrap_native
 import bootstrap_scalar
 import bootstrap_functional
 import bootstrap_data
+import bootstrap_services
 
 ROOT = compiler.ROOT
 OUT = ROOT / "target/bootstrap"
@@ -306,7 +307,9 @@ def programs(action, profile, candidate, reference):
     metadata = validate_sdk(directory, directory.name, pin()["target"], profile)
     linker = json.loads((OUT / "reports" / f"sdk-{profile}.json").read_text())["linker"]
     inputs = ROOT, OUT, candidate, adapter, directory, metadata, linker, reference
-    if action == "data":
+    if action == "services":
+        result = bootstrap_services.run(*inputs, tools["bootstrap_oracle"])
+    elif action == "data":
         result = bootstrap_data.run(*inputs, tools["bootstrap_oracle"])
     elif action == "functional":
         result = bootstrap_functional.run(*inputs, tools["bootstrap_oracle"])
@@ -321,17 +324,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["seed", "check", "sdk", "reference", "compare",
                                             "inventory", "baseline", "syntax", "native", "queries",
-                                            "scalar", "functional", "data"])
+                                             "scalar", "functional", "data", "services"])
     parser.add_argument("files", nargs="*", help="Fai sources for reference, two reports for compare")
     parser.add_argument("--profile", choices=compiler.PROFILES, default="ci")
     parser.add_argument("--no-build", action="store_true", help="require a cached seed")
     parser.add_argument("--fai", type=Path, help="check the private package with another compiler")
     parser.add_argument("--candidate", type=Path, help="already checked fai-boot executable")
     args = parser.parse_args()
-    if args.fai and args.action not in {"check", "queries", "scalar", "functional", "data"}:
-        parser.error("--fai is only valid with check, queries, scalar, functional or data")
-    if args.candidate and args.action not in {"syntax", "native", "scalar", "functional", "data"}:
-        parser.error("--candidate is only valid with syntax, native, scalar, functional or data")
+    if args.fai and args.action not in {"check", "queries", "scalar", "functional", "data", "services"}:
+        parser.error("--fai requires check, queries, scalar, functional, data or services")
+    if args.candidate and args.action not in {"syntax", "native", "scalar", "functional", "data", "services"}:
+        parser.error("--candidate requires syntax, native, scalar, functional, data or services")
     if args.action in {"syntax", "native"}:
         if args.action == "native" and args.files:
             parser.error("unexpected file arguments")
@@ -359,7 +362,7 @@ def main():
     if args.action in {"inventory", "baseline"}:
         print(report(args.profile, args.action))
         return
-    if args.action == "data":
+    if args.action in {"data", "services"}:
         candidate = (args.candidate.resolve(strict=True) if args.candidate else
                      check_package(seed(args.profile, args.no_build)))
         reference = args.fai.resolve(strict=True) if args.fai else current_compiler(args.profile)

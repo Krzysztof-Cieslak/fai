@@ -54,21 +54,26 @@ def same_revision(incremental, fresh):
     return left
 
 
-def request(process, command, paths):
+def exchange(process, command, paths, *, timeout=120, limit=16777216):
     started = time.perf_counter_ns()
     line = "\t".join([command, *map(str, paths)]) + "\n"
     process.stdin.write(line.encode())
     process.stdin.flush()
     response = bytearray()
-    end = time.monotonic() + 120
+    end = time.monotonic() + timeout
     while not response.endswith(b"\n"):
         ready, _, _ = select.select([process.stdout], [], [], max(0, end - time.monotonic()))
         check(ready, f"{command} timed out")
         part = os.read(process.stdout.fileno(), 65536)
-        check(part and len(response) < 16777216, "incomplete or oversized compiler response")
+        check(part and len(response) + len(part) <= limit, "incomplete or oversized compiler response")
         response.extend(part)
     elapsed = time.perf_counter_ns() - started
-    return validated(json.loads(response)), elapsed
+    return json.loads(response), elapsed
+
+
+def request(process, command, paths):
+    response, elapsed = exchange(process, command, paths)
+    return validated(response), elapsed
 
 
 @contextlib.contextmanager

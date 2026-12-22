@@ -16,6 +16,7 @@ python3 scripts/bootstrap.py native
 python3 scripts/bootstrap.py scalar
 python3 scripts/bootstrap.py functional
 python3 scripts/bootstrap.py data
+python3 scripts/bootstrap.py services
 python3 scripts/bootstrap.py inventory
 python3 scripts/bootstrap.py baseline
 ```
@@ -146,6 +147,17 @@ identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
   The controls use identical program text; short runs separately check live
   and backing storage as iteration counts increase. Instrumented elapsed
   times include process startup and provide local diagnostic information.
+- `services` checks the compiler's own source group and builds a native
+  compiler from it. It checks every ownership block with the independent
+  interpreter, including generated functions. It compares reference
+  signatures, local types and error spans, JIT and AOT outputs, contract
+  failures and shrunk values. Worker checks cover timeouts, traps, continuation
+  after failure, named discovery and isolated case execution. The session
+  checks replay edits, failed checks, moved diagnostics and repairs against
+  fresh databases. `services.json` records the inputs, controls, executable
+  identity, timings, allocation counters and query events. See the
+  [compiler guide](../compiler/README.md#compiler-services) for the private
+  protocol and the scope of the local row experiment.
 - `inventory` loads the compiler through its frozen package session, checks
   the package and embedded standard library, and enumerates the actual native
   definitions, primitives and foreign calls in the entry's worker bundle.
