@@ -18,7 +18,9 @@ let eventName name pair =
   match pair with
   | (key, _) -> name = key
 
-let count name events = Int.toString (List.length (List.filter (eventName name) events))
+count : String -> List (String * String) -> String
+let count name events =
+  Int.toString (List.length (List.filter (fun item -> eventName name item) events))
 
 work : Query.Trace FunctionalBackend.Key -> String
 let work trace =

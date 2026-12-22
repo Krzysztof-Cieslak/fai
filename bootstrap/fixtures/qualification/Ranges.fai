@@ -1,0 +1,27 @@
+module Ranges
+
+let pair i = (i, Int.toString i)
+
+let length rows = List.length (List.filter (fun row -> keep row) rows)
+
+keep : (Int * String) -> Bool
+let keep (key, value) = key % 2 = 0 && String.length value > 0
+
+let count lo hi = length (List.map pair (List.range lo hi))
+
+log : Console -> String -> Int -> Int / { Console }
+let log console label n =
+  let _ = console.writeLine label
+  n
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let emit n = rt.console.writeLine (Int.toString n)
+  let bound = log rt.console
+  let logged =
+    List.map (fun i -> bound (Int.toString i) i) (List.range (bound "lo" 1) (bound "hi" 4))
+  let _ = emit (List.sum logged)
+  let _ = emit (count 4 3)
+  let _ = emit (count (-4) 3)
+  let _ = emit (count 9223372036854775805 9223372036854775807)
+  emit (count 0 100000)

@@ -21,6 +21,7 @@ internal type Consumer =
   | Sum
   | Count
   | Fold Callback Int
+  | BuildList
   | Collect DataOp.Element
   | Replace DataOp.Element Anf.Rep
 
@@ -199,6 +200,38 @@ let builder ctx site name f source =
     | _ -> ordinary
   Some { consumer = consumer, source = input, stages = stages }
 
+// Range has no callback: its two bounds are evaluated once. The final
+// map still invokes its element function strictly in ascending order.
+let mapRange ctx callback source =
+  if not ctx.options.fusion then
+    None
+  else
+    match (application ctx.typed source, resolve ctx 1 callback) with
+    | (Some ("List", "range", [low, high]), Some f) -> Some {
+      consumer = BuildList,
+      source = Range false low high,
+      stages = [Map f]
+    }
+    | _ -> None
+
+// Length observes only the number of matches. There is no later element
+// callback to reorder, but earlier release of resource-bearing elements
+// could be observable, so keep those filtered lists materialized.
+let countList ctx source =
+  let ordinary = consume ctx "List" Count source
+  if not ctx.options.fusion then
+    ordinary
+  else
+    match application ctx.typed source with
+    | Some ("List", "filter", [callback, input]) ->
+      if scalar (element ctx input) || not (Anf.resourceFree (element ctx input)) then
+        ordinary
+      else
+        match resolve ctx 1 callback with
+        | None -> ordinary
+        | Some f -> Some { consumer = Count, source = Spine input, stages = [Keep f] }
+    | _ -> ordinary
+
 internal identify : Context -> Int -> Option Loop
 let identify ctx site =
   if not ctx.options.collections || not ctx.options.loops || Library.reserved ctx.typed.body.id.scope then
@@ -234,7 +267,8 @@ let identify ctx site =
         None
     | Some (scope, "sum", [source]) ->
       if scope = "Array" || scope = "List" then consume ctx scope Sum source else None
-    | Some ("List", "length", [source]) -> consume ctx "List" Count source
+    | Some ("List", "map", [callback, source]) -> mapRange ctx callback source
+    | Some ("List", "length", [source]) -> countList ctx source
     | Some ("Array", "length", [source]) ->
       match chain ctx "Array" source 8 [] with
       | (Buffer _ _, []) -> None
