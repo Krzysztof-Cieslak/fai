@@ -1,0 +1,220 @@
+module ContractDriver
+
+// A session retains query answers, never worker results. Every execution
+// reuses the current revision's instructions in a new child process.
+internal type Host = { fs : FileSystem, process : ProcessHost.Process }
+
+type Settings = {
+  host : Host,
+  options : ContractProtocol.Options,
+  ordinal : Int,
+  tools : JitWorker.Tools
+}
+
+type Site = { id : Global.Name, kind : String, path : String, signed : Bool, span : Syntax.Span }
+
+type Item = { leaf : ContractProtocol.Leaf, site : Site }
+
+type ResultRow = { code : String, item : Item, message : String, output : String, status : String }
+
+type State = { results : List ResultRow, run : FunctionalWorkspace.Run }
+
+let subject path file id =
+  let kind =
+    if String.take 7 id.binding = "$forall" then
+      "forall"
+    else if id.binding = "tests" then "case" else "example"
+  match (Dict.get id file.headers, Dict.get id file.locations) with
+  | (Some header, Some location) ->
+    if Global.contract id || id.binding = "tests" then
+      [
+        {
+          id = id,
+          kind = kind,
+          path = path,
+          signed = Option.isSome header.signature,
+          span = location.binding
+        }
+      ]
+    else
+      []
+  | _ -> []
+
+let order left right = compare left.span.start right.span.start
+
+let sources pending reversed run =
+  match pending with
+  | [] -> (List.reverse reversed, run)
+  | path :: rest ->
+    let key = FunctionalBackend.Frontend (FunctionalQueries.File path)
+    let (next, answer) = FunctionalWorkspace.demand key run
+    match answer with
+    | FunctionalBackend.Semantic (FunctionalQueries.Collected file) ->
+      let cases = List.concatMap (subject path file) (Dict.keys file.headers)
+      let sorted = List.sortBy order cases
+      sources rest (List.append (List.reverse sorted) reversed) next
+    | _ -> sources rest reversed next
+
+let single site =
+  let label = Global.text site.id
+  let leaf = { focused = false, id = label, name = label, reason = "", skipped = false }
+  { leaf = leaf, site = site }
+
+let record item status code message output state =
+  let row = { code = code, item = item, message = message, output = output, status = status }
+  { state with results = row :: state.results }
+
+let failed item reason state = record item "failed" reason.code reason.message "" state
+
+let error item code why state = failed item (Global.problem code why) state
+
+worker : Settings -> String -> String -> Dict String Machine.Batch -> Result (String * String) String / { FileSystem, ProcessHost.Process }
+let worker settings id directory objects =
+  let host = settings.host
+  let options = settings.options
+  let args = [
+    Int.toString options.seed,
+    Int.toString options.trials,
+    Int.toString options.size,
+    id,
+    directory
+  ]
+  match JitWorker.bounded host.fs host.process settings.tools settings.ordinal options.timeout objects args with
+  | Ok streams -> ContractProtocol.unpack streams.stdout
+  | Err message -> Err message
+
+let fsError error = Err (FileSystem.errorToString error)
+
+isolated : Settings -> Item -> Dict String Machine.Batch -> Result (String * String) String / { FileSystem, ProcessHost.Process }
+let isolated settings item objects =
+  let fs = settings.host.fs
+  match Path.fromString settings.tools.work with
+  | Err e -> Err (Path.errorToString e)
+  | Ok parent ->
+    match fs.createTemporary parent true with
+    | Err e -> fsError e
+    | Ok resource ->
+      let outcome =
+        match fs.temporaryPath resource with
+        | Err e -> fsError e
+        | Ok path ->
+          match Path.toString path with
+          | Err e -> Err (Path.errorToString e)
+          | Ok directory -> worker settings item.leaf.id directory objects
+      match (outcome, fs.closeTemporary resource) with
+      | (Ok _, Ok _) -> outcome
+      | (Err why, Ok _) -> Err why
+      | (Err why, Err e) -> Err (why ++ "; " ++ FileSystem.errorToString e)
+      | (_, Err e) -> fsError e
+
+let discover settings site state =
+  if not site.signed then
+    ([], error (single site) "FAI6007" "tests needs an explicit signature" state)
+  else
+    let id = Global.runner Global.Discover site.id
+    let (run, image) = FunctionalWorkspace.test site.path id state.run
+    let next = { state with run = run }
+    match image with
+    | Err why -> ([], failed (single site) why next)
+    | Ok objects ->
+      let result =
+        match worker settings "" "" objects with
+        | Err message -> Err message
+        | Ok (_, output) -> ContractProtocol.manifest output
+      match result with
+      | Err why -> ([], error (single site) "FAI6008" why next)
+      | Ok entries -> (List.map (fun leaf -> { leaf = leaf, site = site }) entries, next)
+
+gather : Settings -> List Site -> List Item -> State -> List Item * State / { FileSystem, ProcessHost.Process }
+let gather settings pending reversed state =
+  match pending with
+  | [] -> (List.reverse reversed, state)
+  | site :: rest ->
+    if settings.options.examples && site.kind <> "example" then
+      gather settings rest reversed state
+    else if site.kind = "case" then
+      let (items, next) = discover settings site state
+      gather settings rest (List.append (List.reverse items) reversed) next
+    else
+      gather settings rest (single site :: reversed) state
+
+let runItem settings item state =
+  let named = item.site.kind = "case"
+  let runner = if named then Global.Execute else Global.Contract
+  let id = Global.runner runner item.site.id
+  let (run, result) = FunctionalWorkspace.test item.site.path id state.run
+  let next = { state with run = run }
+  match result with
+  | Err why -> failed item why next
+  | Ok objects ->
+    match isolated settings item objects with
+    | Err message -> error item (if named then "FAI6010" else "FAI6003") message next
+    | Ok (stdout, payload) ->
+      if payload = "pass" then
+        record item "passed" "" "" stdout next
+      else if String.take 5 payload = "fail:" then
+        let code = if named then "FAI6009" else "FAI6001"
+        record item "failed" code (String.drop 5 payload) stdout next
+      else
+        error item "FAI6003" "invalid worker result" next
+
+let chosen filter item =
+  filter = "" || String.contains (Global.text item.site.id) filter || String.contains item.leaf.id filter
+
+let select settings focus state item =
+  let options = settings.options
+  if item.leaf.focused && options.denyFocused then
+    error item "FAI6007" "focused tests are forbidden" state
+  else if not (chosen options.filter item) then
+    state
+  else if options.list then
+    record item "listed" "" item.leaf.reason "" state
+  else if item.leaf.skipped || (focus && not item.leaf.focused) then
+    record item "skipped" "" item.leaf.reason "" state
+  else
+    runItem settings item state
+
+let row item = JsonText.object [
+  ("path", JsonText.string item.item.site.path),
+  ("span", TreeReport.span item.item.site.span),
+  ("subject", JsonText.string (Global.text item.item.site.id)),
+  ("kind", JsonText.string item.item.site.kind),
+  ("id", JsonText.string item.item.leaf.id),
+  ("name", JsonText.string item.item.leaf.name),
+  ("status", JsonText.string item.status),
+  ("code", JsonText.string item.code),
+  ("message", JsonText.string item.message),
+  ("stdout", JsonText.string item.output)
+]
+
+let report options state =
+  let run = state.run
+  let results = List.reverse state.results
+  let success =
+    List.isEmpty run.output.diagnostics && not (List.any (fun r -> r.status = "failed") results)
+  let trace = run.trace
+  let final = { run with trace = { trace with runs = List.reverse trace.runs } }
+  JsonText.object [
+    ("schemaVersion", "1"),
+    ("ok", JsonText.boolean success),
+    ("seed", Int.toString options.seed),
+    ("trials", Int.toString options.trials),
+    ("maxSize", Int.toString options.size),
+    ("compilation", FunctionalReport.render final [] None ScalarReport.empty),
+    ("results", JsonText.array (List.map row results))
+  ]
+
+internal run : Host -> JitWorker.Tools -> Int -> ContractProtocol.Options -> List String -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String / { FileSystem, ProcessHost.Process }
+let run host tools ordinal options paths checked =
+  let config = { host = host, options = options, ordinal = ordinal, tools = tools }
+  let trace = checked.trace
+  let initial = { checked with trace = { trace with runs = List.reverse trace.runs } }
+  let state =
+    if not (List.isEmpty checked.output.diagnostics) then
+      { results = [], run = initial }
+    else
+      let (sites, ready) = sources (List.sort paths) [] initial
+      let (items, discovered) = gather config sites [] { results = [], run = ready }
+      let focus = List.any (fun item -> item.leaf.focused) items
+      List.foldl (select config focus) discovered items
+  (state.run.db, report options state)

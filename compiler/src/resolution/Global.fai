@@ -18,6 +18,50 @@ let owner id =
   | Some (binding, _) -> Some (name id.scope binding)
   | None -> None
 
+internal contract : Name -> Bool
+let contract id = String.take 8 id.binding = "$example" || String.take 7 id.binding = "$forall"
+
+internal type Runner =
+  | Contract
+  | Discover
+  | Execute
+
+let marker kind =
+  match kind with
+  | Contract -> "$check$"
+  | Discover -> "$discover$"
+  | Execute -> "$execute$"
+
+internal runner : Runner -> Name -> Name
+let runner kind subject = name subject.scope (marker kind ++ subject.binding)
+
+internal subject : Name -> Option (Runner * Name)
+let subject id = if String.take 1 id.binding = "$" then decode id else None
+
+let decode id =
+  match String.splitOnce "$" (String.drop 1 id.binding) with
+  | Some (kind, rest) ->
+    let original = name id.scope rest
+    match kind with
+    | "check" -> Some (Contract, original)
+    | "discover" -> Some (Discover, original)
+    | "execute" -> Some (Execute, original)
+    | _ -> None
+  | None -> None
+
+internal generator : Name -> Int -> Name
+let generator root ordinal = name root.scope (root.binding ++ "$arb$" ++ Int.toString ordinal)
+
+internal harness : Name -> Option Name
+let harness id =
+  let base = Option.withDefault id (owner id)
+  match subject base with
+  | None -> None
+  | Some _ ->
+    match String.splitOnce "$arb$" base.binding with
+    | Some (key, _) -> Some (name id.scope key)
+    | None -> Some base
+
 internal upper : String -> Bool
 let upper value =
   let first = String.take 1 value

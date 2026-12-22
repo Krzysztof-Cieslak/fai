@@ -15,7 +15,7 @@ internal type Run = {
 
 let empty = { diagnostics = [], locals = Dict.empty, objects = Dict.empty, signatures = Dict.empty }
 
-demand : FunctionalBackend.Key -> Run -> Run * FunctionalBackend.Value
+internal demand : FunctionalBackend.Key -> Run -> Run * FunctionalBackend.Value
 let demand key run =
   let (db, answer) = Query.get key run.db
   let old = run.trace
@@ -123,6 +123,44 @@ let executable path run =
   match result with
   | FunctionalBackend.Semantic (FunctionalQueries.Collected file) -> entry path file next
   | _ -> failed path result next
+
+let missingTest message = Err (Global.problem "FAI6002" message)
+
+let testLaunch path id run =
+  let builder = Global.name "Prelude" "defaultRuntime"
+  let (next, launch) = demand (FunctionalBackend.ProgramLauncher id builder) run
+  match launch with
+  | FunctionalBackend.Native batch ->
+    let done = linked path id (Some builder) (store "$launcher" batch next)
+    let output = done.output
+    let clean = { done with output = run.output }
+    match output.diagnostics with
+    | [] -> (clean, Ok output.objects)
+    | first :: _ -> (clean, missingTest first.issue.message)
+  | FunctionalBackend.Failed reason -> (next, missingTest reason)
+  | _ -> (next, missingTest "missing test launcher")
+
+let checkGenerated path id pending run =
+  match pending with
+  | [] -> testLaunch path id run
+  | name :: rest ->
+    let (next, answer) = demand (FunctionalBackend.Frontend (FunctionalQueries.Infer [name])) run
+    match answer with
+    | FunctionalBackend.Semantic (FunctionalQueries.Inferred result) ->
+      match result.errors with
+      | [] -> checkGenerated path id rest next
+      | issue :: _ -> (next, missingTest (Global.text name ++ ": " ++ issue.reason.message))
+    | FunctionalBackend.Semantic (FunctionalQueries.Problem problem) -> (next, Err problem.reason)
+    | _ -> (next, missingTest ("missing type for " ++ Global.text name))
+
+internal test : String -> Global.Name -> Run -> Run * Result (Dict String Machine.Batch) Global.Problem
+let test path id run =
+  let (next, answer) = demand (FunctionalBackend.Frontend (FunctionalQueries.Harness id)) run
+  match answer with
+  | FunctionalBackend.Semantic (FunctionalQueries.Collected file) ->
+    checkGenerated path id (Dict.keys file.headers) next
+  | FunctionalBackend.Semantic (FunctionalQueries.Problem problem) -> (next, Err problem.reason)
+  | _ -> (next, missingTest "missing test entry")
 
 internal run : ScalarWorkspace.Mode -> List String -> FunctionalBackend.Database -> Run
 let run mode paths db =

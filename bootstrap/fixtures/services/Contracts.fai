@@ -1,0 +1,12 @@
+module Contracts
+
+let bump n = n + 1
+example: bump 41 = 42
+forall n: bump n = n + 1
+forall x y: (x + y) - y = x
+forall xs: List.reverse (List.reverse xs) = xs
+forall value: Option.map identity value = value
+forall a: Array.toList (Array.fromList a) = a
+forall result: Result.map identity result = result
+forall text: String.length text >= 0
+forall flag: not (not flag) = flag

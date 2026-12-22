@@ -1,0 +1,8 @@
+module Suite
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "checked cases" [
+  Test.test "a λ:\ncase" (fun _ -> Expect.equal Int.toString 42 (21 * 2)),
+  Test.skip "deferred" (Test.test "ignored" (fun _ -> Expect.fail "unreachable")),
+  Test.property "identity" Test.int (fun n -> Expect.equal Int.toString n (identity n))
+]

@@ -8,6 +8,10 @@ internal type Output = { stderr : String, stdout : String }
 
 internal execute : FileSystem -> ProcessHost.Process -> Tools -> Int -> Dict String Machine.Batch -> List String -> Result Output String / { FileSystem, ProcessHost.Process }
 let execute fs host tools ordinal objects arguments =
+  bounded fs host tools ordinal 120000 objects arguments
+
+internal bounded : FileSystem -> ProcessHost.Process -> Tools -> Int -> Int -> Dict String Machine.Batch -> List String -> Result Output String / { FileSystem, ProcessHost.Process }
+let bounded fs host tools ordinal timeout objects arguments =
   let name = tools.work ++ "/jit-" ++ Int.toString ordinal ++ ".json"
   match (Path.fromString name, MachineJson.image objects arguments) with
   | (Err reason, _) -> Err (Path.errorToString reason)
@@ -16,9 +20,12 @@ let execute fs host tools ordinal objects arguments =
     match fs.writeFile file text with
     | Err error -> Err (FileSystem.errorToString error)
     | Ok _ ->
-      match Tool.capture host tools.adapter ["--jit", name] with
-      | Ok (out, err) -> Ok { stderr = err, stdout = out }
-      | Err message -> Err message
+      let result = Tool.bounded host timeout tools.adapter ["--jit", name]
+      let cleanup = fs.removeFile file
+      match (result, cleanup) with
+      | (Ok (out, err), Ok _) -> Ok { stderr = err, stdout = out }
+      | (Err message, _) -> Err message
+      | (_, Err error) -> Err (FileSystem.errorToString error)
 
 internal result : String -> Result Output String -> String
 let result compilation outcome =

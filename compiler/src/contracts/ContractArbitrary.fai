@@ -1,0 +1,41 @@
+module ContractArbitrary
+
+let combinator name count =
+  match (name, count) with
+  | ("Int", 0) -> Some "int"
+  | ("Unit", 0) -> Some "unit"
+  | ("Bool", 0) -> Some "bool"
+  | ("String", 0) -> Some "string"
+  | ("Char", 0) -> Some "char"
+  | ("Float", 0) -> Some "float"
+  | ("List", 1) -> Some "list"
+  | ("Array", 1) -> Some "array"
+  | ("Prelude.Option", 1) -> Some "option"
+  | ("Prelude.Result", 2) -> Some "result"
+  | ("*", 2) -> Some "tuple2"
+  | ("*", 3) -> Some "tuple3"
+  | ("*", 4) -> Some "tuple4"
+  | _ -> None
+
+let unsupported ty =
+  Err (Global.problem "FAI6002" ("cannot generate values of type `" ++ Poly.show ty ++ "`"))
+
+let builtin ty =
+  match ty with
+  | Poly.Parameter _ -> Ok (ContractTerm.test "int")
+  | Poly.Apply name args ->
+    match combinator name (List.length args) with
+    | Some key -> arguments key args []
+    | None -> unsupported ty
+  | _ -> unsupported ty
+
+let arguments key pending reversed =
+  match pending with
+  | [] -> Ok (ContractTerm.invoke "Test" key (List.reverse reversed))
+  | first :: rest ->
+    match builtin first with
+    | Ok term -> arguments key rest (term :: reversed)
+    | Err reason -> Err reason
+
+internal generate : Algebra.Catalog -> Global.Name -> Poly.Ty -> Functional.Module -> Result (ContractTerm.Term * Functional.Module) Global.Problem
+let generate _ _ ty file = Result.map (fun value -> (value, file)) (builtin ty)

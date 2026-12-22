@@ -16,6 +16,7 @@ internal type Key =
   | Infer (List Global.Name)
   | Typed Global.Name
   | Represented Global.Name
+  | Harness Global.Name
   | Check String
 
 internal type Report = {
@@ -122,6 +123,7 @@ let project key id result =
     | Component _ ->
       Query.Done (Option.withDefault Absent (Option.map Members (Dict.get id file.groups)))
     | _ -> Query.Done Absent
+  | Problem problem -> Query.Done (Problem problem)
   | _ -> Query.Done Absent
 
 normalize : Global.Name -> Functional.Header -> Poly.Ty -> Value -> Step
@@ -284,7 +286,15 @@ let dependencies caller group targets env =
       | PublicTypes hidden -> Query.Done (Inferred (FunctionalInfer.group hidden group env))
       | _ -> Query.Done information)
   | id :: rest ->
-    Query.Demand (Interface caller id) (fun result ->
+    let observer =
+      match group with
+      | [member] ->
+        if id.scope = "Test" && Option.isSome (Global.subject member.body.id) then
+          "Test"
+        else
+          caller
+      | _ -> caller
+    Query.Demand (Interface observer id) (fun result ->
       match result with
       | Target known -> dependencies caller group rest (Dict.insert id known env)
       | _ -> Query.Done result)
@@ -394,6 +404,19 @@ let check result =
   | Invalid issues -> failed issues
   | _ -> Query.Done Absent
 
+let synthesize id typed table =
+  match table with
+  | Defined catalog ->
+    match ContractHarness.create catalog id typed with
+    | Ok file -> Query.Done (Collected file)
+    | Err reason -> Query.Done (Problem { id = typed.body.id, origin = -1, reason = reason })
+  | _ -> Query.Done table
+
+let harness id result =
+  match result with
+  | Checked typed -> Query.Demand Catalog (synthesize id typed)
+  | _ -> Query.Done result
+
 internal evaluate : Key -> Step
 let evaluate key =
   match key with
@@ -406,7 +429,14 @@ let evaluate key =
   | Types path -> Query.Demand (File path) types
   | Catalog -> Query.Input ScalarQueries.Members gather
   | Surface -> Query.Demand Catalog publicTypes
-  | Written id | Body id | Component id -> Query.Demand (Module id.scope) (project key id)
+  | Written id | Body id | Component id ->
+    match Global.harness id with
+    | None -> Query.Demand (Module id.scope) (project key id)
+    | Some root -> Query.Demand (Harness root) (project key id)
+  | Harness id ->
+    match Global.subject id with
+    | Some (_, subject) -> Query.Demand (Typed subject) (harness id)
+    | None -> Query.Done Absent
   | Header id -> Query.Demand (Written id) (header id)
   | Interface caller id -> lookup caller id
   | Infer ids -> group ids { calls = Set.empty, members = [] }

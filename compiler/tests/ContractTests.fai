@@ -1,0 +1,84 @@
+module ContractTests
+
+let check text = (DataTests.check text).output
+
+let contract text =
+  let output = check text
+  Expect.isTrue (String.join "; " (List.map (fun d ->
+    d.issue.message) output.diagnostics)) (List.isEmpty output.diagnostics && Dict.size output.signatures = 1)
+
+let changed _ =
+  let before = "let f n = n + 1\nforall n: f n > n"
+  let after = "// μ\nlet f n = n + 1\nforall n: f n"
+  let run text db =
+    let source = Bytes.fromString ("module M\n" ++ text)
+    FunctionalWorkspace.run ScalarWorkspace.Check ["M"] (FunctionalBackend.put "M" source db)
+  let base = run before (FunctionalBackend.empty 2048)
+  let warm = run after base.db
+  let cold = run after (FunctionalBackend.empty 2048)
+  let restored = run before warm.db
+  let events = FunctionalBackend.Frontend (FunctionalQueries.Infer [Global.name "M" "f"])
+  match warm.output.diagnostics with
+  | [diagnostic] ->
+    let input = Bytes.fromString ("module M\n" ++ after)
+    let location = Syntax.spelling input diagnostic.issue.span
+    Expect.isTrue location (location = "f n" && warm.output = cold.output && restored.output = base.output && not (List.member events warm.trace.runs))
+  | _ -> Expect.fail "expected a located contract error"
+
+let rejected args =
+  Expect.isTrue "expected invalid arguments" (Result.isErr (ContractProtocol.parse ContractProtocol.defaults args))
+
+let manifest _ =
+  let text = "cases:013:1:λ1:λ5:a:\n:b"
+  match ContractProtocol.manifest text with
+  | Ok [leaf] ->
+    Expect.isTrue leaf.name (leaf.id = "1:λ" && leaf.name = "λ" && leaf.skipped && leaf.reason = "a:\n:b")
+  | _ -> Expect.fail "manifest frame"
+
+let framed _ =
+  let data = "fail:β\nFAI-TEST:0"
+  let output = "debug" ++ data ++ "\nFAI-TEST:" ++ Int.toString (String.length data)
+  Expect.isTrue output (ContractProtocol.unpack output = Ok ("debug", data))
+
+let generatedNames _ =
+  let subject = Global.name "M" "$forall2"
+  let entry = Global.runner Global.Contract subject
+  let helper = Global.generator entry 5
+  Expect.isTrue "generated IDs retain their owner" (Global.subject entry = Some (Global.Contract, subject) && Global.harness helper = Some entry && Global.harness (Global.loop helper 4) = Some entry && Global.harness subject = None)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native contract execution" [
+  Test.test "example expression" (fun _ -> contract "example: 1 + 2 = 3"),
+  Test.test "reject a non-Boolean example" (fun _ -> DataTests.rejected "example: 123" "FAI3001"),
+  Test.test "polymorphic property expression" (fun _ -> contract "forall n: n = n"),
+  Test.test "a multi-binder predicate" (fun _ -> contract "forall a b: a + b = b + a"),
+  Test.test "a contract may hold an effectful lambda" (fun _ ->
+    contract "example: const true (fun r -> r.console.writeLine \"x\")"),
+  Test.test "reject a non-Boolean property" (fun _ ->
+    DataTests.rejected "forall n: n + 1" "FAI3001"),
+  Test.test "reject an effectful property" (fun _ ->
+    DataTests.rejected "forall r: const true (r.console.writeLine \"x\")" "FAI6004"),
+  Test.test "reject an open execution effect" (fun _ ->
+    DataTests.rejected "forall f: f ()" "FAI6004"),
+  Test.test "reject duplicate binders" (fun _ -> DataTests.rejected "forall a a: a = a" "FAI2011"),
+  Test.test "a contract edit preserves other inferred definitions" changed,
+  Test.test "separate generated identities" generatedNames,
+  Test.test "preserve marker text and application output" framed,
+  Test.test "reject a truncated result" (fun _ ->
+    Expect.isTrue "truncated" (Result.isErr (ContractProtocol.unpack "pass\nFAI-TEST:5"))),
+  Test.test "reject a missing result" (fun _ ->
+    Expect.isTrue "trailer required" (Result.isErr (ContractProtocol.unpack "pass"))),
+  Test.test "Unicode and embedded delimiters" manifest,
+  Test.test "reject duplicate case identities" (fun _ ->
+    Expect.isTrue "duplicate" (Result.isErr (ContractProtocol.manifest "cases:003:1:a1:a0:003:1:a1:a0:"))),
+  Test.test "reject a malformed length" (fun _ ->
+    Expect.isTrue "length" (Result.isErr (ContractProtocol.manifest "cases:0010:a"))),
+  Test.test "reject nonpositive trial counts" (fun _ -> rejected ["--trials", "0", "M"]),
+  Test.test "reject an overflowing seed" (fun _ -> rejected [
+    "--seed",
+    "18446744073709551616",
+    "M"
+  ]),
+  Test.test "reject a negative timeout" (fun _ -> rejected ["--timeout-ms", "-1", "M"]),
+  Test.test "reject a missing file list" (fun _ -> rejected ["--examples"])
+]
