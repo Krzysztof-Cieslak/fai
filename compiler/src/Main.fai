@@ -1,15 +1,22 @@
 module Main
 
 public type CompilerRuntime = {
+  clock : Clock,
   console : Console,
   env : Env,
   fs : FileSystem,
   process : ProcessHost.Process
 }
 
-let runtime = { console = stdConsole, env = stdEnv, fs = stdFs, process = ProcessHost.native }
+let runtime = {
+  clock = stdClock,
+  console = stdConsole,
+  env = stdEnv,
+  fs = stdFs,
+  process = ProcessHost.native
+}
 
-public main : CompilerRuntime -> Unit / { Console, Env, FileSystem, ProcessHost.Process }
+public main : CompilerRuntime -> Unit / { Clock, Console, Env, FileSystem, ProcessHost.Process }
 let main host =
   match CompilerCommand.parse (host.env.args ()) with
   | Err message -> host.console.writeLine (SourceDriver.failure message)
@@ -20,4 +27,9 @@ let main host =
   | Ok (CompilerCommand.Kernel request) ->
     host.console.writeLine (KernelDriver.run host.fs host.process request)
   | Ok (CompilerCommand.ScalarCompiler request) ->
-    ScalarDriver.run { console = host.console, fs = host.fs, process = host.process } request
+    ScalarDriver.run {
+      clock = host.clock,
+      console = host.console,
+      fs = host.fs,
+      process = host.process
+    } request

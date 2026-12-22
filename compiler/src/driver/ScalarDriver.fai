@@ -14,7 +14,12 @@ internal type Request =
   | Build Tools (List String)
   | Session Tools
 
-internal type Host = { console : Console, fs : FileSystem, process : ProcessHost.Process }
+internal type Host = {
+  clock : Clock,
+  console : Console,
+  fs : FileSystem,
+  process : ProcessHost.Process
+}
 
 type Saved = Dict String (Machine.Batch * ObjectStore.Artifact)
 
@@ -96,35 +101,83 @@ let directory fs name =
   | Err _ -> Err "invalid work directory"
   | Ok path -> Result.mapError FileSystem.errorToString (fs.createDirectory path)
 
-buildOne : Host -> Tools -> String -> String -> Machine.Batch -> Saved -> Result ScalarReport.Artifact String / { FileSystem, ProcessHost.Process }
-let buildOne host tools work name batch saved =
-  let previous =
-    match Dict.get name saved with
-    | Some (old, file) -> if old = batch then Some file else None
-    | None -> None
-  match previous with
-  | Some file -> Ok { file = { file with hit = true, reply = "" }, memory = true, name = name }
-  | None ->
-    match ObjectStore.compile host.fs host.process tools.native work batch with
-    | Err message -> Err message
-    | Ok file -> Ok { file = file, memory = false, name = name }
+type RequestData =
+  | Cached ObjectStore.Artifact
+  | Encoded String
 
-type Prepared = { artifacts : List ScalarReport.Artifact, saved : Saved }
+type Item = { batch : Machine.Batch, data : RequestData, name : String }
 
-compile : Host -> Tools -> String -> Saved -> List (String * Machine.Batch) -> Prepared -> Result Prepared String / { FileSystem, ProcessHost.Process }
-let compile host tools root saved pending prepared =
+encode : Saved -> (String * Machine.Batch) -> Item
+let encode saved pair =
+  match pair with
+  | (name, batch) ->
+    let data =
+      match Dict.get name saved with
+      | Some (old, file) ->
+        if old = batch then
+          Cached { file with hit = true, reply = "" }
+        else
+          Encoded (MachineJson.encode batch)
+      | None -> Encoded (MachineJson.encode batch)
+    { batch = batch, data = data, name = name }
+
+stage : FileSystem -> Tools -> String -> List Item -> Int -> List ObjectStore.Staged -> Result (List ObjectStore.Staged) String / { FileSystem }
+let stage fs tools root pending index reversed =
   match pending with
-  | [] -> Ok { prepared with artifacts = List.reverse prepared.artifacts }
-  | (name, batch) :: rest ->
-    let work = root ++ "/" ++ Int.toString (Dict.size prepared.saved)
-    match buildOne host tools work name batch saved with
-    | Err message -> Err (name ++ ": " ++ message)
-    | Ok artifact ->
-      let next = {
-        artifacts = artifact :: prepared.artifacts,
-        saved = Dict.insert name (batch, artifact.file) prepared.saved
+  | [] -> Ok (List.reverse reversed)
+  | first :: rest ->
+    let work = root ++ "/" ++ Int.toString index
+    let result =
+      match first.data with
+      | Cached file -> Ok (ObjectStore.Hit file)
+      | Encoded text -> ObjectStore.prepare fs tools.native work text
+    match result with
+    | Err message -> Err (first.name ++ ": " ++ message)
+    | Ok job -> stage fs tools root rest (index + 1) (job :: reversed)
+
+type Prepared = {
+  artifacts : List ScalarReport.Artifact,
+  saved : Saved,
+  times : ScalarReport.Times
+}
+
+collect : List Item -> List ObjectStore.Artifact -> Prepared -> Result Prepared String
+let collect items outputs prepared =
+  match (items, outputs) with
+  | ([], []) -> Ok { prepared with artifacts = List.reverse prepared.artifacts }
+  | (item :: rest, file :: more) ->
+    let memory =
+      match item.data with
+      | Cached _ -> true
+      | Encoded _ -> false
+    let artifact = { file = file, memory = memory, name = item.name }
+    let next = { prepared with
+      artifacts = artifact :: prepared.artifacts,
+      saved = Dict.insert item.name (item.batch, file) prepared.saved
+    }
+    collect rest more next
+  | _ -> Err "native result count differs from the request"
+
+compile : Host -> Tools -> String -> Saved -> List (String * Machine.Batch) -> Result Prepared String / { Clock, FileSystem, ProcessHost.Process }
+let compile host tools root saved pending =
+  let start = host.clock.now ()
+  let items = List.map (encode saved) pending
+  let encoded = host.clock.now ()
+  match stage host.fs tools root items 0 [] with
+  | Err message -> Err message
+  | Ok staged ->
+    let prepared = host.clock.now ()
+    match ObjectStore.finish host.fs host.process tools.native staged with
+    | Err message -> Err message
+    | Ok objects ->
+      let done = host.clock.now ()
+      let times = {
+        encode = encoded - start,
+        link = 0,
+        native = done - prepared,
+        stage = prepared - encoded
       }
-      compile host tools root saved rest next
+      collect items objects { artifacts = [], saved = Dict.empty, times = times }
 
 link : ProcessHost.Process -> Tools -> String -> List ScalarReport.Artifact -> Result String String / { ProcessHost.Process }
 let link process tools root artifacts =
@@ -143,30 +196,33 @@ let link process tools root artifacts =
   | Ok _ -> Ok program
   | Err why -> Err ("link failed: " ++ why)
 
-publish : Host -> Tools -> ScalarWorkspace.Mode -> ScalarWorkspace.Run -> SessionState -> SessionState * String / { FileSystem, ProcessHost.Process }
+publish : Host -> Tools -> ScalarWorkspace.Mode -> ScalarWorkspace.Run -> SessionState -> SessionState * String / { Clock, FileSystem, ProcessHost.Process }
 let publish host tools mode run state =
   let root = tools.work ++ "/" ++ Int.toString state.request
   let next = { state with db = run.db, request = state.request + 1 }
   if Dict.isEmpty run.output.objects then
-    (next, ScalarReport.render run [] None)
+    (next, ScalarReport.render run [] None ScalarReport.empty)
   else
     match directory host.fs root with
     | Err error -> (next, SourceDriver.failure error)
     | Ok _ ->
       let batches = Dict.toList run.output.objects
-      let empty = { artifacts = [], saved = Dict.empty }
-      match compile host tools root state.saved batches empty with
+      match compile host tools root state.saved batches with
       | Err error -> (next, SourceDriver.failure error)
       | Ok output ->
         let complete = { next with saved = output.saved }
         match mode with
         | ScalarWorkspace.Executable _ ->
+          let start = host.clock.now ()
           match link host.process tools root output.artifacts with
           | Err error -> (complete, SourceDriver.failure error)
-          | Ok path -> (complete, ScalarReport.render run output.artifacts (Some path))
-        | _ -> (complete, ScalarReport.render run output.artifacts None)
+          | Ok path ->
+            let times = output.times
+            let final = { times with link = host.clock.now () - start }
+            (complete, ScalarReport.render run output.artifacts (Some path) final)
+        | _ -> (complete, ScalarReport.render run output.artifacts None output.times)
 
-request : Host -> Tools -> ScalarWorkspace.Mode -> List String -> SessionState -> SessionState * String / { FileSystem, ProcessHost.Process }
+request : Host -> Tools -> ScalarWorkspace.Mode -> List String -> SessionState -> SessionState * String / { Clock, FileSystem, ProcessHost.Process }
 let request host tools mode paths state =
   match read host.fs paths state with
   | Err message -> (state, SourceDriver.failure message)
@@ -176,7 +232,7 @@ let request host tools mode paths state =
 
 // Each line selects a complete snapshot of the workspace. Missing paths
 // remove inputs. A failed read leaves the previous snapshot intact.
-session : Host -> Tools -> SessionState -> Unit / { Console, FileSystem, ProcessHost.Process }
+session : Host -> Tools -> SessionState -> Unit / { Clock, Console, FileSystem, ProcessHost.Process }
 let session host tools state =
   match host.console.readLine () with
   | Err error -> host.console.writeLine (SourceDriver.failure error)
@@ -192,7 +248,7 @@ let session host tools state =
     let _ = host.console.writeLine reply
     session host tools next
 
-internal run : Host -> Request -> Unit / { Console, FileSystem, ProcessHost.Process }
+internal run : Host -> Request -> Unit / { Clock, Console, FileSystem, ProcessHost.Process }
 let run host action =
   match action with
   | Check paths ->
@@ -200,7 +256,7 @@ let run host action =
     | Err error -> host.console.writeLine (SourceDriver.failure error)
     | Ok loaded ->
       let output = ScalarWorkspace.run ScalarWorkspace.Check paths loaded.db
-      host.console.writeLine (ScalarReport.render output [] None)
+      host.console.writeLine (ScalarReport.render output [] None ScalarReport.empty)
   | Build tools (first :: rest) ->
     match directory host.fs tools.work with
     | Err error -> host.console.writeLine (SourceDriver.failure error)

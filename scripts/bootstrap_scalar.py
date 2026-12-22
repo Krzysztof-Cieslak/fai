@@ -40,6 +40,13 @@ def evidence(row):
                         for o in row["objects"]}}
 
 
+def transport(row):
+    metrics = ("readNs", "validateNs", "compileNs", "writeNs", "inputBytes", "objectBytes")
+    replies = [json.loads(obj["adapter"]) for obj in row["objects"] if not obj["hit"]]
+    return {"wallMs": row["wallMs"], "emitted": len(replies),
+            "adapter": {key: sum(r[key] for r in replies) for key in metrics}}
+
+
 def same_revision(incremental, fresh):
     left, right = evidence(incremental), evidence(fresh)
     check(left == right, f"incremental and clean results diverged: {left} != {right}")
@@ -111,7 +118,7 @@ def changes(root, tools, size):
                 check(tuple(work[k] for k in ("inference", "borrow", "objects")) == counts,
                       f"{name}: wrong incremental work: {work}")
             check(sum(not o["hit"] for o in row["objects"]) == misses,
-                  f"{name}: wrong number of adapter invocations")
+                  f"{name}: wrong number of emitted objects")
             if name == "warm":
                 check(work["executions"] == work["edges"] == 0, "unchanged build did query work")
                 checked, _ = request(live, "check", paths)
@@ -123,7 +130,7 @@ def changes(root, tools, size):
             if name in {"repair", "revert"}:
                 check(actual == revisions["cold"]["observations"], f"{name} changed the program")
             revisions[name] = {"source": source, "work": work, "observations": actual,
-                               "adapterInvocations": misses, "roundTripNs": elapsed}
+                               "transport": transport(row), "roundTripNs": elapsed}
     return revisions
 
 
@@ -192,9 +199,27 @@ def program(directory, tools, binary, sources, expected, modes):
         batches = {o["name"]: json.loads(Path(o["object"]).with_name("batch.json").read_text())
                    for o in row["objects"]}
         answers[mode] = {"counters": stats, "buildNs": built, "executionNs": elapsed,
+                         "transport": transport(row),
                          "batches": batches, "output": run.stdout.decode(),
                          "observations": evidence(row)}
     return answers
+
+
+def trap(directory, tools, operation):
+    source = ("module Trap\ndiscard : Int -> Int\nlet discard x = 1\n"
+              "public main : Runtime -> Unit / { Console }\nlet main rt =\n"
+              "  let _ = rt.console.writeLine \"before\"\n"
+              f"  let _ = discard (7 {operation} 0)\n"
+              "  rt.console.writeLine \"after\"\n")
+    files = project(directory, {"Trap": source})
+    row = validated(run_json([*tools("build", "default", directory / "build"), "--", *files]))
+    check(row["ok"], "failed to compile a runtime fault")
+    result = subprocess.run([row["program"]], cwd=directory, capture_output=True, timeout=15)
+    reason = b"division" if operation == "/" else b"remainder"
+    check(result.returncode != 0 and result.stdout == b"before\n"
+          and b"integer " + reason + b" by zero" in result.stderr,
+          f"strict operand did not fault in order: {result}")
+    return {"source": source, "status": result.returncode, "stderr": result.stderr.decode()}
 
 
 def loop_check(observation, enabled):
@@ -251,6 +276,14 @@ def run(root, out, candidate, adapter, sdk, metadata, linker, binary):
         answer = "λ😀\0\n\n1000082\n-37\n41\n-9223372036854775808\n0\n-4\n1\n987\n57\n7\n14\n2\n12\ndone\n"
         console = program(base / "console", tools, binary, sources, answer.encode(),
                           ["default", "no-fold", "no-borrow"])
+        check(console["default"]["batches"]["ConsoleProgram.discard"]["functions"][0]
+              ["signature"]["params"] == []
+              and console["no-borrow"]["batches"]["ConsoleProgram.discard"]["functions"][0]
+              ["signature"]["params"] == ["i64"], "borrow control did not change the ABI")
+        check(console["default"]["batches"]["ConsoleProgram.main"]
+              != console["no-fold"]["batches"]["ConsoleProgram.main"],
+              "folding control did not change emitted code")
+        traps = [trap(base / "division", tools, "/"), trap(base / "remainder", tools, "%")]
         loop = {"AllocationFree": fixture("AllocationFree")}
         deep = program(base / "deep", tools, binary, loop, b"", ["default"])
         loop_check(deep["default"], True)
@@ -264,5 +297,5 @@ def run(root, out, candidate, adapter, sdk, metadata, linker, binary):
         compare_work(small, large)
     return {"schemaVersion": 1, "tools": identity, "identity": digest, "linker": linker,
             "reference": run_json([binary, "build-info"]), "sources": {**sources, **loop},
-            "console": console, "loop": deep, "control": control, "negative": bad,
+            "console": console, "loop": deep, "control": control, "negative": bad, "traps": traps,
             "edits": {"5": small, "50": large}}

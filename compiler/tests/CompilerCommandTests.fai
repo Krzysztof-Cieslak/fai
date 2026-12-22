@@ -1,5 +1,17 @@
 module CompilerCommandTests
 
+let build = ["scalar", "build", "default", "adapter", "id", "cache", "work", "cc", "sdk"]
+
+let native _ =
+  let command = List.append build ["-lm", "-lpthread", "--", "Entry.fai", "Other.fai"]
+  match CompilerCommand.parse command with
+  | Ok (CompilerCommand.ScalarCompiler (ScalarDriver.Build tools sources)) ->
+    Expect.isTrue "preserve argument order" (tools.flags = [
+      "-lm",
+      "-lpthread"
+    ] && sources = ["Entry.fai", "Other.fai"] && tools.native.identity = "id" && tools.cc = "cc")
+  | _ -> Expect.fail "missing build request"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "compiler commands" [
   Test.test "identify the compiler" (fun _ ->
@@ -13,5 +25,20 @@ let tests = Test.describe "compiler commands" [
   Test.test "control bytes are escaped" (fun _ ->
     Expect.equal identity "\"é\\u0000\\u000a\\\"\\\\\"" (JsonText.string "é\0\n\"\\")),
   Test.test "reject surplus arguments" (fun _ ->
-    Expect.isTrue "surplus" (Result.isErr (CompilerCommand.parse ["identify", "extra"])))
+    Expect.isTrue "surplus" (Result.isErr (CompilerCommand.parse ["identify", "extra"]))),
+  Test.test "preserve ordered linker flags and sources" native,
+  Test.test "require a source after the separator" (fun _ ->
+    Expect.isTrue "entry" (Result.isErr (CompilerCommand.parse (List.append build ["--"])))),
+  Test.test "reject an unknown optimization control" (fun _ ->
+    Expect.isTrue "control" (Result.isErr (CompilerCommand.parse [
+      "scalar",
+      "session",
+      "typo",
+      "a",
+      "id",
+      "cache",
+      "work",
+      "cc",
+      "sdk"
+    ])))
 ]

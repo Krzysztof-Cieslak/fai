@@ -111,7 +111,12 @@ identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
   short-circuiting, strict effects, direct calls and allocation-free tail
   recursion. It compares every warm revision with an isolated cold build,
   including object identities and bytes. `scalar.json` retains the low-level
-  programs, counters, edit events and timings. Use `--candidate` to select
+  programs, counters, edit events and timings. Each build separates Fai
+  encoding, file staging, adapter invocation and cache publication, and
+  linking in wall-clock milliseconds (short intervals may be zero). Adapter
+  read, decoding/validation, compilation and write costs use monotonic
+  nanoseconds. Each invocation processes up to 32 independent objects.
+  Use `--candidate` to select
   an already built `fai-boot` and `--fai` for a local Rust reference.
 - `inventory` loads the compiler through its frozen package session, checks
   the package and embedded standard library, and enumerates the actual native
