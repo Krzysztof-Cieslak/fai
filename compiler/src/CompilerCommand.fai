@@ -5,6 +5,7 @@ internal type Request =
   | Observe (List String)
   | Render String
   | Kernel KernelDriver.Request
+  | ScalarCompiler ScalarDriver.Request
 
 internal parse : List String -> Result Request String
 let parse arguments =
@@ -12,6 +13,7 @@ let parse arguments =
   | ["identify"] -> Ok Identify
   | "syntax" :: first :: rest -> Ok (Observe (first :: rest))
   | ["format", path] -> Ok (Render path)
+  | "scalar" :: rest -> Result.map ScalarCompiler (ScalarDriver.parse rest)
   | ["list-kernel", input, mode, adapter, identity, work, cache] ->
     if mode = "reuse" || mode = "fresh" then
       Ok (Kernel {

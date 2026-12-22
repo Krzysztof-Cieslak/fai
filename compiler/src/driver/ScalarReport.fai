@@ -1,0 +1,59 @@
+module ScalarReport
+
+internal type Artifact = { file : ObjectStore.Artifact, memory : Bool, name : String }
+
+let named pair =
+  match pair with
+  | (id, signature) -> (Scalar.text id, JsonText.string (Scalar.signatureText signature))
+
+diagnostic : ScalarWorkspace.Diagnostic -> String
+let diagnostic diagnostic =
+  let issue = diagnostic.issue
+  JsonText.object [
+    ("path", JsonText.string diagnostic.path),
+    ("code", JsonText.string issue.code),
+    ("span", TreeReport.span issue.span),
+    ("message", JsonText.string issue.message)
+  ]
+
+let list names = JsonText.array (List.map (fun id -> JsonText.string (Scalar.text id)) names)
+
+let event key =
+  match key with
+  | ScalarBackend.Frontend (ScalarQueries.Infer ids) -> [JsonText.object [("infer", list ids)]]
+  | ScalarBackend.Analyze ids -> [JsonText.object [("borrow", list ids)]]
+  | ScalarBackend.Object id -> [JsonText.object [("object", JsonText.string (Scalar.text id))]]
+  | ScalarBackend.Optimized id -> [JsonText.object [("optimize", JsonText.string (Scalar.text id))]]
+  | _ -> []
+
+work : ScalarWorkspace.Trace -> String
+let work trace = JsonText.object [
+  ("executions", Int.toString (List.length trace.runs)),
+  ("edges", Int.toString trace.edges),
+  ("hits", Int.toString trace.hits),
+  ("unchanged", Int.toString trace.unchanged),
+  ("evictions", Int.toString trace.evictions),
+  ("inference", Int.toString (ScalarWorkspace.count ScalarWorkspace.inference trace)),
+  ("borrow", Int.toString (ScalarWorkspace.count ScalarWorkspace.analysis trace)),
+  ("objects", Int.toString (ScalarWorkspace.count ScalarWorkspace.emission trace)),
+  ("events", JsonText.array (List.concatMap event trace.runs))
+]
+
+artifact : Artifact -> String
+let artifact item =
+  let fields =
+    ("name", JsonText.string item.name) :: ("memory", JsonText.boolean item.memory) :: ObjectStore.fields item.file
+  JsonText.object fields
+
+internal render : ScalarWorkspace.Run -> List Artifact -> Option String -> String
+let render run objects program = JsonText.object [
+  ("schemaVersion", "1"),
+  ("ok", JsonText.boolean (List.isEmpty run.output.diagnostics)),
+  ("revision", Int.toString (Query.revision run.db)),
+  ("retained", Int.toString (Query.retained run.db)),
+  ("diagnostics", JsonText.array (List.map diagnostic run.output.diagnostics)),
+  ("signatures", JsonText.object (List.map named (Dict.toList run.output.signatures))),
+  ("work", work run.trace),
+  ("objects", JsonText.array (List.map artifact objects)),
+  ("program", JsonText.option JsonText.string program)
+]
