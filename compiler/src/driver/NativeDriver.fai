@@ -4,6 +4,7 @@ internal type Language =
   | Scalar
   | Functional
   | Data
+  | Program
 
 internal type Tools = {
   cc : String,
@@ -32,7 +33,7 @@ type Saved = Dict String (Machine.Batch * ObjectStore.Artifact)
 type Database =
   | Scalars ScalarBackend.Database
   | Functions FunctionalBackend.Database
-  | WithLibrary FunctionalBackend.Database
+  | WithLibrary (List String) FunctionalBackend.Database
 
 type Run = {
   db : Database,
@@ -45,7 +46,7 @@ type SessionState = { db : Database, paths : Set String, request : Int, saved : 
 let control language mode =
   match language with
   | Scalar -> List.member mode ["default", "no-fold", "no-borrow", "no-loops"]
-  | Functional | Data -> List.member mode [
+  | Functional | Data | Program -> List.member mode [
     "default",
     "no-borrow",
     "no-loops",
@@ -126,17 +127,18 @@ let functionalDb selection =
   }
   FunctionalBackend.configure options (FunctionalBackend.empty 65536)
 
-library : FileSystem -> String -> List Library.Module -> FunctionalBackend.Database -> Result Database String / { FileSystem }
-let library fs sdk entries db =
+library : FileSystem -> String -> List Library.Module -> List String -> FunctionalBackend.Database -> Result Database String / { FileSystem }
+let library fs sdk entries keys db =
   match entries with
-  | [] -> Ok (WithLibrary db)
+  | [] -> Ok (WithLibrary (List.reverse keys) db)
   | moduleInfo :: rest ->
     match SourceDriver.load fs (sdk ++ "/" ++ moduleInfo.path) with
     | Err error -> Err error
     | Ok bytes ->
       if Library.authenticate moduleInfo bytes then
-        let next = FunctionalBackend.put (Library.key moduleInfo.name) bytes db
-        library fs sdk rest next
+        let key = Library.key moduleInfo.name
+        let next = FunctionalBackend.put key bytes db
+        library fs sdk rest (key :: keys) next
       else
         Err ("incompatible standard source: " ++ moduleInfo.path)
 
@@ -146,20 +148,21 @@ let initial fs language selection sdk =
     match language with
     | Scalar -> Ok (scalarDb selection)
     | Functional -> Ok (Functions (functionalDb selection))
-    | Data -> library fs sdk Library.modules (functionalDb selection)
+    | Data -> library fs sdk Library.modules [] (functionalDb selection)
+    | Program -> library fs sdk Library.standard [] (functionalDb selection)
   Result.map (fun db -> { db = db, paths = Set.empty, request = 0, saved = Dict.empty }) result
 
 let put path bytes db =
   match db with
   | Scalars old -> Scalars (ScalarBackend.put path bytes old)
   | Functions old -> Functions (FunctionalBackend.put path bytes old)
-  | WithLibrary old -> WithLibrary (FunctionalBackend.put path bytes old)
+  | WithLibrary keys old -> WithLibrary keys (FunctionalBackend.put path bytes old)
 
 let remove path db =
   match db with
   | Scalars old -> Scalars (ScalarBackend.remove path old)
   | Functions old -> Functions (FunctionalBackend.remove path old)
-  | WithLibrary old -> WithLibrary (FunctionalBackend.remove path old)
+  | WithLibrary keys old -> WithLibrary keys (FunctionalBackend.remove path old)
 
 evaluate : ScalarWorkspace.Mode -> List String -> Database -> Run
 let evaluate mode paths db =
@@ -170,9 +173,13 @@ let evaluate mode paths db =
   | Functions state ->
     let run = FunctionalWorkspace.run mode paths state
     { db = Functions run.db, objects = run.output.objects, render = FunctionalReport.render run }
-  | WithLibrary state ->
-    let run = FunctionalWorkspace.run mode (List.append Library.keys paths) state
-    { db = WithLibrary run.db, objects = run.output.objects, render = FunctionalReport.render run }
+  | WithLibrary keys state ->
+    let run = FunctionalWorkspace.run mode (List.append keys paths) state
+    {
+      db = WithLibrary keys run.db,
+      objects = run.output.objects,
+      render = FunctionalReport.render run
+    }
 
 load : FileSystem -> List String -> Database -> Result Database String / { FileSystem }
 let load fs paths db =
@@ -357,7 +364,7 @@ inspect : Host -> Language -> String -> Bool -> List String -> Unit / { Console,
 let inspect host language mode audit files =
   let (sdk, paths) =
     match (language, files) with
-    | (Data, first :: rest) -> (first, rest)
+    | (Data, first :: rest) | (Program, first :: rest) -> (first, rest)
     | _ -> ("", files)
   let result =
     match initial host.fs language mode sdk with
@@ -369,8 +376,8 @@ let inspect host language mode audit files =
     if audit then
       match loaded.db with
       | Functions db -> host.console.writeLine (FunctionalReport.audit paths db)
-      | WithLibrary db ->
-        host.console.writeLine (FunctionalReport.audit (List.append Library.keys paths) db)
+      | WithLibrary keys db ->
+        host.console.writeLine (FunctionalReport.audit (List.append keys paths) db)
       | _ -> host.console.writeLine (SourceDriver.failure "expected a functional workspace")
     else
       let output = evaluate ScalarWorkspace.Check paths loaded.db

@@ -20,25 +20,30 @@ internal type Work = {
 
 internal opaque type State = {
   cells : Dict Poly.Id Cell,
+  hidden : Dict String String,
   invalidRow : Bool,
   lacks : Dict Poly.Id (Set String),
   next : Int,
   numeric : Set Poly.Id,
+  observer : String,
   work : Work
 }
 
 internal type Problem =
   | Infinite
   | Mismatch
+  | Hidden String
   | Limit
 
 internal empty : State
 let empty = {
   cells = Dict.empty,
+  hidden = Dict.empty,
   invalidRow = false,
   lacks = Dict.empty,
   next = 0,
   numeric = Set.empty,
+  observer = "",
   work = {
     compressed = 0,
     generalized = 0,
@@ -52,6 +57,14 @@ let empty = {
 
 internal work : State -> Work
 let work state = state.work
+
+internal observe : String -> Dict String String -> State -> State
+let observe observer hidden state = { state with hidden = hidden, observer = observer }
+
+let inaccessible state name =
+  match Dict.get name state.hidden with
+  | Some scope -> scope <> state.observer
+  | None -> false
 
 internal size : State -> Int
 let size state = state.next
@@ -282,9 +295,14 @@ let equations pending seen state =
       match (left, right) with
       | (Node name args, Node other fields) ->
         if FieldRow.record name || FieldRow.record other then
-          match matchRows name args other fields rest checked with
-          | Err reason -> Err reason
-          | Ok (more, updated) -> equations more (Set.insert (x, y) seen) updated
+          if inaccessible checked name then
+            Err (Hidden name)
+          else if inaccessible checked other then
+            Err (Hidden other)
+          else
+            match matchRows name args other fields rest checked with
+            | Err reason -> Err reason
+            | Ok (more, updated) -> equations more (Set.insert (x, y) seen) updated
         else if name <> other || List.length args <> List.length fields then
           Err Mismatch
         else

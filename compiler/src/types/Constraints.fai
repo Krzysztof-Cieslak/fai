@@ -42,6 +42,8 @@ internal problem : Context -> Int -> String -> Unify.Problem -> State -> State
 let problem ctx origin code reason state =
   match reason with
   | Unify.Infinite -> error ctx origin "FAI3002" "a type variable occurs inside its own type" state
+  | Unify.Hidden name ->
+    error ctx origin "FAI3018" ("the type `" ++ name ++ "` is opaque; its fields are not accessible from this file") state
   | Unify.Limit -> error ctx origin "FAI7001" "inferred type exceeds the expansion limit" state
   | Unify.Mismatch ->
     let why =

@@ -1,0 +1,21 @@
+module CollectionIndex
+
+let build n original =
+  if n <= 0 then original else build (n - 1) (Dict.insert n (Int.toString n) original)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let table = build 10000 Dict.empty
+  let saved = table
+  let later = Dict.remove 42 table
+  let _ = rt.console.writeLine (Dict.getOr "missing" 42 saved)
+  let _ = rt.console.writeLine (Dict.getOr "missing" 42 later)
+  let keys = Set.fromList (Dict.keys later)
+  let _ = rt.console.writeLine (Int.toString (Set.size keys))
+  let hash = HashDict.fromList (Dict.toList saved)
+  let _ = rt.console.writeLine (HashDict.getOr "missing" 42 hash)
+  let visited = HashSet.fromList (Set.toList keys)
+  let _ = rt.console.writeLine (Int.toString (HashSet.size visited))
+  match Path.fromString "a/b/c" with
+  | Ok path -> rt.console.writeLine (Int.toString (Array.length (Path.components path)))
+  | Err _ -> rt.console.writeLine "bad"

@@ -19,10 +19,38 @@ resolve : Context -> String -> String
 let resolve ctx name =
   if String.contains name "." || Option.isSome (builtin name) then
     name
-  else if not (Set.member name ctx.local) && (name = "Option" || name = "Result") then
-    "Prelude." ++ name
-  else
+  else if Set.member name ctx.local then
     ctx.scope ++ "." ++ name
+  else if name = "Option" || name = "Result" then
+    "Prelude." ++ name
+  else if List.member name [
+    "Dict",
+    "Set",
+    "HashDict",
+    "HashSet",
+    "Path",
+    "Instant",
+    "Duration",
+    "LocalDate",
+    "LocalTime",
+    "LocalDateTime",
+    "Offset",
+    "OffsetDateTime",
+    "Period",
+    "Month",
+    "DayOfWeek",
+    "Headers",
+    "Url",
+    "Stream"
+  ] then
+    name ++ "." ++ name
+  else if name = "Reader" || name = "Writer" then
+    "Io." ++ name
+  else if name = "Task" || name = "Channel" || name = "Nursery" then
+    "Concurrency." ++ name
+  else if name = "Listener" || name = "Connection" || name = "UdpSocket" then
+    "Net." ++ name
+  else if name = "TlsSession" then "Tls.TlsSession" else ctx.scope ++ "." ++ name
 
 let variable name variables =
   match Dict.get name variables with

@@ -6,6 +6,7 @@ internal type Key =
   | Module String
   | Types String
   | Catalog
+  | Surface
   | Written Global.Name
   | Header Global.Name
   | Body Global.Name
@@ -13,6 +14,7 @@ internal type Key =
   | Interface String Global.Name
   | Infer (List Global.Name)
   | Typed Global.Name
+  | Represented Global.Name
   | Check String
 
 internal type Report = {
@@ -28,6 +30,7 @@ internal type Value =
   | Collected Functional.Module
   | Declarations Algebra.Definitions
   | Defined Algebra.Catalog
+  | PublicTypes (Dict String String)
   | Problem Functional.Problem
   | Declared Functional.Header
   | Definition Functional.Body
@@ -85,6 +88,13 @@ let catalog paths collected =
       | Declarations declarations -> catalog rest (Dict.union declarations collected)
       | _ -> Query.Done Absent)
 
+let publicTypes result =
+  match result with
+  | Defined table ->
+    let hidden = Dict.filter (fun _ declaration -> declaration.hidden) table.definitions
+    Query.Done (PublicTypes (Dict.map (fun _ d -> d.id.scope) hidden))
+  | _ -> Query.Done result
+
 let gather input =
   match input with
   | Some (ScalarQueries.Paths paths) -> catalog paths Algebra.defaults
@@ -122,6 +132,20 @@ let header id result =
 
 let target value = Query.Done (Target value)
 
+let exposed caller id decl ty result =
+  match result with
+  | Defined table ->
+    match Algebra.observe table.definitions id.scope (Some caller) decl.visibility ty with
+    | Err problem -> target (FunctionInfo.Missing problem)
+    | Ok scheme ->
+      target (FunctionInfo.Function {
+        arity = decl.arity,
+        forcing = Poly.pure,
+        scheme = scheme,
+        visibility = decl.visibility
+      })
+  | _ -> Query.Done result
+
 let missing code message = target (FunctionInfo.Missing (Global.problem code message))
 
 let privateName id =
@@ -153,12 +177,15 @@ let function caller id result =
     else
       match decl.signature with
       | Some scheme ->
-        target (FunctionInfo.Function {
-          arity = decl.arity,
-          forcing = Poly.pure,
-          scheme = scheme,
-          visibility = decl.visibility
-        })
+        if caller <> id.scope then
+          Query.Demand Catalog (exposed caller id decl scheme)
+        else
+          target (FunctionInfo.Function {
+            arity = decl.arity,
+            forcing = Poly.pure,
+            scheme = scheme,
+            visibility = decl.visibility
+          })
       | None -> Query.Demand (Typed id) inferred
   | Problem problem -> target (FunctionInfo.Missing problem.reason)
   | _ ->
@@ -173,8 +200,14 @@ let constructor caller id result =
   | Defined table ->
     match Dict.get id table.constructors with
     | Some ctor ->
-      if caller <> id.scope && ctor.visibility = Ast.Private then
+      if caller <> id.scope && ctor.hidden then
+        missing "FAI2018" ("constructor `" ++ Global.text id ++ "` is hidden by an opaque type")
+      else if caller <> id.scope && ctor.visibility = Ast.Private then
         privateName id
+      else if caller <> id.scope then
+        match Algebra.observe table.definitions id.scope (Some caller) ctor.visibility ctor.declared with
+        | Ok scheme -> target (FunctionInfo.Variant { ctor with scheme = scheme })
+        | Err issue -> target (FunctionInfo.Missing issue)
       else
         target (FunctionInfo.Variant ctor)
     | None -> missing "FAI2012" ("unknown constructor `" ++ Global.text id ++ "`")
@@ -201,6 +234,7 @@ let primitive caller id index =
 
 lookup : String -> Global.Name -> Step
 let lookup caller id =
+  let declaration = if caller = id.scope then Header id else Written id
   if id.scope = "Prim" then
     Query.Demand (Source ScalarQueries.Index) (primitive caller id)
   else if Global.upper id.binding then
@@ -211,17 +245,21 @@ let lookup caller id =
       if id.scope = "Int" then
         Query.Demand (Source ScalarQueries.Index) (fun index ->
           if provider id.scope index then
-            Query.Demand (Header id) (function caller id)
+            Query.Demand declaration (function caller id)
           else
             target (FunctionInfo.Primitive builtin))
       else
         target (FunctionInfo.Primitive builtin)
-    | None -> Query.Demand (Header id) (function caller id)
+    | None -> Query.Demand declaration (function caller id)
 
 dependencies : String -> List Functional.Member -> List Global.Name -> FunctionInfo.Environment -> Step
 let dependencies caller group targets env =
   match targets with
-  | [] -> Query.Done (Inferred (FunctionalInfer.group group env))
+  | [] ->
+    Query.Demand Surface (fun information ->
+      match information with
+      | PublicTypes hidden -> Query.Done (Inferred (FunctionalInfer.group hidden group env))
+      | _ -> Query.Done information)
   | id :: rest ->
     Query.Demand (Interface caller id) (fun result ->
       match result with
@@ -307,6 +345,15 @@ let checkTypes file result =
     if problem.id.scope = file.name then failed [Functional.locate file problem] else failed []
   | _ -> Query.Done Absent
 
+let represented result =
+  match result with
+  | Checked definition ->
+    Query.Demand Catalog (fun value ->
+      match value with
+      | Defined table -> Query.Done (Checked (PhysicalTypes.apply table.representations definition))
+      | _ -> Query.Done value)
+  | _ -> Query.Done result
+
 unique : Functional.Module -> Value -> Step
 let unique file result =
   match unwrap result with
@@ -333,11 +380,13 @@ let evaluate key =
   | Module scope -> Query.Demand (Source ScalarQueries.Index) (resolve scope)
   | Types path -> Query.Demand (File path) types
   | Catalog -> Query.Input ScalarQueries.Members gather
+  | Surface -> Query.Demand Catalog publicTypes
   | Written id | Body id | Component id -> Query.Demand (Module id.scope) (project key id)
   | Header id -> Query.Demand (Written id) (header id)
   | Interface caller id -> lookup caller id
   | Infer ids -> group ids { calls = Set.empty, members = [] }
   | Typed id -> Query.Demand (Component id) (typed id)
+  | Represented id -> Query.Demand (Typed id) represented
   | Check path -> Query.Demand (File path) check
 
 internal empty : Int -> Database
