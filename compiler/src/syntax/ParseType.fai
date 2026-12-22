@@ -1,0 +1,135 @@
+module ParseType
+
+internal starts : Syntax.Kind -> Bool
+let starts kind =
+  match kind with
+  | Syntax.TypeVar | Syntax.UpperIdent | Syntax.LParen | Syntax.LBrace -> true
+  | _ -> false
+
+let tail message state =
+  if Cursor.peek state = Syntax.Pipe then
+    let after = Cursor.bump state
+    match Cursor.peek after with
+    | Syntax.Underscore -> (Ast.Open, Cursor.bump after)
+    | Syntax.TypeVar -> (Ast.Named (Cursor.spelling after), Cursor.bump after)
+    | _ -> (Ast.Closed, Cursor.error message after)
+  else
+    (Ast.Closed, state)
+
+let atEnd state =
+  match Cursor.peek state with
+  | Syntax.Eof | Syntax.RBrace | Syntax.Pipe -> true
+  | _ -> false
+
+let labels acc state =
+  if atEnd state then
+    (List.reverse acc, state)
+  else if Cursor.peek state = Syntax.UpperIdent then
+    let (label, next) = Cursor.upper state
+    if Cursor.peek next = Syntax.Comma then
+      labels (label :: acc) (Cursor.bump next)
+    else
+      (List.reverse (label :: acc), next)
+  else
+    (List.reverse acc, Cursor.error "expected a capability name in the effect row" state)
+
+let row state =
+  let (atoms, next) = labels [] (Cursor.bump state)
+  let (rest, after) = tail "expected `_` or an effect variable after `|`" next
+  (atoms, rest, Cursor.expect Syntax.RBrace "`}` to close the effect row" after)
+
+let effect state =
+  if Cursor.op "/" state then
+    let start = Cursor.start state
+    let next = Cursor.bump state
+    let (atoms, rest, after) =
+      match Cursor.peek next with
+      | Syntax.TypeVar -> ([], Ast.Named (Cursor.spelling next), Cursor.bump next)
+      | Syntax.LBrace -> row next
+      | _ -> ([], Ast.Closed, Cursor.error "expected `{` or an effect variable after `/`" next)
+    (Some { labels = atoms, span = Cursor.range start after, tail = rest }, after)
+  else
+    (None, state)
+
+internal parse : Cursor.State -> Ast.TypeId * Cursor.State
+let parse state =
+  let entered = Cursor.enter state
+  if entered.recovering then
+    Cursor.tyAt (Cursor.current state).span Ast.TyError entered
+  else
+    let start = Cursor.start state
+    let (left, next) = tuple start entered
+    if Cursor.peek next = Syntax.Arrow then
+      let (right, after) = parse (Cursor.bump next)
+      let (annotation, finish) = effect after
+      Cursor.ty start (Ast.Arrow left right annotation) (Cursor.leave finish)
+    else
+      (left, Cursor.leave next)
+
+tuple : Int -> Cursor.State -> Ast.TypeId * Cursor.State
+let tuple start state =
+  let (first, next) = application state
+  if Cursor.op "*" next then elements start [first] next else (first, next)
+
+let elements start acc state =
+  if Cursor.op "*" state then
+    let (item, after) = application (Cursor.bump state)
+    elements start (item :: acc) after
+  else
+    Cursor.ty start (Ast.TyTuple (List.reverse acc)) state
+
+let application state =
+  let (head, next) = atom state
+  arguments (Cursor.start state) head next
+
+let arguments start head state =
+  if starts (Cursor.peek state) then
+    let (arg, next) = atom state
+    let (value, after) = Cursor.ty start (Ast.TyApp head arg) next
+    arguments start value after
+  else
+    (head, state)
+
+let fields acc state =
+  if atEnd state then
+    (List.reverse acc, state)
+  else
+    let start = Cursor.start state
+    let (name, next) =
+      Cursor.name Syntax.LowerIdent "expected a field name in the record type" state
+    let (ty, after) = parse (Cursor.expect Syntax.Colon "`:` after the field name" next)
+    let field = { name = name, span = Cursor.range start after, ty = ty }
+    if Cursor.peek after = Syntax.Comma then
+      fields (field :: acc) (Cursor.bump after)
+    else
+      (List.reverse (field :: acc), after)
+
+internal atom : Cursor.State -> Ast.TypeId * Cursor.State
+let atom state =
+  let start = Cursor.start state
+  match Cursor.peek state with
+  | Syntax.TypeVar -> Cursor.ty start (Ast.TyVar (Cursor.spelling state)) (Cursor.bump state)
+  | Syntax.UpperIdent ->
+    let (name, next) = Cursor.upper state
+    Cursor.ty start (Ast.TyCon name) next
+  | Syntax.LParen ->
+    let next = Cursor.bump state
+    if Cursor.peek next = Syntax.RParen then
+      Cursor.ty start Ast.TyUnit (Cursor.bump next)
+    else
+      let (inner, after) = parse next
+      Cursor.ty start (Ast.TyParen inner) (Cursor.expect Syntax.RParen "`)`" after)
+  | Syntax.LBrace ->
+    if Cursor.look 1 state = Syntax.UpperIdent then
+      let (atoms, rest, after) = row state
+      Cursor.ty start (Ast.EffectRow atoms rest) after
+    else
+      let (items, next) = fields [] (Cursor.bump state)
+      let (rest, after) = tail "expected `_` or a row variable after `|`" next
+      Cursor.ty start (Ast.TyRecord items rest) (Cursor.expect Syntax.RBrace "`}` to close the record type" after)
+  | kind ->
+    let failed = Cursor.error "expected a type" state
+    if Cursor.boundary failed || kind = Syntax.Arrow || kind = Syntax.Equals || Cursor.op "*" state then
+      Cursor.ty start Ast.TyError failed
+    else
+      Cursor.ty start Ast.TyError (Cursor.bump failed)

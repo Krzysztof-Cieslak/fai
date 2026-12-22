@@ -1,0 +1,168 @@
+module ParseDecl
+
+let parameters acc state =
+  if Cursor.peek state = Syntax.TypeVar then
+    parameters (Cursor.spelling state :: acc) (Cursor.bump state)
+  else
+    (List.reverse acc, state)
+
+let prefix category state =
+  let message = "expected an upper-case " ++ category ++ " name after `" ++ category ++ "`"
+  let (name, next) = Cursor.name Syntax.UpperIdent message (Cursor.bump state)
+  let (params, after) = parameters [] next
+  let rhs = Cursor.expect Syntax.Equals ("`=` in the " ++ category ++ " declaration") after
+  let opened = Cursor.peek rhs = Syntax.LayoutOpen
+  (name, params, opened, Cursor.skipSeparators (Cursor.take Syntax.LayoutOpen rhs))
+
+let variantArgs acc state =
+  if ParseType.starts (Cursor.peek state) then
+    let (arg, after) = ParseType.atom state
+    variantArgs (arg :: acc) after
+  else
+    (List.reverse acc, state)
+
+let skipVariant state =
+  if Cursor.boundary state || Cursor.peek state = Syntax.Pipe then
+    state
+  else
+    skipVariant (Cursor.bump state)
+
+let variants acc state =
+  if Cursor.peek state = Syntax.Pipe then
+    let next = Cursor.bump state
+    if Cursor.peek next = Syntax.UpperIdent then
+      let (fields, after) = variantArgs [] (Cursor.bump next)
+      let variant = {
+        fields = fields,
+        name = Cursor.spelling next,
+        span = Cursor.range (Cursor.start next) after
+      }
+      variants (variant :: acc) after
+    else
+      variants acc (skipVariant (Cursor.error "expected an upper-case constructor name" next))
+  else
+    (Ast.Union (List.reverse acc), state)
+
+// The first variant in a union without a leading pipe has already been
+// parsed as a type. Walk its application spine backwards through the arena.
+let variantHead span wanted index nodes fields state =
+  match nodes with
+  | [] ->
+    ([], Cursor.report "FAI1020" span "expected a constructor name before `|` in the union" state)
+  | node :: rest ->
+    if index <> wanted then
+      variantHead span wanted (index - 1) rest fields state
+    else
+      match node.kind with
+      | Ast.TyApp func arg ->
+        variantHead span (Ast.typeIndex func) (index - 1) rest (arg :: fields) state
+      | Ast.TyParen inner -> variantHead span (Ast.typeIndex inner) (index - 1) rest fields state
+      | Ast.TyCon name ->
+        if String.contains "." name then
+          ([], Cursor.report "FAI1020" span "a union constructor name cannot be qualified" state)
+        else
+          ([{ fields = fields, name = name, span = span }], state)
+      | _ ->
+        ([], Cursor.report "FAI1020" span "expected a constructor name before `|` in the union" state)
+
+let definition state =
+  if Cursor.peek state = Syntax.Pipe then
+    variants [] state
+  else
+    let (ty, next) = ParseType.parse state
+    if Cursor.peek next = Syntax.Pipe then
+      let span = Cursor.range (Cursor.start state) next
+      let (first, after) =
+        variantHead span (Ast.typeIndex ty) (next.types.size - 1) next.types.nodes [] next
+      variants first after
+    else
+      (Ast.Alias ty, next)
+
+internal typeDecl : Ast.Visibility -> Bool -> Cursor.State -> Ast.Item * Cursor.State
+let typeDecl visibility hidden state =
+  let (name, params, opened, next) = prefix "type" state
+  let (value, after) = definition next
+  let last =
+    if opened then
+      Cursor.expect Syntax.LayoutClose "the end of the type declaration" (Cursor.skipSeparators after)
+    else
+      after
+  if name = "" then
+    (Ast.ItemError, last)
+  else
+    (Ast.TypeDecl visibility hidden name params value, last)
+
+let method acc state =
+  let (name, next) = Cursor.bindingName "expected a method name" state
+  if name = "" then
+    (acc, next)
+  else
+    let (ty, after) =
+      ParseType.parse (Cursor.expect Syntax.Colon "`:` in the method signature" next)
+    ({ name = name, span = Cursor.range (Cursor.start state) after, ty = ty } :: acc, after)
+
+let methods acc state =
+  if Cursor.peek state = Syntax.LayoutClose || Cursor.peek state = Syntax.Eof then
+    (List.reverse acc, Cursor.expect Syntax.LayoutClose "the end of the interface declaration" state)
+  else
+    let (all, next) = method acc state
+    methods all (Cursor.skipSeparators (Cursor.endDeclaration state.issues next))
+
+internal interfaceDecl : Ast.Visibility -> Cursor.State -> Ast.Item * Cursor.State
+let interfaceDecl visibility state =
+  let (name, params, opened, next) = prefix "interface" state
+  let (sigs, after) = if opened then methods [] next else method [] next
+  if name = "" then (Ast.ItemError, after) else (Ast.Interface visibility name params sigs, after)
+
+internal binding : Ast.Visibility -> Cursor.State -> Ast.Item * Cursor.State
+let binding visibility state =
+  let (name, next) = Cursor.bindingName "expected a binding name after `let`" (Cursor.bump state)
+  let (params, after) = ParsePattern.params (fun k -> k = Syntax.Equals) next
+  let (body, last) = ParseExpr.parse (Cursor.expect Syntax.Equals "`=` in the binding" after)
+  if name = "" then (Ast.ItemError, last) else (Ast.Binding visibility name params body, last)
+
+internal signature : Ast.Visibility -> Cursor.State -> Ast.Item * Cursor.State
+let signature visibility state =
+  let (name, next) = Cursor.bindingName "expected a signature name" state
+  let (ty, after) = ParseType.parse (Cursor.expect Syntax.Colon "`:` in the signature" next)
+  (Ast.Signature visibility name ty, after)
+
+internal foreignDecl : Ast.Visibility -> Cursor.State -> Ast.Item * Cursor.State
+let foreignDecl visibility state =
+  let next = Cursor.bump state
+  if Cursor.peek next <> Syntax.Text then
+    (Ast.ItemError, Cursor.error "expected a native symbol string after `foreign`" next)
+  else
+    let (name, after) =
+      Cursor.bindingName "expected a name after the foreign symbol" (Cursor.bump next)
+    if name = "" then
+      (Ast.ItemError, after)
+    else
+      let (ty, last) =
+        ParseType.parse (Cursor.expect Syntax.Colon "`:` in the foreign declaration" after)
+      (Ast.Foreign visibility (Cursor.spelling next) name ty, last)
+
+let binders acc state =
+  if Cursor.peek state = Syntax.LowerIdent then
+    let (pat, after) =
+      Cursor.patAt (Cursor.current state).span (Ast.Bind (Cursor.spelling state)) (Cursor.bump state)
+    binders (pat :: acc) after
+  else
+    (List.reverse acc, state)
+
+internal contract : Cursor.State -> Ast.Item * Cursor.State
+let contract state =
+  if Cursor.peek state = Syntax.Example then
+    let (body, next) =
+      ParseExpr.parse (Cursor.expect Syntax.Colon "`:` after `example`" (Cursor.bump state))
+    (Ast.Example body, next)
+  else
+    let (params, next) = binders [] (Cursor.bump state)
+    let checked =
+      if List.isEmpty params then
+        Cursor.error "expected at least one binder after `forall`" next
+      else
+        next
+    let (body, last) =
+      ParseExpr.parse (Cursor.expect Syntax.Colon "`:` after the `forall` binders" checked)
+    (Ast.Forall params body, last)

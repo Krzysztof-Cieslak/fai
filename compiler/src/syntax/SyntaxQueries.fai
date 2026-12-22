@@ -4,18 +4,39 @@ internal type Key =
   | Tokens String
   | Layout String
   | Lines String
+  | Parse String
+  | Items String
+  | PublicCount String
 
 internal type Value =
   | Absent
   | Lexed Syntax.Lexed
   | Laid Syntax.Layout
   | Positions SourceLines.Index
+  | Parsed Ast.Parsed
+  | Summary ItemTree.Tree
+  | Count Int
 
 internal type Database = Query.Database String Key Bytes Value
 
 let apply bytes value =
   match value with
   | Lexed lexed -> Query.Done (Laid (Layout.apply bytes lexed))
+  | _ -> Query.Done Absent
+
+let parsed bytes raw laid =
+  match (raw, laid) with
+  | (Lexed lexed, Laid layout) -> Query.Done (Parsed (Parser.parse bytes lexed layout))
+  | _ -> Query.Done Absent
+
+let summary value =
+  match value with
+  | Parsed parsed -> Query.Done (Summary (ItemTree.collect parsed.tree))
+  | _ -> Query.Done Absent
+
+let publicCount value =
+  match value with
+  | Summary tree -> Query.Done (Count (ItemTree.publicCount tree))
   | _ -> Query.Done Absent
 
 let fromSource key path source =
@@ -26,11 +47,16 @@ let fromSource key path source =
     | Tokens _ -> Query.Done (Lexed (Lex.scan bytes))
     | Layout _ -> Query.Demand (Tokens path) (apply bytes)
     | Lines _ -> Query.Done (Positions (SourceLines.index bytes))
+    | Parse _ ->
+      Query.Demand (Tokens path) (fun raw -> Query.Demand (Layout path) (parsed bytes raw))
+    | Items _ | PublicCount _ -> Query.Done Absent
 
 evaluate : Key -> Query.Step String Key Bytes Value
 let evaluate key =
   match key with
-  | Tokens path | Layout path | Lines path -> Query.Input path (fromSource key path)
+  | Tokens path | Layout path | Lines path | Parse path -> Query.Input path (fromSource key path)
+  | Items path -> Query.Demand (Parse path) summary
+  | PublicCount path -> Query.Demand (Items path) publicCount
 
 internal empty : Int -> Database
 let empty capacity = Query.create capacity evaluate (fun a b -> a = b)

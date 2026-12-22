@@ -1,0 +1,270 @@
+module ParseExpr
+
+// Left and right binding powers distinguish left and right associativity.
+let bindingPower symbol =
+  match symbol with
+  | "|>" -> (2, 3)
+  | ">>" -> (4, 5)
+  | "||" -> (6, 7)
+  | "++" -> (13, 12)
+  | _ ->
+    match String.take 1 symbol with
+    | "|" -> (2, 3)
+    | "&" -> (8, 9)
+    | ":" | "@" | "^" -> (13, 12)
+    | "+" | "-" -> (14, 15)
+    | "*" | "/" | "%" -> (16, 17)
+    | _ -> (10, 11)
+
+let starts kind =
+  match kind with
+  | Syntax.Integer | Syntax.Floating | Syntax.Text | Syntax.Character | Syntax.LowerIdent | Syntax.UpperIdent | Syntax.LParen | Syntax.LBracket | Syntax.LArrayBracket | Syntax.LBrace ->
+    true
+  | _ -> false
+
+internal parse : Cursor.State -> Ast.ExprId * Cursor.State
+let parse state = binding 0 state
+
+binding : Int -> Cursor.State -> Ast.ExprId * Cursor.State
+let binding minimum state =
+  let entered = Cursor.enter state
+  if entered.recovering then
+    Cursor.exprAt (Cursor.current state).span Ast.ExprError entered
+  else
+    let (result, next) = inner minimum entered
+    (result, Cursor.leave next)
+
+let inner minimum state =
+  let (first, next) = unary state
+  infixLoop (Cursor.start state) minimum first next
+
+let infixLoop start minimum left state =
+  if Cursor.infix (Cursor.peek state) then
+    let symbol = Cursor.spelling state
+    let (l, r) = bindingPower symbol
+    if l < minimum then
+      (left, state)
+    else
+      let (op, next) =
+        Cursor.exprAt (Cursor.current state).span (Ast.Var symbol) (Cursor.bump state)
+      let (right, after) = binding r next
+      let (value, last) = Cursor.expr start (Ast.Infix op left right) after
+      infixLoop start minimum value last
+  else
+    (left, state)
+
+unary : Cursor.State -> Ast.ExprId * Cursor.State
+let unary state =
+  let start = Cursor.start state
+  if Cursor.peek state = Syntax.Operator then
+    let (op, next) =
+      Cursor.exprAt (Cursor.current state).span (Ast.Var (Cursor.spelling state)) (Cursor.bump state)
+    let entered = Cursor.enter next
+    if entered.recovering then
+      let (bad, after) = Cursor.exprAt (Cursor.current next).span Ast.ExprError entered
+      Cursor.expr start (Ast.Prefix op bad) after
+    else
+      let (value, after) = unary entered
+      Cursor.expr start (Ast.Prefix op value) (Cursor.leave after)
+  else
+    let (func, next) = postfix state
+    arguments start func next
+
+let arguments start func state =
+  if starts (Cursor.peek state) then
+    let (arg, next) = postfix state
+    let (value, after) = Cursor.expr start (Ast.App func arg) next
+    arguments start value after
+  else
+    (func, state)
+
+let postfix state =
+  let (base, next) = atom state
+  members (Cursor.start state) base next
+
+let members start base state =
+  if Cursor.peek state = Syntax.Dot then
+    let next = Cursor.bump state
+    let (field, after) =
+      match Cursor.peek next with
+      | Syntax.UpperIdent | Syntax.LowerIdent -> (Cursor.spelling next, Cursor.bump next)
+      | _ -> ("", Cursor.error "expected a field name after `.`" next)
+    let (value, last) = Cursor.expr start (Ast.Get base field) after
+    members start value last
+  else
+    (base, state)
+
+atom : Cursor.State -> Ast.ExprId * Cursor.State
+let atom state =
+  let start = Cursor.start state
+  match Cursor.peek state with
+  | Syntax.Integer -> Cursor.expr start (Ast.Integer (Cursor.spelling state)) (Cursor.bump state)
+  | Syntax.Floating -> Cursor.expr start (Ast.Floating (Cursor.spelling state)) (Cursor.bump state)
+  | Syntax.Text -> Cursor.expr start (Ast.Text (Cursor.spelling state)) (Cursor.bump state)
+  | Syntax.Character ->
+    Cursor.expr start (Ast.Character (Cursor.spelling state)) (Cursor.bump state)
+  | Syntax.LowerIdent | Syntax.UpperIdent ->
+    Cursor.expr start (Ast.Var (Cursor.spelling state)) (Cursor.bump state)
+  | Syntax.LParen -> paren start (Cursor.bump state)
+  | Syntax.LBracket -> collection start false (Cursor.bump state)
+  | Syntax.LArrayBracket -> collection start true (Cursor.bump state)
+  | Syntax.LBrace -> record start (Cursor.bump state)
+  | Syntax.Fun -> lambda start (Cursor.bump state)
+  | Syntax.If ->
+    let (condition, next) = parse (Cursor.bump state)
+    let (yes, after) = parse (Cursor.expect Syntax.Then "`then`" next)
+    let (no, last) = parse (Cursor.expect Syntax.Else "`else`" after)
+    Cursor.expr start (Ast.If condition yes no) last
+  | Syntax.Match ->
+    let (root, next) = parse (Cursor.bump state)
+    arms start root [] (Cursor.expect Syntax.With "`with` after the match scrutinee" next)
+  | Syntax.LayoutOpen -> block start [] (Cursor.bump state)
+  | _ ->
+    let error = Cursor.error "expected an expression" state
+    Cursor.expr start Ast.ExprError (if Cursor.boundary state then error else Cursor.bump error)
+
+let elements acc state =
+  if Cursor.peek state = Syntax.Comma then
+    let (value, next) = parse (Cursor.bump state)
+    elements (value :: acc) next
+  else
+    (List.reverse acc, state)
+
+let paren start state =
+  if Cursor.peek state = Syntax.RParen then
+    Cursor.expr start Ast.UnitValue (Cursor.bump state)
+  else if Cursor.infix (Cursor.peek state) && Cursor.look 1 state = Syntax.RParen then
+    Cursor.expr start (Ast.Var (Cursor.spelling state)) (Cursor.bump (Cursor.bump state))
+  else
+    let (first, next) = parse state
+    if Cursor.peek next = Syntax.Comma then
+      let (values, last) = elements [first] next
+      Cursor.expr start (Ast.Tuple values) (Cursor.expect Syntax.RParen "`)` to close the tuple" last)
+    else
+      Cursor.expr start (Ast.Paren first) (Cursor.expect Syntax.RParen "`)`" next)
+
+let collection start array state =
+  let close = if array then Syntax.RArrayBracket else Syntax.RBracket
+  let (items, next) =
+    if Cursor.peek state = close then
+      ([], state)
+    else
+      let (first, after) = parse state
+      elements [first] after
+  let what = if array then "`|]` to close the array" else "`]` to close the list"
+  let form = if array then Ast.ArrayValue items else Ast.ListValue items
+  Cursor.expr start form (Cursor.expect close what next)
+
+let instanceHead offset state =
+  if Cursor.look offset state = Syntax.Dot && Cursor.look (offset + 1) state = Syntax.UpperIdent then
+    instanceHead (offset + 2) state
+  else
+    Cursor.look offset state = Syntax.With
+
+let record start state =
+  if Cursor.peek state = Syntax.RBrace then
+    Cursor.expr start (Ast.Record []) (Cursor.bump state)
+  else if Cursor.peek state = Syntax.UpperIdent && instanceHead 1 state then
+    let (name, next) = Cursor.upper state
+    let (implementations, after) = methods [] (Cursor.bump next)
+    let last = Cursor.expect Syntax.RBrace "`}` to close the interface instance" after
+    Cursor.expr start (Ast.Instance name implementations) last
+  else if Cursor.peek state = Syntax.LowerIdent && Cursor.look 1 state = Syntax.Equals then
+    let (items, next) = fields [] state
+    Cursor.expr start (Ast.Record items) (Cursor.expect Syntax.RBrace "`}` to close the record" next)
+  else
+    let (base, next) = parse state
+    let (items, after) = fields [] (Cursor.expect Syntax.With "`with` in the record update" next)
+    Cursor.expr start (Ast.Update base items) (Cursor.expect Syntax.RBrace "`}` to close the record update" after)
+
+let fields acc state =
+  if Cursor.peek state = Syntax.RBrace || Cursor.peek state = Syntax.Eof then
+    (List.reverse acc, state)
+  else
+    let start = Cursor.start state
+    let (name, next) = Cursor.name Syntax.LowerIdent "expected a field name" state
+    let (value, after) = parse (Cursor.expect Syntax.Equals "`=` after the field name" next)
+    let field = { name = name, span = Cursor.range start after, value = value }
+    if Cursor.peek after = Syntax.Comma then
+      fields (field :: acc) (Cursor.bump after)
+    else
+      (List.reverse (field :: acc), after)
+
+let methodStop kind =
+  kind = Syntax.Equals || kind = Syntax.Arrow || kind = Syntax.Comma || kind = Syntax.RBrace
+
+let methods acc state =
+  if Cursor.peek state = Syntax.RBrace || Cursor.peek state = Syntax.Eof then
+    (List.reverse acc, state)
+  else
+    let start = Cursor.start state
+    let (name, next) = Cursor.bindingName "expected a method name" state
+    let (params, after) = ParsePattern.params methodStop next
+    let rhs = Cursor.separator Syntax.Equals Syntax.Arrow "`=` after the method parameters" after
+    let (body, last) = parse rhs
+    let method = { body = body, name = name, params = params, span = Cursor.range start last }
+    if Cursor.peek last = Syntax.Comma then
+      methods (method :: acc) (Cursor.bump last)
+    else
+      (List.reverse (method :: acc), last)
+
+let lambda start state =
+  let (params, after) = ParsePattern.params (fun k -> k = Syntax.Arrow || k = Syntax.Equals) state
+  let next =
+    if List.isEmpty params then Cursor.error "expected a parameter after `fun`" after else after
+  let rhs = Cursor.separator Syntax.Arrow Syntax.Equals "`->` after the lambda parameters" next
+  let (value, last) = parse rhs
+  Cursor.expr start (Ast.Lambda params value) last
+
+let arms start root acc state =
+  if Cursor.peek state = Syntax.Pipe then
+    let first = Cursor.start state
+    let (pat, next) = ParsePattern.parse (Cursor.bump state)
+    let rhs = Cursor.expect Syntax.Arrow "`->` in the match arm" next
+    let checked =
+      if Cursor.peek rhs = Syntax.Match then
+        Cursor.error "start a nested match on a new indented line, or parenthesize it" rhs
+      else
+        rhs
+    let (value, last) = parse checked
+    let arm = { body = value, pat = pat, span = Cursor.range first last }
+    arms start root (arm :: acc) last
+  else
+    let checked =
+      if List.isEmpty acc then
+        Cursor.report "FAI1020" (Cursor.range start state) "a match expression needs at least one `| pattern -> body` arm" state
+      else
+        state
+    Cursor.expr start (Ast.Match root (List.reverse acc)) checked
+
+let statement state =
+  let start = Cursor.start state
+  let (pat, next) = ParsePattern.parse (Cursor.bump state)
+  let (params, after) = ParsePattern.params (fun k -> k = Syntax.Equals) next
+  let (value, last) = parse (Cursor.expect Syntax.Equals "`=` in the let binding" after)
+  let stmt = { params = params, pat = pat, span = Cursor.range start last, value = value }
+  (stmt, Cursor.endDeclaration state.issues last)
+
+let block start acc state =
+  let next = Cursor.skipSeparators state
+  match Cursor.peek next with
+  | Syntax.Let ->
+    let (stmt, after) = statement next
+    block start (stmt :: acc) after
+  | Syntax.LayoutClose | Syntax.Eof ->
+    let closed = Cursor.expect Syntax.LayoutClose "the end of the block" next
+    let span = Cursor.range start closed
+    let bad = Cursor.report "FAI1020" span "a block must end in an expression" closed
+    let (value, last) = Cursor.exprAt span Ast.ExprError bad
+    Cursor.expr start (Ast.Block (List.reverse acc) value) last
+  | _ ->
+    // A layout wrapper around a tail expression adds no grammar depth.
+    let (value, after) = inner 0 next
+    let rest = Cursor.skipSeparators after
+    let finish =
+      if Cursor.peek rest = Syntax.LayoutClose || Cursor.peek rest = Syntax.Eof then
+        rest
+      else
+        Cursor.resync (Cursor.error "expected the end of the block" rest)
+    let last = Cursor.expect Syntax.LayoutClose "the end of the block" finish
+    Cursor.expr start (Ast.Block (List.reverse acc) value) last

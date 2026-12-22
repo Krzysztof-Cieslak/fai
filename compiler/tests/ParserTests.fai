@@ -1,0 +1,67 @@
+module ParserTests
+
+let parse text =
+  let bytes = Bytes.fromString text
+  let raw = Lex.scan bytes
+  Parser.parse bytes raw (Layout.apply bytes raw)
+
+let run key text db = Query.get key (Query.set "M" (Bytes.fromString text) db)
+
+let empty = SyntaxQueries.empty 0
+
+let count = SyntaxQueries.PublicCount "M"
+
+let body = "module M\npublic value : Int\nlet value = 42\n"
+
+let cutoff _ =
+  let (warm, _) = run count body empty
+  let (moved, comment) = run count ("// λ\n" ++ body) warm
+  let (_, changed) = run count "module M\npublic value : Int\nlet value = 99\n" moved
+  let (_, added) = run count (body ++ "public type T = | A\n") warm
+  Expect.isTrue "summary equality" (not (List.member count comment.trace.runs) && not (List.member count changed.trace.runs) && List.member count added.trace.runs && added.result = Ok (SyntaxQueries.Count 2))
+
+let sameWidth _ =
+  let key = SyntaxQueries.Parse "M"
+  let (warm, _) = run key "module M\nlet a = 1" empty
+  let (_, changed) = run key "module M\nlet b = 2" warm
+  let (_, clean) = run key "module M\nlet b = 2" empty
+  Expect.isTrue "tokens with identical ranges have new spellings" (changed.result = clean.result && List.member key changed.trace.runs)
+
+let recover _ =
+  let original = "module M\nlet lost =\nlet valid = 42\n"
+  let parsed = parse original
+  Expect.isTrue "error does not hide later binding" (List.length parsed.tree.roots = 2 && List.map (fun d ->
+    d.code) parsed.diagnostics = ["FAI1021", "FAI1020"])
+
+let afterEdit _ =
+  let broken = "module M\nlet x = 1 let y = 2"
+  let key = SyntaxQueries.Parse "M"
+  let (dirty, error) = run key broken empty
+  let (shifted, moved) = run key ("// λ\n" ++ broken) dirty
+  let (_, clean) = run key ("// λ\n" ++ broken) empty
+  let (_, fixed) = run key body shifted
+  let (_, reference) = run key body empty
+  Expect.isTrue "diagnostics belong to the latest text" (error.result <> moved.result && moved.result = clean.result && fixed.result = reference.result)
+
+let deep source =
+  let parsed = parse ("module M\nlet deep = " ++ source ++ "\nlet after = 1")
+  List.map (fun d -> d.code) parsed.diagnostics = ["FAI1023"] && List.length parsed.tree.roots = 2
+
+let random text =
+  let parsed = parse text
+  let end = Bytes.length (Bytes.fromString text)
+  Expect.isTrue "diagnostics point into the source" (List.all (fun d ->
+    d.span.start >= 0 && d.span.start <= d.span.finish && d.span.finish <= end) parsed.diagnostics)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "incremental syntax" [
+  Test.test "comment and body edits stop at the item summary" cutoff,
+  Test.test "spelling changes reach the AST" sameWidth,
+  Test.test "recover at declaration boundaries" recover,
+  Test.test "shift and then repair a diagnostic" afterEdit,
+  Test.test "bound recursive parentheses" (fun _ ->
+    Expect.isTrue "nesting" (deep (String.padStart 10000 "(" "0" ++ String.padStart 9999 ")" ""))),
+  Test.test "bound iterative applications" (fun _ ->
+    Expect.isTrue "tree depth" (deep (String.join " " (List.map Int.toString (List.range 0 10000))))),
+  Test.property "total on arbitrary strings" Test.string random
+]
