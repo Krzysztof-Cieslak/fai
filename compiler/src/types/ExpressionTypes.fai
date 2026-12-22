@@ -10,7 +10,7 @@ let applications ctx site callee args state =
   | [] -> (callee, state)
   | first :: rest ->
     let (argument, a) = infer ctx first state
-    let (result, b) = Constraints.apply ctx site callee argument a
+    let (result, b) = Constraints.apply ctx site (List.isEmpty rest) callee argument a
     applications ctx site result rest b
 
 elements : Context -> Poly.Id -> List Int -> State -> State
