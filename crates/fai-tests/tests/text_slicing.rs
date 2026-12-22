@@ -148,3 +148,45 @@ fn a_slice_range_edit_keeps_the_callers_ownership_code() {
     let after = fai_rc::rc(&db, file, name);
     assert!(std::sync::Arc::ptr_eq(&before, &after));
 }
+
+#[test]
+fn swapping_slice_bounds_only_rebuilds_the_wrappers_native_object() {
+    let (mut db, caller) = source("module Main\nlet inspect text = Cut.cut text 0 1\n");
+    let wrapper = db.source_file(db.id_for_path("Cut.fai".as_ref()).unwrap()).unwrap();
+    let inspect = Symbol::intern("inspect");
+    let cut = Symbol::intern("cut");
+    let before = fai_driver::object_code(&db, caller, inspect, false);
+    let original = fai_driver::object_code(&db, wrapper, cut, false);
+    db.add_source(
+        "Cut.fai".into(),
+        CUT.replace("RegexEngine.slice text start finish", "RegexEngine.slice text finish start"),
+    );
+    let edited = fai_driver::object_code(&db, wrapper, cut, false);
+    assert_ne!(original, edited);
+    db.enable_event_log();
+    let after = fai_driver::object_code(&db, caller, inspect, false);
+    assert!(std::sync::Arc::ptr_eq(&before, &after));
+    assert!(!db.take_events().iter().any(|event| event.contains("object_code")));
+}
+
+#[test]
+fn swapped_slice_bounds_match_clean_native_objects_in_both_directions() {
+    let swapped =
+        CUT.replace("RegexEngine.slice text start finish", "RegexEngine.slice text finish start");
+    let main = "module Main\nlet inspect text = Cut.cut text 0 1\n";
+    fai_tests::assert_incremental_with_std_matches_clean(
+        &[
+            &[("Cut.fai", CUT), ("Main.fai", main)],
+            &[("Cut.fai", &swapped), ("Main.fai", main)],
+            &[("Cut.fai", CUT), ("Main.fai", main)],
+        ],
+        |db, ids| {
+            let wrapper = db.source_file(ids[0]).unwrap();
+            let caller = db.source_file(ids[1]).unwrap();
+            (
+                (*fai_driver::object_code(db, wrapper, Symbol::intern("cut"), false)).clone(),
+                (*fai_driver::object_code(db, caller, Symbol::intern("inspect"), false)).clone(),
+            )
+        },
+    );
+}

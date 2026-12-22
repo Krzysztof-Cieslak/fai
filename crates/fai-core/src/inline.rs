@@ -55,6 +55,7 @@ pub struct PrimWrapper {
 /// permutation actually changes (salsa early cutoff). Reads the non-inlined
 /// [`core`] at both levels. Only embedded callees are inspected through a
 /// forwarder, keeping ordinary cross-module body dependencies one edge deep.
+/// A user function wrapping a native Result operation keeps its call boundary.
 #[salsa::tracked]
 pub fn prim_wrapper(db: &dyn Db, file: SourceFile, name: Symbol) -> Option<PrimWrapper> {
     recognize_primitive(db, file, name, true)
@@ -87,6 +88,12 @@ fn recognize_primitive(
             }
             let inner = recognize_primitive(db, target, def.name, false)?;
             if inner.slots.len() != args.len() {
+                return None;
+            }
+            // The callee can carry a native Result's tag and payload across
+            // its own direct entry. Keep how a user wrapper orders the inputs
+            // (for example, slice bounds) out of its callers' ownership IR.
+            if !file.is_std(db) && inner.op.native_result_symbol(false).is_some() {
                 return None;
             }
             // Each inner operand selects an outer argument, which in turn

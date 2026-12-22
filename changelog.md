@@ -13,8 +13,9 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
-- Inline a saturated call through one forwarding function to a standard
-  primitive, preserving operand evaluation order and first-class functions.
+- Inline eligible forwarding calls to standard primitives while preserving
+  evaluation order. User functions wrapping native `Result` operations keep
+  their call boundary so edits to slice bounds leave caller code cached.
 - Borrow the source of `Bytes.slice` across direct calls. Small windows
   still own independent storage and full ranges retain the original buffer.
 - Reduce the cost of encoding ordered text pairs by specializing iterator
