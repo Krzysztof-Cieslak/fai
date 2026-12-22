@@ -60,13 +60,18 @@ let tests = Test.describe "native data library" [
     DataTests.typed "let f = [| 1.0, 0.1 |]" "Array Float"),
   Test.test "empty array is polymorphic" (fun _ -> DataTests.typed "let f = [| |]" "Array 'a"),
   Test.test "heterogeneous array is rejected" (fun _ ->
-    DataTests.rejected "let f = [| 1, 2.0 |]" "FAI3001"),
+    DataTests.rejected "let f = [| true, 2.0 |]" "FAI3001"),
   Test.test "character matching remains distinct from integers" (fun _ ->
     DataTests.typed "let f c =\n  match c with\n  | '😀' -> 42\n  | _ -> 0" "Char -> Int"),
   Test.test "string concatenation is typed" (fun _ ->
     DataTests.typed "let f x = \"π\" ++ x" "String -> String"),
   Test.test "reject numeric text concatenation" (fun _ ->
     DataTests.rejected "let f = 1 ++ \"x\"" "FAI3001"),
-  Test.test "reject mixed arithmetic" (fun _ -> DataTests.rejected "let f = 1 + 2.0" "FAI3001"),
+  Test.test "integer spelling in a Float expression" (fun _ ->
+    DataTests.typed "let f = 1 + 2.0" "Float"),
+  Test.test "infer all array elements together" (fun _ ->
+    DataTests.typed "let f = [| 1, 2.0 |]" "Array Float"),
+  Test.test "reject fixed Int added to Float" (fun _ ->
+    DataTests.rejected "f : Int -> Float\nlet f x = x + 2.0" "FAI3001"),
   Test.test "check example result type" (fun _ -> DataTests.rejected "example: 42" "FAI3004")
 ]

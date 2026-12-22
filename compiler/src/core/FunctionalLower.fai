@@ -272,6 +272,11 @@ let join ctx names site builder =
 expression : Context -> EnvMap -> Int -> Functional.Op -> Build -> Int * Build
 let expression ctx names site op builder =
   match op with
+  | Functional.Constant (Functional.Number n) ->
+    if representation ctx site = Anf.Real then
+      Anf.literal site (Functional.Floating (Float.toBits (Int.toFloat n))) builder
+    else
+      Anf.literal site (Functional.Number n) builder
   | Functional.Constant literal -> Anf.literal site literal builder
   | Functional.Local slot -> (argument names slot, builder)
   | Functional.Reference name -> reference ctx site name builder

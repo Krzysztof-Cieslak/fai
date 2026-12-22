@@ -451,7 +451,13 @@ impl Lowerer<'_> {
                 let Some(value) = crate::lit::decode_int(raw.as_str()) else {
                     return self.failure();
                 };
-                K::Lit(Lit::Int(value))
+                // A numeric literal defaults to Int, but a Float context
+                // selects a binary64 constant directly during inference.
+                if matches!(ty, Ty::Con(Con::Float)) {
+                    K::Lit(Lit::Float((value as f64).to_bits()))
+                } else {
+                    K::Lit(Lit::Int(value))
+                }
             }
             ExprKind::String(raw) => K::Lit(Lit::Str(crate::lit::decode_string(raw.as_str()))),
             ExprKind::Unit => K::Lit(Lit::Unit),

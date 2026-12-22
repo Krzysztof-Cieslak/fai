@@ -108,6 +108,9 @@ let binary ctx site symbol left right state =
 expression : Context -> Int -> Functional.Op -> State -> Poly.Id * State
 let expression ctx site op state =
   match op with
+  | Functional.Constant (Functional.Number _) ->
+    let (ty, next) = Constraints.fresh ctx state
+    (ty, numeric ctx site ty next)
   | Functional.Constant literal -> Constraints.atom (Functional.literalType literal) state
   | Functional.Local slot ->
     match Dict.get slot state.locals with

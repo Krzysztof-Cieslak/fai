@@ -6275,5 +6275,12 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   and instance methods. A partial pattern receives `FAI4001`; move such a
   test into a `match` with an explicit alternative.
 
+- **D174 Numeric literals use the inferred scalar representation.** Integer
+  spellings default to `Int` and may instead be constrained to `Float` by
+  surrounding code. Decode the 64-bit signed word first, then round once to
+  binary64. The prefix minus is a separate operation, including on zero.
+  Integer patterns require `Int`. Already typed values never change numeric
+  type implicitly.
+
 To change a locked decision: update this log **and** the table in `AGENTS.md`,
 and note the migration in the affected decisions.

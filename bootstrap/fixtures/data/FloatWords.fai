@@ -25,4 +25,8 @@ let main rt =
   let _ = emit (if payload = id payload then 1.0 else 2.0)
   let action = twice
   let _ = emit (action (Int.toFloat 42))
+  let _ = emit (1 + 2.0)
+  let _ = emit 0xffffffffffffffff
+  let _ = emit 9007199254740993
+  let _ = emit (-0)
   rt.console.writeLine (Char.toString '\u{1F600}')

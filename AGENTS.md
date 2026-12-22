@@ -2293,6 +2293,8 @@ U+0000–U+10FFFF, excluding U+D800–U+DFFF; invalid escapes produce `FAI1006`.
 Integer literal magnitudes, in every radix, must fit an unsigned 64-bit word
 (`0..18446744073709551615`); larger magnitudes produce `FAI1005` during lexing.
 The word is interpreted as a signed `Int`, and unary minus wraps like subtraction.
+In a `Float` expression context, lower the decoded signed word directly to a
+binary64 literal. A value already fixed to `Int` still requires `Int.toFloat`.
 Signed patterns use the same decoder, including `-0x1`, `-0o1`, and `-0b1`.
 Pattern usefulness compares decoded literal values, including radix/separator
 variants and equivalent escapes. Float keys use exact bits, so signed zeros stay
