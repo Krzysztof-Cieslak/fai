@@ -1,0 +1,233 @@
+module OwnershipVerify
+
+// Replay the ordered actions forwards. A block starts with exactly one
+// owner per incoming uniform value except loans. Every outgoing path must
+// deliver exactly the successor's incoming owners and no spare tokens.
+type State = {
+  cells : Dict Int Int,
+  defined : Set Int,
+  error : Option String,
+  owners : Dict Int Int,
+  tokens : Dict Owned.Token Int
+}
+
+type Context = { blocks : Dict Int Owned.Block, fn : Owned.Function, ownership : Owned.Context }
+
+let failure state text =
+  if Option.isSome state.error then state else { state with error = Some text }
+
+let count state id = Dict.getOr 0 id state.owners
+
+available : Context -> State -> Int -> Bool
+let available ctx state id =
+  Set.member id state.defined && (not (Owned.owned ctx.ownership id) || count state id > 0)
+
+define : Context -> State -> Int -> State
+let define ctx state id =
+  if Set.member id state.defined || not (Dict.member id ctx.fn.original.repr) then
+    failure state "invalid or repeated register definition"
+  else
+    let owners =
+      if Owned.owned ctx.ownership id then Dict.insert id 1 state.owners else state.owners
+    { state with defined = Set.insert id state.defined, owners = owners }
+
+duplicate : Context -> State -> Int -> State
+let duplicate ctx state id =
+  if not (Owned.tracked ctx.ownership id && available ctx state id) then
+    failure state "duplication of an unavailable value"
+  else
+    { state with owners = Dict.insert id (1 + count state id) state.owners }
+
+release : State -> Int -> State
+let release state id =
+  let number = count state id
+  if number <= 0 then
+    failure state "release without an owner"
+  else if number = 1 then
+    { state with owners = Dict.remove id state.owners }
+  else
+    { state with owners = Dict.insert id (number - 1) state.owners }
+
+let reset state id =
+  let key = Owned.Recycled id
+  match Dict.get id state.cells with
+  | None -> failure state "reset without a projected data cell"
+  | Some size ->
+    if Dict.member key state.tokens || count state id <> 1 then
+      failure state "reset does not consume the last local owner"
+    else
+      release { state with tokens = Dict.insert key size state.tokens } id
+
+let useToken table state op token =
+  match token with
+  | None -> state
+  | Some key ->
+    match (Dict.get key state.tokens, Owned.tokenSize table op) with
+    | (Some width, Some expected) ->
+      if width = expected then
+        { state with tokens = Dict.remove key state.tokens }
+      else
+        failure state "incompatible reuse token"
+    | _ -> failure state "reuse token was not acquired or has an invalid consumer"
+
+let transfer ctx state use =
+  match use with
+  | (id, mode) ->
+    if not (available ctx state id) then
+      failure state "read after release or before definition"
+    else if mode = CallFacts.Consume && Owned.tracked ctx.ownership id then
+      release state id
+    else
+      state
+
+let borrowed ctx state use =
+  match use with
+  | (id, CallFacts.Read) ->
+    if available ctx state id then state else failure state "loan expired during call"
+  | _ -> state
+
+let access ctx state uses =
+  let after = List.foldl (transfer ctx) state uses
+  List.foldl (borrowed ctx) after uses
+
+let projected state op =
+  match op with
+  | Anf.Field base index width ->
+    if index < 0 || index >= width then
+      failure state "projection outside the proven data shape"
+    else
+      { state with cells = Dict.insert base width state.cells }
+  | _ -> state
+
+let reps table ids = List.map (fun id -> Dict.get id table) ids
+
+validCall : Context -> Anf.Binding -> Bool
+let validCall ctx binding =
+  let table = ctx.fn.original.repr
+  match binding.op with
+  | Anf.Direct target args ->
+    match Dict.get target ctx.ownership.calls with
+    | None -> false
+    | Some sig ->
+      List.length args = List.length sig.borrowed && reps table args = List.map Some sig.shape.inputs && Dict.get binding.id table = Some sig.shape.output
+  | Anf.Compare _ left right -> Dict.get left table = Dict.get right table
+  | Anf.Arithmetic _ left right -> reps table [left, right] = [Some Anf.Raw, Some Anf.Raw]
+  | Anf.Negate id | Anf.Box id -> Dict.get id table = Some Anf.Raw
+  | _ -> List.all (fun id -> Dict.get id table = Some Anf.Word) (Anf.inputs binding.op)
+
+execute : Context -> State -> Owned.Step -> State
+let execute ctx state step =
+  match step with
+  | Owned.Dup id -> duplicate ctx state id
+  | Owned.Drop id -> release state id
+  | Owned.Reset id -> reset state id
+  | Owned.Eval binding token ->
+    if not (validCall ctx binding) then
+      failure state "invalid argument or result representation"
+    else
+      let table = ctx.ownership.calls
+      let prepared = useToken table state binding.op token
+      let after = access ctx prepared (CallFacts.inputs table binding.op)
+      define ctx (projected after binding.op) binding.id
+
+finish : Context -> State -> Set Int -> Option String
+let finish ctx state inherited =
+  let expected = List.filter (Owned.owned ctx.ownership) (Set.toList inherited)
+  if Option.isSome state.error then
+    state.error
+  else if not (Dict.isEmpty state.tokens) then
+    Some "unconsumed reuse token"
+  else if not (List.all (available ctx state) (Set.toList inherited)) then
+    Some "missing successor value"
+  else if Dict.toList state.owners <> List.map (fun id -> (id, 1)) expected then
+    Some "ownership imbalance at block exit"
+  else
+    None
+
+edge : Context -> State -> Int -> List Int -> List Int -> Option String
+let edge ctx state dest args drops =
+  match Dict.get dest ctx.blocks with
+  | None -> Some "missing branch target"
+  | Some next ->
+    let table = ctx.fn.original.repr
+    if reps table next.label.params <> reps table args then
+      Some "successor argument mismatch"
+    else
+      finish ctx (List.foldl release state drops) next.inherited
+
+let both left right = if Option.isSome left then left else right
+
+let validLoan pair =
+  match pair with
+  | (true, (param, arg)) -> param = arg
+  | _ -> true
+
+loop : Context -> List Int -> Bool
+let loop ctx args =
+  let fn = ctx.fn.original
+  let forwarded = List.zip ctx.fn.signature.borrowed (List.zip fn.arguments args)
+  reps fn.repr args = List.map Some fn.shape.inputs && List.all validLoan forwarded
+
+block : Context -> Option String -> Owned.Block -> Option String
+let block ctx previous source =
+  if Option.isSome previous then
+    previous
+  else
+    let tokens =
+      match ctx.fn.signature.reuse with
+      | Some width -> Dict.singleton Owned.Incoming width
+      | None -> Dict.empty
+    let initial = {
+      cells = Dict.empty,
+      defined = Set.empty,
+      error = None,
+      owners = Dict.empty,
+      tokens = tokens
+    }
+    let incoming = List.append source.label.params (Set.toList source.inherited)
+    let start = List.foldl (define ctx) initial incoming
+    let result = List.foldl (execute ctx) start source.steps
+    let next = access ctx result (CallFacts.outgoing ctx.fn.signature.borrowed source.exit)
+    match source.exit with
+    | Anf.Branch _ yes no -> both (edge ctx next yes [] source.yes) (edge ctx next no [] source.no)
+    | Anf.Jump dest args -> edge ctx next dest args []
+    | Anf.Recur args | Anf.Link _ args ->
+      if loop ctx args then finish ctx next Set.empty else Some "invalid loop argument transfer"
+    | Anf.Return id ->
+      if Dict.get id ctx.fn.original.repr = Some ctx.fn.signature.shape.output then
+        finish ctx next Set.empty
+      else
+        Some "invalid return representation"
+    | Anf.Trap -> finish ctx next Set.empty
+
+internal function : CallFacts.Table -> Owned.Function -> Result Unit String
+let function calls fn =
+  let table = Dict.fromList (List.map (fun b -> (b.label.id, b)) fn.blocks)
+  let ctx = {
+    blocks = table,
+    fn = fn,
+    ownership = { calls = calls, fn = fn.original, loans = fn.loans, signature = fn.signature }
+  }
+  match fn.blocks with
+  | [] -> Err "function has no entry"
+  | first :: _ ->
+    if first.label.id <> 0 || not (Set.isEmpty first.inherited) then
+      Err "entry requires unavailable values"
+    else if Dict.size table <> List.length fn.blocks then
+      Err "duplicate control-flow label"
+    else if List.length fn.signature.borrowed <> List.length fn.original.arguments then
+      Err "invalid borrow signature"
+    else
+      match List.foldl (block ctx) None fn.blocks with
+      | None -> Ok ()
+      | Some why -> Err why
+
+let verify calls result fn =
+  match result with
+  | Ok _ -> function calls fn
+  | Err e -> Err e
+
+internal check : Owned.Definition -> Result Unit String
+let check definition =
+  let all = definition.entry :: Dict.values definition.lambdas
+  List.foldl (verify definition.calls) (Ok ()) all

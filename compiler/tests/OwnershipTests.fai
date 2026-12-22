@@ -1,0 +1,127 @@
+module OwnershipTests
+
+let enabled = FunctionalOptimize.enabled
+
+let listMap = "let f xs =\n  match xs with\n  | [] -> []\n  | x :: tail -> (x + 1) :: f tail"
+
+let build text options =
+  match FunctionalLowerTests.build text options with
+  | Err reason -> Err reason
+  | Ok def ->
+    let facts = ScalarBorrow.solve [CallFacts.summarize def] Dict.empty
+    let signature = CallFacts.signature options def (Dict.getOr [] def.id facts)
+    let calls = Dict.singleton def.id signature
+    match Ownership.insert options calls def with
+    | Err reason -> Err reason
+    | Ok owned ->
+      match OwnershipVerify.check owned with
+      | Err reason -> Err reason
+      | Ok _ -> Ok owned
+
+let checked text =
+  match build text enabled with
+  | Ok _ -> Expect.isTrue "verified" true
+  | Err message -> Expect.fail message
+
+let reset step =
+  match step with
+  | Owned.Reset _ -> true
+  | _ -> false
+
+let reuseStep step =
+  match step with
+  | Owned.Eval _ (Some (Owned.Recycled _)) -> true
+  | _ -> false
+
+let allSteps def = List.concatMap (fun block -> block.steps) def.entry.blocks
+
+let reused _ =
+  match (build listMap enabled, build listMap { enabled with reuse = false }) with
+  | (Ok yes, Ok no) ->
+    let steps = allSteps yes
+    Expect.isTrue "one reset feeds one constructor" (List.length (List.filter reset steps) = 1 && List.length (List.filter reuseStep steps) = 1 && not (List.any reset (allSteps no)))
+  | (Err why, _) | (_, Err why) -> Expect.fail why
+
+let projection _ =
+  let text = "let f xs =\n  match xs with\n  | [] -> 0\n  | x :: _ -> x + 1"
+  match build text enabled with
+  | Err why -> Expect.fail why
+  | Ok result -> Expect.isTrue "inspect-only parameter" (result.entry.signature.borrowed = [true])
+
+let closure source placement =
+  match build source enabled with
+  | Err why -> Expect.fail why
+  | Ok result -> Expect.isTrue "closure placement" (Dict.values result.entry.closures = [placement])
+
+let mutate alter block = { block with steps = List.concatMap alter block.steps }
+
+let invalid alter expected =
+  match build listMap enabled with
+  | Err message -> Expect.fail message
+  | Ok verified ->
+    let fn = verified.entry
+    let broken = { fn with blocks = List.map (mutate alter) fn.blocks }
+    match OwnershipVerify.function verified.calls broken with
+    | Err why -> Expect.isTrue why (why = expected)
+    | Ok _ -> Expect.fail "accepted a broken ownership sequence"
+
+let forget step =
+  match step with
+  | Owned.Eval instruction (Some _) -> [Owned.Eval instruction None]
+  | _ -> [step]
+
+let early step =
+  match step with
+  | Owned.Eval binding _ ->
+    match binding.op with
+    | Anf.Field base 0 _ -> [Owned.Drop base, step]
+    | _ -> [step]
+  | _ -> [step]
+
+let duplicate step =
+  match step with
+  | Owned.Reset base -> [Owned.Dup base, step]
+  | _ -> [step]
+
+let pass _ =
+  let source =
+    "type T = | Pair Int Int\nlet helper x y = Pair x y\nlet f p =\n  match p with\n  | Pair a b -> helper b a"
+  let controls = { enabled with inline = false }
+  match FunctionalLowerTests.build source controls with
+  | Err reason -> Expect.fail reason
+  | Ok def ->
+    let receiver = {
+      borrowed = [false, false],
+      reuse = Some 2,
+      shape = { inputs = [Anf.Raw, Anf.Raw], output = Anf.Word }
+    }
+    let own = CallFacts.signature controls def [false]
+    let calls = Dict.fromList [(Global.name "M" "helper", receiver), (def.id, own)]
+    match Ownership.insert controls calls def with
+    | Err message -> Expect.fail message
+    | Ok owned ->
+      Expect.isTrue "forward the cell beyond the call boundary" (List.any reuseStep (allSteps owned) && OwnershipVerify.check owned = Ok ())
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "functional ownership" [
+  Test.test "unique list cells become reusable" reused,
+  Test.test "loan an inspected list" projection,
+  Test.test "transfer a token to a constructor helper" pass,
+  Test.test "static closure" (fun _ -> closure "let f a = fun b -> b" ClosureUse.Static),
+  Test.test "stack closure" (fun _ ->
+    closure "let f a =\n  let add b = a + b\n  add 4" ClosureUse.Stack),
+  Test.test "escaping closure" (fun _ -> closure "let f a = fun b -> a + b" ClosureUse.Heap),
+  Test.test "a partial application retains its callee" (fun _ ->
+    closure "let f a =\n  let add b c = a + b + c\n  add 4" ClosureUse.Heap),
+  Test.test "distinct releases across branches" (fun _ ->
+    checked "let f b x y = if b then [x, x] else [y]"),
+  Test.test "ownership through a join" (fun _ ->
+    checked "let f b x y =\n  let z = if b then x else y\n  [x, z]"),
+  Test.test "a later pattern can use a previously inspected parent" (fun _ ->
+    checked "let f xs =\n  match xs with\n  | [x] -> [x]\n  | _ -> xs"),
+  Test.test "reject unconsumed tokens" (fun _ -> invalid forget "unconsumed reuse token"),
+  Test.test "reject reads after a drop" (fun _ ->
+    invalid early "read after release or before definition"),
+  Test.test "reject a reset with an extra owner" (fun _ ->
+    invalid duplicate "reset does not consume the last local owner")
+]

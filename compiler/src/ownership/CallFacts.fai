@@ -1,0 +1,140 @@
+module CallFacts
+
+internal type Signature = { borrowed : List Bool, reuse : Option Int, shape : Anf.Shape }
+
+internal type Table = Dict Global.Name Signature
+
+internal type Access =
+  | Read
+  | Consume
+
+internal type Uses = List (Int * Access)
+
+let access pair =
+  match pair with
+  | (id, loan) -> (id, if loan then Read else Consume)
+
+let all mode args = List.map (fun id -> (id, mode)) args
+
+let apply mask args =
+  if List.length mask = List.length args then
+    List.map access (List.zip args mask)
+  else
+    all Consume args
+
+internal inputs : Table -> Anf.Operator -> Uses
+let inputs table op =
+  match op with
+  | Anf.Direct callee args ->
+    match Dict.get callee table with
+    | Some sig -> apply sig.borrowed args
+    | None -> all Consume args
+  | Anf.Closure _ _ | Anf.Apply _ _ | Anf.Make _ _ | Anf.Intrinsic _ _ ->
+    all Consume (Anf.inputs op)
+  | _ -> all Read (Anf.inputs op)
+
+internal outgoing : List Bool -> Anf.Exit -> Uses
+let outgoing loans exit =
+  match exit with
+  | Anf.Recur args -> apply loans args
+  | Anf.Link value args -> (value, Consume) :: apply loans args
+  | Anf.Branch flag _ _ -> [(flag, Read)]
+  | _ -> all Consume (Anf.operands exit)
+
+let bindingTarget names binding =
+  match binding.op with
+  | Anf.Direct callee _ | Anf.GlobalValue callee -> Set.insert callee names
+  | _ -> names
+
+let blockTargets names block = List.foldl bindingTarget names block.bindings
+
+let targets names fn = List.foldl blockTargets names fn.blocks
+
+let user env id =
+  match Dict.get id env with
+  | Some (FunctionInfo.Function _) -> true
+  | _ -> false
+
+internal calls : Anf.Definition -> List Global.Name
+let calls definition =
+  let entries = definition.entry :: Dict.values definition.lambdas
+  let used = List.foldl targets Set.empty entries
+  List.filter (fun id -> id = definition.id || user definition.targets id) (Set.toList used)
+
+let consumes facts id = Dict.insert id ScalarBorrow.Observed facts
+
+let forward callee index args facts =
+  match args with
+  | [] -> facts
+  | id :: rest ->
+    let next =
+      match Dict.getOr (ScalarBorrow.Forward []) id facts with
+      | ScalarBorrow.Observed -> facts
+      | ScalarBorrow.Forward targets ->
+        Dict.insert id (ScalarBorrow.Forward ((callee, index) :: targets)) facts
+    forward callee (index + 1) rest next
+
+let ordinary facts pair =
+  match pair with
+  | (id, Consume) -> consumes facts id
+  | _ -> facts
+
+let builder binding =
+  match binding.op with
+  | Anf.Make _ _ | Anf.Direct _ _ -> true
+  | _ -> false
+
+let uses reconstruct facts binding =
+  match binding.op with
+  | Anf.Direct target args -> forward target 0 args facts
+  | Anf.Field base _ _ -> if reconstruct then consumes facts base else facts
+  | op -> List.foldl ordinary facts (inputs Dict.empty op)
+
+// A borrowed loop argument must remain the identical loan on every
+// iteration. Changing a slot transfers an owner to the next iteration.
+let loop facts pair =
+  match pair with
+  | (before, after) -> if before = after then facts else consumes (consumes facts before) after
+
+let blockFacts params reconstruct facts block =
+  let next = List.foldl (uses reconstruct) facts block.bindings
+  match block.exit with
+  | Anf.Recur args -> List.foldl loop next (List.zip params args)
+  | Anf.Link value args -> List.foldl loop (consumes next value) (List.zip params args)
+  | exit -> List.foldl ordinary next (outgoing [] exit)
+
+requirement : Anf.Function -> Dict Int ScalarBorrow.Requirement -> Int -> ScalarBorrow.Requirement
+let requirement fn facts slot =
+  if Dict.get slot fn.repr = Some Anf.Raw then
+    ScalarBorrow.Observed
+  else
+    Dict.getOr (ScalarBorrow.Forward []) slot facts
+
+internal summarize : Anf.Definition -> ScalarBorrow.Summary
+let summarize definition =
+  let fn = definition.entry
+  let reconstruct = List.any (fun block -> List.any builder block.bindings) fn.blocks
+  let facts = List.foldl (blockFacts fn.arguments reconstruct) Dict.empty fn.blocks
+  { id = definition.id, requirements = List.map (requirement fn facts) fn.arguments }
+
+// A single-block constructor helper can consume a spare cell supplied
+// by its caller. Both direct and first-class entries accept a null token.
+internal reuse : Anf.Function -> Option Int
+let reuse fn =
+  match fn.blocks with
+  | [block] ->
+    match (block.exit, List.head (List.reverse block.bindings)) with
+    | (Anf.Return result, Some binding) ->
+      match binding.op with
+      | Anf.Make _ fields ->
+        if result = binding.id && not (List.isEmpty fields) then Some (List.length fields) else None
+      | _ -> None
+    | _ -> None
+  | _ -> None
+
+internal signature : FunctionalOptimize.Options -> Anf.Definition -> List Bool -> Signature
+let signature options definition loans =
+  let fn = definition.entry
+  let borrowed = if options.borrow then loans else List.map (fun _ -> false) fn.arguments
+  let token = if options.reuse && options.tokens then reuse fn else None
+  { borrowed = borrowed, reuse = token, shape = fn.shape }
