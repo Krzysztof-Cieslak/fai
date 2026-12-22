@@ -2,15 +2,14 @@ name: Compiler qualification
 
 on:
   workflow_dispatch:
-  pull_request:
-    branches: [bootstrap/compiler-services]
-    types: [labeled]
+  push:
+    branches: [bootstrap/self-build-qualification]
 
 permissions:
   contents: read
 
 concurrency:
-  group: compiler-qualification-${{ github.event.pull_request.head.sha || github.sha }}
+  group: compiler-qualification-${{ github.sha }}
   cancel-in-progress: false
 
 env:
@@ -23,17 +22,13 @@ env:
 jobs:
   self-build:
     name: Reproduce and measure the compiler on Linux x86-64
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.label.name == 'bootstrap-qualify' &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
-       github.head_ref == 'bootstrap/self-build-qualification')
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'Fai-Qualification=isolated')
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -65,7 +60,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && !cancelled()
         with:
-          name: self-build-${{ github.event.pull_request.head.sha || github.sha }}
+          name: self-build-${{ github.sha }}
           path: ${{ runner.temp }}/self-build.tar.gz
           retention-days: 14
           compression-level: 0
