@@ -41,15 +41,51 @@ let measure count fillers =
   else
     -1
 
-run : Console -> String -> String -> Unit / { Console }
-let run console repetitions fillers =
+let helper n =
+  Bytes.fromString ("module Helper\npublic helper : Int -> Int\nlet helper x = x + " ++ Int.toString n)
+
+let probe =
+  Bytes.fromString "module Probe\npublic probe : Int -> Int\nlet probe n = Helper.helper n"
+
+let loadModule db name =
+  let source = Bytes.fromString ("module " ++ name ++ "\npublic f : Int -> Int\nlet f x = x * 2")
+  ScalarBackend.put name source db
+
+let object = ScalarBackend.Object (Scalar.name "Probe" "probe")
+
+let scalarEdits count retained db runs edges =
+  if count <= 0 then
+    if Query.retained db = retained then runs * 10000000 + edges else (-1)
+  else
+    let updated = ScalarBackend.put "Helper" (helper (2 + count % 2)) db
+    let (next, answer) = Query.get object updated
+    match answer.result with
+    | Ok (ScalarBackend.Native _) ->
+      let trace = answer.trace
+      if ScalarWorkspace.count ScalarWorkspace.inference trace = 1 && ScalarWorkspace.count ScalarWorkspace.emission trace = 1 && not (List.member object trace.runs) then
+        scalarEdits (count - 1) retained next (runs + List.length trace.runs) (edges + trace.edges)
+      else
+        -1
+    | _ -> -1
+
+let scalar count fillers =
+  let names = List.map (fun i -> "F" ++ Int.toString i) (List.range 0 fillers)
+  let loaded = List.foldl loadModule (ScalarBackend.empty 32768) names
+  let db = ScalarBackend.put "Helper" (helper 1) (ScalarBackend.put "Probe" probe loaded)
+  let warm = ScalarWorkspace.run ScalarWorkspace.Objects ("Helper" :: "Probe" :: names) db
+  let value = scalarEdits count (Query.retained warm.db) warm.db 0 0
+  let (_, previous) = Query.get object warm.db
+  if Dict.size warm.output.objects = fillers + 2 && previous.trace.runs = [] then value else (-1)
+
+run : Console -> Bool -> String -> String -> Unit / { Console }
+let run console native repetitions fillers =
   match (Int.fromString repetitions, Int.fromString fillers) with
   | (Some n, Some modules) ->
     if n < 1 || n > 100000 || modules < 0 || modules > 1000 then
       console.writeLine "invalid workload"
     else
       let _ = begin 0
-      let value = measure n modules
+      let value = if native then scalar n modules else measure n modules
       let _ = finish 0
       console.writeLine (JsonText.object [
         ("runs", Int.toString (value / 10000000)),
@@ -60,5 +96,6 @@ let run console repetitions fillers =
 public main : Runtime -> Unit / { Console, Env }
 let main host =
   match host.env.args () with
-  | [count, fillers] -> run host.console count fillers
+  | [count, fillers] -> run host.console false count fillers
+  | ["scalar", count, fillers] -> run host.console true count fillers
   | _ -> host.console.writeLine "expected edit count and unrelated module count"

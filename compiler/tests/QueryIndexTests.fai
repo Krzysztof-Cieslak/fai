@@ -1,0 +1,108 @@
+module QueryIndexTests
+
+type Key =
+  | Leaf Int
+  | Choose
+  | Diamond
+  | Twice
+  | Chain Int
+  | Dynamic
+
+evaluate : Key -> Query.Step Int Key Int Int
+let evaluate key =
+  match key with
+  | Leaf i -> Query.Input i (fun input -> Query.Done (Option.withDefault (-1) input))
+  | Choose ->
+    Query.Input 0 (fun input -> Query.Demand (Leaf (if input = Some 1 then 1 else 2)) Query.Done)
+  | Diamond -> Query.Demand Choose (fun a -> Query.Demand Twice (fun b -> Query.Done (a + b)))
+  | Twice -> Query.Demand (Leaf 1) (fun x -> Query.Done (2 * x))
+  | Chain i ->
+    if i <= 0 then
+      Query.Demand Diamond Query.Done
+    else
+      Query.Demand (Chain (i - 1)) (fun x -> Query.Done (x + 1))
+  | Dynamic ->
+    Query.Input 3 (fun input ->
+      Query.Demand (if input = Some 1 then Dynamic else Choose) Query.Done)
+
+let initial capacity =
+  Query.indexed capacity evaluate (fun a b ->
+    a = b) |> Query.set 0 1 |> Query.set 1 7 |> Query.set 2 9
+
+let warm capacity =
+  let (a, _) = Query.get (Leaf 2) (initial capacity)
+  let (b, _) = Query.get Diamond a
+  b
+
+let pending _ =
+  let start = warm 0
+  let (partial, leaf) = Query.get (Leaf 1) (Query.set 1 10 start)
+  let (later, result) = Query.get Diamond (Query.set 2 11 partial)
+  let (_, old) = Query.get Diamond start
+  let (_, again) = Query.get Diamond later
+  Expect.isTrue "pending work survives a second revision" (leaf.trace.runs = [
+    Leaf 1
+  ] && result.result = Ok 30 && old.result = Ok 21 && again.trace.runs = [] && again.trace.edges = 0)
+
+let diamond _ =
+  let (_, result) = Query.get Diamond (Query.set 1 8 (warm 0))
+  Expect.isTrue "join runs after both children" (result.result = Ok 24 && result.trace.runs = [
+    Leaf 1,
+    Choose,
+    Twice,
+    Diamond
+  ])
+
+let switch _ =
+  let (initialDb, _) = Query.get Diamond (Query.set 2 7 (warm 0))
+  let (changed, first) = Query.get Diamond (Query.set 0 2 initialDb)
+  let (again, second) = Query.get Diamond (Query.set 1 13 changed)
+  let (_, last) = Query.get Diamond (Query.remove 2 again)
+  Expect.isTrue "equal value replaces dependencies" (first.result = Ok 21 && first.trace.runs = [
+    Choose
+  ] && second.result = Ok 33 && not (List.member Choose second.trace.runs) && last.result = Ok 25 && List.member Choose last.trace.runs)
+
+let reorder _ =
+  let (first, _) = Query.get Choose (initial 0)
+  let (both, _) = Query.get (Leaf 2) first
+  let (switched, answer) = Query.get Choose (Query.set 0 2 both)
+  let (_, updated) = Query.get Choose (Query.set 2 18 switched)
+  Expect.isTrue "a later dependency requires fresh validation" (answer.result = Ok 9 && updated.result = Ok 18)
+
+let cycle _ =
+  let (cold, _) = Query.get Dynamic (initial 0)
+  let (bad, failed) = Query.get Dynamic (Query.set 3 1 cold)
+  let (_, fixed) = Query.get Dynamic (Query.remove 3 (Query.set 1 8 bad))
+  Expect.isTrue "fall back to cycle detection and recover" (failed.result = Err Dynamic && fixed.result = Ok 8)
+
+let deep _ =
+  let (db, _) = Query.get (Chain 10000) (warm 0)
+  let (_, result) = Query.get (Chain 10000) (Query.set 1 10 db)
+  Expect.isTrue "a long change propagates iteratively" (result.result = Ok 10030 && List.length result.trace.runs = 10005)
+
+let churn n a b =
+  if n <= 0 then
+    true
+  else
+    let changed = if n % 7 = 0 then Query.remove (n % 3) else Query.set (n % 3) (n % 5)
+    let root = if n % 2 = 0 then Diamond else Choose
+    let (x, left) = Query.get root (changed a)
+    let (y, right) = Query.get root (changed b)
+    if left.result = right.result then churn (n - 1) x y else false
+
+let checked capacity =
+  let plain =
+    Query.create 0 evaluate (fun a b -> a = b) |> Query.set 0 1 |> Query.set 1 7 |> Query.set 2 9
+  Expect.isTrue "indexed reads agree with ordinary validation" (churn 1000 (warm capacity) plain)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "indexed query revisions" [
+  Test.test "edit between partial reads" pending,
+  Test.test "deduplicate scheduled readers" diamond,
+  Test.test "replace edges through early cutoff" switch,
+  Test.test "change dependency order" reorder,
+  Test.test "introduce and repair a cycle" cycle,
+  Test.test "propagate across ten thousand edges" deep,
+  Test.test "vary roots and membership" (fun _ -> checked 0),
+  Test.test "evict during demand" (fun _ -> checked 3)
+]
