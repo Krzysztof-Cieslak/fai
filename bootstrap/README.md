@@ -240,7 +240,11 @@ for the checks inside a compiler profile.
 `reports/self-build-ci.json` selects the verified run under `rebuilds/`.
 `reports/qualification-ci.json` is published only for a complete comparison.
 The manual **Compiler qualification** workflow runs the same commands and
-keeps raw artifacts for 14 days. The compiler and SDK in an archive are
+keeps raw artifacts for 14 days. While the compiler is developed separately,
+adding the `bootstrap-qualify` label to the same-repository self-build PR
+starts this workflow on the exact head commit. Remove and add the label
+again to request a new run. It first checks that the Linux host supports
+Bubblewrap's `--disable-userns` isolation. The compiler and SDK in an archive are
 executable native code; only execute trusted artifacts. To recover from a
 failed comparison, keep the failed run, verify the original seed and build
 in a new directory. Neither installation nor the public release channel is
