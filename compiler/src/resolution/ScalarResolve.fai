@@ -1,0 +1,205 @@
+module ScalarResolve
+
+type Context = { definitions : Set String, id : Scalar.Name, root : Int, tree : Ast.Module }
+
+type Locals = Dict String Int
+
+type Acc = { calls : Set Scalar.Name, errors : List Syntax.Issue, nodes : Dict Int Scalar.Op }
+
+offset : Context -> Ast.ExprId -> Int
+let offset context id = context.root - Ast.exprIndex id
+
+report : String -> Syntax.Span -> String -> Acc -> Acc
+let report code span text state =
+  let problem = Syntax.issue code span.start span.finish text
+  { state with errors = problem :: state.errors }
+
+let reject span text state = report "FAI7001" span text state
+
+let add index op state = { state with nodes = Dict.insert index op state.nodes }
+
+let bind tree pat slot locals state =
+  let node = Ast.pattern tree pat
+  match node.kind with
+  | Ast.Bind name -> (Dict.insert name slot locals, state)
+  | Ast.Wildcard -> (locals, state)
+  | _ -> (locals, reject node.span "expected a scalar parameter or binding pattern" state)
+
+let parameters tree ids i locals state =
+  match ids with
+  | [] -> (locals, state)
+  | pat :: rest ->
+    let node = Ast.pattern tree pat
+    let checked =
+      match node.kind with
+      | Ast.Bind name ->
+        if Dict.member name locals then
+          report "FAI2011" node.span ("duplicate parameter `" ++ name ++ "`") state
+        else
+          state
+      | _ -> state
+    let (names, next) = bind tree pat (Scalar.parameter i) locals checked
+    parameters tree rest (i + 1) names next
+
+let name tree id =
+  match (Ast.expression tree id).kind with
+  | Ast.Var symbol -> Some symbol
+  | Ast.Paren inner -> name tree inner
+  | _ -> None
+
+target : Context -> Ast.ExprId -> Option Scalar.Name
+let target context id =
+  match (Ast.expression context.tree id).kind with
+  | Ast.Var binding -> Some (Scalar.name context.id.scope binding)
+  | Ast.Get base binding ->
+    match name context.tree base with
+    | Some scope ->
+      let first = String.take 1 scope
+      if first >= "A" && first <= "Z" then Some (Scalar.name scope binding) else None
+    | None -> None
+  | Ast.Paren inner -> target context inner
+  | _ -> None
+
+let flatten tree id args =
+  match (Ast.expression tree id).kind with
+  | Ast.App func arg -> flatten tree func (arg :: args)
+  | Ast.Paren inner -> flatten tree inner args
+  | _ -> (id, args)
+
+receiver : Context -> Locals -> Ast.ExprId -> Option Int
+let receiver context locals func =
+  match (Ast.expression context.tree func).kind with
+  | Ast.Get console "writeLine" ->
+    match (Ast.expression context.tree console).kind with
+    | Ast.Get host "console" ->
+      match name context.tree host with
+      | Some local -> Dict.get local locals
+      | None -> None
+    | _ -> None
+  | _ -> None
+
+let binary symbol =
+  match symbol with
+  | "+" | "-" | "*" | "/" | "%" | "=" | "<>" | "<" | ">" | "<=" | ">=" | "&&" | "||" -> true
+  | _ -> false
+
+let global index callee args state = add index (Scalar.Call callee args) { state with
+  calls = Set.insert callee state.calls
+}
+
+variable : Context -> Locals -> Int -> String -> Acc -> Acc
+let variable context locals index symbol state =
+  match Dict.get symbol locals with
+  | Some slot -> add index (Scalar.Local slot) state
+  | None ->
+    if Set.member symbol context.definitions then
+      global index (Scalar.name context.id.scope symbol) [] state
+    else
+      match symbol with
+      | "true" -> add index (Scalar.Flag true) state
+      | "false" -> add index (Scalar.Flag false) state
+      | _ -> global index (Scalar.name context.id.scope symbol) [] state
+
+// Restrict the console projection to a known receiver and argument form.
+// Type checking still requires a Runtime input and the Console effect.
+printValue : Context -> Locals -> Int -> Int -> Ast.ExprId -> Acc -> Acc
+let printValue context locals index host arg state =
+  let node = Ast.expression context.tree arg
+  match node.kind with
+  | Ast.Paren inner -> printValue context locals index host inner state
+  | Ast.Text raw ->
+    match Literal.string raw with
+    | Ok text -> add index (Scalar.PrintText host text) state
+    | Err why -> reject node.span why state
+  | Ast.App func value ->
+    if target context func = Some (Scalar.name "Int" "toString") then
+      let next = expression context locals value state
+      add index (Scalar.PrintInt host (offset context value)) next
+    else
+      reject node.span "expected Int.toString or a text literal" state
+  | _ -> reject node.span "expected Int.toString or a text literal" state
+
+application : Context -> Locals -> Int -> Ast.ExprId -> Acc -> Acc
+let application context locals index id state =
+  let (func, args) = flatten context.tree id []
+  let span = (Ast.expression context.tree func).span
+  match (receiver context locals func, args) with
+  | (Some host, [arg]) -> printValue context locals index host arg state
+  | _ ->
+    match target context func with
+    | None -> reject span "expected a direct scalar function" state
+    | Some callee ->
+      let local = callee.scope = context.id.scope
+      if local && Dict.member callee.binding locals then
+        reject span "calling a local function value requires closure lowering" state
+      else
+        let next = List.foldl (fun acc arg -> expression context locals arg acc) state args
+        let ids = List.map (offset context) args
+        match (callee.binding, ids) with
+        | ("not", [arg]) ->
+          if local && not (Set.member "not" context.definitions) then
+            add index (Scalar.Unary "not" arg) next
+          else
+            global index callee ids next
+        | _ -> global index callee ids next
+
+block : Context -> Locals -> Int -> List Ast.Statement -> Ast.ExprId -> List Int -> Acc -> Acc
+let block context locals index statements tail reversed state =
+  match statements with
+  | [] ->
+    let next = expression context locals tail state
+    add index (Scalar.Sequence (List.reverse reversed) (offset context tail)) next
+  | stmt :: rest ->
+    if not (List.isEmpty stmt.params) then
+      reject stmt.span "a local function requires closure lowering" state
+    else
+      let next = expression context locals stmt.value state
+      let slot = offset context stmt.value
+      let (names, bound) = bind context.tree stmt.pat slot locals next
+      block context names index rest tail (slot :: reversed) bound
+
+expression : Context -> Locals -> Ast.ExprId -> Acc -> Acc
+let expression context locals id state =
+  let node = Ast.expression context.tree id
+  let index = offset context id
+  match node.kind with
+  | Ast.Integer raw ->
+    match LexNumber.integer raw with
+    | Some n -> add index (Scalar.Number n) state
+    | None -> report "FAI1005" node.span "invalid integer" state
+  | Ast.UnitValue -> add index Scalar.Unit state
+  | Ast.Var symbol -> variable context locals index symbol state
+  | Ast.App _ _ | Ast.Get _ _ -> application context locals index id state
+  | Ast.Paren inner ->
+    add index (Scalar.Alias (offset context inner)) (expression context locals inner state)
+  | Ast.Infix op a b ->
+    let symbol = Option.withDefault "" (name context.tree op)
+    if binary symbol then
+      let first = expression context locals a state
+      let second = expression context locals b first
+      add index (Scalar.Binary symbol (offset context a) (offset context b)) second
+    else
+      reject (Ast.expression context.tree op).span ("unsupported operator `" ++ symbol ++ "`") state
+  | Ast.Prefix op arg ->
+    if name context.tree op = Some "-" then
+      add index (Scalar.Unary "-" (offset context arg)) (expression context locals arg state)
+    else
+      reject node.span "unsupported prefix operator" state
+  | Ast.If cond yes no ->
+    let first = expression context locals cond state
+    let second = expression context locals yes first
+    let third = expression context locals no second
+    add index (Scalar.Branch (offset context cond) (offset context yes) (offset context no)) third
+  | Ast.Block stmts tail -> block context locals index stmts tail [] state
+  | _ -> reject node.span "expression outside the scalar subset" state
+
+internal resolve : Ast.Module -> Set String -> Scalar.Name -> List Ast.PatId -> Ast.ExprId -> Result Scalar.Body (List Syntax.Issue)
+let resolve tree definitions id params root =
+  let context = { definitions = definitions, id = id, root = Ast.exprIndex root, tree = tree }
+  let initial = { calls = Set.empty, errors = [], nodes = Dict.empty }
+  let (locals, state) = parameters tree params 0 Dict.empty initial
+  let result = expression context locals root state
+  if List.isEmpty result.errors then
+    Ok { calls = Set.toList result.calls, id = id, nodes = result.nodes }
+  else
+    Err (List.reverse result.errors)

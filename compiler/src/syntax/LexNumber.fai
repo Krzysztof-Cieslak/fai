@@ -51,6 +51,15 @@ let magnitude bytes base limit i current any overflow =
   else
     (i, current, any, overflow)
 
+/// Recover the signed bit pattern after tokenization has checked the magnitude.
+internal integer : String -> Option Int
+let integer text =
+  let bytes = Bytes.fromString text
+  let base = radix bytes 0
+  let first = if base = 10 then 0 else 2
+  let (end, n, any, overflow) = magnitude bytes base (cutoff base) first 0 false false
+  if any && not overflow && end = Bytes.length bytes then Some n else None
+
 let digits bytes i =
   let b = at bytes i
   if decimal b || b = 95 then digits bytes (i + 1) else i

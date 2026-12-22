@@ -1,0 +1,72 @@
+module ScalarFileTests
+
+let checked text =
+  let bytes = Bytes.fromString text
+  let lexed = Lex.scan bytes
+  let parsed = Parser.parse bytes lexed (Layout.apply bytes lexed)
+  if List.isEmpty parsed.diagnostics then
+    ScalarFile.collectFile parsed.tree
+  else
+    Err parsed.diagnostics
+
+let errorAt code start end text =
+  match checked text with
+  | Err [issue] ->
+    Expect.isTrue issue.message (issue.code = code && issue.span = Syntax.span start end)
+  | _ -> Expect.fail ("expected " ++ code)
+
+let mutual _ =
+  let text = "module M\nlet a n = b n\nlet b n = a n\nlet other n = a n"
+  match checked text with
+  | Err _ -> Expect.fail "unexpected error"
+  | Ok file ->
+    let keys = List.map (Scalar.name "M") ["a", "b"]
+    Expect.isTrue "same component" (Dict.get (Scalar.name "M" "a") file.groups = Some keys && Dict.get (Scalar.name "M" "b") file.groups = Some keys && Dict.get (Scalar.name "M" "other") file.groups = Some [
+      Scalar.name "M" "other"
+    ])
+
+let signature _ =
+  let text = "module M\na : Int -> Int\nlet a n = b n\nlet b n = a n"
+  match checked text with
+  | Err _ -> Expect.fail "unexpected error"
+  | Ok file ->
+    let a = Scalar.name "M" "a"
+    let b = Scalar.name "M" "b"
+    Expect.isTrue "signature cuts recursion" (Dict.get a file.groups = Some [
+      a
+    ] && Dict.get b file.groups = Some [b])
+
+let relative _ =
+  let first = checked "module M\nlet f x = x + 1"
+  let second = checked "module M\n// λ😀\nlet g y = y * 99\nlet f x = x + 1"
+  let f = Scalar.name "M" "f"
+  match (first, second) with
+  | (Ok old, Ok next) ->
+    Expect.isTrue "relative expression IDs" (Dict.get f old.bodies = Dict.get f next.bodies && Dict.get f old.sites <> Dict.get f next.sites)
+  | _ -> Expect.fail "unexpected error"
+
+let deep _ =
+  let chain = List.map (fun i -> (i, [i + 1])) (List.range 0 10000)
+  let groups = Components.groups (Dict.fromList chain)
+  Expect.isTrue "long dependency chain" (Dict.size groups = 10000 && Dict.get 9999 groups = Some [
+    9999
+  ])
+
+let text _ = Expect.isTrue "literal" (Literal.string "\"λ\\n\\u{1F600}\\0\"" = Ok "λ\n😀\0")
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "scalar module structure" [
+  Test.test "group unsigned recursive functions" mutual,
+  Test.test "cut inference edges at signatures" signature,
+  Test.test "preserve bodies across source movement" relative,
+  Test.test "traverse long dependency chains without native recursion" deep,
+  Test.test "decode Unicode escapes and embedded nulls" text,
+  Test.test "unsigned word literal preserves its bits" (fun _ ->
+    Expect.isTrue "full width" (LexNumber.integer "0xFFFF_FFFF_FFFF_FFFF" = Some (-1))),
+  Test.test "require a public signature" (fun _ ->
+    errorAt "FAI3003" 9 25 "module M\npublic let f = 1"),
+  Test.test "duplicate binding" (fun _ -> errorAt "FAI2004" 19 28 "module M\nlet f = 1\nlet f = 2"),
+  Test.test "orphan signature" (fun _ -> errorAt "FAI2005" 9 16 "module M\nf : Int"),
+  Test.test "unsupported syntax stays located" (fun _ ->
+    errorAt "FAI7001" 17 20 "module M\nlet f = [1]")
+]

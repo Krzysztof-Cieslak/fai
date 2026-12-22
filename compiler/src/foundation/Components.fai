@@ -1,0 +1,49 @@
+module Components
+
+// Kosaraju's two traversals use explicit enter and leave events. A
+// component is identified by its sorted members, independent of discovery.
+type Visit 'k =
+  | Enter 'k
+  | Leave 'k
+
+let addEdges graph key edges reversed =
+  let targets = List.filter (fun to -> Dict.member to graph) edges
+  List.foldl (fun acc to -> Dict.insert to (key :: Dict.getOr [] to acc) acc) reversed targets
+
+let postorder graph work visited order =
+  match work with
+  | [] -> order
+  | Leave key :: rest -> postorder graph rest visited (key :: order)
+  | Enter key :: rest ->
+    if Set.member key visited || not (Dict.member key graph) then
+      postorder graph rest visited order
+    else
+      let children = List.map Enter (Dict.getOr [] key graph)
+      postorder graph (List.append children (Leave key :: rest)) (Set.insert key visited) order
+
+let collect graph work visited members =
+  match work with
+  | [] -> (visited, List.sort members)
+  | key :: rest ->
+    if Set.member key visited then
+      collect graph rest visited members
+    else
+      let next = List.append (Dict.getOr [] key graph) rest
+      collect graph next (Set.insert key visited) (key :: members)
+
+let components graph order visited result =
+  match order with
+  | [] -> result
+  | key :: rest ->
+    if Set.member key visited then
+      components graph rest visited result
+    else
+      let (seen, members) = collect graph [key] visited []
+      let next = List.foldl (fun groups k -> Dict.insert k members groups) result members
+      components graph rest seen next
+
+internal groups : Dict 'k (List 'k) -> Dict 'k (List 'k)
+let groups graph =
+  let order = postorder graph (List.map Enter (Dict.keys graph)) Set.empty []
+  let inverse = Dict.foldl (addEdges graph) Dict.empty graph
+  components inverse order Set.empty Dict.empty

@@ -1,0 +1,96 @@
+module Scalar
+
+// A qualified name is unambiguous in a fixed graph of workspace modules.
+internal type Name = { binding : String, scope : String }
+
+internal name : String -> String -> Name
+let name scope binding = { binding = binding, scope = scope }
+
+internal text : Name -> String
+let text id = id.scope ++ "." ++ id.binding
+
+internal type Ty =
+  | Integer
+  | Boolean
+  | UnitValue
+  | RuntimeValue
+  | Meta Name Int
+
+internal type Signature = { console : Bool, inputs : List Ty, result : Ty }
+
+internal type Declaration = {
+  arity : Int,
+  signature : Option Signature,
+  visibility : Ast.Visibility
+}
+
+// The root has index zero. A child's index is its distance from the
+// root in the expression arena, invariant under edits to earlier bodies.
+// Negative slots denote parameters; nonnegative locals are let RHS IDs.
+internal type Op =
+  | Number Int
+  | Flag Bool
+  | Unit
+  | Local Int
+  | Alias Int
+  | Binary String Int Int
+  | Unary String Int
+  | Branch Int Int Int
+  | Sequence (List Int) Int
+  | Call Name (List Int)
+  | PrintInt Int Int
+  | PrintText Int String
+
+internal type Body = { calls : List Name, id : Name, nodes : Dict Int Op }
+
+internal type Site = { declaration : Syntax.Span, root : Int }
+
+internal type File = {
+  bodies : Dict Name Body,
+  declarations : Dict Name Declaration,
+  groups : Dict Name (List Name),
+  name : String,
+  sites : Dict Name Site,
+  tree : Ast.Module
+}
+
+internal type Typed = { body : Body, signature : Signature, types : Dict Int Ty }
+
+internal type Error = { code : String, id : Name, message : String, node : Int }
+
+internal error : String -> Name -> Int -> String -> Error
+let error code id node message = { code = code, id = id, message = message, node = node }
+
+internal parameter : Int -> Int
+let parameter index = -1 - index
+
+internal show : Ty -> String
+let show ty =
+  match ty with
+  | Integer -> "Int"
+  | Boolean -> "Bool"
+  | UnitValue -> "Unit"
+  | RuntimeValue -> "Runtime"
+  | Meta _ _ -> "_"
+
+internal signatureText : Signature -> String
+let signatureText shape =
+  let pieces = List.map show (List.append shape.inputs [shape.result])
+  String.join " -> " pieces ++ (if shape.console then " / { Console }" else "")
+
+internal unsupported : Syntax.Span -> String -> Syntax.Issue
+let unsupported span message = Syntax.issue "FAI7001" span.start span.finish message
+
+internal locate : File -> Error -> Syntax.Issue
+let locate file error =
+  let span =
+    match Dict.get error.id file.sites with
+    | None -> file.tree.header
+    | Some site ->
+      if error.node < 0 then
+        site.declaration
+      else
+        match Array.get (site.root - error.node) file.tree.expressions with
+        | Some expr -> expr.span
+        | None -> site.declaration
+  Syntax.issue error.code span.start span.finish error.message
