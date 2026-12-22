@@ -129,10 +129,9 @@ let execute suite runtime =
     ContractTerm.once result detail
   publish (arguments run)
 
-internal create : Algebra.Catalog -> Global.Name -> FunctionInfo.Typed -> Result Functional.Module Global.Problem
-let create catalog id typed =
-  let sig = typed.signature
-  let subject = ContractTerm.reference typed.body.id
+internal create : Algebra.Catalog -> ArbitraryGraph.Overrides -> Global.Name -> Global.Name -> FunctionInfo.Signature -> Result Functional.Module Global.Problem
+let create catalog overrides id original sig =
+  let subject = ContractTerm.reference original
   let file = ContractTerm.empty id.scope
   let entry body = Ok (ContractTerm.define id None body file)
   match Global.subject id with
@@ -144,7 +143,7 @@ let create catalog id typed =
         match types with
         | [single] -> single
         | _ -> Poly.Apply "*" types
-      match ContractArbitrary.generate catalog id ty file with
+      match ContractArbitrary.generate catalog overrides id ty file with
       | Ok (generator, helpers) ->
         Ok (ContractTerm.define id None (propertyBody subject sig.arity generator) helpers)
       | Err reason -> Err reason

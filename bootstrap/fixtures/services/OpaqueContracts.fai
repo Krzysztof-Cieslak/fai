@@ -1,0 +1,5 @@
+module OpaqueContracts
+
+forall box: Secrets.wrap (Secrets.unwrap box) = box
+forall point: Secrets.total point = Secrets.total point
+forall tree: Dict.size tree = Dict.size tree
