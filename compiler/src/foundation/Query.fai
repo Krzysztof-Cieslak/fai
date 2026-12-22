@@ -114,49 +114,62 @@ type Work 'i 'q 'a 'v =
   | Compute 'q (Step 'i 'q 'a 'v) (List (Edge 'i 'q))
   | Deliver 'q (Memo 'i 'q 'v)
 
+internal type Progress 'i 'q 'a 'v =
+  | Pause (Unit -> Progress 'i 'q 'a 'v)
+  | Complete (Database 'i 'q 'a 'v) (Answer 'q 'v)
+
+// Give a session a chance to observe a newer input revision between
+// bounded chunks of query work. Pure callers can drain the same computation.
+drive : Int -> Work 'i 'q 'a 'v -> List (Frame 'i 'q 'a 'v) -> Set 'q -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
+let drive budget work stack active trace db =
+  if budget <= 0 then
+    Pause (fun _ -> drive 128 work stack active trace db)
+  else
+    step (budget - 1) work stack active trace db
+
 // Validate dependencies in read order. Stop at the first changed edge:
 // the old continuation may have been on a branch that is now unreachable.
-drive : Work 'i 'q 'a 'v -> List (Frame 'i 'q 'a 'v) -> Set 'q -> Trace 'q -> Database 'i 'q 'a 'v -> Database 'i 'q 'a 'v * Answer 'q 'v
-let drive work stack active trace db =
+step : Int -> Work 'i 'q 'a 'v -> List (Frame 'i 'q 'a 'v) -> Set 'q -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
+let step budget work stack active trace db =
   match work with
   | Fetch key ->
     if Set.member key active then
-      (db, { result = Err key, trace = { trace with runs = List.reverse trace.runs } })
+      Complete db { result = Err key, trace = { trace with runs = List.reverse trace.runs } }
     else
       match Dict.get key db.memos with
       | Some memo ->
         if memo.verified = db.clock then
-          drive (Deliver key memo) stack active { trace with hits = trace.hits + 1 } db
+          drive budget (Deliver key memo) stack active { trace with hits = trace.hits + 1 } db
         else
-          drive (Validate key memo memo.dependencies) stack (Set.insert key active) trace db
-      | None -> drive (Start key) stack (Set.insert key active) trace db
+          drive budget (Validate key memo memo.dependencies) stack (Set.insert key active) trace db
+      | None -> drive budget (Start key) stack (Set.insert key active) trace db
   | Validate key memo dependencies ->
     match dependencies with
     | [] ->
       let confirmed = { memo with verified = db.clock }
       let (next, count) = save key confirmed db
-      drive (Deliver key confirmed) stack active { trace with
+      drive budget (Deliver key confirmed) stack active { trace with
         evictions = trace.evictions + count,
         hits = trace.hits + 1
       } next
     | Source input stamp :: rest ->
       let (current, _) = read input db
       let action = if current = stamp then Validate key memo rest else Start key
-      drive action stack active { trace with edges = trace.edges + 1 } db
+      drive budget action stack active { trace with edges = trace.edges + 1 } db
     | Derived child stamp :: rest ->
-      drive (Fetch child) (Verify key memo rest stamp :: stack) active { trace with
+      drive budget (Fetch child) (Verify key memo rest stamp :: stack) active { trace with
         edges = trace.edges + 1
       } db
   | Start key ->
     let initial = db.evaluate key
-    drive (Compute key initial []) stack active { trace with runs = key :: trace.runs } db
+    drive budget (Compute key initial []) stack active { trace with runs = key :: trace.runs } db
   | Compute key step deps ->
     match step with
     | Input input continue ->
       let (stamp, value) = read input db
-      drive (Compute key (continue value) (Source input stamp :: deps)) stack active trace db
+      drive budget (Compute key (continue value) (Source input stamp :: deps)) stack active trace db
     | Demand child continue ->
-      drive (Fetch child) (Resume key continue deps :: stack) active trace db
+      drive budget (Fetch child) (Resume key continue deps :: stack) active trace db
     | Done value ->
       let stamp =
         match Dict.get key db.memos with
@@ -169,22 +182,56 @@ let drive work stack active trace db =
         verified = db.clock
       }
       let (next, count) = save key memo db
-      drive (Deliver key memo) stack active { trace with
+      drive budget (Deliver key memo) stack active { trace with
         evictions = trace.evictions + count,
         unchanged = trace.unchanged + (if stamp <> db.clock then 1 else 0)
       } next
   | Deliver key memo ->
     let remaining = Set.remove key active
     match stack with
-    | [] -> (db, { result = Ok memo.value, trace = { trace with runs = List.reverse trace.runs } })
+    | [] -> Complete db {
+      result = Ok memo.value,
+      trace = { trace with runs = List.reverse trace.runs }
+    }
     | Resume parent continue deps :: rest ->
-      drive (Compute parent (continue memo.value) (Derived key memo.changed :: deps)) rest remaining trace db
+      drive budget (Compute parent (continue memo.value) (Derived key memo.changed :: deps)) rest remaining trace db
     | Verify parent old deps stamp :: rest ->
       let action = if stamp = memo.changed then Validate parent old deps else Start parent
-      drive action rest remaining trace db
+      drive budget action rest remaining trace db
+
+internal begin : 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
+let begin key db =
+  drive 128 (Fetch key) [] Set.empty {
+    edges = 0,
+    evictions = 0,
+    hits = 0,
+    runs = [],
+    unchanged = 0
+  } db
+
+let drain progress =
+  match progress with
+  | Complete db answer -> (db, answer)
+  | Pause resume -> drain (resume ())
 
 /// Return the updated database and a request-local trace. An ordinary
 /// cyclic dependency fails without publishing any unfinished result.
 internal get : 'q -> Database 'i 'q 'a 'v -> Database 'i 'q 'a 'v * Answer 'q 'v
-let get key db =
-  drive (Fetch key) [] Set.empty { edges = 0, evictions = 0, hits = 0, runs = [], unchanged = 0 } db
+let get key db = drain (begin key db)
+
+// Only a session can establish that parallel readers started from the
+// same input history. Incorporate completed entries without replacing the
+// unrelated results another reader published in the meantime.
+internal merge : List 'q -> Database 'i 'q 'a 'v -> Database 'i 'q 'a 'v -> Database 'i 'q 'a 'v
+let merge keys snapshot db =
+  if snapshot.clock <> db.clock then db else List.foldl (copyMemo snapshot) db keys
+
+let copyMemo snapshot db key =
+  match Dict.get key snapshot.memos with
+  | Some memo ->
+    if memo.verified = db.clock then
+      let (next, _) = save key memo db
+      next
+    else
+      db
+  | None -> db

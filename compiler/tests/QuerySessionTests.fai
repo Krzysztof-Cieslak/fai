@@ -1,0 +1,71 @@
+module QuerySessionTests
+
+evaluate : Int -> Query.Step Int Int Int Int
+let evaluate key =
+  if key = 0 then
+    Query.Input 0 (fun input -> Query.Done (Option.withDefault 0 input))
+  else if key < 0 then Query.Done key else Query.Demand (key - 1) (fun n -> Query.Done (n + 1))
+
+let initial = Query.set 0 4 (Query.create 0 evaluate (fun a b -> a = b))
+
+answer : Option (QuerySession.Outcome Int Int) -> Option (Result Int Int)
+let answer result = Option.map (fun outcome -> outcome.answer.result) result
+
+retry : Test.Context -> Test.Check / { Concurrency }
+let retry ctx =
+  let session = QuerySession.create ctx.runtime.concurrency initial
+  match QuerySession.begin session 1000 with
+  | None -> Expect.fail "read cancelled before starting"
+  | Some pending ->
+    let updated = QuerySession.edit session 0 (Some 40)
+    let completed = QuerySession.awaitRead pending
+    let warm = QuerySession.get session 1000
+    Expect.isTrue "publish only the latest revision" (answer completed = Some (Ok 1040) && Option.map (fun x ->
+      x.retries) completed = Some 1 && Option.map (fun x ->
+      x.revision) completed = updated && Option.map (fun x -> x.answer.trace.runs) warm = Some [])
+
+parallel : Test.Context -> Test.Check / { Concurrency }
+let parallel ctx =
+  let c = ctx.runtime.concurrency
+  let session = QuerySession.create c initial
+  let (first, second) =
+    Async.parallel2 c (fun _ ->
+      QuerySession.get session 500) (fun _ -> QuerySession.get session (-1))
+  let a = QuerySession.get session 500
+  let b = QuerySession.get session (-1)
+  Expect.isTrue "independent results remain warm" (answer first = Some (Ok 504) && answer second = Some (Ok (-1)) && Option.map (fun x ->
+    x.answer.trace.runs) a = Some [] && Option.map (fun x -> x.answer.trace.runs) b = Some [])
+
+remove : Test.Context -> Test.Check / { Concurrency }
+let remove ctx =
+  let session = QuerySession.create ctx.runtime.concurrency initial
+  match QuerySession.begin session 0 with
+  | None -> Expect.fail "read cancelled before starting"
+  | Some pending ->
+    let _ = QuerySession.edit session 0 None
+    let completed = QuerySession.awaitRead pending
+    Expect.isTrue "completed stale work is discarded too" (answer completed = Some (Ok 0))
+
+overlap : Test.Context -> Test.Check / { Concurrency }
+let overlap ctx =
+  let session = QuerySession.create ctx.runtime.concurrency initial
+  let first = QuerySession.begin session 0
+  let second = QuerySession.begin session (-1)
+  match (first, second) with
+  | (Some a, Some b) ->
+    let _ = QuerySession.awaitRead a
+    let _ = QuerySession.awaitRead b
+    let x = QuerySession.get session 0
+    let y = QuerySession.get session (-1)
+    Expect.isTrue "both published" (Option.map (fun result ->
+      result.answer.trace.runs) x = Some [] && Option.map (fun result ->
+      result.answer.trace.runs) y = Some [])
+  | _ -> Expect.fail "unexpected cancellation"
+
+tests : Test.Suite Test.Context { Concurrency }
+let tests = Test.describe "query snapshots" [
+  Test.test "an edit interrupts a suspended read" retry,
+  Test.test "concurrent readers preserve both results" parallel,
+  Test.test "same-revision commits merge deterministically" overlap,
+  Test.test "input removal precedes publication" remove
+]
