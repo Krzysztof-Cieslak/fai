@@ -222,6 +222,8 @@ distribution remain outside this private protocol.
 fai-boot program check SDK FILE...
 fai-boot program observe SDK FILE...
 fai-boot program audit MODE SDK FILE...
+fai-boot program snapshot MODE SDK ENTRY [FILE...]
+fai-boot program profile MODE SDK FILE...
 fai-boot program build MODE ADAPTER IDENTITY CACHE WORK CC SDK [FLAGS...] -- ENTRY [FILE...]
 fai-boot program run MODE ADAPTER WORK SDK [--library PATH]... ENTRY [FILE...] [-- ARG...]
 fai-boot program test MODE ADAPTER WORK SDK [--library PATH]... [OPTIONS...] FILE...
@@ -264,6 +266,41 @@ uniform conversions. Bounded same-file dictionary selections can evaluate
 the receiver's branches, bind captures, and run a selected scalar method
 directly. Unknown dictionaries use normal dispatch. Compare identical
 source with `no-options`, `no-results` or `no-dictionaries`.
+
+For an eligible `(Int, state)` pair the direct entry returns the owned
+uniform state followed by a raw integer. A first-class return rebuilds the
+boxed pair in source order. Branch joins and compatible recursive transfers
+keep both lanes together. `no-spread` disables this representation and Float
+aggregate spreading. A `List.map` directly over `List.range` can build the
+output spine without the input spine, evaluating each bound once. A length
+consumer can count matches without an intermediate filtered spine when the
+element type is known to be free of native resources. `no-fusion` keeps the
+intermediate sequences. The compiler itself uses these shapes in its builders
+and reports.
+
+### Comparing compiler generations
+
+`snapshot` streams JSON lines. On success the first line contains
+`schemaVersion`, `ok`, the definition `count` and the SHA-256 digest of the
+launcher instructions. The remaining lines enumerate the executable's
+definitions in name order. The typed view records local node IDs, literal
+bits, binders, resolved targets and the solved types of expressions and
+locals. Identical solved types share an index in a per-definition table.
+The physical view records any change caused by representation expansion.
+Generated loops identify their owner. The owned view includes ordered
+operations, acquisition and release, token origin, control-flow edges, block
+parameters, register layouts, call conventions and closure placement. Each
+line also identifies the exact encoded native batch. An error response or
+a truncated stream invalidates the comparison.
+
+`profile` checks all definitions, including unreachable functions. It
+demands lowering and the call graph, calling conventions, ownership and
+verification, native instructions and batch encoding in that order. Each
+family gets the database returned by the preceding family. The response
+contains work counters, milliseconds and a digest for every instruction
+batch. This timing excludes native object construction and linking.
+The [qualification commands](../bootstrap/README.md#compiler-self-build)
+also measure end-to-end requests and check the emitted objects.
 
 ### Requests and isolation
 
