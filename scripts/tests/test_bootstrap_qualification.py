@@ -1,0 +1,139 @@
+"""Qualification requires independent observations and exact input coverage."""
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bootstrap_measure as measure
+import bootstrap_qualification as qualification
+import bootstrap_rebuild as rebuild
+import bootstrap_verify as verify
+
+
+class EvidenceTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.parent = Path(temporary.name).resolve()
+        self.path = self.parent / "edits.json"
+        self.directory = self.parent / "edits-x"
+        self.directory.mkdir()
+        self.answer = {"ok": True}
+        rebuild.write(self.directory / "result.json", self.answer)
+        self.inputs = {"source": "a"}
+        self.record = {"schemaVersion": 1, "part": "edits", "inputs": self.inputs,
+                       "files": rebuild.inventory(self.directory), "directory": "edits-x"}
+        rebuild.write(self.path, self.record)
+
+    def test_reopen_measurements(self):
+        self.assertEqual(qualification.completed(self.path, "edits", self.inputs), self.answer)
+
+    def test_unexpected_artifact(self):
+        (self.directory / "extra.o").touch()
+        with self.assertRaisesRegex(ValueError, "modified"):
+            qualification.completed(self.path, "edits", self.inputs)
+
+    def test_modified_result(self):
+        rebuild.write(self.directory / "result.json", {"ok": False})
+        with self.assertRaisesRegex(ValueError, "modified"):
+            qualification.completed(self.path, "edits", self.inputs)
+
+    def test_changed_runner(self):
+        with self.assertRaisesRegex(ValueError, "stale"):
+            qualification.completed(self.path, "edits", {"source": "b"})
+
+    def test_different_check(self):
+        with self.assertRaisesRegex(ValueError, "stale"):
+            qualification.completed(self.path, "tests", self.inputs)
+
+    def test_outside_directory(self):
+        rebuild.write(self.path, {**self.record, "directory": "../edits-x"})
+        with self.assertRaisesRegex(ValueError, "invalid"):
+            qualification.completed(self.path, "edits", self.inputs)
+
+
+class IndependentTests(unittest.TestCase):
+    def setUp(self):
+        self.seed = {"schemaVersion": 2, "ok": True, "total": 1, "diagnostics": [],
+                     "config": {"seed": 42, "trials": 128, "maxSize": 100},
+                     "events": [{"suite": "M", "path": ["group", "π:λ"],
+                                 "status": "passed", "kind": "test"}]}
+        self.candidate = {"schemaVersion": 1, "ok": True, **self.seed["config"],
+                          "compilation": {"schemaVersion": 1, "ok": True,
+                                          "diagnostics": [], "objects": []},
+                          "results": [{"status": "passed", "kind": "case", "path": "tests/M.fai",
+                                       "subject": "M.tests", "id": "5:group3:π:λ",
+                                       "name": "π:λ", "code": ""}]}
+
+    def test_group_name_and_multibyte_leaf_are_compared(self):
+        expected = verify.seed_cases(self.seed)
+        self.assertEqual(expected, {("M", "5:group3:π:λ", "π:λ")})
+        verify.candidate_cases(self.candidate, expected)
+
+    def test_group_renamed(self):
+        self.candidate["results"][0]["id"] = "5:other3:π:λ"
+        with self.assertRaisesRegex(ValueError, "identities"):
+            verify.candidate_cases(self.candidate, verify.seed_cases(self.seed))
+
+    def test_omitted_case(self):
+        self.candidate["results"].clear()
+        with self.assertRaisesRegex(ValueError, "identities"):
+            verify.candidate_cases(self.candidate, verify.seed_cases(self.seed))
+
+    def test_duplicate_seed_case(self):
+        self.seed["events"] *= 2
+        self.seed["total"] = 2
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            verify.seed_cases(self.seed)
+
+    def test_skipped_candidate(self):
+        self.candidate["results"][0]["status"] = "skipped"
+        with self.assertRaisesRegex(ValueError, "failed"):
+            verify.candidate_cases(self.candidate, verify.seed_cases(self.seed))
+
+
+class CostTests(unittest.TestCase):
+    def setUp(self):
+        self.baseline = {"sources": {}, "sdk": "kit", "adapter": "a", "producer": "p", "linker": {},
+                         "mode": "default", "output": {"diagnostics": [], "signatures": "t", "locals": "l",
+                         "objects": {"M.f": {"instructions": "before", "abi": {"name": "entry_p"}}},
+                         "executable": "default"}}
+        self.control = deepcopy(self.baseline)
+        self.control["output"]["executable"] = "control"
+        self.control["mode"] = "no-spread"
+        self.fn = self.control["output"]["objects"]["M.f"]
+        self.fn["instructions"] = "after"
+        self.fn["abi"]["name"] = "entry_v"
+
+    def test_changed_integer_state_result(self):
+        self.assertEqual(measure.activated(self.baseline, self.control, "no-spread")["changed"], ["M.f"])
+
+    def test_control_must_disable_mechanism(self):
+        self.fn["abi"]["name"] = "entry_p"
+        with self.assertRaisesRegex(ValueError, "integer/state"):
+            measure.activated(self.baseline, self.control, "no-spread")
+
+    def test_source_identical(self):
+        self.control["sources"]["M"] = "other"
+        with self.assertRaisesRegex(ValueError, "different sources"):
+            measure.activated(self.baseline, self.control, "no-spread")
+
+    def test_cannot_skip_analysis(self):
+        phases = {key: {"executions": 1} for key in measure.PHASES}
+        phases["ownership"]["executions"] = 0
+        with self.assertRaisesRegex(ValueError, "skipped"):
+            measure.profile_answer({"schemaVersion": 1, "ok": True, "phases": phases}, {})
+
+    def test_unknown_counter_output(self):
+        with self.assertRaisesRegex(ValueError, "unexpected runtime output"):
+            measure.resource_usage(b"fai-peak-rss-kib: 1\nunrelated\nfake\n")
+
+    def test_separate_storage_and_rss(self):
+        counters = {"domain": "fai-object-storage-v1", "baselineLiveObjects": 0,
+                    "finalLiveObjects": 0, "baselineLiveBytes": 0, "finalLiveBytes": 0}
+        text = "fai-peak-rss-kib: 7\nfai-allocation-stats: " + json.dumps(counters)
+        self.assertEqual(measure.resource_usage(text.encode()), {"peakRssKiB": 7, "counters": counters})
