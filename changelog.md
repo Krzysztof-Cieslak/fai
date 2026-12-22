@@ -14,6 +14,9 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Preserve integer and floating-point comparisons across inlined generic
+  helpers. Equality, ordering and hashing read the exact Float bits even
+  when an operand still occupies a uniform slot.
 - Lower destructuring parameters before computing captures and ownership,
   preventing invalid native reads from unbound fields. Parameters must cover
   every possible input (`FAI4001`); move partial tests into a `match` with

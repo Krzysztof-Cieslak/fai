@@ -2179,6 +2179,18 @@ impl<M: Module> Translator<'_, M> {
         self.i64_to_f64(bits)
     }
 
+    /// Structural readers borrow both representations. A concrete Float
+    /// observation can refer to a uniform local produced by a generic helper.
+    fn borrowed_float_bits(&mut self, expr: &CExpr) -> Value {
+        let value = self.expr(expr);
+        if self.is_f64(value) {
+            self.f64_to_i64(value)
+        } else {
+            let off = i32::try_from(rt::FLOAT_VALUE_OFFSET).expect("float value offset");
+            self.builder.ins().load(types::I64, MemFlags::trusted(), value, off)
+        }
+    }
+
     /// Reads a boxed `Float`'s `f64` value and **releases** the box (the caller
     /// owns it: an `apply_n`/generic-call result, a forced `Float` global, or an
     /// owned boxed parameter), so the unboxed value carries no reference count.
@@ -2848,13 +2860,12 @@ impl<M: Module> Translator<'_, M> {
 
     /// Releases a uniform-representation value `v` of static type `ty` inline, for
     /// a value with no backing local — the old element overwritten by an in-place
-    /// array `set`. Uses [`uniform_drop_class`] (which, unlike [`drop_class`],
-    /// treats a `Float` as the boxed cell it is in a slot rather than a scalar): a
+    /// array `set`. Uses [`drop_class`] for uniform values: a
     /// no-op for an immediate, an inlined leaf/fixed-cell/data release, or a
     /// tag-checked runtime drop for an unknown type (so an immediate element — e.g.
     /// an `Int` behind a type variable in a generic `set` — skips the call).
     fn drop_value(&mut self, v: Value, ty: &Ty) {
-        let plan = uniform_drop_class(ty);
+        let plan = drop_class(ty);
         if self.concurrent && !matches!(plan, DropPlan::NoOp) {
             self.counted_call(v, !is_always_boxed_ty(ty), may_be_immortal(ty), Self::call_drop);
             return;
@@ -6647,12 +6658,9 @@ impl<M: Module> Translator<'_, M> {
                 },
             ))
         } else if matches!(oty, Ty::Con(Con::Float)) {
-            // Unboxed operands: compare raw IEEE-754 bits, exactly matching the
-            // runtime's boxed-`Float` equality (so `NaN <> NaN` and `+0.0 <> -0.0`).
-            let a = self.expr(&args[0]);
-            let b = self.expr(&args[1]);
-            let ab = self.f64_to_i64(a);
-            let bb = self.f64_to_i64(b);
+            // Compare exact bits, including both zero signs and NaN payloads.
+            let ab = self.borrowed_float_bits(&args[0]);
+            let bb = self.borrowed_float_bits(&args[1]);
             let c = self.builder.ins().icmp(IntCC::Equal, ab, bb);
             Some(self.tag_bool(c))
         } else if is_maybe_immediate_ty(oty) {
@@ -6766,12 +6774,8 @@ impl<M: Module> Translator<'_, M> {
                 },
             ))
         } else if matches!(oty, Ty::Con(Con::Float)) {
-            // Unboxed operands: the runtime's no-alloc total-order comparison on
-            // the raw bits (matches `fai_compare`'s boxed-`Float` `total_cmp`).
-            let a = self.expr(&args[0]);
-            let b = self.expr(&args[1]);
-            let ab = self.f64_to_i64(a);
-            let bb = self.f64_to_i64(b);
+            let ab = self.borrowed_float_bits(&args[0]);
+            let bb = self.borrowed_float_bits(&args[1]);
             let f = self.runtime("fai_float_compare_bits", 2, true);
             let call = self.builder.ins().call(f, &[ab, bb]);
             Some(self.builder.inst_results(call)[0])
@@ -6868,8 +6872,7 @@ impl<M: Module> Translator<'_, M> {
             // matching the runtime's boxed-`Float` hash (`mix64` of the raw bits),
             // so a `Float` hashes identically whether unboxed here or boxed at the
             // runtime fallback.
-            let a = self.expr(&args[0]);
-            let bits = self.f64_to_i64(a);
+            let bits = self.borrowed_float_bits(&args[0]);
             let p = self.hash_payload_raw(bits);
             Some(self.mark_raw(p))
         } else if is_maybe_immediate_ty(oty) {
@@ -9500,10 +9503,9 @@ fn collect_int_observations(
 /// for an immediate, an unconditional increment for an always-boxed value, else a
 /// tag-checked increment (the safe default for `Int`, data, and unknown types).
 fn dup_class(ty: &Ty) -> DupPlan {
-    // A monomorphic scalar `Float` local is an unboxed `f64`, which carries no
-    // reference count. (A `Float` *field* inside a cell stays boxed and is handled
-    // by the cell's drop, not here.)
-    if is_immediate_ty(ty) || matches!(ty, Ty::Con(Con::Float)) {
+    // Raw locals have already been excluded by `dup_plan`. A Float here
+    // occupies a uniform slot, including a local with mixed observations.
+    if is_immediate_ty(ty) {
         DupPlan::NoOp
     } else {
         DupPlan::Incr { tag_check: !is_always_boxed_ty(ty) }
@@ -9516,9 +9518,11 @@ fn dup_class(ty: &Ty) -> DupPlan {
 /// boxed leaf frees directly, other data releases its children via the runtime,
 /// and an unrecognized type falls back to the runtime drop.
 fn drop_class(ty: &Ty) -> DropPlan {
-    // An unboxed scalar `Float` local carries no reference count (see `dup_class`).
-    if is_immediate_ty(ty) || matches!(ty, Ty::Con(Con::Float)) {
+    if is_immediate_ty(ty) {
         return DropPlan::NoOp;
+    }
+    if matches!(ty, Ty::Con(Con::Float)) {
+        return DropPlan::Leaf { tag_check: false };
     }
     if let Some(fields) = fixed_shape_drop(ty, MAX_INLINE_DROP_BOXED_FIELDS) {
         return DropPlan::Fixed(fields);
@@ -9531,17 +9535,6 @@ fn drop_class(ty: &Ty) -> DropPlan {
         return DropPlan::Data { tag_check: !always_boxed };
     }
     DropPlan::Runtime
-}
-
-/// The inlined drop strategy for a value in *uniform* (boxed/tagged) representation
-/// — an element read from an array slot, where a `Float` is the boxed cell it is in
-/// the slot rather than the unboxed scalar a `Float` *local* is. Identical to
-/// [`drop_class`] except a `Float` is released as an always-boxed leaf, not skipped.
-fn uniform_drop_class(ty: &Ty) -> DropPlan {
-    if matches!(ty, Ty::Con(Con::Float)) {
-        return DropPlan::Leaf { tag_check: false };
-    }
-    drop_class(ty)
 }
 
 /// The element type of an `Array` operand (`App(Con::Array, elem)`), or `None` when

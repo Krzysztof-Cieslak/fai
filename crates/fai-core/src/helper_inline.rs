@@ -38,7 +38,7 @@ use std::sync::Arc;
 use fai_db::{Db, SourceFile};
 use fai_resolve::{DefId, LocalId, recursive_defs};
 use fai_syntax::Symbol;
-use fai_types::Ty;
+use fai_types::{Con, Ty};
 use rustc_hash::FxHashMap;
 
 use crate::inline::{fresh_local, next_free_local, remap_expr};
@@ -315,6 +315,20 @@ pub(crate) fn build_inline(
                 args: surplus,
                 reuse: Vec::new(),
                 alloc: ClosureAlloc::Heap,
+            },
+            call_ty,
+        )
+    } else if matches!(body.ty, Ty::Var(_)) && matches!(call_ty, Ty::Con(Con::Float | Con::Int)) {
+        // The callee produces a uniform word. Keep its internal observations
+        // generic, but expose the instantiated result to the caller just as a
+        // direct application would. In particular the first operand's type
+        // selects the ownership and representation of a structural comparison.
+        let local = fresh_local(next);
+        CExpr::new(
+            K::Let {
+                local,
+                value: Box::new(body),
+                body: Box::new(CExpr::new(K::Local(local), call_ty.clone())),
             },
             call_ty,
         )

@@ -97,6 +97,62 @@ fn parameter_pattern_destructures_a_nested_float_pair() {
 }
 
 #[test]
+fn inlined_scalar_result_preserves_float_equality_in_both_positions() {
+    let source = indoc! {r#"
+        module M
+        let id x = x
+        public main : Runtime -> Unit / { Console }
+        let main r =
+          let payload = Float.fromBits 0x7ff800000000007b
+          let equal = payload = id payload && id 1.0 = 1.0 && id (-0.0) <> 0.0
+          r.console.writeLine (if equal then "yes" else "no")
+    "#};
+    assert_eq!(run(source), (0, "yes\n".into()));
+}
+
+#[test]
+fn inlined_scalar_result_preserves_float_order_and_payloads() {
+    let source = indoc! {r#"
+        module M
+        let choose b x y = if b then x else y
+        public main : Runtime -> Unit / { Console }
+        let main r =
+          let x = Float.fromBits 0x7ff800000000007b
+          let y = Float.fromBits 0x7ff800000000007c
+          let _ = r.console.writeLine (Int.toString (compare x (choose false y x)))
+          r.console.writeLine (Int.toString (compare (choose true y x) x))
+    "#};
+    assert_eq!(run(source), (0, "0\n1\n".into()));
+}
+
+#[test]
+fn inlined_scalar_result_preserves_raw_and_full_width_int_comparisons() {
+    let source = indoc! {r#"
+        module M
+        let id x = x
+        public main : Runtime -> Unit / { Console }
+        let main r =
+          let large = 9223372036854775807
+          let equal = id 37 = 37 && compare (id 37) 37 = 0 && id large = large
+          r.console.writeLine (if equal then "yes" else "no")
+    "#};
+    assert_eq!(run(source), (0, "yes\n".into()));
+}
+
+#[test]
+fn inlined_scalar_result_preserves_float_hashes() {
+    let source = indoc! {r#"
+        module M
+        let id x = x
+        public main : Runtime -> Unit / { Console }
+        let main r =
+          let x = Float.fromBits 0x7ff800000000007b
+          r.console.writeLine (if Prim.hash (id x) = Prim.hash x then "yes" else "no")
+    "#};
+    assert_eq!(run_std(source), (0, "yes\n".into()));
+}
+
+#[test]
 fn inlined_generic_float_pattern_releases_its_boundary_box() {
     let source = "module M\nlet read value =\n  match value with\n  | (_ as result) -> result\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine (Float.toString (read 3.5))\n";
     assert_eq!(run(source), (0, "3.5\n".into()));
