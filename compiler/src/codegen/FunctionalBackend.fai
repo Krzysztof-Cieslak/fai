@@ -14,6 +14,7 @@ internal type Key =
   | Storage
   | Names String
   | Eligible Global.Name
+  | Factory Global.Name
   | Lower Global.Name
   | Calls Global.Name
   | Graph
@@ -75,6 +76,7 @@ let settings key input =
       callbacks = opts.callbacks,
       collections = opts.collections,
       constructors = opts.constructors,
+      dictionaries = opts.dictionaries,
       fusion = opts.fusion,
       inline = opts.inline,
       loops = opts.loops,
@@ -101,13 +103,43 @@ let eligible value =
   | FunctionalQueries.Checked typed -> Query.Done (Helper (FunctionalOptimize.eligible typed))
   | _ -> Query.Done (Helper None)
 
+let factory value =
+  match semantic value with
+  | FunctionalQueries.Checked typed -> Query.Done (Helper (DictionaryChoice.eligible typed))
+  | _ -> Query.Done (Helper None)
+
+let lowered controls helpers typed factories =
+  match FunctionalLower.specialize controls helpers factories typed with
+  | Ok definition -> Query.Done (Body definition)
+  | Err why -> failed why
+
+factories : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> List Global.Name -> Set Global.Name -> DictionaryChoice.Table -> Step
+let factories controls helpers typed pending seen known =
+  match pending with
+  | [] -> lowered controls helpers typed known
+  | id :: rest ->
+    if Set.size seen >= 16 then
+      lowered controls helpers typed known
+    else if Set.member id seen then
+      factories controls helpers typed rest seen known
+    else
+      let visited = Set.insert id seen
+      Query.Demand (Factory id) (fun answer ->
+        match answer with
+        | Helper (Some entry) ->
+          factories controls helpers typed (List.append (DictionaryChoice.dependencies entry) rest) visited (Dict.insert id entry known)
+        | _ -> factories controls helpers typed rest visited known)
+
 helpers : FunctionalOptimize.Options -> FunctionInfo.Typed -> List Global.Name -> FunctionalOptimize.Helpers -> Step
 let helpers controls typed pending known =
   match pending with
   | [] ->
-    match FunctionalLower.definition controls known typed with
-    | Ok definition -> Query.Done (Body definition)
-    | Err why -> failed why
+    if controls.dictionaries && not (Dict.isEmpty typed.selections) then
+      let exposed = DictionaryChoice.expose typed
+      let roots = DictionaryChoice.requests exposed
+      factories controls known exposed roots (Set.singleton typed.body.id) Dict.empty
+    else
+      lowered controls known typed Dict.empty
   | id :: rest ->
     Query.Demand (Eligible id) (fun result ->
       match result with
@@ -339,6 +371,7 @@ let evaluate key =
   | Lowering | Storage -> Query.Input Controls (settings key)
   | Names path -> Query.Demand (Frontend (FunctionalQueries.File path)) names
   | Eligible id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) eligible
+  | Factory id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) factory
   | Lower id ->
     match Global.owner id with
     | Some owner -> Query.Demand (Lower owner) (generated id)

@@ -1,6 +1,7 @@
 module FunctionalLower
 
 type Context = {
+  factories : DictionaryChoice.Table,
   failure : Anf.Label,
   helpers : FunctionalOptimize.Helpers,
   keys : List OffsetEvidence.Key,
@@ -137,6 +138,7 @@ let lambda ctx names site builder =
 inlineBody : Context -> FunctionInfo.Typed -> List Int -> Build -> Int * Build
 let inlineBody ctx helper args builder =
   let inline = { ctx with
+    factories = Dict.empty,
     helpers = Dict.empty,
     keys = [],
     local = LocalEvidence.analyze helper,
@@ -215,7 +217,60 @@ let application ctx names site head args builder =
       read = value ctx names
     }
     CollectionLower.lower ctx.typed.body.id site ctx.options (representation ctx site) hooks names recipe builder
-  | None -> call ctx names site head args builder
+  | None ->
+    let choice =
+      if ctx.options.dictionaries && not (Dict.isEmpty ctx.typed.selections) then
+        DictionaryChoice.select ctx.factories ctx.typed head args builder.budget
+      else
+        None
+    match choice with
+    | None -> call ctx names site head args builder
+    | Some selected ->
+      let rep = representation ctx site
+      let (join, first) = Anf.reserve [rep] { builder with budget = builder.budget - selected.cost }
+      let restricted = { ctx with
+        options = { ctx.options with dictionaries = false },
+        self = false
+      }
+      let actuals = values restricted names args []
+      let finish = deliver ctx (Yield join rep) site
+      let done = dispatch restricted names actuals finish selected.choice first
+      (Option.withDefault (-1) (List.head join.params), Anf.enter join done)
+
+// Factory parameters and the selected method's captures are visible only
+// in the receiver's frame. Its arguments are evaluated in the caller's
+// frame after the tests and initializers on that path have completed.
+dispatch : Context -> EnvMap -> (Build -> List Int * Build) -> (Int -> Build -> Build) -> DictionaryChoice.Choice -> Build -> Build
+let dispatch ctx names actuals finish choice builder =
+  match choice with
+  | DictionaryChoice.Method params body ->
+    let (args, a) = actuals builder
+    let (bound, b) = MatchLower.parameters (matching ctx) names params args a
+    let (result, c) = value ctx bound body b
+    finish result c
+  | DictionaryChoice.Bind statements inner ->
+    let (bound, next) = bindings ctx names statements builder
+    dispatch ctx bound actuals finish inner next
+  | DictionaryChoice.Select test yes no ->
+    let (condition, a) = value ctx names test builder
+    let (left, b) = Anf.reserve [] a
+    let (right, c) = Anf.reserve [] b
+    let d = Anf.branch condition left right c
+    let e = dispatch ctx names actuals finish yes (Anf.enter left d)
+    dispatch ctx names actuals finish no (Anf.enter right e)
+  | DictionaryChoice.Factory typed args inner ->
+    let (inputs, a) = values ctx names args [] builder
+    let factory = { ctx with
+      factories = Dict.empty,
+      helpers = Dict.empty,
+      keys = [],
+      lambdas = Dict.empty,
+      local = LocalEvidence.analyze typed,
+      typed = typed
+    }
+    let (bound, b) =
+      MatchLower.parameters (matching factory) Dict.empty typed.body.parameters inputs a
+    dispatch factory bound actuals finish inner b
 
 call : Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
 let call ctx names site head args builder =
@@ -579,10 +634,14 @@ let capture local id fn =
   { fn with captures = List.append offsets fn.captures }
 
 internal definition : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
-let definition options helpers typed =
+let definition options helpers typed = specialize options helpers Dict.empty typed
+
+internal specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionInfo.Typed -> Result Anf.Definition String
+let specialize options helpers factories typed =
   let local = LocalEvidence.analyze typed
   let lambdas = Dict.map (capture local) (FreeVariables.collect typed.body)
   let ctx = {
+    factories = factories,
     failure = { id = -1, params = [] },
     helpers = helpers,
     keys = local.root,
@@ -599,7 +658,7 @@ let definition options helpers typed =
     match Dict.foldl (lift ctx) (Ok Dict.empty) lambdas with
     | Err message -> Err message
     | Ok lifted ->
-      let targets = Dict.foldl merge typed.targets helpers
+      let targets = Dict.foldl merge (Dict.foldl merge typed.targets helpers) factories
       let complete = Dict.insert write (FunctionInfo.Primitive FunctionInfo.Write) targets
       let live = reachable lifted (closures entry) Dict.empty
       Ok {

@@ -1,0 +1,252 @@
+module DictionaryChoice
+
+// Keep receiver evaluation ahead of every method argument. The lowering
+// pass can follow these branches directly if every leaf selects a literal
+// method. Unknown alternatives retain the original dictionary call.
+internal type Choice =
+  | Method (List Functional.Pattern) Int
+  | Bind (List Functional.Arm) Choice
+  | Select Int Choice Choice
+  | Factory FunctionInfo.Typed (List Int) Choice
+
+internal type Site = { choice : Choice, cost : Int }
+
+internal type Table = Dict Global.Name FunctionInfo.Typed
+
+let bare = FunctionalOptimize.bare
+
+let node body id = Dict.get (bare body id) body.nodes
+
+let simple ty =
+  match ty with
+  | Poly.Apply name [] -> List.member name [
+    "Unit",
+    "Int",
+    "Bool",
+    "Float",
+    "Char",
+    "String",
+    "Bytes"
+  ]
+  | _ -> false
+
+let scalar typed id =
+  match Dict.get id typed.types with
+  | Some ty -> simple ty
+  | None -> false
+
+let flat pat =
+  match pat with
+  | Functional.Pattern _ (Functional.Bind _) | Functional.Pattern _ Functional.Any -> true
+  | _ -> false
+
+let uses _ op counts =
+  match op with
+  | Functional.Local slot -> Dict.insert slot (Dict.getOr 0 slot counts + 1) counts
+  | _ -> counts
+
+// The last let and the immediately following receiver read occupy the
+// same evaluation point. A second read, including a capture, prevents this.
+let exposeLast typed counts site statements tail nodes =
+  let body = typed.body
+  match (List.reverse statements, node body tail) with
+  | ({ body = init, pattern = Functional.Pattern _ (Functional.Bind slot) } :: earlier, Some (Functional.Application head _)) ->
+    let method = bare body head
+    match (Dict.get method typed.selections, Dict.get method body.nodes) with
+    | (Some _, Some (Functional.Field receiver _)) ->
+      let root = bare body receiver
+      if Dict.get root body.nodes = Some (Functional.Local slot) && Dict.get slot counts = Some 1 then
+        let replacement = Functional.Sequence (List.reverse earlier) tail
+        Dict.insert site replacement (Dict.insert root (Functional.Alias init) nodes)
+      else
+        nodes
+    | _ -> nodes
+  | _ -> nodes
+
+let exposeSequence typed counts site op nodes =
+  match op with
+  | Functional.Sequence bindings tail -> exposeLast typed counts site bindings tail nodes
+  | _ -> nodes
+
+internal expose : FunctionInfo.Typed -> FunctionInfo.Typed
+let expose typed =
+  if Dict.isEmpty typed.selections then
+    typed
+  else
+    let body = typed.body
+    let counts = Dict.foldl uses Dict.empty body.nodes
+    let nodes = Dict.foldl (exposeSequence typed counts) body.nodes body.nodes
+    { typed with body = { body with nodes = nodes } }
+
+let peers body pending names =
+  match pending with
+  | [] -> names
+  | root :: rest ->
+    match node body root with
+    | Some (Functional.Branch _ a b) -> peers body (a :: b :: rest) names
+    | Some (Functional.Sequence _ result) -> peers body (result :: rest) names
+    | Some (Functional.Application head _) -> peers body (head :: rest) names
+    | Some (Functional.Reference id) ->
+      let local = id.scope = body.id.scope && id <> body.id
+      peers body rest (if local then Set.insert id names else names)
+    | _ -> peers body rest names
+
+let receiver typed head =
+  let method = bare typed.body head
+  match (Dict.get method typed.selections, Dict.get method typed.body.nodes) with
+  | (Some _, Some (Functional.Field base label)) -> Some (base, label)
+  | _ -> None
+
+let request typed _ op names =
+  match op with
+  | Functional.Application head _ ->
+    match receiver typed head with
+    | Some (root, _) -> peers typed.body [root] names
+    | None -> names
+  | _ -> names
+
+internal requests : FunctionInfo.Typed -> List Global.Name
+let requests typed =
+  if Dict.isEmpty typed.selections then
+    []
+  else
+    Set.toList (Dict.foldl (request typed) Set.empty typed.body.nodes)
+
+internal dependencies : FunctionInfo.Typed -> List Global.Name
+let dependencies typed = Set.toList (peers typed.body [typed.body.root] Set.empty)
+
+let terminal body site =
+  match node body site with
+  | Some (Functional.Instance _ _) | Some (Functional.Reference _) -> true
+  | Some (Functional.Application head _) -> Option.isSome (FunctionalOptimize.direct body head)
+  | Some (Functional.Branch _ yes no) -> terminal body yes && terminal body no
+  | Some (Functional.Sequence _ result) -> terminal body result
+  | _ -> false
+
+// Keep dependencies on the eligibility result for large, polymorphic or
+// recursive factories. Ineligible body edits then stop at that query.
+internal eligible : FunctionInfo.Typed -> Option FunctionInfo.Typed
+let eligible typed =
+  let body = typed.body
+  let sig = typed.signature
+  if Dict.size body.nodes > 40 || sig.arity > 4 || List.member body.id body.globals || not (List.all flat body.parameters) then
+    None
+  else
+    match Poly.split sig.arity sig.scheme with
+    | Some (inputs, _, Poly.Apply _ []) ->
+      if List.all simple inputs && terminal body body.root then Some typed else None
+    | _ -> None
+
+// Scalar intermediates, literals and ordinary calls may trap or have
+// effects. They run on the same branch and in the same order. A nested
+// closure, generic capture or resource-bearing local stays out of line.
+let bounded typed fuel pending =
+  match pending with
+  | [] -> Some fuel
+  | id :: rest ->
+    if fuel <= 0 then
+      None
+    else
+      match Dict.get id typed.body.nodes with
+      | Some (Functional.Reference _) -> bounded typed (fuel - 1) rest
+      | Some (Functional.Lambda _ _) | Some (Functional.Instance _ _) | None -> None
+      | Some op ->
+        if scalar typed id then
+          bounded typed (fuel - 1) (List.append (Functional.children op) rest)
+        else
+          None
+
+let literal typed lambdas entry =
+  let site = bare typed.body (Functional.fieldValue entry)
+  let safe id = Option.withDefault false (Option.map simple (Dict.get id typed.locals))
+  match Dict.get site lambdas with
+  | Some lambda -> List.all safe lambda.captures
+  | None -> false
+
+let methodBody typed label arity entries remaining =
+  if not (List.all (literal typed (FreeVariables.collect typed.body)) entries) then
+    None
+  else
+    match Dict.get label (Dict.fromList entries) with
+    | None -> None
+    | Some site ->
+      match (node typed.body site, Dict.get site typed.types) with
+      | (Some (Functional.Lambda params body), Some signature) ->
+        match Poly.split arity signature with
+        | Some (inputs, _, output) ->
+          if List.length params <> arity || not (List.all flat params && List.all simple inputs && simple output) then
+            None
+          else
+            Option.map (fun left -> (Method params body, left)) (bounded typed remaining [body])
+        | _ -> None
+      | _ -> None
+
+type Goal = { arity : Int, cost : Int, label : String, table : Table }
+
+type Attempt = Option (Choice * Int)
+
+let enter goal typed seen name args fuel =
+  match Dict.get name goal.table with
+  | Some factory ->
+    if Set.member name seen || List.length args <> factory.signature.arity || name.scope <> typed.body.id.scope then
+      None
+    else
+      match bounded typed fuel args with
+      | None -> None
+      | Some left ->
+        match inspect goal factory (Set.insert name seen) factory.body.root left with
+        | None -> None
+        | Some (inner, remaining) -> Some (Factory factory args inner, remaining)
+  | _ -> None
+
+inspect : Goal -> FunctionInfo.Typed -> Set Global.Name -> Int -> Int -> Attempt
+let inspect goal typed seen root fuel =
+  let body = typed.body
+  if fuel <= 0 then
+    None
+  else
+    let remaining = fuel - 1
+    match node body root with
+    | Some (Functional.Instance _ entries) ->
+      methodBody typed goal.label goal.arity entries (remaining - goal.cost)
+    | Some (Functional.Reference name) -> enter goal typed seen name [] remaining
+    | Some (Functional.Application head args) ->
+      match FunctionalOptimize.direct body head with
+      | Some name -> enter goal typed seen name args remaining
+      | _ -> None
+    | Some (Functional.Branch test yes no) ->
+      match bounded typed remaining [test] with
+      | None -> None
+      | Some left ->
+        match inspect goal typed seen yes left with
+        | None -> None
+        | Some (a, after) ->
+          match inspect goal typed seen no after with
+          | None -> None
+          | Some (b, last) -> Some (Select test a b, last)
+    | Some (Functional.Sequence statements result) ->
+      let expressions = List.map (fun arm -> arm.body) statements
+      if List.all (fun arm -> flat arm.pattern) statements then
+        match bounded typed remaining expressions with
+        | None -> None
+        | Some left ->
+          match inspect goal typed seen result left with
+          | None -> None
+          | Some (inner, last) -> Some (Bind statements inner, last)
+      else
+        None
+    | _ -> None
+
+internal select : Table -> FunctionInfo.Typed -> Int -> List Int -> Int -> Option Site
+let select table typed head args budget =
+  match receiver typed head with
+  | None -> None
+  | Some (root, label) ->
+    let limit = if budget > 96 then 96 else budget
+    match bounded typed 24 args with
+    | None -> None
+    | Some remaining ->
+      let goal = { arity = List.length args, cost = 24 - remaining, label = label, table = table }
+      match inspect goal typed (Set.singleton typed.body.id) root limit with
+      | Some (choice, left) -> Some { choice = choice, cost = limit - left }
+      | None -> None
