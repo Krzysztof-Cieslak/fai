@@ -150,6 +150,13 @@ let lower types captures blocks block =
   let exit = terminate captures numbering block.exit
   Dict.insert id { exit = exit, ops = ops, params = params } blocks
 
+let available id = id >= 0
+
+bound : Machine.Block -> Bool
+let bound block =
+  List.all available (liveOut Dict.empty block.exit) && List.all (fun op ->
+    List.all available (uses op)) block.ops
+
 internal finish : Builder -> Result (List Machine.Block) String
 let finish builder =
   let captures = List.foldl capture Dict.empty builder.closed
@@ -158,4 +165,8 @@ let finish builder =
   else if Dict.get 0 captures <> Some [] then
     Err "unbound virtual register at function entry"
   else
-    Ok (Dict.values (List.foldl (lower builder.types captures) Dict.empty builder.closed))
+    let blocks = Dict.values (List.foldl (lower builder.types captures) Dict.empty builder.closed)
+    if List.all bound blocks then
+      Ok blocks
+    else
+      Err "unbound virtual register on a control-flow edge"
