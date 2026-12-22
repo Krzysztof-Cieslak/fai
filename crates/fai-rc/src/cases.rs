@@ -76,6 +76,48 @@ fn byte_slices_lend_only_the_buffer_and_consume_the_bounds() {
     let source = "module M\nlet prefix start endPos bytes = Bytes.slice start endPos bytes\n";
     sound(source, "prefix");
     assert_eq!(crate::tests::borrow_sig(source, "prefix"), vec![false, false, true]);
+    assert!(!rc_checked(source, "prefix").contains("bytesSliceOwned"));
+}
+
+#[test]
+fn a_byte_slice_transfers_a_fresh_source_at_its_last_use() {
+    let source = "module M\nlet slice lo hi text = Bytes.slice lo hi (Bytes.fromString text)\n";
+    sound(source, "slice");
+    let out = rc_checked(source, "slice");
+    assert!(out.contains("bytesSliceOwned"), "{out}");
+}
+
+#[test]
+fn only_the_last_byte_slice_of_a_local_consumes_it() {
+    let source = indoc! {"
+        module M
+        let split i text =
+          let bytes = Bytes.fromString text
+          let left = Bytes.slice 0 i bytes
+          let right = Bytes.slice i 9223372036854775807 bytes
+          (left, right)
+    "};
+    sound(source, "split");
+    let out = rc_checked(source, "split");
+    assert_eq!(out.matches("bytesSlice").count(), 2, "{out}");
+    assert_eq!(out.matches("bytesSliceOwned").count(), 1, "{out}");
+    assert!(out.find("bytesSlice") < out.find("bytesSliceOwned"), "{out}");
+}
+
+#[test]
+fn a_byte_slice_keeps_a_captured_source_for_later_calls() {
+    let source = "module M\nlet read text =\n  let bytes = Bytes.fromString text\n  fun n -> Bytes.slice 0 n bytes\n";
+    sound(source, "read");
+    let out = rc_checked(source, "read");
+    assert!(out.contains("bytesSlice") && !out.contains("bytesSliceOwned"), "{out}");
+}
+
+#[test]
+fn a_byte_slice_can_take_the_buffer_on_just_one_branch() {
+    let source = "module M\nlet pick yes bytes = if yes then Bytes.slice 1 3 bytes else bytes\n";
+    sound(source, "pick");
+    let out = rc_checked(source, "pick");
+    assert!(out.contains("bytesSliceOwned"), "{out}");
 }
 
 #[test]

@@ -13,6 +13,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Transfer a byte buffer directly into `Bytes.slice` at its final owned use,
+  including calls through the first-class function.
 - Inline eligible forwarding calls to standard primitives while preserving
   evaluation order. User functions wrapping native `Result` operations keep
   their call boundary so edits to slice bounds leave caller code cached.

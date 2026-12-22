@@ -247,6 +247,7 @@ pub fn op_unsafe_to_reorder(op: Prim, args: &[CExpr]) -> bool {
         | Prim::TextPairsRenderList
         | Prim::TextPairsRenderRows
         | Prim::BytesSlice
+        | Prim::BytesSliceOwned
         | Prim::BytesFromList
         | Prim::BytesToList
         | Prim::BytesFromString
