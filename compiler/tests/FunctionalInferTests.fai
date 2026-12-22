@@ -112,6 +112,8 @@ let tests = Test.describe "functional inference" [
   Test.test "polymorphic empty list" (fun _ -> expected "let nil = []" "nil" "List 'a"),
   Test.test "escaped callback effect" latent,
   Test.test "callback use" invoke,
+  Test.test "only the saturating callback arrow is effectful" (fun _ ->
+    expected "let run f a b = f a b" "run" "('a -> 'b -> 'c / 'e) -> 'a -> 'b -> 'c / 'e"),
   Test.test "polymorphic signature" (fun _ ->
     expected "public id : 'a -> 'a\nlet id x = x" "id" "'a -> 'a"),
   Test.test "specialize callback effect to pure" (fun _ ->

@@ -90,12 +90,13 @@ let instance ctx site scheme state =
 internal perform : Poly.Id -> State -> State
 let perform effect state = { state with performed = effect :: state.performed }
 
-internal apply : Context -> Int -> Poly.Id -> Poly.Id -> State -> Poly.Id * State
-let apply ctx site callee argument state =
+internal apply : Context -> Int -> Bool -> Poly.Id -> Poly.Id -> State -> Poly.Id * State
+let apply ctx site saturating callee argument state =
   let (output, first) = fresh ctx state
-  let (effect, second) = fresh ctx first
+  let (effect, second) = if saturating then fresh ctx first else atom "!" first
   let (arrow, third) = node "->" [argument, effect, output] second
-  (output, perform effect (same ctx site callee arrow third))
+  let checked = same ctx site callee arrow third
+  (output, if saturating then perform effect checked else checked)
 
 internal reference : Context -> Int -> Global.Name -> State -> Poly.Id * State
 let reference ctx site name state =
