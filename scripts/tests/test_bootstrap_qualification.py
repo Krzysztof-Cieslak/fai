@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bootstrap_measure as measure
@@ -95,6 +96,39 @@ class IndependentTests(unittest.TestCase):
         self.candidate["results"][0]["status"] = "skipped"
         with self.assertRaisesRegex(ValueError, "failed"):
             verify.candidate_cases(self.candidate, verify.seed_cases(self.seed))
+
+    def test_every_cold_test_has_its_own_directory(self):
+        """The revision named warm also needs a fresh control workspace."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "compiler/src"
+            src.mkdir(parents=True)
+            (src / "CompilerCommand.fai").write_text('["identify"] -> Ok Identify')
+            (root / "compiler/tests").mkdir()
+            (root / "compiler/tests/CompilerCommandTests.fai").touch()
+            inputs = rebuild.Inputs(src, {}, root, {}, root / "adapter", None)
+            def result(inference):
+                changed = "disabled" in (root / "tests/source/CompilerCommand.fai").read_text()
+                return {"ok": not changed, "compilation": {"work": {"executions": inference,
+                                                                     "inference": inference}},
+                        "results": [{"name": "identify the compiler",
+                                     "code": "FAI6009" if changed else ""}]}
+            def session(_tools, path):
+                from contextlib import nullcontext
+                path.mkdir()
+                return nullcontext()
+            def cold(command, **_):
+                command[5].mkdir()
+                return json.dumps(result(1)).encode()
+            with patch.object(measure, "workspace_tools", return_value=None), \
+                    patch.object(measure.scalar, "session", side_effect=session), \
+                    patch.object(measure.scalar, "exchange", side_effect=lambda *_a, **_k: (result(
+                        int("disabled" in (root / "tests/source/CompilerCommand.fai").read_text())), 0)), \
+                    patch.object(measure.services, "worker", side_effect=lambda row: row), \
+                    patch.object(measure.services, "semantic", return_value={}), \
+                    patch.object(measure.subprocess, "check_output", side_effect=cold):
+                rows = measure.replay_tests(root, inputs, root / "exe", root / "tests")
+            self.assertEqual(set(rows), {"initial", "warm", "changed", "repair"})
 
 
 class CostTests(unittest.TestCase):
