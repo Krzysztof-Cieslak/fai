@@ -1,0 +1,140 @@
+module Trivia
+
+internal type Owner =
+  | Import Int
+  | Item Int
+  | Expr Int
+
+internal type Map = {
+  comments : Array Syntax.Comment,
+  dangling : List Pretty.Doc,
+  leading : Dict Owner (List Pretty.Doc),
+  trailing : Dict Owner (List Pretty.Doc)
+}
+
+type Node = { owner : Owner, span : Syntax.Span }
+
+let byStart left right =
+  if left.span.start = right.span.start then
+    compare right.span.finish left.span.finish
+  else
+    compare left.span.start right.span.start
+
+let byEnd left right =
+  if left.span.finish = right.span.finish then
+    compare right.span.start left.span.start
+  else
+    compare left.span.finish right.span.finish
+
+let indexed make i entries acc =
+  match entries with
+  | [] -> List.reverse acc
+  | node :: rest -> indexed make (i + 1) rest ({ owner = make i, span = node.span } :: acc)
+
+// Sweep the sorted endpoints once. At equal endpoints the outermost
+// enclosing node owns the comment; exact ties keep declaration order.
+before : Int -> Option Node -> List Node -> Option Node * List Node
+let before offset previous nodes =
+  match nodes with
+  | [] -> (previous, nodes)
+  | head :: rest ->
+    if head.span.finish > offset then
+      (previous, nodes)
+    else
+      let pick =
+        match previous with
+        | Some old -> if old.span = head.span then previous else Some head
+        | None -> Some head
+      before offset pick rest
+
+let after offset nodes =
+  match nodes with
+  | [] -> nodes
+  | head :: rest -> if head.span.start < offset then after offset rest else nodes
+
+let lineStart bytes i limit last =
+  if i >= limit then
+    last
+  else
+    let current = if Bytes.unsafeGet i bytes = 10 then i + 1 else last
+    lineStart bytes (i + 1) limit current
+
+let insert owner doc table = Dict.insert owner (doc :: Dict.getOr [] owner table) table
+
+trailingComment : Owner -> Syntax.CommentKind -> String -> Map -> Map
+let trailingComment owner kind text map =
+  let doc = if kind = Syntax.Block then Pretty.Text (" " ++ text) else Pretty.Suffix text
+  { map with trailing = insert owner doc map.trailing }
+
+attach : Bytes -> List Node -> Int -> Option Node -> List Node -> Syntax.Comment -> Map -> Map
+let attach bytes imports line preceding following comment map =
+  let text = String.trim (Syntax.spelling bytes comment.span)
+  let within =
+    match imports with
+    | first :: _ -> if first.span.start <= comment.span.start then Some first else None
+    | [] -> None
+  match within with
+  | Some node -> trailingComment node.owner comment.kind text map
+  | None ->
+    let sameLine =
+      match preceding with
+      | Some node -> node.span.finish >= line && comment.kind <> Syntax.Doc
+      | None -> false
+    match (sameLine, preceding, following) with
+    | (true, Some node, _) | (_, Some node, []) -> trailingComment node.owner comment.kind text map
+    | (_, _, next :: _) ->
+      let doc = Pretty.Cat [Pretty.Text text, Pretty.Hard]
+      { map with leading = insert next.owner doc map.leading }
+    | _ -> { map with dangling = Pretty.Text text :: map.dangling }
+
+let walk bytes imports previous ends starts offset line comments map =
+  match comments with
+  | [] -> map
+  | comment :: rest ->
+    let (preceding, remaining) = before comment.span.start previous ends
+    let following = after comment.span.finish starts
+    let beginning = lineStart bytes offset comment.span.start line
+    let possible = List.dropWhile (fun node -> node.span.finish < comment.span.finish) imports
+    let next = attach bytes possible beginning preceding following comment map
+    walk bytes possible preceding remaining following comment.span.start beginning rest next
+
+internal collect : Bytes -> Ast.Module -> List Syntax.Comment -> Map
+let collect bytes tree comments =
+  let initial = {
+    comments = Array.fromList comments,
+    dangling = [],
+    leading = Dict.empty,
+    trailing = Dict.empty
+  }
+  if List.isEmpty comments then
+    initial
+  else
+    let imports = indexed Import 0 tree.imports []
+    let items = indexed Item 0 (Array.toList tree.items) []
+    let expressions = indexed Expr 0 (Array.toList tree.expressions) []
+    let nodes = List.concat [imports, items, expressions]
+    walk bytes imports None (List.sortBy byEnd nodes) (List.sortBy byStart nodes) 0 0 comments initial
+
+internal leads : Map -> Owner -> Bool
+let leads map owner = Dict.member owner map.leading
+
+internal wrap : Map -> Owner -> Pretty.Doc -> Pretty.Doc
+let wrap map owner doc =
+  let before = List.reverse (Dict.getOr [] owner map.leading)
+  let after = List.reverse (Dict.getOr [] owner map.trailing)
+  Pretty.Cat (List.append before (doc :: after))
+
+let contains comments span lo hi =
+  if lo >= hi then
+    lo < Array.length comments && (Array.unsafeGet lo comments).span.finish <= span.finish
+  else
+    let mid = lo + (hi - lo) / 2
+    if (Array.unsafeGet mid comments).span.start < span.start then
+      contains comments span (mid + 1) hi
+    else
+      contains comments span lo mid
+
+internal hasComments : Map -> Ast.Module -> Ast.ExprId -> Bool
+let hasComments map tree id =
+  let owner = Expr (Ast.exprIndex id)
+  leads map owner || Dict.member owner map.trailing || contains map.comments (Ast.expression tree id).span 0 (Array.length map.comments)

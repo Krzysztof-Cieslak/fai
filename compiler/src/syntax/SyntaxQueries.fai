@@ -5,6 +5,7 @@ internal type Key =
   | Layout String
   | Lines String
   | Parse String
+  | Format String
   | Items String
   | PublicCount String
 
@@ -14,6 +15,7 @@ internal type Value =
   | Laid Syntax.Layout
   | Positions SourceLines.Index
   | Parsed Ast.Parsed
+  | Formatted (Option String)
   | Summary ItemTree.Tree
   | Count Int
 
@@ -27,6 +29,11 @@ let apply bytes value =
 let parsed bytes raw laid =
   match (raw, laid) with
   | (Lexed lexed, Laid layout) -> Query.Done (Parsed (Parser.parse bytes lexed layout))
+  | _ -> Query.Done Absent
+
+let formatted bytes raw tree =
+  match (raw, tree) with
+  | (Lexed lexed, Parsed parsed) -> Query.Done (Formatted (Format.source bytes lexed parsed))
   | _ -> Query.Done Absent
 
 let summary value =
@@ -49,12 +56,15 @@ let fromSource key path source =
     | Lines _ -> Query.Done (Positions (SourceLines.index bytes))
     | Parse _ ->
       Query.Demand (Tokens path) (fun raw -> Query.Demand (Layout path) (parsed bytes raw))
+    | Format _ ->
+      Query.Demand (Tokens path) (fun raw -> Query.Demand (Parse path) (formatted bytes raw))
     | Items _ | PublicCount _ -> Query.Done Absent
 
 evaluate : Key -> Query.Step String Key Bytes Value
 let evaluate key =
   match key with
-  | Tokens path | Layout path | Lines path | Parse path -> Query.Input path (fromSource key path)
+  | Tokens path | Layout path | Lines path | Parse path | Format path ->
+    Query.Input path (fromSource key path)
   | Items path -> Query.Demand (Parse path) summary
   | PublicCount path -> Query.Demand (Items path) publicCount
 

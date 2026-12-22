@@ -1,0 +1,49 @@
+module FormatTests
+
+let formatted input =
+  let db = Query.set "M" (Bytes.fromString input) (SyntaxQueries.empty 0)
+  let (_, answer) = Query.get (SyntaxQueries.Format "M") db
+  match answer.result with
+  | Ok (SyntaxQueries.Formatted result) -> result
+  | _ -> None
+
+let canonical input expected =
+  let result = formatted input
+  match result with
+  | None -> Expect.fail "formatting unexpectedly failed"
+  | Some text -> Expect.all [
+    Expect.equal identity expected text,
+    Expect.isTrue "idempotent" (formatted text = result)
+  ]
+
+let comments _ =
+  canonical "module M\nlet pair = (1, // a\n2)" "module M\n\nlet pair =\n  (\n    1, // a\n    2\n  )\n"
+
+let sorted _ = canonical "module M\nlet r={b=1,a=2}" "module M\n\nlet r = { a = 2, b = 1 }\n"
+
+let unicode _ =
+  let text = String.padStart 90 "λ" ""
+  canonical ("module M\nlet x=\"" ++ text ++ "\"") ("module M\n\nlet x = \"" ++ text ++ "\"\n")
+
+let named _ =
+  canonical "module M\npublic import lib.Tools as T\nlet f = ( * )" "module M\n\npublic import lib.Tools as T\n\nlet f = ( * )\n"
+
+let invalid _ =
+  Expect.isTrue "no formatted replacement" (formatted "module M\nlet a = 1  let b = 2" = None)
+
+let invalidated _ =
+  let key = SyntaxQueries.Format "M"
+  let first = Query.set "M" (Bytes.fromString "module M\n// x\nlet x=1") (SyntaxQueries.empty 0)
+  let (db, old) = Query.get key first
+  let (_, current) = Query.get key (Query.set "M" (Bytes.fromString "module M\n// y\nlet x=1") db)
+  Expect.isTrue "trivia affects rendering" (current.result <> old.result && current.result = Ok (SyntaxQueries.Formatted (Some "module M\n\n// y\nlet x = 1\n")))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "formatting" [
+  Test.test "pending comma precedes the line suffix" comments,
+  Test.test "record labels are sorted" sorted,
+  Test.test "width counts Unicode scalars" unicode,
+  Test.test "re-exports and parenthesized operators" named,
+  Test.test "malformed input stays untouched" invalid,
+  Test.test "formatting observes same-width comment edits" invalidated
+]

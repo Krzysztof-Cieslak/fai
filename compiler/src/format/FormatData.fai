@@ -1,0 +1,118 @@
+module FormatData
+
+internal visible : Ast.Visibility -> String
+let visible visibility =
+  match visibility with
+  | Ast.Private -> ""
+  | Ast.Internal -> "internal "
+  | Ast.Public -> "public "
+
+internal variable : String -> String
+let variable name =
+  let first = String.take 1 name
+  if first = "*" || String.take 2 name = "//" then
+    "( " ++ name ++ " )"
+  else if first <> "" && String.contains "!$%&*+-/:<=>?@^|~" first then "(" ++ name ++ ")" else name
+
+let byName a b = compare a.name b.name
+
+let spaced parts = if List.isEmpty parts then "" else " " ++ String.join " " parts
+
+internal pattern : Ast.Module -> Ast.PatId -> String
+let pattern tree id =
+  let render = pattern tree
+  match (Ast.pattern tree id).kind with
+  | Ast.Bind name | Ast.PatInt name | Ast.PatFloat name | Ast.PatString name | Ast.PatChar name ->
+    name
+  | Ast.Wildcard -> "_"
+  | Ast.PatUnit -> "()"
+  | Ast.PatTuple items -> "(" ++ String.join ", " (List.map render items) ++ ")"
+  | Ast.PatParen x -> "(" ++ render x ++ ")"
+  | Ast.Constructor name args -> name ++ spaced (List.map render args)
+  | Ast.PatBool b -> if b then "true" else "false"
+  | Ast.PatList items -> "[" ++ String.join ", " (List.map render items) ++ "]"
+  | Ast.Cons a b -> render a ++ " :: " ++ render b
+  | Ast.Or alternatives -> String.join " | " (List.map render alternatives)
+  | Ast.As inner name -> render inner ++ " as " ++ name
+  | Ast.PatRecord fields open ->
+    if List.isEmpty fields && not open then
+      "{}"
+    else
+      let ordered = List.map (patternField tree) (List.sortBy byName fields)
+      let names = if List.isEmpty fields then "" else " " ++ String.join ", " ordered
+      "{" ++ names ++ (if open then " | _" else "") ++ " }"
+  | Ast.PatError -> ""
+
+patternField : Ast.Module -> Ast.FieldPat -> String
+let patternField tree field =
+  if field.punned then field.name else field.name ++ " = " ++ pattern tree field.pat
+
+internal params : Ast.Module -> List Ast.PatId -> String
+let params tree ids = spaced (List.map (pattern tree) ids)
+
+let tailText tail =
+  match tail with
+  | Ast.Closed -> ""
+  | Ast.Open -> " | _"
+  | Ast.Named name -> " | " ++ name
+
+let row labels tail =
+  let names = if List.isEmpty labels then "" else " " ++ String.join ", " labels
+  "{" ++ names ++ tailText tail ++ " }"
+
+let effect annotation =
+  match annotation with
+  | None -> ""
+  | Some eff ->
+    match (eff.labels, eff.tail) with
+    | ([], Ast.Closed) -> ""
+    | ([], Ast.Named name) -> " / " ++ name
+    | _ -> " / " ++ row (List.sort eff.labels) eff.tail
+
+fieldType : Ast.Module -> Ast.FieldType -> String
+let fieldType tree field = field.name ++ " : " ++ ty tree field.ty
+
+internal ty : Ast.Module -> Ast.TypeId -> String
+let ty tree id =
+  let render = ty tree
+  match (Ast.ty tree id).kind with
+  | Ast.TyVar name | Ast.TyCon name -> name
+  | Ast.TyApp a b -> render a ++ " " ++ render b
+  | Ast.Arrow a b eff -> render a ++ " -> " ++ render b ++ effect eff
+  | Ast.TyTuple items -> String.join " * " (List.map render items)
+  | Ast.TyRecord fields tail -> row (List.map (fieldType tree) (List.sortBy byName fields)) tail
+  | Ast.EffectRow atoms tail -> row (List.sort atoms) tail
+  | Ast.TyUnit -> "()"
+  | Ast.TyParen inner -> "(" ++ render inner ++ ")"
+  | Ast.TyError -> ""
+
+let alias tree id =
+  match (Ast.ty tree id).kind with
+  | Ast.TyRecord (_ :: _ as fields) tail ->
+    let ending =
+      match tail with
+      | Ast.Closed -> None
+      | _ -> Some (Pretty.Text (String.drop 1 (tailText tail)))
+    let docs = List.map (fun f -> Pretty.Text (fieldType tree f)) (List.sortBy byName fields)
+    Pretty.collection (Pretty.Text "{") docs ending "}" true
+  | _ -> Pretty.Text (ty tree id)
+
+let variant tree v = Pretty.Text ("| " ++ v.name ++ spaced (List.map (ty tree) v.fields))
+
+internal declaration : Ast.Module -> Ast.Visibility -> Bool -> String -> List String -> Ast.Definition -> Pretty.Doc
+let declaration tree visibility hidden name vars def =
+  let head =
+    visible visibility ++ (if hidden then "opaque " else "") ++ "type " ++ name ++ spaced vars
+  match def with
+  | Ast.Alias id -> Pretty.Cat [Pretty.Text (head ++ " = "), alias tree id]
+  | Ast.Union variants ->
+    let arms = Pretty.join Pretty.Hard (List.map (variant tree) variants)
+    Pretty.Cat [Pretty.Text (head ++ " ="), Pretty.Nest (Pretty.Cat [Pretty.Hard, arms])]
+
+let method tree m = Pretty.Text (variable m.name ++ " : " ++ ty tree m.ty)
+
+internal interfaceDecl : Ast.Module -> Ast.Visibility -> String -> List String -> List Ast.MethodSig -> Pretty.Doc
+let interfaceDecl tree visibility name vars methods =
+  let head = visible visibility ++ "interface " ++ name ++ spaced vars ++ " ="
+  let rows = List.concatMap (fun m -> [Pretty.Hard, method tree m]) (List.sortBy byName methods)
+  Pretty.Cat [Pretty.Text head, Pretty.Nest (Pretty.Cat rows)]
