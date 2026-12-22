@@ -1,0 +1,176 @@
+module ProjectInput
+
+// The native workspace loader supplies an immutable selection and its
+// manifest bindings. Source bodies travel separately, so editor text may
+// contain tabs, newlines and NUL bytes. Only a known prior key can be kept.
+internal type Action =
+  | Check
+  | Format
+  | Build
+  | Image
+  | Tests
+  | Describe
+  | Objects
+
+internal type Request = {
+  action : Action,
+  arguments : List String,
+  changed : Set String,
+  entry : String,
+  flags : List String,
+  libraries : List String,
+  owners : PackageScope.Environment,
+  selected : List String,
+  tests : Set String
+}
+
+let action name =
+  match name with
+  | "check" -> Some Check
+  | "format" -> Some Format
+  | "build" -> Some Build
+  | "image" -> Some Image
+  | "tests" -> Some Tests
+  | "describe" -> Some Describe
+  | "objects" -> Some Objects
+  | _ -> None
+
+let hex bytes index =
+  if index >= Bytes.length bytes then
+    true
+  else
+    let c = Bytes.unsafeGet index bytes
+    ((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) && hex bytes (index + 1)
+
+let key text =
+  let bytes = Bytes.fromString text
+  Bytes.length bytes = 64 && hex bytes 0
+
+let validRole role =
+  role = "L" || role = "T" || (String.take 1 role = "E" && key (String.drop 1 role))
+
+let validOwner package role = (package = "" && role = "") || (key package && validRole role)
+
+let absolute path =
+  match Path.fromString path with
+  | Err _ -> false
+  | Ok location -> Path.isAbsolute location
+
+let finalize request =
+  if request.action = Build || request.action = Image then
+    if Dict.member request.entry request.owners && List.member request.entry request.selected then
+      Ok request
+    else
+      Err "entry is outside the selected workspace"
+  else if request.entry <> "" then Err "unexpected entry for workspace operation" else Ok request
+
+fields : List String -> Request -> Result Request String
+let fields remaining request =
+  match remaining with
+  | ["end"] -> finalize { request with
+    arguments = List.reverse request.arguments,
+    flags = List.reverse request.flags,
+    libraries = List.reverse request.libraries,
+    selected = List.reverse request.selected
+  }
+  | "source" :: path :: content :: package :: role :: selection :: tail ->
+    if not (key path) || Dict.member path request.owners || not (validOwner package role) then
+      Err "invalid or duplicate workspace source"
+    else if not (List.member content [
+      "read",
+      "keep"
+    ]) || not (List.member selection ["selected", "dependency"]) then
+      Err "invalid workspace source selection"
+    else
+      let owner = { dependencies = Dict.empty, package = package, role = role }
+      let selected = if selection = "selected" then path :: request.selected else request.selected
+      let changed = if content = "read" then Set.insert path request.changed else request.changed
+      let tests = if role = "T" then Set.insert path request.tests else request.tests
+      fields tail { request with
+        changed = changed,
+        owners = Dict.insert path owner request.owners,
+        selected = selected,
+        tests = tests
+      }
+  | "use" :: path :: alias :: target :: tail ->
+    match Dict.get path request.owners with
+    | None -> Err "dependency has no source"
+    | Some owner ->
+      if owner.package = "" || alias = "" || not (key target) || Dict.member alias owner.dependencies then
+        Err "invalid or duplicate package binding"
+      else
+        let updated = { owner with dependencies = Dict.insert alias target owner.dependencies }
+        fields tail { request with owners = Dict.insert path updated request.owners }
+  | "flag" :: value :: tail ->
+    if request.action = Build then
+      fields tail { request with flags = value :: request.flags }
+    else
+      Err "unexpected native linker argument"
+  | "library" :: value :: tail ->
+    if (request.action = Image || request.action = Tests) && absolute value then
+      fields tail { request with libraries = value :: request.libraries }
+    else
+      Err "expected an absolute shared library input"
+  | "argument" :: value :: tail ->
+    if request.action = Image || request.action = Tests then
+      fields tail { request with arguments = value :: request.arguments }
+    else
+      Err "unexpected operation argument"
+  | _ -> Err "incomplete workspace request"
+
+internal parse : String -> Result Request String
+let parse text =
+  match String.split "\0" text with
+  | "fai-workspace-1" :: command :: entry :: rest ->
+    match action command with
+    | None -> Err "unknown workspace operation"
+    | Some selected -> fields rest {
+      action = selected,
+      arguments = [],
+      changed = Set.empty,
+      entry = entry,
+      flags = [],
+      libraries = [],
+      owners = Dict.empty,
+      selected = [],
+      tests = Set.empty
+    }
+  | _ -> Err "unsupported workspace request"
+
+internal type Loaded = { db : FunctionalBackend.Database, paths : Set String, request : Request }
+
+readAll : FileSystem -> String -> List String -> FunctionalBackend.Database -> Result FunctionalBackend.Database String / { FileSystem }
+let readAll fs folder pending db =
+  match pending with
+  | [] -> Ok db
+  | key :: rest ->
+    match SourceDriver.load fs (folder ++ "/" ++ key ++ ".fai") with
+    | Err why -> Err why
+    | Ok bytes ->
+      if Bytes.isValidUtf8 bytes then
+        readAll fs folder rest (FunctionalBackend.put key bytes db)
+      else
+        Err "source input must be UTF-8"
+
+internal load : FileSystem -> String -> Set String -> FunctionalBackend.Database -> Result Loaded String / { FileSystem }
+let load fs folder previous db =
+  match SourceDriver.load fs (folder ++ "/request") with
+  | Err message -> Err message
+  | Ok bytes ->
+    match parse (Option.withDefault "" (Bytes.toString bytes)) with
+    | Err message -> Err message
+    | Ok request ->
+      let current = Set.fromList (Dict.keys request.owners)
+      let missing = Set.difference (Set.difference current request.changed) previous
+      if not (Set.isEmpty missing) then
+        Err "unknown retained source"
+      else
+        let removed = Set.difference previous current
+        let base = Set.foldl FunctionalBackend.remove db removed
+        match readAll fs folder (Set.toList request.changed) base with
+        | Err message -> Err message
+        | Ok fresh -> Ok {
+          db = FunctionalBackend.packages request.owners fresh,
+          paths = current,
+          request = request
+        }

@@ -1,0 +1,94 @@
+module ProjectInputTests
+
+let file = SourceDriver.digest (Bytes.fromString "file")
+
+let owner = SourceDriver.digest (Bytes.fromString "owner")
+
+let other = SourceDriver.digest (Bytes.fromString "dependency")
+
+let frame op entry fields =
+  String.join "\0" (List.concat [["fai-workspace-1", op, entry], fields, ["end"]])
+
+let source = ["source", file, "read", owner, "T", "selected"]
+
+let rejected command parts =
+  let request = frame command "" parts
+  Expect.isTrue "invalid input" (Result.isErr (ProjectInput.parse request))
+
+let project _ =
+  let records = List.concat [
+    source,
+    ["use", file, "data", other],
+    ["argument", "", "argument", "spaces\nand\ttabs", "argument", "λ"]
+  ]
+  match ProjectInput.parse (frame "image" file records) with
+  | Err message -> Expect.fail message
+  | Ok request ->
+    let expected = { dependencies = Dict.singleton "data" other, package = owner, role = "T" }
+    Expect.isTrue "entire request" (request.owners = Dict.singleton file expected && request.entry = file && request.selected = [
+      file
+    ] && request.changed = Set.singleton file && request.tests = Set.singleton file && request.arguments = [
+      "",
+      "spaces\nand\ttabs",
+      "λ"
+    ])
+
+let flags _ =
+  let records = List.append source ["flag", "/tmp/π name.o", "flag", "-lfoo"]
+  match ProjectInput.parse (frame "build" file records) with
+  | Err e -> Expect.fail e
+  | Ok value -> Expect.isTrue "order" (value.flags = ["/tmp/π name.o", "-lfoo"])
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "workspace requests" [
+  Test.test "typed source scope, bindings, and opaque argument text" project,
+  Test.test "preserve the declared linker order" flags,
+  Test.test "a file key cannot address a parent directory" (fun _ -> rejected "check" [
+    "source",
+    "../other",
+    "read",
+    owner,
+    "L",
+    "dependency"
+  ]),
+  Test.test "reject an unknown selection marker" (fun _ -> rejected "check" [
+    "source",
+    file,
+    "keep",
+    owner,
+    "L",
+    "ignored"
+  ]),
+  Test.test "no synthetic standard owner" (fun _ -> rejected "check" [
+    "source",
+    file,
+    "keep",
+    owner,
+    "standard",
+    "selected"
+  ]),
+  Test.test "a source has exactly one identity" (fun _ ->
+    rejected "check" (List.append source source)),
+  Test.test "an import must belong to a supplied file" (fun _ -> rejected "check" [
+    "use",
+    file,
+    "dep",
+    other
+  ]),
+  Test.test "a dependency alias has one target" (fun _ ->
+    rejected "check" (List.append source ["use", file, "x", other, "use", file, "x", owner])),
+  Test.test "an entry cannot name a dependency" (fun _ ->
+    Expect.isTrue "unselected entry" (Result.isErr (ProjectInput.parse (frame "build" file [
+      "source",
+      file,
+      "read",
+      owner,
+      "L",
+      "dependency"
+    ])))),
+  Test.test "reject a relative JIT library" (fun _ -> rejected "tests" ["library", "lib.so"]),
+  Test.test "a check never accepts linker flags" (fun _ -> rejected "check" ["flag", "-lx"]),
+  Test.test "reject a truncated frame" (fun _ ->
+    Expect.isTrue "incomplete" (Result.isErr (ProjectInput.parse "fai-workspace-1\0check\0\0source"))),
+  Test.test "reject a surplus record" (fun _ -> rejected "check" ["end", "ignored"])
+]

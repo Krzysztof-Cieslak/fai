@@ -61,18 +61,22 @@ let aliases _ =
     KernelQueries.Ownership "f"
   ])
 
-let object =
-  Bytes.concat (Bytes.fromList [127, 69, 76, 70, 2, 1]) (Bytes.fromList (List.range 0 64))
+let object = Bytes.concatMany [
+  Bytes.fromList [127, 69, 76, 70, 2, 1],
+  Bytes.fromList (List.range 0 10),
+  Bytes.fromList [1, 0, 62, 0],
+  Bytes.fromList (List.range 0 44)
+]
 
 let roundTrip _ =
-  Expect.isTrue "object round trip" (ObjectStore.unpack "key" (ObjectStore.pack "key" object) = Some object)
+  Expect.isTrue "object round trip" (ObjectStore.unpack NativeTarget.LinuxX64 "key" (ObjectStore.pack "key" object) = Some object)
 
 let wrongKey _ =
-  Expect.isTrue "wrong cache key" (ObjectStore.unpack "other" (ObjectStore.pack "key" object) = None)
+  Expect.isTrue "wrong cache key" (ObjectStore.unpack NativeTarget.LinuxX64 "other" (ObjectStore.pack "key" object) = None)
 
 let corrupt _ =
   let entry = ObjectStore.pack "key" object
-  Expect.isTrue "truncated object" (ObjectStore.unpack "key" (Bytes.slice 0 (Bytes.length entry - 1) entry) = None)
+  Expect.isTrue "truncated object" (ObjectStore.unpack NativeTarget.LinuxX64 "key" (Bytes.slice 0 (Bytes.length entry - 1) entry) = None)
 
 let slots _ =
   let first = Machine.begin [Machine.I64, Machine.I64]
@@ -99,6 +103,8 @@ let tests = Test.describe "native emission" [
   Test.test "reject extra owners at the back-edge" (fun _ ->
     checked (List.append arguments [ListLoop.Release 0, ListLoop.Duplicate 1]) None),
   Test.test "preserve object contents" roundTrip,
+  Test.test "reject the right digest on the wrong architecture" (fun _ ->
+    Expect.isTrue "architecture" (ObjectStore.unpack NativeTarget.LinuxArm64 "key" (ObjectStore.pack "key" object) = None)),
   Test.test "reject substituted cache entries" wrongKey,
   Test.test "reject truncated cache entries" corrupt,
   Test.test "count only value-producing operations" slots

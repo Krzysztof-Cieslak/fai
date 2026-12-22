@@ -38,17 +38,17 @@ let collect select pending totals =
     | Ok (FunctionalBackend.Failed message) -> Err (Global.text id ++ ": " ++ message)
     | _ -> Err ("missing query result for " ++ Global.text id)
 
-let digest batch =
-  JsonText.string (SourceDriver.digest (Bytes.fromString (MachineJson.encode batch)))
+let digest target batch =
+  JsonText.string (SourceDriver.digest (Bytes.fromString (MachineJson.encodeFor target batch)))
 
-let named pair =
+let named target pair =
   match pair with
-  | (name, batch) -> (name, digest batch)
+  | (name, batch) -> (name, digest target batch)
 
 let phase name start finish totals = (name, measure start finish totals)
 
-emit : Clock -> List String -> List (String * String) -> FunctionalWorkspace.Run -> Totals -> String / { Clock }
-let emit clock paths previous checked owned =
+emit : NativeTarget.Target -> Clock -> List String -> List (String * String) -> FunctionalWorkspace.Run -> Totals -> String / { Clock }
+let emit target clock paths previous checked owned =
   let start = clock.now ()
   let result = FunctionalWorkspace.run ScalarWorkspace.Objects paths owned.db
   let done = clock.now ()
@@ -56,7 +56,7 @@ let emit clock paths previous checked owned =
     FunctionalReport.render result [] None ScalarReport.empty
   else
     let native = add result.db result.trace (initial result.db)
-    let encoded = JsonText.object (List.map named (Dict.toList result.output.objects))
+    let encoded = JsonText.object (List.map (named target) (Dict.toList result.output.objects))
     let end = clock.now ()
     let extra = [phase "emission" start done native, phase "encoding" done end (initial result.db)]
     JsonText.object [
@@ -68,8 +68,8 @@ let emit clock paths previous checked owned =
       ("instructions", encoded)
     ]
 
-run : Clock -> List String -> FunctionalWorkspace.Run -> (String * String) -> String / { Clock }
-let run clock paths checked first =
+run : NativeTarget.Target -> Clock -> List String -> FunctionalWorkspace.Run -> (String * String) -> String / { Clock }
+let run target clock paths checked first =
   let start = clock.now ()
   let (db, graph) = Query.get FunctionalBackend.Graph checked.db
   let lowered = clock.now ()
@@ -91,17 +91,17 @@ let run clock paths checked first =
           phase "callingConventions" lowered analyzed conventions,
           phase "ownership" analyzed verified owned
         ]
-        emit clock paths previous checked owned
+        emit target clock paths previous checked owned
   | Ok (FunctionalBackend.Failed message) -> SourceDriver.failure message
   | _ -> SourceDriver.failure "could not construct the call graph"
 
-internal profile : Clock -> List String -> FunctionalBackend.Database -> String / { Clock }
-let profile clock paths db =
+internal profile : NativeTarget.Target -> Clock -> List String -> FunctionalBackend.Database -> String / { Clock }
+let profile target clock paths db =
   let start = clock.now ()
   let checked = FunctionalWorkspace.run ScalarWorkspace.Check paths db
   let done = clock.now ()
   if List.isEmpty checked.output.diagnostics then
     let totals = add checked.db checked.trace (initial checked.db)
-    run clock paths checked (phase "checking" start done totals)
+    run target clock paths checked (phase "checking" start done totals)
   else
     FunctionalReport.render checked [] None ScalarReport.empty

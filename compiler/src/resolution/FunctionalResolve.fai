@@ -49,7 +49,7 @@ let expressions ctx names ids reversed build =
 infix : Context -> Names -> Syntax.Span -> Ast.ExprId -> Ast.ExprId -> Ast.ExprId -> Build -> Int * Build
 let infix ctx names span op left right state =
   let symbol = Option.withDefault "" (spelling ctx.tree op)
-  if known symbol && not (Set.member symbol ctx.names) then
+  if known symbol && not (Set.member symbol ctx.names) && not (Dict.member symbol ctx.space.values) then
     let (x, first) = expression ctx names left state
     let (y, second) = expression ctx names right first
     let last = if symbol = "::" then Functional.global Global.cons second else second
@@ -69,7 +69,7 @@ let get ctx names id parent member span state =
     match (spelling ctx.tree parent, spelling ctx.tree id) with
     | (Some prefix, Some full) ->
       if List.all Global.upper (String.split "." prefix) then
-        let (index, next) = reference span (Global.qualified ctx.scope full) state
+        let (index, next) = reference span (Functional.resolve ctx full) state
         (index, Functional.related index (Ast.expression ctx.tree parent).span next)
       else
         field ctx names parent member span state
@@ -200,7 +200,7 @@ let expression ctx names id build =
     Functional.node span (Functional.Record items) next
   | Ast.Instance name entries ->
     let (items, next) = methods ctx names entries [] build
-    Functional.node span (Functional.Instance name items) next
+    Functional.node span (Functional.Instance (ModuleSpace.typeReference ctx.space name) items) next
   | Ast.Update base entries ->
     let (original, start) = expression ctx names base build
     let (items, next) = fields ctx names span entries Set.empty [] start

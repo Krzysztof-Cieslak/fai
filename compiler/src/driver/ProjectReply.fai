@@ -1,0 +1,89 @@
+module ProjectReply
+
+// Ordinary editor and CLI requests need locations in the current revision.
+// Avoid transmitting all solved types and the full execution trace unless
+// a client actually requests a symbol index.
+internal fields : FunctionalWorkspace.Run -> List (String * String)
+let fields run =
+  let diagnostics = run.output.diagnostics
+  [
+    ("schemaVersion", "1"),
+    ("ok", JsonText.boolean (List.isEmpty diagnostics)),
+    ("revision", Int.toString (Query.revision run.db)),
+    ("retained", Int.toString (Query.retained run.db)),
+    ("executions", Int.toString (List.length run.trace.runs)),
+    ("edges", Int.toString run.trace.edges),
+    ("diagnostics", JsonText.array (List.map ScalarReport.diagnostic diagnostics))
+  ]
+
+internal checked : FunctionalWorkspace.Run -> String
+let checked run = JsonText.object (fields run)
+
+artifact : ScalarReport.Artifact -> String
+let artifact file = JsonText.object [
+  ("name", JsonText.string file.name),
+  ("file", JsonText.string file.file.object),
+  ("key", JsonText.string file.file.key),
+  ("hit", JsonText.boolean file.file.hit),
+  ("memory", JsonText.boolean file.memory)
+]
+
+internal build : FunctionalWorkspace.Run -> List ScalarReport.Artifact -> Option String -> ScalarReport.Times -> String
+let build run objects program times =
+  JsonText.object (List.append (fields run) [
+    ("objects", JsonText.array (List.map artifact objects)),
+    ("program", JsonText.option JsonText.string program),
+    ("wallMs", ScalarReport.wall times)
+  ])
+
+// The client owns stdio and process supervision. Give it an image for
+// the existing isolated JIT worker; never launch user code in the server.
+internal image : FileSystem -> JitWorker.Tools -> List String -> FunctionalWorkspace.Run -> String / { FileSystem }
+let image fs tools args run =
+  if not (List.isEmpty run.output.diagnostics) then
+    checked run
+  else
+    let target = tools.work ++ "/image.json"
+    match (Path.fromString target, MachineJson.image tools.target run.output.objects tools.libraries args) with
+    | (Ok path, Ok bytes) ->
+      match fs.writeFile path bytes with
+      | Err problem -> SourceDriver.failure (FileSystem.errorToString problem)
+      | Ok _ -> JsonText.object (("image", JsonText.string target) :: fields run)
+    | (Err _, _) -> SourceDriver.failure "invalid worker image path"
+    | (_, Err reason) -> SourceDriver.failure reason
+
+let syntax query =
+  FunctionalBackend.Frontend (FunctionalQueries.Source (ScalarQueries.SyntaxOf query))
+
+let value answer =
+  match answer.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.SyntaxValue result))) ->
+    result
+  | _ -> SyntaxQueries.Absent
+
+formatFiles : List String -> FunctionalBackend.Database -> List String -> List String -> FunctionalBackend.Database * String
+let formatFiles pending db results errors =
+  match pending with
+  | [] ->
+    (db, JsonText.object [
+      ("schemaVersion", "1"),
+      ("ok", JsonText.boolean (List.isEmpty errors)),
+      ("files", JsonText.array (List.reverse results)),
+      ("diagnostics", JsonText.array (List.reverse errors))
+    ])
+  | path :: rest ->
+    let (a, parsed) = Query.get (syntax (SyntaxQueries.Parse path)) db
+    let (b, output) = Query.get (syntax (SyntaxQueries.Format path)) a
+    match (value parsed, value output) with
+    | (SyntaxQueries.Parsed tree, SyntaxQueries.Formatted text) ->
+      let entry = JsonText.object [
+        ("path", JsonText.string path),
+        ("formatted", JsonText.option JsonText.string text)
+      ]
+      let located issue = ScalarReport.diagnostic { issue = issue, path = path }
+      let issues = List.map located (List.reverse tree.diagnostics)
+      formatFiles rest b (entry :: results) (List.append issues errors)
+    | _ -> (b, SourceDriver.failure "missing format result")
+
+internal format : List String -> FunctionalBackend.Database -> FunctionalBackend.Database * String
+let format paths db = formatFiles paths db [] []

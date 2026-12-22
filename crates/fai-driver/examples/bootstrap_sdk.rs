@@ -12,18 +12,27 @@ include!(concat!(env!("OUT_DIR"), "/runtime_libraries.rs"));
 fn main() -> Result<(), Box<dyn Error>> {
     let directory = PathBuf::from(std::env::args_os().nth(1).ok_or("expected output directory")?);
     let compiler = fai_driver::build_info();
-    if compiler.target != "x86_64-unknown-linux-gnu" {
-        return Err("the runtime SDK currently targets x86_64-unknown-linux-gnu".into());
+    if !matches!(
+        compiler.target,
+        "x86_64-unknown-linux-gnu"
+            | "aarch64-unknown-linux-gnu"
+            | "x86_64-apple-darwin"
+            | "aarch64-apple-darwin"
+            | "x86_64-pc-windows-msvc"
+            | "aarch64-pc-windows-msvc"
+    ) {
+        return Err(format!("unsupported native SDK target {}", compiler.target).into());
     }
     fs::create_dir(&directory)?;
     let lib = directory.join("lib");
     fs::create_dir(&lib)?;
-    fs::write(lib.join("libfai_runtime.a"), include_bytes!(env!("FAI_RUNTIME_ARCHIVE")))?;
+    let archive = if cfg!(target_env = "msvc") { "fai_runtime.lib" } else { "libfai_runtime.a" };
+    fs::write(lib.join(archive), include_bytes!(env!("FAI_RUNTIME_ARCHIVE")))?;
     for (name, bytes) in RUNTIME_LIBRARIES {
         fs::write(lib.join(name), bytes)?;
     }
     let mut flags: Vec<_> = env!("FAI_RUNTIME_NATIVE_LIBS").split_whitespace().collect();
-    if flags.is_empty() {
+    if cfg!(target_os = "linux") && flags.is_empty() {
         flags.extend(["-lpthread", "-ldl", "-lm"]);
     }
     for (name, source) in fai_types::std_lib::STD_SOURCES {
@@ -56,7 +65,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         "{}",
         json!({
             "schemaVersion": 1, "runtimeAbiVersion": 1, "compiler": compiler,
-            "allocationCounters": rt::ALLOCATION_STATS_ENABLED, "nativeFlags": flags
+            "allocationCounters": rt::ALLOCATION_STATS_ENABLED, "nativeFlags": flags,
+            "archive": archive
         })
     );
     Ok(())

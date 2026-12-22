@@ -126,7 +126,8 @@ let declare ctx acc id =
         match definition.form with
         | Algebra.Alias _ | Algebra.Methods _ -> updated
         | Algebra.Union cases -> List.foldl (variantName ctx.scope span) updated cases
-  | _ -> addError span "FAI7001" "unsupported top-level declaration" acc
+  | Ast.Nested _ _ -> acc
+  | Ast.ItemError -> addError span "FAI7001" "unsupported top-level declaration" acc
 
 type Resolved = {
   bodies : Dict Global.Name Functional.Body,
@@ -199,41 +200,87 @@ let ordinary typesOnly tree id =
   | Ast.TypeDecl _ _ _ _ _ | Ast.Interface _ _ _ _ -> true
   | _ -> not typesOnly
 
-internal collectAt : Bool -> String -> Ast.Module -> Result Functional.Module (List Syntax.Issue)
-let collectAt prelude path tree =
-  let scope = Option.withDefault "" tree.name
-  let trusted = Library.trusted scope path
-  let roots =
-    if trusted then List.filter (ordinary (Library.typesOnly scope) tree) tree.roots else tree.roots
-  let local = List.foldl (typeName tree) Set.empty tree.roots
+type Contents = {
+  definitions : Algebra.Definitions,
+  resolved : Resolved,
+  typeSpans : Dict Global.Name Syntax.Span
+}
+
+type Children = { entries : Dict String (List Ast.ItemId), errors : List Syntax.Issue }
+
+child : Ast.Module -> Children -> Ast.ItemId -> Children
+let child tree seen id =
+  let node = Ast.item tree id
+  match node.kind with
+  | Ast.Nested name roots ->
+    if Dict.member name seen.entries then
+      addError node.span "FAI2016" ("duplicate nested module `" ++ name ++ "`") seen
+    else
+      { seen with entries = Dict.insert name roots seen.entries }
+  | _ -> seen
+
+// Declare every peer before resolving bodies. All children contribute to
+// the same file tables so recursive groups can cross a lexical boundary.
+collectScope : Bool -> Bool -> Ast.Module -> String -> List Ast.ItemId -> ModuleSpace.Names -> Contents -> Contents
+let collectScope prelude trusted tree scope roots parent acc =
+  let local = List.foldl (typeName tree) Set.empty roots
+  let children = List.foldl (child tree) { entries = Dict.empty, errors = [] } roots
+  let space = ModuleSpace.extend scope local children.entries parent
   let initial = {
     annotations = Dict.empty,
     bindings = Dict.empty,
     contracts = 0,
-    definitions = Dict.empty,
-    errors = [],
+    definitions = acc.definitions,
+    errors = children.errors,
     names = Set.empty,
-    typeSpans = Dict.empty
+    typeSpans = acc.typeSpans
   }
-  let declarations =
-    List.foldl (declare { local = local, scope = scope, tree = tree }) initial roots
-  let ctx = { names = declarations.names, prelude = prelude, scope = scope, tree = tree }
-  let empty = {
-    bodies = Dict.empty,
-    errors = declarations.errors,
-    headers = Dict.empty,
-    locations = Dict.empty
+  let types = { local = local, scope = scope, space = space, tree = tree }
+  let declarations = List.foldl (declare types) initial roots
+  let ctx = {
+    names = declarations.names,
+    prelude = prelude,
+    scope = scope,
+    space = space,
+    tree = tree
   }
+  let before = acc.resolved
+  let empty = { before with errors = List.append declarations.errors before.errors }
   let checked = Dict.foldl (orphan declarations.bindings) empty declarations.annotations
   let result =
     Dict.foldl (resolve trusted ctx declarations.annotations) checked declarations.bindings
-  if scope = "" then
+  let here = {
+    definitions = declarations.definitions,
+    resolved = result,
+    typeSpans = declarations.typeSpans
+  }
+  if Dict.isEmpty children.entries then
+    here
+  else
+    let inherited = ModuleSpace.bind scope declarations.names space
+    let nested name ids previous =
+      collectScope prelude trusted tree (scope ++ "." ++ name) ids inherited previous
+    Dict.foldl nested here children.entries
+
+internal scoped : Bool -> String -> String -> ModuleSpace.Names -> Ast.Module -> Result Functional.Module (List Syntax.Issue)
+let scoped prelude path scope environment tree =
+  let written = Option.withDefault "" tree.name
+  let trusted = Library.trusted written path && written = scope
+  let roots =
+    if trusted then List.filter (ordinary (Library.typesOnly scope) tree) tree.roots else tree.roots
+  let empty = {
+    definitions = Dict.empty,
+    resolved = { bodies = Dict.empty, errors = [], headers = Dict.empty, locations = Dict.empty },
+    typeSpans = Dict.empty
+  }
+  let declarations = collectScope prelude trusted tree scope roots environment empty
+  let result = declarations.resolved
+  if written = "" then
     Err [Scalar.unsupported tree.header "expected a module name"]
-  else if Library.reserved scope && not trusted then
-    Err [Global.issue tree.header (Global.problem "FAI2016" ("reserved module `" ++ scope ++ "`"))]
-  else if not (List.isEmpty tree.imports) then
-    Err (List.map (fun entry ->
-      Scalar.unsupported entry.span "external package imports require a package scope") tree.imports)
+  else if Library.reserved written && not trusted then
+    Err [
+      Global.issue tree.header (Global.problem "FAI2016" ("reserved module `" ++ written ++ "`"))
+    ]
   else if not (List.isEmpty result.errors) then
     Err (List.reverse result.errors)
   else
@@ -248,6 +295,14 @@ let collectAt prelude path tree =
       name = scope,
       typeSpans = declarations.typeSpans
     }
+
+internal collectAt : Bool -> String -> Ast.Module -> Result Functional.Module (List Syntax.Issue)
+let collectAt prelude path tree =
+  if List.isEmpty tree.imports then
+    scoped prelude path (Option.withDefault "" tree.name) ModuleSpace.empty tree
+  else
+    Err (List.map (fun entry ->
+      Scalar.unsupported entry.span "external package imports require a package scope") tree.imports)
 
 internal collect : Ast.Module -> Result Functional.Module (List Syntax.Issue)
 let collect tree = collectAt false "" tree

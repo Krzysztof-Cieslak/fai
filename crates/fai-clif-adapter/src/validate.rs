@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    Batch, Binary, Edge, Exit, Fault, Function, Op, Result, Signature, TARGET, Ty, VERSION,
+    Batch, Binary, Edge, Exit, Fault, Function, Op, Result, Signature, Ty, VERSION, native_target,
 };
 
 type Symbols<'a> = BTreeMap<&'a str, Option<&'a Signature>>;
@@ -12,12 +12,16 @@ fn signature(params: &[Ty], returns: &[Ty], tail: bool) -> Result<()> {
     if params.len() > 256 {
         return Err(Fault::new("signature exceeds the supported argument limit"));
     }
+    let win64 = cfg!(all(target_arch = "x86_64", target_os = "windows"));
     if tail {
-        if returns.len() > 8 || returns.iter().any(|ty| *ty != Ty::F64) {
+        // On Windows x64 a pair of private integer results also needs the
+        // explicit register convention. All runtime entries use the host ABI.
+        let pair = win64 && returns == [Ty::I64, Ty::I64];
+        if !pair && (returns.len() > 8 || returns.iter().any(|ty| *ty != Ty::F64)) {
             return Err(Fault::new("private return convention requires at most eight f64 results"));
         }
-    } else if returns.len() > 2 {
-        return Err(Fault::new("signature exceeds the supported System V register limit"));
+    } else if returns.len() > if win64 { 1 } else { 2 } {
+        return Err(Fault::new("signature exceeds the supported host register limit"));
     }
     Ok(())
 }
@@ -221,10 +225,7 @@ pub(crate) fn check(batch: &Batch) -> Result<Vec<&str>> {
 }
 
 pub(crate) fn check_mode(batch: &Batch, pic: bool) -> Result<Vec<&str>> {
-    if batch.version != VERSION
-        || batch.target != TARGET
-        || target_lexicon::HOST.to_string() != TARGET
-    {
+    if batch.version != VERSION || !native_target(&batch.target) {
         return Err(Fault::new("unsupported adapter version or target"));
     }
     if batch.settings.pic != pic || !matches!(batch.settings.opt_level.as_str(), "speed" | "none") {

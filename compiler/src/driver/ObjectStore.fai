@@ -3,7 +3,12 @@ module ObjectStore
 // The build harness supplies a digest covering the compiler executable,
 // verified runtime SDK and adapter executable. The encoded low-level batch
 // contains its target, settings, symbols, signatures and all native data.
-internal type Tools = { adapter : String, cache : String, identity : String }
+internal type Tools = {
+  adapter : String,
+  cache : String,
+  identity : String,
+  target : NativeTarget.Target
+}
 
 internal type Artifact = { hit : Bool, key : String, object : String, reply : String }
 
@@ -17,18 +22,18 @@ let key identity request =
 
 let digest key bytes = Crypto.sha256 (Bytes.concat (Bytes.fromString key) bytes)
 
-let elf bytes =
-  Bytes.length bytes >= 64 && Bytes.slice 0 6 bytes = Bytes.fromList [127, 69, 76, 70, 2, 1]
-
 // One file holds both the integrity check and the object. A failed
 // write, changed key or stale/corrupt entry yields a cold miss.
 internal pack : String -> Bytes -> Bytes
 let pack key bytes = Bytes.concat (digest key bytes) bytes
 
-internal unpack : String -> Bytes -> Option Bytes
-let unpack key entry =
+internal unpack : NativeTarget.Target -> String -> Bytes -> Option Bytes
+let unpack target key entry =
   let bytes = Bytes.slice 32 (Bytes.length entry) entry
-  if elf bytes && Bytes.slice 0 32 entry = digest key bytes then Some bytes else None
+  if NativeTarget.object target bytes && Bytes.slice 0 32 entry = digest key bytes then
+    Some bytes
+  else
+    None
 
 write : FileSystem -> Io.Temporary -> Path -> Bytes -> Result Unit FileSystem.Error / { FileSystem }
 let write fs resource file bytes =
@@ -54,11 +59,11 @@ let publish fs directory file bytes =
     | (Err a, Err b) -> Err (FileSystem.errorToString a ++ "; " ++ FileSystem.errorToString b)
     | (Err e, _) | (_, Err e) -> Err (FileSystem.errorToString e)
 
-load : FileSystem -> String -> Path -> Option Bytes / { FileSystem }
-let load fs id cached =
+load : FileSystem -> NativeTarget.Target -> String -> Path -> Option Bytes / { FileSystem }
+let load fs target id cached =
   match fs.readBytes cached 67108896 with
   | Err _ -> None
-  | Ok bytes -> unpack id bytes
+  | Ok bytes -> unpack target id bytes
 
 internal type Miss = {
   cache : Path,
@@ -66,7 +71,8 @@ internal type Miss = {
   file : Path,
   id : String,
   input : String,
-  output : String
+  output : String,
+  target : NativeTarget.Target
 }
 
 internal type Staged =
@@ -89,7 +95,8 @@ internal prepare : FileSystem -> Tools -> String -> String -> Result Staged Stri
 let prepare fs tools directory request =
   let id = key tools.identity request
   let input = directory ++ "/batch.json"
-  let output = directory ++ "/result.o"
+  let output =
+    directory ++ (if NativeTarget.windows tools.target then "/result.obj" else "/result.o")
   let entry = tools.cache ++ "/" ++ id
   match (Path.fromString directory, Path.fromString output, Path.fromString tools.cache, Path.fromString entry) with
   | (Ok work, Ok file, Ok cache, Ok cached) ->
@@ -99,7 +106,7 @@ let prepare fs tools directory request =
       match fs.createDirectory work with
       | Err e -> Err (FileSystem.errorToString e)
       | Ok _ ->
-        match load fs id cached with
+        match load fs tools.target id cached with
         | None ->
           stage fs {
             cache = cache,
@@ -107,7 +114,8 @@ let prepare fs tools directory request =
             file = file,
             id = id,
             input = input,
-            output = output
+            output = output,
+            target = tools.target
           } request
         | Some bytes ->
           match fs.writeBytes file bytes with
@@ -125,8 +133,8 @@ let commit fs job reply =
   match fs.readBytes job.file 67108864 with
   | Err e -> Err (FileSystem.errorToString e)
   | Ok bytes ->
-    if not (elf bytes) then
-      Err "adapter produced an invalid object"
+    if not (NativeTarget.object job.target bytes) then
+      Err ("adapter produced an invalid object for " ++ NativeTarget.triple job.target)
     else
       match publish fs job.cache job.cached (pack job.id bytes) with
       | Err e -> Err e
@@ -180,7 +188,7 @@ let batches fs process tools pending reversed =
 
 internal compile : FileSystem -> ProcessHost.Process -> Tools -> String -> Machine.Batch -> Result Artifact String / { FileSystem, ProcessHost.Process }
 let compile fs process tools directory batch =
-  match prepare fs tools directory (MachineJson.encode batch) with
+  match prepare fs tools directory (MachineJson.encodeFor tools.target batch) with
   | Err error -> Err error
   | Ok staged ->
     match finish fs process tools [staged] with

@@ -19,14 +19,14 @@ type ResultRow = { code : String, item : Item, message : String, output : String
 
 type State = { results : List ResultRow, run : FunctionalWorkspace.Run }
 
-let subject path file id =
+let subject allowSuite path file id =
   let kind =
     if String.take 7 id.binding = "$forall" then
       "forall"
     else if id.binding = "tests" then "case" else "example"
   match (Dict.get id file.headers, Dict.get id file.locations) with
   | (Some header, Some location) ->
-    if Global.contract id || id.binding = "tests" then
+    if Global.contract id || (allowSuite && id.binding = "tests" && id.scope = file.name) then
       [
         {
           id = id,
@@ -42,7 +42,7 @@ let subject path file id =
 
 let order left right = compare left.span.start right.span.start
 
-let sources pending reversed run =
+let sources tests pending reversed run =
   match pending with
   | [] -> (List.reverse reversed, run)
   | path :: rest ->
@@ -50,10 +50,11 @@ let sources pending reversed run =
     let (next, answer) = FunctionalWorkspace.demand key run
     match answer with
     | FunctionalBackend.Semantic (FunctionalQueries.Collected file) ->
-      let cases = List.concatMap (subject path file) (Dict.keys file.headers)
+      let allowSuite = Option.withDefault true (Option.map (Set.member path) tests)
+      let cases = List.concatMap (subject allowSuite path file) (Dict.keys file.headers)
       let sorted = List.sortBy order cases
-      sources rest (List.append (List.reverse sorted) reversed) next
-    | _ -> sources rest reversed next
+      sources tests rest (List.append (List.reverse sorted) reversed) next
+    | _ -> sources tests rest reversed next
 
 let single site =
   let label = Global.text site.id
@@ -188,8 +189,8 @@ let row item = JsonText.object [
   ("stdout", JsonText.string item.output)
 ]
 
-report : ContractProtocol.Options -> State -> String
-let report options state =
+report : Bool -> ContractProtocol.Options -> State -> String
+let report compact options state =
   let run = state.run
   let results = List.reverse state.results
   let success =
@@ -202,12 +203,19 @@ let report options state =
     ("seed", Int.toString options.seed),
     ("trials", Int.toString options.trials),
     ("maxSize", Int.toString options.size),
-    ("compilation", FunctionalReport.render final [] None ScalarReport.empty),
+    ("compilation", if compact then
+      ProjectReply.checked final
+    else
+      FunctionalReport.render final [] None ScalarReport.empty),
     ("results", JsonText.array (List.map row results))
   ]
 
 internal run : Host -> JitWorker.Tools -> Int -> ContractProtocol.Options -> List String -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String / { FileSystem, ProcessHost.Process }
 let run host tools ordinal options paths checked =
+  selected host tools ordinal options None (List.sort paths) checked
+
+internal selected : Host -> JitWorker.Tools -> Int -> ContractProtocol.Options -> Option (Set String) -> List String -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String / { FileSystem, ProcessHost.Process }
+let selected host tools ordinal options tests paths checked =
   let config = { host = host, options = options, ordinal = ordinal, tools = tools }
   let trace = checked.trace
   let initial = { checked with trace = { trace with runs = List.reverse trace.runs } }
@@ -215,8 +223,8 @@ let run host tools ordinal options paths checked =
     if not (List.isEmpty checked.output.diagnostics) then
       { results = [], run = initial }
     else
-      let (sites, ready) = sources (List.sort paths) [] initial
+      let (sites, ready) = sources tests paths [] initial
       let (items, discovered) = gather config sites [] { results = [], run = ready }
       let focus = List.any (fun item -> item.leaf.focused) items
       List.foldl (select config focus) discovered items
-  (state.run.db, report options state)
+  (state.run.db, report (Option.isSome tests) options state)

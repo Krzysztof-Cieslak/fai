@@ -3,10 +3,12 @@ module ScalarQueries
 internal type Input =
   | Source String
   | Members
+  | Packages
 
 internal type Setting =
   | Content Bytes
   | Paths (List String)
+  | Owners PackageScope.Environment
 
 internal type Key =
   | SyntaxOf SyntaxQueries.Key

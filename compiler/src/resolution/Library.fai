@@ -66,16 +66,40 @@ let standard = List.append modules [
 internal typesOnly : String -> Bool
 let typesOnly name = List.member name ["Headers", "Url", "Stream", "TextPairs"]
 
+internal complete : List Module
+let complete = List.append standard [
+  item "primitives" "CompressionEngine" "2e4a3f21cf86e780e939b3631c68b018658dd0187aa19c3820afc040071b04e1",
+  item "datetime" "DateTimeFormat" "885c6774d32e12210db325ce074651cd1559324091193e93649d51257e2c2895",
+  item "io" "Directory" "e6584dadb004a983284bc6fcbbfc33e90a2483e93d6a07d8c0de6958844c0ec6",
+  item "io" "File" "fdd9a282f717c157fe14a0ed3319faf25eac4d23d99bdd0e1bba0f051693af37",
+  item "networking" "Http" "015136601c9592308a44ce3f9077bebb47425c4b5a90f8a278c619e91b74f0a4",
+  item "primitives" "RegexEngine" "e2825ecc681f8ba055c3c5c3ea503958677f3a5a2133eb18491a806cd531870d",
+  item "database" "SqliteHost" "21f5e5f8a9716739b01de16d9408ea9c00e145fc90e78e957a1aa3fcf90dbf18",
+  item "io" "Temp" "e72c266c4081d3f62dc25153a998b45aa8483188c55dac40eec049e006b1f44d",
+  item "io" "TerminalHost" "d55f2817f43a5e2223701037661b10708e599e770cd962d95144229dac9bb16b",
+  item "primitives" "TextCells" "99c804e7d22a3d36268587eff0e154e0cd6d43cb3ec0c0a11cf48b3ed46e9dff"
+]
+
 internal keys : List String
-let keys = List.map (fun entry -> key entry.name) standard
+let keys = List.map (fun entry -> key entry.name) complete
 
 internal reserved : String -> Bool
 let reserved name =
   name = "Prim" || name = "Prelude" || name = "Console" || List.any (fun entry ->
-    entry.name = name) standard
+    entry.name = name) complete
 
 internal trusted : String -> String -> Bool
 let trusted name path = path = key name && List.member path keys
+
+// The component before '$' identifies the package across its library,
+// executable and test scopes. Plain directory sources share a user origin.
+let origin scope =
+  match String.splitOnce "$" scope with
+  | Some (owner, _) -> owner
+  | None -> if reserved (Global.file scope) then "$standard" else "$user"
+
+internal sameOrigin : String -> String -> Bool
+let sameOrigin left right = left = right || origin left = origin right
 
 internal authenticate : Module -> Bytes -> Bool
 let authenticate entry bytes = SourceDriver.digest bytes = entry.digest

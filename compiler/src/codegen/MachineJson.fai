@@ -72,14 +72,17 @@ let terminator exit =
   | Machine.Return ids -> tagged "return" (numbers ids)
   | Machine.Trap -> string "trap"
 
-signature : Machine.Signature -> String
-let signature sig =
+signature : NativeTarget.Target -> Machine.Signature -> String
+let signature target sig =
   let fields = [
     ("name", string sig.name),
     ("params", types sig.params),
     ("returns", types sig.returns)
   ]
-  JsonText.object (if List.length sig.returns > 2 then ("tail", "true") :: fields else fields)
+  JsonText.object (if NativeTarget.privateReturns target (List.length sig.returns) then
+    ("tail", "true") :: fields
+  else
+    fields)
 
 block : Machine.Block -> String
 let block b = JsonText.object [
@@ -88,9 +91,9 @@ let block b = JsonText.object [
   ("exit", terminator b.exit)
 ]
 
-function : Machine.Function -> String
-let function f = JsonText.object [
-  ("signature", signature f.signature),
+function : NativeTarget.Target -> Machine.Function -> String
+let function target f = JsonText.object [
+  ("signature", signature target f.signature),
   ("export", JsonText.boolean f.export),
   ("slots", numbers f.slots),
   ("blocks", array (List.map block f.blocks))
@@ -110,38 +113,41 @@ let data d = JsonText.object [
   ("relocations", array (List.map relocation d.relocations))
 ]
 
-encodeWith : Bool -> Machine.Batch -> String
-let encodeWith pic batch = JsonText.object [
+encodeWith : NativeTarget.Target -> Bool -> Machine.Batch -> String
+let encodeWith target pic batch = JsonText.object [
   ("version", "1"),
-  ("target", string "x86_64-unknown-linux-gnu"),
+  ("target", string (NativeTarget.triple target)),
   ("settings", "{\"optLevel\":\"speed\",\"pic\":" ++ JsonText.boolean pic ++ "}"),
-  ("imports", array (List.map signature batch.imports)),
+  ("imports", array (List.map (signature target) batch.imports)),
   ("dataImports", array (List.map string batch.dataImports)),
   ("data", array (List.map data batch.data)),
-  ("functions", array (List.map function batch.functions))
+  ("functions", array (List.map (function target) batch.functions))
 ]
 
+internal encodeFor : NativeTarget.Target -> Machine.Batch -> String
+let encodeFor target batch = encodeWith target true batch
+
 internal encode : Machine.Batch -> String
-let encode batch = encodeWith true batch
+let encode batch = encodeFor NativeTarget.LinuxX64 batch
 
 let expose entry builder cell =
   if cell.name = entry || cell.name = builder then { cell with export = true } else cell
 
-let jitUnit entry builder name batch =
+let jitUnit target entry builder name batch =
   if name = "$launcher" then
-    encodeWith false { batch with data = List.map (expose entry builder) batch.data }
+    encodeWith target false { batch with data = List.map (expose entry builder) batch.data }
   else
-    encodeWith false batch
+    encodeWith target false batch
 
-internal image : Dict String Machine.Batch -> List String -> List String -> Result String String
-let image units libraries arguments =
+internal image : NativeTarget.Target -> Dict String Machine.Batch -> List String -> List String -> Result String String
+let image target units libraries arguments =
   match Dict.get "$launcher" units with
   | None -> Err "missing program launcher"
   | Some launch ->
     let entry = "program_entry_cell"
     let builder = "program_builder_cell"
     let concurrent = List.any (fun sig -> sig.name = "fai_run_main_concurrent") launch.imports
-    let batches = Dict.map (jitUnit entry builder) units
+    let batches = Dict.map (jitUnit target entry builder) units
     Ok (JsonText.object [
       ("version", "1"),
       ("entry", string entry),

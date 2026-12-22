@@ -113,6 +113,27 @@ fn titles(actions: &[fai_ide::CodeAction]) -> Vec<String> {
 }
 
 #[test]
+fn each_unresolved_occurrence_has_one_fix_per_provider() {
+    let source = "module M\nlet pair xs = (map identity xs, map identity xs)\n";
+    let (db, file, text) = workspace(source);
+    let actions = code_actions_at(
+        &db,
+        &[file],
+        file,
+        0,
+        text.len() as u32,
+        &fai_db::DbSpanResolver::new(&db),
+    );
+    let mut sites = actions
+        .iter()
+        .filter(|action| action.title == "Qualify as `List.map`")
+        .map(|action| action.edits[0].span.byte_start)
+        .collect::<Vec<_>>();
+    sites.sort_unstable();
+    assert_eq!(sites, [at(&text, "map"), text.rfind("map").unwrap() as u32]);
+}
+
+#[test]
 fn no_actions_on_a_clean_range() {
     let source = "module M\n\npublic inc : Int -> Int\nlet inc x = x + 1\n";
     let (db, file, text) = workspace(source);

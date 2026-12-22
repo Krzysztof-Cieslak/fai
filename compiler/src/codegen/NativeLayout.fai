@@ -1,7 +1,7 @@
 module NativeLayout
 
-// These offsets come from runtime-abi.json. The harness accepts the
-// corresponding SDK only on little-endian Linux x86-64.
+// These offsets come from runtime-abi.json. The driver verifies the
+// corresponding SDK on each supported little-endian 64-bit host.
 let immortal = 0x4000000000
 
 let word value =

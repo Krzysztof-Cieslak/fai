@@ -25,7 +25,12 @@ let parse arguments =
         directory = work,
         input = input,
         reuse = mode = "reuse",
-        tools = { adapter = adapter, cache = cache, identity = identity }
+        tools = {
+          adapter = adapter,
+          cache = cache,
+          identity = identity,
+          target = NativeTarget.LinuxX64
+        }
       })
     else
       Err "invalid allocation mode"

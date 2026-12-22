@@ -14,6 +14,8 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Let the private native adapter and runtime SDK target Linux, macOS and
+  Windows on x86-64 and ARM64. Reject machine batches for other hosts.
 - Rebuild the Fai compiler with the pinned Rust seed and two isolated
   Linux x86-64 self-builds. Compare typed and ownership IR, native
   instructions, objects, link inputs and executable bytes. Keep private
@@ -30,6 +32,8 @@
 - Compile tuples, structural records, Floats, arrays and text and byte
   operations in the private Fai compiler. Load verified standard-library
   sources from the runtime SDK and track borrowing per native argument.
+- Offer each quick fix once per source location when the same diagnostic
+  reaches the editor through both name resolution and type checking.
 - Preserve every native return register when forwarding reusable storage
   into a helper. Calls returning an integer and state, a pair, or a `Result`
   now reconstruct the complete value at a boxed boundary.

@@ -6225,6 +6225,8 @@ pub mod native_libraries;
 #[cfg(test)]
 mod prefix_tests;
 mod random;
+#[cfg(feature = "native-libraries")]
+pub mod worker_limits;
 pub use data_header::{
     COMPACT_DATA, COMPACT_FIELDS_OFFSET, COMPACT_FIELDS_SHIFT, COMPACT_SCALARS_SHIFT,
     COMPACT_TAG_SHIFT, compact_data_metadata, data_header_size,

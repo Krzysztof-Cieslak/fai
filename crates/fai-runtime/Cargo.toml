@@ -50,13 +50,16 @@ windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_Syst
 [target.'cfg(not(windows))'.dependencies]
 corosensei.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, optional = true }
+
 # Exposes the allocator fuzz harness (`run_ops`) for the out-of-workspace
 # cargo-fuzz target. Off by default and dependency-free, so the staticlib/rlib and
 # the single-`$RUSTC` archive build are unaffected.
 [features]
 fuzzing = []
 allocation-stats = []
-native-libraries = ["dep:libloading"]
+native-libraries = ["dep:libloading", "dep:nix"]
 
 # Dev-only; not part of the staticlib/rlib, so the runtime stays dependency-free
 # for the single-`$RUSTC` archive build.

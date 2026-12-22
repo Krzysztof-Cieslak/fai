@@ -2,7 +2,12 @@ module TypeSyntax
 
 // Decode in the declaring scope. Each signature gets its own parameter
 // numbering; type declarations supply their explicit parameter order.
-internal type Context = { local : Set String, scope : String, tree : Ast.Module }
+internal type Context = {
+  local : Set String,
+  scope : String,
+  space : ModuleSpace.Names,
+  tree : Ast.Module
+}
 
 type Variables = Dict String Int
 
@@ -17,10 +22,14 @@ let builtin name =
 
 resolve : Context -> String -> String
 let resolve ctx name =
-  if String.contains name "." || Option.isSome (builtin name) then
+  if String.contains name "." then
+    ModuleSpace.qualified ctx.space name
+  else if Option.isSome (builtin name) then
     name
   else if Set.member name ctx.local then
     ctx.scope ++ "." ++ name
+  else if Dict.member name ctx.space.types then
+    ModuleSpace.typeReference ctx.space name
   else if name = "Option" || name = "Result" then
     "Prelude." ++ name
   else if List.member name EffectRow.hosts then
@@ -63,10 +72,10 @@ let variable name variables =
 
 let row ctx labels tail variables =
   let label name =
-    if ctx.scope <> "Prelude" && Set.member name ctx.local then
-      ctx.scope ++ "." ++ name
+    if ctx.scope <> "Prelude" && (Set.member name ctx.local || Dict.member name ctx.space.types) then
+      Dict.getOr ctx.scope name ctx.space.types ++ "." ++ name
     else
-      EffectRow.label ctx.scope name
+      EffectRow.label ctx.scope (ModuleSpace.qualified ctx.space name)
   let atoms = Set.fromList (List.map label labels)
   match tail with
   | Ast.Closed -> (Poly.effect atoms None, variables)

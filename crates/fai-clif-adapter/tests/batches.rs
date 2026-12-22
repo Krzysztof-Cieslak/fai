@@ -1,7 +1,5 @@
 //! Exercise the private process boundary, including partial-output prevention.
 
-#![cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
-
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -11,7 +9,7 @@ use serde_json::{Value, json};
 
 fn sample() -> Value {
     json!({
-        "version": 1, "target": "x86_64-unknown-linux-gnu",
+        "version": 1, "target": target_lexicon::HOST.to_string(),
         "settings": {"optLevel": "speed", "pic": true},
         "imports": [], "dataImports": [], "data": [],
         "functions": [{
@@ -92,7 +90,28 @@ fn private_signature_rejects_integer_results() {
 fn wide_results_require_an_explicit_private_signature() {
     let mut batch = sample();
     batch["functions"][0]["signature"]["returns"] = json!(vec!["f64"; 3]);
-    reject(batch, "System V");
+    reject(batch, "host register limit");
+}
+
+#[test]
+fn two_owned_words_use_the_explicit_convention_only_on_windows_x64() {
+    let mut batch = sample();
+    let function = &mut batch["functions"][0];
+    function["signature"]["returns"] = json!(["i64", "i64"]);
+    function["signature"]["tail"] = json!(cfg!(all(target_arch = "x86_64", target_os = "windows")));
+    function["blocks"][0]["exit"] = json!({"return":[0,2]});
+    compile(batch);
+}
+
+#[test]
+fn rejects_a_different_supported_native_architecture() {
+    let mut batch = sample();
+    batch["target"] = json!(if cfg!(target_arch = "x86_64") {
+        "aarch64-unknown-linux-gnu"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    });
+    reject(batch, "unsupported adapter version or target");
 }
 
 #[test]
@@ -151,13 +170,26 @@ fn parallel_inputs_and_outputs_must_be_disjoint() {
 }
 
 #[test]
-fn emits_deterministic_elf() {
+fn emits_a_deterministic_host_object() {
     let bytes = compile(sample());
     assert_eq!(bytes, compile(sample()));
     let file = object::File::parse(bytes.as_slice()).unwrap();
-    assert_eq!(file.format(), object::BinaryFormat::Elf);
-    assert_eq!(file.architecture(), object::Architecture::X86_64);
-    assert!(file.symbol_by_name("answer").unwrap().is_definition());
+    let format = if cfg!(target_os = "windows") {
+        object::BinaryFormat::Coff
+    } else if cfg!(target_vendor = "apple") {
+        object::BinaryFormat::MachO
+    } else {
+        object::BinaryFormat::Elf
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        object::Architecture::Aarch64
+    } else {
+        object::Architecture::X86_64
+    };
+    assert_eq!(file.format(), format);
+    assert_eq!(file.architecture(), arch);
+    let name = if cfg!(target_vendor = "apple") { "_answer" } else { "answer" };
+    assert!(file.symbol_by_name(name).unwrap().is_definition());
 }
 
 #[test]

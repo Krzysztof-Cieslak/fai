@@ -205,7 +205,7 @@ pub(crate) fn isa(pic: bool, opt_level: &str) -> Result<isa::OwnedTargetIsa> {
         .map_err(Fault::new)
 }
 
-/// Private symbols are unit-local in ELF. Give them independent identities
+/// Private symbols are local to a native object. Give them independent identities
 /// when multiple units share one in-memory module.
 pub(crate) fn define(module: &mut impl Module, batch: &Batch, anonymous: bool) -> Result<()> {
     let mut symbols = Symbols::default();

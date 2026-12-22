@@ -1755,7 +1755,7 @@ extracted when linking, making compiler bundles independent of Cargo build paths
   primitives, and only with a `// SAFETY:` comment justifying each block. The sole
   other hand-written `unsafe` is the **Windows process-control FFI**: the
   shared launcher/daemon handle-inheritance fix in `fai-toolchain` and the worker's
-  Job-Object resource limits in `fai-driver` call `windows-sys` directly (the peers of the
+  shared Job-Object resource limits in `fai-runtime` call `windows-sys` directly (the peers of the
   safe `nix` calls used on Unix, for which no safe wrapper exists), each in a
   scoped `#[allow(unsafe_code)]` with a `// SAFETY:` comment. Crates
   that define salsa queries (`fai-db` and the phase crates such as `fai-syntax`)

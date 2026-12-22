@@ -410,6 +410,13 @@ internal members : List String -> Database -> Database
 let members files db =
   Query.set (Front ScalarQueries.Members) (Source (ScalarQueries.Paths (List.sort files))) db
 
+internal packages : PackageScope.Environment -> Database -> Database
+let packages owners db =
+  if Dict.isEmpty owners then
+    Query.remove (Front ScalarQueries.Packages) db
+  else
+    Query.set (Front ScalarQueries.Packages) (Source (ScalarQueries.Owners owners)) db
+
 internal put : String -> Bytes -> Database -> Database
 let put path bytes db =
   Query.set (Front (ScalarQueries.Source path)) (Source (ScalarQueries.Content bytes)) db

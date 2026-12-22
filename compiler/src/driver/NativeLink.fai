@@ -1,0 +1,106 @@
+module NativeLink
+
+// Unix drivers accept the object list directly. On Windows even a modest
+// project can exceed CreateProcess's command length; pass a UTF-16 response
+// file in the fresh work directory instead.
+let unit code acc = code / 256 :: code % 256 :: acc
+
+let scalar code acc =
+  if code < 65536 then
+    unit code acc
+  else
+    let n = code - 65536
+    unit (0xdc00 + n % 1024) (unit (0xd800 + n / 1024) acc)
+
+let slashes n acc = if n <= 0 then acc else slashes (n - 1) (unit 92 acc)
+
+let continuation bytes index = Int.and (Bytes.unsafeGet index bytes) 63
+
+// Only walk bytes from a Fai String, where every UTF-8 sequence is complete.
+let quote bytes i count acc =
+  if i >= Bytes.length bytes then
+    Ok (unit 10 (unit 34 (slashes (count * 2) acc)))
+  else
+    let byte = Bytes.unsafeGet i bytes
+    if byte = 0 || byte = 10 || byte = 13 then
+      Err "invalid control character in MSVC linker argument"
+    else if byte = 92 then
+      quote bytes (i + 1) (count + 1) acc
+    else if byte = 34 then
+      quote bytes (i + 1) 0 (unit 34 (slashes (count * 2 + 1) acc))
+    else
+      let prefix = slashes count acc
+      if byte < 128 then
+        quote bytes (i + 1) 0 (unit byte prefix)
+      else
+        let next = continuation bytes (i + 1)
+        if byte < 224 then
+          quote bytes (i + 2) 0 (unit ((byte - 192) * 64 + next) prefix)
+        else
+          let pair = next * 64 + continuation bytes (i + 2)
+          if byte < 240 then
+            quote bytes (i + 3) 0 (unit ((byte - 224) * 4096 + pair) prefix)
+          else
+            let code = ((byte - 240) * 4096 + pair) * 64 + continuation bytes (i + 3)
+            quote bytes (i + 4) 0 (scalar code prefix)
+
+let arguments pending reversed =
+  match pending with
+  | [] -> Ok (Bytes.fromList (List.reverse reversed))
+  | first :: rest ->
+    match quote (Bytes.fromString first) 0 0 (unit 34 reversed) with
+    | Err message -> Err message
+    | Ok acc -> arguments rest acc
+
+internal msvcResponse : List String -> Result Bytes String
+let msvcResponse args = arguments args (unit 0xfeff [])
+
+internal type Config = {
+  cc : String,
+  flags : List String,
+  sdk : String,
+  target : NativeTarget.Target
+}
+
+internal flags : Config -> String -> List String -> List String
+let flags config program objects =
+  let libraries = config.sdk ++ "/lib"
+  if NativeTarget.windows config.target then
+    let options = [
+      "/NOLOGO",
+      "/SUBSYSTEM:CONSOLE",
+      "/OPT:REF",
+      "/INCREMENTAL:NO",
+      "/Brepro",
+      "/OUT:" ++ program,
+      "/LIBPATH:" ++ libraries
+    ]
+    List.concat [options, objects, [libraries ++ "/fai_runtime.lib"], config.flags]
+  else
+    let strip = if NativeTarget.apple config.target then "-Wl,-dead_strip" else "-Wl,--gc-sections"
+    let options = [libraries ++ "/libfai_runtime.a", "-o", program, strip, "-L" ++ libraries]
+    List.concat [objects, options, config.flags]
+
+prepare : FileSystem -> NativeTarget.Target -> String -> List String -> Result (List String) String / { FileSystem }
+let prepare fs target root args =
+  if not (NativeTarget.windows target) then
+    Ok args
+  else
+    let name = root ++ "/link.rsp"
+    match (Path.fromString name, msvcResponse args) with
+    | (Err _, _) -> Err "invalid response file path"
+    | (_, Err message) -> Err message
+    | (Ok path, Ok bytes) ->
+      match fs.writeBytes path bytes with
+      | Err problem -> Err (FileSystem.errorToString problem)
+      | Ok _ -> Ok ["@" ++ name]
+
+internal link : FileSystem -> ProcessHost.Process -> Config -> String -> List String -> Result String String / { FileSystem, ProcessHost.Process }
+let link fs process config root objects =
+  let program = root ++ (if NativeTarget.windows config.target then "/program.exe" else "/program")
+  match prepare fs config.target root (flags config program objects) with
+  | Err message -> Err message
+  | Ok args ->
+    match Tool.run process config.cc args with
+    | Ok _ -> Ok program
+    | Err why -> Err ("link failed: " ++ why)

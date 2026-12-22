@@ -35,7 +35,7 @@ let tests = Test.describe "compiler commands" [
       "sdk",
       "Main.fai",
       "Lib.fai"
-    ] = Ok (CompilerCommand.Compile NativeDriver.Program (NativeDriver.Snapshot "default" "sdk" [
+    ] = Ok (CompilerCommand.Compile NativeDriver.Program (NativeDriver.Snapshot NativeTarget.LinuxX64 "default" "sdk" [
       "Main.fai",
       "Lib.fai"
     ])))),
@@ -46,7 +46,7 @@ let tests = Test.describe "compiler commands" [
       "no-reuse",
       "sdk",
       "Main.fai"
-    ] = Ok (CompilerCommand.Compile NativeDriver.Program (NativeDriver.Profile "no-reuse" "sdk" [
+    ] = Ok (CompilerCommand.Compile NativeDriver.Program (NativeDriver.Profile NativeTarget.LinuxX64 "no-reuse" "sdk" [
       "Main.fai"
     ])))),
   Test.test "reject a snapshot with no entry" (fun _ ->
