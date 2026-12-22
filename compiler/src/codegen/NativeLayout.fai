@@ -35,6 +35,7 @@ let slot ty = if ty = Anf.Raw then "i" else "v"
 
 let argument pair =
   match pair with
+  | (Anf.Raw, true) -> "_"
   | (rep, loan) -> if loan then "b" else slot rep
 
 internal direct : Global.Name -> CallFacts.Signature -> Machine.Signature
@@ -46,7 +47,8 @@ let direct name facts =
     | Some size -> "r" ++ Int.toString size
   let signature = String.join "" (List.map argument (List.zip shape.inputs facts.borrowed))
   let label = prefix name ++ "_" ++ token ++ signature ++ "_" ++ slot shape.output
-  let count = List.length shape.inputs + (if token = "" then 0 else 1)
+  let count =
+    List.length (List.filter not (CallFacts.omitted facts)) + (if token = "" then 0 else 1)
   Machine.word label count
 
 internal closure : Bool -> String -> String -> Int -> Machine.Data

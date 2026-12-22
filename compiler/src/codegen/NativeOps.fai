@@ -65,8 +65,9 @@ let apply callee args builder =
   call "fai_apply_n" [callee, count, ptr] b
 
 internal direct : Global.Name -> CallFacts.Signature -> List Int -> Option Int -> Flow.Builder -> Emission
-let direct name facts args token builder =
+let direct name facts values token builder =
   let target = NativeLayout.direct name facts
+  let args = ScalarAbi.select (CallFacts.omitted facts) values
   match (facts.reuse, token) with
   | (None, _) -> ScalarMachine.call target args builder
   | (Some _, Some id) -> ScalarMachine.call target (id :: args) builder
