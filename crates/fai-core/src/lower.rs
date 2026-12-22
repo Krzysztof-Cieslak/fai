@@ -108,12 +108,12 @@ pub fn core(db: &dyn Db, file: SourceFile, name: Symbol) -> Arc<LoweredDef> {
         failed: std::cell::Cell::new(false),
     };
 
-    let param_locals: Vec<LocalId> = params.iter().map(|&p| lowerer.param_local(p)).collect();
+    let param_locals = lowerer.parameter_slots(&params);
     // Offset-evidence parameters precede the real parameters; allocate and bind
     // them before lowering the body so row-polymorphic field accesses can use
     // them, and so calls supply them in the type-derived canonical order.
     let evidence_params = lowerer.bind_evidence_params(&params, body);
-    let body = lowerer.lower_expr(body);
+    let body = lowerer.parameter_body(&params, &param_locals, body);
     let mut all_params = evidence_params;
     all_params.extend(param_locals);
     lowerer.fns[0] = CoreFn { params: all_params, captures: Vec::new(), body };
@@ -178,8 +178,8 @@ pub fn lower_params_body(
         emit_unsupported: false,
         failed: std::cell::Cell::new(false),
     };
-    let param_locals: Vec<LocalId> = params.iter().map(|&p| lowerer.param_local(p)).collect();
-    let body = lowerer.lower_expr(body);
+    let param_locals = lowerer.parameter_slots(params);
+    let body = lowerer.parameter_body(params, &param_locals, body);
     let lifted = lowerer.fns.split_off(1);
     LoweredBody {
         body,
@@ -415,6 +415,32 @@ impl Lowerer<'_> {
                 self.fresh_local()
             }
         }
+    }
+
+    /// A destructuring parameter has a single incoming slot. Its binders
+    /// become projections in the callee before closure capture analysis.
+    fn parameter_slots(&mut self, params: &[PatId]) -> Vec<LocalId> {
+        params
+            .iter()
+            .map(|&pattern| {
+                if is_simple_binder(self.module, pattern) {
+                    self.param_local(pattern)
+                } else {
+                    self.fresh_local()
+                }
+            })
+            .collect()
+    }
+
+    fn parameter_body(&mut self, params: &[PatId], slots: &[LocalId], body: ExprId) -> CExpr {
+        let mut inner = self.lower_expr(body);
+        for (&pat, &slot) in params.iter().zip(slots).rev() {
+            if !is_simple_binder(self.module, pat) {
+                let ty = self.types.pat_type(pat).cloned().unwrap_or(Ty::Error);
+                inner = self.compile_arm(slot, &ty, pat, inner, error_expr());
+            }
+        }
+        inner
     }
 
     fn lower_expr(&mut self, expr: ExprId) -> CExpr {
@@ -793,10 +819,7 @@ impl Lowerer<'_> {
                     // A value-shaped method stores its value directly.
                     self.lower_expr(m.body)
                 } else {
-                    let param_locals: Vec<LocalId> =
-                        m.params.iter().map(|&p| self.param_local(p)).collect();
-                    let body = self.lower_expr(m.body);
-                    self.lift_lambda(param_locals, body, Ty::Error)
+                    self.lower_lambda(&m.params, m.body, Ty::Error)
                 }
             })
             .collect();
@@ -1207,8 +1230,8 @@ impl Lowerer<'_> {
 
     /// Lower an explicit lambda or a local function with its complete arrow type.
     fn lower_lambda(&mut self, params: &[PatId], body: ExprId, ty: Ty) -> CExpr {
-        let param_locals: Vec<LocalId> = params.iter().map(|&p| self.param_local(p)).collect();
-        let body = self.lower_expr(body);
+        let param_locals = self.parameter_slots(params);
+        let body = self.parameter_body(params, &param_locals, body);
         self.lift_lambda(param_locals, body, ty)
     }
 
@@ -1537,8 +1560,8 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Compiles a record pattern: project each named field at its constant offset
-    /// (its index in the record type's sorted fields) and match the sub-pattern.
+    /// Compiles a record pattern: project each named field at its sorted
+    /// index plus any offset evidence and match the sub-pattern.
     /// Records are single-shape, so there is no tag test.
     fn compile_record_pattern(
         &mut self,
@@ -1553,10 +1576,6 @@ impl Lowerer<'_> {
         let Ty::Record(row) = value_ty else {
             return self.unsupported_row_poly(TextRange::default(), "record pattern");
         };
-        if row.tail != RowEnd::Closed {
-            return self
-                .unsupported_row_poly(TextRange::default(), "row-polymorphic record pattern");
-        }
         let result_ty = success.ty.clone();
         let mut inner = success;
         for &(name, fpat) in fields.iter().rev() {
@@ -1566,7 +1585,19 @@ impl Lowerer<'_> {
             let Some(pos) = row.fields.iter().position(|(l, _)| *l == name) else {
                 continue;
             };
-            let index = u32::try_from(pos).unwrap_or(0);
+            let base = u32::try_from(pos).unwrap_or(0);
+            let index = match row.tail {
+                RowEnd::Closed => FieldIndex::Const(base),
+                RowEnd::Open(var) => {
+                    let Some(&evidence) = self.evidence.get(&(var, name)) else {
+                        return self.unsupported_row_poly(
+                            self.module.pat(fpat).span,
+                            "row-polymorphic record pattern",
+                        );
+                    };
+                    FieldIndex::Dyn { base, evidence }
+                }
+            };
             // A record is structural, so its field type (from the scrutinee's row, not
             // the bound pattern's inferred type) decides the slot's scalar-ness —
             // robust even for an unused binder. Carry that type so the projection
@@ -1577,7 +1608,7 @@ impl Lowerer<'_> {
                 CExpr::new(
                     K::DataField {
                         base: Box::new(CExpr::new(K::Local(value_local), Ty::Error)),
-                        index: FieldIndex::Const(index),
+                        index,
                         scalar,
                         niche: None,
                     },

@@ -14,6 +14,10 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Lower destructuring parameters before computing captures and ownership,
+  preventing invalid native reads from unbound fields. Parameters must cover
+  every possible input (`FAI4001`); move partial tests into a `match` with
+  an explicit fallback.
 - Add polymorphic inference, higher-order functions, pattern coverage,
   closure storage, list reuse and interprocedural ownership to the private
   Fai compiler. Compare its local types and ownership with Rust.

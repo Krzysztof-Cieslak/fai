@@ -6267,5 +6267,13 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   Source-tree link validation expands intermediate symlinks before applying
   parent-directory traversal, preserving physical package containment.
 
+- **D173 Parameter patterns bind at entry.** A destructured parameter keeps
+  one argument position. The callee projects its typed fields before capture
+  and ownership analysis, using the same field layout and row evidence as a
+  match. A parameter has no fallthrough arm, so its pattern must cover every
+  possible input. This applies to module bindings, local functions, lambdas
+  and instance methods. A partial pattern receives `FAI4001`; move such a
+  test into a `match` with an explicit alternative.
+
 To change a locked decision: update this log **and** the table in `AGENTS.md`,
 and note the migration in the affected decisions.

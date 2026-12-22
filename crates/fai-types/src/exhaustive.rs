@@ -120,11 +120,12 @@ fn check_matches_in(
 ) {
     for &id in items {
         match &module.items[id.index()].kind {
-            ItemKind::Binding { name, body, .. } => {
+            ItemKind::Binding { name, params, body, .. } => {
                 let qual = fai_resolve::qualify(scope, *name);
                 let body = *body;
                 let types = body_types(db, file, qual);
                 let mut cx = MatchChecker { db, file, module, resolved, types: &types };
+                cx.parameters(params);
                 cx.walk(body);
             }
             ItemKind::Module { name, body } => {
@@ -146,6 +147,33 @@ struct MatchChecker<'a> {
 }
 
 impl MatchChecker<'_> {
+    /// A parameter has no following arm. Require its pattern to cover the
+    /// whole argument type, including nested fields and alternatives.
+    fn parameters(&self, params: &[PatId]) {
+        for &pat in params {
+            let node = self.module.pat(pat);
+            if matches!(
+                node.kind,
+                PatKind::Var(_) | PatKind::Wildcard | PatKind::Unit | PatKind::Error
+            ) {
+                continue;
+            }
+            let Some(ty) = self.types.pat_type(pat) else { continue };
+            let matrix = [vec![self.lower_pat(pat)]];
+            if self.useful(&matrix, &[IPat::Wild], std::slice::from_ref(ty)) {
+                emit(
+                    self.db,
+                    Diagnostic::error(
+                        NON_EXHAUSTIVE_MATCH,
+                        "this parameter pattern does not cover every case",
+                        Span::new(self.file.source(self.db), node.span),
+                    )
+                    .with_help("bind a variable and handle the alternatives with `match`"),
+                );
+            }
+        }
+    }
+
     /// Recursively visits expressions, checking each `match`.
     fn walk(&mut self, expr: ExprId) {
         match &self.module.expr(expr).kind {
@@ -175,10 +203,14 @@ impl MatchChecker<'_> {
                 self.walk(*then_branch);
                 self.walk(*else_branch);
             }
-            ExprKind::Lambda { body, .. } => self.walk(*body),
+            ExprKind::Lambda { params, body } => {
+                self.parameters(params);
+                self.walk(*body);
+            }
             ExprKind::Field { base, .. } => self.walk(*base),
             ExprKind::Block { stmts, tail } => {
                 for stmt in stmts {
+                    self.parameters(&stmt.params);
                     self.walk(stmt.value);
                 }
                 self.walk(*tail);
@@ -194,7 +226,10 @@ impl MatchChecker<'_> {
                 fields.iter().for_each(|field| self.walk(field.value));
             }
             ExprKind::Instance { methods, .. } => {
-                methods.iter().for_each(|method| self.walk(method.body));
+                for method in methods {
+                    self.parameters(&method.params);
+                    self.walk(method.body);
+                }
             }
             ExprKind::Int(_)
             | ExprKind::Float(_)
