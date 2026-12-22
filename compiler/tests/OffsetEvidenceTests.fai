@@ -73,6 +73,26 @@ let cross _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "record evidence" [
+  Test.test "closed record and scalar arrows need no offsets" (fun _ ->
+    Expect.isTrue "no offsets" (OffsetEvidence.keys (Poly.arrow Poly.int Poly.pure Poly.int) = [] && OffsetEvidence.keys (row None [
+      "x"
+    ]) = [])),
+  Test.test "one open field requires one offset" (fun _ ->
+    Expect.isTrue "console" (OffsetEvidence.keys (Poly.arrow (row (Some 0) [
+      "console"
+    ]) Poly.pure Poly.unit) = [(0, "console")])),
+  Test.test "sort labels lexically within a tail" (fun _ ->
+    Expect.isTrue "ab" (OffsetEvidence.keys (row (Some 0) ["b", "a"]) = [(0, "a"), (0, "b")])),
+  Test.test "order tail variables by first appearance" (fun _ ->
+    Expect.isTrue "row 1 occurs before row 0" (OffsetEvidence.keys (Poly.function [
+      row (Some 1) ["x"],
+      row (Some 0) ["y"]
+    ] Poly.pure Poly.int) = [(1, "x"), (0, "y")])),
+  Test.test "deduplicate repeated labels across one tail" (fun _ ->
+    Expect.isTrue "one a" (OffsetEvidence.keys (Poly.function [
+      row (Some 0) ["a"],
+      row (Some 0) ["a", "b"]
+    ] Poly.pure Poly.int) = [(0, "a"), (0, "b")])),
   Test.test "independent rows and a repeated result" keys,
   Test.test "closed instantiation" supplied,
   Test.test "open instantiation" forwarded,

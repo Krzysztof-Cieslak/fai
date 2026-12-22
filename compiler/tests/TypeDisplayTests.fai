@@ -1,0 +1,60 @@
+module TypeDisplayTests
+
+let a = Poly.Parameter 13
+
+let b = Poly.Parameter 5
+
+let effect = Poly.Parameter 7
+
+let render expected ty = Expect.equal identity expected (TypeDisplay.show ty)
+
+let mapShape _ =
+  let mapper = Poly.arrow a Poly.pure b
+  render "('a -> 'b) -> List 'a -> List 'b" (Poly.function [
+    mapper,
+    Poly.list a
+  ] Poly.pure (Poly.list b))
+
+let builtin name arity =
+  let rendered = TypeDisplay.show (Poly.atom name)
+  Expect.isTrue rendered (rendered = name && TypeSyntax.builtin rendered = Some arity)
+
+let twoEffects _ =
+  let row = Poly.effect (Set.fromList ["FileSystem", "Console"]) None
+  render "() -> () / { Console, FileSystem }" (Poly.arrow Poly.unit row Poly.unit)
+
+let withTail _ =
+  let row = Poly.effect (Set.singleton "Console") (Some effect)
+  render "() -> () / { Console | 'e }" (Poly.arrow Poly.unit row Poly.unit)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "canonical printing of solved types" [
+  Test.test "parenthesize a callback before a type application" mapShape,
+  Test.test "print tuple components in order" (fun _ ->
+    render "Int * Bool" (Poly.Apply "*" [Poly.int, Poly.bool])),
+  Test.test "arrows associate on the right" (fun _ ->
+    render "Int -> Int -> Int" (Poly.function [Poly.int, Poly.int] Poly.pure Poly.int)),
+  Test.test "a pure arrow needs no suffix" (fun _ ->
+    render "Int -> Int" (Poly.arrow Poly.int Poly.pure Poly.int)),
+  Test.test "print a single closed effect" (fun _ ->
+    render "String -> () / { Console }" (Poly.arrow (Poly.atom "String") Poly.console Poly.unit)),
+  Test.test "sort multiple effects and separate them with commas" twoEffects,
+  Test.test "a lone effect variable is the row" (fun _ ->
+    render "'a -> 'b / 'e" (Poly.arrow a effect b)),
+  Test.test "keep the tail after concrete effects" withTail,
+  Test.test "the final arrow performs the effect" (fun _ ->
+    render "Int -> Int -> () / { Console }" (Poly.function [
+      Poly.int,
+      Poly.int
+    ] Poly.console Poly.unit)),
+  Test.test "recognize Int" (fun _ -> builtin "Int" 0),
+  Test.test "recognize Float" (fun _ -> builtin "Float" 0),
+  Test.test "recognize Bool" (fun _ -> builtin "Bool" 0),
+  Test.test "recognize String" (fun _ -> builtin "String" 0),
+  Test.test "recognize Bytes" (fun _ -> builtin "Bytes" 0),
+  Test.test "recognize Char" (fun _ -> builtin "Char" 0),
+  Test.test "recognize List" (fun _ -> builtin "List" 1),
+  Test.test "recognize Array" (fun _ -> builtin "Array" 1),
+  Test.test "a user declaration is not a builtin" (fun _ ->
+    Expect.isTrue "Widget" (TypeSyntax.builtin "Widget" = None))
+]

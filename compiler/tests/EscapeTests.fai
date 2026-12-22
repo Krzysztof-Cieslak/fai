@@ -1,0 +1,155 @@
+module EscapeTests
+
+let id = Global.name "M"
+
+let put name body db =
+  FunctionalBackend.put name (Bytes.fromString ("module " ++ name ++ "\n" ++ body ++ "\n")) db
+
+let base =
+  FunctionalBackend.configure { FunctionalOptimize.enabled with
+    inline = false
+  } (FunctionalBackend.empty 4096)
+
+let build body = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] (put "M" body base)
+
+let profile body name expected =
+  let run = build body
+  let (_, observed) = Query.get (FunctionalBackend.EscapeOf (id name)) run.db
+  Expect.isTrue "unexpected per-parameter escape requirements" (List.isEmpty run.output.diagnostics && observed.result = Ok (FunctionalBackend.Retention expected))
+
+let placements run =
+  let (_, observed) = Query.get (FunctionalBackend.OwnershipOf (id "make")) run.db
+  match observed.result with
+  | Ok (FunctionalBackend.Function def) ->
+    if OwnershipVerify.check def = Ok () then Some (Dict.values def.entry.closures) else None
+  | _ -> None
+
+let cells body expected =
+  let run = build body
+  Expect.isTrue "unexpected closure storage or unbalanced owners" (List.isEmpty run.output.diagnostics && placements run = Some expected)
+
+let heap = [ClosureUse.Heap]
+
+let stack = [ClosureUse.Stack]
+
+let apply = "let apply f x = f x\n"
+
+let map = "let map f xs =\n  match xs with\n  | [] -> []\n  | x :: tail -> f x :: map f tail\n"
+
+let fold =
+  "let fold f acc xs =\n  match xs with\n  | [] -> acc\n  | x :: tail -> fold f (f acc x) tail"
+
+let add = "let add x y = x + y\n"
+
+let carried = "let make n old = if n = 0 then old 0 else make (n - 1) (fun x -> x + n)"
+
+let fromCaller =
+  "let go n f = if n = 0 then f 1 else go (n - 1) f\nlet make n = go n (fun x -> x + n)"
+
+let mutual =
+  "let first n f = if n = 0 then f 1 else second (n - 1) f\nlet second n g = first n g\nlet make seed = second seed (fun x -> seed + x)"
+
+let swapped =
+  "let first n f g = if n = 0 then f 1 else second (n - 1) g f\nlet second n x y = first n y x"
+
+let closureHead = "let make seed xs = map (fun x -> seed + x) xs"
+
+let partialHead = "let make seed xs = map (add seed) xs"
+
+let imported symbol run =
+  match Dict.get "M.make" run.output.objects with
+  | Some batch -> List.member symbol batch.dataImports
+  | None -> false
+
+let stackCase body symbol =
+  let on = build body
+  let disabled = { FunctionalOptimize.enabled with inline = false, stack = false }
+  let off =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.configure disabled on.db)
+  Expect.isTrue "the native function needs the matching frame descriptor only when confined" (placements on = Some stack && placements off = Some heap && imported symbol on && not (imported symbol off))
+
+let arityEdit _ =
+  let header = "public apply : ('a -> 'b / 'e) -> 'a -> 'b / 'e\n"
+  let normal = header ++ apply
+  let storing = header ++ "let apply f x =\n  let saved = (f, f)\n  f x"
+  let root = put "M" "let make seed = Helper.apply (fun x -> x + seed) 1" base
+  let run source db =
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["Helper", "M"] (put "Helper" source db)
+  let before = run normal root
+  let unchanged = run (normal ++ "// unchanged") before.db
+  let changed = run storing unchanged.db
+  let fresh = run storing root
+  let restored = run normal changed.db
+  let dependent key = key = FunctionalBackend.OwnershipOf (id "make")
+  Expect.isTrue "only a changed retention profile should invalidate the caller" (placements before = Some stack && placements changed = Some heap && not (List.any dependent unchanged.trace.runs) && List.any dependent changed.trace.runs && changed.output = fresh.output && restored.output = before.output && placements restored = Some stack)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "callback storage and escape" [
+  Test.test "an unknown function can be under-applied" (fun _ -> profile apply "apply" [
+    Escape.Applied 1,
+    Escape.Retained
+  ]),
+  Test.test "a generic map requires unary saturation" (fun _ -> profile map "map" [
+    Escape.Applied 1,
+    Escape.Retained
+  ]),
+  Test.test "a generic fold requires binary saturation" (fun _ -> profile fold "fold" [
+    Escape.Applied 2,
+    Escape.Retained,
+    Escape.Retained
+  ]),
+  Test.test "a returned function captures both parameters" (fun _ -> profile "let make g f = fun x -> g (f x)" "make" [
+    Escape.Retained,
+    Escape.Retained
+  ]),
+  Test.test "a returned parameter escapes" (fun _ -> profile "let f x = x" "f" [Escape.Retained]),
+  Test.test "a tuple retains both uses of a parameter" (fun _ -> profile "let f x = (x, x)" "f" [
+    Escape.Retained
+  ]),
+  Test.test "a scalar projection never retains its parent" (fun _ -> profile "unwrap : { v : Int } -> Int\nlet unwrap b = b.v" "unwrap" [
+    Escape.Inspected
+  ]),
+  Test.test "the smallest applied arity wins" (fun _ -> profile "let f g = (g 1 2, g 1)" "f" [
+    Escape.Applied 1
+  ]),
+  Test.test "storage dominates an application" (fun _ -> profile "let f g = (g 1, g)" "f" [
+    Escape.Retained
+  ]),
+  Test.test "a recursive argument permutation tracks positions" (fun _ -> profile swapped "second" [
+    Escape.Retained,
+    Escape.Inspected,
+    Escape.Applied 1
+  ]),
+  Test.test "a fresh callback on a self edge escapes" (fun _ -> cells carried heap),
+  Test.test "a caller can lend a callback to a loop" (fun _ -> cells fromCaller stack),
+  Test.test "a caller can lend across a mutual cycle" (fun _ -> cells mutual stack),
+  Test.test "a partially applied literal retains its capture" (fun _ ->
+    cells "let make seed = (fun x y -> seed + x + y) 1" heap),
+  Test.test "a fully applied literal releases its capture" (fun _ ->
+    cells "let make seed = (fun x -> seed + x) 1" stack),
+  Test.test "a returned partial needs independent storage" (fun _ ->
+    cells (add ++ "let make seed =\n  let p = add seed\n  p") heap),
+  Test.test "both branches of a returned alias escape" (fun _ -> cells "let make seed flag =\n  let f x = seed + x\n  let g x = seed - x\n  let h = if flag then f else g\n  h" [
+    ClosureUse.Heap,
+    ClosureUse.Heap
+  ]),
+  Test.test "partial aliases passed around a loop survive frame reuse" (fun _ -> cells (add ++ "let make n f =\n  let l = add n\n  let r = add (n + 1)\n  let next = if n = 1 then l else r\n  if n = 0 then f 1 else make (n - 1) next") [
+    ClosureUse.Heap,
+    ClosureUse.Heap
+  ]),
+  Test.test "a generic helper may return a partial" (fun _ ->
+    cells (apply ++ "let make seed = apply (fun x y -> seed + x + y) 1") heap),
+  Test.test "the supplied lambda meets a generic helper's arity" (fun _ ->
+    cells (apply ++ "let make seed = apply (fun x -> seed + x) 1") stack),
+  Test.test "a callback passed to an unknown consumer escapes" (fun _ ->
+    cells "let make consumer seed = consumer (fun x -> seed + x)" heap),
+  Test.test "a partial with two missing arguments can escape through map" (fun _ ->
+    cells (map ++ "let plus a b c = a + b + c\nlet make n xs = map (plus n) xs") heap),
+  Test.test "a captured mapper uses a frame cell" (fun _ ->
+    stackCase (map ++ closureHead) "FAI_STACK_CLOSURE_DESC"),
+  Test.test "a known partial mapper uses a frame cell" (fun _ ->
+    stackCase (map ++ add ++ partialHead) "FAI_STACK_PAP_DESC"),
+  Test.test "storage edits invalidate callers and agree with a clean build" arityEdit
+]

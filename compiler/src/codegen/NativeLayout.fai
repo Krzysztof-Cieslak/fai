@@ -39,14 +39,25 @@ let widthOf rep =
   match rep with
   | Anf.Spread n -> n
   | Anf.Outcome | Anf.IntState -> 2
+  | Anf.Fields n -> n
+  | Anf.Split _ _ -> 1 + Anf.owners rep
   | _ -> 1
 
 internal lanes : Anf.Rep -> List Machine.Ty
 let lanes rep =
   match rep with
   | Anf.Spread n -> List.map (fun _ -> Machine.F64) (List.range 0 n)
-  | Anf.Outcome | Anf.IntState -> [Machine.I64, Machine.I64]
+  | Anf.Outcome | Anf.IntState | Anf.Fields _ | Anf.Split _ _ ->
+    List.map (fun _ -> Machine.I64) (List.range 0 (widthOf rep))
   | _ -> [machine rep]
+
+internal scratch : Anf.Rep -> List Int
+let scratch rep =
+  match rep with
+  | Anf.Outcome -> [8]
+  | Anf.IntState | Anf.Spread _ | Anf.Fields _ -> [8 * widthOf rep]
+  | Anf.Split _ _ -> [8 * Anf.owners rep]
+  | _ -> []
 
 internal descriptorName : Int -> String
 let descriptorName mask =
@@ -84,6 +95,8 @@ let slot ty =
   | Anf.Niche -> "n"
   | Anf.Outcome -> "z"
   | Anf.IntState -> "p"
+  | Anf.Fields n -> "w" ++ Int.toString n
+  | Anf.Split ok error -> "t" ++ Int.toString ok ++ Int.toString error
   | Anf.Word -> "v"
 
 let argument pair =
@@ -147,13 +160,13 @@ let width repr maximum binding =
   if n > maximum then n else maximum
 
 let stack placements binding =
-  match binding.op with
-  | Anf.Closure _ args ->
-    if Dict.get binding.id placements = Some ClosureUse.Stack then
-      [(binding.id, 48 + 8 * List.length args)]
-    else
-      []
-  | _ -> []
+  if Dict.get binding.id placements <> Some ClosureUse.Stack then
+    []
+  else
+    match binding.op with
+    | Anf.Closure _ args -> [(binding.id, 48 + 8 * List.length args)]
+    | Anf.Apply _ args -> [(binding.id, 40 + 8 * List.length args)]
+    | _ -> []
 
 let first pair =
   match pair with

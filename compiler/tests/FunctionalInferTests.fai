@@ -119,6 +119,16 @@ let tests = Test.describe "functional inference" [
   Test.test "identity" (fun _ -> expected "let id x = x" "id" "'a -> 'a"),
   Test.test "local types retain sharing" sharing,
   Test.test "let generalization" localPolymorphism,
+  Test.test "a local integer literal accepts a later Float demand" (fun _ ->
+    expected "let f =\n  let n = 1\n  let m = n\n  (n + 1, m + 0.5)" "f" "Float * Float"),
+  Test.test "a local arithmetic closure waits for its first application" (fun _ ->
+    expected "let f =\n  let inc = fun x -> x + 1\n  inc 1.5" "f" "Float"),
+  Test.test "a local numeric variable cannot be both Int and Float" (fun _ ->
+    problem "let f =\n  let x = 1\n  (Int.toString x, x + 0.5)" "FAI3001"),
+  Test.test "local equality operands share their pending constraint" (fun _ ->
+    problem "let f =\n  let eq = fun x -> x = x\n  (eq true, eq 1)" "FAI3001"),
+  Test.test "local order operands share their pending constraint" (fun _ ->
+    problem "let f =\n  let lt x y = x < y\n  (lt true false, lt 1 2)" "FAI3001"),
   Test.test "a captured parameter remains monomorphic" (fun _ ->
     problem "let bad f =\n  let use = f\n  let a = use 1\n  use true" "FAI3001"),
   Test.test "partial application" partial,
@@ -152,6 +162,14 @@ let tests = Test.describe "functional inference" [
   Test.test "reject redundant arms" (fun _ ->
     problem "let f x =\n  match x with\n  | _ -> 0\n  | true -> 1" "FAI4002"),
   Test.test "reject heterogeneous lists" (fun _ -> problem "let a = [1, false]" "FAI3001"),
+  Test.test "reject equality on a record that contains a function" (fun _ ->
+    problem "same : { run : Int -> Int } -> { run : Int -> Int } -> Bool\nlet same a b = a = b" "FAI3001"),
+  Test.test "reject a function nested in a list of tuples" (fun _ ->
+    problem "let f x = [(true, fun n -> n + x)] <> []" "FAI3001"),
+  Test.test "reject equality on interface values" (fun _ ->
+    problem "interface Greeter = greet : Unit -> Unit\nsame : Greeter -> Greeter -> Bool\nlet same a b = a = b" "FAI3001"),
+  Test.test "reject ordering on a list containing an interface" (fun _ ->
+    problem "interface Greeter = greet : Unit -> Unit\nsmall : Greeter -> Bool\nlet small a = [a] < []" "FAI3001"),
   Test.test "reject a wrong constructor pattern arity" (fun _ ->
     problem "let f x =\n  match x with\n  | Some -> 1\n  | None -> 0" "FAI3011"),
   Test.test "reject equality on functions" (fun _ ->

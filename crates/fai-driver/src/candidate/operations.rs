@@ -182,10 +182,11 @@ impl Response {
 }
 
 pub(crate) fn warning(name: &str, message: &str, span: Span) -> Result<Diagnostic, String> {
-    if name != fai_resolve::SHADOWS_PRELUDE.as_str() {
-        return Err(format!("unexpected compiler warning {name}"));
-    }
-    Ok(Diagnostic::warning(fai_resolve::SHADOWS_PRELUDE, display(message), span))
+    let code = [fai_resolve::SHADOWS_PRELUDE, fai_diagnostics::DISCARDED_TEST_CHECK]
+        .into_iter()
+        .find(|code| code.as_str() == name)
+        .ok_or_else(|| format!("unexpected compiler warning {name}"))?;
+    Ok(Diagnostic::warning(code, display(message), span))
 }
 
 pub(crate) fn has_errors(diagnostics: &[Diagnostic]) -> bool {
@@ -466,6 +467,16 @@ mod tests {
     #[test]
     fn warnings_do_not_block_execution() {
         let diagnostic = warning("FAI2010", "shadow", crate::tooling_span()).unwrap();
+        assert!(result(Ok(vec![diagnostic])).ok);
+    }
+
+    #[test]
+    fn a_discarded_check_keeps_its_location_and_warning_severity() {
+        let span = crate::tooling_span();
+        let diagnostic = warning("FAI6011", "unused check", span).unwrap();
+        assert_eq!(diagnostic.code, fai_diagnostics::DISCARDED_TEST_CHECK);
+        assert_eq!(diagnostic.severity, Severity::Warning);
+        assert_eq!(diagnostic.primary, span);
         assert!(result(Ok(vec![diagnostic])).ok);
     }
 

@@ -1,0 +1,115 @@
+module TailCells
+
+// A constructor path is linear: exactly one field leads to the recursive
+// call at each level. Keep its source-order prefixes and suffixes separate.
+internal type Layer = { after : List Int, before : List Int, site : Int, tag : Int }
+
+internal type Route = { args : List Int, layers : List Layer }
+
+type Context = {
+  helpers : FunctionalOptimize.Helpers,
+  marked : Set Int,
+  typed : FunctionInfo.Typed
+}
+
+let mark name site op marked =
+  let refers =
+    match op with
+    | Functional.Reference id -> id = name
+    | _ -> List.any (fun child -> Set.member child marked) (Functional.children op)
+  if refers then Set.insert site marked else marked
+
+let divide marked fields prefix =
+  match fields with
+  | [] -> None
+  | field :: rest ->
+    if Set.member field marked then
+      if List.any (fun id -> Set.member id marked) rest then
+        None
+      else
+        Some (List.reverse prefix, field, rest)
+    else
+      divide marked rest (field :: prefix)
+
+// Compact uniform cells have one header word. Other layouts require a
+// different field address and keep their ordinary call boundary.
+layer : Context -> Int -> Int -> List Int -> List Layer -> Option Route
+let layer ctx site tag fields reversed =
+  if tag < 0 || tag > 2047 || List.length fields > 15 || List.length reversed >= 16 then
+    None
+  else
+    match divide ctx.marked fields [] with
+    | Some (before, child, after) ->
+      if Totality.movable ctx.helpers ctx.typed after then
+        let item = { after = after, before = before, site = site, tag = tag }
+        route ctx child (item :: reversed)
+      else
+        None
+    | None -> None
+
+route : Context -> Int -> List Layer -> Option Route
+let route ctx id reversed =
+  let body = ctx.typed.body
+  let site = FunctionalOptimize.bare body id
+  match Dict.get site body.nodes with
+  | Some (Functional.Binary "::" x xs) -> layer ctx site 1 [x, xs] reversed
+  | Some (Functional.Application head args) ->
+    match FunctionalOptimize.direct body head with
+    | None -> None
+    | Some target ->
+      if target = body.id then
+        if List.length args = List.length body.parameters && not (List.any (fun arg ->
+          Set.member arg ctx.marked) args) then
+          Some { args = args, layers = List.reverse reversed }
+        else
+          None
+      else
+        match Dict.get target ctx.typed.targets with
+        | Some (FunctionInfo.Variant ctor) ->
+          if ctor.head.count = List.length args then
+            layer ctx site ctor.head.tag args reversed
+          else
+            None
+        | _ -> None
+  | _ -> None
+
+// A function which also recurses outside these paths still gets ordinary
+// self-tail jumps. It cannot thread a destination through a residual call.
+paths : Context -> List Int -> Dict Int Route -> Dict Int Route
+let paths ctx pending routes =
+  match pending with
+  | [] -> routes
+  | site :: rest ->
+    let contains id = Set.member id ctx.marked
+    if not (contains site) then
+      paths ctx rest routes
+    else
+      match Dict.get site ctx.typed.body.nodes with
+      | Some (Functional.Alias id) -> paths ctx (id :: rest) routes
+      | Some (Functional.Branch test yes no) ->
+        if contains test then Dict.empty else paths ctx (yes :: no :: rest) routes
+      | Some (Functional.Match input arms) ->
+        if contains input then
+          Dict.empty
+        else
+          paths ctx (List.append (List.map (fun arm -> arm.body) arms) rest) routes
+      | Some (Functional.Sequence statements last) ->
+        if List.any (fun stmt -> contains stmt.body) statements then
+          Dict.empty
+        else
+          paths ctx (last :: rest) routes
+      | _ ->
+        match route ctx site [] with
+        | Some { layers = [] | _ } -> paths ctx rest routes
+        | Some path -> paths ctx rest (Dict.insert site path routes)
+        | None -> Dict.empty
+
+internal analyze : FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Dict Int Route
+let analyze helpers typed =
+  let body = typed.body
+  if List.isEmpty body.parameters || not (Dict.member body.id typed.targets) then
+    Dict.empty
+  else
+    let marked = Dict.foldl (mark body.id) Set.empty body.nodes
+    let ctx = { helpers = helpers, marked = marked, typed = typed }
+    paths ctx [body.root] Dict.empty

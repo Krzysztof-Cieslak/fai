@@ -77,7 +77,8 @@ let consume body next item builder =
     | Pipeline.Count -> oneMore site body.acc builder
     | Pipeline.BuildList ->
       let (word, a) = Anf.coerce site Anf.Word item builder
-      Anf.add site Anf.Word (Anf.Make 1 [word, body.acc]) a
+      let (empty, b) = Anf.add site Anf.Word (Anf.Immediate 1) a
+      Anf.add site Anf.Word (Anf.Make 1 [word, empty]) b
     | Pipeline.Fold f _ -> invoke body f [body.acc, item] builder
     | Pipeline.Collect elem -> NativeRule.emit site (DataOp.Push elem) [body.acc, item] builder
     | Pipeline.Replace elem layout -> replace ctx elem layout body.acc body.cursor item builder
@@ -86,7 +87,7 @@ let consume body next item builder =
     // The loop carries the empty terminator. The destination pointer
     // advances to the newly constructed cons cell's tail on every edge.
     let args = next :: body.limit :: body.source :: body.acc :: body.extras
-    Anf.finish (Anf.Link value args) a
+    Anf.finish (Anf.Link [{ cell = value, index = 1 }] args) a
   | _ ->
     let (acc, b) = Anf.coerce site ctx.output value a
     again body next acc b

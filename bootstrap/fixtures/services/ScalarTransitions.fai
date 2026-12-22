@@ -1,0 +1,40 @@
+module ScalarTransitions
+
+let sum n = if n <= 0 then 9223372036854775807 else n + sum (n - 1)
+
+let odds n = if n <= 0 then 0 else if n % 2 = 0 then odds (n - 1) else n + odds (n - 1)
+
+let announce n =
+  let _ = stdConsole.writeLine (Int.toString n)
+  n
+
+let ordered n = if n <= 0 then 0 else announce n + ordered (n - 1)
+
+let terminal i n x = if i >= n then i else terminal (i + 1) n (x * 0.5)
+
+let descending n x = if n <= 0 then n else descending (n - 1) (x * 0.5)
+
+let pair n x y = if n <= 0 then x + y else pair (n - 1) (x * 0.5) (y * 0.5)
+
+signed : Int -> Float -> Float
+let signed i x = if i >= 4 then x else signed (i + 1) (-x)
+
+let effect n x =
+  if n <= 0 then
+    x
+  else
+    let _ = stdConsole.writeLine "step"
+    effect (n - 1) (x * 0.5)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let _ = rt.console.writeLine (Int.toString (sum 1000000))
+  let _ = rt.console.writeLine (Int.toString (odds 10))
+  let _ = rt.console.writeLine (Int.toString (ordered 3))
+  let _ = rt.console.writeLine (Int.toString (terminal 0 9223372036854775807 0.0))
+  let _ = rt.console.writeLine (Int.toString (terminal 8 3 0.0))
+  let _ = rt.console.writeLine (Int.toString (descending 9223372036854775807 0.0))
+  let _ = rt.console.writeLine (Int.toString (descending (-3) 2.0))
+  let _ = rt.console.writeLine (Float.toString (pair 5 0.0 16.0))
+  let _ = rt.console.writeLine (Int.toString (Float.toBits (signed 0 0.0)))
+  rt.console.writeLine (Float.toString (effect 3 0.0))

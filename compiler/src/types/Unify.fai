@@ -20,6 +20,7 @@ internal type Work = {
 
 internal opaque type State = {
   cells : Dict Poly.Id Cell,
+  compared : Set Poly.Id,
   hidden : Dict String String,
   invalidRow : Bool,
   kinds : TypeKinds.Table,
@@ -40,6 +41,7 @@ internal type Problem =
 internal empty : State
 let empty = {
   cells = Dict.empty,
+  compared = Set.empty,
   hidden = Dict.empty,
   invalidRow = false,
   kinds = Dict.empty,
@@ -190,12 +192,22 @@ let number id state =
   | Free _ -> Ok { next with numeric = Set.insert root next.numeric }
   | _ -> Err Mismatch
 
+// A local comparison remains monomorphic until its operands are known.
+// The final structural check also sees constraints acquired after this use.
+internal comparison : Poly.Id -> State -> State
+let comparison id state =
+  let (root, cell, next) = resolve id state
+  match cell with
+  | Free _ -> { next with compared = Set.insert root next.compared }
+  | _ -> next
+
 let connect id other state =
+  let carried = if Set.member id state.compared then comparison other state else state
   let retained =
-    if quantified id state then
-      { state with quantified = Set.insert other state.quantified }
+    if quantified id carried then
+      { carried with quantified = Set.insert other carried.quantified }
     else
-      state
+      carried
   let next =
     match Dict.get id state.lacks with
     | Some labels -> forbid other labels retained
@@ -577,6 +589,7 @@ let rigid ty state = copy true 0 [Expand ty] { parameters = Dict.empty, stack = 
 
 type Visit =
   | Read Poly.Id
+  | Effect Poly.Id
   | Finish Poly.Id String Int
 
 type Template = { depth : Int, size : Int, ty : Poly.Ty }
@@ -598,10 +611,34 @@ let quantify id frozen =
 
 let taller maximum arg = if arg.depth > maximum then arg.depth else maximum
 
+// A local scheme freshens value variables, but its latent effects still
+// refer to the solver cells constrained by calls in this body. A declared
+// function's effect parameters are instantiated at the global boundary.
+let children level kinds name args =
+  if level < 0 then
+    List.map Read args
+  else
+    match (name, args) with
+    | ("->", [input, row, output]) -> [Read input, Effect row, Read output]
+    | (_, []) -> []
+    | _ ->
+      let visit item =
+        let (effect, id) = item
+        if effect then Effect id else Read id
+      List.reverse (List.map visit (TypeKinds.children kinds name args []))
+
 freeze : Int -> List Visit -> Freeze -> State -> Result (List Poly.Ty * State) Problem
 let freeze level pending frozen state =
   match pending with
   | [] -> Ok (List.map (fun entry -> entry.ty) (List.reverse frozen.stack), state)
+  | Effect id :: rest ->
+    match effects id state with
+    | Err reason -> Err reason
+    | Ok (row, next) ->
+      // A closed row has no solver identity. Retain just the unresolved
+      // tail of an open row, including when concrete atoms precede it.
+      let ty = Poly.effect row.labels (Option.map Poly.Shared row.tail)
+      freeze level rest { frozen with stack = leaf ty :: frozen.stack } next
   | Read start :: rest ->
     let (id, cell, resolved) = resolve start state
     match Dict.get id frozen.seen with
@@ -611,15 +648,21 @@ let freeze level pending frozen state =
       let next = { resolved with work = { stats with generalized = stats.generalized + 1 } }
       match cell with
       | Node name args ->
-        let work = List.append (List.map Read args) (Finish id name (List.length args) :: rest)
+        let more = children level next.kinds name args
+        let work = List.append more (Finish id name (List.length args) :: rest)
         freeze level work frozen next
       | Free depth ->
-        if depth > level && Set.member id next.numeric then
+        let numeric = Set.member id next.numeric
+        if level < 0 && numeric then
           let stable = write id (Node "Int" []) next
           freeze level rest (remember id (leaf Poly.int) frozen) stable
         else
+          let pending = level >= 0 && (numeric || Set.member id next.compared)
           let result =
-            if depth > level then quantify id frozen else remember id (leaf (Poly.Shared id)) frozen
+            if depth > level && not pending then
+              quantify id frozen
+            else
+              remember id (leaf (Poly.Shared id)) frozen
           freeze level rest result next
       | Rigid _ ->
         let result =
@@ -646,3 +689,11 @@ internal generalize : Int -> List Poly.Id -> State -> Result (List Poly.Ty * Sta
 let generalize level ids state =
   let initial = { names = Dict.empty, seen = Dict.empty, stack = [] }
   if state.invalidRow then Err Mismatch else freeze level (List.map Read ids) initial state
+
+// Error messages describe an unsolved operand before numeric defaulting.
+// Never publish the temporary numbering or changes to the solver.
+internal describe : List Poly.Id -> State -> List Poly.Ty
+let describe ids state =
+  match generalize (-1) ids { state with numeric = Set.empty } with
+  | Ok (types, _) -> types
+  | Err _ -> []

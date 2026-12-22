@@ -1,0 +1,166 @@
+module BoundsTests
+
+let none = Bounds.empty
+
+let n = Bounds.Literal
+
+let i = Bounds.Register 1
+
+let j = Bounds.Register 2
+
+let k = Bounds.Register 3
+
+let size = Bounds.Length 0
+
+let min = 0x8000000000000000
+
+let max = 0x7fffffffffffffff
+
+let lower x = Bounds.condition ">=" true x (n 0)
+
+let upper x = Bounds.condition "<" true x size
+
+let guard x = upper x (lower x none)
+
+let inRange facts x = Expect.isTrue "expected an in-bounds index" (Bounds.valid facts x size)
+
+let checked facts x = Expect.isTrue "a bounds check is required" (not (Bounds.valid facts x size))
+
+let noEdge facts x y =
+  Expect.isTrue "missing proof must stay missing" (Bounds.bound facts x y = None)
+
+let chain _ =
+  let a = Bounds.constrain j size 0 none
+  let b = Bounds.condition "<" true i j (lower i a)
+  inRange b i
+
+let predecessor _ =
+  let a = Bounds.condition "<=" true i size none
+  let b = Bounds.condition ">=" true i (n 1) a
+  inRange (Bounds.arithmetic "-" j i (n 1) b) j
+
+let mask _ =
+  let a = Bounds.condition "=" false size (n 0) none
+  let b = Bounds.arithmetic "-" j size (n 1) a
+  inRange (Bounds.arithmetic "and" k i j b) k
+
+let increment _ =
+  let a = Bounds.arithmetic "+" j i (n 1) none
+  checked (upper j (lower i a)) j
+
+let decrement _ =
+  let a = Bounds.arithmetic "-" j i (n 1) none
+  let b = Bounds.condition "<=" true i (n 0) a
+  checked (lower j b) j
+
+let subtractLimit _ =
+  let a = Bounds.constrain i size 0 (lower j none)
+  let b = Bounds.arithmetic "-" k i j a
+  noEdge (Bounds.condition "<=" false k (n 1) b) j i
+
+let successor _ =
+  let a = Bounds.constrain i j (-1) (lower i none)
+  let b = Bounds.arithmetic "+" k i (n 1) a
+  Expect.isTrue "i below another Int can advance without wrapping" (Bounds.bound b k i = Some 1 && Bounds.minimum b k >= 1)
+
+let folded _ =
+  let facts = Bounds.arithmetic "-" i (n min) (n min) none
+  Expect.isTrue "the two signed minima cancel" (Bounds.minimum facts i = 0 && Bounds.maximum facts i = 0)
+
+let literal _ =
+  let compare taken = Bounds.condition "<=" taken i (n 1) none
+  Expect.isTrue "the negative branch excludes the endpoint" (Bounds.maximum (compare true) i = 1 && Bounds.minimum (compare false) i = 2)
+
+let repeated _ =
+  let facts = Bounds.repeated size (n 8) none
+  Expect.isTrue "the last valid slot precedes the exclusive end" (Bounds.valid facts (n 7) size && not (Bounds.valid facts (n 8) size))
+
+let clamped _ =
+  let facts = Bounds.repeated size (n min) none
+  Expect.isTrue "a negative count yields an empty buffer" (Bounds.maximum facts size = 0 && not (Bounds.valid facts (n 0) size))
+
+let unknown _ =
+  let facts = Bounds.repeated size i none
+  Expect.isTrue "the count can be smaller than the clamped length" (Bounds.bound facts i size = Some 0 && Bounds.bound facts size i = None && Bounds.minimum facts i < 0)
+
+let positive _ =
+  let facts = Bounds.repeated size i (Bounds.constrain (n 1) i 0 none)
+  Expect.isTrue "a guarded count determines the length" (Bounds.bound facts size i = Some 0 && Bounds.valid facts (n 0) size)
+
+let twoSided = Bounds.constrain i size 0 (lower i (lower j none))
+
+let partition =
+  let a = Bounds.arithmetic "-" k i j twoSided
+  Bounds.condition "<=" false k (n 1) a
+
+let pivot _ =
+  let field = Bounds.Register 4
+  inRange (Bounds.arithmetic "-" field i (n 1) partition) field
+
+let capped _ =
+  let fresh index facts = Bounds.constrain (Bounds.Register index) size 0 facts
+  let before = List.foldl (fun acc id -> fresh id acc) (guard i) (List.range 2 95)
+  let after = fresh 95 before
+  Expect.isTrue "exceeding the term budget withdraws the proof" (Bounds.valid before i size && not (Bounds.valid after i size) && not (Bounds.impossible after) && not (Bounds.valid (Bounds.merge before after) i size))
+
+let merge _ =
+  let a = Bounds.constrain i size (-2) (lower i none)
+  let b = guard i
+  let together = Bounds.merge a b
+  let missing = Bounds.merge a (upper i none)
+  Expect.isTrue "only a common upper and lower bound can remove the check" (Bounds.valid together i size && Bounds.bound together i size = Some (-1) && not (Bounds.valid missing i size))
+
+let immediate value = Expect.isTrue "expected a tagged integer" (Bounds.tagged none value)
+
+let fullWidth facts value =
+  Expect.isTrue "keep the full-width fallback" (not (Bounds.tagged facts value))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "integer difference constraints" [
+  Test.test "a contradiction is distinct from running out of terms" (fun _ ->
+    Expect.isTrue "strictly smaller than itself" (Bounds.impossible (Bounds.condition "<" true i i none))),
+  Test.test "an impossible alternative cannot weaken a good branch" (fun _ ->
+    inRange (Bounds.merge (guard i) (Bounds.condition ">" true i size (upper i none))) i),
+  Test.test "both explicit bounds suffice" (fun _ -> inRange (guard i) i),
+  Test.test "an upper guard leaves the sign unknown" (fun _ ->
+    checked (Bounds.condition ">=" false i size none) i),
+  Test.test "a chained upper bound reaches the same length" chain,
+  Test.test "the guarded predecessor is in range" predecessor,
+  Test.test "mask with the predecessor of a nonzero capacity" mask,
+  Test.test "an unknown index keeps its check" (fun _ -> checked none i),
+  Test.test "a negative literal keeps its check" (fun _ -> checked none (n (-1))),
+  Test.test "a later sign test cannot justify an earlier increment" increment,
+  Test.test "a later sign test cannot justify an earlier decrement" decrement,
+  Test.test "unchecked subtraction establishes no difference" (fun _ ->
+    noEdge (Bounds.condition "<=" true k (n 1) (Bounds.arithmetic "-" k i j none)) i j),
+  Test.test "one-sided bounds cannot exclude subtraction underflow" subtractLimit,
+  Test.test "a strict upper guard can prove an increment safe" successor,
+  Test.test "minimum literal is outside the offset budget" (fun _ ->
+    noEdge (Bounds.condition "=" true i (n min) none) i (n 0)),
+  Test.test "subtract the minimum signed literal from itself" folded,
+  Test.test "an offset cannot negate the minimum signed literal" (fun _ ->
+    noEdge (Bounds.arithmetic "-" j i (n min) none) j i),
+  Test.test "extreme comparison offsets cannot wrap into a proof" (fun _ ->
+    checked (Bounds.condition "<" true (n min) (n max) none) i),
+  Test.test "strict and non-strict literal bounds differ by one" literal,
+  Test.test "a positive repeated array has exactly its count" repeated,
+  Test.test "the lowest signed repeat count clamps to zero" clamped,
+  Test.test "an unknown repeat count is only a lower bound" unknown,
+  Test.test "an independently positive repeat count is exact" positive,
+  Test.test "array lengths always fit an immediate" (fun _ -> immediate size),
+  Test.test "byte lengths lack the eight-byte slot bound" (fun _ ->
+    fullWidth none (Bounds.ByteLength 0)),
+  Test.test "a guarded array index fits an immediate" (fun _ ->
+    Expect.isTrue "bounded by allocation size" (Bounds.tagged (guard i) i)),
+  Test.test "a negative index could be a full-width box" (fun _ -> fullWidth (upper i none) i),
+  Test.test "the minimum immediate is included" (fun _ -> immediate (n (-4611686018427387904))),
+  Test.test "the maximum immediate is included" (fun _ -> immediate (n 4611686018427387903)),
+  Test.test "the maximum Int needs a box" (fun _ -> fullWidth none (n max)),
+  Test.test "unknown wrapping arithmetic can require a box" (fun _ ->
+    fullWidth (Bounds.arithmetic "+" j i (n 1) none) j),
+  Test.test "a guarded subtraction relates its operands" (fun _ ->
+    Expect.isTrue "lo <= hi - 2" (Bounds.bound partition j i = Some (-2))),
+  Test.test "a partition pivot lies inside the buffer" pivot,
+  Test.test "the ninety-seventh term stops inference" capped,
+  Test.test "join predecessor facts conservatively" merge
+]

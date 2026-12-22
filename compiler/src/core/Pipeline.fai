@@ -274,3 +274,14 @@ let identify ctx site =
       | (Buffer _ _, []) -> None
       | (input, stages) -> Some { consumer = Count, source = input, stages = stages }
     | _ -> None
+
+// A loop is keyed by its original definition and expression index. Moving
+// just its source expression to an inline site would lose that entry.
+internal generates : FunctionalOptimize.Options -> FunctionInfo.Typed -> Bool
+let generates options typed =
+  let sequence id = id.scope = "Array" || id.scope = "List"
+  if not (List.any sequence (Dict.keys typed.targets)) then
+    false
+  else
+    let ctx = { helpers = Dict.empty, lambdas = Dict.empty, options = options, typed = typed }
+    List.any (fun site -> Option.isSome (identify ctx site)) (Dict.keys typed.body.nodes)

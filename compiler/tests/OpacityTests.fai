@@ -26,6 +26,17 @@ let constructor _ =
   let a = "public opaque type Hidden = | Token Int"
   rejected (Dict.fromList [("A", a), ("B", "let x = A.Token 1")]) "FAI2018"
 
+let nameOnly _ =
+  let a = "public opaque type Hidden = | Token Int"
+  let use = "public keep : A.Hidden -> A.Hidden\nlet keep x = x"
+  let initial = build (Dict.fromList [("A", a), ("B", use)])
+  let changed = put "B" (use ++ "\nlet value = A.Token 1") initial.db
+  let rejected = FunctionalWorkspace.run ScalarWorkspace.Objects ["A", "B"] changed
+  let codes = List.map (fun d -> d.issue.code) rejected.output.diagnostics
+  Expect.isTrue "only the opaque name is visible outside its declaring file" (List.isEmpty initial.output.diagnostics && Dict.member "B.keep" initial.output.objects && codes = [
+    "FAI2018"
+  ] && Dict.isEmpty rejected.output.objects)
+
 let throughAlias _ =
   let b = "public type Pass = A.Token\npublic keep : Pass -> Pass\nlet keep x = x"
   let c = "let f x = (B.keep x).key"
@@ -60,6 +71,20 @@ let changed _ =
     | _ -> false
   Expect.isTrue "a hidden layout change preserves the caller scheme" (List.isEmpty edit.output.diagnostics && edit.output = clean.output && initial.output.signatures = edit.output.signatures && initial.output.objects <> edit.output.objects && not (List.any inferred edit.trace.runs))
 
+let inferredClient _ =
+  let scalar =
+    "public opaque type Token = Int\npublic make : Int -> Token\nlet make n = n\npublic read : Token -> Int\nlet read t = t"
+  let caller = "let value = A.make 42"
+  let initial = build (sources caller)
+  let edit = FunctionalWorkspace.run ScalarWorkspace.Objects ["A", "B"] (put "A" scalar initial.db)
+  let clean = build (Dict.fromList [("A", scalar), ("B", caller)])
+  let restored = FunctionalWorkspace.run ScalarWorkspace.Objects ["A", "B"] (put "A" record edit.db)
+  let id = Global.name "B" "value"
+  let inferred run =
+    List.member (FunctionalBackend.Frontend (FunctionalQueries.Infer [id])) run.trace.runs
+  let ty run = Option.map (fun sig -> sig.scheme) (Dict.get id run.output.signatures)
+  Expect.isTrue "a client of the abstract factory keeps its inferred type" (List.isEmpty initial.output.diagnostics && List.isEmpty edit.output.diagnostics && ty initial = Some (Poly.atom "A.Token") && ty edit = ty initial && inferred initial && not (inferred edit) && not (inferred restored) && Dict.get "B.value" initial.output.objects <> Dict.get "B.value" edit.output.objects && edit.output = clean.output && restored.output = initial.output)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "opaque representation" [
   Test.test "construction stays in the owner" (fun _ ->
@@ -69,8 +94,10 @@ let tests = Test.describe "opaque representation" [
   Test.test "record update across files" (fun _ ->
     rejected (sources "let leak = { A.make 1 with key = 2 }") "FAI3018"),
   Test.test "hidden constructor" constructor,
+  Test.test "the opaque name survives while its constructor stays hidden" nameOnly,
   Test.test "opacity survives transparent aliases" throughAlias,
   Test.test "opaque field inside an exported union" wrapping,
   Test.test "lower a nominal integer to a raw register" abi,
+  Test.test "a hidden layout edit preserves inference of an unsigned client" inferredClient,
   Test.test "separate ABI invalidation" changed
 ]

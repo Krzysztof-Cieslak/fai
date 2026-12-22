@@ -29,6 +29,7 @@ internal type Environment = Dict Global.Name Target
 internal type Typed = {
   body : Functional.Body,
   locals : Dict Int Poly.Ty,
+  plain : Set Poly.Ty,
   selections : Dict Int (Int * Int),
   signature : Signature,
   targets : Environment,
@@ -38,8 +39,25 @@ internal type Typed = {
 internal type Inferred = {
   definitions : Dict Global.Name Typed,
   errors : List Functional.Problem,
+  rejectedEffects : Dict Global.Name (Set String),
   work : Unify.Work
 }
+
+internal labels : Signature -> Set String
+let labels signature =
+  let effect =
+    if signature.arity = 0 then
+      signature.forcing
+    else
+      match Poly.split signature.arity signature.scheme with
+      | Some (_, row, _) -> row
+      | None -> Poly.pure
+  match effect with
+  | Poly.Apply name args ->
+    match EffectRow.decode name args with
+    | Some row -> row.labels
+    | None -> Set.empty
+  | _ -> Set.empty
 
 internal primitive : Global.Name -> Option Intrinsic
 let primitive id =

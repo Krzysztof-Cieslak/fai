@@ -1,0 +1,125 @@
+module CompositionTests
+
+let prelude = Library.key "Prelude"
+
+let declarations =
+  "module Prelude\npublic (>>) : ('a -> 'b / 'e) -> ('b -> 'c / 'e) -> 'a -> 'c / 'e\nlet (>>) f g = fun x -> g (f x)"
+
+let initial =
+  FunctionalBackend.put prelude (Bytes.fromString declarations) (FunctionalBackend.empty 4096)
+
+let enabled = FunctionalOptimize.enabled
+
+let target = Global.name "M" "f"
+
+let transform = Global.name "M" "transform"
+
+let put text db = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+
+let run text db = FunctionalWorkspace.run ScalarWorkspace.Objects ["M", prelude] (put text db)
+
+let report result = String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics)
+
+let steps result =
+  let (_, answer) = Query.get (FunctionalBackend.Lower target) result.db
+  match answer.result with
+  | Ok (FunctionalBackend.Body definition) ->
+    List.map (fun binding ->
+      binding.op) (List.concatMap (fun block -> block.bindings) definition.entry.blocks)
+  | _ -> []
+
+let dynamic op =
+  match op with
+  | Anf.Apply _ _ | Anf.Closure _ _ | Anf.GlobalValue _ -> true
+  | _ -> false
+
+let forced op =
+  match op with
+  | Anf.Direct name [] -> name = transform
+  | _ -> false
+
+let shape code =
+  let active = run code initial
+  let off = FunctionalBackend.configure { enabled with inline = false } active.db
+  let control = run code off
+  let restored = run code (FunctionalBackend.configure enabled control.db)
+  let operations = steps active
+  let ordinary = steps control
+  Expect.isTrue (report active ++ report control) (List.isEmpty active.output.diagnostics && List.isEmpty control.output.diagnostics && not (List.isEmpty operations) && not (List.any dynamic operations) && not (List.any forced operations) && List.any dynamic ordinary && List.any forced ordinary && active.output = restored.output)
+
+let retained code =
+  let compiled = run code initial
+  Expect.isTrue (report compiled) (List.isEmpty compiled.output.diagnostics && List.any forced (steps compiled))
+
+let source body =
+  "let shift k x = x + k\ntransform : Int -> Int\nlet transform = " ++ body ++ "\nlet f x = transform x"
+
+let pipeline n = source ("(fun x -> x + " ++ n ++ ") >> (fun x -> x * 2) >> shift 3")
+
+let replacement _ =
+  let before = run (pipeline "1") initial
+  let changed = run (pipeline "2") before.db
+  let fresh = run (pipeline "2") initial
+  let restored = run (pipeline "1") changed.db
+  let emitted which =
+    List.member (FunctionalBackend.Object (Global.name "M" which)) changed.trace.runs
+  Expect.isTrue (report changed) (List.isEmpty before.output.diagnostics && List.isEmpty changed.output.diagnostics && changed.output = fresh.output && restored.output = before.output && emitted "transform" && emitted "f" && not (emitted "shift"))
+
+let eligibility _ =
+  let start = run (pipeline "1") initial
+  let code = source "shift (1 / 0) >> (fun n -> n * 2)"
+  let blocked = run code start.db
+  let fresh = run code initial
+  let restored = run (pipeline "1") blocked.db
+  Expect.isTrue (report blocked) (List.isEmpty blocked.output.diagnostics && List.any forced (steps blocked) && not (List.any forced (steps start)) && blocked.output = fresh.output && restored.output = start.output)
+
+let firstClass _ =
+  let text n = pipeline n ++ "\nlet g () = transform"
+  let start = run (text "1") initial
+  let next = run (text "2") start.db
+  let id = Global.name "M" "g"
+  let (_, calls) = Query.get (FunctionalBackend.Calls id) next.db
+  Expect.isTrue (report next) (List.isEmpty next.output.diagnostics && calls.result = Ok (FunctionalBackend.Definitions [
+    transform
+  ]) && not (List.member (FunctionalBackend.Lower id) next.trace.runs))
+
+let external _ =
+  let consumer = put "let f x = Other.transform x" initial
+  let compile n db =
+    let body =
+      "module Other\npublic transform : Int -> Int\nlet transform = (fun x -> x + " ++ n ++ ") >> (fun x -> x * 2)"
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M",
+      "other",
+      prelude
+    ] (FunctionalBackend.put "other" (Bytes.fromString body) db)
+  let a = compile "1" consumer
+  let b = compile "2" a.db
+  let c = compile "2" consumer
+  Expect.isTrue (report b) (List.isEmpty b.output.diagnostics && b.output = c.output && not (List.member (FunctionalBackend.Lower target) b.trace.runs) && List.any dynamic (steps b))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "applied scalar function values" [
+  Test.test "compose lambdas and a literal partial application" (fun _ -> shape (pipeline "1")),
+  Test.test "compose named functions with distinct scalar layouts" (fun _ ->
+    shape "let positive x = x > 0\nlet label b = if b then 1.5 else 0.5\ntransform : Int -> Float\nlet transform = positive >> label\nlet f x = transform x"),
+  Test.test "saturate several literal arguments" (fun _ ->
+    shape "let mix a b x = x * a + b\ntransform : Int -> Int\nlet transform = mix 2 3\nlet f x = transform x"),
+  Test.test "preserve a potentially trapping initializer" (fun _ ->
+    retained (source "shift (1 / 0)")),
+  Test.test "preserve a preceding local binding" (fun _ ->
+    retained (source "\n  let x = 1 / 0\n  fun n -> x + n")),
+  Test.test "keep a user-defined composition operator" (fun _ ->
+    retained ("let (>>) left right = fun x -> left (right x)\n" ++ pipeline "1")),
+  Test.test "retain polymorphic compositions" (fun _ ->
+    retained "let transform = (fun x -> x) >> (fun x -> x)\nlet f n = transform n"),
+  Test.test "retain nested closures" (fun _ ->
+    retained (source "(fun x -> (fun y -> x + y) 2) >> shift 3")),
+  Test.test "bound the number of copied nodes" (fun _ ->
+    retained (source (String.join " >> " (List.map (fun _ ->
+      "(fun x -> x + 1)") (List.range 0 12))))),
+  Test.test "propagate a changed lambda to the applying caller" replacement,
+  Test.test "lose and restore static eligibility" eligibility,
+  Test.test "keep first-class users independent of the copied body" firstClass,
+  Test.test "preserve a cross-file signature boundary" external
+]

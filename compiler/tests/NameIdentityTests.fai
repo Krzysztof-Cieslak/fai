@@ -1,0 +1,48 @@
+module NameIdentityTests
+
+let spelling bytes token = Syntax.spelling bytes token.span
+
+let classify text expected =
+  let bytes = Bytes.fromString text
+  let result = Lex.scan bytes
+  match Array.get 0 result.tokens with
+  | Some token ->
+    let kind = if expected then Syntax.UpperIdent else Syntax.LowerIdent
+    Expect.isTrue text (List.isEmpty result.diagnostics && token.kind = kind && spelling bytes token = text && Global.upper text = expected)
+  | _ -> Expect.fail text
+
+let names _ =
+  let a = Global.name "M" "map"
+  let b = Global.qualified "M" "map"
+  let c = Global.qualified "M" "N.map"
+  let table = Dict.fromList [(a, 40), (c, 2)]
+  Expect.isTrue "qualified identity includes the declaring module" (a = b && b <> c && Dict.get b table = Some 40 && Dict.get c table = Some 2)
+
+let parameters _ =
+  let input = DataTests.source "let f a b c d e f g h = h"
+  let query = FunctionalQueries.Body (Global.name "M" "f")
+  let (_, answer) = Query.get (FunctionalBackend.Frontend query) input
+  match answer.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Definition body)) ->
+    match List.reverse body.parameters with
+    | Functional.Pattern slot (Functional.Bind id) :: _ ->
+      Expect.isTrue "the eighth parameter and its use refer to the same local" (slot = 7 && id = slot && Dict.get body.root body.nodes = Some (Functional.Local id))
+    | _ -> Expect.fail "missing eighth parameter"
+  | _ -> Expect.fail "missing resolved body"
+
+let spellingIdentity _ =
+  let bytes = Bytes.fromString "alpha beta alpha"
+  let tokens = (Lex.scan bytes).tokens
+  let name i = Option.map (spelling bytes) (Array.get i tokens)
+  let first = name 0
+  Expect.isTrue "symbol identity is independent of source offsets" (first = Some "alpha" && first <> name 1 && first = name 2)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "resolution identities" [
+  Test.test "a global name includes its declaring file" names,
+  Test.test "a local slot round trips through resolution" parameters,
+  Test.test "an upper identifier begins with an ASCII capital" (fun _ -> classify "Foo" true),
+  Test.test "a lower identifier can contain capitals" (fun _ -> classify "getX" false),
+  Test.test "a leading underscore does not introduce a module" (fun _ -> classify "_x" false),
+  Test.test "two occurrences of a spelling have one identity" spellingIdentity
+]

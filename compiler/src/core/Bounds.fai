@@ -1,0 +1,272 @@
+module Bounds
+
+// An edge (a, b, k) proves a <= b + k over mathematical integers. Store
+// only small offsets. Even a path through every term fits in an Int.
+internal type Term =
+  | Literal Int
+  | Register Int
+  | Unboxed Int
+  | Length Int
+  | ByteLength Int
+  | Item Int Int
+  | ItemLength Int Int
+
+internal opaque type Facts = {
+  contradiction : Bool,
+  edges : Dict Term (Dict Term Int),
+  limited : Bool,
+  subs : Dict Term (Term * Term),
+  terms : Set Term
+}
+
+internal empty : Facts
+let empty = {
+  contradiction = false,
+  edges = Dict.empty,
+  limited = false,
+  subs = Dict.empty,
+  terms = Set.empty
+}
+
+let stopped = { empty with limited = true }
+
+// Only a proved negative cycle makes the continuation impossible. Hitting
+// a storage limit still has to contribute an unknown path to every meet.
+internal impossible : Facts -> Bool
+let impossible facts = facts.contradiction
+
+let min = 0x8000000000000000
+
+let max = 0x7fffffffffffffff
+
+let zero = Literal 0
+
+let small n = n >= -1099511627776 && n <= 1099511627776
+
+let offset term =
+  match term with
+  | Literal n -> if small n then Some (zero, n) else None
+  | _ -> Some (term, 0)
+
+let raw edges x y = if x = y then Some 0 else Option.andThen (Dict.get y) (Dict.get x edges)
+
+internal bound : Facts -> Term -> Term -> Option Int
+let bound facts left right =
+  if facts.limited then
+    None
+  else if left = right then
+    Some 0
+  else
+    match (offset left, offset right) with
+    | (Some (x, a), Some (y, b)) -> Option.map (fun k -> k + a - b) (raw facts.edges x y)
+    | _ -> None
+
+let tighter row y k =
+  if not (small k) || Dict.getOr max y row <= k then row else Dict.insert y k row
+
+// With a closed graph, any newly improved path uses the new edge once.
+// Take both endpoints from the old graph. Dropping an out-of-budget
+// consequence weakens future proofs without inventing a smaller bound.
+let extend edges x k suffix from result =
+  match raw edges from x with
+  | None -> result
+  | Some prefix ->
+    let update to weight row = tighter row to (prefix + k + weight)
+    let before = Dict.getOr Dict.empty from result
+    let after = Dict.foldl update before suffix
+    Dict.insert from after result
+
+edge : Term -> Term -> Int -> Facts -> Facts
+let edge x y k facts =
+  if facts.limited || not (small k) || Dict.getOr max y (Dict.getOr Dict.empty x facts.edges) <= k then
+    facts
+  else if Option.withDefault false (Option.map (fun back ->
+    back + k < 0) (raw facts.edges y x)) then
+    { stopped with contradiction = true }
+  else if x = y then
+    facts
+  else
+    let terms = Set.insert x (Set.insert y facts.terms)
+    if Set.size terms > 96 then
+      stopped
+    else
+      let suffix = Dict.insert y 0 (Dict.getOr Dict.empty y facts.edges)
+      let edges = Set.foldl (extend facts.edges x k suffix) facts.edges terms
+      { facts with edges = edges, terms = terms }
+
+internal constrain : Term -> Term -> Int -> Facts -> Facts
+let constrain left right k facts =
+  if not (small k) then
+    facts
+  else
+    match (offset left, offset right) with
+    | (Some (x, a), Some (y, b)) -> edge x y (k + b - a) facts
+    | _ -> facts
+
+let equal left right k facts =
+  if small k then constrain right left (0 - k) (constrain left right k facts) else facts
+
+let floor term =
+  match term with
+  | Literal n -> n
+  | Length _ | ByteLength _ | ItemLength _ _ -> 0
+  | _ -> min
+
+let ceiling term =
+  match term with
+  | Literal n -> n
+  | Length _ | ItemLength _ _ -> 0x0fffffffffffffff
+  | _ -> max
+
+let plus x y = if y > 0 then x <= max - y else x >= min - y
+
+let minus x y = if y > 0 then x >= min + y else x <= max + y
+
+let lower facts value key best =
+  let base = floor key
+  match raw facts.edges key value with
+  | Some k -> if minus base k && base - k > best then base - k else best
+  | None -> best
+
+let upper key k best =
+  let base = ceiling key
+  if plus base k && base + k < best then base + k else best
+
+internal minimum : Facts -> Term -> Int
+let minimum facts value =
+  match value with
+  | Literal n -> n
+  | _ -> Set.foldl (lower facts value) (floor value) facts.terms
+
+internal maximum : Facts -> Term -> Int
+let maximum facts value =
+  match value with
+  | Literal n -> n
+  | _ -> Dict.foldl upper (ceiling value) (Dict.getOr Dict.empty value facts.edges)
+
+// A length's implicit lower limit matters at a call: an argument may
+// become a plain Int parameter and lose that information. Keep the
+// tighter of the graph path and the two independent numeric ranges.
+internal distance : Facts -> Term -> Term -> Option Int
+let distance facts a b =
+  if facts.limited then
+    None
+  else
+    let direct = bound facts a b
+    let high = maximum facts a
+    let low = minimum facts b
+    if minus high low && high - low < Option.withDefault max direct then
+      Some (high - low)
+    else
+      direct
+
+internal tagged : Facts -> Term -> Bool
+let tagged facts value =
+  not facts.limited && minimum facts value >= -4611686018427387904 && maximum facts value <= 4611686018427387903
+
+internal valid : Facts -> Term -> Term -> Bool
+let valid facts index length =
+  not facts.limited && minimum facts index >= 0 && (Option.withDefault 0 (bound facts index length) < 0 || maximum facts index < minimum facts length)
+
+internal success : Term -> Term -> Facts -> Facts
+let success index length facts = constrain zero index 0 (constrain index length (-1) facts)
+
+internal repeated : Term -> Term -> Facts -> Facts
+let repeated length count facts =
+  match count with
+  | Literal n -> equal length (Literal (if n < 0 then 0 else n)) 0 facts
+  | _ ->
+    if minimum facts count >= 0 then equal length count 0 facts else constrain count length 0 facts
+
+let shift result input distance facts =
+  if small distance && plus (minimum facts input) distance && plus (maximum facts input) distance then
+    equal result input distance facts
+  else
+    facts
+
+let difference result a b facts =
+  if a = b then
+    equal result zero 0 facts
+  else if Dict.size facts.subs < 96 && minus (minimum facts a) (maximum facts b) && minus (maximum facts a) (minimum facts b) then
+    { facts with subs = Dict.insert result (a, b) facts.subs }
+  else
+    facts
+
+let mask result value facts =
+  if minimum facts value >= 0 then
+    constrain zero result 0 (constrain result value 0 facts)
+  else
+    facts
+
+internal arithmetic : String -> Term -> Term -> Term -> Facts -> Facts
+let arithmetic op result left right facts =
+  if facts.limited then
+    facts
+  else
+    match (op, left, right) with
+    | ("+", Literal a, Literal b) -> equal result (Literal (a + b)) 0 facts
+    | ("-", Literal a, Literal b) -> equal result (Literal (a - b)) 0 facts
+    | ("+", x, Literal n) | ("+", Literal n, x) -> shift result x n facts
+    | ("-", x, Literal n) -> if small n then shift result x (0 - n) facts else facts
+    | ("-", a, b) -> difference result a b facts
+    | ("and", a, b) -> mask result b (mask result a facts)
+    | _ -> facts
+
+// A stored subtraction is usable only if both possible overflow
+// directions were excluded before its evaluation.
+let less strict left right facts =
+  let delta = if strict then -1 else 0
+  let next = constrain left right delta facts
+  match (left, right) with
+  | (x, Literal n) ->
+    match Dict.get x facts.subs with
+    | Some (a, b) -> if small n then constrain a b (n + delta) next else next
+    | _ -> next
+  | (Literal n, x) ->
+    match Dict.get x facts.subs with
+    | Some (a, b) -> if small n then constrain b a (delta - n) next else next
+    | _ -> next
+  | _ -> next
+
+internal condition : String -> Bool -> Term -> Term -> Facts -> Facts
+let condition op taken a b facts =
+  match (op, taken) with
+  | ("<", true) | (">=", false) -> less true a b facts
+  | ("<=", true) | (">", false) -> less false a b facts
+  | (">", true) | ("<=", false) -> less true b a facts
+  | (">=", true) | ("<", false) -> less false b a facts
+  | ("=", true) | ("<>", false) -> less false a b (less false b a facts)
+  | ("=", false) | ("<>", true) ->
+    if minimum facts a >= maximum facts b then
+      less true b a facts
+    else if minimum facts b >= maximum facts a then less true a b facts else facts
+  | _ -> facts
+
+let common row y weight kept =
+  match Dict.get y row with
+  | Some other -> Dict.insert y (if other > weight then other else weight) kept
+  | None -> kept
+
+let shared edges x row result =
+  match Dict.get x edges with
+  | Some previous ->
+    let both = Dict.foldl (common previous) Dict.empty row
+    if Dict.isEmpty both then result else Dict.insert x both result
+  | None -> result
+
+internal merge : Facts -> Facts -> Facts
+let merge a b =
+  if a.contradiction then
+    b
+  else if b.contradiction then
+    a
+  else if a.limited || b.limited then
+    stopped
+  else
+    {
+      contradiction = false,
+      edges = Dict.foldl (shared a.edges) Dict.empty b.edges,
+      limited = false,
+      subs = Dict.filter (fun key value -> Dict.get key b.subs = Some value) a.subs,
+      terms = Set.intersection a.terms b.terms
+    }

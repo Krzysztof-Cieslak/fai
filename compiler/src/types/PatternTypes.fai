@@ -23,14 +23,35 @@ let slots pattern = slotsIn [pattern] Set.empty
 bind : Context -> Int -> Int -> Poly.Id -> State -> State
 let bind ctx site name ty state =
   match Dict.get name state.binders with
-  | Some first -> Constraints.same ctx site first ty state
+  | Some first ->
+    match Unify.unify first ty state.solver with
+    | Ok solver -> { state with solver = solver }
+    | Err Unify.Mismatch ->
+      match Unify.generalize (-1) [first, ty] state.solver with
+      | Ok ([a, b], _) ->
+        let message =
+          "type mismatch in an or-pattern binding: `" ++ TypeDisplay.show a ++ "` vs `" ++ TypeDisplay.show b ++ "`"
+        Constraints.error ctx site "FAI3001" message state
+      | _ -> Constraints.problem ctx site "FAI3001" Unify.Mismatch state
+    | Err reason -> Constraints.problem ctx site "FAI3001" reason state
   | None -> { state with
     binders = Dict.insert name ty state.binders,
     locals = Dict.insert name (Poly.Shared ty) state.locals
   }
 
 let constructorError ctx site state =
-  Constraints.error ctx site "FAI3011" "wrong number of constructor fields" state
+  Constraints.error ctx site "FAI3011" "constructor pattern has the wrong number of arguments" state
+
+// Resolution has already introduced the pattern's binders. Keep those
+// locals available when a missing constructor leaves their types unknown.
+let recover ctx args state =
+  let fresh current slot =
+    if Dict.member slot current.binders then
+      current
+    else
+      let (ty, next) = Constraints.fresh ctx current
+      bind ctx slot slot ty next
+  List.foldl fresh state (slotsIn args Set.empty)
 
 fields : Context -> Int -> Poly.Id -> Poly.Id -> List Functional.Pattern -> State -> State
 let fields ctx site expected scheme patterns state =
@@ -83,36 +104,69 @@ let check ctx pattern expected before =
           (None, next)
       let row = { fields = Dict.fromList (List.zip names types), tail = tail }
       let (record, solver) = Unify.record row more.solver
-      Constraints.same ctx site expected record { more with solver = solver }
+      match Unify.unify expected record solver with
+      | Ok solved -> { more with solver = solved }
+      | Err Unify.Mismatch -> Constraints.mismatch ctx site "a record pattern" expected record { more with
+        solver = solver
+      }
+      | Err reason -> Constraints.problem ctx site "FAI3001" reason more
     | Functional.Case name args ->
       match Dict.get name ctx.targets with
       | Some (FunctionInfo.Variant ctor) ->
         if List.length args <> ctor.head.count then
-          constructorError ctx site state
+          recover ctx args (constructorError ctx site state)
         else
           let (scheme, next) = Constraints.instance ctx site ctor.scheme state
           fields ctx site expected scheme args next
       | Some (FunctionInfo.Missing problem) ->
-        Constraints.error ctx site problem.code problem.message state
+        recover ctx args (Constraints.error ctx site problem.code problem.message state)
       | _ ->
-        Constraints.error ctx site "FAI2012" ("unknown constructor `" ++ Global.text name ++ "`") state
+        recover ctx args (Constraints.error ctx site "FAI2012" ("unknown constructor `" ++ Global.text name ++ "`") state)
 
-internal coverage : Context -> Int -> List Functional.Pattern -> State -> State
-let coverage ctx site patterns state =
+cover : Context -> Int -> List Functional.Pattern -> String -> State -> State
+let cover ctx site patterns message state =
   if not (List.isEmpty state.errors) then
     state
   else
     match PatternMatrix.check ctx.constructors patterns with
     | PatternMatrix.Complete -> state
-    | PatternMatrix.Incomplete ->
-      Constraints.error ctx site "FAI4001" "non-exhaustive pattern match" state
-    | PatternMatrix.Redundant id -> Constraints.error ctx id "FAI4002" "unreachable match arm" state
+    | PatternMatrix.Incomplete -> Constraints.error ctx site "FAI4001" message state
+    | PatternMatrix.Redundant id ->
+      Constraints.error ctx id "FAI4002" "this match arm is unreachable" state
     | PatternMatrix.TooLarge ->
       Constraints.error ctx site "FAI7001" "pattern analysis budget exhausted" state
 
+internal coverage : Context -> Int -> List Functional.Pattern -> State -> State
+let coverage ctx site patterns state =
+  let message = "this match does not cover every case"
+  if List.isEmpty state.errors then
+    cover ctx site patterns message state
+  else
+    // A missing constructor or an incompatible closed row cannot cover
+    // the value. Check the remaining rows without reporting redundancy
+    // from a partially recovered pattern.
+    let valid pat =
+      let invalid problem =
+        if problem.origin <> Functional.site pat then
+          false
+        else
+          match pat with
+          | Functional.Pattern _ (Functional.RecordPattern _ false) ->
+            problem.reason.code = "FAI3001"
+          | Functional.Pattern _ (Functional.Case _ _) -> problem.reason.code = "FAI2012"
+          | _ -> false
+      not (List.any invalid state.errors)
+    let remaining = List.filter valid patterns
+    if List.length remaining < List.length patterns && PatternMatrix.check ctx.constructors remaining = PatternMatrix.Incomplete then
+      Constraints.error ctx site "FAI4001" message state
+    else
+      state
+
 internal parameter : Context -> Functional.Pattern -> Poly.Id -> State -> State
 let parameter ctx pattern ty state =
-  coverage ctx (Functional.site pattern) [pattern] (check ctx pattern ty state)
+  cover ctx (Functional.site pattern) [
+    pattern
+  ] "this parameter pattern does not cover every case" (check ctx pattern ty state)
 
 internal parameters : Context -> List Functional.Pattern -> List Poly.Id -> State -> State
 let parameters ctx patterns types state =

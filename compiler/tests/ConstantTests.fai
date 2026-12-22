@@ -1,0 +1,86 @@
+module ConstantTests
+
+let caller = Global.name "M" "f"
+
+let options = FunctionalOptimize.enabled
+
+let lower source db =
+  let next = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source)) db
+  Query.get (FunctionalBackend.Lower caller) (FunctionalBackend.members ["M"] next)
+
+let calls target answer =
+  match answer.result with
+  | Ok (FunctionalBackend.Body def) -> Some (List.member target (CallFacts.calls def))
+  | _ -> None
+
+let scalar code =
+  let (_, result) = lower code (FunctionalBackend.empty 2048)
+  calls (Global.name "M" "value") result
+
+let source value = "let value = " ++ value ++ "\nlet f x = x * value"
+
+let disabled _ =
+  let enabled = FunctionalBackend.configure options (FunctionalBackend.empty 2048)
+  let (a, first) = lower (source "0.01") enabled
+  let (b, ordinary) =
+    lower (source "0.01") (FunctionalBackend.configure { options with inline = false } a)
+  let (_, restored) = lower (source "0.01") (FunctionalBackend.configure options b)
+  let target = Global.name "M" "value"
+  Expect.isTrue "Float multiplication uses a literal until inlining is disabled" (calls target first = Some false && calls target ordinary = Some true && first.result = restored.result)
+
+let edit before after changed =
+  let initial = FunctionalBackend.empty 2048
+  let (db, first) = lower before initial
+  let (next, warm) = lower after db
+  let (_, clean) = lower after initial
+  let (_, restored) = lower before next
+  let seen = List.member (FunctionalBackend.Lower caller) warm.trace.runs
+  Expect.isTrue after (Result.isOk first.result && warm.result = clean.result && first.result = restored.result && seen = changed && (first.result <> warm.result) = changed)
+
+let cross _ =
+  let base = DataTests.source "let f n = n + Other.value"
+  let root = FunctionalBackend.members ["M", "Other"] base
+  let put n db =
+    let text = "module Other\npublic value : Int\nlet value = " ++ n
+    Query.get (FunctionalBackend.Lower caller) (FunctionalBackend.put "Other" (Bytes.fromString text) db)
+  let (db, first) = put "2" root
+  let (_, after) = put "3" db
+  let (_, clean) = put "3" root
+  Expect.isTrue "the remote constant remains behind its signature" (calls (Global.name "Other" "value") first = Some true && first.result = after.result && clean.result = after.result && not (List.member (FunctionalBackend.Lower caller) after.trace.runs))
+
+let matrix _ =
+  let source =
+    "type P = { x : Float, y : Float }\nvalue : P\nlet value = { x = 0.25, y = 0.0 - 0.25 }\nstep : P -> P -> P\nlet step p v = { x = p.x * v.x + p.y * v.y, y = p.x * v.y - p.y * v.x }\nlet f n x y =\n  if n <= 0 then x else\n    let next = step value { x = x, y = y }\n    f (n - 1) next.x next.y"
+  let (_, result) = lower source (FunctionalBackend.empty 4096)
+  match result.result with
+  | Ok (FunctionalBackend.Body def) ->
+    let again b =
+      match b.exit with
+      | Anf.Recur _ -> true
+      | _ -> false
+    Expect.isTrue "expanded matrix arithmetic exposes both fixed-state checks" (List.isEmpty (CallFacts.calls def) && List.length (List.filter again def.entry.blocks) = 2)
+  | _ -> Expect.fail "missing register loop"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "bounded numeric initializer expansion" [
+  Test.test "a scalar literal reaches its arithmetic caller" disabled,
+  Test.test "a division keeps its forcing point" (fun _ ->
+    Expect.isTrue "trapping value" (scalar (source "1 / 0") = Some true)),
+  Test.test "an effectful initializer remains a call" (fun _ ->
+    Expect.isTrue "clock" (scalar ("foreign \"clock_value\" tick : Unit -> Int / { Clock }\n" ++ source "tick ()") = Some true)),
+  Test.test "generic initializers keep their own representation" (fun _ ->
+    Expect.isTrue "generic list" (scalar "let value = []\nlet f x = (x :: value, true :: value)" = Some true)),
+  Test.test "a recursive initializer keeps its forcing point" (fun _ ->
+    Expect.isTrue "cycle" (scalar "value : Int\nlet value = next\nnext : Int\nlet next = value\nlet f x = x + value" = Some true)),
+  Test.test "an oversized value stays out of line" (fun _ ->
+    Expect.isTrue "size bound" (scalar (source (String.join " + " (List.map (fun _ ->
+      "1") (List.range 0 40)))) = Some true)),
+  Test.test "a copied literal edit refreshes the caller" (fun _ ->
+    edit (source "2") (source "3") true),
+  Test.test "an unrelated literal does not affect the caller" (fun _ ->
+    edit ("let unused = 1\n" ++ source "2") ("let unused = 3\n" ++ source "2") false),
+  Test.test "an ineligible edit stops at the eligibility query" (fun _ ->
+    edit (source "2 / 1") (source "3 / 1") false),
+  Test.test "cross-file edits preserve the compiled caller" cross,
+  Test.test "a constant float record feeds a counted matrix loop" matrix
+]

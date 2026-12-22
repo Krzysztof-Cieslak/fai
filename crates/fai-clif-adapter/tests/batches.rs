@@ -87,10 +87,54 @@ fn private_signature_rejects_too_many_results() {
 }
 
 #[test]
-fn private_signature_rejects_integer_results() {
+fn private_signature_rejects_an_ordinary_integer_result() {
     let mut batch = sample();
     batch["functions"][0]["signature"]["tail"] = json!(true);
-    reject(batch, "eight f64");
+    reject(batch, "eight i64");
+}
+
+#[test]
+fn private_signature_rejects_mixed_register_classes() {
+    let mut batch = sample();
+    let sig = &mut batch["functions"][0]["signature"];
+    sig["tail"] = json!(true);
+    sig["returns"] = json!(["i64", "f64", "i64"]);
+    reject(batch, "private return convention");
+}
+
+#[test]
+fn private_signature_rejects_nine_integer_results() {
+    let mut batch = sample();
+    let sig = &mut batch["functions"][0]["signature"];
+    sig["tail"] = json!(true);
+    sig["returns"] = json!(vec!["i64"; 9]);
+    reject(batch, "eight i64");
+}
+
+#[test]
+fn private_signature_rejects_a_missing_result() {
+    let mut batch = sample();
+    let sig = &mut batch["functions"][0]["signature"];
+    sig["tail"] = json!(true);
+    sig["returns"] = json!([]);
+    reject(batch, "private return convention");
+}
+
+#[test]
+fn private_signature_returns_seven_payload_words_and_a_tag() {
+    let mut batch = sample();
+    let producer = &mut batch["functions"][0];
+    producer["signature"]["tail"] = json!(true);
+    producer["signature"]["returns"] = json!(vec!["i64"; 8]);
+    producer["blocks"][0]["exit"] = json!({"return":[0, 1, 2, 0, 1, 2, 0, 1]});
+    let caller = json!({
+        "signature": {"name":"consume", "params":["i64"], "returns":["i64"]},
+        "export": true, "slots": [],
+        "blocks": [{"params":["i64"],"ops":[{"call":["answer",[0]]},{"bin":["add",1,8]}],
+            "exit":{"return":[9]}}]
+    });
+    batch["functions"].as_array_mut().unwrap().push(caller);
+    compile(batch);
 }
 
 #[test]

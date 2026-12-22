@@ -49,13 +49,18 @@ let operation ctx state binding reuse =
   | Anf.Unbox word -> NativeOps.unwrap (rep binding.id) (reg word) builder
   | Anf.EmptyOption -> one (NativeOps.address "FAI_NONE_VALUE" builder)
   | Anf.Pair cursor owner -> ([reg owner, reg cursor], builder)
+  | Anf.Pack fields -> (List.map reg fields, builder)
+  | Anf.Part id index ->
+    let field = first (List.drop index (group id))
+    ([field], NativeOps.dup field builder)
+  | Anf.Unpack id _ -> (List.take (NativeLayout.widthOf (rep binding.id)) (group id), builder)
   | Anf.First pair -> ([first (List.tail (group pair))], builder)
   | Anf.Tagged tag id ->
-    if rep binding.id = Anf.Outcome then
+    match rep binding.id with
+    | Anf.Outcome | Anf.Split _ _ ->
       let (kind, next) = NativeOps.constant tag builder
-      ([reg id, kind], next)
-    else
-      ([reg id], builder)
+      NativeOps.tagged (rep binding.id) kind (group id) next
+    | _ -> ([reg id], builder)
   | Anf.Payload id -> ([reg id], builder)
   | Anf.Encode id -> one (NativeOps.wrap (rep id) (group id) builder)
   | Anf.Decode id -> NativeOps.unwrap (rep binding.id) (reg id) builder
@@ -66,7 +71,8 @@ let operation ctx state binding reuse =
   | Anf.Component id index -> ([first (List.drop index (group id))], builder)
   | Anf.Tag base ->
     match rep base with
-    | Anf.Outcome -> ([first (List.tail (group base))], builder)
+    | Anf.Outcome | Anf.Split _ _ ->
+      ([first (List.drop (Anf.owners (rep base)) (group base))], builder)
     | Anf.Niche -> one (NativeOps.optionTag (reg base) builder)
     | _ -> one (NativeOps.tag (reg base) builder)
   | Anf.Field base index _ -> one (NativeOps.field (reg base) index builder)
@@ -87,7 +93,10 @@ let operation ctx state binding reuse =
     | Some fn ->
       let stack = Dict.get binding.id ctx.frame.closures
       one (NativeOps.closure index (List.length fn.original.arguments) (List.map reg captures) stack builder)
-  | Anf.Apply callee args -> one (NativeOps.apply (reg callee) (List.map reg args) builder)
+  | Anf.Apply callee args ->
+    match Dict.get binding.id ctx.frame.closures with
+    | Some slot -> one (NativeOps.partial slot (reg callee) (List.map reg args) builder)
+    | None -> one (NativeOps.apply (reg callee) (List.map reg args) builder)
   | Anf.Direct name args ->
     match Dict.get name ctx.definition.calls with
     | None -> ([], builder)
@@ -98,16 +107,28 @@ let operation ctx state binding reuse =
 
 let permanent known binding =
   match binding.op with
+  | Anf.Native (DataOp.TagInteger DataOp.Proven) _ | Anf.Native (DataOp.TagInteger DataOp.Shadow) _ ->
+    Set.insert binding.id known
   | Anf.EmptyOption | Anf.Immediate _ | Anf.StringValue _ | Anf.GlobalValue _ | Anf.Closure _ [] | Anf.Compare _ _ _ ->
     Set.insert binding.id known
   | _ -> known
 
-let account known reg action builder id =
-  if Set.member id known then builder else action (slot reg id) builder
+// No raw tag, cursor or Float component may be passed to a reference
+// count operation. Release payload words in the same order as a data cell.
+account : Context -> Dict Int (List Int) -> (Int -> Flow.Builder -> Flow.Builder) -> Flow.Builder -> Int -> Flow.Builder
+let account ctx reg action builder id =
+  if Set.member id ctx.permanent then
+    builder
+  else
+    let count = Anf.owners (Dict.getOr Anf.Word id ctx.fn.original.repr)
+    if count = 1 then
+      action (slot reg id) builder
+    else
+      List.foldr action builder (List.take count (lanes reg id))
 
 step : Context -> State -> Owned.Step -> State
 let step ctx state action =
-  let rc = account ctx.permanent state.registers
+  let rc = account ctx state.registers
   match action with
   | Owned.Dup id -> { state with builder = rc NativeOps.dup state.builder id }
   | Owned.Drop id -> { state with builder = rc NativeOps.drop state.builder id }
@@ -138,7 +159,7 @@ let trampoline drop start target drops builder =
 
 branch : Context -> State -> Owned.Block -> Int -> Int -> Int -> Flow.Builder
 let branch ctx state block flag yes no =
-  let drop = account ctx.permanent state.registers NativeOps.drop
+  let drop = account ctx state.registers NativeOps.drop
   let left = label ctx.labels yes
   let right = label ctx.labels no
   let (condition, a) = NativeOps.predicate (slot state.registers flag) state.builder
@@ -158,14 +179,13 @@ let returned ctx values builder =
   else
     Flow.close (Machine.Return values) builder
 
-link : Context -> Int -> List Int -> Flow.Builder -> Flow.Builder
-let link ctx cell args builder =
-  let a = NativeOps.store cell ctx.hole 0 builder
-  let (offset, b) =
-    // The compact cons header and its uniform head each occupy one word.
-    NativeOps.constant 16 a
-  let (tail, c) = Flow.emit Machine.I64 (Machine.Bin Machine.Add cell offset) b
-  Flow.jump ctx.header (tail :: args) c
+link : Dict Int (List Int) -> (Int * Flow.Builder) -> Anf.Hole -> Int * Flow.Builder
+let link registers state field =
+  let (hole, builder) = state
+  let cell = slot registers field.cell
+  let a = NativeOps.store cell hole 0 builder
+  let (offset, b) = NativeOps.constant (8 + 8 * field.index) a
+  Flow.emit Machine.I64 (Machine.Bin Machine.Add cell offset) b
 
 exit : Context -> State -> Owned.Block -> Flow.Builder
 let exit ctx state block =
@@ -175,7 +195,9 @@ let exit ctx state block =
   | Anf.Return id -> returned ctx (lanes state.registers id) state.builder
   | Anf.Jump dest args -> Flow.jump (label ctx.labels dest) (arguments args) state.builder
   | Anf.Branch condition yes no -> branch ctx state block condition yes no
-  | Anf.Link cell args -> link ctx (reg cell) (arguments args) state.builder
+  | Anf.Link holes args ->
+    let (next, built) = List.foldl (link state.registers) (ctx.hole, state.builder) holes
+    Flow.jump ctx.header (next :: arguments args) built
   | Anf.Recur args ->
     let values = arguments args
     let next = if ctx.frame.linked then ctx.hole :: values else values

@@ -25,7 +25,7 @@ let make source =
 let choice _ =
   let source = "public type Choice 'a 'b = | Empty | Left 'a | Right 'b | Both 'b 'a"
   match Algebra.build (make source) with
-  | Err (_, problem) -> Expect.fail problem.message
+  | Err _ -> Expect.fail "invalid choice declaration"
   | Ok catalog ->
     match Dict.get (Global.name "M" "Both") catalog.constructors with
     | None -> Expect.fail "missing constructor"
@@ -34,7 +34,8 @@ let choice _ =
 
 let failure text code =
   match Algebra.build (make text) with
-  | Err (_, problem) -> Expect.isTrue problem.message (problem.code = code)
+  | Err ((_, problem) :: _) -> Expect.isTrue problem.message (problem.code = code)
+  | Err [] -> Expect.fail "missing declaration diagnostic"
   | Ok _ -> Expect.fail ("expected " ++ code)
 
 let nested _ =
@@ -46,7 +47,7 @@ let nested _ =
 let recursive _ =
   let source = "public type Tree 'a = Leaf 'a | Fork (Tree 'a) (Tree 'a)"
   match Algebra.build (make source) with
-  | Err (_, problem) -> Expect.fail problem.message
+  | Err _ -> Expect.fail "invalid tree declaration"
   | Ok catalog ->
     match Dict.get (Global.name "M" "Fork") catalog.constructors with
     | Some fork ->

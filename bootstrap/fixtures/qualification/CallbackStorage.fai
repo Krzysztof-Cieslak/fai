@@ -1,0 +1,46 @@
+module CallbackStorage
+
+let plus a b = a + b
+
+let collect f n acc = if n <= 0 then acc else collect f (n - 1) (acc + f n)
+
+let run n total =
+  if n <= 0 then
+    total
+  else
+    let partial = plus n
+    let a = collect partial 3 0
+    let b = collect (fun i -> i + n) 3 0
+    run (n - 1) (total + a + b)
+
+let suffix prefix x = prefix ++ Int.toString x
+
+let twice f n = if n <= 0 then f 1 ++ f 2 else twice f (n - 1)
+
+let share n =
+  let prefix = Int.toString n
+  let first = twice (suffix prefix) 3
+  let other = twice (fun x -> prefix ++ Int.toString x) 3
+  first ++ ":" ++ other ++ ":" ++ prefix
+
+let carried n f = if n <= 0 then f 1 else carried (n - 1) (fun i -> n + i)
+
+let saved n flag =
+  let left = plus n
+  let right = plus (n + 1)
+  if flag then left else right
+
+let applied f x = f x
+
+let under n = applied (fun x y -> n + x + y) 1
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let show n = rt.console.writeLine (Int.toString n)
+  let _ = show (run 10000 0)
+  let _ = rt.console.writeLine (share 17)
+  let _ = show (carried 10000 identity)
+  let _ = show (saved 9223372036854775807 false 0)
+  let _ = show (saved 41 true 1)
+  let later = under 40
+  show (later 1)

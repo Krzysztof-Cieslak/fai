@@ -1,0 +1,71 @@
+module DiscardedCheckTests
+
+let path = Library.key "Test"
+
+let standard =
+  "module Test\npublic opaque type Check = | Pass\npublic pass : Check\nlet pass = Pass"
+
+let base = FunctionalBackend.put path (Bytes.fromString standard) (FunctionalBackend.empty 2048)
+
+let run mode text db =
+  let input = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+  FunctionalWorkspace.run mode [path, "M"] input
+
+let build = run ScalarWorkspace.Objects
+
+let source = "let body _ =\n  let ignored = Test.pass\n  Test.pass"
+
+let clean text =
+  let output = (build text base).output
+  Expect.isTrue text (List.isEmpty output.diagnostics && List.isEmpty output.warnings && Dict.member "M.body" output.objects)
+
+let shifted _ =
+  let checked = run ScalarWorkspace.Check source base
+  let first = build source checked.db
+  let text = "// π\n" ++ source
+  let moved = build text first.db
+  let repaired = build "let body _ =\n  let kept = Test.pass\n  kept" moved.db
+  let restored = build source repaired.db
+  let compiled = FunctionalBackend.Object (Global.name "M" "body")
+  match (first.output.warnings, moved.output.warnings) with
+  | ([a], [b]) ->
+    Expect.isTrue b.issue.message (List.isEmpty checked.output.warnings && a.issue.code = "FAI6011" && a.path = "M" && a.issue.span = Syntax.span 38 47 && b.issue.span = Syntax.span 44 53 && b.issue.message = "this test check is discarded; return it or combine it with Expect.all/andThen" && not (List.member compiled moved.trace.runs) && moved.output = (build text base).output && List.isEmpty repaired.output.warnings && restored.output = first.output)
+  | _ -> Expect.fail "expected a single reached check warning"
+
+let shadow _ =
+  let text = "let body _ =\n  let x = Test.pass\n  let x = Test.pass\n  x"
+  match (build text base).output.warnings with
+  | [{ issue | _ }] -> Expect.isTrue issue.message (issue.span = Syntax.span 32 41)
+  | _ -> Expect.fail "the second x cannot use the first x"
+
+let wild _ =
+  let text = "let body _ =\n  let _ = Test.pass\n  let _ = Test.pass\n  Test.pass"
+  let warnings = (build text base).output.warnings
+  let locations = List.sort (List.map (fun w -> w.issue.span.start) warnings)
+  Expect.isTrue text (locations = [32, 52])
+
+let reachable _ =
+  let body =
+    "let helper _ =\n  let ignored = Test.pass\n  ()\npublic main : Runtime -> Unit\nlet main rt = "
+  let execute = run (ScalarWorkspace.Executable "M")
+  let first = execute (body ++ "()") base
+  let used = execute (body ++ "helper ()") first.db
+  let gone = execute (body ++ "()") used.db
+  let codes = List.map (fun d -> d.issue.code) used.output.warnings
+  Expect.isTrue "the warning follows the linked helper" (List.isEmpty first.output.warnings && codes = [
+    "FAI6011"
+  ] && Dict.member "$launcher" used.output.objects && used.output = (execute (body ++ "helper ()") base).output && gone.output = first.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "discarded checks" [
+  Test.test "check once, move the use, repair and restore" shifted,
+  Test.test "a wildcard discards every check" wild,
+  Test.test "shadowing leaves the previous check unused" shadow,
+  Test.test "discarded checks in dormant helpers stay silent" reachable,
+  Test.test "a captured local keeps its check" (fun _ ->
+    clean "let body _ =\n  let result = Test.pass\n  let use _ = result\n  use ()"),
+  Test.test "a user type named Check has no test behavior" (fun _ ->
+    clean "type Check = | Pass\nlet body _ =\n  let ignored = Pass\n  Test.pass"),
+  Test.test "a local function which returns a check is still a function" (fun _ ->
+    clean "let body _ =\n  let local _ = Test.pass\n  Test.pass")
+]

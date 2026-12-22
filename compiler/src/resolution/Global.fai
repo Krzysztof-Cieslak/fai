@@ -18,6 +18,9 @@ let file scope =
 internal sameFile : String -> String -> Bool
 let sameFile left right = left = right || file left = file right
 
+internal member : Name -> String
+let member id = String.drop (String.length (file id.scope) + 1) (text id)
+
 // The separator cannot occur inside a source identifier or operator.
 internal loop : Name -> Int -> Name
 let loop owner site = name owner.scope (owner.binding ++ "$loop$" ++ Int.toString site)
@@ -89,10 +92,15 @@ let nil = name "$List" "Nil"
 internal cons : Name
 let cons = name "$List" "Cons"
 
-internal type Problem = { code : String, help : Option String, message : String }
+internal type Problem = {
+  code : String,
+  help : Option String,
+  message : String,
+  typeUse : Option (Option Name * String * Int)
+}
 
 internal problem : String -> String -> Problem
-let problem code message = { code = code, help = None, message = message }
+let problem code message = { code = code, help = None, message = message, typeUse = None }
 
 internal issue : Syntax.Span -> Problem -> Syntax.Issue
 let issue span error =

@@ -6,6 +6,41 @@ module TestSite
 internal key : Global.Name -> Int -> String
 let key definition site = Global.text definition ++ ":" ++ Int.toString site
 
+let local _ op found =
+  match op with
+  | Functional.Local slot -> Set.insert slot found
+  | _ -> found
+
+let candidate types results statement =
+  if Dict.get statement.body types <> Some (Poly.atom "Test.Check") then
+    results
+  else
+    match statement.pattern with
+    | Functional.Pattern _ Functional.Any -> (None, statement.body) :: results
+    | Functional.Pattern _ (Functional.Bind slot) -> (Some slot, statement.body) :: results
+    | _ -> results
+
+let bindings types _ op results =
+  match op with
+  | Functional.Sequence statements _ -> List.foldl (candidate types) results statements
+  | _ -> results
+
+// Resolution gives every local its own slot. A use inside a later closure
+// counts as a use, while a new binding with the same spelling does not.
+internal discarded : FunctionInfo.Typed -> List Int
+let discarded typed =
+  let nodes = typed.body.nodes
+  let checks = Dict.foldl (bindings typed.types) [] nodes
+  if List.isEmpty checks then
+    []
+  else
+    let used = Dict.foldl local Set.empty nodes
+    let unused pair =
+      match pair with
+      | (Some slot, site) -> if Set.member slot used then [] else [site]
+      | (None, site) -> [site]
+    List.concatMap unused checks
+
 tracked : Global.Name -> Bool
 let tracked id =
   match (id.scope, id.binding) with

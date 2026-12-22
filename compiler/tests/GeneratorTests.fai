@@ -60,8 +60,115 @@ let custom _ =
     Expect.isTrue error.reason.message (error.reason.code = "FAI6006" && normal.result <> overridden.result && normal.result = repaired.result)
   | _ -> Expect.fail "ambiguous arbitrary"
 
+let rose = Poly.atom "M.Rose"
+
+let customId = Global.name "M" "custom"
+
+let register scheme =
+  let signature = { arity = 0, forcing = Poly.pure, scheme = scheme, visibility = Ast.Private }
+  ArbitraryGraph.override customId signature Dict.empty
+
+let entries ty = register (ArbitraryGraph.arbitrary ty)
+
+let element _ =
+  Expect.isTrue "custom generator element type" (entries rose = Dict.singleton rose [customId])
+
+let badRow open _ =
+  match Poly.fields (ArbitraryGraph.arbitrary rose) with
+  | Some shape ->
+    let invalid =
+      if open then
+        { shape with tail = Some (Poly.Parameter 0) }
+      else
+        { shape with fields = Dict.insert "show" (Poly.arrow rose Poly.pure Poly.int) shape.fields }
+    Expect.isTrue "reject an incompatible generator shape" (Dict.isEmpty (register (Poly.record invalid)))
+  | _ -> Expect.fail "expected a record"
+
+let customType ty =
+  match Algebra.build Algebra.defaults with
+  | Err _ -> false
+  | Ok catalog ->
+    match ArbitraryGraph.build catalog (entries ty) name ty with
+    | Ok graph -> Dict.get ty graph.shapes = Some (ArbitraryGraph.Custom customId)
+    | Err _ -> false
+
+let recursiveSequence kind helper =
+  let source =
+    "type Rose = | Rose (" ++ kind ++ " Rose)\nlet root (Rose xs) = true\nforall value: root value"
+  let (_, result) = fresh source
+  match result.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Collected file)) ->
+    let references = List.concatMap (fun body -> body.globals) (Dict.values file.bodies)
+    Expect.isTrue "recursive sequence combinator" (List.member (Global.name "Test" helper) references)
+  | _ -> Expect.fail "failed to build the sequence generator"
+
+let scalar _ =
+  let (_, result) = fresh "forall x: x + 1 > x"
+  match result.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Collected file)) ->
+    let refs = List.concatMap (fun body -> body.globals) (Dict.values file.bodies)
+    Expect.isTrue "no recursive sequence combinator" (List.member (Global.name "Test" "int") refs && not (List.member (Global.name "Test" "recList") refs) && not (List.member (Global.name "Test" "recArray") refs))
+  | _ -> Expect.fail "failed to build an integer generator"
+
+let budget count op =
+  let (id, result) = ContractArbitrary.budget (ContractTerm.number 10) count Functional.empty
+  match Dict.get id result.nodes with
+  | Some (Functional.Binary actual left right) ->
+    let amount = if count = 1 then 1 else count
+    let outer =
+      if count = 1 then
+        Dict.get left result.nodes = Some (Functional.Constant (Functional.Number 10))
+      else
+        match Dict.get left result.nodes with
+        | Some (Functional.Binary "-" _ one) ->
+          Dict.get one result.nodes = Some (Functional.Constant (Functional.Number 1))
+        | _ -> false
+    Expect.isTrue "consume one node before dividing the remaining budget" (op = actual && outer && Dict.get right result.nodes = Some (Functional.Constant (Functional.Number amount)))
+  | _ -> Expect.fail "missing generated budget operation"
+
+let ranks = Dict.fromList [(Poly.int, 1), (rose, 3), (Poly.bool, 2)]
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "property generators" [
+  Test.test "extract the type of a complete generator" element,
+  Test.test "reject an open generator record" (badRow true),
+  Test.test "reject a renderer returning an integer" (badRow false),
+  Test.test "reject ordinary records as generators" (fun _ ->
+    Expect.isTrue "ordinary fields" (Dict.isEmpty (register (Poly.record {
+      fields = Dict.singleton "x" Poly.int,
+      tail = None
+    })))),
+  Test.test "use a recursive list generator" (fun _ -> recursiveSequence "List" "recList"),
+  Test.test "use a recursive array generator" (fun _ -> recursiveSequence "Array" "recArray"),
+  Test.test "a scalar needs no recursive sequence generator" scalar,
+  Test.test "custom generators supply user data" (fun _ ->
+    Expect.isTrue "record and nominal shapes" (customType rose && customType (Poly.record {
+      fields = Dict.empty,
+      tail = None
+    }))),
+  Test.test "builtins retain their own generators" (fun _ ->
+    Expect.isTrue "builtins and standard wrappers" (not (List.any customType [
+      Poly.int,
+      Poly.list Poly.int,
+      Poly.Apply "Prelude.Option" [Poly.int],
+      Poly.Apply "Prelude.Result" [Poly.int, Poly.int]
+    ]))),
+  Test.test "same-spelled user wrappers admit custom generators" (fun _ ->
+    Expect.isTrue "user Option and Result" (customType (Poly.atom "M.Option") && customType (Poly.atom "M.Result"))),
+  Test.test "a user Option must have a finite value" (fun _ ->
+    rejected "type Option = | Again Option\nlet check (Again x) = true\nforall x: check x" "FAI6005"),
+  Test.test "one recursive child decrements its budget" (fun _ -> budget 1 "-"),
+  Test.test "three recursive children divide the remaining budget" (fun _ -> budget 3 "/"),
+  Test.test "a missing field rank makes a product unavailable" (fun _ ->
+    Expect.isTrue "infinite" (ArbitraryGraph.maximum ranks [
+      Poly.int,
+      Poly.unit,
+      Poly.bool
+    ] 0 = None)),
+  Test.test "a product has the deepest field rank" (fun _ ->
+    Expect.isTrue "deepest" (ArbitraryGraph.maximum ranks [Poly.int, rose, Poly.bool] 0 = Some 3)),
+  Test.test "no fields need zero recursive depth" (fun _ ->
+    Expect.isTrue "empty" (ArbitraryGraph.maximum ranks [] 0 = Some 0)),
   Test.test "unconstrained binders default to integers" (fun _ -> size "forall x: x = x" 1),
   Test.test "one generator per applied type" (fun _ ->
     size (tree ++ "forall a b: root a = root b") 2),

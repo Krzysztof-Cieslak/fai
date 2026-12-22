@@ -1,0 +1,143 @@
+module PlainData
+
+// Separating a tag from a payload can release the payload at an earlier
+// observation. A hidden alternative may still own a file, socket or closure.
+// Check every alternative and keep values with uncertain lifetimes intact.
+type Walk = { active : Set String, catalog : Option Algebra.Catalog, remaining : Int }
+
+let ordinary name = List.member name ["Int", "Float", "Bool", "Char", "String", "Bytes", "Unit"]
+
+// Embedded opaque unions can be placeholders for native handles. Only
+// audited value types have ordinary storage behind their private names.
+inspectable : Algebra.Definition -> Bool
+let inspectable declaration =
+  let id = declaration.id
+  if not declaration.hidden || not (Library.reserved (Global.file id.scope)) then
+    true
+  else if id.scope = "TextPairs" && id.binding = "Table" then
+    true
+  else
+    id.scope = id.binding && List.member id.binding [
+      "Url",
+      "Instant",
+      "Duration",
+      "LocalDate",
+      "LocalTime",
+      "LocalDateTime",
+      "Offset",
+      "OffsetDateTime",
+      "Period"
+    ]
+
+fields : Walk -> List Poly.Ty -> Option Walk
+let fields state pending =
+  match pending with
+  | [] -> Some state
+  | ty :: rest ->
+    match visit state ty with
+    | None -> None
+    | Some next -> fields next rest
+
+alternatives : Algebra.Catalog -> Walk -> List Algebra.Variant -> Option Walk
+let alternatives table state cases =
+  match cases with
+  | [] -> Some state
+  | variant :: rest ->
+    match Dict.get variant.name table.constructors with
+    | None -> None
+    | Some ctor ->
+      match Poly.split ctor.head.count ctor.scheme with
+      | None -> None
+      | Some (inputs, _, _) ->
+        if List.length inputs > state.remaining then
+          None
+        else
+          match fields state (List.map (PhysicalTypes.expand table.representations) inputs) with
+          | None -> None
+          | Some next -> alternatives table next rest
+
+union : Walk -> String -> Option Walk
+let union state name =
+  if Set.member name state.active then
+    Some state
+  else
+    match state.catalog with
+    | None -> None
+    | Some table ->
+      match Dict.get name table.definitions with
+      | Some ({ arity = 0, form = Algebra.Union cases | _ } as declaration) ->
+        let cost = List.length cases
+        if cost = 0 || cost > state.remaining || not (inspectable declaration) then
+          None
+        else
+          let entered = { state with
+            active = Set.insert name state.active,
+            remaining = state.remaining - cost
+          }
+          Option.map (fun next -> { next with
+            active = state.active
+          }) (alternatives table entered cases)
+      | _ -> None
+
+visit : Walk -> Poly.Ty -> Option Walk
+let visit state ty =
+  if state.remaining <= 0 then
+    None
+  else
+    let next = { state with remaining = state.remaining - 1 }
+    match ty with
+    | Poly.Apply "List" [item] | Poly.Apply "Array" [item] | Poly.Apply "Prelude.Option" [item] ->
+      visit next item
+    | Poly.Apply name args ->
+      if name = "*" || (FieldRow.record name && not (FieldRow.openRow name)) then
+        fields next args
+      else if not (List.isEmpty args) then
+        None
+      else if ordinary name then Some next else union next name
+    | _ -> None
+
+let uniform ty =
+  match ty with
+  | Poly.Apply name _ ->
+    List.member name [
+      "String",
+      "Bytes",
+      "List",
+      "Array",
+      "Prelude.Option",
+      "*"
+    ] || FieldRow.record name
+  | _ -> false
+
+internal eligible : Option Algebra.Catalog -> Poly.Ty -> Bool
+let eligible catalog ty =
+  let plain field =
+    Option.isSome (visit { active = Set.empty, catalog = catalog, remaining = 256 } field)
+  match ty with
+  | Poly.Apply "Prelude.Result" [ok, error] ->
+    let raw = Poly.atom "Float"
+    ok <> raw && error <> raw && plain ok && plain error
+  | Poly.Apply "*" [a, b] -> uniform a && uniform b && plain ty
+  | _ -> false
+
+// Store only positive facts that require declarations. A user of a
+// signature sees the same decisions as its definition, while unrelated
+// declaration edits stop before lowering.
+prove : Algebra.Catalog -> FunctionInfo.Signature -> Set Poly.Ty -> Set Poly.Ty
+let prove table signature known =
+  match Poly.split signature.arity signature.scheme with
+  | Some (_, _, (Poly.Apply "Prelude.Result" _ as result)) | Some (_, _, (Poly.Apply "*" [_, _] as result)) ->
+    if Set.member result known || eligible None result || not (eligible (Some table) result) then
+      known
+    else
+      Set.insert result known
+  | _ -> known
+
+internal annotate : Algebra.Catalog -> FunctionInfo.Typed -> FunctionInfo.Typed
+let annotate table typed =
+  let collect _ target known =
+    match target with
+    | FunctionInfo.Function sig -> prove table sig known
+    | _ -> known
+  let facts = Dict.foldl collect (prove table typed.signature Set.empty) typed.targets
+  { typed with plain = facts }

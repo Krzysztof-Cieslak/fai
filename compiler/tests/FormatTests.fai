@@ -43,8 +43,28 @@ let embeddedNewline _ =
   let suffix = Pretty.Group (Pretty.Cat [Pretty.Text " a", Pretty.Line, Pretty.Text "b"])
   Expect.equal identity (prefix ++ " a b") (Pretty.print (Pretty.Cat [Pretty.Text prefix, suffix]))
 
+let columns count = String.padStart count "a" ""
+
+let line left right = Pretty.Group (Pretty.Cat [Pretty.Text left, Pretty.Line, Pretty.Text right])
+
+let nest _ =
+  let body = Pretty.Nest (Pretty.Cat [Pretty.Line, Pretty.Text "x"])
+  let doc = Pretty.Group (Pretty.Cat [Pretty.Text (columns 98), body, Pretty.Line, Pretty.Text ")"])
+  Expect.equal identity (columns 98 ++ "\n  x\n)") (Pretty.print doc)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "formatting" [
+  Test.test "a group fits exactly at the width limit" (fun _ ->
+    Expect.equal identity (columns 98 ++ " b") (Pretty.print (line (columns 98) "b"))),
+  Test.test "a group one column too wide breaks" (fun _ ->
+    Expect.equal identity (columns 99 ++ "\nb") (Pretty.print (line (columns 99) "b"))),
+  Test.test "nest indents only the broken content" nest,
+  Test.test "a hard line forces a short group to break" (fun _ ->
+    Expect.equal identity "a\nb" (Pretty.print (Pretty.Group (Pretty.Cat [
+      Pretty.Text "a",
+      Pretty.Hard,
+      Pretty.Text "b"
+    ])))),
   Test.test "embedded newlines reset the current column" embeddedNewline,
   Test.test "pending comma precedes the line suffix" comments,
   Test.test "record labels are sorted" sorted,

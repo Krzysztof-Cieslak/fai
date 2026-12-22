@@ -161,6 +161,7 @@ let view typed =
   let names map = table number (fun id -> id) (Dict.map (references pool) map)
   object [
     ("signature", signature typed.signature),
+    ("plain", array (List.map ty (Set.toList typed.plain))),
     ("types", array (List.map ty types)),
     ("terms", names typed.types),
     ("locals", names typed.locals),

@@ -70,6 +70,7 @@ let fields graph parent types =
     }
   List.map describeField types
 
+internal budget : ContractTerm.Term -> Int -> ContractTerm.Term
 let budget size count =
   let remaining = binary "-" size (number 1)
   if count <= 1 then remaining else binary "/" remaining (number count)

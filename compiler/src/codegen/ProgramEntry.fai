@@ -94,12 +94,7 @@ let wrapper name entry offsets arity =
     else
       let (args, c) = NativeOps.loads 1 arity b
       NativeBatch.bridge entry.id entry.facts (List.append prefix args) c
-  let slots =
-    match entry.facts.shape.output with
-    | Anf.Spread width -> [width * 8]
-    | Anf.Outcome -> [8]
-    | Anf.IntState -> [16]
-    | _ -> []
+  let slots = NativeLayout.scratch entry.facts.shape.output
   match Flow.finish (Flow.close (Machine.Return [result]) d) with
   | Err why -> Err why
   | Ok blocks -> Ok { blocks = blocks, export = false, signature = sig, slots = slots }

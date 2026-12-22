@@ -1,0 +1,43 @@
+module Construction
+
+type Snoc =
+  | Empty
+  | Snoc Snoc Int
+
+let build n = if n <= 0 then Empty else Snoc (build (n - 1)) n
+
+let double n = n + n
+
+let bump shape =
+  match shape with
+  | Empty -> Empty
+  | Snoc rest n -> Snoc (bump rest) (double n)
+
+let weight shape =
+  match shape with
+  | Empty -> 0
+  | Snoc rest n -> n + weight rest
+
+let expand xs =
+  match xs with
+  | [] -> []
+  | x :: rest -> x :: x :: (x + 1) :: expand rest
+
+let announce value =
+  let _ = stdConsole.writeLine (Int.toString value)
+  value
+
+let later n = if n = 0 then Empty else Snoc (later (n - 1)) (announce n)
+
+let earlier n = if n = 0 then [] else announce n :: announce (n + 10) :: earlier (n - 1)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let show value = rt.console.writeLine (Int.toString value)
+  let _ = show (weight (bump (build 100000)))
+  let shared = build 500
+  let _ = show (weight (bump shared))
+  let _ = show (weight shared)
+  let _ = show (List.sum (expand (List.range 0 100000)))
+  let _ = show (weight (later 3))
+  show (List.sum (earlier 3))

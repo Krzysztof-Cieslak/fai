@@ -29,8 +29,65 @@ let changed _ =
     "FAI3020"
   ] && warm.output = cold.output && restored.output = base.output)
 
+let put name text db =
+  FunctionalBackend.put name (Bytes.fromString ("module " ++ name ++ "\n" ++ text)) db
+
+let imports _ =
+  let paths = ["Leaf", "Middle", "Outer", "Root"]
+  let empty = FunctionalBackend.members paths (FunctionalBackend.empty 2048)
+  let leaf = put "Leaf" "public type Leaf = { n : Int }" empty
+  let middle = put "Middle" "public type Middle = Leaf.Leaf * Leaf.Leaf * Leaf.Leaf" leaf
+  let outer = put "Outer" "public type Outer = Middle.Middle * Middle.Middle * Middle.Middle" middle
+  let root = put "Root" "public type Root 'a = { value : 'a, metadata : Outer.Outer }" outer
+  let query name = FunctionalBackend.Frontend (FunctionalQueries.KindInputs name)
+  let (a, first) = Query.get (query "Leaf") root
+  let (b, second) = Query.get (query "Middle") a
+  let (c, third) = Query.get (query "Outer") b
+  let (_, fourth) = Query.get (query "Root") c
+  let absent = Ok (FunctionalBackend.Semantic (FunctionalQueries.KindDefinitions Dict.empty))
+  match fourth.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.KindDefinitions declarations)) ->
+    Expect.isTrue "monomorphic imports add no equations" (first.result = absent && second.result = absent && third.result = absent && Dict.keys declarations = [
+      "Root.Root"
+    ])
+  | _ -> Expect.fail "missing root kind inputs"
+
+let projected _ =
+  let base =
+    put "Root" "public type Root 'a = { value : 'a, node : Other.Node }\nlet copy x = x" (FunctionalBackend.empty 2048)
+  let run ty db =
+    FunctionalWorkspace.run ScalarWorkspace.Check [
+      "Root",
+      "Other"
+    ] (put "Other" ("public type Node = " ++ ty) db)
+  let first = run "Int" base
+  let next = run "String" first.db
+  let cold = run "String" base
+  let restored = run "Int" next.db
+  let solved result =
+    List.member (FunctionalBackend.Frontend FunctionalQueries.Kinds) result.trace.runs
+  Expect.isTrue "reuse classification across an ordinary alias edit" (solved first && not (solved next) && not (solved restored) && List.member (FunctionalBackend.Frontend FunctionalQueries.Catalog) next.trace.runs && next.output = cold.output && List.isEmpty cold.output.diagnostics && restored.output = first.output)
+
+let forwarded _ =
+  let base = FunctionalBackend.members ["Root", "Other"] (FunctionalBackend.empty 2048)
+  let root = put "Root" "public type Root 'e = Other.Callback 'e" base
+  let query body db =
+    let updated = put "Other" ("public type Callback 'e = " ++ body) db
+    Query.get (FunctionalBackend.Frontend FunctionalQueries.Kinds) updated
+  let (warm, first) = query "Unit -> Unit / 'e" root
+  let (next, changed) = query "Unit -> 'e" warm
+  let (_, cold) = query "Unit -> 'e" root
+  let (_, restored) = query "Unit -> Unit / 'e" next
+  let role = Set.singleton 0
+  let both = Dict.fromList [("Other.Callback", role), ("Root.Root", role)]
+  let answer table = Ok (FunctionalBackend.Semantic (FunctionalQueries.Classified table))
+  Expect.isTrue "recompute imported effect roles and remove stale equations" (first.result = answer both && changed.result = answer Dict.empty && cold.result = changed.result && restored.result = first.result)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "effect arguments in declarations" [
+  Test.test "monomorphic imports do not expand transitively" imports,
+  Test.test "an ordinary imported alias edit preserves kind classification" projected,
+  Test.test "imported effect roles survive aliasing, edits and recovery" forwarded,
   Test.test "empty braces in the effect slot" (fun _ ->
     DataTests.typed (logger ++ "f : Logger {}\nlet f = { Logger with write s = () }") "M.Logger {}"),
   Test.test "empty braces in a value slot remain a record" (fun _ ->

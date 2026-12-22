@@ -2,6 +2,7 @@ module FunctionalWorkspace
 
 internal type Output = {
   diagnostics : List ScalarWorkspace.Diagnostic,
+  discarded : Dict Global.Name (List ScalarWorkspace.Diagnostic),
   locals : Dict Global.Name (List (String * Poly.Ty)),
   objects : Dict String Machine.Batch,
   signatures : Dict Global.Name FunctionInfo.Signature,
@@ -16,6 +17,7 @@ internal type Run = {
 
 let empty = {
   diagnostics = [],
+  discarded = Dict.empty,
   locals = Dict.empty,
   objects = Dict.empty,
   signatures = Dict.empty,
@@ -89,9 +91,11 @@ let check run path =
   | FunctionalBackend.Semantic (FunctionalQueries.Reported report) ->
     let output = next.output
     let issues = List.map (located path) report.errors
+    let pending = Dict.map (fun _ sites -> List.map (located path) sites) report.discarded
     { next with
       output = { output with
         diagnostics = List.append issues output.diagnostics,
+        discarded = Dict.union pending output.discarded,
         locals = Dict.union report.locals output.locals,
         signatures = Dict.union report.signatures output.signatures,
         warnings = List.append (List.map (located path) report.warnings) output.warnings
@@ -104,6 +108,19 @@ let store name batch run =
   let output = run.output
   { run with output = { output with objects = Dict.insert name batch output.objects } }
 
+// Discarded checks are lowering warnings. Publish each reached definition
+// once even when discovery and several selected cases compile the same body.
+let warn id run =
+  let output = run.output
+  match Dict.get id output.discarded with
+  | None -> run
+  | Some warnings -> { run with
+    output = { output with
+      discarded = Dict.remove id output.discarded,
+      warnings = List.append warnings output.warnings
+    }
+  }
+
 objects : List Global.Name -> Run -> Run
 let objects names run =
   match names with
@@ -111,7 +128,7 @@ let objects names run =
   | id :: rest ->
     let (next, result) = demand (FunctionalBackend.Object id) run
     match result with
-    | FunctionalBackend.Native batch -> objects rest (store (Global.text id) batch next)
+    | FunctionalBackend.Native batch -> objects rest (store (Global.text id) batch (warn id next))
     | _ -> failed (Global.text id) result next
 
 // A directory can contain several independent programs. Validate every
@@ -238,7 +255,15 @@ let testLaunch path id run =
   | FunctionalBackend.Native batch ->
     let done = linked None path id (Some builder) (store "$launcher" batch next)
     let output = done.output
-    let clean = { done with output = run.output }
+    let extra =
+      List.filter (fun d ->
+        d.issue.code = "FAI6011" && not (List.member d run.output.warnings)) output.warnings
+    let clean = { done with
+      output = { run.output with
+        discarded = output.discarded,
+        warnings = List.append extra run.output.warnings
+      }
+    }
     match output.diagnostics with
     | [] -> (clean, Ok output.objects)
     | first :: _ -> (clean, missingTest first.issue.message)

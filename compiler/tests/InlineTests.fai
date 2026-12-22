@@ -1,0 +1,156 @@
+module InlineTests
+
+let target = Global.name "M" "f"
+
+let options = FunctionalOptimize.enabled
+
+let put source db = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source)) db
+
+let base = FunctionalBackend.members ["M"] (FunctionalBackend.empty 4096)
+
+let load text db = Query.get (FunctionalBackend.Lower target) (put text db)
+
+let checked source =
+  let (_, result) = load source base
+  match result.result with
+  | Ok (FunctionalBackend.Body def) -> Some def
+  | _ -> None
+
+let ops def =
+  let all = List.concatMap (fun b -> b.bindings) def.entry.blocks
+  List.map (fun instruction -> instruction.op) all
+
+let arithmetic op =
+  match op with
+  | Anf.Arithmetic symbol _ _ -> [symbol]
+  | _ -> []
+
+let reduced source expected =
+  match checked source with
+  | Some def ->
+    let signs = List.concatMap arithmetic (ops def)
+    Expect.isTrue source (Dict.isEmpty def.lambdas && List.isEmpty (CallFacts.calls def) && signs = expected)
+  | _ -> Expect.fail source
+
+let references source names =
+  match checked source with
+  | Some def ->
+    let actual = List.map Global.text (CallFacts.calls def)
+    Expect.isTrue (String.join ", " actual) (List.sort actual = names)
+  | _ -> Expect.fail source
+
+let chain delta = "let inner x = x + " ++ delta ++ "\nlet outer y = inner y + 10\nlet f z = outer z"
+
+let dependency _ =
+  let before = chain "1"
+  let after = chain "2"
+  let (a, first) = load before base
+  let (b, warm) = load after a
+  let (_, clean) = load after base
+  let (c, restored) = load before b
+  let (_, shifted) = load ("// λ\n" ++ before) c
+  let ran result = List.member (FunctionalBackend.Lower target) result.trace.runs
+  Expect.isTrue "the inner body reaches the caller once, but a comment does not" (Result.isOk first.result && first.result <> warm.result && ran warm && warm.result = clean.result && restored.result = first.result && shifted.result = first.result && not (ran shifted))
+
+let cycles _ =
+  let text recursive =
+    let body = if recursive then "left n" else "n + 1"
+    "left : Int -> Int\nlet left n = right n\nright : Int -> Int\nlet right n = " ++ body ++ "\nlet f n = left n"
+  let (a, first) = load (text false) base
+  let (b, warm) = load (text true) a
+  let (_, fresh) = load (text true) base
+  let (_, restored) = load (text false) b
+  match (first.result, warm.result) with
+  | (Ok (FunctionalBackend.Body acyclic), Ok (FunctionalBackend.Body recursive)) ->
+    Expect.isTrue "a signed call cycle is independent of inference grouping" (CallFacts.calls acyclic = [] && CallFacts.calls recursive = [
+      Global.name "M" "left"
+    ] && warm.result = fresh.result && first.result = restored.result)
+  | _ -> Expect.fail "missing lowered caller"
+
+let budget _ =
+  let name i = "level" ++ Int.toString i
+  let helper i = "let " ++ name i ++ " x = " ++ name (i + 1) ++ " x + 1"
+  let source =
+    String.join "\n" (List.map helper (List.range 0 80)) ++ "\nlet level80 x = x\nlet f x = level0 x"
+  match checked source with
+  | Some def ->
+    let count = List.length (List.concatMap arithmetic (ops def))
+    Expect.isTrue "the transitive copy is bounded" (count >= 2 && count <= 32 && List.length (CallFacts.calls def) = 1)
+  | _ -> Expect.fail "missing bounded call"
+
+let primitive text expected =
+  let (_, reply) =
+    Query.get (FunctionalBackend.Frontend (FunctionalQueries.Represented target)) (put text base)
+  match reply.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Checked typed)) ->
+    Expect.isTrue text (NativeRule.wrapper typed = expected)
+  | _ -> Expect.fail text
+
+let read _ =
+  let path = Library.key "Array"
+  let library =
+    "module Array\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i xs = Prim.arrayGet xs i"
+  let source =
+    "let read xs i = Array.unsafeGet i xs\nf : Array Float -> Float\nlet f xs = read xs 1"
+  let initial =
+    FunctionalBackend.put path (Bytes.fromString library) (FunctionalBackend.members [
+      "M",
+      path
+    ] base)
+  let (db, first) = load source initial
+  let (_, control) = load source (FunctionalBackend.configure { options with inline = false } db)
+  match (first.result, control.result) with
+  | (Ok (FunctionalBackend.Body yes), Ok (FunctionalBackend.Body no)) ->
+    let concrete op =
+      match op with
+      | Anf.Native (DataOp.Get DataOp.FloatSlot DataOp.Checked) [array, _] -> array = 0
+      | _ -> false
+    Expect.isTrue "the two permutations cancel and the caller supplies the raw Float layout" (List.any concrete (ops yes) && CallFacts.calls yes = [] && CallFacts.calls no = [
+      Global.name "M" "read"
+    ])
+  | _ -> Expect.fail "missing array reader"
+
+let strict _ =
+  let source = "let f x = const (x + 2) (1 / x)"
+  match checked source with
+  | Some def ->
+    let signs = List.concatMap arithmetic (ops def)
+    Expect.isTrue "both arguments must execute before selecting the first" (signs = ["+", "/"])
+  | _ -> Expect.fail source
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "helper calls and operand order" [
+  Test.test "small helpers fold transitively" (fun _ -> reduced (chain "1") ["+", "+"]),
+  Test.test "an inner edit reaches a transitive caller" dependency,
+  Test.test "a signed recursion cycle blocks expansion" cycles,
+  Test.test "a long chain retains an ordinary call" budget,
+  Test.test "a closure keeps its global reference" (fun _ -> references "let inc x = x + 1\nlet f = inc" [
+    "M.inc"
+  ]),
+  Test.test "a partial call keeps its global reference" (fun _ -> references "let add a b = a + b\nlet f = add 1" [
+    "M.add"
+  ]),
+  Test.test "an over-application keeps the selected callees" (fun _ -> references "let twice n = n + n\nlet thrice n = n + n + n\nlet pick b = if b then twice else thrice\nlet f x = pick true x" [
+    "M.thrice",
+    "M.twice"
+  ]),
+  Test.test "a fully applied literal leaves no closure" (fun _ -> reduced "let f x = (fun y -> y + 1) x" [
+    "+"
+  ]),
+  Test.test "a reduced lambda retains captures" (fun _ -> reduced "let f k x = (fun y -> y + k) x" [
+    "+"
+  ]),
+  Test.test "const still evaluates the discarded operand" strict,
+  Test.test "recognize a binary arithmetic wrapper" (fun _ ->
+    primitive "let f a b = a + b" (Some { operation = "+", slots = [0, 1] })),
+  Test.test "a wrapper records the exact source permutation" (fun _ ->
+    primitive "let f a b = b - a" (Some { operation = "-", slots = [1, 0] })),
+  Test.test "an ignored argument prevents primitive forwarding" (fun _ ->
+    primitive "let f a b = a + a" None),
+  Test.test "a single duplicated slot is no permutation" (fun _ ->
+    primitive "let f a = a + a" None),
+  Test.test "a literal cannot take a parameter's place" (fun _ -> primitive "let f a = a + 1" None),
+  Test.test "a nested operation cannot be discarded" (fun _ ->
+    primitive "let f a b = (a + b) + 1" None),
+  Test.test "a forwarding reader uses the caller's raw Float slots" read
+]

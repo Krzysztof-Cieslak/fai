@@ -15,6 +15,8 @@ internal type Bounds =
 
 internal type Code =
   | Length
+  | ByteLength
+  | TagInteger Bounds
   | ByteAt Bounds
   | Get Element Bounds
   | SetAt Element Bounds
@@ -47,7 +49,7 @@ let element ty =
 internal borrowed : Code -> List Bool
 let borrowed op =
   match op with
-  | Length -> [true]
+  | Length | ByteLength -> [true]
   | StoreProduct width _ -> List.map (fun _ -> false) (List.range 0 (width + 2))
   | ByteAt _ | Get _ _ -> [true, true]
   | Slice -> [false, false, true]

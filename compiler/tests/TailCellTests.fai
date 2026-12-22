@@ -1,0 +1,110 @@
+module TailCellTests
+
+let name = Global.name "M" "f"
+
+let source = "type Snoc = | Empty | Snoc Snoc Int\n"
+
+let snoc body = source ++ "let f xs = match xs with | Empty -> Empty | Snoc rest x -> " ++ body
+
+let table text =
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf name) (DataTests.source text)
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) -> Ok def
+  | Ok (FunctionalBackend.Rejected issue) -> Err (FunctionalReport.rejection issue)
+  | _ -> Err "missing ownership"
+
+let destinations block =
+  match block.exit with
+  | Anf.Link holes _ -> [List.map (fun h -> h.index) holes]
+  | _ -> []
+
+let inspect text expected =
+  match table text with
+  | Err e -> Expect.fail (e ++ ": " ++ text)
+  | Ok def ->
+    let calls step =
+      match step with
+      | Owned.Eval { op = Anf.Direct id _ | _ } _ -> id = name
+      | _ -> false
+    let live = List.any (fun block -> List.any calls block.steps) def.entry.blocks
+    let indices = List.concatMap destinations def.entry.blocks
+    Expect.isTrue text (indices = expected && live = List.isEmpty expected && OwnershipVerify.check def = Ok ())
+
+let twice = "let twice n = n + n\n"
+
+let order _ =
+  let text =
+    "type Tree = | Leaf | A Int Tree | B Tree Int\nlet f n = if n = 0 then Leaf else A n (B (f (n - 1)) (n + 1))"
+  inspect text [[1, 0]]
+
+let guarded _ =
+  let text =
+    "let f xs = match xs with | [] -> [] | x :: rest -> if x > 0 then x :: x :: f rest else f rest"
+  inspect text [[1, 1]]
+
+let mixed _ =
+  let text =
+    "let f n = if n = 0 then [] else if n = 1 then f 0 else if n = 2 then n :: f 1 else (fun x -> x) (f 2)"
+  match table text with
+  | Err e -> Expect.fail e
+  | Ok def ->
+    let tail block =
+      match block.exit with
+      | Anf.Recur _ -> true
+      | _ -> false
+    Expect.isTrue "only the ordinary self-tail call becomes a jump" (List.concatMap destinations def.entry.blocks = [] && List.any tail def.entry.blocks)
+
+let invalid alter =
+  match table (snoc "Snoc (f rest) (x + 1)") with
+  | Err e -> Expect.fail e
+  | Ok def ->
+    let change block =
+      match block.exit with
+      | Anf.Link [hole] args -> { block with exit = Anf.Link (alter hole) args }
+      | _ -> block
+    let broken = { def.entry with blocks = List.map change def.entry.blocks }
+    Expect.isTrue "reject the invalid destination before generating stores" (Result.isErr (OwnershipVerify.function def.calls broken))
+
+let changed _ =
+  let body = snoc "Snoc (f rest) (x / 2)"
+  let blocked = snoc "Snoc (f rest) (2 / x)"
+  let run text db =
+    let source = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] source
+  let base = FunctionalBackend.empty 4096
+  let original = run body base
+  let warm = run blocked original.db
+  let clean = run blocked base
+  let restored = run body warm.db
+  Expect.isTrue "a newly possible trap withdraws the link" (List.isEmpty warm.output.diagnostics && warm.output = clean.output && warm.output.objects <> original.output.objects && original.output = restored.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "recursive construction" [
+  Test.test "a non-final field can supply the next destination" (fun _ -> inspect (snoc "Snoc (f rest) (x + 1)") [
+    [0]
+  ]),
+  Test.test "a pure helper can run before recursion" (fun _ -> inspect (twice ++ snoc "Snoc (f rest) (twice x)") [
+    [0]
+  ]),
+  Test.test "a nonzero literal permits division" (fun _ -> inspect (snoc "Snoc (f rest) (x / 2)") [
+    [0]
+  ]),
+  Test.test "a variable divisor preserves the original call" (fun _ -> inspect (snoc "Snoc (f rest) (100 / x)") []),
+  Test.test "a later nested trap blocks every enclosing layer" (fun _ -> inspect (snoc "Snoc (Snoc (f rest) (100 / x)) (x + 1)") []),
+  Test.test "a forced initializer can trap" (fun _ -> inspect ("let value = 1 / 0\n" ++ snoc "Snoc (f rest) value") []),
+  Test.test "an unproven recursive helper can diverge" (fun _ -> inspect ("let loop n = if n = 0 then 0 else loop (n - 1)\n" ++ snoc "Snoc (f rest) (loop x)") []),
+  Test.test "a later host call retains its effect order" (fun _ -> inspect ("foreign \"host\" next : Int -> Int / { Clock }\n" ++ snoc "Snoc (f rest) (next x)") []),
+  Test.test "multiple recursive fields keep ordinary calls" (fun _ -> inspect "type T = | Base | Pair T T\nlet f v = match v with | Base -> Base | Pair l r -> Pair (f l) (f r)" []),
+  Test.test "link three nested list nodes in order" (fun _ -> inspect "let f xs = match xs with | [] -> [] | x :: rest -> x :: x :: x :: f rest" [
+    [1, 1, 1]
+  ]),
+  Test.test "a filter can skip every linked cell" guarded,
+  Test.test "the outer field precedes the inner field" order,
+  Test.test "a residual self-call blocks destination passing" mixed,
+  Test.test "reject a destination beyond the last slot" (fun _ ->
+    invalid (fun h -> [{ h with index = 2 }])),
+  Test.test "reject overwriting an occupied slot" (fun _ ->
+    invalid (fun h -> [{ h with index = 1 }])),
+  Test.test "reject reusing an unpublished cell twice" (fun _ -> invalid (fun h -> [h, h])),
+  Test.test "remove and restore a reordering proof" changed
+]

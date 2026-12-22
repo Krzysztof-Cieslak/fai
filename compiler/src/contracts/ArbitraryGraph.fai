@@ -169,6 +169,7 @@ let recursive graph target field = walk target graph.shapes [field] Set.empty
 
 // A missing rank is infinity. An empty collection is finite regardless
 // of the element rank. At size zero Test.result chooses its Ok side.
+internal maximum : Dict Poly.Ty Int -> List Poly.Ty -> Int -> Option Int
 let maximum ranks pending worst =
   match pending with
   | [] -> Some worst

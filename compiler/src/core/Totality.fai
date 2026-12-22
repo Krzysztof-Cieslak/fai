@@ -1,0 +1,108 @@
+module Totality
+
+// A pure signature excludes capabilities but says nothing about traps or
+// termination. Walk the evaluated nodes of bounded, acyclic helpers. Keep
+// a shared work limit so that a branching call tree cannot expand without
+// bound even when each individual helper is small.
+type Work = List (FunctionInfo.Typed * Int)
+
+let scalar ty =
+  match ty with
+  | Poly.Apply name [] -> List.member name [
+    "Int",
+    "Float",
+    "Bool",
+    "Char",
+    "Unit",
+    "String",
+    "Bytes"
+  ]
+  | _ -> false
+
+let comparable ty =
+  match ty with
+  | Poly.Apply name args ->
+    if scalar ty then
+      true
+    else if name = "*" || (FieldRow.record name && not (FieldRow.openRow name)) then
+      List.all comparable args
+    else
+      false
+  | _ -> false
+
+let known typed site = Dict.getOr (Poly.Parameter 0) site typed.types
+
+let nonzero typed right =
+  let body = typed.body
+  match Dict.get (FunctionalOptimize.bare body right) body.nodes with
+  | Some (Functional.Constant (Functional.Number n)) -> n <> 0
+  | _ -> false
+
+let safe typed op x y =
+  match op with
+  | "/" | "%" -> known typed x = Poly.atom "Float" || nonzero typed y
+  | "=" | "<>" | "<" | "<=" | ">" | ">=" -> comparable (known typed x)
+  | "+" | "-" | "*" | "&&" | "||" | "::" | "++" -> true
+  | _ -> false
+
+let push typed sites remaining = List.foldr (fun id work -> (typed, id) :: work) remaining sites
+
+callee : FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Global.Name -> Int -> Work -> Option Work
+let callee known typed name count rest =
+  match Dict.get name typed.targets with
+  | Some (FunctionInfo.Variant ctor) -> if count <= ctor.head.count then Some rest else None
+  | Some (FunctionInfo.Function signature) ->
+    if count < signature.arity then
+      Some rest
+    else if count > signature.arity || signature.forcing <> Poly.pure then
+      None
+    else
+      match Dict.get name known with
+      | Some fn -> Some ((fn, fn.body.root) :: rest)
+      | None -> None
+  | Some (FunctionInfo.Primitive builtin) ->
+    match builtin with
+    | FunctionInfo.Identity | FunctionInfo.Const | FunctionInfo.Not | FunctionInfo.ShowInt ->
+      if count <= FunctionInfo.arity builtin then Some rest else None
+    | _ -> None
+  | _ -> None
+
+walk : FunctionalOptimize.Helpers -> Bool -> Int -> Work -> Bool
+let walk helpers moving budget pending =
+  match pending with
+  | [] -> true
+  | (typed, site) :: rest ->
+    if budget <= 0 || (moving && not (scalar (known typed site))) then
+      false
+    else
+      let next = walk helpers moving (budget - 1)
+      let call name args =
+        match callee helpers typed name (List.length args) rest with
+        | None -> false
+        | Some remaining -> next (push typed args remaining)
+      match Dict.get site typed.body.nodes with
+      | Some (Functional.Lambda _ _) -> next rest
+      | Some (Functional.Binary symbol x y) ->
+        safe typed symbol x y && next ((typed, x) :: (typed, y) :: rest)
+      | Some (Functional.Application head args) ->
+        match FunctionalOptimize.direct typed.body head with
+        | Some name -> call name args
+        | None -> false
+      | Some (Functional.Reference name) -> call name []
+      | Some (Functional.External _ _) | Some (Functional.WriteLine _) | None -> false
+      | Some op -> next (push typed (Functional.children op) rest)
+
+// Under-application builds a partial value. Over-application may invoke
+// an unknown returned function, even when the saturated prefix is total.
+internal application : FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Int -> Bool
+let application helpers typed count =
+  let arity = typed.signature.arity
+  if count < arity then
+    true
+  else
+    count = arity && typed.signature.forcing = Poly.pure && walk helpers false 256 [
+      (typed, typed.body.root)
+    ]
+
+internal movable : FunctionalOptimize.Helpers -> FunctionInfo.Typed -> List Int -> Bool
+let movable helpers typed sites = walk helpers true 128 (push typed sites [])

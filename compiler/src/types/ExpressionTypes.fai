@@ -148,7 +148,10 @@ let binary ctx site symbol left right state =
     (a, Constraints.same ctx site a b checked)
   | _ ->
     let checked = Constraints.same ctx site a b next
-    Constraints.atom "Bool" { checked with comparisons = (site, a) :: checked.comparisons }
+    Constraints.atom "Bool" { checked with
+      comparisons = (site, a) :: checked.comparisons,
+      solver = Unify.comparison a checked.solver
+    }
 
 let methodTypes ctx info =
   if Global.sameFile ctx.body.id.scope info.id.scope then info.local else info.exported
@@ -228,16 +231,26 @@ let instance ctx site name entries state =
       reject "FAI2003" ("private interface `" ++ name ++ "`")
     else if info.visibility = Ast.Internal && not (Library.sameOrigin info.id.scope ctx.body.id.scope) then
       reject "FAI2020" ("internal interface `" ++ name ++ "` belongs to a different origin")
-    else if List.member key ["Prelude.Num", "Prelude.Eq", "Prelude.Ord"] then
-      reject "FAI3017" "built-in operator interfaces are sealed"
     else
-      let (params, a) = parameters ctx info.arity [] state
+      let allowed =
+        if List.member key ["Prelude.Num", "Prelude.Eq", "Prelude.Ord"] then
+          let msg =
+            "`" ++ info.id.binding ++ "` is a sealed built-in interface and cannot be instantiated"
+          Constraints.error ctx site "FAI3017" msg state
+        else
+          state
+      let (params, a) = parameters ctx info.arity [] allowed
       let (b, demands) =
         List.foldl (implementation ctx info.id.binding methods params) (a, []) entries
       let names = Set.fromList (RecordLayout.names entries)
       let missing = Set.difference (Set.fromList (Dict.keys methods)) names
       let complete =
-        if Set.isEmpty missing && Set.size names = List.length entries then
+        if not (Set.isEmpty missing) then
+          let labels = String.join "`, `" (Set.toList missing)
+          let msg =
+            "instance of `" ++ info.id.binding ++ "` is missing method(s): `" ++ labels ++ "`"
+          Constraints.error ctx site "FAI3015" msg b
+        else if Set.size names = List.length entries then
           b
         else
           Constraints.error ctx site "FAI3015" "the method set differs from the interface" b

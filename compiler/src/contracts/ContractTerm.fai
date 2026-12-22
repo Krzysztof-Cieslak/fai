@@ -155,6 +155,7 @@ let empty scope = {
   headers = Dict.empty,
   locations = Dict.empty,
   name = scope,
+  typeSites = Dict.empty,
   typeSpans = Dict.empty
 }
 

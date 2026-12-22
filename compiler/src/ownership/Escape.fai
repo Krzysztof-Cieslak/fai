@@ -1,0 +1,198 @@
+module Escape
+
+// An application consumes its callee. If fewer arguments are supplied
+// than the closure's run-time arity, the returned partial can retain it.
+internal type Use =
+  | Inspected
+  | Applied Int
+  | Retained
+
+internal type Profiles = Dict Global.Name (List Use)
+
+type Slot = Global.Name * Int
+
+internal type Requirement = { direct : Use, forward : List (Global.Name * Int) }
+
+internal type Summary = { id : Global.Name, parameters : List Requirement }
+
+let combine a b =
+  match (a, b) with
+  | (Retained, _) | (_, Retained) -> Retained
+  | (Inspected, other) | (other, Inspected) -> other
+  | (Applied x, Applied y) -> Applied (if x < y then x else y)
+
+let empty = { direct = Inspected, forward = [] }
+
+let uses id facts = Dict.getOr empty id facts
+
+type Scan = { origins : Dict Int Int, uses : Dict Int Requirement }
+
+let record id applied target scan =
+  match Dict.get id scan.origins with
+  | None -> scan
+  | Some root ->
+    let previous = uses root scan.uses
+    let direct = combine applied previous.direct
+    let next =
+      match (direct, target) with
+      | (Retained, _) -> []
+      | (_, Some slot) -> slot :: previous.forward
+      | _ -> previous.forward
+    { scan with uses = Dict.insert root { direct = direct, forward = next } scan.uses }
+
+let keep scan id = record id Retained None scan
+
+let forward name i args scan =
+  match args with
+  | [] -> scan
+  | id :: rest -> forward name (i + 1) rest (record id Inspected (Some (name, i)) scan)
+
+let read scan id base =
+  match Dict.get base scan.origins with
+  | None -> scan
+  | Some origin -> { scan with origins = Dict.insert id origin scan.origins }
+
+observe : Scan -> Anf.Binding -> Scan
+let observe scan binding =
+  match binding.op with
+  | Anf.Direct name args -> forward name 0 args scan
+  | Anf.Apply head args -> List.foldl keep (record head (Applied (List.length args)) None scan) args
+  | Anf.Field base _ _ | Anf.FieldAt base _ | Anf.Part base _ -> read scan binding.id base
+  | Anf.Tag _ | Anf.Unbox _ | Anf.Component _ _ | Anf.First _ -> scan
+  | op -> List.foldl keep scan (Anf.inputs op)
+
+// A parameter belongs to the caller's frame. Rebinding it can therefore
+// depend on the callee's eventual profile. A new local cell would be
+// overwritten on the next iteration and must always escape on that edge.
+let block recursive scan item =
+  let next = List.foldl observe scan item.bindings
+  match (recursive, item.exit) with
+  | (Some name, Anf.Recur args) -> forward name 0 args next
+  | (Some name, Anf.Link holes args) ->
+    forward name 0 args (List.foldl (fun state hole -> keep state hole.cell) next holes)
+  | (_, Anf.Branch _ _ _) -> next
+  | _ -> List.foldl keep next (Anf.operands item.exit)
+
+let scan recursive slots fn =
+  let origins = Dict.fromList (List.map (fun id -> (id, id)) slots)
+  let result = List.foldl (block recursive) { origins = origins, uses = Dict.empty } fn.blocks
+  result.uses
+
+internal summarize : Anf.Definition -> Summary
+let summarize def =
+  let args = def.entry.arguments
+  let facts = scan (Some def.id) args def.entry
+  { id = def.id, parameters = List.map (fun id -> uses id facts) args }
+
+let dependencies found requirement =
+  let add set slot =
+    let (name, _) = slot
+    Set.insert name set
+  List.foldl add found requirement.forward
+
+internal targets : Summary -> Set Global.Name
+let targets summary = List.foldl dependencies Set.empty summary.parameters
+
+let external profiles slot =
+  let (name, index) = slot
+  Option.withDefault Retained (List.head (List.drop index (Dict.getOr [] name profiles)))
+
+// Propagate the strongest retention requirement backwards over parameter
+// forwarding edges. Each slot can change only at a distinct application
+// arity, and Retained is terminal. Cycles need no arbitrary iteration limit.
+type Graph = { edges : Dict Slot (List Slot), pending : List (Slot * Use) }
+
+let edge local profiles source graph target =
+  let (name, _) = target
+  if Set.member name local then
+    let dependents = source :: Dict.getOr [] target graph.edges
+    { graph with edges = Dict.insert target dependents graph.edges }
+  else
+    { graph with pending = (source, external profiles target) :: graph.pending }
+
+let connect local profiles name index remaining graph =
+  match remaining with
+  | [] -> graph
+  | item :: rest ->
+    let slot = (name, index)
+    let own = { graph with pending = (slot, item.direct) :: graph.pending }
+    connect local profiles name (index + 1) rest (List.foldl (edge local profiles slot) own item.forward)
+
+let propagate edges pending known =
+  match pending with
+  | [] -> known
+  | (slot, use) :: rest ->
+    let before = Dict.getOr Inspected slot known
+    let after = combine before use
+    if before = after then
+      propagate edges rest known
+    else
+      let more =
+        List.foldl (fun queue other -> (other, after) :: queue) rest (Dict.getOr [] slot edges)
+      propagate edges more (Dict.insert slot after known)
+
+internal solve : List Summary -> Profiles -> Profiles
+let solve summaries profiles =
+  let local = Set.fromList (List.map (fun s -> s.id) summaries)
+  let add graph summary = connect local profiles summary.id 0 summary.parameters graph
+  let graph = List.foldl add { edges = Dict.empty, pending = [] } summaries
+  let uses = propagate graph.edges graph.pending Dict.empty
+  let result acc summary =
+    let at i = Dict.getOr Inspected (summary.id, i) uses
+    Dict.insert summary.id (List.map at (List.range 0 (List.length summary.parameters))) acc
+  List.foldl result Dict.empty summaries
+
+// Only literal closures and partial applications of known globals have
+// a trusted arity. An intermediate partial is never used as a static target.
+type Candidates = { arities : Dict Int Int, globals : Dict Int Int }
+
+candidate : CallFacts.Table -> Dict Int Anf.Function -> Candidates -> Anf.Binding -> Candidates
+let candidate calls lambdas state binding =
+  match binding.op with
+  | Anf.GlobalValue name ->
+    match Dict.get name calls with
+    | Some signature -> { state with
+      globals = Dict.insert binding.id (List.length signature.shape.inputs) state.globals
+    }
+    | None -> state
+  | Anf.Closure id (_ :: _) ->
+    match Dict.get id lambdas with
+    | Some fn -> { state with
+      arities = Dict.insert binding.id (List.length fn.arguments) state.arities
+    }
+    | _ -> state
+  | Anf.Apply head args ->
+    let remaining = Dict.getOr 0 head state.globals - List.length args
+    if remaining > 0 then
+      { state with arities = Dict.insert binding.id remaining state.arities }
+    else
+      state
+  | _ -> state
+
+internal type Cells = Dict Int (Int * Requirement)
+
+internal cells : CallFacts.Table -> Dict Int Anf.Function -> Anf.Function -> Cells
+let cells calls lambdas fn =
+  let collect state block = List.foldl (candidate calls lambdas) state block.bindings
+  let found = List.foldl collect { arities = Dict.empty, globals = Dict.empty } fn.blocks
+  if Dict.isEmpty found.arities then
+    Dict.empty
+  else
+    let facts = scan None (Dict.keys found.arities) fn
+    Dict.map (fun id arity -> (arity, uses id facts)) found.arities
+
+internal callees : Cells -> Set Global.Name
+let callees table =
+  let add _ cell acc =
+    let (_, requirement) = cell
+    dependencies acc requirement
+  Dict.foldl add Set.empty table
+
+internal confined : Profiles -> Int * Requirement -> Bool
+let confined profiles cell =
+  let (arity, requirement) = cell
+  let next use slot = combine use (external profiles slot)
+  match List.foldl next requirement.direct requirement.forward with
+  | Inspected -> true
+  | Applied count -> arity <= count
+  | Retained -> false

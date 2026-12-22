@@ -31,7 +31,10 @@ let row tail =
   | Ast.Open -> "\"_\""
   | Ast.Named text -> string text
 
-let effect value = JsonText.array [list string value.labels, row value.tail, span value.span]
+labels : List (Ast.Node String) -> String
+let labels atoms = list (fun atom -> string atom.kind) atoms
+
+let effect value = JsonText.array [labels value.labels, row value.tail, span value.span]
 
 let fieldType f = JsonText.array [string f.name, ty f.ty, span f.span]
 
@@ -43,7 +46,7 @@ let typeNode node =
   | Ast.Arrow a b eff -> tag "Arrow" [ty a, ty b, JsonText.option effect eff]
   | Ast.TyTuple xs -> tag "Tuple" [list ty xs]
   | Ast.TyRecord fields tail -> tag "Record" [row tail, list fieldType fields]
-  | Ast.EffectRow names tail -> tag "EffectRow" [list string names, row tail]
+  | Ast.EffectRow names tail -> tag "EffectRow" [labels names, row tail]
   | Ast.TyUnit -> tag "Unit" []
   | Ast.TyParen x -> tag "Paren" [ty x]
   | Ast.TyError -> tag "Error" []

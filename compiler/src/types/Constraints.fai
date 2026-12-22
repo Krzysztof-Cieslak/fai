@@ -52,7 +52,8 @@ let problem ctx origin code reason state =
   match reason with
   | Unify.Infinite -> error ctx origin "FAI3002" "a type variable occurs inside its own type" state
   | Unify.Hidden name ->
-    error ctx origin "FAI3018" ("the type `" ++ name ++ "` is opaque; its fields are not accessible from this file") state
+    let shown = TypeDisplay.show (Poly.atom name)
+    error ctx origin "FAI3018" ("the type `" ++ shown ++ "` is opaque; its fields are not accessible from this file") state
   | Unify.Limit -> error ctx origin "FAI7001" "inferred type exceeds the expansion limit" state
   | Unify.Mismatch ->
     let why =
@@ -101,12 +102,27 @@ let instance ctx site scheme state =
 internal perform : Int -> Poly.Id -> State -> State
 let perform site effect state = { state with performed = (site, effect) :: state.performed }
 
+internal mismatch : Context -> Int -> String -> Poly.Id -> Poly.Id -> State -> State
+let mismatch ctx site context left right state =
+  match Unify.describe [left, right] state.solver with
+  | [a, b] ->
+    let display ty =
+      let unknown = Dict.fromList (List.map (fun id -> (id, "_")) (Poly.effects [ty]))
+      TypeDisplay.render Dict.empty unknown ty
+    let text = "type mismatch in " ++ context ++ ": `" ++ display a ++ "` vs `" ++ display b ++ "`"
+    error ctx site "FAI3001" text state
+  | _ -> problem ctx site "FAI3001" Unify.Mismatch state
+
 internal apply : Context -> Int -> Bool -> Poly.Id -> Poly.Id -> State -> Poly.Id * State
 let apply ctx site saturating callee argument state =
   let (output, first) = fresh ctx state
   let (effect, second) = if saturating then fresh ctx first else atom "!" first
   let (arrow, third) = node "->" [argument, effect, output] second
-  let checked = same ctx site callee arrow third
+  let checked =
+    match Unify.unify callee arrow third.solver with
+    | Ok solver -> { third with solver = solver }
+    | Err Unify.Mismatch -> mismatch ctx site "function application" callee arrow third
+    | Err reason -> problem ctx site "FAI3001" reason third
   (output, if saturating then perform site effect checked else checked)
 
 internal reference : Context -> Int -> Global.Name -> State -> Poly.Id * State
@@ -128,7 +144,13 @@ let reference ctx site name state =
     | Some (FunctionInfo.Variant ctor) -> instance ctx site ctor.scheme state
     | Some (FunctionInfo.Primitive intrinsic) ->
       instance ctx site (FunctionInfo.scheme intrinsic) state
-    | Some (FunctionInfo.Missing why) -> fresh ctx (error ctx site why.code why.message state)
+    | Some (FunctionInfo.Missing why) ->
+      // The declaring file owns a missing signature. Recover the rest of
+      // the body with a fresh type; lowering rejects the unresolved target.
+      if why.code = "FAI3003" then
+        fresh ctx state
+      else
+        fresh ctx (error ctx site why.code why.message state)
     | None ->
       fresh ctx (error ctx site "FAI2001" ("unbound name `" ++ Global.text name ++ "`") state)
 

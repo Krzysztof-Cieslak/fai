@@ -14,7 +14,8 @@ let shape op =
   let v = Anf.Word
   let sig inputs output = { inputs = inputs, output = output }
   match op with
-  | DataOp.Length -> sig [v] i
+  | DataOp.Length | DataOp.ByteLength -> sig [v] i
+  | DataOp.TagInteger _ -> sig [i] v
   | DataOp.ByteAt _ -> sig [v, i] i
   | DataOp.Get elem _ -> sig [v, i] (rep elem)
   | DataOp.SetAt elem _ -> sig [v, i, rep elem] v
@@ -49,7 +50,8 @@ let scalar scope member =
   | ("Float", "fromBits") -> Some DataOp.FromBits
   | ("Float", "toBits") -> Some DataOp.ToBits
   | ("Float", "sqrt") -> Some DataOp.SquareRoot
-  | ("Bytes", "length") | ("Array", "length") -> Some DataOp.Length
+  | ("Array", "length") -> Some DataOp.Length
+  | ("Bytes", "length") -> Some DataOp.ByteLength
   | ("Bytes", "slice") -> Some DataOp.Slice
   | ("String", "substring") -> Some DataOp.Substring
   | ("String", "take") -> Some DataOp.Take
@@ -76,3 +78,66 @@ let select name result args =
   | ("Array", "push", [item, array]) -> Some (DataOp.Push (elementOf result), [array, item])
   | ("Bytes", "unsafeGet", [index, bytes]) -> Some (DataOp.ByteAt DataOp.Checked, [bytes, index])
   | _ -> Option.map (fun code -> (code, args)) (scalar name.scope name.binding)
+
+// A forwarding wrapper must account for every source parameter exactly
+// once. Retain the permutation, never a reordered list of expressions.
+internal type Wrapper = { operation : String, slots : List Int }
+
+let parameters patterns index found =
+  match patterns with
+  | [] -> Some found
+  | Functional.Pattern _ (Functional.Bind slot) :: rest ->
+    parameters rest (index + 1) (Dict.insert slot index found)
+  | _ -> None
+
+let positions body params operands acc =
+  match operands with
+  | [] -> if Dict.isEmpty params then Some (List.reverse acc) else None
+  | id :: rest ->
+    match Dict.get (FunctionalOptimize.bare body id) body.nodes with
+    | Some (Functional.Local slot) ->
+      match Dict.get slot params with
+      | None -> None
+      | Some index -> positions body (Dict.remove slot params) rest (index :: acc)
+    | _ -> None
+
+let operation body node =
+  match node with
+  | Functional.Binary op x y ->
+    if List.member op ["+", "-", "*", "/", "%"] then Some (op, [x, y]) else None
+  | Functional.Application head args ->
+    match (FunctionalOptimize.direct body head, args) with
+    | (Some { binding = "unsafeGet", scope = "Array" }, [index, array]) ->
+      Some ("arrayGet", [array, index])
+    | (Some { binding = "unsafeSet", scope = "Array" }, [index, item, array]) ->
+      Some ("arraySet", [array, index, item])
+    | (Some { binding = "push", scope = "Array" }, [item, array]) ->
+      Some ("arrayPush", [array, item])
+    | _ -> None
+  | _ -> None
+
+internal wrapper : FunctionInfo.Typed -> Option Wrapper
+let wrapper typed =
+  let body = typed.body
+  let root = FunctionalOptimize.bare body body.root
+  match Option.andThen (operation body) (Dict.get root body.nodes) with
+  | None -> None
+  | Some (op, args) ->
+    if List.length args <> typed.signature.arity || not (List.isEmpty (OffsetEvidence.keys typed.signature.scheme)) then
+      None
+    else
+      match parameters body.parameters 0 Dict.empty with
+      | Some params ->
+        Option.map (fun slots -> { operation = op, slots = slots }) (positions body params args [])
+      | None -> None
+
+internal forward : Wrapper -> Poly.Ty -> Int -> List Int -> Anf.Builder -> Int * Anf.Builder
+let forward rule ty site inputs builder =
+  let arg index = Option.withDefault (-1) (List.head (List.drop index inputs))
+  let args = List.map arg rule.slots
+  match (rule.operation, args) with
+  | ("arrayGet", _) -> emit site (DataOp.Get (DataOp.element ty) DataOp.Checked) args builder
+  | ("arraySet", _) -> emit site (DataOp.SetAt (elementOf ty) DataOp.Checked) args builder
+  | ("arrayPush", _) -> emit site (DataOp.Push (elementOf ty)) args builder
+  | (symbol, [a, b]) -> Anf.add site (Anf.rep ty) (Anf.Arithmetic symbol a b) builder
+  | _ -> Anf.error "invalid primitive wrapper" builder

@@ -27,13 +27,14 @@ let atom tree id =
   | Ast.TyParen t -> atom tree t
   | _ -> Err (Scalar.unsupported node.span "expected a scalar type")
 
+effect : Option Ast.Effect -> Result Bool Syntax.Issue
 let effect annotation =
   match annotation with
   | None -> Ok false
   | Some value ->
     match (value.labels, value.tail) with
     | ([], Ast.Closed) -> Ok false
-    | (["Console"], Ast.Closed) -> Ok true
+    | ([{ kind = "Console", span = _ }], Ast.Closed) -> Ok true
     | _ -> Err (Scalar.unsupported value.span "unsupported effect annotation")
 
 signature : Ast.Module -> Ast.TypeId -> List Scalar.Ty -> Bool -> Result Scalar.Signature Syntax.Issue

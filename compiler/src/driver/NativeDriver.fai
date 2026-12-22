@@ -163,6 +163,7 @@ let scalarDb selection =
 
 let configured capacity language selection =
   let options = {
+    aggregateHelpers = language = Program,
     borrow = selection <> "no-borrow",
     bounds = selection <> "no-bounds",
     callbacks = selection <> "no-callbacks",

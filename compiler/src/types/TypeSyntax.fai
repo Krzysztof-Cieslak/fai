@@ -74,13 +74,17 @@ let variable name variables =
     let index = Dict.size variables
     (Poly.Parameter index, Dict.insert name index variables)
 
+label : Context -> Ast.Node String -> String
+let label ctx atom =
+  let name = atom.kind
+  if ctx.scope <> "Prelude" && (Set.member name ctx.local || Dict.member name ctx.space.types) then
+    Dict.getOr ctx.scope name ctx.space.types ++ "." ++ name
+  else
+    EffectRow.label ctx.scope (ModuleSpace.qualified ctx.space name)
+
+row : Context -> List (Ast.Node String) -> Ast.Tail -> Variables -> Poly.Ty * Variables
 let row ctx labels tail variables =
-  let label name =
-    if ctx.scope <> "Prelude" && (Set.member name ctx.local || Dict.member name ctx.space.types) then
-      Dict.getOr ctx.scope name ctx.space.types ++ "." ++ name
-    else
-      EffectRow.label ctx.scope (ModuleSpace.qualified ctx.space name)
-  let atoms = Set.fromList (List.map label labels)
+  let atoms = Set.fromList (List.map (label ctx) labels)
   match tail with
   | Ast.Closed -> (Poly.effect atoms None, variables)
   | Ast.Named name ->
@@ -163,6 +167,44 @@ let read ctx id variables =
 
 internal signature : Context -> Ast.TypeId -> Result Poly.Ty Syntax.Issue
 let signature ctx id = method ctx [] id
+
+// On a type application the location belongs to the head name. Retain its
+// argument count so a correct `List Int` cannot hide a later bare `List`.
+internal type Sites = List ((String * Int) * Ast.Node String)
+
+let effectSite ctx atom rest = ((EffectRow.interfaceName (label ctx atom), -1), atom) :: rest
+
+collectSites : Context -> Int -> Ast.TypeId -> Sites -> Sites
+let collectSites ctx arity id rest =
+  let node = Ast.ty ctx.tree id
+  match node.kind with
+  | Ast.TyCon name -> ((resolve ctx name, arity), { kind = name, span = node.span }) :: rest
+  | Ast.TyApp head arg -> collectSites ctx (arity + 1) head (collectSites ctx 0 arg rest)
+  | Ast.TyParen inner -> collectSites ctx arity inner rest
+  | Ast.TyTuple items -> List.foldr (collectSites ctx 0) rest items
+  | Ast.TyRecord fields _ ->
+    List.foldr (fun field acc -> collectSites ctx 0 field.ty acc) rest fields
+  | Ast.Arrow left right annotation ->
+    let more =
+      match annotation with
+      | Some eff -> List.foldr (effectSite ctx) rest eff.labels
+      | None -> rest
+    collectSites ctx 0 left (collectSites ctx 0 right more)
+  | Ast.EffectRow labels _ -> List.foldr (effectSite ctx) rest labels
+  | _ -> rest
+
+internal sites : Context -> Ast.ItemId -> Dict Global.Name Sites -> Dict Global.Name Sites
+let sites ctx id table =
+  let add name types =
+    let uses = List.foldr (collectSites ctx 0) [] types
+    if List.isEmpty uses then table else Dict.insert (Global.name ctx.scope name) uses table
+  match (Ast.item ctx.tree id).kind with
+  | Ast.Signature _ name ty | Ast.Foreign _ _ name ty | Ast.TypeDecl _ _ name _ (Ast.Alias ty) -> add name [
+    ty
+  ]
+  | Ast.TypeDecl _ _ name _ (Ast.Union cases) -> add name (List.concatMap (fun v -> v.fields) cases)
+  | Ast.Interface _ name _ entries -> add name (List.map (fun entry -> entry.ty) entries)
+  | _ -> table
 
 // Reconstruct only the presentation names of a written signature. Using the
 // same type traversal preserves allocation order for anonymous row tails.
