@@ -68,6 +68,9 @@ collection and linking order must remain deterministic.
 
 ## 0. Reference implementation and measurements
 
+See [Compiler development tools](../bootstrap/README.md) for the seed,
+private package checks, SDK and reference commands.
+
 1. Pin an exact Rust seed revision, compiler inputs, Rust toolchain, lockfile,
    target and profile. Rebuild or verify the seed using the existing
    [bundle tooling](../scripts/compiler.py) and `fai build-info`. Retain

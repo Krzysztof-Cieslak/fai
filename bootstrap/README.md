@@ -1,0 +1,111 @@
+# Compiler development tools
+
+The [implementation guide](../docs/BOOTSTRAPPING.md) defines what to verify.
+Run the following commands from the repository root on Linux x86-64 with
+Python 3.11.4+, Git, the pinned Rust toolchain, Cargo dependencies and `cc`.
+The private `compiler` package uses the standard library only.
+
+```sh
+python3 scripts/bootstrap.py seed
+python3 scripts/bootstrap.py check
+python3 scripts/bootstrap.py sdk
+python3 scripts/bootstrap.py reference
+python3 scripts/bootstrap.py inventory
+python3 scripts/bootstrap.py baseline
+```
+
+`seed` reads the exact revision in `seed.toml` from local Git history. A
+shallow clone must fetch that commit first. It checks the source fingerprint,
+lockfile, Rust and Cranelift versions before calling the shared compiler bundle
+builder. The builder uses a matching local bundle or builds with `--locked`.
+Use `--no-build` to require an existing bundle. For a fully offline Cargo build
+set `CARGO_NET_OFFLINE=true` after fetching dependencies. `ci` is the default
+profile; `--profile package-dev` selects the optimized assertion-enabled build.
+The executable is probed again and its provenance and checksum recorded under
+`target/bootstrap/seed/`. A seed update must change the reviewed pin and
+demonstrate compatibility with the compiler sources. Keep the old revision
+available in Git.
+
+`check` formats in check-only mode, checks and tests the private package with
+its frozen graph, then builds `target/bootstrap/stage1/fai-boot`. It runs that
+binary in a fresh directory and verifies success and error responses. `main`
+returns `Unit`; process success alone cannot establish request success.
+`--fai /absolute/path/to/fai` checks compatibility with another compiler, as
+in CI. This bypasses seed selection. The executable currently supports
+`identify`; it does not yet compile programs.
+
+## Native SDK
+
+`sdk` exports **the current checkout's** Rust runtime and embedded standard
+sources. The compiler producing a Fai binary and the runtime used when that
+binary builds another program have independent identities. The exporter uses
+the archive and ordered native library flags captured by `fai-driver`, including
+bundled import libraries. `runtime-abi.json` contains machine word size, layout
+offsets and header masks from `fai-runtime`. Changes to their interpretation
+require a runtime ABI version update and matching consumer checks.
+
+The SDK is stored under `target/bootstrap/sdk/<manifest SHA-256>/`. Validation
+requires that exact digest, matching target/profile/ABI and every recorded file,
+including standard-library sources. The link probe runs after moving the kit
+and uses empty Rust homes. Only a kit selected by the trusted build environment
+may supply standard sources. A project cannot nominate its own privileged files.
+
+## Reference observations
+
+The Rust reference comes from the working checkout and records its own build
+identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
+
+- `reference` enumerates tracked `.fai` files in stable order, or takes an
+  explicit list of source paths. `syntax.jsonl` starts with a versioned compiler
+  header followed by one row per file. Each row includes the path, SHA-256 of
+  the exact bytes and an `observation` object. Tokens and trivia carry kind
+  and half-open UTF-8 byte ranges. Syntax arenas use local indices and symbol
+  spellings. Diagnostics include codes, severity, ranges and messages.
+  Erroneous input has a null formatter result. `features.json` counts syntax
+  forms per file, including compiler sources and fixtures.
+  `bootstrap/fixtures` deliberately includes malformed programs. Keep them
+  outside ordinary package checks and preserve the original bytes.
+- `compare reference.jsonl candidate.jsonl` compares two streams, reporting
+  the first differing file and field. Different producer identities are expected;
+  a different input, missing row, duplicate or empty stream is an error.
+- `inventory` loads the compiler through its frozen package session, checks
+  the package and embedded standard library, and enumerates the actual native
+  definitions, primitives and foreign calls in the entry's worker bundle.
+  Tests and unrelated projects are never mixed into a global user module scope.
+- `baseline` records the Rust compiler's cold and warm query work for five and
+  fifty unrelated modules. It checks object invalidation on body, comment,
+  ownership and revert edits. It also JIT-runs the existing unique/shared list,
+  fusion and scalar replacement controls with independent answers. Each
+  optimization is disabled and restored on the same database. The run rejects
+  leaks, missing savings and mismatched answers. Object counters, backing
+  storage and process RSS have different accounting domains. The elapsed times
+  include tracing and serve as local observations only. Use the separate
+  [uninstrumented benchmarks](../docs/BENCHMARK.md) for speed comparisons.
+
+## Optimization coverage
+
+This table ties the mechanisms in the reference implementation to the independent
+observations required when moving them to Fai. Test names refer to integration
+targets in [`crates/fai-tests/tests`](../crates/fai-tests/tests/).
+
+| Mechanism | Reference code | Observable checks |
+|---|---|---|
+| Signature cutoff, local inference and work bounds | `fai-resolve/scc`, `fai-types/infer` | `perf_guards`, `type_queries`, `local_inference` |
+| Primitive and helper inlining, composition | `fai-core/inline`, `helper_inline`, `simplify` | `primitive_forwarding`, `backend_incremental`, `initializer_order` |
+| Closure placement and direct calls | `fai-rc/escape`, `fai-codegen/emit` | `closure_escape`, `uniform_int_callbacks`, `forcing_effects` |
+| Tail loops, destination passing and recursion groups | `fai-rc/trmc`, `mutual` | `std_stack_safety`, `mutual_reuse`, `spread_self_tail` in `backend_incremental` |
+| Ownership, early drop and borrowing | `fai-rc/borrow`, `borrow_slots`, `verify` | `borrowed_buffer_scans`, `consume_fields`, `perceus_space` |
+| Reset, reuse and forwarding | `fai-rc/reuse_sig`, `forward` | `UniqueList` and `SharedList` controls, `reuse`, `persistent_cache` |
+| Fusion, generated loops and unique array updates | `fai-core/fuse`, `fai-codegen/array_loop` | `Fusion` control, `fusion_safety`, `owned_maps`, `generated_loop_facts` |
+| Register layouts, unboxing, scalar replacement | `fai-core/abi`, `fai-rc/sroa` | `Scalars` control, `float_layout`, `integer_state_returns` |
+| Niche options and direct result returns | `fai-core/niche`, `abi` | `generic_options`, `direct_result_returns`, `native_result_returns` |
+| Bounds and layout proofs | `fai-rc/bounds_sig`, `data_shapes` | `bounds_safety`, `compact_data`, `generated_loop_facts` |
+| Dictionary and constructor reduction | `fai-core/choices`, `fai-rc/local_cells` | `interface_choices`, `local_constructors`, `demanded_results` |
+| String and buffer reuse | `fai-core/reassoc`, `fai-codegen/string_loop` | `string_append`, `string_indices`, `perceus_storage` |
+| Parallel emission, shared publication and warm sessions | `fai-driver/backend`, `fai-runtime/scheduler` | `concurrent_arrays`, `session_concurrency`, `backend_incremental` |
+
+Run the tooling tests without building Rust:
+
+```sh
+python3 -m unittest discover -s scripts/tests -p test_bootstrap.py
+```

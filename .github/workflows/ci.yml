@@ -197,6 +197,14 @@ jobs:
       - name: Validate locked package workspace
         if: needs.changes.outputs.mode == 'compiler' || needs.changes.outputs.mode == 'packages'
         run: python scripts/ci.py validate-packages
+      - name: Exercise the private compiler and its reference measurements
+        if: needs.changes.outputs.compiler == 'true'
+        run: |
+          python scripts/bootstrap.py check --fai '${{ steps.compiler.outputs.binary }}'
+          python scripts/bootstrap.py sdk
+          python scripts/bootstrap.py inventory
+          python scripts/bootstrap.py baseline
+          python scripts/bootstrap.py reference samples/Hello.fai compiler/src/Main.fai bootstrap/fixtures/*.fai
       - name: Native package checks
         if: needs.changes.outputs.package_checks != '[]'
         run: |
