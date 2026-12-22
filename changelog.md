@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-### Added
+### Deferred
 - Add polymorphic inference, higher-order functions, pattern coverage,
   closure storage, list reuse and interprocedural ownership to the private
   Fai compiler. Compare its local types and ownership with Rust.
@@ -18,6 +18,43 @@
   retained query storage over repeated source edits.
 - Add a private Fai compiler package and a reproducible Rust seed check for
   self-hosting development.
+- Preserve forwarded callback effects in Rust local, pattern and expression
+  type queries for functions with explicit effect-polymorphic signatures.
+
+### Highlights
+
+- HTTP/1.1 servers now keep connections open across requests and send
+  pipelined responses in order. A bounded writer lets handlers make progress
+  while earlier responses are being sent.
+- Search binary data with `Bytes.find` and `Bytes.findIn`, join chunks with
+  `Bytes.concatMany`, split text at the first separator with `String.splitOnce`,
+  and read a single decoded query parameter with `Url.queryValue`.
+- Native code now allocates fewer temporary objects when working with
+  `Result`, closures, byte buffers and streams. The scheduler also reduces
+  the cost of passing messages and managing large groups of tasks.
+- The compiler avoids exponential memory growth on repeated nested patterns.
+  Fixes cover or-pattern bindings, captured local functions, mutual recursion
+  and incorrect field reads in `Result` branches.
+
+### Upgrading from Fai 0.1
+
+- Run `fai upgrade` to select the latest stable compiler. Update your project's
+  `fai-version` requirement and any exact toolchain pin to permit `0.2.0`.
+  For the separately released libraries, use `web` 0.2.0 and the other
+  packages' 0.1.1 releases. Run `fai update` to refresh dependency pins.
+- **Custom `Net` implementations** must provide `sendMany`. A simple fallback
+  calls the existing send function with `Bytes.concatMany chunks`.
+- **HTTP servers** can send `Connection: close` to keep one request per
+  connection. Handler invocation does not guarantee delivery of the previous
+  reply. Use `Http.bodyBytes` or `Http.bodyText` when you need one combined
+  request body.
+- **Or-patterns** must bind the same names exactly once in each alternative,
+  with compatible types. Use `_` or separate arms when the bindings differ.
+
+<details>
+<summary>Full list of changes</summary>
+
+### Added
 - Allow release preparation to keep explicitly deferred changelog entries
   under `[Unreleased]` across compiler releases.
 - Add `Url.queryValue` for the first decoded value of a case-sensitive query
@@ -37,8 +74,6 @@
 - Transfer exclusively owned inline buffers and boxed numbers through channels
   without atomic counting, including direct fields of a unique compact message.
   Retained aliases and substring views keep shared publication.
-- Preserve forwarded callback effects in Rust local, pattern and expression
-  type queries for functions with explicit effect-polymorphic signatures.
 - Pass completed HTTP response chunks directly to the sender or the bounded
   writer for simple keep-alive replies. Admission still counts the full head
   and body, and a failed buffered body sends no prefix.
@@ -349,6 +384,8 @@
   single-worker queue by polling nonblocking between bounded task batches.
 - Use full HTTPS package URLs in onboarding examples so they work with the
   released 0.1.0 compiler.
+
+</details>
 
 ## [0.1.0] - 2026-10-15
 
