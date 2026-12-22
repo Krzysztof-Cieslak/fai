@@ -58,7 +58,7 @@ let variantHead span wanted index nodes fields state =
         variantHead span (Ast.typeIndex func) (index - 1) rest (arg :: fields) state
       | Ast.TyParen inner -> variantHead span (Ast.typeIndex inner) (index - 1) rest fields state
       | Ast.TyCon name ->
-        if String.contains "." name then
+        if String.contains name "." then
           ([], Cursor.report "FAI1020" span "a union constructor name cannot be qualified" state)
         else
           ([{ fields = fields, name = name, span = span }], state)
