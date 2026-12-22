@@ -4,6 +4,7 @@ mod emit;
 mod ir;
 mod jit;
 mod runtime;
+mod supervision;
 mod validate;
 
 use std::ffi::OsString;
@@ -95,11 +96,23 @@ fn requests(args: &[OsString]) -> Result<Vec<Value>> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [flag, request] = args.as_slice()
-        && flag == "--jit"
+    if let [flag, request, options @ ..] = args.as_slice()
+        && (flag == "--jit" || flag == "--jit-pure" || flag == "--jit-bounded")
     {
         fai_runtime::worker_limits::apply_run_limits();
-        return match read(Path::new(request)).and_then(|bytes| jit::run(&bytes)) {
+        let outcome = if flag == "--jit-bounded" {
+            supervision::run(Path::new(request), options)
+        } else if options.is_empty() {
+            let policy = if flag == "--jit-pure" {
+                jit::Execution::NoForeign
+            } else {
+                jit::Execution::Ordinary
+            };
+            read(Path::new(request)).and_then(|bytes| jit::run(&bytes, policy))
+        } else {
+            Err(Fault::new("unexpected JIT options"))
+        };
+        return match outcome {
             Ok(status) => ExitCode::from(u8::try_from(status).unwrap_or(1)),
             Err(error) => {
                 eprintln!("{}", json!({"version": VERSION, "ok": false, "error": error}));

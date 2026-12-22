@@ -6,7 +6,7 @@ internal type Issue = {
   code : String,
   help : Option String,
   message : String,
-  related : List (Span * String),
+  related : List (Option String * Span * String),
   signature : Option String,
   span : Span
 }

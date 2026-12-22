@@ -1,7 +1,9 @@
 module ContractProtocol
 
 internal type Options = {
+  cleanup : Int,
   denyFocused : Bool,
+  discovery : Option Int,
   examples : Bool,
   filter : String,
   list : Bool,
@@ -13,7 +15,9 @@ internal type Options = {
 
 internal defaults : Options
 let defaults = {
+  cleanup = 5000,
   denyFocused = false,
+  discovery = None,
   examples = false,
   filter = "",
   list = false,
@@ -22,6 +26,9 @@ let defaults = {
   timeout = 30000,
   trials = 100
 }
+
+internal discoveryTimeout : Options -> Int
+let discoveryTimeout options = Option.withDefault options.timeout options.discovery
 
 let integer raw =
   match Int.fromString raw with
@@ -36,6 +43,10 @@ let parseOption key value options =
   | ("--size", Some n) -> if n >= 0 && n <= 1000000 then Some { options with size = n } else None
   | ("--timeout-ms", Some n) ->
     if n > 0 && n <= 2147483647 then Some { options with timeout = n } else None
+  | ("--discovery-ms", Some n) ->
+    if n > 0 && n <= 2147483647 then Some { options with discovery = Some n } else None
+  | ("--cleanup-ms", Some n) ->
+    if n >= 0 && n <= 2147483647 then Some { options with cleanup = n } else None
   | _ -> None
 
 internal parse : Options -> List String -> Result (Options * List String) String

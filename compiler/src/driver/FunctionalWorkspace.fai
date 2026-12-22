@@ -42,18 +42,45 @@ let demand key run =
 
 let located path issue = { issue = issue, path = path }
 
+let report path issue run =
+  let output = run.output
+  { run with output = { output with diagnostics = located path issue :: output.diagnostics } }
+
 diagnose : String -> Syntax.Span -> String -> String -> Run -> Run
 let diagnose path span code reason run =
-  let item = located path (Syntax.issue code span.start span.finish reason)
-  let output = run.output
-  { run with output = { output with diagnostics = item :: output.diagnostics } }
+  report path (Syntax.issue code span.start span.finish reason) run
+
+// Native queries carry a definition identity through callers. Resolve its
+// location only on failure so a source move cannot invalidate native code.
+let rejected fallback problem run =
+  let owner = Option.withDefault problem.id (Global.owner problem.id)
+  let (base, index) = demand (FunctionalBackend.Frontend FunctionalQueries.Index) run
+  let path =
+    match index with
+    | FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.Modules files)) ->
+      match Dict.get (Global.file owner.scope) files with
+      | Some [path] -> path
+      | _ -> fallback
+    | _ -> fallback
+  let checked =
+    // A called member can be the first demand for its file. Obtain the
+    // normal file diagnostics, including signature labels and related errors.
+    if Dict.member owner base.output.signatures then base else check base path
+  if not (List.isEmpty checked.output.diagnostics) then
+    checked
+  else
+    let (next, result) = demand (FunctionalBackend.Frontend (FunctionalQueries.File path)) checked
+    match result with
+    | FunctionalBackend.Semantic (FunctionalQueries.Collected file) ->
+      let issue = Functional.locate file { problem with id = owner }
+      report path issue next
+    | _ -> diagnose path (Syntax.span 0 0) problem.reason.code problem.reason.message next
 
 let failed name result run =
-  let why =
-    match result with
-    | FunctionalBackend.Failed message -> message
-    | _ -> "missing compiler result"
-  diagnose name (Syntax.span 0 0) "FAI7002" why run
+  match result with
+  | FunctionalBackend.Rejected problem -> rejected name problem run
+  | FunctionalBackend.Failed why -> diagnose name (Syntax.span 0 0) "FAI7001" why run
+  | _ -> diagnose name (Syntax.span 0 0) "FAI7001" "missing compiler result" run
 
 check : Run -> String -> Run
 let check run path =
@@ -87,29 +114,79 @@ let objects names run =
     | FunctionalBackend.Native batch -> objects rest (store (Global.text id) batch next)
     | _ -> failed (Global.text id) result next
 
-linked : String -> Global.Name -> Option Global.Name -> Run -> Run
-let linked path main runtime run =
+// A directory can contain several independent programs. Validate every
+// declaration in a file reached from this entry or its runtime, even if
+// only one member is called. The full-workspace commands already did so.
+let reachedFile index found id =
+  match Dict.get (Global.file id.scope) index with
+  | Some [path] -> Set.insert path found
+  | _ -> found
+
+emit : Option (Set String) -> List Global.Name -> Run -> Run
+let emit validated names run =
+  match validated with
+  | None -> objects names run
+  | Some prior ->
+    let (next, index) = demand (FunctionalBackend.Frontend FunctionalQueries.Index) run
+    match index with
+    | FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.Modules files)) ->
+      let reached = List.foldl (reachedFile files) Set.empty names
+      let more = Set.toList (Set.difference reached prior)
+      let ready = List.foldl check next more
+      if List.isEmpty ready.output.diagnostics then objects names ready else ready
+    | _ -> failed "workspace" index next
+
+linked : Option (Set String) -> String -> Global.Name -> Option Global.Name -> Run -> Run
+let linked validated path main runtime run =
   let (reached, result) = demand (FunctionalBackend.Reachable main) run
   match result with
   | FunctionalBackend.Definitions ids ->
     match runtime with
-    | None -> objects ids reached
+    | None -> emit validated ids reached
     | Some builder ->
       let (ready, dependencies) = demand (FunctionalBackend.Reachable builder) reached
       match dependencies with
       | FunctionalBackend.Definitions extras ->
-        objects (Set.toList (Set.fromList (List.append ids extras))) ready
+        emit validated (Set.toList (Set.fromList (List.append ids extras))) ready
       | _ -> failed path dependencies ready
   | _ -> failed path result reached
 
-entry : String -> Functional.Module -> Run -> Run
-let entry path file run =
+let selectedRuntime custom run =
+  match custom with
+  | Some site -> (run, Some (None, site.binding, "runtime value selected here"))
+  | None ->
+    let path = Library.key "Prelude"
+    let (next, result) = demand (FunctionalBackend.Frontend (FunctionalQueries.File path)) run
+    let location =
+      match result with
+      | FunctionalBackend.Semantic (FunctionalQueries.Collected file) ->
+        Dict.get (Global.name "Prelude" "defaultRuntime") file.locations
+      | _ -> None
+    (next, Option.map (fun site ->
+      (Some path, site.binding, "runtime value selected here")) location)
+
+let invalidEntry path main custom error run =
+  let message = ProgramEntry.message error
+  match (error, custom) with
+  | (ProgramEntry.Builder, Some site) -> diagnose path site.binding "FAI0007" message run
+  | (ProgramEntry.Incompatible, _) ->
+    let (next, label) = selectedRuntime custom run
+    let issue = Syntax.issue "FAI0007" main.start main.finish message
+    let related = Option.withDefault [] (Option.map (fun item -> [item]) label)
+    report path { issue with related = related } next
+  | _ -> diagnose path main "FAI0007" message run
+
+entry : Option (Set String) -> String -> Functional.Module -> Run -> Run
+let entry validated path file run =
   let main = Global.name file.name "main"
   let runtime = Global.name file.name "runtime"
   let (base, mode) = demand (FunctionalBackend.Frontend FunctionalQueries.Standard) run
   let standard = mode = FunctionalBackend.Semantic (FunctionalQueries.HostPrelude true)
   match (Dict.get main file.locations, Dict.get runtime file.locations, standard) with
-  | (None, _, _) -> diagnose path file.header "FAI0004" "this module has no main definition" base
+  | (None, _, true) ->
+    diagnose "" (Syntax.span 0 0) "FAI0004" "no entry point: define `public main : Runtime -> Unit`" base
+  | (None, _, false) ->
+    diagnose path file.header "FAI0004" "this module has no main definition" base
   | (_, Some site, false) ->
     diagnose path site.binding "FAI7001" "custom runtime requires capability lowering" run
   | (Some site, custom, _) ->
@@ -121,15 +198,18 @@ let entry path file run =
         FunctionalBackend.Launcher main
     let (next, launch) = demand query base
     match launch with
-    | FunctionalBackend.Failed why -> diagnose path site.binding "FAI0007" why next
+    | FunctionalBackend.InvalidEntry error -> invalidEntry path site.binding custom error next
     | FunctionalBackend.Native batch ->
-      linked path main (if standard then Some builder else None) (store "$launcher" batch next)
+      linked validated path main (if standard then
+        Some builder
+      else
+        None) (store "$launcher" batch next)
     | _ -> failed path launch next
 
-let executable path run =
+let executable validated path run =
   let (next, result) = demand (FunctionalBackend.Frontend (FunctionalQueries.File path)) run
   match result with
-  | FunctionalBackend.Semantic (FunctionalQueries.Collected file) -> entry path file next
+  | FunctionalBackend.Semantic (FunctionalQueries.Collected file) -> entry validated path file next
   | _ -> failed path result next
 
 let missingTest message = Err (Global.problem "FAI6002" message)
@@ -139,12 +219,14 @@ let testLaunch path id run =
   let (next, launch) = demand (FunctionalBackend.ProgramLauncher id builder) run
   match launch with
   | FunctionalBackend.Native batch ->
-    let done = linked path id (Some builder) (store "$launcher" batch next)
+    let done = linked None path id (Some builder) (store "$launcher" batch next)
     let output = done.output
     let clean = { done with output = run.output }
     match output.diagnostics with
     | [] -> (clean, Ok output.objects)
     | first :: _ -> (clean, missingTest first.issue.message)
+  | FunctionalBackend.Rejected problem -> (next, missingTest problem.reason.message)
+  | FunctionalBackend.InvalidEntry error -> (next, missingTest (ProgramEntry.message error))
   | FunctionalBackend.Failed reason -> (next, missingTest reason)
   | _ -> (next, missingTest "missing test launcher")
 
@@ -224,7 +306,9 @@ let selected mode paths validation libraries db =
           match graph with
           | FunctionalBackend.Components groups -> objects (Dict.keys groups) next
           | _ -> failed "workspace" graph next
-      | ScalarWorkspace.Executable path -> executable path checked
+      | ScalarWorkspace.Executable path ->
+        let validated = if paths = validation then None else Some (Set.fromList validation)
+        executable validated path checked
     else
       checked
   let work = ready.trace

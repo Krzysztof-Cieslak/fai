@@ -98,11 +98,27 @@ A supervised test pauses on a loopback socket after the first live event.
 The same daemon must diagnose a new edit while that test waits. Once released,
 the test reports its original assertion coordinates and the daemon accepts a
 repair. Piped execution checks UTF-8, CRLF input, EOF and separate stderr.
+For ordinary comparisons, named-worker preparation and execution each have
+a two-minute budget. Separate deadline checks bound a nonterminating suite
+description, cancel a sleeping case, retain its fixture's output and cleanup
+failure, and verify that the next case can still run. An application-reported
+error containing the word “deadline” must remain an operation error.
 The top-level language samples share one source group so cross-module
 references resolve. Both clients check and format that group and run the
-stream pipeline with its known result.
+stream pipeline with its known result. They also run the row-polymorphic
+sum over an empty list and over concrete records with extra fields.
+Startup diagnostics cover missing and invalid entries, custom builder arity
+and mismatched arguments, including the selected runtime's declaration.
+Both JIT and native code apply a function-valued `main` to a custom record
+whose extra fields affect the required offset.
+The directory replay also keeps a broken file visible to workspace checks,
+builds an independent entry, then adds and removes its only call into that
+file. An unsuccessful build must preserve the previous executable.
 
-Both clients build the frozen `fai-boot` executable through its manifest.
+The frozen compiler project contains the complete library, both executable
+entries and all compiler test modules. Both clients check the test directory
+in its package role and execute a named document edit test. They build the
+`fai-boot` executable through its manifest.
 Each resulting compiler checks its own sources against the relocated SDK.
 The checks must agree on signatures, local types and query work. The package
 builds use different producing compilers, so their two binary digests are
@@ -110,10 +126,11 @@ reported separately from the byte-for-byte generation comparison above.
 Each host also copies the tracked source-package manifests and Fai files,
 including the workspace's path replacements. Both clients resolve the entire
 workspace offline for that host. They must produce identical locks covering
-every member. With those pins frozen, every publishable library's source
-directory must typecheck with matching diagnostics, including warnings.
-The comparison retains the native lock and source checksums. This check
-does not run the libraries' own test or integration programs.
+every member. With those pins frozen, both clients check each publishable
+library's source directory independently, then every complete member,
+including private examples, executable scopes and test sources. All diagnostics,
+including warnings, must agree. The comparison retains the native lock and
+source checksums. Test bodies and integration programs have separate runners.
 
 The **Private compiler compatibility** workflow reads the release host
 catalog. While the workflow is outside the default branch, push a reviewed
@@ -312,9 +329,12 @@ for the checks inside a compiler profile.
 `reports/qualification-ci.json` is published only for a complete comparison.
 The manual **Compiler qualification** workflow runs the same commands and
 keeps raw artifacts for 14 days. While the workflow is outside the default
-branch, a push to `bootstrap/self-build-qualification` requests this run
-only when the head commit includes `Fai-Qualification=isolated` in its
-message. This selects the exact pushed source. The job builds a checksum-pinned
+branch, a push to `bootstrap/self-build-qualification` or
+`bootstrap/production-compatibility` requests this run only when the head
+commit includes `Fai-Qualification=isolated` in its message. On the client
+branch, include `Fai-Qualification=native` as a separate line in the same
+commit to run both independent comparisons on the exact same source.
+The job builds a checksum-pinned
 Bubblewrap on Ubuntu 22.04 and checks that nested user namespaces are disabled
 inside the isolated build. The compiler and SDK in an archive are
 executable native code; only execute trusted artifacts. To recover from a

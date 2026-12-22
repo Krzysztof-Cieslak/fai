@@ -10,6 +10,7 @@ use fai_diagnostics::Diagnostic;
 use fai_span::{ByteOffset, SourceMap, Span, SpanResolver, TextRange};
 use serde::Deserialize;
 
+use super::named::{self, Termination};
 use super::{
     ContractEvent, ContractLocation, ContractMeta, ContractSource, ContractSourceOrigin,
     ContractStatus, ResultStatus, TestConfig, TestFailure, TestOptions, TestOutcome, TestSummary,
@@ -62,6 +63,10 @@ pub fn prepare_candidate_tests(
         config.max_size.to_string(),
         "--timeout-ms".into(),
         super::test_timeout().as_millis().clamp(1, i32::MAX as u128).to_string(),
+        "--discovery-ms".into(),
+        named::discovery_timeout().as_millis().clamp(1, i32::MAX as u128).to_string(),
+        "--cleanup-ms".into(),
+        named::cleanup_timeout().as_millis().min(i32::MAX as u128).to_string(),
     ];
     if let Some(pattern) = filter {
         args.extend(["--filter".into(), pattern.to_owned()]);
@@ -128,6 +133,7 @@ struct Row {
     names: Vec<String>,
     source: String,
     failures: Vec<super::named::Issue>,
+    termination: Option<Termination>,
     status: String,
     code: String,
     message: String,
@@ -207,19 +213,22 @@ impl Locations {
 }
 
 fn status(row: &Row) -> Result<ContractStatus, String> {
+    if let Some(termination) = row.termination {
+        if row.status != "failed" || !matches!(row.code.as_str(), "FAI6003" | "FAI6010") {
+            return Err("inconsistent test worker termination".into());
+        }
+        return Ok(match termination {
+            Termination::Timeout => ContractStatus::TimedOut,
+            Termination::Crash => ContractStatus::Crashed,
+        });
+    }
     match (row.status.as_str(), row.code.as_str()) {
         ("passed", "") => Ok(ContractStatus::Passed),
         ("listed", "") => Ok(ContractStatus::Listed),
         ("skipped", "") => Ok(ContractStatus::Skipped),
         ("failed", "FAI6001" | "FAI6009") => Ok(ContractStatus::Failed),
         ("failed", "FAI6002" | "FAI6005" | "FAI6006") => Ok(ContractStatus::NotRun),
-        ("failed", "FAI6003" | "FAI6010")
-            if row.message.contains("deadline") || row.message.contains("timed out") =>
-        {
-            Ok(ContractStatus::TimedOut)
-        }
         ("failed", "FAI6003") => Ok(ContractStatus::Crashed),
-        ("failed", "FAI6010") if row.failures.is_empty() => Ok(ContractStatus::Crashed),
         ("failed", "FAI6010") => Ok(ContractStatus::Errored),
         _ => Err(format!("incompatible test outcome: {} {}", row.status, row.code)),
     }
@@ -235,10 +244,19 @@ struct Cases<'a> {
 }
 
 impl Cases<'_> {
-    fn add(&mut self, row: Row) -> Result<(), String> {
+    fn add(&mut self, mut row: Row) -> Result<(), String> {
         let root = self.inputs.span(&row.path, row.span)?;
         if matches!(row.code.as_str(), "FAI6007" | "FAI6008") {
-            self.diagnostics.push(Diagnostic::error(code(&row.code)?, row.message, root));
+            let message = match row.termination {
+                None => row.message,
+                Some(Termination::Timeout) => {
+                    named::discovery_error(&named::Completion::TimedOut(row.message, vec![]))
+                }
+                Some(Termination::Crash) => {
+                    named::discovery_error(&named::Completion::Crashed(row.message))
+                }
+            };
+            self.diagnostics.push(Diagnostic::error(code(&row.code)?, message, root));
             return Ok(());
         }
         let status = status(&row)?;
@@ -263,6 +281,9 @@ impl Cases<'_> {
             output: (!row.stdout.is_empty()).then_some(row.stdout),
         };
         if event.kind == "case" {
+            if let Some(termination) = row.termination {
+                row.failures.push(termination.issue(&row.source, &row.message));
+            }
             if row.names.is_empty() || row.names.iter().any(String::is_empty) {
                 return Err("empty named test path".into());
             }
@@ -279,7 +300,9 @@ impl Cases<'_> {
                 event.reason = Some(row.message.clone());
             }
             for issue in row.failures {
-                let at = self.inputs.site(self.sites, &issue.source, span)?;
+                // An unsited fixture error belongs to the suite root. A
+                // supervisor issue explicitly names the interrupted leaf.
+                let at = self.inputs.site(self.sites, &issue.source, root)?;
                 let (origin, location) = self.inputs.resolve(at)?;
                 let failure = TestFailure {
                     kind: issue.kind,
@@ -422,7 +445,11 @@ impl CandidateTests {
         for issue in report.compilation.diagnostics {
             let span = self.coordinates.span(&issue.path, issue.span)?;
             let text = self.coordinates.map.text(span.source()).ok_or("missing test input")?;
-            cases.diagnostics.push(issue.diagnostic(span, text)?);
+            cases
+                .diagnostics
+                .push(issue.diagnostic(span, text, |path, offsets| {
+                    self.coordinates.span(path, offsets)
+                })?);
         }
         for issue in report.compilation.warnings {
             let span = self.coordinates.span(&issue.path, issue.span)?;
@@ -525,6 +552,74 @@ mod tests {
         let mut map = SourceMap::new();
         let id = map.add("tests/T.fai".into(), "module T\n// λ\nexample: false\n".to_owned());
         Locations { map, keys: BTreeMap::from([("t".to_owned(), id)]) }
+    }
+
+    fn worker_error() -> Row {
+        serde_json::from_value(serde_json::json!({
+            "path": "t", "span": [15, 29], "symbol": null, "ordinal": 0, "binders": [],
+            "kind": "case", "suite": "T", "names": ["worker"], "source": "",
+            "failures": [], "status": "failed", "code": "FAI6010",
+            "message": "the application deadline timed out", "stdout": ""
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_user_message_about_deadlines_is_an_ordinary_error() {
+        assert_eq!(status(&worker_error()).unwrap(), ContractStatus::Errored);
+    }
+
+    #[test]
+    fn an_empty_hard_stop_response_is_still_a_timeout() {
+        let mut row = worker_error();
+        row.message.clear();
+        row.termination = Some(Termination::Timeout);
+        assert_eq!(status(&row).unwrap(), ContractStatus::TimedOut);
+    }
+
+    #[test]
+    fn a_crash_retains_its_status_regardless_of_captured_text() {
+        let mut row = worker_error();
+        row.termination = Some(Termination::Crash);
+        assert_eq!(status(&row).unwrap(), ContractStatus::Crashed);
+    }
+
+    #[test]
+    fn a_worker_cannot_claim_both_success_and_termination() {
+        let mut row = worker_error();
+        row.termination = Some(Termination::Timeout);
+        row.status = "passed".into();
+        assert!(status(&row).is_err());
+    }
+
+    #[test]
+    fn cleanup_and_timeout_can_have_different_source_locations() {
+        let locations = input();
+        let sites = BTreeMap::from([("leaf".to_owned(), ("t".to_owned(), [0, 8]))]);
+        let mut cases = Cases {
+            inputs: &locations,
+            sites: &sites,
+            config: TestConfig::default(),
+            metadata: vec![],
+            events: vec![],
+            diagnostics: vec![],
+        };
+        let mut row = worker_error();
+        row.source = "leaf".to_owned();
+        row.termination = Some(Termination::Timeout);
+        row.failures.push(named::Issue {
+            source: String::new(),
+            kind: "operation".to_owned(),
+            expected: String::new(),
+            actual: String::new(),
+            message: "fixture cleanup: failed".to_owned(),
+            context: vec![],
+        });
+        cases.add(row).unwrap();
+        assert_eq!(cases.events[0].status, ContractStatus::TimedOut);
+        assert_eq!(cases.diagnostics.len(), 2);
+        assert_eq!(cases.diagnostics[0].primary, locations.span("t", [15, 29]).unwrap());
+        assert_eq!(cases.diagnostics[1].primary, locations.span("t", [0, 8]).unwrap());
     }
 
     #[test]

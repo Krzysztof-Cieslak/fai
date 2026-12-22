@@ -25,6 +25,10 @@ CASES = {
 }
 
 MISSING = b"module Negative\n// \xce\xbb\nlet problem = Absent.value\n"
+# A qualified diagnostic uses the spelling from the current source file.
+# The internal lookup can carry a different, package-qualified module name.
+MISSING_EDIT = (b'message = "no module named `" ++ head',
+                b'message = "could not locate module `" ++ head')
 ARITHMETIC = (b"module Arithmetic\nlet add x y = x + y\n"
               b"public main : Runtime -> Unit / { Console }\n"
               b"let main rt = rt.console.writeLine (Int.toString (add 40 2))\n")
@@ -190,10 +194,9 @@ def mutations(seed, inputs, binaries, baseline, folder):
     original = measure.workspace_tools(inputs, producer)
     expected = rust_error(seed, negative)
     check(diagnostic(original, negative) == expected, "initial compiler diagnostic is incorrect")
-    altered = inputs.edited(folder / "messages", "types/FunctionalQueries.fai",
-                            b'"no module named `"', b'"could not locate module `"')
+    altered = inputs.edited(folder / "messages", "types/FunctionalQueries.fai", *MISSING_EDIT)
     exe, changed = altered.build(producer, folder / "message", detailed=False)
-    first = changed_definition(baseline, changed, "FunctionalQueries.absent")
+    first = changed_definition(baseline, changed, "FunctionalQueries.qualifiedIssue")
     actual = diagnostic(measure.workspace_tools(inputs, exe), negative)
     check(actual == {**expected, "message": "could not locate module `Absent` in scope"},
           "modified compiler did not produce the new diagnostic")

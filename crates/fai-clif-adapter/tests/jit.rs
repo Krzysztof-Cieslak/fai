@@ -1,9 +1,11 @@
 //! Exercise the isolated JIT boundary, including symbol and calling-convention checks.
 
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use serde_json::{Value, json};
+use wait_timeout::ChildExt;
 
 fn unit(cell: &str, arity: u64) -> Value {
     let words = [1_u64 << 38, 0, 48, 0, arity, 0];
@@ -27,10 +29,29 @@ fn image() -> Value {
 
 #[track_caller]
 fn invoke(input: &Value) -> std::process::Output {
+    worker(input, "--jit", &[])
+}
+
+#[track_caller]
+fn worker(input: &Value, mode: &str, options: &[&str]) -> std::process::Output {
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("image.json");
     fs::write(&file, input.to_string()).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_fai-clif-adapter")).arg("--jit").arg(file).output().unwrap()
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fai-clif-adapter"))
+        .arg(mode)
+        .arg(file)
+        .args(options)
+        .env("FAI_WORKERS", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if child.wait_timeout(Duration::from_secs(30)).unwrap().is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("JIT worker did not terminate");
+    }
+    child.wait_with_output().unwrap()
 }
 
 #[track_caller]
@@ -55,6 +76,63 @@ fn scheduled_entry_uses_a_fresh_runtime() {
     program["concurrent"] = json!(true);
     let output = invoke(&program);
     assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn pure_preparation_never_loads_a_native_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut program = image();
+    program["libraries"] = json!([dir.path().join("unused-native-library")]);
+    program["units"][0]["imports"] = json!([{"name":"unused_native","params":[],"returns":[]}]);
+    let output = worker(&program, "--jit-pure", &[]);
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn bounded_entry_completes_with_no_cleanup_grace() {
+    let output = worker(&image(), "--jit-bounded", &["20000", "20000", "0"]);
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn bounded_entry_rejects_a_zero_execution_deadline() {
+    let output = worker(&image(), "--jit-bounded", &["20000", "0", "1000"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid JIT deadline"));
+}
+
+#[test]
+fn bounded_entry_retains_preparation_errors() {
+    let mut program = image();
+    program["builder"] = json!("unknown");
+    let output = worker(&program, "--jit-bounded", &["20000", "1", "0"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing JIT entry"));
+}
+
+#[test]
+fn bounded_entry_cancels_a_parked_root_before_the_hard_stop() {
+    let mut program = image();
+    let unit = &mut program["units"][0];
+    unit["imports"] = json!([{"name":"fai_sleep","params":["i64"],"returns":["i64"]}]);
+    unit["functions"][0]["blocks"] = json!([{
+        "params":["i64","i64"],
+        "ops":[{"const":["i64",120001]},{"call":["fai_sleep",[2]]}],
+        "exit":{"return":[3]}
+    }]);
+    let output = worker(&program, "--jit-bounded", &["20000", "20", "10000"]);
+    assert_eq!(output.status.code(), Some(124), "{output:?}");
+}
+
+#[test]
+fn a_noncooperative_loop_stops_after_cleanup_grace() {
+    let mut program = image();
+    program["units"][0]["functions"][0]["blocks"] = json!([
+        {"params":["i64","i64"],"ops":[],"exit":{"jump":[1,[]]}},
+        {"params":[],"ops":[],"exit":{"jump":[1,[]]}}
+    ]);
+    let output = worker(&program, "--jit-bounded", &["20000", "20", "10"]);
+    assert_eq!(output.status.code(), Some(125), "{output:?}");
 }
 
 #[test]

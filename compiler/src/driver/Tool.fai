@@ -22,38 +22,54 @@ let command exe arguments = {
   stdoutMode = 0
 }
 
-drain : ProcessHost.Process -> ProcessHost.Session -> Int -> List Bytes -> List Bytes -> Result (String * String) String / { ProcessHost.Process }
+internal type Failure =
+  | Deadline
+  | Failed String
+
+let failure error = if error.kind = 6 then Deadline else Failed error.message
+
+drain : ProcessHost.Process -> ProcessHost.Session -> Int -> List Bytes -> List Bytes -> Result (String * String) Failure / { ProcessHost.Process }
 let drain host session total out errors =
   match host.next session with
-  | Err failure -> Err failure.message
+  | Err problem -> Err (failure problem)
   | Ok None ->
     let stdout = Bytes.toString (Bytes.concatMany (List.reverse out))
     let stderr = Bytes.toString (Bytes.concatMany (List.reverse errors))
     match (stdout, stderr) with
     | (Some output, Some diagnostics) -> Ok (output, diagnostics)
-    | _ -> Err "tool output is not UTF-8"
+    | _ -> Err (Failed "tool output is not UTF-8")
   | Ok (Some chunk) ->
     let size = total + Bytes.length chunk.bytes
     if size > 1048576 then
-      Err "tool output exceeds 1 MiB"
+      Err (Failed "tool output exceeds 1 MiB")
     else if chunk.stderr then
       drain host session size out (chunk.bytes :: errors)
     else
       drain host session size (chunk.bytes :: out) errors
 
-internal bounded : ProcessHost.Process -> Int -> String -> List String -> Result (String * String) String / { ProcessHost.Process }
-let bounded host timeout exe arguments =
+// The JIT supervisor can finish with a response during cancellation.
+// Keep that exit status separate from a process killed by its parent.
+internal observed : ProcessHost.Process -> Int -> String -> List String -> Result (ProcessHost.Exit * String * String) Failure / { ProcessHost.Process }
+let observed host timeout exe arguments =
   match host.start [command exe arguments] { options with timeoutMs = Some timeout } with
-  | Err failure -> Err failure.message
+  | Err problem -> Err (failure problem)
   | Ok session ->
     let result = drain host session 0 [] []
     let report = host.close session
     match (result, report.failure, report.cleanup, report.exits) with
-    | (Err message, _, _, _) -> Err message
-    | (_, Some failure, _, _) -> Err failure.message
-    | (_, _, failure :: _, _) -> Err failure.message
-    | (Ok streams, None, [], [Some (ProcessHost.Exited 0)]) -> Ok streams
-    | (Ok (stdout, stderr), _, _, _) -> Err (exe ++ " failed: " ++ stderr ++ stdout)
+    | (Err problem, _, _, _) -> Err problem
+    | (_, Some problem, _, _) -> Err (failure problem)
+    | (_, _, problem :: _, _) -> Err (failure problem)
+    | (Ok (stdout, stderr), None, [], [Some status]) -> Ok (status, stdout, stderr)
+    | _ -> Err (Failed (exe ++ " returned no exit status"))
+
+internal bounded : ProcessHost.Process -> Int -> String -> List String -> Result (String * String) String / { ProcessHost.Process }
+let bounded host timeout exe arguments =
+  match observed host timeout exe arguments with
+  | Err Deadline -> Err "process deadline exceeded"
+  | Err (Failed why) -> Err why
+  | Ok (ProcessHost.Exited 0, stdout, stderr) -> Ok (stdout, stderr)
+  | Ok (_, stdout, stderr) -> Err (exe ++ " failed: " ++ stderr ++ stdout)
 
 internal capture : ProcessHost.Process -> String -> List String -> Result (String * String) String / { ProcessHost.Process }
 let capture host exe arguments = bounded host 120000 exe arguments

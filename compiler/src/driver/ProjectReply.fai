@@ -1,8 +1,13 @@
 module ProjectReply
 
-let related pair =
-  match pair with
-  | (site, label) -> JsonText.array [TreeReport.span site, JsonText.string label]
+let related item =
+  match item with
+  | (None, site, label) -> JsonText.array [TreeReport.span site, JsonText.string label]
+  | (Some path, site, label) -> JsonText.array [
+    JsonText.string path,
+    TreeReport.span site,
+    JsonText.string label
+  ]
 
 diagnostic : ScalarWorkspace.Diagnostic -> String
 let diagnostic located =

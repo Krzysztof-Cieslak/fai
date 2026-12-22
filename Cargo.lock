@@ -853,6 +853,7 @@ dependencies = [
  "serde_json",
  "target-lexicon",
  "tempfile",
+ "wait-timeout",
 ]
 
 [[package]]

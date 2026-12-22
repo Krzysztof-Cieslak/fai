@@ -507,25 +507,11 @@ pub fn execute_tests(plan: &TestPlan, on_event: &mut dyn FnMut(&ContractEvent)) 
                 }
                 named::Completion::Crashed(message) => {
                     status = ContractStatus::Crashed;
-                    vec![named::Issue {
-                        kind: "operation".to_owned(),
-                        message: format!("test worker crashed: {message}"),
-                        actual: String::new(),
-                        expected: String::new(),
-                        context: Vec::new(),
-                        source: case.metadata.source.clone(),
-                    }]
+                    vec![named::Termination::Crash.issue(&case.metadata.source, &message)]
                 }
                 named::Completion::TimedOut(message, mut issues) => {
                     status = ContractStatus::TimedOut;
-                    issues.push(named::Issue {
-                        kind: "operation".to_owned(),
-                        message: format!("test worker timed out: {message}"),
-                        actual: String::new(),
-                        expected: String::new(),
-                        context: Vec::new(),
-                        source: case.metadata.source.clone(),
-                    });
+                    issues.push(named::Termination::Timeout.issue(&case.metadata.source, &message));
                     issues
                 }
             };

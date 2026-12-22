@@ -119,6 +119,25 @@ and `\nFAI-TEST:` followed by the result's Unicode scalar length. This
 separates arbitrary test output from the result; a missing trailer fails
 the test. The 64 MiB input limit applies to a whole JIT image.
 
+The same image supports two supervised invocations:
+
+- `--jit-pure IMAGE.json` validates the image without loading any native
+  libraries. External function references receive a non-returning placeholder.
+  A discovered suite can contain a deferred foreign call. Attempting to run
+  that call during discovery stops the worker.
+- `--jit-bounded IMAGE.json PREPARE_MS RUN_MS CLEANUP_MS` starts the execution
+  clock after validation, compilation and linking. The entry runs on a
+  cancellable scheduler root. Expiry requests cancellation, then allows the
+  cleanup interval. Exit 124 indicates that the root returned during cleanup;
+  its framed output includes fixture failures. Exit 125 indicates a hard stop
+  during preparation or after the grace period. The process owner also sets an
+  overall deadline. Each duration is a positive signed 32-bit count in
+  milliseconds, except cleanup which can be zero.
+
+Private result rows use `termination` (`"timeout"`, `"crash"` or null)
+to distinguish a supervisor outcome from an operation failure. A user's
+message about a timeout or crash has no effect on classification.
+
 ## Workspace requests
 
 `program --target TRIPLE workspace MODE ADAPTER IDENTITY CACHE WORK CC SDK FLAGS...`
@@ -154,6 +173,10 @@ in the preceding snapshot. Omitting a source removes it. Failure to read an
 input leaves the prior revision intact.
 
 `check` reports errors, warnings, query executions and dependency visits.
+Related diagnostic locations are `[span, label]` in the primary file or
+`[sourceKey, span, label]` in a different input of the same snapshot.
+Both forms use half-open UTF-8 byte ranges. A missing entry point has no
+source declaration; its path is empty and its range is `[0, 0]`.
 `format` returns formatted text or a failure for each selected file.
 `objects` warms exported library code; `build` also returns the linked
 executable path. Successful `image` returns a JIT image for the isolated

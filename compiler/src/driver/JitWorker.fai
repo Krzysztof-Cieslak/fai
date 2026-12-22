@@ -26,12 +26,45 @@ let options tools args =
 
 internal type Output = { stderr : String, stdout : String }
 
+internal type Policy =
+  | Ordinary Int
+  | Pure Int
+  | Supervised Int Int Int
+
+internal type Completion =
+  | Completed Output
+  | Cancelled Output
+  | TimedOut
+  | Crashed Output
+
+let request policy name =
+  match policy with
+  | Ordinary timeout -> (timeout, ["--jit", name])
+  | Pure timeout -> (timeout, ["--jit-pure", name])
+  | Supervised prepare execute cleanup ->
+    // The adapter bounds each interval. The outer process group deadline
+    // also covers a stuck adapter, including startup and final reporting.
+    let args = List.map Int.toString [prepare, execute, cleanup]
+    (prepare + execute + cleanup + 5000, "--jit-bounded" :: name :: args)
+
+let completed policy exit stdout stderr =
+  let streams = { stderr = stderr, stdout = stdout }
+  match (policy, exit) with
+  | (_, ProcessHost.Exited 0) -> Completed streams
+  | (Supervised _ _ _, ProcessHost.Exited 124) -> Cancelled streams
+  | (Supervised _ _ _, ProcessHost.Exited 125) -> TimedOut
+  | _ -> Crashed streams
+
 internal execute : FileSystem -> ProcessHost.Process -> Tools -> Int -> Dict String Machine.Batch -> List String -> Result Output String / { FileSystem, ProcessHost.Process }
 let execute fs host tools ordinal objects arguments =
-  bounded fs host tools ordinal 120000 objects arguments
+  match bounded fs host tools ordinal (Ordinary 120000) objects arguments with
+  | Ok (Completed streams) -> Ok streams
+  | Ok (Crashed streams) -> Err (tools.adapter ++ " failed: " ++ streams.stderr ++ streams.stdout)
+  | Ok _ -> Err "process deadline exceeded"
+  | Err reason -> Err reason
 
-internal bounded : FileSystem -> ProcessHost.Process -> Tools -> Int -> Int -> Dict String Machine.Batch -> List String -> Result Output String / { FileSystem, ProcessHost.Process }
-let bounded fs host tools ordinal timeout objects arguments =
+internal bounded : FileSystem -> ProcessHost.Process -> Tools -> Int -> Policy -> Dict String Machine.Batch -> List String -> Result Completion String / { FileSystem, ProcessHost.Process }
+let bounded fs host tools ordinal policy objects arguments =
   let name = tools.work ++ "/jit-" ++ Int.toString ordinal ++ ".json"
   match (Path.fromString name, MachineJson.image tools.target objects tools.libraries arguments) with
   | (Err reason, _) -> Err (Path.errorToString reason)
@@ -40,11 +73,13 @@ let bounded fs host tools ordinal timeout objects arguments =
     match fs.writeFile file text with
     | Err error -> Err (FileSystem.errorToString error)
     | Ok _ ->
-      let result = Tool.bounded host timeout tools.adapter ["--jit", name]
+      let (timeout, args) = request policy name
+      let result = Tool.observed host timeout tools.adapter args
       let cleanup = fs.removeFile file
       match (result, cleanup) with
-      | (Ok (out, err), Ok _) -> Ok { stderr = err, stdout = out }
-      | (Err message, _) -> Err message
+      | (Ok (status, out, err), Ok _) -> Ok (completed policy status out err)
+      | (Err Tool.Deadline, Ok _) -> Ok TimedOut
+      | (Err (Tool.Failed message), _) -> Err message
       | (_, Err error) -> Err (FileSystem.errorToString error)
 
 internal result : String -> Result Output String -> String

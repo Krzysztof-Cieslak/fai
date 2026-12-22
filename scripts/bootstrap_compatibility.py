@@ -58,6 +58,24 @@ let main rt =
   rt.console.writeLine (Int.toString (Arithmetic.inc 41) ++ ":" ++ args)
 """
 
+ENTRY_ALIAS = """module Main
+let runtime = { a = true, console = stdConsole, z = "extra" }
+go : { console : Console | _ } -> Unit / { Console }
+let go r = r.console.writeLine "entry"
+public main : { console : Console | _ } -> Unit / { Console }
+let main = go
+"""
+
+ENTRY_ERRORS = {
+    "absent": ("let other x = x", "FAI0004"),
+    "scalar": ("public main : Int\nlet main = 42", "FAI0007"),
+    "result": ("public main : Runtime -> Int\nlet main r = 42", "FAI0007"),
+    "arguments": ("public main : Runtime -> Int -> Unit\nlet main r n = ()", "FAI0007"),
+    "builder": ("let runtime x = defaultRuntime\npublic main : Runtime -> Unit\nlet main r = ()", "FAI0007"),
+    "custom": ("let runtime = 0\npublic main : Runtime -> Unit\nlet main r = ()", "FAI0007"),
+    "default": ("public main : String -> Unit\nlet main text = ()", "FAI0007"),
+}
+
 CASES = """module Cases
 
 tests : Test.Suite Test.Context { }
@@ -65,6 +83,30 @@ let tests = Test.describe "arithmetic" [
   Test.test "λ: one" (fun _ -> Expect.equal Int.toString 42 (Arithmetic.inc 41)),
   Test.skip "not selected" (Test.test "later" (fun _ -> Expect.fail "unreachable")),
   Test.property "identity" Test.int (fun n -> Expect.equal Int.toString n n)
+]
+"""
+
+SLOW_DISCOVERY = """module Cases
+spin : Int -> Test.Suite Test.Context { }
+let spin i = if i < 0 then Test.describe "never" [] else spin (i + 1)
+tests : Test.Suite Test.Context { }
+let tests = spin 0
+"""
+
+SLOW_CASE = """module Cases
+body : Test.Context -> Test.Check / { Clock }
+let body ctx =
+  let _ = ctx.runtime.clock.sleep 60000
+  Test.pass
+release : Test.Context -> Result Unit String / { Console }
+let release ctx =
+  let _ = ctx.runtime.console.writeLine "RELEASED"
+  Err "cleanup failed"
+tests : Test.Suite Test.Context { Clock, Console, Concurrency }
+let tests = Test.describe "deadline" [
+  Test.bracket (fun ctx -> Ok ctx) release (Test.test "slow" body),
+  Test.test "operation" (fun _ -> Test.error "application deadline timed out"),
+  Test.test "next" (fun _ -> Test.pass)
 ]
 """
 
@@ -150,6 +192,12 @@ ERRORS = {
     "contract-open-effect": ("forall f: f ()", ["FAI6004"]),
     "contract-clock": ('foreign "ready" ready : Unit -> Bool / { Clock }\nexample: ready ()', ["FAI6004"]),
     "contract-capability": ("example: const true stdConsole", ["FAI6004"]),
+    "interface-closure": ("public interface Factory = get : Unit -> (String -> Unit)\n"
+                          "public f : Console -> Factory\nlet f c = { Factory with get u = c.writeLine }",
+                          ["FAI5001"]),
+    "interface-alias": ("public interface Logger 'e = log : String -> Unit / 'e\n"
+                        "public f : Console -> Logger {}\nlet f c = { Logger with log = c.writeLine }",
+                        ["FAI3004"]),
     "duplicate": ("let x = 1\nlet x = 2", ["FAI2004"]),
     "parse": ("let value = (", ["FAI1020", "FAI1020"]),
 }
@@ -166,22 +214,33 @@ PACKAGE_ERRORS = {
 
 
 @cache
-def catalog():
-    """Select every published source library from the actual workspace."""
+def projects():
+    """Keep the lockfile's member paths and the CLI's package selectors distinct."""
     root = compiler.ROOT / "packages"
     members = tomllib.loads((root / "fai.toml").read_text(encoding="utf-8"))["workspace"]["members"]
-    libraries = {}
+    projects = {}
     for member in members:
-        directory = root / member
-        package = tomllib.loads((directory / "fai.toml").read_text(encoding="utf-8"))["package"]
+        path = root / member / "fai.toml"
+        package = tomllib.loads(path.read_text(encoding="utf-8"))["package"]
+        name = package["name"]
+        check(name not in projects, f"duplicate workspace package name: {name}")
+        projects[name] = (member, package)
+    check(members and len(members) == len(set(members)), "empty or duplicate workspace members")
+    return projects
+
+
+@cache
+def catalog():
+    """Select every published source library from the actual workspace."""
+    libraries = {}
+    for name, (member, package) in projects().items():
         if package.get("publish", True):
-            name = package["name"]
             source = package.get("source-dir", "src")
-            check(name not in libraries and any((directory / source).rglob("*.fai")),
-                  f"empty or duplicate source library: {name}")
+            check(any((compiler.ROOT / "packages" / member / source).rglob("*.fai")),
+                  f"empty source library: {name}")
             libraries[name] = source
-    check(libraries and len(members) == len(set(members)), "empty or duplicate workspace members")
-    return frozenset(members), libraries
+    check(libraries, "no published source libraries")
+    return frozenset(member for member, _ in projects().values()), libraries
 
 
 def required():
@@ -191,18 +250,22 @@ def required():
         "nested-without-root", "malformed-search",
         "format-check", "format", "format-idempotent", "jit-daemon", "jit-cold", "build",
         "run-error-daemon", "run-error-cold", "build-error", "stdio-daemon", "stdio-cold",
+        "entry-alias-jit", "entry-alias-aot", *("entry-error-" + name for name in ENTRY_ERRORS),
+        "unrelated-check", "unrelated-jit", "unrelated-aot", "reached-error", "unrelated-again",
         "test-list", "test-pass", "test-human", "test-filter", "test-focus", "test-deny", "test-blocked",
         "test-crash", "test-property", "test-failure", "test-aliased-assertion", "junit-failure",
+        "test-discovery-timeout", "test-cancellation",
         "test-active-edit", "test-active-repair",
         "pure-stream-check", "pure-stream-test",
         "example-failure", "skip-examples", "resolve", "package-check", "package-identity",
         "package-tests", "package-run", "package-build", "invalid-lock", "lock-repaired",
         "native-run", "native-build", "editor-utf-8", "editor-utf-16", "recovery",
         "libraries-check", "libraries-jit", "libraries-aot", "standard-docs", "standard-signature",
-        "compiler-project", "compiler-query", "compiler-edit-test",
+        "compiler-project", "compiler-tests", "compiler-query", "compiler-edit-test",
         "compiler-package-build", "compiler-package-self-check",
         "sample-check", "sample-format", "sample-stream", "sample-row-offsets",
         "catalog-resolve", *("catalog-" + name for name in catalog()[1]),
+        *("catalog-member-" + name for name in projects()),
         *("query-" + query[0] for query in QUERIES),
         *("error-" + name for name in ERRORS),
         *("package-error-" + name for name in PACKAGE_ERRORS),
@@ -290,7 +353,9 @@ class Clients:
         check(set(self.observations) == required(), "missing client observations")
         return self.observations
 
-    def invoke(self, tool, project, args, *, direct=False, status=0, structured=True, frozen=False, timeout=300):
+    def invoke(self, tool, project, args, *, direct=False, status=0, structured=True, frozen=False,
+               timeout=300, env=None):
+        check(env is None or direct, "worker options require an independent client process")
         flags = ["--no-local", "--frozen" if frozen else "--offline", "-C", project]
         if direct:
             flags.append("--no-daemon")
@@ -298,7 +363,8 @@ class Clients:
             self.daemons.add((tool, project))
         if structured:
             flags.append("--message-format=json")
-        response = process([tool, *flags, *args], project, self.env, status, timeout=timeout)
+        response = process([tool, *flags, *args], project, self.env if env is None else env,
+                           status, timeout=timeout)
         notice = b"resolved selected dependency graphs offline\n" if args[0] == "resolve" else b""
         check(response.stderr.replace(b"\r\n", b"\n") == notice,
               f"{args} unexpected stderr: {response.stderr[:1000]!r}")
@@ -440,6 +506,58 @@ def commands(clients, project):
         clients.record("stdio-" + mode, results)
 
 
+def entry_points(clients, project):
+    """Check the runtime-to-main application, including secondary source locations."""
+    source = project / "Main.fai"
+    executable = project / ("entry" + SUFFIX)
+    for label, (body, code) in ENTRY_ERRORS.items():
+        write(source, "module Main\n// λ\n" + body + "\n")
+        result = clients.pair("entry-error-" + label, project, "build", "Main.fai", "--out",
+                              executable, status=1)
+        [error] = result["diagnostics"]
+        check(error["code"] == code and not executable.exists(), f"{label}: invalid startup succeeded")
+        if label in {"custom", "default"}:
+            [related] = error["secondary"]
+            path = "Main.fai" if label == "custom" else "<std>/core/Prelude.fai"
+            check(related["span"]["file"] == path and related["label"] == "runtime value selected here",
+                  f"{label}: wrong runtime location")
+    write(source, ENTRY_ALIAS)
+    answer = clients.pair("entry-alias-jit", project, "run", "Main.fai", structured=False)
+    check(answer == "entry\n", "function-valued main did not execute exactly once")
+    clients.pair("entry-alias-aot", project, "build", "Main.fai", "--out", executable)
+    check(process([executable], project, clients.env).stdout == b"entry\n",
+          "native main did not receive the runtime and its row offset")
+
+
+def reachability(clients, project):
+    """A dormant helper can name a valid member of a file with an unrelated error."""
+    write(project / "Other.fai", "module Other\npublic add : Int -> Int\n"
+          "let add x = x + 1\nlet bad = missing\n")
+    main = project / "Main.fai"
+    initial = ('module Main\nlet hidden x = Other.add x\n'
+               'public main : Runtime -> Unit / { Console }\n'
+               'let main r = r.console.writeLine (Int.toString 42)\n')
+    write(main, initial)
+    diagnostic = clients.pair("unrelated-check", project, "check", "--no-examples", status=1)
+    [error] = diagnostic["diagnostics"]
+    check(error["code"] == "FAI2001" and error["primary"]["file"] == "Other.fai",
+          "the workspace check did not find the unrelated file's error")
+    executable = project / ("selected" + SUFFIX)
+    args = ("build", "Main.fai", "--out", executable)
+    answer = clients.pair("unrelated-jit", project, "run", "Main.fai", structured=False)
+    check(answer == "42\n", "unrelated error blocked the selected program")
+    clients.pair("unrelated-aot", project, *args)
+    check(process([executable], project, clients.env).stdout == b"42\n", "unexpected native answer")
+    saved = compiler.file_digest(executable)
+    write(main, initial.replace("Int.toString 42", "Int.toString (Other.add 41)"))
+    failed = clients.pair("reached-error", project, *args, status=1)
+    check(failed["diagnostics"] == [error] and compiler.file_digest(executable) == saved,
+          "reached file diagnostics differ or replaced the last successful executable")
+    write(main, initial)
+    answer = clients.pair("unrelated-again", project, "run", "Main.fai", structured=False)
+    check(answer == "42\n", "removed dependency still blocked execution")
+
+
 def test_reports(clients, project):
     write(project / "Arithmetic.fai", ARITHMETIC)
     cases = project / "Cases.fai"
@@ -509,6 +627,27 @@ def test_reports(clients, project):
     clients.pair("pure-stream-check", project, "check", "Streams.fai")
     streams = clients.pair("pure-stream-test", project, *options, "Streams.fai")
     check(streams["passed"] == streams["total"] == 2, "incomplete pure stream checks")
+
+
+def deadlines(clients, project):
+    """Keep discovery, cooperative case cancellation and cleanup independently bounded."""
+    path = project / "Cases.fai"
+    write(path, SLOW_DISCOVERY)
+    discovery = {**clients.env, "FAI_TEST_DISCOVERY_TIMEOUT_MS": "1000", "FAI_TEST_TIMEOUT_MS": "180000"}
+    blocked = clients.pair("test-discovery-timeout", project, "test", "--list", "--seed", "42",
+                           direct=True, env=discovery, status=1, timeout=120)
+    check(not blocked["events"] and [d["code"] for d in blocked["diagnostics"]] == ["FAI6008"]
+          and "TimedOut" in blocked["diagnostics"][0]["message"], "unbounded test discovery")
+    write(path, SLOW_CASE)
+    execution = {**clients.env, "FAI_TEST_DISCOVERY_TIMEOUT_MS": "120000",
+                 "FAI_TEST_TIMEOUT_MS": "1000", "FAI_TEST_CLEANUP_TIMEOUT_MS": "5000"}
+    result = clients.pair("test-cancellation", project, "test", "--seed", "42",
+                          direct=True, env=execution, status=1)
+    check([row["status"] for row in result["events"]] == ["timedOut", "errored", "passed"],
+          "timeout was lost, fabricated from an application message, or stopped the next test")
+    case = result["events"][0]
+    check(case.get("output") == "RELEASED\n" and len(case["failures"]) == 2
+          and "cleanup failed" in case["failures"][0]["message"], "lost fixture cleanup at timeout")
 
 
 def active_edit(clients, project):
@@ -663,14 +802,18 @@ def package_catalog(clients, base):
         check_graphs(lock, target, members)
         locks.append(compiler.file_digest(lock))
     clients.record("catalog-resolve", locks)
-    for name, source in sorted(libraries.items()):
-        label = "catalog-" + name
+    def compare(label, name, *selection):
         try:
-            result = clients.pair(label, project, "check", "--no-examples", "--package", name, source,
+            result = clients.pair(label, project, "check", "--no-examples", "--package", name, *selection,
                                   direct=True, frozen=True)
-            check(result["ok"] is True, f"{name} library did not check")
+            check(result["ok"] is True, f"{label} did not check")
         except (OSError, KeyError, ValueError, subprocess.SubprocessError) as error:
             clients.failed(label, error)
+
+    for name, source in sorted(libraries.items()):
+        compare("catalog-" + name, name, source)
+    for name in sorted(projects()):
+        compare("catalog-member-" + name, name)
     check(compiler.file_digest(lock) == locks[0], "frozen library checks modified the workspace lock")
     check(inputs == {name: compiler.file_digest(rebuild.regular(base / name)) for name in inputs},
           "a frozen library check changed its inputs")
@@ -728,11 +871,13 @@ def libraries(clients, base):
 def copy_compiler(project):
     source = compiler.ROOT / "compiler"
     project.mkdir()
-    for item in ("fai.toml", "fai.lock", "bench/QueryWork.fai", "tests/DocumentIndexTests.fai"):
-        dest = project / item
-        dest.parent.mkdir(exist_ok=True)
-        shutil.copyfile(source / item, dest)
-    shutil.copytree(source / "src", project / "src")
+    for item in ("fai.toml", "fai.lock"):
+        shutil.copyfile(rebuild.regular(source / item), project / item)
+    for group in ("src", "bench", "tests"):
+        for file in sorted((source / group).rglob("*.fai")):
+            dest = project / file.relative_to(source)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(rebuild.regular(file), dest)
 
 
 def compiler_project(clients, project):
@@ -740,11 +885,14 @@ def compiler_project(clients, project):
     copy_compiler(project)
     original = rebuild.inventory(project)
     clients.pair("compiler-project", project, "check", "--no-examples", frozen=True)
+    tests = clients.pair("compiler-tests", project, "check", "--no-examples", "tests", frozen=True)
+    check(tests["ok"], "the compiler's own test sources did not check as a package")
     selected = clients.pair("compiler-query", project, "query", "type", "TypeDisplay.show", frozen=True)
     check(selected["target"]["name"] == "show" and selected["type"]["display"] == "Ty -> String",
           "wrong compiler signature")
     test = clients.pair("compiler-edit-test", project, "test", "--seed", "42", "--match",
-                        "refresh byte coordinates", "--deny-focused", frozen=True)
+                         "refresh byte coordinates", "--deny-focused", "tests/DocumentIndexTests.fai",
+                         frozen=True)
     check(test["total"] == test["passed"] == 1 and test["events"][0]["kind"] == "test",
           "expected the compiler document edit test")
     check(original == rebuild.inventory(project), "checking the compiler changed a frozen input")
@@ -811,7 +959,8 @@ def qualify(reference, candidate, folder):
     with tempfile.TemporaryDirectory(prefix="fai-b-", dir=base) as tmp:
         root = Path(tmp).resolve()
         clients = Clients(reference, candidate, environment(root), output)
-        for run, name in ((commands, "workspace"), (test_reports, "tests"), (active_edit, "active"),
+        for run, name in ((commands, "workspace"), (entry_points, "entry"), (reachability, "reachability"),
+                          (test_reports, "tests"), (deadlines, "deadlines"), (active_edit, "active"),
                           (packages, "packages"), (native_inputs, "native"), (libraries, "libraries"),
                           (samples, "samples"), (compiler_project, "compiler"), (compiler_build, "compiler-build"),
                           (package_catalog, "catalog")):

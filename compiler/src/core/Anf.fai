@@ -216,7 +216,10 @@ let targets exit =
   | _ -> []
 
 internal fail : String -> Builder -> Builder
-let fail message builder = { builder with errors = message :: builder.errors }
+let fail message builder =
+  // A failed value uses a sentinel ID; later coercions cannot explain
+  // the failure more precisely than the operation that first failed.
+  if List.isEmpty builder.errors then { builder with errors = [message] } else builder
 
 internal error : String -> Builder -> Int * Builder
 let error message builder = (-1, fail message builder)

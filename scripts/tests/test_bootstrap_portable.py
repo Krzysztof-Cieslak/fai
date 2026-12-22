@@ -22,6 +22,26 @@ import bootstrap_rebuild as rebuild
 
 
 class NativeObjects(unittest.TestCase):
+    def test_the_native_revision_can_request_both_independent_comparisons(self):
+        workflows = portable.ROOT / ".github/workflows"
+        isolated = (workflows / "bootstrap.yml").read_text()
+        native = (workflows / "bootstrap-native.yml").read_text()
+        branch = "bootstrap/production-compatibility"
+        self.assertIn(branch, isolated.split("permissions:", 1)[0])
+        self.assertIn(branch, native.split("permissions:", 1)[0])
+        self.assertIn("contains(github.event.head_commit.message, 'Fai-Qualification=isolated')", isolated)
+        self.assertIn("contains(github.event.head_commit.message, 'Fai-Qualification=native')", native)
+        self.assertIn("ref: ${{ github.sha }}", isolated)
+        self.assertIn("BOOTSTRAP_REVISION: ${{ github.sha }}", native)
+
+    def test_evidence_upload_cannot_include_a_restored_run(self):
+        workflow = (portable.ROOT / ".github/workflows/bootstrap-native.yml").read_text()
+        native = workflow.split("  native:\n", 1)[1].split("  comparison:\n", 1)[0]
+        prepared, outputs = native.split("python -B scripts/bootstrap_portable.py --target", 1)
+        self.assertLess(prepared.index("Swatinem/rust-cache"), prepared.index("shutil.rmtree(output)"))
+        self.assertIn('output = Path("target/bootstrap")', prepared)
+        self.assertLess(outputs.rindex("actions/upload-artifact"), outputs.index('shutil.rmtree("target/bootstrap")'))
+
     def test_revision_requires_all_changes_to_be_committed(self):
         with (patch.object(rebuild, "history", return_value="a" * 40),
               patch.object(portable.subprocess, "check_output", return_value=b" M compiler/src/Main.fai\0")):
@@ -289,12 +309,41 @@ class CombinedReports(unittest.TestCase):
 
 
 class Clients(unittest.TestCase):
+    def test_deadline_comparisons_use_fresh_processes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            clients = compatibility.Clients(None, None, {}, folder)
+            with self.assertRaisesRegex(ValueError, "independent client process"):
+                clients.invoke(None, folder, ["test"], env={"FAI_TEST_TIMEOUT_MS": "42"})
+            self.assertEqual(clients.daemons, set())
+
+    def test_compiler_project_keeps_all_source_roles_and_nested_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "compiler"
+            compatibility.copy_compiler(project)
+            root = portable.ROOT / "compiler"
+            expected = {p.relative_to(root) for group in ("src", "bench", "tests")
+                        for p in (root / group).rglob("*.fai")}
+            self.assertEqual({p.relative_to(project) for p in project.rglob("*.fai")}, expected)
+            self.assertIn(Path("tests/ProgramEntryTests.fai"), expected)
+            self.assertIn("compiler-tests", compatibility.required())
+
     def test_every_published_source_library_is_a_required_comparison(self):
         members, libraries = compatibility.catalog()
         self.assertIn("postgres/examples", members)
         self.assertNotIn("postgres-examples", libraries)
         self.assertIn("catalog-postgres", compatibility.required())
         self.assertIn("catalog-llm", compatibility.required())
+
+    def test_private_examples_and_test_scopes_have_separate_coverage(self):
+        projects = compatibility.projects()
+        members, libraries = compatibility.catalog()
+        self.assertEqual(len(projects), len(members))
+        self.assertEqual(projects["postgres-examples"][0], "postgres/examples")
+        self.assertNotIn("postgres-examples", libraries)
+        self.assertIn("catalog-member-postgres-examples", compatibility.required())
+        self.assertIn("catalog-member-postgres", compatibility.required())
+        self.assertIn("catalog-postgres", compatibility.required())
 
     def test_catalog_rejects_another_platforms_graph(self):
         with tempfile.TemporaryDirectory() as tmp:
