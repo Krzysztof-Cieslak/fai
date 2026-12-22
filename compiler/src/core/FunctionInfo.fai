@@ -1,0 +1,73 @@
+module FunctionInfo
+
+// The calling shape and the forcing effect are separate. A nullary
+// definition can return a function without invoking that function.
+internal type Signature = {
+  arity : Int,
+  forcing : Poly.Ty,
+  scheme : Poly.Ty,
+  visibility : Ast.Visibility
+}
+
+internal type Intrinsic =
+  | Identity
+  | Const
+  | Not
+  | Compare
+  | ShowInt
+
+internal type Target =
+  | Function Signature
+  | Variant Algebra.Constructor
+  | Primitive Intrinsic
+  | Missing Global.Problem
+
+internal type Environment = Dict Global.Name Target
+
+internal type Typed = {
+  body : Functional.Body,
+  locals : Dict Int Poly.Ty,
+  signature : Signature,
+  targets : Environment,
+  types : Dict Int Poly.Ty
+}
+
+internal type Inferred = {
+  definitions : Dict Global.Name Typed,
+  errors : List Functional.Problem,
+  work : Unify.Work
+}
+
+internal primitive : Global.Name -> Option Intrinsic
+let primitive id =
+  match (id.scope, id.binding) with
+  | ("Prelude", "identity") -> Some Identity
+  | ("Prelude", "const") -> Some Const
+  | ("Prelude", "not") -> Some Not
+  | ("Prelude", "compare") -> Some Compare
+  | ("Int", "toString") -> Some ShowInt
+  | _ -> None
+
+internal scheme : Intrinsic -> Poly.Ty
+let scheme op =
+  let a = Poly.Parameter 0
+  match op with
+  | Identity -> Poly.function [a] Poly.pure a
+  | Const -> Poly.function [a, Poly.Parameter 1] Poly.pure a
+  | Not -> Poly.function [Poly.bool] Poly.pure Poly.bool
+  | Compare -> Poly.function [a, a] Poly.pure Poly.int
+  | ShowInt -> Poly.function [Poly.int] Poly.pure (Poly.atom "String")
+
+internal arity : Intrinsic -> Int
+let arity op =
+  match op with
+  | Compare | Const -> 2
+  | _ -> 1
+
+let add name target constructors =
+  match target with
+  | Variant ctor -> Dict.insert name ctor constructors
+  | _ -> constructors
+
+internal variants : Environment -> Dict Global.Name Algebra.Constructor
+let variants env = Dict.foldl add Dict.empty env

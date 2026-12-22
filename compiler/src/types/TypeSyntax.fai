@@ -73,7 +73,12 @@ internal signature : Context -> Ast.TypeId -> Result Poly.Ty Syntax.Issue
 let signature ctx id =
   match read ctx id Dict.empty with
   | Err issue -> Err issue
-  | Ok (ty, _) -> Ok ty
+  | Ok (ty, _) ->
+    let span = (Ast.ty ctx.tree id).span
+    if Poly.kindsAgree ty then
+      Ok ty
+    else
+      Err (Syntax.issue "FAI3019" span.start span.finish "a parameter cannot be both a type and an effect")
 
 internal field : Context -> List String -> Ast.TypeId -> Result Poly.Ty Syntax.Issue
 let field ctx parameters id =

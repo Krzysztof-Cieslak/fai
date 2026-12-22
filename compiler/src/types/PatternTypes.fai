@@ -1,0 +1,109 @@
+module PatternTypes
+
+internal type Context = Constraints.Context
+
+internal type State = Constraints.State
+
+let slotsIn pending acc =
+  match pending with
+  | [] -> Set.toList acc
+  | Functional.Pattern _ shape :: rest ->
+    match shape with
+    | Functional.Bind id -> slotsIn rest (Set.insert id acc)
+    | Functional.As inner id -> slotsIn (inner :: rest) (Set.insert id acc)
+    | Functional.Case _ args | Functional.Either args -> slotsIn (List.append args rest) acc
+    | _ -> slotsIn rest acc
+
+internal slots : Functional.Pattern -> List Int
+let slots pattern = slotsIn [pattern] Set.empty
+
+bind : Context -> Int -> Int -> Poly.Id -> State -> State
+let bind ctx site name ty state =
+  match Dict.get name state.binders with
+  | Some first -> Constraints.same ctx site first ty state
+  | None -> { state with
+    binders = Dict.insert name ty state.binders,
+    locals = Dict.insert name (Poly.Shared ty) state.locals
+  }
+
+let constructorError ctx site state =
+  Constraints.error ctx site "FAI3011" "wrong number of constructor fields" state
+
+fields : Context -> Int -> Poly.Id -> Poly.Id -> List Functional.Pattern -> State -> State
+let fields ctx site expected scheme patterns state =
+  match patterns with
+  | [] -> Constraints.same ctx site expected scheme state
+  | first :: rest ->
+    let (_, cell, solver) = Unify.resolve scheme state.solver
+    match cell with
+    | Unify.Node "->" [input, _, result] ->
+      let checked = check ctx first input { state with solver = solver }
+      fields ctx site expected result rest checked
+    | _ -> constructorError ctx site state
+
+internal check : Context -> Functional.Pattern -> Poly.Id -> State -> State
+let check ctx pattern expected state =
+  match pattern with
+  | Functional.Pattern site shape ->
+    match shape with
+    | Functional.Any -> state
+    | Functional.Bind name -> bind ctx site name expected state
+    | Functional.As inner name -> bind ctx site name expected (check ctx inner expected state)
+    | Functional.Test literal ->
+      Constraints.expect ctx site (Functional.literalType literal) expected state
+    | Functional.Either alternatives ->
+      List.foldl (fun current arm -> check ctx arm expected current) state alternatives
+    | Functional.Case name args ->
+      match Dict.get name ctx.targets with
+      | Some (FunctionInfo.Variant ctor) ->
+        if List.length args <> ctor.head.count then
+          constructorError ctx site state
+        else
+          let (scheme, next) = Constraints.instance ctx site ctor.scheme state
+          fields ctx site expected scheme args next
+      | Some (FunctionInfo.Missing problem) ->
+        Constraints.error ctx site problem.code problem.message state
+      | _ ->
+        Constraints.error ctx site "FAI2012" ("unknown constructor `" ++ Global.text name ++ "`") state
+
+internal coverage : Context -> Int -> List Functional.Pattern -> State -> State
+let coverage ctx site patterns state =
+  if not (List.isEmpty state.errors) then
+    state
+  else
+    match PatternMatrix.check ctx.constructors patterns with
+    | PatternMatrix.Complete -> state
+    | PatternMatrix.Incomplete ->
+      Constraints.error ctx site "FAI4001" "non-exhaustive pattern match" state
+    | PatternMatrix.Redundant id -> Constraints.error ctx id "FAI4002" "unreachable match arm" state
+    | PatternMatrix.TooLarge ->
+      Constraints.error ctx site "FAI7001" "pattern analysis budget exhausted" state
+
+internal parameter : Context -> Functional.Pattern -> Poly.Id -> State -> State
+let parameter ctx pattern ty state =
+  coverage ctx (Functional.site pattern) [pattern] (check ctx pattern ty state)
+
+internal parameters : Context -> List Functional.Pattern -> List Poly.Id -> State -> State
+let parameters ctx patterns types state =
+  match (patterns, types) with
+  | ([], []) -> state
+  | (first :: rest, ty :: more) -> parameters ctx rest more (parameter ctx first ty state)
+  | _ -> Constraints.error ctx (-1) "FAI3004" "parameter arity mismatch" state
+
+generalize : Context -> Int -> State -> Int -> State
+let generalize ctx level state slot =
+  match Dict.get slot state.binders with
+  | Some ty ->
+    match Unify.generalize level [ty] state.solver with
+    | Ok ([scheme], solver) -> { state with
+      locals = Dict.insert slot scheme state.locals,
+      solver = solver
+    }
+    | Err reason -> Constraints.problem ctx slot "FAI3001" reason state
+    | _ -> Constraints.error ctx slot "FAI3001" "missing local scheme" state
+  | None -> state
+
+internal binding : Context -> Functional.Pattern -> Poly.Id -> State -> State
+let binding ctx pattern value state =
+  let checked = parameter { ctx with level = ctx.level + 1 } pattern value state
+  List.foldl (generalize ctx ctx.level) checked (slots pattern)

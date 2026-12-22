@@ -61,29 +61,59 @@ let variable id =
 
 let parenthesize needed value = if needed then "(" ++ value ++ ")" else value
 
-let suffix effect =
+let indices pending rows ordinary =
+  match pending with
+  | [] -> (rows, ordinary)
+  | Apply "->" [input, Parameter id, output] :: rest ->
+    indices (input :: output :: rest) (Set.insert id rows) ordinary
+  | Apply _ args :: rest -> indices (List.append args rest) rows ordinary
+  | Parameter id :: rest -> indices rest rows (Set.insert id ordinary)
+  | Shared _ :: rest -> indices rest rows ordinary
+
+internal kindsAgree : Ty -> Bool
+let kindsAgree ty =
+  let (effects, ordinary) = indices [ty] Set.empty Set.empty
+  Set.isEmpty (Set.intersection effects ordinary)
+
+internal effects : List Ty -> List Int
+let effects types =
+  let (rows, _) = indices types Set.empty Set.empty
+  Set.toList rows
+
+let display rows id =
+  let before = List.length (List.takeWhile (fun n -> n < id) rows)
+  if List.member id rows then
+    let letter = Char.toString (Option.withDefault 'e' (Char.fromCode (101 + before % 22)))
+    "'" ++ letter ++ (if before < 22 then "" else Int.toString (before / 22))
+  else
+    variable (id - before)
+
+let suffix rows effect =
   match effect with
   | Apply "!" [] -> ""
   | Apply "!Console" [] -> " / { Console }"
-  | _ -> " / " ++ render 0 effect
+  | _ -> " / " ++ render rows 0 effect
 
-render : Int -> Ty -> String
-let render precedence ty =
+render : List Int -> Int -> Ty -> String
+let render rows precedence ty =
   match ty with
-  | Parameter id -> variable id
+  | Parameter id -> display rows id
   | Shared (Id i) -> "?" ++ Int.toString i
   | Apply "->" [arg, effect, result] ->
-    let body = render 1 arg ++ " -> " ++ render 0 result ++ suffix effect
+    let body = render rows 1 arg ++ " -> " ++ render rows 0 result ++ suffix rows effect
     parenthesize (precedence > 0) body
   | Apply "*" fields ->
-    parenthesize (precedence > 1) (String.join " * " (List.map (render 2) fields))
+    parenthesize (precedence > 1) (String.join " * " (List.map (render rows 2) fields))
   | Apply name [] -> name
   | Apply name fields ->
-    let text = String.join " " (name :: List.map (render 3) fields)
+    let text = String.join " " (name :: List.map (render rows 3) fields)
     parenthesize (precedence > 2) text
 
 internal show : Ty -> String
-let show ty = render 0 ty
+let show ty = render (effects [ty]) 0 ty
+
+internal showWith : List Int -> Ty -> String
+let showWith rows ty = render rows 0 ty
 
 internal closed : Ty -> Bool
 let closed ty =

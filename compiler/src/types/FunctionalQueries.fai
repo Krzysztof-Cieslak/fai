@@ -1,0 +1,305 @@
+module FunctionalQueries
+
+internal type Key =
+  | Source ScalarQueries.Key
+  | File String
+  | Module String
+  | Types String
+  | Catalog
+  | Written Global.Name
+  | Header Global.Name
+  | Body Global.Name
+  | Component Global.Name
+  | Interface String Global.Name
+  | Infer (List Global.Name)
+  | Typed Global.Name
+  | Check String
+
+internal type Report = {
+  errors : List Syntax.Issue,
+  signatures : Dict Global.Name FunctionInfo.Signature
+}
+
+internal type Value =
+  | Absent
+  | SourceValue ScalarQueries.Value
+  | Invalid (List Syntax.Issue)
+  | Collected Functional.Module
+  | Declarations Algebra.Definitions
+  | Defined Algebra.Catalog
+  | Problem Functional.Problem
+  | Declared Functional.Header
+  | Definition Functional.Body
+  | Members (List Global.Name)
+  | Target FunctionInfo.Target
+  | Inferred FunctionInfo.Inferred
+  | Checked FunctionInfo.Typed
+  | Reported Report
+
+internal type Step = Query.Step ScalarQueries.Input Key ScalarQueries.Setting Value
+
+internal type Database = Query.Database ScalarQueries.Input Key ScalarQueries.Setting Value
+
+let unwrap result =
+  match result with
+  | SourceValue source -> source
+  | _ -> ScalarQueries.Absent
+
+let embedding = { input = identity, key = Source, read = Some, unwrap = unwrap, wrap = SourceValue }
+
+let collect result =
+  match unwrap result with
+  | ScalarQueries.SyntaxValue (SyntaxQueries.Parsed parsed) ->
+    if List.isEmpty parsed.diagnostics then
+      match FunctionalFile.collect parsed.tree with
+      | Ok file -> Query.Done (Collected file)
+      | Err issues -> Query.Done (Invalid issues)
+    else
+      Query.Done (Invalid parsed.diagnostics)
+  | _ -> Query.Done Absent
+
+let resolve scope result =
+  match unwrap result with
+  | ScalarQueries.Modules modules ->
+    match Dict.get scope modules with
+    | Some [path] -> Query.Demand (File path) Query.Done
+    | _ -> Query.Done Absent
+  | _ -> Query.Done Absent
+
+let types result =
+  match result with
+  | Collected file -> Query.Done (Declarations file.definitions)
+  | _ -> Query.Done (Declarations Dict.empty)
+
+catalog : List String -> Algebra.Definitions -> Step
+let catalog paths collected =
+  match paths with
+  | [] ->
+    match Algebra.build collected with
+    | Ok table -> Query.Done (Defined table)
+    | Err (id, reason) -> Query.Done (Problem { id = id, origin = -1, reason = reason })
+  | path :: rest ->
+    Query.Demand (Types path) (fun value ->
+      match value with
+      | Declarations declarations -> catalog rest (Dict.union declarations collected)
+      | _ -> Query.Done Absent)
+
+let gather input =
+  match input with
+  | Some (ScalarQueries.Paths paths) -> catalog paths Algebra.defaults
+  | _ -> Query.Done Absent
+
+let project key id result =
+  match result with
+  | Collected file ->
+    match key with
+    | Written _ ->
+      Query.Done (Option.withDefault Absent (Option.map Declared (Dict.get id file.headers)))
+    | Body _ ->
+      Query.Done (Option.withDefault Absent (Option.map Definition (Dict.get id file.bodies)))
+    | Component _ ->
+      Query.Done (Option.withDefault Absent (Option.map Members (Dict.get id file.groups)))
+    | _ -> Query.Done Absent
+  | _ -> Query.Done Absent
+
+normalize : Global.Name -> Functional.Header -> Poly.Ty -> Value -> Step
+let normalize id header ty result =
+  match result with
+  | Defined table ->
+    match Algebra.normalize table.definitions id.scope header.visibility ty with
+    | Ok scheme -> Query.Done (Declared { header with signature = Some scheme })
+    | Err reason -> Query.Done (Problem { id = id, origin = -2, reason = reason })
+  | _ -> Query.Done result
+
+let header id result =
+  match result with
+  | Declared declaration ->
+    match declaration.signature with
+    | None -> Query.Done result
+    | Some ty -> Query.Demand Catalog (normalize id declaration ty)
+  | _ -> Query.Done result
+
+let target value = Query.Done (Target value)
+
+let missing code message = target (FunctionInfo.Missing (Global.problem code message))
+
+let privateName id =
+  missing "FAI2003" ("`" ++ id.binding ++ "` is private to module `" ++ id.scope ++ "`")
+
+let inferred result =
+  match result with
+  | Checked typed -> target (FunctionInfo.Function typed.signature)
+  | _ -> missing "FAI3001" "the referenced definition has no valid type"
+
+absent : Global.Name -> Value -> Step
+let absent id result =
+  match unwrap result with
+  | ScalarQueries.Modules modules ->
+    if not (Dict.member id.scope modules) then
+      missing "FAI2008" ("no module named `" ++ id.scope ++ "` in scope")
+    else
+      missing "FAI2001" ("module `" ++ id.scope ++ "` has no member `" ++ id.binding ++ "`")
+  | _ -> Query.Done Absent
+
+function : String -> Global.Name -> Value -> Step
+let function caller id result =
+  match result with
+  | Declared decl ->
+    if caller <> id.scope && decl.visibility = Ast.Private then
+      privateName id
+    else if decl.arity = 0 && decl.visibility = Ast.Private then
+      Query.Demand (Typed id) inferred
+    else
+      match decl.signature with
+      | Some scheme ->
+        target (FunctionInfo.Function {
+          arity = decl.arity,
+          forcing = Poly.pure,
+          scheme = scheme,
+          visibility = decl.visibility
+        })
+      | None -> Query.Demand (Typed id) inferred
+  | Problem problem -> target (FunctionInfo.Missing problem.reason)
+  | _ ->
+    if caller = id.scope then
+      missing "FAI2001" ("cannot find `" ++ id.binding ++ "` in scope")
+    else
+      Query.Demand (Source ScalarQueries.Index) (absent id)
+
+constructor : String -> Global.Name -> Value -> Step
+let constructor caller id result =
+  match result with
+  | Defined table ->
+    match Dict.get id table.constructors with
+    | Some ctor ->
+      if caller <> id.scope && ctor.visibility = Ast.Private then
+        privateName id
+      else
+        target (FunctionInfo.Variant ctor)
+    | None -> missing "FAI2012" ("unknown constructor `" ++ Global.text id ++ "`")
+  | _ -> Query.Done result
+
+lookup : String -> Global.Name -> Step
+let lookup caller id =
+  if id.scope = "Prim" then
+    missing "FAI2014" "the intrinsics module `Prim` is only available inside standard-library modules"
+  else if Global.upper id.binding then
+    Query.Demand Catalog (constructor caller id)
+  else
+    match FunctionInfo.primitive id with
+    | Some builtin -> target (FunctionInfo.Primitive builtin)
+    | None -> Query.Demand (Header id) (function caller id)
+
+dependencies : String -> List Functional.Member -> List Global.Name -> FunctionInfo.Environment -> Step
+let dependencies caller group targets env =
+  match targets with
+  | [] -> Query.Done (Inferred (FunctionalInfer.group group env))
+  | id :: rest ->
+    Query.Demand (Interface caller id) (fun result ->
+      match result with
+      | Target known -> dependencies caller group rest (Dict.insert id known env)
+      | _ -> Query.Done result)
+
+type Group = { calls : Set Global.Name, members : List Functional.Member }
+
+group : List Global.Name -> Group -> Step
+let group pending acc =
+  match pending with
+  | [] ->
+    match acc.members with
+    | [] -> Query.Done Absent
+    | first :: _ ->
+      let targets = List.foldl (fun set item -> Set.remove item.body.id set) acc.calls acc.members
+      dependencies first.body.id.scope (List.reverse acc.members) (Set.toList targets) Dict.empty
+  | id :: rest -> Query.Demand (Header id) (member id rest acc)
+
+let member id rest acc result =
+  match result with
+  | Declared decl -> Query.Demand (Body id) (extend decl rest acc)
+  | _ -> Query.Done result
+
+let extend decl rest acc result =
+  match result with
+  | Definition body ->
+    let calls = Set.union (Set.fromList body.globals) acc.calls
+    group rest { calls = calls, members = { body = body, header = decl } :: acc.members }
+  | _ -> Query.Done result
+
+let select id result =
+  match result with
+  | Inferred info ->
+    Query.Done (Option.withDefault Absent (Option.map Checked (Dict.get id info.definitions)))
+  | _ -> Query.Done result
+
+let typed id result =
+  match result with
+  | Members ids -> Query.Demand (Infer ids) (select id)
+  | _ -> Query.Done result
+
+let failed issues = Query.Done (Reported { errors = issues, signatures = Dict.empty })
+
+groups : Functional.Module -> List (List Global.Name) -> Report -> Step
+let groups file pending report =
+  match pending with
+  | [] -> Query.Done (Reported report)
+  | ids :: rest -> Query.Demand (Infer ids) (checkedGroup file rest report)
+
+checkedGroup : Functional.Module -> List (List Global.Name) -> Report -> Value -> Step
+let checkedGroup file rest report result =
+  match result with
+  | Inferred info ->
+    let errors = List.map (Functional.locate file) info.errors
+    let signatures = Dict.map (fun _ typed -> typed.signature) info.definitions
+    groups file rest {
+      errors = List.append errors report.errors,
+      signatures = Dict.union signatures report.signatures
+    }
+  | Problem problem -> groups file rest { report with
+    errors = Functional.locate file problem :: report.errors
+  }
+  | _ -> failed [Scalar.unsupported file.header "missing inference group"]
+
+checkTypes : Functional.Module -> Value -> Step
+let checkTypes file result =
+  match result with
+  | Defined _ ->
+    let components = Set.toList (Set.fromList (Dict.values file.groups))
+    groups file components { errors = [], signatures = Dict.empty }
+  | Problem problem ->
+    if problem.id.scope = file.name then failed [Functional.locate file problem] else failed []
+  | _ -> Query.Done Absent
+
+unique : Functional.Module -> Value -> Step
+let unique file result =
+  match unwrap result with
+  | ScalarQueries.Modules modules ->
+    match Dict.get file.name modules with
+    | Some [_] -> Query.Demand Catalog (checkTypes file)
+    | _ -> failed [
+      Global.issue file.header (Global.problem "FAI2007" ("duplicate module `" ++ file.name ++ "`"))
+    ]
+  | _ -> Query.Done Absent
+
+let check result =
+  match result with
+  | Collected file -> Query.Demand (Source ScalarQueries.Index) (unique file)
+  | Invalid issues -> failed issues
+  | _ -> Query.Done Absent
+
+internal evaluate : Key -> Step
+let evaluate key =
+  match key with
+  | Source request -> QueryLift.lift embedding (ScalarQueries.evaluate request)
+  | File path -> Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path))) collect
+  | Module scope -> Query.Demand (Source ScalarQueries.Index) (resolve scope)
+  | Types path -> Query.Demand (File path) types
+  | Catalog -> Query.Input ScalarQueries.Members gather
+  | Written id | Body id | Component id -> Query.Demand (Module id.scope) (project key id)
+  | Header id -> Query.Demand (Written id) (header id)
+  | Interface caller id -> lookup caller id
+  | Infer ids -> group ids { calls = Set.empty, members = [] }
+  | Typed id -> Query.Demand (Component id) (typed id)
+  | Check path -> Query.Demand (File path) check
+
+internal empty : Int -> Database
+let empty capacity = Query.indexed capacity evaluate (fun a b -> a = b)

@@ -1,0 +1,118 @@
+module ExpressionTypes
+
+internal type Context = Constraints.Context
+
+internal type State = Constraints.State
+
+applications : Context -> Int -> Poly.Id -> List Int -> State -> Poly.Id * State
+let applications ctx site callee args state =
+  match args with
+  | [] -> (callee, state)
+  | first :: rest ->
+    let (argument, a) = infer ctx first state
+    let (result, b) = Constraints.apply ctx site callee argument a
+    applications ctx site result rest b
+
+elements : Context -> Poly.Id -> List Int -> State -> State
+let elements ctx element items state =
+  match items with
+  | [] -> state
+  | first :: rest ->
+    let (ty, next) = infer ctx first state
+    elements ctx element rest (Constraints.same ctx first ty element next)
+
+sequence : Context -> List Functional.Arm -> Int -> State -> Poly.Id * State
+let sequence ctx bindings last state =
+  match bindings with
+  | [] -> infer ctx last state
+  | first :: rest ->
+    let inner = { ctx with level = ctx.level + 1 }
+    let (ty, next) = infer inner first.body state
+    let checked = PatternTypes.binding ctx first.pattern ty next
+    sequence ctx rest last checked
+
+arms : Context -> Poly.Id -> Poly.Id -> List Functional.Arm -> State -> State
+let arms ctx input output cases state =
+  match cases with
+  | [] -> state
+  | first :: rest ->
+    let bound = PatternTypes.check ctx first.pattern input state
+    let (ty, next) = infer ctx first.body bound
+    arms ctx input output rest (Constraints.same ctx first.body ty output next)
+
+lambda : Context -> Int -> List Functional.Pattern -> Int -> State -> Poly.Id * State
+let lambda ctx site parameters body state =
+  let (entry, solver) = Constraints.entry ctx.level (List.length parameters) state.solver
+  let nested = { state with performed = [], solver = solver }
+  let bound = PatternTypes.parameters ctx parameters entry.inputs nested
+  let (result, first) = infer ctx body bound
+  let typed = Constraints.same ctx body entry.result result first
+  let (effect, second) = Constraints.effect ctx site Set.empty typed
+  let last = Constraints.unify ctx site "FAI5001" entry.effect effect second
+  (entry.value, { last with performed = state.performed })
+
+binary : Context -> Int -> String -> Int -> Int -> State -> Poly.Id * State
+let binary ctx site symbol left right state =
+  let (a, first) = infer ctx left state
+  let (b, next) = infer ctx right first
+  match symbol with
+  | "::" ->
+    let (list, created) = Constraints.node "List" [a] next
+    (list, Constraints.same ctx site list b created)
+  | "&&" | "||" ->
+    let checked = Constraints.expect ctx site "Bool" a next
+    (a, Constraints.expect ctx site "Bool" b checked)
+  | "+" | "-" | "*" | "/" | "%" ->
+    let checked = Constraints.expect ctx site "Int" a next
+    (a, Constraints.expect ctx site "Int" b checked)
+  | _ ->
+    let checked = Constraints.same ctx site a b next
+    Constraints.atom "Bool" { checked with comparisons = (site, a) :: checked.comparisons }
+
+expression : Context -> Int -> Functional.Op -> State -> Poly.Id * State
+let expression ctx site op state =
+  match op with
+  | Functional.Constant literal -> Constraints.atom (Functional.literalType literal) state
+  | Functional.Local slot ->
+    match Dict.get slot state.locals with
+    | Some ty -> Constraints.instance ctx site ty state
+    | None -> Constraints.fresh ctx (Constraints.error ctx site "FAI2001" "unbound local" state)
+  | Functional.Reference name -> Constraints.reference ctx site name state
+  | Functional.Alias value -> infer ctx value state
+  | Functional.WriteLine host ->
+    let (base, first) = infer ctx host state
+    let next = Constraints.expect ctx site "Runtime" base first
+    let scheme = Poly.arrow (Poly.atom "String") Poly.console Poly.unit
+    Constraints.instance ctx site scheme next
+  | Functional.Unary _ inner ->
+    let (ty, next) = infer ctx inner state
+    (ty, Constraints.expect ctx site "Int" ty next)
+  | Functional.Binary symbol a b -> binary ctx site symbol a b state
+  | Functional.ListValue items ->
+    let (ty, first) = Constraints.fresh ctx state
+    Constraints.node "List" [ty] (elements ctx ty items first)
+  | Functional.Lambda parameters body -> lambda ctx site parameters body state
+  | Functional.Application callee args ->
+    let (ty, first) = infer ctx callee state
+    applications ctx site ty args first
+  | Functional.Branch test yes no ->
+    let (condition, first) = infer ctx test state
+    let checked = Constraints.expect ctx test "Bool" condition first
+    let (left, second) = infer ctx yes checked
+    let (right, third) = infer ctx no second
+    (left, Constraints.same ctx no left right third)
+  | Functional.Sequence bindings tail -> sequence ctx bindings tail state
+  | Functional.Match scrutinee cases ->
+    let (input, first) = infer ctx scrutinee state
+    let (result, second) = Constraints.fresh ctx first
+    let checked = arms ctx input result cases second
+    let patterns = List.map (fun arm -> arm.pattern) cases
+    (result, PatternTypes.coverage ctx site patterns checked)
+
+internal infer : Context -> Int -> State -> Poly.Id * State
+let infer ctx id state =
+  match Dict.get id ctx.body.nodes with
+  | None -> Constraints.fresh ctx (Constraints.error ctx id "FAI7001" "missing expression" state)
+  | Some op ->
+    let (ty, next) = expression ctx id op state
+    (ty, { next with terms = Dict.insert id ty next.terms })
