@@ -8,8 +8,9 @@ units in parallel, each with its own symbol and validation context.
 Successful results are newline-delimited JSON
 in input order. A failed invocation returns just one error with the failing
 lowest failing zero-based batch index in its message. Discard all outputs in
-the temporary work directory on failure. Version 1 targets x86-64
-System V on Linux. The only Fai crate linked into the adapter is the
+the temporary work directory on failure. Version 1 accepts the native
+host's exact triple from the [release target list](../scripts/release-targets.json).
+The only Fai crate linked into the adapter is the
 native runtime. Fai decides representations, ownership, direct versus
 indirect calls, symbols, static bytes and relocations. Cranelift selects and
 encodes machine instructions. Treat the input as native code: validation checks
@@ -64,9 +65,11 @@ Terminators are `{"return":[values...]}`, `{"jump":edge}`,
 `{"branch":[condition,yesEdge,noEdge]}` (an `i8` condition), or `"trap"`.
 Pointers are `i64`. Stack slot sizes are positive byte counts, with eight-byte
 alignment and at most 1 MiB in total. Signatures use `i8`, `i32`, `i64` and
-`f64` with at most 256 arguments and two results by default. A signature
+`f64` with at most 256 arguments and two results by default (one on Windows
+x86-64). A signature
 with `tail: true` uses Cranelift's private `Tail` convention for up to eight
-`f64` results. Version 1 supports `speed` and `none` optimization and
+`f64` results or, on Windows x86-64, two `i64` results. Imports use the
+same convention as their definitions. Version 1 supports `speed` and `none` optimization and
 64-byte minimum function alignment. Object requests require `pic: true`.
 
 `imports` contains function signatures; `dataImports` holds data names.
@@ -112,3 +115,58 @@ supervises the worker, checks its termination, limits combined output to
 and `\nFAI-TEST:` followed by the result's Unicode scalar length. This
 separates arbitrary test output from the result; a missing trailer fails
 the test. The 64 MiB input limit applies to a whole JIT image.
+
+## Workspace requests
+
+`program --target TRIPLE workspace MODE ADAPTER IDENTITY CACHE WORK CC SDK FLAGS...`
+starts a private compiler process. `WORK` must be a fresh path under a private
+directory. The host sends `cancel` and requires a successful response with
+`cancelled: false` before staging a request. Each `request` line on stdin
+selects a complete snapshot described by `WORK/request`. Responses are
+one JSON object per line with `schemaVersion: 1`; the host bounds each line
+to 128 MiB and treats EOF before a final response as a transport error.
+
+The request file is a sequence of UTF-8 fields separated by NUL. It begins
+with `fai-workspace-1`, an operation and an entry key (empty except for
+`build` or `image`). The following records have fixed field counts. `end`
+is the last field, with no trailing delimiter.
+
+| Record | Remaining fields |
+|---|---|
+| `source` | source key, `read` or `keep`, package key, role, `selected` or `dependency` |
+| `use` | source key, dependency alias, provider package key |
+| `name` | source key, display path, package/role prefix for test IDs |
+| `flag` | one AOT object, library or linker argument, in order |
+| `library` | absolute dynamic library path for execution |
+| `argument` | one program/test argument, type search pattern or requested standard module |
+| `known` | a previously received document digest, for `describe` |
+| `events` | no fields; requests live progress from `tests` |
+
+Keys are 64 lowercase hexadecimal digits. A package uses `L` for a
+library, `T` for tests or `E` followed by an executable key. Legacy directory
+inputs leave both the package and role empty. Standard inputs have their
+own compiler-controlled keys. `read` loads `WORK/KEY.fai`, which may contain
+arbitrary UTF-8 including NUL. `keep` requires the key to have been present
+in the preceding snapshot. Omitting a source removes it. Failure to read an
+input leaves the prior revision intact.
+
+`check` reports errors, warnings, query executions and dependency visits.
+`format` returns formatted text or a failure for each selected file.
+`objects` warms exported library code; `build` also returns the linked
+executable path. Successful `image` returns a JIT image for the isolated
+worker. The host consumes each executable or image, retaining only the last
+active set of native objects. On a broken transport it discards the process
+and sends the next request as a complete set of reads.
+
+`describe` returns `[sourceKey, digest, document]` triples. `document`
+is null only if the caller supplied its exact digest. The digest covers
+the complete document, including the key, source ranges and observed
+callee types. Standard-library entries normally omit expression detail.
+`search` returns pairs of definition keys and ranked type matches.
+
+With `events`, a `tests` response starts with a `progress.header` record
+containing selected declarations and source coordinates. `progress.event`
+records follow as cases finish. The host uses the frozen revision for
+diagnostics and JUnit, and verifies the ordered events against the final
+report. A test runs at most once per submission, including after a client
+disconnect. An edit can acquire a separate compiler process while tests run.

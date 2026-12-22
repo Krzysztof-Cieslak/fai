@@ -1,0 +1,241 @@
+"""Portable compiler inventory, native comparisons and client protocol checks."""
+
+from copy import deepcopy
+from contextlib import redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import tomllib
+import unittest
+import zipfile
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bootstrap_compatibility as compatibility
+import bootstrap_editor as editor
+import bootstrap_portable as portable
+import bootstrap_rebuild as rebuild
+
+
+class NativeObjects(unittest.TestCase):
+    def test_all_release_targets_use_the_declared_runners(self):
+        with redirect_stdout(io.StringIO()) as out:
+            portable.matrix()
+        rows = dict(line.split("=", 1) for line in out.getvalue().splitlines())
+        self.assertEqual(json.loads(rows["matrix"])["include"],
+                         portable.release.config()["targets"])
+        self.assertEqual(rows["rust"], portable.bootstrap.pin(native=True)["rust"])
+
+    def test_wrong_native_host_is_rejected(self):
+        with patch.object(portable.compiler, "host", return_value=("aarch64-apple-darwin", "")):
+            with self.assertRaisesRegex(ValueError, "expected native host"):
+                portable.configure("x86_64-apple-darwin")
+
+    def test_machine_code_is_required_for_elf(self):
+        elf = b"\x7fELF\x02\x01" + bytes(10) + b"\x01\x00\xb7\x00" + bytes(44)
+        self.assertTrue(portable.object_bytes("aarch64-unknown-linux-gnu", elf))
+        self.assertFalse(portable.object_bytes("x86_64-unknown-linux-gnu", elf))
+
+    def test_mach_object_kind(self):
+        mach = b"\xcf\xfa\xed\xfe\x07\0\0\x01" + bytes(4) + b"\x01" + bytes(19)
+        self.assertTrue(portable.object_bytes("x86_64-apple-darwin", mach))
+        self.assertFalse(portable.object_bytes("aarch64-apple-darwin", mach))
+
+    def test_mach_executable_is_not_an_object(self):
+        mach = b"\xcf\xfa\xed\xfe\x0c\0\0\x01" + bytes(4) + b"\x02" + bytes(19)
+        self.assertFalse(portable.object_bytes("aarch64-apple-darwin", mach))
+
+    def test_coff_needs_a_section(self):
+        self.assertFalse(portable.object_bytes("x86_64-pc-windows-msvc", b"\x64\x86" + bytes(18)))
+
+    def test_coff_machine_matches(self):
+        obj = b"\x64\xaa\x01" + bytes(17)
+        self.assertTrue(portable.object_bytes("aarch64-pc-windows-msvc", obj))
+        self.assertFalse(portable.object_bytes("x86_64-pc-windows-msvc", obj))
+
+    def test_coff_rejects_an_optional_header(self):
+        obj = b"\x64\x86\x01" + bytes(13) + b"\x01" + bytes(3)
+        self.assertFalse(portable.object_bytes("x86_64-pc-windows-msvc", obj))
+
+    def test_no_implicit_architecture_fallback(self):
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            portable.object_bytes("riscv64-unknown-linux-gnu", bytes(64))
+
+
+class Reproduction(unittest.TestCase):
+    def setUp(self):
+        self.second = {
+            "producer": "first", "executable": "self", "sdk": "kit", "target": "host",
+            "linker": "cc", "adapter": "emit", "observations": {"work": 10},
+            "snapshot": {"typed": "core"}, "objects": {"def": "one"},
+        }
+        self.third = {**deepcopy(self.second), "producer": "self"}
+
+    def test_producer_and_elapsed_cost_may_differ(self):
+        self.third["elapsedNs"] = 50
+        portable.identical(self.second, self.third)
+
+    def test_cannot_build_twice_with_the_seed(self):
+        with self.assertRaisesRegex(ValueError, "producer"):
+            portable.identical(self.second, self.second)
+
+    def test_different_codegen_tool_is_rejected(self):
+        self.third["adapter"] = "other"
+        with self.assertRaisesRegex(ValueError, "adapter"):
+            portable.identical(self.second, self.third)
+
+    def test_typed_disagreement_cannot_hide_behind_equal_objects(self):
+        self.third["snapshot"]["typed"] = "changed"
+        with self.assertRaisesRegex(ValueError, "snapshot"):
+            portable.identical(self.second, self.third)
+
+    def test_reject_an_unreachable_object(self):
+        self.third["objects"]["extra"] = "new"
+        with self.assertRaisesRegex(ValueError, "objects"):
+            portable.identical(self.second, self.third)
+
+    def test_executable_digests_are_exact(self):
+        self.third["executable"] = "other"
+        with self.assertRaisesRegex(ValueError, "executable"):
+            portable.identical(self.second, self.third)
+
+    def test_repacking_is_independent_of_file_times_and_input_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli = root / "bin/fai"
+            cli.parent.mkdir()
+            cli.write_bytes(b"client")
+            (root / "candidate.json").write_bytes(b"{}")
+            files = rebuild.inventory(root)
+            portable.pack(root, files, root / "before.zip")
+            os.utime(cli, (0, 0))
+            portable.pack(root, dict(reversed(files.items())), root / "after.zip")
+            self.assertEqual((root / "before.zip").read_bytes(), (root / "after.zip").read_bytes())
+            with zipfile.ZipFile(root / "before.zip") as archive:
+                self.assertEqual(archive.getinfo("bin/fai").external_attr >> 16, 0o100755)
+                self.assertEqual(archive.getinfo("candidate.json").external_attr >> 16, 0o100644)
+
+
+class CombinedReports(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name)
+        self.commit = "b" * 40
+        self.digest = "a" * 64
+        self.files = {"Main.fai": self.digest}
+        self.enterContext(patch.object(rebuild, "inventory", return_value=self.files))
+        self.enterContext(patch.object(portable.compiler, "source_id", return_value=self.digest))
+        source_id = rebuild.digest([self.digest, self.files])
+        pin = tomllib.loads((portable.ROOT / "bootstrap/seed.toml").read_text())
+        for host in portable.targets():
+            manifest = {"compiler": self.digest, "hostToolBuildId": self.digest,
+                        "sources": source_id, "target": host}
+            identity = hashlib.sha256(rebuild.canonical(manifest) + b"\n").hexdigest()
+            report = {
+                "schemaVersion": 1, "target": host, "commit": self.commit, "inputs": self.files,
+                "seed": {"pin": {**pin, "target": host},
+                         "buildInfo": {"sourceId": pin["source-id"], "target": host}},
+                "manifest": manifest, "objects": 5, "first": self.digest, "second": self.digest,
+                "third": self.digest, "snapshot": self.digest, "archive": self.digest,
+                "linker": self.digest, "reports": {"two": self.digest, "three": self.digest},
+                "host": {"sourceId": self.digest, "target": host, "toolBuildId": self.digest},
+                "client": {"sourceId": source_id, "target": host, "toolBuildId": identity},
+                "compatibility": dict.fromkeys(compatibility.required(), self.digest),
+                "workspace": {
+                    "check": {"cold": 10, "warm": 0},
+                    "initial": {"transferred": len(portable.workspace.standard_keys()) + 2,
+                                "index": self.digest},
+                    "retained": {"recomputed": 0, "transferred": 0, "index": self.digest},
+                    "moved": {"transferred": 1}, "type": {"transferred": 2},
+                    "objects": 5, "warm": 5, "disk": 5, "changed": ["Provider.add"],
+                    "executable": self.digest,
+                },
+            }
+            self.path = self.folder / f"native-{host}.json"
+            rebuild.write(self.path, report)
+
+    def verify(self):
+        with redirect_stdout(io.StringIO()) as output:
+            portable.verify_reports(self.folder, self.commit)
+        return output.getvalue()
+
+    def test_valid_native_summary(self):
+        self.assertEqual(self.verify().count("| `"), 12)
+
+    def test_five_reports_cannot_qualify(self):
+        self.path.unlink()
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.verify()
+
+    def test_reports_must_use_the_same_checkout(self):
+        self.commit = "c" * 40
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            self.verify()
+
+    def test_missing_editor_evidence_invalidates_a_run(self):
+        row = json.loads(self.path.read_bytes())
+        del row["compatibility"]["editor-utf-16"]
+        rebuild.write(self.path, row)
+        with self.assertRaisesRegex(ValueError, "incomplete client"):
+            self.verify()
+
+    def test_reject_a_report_for_an_unrelated_installation(self):
+        row = json.loads(self.path.read_bytes())
+        row["client"]["toolBuildId"] = "0" * 64
+        rebuild.write(self.path, row)
+        with self.assertRaisesRegex(ValueError, "identity differs"):
+            self.verify()
+
+    def test_reject_extra_native_invalidation(self):
+        row = json.loads(self.path.read_bytes())
+        row["workspace"]["changed"].append("Main.main")
+        rebuild.write(self.path, row)
+        with self.assertRaisesRegex(ValueError, "incremental"):
+            self.verify()
+
+
+class Clients(unittest.TestCase):
+    def test_preserve_counterexample_across_time_normalization(self):
+        report = {"schemaVersion": 2, "summary": {"elapsedMs": 3}, "events": [{"counterexample": "x = 3"}]}
+        self.assertEqual(compatibility.normalize(report, "test"),
+                         {"schemaVersion": 2, "summary": {}, "events": [{"counterexample": "x = 3"}]})
+
+    def test_no_negative_duration(self):
+        with self.assertRaisesRegex(ValueError, "duration"):
+            compatibility.normalize({"schemaVersion": 2, "summary": {"elapsedMs": -1}, "events": []}, "test")
+
+    def test_test_command_requires_the_versioned_test_report(self):
+        with self.assertRaisesRegex(ValueError, "schema"):
+            compatibility.normalize({"schemaVersion": 1, "diagnostics": []}, "test")
+
+    def test_query_still_uses_the_general_schema(self):
+        row = {"schemaVersion": 1, "definitions": []}
+        self.assertEqual(compatibility.normalize(row, "query"), row)
+
+    def test_keep_the_diagnostic_location(self):
+        with self.assertRaisesRegex(ValueError, "check differs"):
+            compatibility.equal("check", {"byteStart": 12}, {"byteStart": 11})
+
+    def test_encoding_matters_after_an_astral_scalar(self):
+        text = "module A\n🙂λx"
+        self.assertEqual(editor.position(text, "x", 0, "utf-16"), {"line": 1, "character": 3})
+        self.assertEqual(editor.position(text, "x", 0, "utf-8"), {"line": 1, "character": 6})
+
+    def test_truncated_editor_message(self):
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            editor.read(io.BytesIO(b"Content-Length: 20\r\n\r\n{}"))
+
+    def test_duplicate_editor_size(self):
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            editor.read(io.BytesIO(b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}"))
+
+    def test_one_message_consumes_exactly_one_payload(self):
+        data = b'{"jsonrpc":"2.0","id":1,"result":null}'
+        reader = io.BytesIO(f"Content-Length: {len(data)}\r\n\r\n".encode() + data + b"next")
+        self.assertEqual(editor.read(reader)["id"], 1)
+        self.assertEqual(reader.read(), b"next")

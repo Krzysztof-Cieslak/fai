@@ -230,11 +230,6 @@ fn analyze(session: &Session, detail: Option<String>) -> Result<Analysis<'_>, St
     job.args = detail.as_slice();
     let mut reply = request(session, job)?;
     let db = session.db();
-    for file in db.all_source_files().into_iter().filter(|f| f.is_std(db)) {
-        if let Some(name) = camino::Utf8Path::new(file.path(db)).file_stem() {
-            reply.sources.insert(format!("\0standard:{name}"), file);
-        }
-    }
     let documents: Vec<Update> = serde_json::from_value(reply.data["documents"].take())
         .map_err(|e| format!("invalid compiler document index: {e}"))?;
     if documents.len() != reply.sources.len() {

@@ -155,7 +155,7 @@ def artifacts(folder, row, trace, identity, linker, sdk):
         batch = ["--many"]
         for name in paths[i:i + 32]:
             batch.extend([str(PurePosixPath(name).with_name("batch.json")), name])
-        invocations.append(batch)
+        invocations.append(batch[1:] if len(batch) == 3 else batch)
     check(sorted(isolation.requests(folder / "trace", "/host/adapter")) == sorted(invocations),
           "adapter input and output pairs differ from compiler report")
     link = [*paths, "/sdk/lib/libfai_runtime.a", "-o", row["program"], "-Wl,--gc-sections",

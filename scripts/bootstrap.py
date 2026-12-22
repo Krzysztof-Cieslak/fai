@@ -47,11 +47,16 @@ def write_json(path, data):
     os.replace(out.name, path)
 
 
-def pin():
+def pin(*, native=False):
     data = tomllib.loads((ROOT / "bootstrap/seed.toml").read_text())
     require(data["schema"] == 1 and re.fullmatch(r"[0-9a-f]{40}", data["revision"]),
             "seed requires an exact commit")
-    require(data["target"] == compiler.host()[0], f"bootstrap requires {data['target']}")
+    host = compiler.host()[0]
+    if native:
+        targets = json.loads((ROOT / "scripts/release-targets.json").read_bytes())["targets"]
+        require(host in {row["target"] for row in targets}, f"unsupported native seed host: {host}")
+        data["target"] = host
+    require(data["target"] == host, f"bootstrap requires {data['target']}")
     return data
 
 
@@ -79,9 +84,9 @@ def verify_binary(binary, expected, profile):
     return info
 
 
-def seed(profile, no_build=False):
+def seed(profile, no_build=False, *, native=False):
     """Restore the seed from an immutable revision, independent of the working tree."""
-    expected = pin()
+    expected = pin(native=native)
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
         source = Path(tmp)
@@ -177,7 +182,9 @@ def validate_sdk(directory, identity, target, profile):
             and data["allocationCounters"] is True, "incompatible runtime SDK")
     files = contents(directory)
     require(files == data["files"], "SDK file checksums differ")
-    for name in ["runtime-abi.json", "std/core/Prelude.fai", "lib/libfai_runtime.a",
+    archive = "fai_runtime.lib" if target.endswith("-windows-msvc") else "libfai_runtime.a"
+    require(data.get("archive", archive) == archive, "SDK runtime archive differs from host")
+    for name in ["runtime-abi.json", "std/core/Prelude.fai", "lib/" + archive,
                  *("lib/" + lib for lib in build["nativeLibraries"])]:
         require(name in files, f"SDK missing {name}")
     return data
