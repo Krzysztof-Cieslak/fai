@@ -29,6 +29,7 @@ internal type Environment = Dict Global.Name Target
 internal type Typed = {
   body : Functional.Body,
   locals : Dict Int Poly.Ty,
+  selections : Dict Int (Int * Int),
   signature : Signature,
   targets : Environment,
   types : Dict Int Poly.Ty

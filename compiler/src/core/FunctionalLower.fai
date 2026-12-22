@@ -351,9 +351,14 @@ let expression ctx names site op builder =
   | Functional.Record entries ->
     let (inputs, next) = values ctx names (List.map Functional.fieldValue entries) [] builder
     Anf.product site (representation ctx site) (RecordLayout.ordered entries inputs) next
+  | Functional.Instance _ entries ->
+    let (inputs, next) = values ctx names (List.map Functional.fieldValue entries) [] builder
+    make site 0 (RecordLayout.ordered entries inputs) next
   | Functional.Field base label ->
     let (source, next) = value ctx names base builder
-    RecordLayout.select ctx.typed (evidence ctx names) site base source label next
+    match Dict.get site ctx.typed.selections with
+    | Some (offset, width) -> Anf.project site source offset width next
+    | None -> RecordLayout.select ctx.typed (evidence ctx names) site base source label next
   | Functional.Update base entries ->
     let (source, first) = value ctx names base builder
     let (inputs, next) = values ctx names (List.map Functional.fieldValue entries) [] first

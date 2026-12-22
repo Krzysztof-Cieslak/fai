@@ -8,6 +8,7 @@ type Draft = {
   ctx : Constraints.Context,
   entry : Constraints.Entry,
   header : Functional.Header,
+  selections : Dict Int (Int * Int),
   terms : Dict Int Poly.Id
 }
 
@@ -49,12 +50,13 @@ let declare members group solver =
     let (entry, next) = Constraints.entry 1 member.header.arity solver
     declare rest (Dict.insert member.body.id entry group) (seed member.header entry next)
 
-check : FunctionInfo.Environment -> Group -> GroupState -> Functional.Member -> GroupState
-let check targets group acc member =
+check : Algebra.Surface -> FunctionInfo.Environment -> Group -> GroupState -> Functional.Member -> GroupState
+let check surface targets group acc member =
   let body = member.body
   let ctx = {
     body = body,
     constructors = FunctionInfo.variants targets,
+    interfaces = surface.interfaces,
     level = 1,
     recursive = group,
     targets = targets
@@ -74,6 +76,7 @@ let check targets group acc member =
       ctx = ctx,
       entry = entry,
       header = member.header,
+      selections = state.selections,
       terms = state.terms
     }
     {
@@ -170,6 +173,7 @@ let freeze acc draft =
     let definition = {
       body = body,
       locals = locals,
+      selections = draft.selections,
       signature = signature,
       targets = Dict.empty,
       types = terms
@@ -198,15 +202,15 @@ let failed errors solver = {
   work = Unify.work solver
 }
 
-internal group : Dict String String -> List Functional.Member -> FunctionInfo.Environment -> FunctionInfo.Inferred
-let group hidden members targets =
+internal group : Algebra.Surface -> List Functional.Member -> FunctionInfo.Environment -> FunctionInfo.Inferred
+let group surface members targets =
   let initialSolver =
     match members with
-    | first :: _ -> Unify.observe first.body.id.scope hidden Unify.empty
+    | first :: _ -> Unify.observe first.body.id.scope surface.hidden Unify.empty
     | _ -> Unify.empty
   let (entries, solver) = declare members Dict.empty initialSolver
   let initial = { drafts = [], errors = [], performed = [], solver = solver }
-  let pending = List.foldl (check targets entries) initial members
+  let pending = List.foldl (check surface targets entries) initial members
   if not (List.isEmpty pending.errors) then
     failed pending.errors pending.solver
   else

@@ -5,6 +5,7 @@ internal type Variant = { fields : List Poly.Ty, name : Global.Name }
 internal type Form =
   | Alias Poly.Ty
   | Union (List Variant)
+  | Methods (Dict String Poly.Ty)
 
 internal type Definition = {
   arity : Int,
@@ -27,9 +28,20 @@ internal type Constructor = {
 
 internal type Definitions = Dict String Definition
 
+internal type Interface = {
+  arity : Int,
+  exported : Dict String Poly.Ty,
+  id : Global.Name,
+  local : Dict String Poly.Ty,
+  visibility : Ast.Visibility
+}
+
+internal type Surface = { hidden : Dict String String, interfaces : Dict String Interface }
+
 internal type Catalog = {
   constructors : Dict Global.Name Constructor,
   definitions : Definitions,
+  interfaces : Dict String Interface,
   representations : Dict String Poly.Ty
 }
 
@@ -90,10 +102,35 @@ let variants ctx params ids reversed =
         let entry = variant (Global.name ctx.scope first.name) types
         variants ctx params rest (entry :: reversed)
 
+methods : TypeSyntax.Context -> List String -> List Ast.MethodSig -> Dict String Poly.Ty -> Result Form Syntax.Issue
+let methods ctx parameters pending types =
+  match pending with
+  | [] -> Ok (Methods types)
+  | first :: rest ->
+    if Dict.member first.name types then
+      Err (issue "FAI2004" first.span ("duplicate method `" ++ first.name ++ "`"))
+    else
+      match TypeSyntax.method ctx parameters first.ty with
+      | Err problem -> Err problem
+      | Ok ty -> methods ctx parameters rest (Dict.insert first.name ty types)
+
 internal read : TypeSyntax.Context -> Ast.ItemId -> Result Definition Syntax.Issue
 let read ctx id =
   let node = Ast.item ctx.tree id
   match node.kind with
+  | Ast.Interface visibility name parameters signatures ->
+    if Set.size (Set.fromList parameters) <> List.length parameters then
+      Err (issue "FAI2011" node.span "duplicate interface parameter")
+    else
+      match methods ctx parameters signatures Dict.empty with
+      | Err e -> Err e
+      | Ok form -> Ok {
+        arity = List.length parameters,
+        form = form,
+        hidden = false,
+        id = Global.name ctx.scope name,
+        visibility = visibility
+      }
   | Ast.TypeDecl visibility hidden name parameters shape ->
     let arity = List.length parameters
     let parsed =
@@ -104,7 +141,7 @@ let read ctx id =
       Err (issue "FAI1020" node.span "an opaque type requires an exported name")
     else if Set.size (Set.fromList parameters) <> arity then
       Err (issue "FAI2011" node.span "duplicate type parameter")
-    else if Option.isSome (TypeSyntax.builtin name) then
+    else if Option.isSome (TypeSyntax.builtin name) && not (ctx.scope = "Prelude" && name = "Runtime") then
       Err (issue "FAI2004" node.span ("cannot redefine `" ++ name ++ "`"))
     else
       match parsed with
@@ -158,7 +195,9 @@ let arguments ctx budget args reversed =
 apply : Context -> String -> List Poly.Ty -> Int -> Result (Poly.Ty * Int) Global.Problem
 let apply ctx name values left =
   let count = List.length values
-  if name = "*" || FieldRow.record name || EffectRow.isRow name then
+  if name = "Runtime" && Dict.member "Prelude.Runtime" ctx.definitions then
+    named ctx "Prelude.Runtime" values count left
+  else if name = "*" || FieldRow.record name || EffectRow.isRow name then
     Ok (Poly.application name values, left)
   else
     named ctx name values count left
@@ -181,7 +220,7 @@ let named ctx name values count left =
       failure "FAI3012" ("wrong type arity for `" ++ name ++ "`")
     else
       match declaration.form with
-      | Union _ -> Ok (Poly.Apply name values, left)
+      | Union _ | Methods _ -> Ok (Poly.Apply name values, left)
       | Alias body ->
         if declaration.hidden && Option.isSome ctx.observer && ctx.observer <> Some declaration.id.scope then
           Ok (Poly.Apply name values, left)
@@ -258,6 +297,7 @@ let construct definitions name declaration result =
     let target = Poly.Apply name (List.map Poly.Parameter (List.range 0 declaration.arity))
     let checked =
       match declaration.form with
+      | Methods _ -> Ok acc
       | Alias _ ->
         Result.map (fun _ ->
           acc) (normalize definitions declaration.id.scope declaration.visibility target)
@@ -278,6 +318,36 @@ let representation definitions name declaration result =
       result
   | _ -> result
 
+type MethodTable = Dict String Poly.Ty
+
+normalizeMethod : Definitions -> Definition -> String -> String -> Poly.Ty -> Result MethodTable Global.Problem -> Result MethodTable Global.Problem
+let normalizeMethod definitions declaration observer name ty result =
+  match result with
+  | Err issue -> Err issue
+  | Ok methods ->
+    match observe definitions declaration.id.scope (Some observer) declaration.visibility ty with
+    | Err issue -> Err issue
+    | Ok value -> Ok (Dict.insert name value methods)
+
+interfaces : Definitions -> String -> Definition -> Result (Dict String Interface) (Global.Name * Global.Problem) -> Result (Dict String Interface) (Global.Name * Global.Problem)
+let interfaces definitions name declaration result =
+  match (result, declaration.form) with
+  | (Ok known, Methods methods) ->
+    let view scope =
+      Dict.foldl (normalizeMethod definitions declaration scope) (Ok Dict.empty) methods
+    match (view declaration.id.scope, view "") with
+    | (Ok local, Ok exported) ->
+      let info = {
+        arity = declaration.arity,
+        exported = exported,
+        id = declaration.id,
+        local = local,
+        visibility = declaration.visibility
+      }
+      Ok (Dict.insert name info known)
+    | (Err issue, _) | (_, Err issue) -> Err (declaration.id, issue)
+  | _ -> result
+
 internal build : Definitions -> Result Catalog (Global.Name * Global.Problem)
 let build definitions =
   match Dict.foldl (construct definitions) (Ok Dict.empty) definitions with
@@ -285,8 +355,12 @@ let build definitions =
   | Ok constructors ->
     match Dict.foldl (representation definitions) (Ok Dict.empty) definitions with
     | Err e -> Err e
-    | Ok layouts -> Ok {
-      constructors = constructors,
-      definitions = definitions,
-      representations = layouts
-    }
+    | Ok layouts ->
+      match Dict.foldl (interfaces definitions) (Ok Dict.empty) definitions with
+      | Err problem -> Err problem
+      | Ok methods -> Ok {
+        constructors = constructors,
+        definitions = definitions,
+        interfaces = methods,
+        representations = layouts
+      }

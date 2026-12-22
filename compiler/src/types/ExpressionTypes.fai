@@ -119,6 +119,78 @@ let binary ctx site symbol left right state =
     let checked = Constraints.same ctx site a b next
     Constraints.atom "Bool" { checked with comparisons = (site, a) :: checked.comparisons }
 
+let methodTypes ctx info = if ctx.body.id.scope = info.id.scope then info.local else info.exported
+
+let specialize params ty = Poly.substitute (List.map Poly.Shared params) ty
+
+projection : Context -> Int -> Poly.Id -> String -> State -> Poly.Id * State
+let projection ctx site source label state =
+  let (_, cell, solver) = Unify.resolve source state.solver
+  let first = { state with solver = solver }
+  let methods =
+    match cell with
+    | Unify.Node name args -> Option.map (fun info -> (info, args)) (Dict.get name ctx.interfaces)
+    | _ -> None
+  match methods with
+  | Some (info, args) ->
+    let members = methodTypes ctx info
+    match (Dict.get label members, FieldRow.offset label (Dict.keys members)) with
+    | (Some scheme, Some index) ->
+      let offsets = Dict.insert site (index, Dict.size members) first.selections
+      Constraints.instance ctx site (specialize args scheme) { first with selections = offsets }
+    | _ ->
+      Constraints.fresh ctx (Constraints.error ctx site "FAI3014" ("unknown method `" ++ label ++ "`") first)
+  | None ->
+    let (field, second) = Constraints.fresh ctx first
+    let (tail, third) = Constraints.fresh ctx second
+    let (shape, last) = record (Dict.singleton label field) (Some tail) third
+    (field, Constraints.same ctx site source shape last)
+
+let parameters ctx n reversed state =
+  if n <= 0 then
+    (List.reverse reversed, state)
+  else
+    let (id, next) = Constraints.fresh ctx state
+    parameters ctx (n - 1) (id :: reversed) next
+
+let implementation ctx methods params state pair =
+  match pair with
+  | (label, site) ->
+    let (actual, a) = infer ctx site state
+    match Dict.get label methods with
+    | None -> a
+    | Some scheme ->
+      match Unify.rigid (specialize params scheme) a.solver with
+      | Err problem -> Constraints.problem ctx site "FAI3001" problem a
+      | Ok (required, solver) ->
+        match Subsumption.check actual required solver with
+        | Err problem -> Constraints.problem ctx site "FAI3001" problem a
+        | Ok checked -> { a with solver = checked }
+
+instance : Context -> Int -> String -> List (String * Int) -> State -> Poly.Id * State
+let instance ctx site name entries state =
+  let local = Global.text (Global.qualified ctx.body.id.scope name)
+  let key =
+    if String.contains name "." || Dict.member local ctx.interfaces then
+      local
+    else
+      "Prelude." ++ name
+  let reject code why = Constraints.fresh ctx (Constraints.error ctx site code why state)
+  match Dict.get key ctx.interfaces with
+  | None -> reject "FAI3016" ("expected an interface `" ++ name ++ "`")
+  | Some info ->
+    let methods = methodTypes ctx info
+    if info.id.scope <> ctx.body.id.scope && info.visibility = Ast.Private then
+      reject "FAI2003" ("private interface `" ++ name ++ "`")
+    else if List.member key ["Prelude.Num", "Prelude.Eq", "Prelude.Ord"] then
+      reject "FAI3017" "built-in operator interfaces are sealed"
+    else if List.sort (RecordLayout.names entries) <> Dict.keys methods then
+      reject "FAI3015" "the method set differs from the interface"
+    else
+      let (params, a) = parameters ctx info.arity [] state
+      let b = List.foldl (implementation ctx methods params) a entries
+      Constraints.node key params b
+
 expression : Context -> Int -> Functional.Op -> State -> Poly.Id * State
 let expression ctx site op state =
   match op with
@@ -151,12 +223,10 @@ let expression ctx site op state =
   | Functional.Record entries ->
     let (members, next) = fields ctx entries Dict.empty state
     record members None next
+  | Functional.Instance name entries -> instance ctx site name entries state
   | Functional.Field base label ->
     let (source, first) = infer ctx base state
-    let (field, second) = Constraints.fresh ctx first
-    let (tail, third) = Constraints.fresh ctx second
-    let (shape, last) = record (Dict.singleton label field) (Some tail) third
-    (field, Constraints.same ctx site source shape last)
+    projection ctx site source label first
   | Functional.Update base entries ->
     let (source, a) = infer ctx base state
     let (members, b) = fields ctx entries Dict.empty a

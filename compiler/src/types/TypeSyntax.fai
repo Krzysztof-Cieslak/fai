@@ -143,8 +143,14 @@ let read ctx id variables =
   | _ -> Err (Scalar.unsupported item.span "unsupported type expression")
 
 internal signature : Context -> Ast.TypeId -> Result Poly.Ty Syntax.Issue
-let signature ctx id =
-  match read ctx id Dict.empty with
+let signature ctx id = method ctx [] id
+
+// Declared interface parameters occupy a shared prefix. Other variables
+// are quantified independently by each method.
+internal method : Context -> List String -> Ast.TypeId -> Result Poly.Ty Syntax.Issue
+let method ctx parameters id =
+  let initial = Dict.fromList (List.zip parameters (List.range 0 (List.length parameters)))
+  match read ctx id initial with
   | Err issue -> Err issue
   | Ok (ty, _) ->
     let span = (Ast.ty ctx.tree id).span

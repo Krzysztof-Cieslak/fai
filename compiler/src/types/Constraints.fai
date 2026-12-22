@@ -7,6 +7,7 @@ internal type Entry = { effect : Poly.Id, inputs : List Poly.Id, result : Poly.I
 internal type Context = {
   body : Functional.Body,
   constructors : Dict Global.Name Algebra.Constructor,
+  interfaces : Dict String Algebra.Interface,
   level : Int,
   recursive : Dict Global.Name Entry,
   targets : FunctionInfo.Environment
@@ -18,6 +19,7 @@ internal type State = {
   errors : List Functional.Problem,
   locals : Dict Int Poly.Ty,
   performed : List Poly.Id,
+  selections : Dict Int (Int * Int),
   solver : Unify.State,
   terms : Dict Int Poly.Id
 }
@@ -29,6 +31,7 @@ let start solver = {
   errors = [],
   locals = Dict.empty,
   performed = [],
+  selections = Dict.empty,
   solver = solver,
   terms = Dict.empty
 }
