@@ -1,0 +1,96 @@
+module NativeCount
+
+// Publication is permanent. Only a header with exactly one local owner
+// can be modified here. Shared increments and final decrements keep the
+// runtime's atomic operations and ordering.
+let imm kind x n = Flow.emit Machine.I64 (Machine.Imm kind x n)
+
+let skip value mask done builder =
+  let (bits, a) = imm Machine.BitAnd value mask builder
+  let (test, b) = Flow.emit Machine.I8 (Machine.Imm Machine.Different bits 0) a
+  let (work, c) = Flow.reserve [] b
+  Flow.enter work (Flow.branch test done work c)
+
+let guarded immediate immortal action value builder =
+  let (done, start) = Flow.reserve [] builder
+  let object = if immediate then skip value 1 done start else start
+  let counted =
+    if immortal then
+      let (header, a) = Flow.emit Machine.I64 (Machine.AtomicLoad value) object
+      skip header 0x4000000000 done a
+    else
+      object
+  Flow.enter done (Flow.jump done [] (action value counted))
+
+// Child releases run in the same reverse order as the runtime. The
+// complete initial header check includes the field count and zero bitmap.
+let releaseFields value offset fields builder =
+  match fields with
+  | [] -> builder
+  | first :: rest ->
+    let next =
+      if first = ValueShape.Immediate then
+        builder
+      else
+        let (child, a) = Flow.emit Machine.I64 (Machine.Load Machine.I64 value offset) builder
+        NativeOps.drop child a
+    releaseFields value (offset - 8) rest next
+
+let dispose expected fields value builder =
+  let (fast, a) = Flow.reserve [] builder
+  let (slow, b) = Flow.reserve [] a
+  let (done, c) = Flow.reserve [] b
+  let (header, d) = Flow.emit Machine.I64 (Machine.AtomicLoad value) c
+  let (unique, e) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal header expected) d
+  let start = Flow.enter fast (Flow.branch unique fast slow e)
+  let (dead, f) = NativeOps.constant (expected - 1) start
+  let cleared = NativeOps.store dead value 0 f
+  let freed = releaseFields value (8 * List.length fields) (List.reverse fields) cleared
+  let release = Machine.signature "fai_free" [Machine.I64] []
+  let (_, g) = Flow.apply [] (Machine.Call release [value]) freed
+  let fallback = NativeOps.drop value (Flow.enter slow (Flow.jump done [] g))
+  Flow.enter done (Flow.jump done [] fallback)
+
+internal type Local =
+  | Decimal
+  | Product Int (List Int)
+
+// Only the newly formatted String is known to have inline bytes. An
+// arbitrary String (including a view) still needs a descriptor-aware drop.
+internal local : Dict Int Anf.Rep -> Dict Int Local -> Anf.Binding -> Dict Int Local
+let local repr known binding =
+  match binding.op with
+  | Anf.Native DataOp.ShowInt _ | Anf.Intrinsic FunctionInfo.ShowInt _ ->
+    Dict.insert binding.id Decimal known
+  | Anf.Make tag slots ->
+    if NativeLayout.compact tag (List.length slots) && List.all (fun id ->
+      Dict.get id repr = Some Anf.Word) slots then
+      Dict.insert binding.id (Product tag slots) known
+    else
+      known
+  | _ -> known
+
+internal discard : Set Int -> Local -> Int -> Flow.Builder -> Flow.Builder
+let discard permanent kind value builder =
+  match kind with
+  | Decimal -> dispose 1 [] value builder
+  | Product tag slots ->
+    let field id = if Set.member id permanent then ValueShape.Immediate else ValueShape.Uniform
+    dispose (NativeLayout.header tag (List.length slots)) (List.map field slots) value builder
+
+internal account : Bool -> ValueShape.Count -> Int -> Flow.Builder -> Flow.Builder
+let account duplicate shape value builder =
+  let action = if duplicate then NativeOps.dup else NativeOps.drop
+  match shape with
+  | ValueShape.Skip -> builder
+  | ValueShape.CheckTag -> guarded true false action value builder
+  | ValueShape.CheckHeader -> guarded false true action value builder
+  | ValueShape.CheckBoth -> guarded true true action value builder
+  | ValueShape.LeafArray -> if duplicate then action value builder else dispose 1 [] value builder
+  | ValueShape.Fixed fields ->
+    let width = List.length fields
+    if duplicate || width > 15 || List.member ValueShape.Dynamic fields then
+      action value builder
+    else
+      dispose (NativeLayout.header 0 width) fields value builder
+  | ValueShape.Boxed -> action value builder

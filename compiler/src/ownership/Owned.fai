@@ -32,10 +32,12 @@ internal type Function = {
 }
 
 internal type Definition = {
+  callbacks : Bool,
   calls : CallFacts.Table,
   entry : Function,
   id : Global.Name,
   lambdas : Dict Int Function,
+  staticData : Bool,
   targets : FunctionInfo.Environment
 }
 

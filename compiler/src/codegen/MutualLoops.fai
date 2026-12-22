@@ -7,12 +7,25 @@ type Entry = { base : Int, fn : Machine.Function }
 
 type Entries = Dict String Entry
 
-let available op =
+// Each copy of a combined entry needs the same private literal graph.
+// Cells are named by the entry and may refer to its earlier cells or text.
+// Frame slots, closure addresses and arbitrary relocations stay local.
+let available literals op =
   match op with
-  | Machine.Stack _ | Machine.StackStore _ _ _ | Machine.Address _ -> false
+  | Machine.Stack _ | Machine.StackStore _ _ _ -> false
+  | Machine.Address name -> Dict.member name literals
   | _ -> true
 
-let eligible fn = List.all (fun block -> List.all available block.ops) fn.blocks
+let eligible literals fn = List.all (fun block -> List.all (available literals) block.ops) fn.blocks
+
+let literal item =
+  let text = String.take 5 item.name = "text_" && item.relocations = [(8, "FAI_STRING_DESC")]
+  let closed = String.take 7 item.name = "lit_ff_"
+  not (item.export || item.writable) && (text || closed)
+
+let constants _ batch literals =
+  let include known item = if literal item then Dict.insert item.name item known else known
+  List.foldl include literals batch.data
 
 let size fn = List.foldl (fun n block -> n + 1 + List.length block.ops) 0 fn.blocks
 
@@ -62,7 +75,7 @@ let build entries entry = List.map (rewrite entries entry.base) entry.fn.blocks
 
 // Give every function its own parameters and block numbering. The
 // synthetic entry keeps the host ABI and is never itself a jump target.
-let replace entries blocks batch =
+let replace entries blocks literals batch =
   match batch.functions with
   | [] -> batch
   | fn :: rest ->
@@ -76,19 +89,20 @@ let replace entries blocks batch =
         params = params
       }
       let combined = { fn with blocks = first :: blocks, slots = [] }
-      NativeBatch.batch (combined :: rest) batch.data
+      let data = List.append (List.filter (fun item -> not (literal item)) batch.data) literals
+      NativeBatch.batch (combined :: rest) data
 
-index : List Machine.Function -> List Machine.Ty -> Int -> Int -> Entries -> Option Entries
-let index functions returns next budget entries =
+index : Dict String Machine.Data -> List Machine.Function -> List Machine.Ty -> Int -> Int -> Entries -> Option Entries
+let index literals functions returns next budget entries =
   match functions with
   | [] -> Some entries
   | fn :: rest ->
     let cost = size fn
-    if cost > budget || fn.signature.returns <> returns || not (eligible fn) then
+    if cost > budget || fn.signature.returns <> returns || not (eligible literals fn) then
       None
     else
       let entry = { base = next, fn = fn }
-      index rest returns (next + List.length fn.blocks) (budget - cost) (Dict.insert fn.signature.name entry entries)
+      index literals rest returns (next + List.length fn.blocks) (budget - cost) (Dict.insert fn.signature.name entry entries)
 
 let first batch = List.take 1 batch.functions
 
@@ -98,7 +112,11 @@ let combine batches =
   match functions with
   | [] | [_] -> batches
   | fn :: _ ->
-    match index functions fn.signature.returns 1 256 Dict.empty with
+    let literals = Dict.foldl constants Dict.empty batches
+    let data = Dict.values literals
+    let bytes = List.sum (List.map (fun item -> Bytes.length item.bytes) data)
+    let budget = if bytes > 65536 then 0 else 256
+    match index literals functions fn.signature.returns 1 budget Dict.empty with
     | None -> batches
     | Some entries ->
       let edges =
@@ -110,4 +128,4 @@ let combine batches =
       else
         let ordered = List.sortBy (fun a b -> compare a.base b.base) (Dict.values entries)
         let blocks = List.concatMap (build entries) ordered
-        Dict.map (fun _ batch -> replace entries blocks batch) batches
+        Dict.map (fun _ batch -> replace entries blocks data batch) batches

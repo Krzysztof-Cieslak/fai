@@ -1,0 +1,65 @@
+module StorageClasses
+
+type Mixed =
+  | Low
+  | Payload Int
+  | High
+
+let pair a b = (a, b)
+
+let order depth a b = if depth <= 0 then compare a b else order (depth - 1) a b
+
+let same depth a b = if depth <= 0 then a = b else same (depth - 1) a b
+
+comparePair : Int -> (Int * Int) -> (Int * Int) -> Int
+let comparePair depth a b = if depth <= 0 then compare a b else comparePair (depth - 1) a b
+
+measure : Int -> Array Bool -> Int
+let measure depth values = if depth <= 0 then Array.length values else measure (depth - 1) values
+
+inspect : Int -> (String * Int * Bool) -> Int
+let inspect depth record =
+  if depth <= 0 then
+    let (text, _, _) = record
+    String.length text
+  else
+    inspect (depth - 1) record
+
+let copy x = (x, x)
+
+let select flag x y = if flag then x else y
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let show n = rt.console.writeLine (Int.toString n)
+  let report value = show (if value then 1 else 0)
+  let big = 9223372036854775807
+  let small = -9223372036854775808
+  let _ = show (order 2 small big)
+  let _ = show (order 1 (-7) 2)
+  let _ = show (order 1 High Low)
+  let _ = show (order 2 (Payload 3) High)
+  let _ = report (same 1 (Some small) (Some small))
+  let _ = report (same 1 None (Some 0))
+  let _ = report (same 1 (Some "") None)
+  let _ = report (same 1 'a' 'a')
+  let _ = report (same 1 "π" "π")
+  let _ = show (comparePair 3 (small, 42) (0, small))
+  let _ = show (comparePair 2 (0, big) (0, small))
+  let _ = show (comparePair 1 (0, big) (0, big))
+  let _ = report ({ a = -1, b = "z" } < { a = 1, b = "a" })
+  let _ = report ((small, "x", true) <> (small, "x", false))
+  let _ = report ((0, -0.0) = pair 0 0.0)
+  let _ = report (pair (-0.0) 1.0 = (-0.0, 1.0))
+  let _ = report (compare (0, (0.0, 2.0)) (0, (-0.0, 17.0)) > 0)
+  let values = Array.init 20000 (fun n -> n % 2 = 0)
+  let _ = show (measure 3 values)
+  let _ = report (Array.unsafeGet 10 values)
+  let _ = show (measure 2 (Array.repeat 31 true))
+  let s = "λ" ++ Int.toString 1234
+  let _ = show (inspect 3 (s, small, false))
+  let (left, right) = copy (s, big, true)
+  let _ = show (inspect 1 left)
+  let _ = report (right = (s, big, true))
+  let _ = show (select true big small)
+  rt.console.writeLine (select false "unused" s)

@@ -1,0 +1,168 @@
+module NativeText
+
+// Short literals use at most two unaligned loads for equality. The first
+// and last power-of-two windows can overlap but never cross a boundary.
+internal type Window = { offset : Int, ty : Machine.Ty, value : Int }
+
+let width n = if n >= 8 then 8 else if n >= 4 then 4 else if n >= 2 then 2 else 1
+
+let kind bytes =
+  match bytes with
+  | 1 -> Machine.I8
+  | 2 -> Machine.I16
+  | 4 -> Machine.I32
+  | _ -> Machine.I64
+
+let digit byte n = byte + 256 * n
+
+let word data offset count =
+  let part = Bytes.slice offset (offset + count) data
+  let raw = List.foldr digit 0 (Bytes.toList part)
+  let shift = 64 - 8 * count
+  let signed = Int.shiftRight (Int.shiftLeft raw shift) shift
+  { offset = offset, ty = kind count, value = signed }
+
+internal reads : Bytes -> List Window
+let reads data =
+  let n = Bytes.length data
+  let count = width n
+  if n <= 0 || n > 16 then
+    []
+  else if count = n then [word data 0 n] else [word data 0 count, word data (n - count) count]
+
+let pieces data offset n =
+  if n <= 0 then
+    []
+  else
+    let count = width n
+    word data offset count :: pieces data (offset + count) (n - count)
+
+internal writes : Bytes -> List Window
+let writes data = if Bytes.length data > 16 then [] else pieces data 0 (Bytes.length data)
+
+let first label = Option.withDefault (-1) (List.head label.params)
+
+let load base offset = Flow.emit Machine.I64 (Machine.Load Machine.I64 base offset)
+
+let immediate op x value = Flow.emit Machine.I64 (Machine.Imm op x value)
+
+let test op x value = Flow.emit Machine.I8 (Machine.Imm op x value)
+
+let both x y = Flow.emit Machine.I8 (Machine.Bin Machine.BitAnd x y)
+
+let descriptor value builder =
+  let (desc, a) = load value 8 builder
+  load desc 0 a
+
+// Slice offsets are absolute within one retained inline String. Returning
+// the owner plus that offset lets every load use the same 32-byte header.
+internal base : Int -> Flow.Builder -> NativeOps.Emission
+let base value builder =
+  let (slice, a) = Flow.reserve [] builder
+  let (join, b) = Flow.reserve [Machine.I64] a
+  let (kind, c) = descriptor value b
+  let (view, d) = test Machine.Equal kind 7 c
+  let e = Flow.close (Machine.Branch view (Flow.edge slice []) (Flow.edge join [value])) d
+  let (owner, f) = load value 32 (Flow.enter slice e)
+  let (offset, g) = load value 40 f
+  let (window, h) = Flow.emit Machine.I64 (Machine.Bin Machine.Add owner offset) g
+  (first join, Flow.enter join (Flow.jump join [window] h))
+
+let matches window piece builder =
+  let (actual, a) = Flow.emit piece.ty (Machine.Load piece.ty window (32 + piece.offset)) builder
+  let (expected, b) = Flow.emit piece.ty (Machine.Const piece.ty piece.value) a
+  Flow.emit Machine.I8 (Machine.Bin Machine.Equal actual expected) b
+
+let compareBytes input data builder =
+  let (length, a) = load input 24 builder
+  let (exact, b) = test Machine.Equal length (Bytes.length data) a
+  match reads data with
+  | [] -> (exact, b)
+  | head :: rest ->
+    let (inspect, c) = Flow.reserve [] b
+    let (done, d) = Flow.reserve [Machine.I8] c
+    let e = Flow.close (Machine.Branch exact (Flow.edge inspect []) (Flow.edge done [exact])) d
+    let (window, f) = base input (Flow.enter inspect e)
+    let (same, g) = matches window head f
+    let (result, h) =
+      match rest with
+      | tail :: _ ->
+        let (other, next) = matches window tail g
+        both same other next
+      | [] -> (same, g)
+    (first done, Flow.enter done (Flow.jump done [result] h))
+
+let equal op value bytes builder =
+  let (same, a) = compareBytes value bytes builder
+  let (answer, b) = NativeOps.boolean same a
+  if op = "=" then (answer, b) else immediate Machine.BitXor answer 2 b
+
+// Limit expansion in large dispatch tables. The ordinary structural path
+// handles all remaining lengths and dynamically computed operands.
+internal collect : Dict Int Bytes -> Anf.Binding -> Dict Int Bytes
+let collect known binding =
+  match binding.op with
+  | Anf.StringValue text ->
+    if Dict.size known >= 16 then
+      known
+    else
+      let data = Bytes.fromString text
+      if Bytes.length data <= 16 then Dict.insert binding.id data known else known
+  | _ -> known
+
+internal comparison : Dict Int Bytes -> String -> Int -> Int -> Int -> Int -> Flow.Builder -> Option NativeOps.Emission
+let comparison texts op a b x y builder =
+  if op <> "=" && op <> "<>" then
+    None
+  else
+    match (Dict.get a texts, Dict.get b texts) with
+    | (Some bytes, _) -> Some (equal op y bytes builder)
+    | (_, Some bytes) -> Some (equal op x bytes builder)
+    | _ -> None
+
+let write destination builder piece =
+  let (word, a) = Flow.emit piece.ty (Machine.Const piece.ty piece.value) builder
+  let (_, b) = Flow.apply [] (Machine.StoreInBounds word destination (32 + piece.offset)) a
+  b
+
+// Only a unique local inline allocation is writable. A shared object,
+// a permanent literal, a slice or a full buffer takes the ordinary call.
+// The largest capacity is bounded by the signed allocation-size limit.
+let appendLiteral left right data builder =
+  let (fast, a) = Flow.reserve [] builder
+  let (slow, b) = Flow.reserve [] a
+  let (done, c) = Flow.reserve [Machine.I64] b
+  let (count, d) = Flow.emit Machine.I64 (Machine.AtomicLoad left) c
+  let (unique, e) = test Machine.Equal count 1 d
+  let (kind, f) = descriptor left e
+  let (inline, g) = test Machine.Equal kind 0 f
+  let (local, h) = both unique inline g
+  let (length, i) = load left 24 h
+  let (need, j) = immediate Machine.Add length (Bytes.length data) i
+  let (size, k) = load left 16 j
+  let (limit, l) = immediate Machine.Add size (-31) k
+  let (room, m) = Flow.emit Machine.I8 (Machine.Bin Machine.UnsignedLess need limit) l
+  let (allowed, n) = both local room m
+  let o = Flow.enter fast (Flow.branch allowed fast slow n)
+  let (destination, p) = Flow.emit Machine.I64 (Machine.Bin Machine.Add left length) o
+  let stored = List.foldl (write destination) p (writes data)
+  let lengthened = NativeOps.store need left 24 stored
+  let ready =
+    if List.any (fun byte -> byte >= 128) (Bytes.toList data) then
+      let (general, next) = NativeOps.address "FAI_STRING_DESC" lengthened
+      NativeOps.store general left 8 next
+    else
+      lengthened
+  let fallback = Flow.enter slow (Flow.jump done [left] ready)
+  let (copy, q) = NativeOps.call "fai_string_concat" [left, right] fallback
+  (first done, Flow.enter done (Flow.jump done [copy] q))
+
+internal append : Dict Int Bytes -> Int -> Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let append texts a b x y builder =
+  match Dict.get b texts with
+  | Some data -> if Bytes.length data = 0 then (x, builder) else appendLiteral x y data builder
+  | None ->
+    if Dict.get a texts = Some Bytes.empty then
+      (y, builder)
+    else
+      NativeOps.call "fai_string_concat" [x, y] builder

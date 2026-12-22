@@ -1,0 +1,49 @@
+module Constants
+
+type Row =
+  | Empty
+  | Row String Int Bool Char Unit
+
+let literal n = if n <= 0 then Row "λ" 9223372036854775807 true '€' () else literal (n - 1)
+
+let signed n = if n <= 0 then (-1, -9223372036854775808, 0x7fffffffffffffff, 1) else signed (n - 1)
+
+let measure n acc =
+  if n <= 0 then
+    acc
+  else
+    let (a, b, c, d) = signed 1
+    match literal 1 with
+    | Row s value flag ch () ->
+      if s = "λ" && flag && ch = '€' && c = value then measure (n - 1) (acc + a + b + c + d) else 0
+    | Empty -> 1
+
+let original = ["a", "b", "c"]
+
+let suffix xs =
+  match xs with
+  | [] -> []
+  | x :: rest -> (x ++ "!") :: suffix rest
+
+let list n = if n <= 0 then [] else 7 :: list (n - 1)
+
+let shared n = if n <= 0 then ("first", "second") else shared (n - 1)
+
+swap : String * String -> String * String
+let swap values =
+  let (x, y) = values
+  (y, x)
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let show n = rt.console.writeLine (Int.toString n)
+  let _ = show (measure 20000 0)
+  let _ = rt.console.writeLine (String.join "." (suffix original))
+  let _ = rt.console.writeLine (String.join "." original)
+  let _ = show (List.sum (list 20000))
+  let value = shared 1
+  let (one, two) = Async.parallel2 rt.concurrency (fun _ -> swap value) (fun _ -> swap value)
+  let (a, b) = one
+  let (x, y) = two
+  let (l, r) = value
+  rt.console.writeLine (a ++ b ++ ":" ++ x ++ y ++ ":" ++ l ++ r)

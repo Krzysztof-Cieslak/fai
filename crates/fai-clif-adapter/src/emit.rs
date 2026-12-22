@@ -26,6 +26,7 @@ struct Symbols<'a> {
 fn machine(ty: Ty) -> Type {
     match ty {
         Ty::I8 => types::I8,
+        Ty::I16 => types::I16,
         Ty::I32 => types::I32,
         Ty::I64 => types::I64,
         Ty::F64 => types::F64,
@@ -116,6 +117,7 @@ fn operation(
     op: &Op,
 ) {
     let word = match op {
+        Op::Cold => return,
         Op::Const(Ty::F64, bits) => builder.ins().f64const(Ieee64::with_bits(*bits as u64)),
         Op::Const(ty, n) => builder.ins().iconst(machine(*ty), *n),
         Op::Bin(op, a, b) => binary(builder, *op, values[*a], values[*b]),
@@ -124,6 +126,11 @@ fn operation(
         Op::AddOverflow(left, right) => {
             let (sum, overflow) = builder.ins().sadd_overflow(values[*left], values[*right]);
             values.extend([sum, overflow]);
+            return;
+        }
+        Op::SubOverflow(left, right) => {
+            let (difference, overflow) = builder.ins().ssub_overflow(values[*left], values[*right]);
+            values.extend([difference, overflow]);
             return;
         }
         Op::SignedToFloat(id) => builder.ins().fcvt_from_sint(types::F64, values[*id]),
@@ -145,8 +152,13 @@ fn operation(
         Op::AtomicLoad(address) => {
             builder.ins().atomic_load(types::I64, MemFlags::new(), values[*address])
         }
-        Op::Store(source, address, offset) => {
-            builder.ins().store(MemFlags::new(), values[*source], values[*address], *offset);
+        Op::Store(source, address, offset) | Op::StoreInBounds(source, address, offset) => {
+            let flags = if matches!(op, Op::StoreInBounds(..)) {
+                MemFlags::new().with_notrap()
+            } else {
+                MemFlags::new()
+            };
+            builder.ins().store(flags, values[*source], values[*address], *offset);
             return;
         }
         Op::StackStore(source, slot, offset) => {
@@ -207,6 +219,9 @@ fn function(
     let mut blocks = Vec::with_capacity(f.blocks.len());
     for block in &f.blocks {
         let id = builder.create_block();
+        if matches!(block.ops.first(), Some(Op::Cold)) {
+            builder.set_cold_block(id);
+        }
         for &param in &block.params {
             builder.append_block_param(id, machine(param));
         }

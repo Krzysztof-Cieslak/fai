@@ -1,0 +1,41 @@
+module LiteralText
+
+let decimal n text = if n <= 0 then text else decimal (n - 1) (text ++ Int.toString (n % 10) ++ "!")
+
+let grow n text = if n <= 0 then text else grow (n - 1) (text ++ "ab" ++ "λ🌍")
+
+let short n text = if n <= 0 then "λx" = text else short (n - 1) text
+
+let long n text = if n <= 0 then text <> "0123456789abcdef" else long (n - 1) text
+
+let extend value = value ++ "λx"
+
+let mark label value =
+  let _ = stdConsole.writeLine label
+  value
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let say value = rt.console.writeLine value
+  let show value = say (Int.toString value)
+  let flag b = show (if b then 1 else 0)
+  let formatted = decimal 10000 ""
+  let _ = show (String.length formatted)
+  let _ = say (String.take 8 formatted)
+  let _ = say (String.drop 19992 formatted)
+  let _ = show (String.length (grow 10000 ""))
+  let _ = flag (short 1 "λx")
+  let _ = flag (short 1 "λy")
+  let _ = flag (short 1 "λ")
+  let _ = flag (short 1 "")
+  let _ = flag (long 1 "0123456789abcdef")
+  let _ = flag (long 1 "0123456789abcde0")
+  let text = "long:" ++ Int.toString 1234567890 ++ "abcdefghijklmnopqrstuvwxyz0123456789"
+  let view = String.substring 15 32 text
+  let _ = say (extend view)
+  let _ = say view
+  let (one, two) = Async.parallel2 rt.concurrency (fun _ -> extend text) (fun _ -> extend text)
+  let _ = flag (one = two && text <> one && String.length text = 51)
+  let _ = say (mark "first" "p" ++ Int.toString (mark "second" 42) ++ mark "third" "!")
+  let _ = say ("[" ++ Int.toString (-9223372036854775808) ++ "]")
+  say ("[" ++ Int.toString 9223372036854775807 ++ "]")

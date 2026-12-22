@@ -1,0 +1,175 @@
+module NativeCallback
+
+internal type Target = { arity : Int, parameter : Int }
+
+type Summary = { arities : Dict Int Int, changed : Set Int, seen : Bool }
+
+application : Summary -> Anf.Binding -> Summary
+let application summary binding =
+  match binding.op with
+  | Anf.Apply callee args ->
+    let arity = List.length args
+    let before = Dict.getOr arity callee summary.arities
+    let fixed = if before = arity then arity else -1
+    { summary with arities = Dict.insert callee fixed summary.arities }
+  | _ -> summary
+
+let moved changed pair =
+  let (parameter, arg) = pair
+  if arg = parameter then changed else Set.insert parameter changed
+
+block : List Int -> Summary -> Anf.Block -> Summary
+let block params summary source =
+  let next = List.foldl application summary source.bindings
+  match source.exit with
+  | Anf.Recur args -> { next with
+    changed = List.foldl moved next.changed (List.zip params args),
+    seen = true
+  }
+  | _ -> next
+
+// Carry at most one entry address through a loop. The parameter must be
+// the same function on every back-edge, with the same arity at every call.
+internal invariant : Anf.Function -> Option Target
+let invariant fn =
+  let size n b = n + 1 + List.length b.bindings
+  if fn.id >= 0 || List.foldl size 0 fn.blocks > 1024 then
+    None
+  else
+    let initial = { arities = Dict.empty, changed = Set.empty, seen = false }
+    let summary = List.foldl (block fn.arguments) initial fn.blocks
+    let eligible id =
+      Dict.get id fn.counts = Some ValueShape.CheckHeader && Dict.getOr 0 id summary.arities > 0 && not (Set.member id summary.changed)
+    if summary.seen then
+      match List.find eligible fn.arguments with
+      | Some id -> Some { arity = Dict.getOr 0 id summary.arities, parameter = id }
+      | None -> None
+    else
+      None
+
+// A single straight-line application with scalar conversions benefits from
+// avoiding runtime dispatch. A uniform unary application already passes
+// its argument in a register and retains the smaller call sequence.
+internal scalarCalls : Anf.Function -> Set Int
+let scalarCalls fn =
+  match fn.blocks with
+  | [block] ->
+    let mark known b =
+      match b.op with
+      | Anf.Unbox value ->
+        if Dict.get b.id fn.repr = Some Anf.Raw || Dict.get b.id fn.repr = Some Anf.Real then
+          Set.insert value known
+        else
+          known
+      | _ -> known
+    List.foldl mark Set.empty block.bindings
+  | _ -> Set.empty
+
+let load value offset = Flow.emit Machine.I64 (Machine.Load Machine.I64 value offset)
+
+let first label = Option.withDefault (-1) (List.head label.params)
+
+// A zero address preserves the consuming runtime application path. Only
+// permanently allocated closures can lend their code pointer across calls;
+// even a permanent partial application needs the runtime's prefix handling.
+internal resolve : Int -> Int -> Flow.Builder -> NativeOps.Emission
+let resolve callee arity builder =
+  let (object, a) = Flow.reserve [] builder
+  let (check, b) = Flow.reserve [] a
+  let (inspect, c) = Flow.reserve [] b
+  let (read, d) = Flow.reserve [] c
+  let (done, e) = Flow.reserve [Machine.I64] d
+  let (zero, f) = NativeOps.constant 0 e
+  let miss = Flow.edge done [zero]
+  let guard label flag next =
+    Flow.enter label (Flow.close (Machine.Branch flag (Flow.edge label []) miss) next)
+  let (tag, g) = Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd callee 1) f
+  let (boxed, h) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal tag 0) g
+  let (header, i) = Flow.emit Machine.I64 (Machine.AtomicLoad callee) (guard object boxed h)
+  let (permanent, j) =
+    Flow.emit Machine.I8 (Machine.Imm Machine.Equal header NativeLayout.immortal) i
+  let (desc, k) = load callee 8 (guard check permanent j)
+  let (kind, l) = load desc 0 k
+  let (closure, m) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal kind 3) l
+  let (count, n) = load callee 32 (guard inspect closure m)
+  let (exact, o) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal count arity) n
+  let (code, p) = load callee 24 (guard read exact o)
+  (first done, Flow.enter done (Flow.jump done [code] p))
+
+let available code = Flow.emit Machine.I8 (Machine.Imm Machine.Different code 0)
+
+internal account : Bool -> Int -> Int -> Flow.Builder -> Flow.Builder
+let account duplicate code value builder =
+  let (done, a) = Flow.reserve [] builder
+  let (slow, b) = Flow.reserve [] a
+  let (fast, c) = available code b
+  let d = Flow.enter slow (Flow.branch fast done slow c)
+  let e = if duplicate then NativeOps.dup value d else NativeOps.drop value d
+  Flow.enter done (Flow.jump done [] e)
+
+internal invoke : Int -> Int -> List Int -> Flow.Builder -> NativeOps.Emission
+let invoke code callee args builder =
+  let (fast, a) = Flow.reserve [] builder
+  let (slow, b) = Flow.reserve [] a
+  let (join, c) = Flow.reserve [Machine.I64] b
+  let (exact, d) = available code c
+  let (ptr, e) = NativeOps.spill args (Flow.enter fast (Flow.branch exact fast slow d))
+  let (env, f) = Flow.emit Machine.I64 (Machine.Imm Machine.Add callee 48) e
+  let call = Machine.Indirect code [Machine.I64, Machine.I64] [Machine.I64] [env, ptr]
+  let (value, g) = Flow.emit Machine.I64 call f
+  let (fallback, h) = NativeOps.apply callee args (Flow.enter slow (Flow.jump join [value] g))
+  (first join, Flow.enter join (Flow.jump join [fallback] h))
+
+// Two distinct, once-used uniform Int arguments can remain tagged for a
+// single addition or subtraction. A capture, extra operation or repeated
+// operand keeps the ordinary owned entry and its original release order.
+internal type Arithmetic = { reverse : Bool, subtract : Bool }
+
+internal arithmetic : Anf.Function -> Option Arithmetic
+let arithmetic fn =
+  match (fn.captures, fn.arguments, fn.blocks) with
+  | ([], [x, y], [{ bindings = [a, b, result, boxed], exit = Anf.Return id | _ }]) ->
+    match (a.op, b.op, result.op, boxed.op) with
+    | (Anf.Unbox first, Anf.Unbox second, Anf.Arithmetic op l r, Anf.Box n) ->
+      let raw slot = Dict.get slot fn.repr = Some Anf.Raw
+      if fn.id >= 0 && (op = "+" || op = "-") && id = boxed.id && n = result.id && l = a.id && r = b.id && raw l && raw r && raw n && ((first = x && second = y) || (first = y && second = x)) then
+        Some { reverse = first = y, subtract = op = "-" }
+      else
+        None
+    | _ -> None
+  | _ -> None
+
+// Removing the tag from the second operand makes the result's low bit
+// exactly one. Signed overflow of the tagged operation is equivalent to
+// exceeding the immediate range. The slow path still owns both originals.
+let combined subtract x y builder =
+  let (fast, a) = Flow.reserve [] builder
+  let (slow, b) = Flow.reserve [] a
+  let (done, c) = Flow.reserve [Machine.I64] b
+  let (both, d) = Flow.emit Machine.I64 (Machine.Bin Machine.BitAnd x y) c
+  let (bits, e) = Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd both 1) d
+  let (small, f) = Flow.emit Machine.I8 (Machine.Imm Machine.Different bits 0) e
+  let g = Flow.enter fast (Flow.branch small fast slow f)
+  let (even, h) = Flow.emit Machine.I64 (Machine.Imm Machine.Add y (-1)) g
+  let op = if subtract then Machine.SubOverflow x even else Machine.AddOverflow x even
+  let (pair, i) = Flow.apply [Machine.I64, Machine.I8] op h
+  match pair with
+  | [word, overflow] ->
+    let j = Flow.close (Machine.Branch overflow (Flow.edge slow []) (Flow.edge done [word])) i
+    let symbol = if subtract then "fai_int_sub" else "fai_int_add"
+    let (result, k) = NativeOps.call symbol [x, y] (Flow.cold slow j)
+    (first done, Flow.enter done (Flow.jump done [result] k))
+  | _ -> (-1, i)
+
+internal leaf : Machine.Signature -> Arithmetic -> Result Machine.Function String
+let leaf signature operation =
+  let (_, a) = Flow.begin signature.params
+  let (x, b) = load 1 0 a
+  let (y, c) = load 1 8 b
+  let (value, d) =
+    if operation.reverse then
+      combined operation.subtract y x c
+    else
+      combined operation.subtract x y c
+  let complete blocks = { blocks = blocks, export = false, signature = signature, slots = [] }
+  Result.map complete (Flow.finish (Flow.close (Machine.Return [value]) d))

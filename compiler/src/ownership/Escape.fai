@@ -58,7 +58,7 @@ let observe scan binding =
   | Anf.Direct name args -> forward name 0 args scan
   | Anf.Apply head args -> List.foldl keep (record head (Applied (List.length args)) None scan) args
   | Anf.Field base _ _ | Anf.FieldAt base _ | Anf.Part base _ -> read scan binding.id base
-  | Anf.Tag _ | Anf.Unbox _ | Anf.Component _ _ | Anf.First _ -> scan
+  | Anf.Tag _ _ | Anf.Unbox _ | Anf.Component _ _ | Anf.First _ -> scan
   | op -> List.foldl keep scan (Anf.inputs op)
 
 // A parameter belongs to the caller's frame. Rebinding it can therefore

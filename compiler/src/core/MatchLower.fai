@@ -20,7 +20,12 @@ let test site value literal failure builder =
   let (expected, first) = Anf.literal site literal builder
   let rep = Anf.rep (Poly.atom (Functional.literalType literal))
   let (actual, next) = Anf.coerce site rep value first
-  equal site expected actual failure next
+  match literal with
+  | Functional.Character _ | Functional.Boolean _ | Functional.Unit ->
+    let (matches, ready) =
+      NativeRule.emit site (DataOp.ImmediateCompare "=") [actual, expected] next
+    condition matches failure ready
+  | _ -> equal site expected actual failure next
 
 // A tag read for the scrutinee dominates all its arm tests, including
 // failures after matching a payload. Nested fields start their own tests.
@@ -30,24 +35,47 @@ let inspects arm =
   | Functional.Pattern _ (Functional.Case name _) -> name.scope <> "$List"
   | _ -> false
 
-internal observe : Int -> Int -> List Functional.Arm -> Anf.Builder -> Option Int * Anf.Builder
-let observe site input arms builder =
+internal type Discriminator = { id : Int, layout : TagLayout.Layout }
+
+readTag : Int -> Int -> Algebra.Constructor -> Anf.Builder -> Discriminator * Anf.Builder
+let readTag site value ctor builder =
+  let layout =
+    if Dict.get value builder.repr = Some Anf.Word then
+      TagLayout.classify ctor.family
+    else
+      TagLayout.General
+  let (id, next) = Anf.add site Anf.Raw (Anf.Tag value layout) builder
+  ({ id = id, layout = layout }, next)
+
+internal observe : FunctionInfo.Environment -> Int -> Int -> List Functional.Arm -> Anf.Builder -> Option Discriminator * Anf.Builder
+let observe targets site input arms builder =
   match arms with
-  | first :: rest ->
-    if inspects first && List.any inspects rest then
-      let (tag, next) = Anf.add site Anf.Raw (Anf.Tag input) builder
-      (Some tag, next)
+  | { pattern = Functional.Pattern _ (Functional.Case name _) | _ } :: rest ->
+    if name.scope <> "$List" && List.any inspects rest then
+      match Dict.get name targets with
+      | Some (FunctionInfo.Variant ctor) ->
+        let (tag, next) = readTag site input ctor builder
+        (Some tag, next)
+      | _ -> (None, builder)
     else
       (None, builder)
   | _ -> (None, builder)
 
-let inspect site value observed tag failure builder =
+let inspect site value observed ctor failure builder =
   let (actual, a) =
     match observed with
     | Some id -> (id, builder)
-    | None -> Anf.add site Anf.Raw (Anf.Tag value) builder
-  let (expected, b) = Anf.add site Anf.Raw (Anf.Literal tag) a
-  equal site expected actual failure b
+    | None -> readTag site value ctor builder
+  let tag = ctor.head.tag
+  match actual.layout with
+  | TagLayout.Bit immediate ->
+    let (zero, b) = Anf.add site Anf.Raw (Anf.Literal 0) a
+    let op = if tag = immediate then "<>" else "="
+    let (matches, c) = Anf.add site Anf.Word (Anf.Compare op actual.id zero) b
+    condition matches failure c
+  | _ ->
+    let (expected, b) = Anf.add site Anf.Raw (Anf.Literal tag) a
+    equal site expected actual.id failure b
 
 let read locals name = Dict.getOr (-1) name locals
 
@@ -93,7 +121,7 @@ let recordFields ctx locals site value entries builder =
 internal pattern : Context -> Locals -> Functional.Pattern -> Int -> Anf.Builder -> Locals * Anf.Builder
 let pattern ctx locals pat value builder = selected ctx locals pat value None builder
 
-internal selected : Context -> Locals -> Functional.Pattern -> Int -> Option Int -> Anf.Builder -> Locals * Anf.Builder
+internal selected : Context -> Locals -> Functional.Pattern -> Int -> Option Discriminator -> Anf.Builder -> Locals * Anf.Builder
 let selected ctx locals pat value observed builder =
   match pat with
   | Functional.Pattern site kind ->
@@ -121,7 +149,7 @@ let selected ctx locals pat value observed builder =
     | Functional.Case name args ->
       match Dict.get name ctx.typed.targets with
       | Some (FunctionInfo.Variant ctor) ->
-        let checked = inspect site value observed ctor.head.tag ctx.failure builder
+        let checked = inspect site value observed ctor ctx.failure builder
         match (Dict.get value checked.repr, args) with
         | (Some (Anf.Split _ _), [Functional.Pattern _ Functional.Any]) -> (locals, checked)
         | (Some (Anf.Split ok error), [child]) ->

@@ -1,0 +1,48 @@
+module CallbackEntries
+
+let walk step left value = if left <= 0 then value else walk step (left - 1) (step value)
+
+let fold step left value = if left <= 0 then value else fold step (left - 1) (step value 1)
+
+let swap f g n value = if n <= 0 then value else swap g f (n - 1) (f value)
+
+let step n = n + 2
+
+let shift n x = x + n
+
+let curried n = fun a -> a + n
+
+let plus _ = fun x y -> x + y
+
+let minus _ = fun x y -> x - y
+
+let reversed _ = fun x y -> y - x
+
+let log n =
+  let _ = stdConsole.writeLine (Int.toString n)
+  n + 1
+
+let run f x y = f x y
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let show n = rt.console.writeLine (Int.toString n)
+  let _ = show (walk step 100000 1)
+  let _ = show (walk (shift 3) 4 1)
+  let _ = show (walk (fun x -> x - 5) 2 12)
+  let _ = show (walk log 3 0)
+  let _ = show (walk log 0 42)
+  let _ = show (fold curried 3 1)
+  let _ = show (fold (minus ()) 4 10)
+  let _ = show (swap step (shift 3) 4 0)
+  let _ = rt.console.writeLine (Float.toString (walk (fun x -> x + 0.25) 3 0.5))
+  let _ = show (run (minus ()) (-4611686018427387904) 1)
+  let _ = show (run (plus ()) 4611686018427387903 1)
+  let _ = show (run (plus ()) 9223372036854775807 1)
+  let _ = show (run (minus ()) (-9223372036854775808) 1)
+  let _ = show (run (reversed ()) 18 60)
+  let offset = Int.fromString "7" |> Option.withDefault 0
+  let callback = fun x -> x + offset
+  let (a, b) =
+    Async.parallel2 rt.concurrency (fun _ -> walk callback 4 1) (fun _ -> walk callback 3 2)
+  show (a + b)

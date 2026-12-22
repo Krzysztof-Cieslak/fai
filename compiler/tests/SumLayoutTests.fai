@@ -57,8 +57,77 @@ let checked text =
   Expect.isTrue (String.join "; " (List.map (fun d ->
     d.issue.message) errors)) (List.isEmpty errors)
 
+let shape run =
+  let id = Global.name "M" "f"
+  let (_, answer) = Query.get (FunctionalBackend.Convention id) run.db
+  match answer.result with
+  | Ok (FunctionalBackend.Abi facts) -> Some facts.shape
+  | _ -> None
+
+let union alternatives =
+  "type T = " ++ alternatives ++ "\nf : Option T -> Option T\nlet f value = value"
+
+let family alternatives expected =
+  let run = DataTests.compile (union alternatives)
+  Expect.isTrue alternatives (List.isEmpty run.output.diagnostics && shape run = Some {
+    inputs = [expected],
+    output = expected
+  })
+
+let changed _ =
+  let before = union "| A Int | B String"
+  let after = union "| A Int | B"
+  let initial = DataTests.compile before
+  let edit text db =
+    let next = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] next
+  let warm = edit after initial.db
+  let cold = DataTests.compile after
+  let restored = edit before warm.db
+  Expect.isTrue "adding a nullary alternative changes the physical signature" (shape initial <> shape warm && initial.output.objects <> warm.output.objects && warm.output = cold.output && restored.output = initial.output)
+
+let crossing _ =
+  let source =
+    "public echo : Option 'a -> Option 'a\nlet echo x = x\nf : Option String -> Option String\nlet f x = echo x"
+  let options = { enabled with inline = false }
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+  match Dict.get "M.f" run.output.objects with
+  | Some { functions = entry :: bridge :: _ | _ } ->
+    let cast op =
+      match op with
+      | Machine.Select _ _ _ -> true
+      | _ -> false
+    let conversions = List.filter cast (ScalarCodeTests.operations entry)
+    let boundary = ScalarCodeTests.calls bridge
+    Expect.isTrue "convert only the two absence markers at a direct call" (List.length conversions = 2 && List.length (ScalarCodeTests.calls entry) = 1 && List.member "fai_std_to_niche_a" boundary && List.member "fai_niche_a_to_std" boundary)
+  | _ -> Expect.fail "missing option bridges"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "specialized sum layout" [
+  Test.test "a String payload reserves the immediate None" (fun _ ->
+    expect (option string) Anf.PointerOption),
+  Test.test "an array payload reserves the immediate None" (fun _ ->
+    expect (option (Poly.Apply "Array" [Poly.int])) Anf.PointerOption),
+  Test.test "a tuple payload reserves the immediate None" (fun _ ->
+    expect (option (Poly.Apply "*" [Poly.int, string])) Anf.PointerOption),
+  Test.test "a callback payload reserves the immediate None" (fun _ ->
+    expect (option (Poly.Apply "->" [Poly.int, Poly.pure, Poly.int])) Anf.PointerOption),
+  Test.test "an all-boxed union uses a pointer and immediate None" (fun _ ->
+    family "| First Int | Second String" Anf.PointerOption),
+  Test.test "a nullary variant requires the distinct sentinel" (fun _ ->
+    family "| First Int | Empty" Anf.Niche),
+  Test.test "a Boolean payload requires the sentinel" (fun _ ->
+    expect (option Poly.bool) Anf.Niche),
+  Test.test "an empty list cannot alias None" (fun _ ->
+    expect (option (Poly.list Poly.int)) Anf.Niche),
+  Test.test "a standard inner option admits the outer sentinel" (fun _ ->
+    expect (option (option (Poly.atom "Float"))) Anf.Niche),
+  Test.test "an unwrapped pointer option needs a wrapped outer option" (fun _ ->
+    expect (option (option string)) Anf.Word),
+  Test.test "a plain type is not an option" (fun _ -> expect (Poly.list Poly.int) Anf.Word),
+  Test.test "an edited constructor family changes both sides of the signature" changed,
+  Test.test "a polymorphic call exchanges None markers without constructing wrappers" crossing,
   Test.test "immediate option" (fun _ -> expect (option Poly.int) Anf.Niche),
   Test.test "polymorphic option" (fun _ -> expect (option (Poly.Parameter 0)) Anf.Niche),
   Test.test "concrete float option" (fun _ -> expect (option (Poly.atom "Float")) Anf.Word),

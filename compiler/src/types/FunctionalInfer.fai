@@ -312,8 +312,8 @@ let freeze declarations acc draft =
       Dict.fromList (List.zip (Dict.keys draft.binders) (List.drop (Dict.size draft.terms) nodes))
     let definition = {
       body = body,
+      layouts = FunctionInfo.unknownLayouts,
       locals = locals,
-      plain = Set.empty,
       selections = draft.selections,
       signature = signature,
       targets = Dict.empty,
@@ -395,8 +395,8 @@ let external member native scheme =
     let body = { member.body with nodes = nodes, parameters = parameters, root = arity }
     let result = {
       body = body,
+      layouts = FunctionInfo.unknownLayouts,
       locals = Dict.empty,
-      plain = Set.empty,
       selections = Dict.empty,
       signature = { arity = arity, forcing = Poly.pure, scheme = scheme, visibility = Ast.Private },
       targets = Dict.empty,

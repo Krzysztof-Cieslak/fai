@@ -1,0 +1,63 @@
+module NativeFields
+
+// A group is attached to the exact sequence of reads ending in the
+// parent's release. Earlier reads and reads in sibling blocks are never
+// changed by recognizing this sequence.
+internal type Group = { fields : List Int, owner : Int, reset : Bool, rest : List Owned.Step }
+
+collect : Int -> Int -> Int -> List Int -> List Owned.Step -> Option Group
+let collect root width index fields steps =
+  if index = width then
+    match steps with
+    | Owned.Drop id :: rest | Owned.Reset id :: rest ->
+      if id = root then
+        Some {
+          fields = List.reverse fields,
+          owner = root,
+          reset = List.head steps = Some (Owned.Reset id),
+          rest = rest
+        }
+      else
+        None
+    | _ -> None
+  else
+    match steps with
+    | Owned.Eval { id, op = Anf.Field parent i n | _ } None :: rest ->
+      if parent = root && n = width && i = index then
+        collect root width (index + 1) (id :: fields) rest
+      else
+        None
+    | _ -> None
+
+internal group : Dict Int ValueShape.Count -> Set Int -> List Owned.Step -> Option Group
+let group counts loans steps =
+  match steps with
+  | Owned.Eval { op = Anf.Field owner 0 width | _ } None :: _ ->
+    match Dict.get owner counts with
+    | Some (ValueShape.Fixed fields as kind) ->
+      if ValueShape.transferable kind && width = List.length fields && not (Set.member owner loans) then
+        collect owner width 0 [] steps
+      else
+        None
+    | _ -> None
+  | _ -> None
+
+// No call, conversion or release may occur between the loads and the
+// transfer. A shared parent first acquires its children in the runtime.
+let read owner offset registers fields builder =
+  match fields with
+  | [] -> (registers, builder)
+  | id :: rest ->
+    let (value, next) = Flow.emit Machine.I64 (Machine.Load Machine.I64 owner offset) builder
+    read owner (offset + 8) (Dict.insert id [value] registers) rest next
+
+internal transfer : Group -> Int -> Dict Int (List Int) -> Dict Owned.Token Int -> Flow.Builder -> Dict Int (List Int) * Dict Owned.Token Int * Flow.Builder
+let transfer group value registers tokens builder =
+  let (loaded, start) = read value 8 registers group.fields builder
+  if group.reset then
+    let (ptr, next) = NativeOps.call "fai_reset_fields" [value] start
+    (loaded, Dict.insert (Owned.Recycled group.owner) ptr tokens, next)
+  else
+    let sig = Machine.signature "fai_take_fields" [Machine.I64] []
+    let (_, next) = Flow.apply [] (Machine.Call sig [value]) start
+    (loaded, tokens, next)

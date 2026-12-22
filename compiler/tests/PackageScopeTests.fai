@@ -22,6 +22,21 @@ let result files =
   let errors = List.map (fun item -> item.issue.message) r.output.diagnostics
   Expect.isTrue (String.join "; " errors) (List.isEmpty errors && Dict.member "Papp$L$App.answer" r.output.objects)
 
+let constructor moduleName value =
+  let peer =
+    source "peer" (library "app" []) ("module " ++ moduleName ++ "\npublic n : Int\nlet n = 42")
+  result [app [] ("let answer = (" ++ value ++ ", " ++ moduleName ++ ".n)"), peer]
+
+let moduleEdit _ =
+  let input = app [] "let answer = Ok 42"
+  let peer = source "peer" (library "app" []) "module Ok\nlet n = 0"
+  let start = cold [input]
+  let next = run [input, peer] start.db
+  let fresh = cold [input, peer]
+  let back = run [input] next.db
+  let key = "Papp$L$App.answer"
+  Expect.isTrue "introducing a module cannot steal a bare constructor" (Dict.member key start.output.objects && List.isEmpty next.output.diagnostics && next.output = fresh.output && back.output = start.output && Dict.get key next.output.objects = Dict.get key start.output.objects)
+
 let problem files code =
   let errors = (cold files).output.diagnostics
   let codes = List.map (fun item -> item.issue.code) errors
@@ -201,6 +216,15 @@ let comment _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "package module resolution" [
+  Test.test "a module named Ok coexists with the Result constructor" (fun _ ->
+    constructor "Ok" "Ok 1"),
+  Test.test "a module named Err coexists with the Result constructor" (fun _ ->
+    constructor "Err" "Err 1"),
+  Test.test "a module named Some coexists with the Option constructor" (fun _ ->
+    constructor "Some" "Some 1"),
+  Test.test "a module named None coexists with the Option constructor" (fun _ ->
+    constructor "None" "None"),
+  Test.test "adding and removing a constructor-named module preserves the caller" moduleEdit,
   Test.test "internal aliases stay visible to peers" sharedType,
   Test.test "internal values stay visible to peers" sharedValue,
   Test.test "internal constructors stay visible to peers" sharedConstructor,

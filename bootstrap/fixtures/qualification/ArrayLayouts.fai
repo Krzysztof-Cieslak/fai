@@ -1,0 +1,64 @@
+module ArrayLayouts
+
+let copy n source target =
+  if n <= 0 then
+    target
+  else
+    copy (n - 1) source (Array.unsafeSet (n - 1) (Array.unsafeGet (n - 1) source) target)
+
+let fill n value target =
+  if n <= 0 then target else fill (n - 1) value (Array.unsafeSet (n - 1) value target)
+
+let through fn n source target =
+  if n <= 0 then
+    target
+  else
+    let item = fn (Array.unsafeGet (n - 1) source)
+    through fn (n - 1) source (Array.unsafeSet (n - 1) item target)
+
+let replace i x xs =
+  let before = Array.unsafeGet i xs
+  let after = Array.unsafeSet i x xs
+  (before, Array.unsafeGet i after)
+
+let extend value xs =
+  let i = Array.length xs
+  let bigger = Array.push value xs
+  Array.unsafeGet i bigger
+
+let increasing i xs = Array.unsafeGet i xs < Array.unsafeGet (i + 1) xs
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let say text = rt.console.writeLine text
+  let show n = say (Int.toString n)
+  let bits value = show (Float.toBits value)
+  let flag value = show (if value then 1 else 0)
+  let pos = Float.fromBits 0x7ff8000000001234
+  let neg = Float.fromBits 0xfff8000000005678
+  let source = [| neg, -0.0, 0.0, pos |]
+  let target = Array.repeat 4 11.0
+  let values = copy 4 source target
+  let _ = flag (values = source && Array.unsafeGet 2 target = 11.0)
+  let _ = flag (increasing 1 values)
+  let _ = flag (through identity 4 values (Array.repeat 4 0.0) = source)
+  let _ = flag (copy 4 source source = source)
+  let _ = flag (fill 4 pos values = Array.repeat 4 pos && values = source)
+  let (x, y) = replace 1 pos values
+  let _ = bits x
+  let _ = flag (y = pos)
+  let _ = bits (extend (-0.0) [||])
+  let words = [| 9223372036854775807, -9223372036854775808 |]
+  let _ = flag (words = copy 2 words [| 0, 0 |])
+  let (a, b) = replace 0 42 words
+  let _ = show a
+  let _ = show b
+  let _ = show (Array.length (copy 0 [||] [||]))
+  let text = "hello " ++ Int.toString 42
+  let original = [| text, "world" |]
+  let next = [| "a", "b" |]
+  let (first, second) =
+    Async.parallel2 rt.concurrency (fun _ -> copy 2 original next) (fun _ -> fill 2 text next)
+  let _ = flag (first = original && second = [| text, text |] && next = [| "a", "b" |])
+  let many = through (fun n -> n + 1) 20000 (Array.range 0 20000) (Array.repeat 20000 0)
+  show (Array.unsafeGet 19999 many)

@@ -45,13 +45,13 @@ let total value =
   | Ok (_, n) -> n
   | Err (_, n) -> n
 
-let accumulate n sum =
+let accumulate label n sum =
   if n = 0 then
     sum
   else
-    match both (n % 2 = 0) "repeat" with
-    | Ok (_, k) -> accumulate (n - 1) (sum + k)
-    | Err (_, k) -> accumulate (n - 1) (sum + k)
+    match both (n % 2 = 0) label with
+    | Ok (_, k) -> accumulate label (n - 1) (sum + k)
+    | Err (_, k) -> accumulate label (n - 1) (sum + k)
 
 let report p =
   match p with
@@ -91,4 +91,4 @@ let main rt =
     | _ -> print "bad"
   let _ = print (render (ordered ()))
   let _ = words 42
-  print (Int.toString (accumulate 100000 0))
+  print (Int.toString (accumulate name 100000 0))

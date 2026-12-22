@@ -9,6 +9,7 @@ internal type Rep =
   | Spread Int
   | Word
   | Niche
+  | PointerOption
   | Outcome
   | IntState
   | Fields Int
@@ -23,6 +24,7 @@ internal type Operator =
   | Box Int
   | Unbox Int
   | EmptyOption
+  | OptionCast Int
   | Tagged Int Int
   | Pair Int Int
   | Pack (List Int)
@@ -37,7 +39,7 @@ internal type Operator =
   | Negate Int
   | Bundle (List Int)
   | Component Int Int
-  | Tag Int
+  | Tag Int TagLayout.Layout
   | Field Int Int Int
   | Update Int Int Int
   | FieldAt Int Int
@@ -71,6 +73,7 @@ internal type Function = {
   arguments : List Int,
   blocks : List Block,
   captures : List Int,
+  counts : Dict Int ValueShape.Count,
   id : Int,
   repr : Dict Int Rep,
   shape : Shape
@@ -133,7 +136,7 @@ let representation enabled ty =
 internal owners : Rep -> Int
 let owners rep =
   match rep with
-  | Word | Niche | Outcome | IntState -> 1
+  | Word | Niche | PointerOption | Outcome | IntState -> 1
   | Fields n -> n
   | Split ok error -> if ok > error then ok else error
   | _ -> 0
@@ -172,7 +175,31 @@ let width ty =
     if product && n >= 2 && n <= 7 && not (List.member (Poly.atom "Float") fields) then n else 0
   | _ -> 0
 
-internal layoutFor : Set Poly.Ty -> FunctionalOptimize.Options -> Poly.Ty -> Rep
+internal niche : Rep -> Bool
+let niche rep = rep = Niche || rep = PointerOption
+
+// None fits the immediate 1 when every uniform payload is a pointer.
+// Otherwise reserve the runtime's unique sentinel. A nested option can
+// use that sentinel only if its inner value keeps the standard wrapper.
+let optional boxed arg =
+  match arg with
+  | Poly.Apply "Float" [] -> Word
+  | Poly.Apply "Prelude.Option" [inner] -> if niche (optional boxed inner) then Word else Niche
+  | Poly.Apply name args ->
+    let record = FieldRow.record name && not (List.isEmpty (FieldRow.labels name))
+    if record || Set.member name boxed || List.member name [
+      "String",
+      "Bytes",
+      "Array",
+      "->",
+      "Prelude.Result"
+    ] || (name = "*" && not (List.isEmpty args)) then
+      PointerOption
+    else
+      Niche
+  | _ -> Niche
+
+internal layoutFor : FunctionInfo.Layouts -> FunctionalOptimize.Options -> Poly.Ty -> Rep
 let layoutFor known options ty =
   match ty with
   | Poly.Apply "*" [Poly.Apply "Int" [], Poly.Apply name _] ->
@@ -187,16 +214,13 @@ let layoutFor known options ty =
       ]
     if state && options.spread && options.intState then IntState else Word
   | Poly.Apply "*" [_, _] ->
-    if options.spread && options.results && (Set.member ty known || PlainData.eligible None ty) then
+    if options.spread && options.results && (Set.member ty known.plain || PlainData.eligible None ty) then
       Fields 2
     else
       representation options.spread ty
-  | Poly.Apply "Prelude.Option" [arg] ->
-    match arg with
-    | Poly.Apply "Float" [] | Poly.Apply "Prelude.Option" _ -> Word
-    | _ -> if options.niche then Niche else Word
+  | Poly.Apply "Prelude.Option" [arg] -> if options.niche then optional known.boxed arg else Word
   | Poly.Apply "Prelude.Result" [ok, error] ->
-    if options.results && (Set.member ty known || PlainData.eligible None ty) then
+    if options.results && (Set.member ty known.plain || PlainData.eligible None ty) then
       let left = width ok
       let right = width error
       if options.spread && (left > 0 || right > 0) then Split left right else Outcome
@@ -205,11 +229,11 @@ let layoutFor known options ty =
   | _ -> representation options.spread ty
 
 internal layout : FunctionalOptimize.Options -> Poly.Ty -> Rep
-let layout options ty = layoutFor Set.empty options ty
+let layout options ty = layoutFor FunctionInfo.unknownLayouts options ty
 
 // Pair and Result parameters retain the uniform representation.
-let argument options ty =
-  match layout options ty with
+let argument known options ty =
+  match layoutFor known options ty with
   | Outcome | IntState | Split _ _ | Fields _ -> Word
   | other -> other
 
@@ -218,7 +242,7 @@ let concrete ty =
   | Poly.Apply _ fields -> List.all concrete fields
   | _ -> false
 
-returned : Set Poly.Ty -> FunctionalOptimize.Options -> FunctionInfo.Signature -> List Poly.Ty -> List Rep -> Poly.Ty -> Rep
+returned : FunctionInfo.Layouts -> FunctionalOptimize.Options -> FunctionInfo.Signature -> List Poly.Ty -> List Rep -> Poly.Ty -> Rep
 let returned known options signature args offsets result =
   let direct = signature.arity > 0 && List.isEmpty offsets
   match layoutFor known options result with
@@ -228,19 +252,19 @@ let returned known options signature args offsets result =
   | (Outcome | Split _ _) as group -> if direct && concrete signature.scheme then group else Word
   | other -> other
 
-internal shapeFor : Set Poly.Ty -> FunctionalOptimize.Options -> FunctionInfo.Signature -> Shape
+internal shapeFor : FunctionInfo.Layouts -> FunctionalOptimize.Options -> FunctionInfo.Signature -> Shape
 let shapeFor known options signature =
   match Poly.split signature.arity signature.scheme with
   | Some (args, _, result) ->
     let offsets = List.map (fun _ -> Raw) (OffsetEvidence.keys signature.scheme)
     {
-      inputs = List.append offsets (List.map (argument options) args),
+      inputs = List.append offsets (List.map (argument known options) args),
       output = returned known options signature args offsets result
     }
   | None -> { inputs = [], output = Word }
 
 internal shape : FunctionInfo.Signature -> Shape
-let shape signature = shapeFor Set.empty FunctionalOptimize.enabled signature
+let shape signature = shapeFor FunctionInfo.unknownLayouts FunctionalOptimize.enabled signature
 
 internal words : Int -> List Rep
 let words n = List.map (fun _ -> Word) (List.range 0 n)
@@ -249,9 +273,11 @@ internal inputs : Operator -> List Int
 let inputs op =
   match op with
   | Literal _ | Immediate _ | StringValue _ | GlobalValue _ | EmptyOption -> []
-  | Tagged _ id | First id | Payload id | Encode id | Decode id | Part id _ | Unpack id _ -> [id]
+  | Tagged _ id | First id | Payload id | Encode id | Decode id | OptionCast id | Part id _ | Unpack id _ -> [
+    id
+  ]
   | Pair number owner -> [number, owner]
-  | Box id | Unbox id | Negate id | Tag id | Field id _ _ | Component id _ -> [id]
+  | Box id | Unbox id | Negate id | Tag id _ | Field id _ _ | Component id _ -> [id]
   | Arithmetic _ x y | Compare _ x y | Update x _ y -> [x, y]
   | FieldAt base index -> [base, index]
   | UpdateAt base index value -> [base, index, value]
@@ -349,6 +375,8 @@ let coerce site wanted value builder =
       add site wanted (Unbox value) builder
     else if wanted = Word then
       add site Word (Box value) builder
+    else if niche actual && niche wanted then
+      add site wanted (OptionCast value) builder
     else if special actual && special wanted then
       // A payload extracted from a Result can have its own independent
       // local convention, for instance an integer cursor and state.
@@ -375,7 +403,7 @@ let project site base index width builder =
       add site Real (Component base index) builder
     else
       error "component outside the scalar product" builder
-  | Some Niche | Some Outcome ->
+  | Some Niche | Some PointerOption | Some Outcome ->
     if index = 0 && width = 1 then
       add site Word (Payload base) builder
     else
@@ -463,6 +491,7 @@ let function id shape captures arguments builder =
         arguments = arguments,
         blocks = live,
         captures = captures,
+        counts = Dict.empty,
         id = id,
         repr = builder.repr,
         shape = shape

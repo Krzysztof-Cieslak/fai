@@ -102,6 +102,7 @@ let spillAt offset args builder =
     let (_, next) = Flow.apply [] (Machine.StackStore value 0 offset) builder
     spillAt (offset + 8) rest next
 
+internal spill : List Int -> Flow.Builder -> Emission
 let spill args builder = spillAt 0 args builder
 
 let spilledData mask tag fields token builder =
@@ -181,6 +182,7 @@ let wrap rep values builder =
     let (number, next) = box Anf.Raw cursor builder
     data 0 [number, owner] None next
   | (Anf.Niche, [owner]) -> call "fai_niche_b_to_std" [owner] builder
+  | (Anf.PointerOption, [owner]) -> call "fai_niche_a_to_std" [owner] builder
   | (Anf.Outcome, [owner, tag]) -> result tag owner builder
   | (Anf.Fields _, _) -> data 0 values None builder
   | (Anf.Split ok error, _) ->
@@ -302,9 +304,48 @@ let tag value builder =
   let (one, b) = constant 1 a
   Flow.emit Machine.I64 (Machine.Bin Machine.Shr word one) b
 
-internal optionTag : Int -> Flow.Builder -> Emission
-let optionTag value builder =
-  let (sentinel, a) = address "FAI_NONE_VALUE" builder
+let immediateTag value = Flow.emit Machine.I64 (Machine.Imm Machine.Ushr value 1)
+
+let compactTag value builder =
+  // The low bits of the same header contain a possibly shared refcount.
+  let (header, a) = Flow.emit Machine.I64 (Machine.AtomicLoad value) builder
+  let (tags, b) = Flow.emit Machine.I64 (Machine.Imm Machine.Ushr header 40) a
+  Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd tags 2047) b
+
+internal discriminant : TagLayout.Layout -> Int -> Flow.Builder -> Emission
+let discriminant layout value builder =
+  match layout with
+  | TagLayout.General -> tag value builder
+  | TagLayout.Constant ordinal -> constant ordinal builder
+  | TagLayout.Bit _ -> Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd value 1) builder
+  | TagLayout.Immediate -> immediateTag value builder
+  | TagLayout.Compact -> compactTag value builder
+  | TagLayout.Mixed ->
+    let (small, a) = Flow.reserve [] builder
+    let (large, b) = Flow.reserve [] a
+    let (join, c) = Flow.reserve [Machine.I64] b
+    let (bit, d) = Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd value 1) c
+    let (test, e) = Flow.emit Machine.I8 (Machine.Imm Machine.Different bit 0) d
+    let (ordinal, f) = immediateTag value (Flow.enter small (Flow.branch test small large e))
+    let (loaded, g) = compactTag value (Flow.enter large (Flow.jump join [ordinal] f))
+    (Option.withDefault (-1) (List.head join.params), Flow.enter join (Flow.jump join [loaded] g))
+
+internal absent : Anf.Rep -> Flow.Builder -> Emission
+let absent rep builder =
+  if rep = Anf.PointerOption then constant 1 builder else address "FAI_NONE_VALUE" builder
+
+// Both layouts own the exact same Some payload. Only the permanent
+// absence representation changes at a polymorphic direct call.
+internal optionCast : Anf.Rep -> Anf.Rep -> Int -> Flow.Builder -> Emission
+let optionCast before after value builder =
+  let (old, a) = absent before builder
+  let (replacement, b) = absent after a
+  let (empty, c) = Flow.emit Machine.I8 (Machine.Bin Machine.Equal value old) b
+  Flow.emit Machine.I64 (Machine.Select empty replacement value) c
+
+internal optionTag : Anf.Rep -> Int -> Flow.Builder -> Emission
+let optionTag rep value builder =
+  let (sentinel, a) = absent rep builder
   let (present, b) = Flow.emit Machine.I8 (Machine.Bin Machine.Different value sentinel) a
   Flow.emit Machine.I64 (Machine.UnaryOp Machine.ExtendByte present) b
 
@@ -382,6 +423,9 @@ let unwrap rep value builder =
     ([owner, cursor], drop value c)
   | Anf.Niche ->
     let (owner, next) = call "fai_std_to_niche_b" [value] builder
+    ([owner], next)
+  | Anf.PointerOption ->
+    let (owner, next) = call "fai_std_to_niche_a" [value] builder
     ([owner], next)
   | Anf.Outcome ->
     let (kind, a) = tag value builder

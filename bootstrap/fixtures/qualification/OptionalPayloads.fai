@@ -1,0 +1,87 @@
+module OptionalPayloads
+
+type Token =
+  | Word String
+  | Pair Int Int
+
+type Mixed =
+  | Empty
+  | Value Int
+
+keep : Int -> Option 'a -> Option 'a
+let keep n value = if n <= 0 then value else keep (n - 1) value
+
+pick : Bool -> String -> Option String
+let pick present text = if present then keep 1 (Some text) else keep 1 None
+
+// Keep the payload a parameter so that even a compiler with permanent
+// literal constructors must implement a dynamic Some in the control.
+let count value n total =
+  if n = 0 then
+    total
+  else
+    match pick (n % 2 = 0) value with
+    | Some text -> count value (n - 1) (total + String.length text)
+    | None -> count value (n - 1) total
+
+let nested value =
+  match keep 2 value with
+  | Some (Some f) -> Float.toBits f
+  | Some None -> 11
+  | None -> 12
+
+let boxed value =
+  match keep 2 value with
+  | Some (Some text) -> text
+  | Some None -> "inside"
+  | None -> "outside"
+
+let score value =
+  match keep 2 value with
+  | Some (Word text) -> String.length text
+  | Some (Pair a b) -> a + b
+  | None -> 0
+
+let plain value =
+  match keep 2 value with
+  | Some Empty -> 7
+  | Some (Value n) -> n
+  | None -> 0
+
+let run fn input =
+  match fn input with
+  | None -> "empty"
+  | Some text -> text
+
+let callback base =
+  match keep 2 (Some (fun x -> x + base)) with
+  | Some f -> f 40
+  | None -> 0
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let line text = rt.console.writeLine text
+  let show n = line (Int.toString n)
+  let _ = show (count "λ🌍" 24000 0)
+  let _ = line (run (pick true) "through a closure")
+  let _ = line (run (pick false) "ignored")
+  let _ = show (nested (Some (Some (-0.0))))
+  let _ = show (nested (Some None))
+  let _ = show (nested None)
+  let _ = line (boxed (Some (Some "text")))
+  let _ = line (boxed (Some None))
+  let _ = line (boxed None)
+  let _ = show (score (Some (Word "abc")))
+  let _ = show (score (Some (Pair 30 12)))
+  let _ = show (score None)
+  let _ = show (plain (Some Empty))
+  let _ = show (plain (Some (Value 9223372036854775807)))
+  let _ = show (plain None)
+  let _ = show (callback 2)
+  let xs = [| None, Some "", Some "shared" |]
+  let _ = show (if Array.find (fun x -> x = None) xs = Some None then 1 else 0)
+  let _ = line (Option.withDefault "missing" (Array.unsafeGet 2 xs))
+  let _ = show (if List.find (fun s -> s = "abc") ["", "abc"] = Some "abc" then 1 else 0)
+  let _ = show (if Array.find (fun s -> s = "x") [| "y" |] = None then 1 else 0)
+  let same = List.all (fun x -> Option.withDefault 0 (Some x) = x) [0, 1, 9223372036854775807]
+  show (if same then 1 else 0)

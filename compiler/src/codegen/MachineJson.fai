@@ -13,6 +13,7 @@ let tagged name value = JsonText.object [(name, value)]
 let ty value =
   match value with
   | Machine.I8 -> "\"i8\""
+  | Machine.I16 -> "\"i16\""
   | Machine.I32 -> "\"i32\""
   | Machine.I64 -> "\"i64\""
   | Machine.F64 -> "\"f64\""
@@ -49,17 +50,21 @@ let unary op =
 
 let operation op =
   match op with
+  | Machine.Cold -> string "cold"
   | Machine.Const kind bits -> tagged "const" (array [ty kind, number bits])
   | Machine.Bin kind a b -> tagged "bin" (array [string (binary kind), number a, number b])
   | Machine.Imm kind a n -> tagged "imm" (array [string (binary kind), number a, number n])
   | Machine.Select flag yes no -> tagged "select" (numbers [flag, yes, no])
   | Machine.AddOverflow x y -> tagged "addOverflow" (numbers [x, y])
+  | Machine.SubOverflow x y -> tagged "subOverflow" (numbers [x, y])
   | Machine.UnaryOp kind a -> tagged (unary kind) (number a)
   | Machine.Load kind base offset -> tagged "load" (array [ty kind, number base, number offset])
   | Machine.Readonly base offset -> tagged "readonly" (numbers [base, offset])
   | Machine.LoadByte base offset -> tagged "loadByte" (numbers [base, offset])
   | Machine.AtomicLoad base -> tagged "atomicLoad" (number base)
   | Machine.Store value base offset -> tagged "store" (numbers [value, base, offset])
+  | Machine.StoreInBounds value base offset ->
+    tagged "storeInBounds" (numbers [value, base, offset])
   | Machine.StackStore id slot offset -> tagged "stackStore" (numbers [id, slot, offset])
   | Machine.Stack slot -> tagged "stack" (number slot)
   | Machine.Address symbol -> tagged "address" (string symbol)

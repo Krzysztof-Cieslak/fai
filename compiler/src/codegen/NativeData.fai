@@ -62,9 +62,10 @@ let tagInteger proof value builder =
     let (valid, d) = test Machine.Equal value decoded c
     (encoded, guard valid "fai_bce_unsound_panic" d)
 
-// The loaded word is still owned by the array. A full-width Int needs
-// only its payload load; neither representation acquires a new owner.
-let readInteger value builder =
+// An array lends the loaded word. A transferred field instead owns its
+// full-width box and releases it after extracting the payload.
+internal readInteger : Bool -> Int -> Flow.Builder -> NativeOps.Emission
+let readInteger consume value builder =
   let (small, a) = Flow.reserve [] builder
   let (wide, b) = Flow.reserve [] a
   let (join, c) = Flow.reserve [Machine.I64] b
@@ -73,7 +74,30 @@ let readInteger value builder =
   let f = Flow.enter small (Flow.branch local small wide e)
   let (decoded, g) = Flow.emit Machine.I64 (Machine.Imm Machine.Shr value 1) f
   let (payload, h) = load value 24 (Flow.enter wide (Flow.jump join [decoded] g))
-  (first join, Flow.enter join (Flow.jump join [payload] h))
+  let last = if consume then NativeOps.drop value h else h
+  (first join, Flow.enter join (Flow.jump join [payload] last))
+
+// Generic element accesses use the immutable layout of this array value.
+// The data pointer, length and unique-owner predicate remain independent.
+internal layout : Int -> Flow.Builder -> NativeOps.Emission
+let layout array builder =
+  let (descriptor, a) = load array 8 builder
+  let (floats, b) = NativeOps.address "FAI_FLOAT_ARRAY_DESC" a
+  test Machine.Equal descriptor floats b
+
+internal genericRead : Int -> DataOp.Bounds -> Bool -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let genericRead raw proof borrowed array index builder =
+  let a = checked proof false borrowed array index builder
+  let (base, b) = address array index a
+  let (value, c) = load base 32 b
+  let (box, d) = Flow.reserve [] c
+  let (uniform, e) = Flow.reserve [] d
+  let (join, f) = Flow.reserve [Machine.I64] e
+  let (owner, g) =
+    NativeOps.call "fai_dup" [value] (Flow.enter uniform (Flow.branch raw box uniform f))
+  let (number, h) =
+    NativeOps.call "fai_box_float" [value] (Flow.cold box (Flow.jump join [owner] g))
+  (first join, Flow.enter join (Flow.jump join [number] h))
 
 // Doubling overflows exactly outside the signed 63-bit immediate range.
 // Keep the original raw value available on the full-width path.
@@ -102,7 +126,10 @@ let get elem bounds borrowed array index builder =
       Flow.emit Machine.F64 (Machine.Load Machine.F64 base 32) b
     else
       let (value, c) = load base 32 b
-      if elem = DataOp.Integer then readInteger value c else NativeOps.call "fai_dup" [value] c
+      if elem = DataOp.Integer then
+        readInteger false value c
+      else
+        NativeOps.call "fai_dup" [value] c
 
 let uniform elem value builder =
   match elem with
@@ -168,6 +195,31 @@ let modify append elem array index value builder =
       fallback append elem array index value (Flow.enter slow (Flow.jump join [array] e))
     (first join, Flow.enter join (Flow.jump join [copy] f))
 
+// A successful index check also proves the descriptor has been set by at
+// least one push. On the raw path the incoming generic Float is an owned
+// box; its bits are copied directly. Shared buffers retain the runtime path.
+internal genericWrite : Int -> DataOp.Bounds -> Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let genericWrite raw proof array index value builder =
+  let a = checked proof false false array index builder
+  let (fast, b) = Flow.reserve [] a
+  let (slow, c) = Flow.reserve [] b
+  let (float, d) = Flow.reserve [] c
+  let (uniform, e) = Flow.reserve [] d
+  let (join, f) = Flow.reserve [Machine.I64] e
+  let (local, g) = permitted false array index f
+  let h = Flow.enter fast (Flow.branch local fast slow g)
+  let (base, i) = address array index h
+  let j = Flow.enter uniform (Flow.branch raw float uniform i)
+  let (old, k) = load base 32 j
+  let updated = NativeOps.drop old (NativeOps.store value base 32 k)
+  let (bits, l) = load value 24 (Flow.cold float (Flow.jump join [array] updated))
+  let stored = NativeOps.drop value (NativeOps.store bits base 32 l)
+  let (copy, m) =
+    fallback false DataOp.Dynamic array index value (Flow.enter slow (Flow.jump join [
+      array
+    ] stored))
+  (first join, Flow.enter join (Flow.jump join [copy] m))
+
 let storeFields owner offset fields builder =
   match fields with
   | [] -> builder
@@ -208,6 +260,8 @@ let bitwise name =
 internal operation : Bool -> DataOp.Code -> List Int -> Flow.Builder -> NativeOps.Emission
 let operation borrowed op args builder =
   match (op, args) with
+  | (DataOp.Structural op how, [x, y]) -> NativeCompare.emit op how x y builder
+  | (DataOp.RawOrder, [x, y]) -> NativeCompare.emit "compare" ValueShape.Words x y builder
   | (DataOp.Length, [buffer]) | (DataOp.ByteLength, [buffer]) -> length borrowed buffer builder
   | (DataOp.TextLength, [text]) ->
     let (count, a) = NativeOps.call "fai_string_length_borrowed" [text] builder
@@ -269,6 +323,7 @@ let operation borrowed op args builder =
   | (DataOp.FromBits, [x]) -> NativeOps.float x builder
   | (DataOp.ToBits, [x]) -> NativeOps.bits x builder
   | (DataOp.ShowInt, _) -> NativeOps.call "fai_int_to_string_raw" args builder
+  | (DataOp.AppendInt, _) -> NativeOps.call "fai_string_append_int_raw" args builder
   | (DataOp.Substring, _) -> NativeOps.call "fai_string_substring_raw" args builder
   | (DataOp.Take, _) -> NativeOps.call "fai_string_take_raw" args builder
   | (DataOp.Drop, _) -> NativeOps.call "fai_string_drop_raw" args builder

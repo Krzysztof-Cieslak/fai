@@ -1,0 +1,69 @@
+module NativeLiterals
+
+internal type Reference =
+  | Word Int
+  | Address String
+
+internal type Objects = { data : List Machine.Data, slots : Dict Int Reference }
+
+// A token-taking construction may have to recycle a real owner. An open
+// recursive destination will be written by a later iteration. Neither
+// operation is replaceable by a read-only address, even with literal slots.
+let observe repr writable table step =
+  match step with
+  | Owned.Eval binding None ->
+    if Set.member binding.id writable then table else ConstantData.observe repr table binding
+  | _ -> table
+
+let block repr table item =
+  let writable =
+    match item.exit with
+    | Anf.Link holes _ -> Set.fromList (List.map (fun h -> h.cell) holes)
+    | _ -> Set.empty
+  List.foldl (observe repr writable) table item.steps
+
+let empty = { data = [], slots = Dict.empty }
+
+let slot id value objects = { objects with slots = Dict.insert id value objects.slots }
+
+let image name words references = {
+  align = 8,
+  bytes = NativeLayout.bytes words,
+  export = false,
+  name = name,
+  relocations = references,
+  writable = false
+}
+
+let fields table ids offset words refs =
+  match ids with
+  | [] -> Some (List.reverse words, List.reverse refs)
+  | id :: rest ->
+    match Dict.get id table with
+    | Some (Word value) -> fields table rest (offset + 8) (value :: words) refs
+    | Some (Address name) -> fields table rest (offset + 8) (0 :: words) ((offset, name) :: refs)
+    | None -> None
+
+let store prefix id value objects =
+  let save words refs =
+    let label = prefix ++ Int.toString id
+    let entry = image label words refs
+    slot id (Address label) { objects with data = entry :: objects.data }
+  match value with
+  | ConstantData.Raw _ -> objects
+  | ConstantData.Immediate n -> slot id (Word n) objects
+  | ConstantData.Text text -> slot id (Address (NativeLayout.textName text)) objects
+  | ConstantData.Wide n -> save [NativeLayout.immortal, 0, 32, n] [(8, "FAI_INT_DESC")]
+  | ConstantData.Cell tag ids ->
+    let header = NativeLayout.header tag (List.length ids) - 1
+    match fields objects.slots ids 8 [Int.or header NativeLayout.immortal] [] with
+    | Some (words, refs) -> save words refs
+    | None -> objects
+
+internal collect : String -> Owned.Function -> Objects
+let collect name fn =
+  let table = List.foldl (block fn.original.repr) Dict.empty fn.blocks
+  Dict.foldl (store ("lit_" ++ name ++ "_")) empty table
+
+internal disabled : Objects
+let disabled = empty

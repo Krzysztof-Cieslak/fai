@@ -30,6 +30,7 @@ let check options blocks expected =
     arguments = [0, 1, 2, 3],
     blocks = blocks,
     captures = [],
+    counts = Dict.empty,
     id = -1,
     repr = Dict.fromList (List.map (fun id -> (id, Anf.Raw)) (List.range 2 20)),
     shape = { inputs = [Anf.Word, Anf.Word, Anf.Raw, Anf.Raw], output = Anf.Raw }
@@ -79,6 +80,7 @@ let boxLength operation expected =
     arguments = [0],
     blocks = [block 0 [operation, pack] (Anf.Return 10)],
     captures = [],
+    counts = Dict.empty,
     id = -1,
     repr = Dict.fromList [(0, Anf.Word), (5, Anf.Raw), (10, Anf.Word)],
     shape = { inputs = [Anf.Word], output = Anf.Word }
@@ -125,6 +127,7 @@ let tag shadow expected =
     arguments = [0, 2],
     blocks = [block 0 [read 8 0 2, pack] (Anf.Return 10)],
     captures = [],
+    counts = Dict.empty,
     id = -1,
     repr = Dict.fromList [(0, Anf.Word), (2, Anf.Raw), (8, Anf.Raw), (10, Anf.Word)],
     shape = { inputs = [Anf.Word, Anf.Raw], output = Anf.Word }

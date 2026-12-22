@@ -1,0 +1,44 @@
+module FieldTransfers
+
+swap : String * String -> String * String
+let swap pair =
+  let (a, b) = pair
+  (b, a)
+
+let loop n pair = if n < 1 then pair else loop (n - 1) (swap pair)
+
+take : (String -> String -> String) -> (String * String) -> String
+let take callback pair =
+  let (a, b) = pair
+  callback a b
+
+wide : (Int * String * Int) -> String
+let wide triple =
+  let (a, text, b) = triple
+  if a + b = -1 then text else "wrong"
+
+let make x y = (x, y)
+
+let showPair pair = take (fun a b -> a ++ ":" ++ b) pair
+
+let order flag pair = if flag then pair else swap pair
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let a = "left" ++ Int.toString 3
+  let b = "right" ++ Int.toString 4
+  let original = make a b
+  let next = loop 20001 original
+  let _ = rt.console.writeLine (showPair next)
+  let _ = rt.console.writeLine (showPair original)
+  let _ = rt.console.writeLine (showPair (order true next))
+  let full = (9223372036854775807, a ++ b, -9223372036854775808)
+  let (x, y) = Async.parallel2 rt.concurrency (fun _ -> wide full) (fun _ -> wide full)
+  let _ = rt.console.writeLine (x ++ "/" ++ y)
+  let _ = rt.console.writeLine (wide full)
+  let _ = rt.console.writeLine (wide (-9223372036854775808, b, 9223372036854775807))
+  let _ = rt.console.writeLine (wide (3, "ordinary", -4))
+  let (first, second) = make (0.0, -0.0) (a, b)
+  let (positive, negative) = first
+  let _ = rt.console.writeLine (Int.toString (Float.toBits negative))
+  rt.console.writeLine (showPair (if positive = negative then swap second else second))

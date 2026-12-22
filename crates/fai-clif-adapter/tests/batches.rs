@@ -189,6 +189,73 @@ fn checked_add_rejects_a_float_operand() {
 }
 
 #[test]
+fn a_cold_path_receives_the_checked_subtraction_word() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"] = json!([
+        {"params":["i64"], "ops":[{"subOverflow":[0,0]}],
+         "exit":{"branch":[2,[1,[0]],[2,[1]]]}},
+        {"params":["i64"], "ops":["cold"], "exit":{"return":[0]}},
+        {"params":["i64"], "ops":[], "exit":{"return":[0]}}
+    ]);
+    compile(batch);
+}
+
+#[test]
+fn checked_subtraction_rejects_a_narrow_operand() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"] = json!([{"const":["i16",1]}, {"subOverflow":[1,0]}]);
+    reject(batch, "expected I64");
+}
+
+#[test]
+fn cold_entry_is_rejected() {
+    reject(word_op(json!("cold")), "cold marker");
+}
+
+#[test]
+fn a_late_cold_marker_is_rejected() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"] = json!([
+        {"params":["i64"], "ops":[], "exit":{"jump":[1,[0]]}},
+        {"params":["i64"], "ops":[{"const":["i64",1]}, "cold"], "exit":{"return":[1]}}
+    ]);
+    let fault = reject(batch, "cold marker");
+    assert_eq!(fault["block"], 1);
+    assert_eq!(fault["operation"], 1);
+}
+
+#[test]
+fn in_bounds_halfword_stores_keep_their_width() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"] = json!([
+        {"const":["i16",-32768]}, {"storeInBounds":[1,0,32]},
+        {"load":["i16",0,32]}, {"const":["i16",32767]},
+        {"bin":["eq",2,3]}, {"extendByte":4}
+    ]);
+    batch["functions"][0]["blocks"][0]["exit"] = json!({"return":[5]});
+    compile(batch);
+}
+
+#[test]
+fn a_halfword_cannot_be_used_as_a_store_address() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"] = json!([
+        {"const":["i16",-1]}, {"storeInBounds":[0,1,0]}
+    ]);
+    reject(batch, "expected I64");
+}
+
+#[test]
+fn positive_halfword_overflow_is_rejected() {
+    reject(word_op(json!({"const":["i16",32768]})), "out of range");
+}
+
+#[test]
+fn negative_halfword_overflow_is_rejected() {
+    reject(word_op(json!({"const":["i16",-32769]})), "out of range");
+}
+
+#[test]
 fn unsigned_check_and_byte_load_use_word_operands() {
     let mut batch = sample();
     batch["functions"][0]["blocks"][0]["ops"] = json!([

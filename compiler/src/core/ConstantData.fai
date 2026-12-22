@@ -1,0 +1,58 @@
+module ConstantData
+
+// Identify closed subgraphs of evaluated uniform slots. A scalar's raw
+// register never denotes a slot until the corresponding boxing operation.
+internal type Value =
+  | Raw Int
+  | Immediate Int
+  | Text String
+  | Wide Int
+  | Cell Int (List Int)
+
+internal type Table = Dict Int Value
+
+let slot values id =
+  match Dict.get id values with
+  | None | Some (Raw _) -> false
+  | Some _ -> true
+
+let encoded value =
+  let tagged = 2 * value + 1
+  if Int.shiftRight tagged 1 = value then Immediate tagged else Wide value
+
+let integer known id =
+  match Dict.get id known with
+  | Some (Raw n) -> Some n
+  | _ -> None
+
+let eligible tag fields =
+  tag >= 0 && tag <= 2047 && not (List.isEmpty fields) && List.length fields <= 15
+
+internal observe : Dict Int Anf.Rep -> Table -> Anf.Binding -> Table
+let observe repr known binding =
+  let remember value = Dict.insert binding.id value known
+  match binding.op with
+  | Anf.Literal n -> if Dict.get binding.id repr = Some Anf.Raw then remember (Raw n) else known
+  | Anf.Negate arg ->
+    match integer known arg with
+    | Some n -> remember (Raw (0 - n))
+    | None -> known
+  | Anf.Immediate n -> if Int.and n 1 = 1 then remember (Immediate n) else known
+  | Anf.StringValue text -> remember (Text text)
+  | Anf.Box arg | Anf.Native (DataOp.TagInteger DataOp.Proven) [arg] ->
+    match integer known arg with
+    | Some n -> remember (encoded n)
+    | None -> known
+  | Anf.Make tag fields ->
+    if eligible tag fields && List.all (slot known) fields then
+      remember (Cell tag fields)
+    else
+      known
+  | _ -> known
+
+internal closed : Dict Int Anf.Rep -> List Anf.Binding -> Int -> Bool
+let closed repr bindings result =
+  let facts = List.foldl (observe repr) Dict.empty bindings
+  match Dict.get result facts with
+  | Some (Cell _ _) -> true
+  | _ -> false

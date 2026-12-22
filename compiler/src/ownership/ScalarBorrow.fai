@@ -98,9 +98,16 @@ let signature observed acc summary =
   Dict.insert summary.id loans acc
 
 internal solve : List Summary -> Signatures -> Signatures
-let solve summaries external =
+let solve summaries external = solveWith Set.empty summaries external
+
+internal solveWith : Set Param -> List Summary -> Signatures -> Signatures
+let solveWith transfers summaries external =
   let members = Set.fromList (List.map (fun summary -> summary.id) summaries)
-  let graph = List.foldl (connect members external) { active = [], edges = Dict.empty } summaries
+  let graph =
+    List.foldl (connect members external) {
+      active = Set.toList transfers,
+      edges = Dict.empty
+    } summaries
   let observed = propagate graph.edges graph.active Set.empty
   List.foldl (signature observed) Dict.empty summaries
 

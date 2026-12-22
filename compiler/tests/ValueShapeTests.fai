@@ -1,0 +1,203 @@
+module ValueShapeTests
+
+let text = Poly.atom "String"
+
+let floating = Poly.atom "Float"
+
+let erased = Poly.Parameter 1
+
+let pair a b = Poly.Apply "*" [a, b]
+
+let array item = Poly.Apply "Array" [item]
+
+let record fields = Poly.record { fields = Dict.fromList fields, tail = None }
+
+let openRecord = Poly.record { fields = Dict.singleton "a" Poly.int, tail = Some erased }
+
+let arrow = Poly.function [Poly.int] Poly.pure Poly.int
+
+let release ty expected = Expect.isTrue (Poly.show ty) (ValueShape.release 8 ty = expected)
+
+let noShape ty = release ty None
+
+let comparable ty expected = Expect.isTrue (Poly.show ty) (ValueShape.comparable 8 ty = expected)
+
+let count ty expected = Expect.isTrue (Poly.show ty) (ValueShape.count Set.empty ty = expected)
+
+let width _ =
+  let wide = Poly.Apply "*" [text, text, text]
+  Expect.isTrue "count only potential owners" (ValueShape.release 2 wide = None && ValueShape.release 2 (pair text text) = Some [
+    ValueShape.Uniform,
+    ValueShape.Uniform
+  ])
+
+let cheap _ =
+  let mixed = Poly.Apply "*" [Poly.bool, Poly.bool, Poly.unit, Poly.bool, text, text]
+  Expect.isTrue "an immediate does not spend a release" (ValueShape.release 2 mixed = Some [
+    ValueShape.Immediate,
+    ValueShape.Immediate,
+    ValueShape.Immediate,
+    ValueShape.Immediate,
+    ValueShape.Uniform,
+    ValueShape.Uniform
+  ])
+
+let limits _ =
+  let types n = Poly.Apply "*" (List.map (fun _ -> Poly.bool) (List.range 0 n))
+  Expect.isTrue "every field spends comparison work" (Option.isSome (ValueShape.comparable 8 (types 8)) && Option.isNone (ValueShape.comparable 8 (types 9)))
+
+let mixed _ =
+  let ty = record [("c", text), ("b", Poly.int), ("a", Poly.bool)]
+  release ty (Some [ValueShape.Immediate, ValueShape.Integer, ValueShape.Uniform])
+
+let counts source expected =
+  let (_, result) =
+    Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) (DataTests.source source)
+  match result.result with
+  | Ok (FunctionalBackend.Function def) ->
+    Expect.isTrue "the verified parameter map carries its physical class" (Dict.values def.entry.original.counts = expected && OwnershipVerify.check def = Ok ())
+  | _ -> Expect.fail source
+
+let stages _ =
+  let program = "f : Bool -> 'a -> 'a -> 'a\nlet f c x y = if c then x else y"
+  let check entry =
+    let header op =
+      match op with
+      | Machine.AtomicLoad _ -> true
+      | _ -> false
+    let ops = ScalarCodeTests.operations entry
+    List.length (List.filter header ops) = 2 && List.length (ScalarCodeTests.branches entry) = 5 && ScalarCodeTests.calls entry = [
+      "fai_drop",
+      "fai_drop"
+    ]
+  ScalarCodeTests.inspect program check
+
+let bridge _ =
+  let result = DataTests.compile "f : Char -> Char -> Bool\nlet f a b = a = b"
+  match Dict.get "M.f" result.output.objects with
+  | Some { functions = entry :: wrapper :: _ | _ } ->
+    let immediate fn =
+      List.isEmpty (ScalarCodeTests.calls fn) && List.member Machine.Equal (ScalarCodeTests.binary fn) && List.isEmpty (ScalarCodeTests.branches fn)
+    Expect.isTrue "both entries perform a single native character comparison" (immediate entry && immediate wrapper)
+  | _ -> Expect.fail "missing character comparison"
+
+let fallthrough _ =
+  let source = "f : Bool -> 'a -> 'a -> 'a\nlet f b x y = match b with | true -> x | false -> y"
+  ScalarCodeTests.inspect source (fun fn ->
+    List.any (fun b ->
+      b.exit = Machine.Trap) fn.blocks && ScalarCodeTests.calls fn = ["fai_drop", "fai_drop"])
+
+let local source =
+  let check fn =
+    let calls = ScalarCodeTests.calls fn
+    List.member "fai_free" calls && List.member "fai_drop" calls && not (List.isEmpty (ScalarCodeTests.branches fn))
+  ScalarCodeTests.inspect source check
+
+let released _ =
+  let source = "f : Array Bool -> Int\nlet f xs = 1"
+  let settings = { FunctionalOptimize.enabled with borrow = false }
+  ScalarCodeTests.configured settings source (fun entry ->
+    List.member "fai_free" (ScalarCodeTests.calls entry) && List.member "fai_drop" (ScalarCodeTests.calls entry))
+
+let fixed _ =
+  let source = "f : String * Bool -> Int\nlet f xs = 1"
+  let settings = { FunctionalOptimize.enabled with borrow = false }
+  let check entry =
+    let load op =
+      match op with
+      | Machine.Load Machine.I64 _ n -> [n]
+      | _ -> []
+    List.concatMap load (ScalarCodeTests.operations entry) = [
+      8
+    ] && List.member "fai_free" (ScalarCodeTests.calls entry)
+  ScalarCodeTests.configured settings source check
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "physical slot classification" [
+  Test.test "a Bool array has no children" (fun _ -> count (array Poly.bool) ValueShape.LeafArray),
+  Test.test "a raw Float array has no children" (fun _ ->
+    count (array floating) ValueShape.LeafArray),
+  Test.test "a full-width Int array retains its child scan" (fun _ ->
+    count (array Poly.int) ValueShape.Boxed),
+  Test.test "an outer array owns each child buffer" (fun _ ->
+    count (array (array Poly.bool)) ValueShape.Boxed),
+  Test.test "a generic array cannot exclude children" (fun _ ->
+    count (array erased) ValueShape.Boxed),
+  Test.test "a tuple has a fixed layout" (fun _ ->
+    release (pair Poly.bool text) (Some [ValueShape.Immediate, ValueShape.Uniform])),
+  Test.test "a closed record uses label order" (fun _ ->
+    release (record [
+      ("b", text),
+      ("a", Poly.bool)
+    ]) (Some [ValueShape.Immediate, ValueShape.Uniform])),
+  Test.test "a single-field record is fixed" (fun _ ->
+    release (record [("x", text)]) (Some [ValueShape.Uniform])),
+  Test.test "a mixed record tracks potential Int boxes" mixed,
+  Test.test "an inner record is a single child" (fun _ ->
+    release (record [("outer", record [("x", Poly.int)])]) (Some [ValueShape.Uniform])),
+  Test.test "an open record has no fixed release" (fun _ -> noShape openRecord),
+  Test.test "an empty record has no fixed release" (fun _ -> noShape (record [])),
+  Test.test "a union has constructor-dependent storage" (fun _ -> noShape (Poly.atom "M.Shape")),
+  Test.test "an applied union has constructor-dependent storage" (fun _ ->
+    noShape (Poly.Apply "M.Maybe" [text])),
+  Test.test "a list has no fixed release" (fun _ -> noShape (Poly.list text)),
+  Test.test "a String can be a view" (fun _ -> noShape text),
+  Test.test "an Int has no fixed fields" (fun _ -> noShape Poly.int),
+  Test.test "an immediate has no fixed fields" (fun _ -> noShape Poly.bool),
+  Test.test "a type variable has no fixed fields" (fun _ -> noShape erased),
+  Test.test "a function has no fixed fields" (fun _ -> noShape arrow),
+  Test.test "a release budget limits boxed fields" width,
+  Test.test "immediates do not spend the release budget" cheap,
+  Test.test "two integer slots are inline comparable" (fun _ ->
+    comparable (pair Poly.int Poly.int) (Some [ValueShape.Integer, ValueShape.Integer])),
+  Test.test "record comparisons follow label order" (fun _ ->
+    comparable (record [
+      ("z", Poly.int),
+      ("a", Poly.bool)
+    ]) (Some [ValueShape.Immediate, ValueShape.Integer])),
+  Test.test "a mixed tuple classifies each field" (fun _ ->
+    comparable (Poly.Apply "*" [
+      Poly.bool,
+      Poly.int,
+      text
+    ]) (Some [ValueShape.Immediate, ValueShape.Integer, ValueShape.Uniform])),
+  Test.test "a direct Float needs descriptor-aware comparison" (fun _ ->
+    comparable (pair floating Poly.int) None),
+  Test.test "a type variable can hide a raw Float" (fun _ -> comparable (pair text erased) None),
+  Test.test "an erased application field can hide a raw Float" (fun _ ->
+    comparable (pair (Poly.atom "M.Opaque") Poly.bool) None),
+  Test.test "an inner object is compared through its own descriptor" (fun _ ->
+    comparable (pair (pair Poly.int text) text) (Some [ValueShape.Uniform, ValueShape.Uniform])),
+  Test.test "a nested Float tuple is a boxed field" (fun _ ->
+    comparable (pair (pair floating floating) Poly.int) (Some [
+      ValueShape.Uniform,
+      ValueShape.Integer
+    ])),
+  Test.test "an open comparison needs the full layout" (fun _ -> comparable openRecord None),
+  Test.test "an empty record has no comparison fields" (fun _ -> comparable (record []) None),
+  Test.test "a scalar has no comparison fields" (fun _ -> comparable Poly.int None),
+  Test.test "all comparison fields share a width bound" limits,
+  Test.test "a generalized argument tests both tag and header" (fun _ -> counts "let f x = x" [
+    ValueShape.CheckBoth
+  ]),
+  Test.test "a boxed user union needs no immediate check" (fun _ -> counts "type T = | X Int | Y Bool\nf : T -> T\nlet f x = x" [
+    ValueShape.Boxed
+  ]),
+  Test.test "a String argument still needs an immortal check" (fun _ -> counts "f : String -> String\nlet f x = x" [
+    ValueShape.CheckHeader
+  ]),
+  Test.test "a list may be empty" (fun _ -> count (Poly.list Poly.int) ValueShape.CheckTag),
+  Test.test "both generic release alternatives check the tag first" stages,
+  Test.test "a Char is immediate in the direct and uniform entries" bridge,
+  Test.test "match fallthrough retains the trap without a third release" fallthrough,
+  Test.test "a local tuple checks its complete header before release" (fun _ ->
+    local "let f n =\n  let p = (n, n)\n  n + 1"),
+  Test.test "a local record checks its complete header before release" (fun _ ->
+    local "let f n =\n  let p = { a = n, b = n }\n  n + 1"),
+  Test.test "a local cons checks its complete header before release" (fun _ ->
+    local "let f n =\n  let xs = [n]\n  n + 1"),
+  Test.test "decimal text can release its inline bytes directly" (fun _ ->
+    local "let f n =\n  let s = Int.toString n\n  n"),
+  Test.test "only an exclusive buffer takes the child-free path" released,
+  Test.test "a fixed release skips its immediate field" fixed
+]

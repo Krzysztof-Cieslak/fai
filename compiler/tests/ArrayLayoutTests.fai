@@ -1,0 +1,120 @@
+module ArrayLayoutTests
+
+let copy =
+  "let f n source target = if n <= 0 then target else f (n - 1) source (Array.unsafeSet (n - 1) (Array.unsafeGet (n - 1) source) target)"
+
+let fill =
+  "let f n value target = if n <= 0 then target else f (n - 1) value (Array.unsafeSet (n - 1) value target)"
+
+let bounds source check =
+  let run = ArrayBoundsTests.build source
+  let (_, result) = Query.get (FunctionalBackend.Lower (Global.name "M" "f")) run.db
+  match (result.result, Dict.get "M.f" run.output.objects) with
+  | (Ok (FunctionalBackend.Body def), Some { functions = entry :: _ | _ }) ->
+    Expect.isTrue source (List.isEmpty run.output.diagnostics && check def.entry entry)
+  | _ -> Expect.fail source
+
+let stable source expected =
+  let check fn _ =
+    let facts = ArrayLayout.analyze fn
+    List.map (fun id -> Set.member id facts.invariant) fn.arguments = expected
+  bounds source check
+
+let descriptor op =
+  match op with
+  | Machine.Load Machine.I64 _ 8 -> true
+  | _ -> false
+
+let count test entry = List.length (List.filter test (ScalarCodeTests.operations entry))
+
+let copied _ =
+  let check fn entry =
+    let incoming = ArrayLayout.carried fn
+    let loads block = List.length (List.filter descriptor block.ops)
+    let header =
+      match entry.blocks with
+      | first :: loop :: _ -> loads first = 2 && List.take 2 loop.params = [Machine.I8, Machine.I8]
+      | _ -> false
+    incoming = [
+      1,
+      2
+    ] && header && count descriptor entry = 2 && not (List.member "fai_array_get_borrowed" (ScalarCodeTests.calls entry))
+  bounds copy check
+
+let local _ =
+  let check fn entry =
+    let entryReads =
+      match entry.blocks with
+      | first :: _ -> List.any descriptor first.ops
+      | _ -> true
+    ArrayLayout.carried fn = [] && not entryReads && count descriptor entry = 1
+  bounds fill check
+
+let repeated _ =
+  let source =
+    "f : Array 'a -> Int -> Bool\nlet f xs i = Array.unsafeGet i xs < Array.unsafeGet (i + 1) xs"
+  let check _ entry =
+    let countOp needle = count (fun op -> op = needle) entry
+    let calls = ScalarCodeTests.calls entry
+    let times name = List.length (List.filter (fun actual -> name = actual) calls)
+    count descriptor entry = 1 && countOp (Machine.Address "FAI_FLOAT_ARRAY_DESC") = 1 && countOp Machine.Cold = 2 && times "fai_box_float" = 2 && times "fai_dup" = 2
+  bounds source check
+
+let disjoint _ =
+  let source = "let f b i xs = if b then Array.unsafeGet i xs else Array.unsafeGet (i + 1) xs"
+  bounds source (fun _ entry -> count descriptor entry = 2)
+
+let changed _ =
+  let source =
+    "let f i x xs =\n  let a = Array.unsafeGet i xs\n  let next = Array.push x xs\n  (a, Array.unsafeGet i next)"
+  bounds source (fun _ entry -> count descriptor entry = 2)
+
+let same _ =
+  let source =
+    "let f i x xs =\n  let a = Array.unsafeGet i xs\n  let next = Array.unsafeSet i x xs\n  (a, Array.unsafeGet i next)"
+  bounds source (fun _ entry -> count descriptor entry = 1)
+
+let over _ =
+  let check fn _ =
+    match fn.blocks with
+    | first :: _ ->
+      let blocks = List.map (fun _ -> first) (List.range 0 1025)
+      Set.isEmpty (ArrayLayout.analyze { fn with blocks = List.append fn.blocks blocks }).invariant
+    | _ -> false
+  bounds copy check
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "array layout evidence" [
+  Test.test "the source and updated target preserve their representation" (fun _ -> stable copy [
+    false,
+    true,
+    true
+  ]),
+  Test.test "swapping array parameters invalidates both" (fun _ -> stable "let f n a b = if n <= 0 then b else f (n - 1) b a" [
+    false,
+    false,
+    false
+  ]),
+  Test.test "a callback result has no layout guarantee" (fun _ -> stable "let f g n a = if n <= 0 then a else f g (n - 1) (g a)" [
+    true,
+    false,
+    false
+  ]),
+  Test.test "growth can change an empty buffer's descriptor" (fun _ -> stable "let f n x a = if n <= 0 then a else f (n - 1) x (Array.push x a)" [
+    false,
+    true,
+    false
+  ]),
+  Test.test "all recursive branches have to preserve a slot" (fun _ -> stable "let f n a b = if n <= 0 then b else if n % 2 = 0 then f (n - 1) a b else f (n - 1) b b" [
+    false,
+    false,
+    true
+  ]),
+  Test.test "both layouts are read before the copy loop" copied,
+  Test.test "a single buffer keeps its test local to the update" local,
+  Test.test "two generic reads share one self-tag and cold Float conversions" repeated,
+  Test.test "sibling branches cannot use each other's predicates" disjoint,
+  Test.test "an appended buffer gets a fresh layout check" changed,
+  Test.test "a checked update carries the previous layout" same,
+  Test.test "exhausting the scan budget discards partial evidence" over
+]

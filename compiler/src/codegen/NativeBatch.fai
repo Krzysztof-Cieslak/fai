@@ -22,8 +22,10 @@ let releaseLoan builder pair =
   | _ -> builder
 
 internal bridge : Global.Name -> CallFacts.Signature -> List Int -> Flow.Builder -> NativeOps.Emission
-let bridge id facts inputs builder =
-  let (args, cleanup, first) = convert inputs facts.shape.inputs facts.borrowed [] [] builder
+let bridge id facts inputs builder = bridgeWith id facts facts.borrowed inputs builder
+
+let bridgeWith id facts releases inputs builder =
+  let (args, cleanup, first) = convert inputs facts.shape.inputs releases [] [] builder
   let (result, next) = NativeOps.direct id facts args None first
   let last = List.foldl release next cleanup
   NativeOps.wrap facts.shape.output result last
@@ -31,13 +33,15 @@ let bridge id facts inputs builder =
 type Product = { data : List Machine.Data, functions : List Machine.Function }
 
 type Wrapper =
-  | User CallFacts.Signature
+  | User CallFacts.Signature (List Bool)
+  | Predicate String Bool
   | Constructor Algebra.Alternative
   | Intrinsic FunctionInfo.Intrinsic
 
 let arity wrapper =
   match wrapper with
-  | User facts -> List.length facts.shape.inputs
+  | User facts _ -> List.length facts.shape.inputs
+  | Predicate _ _ -> 2
   | Constructor head -> head.count
   | Intrinsic op -> FunctionInfo.arity op
 
@@ -49,7 +53,15 @@ let wrap id wrapper product =
   let (inputs, b) = NativeOps.loads 1 count a
   let (value, c) =
     match wrapper with
-    | User facts -> bridge id facts inputs b
+    | User facts releases -> bridgeWith id facts releases inputs b
+    | Predicate op reverse ->
+      match inputs with
+      | [x, y] ->
+        if reverse then
+          NativeCompare.emit op ValueShape.Words y x b
+        else
+          NativeCompare.emit op ValueShape.Words x y b
+      | _ -> (-1, b)
     | Constructor head -> NativeOps.data head.tag inputs None b
     | Intrinsic op ->
       let (result, next) = NativeOps.intrinsic op inputs b
@@ -63,11 +75,11 @@ let wrap id wrapper product =
     let slots =
       match wrapper with
       | Constructor head -> if NativeLayout.compact head.tag count then [] else [8 * count]
-      | User facts -> NativeLayout.scratch facts.shape.output
+      | User facts _ -> NativeLayout.scratch facts.shape.output
       | _ -> []
     let export =
       match wrapper with
-      | User _ -> true
+      | User _ _ | Predicate _ _ -> true
       | _ -> false
     let cell = NativeLayout.closure export (NativeLayout.closureName id) sig.name count
     let fn = { blocks = blocks, export = false, signature = sig, slots = slots }
@@ -98,16 +110,23 @@ let lift definition result fn =
   match result with
   | Err why -> Err why
   | Ok product ->
-    match NativeFunction.emit definition fn with
+    let index = fn.original.id
+    let special = if definition.callbacks then NativeCallback.arithmetic fn.original else None
+    let emitted =
+      match special with
+      | Some operation ->
+        let sig = NativeLayout.uniform (NativeLayout.lifted index)
+        Result.map (fun code -> (code, [])) (NativeCallback.leaf sig operation)
+      | None -> NativeFunction.emit definition fn
+    match emitted with
     | Err why -> Err why
-    | Ok function ->
-      let index = fn.original.id
+    | Ok (function, literals) ->
       let items =
         if List.isEmpty fn.original.captures then
           NativeLayout.closure false (NativeLayout.lambdaCell index) function.signature.name (List.length fn.original.arguments) :: product.data
         else
           product.data
-      Ok { data = items, functions = function :: product.functions }
+      Ok { data = List.append literals items, functions = function :: product.functions }
 
 type References = { addresses : Set String, functions : Dict String Machine.Signature }
 
@@ -165,8 +184,22 @@ let descriptors masks fn =
     | _ -> masks
   List.foldl (scalarSlots fn.original.repr) initial (instructions fn)
 
-build : Owned.Definition -> Machine.Function -> Result Machine.Batch String
-let build definition entry =
+// A single comparison of two unconditionally immediate parameters has
+// the same operands and result in the uniform and register conventions.
+// Emit it in both entries, without a second call from a first-class use.
+wrapperFor : Anf.Function -> Wrapper -> Wrapper
+let wrapperFor fn ordinary =
+  match (fn.arguments, fn.blocks) with
+  | ([a, b], [{ bindings = [{ id, op = Anf.Native (DataOp.ImmediateCompare op) args | _ }], exit = Anf.Return result | _ }]) ->
+    let tiny slot = Dict.get slot fn.counts = Some ValueShape.Skip
+    if id = result && tiny a && tiny b && (args = [a, b] || args = [b, a]) then
+      Predicate op (args = [b, a])
+    else
+      ordinary
+  | _ -> ordinary
+
+build : Owned.Definition -> Machine.Function -> List Machine.Data -> Result Machine.Batch String
+let build definition entry literals =
   let lambdas = Dict.values definition.lambdas
   let code = List.concatMap instructions (definition.entry :: lambdas)
   let symbols = List.foldl firstClass Set.empty code
@@ -174,14 +207,25 @@ let build definition entry =
   let masks = List.foldl descriptors Set.empty (definition.entry :: lambdas)
   let layouts = List.map NativeLayout.descriptor (Set.toList masks)
   let data = List.append layouts (List.map NativeLayout.text (Set.toList texts))
-  let base = { data = data, functions = [entry] }
+  let primary =
+    // Keep the direct entry followed by the lifted bodies in source order.
+    // Calling-convention wrappers come after all source functions.
+    { data = List.append literals data, functions = [entry] }
+  let base = List.foldl (lift definition) (Ok primary) lambdas
   let user =
     if List.isEmpty definition.entry.original.arguments || Option.isSome (Global.owner definition.id) then
-      Ok base
+      base
     else
-      wrap definition.id (User definition.entry.signature) base
-  let lifted = List.foldl (lift definition) user lambdas
-  match List.foldl (wrapValue definition.targets) lifted (Set.toList symbols) with
+      let original = definition.entry.original
+      let signature = definition.entry.signature
+      let cleanup pair =
+        let (slot, borrowed) = pair
+        borrowed && Dict.get slot original.counts <> Some ValueShape.Skip
+      let releases = List.map cleanup (List.zip original.arguments signature.borrowed)
+      match base with
+      | Ok code -> wrap definition.id (wrapperFor original (User signature releases)) code
+      | Err why -> Err why
+  match List.foldl (wrapValue definition.targets) user (Set.toList symbols) with
   | Err why -> Err why
   | Ok product -> Ok (batch (List.reverse product.functions) (List.reverse product.data))
 
@@ -192,7 +236,7 @@ let emit definition =
   | Ok _ ->
     match NativeFunction.emit definition definition.entry with
     | Err why -> Err why
-    | Ok entry -> build definition entry
+    | Ok (entry, literals) -> build definition entry literals
 
 // The default runtime's only observation in this subset is Console. Use
 // a permanent, zero-arity builder for its token. The runtime's real entry

@@ -26,10 +26,17 @@ internal type Target =
 
 internal type Environment = Dict Global.Name Target
 
+// Constructor shape and early release are independent facts. A boxed
+// payload can itself own resources or closures.
+internal type Layouts = { boxed : Set String, plain : Set Poly.Ty }
+
+internal unknownLayouts : Layouts
+let unknownLayouts = { boxed = Set.empty, plain = Set.empty }
+
 internal type Typed = {
   body : Functional.Body,
+  layouts : Layouts,
   locals : Dict Int Poly.Ty,
-  plain : Set Poly.Ty,
   selections : Dict Int (Int * Int),
   signature : Signature,
   targets : Environment,
