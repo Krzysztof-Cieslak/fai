@@ -72,6 +72,83 @@ fn emits_deterministic_elf() {
 }
 
 #[test]
+fn multiple_requests_preserve_order_and_independent_object_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fai-clif-adapter"));
+    command.current_dir(dir.path()).arg("--many");
+    let a = sample();
+    let mut b = sample();
+    b["functions"][0]["signature"]["name"] = json!("other");
+    fs::write(dir.path().join("a.json"), a.to_string()).unwrap();
+    fs::write(dir.path().join("b.json"), b.to_string()).unwrap();
+    let result = command.args(["b.json", "b.o", "a.json", "a.o"]).output().unwrap();
+    assert!(result.status.success());
+    let replies: Vec<Value> = serde_json::Deserializer::from_slice(&result.stdout)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["symbols"], json!(["other"]));
+    assert_eq!(replies[1]["symbols"], json!(["answer"]));
+    assert_eq!(fs::read(dir.path().join("a.o")).unwrap(), compile(a));
+    assert_eq!(
+        replies[0]["readAndValidateNs"].as_u64().unwrap(),
+        replies[0]["readNs"].as_u64().unwrap() + replies[0]["validateNs"].as_u64().unwrap()
+    );
+}
+
+#[test]
+fn failure_in_a_later_request_never_reports_partial_success() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.json"), sample().to_string()).unwrap();
+    fs::write(dir.path().join("bad.json"), b"{").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_fai-clif-adapter"))
+        .current_dir(dir.path())
+        .args(["--many", "a.json", "a.o", "bad.json", "bad.o"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let failure: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(failure["ok"], false);
+    assert!(failure["error"]["message"].as_str().unwrap().starts_with("batch 1:"));
+    assert!(!dir.path().join("bad.o").exists());
+}
+
+#[test]
+fn unpaired_paths_are_rejected_before_emission() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.json"), sample().to_string()).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_fai-clif-adapter"))
+        .current_dir(dir.path())
+        .args(["--many", "a.json", "a.o", "a.json"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!dir.path().join("a.o").exists());
+}
+
+#[test]
+fn empty_group_is_rejected() {
+    let result =
+        Command::new(env!("CARGO_BIN_EXE_fai-clif-adapter")).arg("--many").output().unwrap();
+    assert!(!result.status.success());
+    let failure: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(failure["error"]["message"].as_str().unwrap().contains("1 to 32"));
+}
+
+#[test]
+fn oversized_group_is_rejected_before_reading_inputs() {
+    let result = Command::new(env!("CARGO_BIN_EXE_fai-clif-adapter"))
+        .arg("--many")
+        .args(std::iter::repeat_n(["missing.json", "unused.o"], 33).flatten())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let failure: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(failure["error"]["message"].as_str().unwrap().contains("1 to 32"));
+}
+
+#[test]
 fn supports_block_arguments_stack_and_indirect_calls() {
     let mut batch = sample();
     batch["functions"][0]["slots"] = json!([8]);
