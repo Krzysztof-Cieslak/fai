@@ -367,6 +367,7 @@ impl<E: Env> Walker<'_, E> {
                 SolveTy::Record(SolveRow { fields: row, tail: RowTail::Closed })
             }
             ExprKind::RecordUpdate { base, fields } => {
+                self.check_no_duplicate_labels(fields.iter().map(|f| (f.name, f.span)), node.span);
                 let base_ty = self.infer_expr(*base);
                 let updated: Vec<(Symbol, SolveTy)> =
                     fields.iter().map(|f| (f.name, self.infer_expr(f.value))).collect();
