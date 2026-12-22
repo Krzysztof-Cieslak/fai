@@ -207,6 +207,93 @@ therefore regenerate a loop without replacing the caller's machine code.
 Additional controls are `no-native`, `no-spread`, `no-bounds`,
 `shadow-bounds`, `no-collections`, `no-callbacks`, `no-fusion` and
 `no-map-reuse`. Run `python3 scripts/bootstrap.py data` from the repository
-root for the native comparisons. The target still uses a restricted Prelude
-and Console entry. It checks user examples for a Boolean result; running
-contracts and compiling the full compiler require additional work.
+root for the native comparisons. `data` keeps the restricted Prelude and
+Console entry for those comparisons.
+
+## Compiler services
+
+`program` uses the full default runtime and a verified selection of standard
+sources. It accepts a local group of files with one top-level module per file.
+`compiler/src/Main.fai` is the compiler's own entry; the other `src` files
+are its library. Package resolution, nested modules, editor requests and
+distribution remain outside this private protocol.
+
+```text
+fai-boot program check SDK FILE...
+fai-boot program observe SDK FILE...
+fai-boot program audit MODE SDK FILE...
+fai-boot program build MODE ADAPTER IDENTITY CACHE WORK CC SDK [FLAGS...] -- ENTRY [FILE...]
+fai-boot program run MODE ADAPTER WORK SDK [--library PATH]... ENTRY [FILE...] [-- ARG...]
+fai-boot program test MODE ADAPTER WORK SDK [--library PATH]... [OPTIONS...] FILE...
+fai-boot program session MODE ADAPTER IDENTITY CACHE WORK CC SDK [FLAGS...]
+```
+
+`check` performs semantic analysis only. `observe` adds the source positions,
+binder IDs and instantiated types of local reads. `audit` emits the ownership
+projection for independent verification. The verified SDK supplies the
+default runtime declarations. `Headers`, `Url`, `Stream` and `TextPairs`
+contribute type declarations to this selection. The loader omits the standard
+library's inline contracts; user contracts are checked in their own file.
+The program entry can supply a custom runtime. The launcher checks the
+application and starts the scheduler when construction or execution needs it.
+
+### Types and representations
+
+Effect argument positions propagate through recursive type declarations
+and aliases. During application the solver collects shared effect demands,
+honors variance in callbacks, and keeps a bound open when a later argument
+can still contribute. Instances check their complete method sets and
+effect bounds. Source declarations retain opaque names outside the provider;
+physical signatures use the expanded representations.
+
+Open records receive leading integer offsets. The experimental backend
+can also abstract the offsets of certain local lambdas, aliases and partial
+applications. It evaluates an already supplied argument once and stores it
+for later instantiations. Rust keeps local row variables monomorphic. The
+`RowClosures` check records this distinction explicitly and uses fixed native
+answers for multiple record layouts. For single-use generalized locals the
+reference check compares the concrete use and pins the generalized binder.
+This extension is private to the experimental compiler.
+
+Direct options use an immortal `None` sentinel and one owned uniform word
+for `Some`. Concrete Float and nested options keep their ordinary layout.
+An eligible direct `Result` returns one owned payload and a raw tag. Resource
+handles, generic result payloads and uncertain shapes remain boxed. Fields,
+closure environments, first-class calls and comparisons cross explicit
+uniform conversions. Bounded same-file dictionary selections can evaluate
+the receiver's branches, bind captures, and run a selected scalar method
+directly. Unknown dictionaries use normal dispatch. Compare identical
+source with `no-options`, `no-results` or `no-dictionaries`.
+
+### Requests and isolation
+
+Session commands are tab-separated `check`, `objects`, `build`, `run`
+and `test`, with the same file lists and per-request worker options as above.
+`begin-check` takes a complete file list and starts the first file's check
+on a snapshot. `finish-check` reads the latest file list, discards a superseded
+continuation and checks the current revision. A same-revision read merges
+with work completed by intervening requests. `cancel` releases the pending
+snapshot. The protocol holds at most one suspended read; the separate
+`QuerySession` API also supports concurrent readers. A single process
+owns the session and its fresh work directory.
+
+`run` and `test` use [isolated native workers](../bootstrap/PROTOCOL.md#jit-worker).
+Compiler queries and objects stay warm across requests, while worker
+results are evaluated afresh. `--library` requires an absolute shared
+library path. The AOT driver takes the native objects in its linker flags.
+User foreign calls marshal scalar, text and Unit values. Only authenticated
+standard declarations use the raw runtime ABI.
+
+`test` accepts `--seed`, `--trials`, `--size`, `--timeout-ms`, `--list`,
+`--filter`, `--deny-focused` and `--examples`. Defaults are seed 1,
+100 trials, maximum size 100 and 30 seconds per worker. Discovery runs
+separately from named cases. Each leaf gets a private temporary directory.
+`example` and `forall` use `Test.checkExample` and `Test.checkForall`.
+Generator construction resolves Prelude types by identity, honors
+module-local overrides, ranks finite cases and splits recursive fuel across
+fields and collection elements. It supports built-in tuples of two through
+four elements. Expansion is bounded to 128 applied types, 64 alternatives
+per union, 32 fields per alternative or record, and 1,024 graph entries
+and edges. Unsupported generators, uninhabited types and ambiguous overrides
+fail individually. Run `python3 scripts/bootstrap.py services` to exercise
+the compiler, native controls, and successful and failing worker cases.
