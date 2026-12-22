@@ -8,7 +8,7 @@ applications : Context -> Int -> Poly.Id -> List Int -> Subsumption.Demands -> S
 let applications ctx site callee args demands state =
   match args with
   | [] ->
-    match Subsumption.finish demands state.solver with
+    match Subsumption.application callee demands state.solver with
     | Ok solver -> (callee, { state with solver = solver })
     | Err reason -> (callee, Constraints.problem ctx site "FAI3001" reason state)
   | first :: rest ->
@@ -34,6 +34,37 @@ let elements ctx element items state =
   | first :: rest ->
     let (ty, next) = infer ctx first state
     elements ctx element rest (Constraints.same ctx first ty element next)
+
+// A suite is a description whose leaves run separately. Join their
+// execution effects while the context type still unifies exactly.
+let suiteItems ctx site context effect items demands state =
+  match items with
+  | [] ->
+    let result =
+      match Subsumption.finish demands state.solver with
+      | Ok solver -> { state with solver = solver }
+      | Err why -> Constraints.problem ctx site "FAI3001" why state
+    Constraints.node "Test.Suite" [context, effect] result
+  | first :: rest ->
+    let (ty, next) = infer ctx first state
+    let (required, a) = Constraints.node "Test.Suite" [context, effect] next
+    match Subsumption.collect ty required demands a.solver with
+    | Err why ->
+      suiteItems ctx site context effect rest demands (Constraints.problem ctx first "FAI3001" why a)
+    | Ok (more, solver) -> suiteItems ctx site context effect rest more { a with solver = solver }
+
+let listElements ctx site items state =
+  match items with
+  | [] -> Constraints.fresh ctx state
+  | first :: rest ->
+    let (ty, a) = infer ctx first state
+    let (_, value, solver) = Unify.resolve ty a.solver
+    let next = { a with solver = solver }
+    match value with
+    | Unify.Node "Test.Suite" [context, row] ->
+      let (effect, b) = Constraints.fresh ctx next
+      suiteItems ctx site context effect rest [(row, effect)] b
+    | _ -> (ty, elements ctx ty rest next)
 
 sequence : Context -> List Functional.Arm -> Int -> State -> Poly.Id * State
 let sequence ctx bindings last state =
@@ -153,19 +184,23 @@ let parameters ctx n reversed state =
     let (id, next) = Constraints.fresh ctx state
     parameters ctx (n - 1) (id :: reversed) next
 
-let implementation ctx methods params state pair =
+let implementation ctx methods params pending pair =
+  let (state, demands) = pending
   match pair with
   | (label, site) ->
     let (actual, a) = infer ctx site state
     match Dict.get label methods with
-    | None -> a
+    | None -> (Constraints.error ctx site "FAI3014" ("unknown method `" ++ label ++ "`") a, demands)
     | Some scheme ->
       match Unify.rigid (specialize params scheme) a.solver with
-      | Err problem -> Constraints.problem ctx site "FAI3001" problem a
+      | Err problem -> (Constraints.problem ctx site "FAI3001" problem a, demands)
       | Ok (required, solver) ->
-        match Subsumption.check actual required solver with
-        | Err problem -> Constraints.problem ctx site "FAI3001" problem a
-        | Ok checked -> { a with solver = checked }
+        match Subsumption.collect actual required [] solver with
+        | Err problem -> (Constraints.problem ctx site "FAI3001" problem a, demands)
+        | Ok (more, checked) ->
+          match Subsumption.finish more checked with
+          | Err why -> (Constraints.problem ctx site "FAI5001" why a, demands)
+          | Ok _ -> ({ a with solver = checked }, List.append more demands)
 
 instance : Context -> Int -> String -> List (String * Int) -> State -> Poly.Id * State
 let instance ctx site name entries state =
@@ -182,14 +217,26 @@ let instance ctx site name entries state =
     let methods = methodTypes ctx info
     if info.id.scope <> ctx.body.id.scope && info.visibility = Ast.Private then
       reject "FAI2003" ("private interface `" ++ name ++ "`")
+    else if info.visibility = Ast.Internal && Library.reserved info.id.scope <> Library.reserved ctx.body.id.scope then
+      reject "FAI2020" ("internal interface `" ++ name ++ "` belongs to a different origin")
     else if List.member key ["Prelude.Num", "Prelude.Eq", "Prelude.Ord"] then
       reject "FAI3017" "built-in operator interfaces are sealed"
-    else if List.sort (RecordLayout.names entries) <> Dict.keys methods then
-      reject "FAI3015" "the method set differs from the interface"
     else
       let (params, a) = parameters ctx info.arity [] state
-      let b = List.foldl (implementation ctx methods params) a entries
-      Constraints.node key params b
+      let (b, demands) = List.foldl (implementation ctx methods params) (a, []) entries
+      let names = Set.fromList (RecordLayout.names entries)
+      let missing = Set.difference (Set.fromList (Dict.keys methods)) names
+      let complete =
+        if Set.isEmpty missing && Set.size names = List.length entries then
+          b
+        else
+          Constraints.error ctx site "FAI3015" "the method set differs from the interface" b
+      match Subsumption.finish demands complete.solver with
+      | Ok solver -> Constraints.node key params { complete with solver = solver }
+      | Err problem ->
+        let position =
+          Option.withDefault site (Option.map Functional.fieldValue (List.head entries))
+        Constraints.node key params (Constraints.problem ctx position "FAI5001" problem complete)
 
 expression : Context -> Int -> Functional.Op -> State -> Poly.Id * State
 let expression ctx site op state =
@@ -214,8 +261,8 @@ let expression ctx site op state =
     (ty, numeric ctx site ty next)
   | Functional.Binary symbol a b -> binary ctx site symbol a b state
   | Functional.ListValue items ->
-    let (ty, first) = Constraints.fresh ctx state
-    Constraints.node "List" [ty] (elements ctx ty items first)
+    let (ty, next) = listElements ctx site items state
+    Constraints.node "List" [ty] next
   | Functional.ArrayValue items ->
     let (ty, first) = Constraints.fresh ctx state
     Constraints.node "Array" [ty] (elements ctx ty items first)
