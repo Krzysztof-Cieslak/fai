@@ -1,9 +1,9 @@
 # SQLite for Fai
 
-Version **0.1.0** · Requires **Fai 0.1.x** · [Changelog](changelog.md)
+Version **0.1.1** · Requires **Fai 0.1.x or 0.2.x** · [Changelog](changelog.md)
 
 ```sh
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/sqlite --as sqlite --version '^0.1.0'
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/sqlite --as sqlite --version '^0.1.1'
 ```
 
 `Sqlite` implements the shared `Sql.Session` API using an embedded SQLite engine.

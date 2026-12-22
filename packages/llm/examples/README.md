@@ -1,6 +1,6 @@
 # Model client and coding assistant examples
 
-Private example/test project · Requires **Fai 0.1.x**
+Private example/test project · Requires **Fai 0.1.x or 0.2.x**
 
 The `llm-examples` package keeps application, terminal, process, and database
 dependencies separate from the [model client library](../README.md). It is not

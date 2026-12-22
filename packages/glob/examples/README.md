@@ -1,6 +1,6 @@
 # Glob examples and interoperability checks
 
-Private example/test project · Requires **Fai 0.1.x**
+Private example/test project · Requires **Fai 0.1.x or 0.2.x**
 
 The `glob-examples` package keeps native process dependencies out of the
 [glob library](../README.md). It is not independently published (`publish = false`).

@@ -1,6 +1,6 @@
 # PostgreSQL examples
 
-Private example/test project · Requires **Fai 0.1.x**
+Private example/test project · Requires **Fai 0.1.x or 0.2.x**
 
 The `postgres-examples` package holds runnable database examples and shared test
 helpers for the [PostgreSQL library](../README.md). It is not independently

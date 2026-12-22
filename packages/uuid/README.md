@@ -1,9 +1,9 @@
 # UUID
 
-Version **0.1.0** · Requires **Fai 0.1.x** · [Changelog](changelog.md)
+Version **0.1.1** · Requires **Fai 0.1.x or 0.2.x** · [Changelog](changelog.md)
 
 ```sh
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/uuid --as uuid --version '^0.1.0'
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/uuid --as uuid --version '^0.1.1'
 ```
 
 Pure Fai UUID values and codecs, following RFC 9562. `Uuid.Uuid` is an opaque,

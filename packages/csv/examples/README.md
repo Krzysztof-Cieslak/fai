@@ -1,6 +1,6 @@
 # CSV examples
 
-Private example/test project · Requires **Fai 0.1.x**
+Private example/test project · Requires **Fai 0.1.x or 0.2.x**
 
 The `csv-examples` package contains executable examples and native fixtures for
 the [CSV library](../README.md). It is not independently published (`publish = false`).

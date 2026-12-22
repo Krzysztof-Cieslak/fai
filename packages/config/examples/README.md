@@ -1,6 +1,6 @@
 # Configuration examples
 
-Private example/test project · Requires **Fai 0.1.x**
+Private example/test project · Requires **Fai 0.1.x or 0.2.x**
 
 The `config-examples` package keeps CLI and application helpers separate from
 the [configuration library](../README.md). It is checked in the workspace but
