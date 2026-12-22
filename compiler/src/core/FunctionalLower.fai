@@ -327,7 +327,7 @@ let binary ctx names site op left right builder =
     Anf.add site (representation ctx site) (Anf.Arithmetic op a b) second
   | _ ->
     match Dict.get a second.repr with
-    | Some (Anf.Spread _) | Some Anf.Niche | Some Anf.Outcome ->
+    | Some (Anf.Spread _) | Some Anf.Niche | Some Anf.Outcome | Some Anf.IntState ->
       let (x, third) = Anf.coerce site Anf.Word a second
       let (y, final) = Anf.coerce site Anf.Word b third
       Anf.add site Anf.Word (Anf.Compare op x y) final

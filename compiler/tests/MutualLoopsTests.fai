@@ -42,9 +42,21 @@ let stack _ =
   | Some batch -> Expect.isTrue "frame-dependent code" (calls batch)
   | _ -> Expect.fail "missing native functions"
 
+let pair _ =
+  let text =
+    "module M\nlet even n xs = if n = 0 then (n, xs) else odd (n - 1) xs\nlet odd n xs = if n = 0 then (n + 1, 1 :: xs) else even (n - 1) xs"
+  let same =
+    // Exercise only a frame-independent pair of entries.
+    "module M\neven : Int -> List Int -> (Int * List Int)\nlet even n xs = if n = 0 then (n, xs) else odd (n - 1) xs\nodd : Int -> List Int -> (Int * List Int)\nlet odd n xs = if n = 0 then (n + 1, xs) else even (n - 1) xs"
+  match (compile same FunctionalOptimize.enabled, compile text FunctionalOptimize.enabled) with
+  | (Some loop, Some boxed) ->
+    Expect.isTrue "all result lanes pass through" (not (calls loop) && calls boxed)
+  | _ -> Expect.fail "missing pair entries"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "mutual native loops" [
   Test.test "combine different arities" flattened,
+  Test.test "combine a complete multi-register transfer" pair,
   Test.test "retain non-tail calls" retained,
   Test.test "keep ordinary frames for captured closures" stack
 ]

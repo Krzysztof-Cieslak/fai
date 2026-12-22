@@ -1,0 +1,46 @@
+module State
+
+type State = { name : String, value : Int }
+
+make : Int -> String -> (Int * State)
+let make n label = (n, { name = label, value = n })
+
+let dispatch build n value = build n value
+
+let choose value n = if value then make n (Int.toString n) else make 5 "five"
+
+let keep x = x
+
+let carry pair = fun _ -> pair
+
+let sum n acc =
+  if n <= 0 then
+    acc
+  else
+    let (i, state) = make n "value"
+    sum (n - 1) (acc + i - state.value + 1)
+
+let through f pair =
+  let (value, owned) = f pair
+  Int.toString value ++ ":" ++ owned.name
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let print s = rt.console.writeLine s
+  let big = 0x7fffffffffffffff
+  let small = 0x8000000000000000
+  let first = choose true big
+  let second = dispatch make small (Int.toString small)
+  let later = carry first
+  let _ = print (through keep first)
+  let _ = print (through keep second)
+  let _ = print (through keep (choose false 7))
+  let _ =
+    print (if later () = first && Array.unsafeGet 0 [| first, second |] = first then
+      "shared"
+    else
+      "bad")
+  let (_, owner) = make small "owned"
+  let (number, _) = make big (Int.toString small)
+  let _ = print (Int.toString number ++ ":" ++ owner.name)
+  print (Int.toString (sum 1000000 0))

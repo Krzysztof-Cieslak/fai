@@ -14,6 +14,10 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Carry integer cursors and owned state in separate registers in the
+  experimental compiler, including across branch joins and direct returns.
+  Build mapped integer ranges directly and count filtered, resource-free
+  data without a second list.
 - Let the private Fai compiler check and emit its own source modules, resolve
   capability instances, and use the native runtime. The standalone adapter
   compiles independent object requests in parallel and runs verified

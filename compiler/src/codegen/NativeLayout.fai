@@ -38,14 +38,14 @@ internal widthOf : Anf.Rep -> Int
 let widthOf rep =
   match rep with
   | Anf.Spread n -> n
-  | Anf.Outcome -> 2
+  | Anf.Outcome | Anf.IntState -> 2
   | _ -> 1
 
 internal lanes : Anf.Rep -> List Machine.Ty
 let lanes rep =
   match rep with
   | Anf.Spread n -> List.map (fun _ -> Machine.F64) (List.range 0 n)
-  | Anf.Outcome -> [Machine.I64, Machine.I64]
+  | Anf.Outcome | Anf.IntState -> [Machine.I64, Machine.I64]
   | _ -> [machine rep]
 
 internal descriptorName : Int -> String
@@ -83,6 +83,7 @@ let slot ty =
   | Anf.Spread n -> "s" ++ Int.toString n
   | Anf.Niche -> "n"
   | Anf.Outcome -> "z"
+  | Anf.IntState -> "p"
   | Anf.Word -> "v"
 
 let argument pair =
@@ -140,7 +141,7 @@ let width repr maximum binding =
   let n =
     match binding.op with
     | Anf.Make _ args | Anf.Closure _ args | Anf.Apply _ args -> List.length args
-    | Anf.Box id -> widthOf (Dict.getOr Anf.Word id repr)
+    | Anf.Box id | Anf.Encode id -> widthOf (Dict.getOr Anf.Word id repr)
     | Anf.Native (DataOp.StoreProduct n _) _ -> n
     | _ -> 0
   if n > maximum then n else maximum

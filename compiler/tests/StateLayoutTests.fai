@@ -1,0 +1,70 @@
+module StateLayoutTests
+
+let enabled = FunctionalOptimize.enabled
+
+let source = "f : Int -> (Int * List Int)\nlet f n = (n, [n])"
+
+let ops fn = List.map (fun item -> item.op) (List.concatMap (fun block -> block.bindings) fn.blocks)
+
+let pair op =
+  match op with
+  | Anf.Pair _ _ -> true
+  | _ -> false
+
+let layout _ =
+  match (FunctionalLowerTests.build source enabled, FunctionalLowerTests.build source { enabled with
+    spread = false
+  }) with
+  | (Ok a, Ok b) ->
+    Expect.isTrue "raw cursor and owned state" (a.entry.shape.output = Anf.IntState && b.entry.shape.output = Anf.Word && List.any pair (ops a.entry) && not (List.any pair (ops b.entry)))
+  | _ -> Expect.fail "pair lowering failed"
+
+let remainsBoxed second =
+  let ty = Poly.Apply "*" [Poly.int, second]
+  Expect.isTrue (Poly.show ty) (Anf.layout enabled ty = Anf.Word)
+
+let abi _ =
+  let run = DataTests.compile source
+  match Dict.get "M.f" run.output.objects with
+  | Some { functions = direct :: wrapper :: _ | _ } ->
+    Expect.isTrue "bridge assembles two slots" (direct.signature.returns = [
+      Machine.I64,
+      Machine.I64
+    ] && wrapper.signature.returns = [Machine.I64] && wrapper.slots = [16])
+  | _ -> Expect.fail "missing native entry"
+
+let invalid _ =
+  let builder = Anf.begin [Anf.IntState]
+  let (_, bad) = Anf.project 0 0 2 2 builder
+  Expect.isTrue "only two components" (not (List.isEmpty bad.errors))
+
+let fields _ =
+  let builder = Anf.begin [Anf.IntState]
+  let (first, next) = Anf.project 0 0 0 2 builder
+  let (second, done) = Anf.project 0 0 1 2 next
+  Expect.isTrue "cursor is read; owner transfers" (not (Anf.tracked done.repr first) && Anf.tracked done.repr second && CallFacts.inputs Dict.empty (Anf.First 0) = [
+    (0, CallFacts.Read)
+  ] && CallFacts.inputs Dict.empty (Anf.Payload 0) = [(0, CallFacts.Consume)])
+
+let changed _ =
+  let key = FunctionalBackend.Object (Global.name "M" "f")
+  let query options db = Query.get key (FunctionalBackend.configure options db)
+  let input = DataTests.source source
+  let control = { enabled with spread = false }
+  let (warm, first) = query enabled input
+  let (next, changed) = query control warm
+  let (_, fresh) = query control input
+  let (_, repaired) = query enabled next
+  Expect.isTrue "the layout is a query input" (first.result <> changed.result && changed.result = fresh.result && first.result = repaired.result)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "integer and state returns" [
+  Test.test "control retains the original pair" layout,
+  Test.test "two register results and a first-class bridge" abi,
+  Test.test "a generic state keeps a uniform result" (fun _ -> remainsBoxed (Poly.Parameter 0)),
+  Test.test "a Float state keeps a uniform result" (fun _ -> remainsBoxed (Poly.atom "Float")),
+  Test.test "two Ints keep the original pair" (fun _ -> remainsBoxed Poly.int),
+  Test.test "reject an invalid component" invalid,
+  Test.test "each lane has its own lifetime" fields,
+  Test.test "toggling the return convention matches a fresh build" changed
+]

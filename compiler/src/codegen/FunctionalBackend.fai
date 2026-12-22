@@ -79,6 +79,7 @@ let settings key input =
       dictionaries = opts.dictionaries,
       fusion = opts.fusion,
       inline = opts.inline,
+      intState = opts.intState,
       loops = opts.loops,
       mapReuse = opts.mapReuse,
       native = opts.native,

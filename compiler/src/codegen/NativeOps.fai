@@ -120,6 +120,9 @@ let data tag fields token builder = dataWith 0 tag fields token builder
 internal wrap : Anf.Rep -> List Int -> Flow.Builder -> Emission
 let wrap rep values builder =
   match (rep, values) with
+  | (Anf.IntState, [owner, cursor]) ->
+    let (number, next) = box Anf.Raw cursor builder
+    data 0 [number, owner] None next
   | (Anf.Niche, [owner]) -> call "fai_niche_b_to_std" [owner] builder
   | (Anf.Outcome, [owner, tag]) ->
     let (ptr, a) = spill [owner] builder
@@ -275,6 +278,11 @@ let unwrap rep value builder =
   match rep with
   | Anf.Spread width -> explode value width builder
   | Anf.Word -> ([value], builder)
+  | Anf.IntState ->
+    let (number, a) = field value 0 builder
+    let (cursor, b) = unbox Anf.Raw number a
+    let (owner, c) = field value 1 (drop number b)
+    ([owner, cursor], drop value c)
   | Anf.Niche ->
     let (owner, next) = call "fai_std_to_niche_b" [value] builder
     ([owner], next)

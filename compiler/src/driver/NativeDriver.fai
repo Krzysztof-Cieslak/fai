@@ -147,6 +147,7 @@ let functionalDb language selection =
     dictionaries = selection <> "no-dictionaries",
     fusion = selection <> "no-fusion",
     inline = selection <> "no-inline",
+    intState = language = Program,
     loops = selection <> "no-loops",
     mapReuse = selection <> "no-map-reuse",
     native = selection <> "no-native",

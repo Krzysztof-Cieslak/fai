@@ -48,6 +48,8 @@ let operation ctx state binding reuse =
   | Anf.Box raw -> one (NativeOps.wrap (rep raw) (group raw) builder)
   | Anf.Unbox word -> NativeOps.unwrap (rep binding.id) (reg word) builder
   | Anf.EmptyOption -> one (NativeOps.address "FAI_NONE_VALUE" builder)
+  | Anf.Pair cursor owner -> ([reg owner, reg cursor], builder)
+  | Anf.First pair -> ([first (List.tail (group pair))], builder)
   | Anf.Tagged tag id ->
     if rep binding.id = Anf.Outcome then
       let (kind, next) = NativeOps.constant tag builder

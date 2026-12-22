@@ -70,6 +70,7 @@ let wrapper name entry offsets arity =
     match entry.facts.shape.output with
     | Anf.Spread width -> [width * 8]
     | Anf.Outcome -> [8]
+    | Anf.IntState -> [16]
     | _ -> []
   match Flow.finish (Flow.close (Machine.Return [result]) d) with
   | Err why -> Err why
