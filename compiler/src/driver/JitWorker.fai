@@ -1,0 +1,33 @@
+module JitWorker
+
+// Only an isolated child executes machine code. The compiler owns the
+// image, workspace and diagnostics; the child never opens a source path.
+internal type Tools = { adapter : String, control : String, sdk : String, work : String }
+
+internal type Output = { stderr : String, stdout : String }
+
+internal execute : FileSystem -> ProcessHost.Process -> Tools -> Int -> Dict String Machine.Batch -> List String -> Result Output String / { FileSystem, ProcessHost.Process }
+let execute fs host tools ordinal objects arguments =
+  let name = tools.work ++ "/jit-" ++ Int.toString ordinal ++ ".json"
+  match (Path.fromString name, MachineJson.image objects arguments) with
+  | (Err reason, _) -> Err (Path.errorToString reason)
+  | (_, Err message) -> Err message
+  | (Ok file, Ok text) ->
+    match fs.writeFile file text with
+    | Err error -> Err (FileSystem.errorToString error)
+    | Ok _ ->
+      match Tool.capture host tools.adapter ["--jit", name] with
+      | Ok (out, err) -> Ok { stderr = err, stdout = out }
+      | Err message -> Err message
+
+internal result : String -> Result Output String -> String
+let result compilation outcome =
+  let fields =
+    match outcome with
+    | Ok streams -> [
+      ("ok", "true"),
+      ("stdout", JsonText.string streams.stdout),
+      ("stderr", JsonText.string streams.stderr)
+    ]
+    | Err message -> [("ok", "false"), ("error", JsonText.string message)]
+  JsonText.object (("schemaVersion", "1") :: ("compilation", compilation) :: fields)

@@ -122,6 +122,35 @@ fn rejects_square_root_of_an_integer() {
 }
 
 #[test]
+fn atomic_word_load_takes_a_pointer() {
+    let mut batch = sample();
+    let body = &mut batch["functions"][0]["blocks"][0];
+    body["ops"] = json!([{"atomicLoad":0}]);
+    body["exit"] = json!({"return":[1]});
+    compile(batch);
+}
+
+#[test]
+fn rejects_atomic_load_from_a_byte() {
+    let mut batch = sample();
+    batch["functions"][0]["blocks"][0]["ops"] = json!([{"const":["i8",1]},{"atomicLoad":1}]);
+    reject(batch, "expected I64");
+}
+
+#[test]
+fn parallel_inputs_and_outputs_must_be_disjoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_fai-clif-adapter"))
+        .current_dir(dir.path())
+        .args(["--many", "first", "second", "second", "third"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error"]["message"], "conflicting batch paths");
+}
+
+#[test]
 fn emits_deterministic_elf() {
     let bytes = compile(sample());
     assert_eq!(bytes, compile(sample()));
