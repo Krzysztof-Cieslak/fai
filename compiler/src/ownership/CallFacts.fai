@@ -84,11 +84,15 @@ let builder binding =
   | Anf.Make _ _ | Anf.Direct _ _ -> true
   | _ -> false
 
-let uses reconstruct facts binding =
+let observeRaw repr facts id = if Dict.get id repr = Some Anf.Raw then consumes facts id else facts
+
+let uses repr reconstruct facts binding =
   match binding.op with
   | Anf.Direct target args -> forward target 0 args facts
   | Anf.Field base _ _ -> if reconstruct then consumes facts base else facts
-  | op -> List.foldl ordinary facts (inputs Dict.empty op)
+  | op ->
+    let used = List.foldl ordinary facts (inputs Dict.empty op)
+    List.foldl (observeRaw repr) used (Anf.inputs op)
 
 // A borrowed loop argument must remain the identical loan on every
 // iteration. Changing a slot transfers an owner to the next iteration.
@@ -96,26 +100,21 @@ let loop facts pair =
   match pair with
   | (before, after) -> if before = after then facts else consumes (consumes facts before) after
 
-let blockFacts params reconstruct facts block =
-  let next = List.foldl (uses reconstruct) facts block.bindings
+let blockFacts params repr reconstruct facts block =
+  let next = List.foldl (uses repr reconstruct) facts block.bindings
   match block.exit with
   | Anf.Recur args -> List.foldl loop next (List.zip params args)
   | Anf.Link value args -> List.foldl loop (consumes next value) (List.zip params args)
   | exit -> List.foldl ordinary next (outgoing [] exit)
 
-requirement : Anf.Function -> Dict Int ScalarBorrow.Requirement -> Int -> ScalarBorrow.Requirement
-let requirement fn facts slot =
-  if Dict.get slot fn.repr = Some Anf.Raw then
-    ScalarBorrow.Observed
-  else
-    Dict.getOr (ScalarBorrow.Forward []) slot facts
+let requirement facts slot = Dict.getOr (ScalarBorrow.Forward []) slot facts
 
 internal summarize : Anf.Definition -> ScalarBorrow.Summary
 let summarize definition =
   let fn = definition.entry
   let reconstruct = List.any (fun block -> List.any builder block.bindings) fn.blocks
-  let facts = List.foldl (blockFacts fn.arguments reconstruct) Dict.empty fn.blocks
-  { id = definition.id, requirements = List.map (requirement fn facts) fn.arguments }
+  let facts = List.foldl (blockFacts fn.arguments fn.repr reconstruct) Dict.empty fn.blocks
+  { id = definition.id, requirements = List.map (requirement facts) fn.arguments }
 
 // A single-block constructor helper can consume a spare cell supplied
 // by its caller. Both direct and first-class entries accept a null token.
@@ -136,5 +135,16 @@ internal signature : FunctionalOptimize.Options -> Anf.Definition -> List Bool -
 let signature options definition loans =
   let fn = definition.entry
   let borrowed = if options.borrow then loans else List.map (fun _ -> false) fn.arguments
-  let token = if options.reuse && options.tokens then reuse fn else None
+  let token =
+    if options.reuse && options.tokens && List.length fn.arguments < 256 then reuse fn else None
   { borrowed = borrowed, reuse = token, shape = fn.shape }
+
+// A raw scalar has no projection or borrowing primitive. A loan on that
+// representation therefore proves that its register is entirely unused.
+internal omitted : Signature -> List Bool
+let omitted signature = List.map omit (List.zip signature.shape.inputs signature.borrowed)
+
+let omit pair =
+  match pair with
+  | (Anf.Raw, true) -> true
+  | _ -> false

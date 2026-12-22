@@ -161,12 +161,23 @@ let reserve linked blocks table builder =
     let (label, next) = Flow.reserve params builder
     reserve linked rest (Dict.insert block.label.id label table) next
 
+let restore mask values reversed builder =
+  match (mask, values) with
+  | (true :: rest, _) ->
+    let (unused, next) = NativeOps.constant 0 builder
+    restore rest values (unused :: reversed) next
+  | (false :: rest, value :: more) -> restore rest more (value :: reversed) builder
+  | _ -> (List.reverse reversed, builder)
+
 parameters : Owned.Function -> Flow.Label -> Flow.Builder -> List Int * Dict Owned.Token Int * Flow.Builder
 let parameters fn entry builder =
   if fn.original.id < 0 then
-    match (fn.signature.reuse, entry.params) with
-    | (Some _, token :: rest) -> (rest, Dict.singleton Owned.Incoming token, builder)
-    | _ -> (entry.params, Dict.empty, builder)
+    let (inputs, tokens) =
+      match (fn.signature.reuse, entry.params) with
+      | (Some _, token :: rest) -> (rest, Dict.singleton Owned.Incoming token)
+      | _ -> (entry.params, Dict.empty)
+    let (args, next) = restore (CallFacts.omitted fn.signature) inputs [] builder
+    (args, tokens, next)
   else
     let (env, next) = NativeOps.loads 0 (List.length fn.original.captures) builder
     let (args, final) = NativeOps.loads 1 (List.length fn.original.arguments) next

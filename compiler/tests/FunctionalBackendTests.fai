@@ -70,6 +70,28 @@ let loan _ =
     "Probe.pass"
   ] && List.length (List.filter inferred edit.trace.runs) = 1 && edit.output = fresh.output)
 
+let omitted _ =
+  let text = "public get : Int -> Int\nlet get x = "
+  let base =
+    put "Probe" "public pass : Int -> Int\nlet pass n = Helper.get n" (FunctionalBackend.empty 1024)
+  let full = FunctionalWorkspace.run ScalarWorkspace.Objects ["Helper", "Probe"]
+  let before = full (put "Helper" (text ++ "x + 1") base)
+  let edit = full (put "Helper" (text ++ "0") before.db)
+  let clean = full (put "Helper" (text ++ "0") base)
+  let arguments run =
+    match Dict.get "Probe.pass" run.output.objects with
+    | Some batch ->
+      match batch.functions with
+      | first :: _ -> Some first.signature.params
+      | [] -> None
+    | _ -> None
+  Expect.isTrue "omit the unused raw argument through direct forwarding" (arguments before = Some [
+    Machine.I64
+  ] && arguments edit = Some [] && emitted edit = [
+    "Helper.get",
+    "Probe.pass"
+  ] && edit.output = clean.output)
+
 let token _ =
   let cells expr =
     "public type T = | Pair Int Int\npublic make : Int -> Int -> T\nlet make a b = " ++ expr
@@ -112,6 +134,7 @@ let tests = Test.describe "functional incremental compiler" [
   Test.test "recompute escaping closure placement" captured,
   Test.test "regroup after a new recursive edge" topology,
   Test.test "propagate changed borrowing across files" loan,
+  Test.test "omit unobserved raw arguments" omitted,
   Test.test "propagate changed reuse across files" token,
   Test.test "restore ownership after a control" control,
   Test.test "repair an incomplete match" error
