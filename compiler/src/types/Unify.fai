@@ -200,7 +200,7 @@ let bind id level other cell state =
   | Rigid _ -> connect id other state
   | Link _ -> Err Mismatch
 
-type Pair = Poly.Id * Poly.Id
+internal type Pair = Poly.Id * Poly.Id
 
 internal type Row = FieldRow.Row Poly.Id
 
@@ -267,6 +267,7 @@ let rows left right rest db =
       let (more, next) = extend x b (Some tail) pairs state
       Ok (extend y a (Some tail) more next)
 
+internal matchRows : String -> List Poly.Id -> String -> List Poly.Id -> List Pair -> State -> Result (List Pair * State) Problem
 let matchRows l xs r ys rest db =
   match (FieldRow.decode l xs, FieldRow.decode r ys) with
   | (Some first, Some second) ->
@@ -277,6 +278,63 @@ let matchRows l xs r ys rest db =
       | Err reason -> Err reason
       | Ok (b, two) -> rows a b rest two
   | _ -> Err Mismatch
+
+internal type Effects = EffectRow.Row Poly.Id
+
+internal effectNode : Set String -> Option Poly.Id -> State -> Poly.Id * State
+let effectNode labels tail state =
+  match tail with
+  | None -> atom (EffectRow.name labels) state
+  | Some id -> if Set.isEmpty labels then (id, state) else node (EffectRow.name labels) [id] state
+
+expandEffect : Set String -> Option Poly.Id -> State -> Result (Effects * State) Problem
+let expandEffect labels tail state =
+  match tail with
+  | None -> Ok ({ labels = labels, tail = None }, state)
+  | Some effect ->
+    let (id, cell, next) = resolve effect state
+    match cell with
+    | Free _ | Rigid _ -> Ok ({ labels = labels, tail = Some id }, next)
+    | Node name args ->
+      match EffectRow.decode name args with
+      | Some row -> expandEffect (Set.union labels row.labels) row.tail next
+      | None -> Err Mismatch
+    | Link _ -> Err Mismatch
+
+internal effects : Poly.Id -> State -> Result (Effects * State) Problem
+let effects id state = expandEffect Set.empty (Some id) state
+
+let residual id labels tail pairs state =
+  let (value, next) = effectNode labels tail state
+  ((id, value) :: pairs, next)
+
+effectPairs : Effects -> Effects -> List Pair -> State -> Result (List Pair * State) Problem
+let effectPairs left right pairs state =
+  let a = Set.difference left.labels right.labels
+  let b = Set.difference right.labels left.labels
+  match (left.tail, right.tail) with
+  | (None, None) -> if Set.isEmpty a && Set.isEmpty b then Ok (pairs, state) else Err Mismatch
+  | (Some x, None) -> if Set.isEmpty a then Ok (residual x b None pairs state) else Err Mismatch
+  | (None, Some y) -> if Set.isEmpty b then Ok (residual y a None pairs state) else Err Mismatch
+  | (Some x, Some y) ->
+    if x = y then
+      if Set.isEmpty a && Set.isEmpty b then Ok (pairs, state) else Err Mismatch
+    else if Set.isEmpty a then
+      Ok (residual x b (Some y) pairs state)
+    else if Set.isEmpty b then
+      Ok (residual y a (Some x) pairs state)
+    else
+      let (tail, next) = fresh 2147483647 state
+      let (more, last) = residual x b (Some tail) pairs next
+      Ok (residual y a (Some tail) more last)
+
+let matchEffects x y rest db =
+  match effects x db with
+  | Err problem -> Err problem
+  | Ok (a, first) ->
+    match effects y first with
+    | Err problem -> Err problem
+    | Ok (b, second) -> effectPairs a b rest second
 
 // Structural equality is a worklist of equations over representatives.
 // Remembering equal node pairs prevents exponential work on shared DAGs.
@@ -303,6 +361,10 @@ let equations pending seen state =
             match matchRows name args other fields rest checked with
             | Err reason -> Err reason
             | Ok (more, updated) -> equations more (Set.insert (x, y) seen) updated
+        else if (EffectRow.isRow name || EffectRow.isRow other) && (name <> other || List.length args <> List.length fields) then
+          match matchEffects x y rest checked with
+          | Err reason -> Err reason
+          | Ok (more, updated) -> equations more (Set.insert (x, y) seen) updated
         else if name <> other || List.length args <> List.length fields then
           Err Mismatch
         else
@@ -319,6 +381,37 @@ let equations pending seen state =
 
 internal unify : Poly.Id -> Poly.Id -> State -> Result State Problem
 let unify left right state = equations [(left, right)] Set.empty state
+
+let share tail remaining state =
+  match remaining with
+  | [] -> Ok state
+  | id :: rest ->
+    match unify tail id state with
+    | Ok next -> share tail rest next
+    | Err reason -> Err reason
+
+gather : Set Poly.Id -> List Poly.Id -> Set String -> Set Poly.Id -> State -> Result (Poly.Id * State) Problem
+let gather ignored pending labels tails state =
+  match pending with
+  | [] ->
+    match Set.toList tails with
+    | [] -> Ok (effectNode labels None state)
+    | id :: rest ->
+      match share id rest state with
+      | Err reason -> Err reason
+      | Ok next -> Ok (effectNode labels (Some id) next)
+  | effect :: rest ->
+    match effects effect state with
+    | Err reason -> Err reason
+    | Ok (row, next) ->
+      let more =
+        match row.tail with
+        | Some id -> if Set.member id ignored then tails else Set.insert id tails
+        | None -> tails
+      gather ignored rest (Set.union labels row.labels) more next
+
+internal unionEffects : Set Poly.Id -> List Poly.Id -> State -> Result (Poly.Id * State) Problem
+let unionEffects ignored ids state = gather ignored ids Set.empty Set.empty state
 
 type Copy =
   | Expand Poly.Ty

@@ -28,6 +28,17 @@ let pure = atom "!"
 internal console : Ty
 let console = atom "!Console"
 
+internal effect : Set String -> Option Ty -> Ty
+let effect labels tail =
+  match tail with
+  | None -> atom (EffectRow.name labels)
+  | Some (Apply name args) ->
+    match EffectRow.decode name args with
+    | Some row -> effect (Set.union labels row.labels) row.tail
+    | None -> Apply (EffectRow.name labels) [Apply name args]
+  | Some variable ->
+    if Set.isEmpty labels then variable else Apply (EffectRow.name labels) [variable]
+
 internal arrow : Ty -> Ty -> Ty -> Ty
 let arrow input effect output = Apply "->" [input, effect, output]
 
@@ -56,12 +67,15 @@ let fields ty =
 // solver checks disjointness when a row variable acquires fields.
 internal application : String -> List Ty -> Ty
 let application name args =
-  match FieldRow.decode name args with
-  | Some row ->
-    match Option.andThen fields row.tail with
-    | Some more -> record { fields = Dict.union row.fields more.fields, tail = more.tail }
+  match EffectRow.decode name args with
+  | Some row -> effect row.labels row.tail
+  | None ->
+    match FieldRow.decode name args with
+    | Some row ->
+      match Option.andThen fields row.tail with
+      | Some more -> record { fields = Dict.union row.fields more.fields, tail = more.tail }
+      | None -> Apply name args
     | None -> Apply name args
-  | None -> Apply name args
 
 internal split : Int -> Ty -> Option (List Ty * Ty * Ty)
 let split arity ty = splitAt arity [] ty
@@ -88,6 +102,11 @@ let indices pending rows ordinary =
   | [] -> (rows, ordinary)
   | Apply "->" [input, Parameter id, output] :: rest ->
     indices (input :: output :: rest) (Set.insert id rows) ordinary
+  | Apply name [Parameter id] :: rest ->
+    if EffectRow.isRow name then
+      indices rest (Set.insert id rows) ordinary
+    else
+      indices rest rows (Set.insert id ordinary)
   | Apply _ args :: rest -> indices (List.append args rest) rows ordinary
   | Parameter id :: rest -> indices rest rows (Set.insert id ordinary)
   | Shared _ :: rest -> indices rest rows ordinary
@@ -113,7 +132,6 @@ let display rows id =
 let suffix rows effect =
   match effect with
   | Apply "!" [] -> ""
-  | Apply "!Console" [] -> " / { Console }"
   | _ -> " / " ++ render rows 0 effect
 
 let field rows pair =
@@ -139,9 +157,10 @@ let render rows precedence ty =
   | Apply "*" fields ->
     parenthesize (precedence > 1) (String.join " * " (List.map (render rows 2) fields))
   | Apply name fields ->
-    match FieldRow.decode name fields with
-    | Some row -> rowText rows row
-    | None ->
+    match (FieldRow.decode name fields, EffectRow.decode name fields) with
+    | (Some row, _) -> rowText rows row
+    | (_, Some row) -> EffectRow.text row.labels (Option.map (render rows 0) row.tail)
+    | _ ->
       if List.isEmpty fields then
         name
       else

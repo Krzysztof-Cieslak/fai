@@ -148,31 +148,10 @@ let entry level arity solver =
   let (value, last) = arrow inputs effect result c
   ({ effect = effect, inputs = inputs, result = result, value = value }, last)
 
-// The only concrete effect in the functional subset is Console. Recursive
-// references alone contribute no effects. An unconstrained callback's
-// effect stays quantified and shared with the resulting arrow.
-let rows ignored pending unknown console solver =
-  match pending with
-  | [] -> (unknown, console, solver)
-  | first :: rest ->
-    let (id, cell, next) = Unify.resolve first solver
-    match cell with
-    | Unify.Node "!" [] -> rows ignored rest unknown console next
-    | Unify.Node "!Console" [] -> rows ignored rest unknown true next
-    | _ ->
-      let openRows = if Set.member id ignored then unknown else Set.insert id unknown
-      rows ignored rest openRows console next
-
+// Recursion alone contributes no effect. A callback's residual row stays
+// on the enclosing arrow alongside any capabilities used by this body.
 internal effect : Context -> Int -> Set Poly.Id -> State -> Poly.Id * State
 let effect ctx site ignored state =
-  let (unknown, console, solver) = rows ignored state.performed Set.empty false state.solver
-  let next = { state with solver = solver }
-  if console then
-    atom "!Console" next
-  else
-    match Set.toList unknown with
-    | [] -> atom "!" next
-    | first :: rest ->
-      let last =
-        List.foldl (fun state other -> unify ctx site "FAI5001" first other state) next rest
-      (first, last)
+  match Unify.unionEffects ignored state.performed state.solver with
+  | Ok (id, solver) -> (id, { state with solver = solver })
+  | Err reason -> atom "!" (problem ctx site "FAI5001" reason state)
