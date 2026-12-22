@@ -1,0 +1,115 @@
+module ScalarMachine
+
+internal constant : Int -> Flow.Builder -> Int * Flow.Builder
+let constant number builder = Flow.emit Machine.I64 (Machine.Const Machine.I64 number) builder
+
+internal flag : Bool -> Flow.Builder -> Int * Flow.Builder
+let flag b builder = Flow.emit Machine.I8 (Machine.Const Machine.I8 (if b then 1 else 0)) builder
+
+internal call : Machine.Signature -> List Int -> Flow.Builder -> Int * Flow.Builder
+let call sig args builder =
+  Flow.emit (Option.withDefault Machine.I64 (List.head sig.returns)) (Machine.Call sig args) builder
+
+let two name a b builder = call (Machine.word name 2) [a, b] builder
+
+let negate raw builder =
+  let (zero, next) = constant 0 builder
+  Flow.emit Machine.I64 (Machine.Bin Machine.Sub zero raw) next
+
+internal unary : String -> Int -> Flow.Builder -> Int * Flow.Builder
+let unary op arg builder =
+  if op = "not" then
+    let (one, next) = flag true builder
+    Flow.emit Machine.I8 (Machine.Bin Machine.BitXor arg one) next
+  else
+    negate arg builder
+
+let result label = Option.withDefault (-1) (List.head label.params)
+
+// Native signed division traps at MIN / -1. Compute that case by wrapping
+// subtraction. A zero divisor enters the runtime's ordinary fault path.
+let divide division x y builder =
+  let (fault, a) = Flow.reserve [] builder
+  let (test, b) = Flow.reserve [] a
+  let (minus, c) = Flow.reserve [] b
+  let (native, d) = Flow.reserve [] c
+  let (join, e) = Flow.reserve [Machine.I64] d
+  let (zero, f) = constant 0 e
+  let (empty, g) = Flow.emit Machine.I8 (Machine.Bin Machine.Equal y zero) f
+  let h = Flow.enter fault (Flow.branch empty fault test g)
+  let (taggedZero, i) = constant 1 h
+  let symbol = if division then "fai_int_div" else "fai_int_rem"
+  let (_, j) = two symbol taggedZero taggedZero i
+  let (neg, k) = constant (-1) (Flow.enter test (Flow.close Machine.Trap j))
+  let (special, l) = Flow.emit Machine.I8 (Machine.Bin Machine.Equal y neg) k
+  let m = Flow.enter minus (Flow.branch special minus native l)
+  let (wrapped, n) = if division then negate x m else constant 0 m
+  let o = Flow.enter native (Flow.jump join [wrapped] n)
+  let kind = if division then Machine.Div else Machine.Rem
+  let (normal, p) = Flow.emit Machine.I64 (Machine.Bin kind x y) o
+  (result join, Flow.enter join (Flow.jump join [normal] p))
+
+let instruction op =
+  match op with
+  | "+" -> Machine.Add
+  | "-" -> Machine.Sub
+  | "*" -> Machine.Mul
+  | "=" -> Machine.Equal
+  | "<>" -> Machine.Different
+  | "<" -> Machine.Less
+  | "<=" -> Machine.AtMost
+  | ">" -> Machine.Greater
+  | _ -> Machine.AtLeast
+
+internal binary : Machine.Ty -> String -> Int -> Int -> Flow.Builder -> Int * Flow.Builder
+let binary ty op x y builder =
+  if op = "/" || op = "%" then
+    divide (op = "/") x y builder
+  else
+    Flow.emit ty (Machine.Bin (instruction op) x y) builder
+
+let line value builder = call (Machine.word "fai_console_write_line" 1) [value] builder
+
+internal printInt : Int -> Flow.Builder -> Int * Flow.Builder
+let printInt raw builder =
+  let (owned, next) = call (Machine.word "fai_int_to_string_raw" 1) [raw] builder
+  line owned next
+
+let label index = "literal_" ++ Int.toString index
+
+internal printText : Int -> String -> Flow.Builder -> Int * Flow.Builder
+let printText index text builder =
+  let (ptr, a) = Flow.emit Machine.I64 (Machine.Address (label index)) builder
+  let (length, b) = constant (Bytes.length (Bytes.fromString text)) a
+  let (owned, c) = two "fai_marshal_string_result" ptr length b
+  line owned c
+
+let literal index op data =
+  match op with
+  | Scalar.PrintText _ text ->
+    let bytes = if text = "" then Bytes.fromList [0] else Bytes.fromString text
+    {
+      align = 1,
+      bytes = bytes,
+      export = false,
+      name = label index,
+      relocations = [],
+      writable = false
+    } :: data
+  | _ -> data
+
+let imported own symbols instruction =
+  match instruction with
+  | Machine.Call signature _ ->
+    if signature.name = own then symbols else Dict.insert signature.name signature symbols
+  | _ -> symbols
+
+internal batch : Machine.Signature -> Dict Int Scalar.Op -> List Machine.Block -> Machine.Batch
+let batch signature nodes blocks =
+  let symbols =
+    List.foldl (fun acc block ->
+      List.foldl (imported signature.name) acc block.ops) Dict.empty blocks
+  let data = Dict.foldr literal [] nodes
+  let function = Machine.function signature [] blocks
+  let batch = Machine.batch (Dict.values symbols) [function]
+  { batch with data = data }

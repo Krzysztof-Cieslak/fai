@@ -1,0 +1,112 @@
+module ScalarOptTests
+
+let id = Scalar.name "M" "f"
+
+let other = Scalar.name "N" "g"
+
+let compiled source =
+  let db = Query.set ScalarQueries.Members (ScalarQueries.Paths ["M"]) (ScalarQueries.empty 0)
+  let text = ScalarQueries.Content (Bytes.fromString ("module M\n" ++ source))
+  let (_, answer) =
+    Query.get (ScalarQueries.Typed id) (Query.set (ScalarQueries.Source "M") text db)
+  match answer.result with
+  | Ok (ScalarQueries.Checked typed) -> Some (ScalarOptimize.optimize true typed)
+  | _ -> None
+
+let folded raw expected =
+  match compiled ("let f = " ++ raw) with
+  | None -> Expect.fail "inference failed"
+  | Some typed ->
+    Expect.isTrue "single folded value" (Dict.toList typed.body.nodes = [
+      (0, expected)
+    ] && Dict.keys typed.types = [0])
+
+let division _ =
+  match compiled "let f = 5 / 0" with
+  | Some typed -> Expect.isTrue "division still traps" (Dict.size typed.body.nodes = 3)
+  | None -> Expect.fail "missing division"
+
+let unused _ =
+  match compiled "let g x = 1 / x\nlet f =\n  let _ = g 0\n  0" with
+  | Some typed -> Expect.isTrue "evaluate initializer" (typed.body.calls = [Scalar.name "M" "g"])
+  | None -> Expect.fail "missing function"
+
+let arithmetic _ =
+  match compiled "let g x = 1 / x\nlet f = 0 * g 0" with
+  | Some typed -> Expect.isTrue "evaluate right operand" (typed.body.calls = [Scalar.name "M" "g"])
+  | None -> Expect.fail "missing function"
+
+let shortCircuit _ =
+  match compiled "let g x = 1 / x = 1\nlet f = false && g 0" with
+  | Some typed ->
+    Expect.isTrue "unreachable call" (typed.body.calls = [] && Dict.values typed.body.nodes = [
+      Scalar.Flag false
+    ])
+  | None -> Expect.fail "missing function"
+
+let mutually observed =
+  let first = {
+    id = id,
+    requirements = [ScalarBorrow.Forward [(other, 0)], ScalarBorrow.Forward []]
+  }
+  let second = {
+    id = other,
+    requirements = [if observed then ScalarBorrow.Observed else ScalarBorrow.Forward [(id, 0)]]
+  }
+  let solved = ScalarBorrow.solve [first, second] Dict.empty
+  Expect.isTrue "propagate a use around a cycle" (Dict.get id solved = Some [
+    not observed,
+    true
+  ] && Dict.get other solved = Some [not observed])
+
+let external borrowed =
+  let facts = { id = id, requirements = [ScalarBorrow.Forward [(other, 1)]] }
+  let solved = ScalarBorrow.solve [facts] (Dict.singleton other [false, borrowed])
+  Expect.isTrue "forward to correct position" (Dict.get id solved = Some [borrowed])
+
+let invalid _ =
+  match compiled "let f n = n + 1" with
+  | None -> Expect.fail "missing function"
+  | Some typed ->
+    let entries = Dict.singleton id (ScalarAbi.entry id typed.signature [true])
+    Expect.isTrue "reject invalid evidence" (ScalarAbi.verify typed entries = Err "a borrowed scalar is observed")
+
+let loop _ =
+  match compiled "let f n acc = if n <= 0 then acc else f (n - 1) (n + acc)" with
+  | None -> Expect.fail "missing function"
+  | Some typed ->
+    let entry = ScalarAbi.entry id typed.signature [false, false]
+    match ScalarAbi.verify typed (Dict.singleton id entry) with
+    | Err error -> Expect.fail error
+    | Ok checked ->
+      match (ScalarEmit.emit true checked, ScalarEmit.emit false checked) with
+      | (Ok optimized, Ok control) ->
+        let native = MachineJson.encode optimized
+        let recursive = MachineJson.encode control
+        Expect.isTrue "direct back-edge" (entry.machine.params = [
+          Machine.I64,
+          Machine.I64
+        ] && not (String.contains native "\"call\"") && String.contains native "\"jump\":[1," && String.contains recursive "\"call\"" && String.contains native "\"bin\":[\"add\"")
+      | _ -> Expect.fail "failed to build blocks"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "scalar optimization" [
+  Test.test "signed overflow wraps" (fun _ ->
+    folded "9223372036854775807 + 1" (Scalar.Number (-9223372036854775808))),
+  Test.test "minimum divided by negative one" (fun _ ->
+    folded "0x8000000000000000 / (-1)" (Scalar.Number (-9223372036854775808))),
+  Test.test "comparison uses signed arithmetic" (fun _ ->
+    folded "0xffff_ffff_ffff_ffff < 1" (Scalar.Flag true)),
+  Test.test "choose the live branch" (fun _ ->
+    folded "if 5 > 4 then 4 * 2 else 1 / 0" (Scalar.Number 8)),
+  Test.test "retain zero division" division,
+  Test.test "retain a strict binding" unused,
+  Test.test "retain both arithmetic operands" arithmetic,
+  Test.test "short-circuit unreachable calls" shortCircuit,
+  Test.test "infer mutually forwarded unused parameters" (fun _ -> mutually false),
+  Test.test "one observation makes the full cycle owned" (fun _ -> mutually true),
+  Test.test "external loan" (fun _ -> external true),
+  Test.test "external use" (fun _ -> external false),
+  Test.test "reject false borrowing evidence" invalid,
+  Test.test "direct tail call lowers to a register loop" loop
+]

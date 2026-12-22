@@ -1,0 +1,98 @@
+module ScalarOptimize
+
+// Operands have larger node indices than their parent. A descending walk
+// folds literal computations without moving a call, a trap or a let RHS.
+let arithmetic op a b original =
+  match op with
+  | "+" -> Scalar.Number (a + b)
+  | "-" -> Scalar.Number (a - b)
+  | "*" -> Scalar.Number (a * b)
+  | "/" -> if b = 0 then original else Scalar.Number (a / b)
+  | "%" -> if b = 0 then original else Scalar.Number (a % b)
+  | "=" -> Scalar.Flag (a = b)
+  | "<>" -> Scalar.Flag (a <> b)
+  | "<" -> Scalar.Flag (a < b)
+  | "<=" -> Scalar.Flag (a <= b)
+  | ">" -> Scalar.Flag (a > b)
+  | ">=" -> Scalar.Flag (a >= b)
+  | _ -> original
+
+let point flag = if flag then 1 else 0
+
+let literal index nodes original =
+  match Dict.get index nodes with
+  | Some (Scalar.Number n) -> Scalar.Number n
+  | Some (Scalar.Flag b) -> Scalar.Flag b
+  | Some Scalar.Unit -> Scalar.Unit
+  | _ -> original
+
+let choose index nodes = literal index nodes (Scalar.Alias index)
+
+let binary nodes op a b original =
+  match (Dict.get a nodes, Dict.get b nodes) with
+  | (Some (Scalar.Number x), Some (Scalar.Number y)) -> arithmetic op x y original
+  | (Some (Scalar.Flag x), other) ->
+    if op = "&&" then
+      if x then choose b nodes else Scalar.Flag false
+    else if op = "||" then
+      if x then Scalar.Flag true else choose b nodes
+    else
+      match other with
+      | Some (Scalar.Flag y) -> arithmetic op (point x) (point y) original
+      | _ -> original
+  | (Some Scalar.Unit, Some Scalar.Unit) -> arithmetic op 0 0 original
+  | (_, Some (Scalar.Number 0)) -> if op = "+" || op = "-" then choose a nodes else original
+  | (_, Some (Scalar.Number 1)) -> if op = "*" || op = "/" then choose a nodes else original
+  | _ -> original
+
+let simplify nodes op =
+  match op with
+  | Scalar.Alias inner | Scalar.Local inner -> literal inner nodes op
+  | Scalar.Unary operator arg ->
+    match (operator, Dict.get arg nodes) with
+    | ("-", Some (Scalar.Number n)) -> Scalar.Number (0 - n)
+    | ("not", Some (Scalar.Flag b)) -> Scalar.Flag (not b)
+    | _ -> op
+  | Scalar.Binary symbol a b -> binary nodes symbol a b op
+  | Scalar.Branch test yes no ->
+    match Dict.get test nodes with
+    | Some (Scalar.Flag flag) -> choose (if flag then yes else no) nodes
+    | _ -> op
+  | _ -> op
+
+let fold index op nodes = Dict.insert index (simplify nodes op) nodes
+
+let operands op rest =
+  match op with
+  | Scalar.Alias id | Scalar.Unary _ id | Scalar.PrintInt _ id -> id :: rest
+  | Scalar.Binary _ left right -> left :: right :: rest
+  | Scalar.Branch test yes no -> test :: yes :: no :: rest
+  | Scalar.Sequence statements tail -> List.append statements (tail :: rest)
+  | Scalar.Call _ args -> List.append args rest
+  | _ -> rest
+
+// Follow control flow after folding. Retain strict bindings even if their
+// result has no readers. Reachability, ABI and ownership see the same calls.
+let collect nodes pending live targets =
+  match pending with
+  | [] -> (live, Set.toList targets)
+  | id :: rest ->
+    match Dict.get id nodes with
+    | None -> collect nodes rest live targets
+    | Some op ->
+      let used =
+        match op with
+        | Scalar.Call callee _ -> Set.insert callee targets
+        | _ -> targets
+      collect nodes (operands op rest) (Dict.insert id op live) used
+
+internal optimize : Bool -> Scalar.Typed -> Scalar.Typed
+let optimize enabled typed =
+  if enabled then
+    let original = typed.body
+    let folded = Dict.foldr fold Dict.empty original.nodes
+    let (nodes, calls) = collect folded [0] Dict.empty Set.empty
+    let types = Dict.filter (fun k _ -> Dict.member k nodes) typed.types
+    { typed with body = { original with calls = calls, nodes = nodes }, types = types }
+  else
+    typed
