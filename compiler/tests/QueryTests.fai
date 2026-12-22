@@ -1,0 +1,132 @@
+module QueryTests
+
+type Key =
+  | Root
+  | Select
+  | Length Int
+  | Chain Int
+  | Cycle
+
+compute : Key -> Query.Step Int Key String Int
+let compute key =
+  match key with
+  | Root -> Query.Demand Select (fun n -> Query.Done (n + 1))
+  | Select ->
+    Query.Input 0 (fun flag ->
+      Query.Demand (Length (if flag = Some "left" then 1 else 2)) Query.Done)
+  | Length index ->
+    Query.Input index (fun s -> Query.Done (String.length (Option.withDefault "" s)))
+  | Chain n ->
+    if n <= 0 then
+      Query.Demand (Length 1) Query.Done
+    else
+      Query.Demand (Chain (n - 1)) (fun length -> Query.Done (length + 1))
+  | Cycle -> Query.Demand Cycle Query.Done
+
+let start capacity =
+  Query.create capacity compute (fun a b ->
+    a = b) |> Query.set 0 "left" |> Query.set 1 "λ" |> Query.set 2 "right"
+
+let editTwice text =
+  let (warm, _) = Query.get Root (start 0)
+  let (changed, first) = Query.get Root (Query.set 1 text warm)
+  let (_, second) = Query.get Root (Query.set 1 "λ" changed)
+  let (_, cold) = Query.get Root (Query.set 1 text (start 0))
+  Expect.isTrue "each revision matches clean evaluation" (first.result = cold.result && second.result = Ok 2)
+
+let stress count db =
+  if count = 0 then
+    true
+  else
+    let (next, answer) = Query.get Root (Query.set 1 (Int.toString count) db)
+    if answer.result = Ok (1 + String.length (Int.toString count)) && Query.retained next <= 3 then
+      stress (count - 1) next
+    else
+      false
+
+let warmHit _ =
+  let (db, first) = Query.get Root (start 0)
+  let (_, second) = Query.get Root db
+  Expect.isTrue "only demanded queries run" (first.result = Ok 2 && first.trace.runs = [
+    Root,
+    Select,
+    Length 1
+  ] && second.trace.runs = [] && second.trace.edges = 0)
+
+let sameInput _ =
+  let db = start 0
+  Expect.equal Int.toString (Query.revision db) (Query.revision (Query.set 1 "λ" db))
+
+let cutoff _ =
+  let (db, _) = Query.get Root (start 0)
+  let (_, result) = Query.get Root (Query.set 1 "a" db)
+  Expect.isTrue "only length ran" (result.result = Ok 2 && result.trace.runs = [
+    Length 1
+  ] && result.trace.unchanged = 1)
+
+let propagation _ =
+  let (db, _) = Query.get Root (start 0)
+  let (_, result) = Query.get Root (Query.set 1 "ab" db)
+  Expect.isTrue "dependent chain" (result.result = Ok 3 && result.trace.runs = [
+    Length 1,
+    Select,
+    Root
+  ])
+
+let branch _ =
+  let (db, _) = Query.get Root (start 0)
+  let (switched, selected) = Query.get Root (Query.set 0 "right" db)
+  let (_, result) = Query.get Root (Query.set 1 "unused" switched)
+  Expect.isTrue "old input no longer matters" (selected.result = Ok 6 && result.result = Ok 6 && result.trace.runs = [])
+
+let equivalentBranch _ =
+  let (db, _) = Query.get Root (Query.set 2 "r" (start 0))
+  let (switched, first) = Query.get Root (Query.set 0 "right" db)
+  let (_, second) = Query.get Root (Query.set 2 "longer" switched)
+  Expect.isTrue "new input is tracked" (first.result = Ok 2 && second.result = Ok 7)
+
+let membership _ =
+  let (db, _) = Query.get Root (start 0)
+  let (missing, first) = Query.get Root (Query.remove 1 db)
+  let (_, second) = Query.get Root (Query.set 1 "abc" missing)
+  Expect.isTrue "membership is tracked" (first.result = Ok 1 && second.result = Ok 4)
+
+let eviction _ =
+  let (db, _) = Query.get Root (start 1)
+  let (next, result) = Query.get Root (Query.set 1 "evicted" db)
+  Expect.isTrue "bounded cache" (Query.retained next = 1 && result.result = Ok 8 && result.trace.evictions > 0)
+
+let snapshot _ =
+  let (db, _) = Query.get Root (start 0)
+  let (_, changed) = Query.get Root (Query.set 1 "new" db)
+  let (_, original) = Query.get Root db
+  Expect.isTrue "isolated reads" (original.result = Ok 2 && changed.result = Ok 4 && original.trace.runs = [])
+
+let cycle _ =
+  let (db, answer) = Query.get Cycle (start 0)
+  Expect.isTrue "cycle error" (answer.result = Err Cycle && Query.retained db = 0)
+
+let deep _ =
+  let (db, first) = Query.get (Chain 10000) (start 0)
+  let (_, second) = Query.get (Chain 10000) (Query.set 1 "π" db)
+  Expect.isTrue "constant native stack" (first.result = Ok 10001 && second.result = first.result && second.trace.runs = [
+    Length 1
+  ])
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "dependency tracking" [
+  Test.test "cold demand and warm hit" warmHit,
+  Test.test "identical input retains the revision" sameInput,
+  Test.test "equivalent child cuts off propagation" cutoff,
+  Test.test "a changed child recomputes consumers" propagation,
+  Test.test "a changed branch replaces old dependencies" branch,
+  Test.test "unchanged result still replaces edges" equivalentBranch,
+  Test.test "removal and re-addition invalidate readers" membership,
+  Test.test "evicted children are recomputed" eviction,
+  Test.test "edits preserve the original snapshot" snapshot,
+  Test.test "cyclic demand leaves no partial entry" cycle,
+  Test.test "deep evaluation and validation use explicit frames" deep,
+  Test.test "fixed input set stays bounded across revisions" (fun _ ->
+    Expect.isTrue "10000 edits" (stress 10000 (start 3))),
+  Test.property "edit and revert agree with clean evaluation" Test.string editTwice
+]

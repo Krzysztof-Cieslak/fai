@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- Add revisioned, demand-driven queries to the experimental Fai compiler.
 - Add a private Fai compiler package and a reproducible Rust seed check for
   self-hosting development.
 - Add `Url.queryValue` for the first decoded value of a case-sensitive query
