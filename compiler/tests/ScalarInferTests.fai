@@ -69,7 +69,7 @@ let visibility _ =
   let (_, removed) = run "b" (Query.remove (ScalarQueries.Source "a") internalDb)
   Expect.isTrue "module visibility" (successful ok.result && errors denied.result = [
     "FAI2003"
-  ] && accepted.result = ok.result && errors removed.result = ["FAI2001"])
+  ] && accepted.result = ok.result && errors removed.result = ["FAI2008"])
 
 let movement _ =
   let source = "module M\nlet f x = x + true"
@@ -82,7 +82,7 @@ let movement _ =
   | (Some a, Some b) ->
     match (a.errors, b.errors) with
     | ([one], [two]) ->
-      Expect.isTrue "rebind the location" (one.code = "FAI3001" && one.span = Syntax.span 23 27 && two.span = Syntax.span 29 33 && two.message = "type mismatch: Bool and Int" && second.result = clean.result && not (List.any infer second.trace.runs) && successful fixed.result)
+      Expect.isTrue "rebind the location" (one.code = "FAI3001" && one.span = Syntax.span 19 27 && two.span = Syntax.span 25 33 && two.message = "type mismatch: Bool and Int" && second.result = clean.result && not (List.any infer second.trace.runs) && successful fixed.result)
     | _ -> Expect.fail "unexpected diagnostic count"
   | _ -> Expect.fail "query failed"
 

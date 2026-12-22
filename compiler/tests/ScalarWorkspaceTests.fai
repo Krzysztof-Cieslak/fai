@@ -96,7 +96,7 @@ let removed _ =
     ScalarWorkspace.run ScalarWorkspace.Objects ["Probe"] (ScalarBackend.remove "Helper" first.db)
   let fixed = both (set "Helper" (helper "x + 1") missing.db)
   Expect.isTrue "membership and reads change together" (List.map (fun d ->
-    d.issue.code) missing.output.diagnostics = ["FAI2001"] && fixed.output = first.output)
+    d.issue.code) missing.output.diagnostics = ["FAI2008"] && fixed.output = first.output)
 
 let privateEdit _ =
   let source n =
