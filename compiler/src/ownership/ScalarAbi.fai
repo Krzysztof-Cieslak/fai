@@ -1,0 +1,88 @@
+module ScalarAbi
+
+internal type Entry = {
+  borrowed : List Bool,
+  machine : Machine.Signature,
+  shape : Scalar.Signature
+}
+
+internal type Function = { callees : Dict Scalar.Name Entry, entry : Entry, typed : Scalar.Typed }
+
+internal representation : Scalar.Ty -> Machine.Ty
+let representation ty =
+  match ty with
+  | Scalar.Boolean -> Machine.I8
+  | _ -> Machine.I64
+
+// All actuals are evaluated in source order before the call chooses which
+// register values to pass. The callee may omit only unobserved positions.
+internal select : List Bool -> List 'a -> List 'a
+let select mask values =
+  match (mask, values) with
+  | (true :: flags, _ :: rest) -> select flags rest
+  | (false :: flags, first :: rest) -> first :: select flags rest
+  | _ -> values
+
+let code ty =
+  match ty with
+  | Scalar.Integer -> "i"
+  | Scalar.Boolean -> "b"
+  | Scalar.UnitValue -> "u"
+  | Scalar.RuntimeValue -> "r"
+  | Scalar.Meta _ _ -> "x"
+
+let parameter pair =
+  match pair with
+  | (true, _) -> "_"
+  | (false, ty) -> code ty
+
+internal entry : Scalar.Name -> Scalar.Signature -> List Bool -> Entry
+let entry id shape borrowed =
+  let inputs = List.map representation (select borrowed shape.inputs)
+  let suffix = String.join "" (List.map parameter (List.zip borrowed shape.inputs))
+  let symbol =
+    "fb_" ++ SourceDriver.digest (Bytes.fromString (Scalar.text id)) ++ "_" ++ suffix ++ "_" ++ code shape.result
+  let sig = Machine.signature symbol inputs [representation shape.result]
+  { borrowed = borrowed, machine = sig, shape = shape }
+
+forwarded : Dict Scalar.Name Entry -> ScalarBorrow.Param -> Bool
+let forwarded callees target =
+  match target with
+  | (id, index) ->
+    match Dict.get id callees with
+    | Some callee -> List.head (List.drop index callee.borrowed) = Some true
+    | None -> false
+
+let validLoan callees pair =
+  match pair with
+  | (false, _) -> true
+  | (true, ScalarBorrow.Observed) -> false
+  | (true, ScalarBorrow.Forward uses) -> List.all (forwarded callees) uses
+
+validCall : Scalar.Typed -> Dict Scalar.Name Entry -> Int -> Scalar.Op -> Bool -> Bool
+let validCall typed callees index op ok =
+  match op with
+  | Scalar.Call id args ->
+    match Dict.get id callees with
+    | None -> false
+    | Some callee ->
+      ok && List.length callee.borrowed = List.length args && Dict.get index typed.types = Some callee.shape.result && List.map (fun arg ->
+        Dict.get arg typed.types) args = List.map Some callee.shape.inputs
+  | _ -> ok
+
+/// Check the ownership proof against the final control flow and register
+/// signatures. Scalar values do not need reference-count operations.
+internal verify : Scalar.Typed -> Dict Scalar.Name Entry -> Result Function String
+let verify typed callees =
+  match Dict.get typed.body.id callees with
+  | None -> Err "missing function entry"
+  | Some own ->
+    let facts = ScalarBorrow.summarize typed
+    if own.shape <> typed.signature || List.length own.borrowed <> List.length facts.requirements then
+      Err "function entry disagrees with the typed definition"
+    else if not (List.all (validLoan callees) (List.zip own.borrowed facts.requirements)) then
+      Err "a borrowed scalar is observed"
+    else if not (Dict.foldl (validCall typed callees) true typed.body.nodes) then
+      Err "callee convention disagrees with the argument or result types"
+    else
+      Ok { callees = callees, entry = own, typed = typed }

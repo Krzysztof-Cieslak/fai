@@ -1,0 +1,117 @@
+module ScalarBorrow
+
+// A parameter is unobserved if it is never read, or only passed directly
+// to unobserved parameters. Scalar arguments have no owned descendants.
+// This stronger form of borrowing also lets direct entries omit the slot.
+internal type Param = Scalar.Name * Int
+
+internal type Requirement =
+  | Observed
+  | Forward (List Param)
+
+internal type Summary = { id : Scalar.Name, requirements : List Requirement }
+
+let unwrap nodes id =
+  match Dict.get id nodes with
+  | Some (Scalar.Alias inner) -> unwrap nodes inner
+  | _ -> id
+
+let operands nodes target index args uses =
+  match args with
+  | [] -> uses
+  | arg :: rest ->
+    let next = Dict.insert (unwrap nodes arg) (target, index) uses
+    operands nodes target (index + 1) rest next
+
+let forwarding nodes _ op uses =
+  match op with
+  | Scalar.Call target args -> operands nodes target 0 args uses
+  | _ -> uses
+
+let require slot forwarded facts =
+  if slot >= 0 then
+    facts
+  else
+    let index = -1 - slot
+    match (Dict.getOr (Forward []) index facts, forwarded) with
+    | (Forward previous, Some param) -> Dict.insert index (Forward (param :: previous)) facts
+    | _ -> Dict.insert index Observed facts
+
+let observe forwarded node op facts =
+  match op with
+  | Scalar.Local slot -> require slot (Dict.get node forwarded) facts
+  | Scalar.PrintInt host _ | Scalar.PrintText host _ -> require host None facts
+  | _ -> facts
+
+internal summarize : Scalar.Typed -> Summary
+let summarize typed =
+  let nodes = typed.body.nodes
+  let uses = Dict.foldl (forwarding nodes) Dict.empty nodes
+  let facts = Dict.foldl (observe uses) Dict.empty nodes
+  let indices = List.range 0 (List.length typed.signature.inputs)
+  { id = typed.body.id, requirements = List.map (fun i -> Dict.getOr (Forward []) i facts) indices }
+
+internal type Signatures = Dict Scalar.Name (List Bool)
+
+type Graph = { active : List Param, edges : Dict Param (List Param) }
+
+let depends members external param graph other =
+  match other with
+  | (id, index) ->
+    if Set.member id members then
+      let edges = Dict.insert other (param :: Dict.getOr [] other graph.edges) graph.edges
+      { graph with edges = edges }
+    else if List.head (List.drop index (Dict.getOr [] id external)) = Some true then
+      graph
+    else
+      { graph with active = param :: graph.active }
+
+requirements : Set Scalar.Name -> Signatures -> Scalar.Name -> Int -> List Requirement -> Graph -> Graph
+let requirements members external id index remaining graph =
+  match remaining with
+  | [] -> graph
+  | first :: rest ->
+    let param = (id, index)
+    let next =
+      match first with
+      | Observed -> { graph with active = param :: graph.active }
+      | Forward uses -> List.foldl (depends members external param) graph uses
+    requirements members external id (index + 1) rest next
+
+let connect members external graph summary =
+  requirements members external summary.id 0 summary.requirements graph
+
+// Start at "all borrowed". Each parameter can move to "observed" once;
+// the worklist follows its reverse edges only on that transition.
+let propagate edges active observed =
+  match active with
+  | [] -> observed
+  | param :: rest ->
+    if Set.member param observed then
+      propagate edges rest observed
+    else
+      propagate edges (List.append (Dict.getOr [] param edges) rest) (Set.insert param observed)
+
+let signature observed acc summary =
+  let indices = List.range 0 (List.length summary.requirements)
+  let loans = List.map (fun i -> not (Set.member (summary.id, i) observed)) indices
+  Dict.insert summary.id loans acc
+
+internal solve : List Summary -> Signatures -> Signatures
+let solve summaries external =
+  let members = Set.fromList (List.map (fun summary -> summary.id) summaries)
+  let graph = List.foldl (connect members external) { active = [], edges = Dict.empty } summaries
+  let observed = propagate graph.edges graph.active Set.empty
+  List.foldl (signature observed) Dict.empty summaries
+
+let addTarget keys param =
+  match param with
+  | (id, _) -> Set.insert id keys
+
+let addTargets keys requirement =
+  match requirement with
+  | Observed -> keys
+  | Forward targets -> List.foldl addTarget keys targets
+
+internal targets : Summary -> Set Scalar.Name
+let targets summary = List.foldl addTargets Set.empty summary.requirements

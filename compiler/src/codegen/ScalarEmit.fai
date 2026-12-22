@@ -1,0 +1,156 @@
+module ScalarEmit
+
+type Context = { function : ScalarAbi.Function, header : Flow.Label, loops : Bool }
+
+type Locals = Dict Int Int
+
+type Arm =
+  | Expr Int
+  | Literal Bool
+
+let bind mask args index locals =
+  match (mask, args) with
+  | (true :: rest, _) -> bind rest args (index + 1) locals
+  | (false :: rest, first :: more) ->
+    bind rest more (index + 1) (Dict.insert (Scalar.parameter index) first locals)
+  | _ -> locals
+
+ty : Context -> Int -> Machine.Ty
+let ty ctx index =
+  ScalarAbi.representation (Dict.getOr Scalar.UnitValue index ctx.function.typed.types)
+
+callee : Context -> Scalar.Name -> ScalarAbi.Entry
+let callee ctx id = Dict.getOr ctx.function.entry id ctx.function.callees
+
+arguments : Context -> Locals -> List Int -> List Int -> Flow.Builder -> List Int * Flow.Builder
+let arguments ctx locals indices reversed builder =
+  match indices with
+  | [] -> (List.reverse reversed, builder)
+  | index :: rest ->
+    let (arg, next) = value ctx locals index builder
+    arguments ctx locals rest (arg :: reversed) next
+
+statements : Context -> Locals -> List Int -> Flow.Builder -> Locals * Flow.Builder
+let statements ctx locals indices builder =
+  match indices with
+  | [] -> (locals, builder)
+  | index :: rest ->
+    let (result, next) = value ctx locals index builder
+    statements ctx (Dict.insert index result locals) rest next
+
+let arm ctx locals choice builder =
+  match choice with
+  | Expr index -> value ctx locals index builder
+  | Literal flag -> ScalarMachine.flag flag builder
+
+let split ctx locals test builder =
+  let (condition, a) = value ctx locals test builder
+  let (yes, b) = Flow.reserve [] a
+  let (no, c) = Flow.reserve [] b
+  (yes, no, Flow.branch condition yes no c)
+
+let conditional ctx locals result test yes no builder =
+  let (left, right, a) = split ctx locals test builder
+  let (join, b) = Flow.reserve [result] a
+  let (x, c) = arm ctx locals yes (Flow.enter left b)
+  let (y, d) = arm ctx locals no (Flow.enter right (Flow.jump join [x] c))
+  let result = Option.withDefault (-1) (List.head join.params)
+  (result, Flow.enter join (Flow.jump join [y] d))
+
+value : Context -> Locals -> Int -> Flow.Builder -> Int * Flow.Builder
+let value ctx locals index builder =
+  match Dict.get index ctx.function.typed.body.nodes with
+  | Some (Scalar.Number n) -> ScalarMachine.constant n builder
+  | Some (Scalar.Flag b) -> ScalarMachine.flag b builder
+  | Some Scalar.Unit -> ScalarMachine.constant 1 builder
+  | Some (Scalar.Local slot) -> (Dict.getOr (-1) slot locals, builder)
+  | Some (Scalar.Alias inner) -> value ctx locals inner builder
+  | Some (Scalar.Unary op arg) ->
+    let (raw, next) = value ctx locals arg builder
+    ScalarMachine.unary op raw next
+  | Some (Scalar.Binary "&&" a b) ->
+    conditional ctx locals Machine.I8 a (Expr b) (Literal false) builder
+  | Some (Scalar.Binary "||" a b) ->
+    conditional ctx locals Machine.I8 a (Literal true) (Expr b) builder
+  | Some (Scalar.Binary op a b) ->
+    let (x, first) = value ctx locals a builder
+    let (y, next) = value ctx locals b first
+    ScalarMachine.binary (ty ctx index) op x y next
+  | Some (Scalar.Branch test yes no) ->
+    conditional ctx locals (ty ctx index) test (Expr yes) (Expr no) builder
+  | Some (Scalar.Sequence bindings last) ->
+    let (names, next) = statements ctx locals bindings builder
+    value ctx names last next
+  | Some (Scalar.Call id args) ->
+    let target = callee ctx id
+    let (values, next) = arguments ctx locals args [] builder
+    ScalarMachine.call target.machine (ScalarAbi.select target.borrowed values) next
+  | Some (Scalar.PrintInt _ raw) ->
+    let (n, next) = value ctx locals raw builder
+    ScalarMachine.printInt n next
+  | Some (Scalar.PrintText _ text) -> ScalarMachine.printText index text builder
+  | None -> (-1, builder)
+
+let returned ctx locals choice builder =
+  let (raw, next) = arm ctx locals choice builder
+  Flow.close (Machine.Return [raw]) next
+
+let complete ctx locals choice builder =
+  match choice with
+  | Expr id -> tail ctx locals id builder
+  | _ -> returned ctx locals choice builder
+
+let decide ctx locals test yes no builder =
+  let (left, right, a) = split ctx locals test builder
+  let b = complete ctx locals yes (Flow.enter left a)
+  complete ctx locals no (Flow.enter right b)
+
+// Tail branches have no merge block. A self-call evaluates all arguments
+// before jumping, so swaps and effects use the old iteration's environment.
+tail : Context -> Locals -> Int -> Flow.Builder -> Flow.Builder
+let tail ctx locals index builder =
+  match Dict.get index ctx.function.typed.body.nodes with
+  | Some (Scalar.Branch test yes no) -> decide ctx locals test (Expr yes) (Expr no) builder
+  | Some (Scalar.Binary "&&" a b) -> decide ctx locals a (Expr b) (Literal false) builder
+  | Some (Scalar.Binary "||" a b) -> decide ctx locals a (Literal true) (Expr b) builder
+  | Some (Scalar.Alias inner) -> tail ctx locals inner builder
+  | Some (Scalar.Sequence bindings last) ->
+    let (names, next) = statements ctx locals bindings builder
+    tail ctx names last next
+  | Some (Scalar.Call id args) ->
+    if ctx.loops && id = ctx.function.typed.body.id then
+      let (values, next) = arguments ctx locals args [] builder
+      Flow.jump ctx.header (ScalarAbi.select ctx.function.entry.borrowed values) next
+    else
+      returned ctx locals (Expr index) builder
+  | _ -> returned ctx locals (Expr index) builder
+
+internal emit : Bool -> ScalarAbi.Function -> Result Machine.Batch String
+let emit loops function =
+  let signature = function.entry.machine
+  let (entry, first) = Flow.begin signature.params
+  let (header, next) = Flow.reserve signature.params first
+  let initial = Flow.enter header (Flow.jump header entry.params next)
+  let locals = bind function.entry.borrowed header.params 0 Dict.empty
+  let context = { function = function, header = header, loops = loops }
+  match Flow.finish (tail context locals 0 initial) with
+  | Ok blocks -> Ok (ScalarMachine.batch signature function.typed.body.nodes blocks)
+  | Err error -> Err error
+
+// In this subset the only runtime observation is the default Console.
+// Its receiver is a static token; no heap dictionary is needed.
+internal launcher : ScalarAbi.Entry -> Result Machine.Batch String
+let launcher entry =
+  if entry.shape.inputs <> [Scalar.RuntimeValue] || entry.shape.result <> Scalar.UnitValue then
+    Err "expected main : Runtime -> Unit with an optional Console effect"
+  else
+    let sig = Machine.signature "main" [Machine.I32, Machine.I64] [Machine.I32]
+    let start = Machine.word "fai_benchmark_begin" 1
+    let finish = Machine.word "fai_benchmark_end" 1
+    let (token, a) = Machine.emit (Machine.Const Machine.I64 1) (Machine.begin sig.params)
+    let b = Machine.push (Machine.Call start [token]) a
+    let c = Machine.push (Machine.Call entry.machine (ScalarAbi.select entry.borrowed [token])) b
+    let d = Machine.push (Machine.Call finish [token]) c
+    let (zero, e) = Machine.emit (Machine.Const Machine.I32 0) d
+    let block = Machine.finish (Machine.Return [zero]) e
+    Ok (Machine.batch [start, entry.machine, finish] [Machine.function sig [] [block]])
