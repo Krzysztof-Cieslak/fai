@@ -1,0 +1,194 @@
+module FunctionalInfer
+
+type Group = Dict Global.Name Constraints.Entry
+
+type Draft = {
+  binders : Dict Int Poly.Id,
+  comparisons : List (Int * Poly.Id),
+  ctx : Constraints.Context,
+  entry : Constraints.Entry,
+  header : Functional.Header,
+  terms : Dict Int Poly.Id
+}
+
+type GroupState = {
+  drafts : List Draft,
+  errors : List Functional.Problem,
+  performed : List Poly.Id,
+  solver : Unify.State
+}
+
+declare : List Functional.Member -> Group -> Unify.State -> Group * Unify.State
+let declare members group solver =
+  match members with
+  | [] -> (group, solver)
+  | member :: rest ->
+    let (entry, next) = Constraints.entry 1 member.header.arity solver
+    declare rest (Dict.insert member.body.id entry group) next
+
+check : FunctionInfo.Environment -> Group -> GroupState -> Functional.Member -> GroupState
+let check targets group acc member =
+  let body = member.body
+  let ctx = {
+    body = body,
+    constructors = FunctionInfo.variants targets,
+    level = 1,
+    recursive = group,
+    targets = targets
+  }
+  match Dict.get body.id group with
+  | None -> { acc with
+    errors = Functional.error body.id (-1) "FAI7001" "missing recursive binding" :: acc.errors
+  }
+  | Some entry ->
+    let initial = Constraints.start acc.solver
+    let bound = PatternTypes.parameters ctx body.parameters entry.inputs initial
+    let (ty, inferred) = ExpressionTypes.infer ctx body.root bound
+    let state = Constraints.same ctx body.root ty entry.result inferred
+    let draft = {
+      binders = state.binders,
+      comparisons = state.comparisons,
+      ctx = ctx,
+      entry = entry,
+      header = member.header,
+      terms = state.terms
+    }
+    {
+      drafts = draft :: acc.drafts,
+      errors = List.append state.errors acc.errors,
+      performed = List.append state.performed acc.performed,
+      solver = state.solver
+    }
+
+let excluded solver keys draft =
+  let (root, _, _) = Unify.resolve draft.entry.effect solver
+  Set.insert root keys
+
+effects : GroupState -> Constraints.State
+let effects group =
+  let initial = Constraints.start group.solver
+  match group.drafts with
+  | [] -> initial
+  | first :: _ ->
+    let self = List.foldl (excluded group.solver) Set.empty group.drafts
+    let (row, state) = Constraints.effect first.ctx (-1) self { initial with
+      performed = group.performed
+    }
+    List.foldl (fun db draft ->
+      Constraints.unify draft.ctx (-1) "FAI5001" row draft.entry.effect db) state group.drafts
+
+// Check annotations with fresh rigid variables. An inferred variable can
+// specialize to the declared type; a written parameter must stay arbitrary.
+annotation : Constraints.State -> Draft -> Constraints.State
+let annotation state draft =
+  let ctx = draft.ctx
+  let entry = draft.entry
+  let (_, effect, solver) = Unify.resolve entry.effect state.solver
+  let used = effect <> Unify.Node "!" []
+  let checked =
+    if draft.header.arity = 0 && draft.header.visibility <> Ast.Private && used then
+      Constraints.error ctx (-1) "FAI5001" "exported initializers must be pure" state
+    else
+      { state with solver = solver }
+  match draft.header.signature with
+  | None -> checked
+  | Some scheme ->
+    let mismatch =
+      match Poly.split draft.header.arity scheme with
+      | Some (_, written, _) ->
+        draft.header.arity > 0 && ((written = Poly.pure && effect = Unify.Node "!Console" []) || (written = Poly.console && not used))
+      | None -> false
+    if mismatch then
+      Constraints.error ctx (-1) "FAI5001" "declared effects do not match the body" checked
+    else
+      match Unify.rigid scheme checked.solver with
+      | Err problem -> Constraints.problem ctx (-1) "FAI3004" problem checked
+      | Ok (required, next) -> Constraints.unify ctx (-1) "FAI3004" entry.value required { checked with
+        solver = next
+      }
+
+let comparison ctx state pair =
+  match pair with
+  | (site, id) ->
+    let (_, cell, solver) = Unify.resolve id state.solver
+    match cell with
+    | Unify.Node "->" _ | Unify.Node "Runtime" _ ->
+      Constraints.error ctx site "FAI3006" "cannot compare functions or runtime capabilities" state
+    | _ -> { state with solver = solver }
+
+let comparisons state draft = List.foldl (comparison draft.ctx) state draft.comparisons
+
+type Output = {
+  definitions : Dict Global.Name FunctionInfo.Typed,
+  errors : List Functional.Problem,
+  solver : Unify.State
+}
+
+freeze : Output -> Draft -> Output
+let freeze acc draft =
+  let body = draft.ctx.body
+  let entry = draft.entry
+  let roots =
+    entry.value :: entry.effect :: List.append (Dict.values draft.terms) (Dict.values draft.binders)
+  match Unify.generalize (-1) roots acc.solver with
+  | Ok (scheme :: effect :: nodes, solver) ->
+    let signature = {
+      arity = draft.header.arity,
+      forcing = if draft.header.arity = 0 then effect else Poly.pure,
+      scheme = scheme,
+      visibility = draft.header.visibility
+    }
+    let terms = Dict.fromList (List.zip (Dict.keys draft.terms) nodes)
+    let locals =
+      Dict.fromList (List.zip (Dict.keys draft.binders) (List.drop (Dict.size draft.terms) nodes))
+    let definition = {
+      body = body,
+      locals = locals,
+      signature = signature,
+      targets = Dict.empty,
+      types = terms
+    }
+    { acc with definitions = Dict.insert body.id definition acc.definitions, solver = solver }
+  | _ ->
+    let error = Functional.error body.id (-1) "FAI7001" "inferred type exceeds the expansion limit"
+    { acc with errors = error :: acc.errors }
+
+let target definitions env acc name =
+  match Dict.get name definitions with
+  | Some other -> Dict.insert name (FunctionInfo.Function other.signature) acc
+  | None ->
+    match Dict.get name env with
+    | Some known -> Dict.insert name known acc
+    | None -> acc
+
+attach : Dict Global.Name FunctionInfo.Typed -> FunctionInfo.Environment -> Global.Name -> FunctionInfo.Typed -> FunctionInfo.Typed
+let attach definitions env _ typed =
+  let targets = List.foldl (target definitions env) Dict.empty typed.body.globals
+  { typed with targets = targets }
+
+let failed errors solver = {
+  definitions = Dict.empty,
+  errors = List.reverse errors,
+  work = Unify.work solver
+}
+
+internal group : List Functional.Member -> FunctionInfo.Environment -> FunctionInfo.Inferred
+let group members targets =
+  let (entries, solver) = declare members Dict.empty Unify.empty
+  let initial = { drafts = [], errors = [], performed = [], solver = solver }
+  let pending = List.foldl (check targets entries) initial members
+  if not (List.isEmpty pending.errors) then
+    failed pending.errors pending.solver
+  else
+    let checked = List.foldl annotation (effects pending) pending.drafts
+    let state = List.foldl comparisons checked pending.drafts
+    if not (List.isEmpty state.errors) then
+      failed state.errors state.solver
+    else
+      let empty = { definitions = Dict.empty, errors = [], solver = state.solver }
+      let output = List.foldl freeze empty pending.drafts
+      {
+        definitions = Dict.map (attach output.definitions targets) output.definitions,
+        errors = List.reverse output.errors,
+        work = Unify.work output.solver
+      }

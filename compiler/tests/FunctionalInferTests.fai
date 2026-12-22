@@ -1,0 +1,137 @@
+module FunctionalInferTests
+
+let initial paths =
+  Query.set ScalarQueries.Members (ScalarQueries.Paths paths) (FunctionalQueries.empty 4096)
+
+let put path text db =
+  Query.set (ScalarQueries.Source path) (ScalarQueries.Content (Bytes.fromString text)) db
+
+let source text = "module M\n" ++ text
+
+let file text = put "M" (source text) (initial ["M"])
+
+let check db = Query.get (FunctionalQueries.Check "M") db
+
+let report answer =
+  match answer with
+  | Ok (FunctionalQueries.Reported result) -> Some result
+  | _ -> None
+
+let errors answer =
+  match report answer with
+  | Some result -> List.map (fun d -> d.code) result.errors
+  | None -> ["failed request"]
+
+let expected text name scheme =
+  let (_, answer) = check (file text)
+  match report answer.result with
+  | None -> Expect.fail "failed inference"
+  | Some result ->
+    match Dict.get (Global.name "M" name) result.signatures with
+    | None -> Expect.fail (SyntaxReport.issues result.errors)
+    | Some actual ->
+      let display = Poly.show actual.scheme
+      Expect.isTrue ("expected " ++ scheme ++ ", got " ++ display ++ ": " ++ SyntaxReport.issues result.errors) (display = scheme && List.isEmpty result.errors)
+
+let problem text code =
+  let (_, answer) = check (file text)
+  let actual = errors answer.result
+  Expect.isTrue ("expected " ++ code ++ ", got " ++ String.join ", " actual) (List.member code actual)
+
+let sharing _ =
+  let db = file "let first x y =\n  let z = x\n  z"
+  let (_, answer) = Query.get (FunctionalQueries.Typed (Global.name "M" "first")) db
+  match answer.result with
+  | Ok (FunctionalQueries.Checked typed) ->
+    let a = Poly.Parameter 0
+    let b = Poly.Parameter 1
+    Expect.isTrue "one renaming for all types" (Dict.values typed.locals = [
+      a,
+      b,
+      a
+    ] && typed.signature.scheme = Poly.function [
+      a,
+      b
+    ] Poly.pure a && Dict.get typed.body.root typed.types = Some a)
+  | _ -> Expect.fail "no checked value"
+
+let localPolymorphism _ =
+  expected "let value =\n  let id x = x\n  let n = id 1\n  if id true then id n else 0" "value" "Int"
+
+let recursion _ =
+  expected "let map f xs =\n  match xs with\n  | [] -> []\n  | x :: rest -> f x :: map f rest" "map" "('a -> 'b / 'e) -> List 'a -> List 'b / 'e"
+
+let tree _ =
+  expected "type Tree 'a = Leaf 'a | Fork (Tree 'a) (Tree 'a)\nlet left tree =\n  match tree with\n  | Leaf x -> x\n  | Fork child _ -> left child" "left" "M.Tree 'a -> 'a"
+
+let partial _ =
+  expected "let choose x y = x\nlet keep = choose 5\nlet n = keep false" "keep" "'a -> Int"
+
+let latent _ =
+  expected "let logger rt = fun text -> rt.console.writeLine text" "logger" "Runtime -> String -> Unit / { Console }"
+
+let invoke _ =
+  expected "let call f arg = f arg\nlet run rt = call (fun x -> rt.console.writeLine x) \"ok\"" "run" "Runtime -> Unit / { Console }"
+
+let crossModule _ =
+  let a = "module A\npublic type Choice 'a = | Left 'a | Right 'a\npublic type Tag = Int"
+  let b =
+    "public from : A.Choice A.Tag -> A.Tag\nlet from x =\n  match x with\n  | A.Left n | A.Right n -> n"
+  let base = put "A" a (put "M" (source b) (initial ["A", "M"]))
+  let (warm, first) = check base
+  let (again, moved) = check (put "A" ("// λ\n" ++ a) warm)
+  let changed = a ++ "\n"
+  let more =
+    "module A\npublic type Choice 'a = | Left 'a | Right 'a | Missing\npublic type Tag = Int"
+  let (failed, extra) = check (put "A" more again)
+  let (_, repaired) = check (put "A" changed failed)
+  let key = FunctionalQueries.Infer [Global.name "M" "from"]
+  Expect.isTrue "only constructor changes reach the match" (errors first.result = [] && moved.result = first.result && not (List.member key moved.trace.runs) && List.member key extra.trace.runs && errors extra.result = [
+    "FAI4001"
+  ] && repaired.result = first.result)
+
+let signedCaller _ =
+  let provider body = "module A\npublic id : 'a -> 'a\nlet id x = " ++ body
+  let input = source "let value = A.id true"
+  let db = put "M" input (put "A" (provider "x") (initial ["A", "M"]))
+  let (warm, first) = check db
+  let (_, edited) = check (put "A" (provider "identity x") warm)
+  let key = FunctionalQueries.Infer [Global.name "M" "value"]
+  Expect.isTrue "signed callers depend only on the scheme" (errors first.result = [] && edited.result = first.result && not (List.member key edited.trace.runs))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "functional inference" [
+  Test.test "identity" (fun _ -> expected "let id x = x" "id" "'a -> 'a"),
+  Test.test "local types retain sharing" sharing,
+  Test.test "let generalization" localPolymorphism,
+  Test.test "a captured parameter remains monomorphic" (fun _ ->
+    problem "let bad f =\n  let use = f\n  let a = use 1\n  use true" "FAI3001"),
+  Test.test "partial application" partial,
+  Test.test "effect-polymorphic recursive map" recursion,
+  Test.test "recursive algebraic value" tree,
+  Test.test "polymorphic empty list" (fun _ -> expected "let nil = []" "nil" "List 'a"),
+  Test.test "escaped callback effect" latent,
+  Test.test "callback use" invoke,
+  Test.test "polymorphic signature" (fun _ ->
+    expected "public id : 'a -> 'a\nlet id x = x" "id" "'a -> 'a"),
+  Test.test "specialize callback effect to pure" (fun _ ->
+    expected "public app : ('a -> 'b) -> 'a -> 'b\nlet app f a = f a" "app" "('a -> 'b) -> 'a -> 'b"),
+  Test.test "constructor changes invalidate an imported match" crossModule,
+  Test.test "body changes respect the signature" signedCaller,
+  Test.test "occurs check" (fun _ -> problem "let omega x = x x" "FAI3002"),
+  Test.test "separate effects from types" (fun _ ->
+    problem "public bad : 'a -> 'a / 'a\nlet bad x = x" "FAI3019"),
+  Test.test "reject overly general signatures" (fun _ ->
+    problem "public id : 'a -> 'a\nlet id x = 42" "FAI3004"),
+  Test.test "reject partial match" (fun _ ->
+    problem "let head xs =\n  match xs with\n  | x :: _ -> x" "FAI4001"),
+  Test.test "reject redundant arms" (fun _ ->
+    problem "let f x =\n  match x with\n  | _ -> 0\n  | true -> 1" "FAI4002"),
+  Test.test "reject heterogeneous lists" (fun _ -> problem "let a = [1, false]" "FAI3001"),
+  Test.test "reject a wrong constructor pattern arity" (fun _ ->
+    problem "let f x =\n  match x with\n  | Some -> 1\n  | None -> 0" "FAI3011"),
+  Test.test "reject equality on functions" (fun _ ->
+    problem "let a = identity = identity" "FAI3006"),
+  Test.test "reject hidden console use" (fun _ ->
+    problem "public f : Runtime -> Unit\nlet f rt = rt.console.writeLine \"x\"" "FAI5001")
+]

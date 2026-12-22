@@ -1,0 +1,175 @@
+module Constraints
+
+// A recursive group shares its solver. Each member has its own node and
+// binder spaces, and an initial monomorphic entry for calls in the group.
+internal type Entry = { effect : Poly.Id, inputs : List Poly.Id, result : Poly.Id, value : Poly.Id }
+
+internal type Context = {
+  body : Functional.Body,
+  constructors : Dict Global.Name Algebra.Constructor,
+  level : Int,
+  recursive : Dict Global.Name Entry,
+  targets : FunctionInfo.Environment
+}
+
+internal type State = {
+  binders : Dict Int Poly.Id,
+  comparisons : List (Int * Poly.Id),
+  errors : List Functional.Problem,
+  locals : Dict Int Poly.Ty,
+  performed : List Poly.Id,
+  solver : Unify.State,
+  terms : Dict Int Poly.Id
+}
+
+internal start : Unify.State -> State
+let start solver = {
+  binders = Dict.empty,
+  comparisons = [],
+  errors = [],
+  locals = Dict.empty,
+  performed = [],
+  solver = solver,
+  terms = Dict.empty
+}
+
+internal error : Context -> Int -> String -> String -> State -> State
+let error ctx origin code message state =
+  let problem = Functional.error ctx.body.id origin code message
+  { state with errors = problem :: state.errors }
+
+internal problem : Context -> Int -> String -> Unify.Problem -> State -> State
+let problem ctx origin code reason state =
+  match reason with
+  | Unify.Infinite -> error ctx origin "FAI3002" "a type variable occurs inside its own type" state
+  | Unify.Limit -> error ctx origin "FAI7001" "inferred type exceeds the expansion limit" state
+  | Unify.Mismatch ->
+    let why =
+      match code with
+      | "FAI3004" -> "definition does not match its declared signature"
+      | "FAI5001" -> "declared capability use differs from the body"
+      | _ -> "incompatible types"
+    error ctx origin code why state
+
+internal fresh : Context -> State -> Poly.Id * State
+let fresh ctx state =
+  let (id, next) = Unify.fresh ctx.level state.solver
+  (id, { state with solver = next })
+
+internal node : String -> List Poly.Id -> State -> Poly.Id * State
+let node name fields state =
+  let (id, next) = Unify.node name fields state.solver
+  (id, { state with solver = next })
+
+internal atom : String -> State -> Poly.Id * State
+let atom name state = node name [] state
+
+internal unify : Context -> Int -> String -> Poly.Id -> Poly.Id -> State -> State
+let unify ctx site code a b state =
+  match Unify.unify a b state.solver with
+  | Err reason -> problem ctx site code reason state
+  | Ok next -> { state with solver = next }
+
+internal same : Context -> Int -> Poly.Id -> Poly.Id -> State -> State
+let same ctx site a b state = unify ctx site "FAI3001" a b state
+
+internal expect : Context -> Int -> String -> Poly.Id -> State -> State
+let expect ctx site name id state =
+  let (ty, next) = atom name state
+  same ctx site id ty next
+
+internal instance : Context -> Int -> Poly.Ty -> State -> Poly.Id * State
+let instance ctx site scheme state =
+  match scheme with
+  | Poly.Shared id -> (id, state)
+  | _ ->
+    match Unify.instantiate ctx.level scheme state.solver with
+    | Ok (id, next) -> (id, { state with solver = next })
+    | Err reason -> fresh ctx (problem ctx site "FAI3001" reason state)
+
+internal perform : Poly.Id -> State -> State
+let perform effect state = { state with performed = effect :: state.performed }
+
+internal apply : Context -> Int -> Poly.Id -> Poly.Id -> State -> Poly.Id * State
+let apply ctx site callee argument state =
+  let (output, first) = fresh ctx state
+  let (effect, second) = fresh ctx first
+  let (arrow, third) = node "->" [argument, effect, output] second
+  (output, perform effect (same ctx site callee arrow third))
+
+internal reference : Context -> Int -> Global.Name -> State -> Poly.Id * State
+let reference ctx site name state =
+  match Dict.get name ctx.recursive with
+  | Some entry ->
+    let next = if List.isEmpty entry.inputs then perform entry.effect state else state
+    (entry.value, next)
+  | None ->
+    match Dict.get name ctx.targets with
+    | Some (FunctionInfo.Function sig) ->
+      let next =
+        if sig.arity = 0 && sig.forcing <> Poly.pure then
+          let (row, first) = instance ctx site sig.forcing state
+          perform row first
+        else
+          state
+      instance ctx site sig.scheme next
+    | Some (FunctionInfo.Variant ctor) -> instance ctx site ctor.scheme state
+    | Some (FunctionInfo.Primitive intrinsic) ->
+      instance ctx site (FunctionInfo.scheme intrinsic) state
+    | Some (FunctionInfo.Missing why) -> fresh ctx (error ctx site why.code why.message state)
+    | None ->
+      fresh ctx (error ctx site "FAI2001" ("unbound name `" ++ Global.text name ++ "`") state)
+
+internal arrow : List Poly.Id -> Poly.Id -> Poly.Id -> Unify.State -> Poly.Id * Unify.State
+let arrow args effect result solver =
+  match args with
+  | [] -> (result, solver)
+  | [arg] -> Unify.arrow arg effect result solver
+  | arg :: rest ->
+    let (right, next) = arrow rest effect result solver
+    let (pure, last) = Unify.atom "!" next
+    Unify.arrow arg pure right last
+
+let variables level count reversed solver =
+  if count <= 0 then
+    (List.reverse reversed, solver)
+  else
+    let (id, next) = Unify.fresh level solver
+    variables level (count - 1) (id :: reversed) next
+
+internal entry : Int -> Int -> Unify.State -> Entry * Unify.State
+let entry level arity solver =
+  let (inputs, a) = variables level arity [] solver
+  let (effect, b) = Unify.fresh level a
+  let (result, c) = Unify.fresh level b
+  let (value, last) = arrow inputs effect result c
+  ({ effect = effect, inputs = inputs, result = result, value = value }, last)
+
+// The only concrete effect in the functional subset is Console. Recursive
+// references alone contribute no effects. An unconstrained callback's
+// effect stays quantified and shared with the resulting arrow.
+let rows ignored pending unknown console solver =
+  match pending with
+  | [] -> (unknown, console, solver)
+  | first :: rest ->
+    let (id, cell, next) = Unify.resolve first solver
+    match cell with
+    | Unify.Node "!" [] -> rows ignored rest unknown console next
+    | Unify.Node "!Console" [] -> rows ignored rest unknown true next
+    | _ ->
+      let openRows = if Set.member id ignored then unknown else Set.insert id unknown
+      rows ignored rest openRows console next
+
+internal effect : Context -> Int -> Set Poly.Id -> State -> Poly.Id * State
+let effect ctx site ignored state =
+  let (unknown, console, solver) = rows ignored state.performed Set.empty false state.solver
+  let next = { state with solver = solver }
+  if console then
+    atom "!Console" next
+  else
+    match Set.toList unknown with
+    | [] -> atom "!" next
+    | first :: rest ->
+      let last =
+        List.foldl (fun state other -> unify ctx site "FAI5001" first other state) next rest
+      (first, last)
