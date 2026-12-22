@@ -50,7 +50,7 @@ let fields ctx locals site value size index children builder =
   | Functional.Pattern _ Functional.Any :: rest ->
     fields ctx locals site value size (index + 1) rest builder
   | first :: rest ->
-    let (field, a) = Anf.add site Anf.Word (Anf.Field value index size) builder
+    let (field, a) = Anf.project site value index size builder
     let (names, b) = pattern ctx locals first field a
     fields ctx names site value size (index + 1) rest b
 

@@ -34,16 +34,58 @@ let uniform name = Machine.word name 2
 internal machine : Anf.Rep -> Machine.Ty
 let machine ty = if ty = Anf.Real then Machine.F64 else Machine.I64
 
+internal widthOf : Anf.Rep -> Int
+let widthOf rep =
+  match rep with
+  | Anf.Spread n -> n
+  | _ -> 1
+
+internal lanes : Anf.Rep -> List Machine.Ty
+let lanes rep =
+  match rep with
+  | Anf.Spread n -> List.map (fun _ -> Machine.F64) (List.range 0 n)
+  | _ -> [machine rep]
+
+internal descriptorName : Int -> String
+let descriptorName mask =
+  let digits = if mask < 0 then "n" ++ Int.toString (Int.complement mask) else Int.toString mask
+  "scalar_fields_" ++ digits
+
+internal descriptor : Int -> Machine.Data
+let descriptor mask = {
+  align = 8,
+  bytes = bytes [5, mask, 0, 0],
+  export = false,
+  name = descriptorName mask,
+  relocations = [],
+  writable = false
+}
+
+internal bitmap : Dict Int Anf.Rep -> List Int -> Int
+let bitmap repr fields = bitmapAt repr fields 1 0
+
+let bitmapAt repr fields bit mask =
+  match fields with
+  | [] -> mask
+  | id :: rest ->
+    let next = if Dict.get id repr = Some Anf.Real then Int.or mask bit else mask
+    bitmapAt repr rest (bit * 2) next
+
+internal fullMask : Int -> Int
+let fullMask n = Int.shiftLeft 1 n - 1
+
 let slot ty =
   match ty with
   | Anf.Raw -> "i"
   | Anf.Real -> "f"
+  | Anf.Spread n -> "s" ++ Int.toString n
   | Anf.Word -> "v"
 
 let argument pair =
   match pair with
   | (Anf.Raw, true) -> "_"
   | (Anf.Real, _) -> "f"
+  | (Anf.Spread n, _) -> slot (Anf.Spread n)
   | (rep, loan) -> if loan then "b" else slot rep
 
 internal direct : Global.Name -> CallFacts.Signature -> Machine.Signature
@@ -55,9 +97,9 @@ let direct name facts =
     | Some size -> "r" ++ Int.toString size
   let signature = String.join "" (List.map argument (List.zip shape.inputs facts.borrowed))
   let label = prefix name ++ "_" ++ token ++ signature ++ "_" ++ slot shape.output
-  let args = List.map machine (ScalarAbi.select (CallFacts.omitted facts) shape.inputs)
+  let args = List.concatMap lanes (ScalarAbi.select (CallFacts.omitted facts) shape.inputs)
   let params = if token = "" then args else Machine.I64 :: args
-  Machine.signature label params [machine shape.output]
+  Machine.signature label params (lanes shape.output)
 
 internal closure : Bool -> String -> String -> Int -> Machine.Data
 let closure export name code arity = {
@@ -90,10 +132,11 @@ let link block =
   | Anf.Link _ _ -> true
   | _ -> false
 
-let width maximum binding =
+let width repr maximum binding =
   let n =
     match binding.op with
     | Anf.Make _ args | Anf.Closure _ args | Anf.Apply _ args -> List.length args
+    | Anf.Box id -> widthOf (Dict.getOr Anf.Word id repr)
     | _ -> 0
   if n > maximum then n else maximum
 
@@ -119,7 +162,7 @@ let second pair =
 internal frame : Owned.Function -> Frame
 let frame fn =
   let bindings = List.concatMap (fun block -> block.bindings) fn.original.blocks
-  let count = List.foldl width 1 bindings
+  let count = List.foldl (width fn.original.repr) 1 bindings
   let stackCells = List.concatMap (stack fn.closures) bindings
   let slots = List.range 2 (2 + List.length stackCells)
   {

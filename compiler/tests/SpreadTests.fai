@@ -1,0 +1,75 @@
+module SpreadTests
+
+let build text options =
+  let db = FunctionalBackend.configure options (DataTests.source text)
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+
+let shape text expectedInputs expectedResults =
+  let run = build text FunctionalOptimize.enabled
+  match Dict.get "M.f" run.output.objects with
+  | Some { functions = fn :: _ | _ } ->
+    Expect.isTrue "unexpected direct signature" (fn.signature.params = expectedInputs && fn.signature.returns = expectedResults)
+  | _ -> Expect.fail (String.join ", " (List.map (fun d -> d.issue.message) run.output.diagnostics))
+
+let real = Machine.F64
+
+let word = Machine.I64
+
+let f n = List.map (fun _ -> real) (List.range 0 n)
+
+let record = "type V = { x : Float, y : Float }\nf : V -> V\nlet f v = { v with x = v.y }"
+
+let switches _ =
+  let enabled = FunctionalOptimize.enabled
+  let disabled = { enabled with spread = false }
+  let initial = build record enabled
+  let changed =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.configure disabled initial.db)
+  let clean = build record disabled
+  let inferred key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.Infer _) -> true
+    | _ -> false
+  Expect.isTrue "switch invalidates representations and preserves inference" (List.isEmpty initial.output.diagnostics && clean.output = changed.output && changed.output.objects <> initial.output.objects && not (List.any inferred changed.trace.runs))
+
+let width count =
+  let fields = String.join " * " (List.map (fun _ -> "Float") (List.range 0 count))
+  "f : " ++ fields ++ " -> " ++ fields ++ "\nlet f t = t"
+
+let join _ =
+  let text =
+    "f : Bool -> Float * Float -> Float * Float\nlet f flag (a, b) = if flag then (b, a) else (a, b)"
+  shape text [word, real, real] [real, real]
+
+let direct _ =
+  let text =
+    "type R = { a : Float, b : Float, c : Float, d : Float }\nf : R -> R -> R\nlet f a b = { a with d = b.c }"
+  shape text (f 8) (f 4)
+
+let mixed _ =
+  let text = "let f text = { z = -0.0, x = text, y = 0.1 }"
+  let run = build text FunctionalOptimize.enabled
+  match Dict.get "M.f" run.output.objects with
+  | Some batch ->
+    Expect.isTrue "field masks use sorted label positions" (List.any (fun entry ->
+      entry.name = NativeLayout.descriptorName 6) batch.data)
+  | None -> Expect.fail "missing mixed result"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "scalar replacement" [
+  Test.test "signature changes invalidate only native queries" switches,
+  Test.test "record update stays in registers" (fun _ -> shape record (f 2) (f 2)),
+  Test.test "parameter destructuring on both branches" join,
+  Test.test "four-register private return" direct,
+  Test.test "eight-field limit" (fun _ -> shape (width 8) (f 8) (f 8)),
+  Test.test "wider products stay boxed" (fun _ -> shape (width 9) [word] [word]),
+  Test.test "generic pairs use uniform fields" (fun _ -> shape "let f (a, b) = (b, a)" [
+    word
+  ] [word]),
+  Test.test "literal data slots carry Float masks" mixed,
+  Test.test "nested pairs stay boxed" (fun _ -> shape "f : (Float * Float) * Float -> Float\nlet f ((x, _), _) = x" [
+    word
+  ] [real])
+]

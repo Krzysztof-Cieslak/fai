@@ -6,11 +6,11 @@ let convert args reps loans reversed cleanup builder =
   match (args, reps, loans) with
   | (arg :: rest, rep :: more, borrowed :: masks) ->
     if rep <> Anf.Word then
-      let (raw, next) = NativeOps.unbox rep arg builder
+      let (raw, next) = NativeOps.unwrap rep arg builder
       convert rest more masks (raw :: reversed) cleanup (NativeOps.drop arg next)
     else
       let after = if borrowed then arg :: cleanup else cleanup
-      convert rest more masks (arg :: reversed) after builder
+      convert rest more masks ([arg] :: reversed) after builder
   | _ -> (List.reverse reversed, cleanup, builder)
 
 let release builder value = NativeOps.drop value builder
@@ -25,10 +25,7 @@ let bridge id facts inputs builder =
   let (args, cleanup, first) = convert inputs facts.shape.inputs facts.borrowed [] [] builder
   let (result, next) = NativeOps.direct id facts args None first
   let last = List.foldl release next cleanup
-  if facts.shape.output <> Anf.Word then
-    NativeOps.box facts.shape.output result last
-  else
-    (result, last)
+  NativeOps.wrap facts.shape.output result last
 
 type Product = { data : List Machine.Data, functions : List Machine.Function }
 
@@ -65,6 +62,10 @@ let wrap id wrapper product =
     let slots =
       match wrapper with
       | Constructor _ -> [8 * count]
+      | User facts ->
+        match facts.shape.output with
+        | Anf.Spread width -> [8 * width]
+        | _ -> []
       | _ -> []
     let export =
       match wrapper with
@@ -147,13 +148,34 @@ let batch functions data =
 
 let instructions fn = List.concatMap (fun block -> block.bindings) fn.original.blocks
 
+let scalarSlots repr masks binding =
+  match binding.op with
+  | Anf.Make _ fields ->
+    let mask = NativeLayout.bitmap repr fields
+    if mask = 0 then masks else Set.insert mask masks
+  | Anf.Box id ->
+    match Dict.get id repr with
+    | Some (Anf.Spread width) -> Set.insert (NativeLayout.fullMask width) masks
+    | _ -> masks
+  | _ -> masks
+
+let descriptors masks fn =
+  let initial =
+    match fn.original.shape.output with
+    | Anf.Spread width -> Set.insert (NativeLayout.fullMask width) masks
+    | _ -> masks
+  List.foldl (scalarSlots fn.original.repr) initial (instructions fn)
+
 build : Owned.Definition -> Machine.Function -> Result Machine.Batch String
 let build definition entry =
   let lambdas = Dict.values definition.lambdas
   let code = List.concatMap instructions (definition.entry :: lambdas)
   let symbols = List.foldl firstClass Set.empty code
   let texts = List.foldl staticText Set.empty code
-  let base = { data = List.map NativeLayout.text (Set.toList texts), functions = [entry] }
+  let masks = List.foldl descriptors Set.empty (definition.entry :: lambdas)
+  let layouts = List.map NativeLayout.descriptor (Set.toList masks)
+  let data = List.append layouts (List.map NativeLayout.text (Set.toList texts))
+  let base = { data = data, functions = [entry] }
   let user =
     if List.isEmpty definition.entry.original.arguments then
       Ok base
