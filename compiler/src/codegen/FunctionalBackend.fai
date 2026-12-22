@@ -71,7 +71,8 @@ let settings key input =
     Query.Done (Options { defaults with
       constructors = opts.constructors,
       inline = opts.inline,
-      loops = opts.loops
+      loops = opts.loops,
+      spread = opts.spread
     })
   else
     Query.Done (Options { defaults with

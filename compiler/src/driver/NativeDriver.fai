@@ -51,6 +51,7 @@ let control language mode =
     "no-loops",
     "no-inline",
     "no-constructors",
+    "no-spread",
     "no-reuse",
     "no-tokens",
     "no-stack"
@@ -105,6 +106,7 @@ let functionalDb selection =
     inline = selection <> "no-inline",
     loops = selection <> "no-loops",
     reuse = selection <> "no-reuse",
+    spread = selection <> "no-spread",
     stack = selection <> "no-stack",
     tokens = selection <> "no-tokens"
   }

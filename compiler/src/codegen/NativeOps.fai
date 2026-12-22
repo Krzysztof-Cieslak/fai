@@ -99,14 +99,31 @@ let spill args builder =
   let (ptr, next) = stack 0 builder
   (ptr, stores ptr 0 args next)
 
-internal data : Int -> List Int -> Option Int -> Flow.Builder -> Emission
-let data tag fields token builder =
+internal dataWith : Int -> Int -> List Int -> Option Int -> Flow.Builder -> Emission
+let dataWith mask tag fields token builder =
   let (ptr, a) = spill fields builder
   let (kind, b) = constant tag a
   let (count, c) = constant (List.length fields) b
-  match token with
-  | None -> call "fai_make_data" [kind, count, ptr] c
-  | Some raw -> call "fai_reuse" [raw, kind, count, ptr] c
+  if mask = 0 then
+    match token with
+    | None -> call "fai_make_data" [kind, count, ptr] c
+    | Some raw -> call "fai_reuse" [raw, kind, count, ptr] c
+  else
+    let (desc, d) = address (NativeLayout.descriptorName mask) c
+    match token with
+    | None -> call "fai_make_data_scalar" [desc, kind, count, ptr] d
+    | Some raw -> call "fai_reuse_scalar" [desc, raw, kind, count, ptr] d
+
+internal data : Int -> List Int -> Option Int -> Flow.Builder -> Emission
+let data tag fields token builder = dataWith 0 tag fields token builder
+
+internal wrap : Anf.Rep -> List Int -> Flow.Builder -> Emission
+let wrap rep values builder =
+  match (rep, values) with
+  | (Anf.Spread n, _) -> dataWith (NativeLayout.fullMask n) 0 values None builder
+  | (Anf.Word, [value]) -> (value, builder)
+  | (_, [value]) -> box rep value builder
+  | _ -> (-1, builder)
 
 internal apply : Int -> List Int -> Flow.Builder -> Emission
 let apply callee args builder =
@@ -114,16 +131,17 @@ let apply callee args builder =
   let (count, b) = constant (List.length args) a
   call "fai_apply_n" [callee, count, ptr] b
 
-internal direct : Global.Name -> CallFacts.Signature -> List Int -> Option Int -> Flow.Builder -> Emission
+internal direct : Global.Name -> CallFacts.Signature -> List (List Int) -> Option Int -> Flow.Builder -> List Int * Flow.Builder
 let direct name facts values token builder =
   let target = NativeLayout.direct name facts
-  let args = ScalarAbi.select (CallFacts.omitted facts) values
+  let args = List.concat (ScalarAbi.select (CallFacts.omitted facts) values)
+  let invoke params = Flow.apply target.returns (Machine.Call target params)
   match (facts.reuse, token) with
-  | (None, _) -> ScalarMachine.call target args builder
-  | (Some _, Some id) -> ScalarMachine.call target (id :: args) builder
+  | (None, _) -> invoke args builder
+  | (Some _, Some id) -> invoke (id :: args) builder
   | (Some _, None) ->
     let (zero, next) = constant 0 builder
-    ScalarMachine.call target (zero :: args) next
+    invoke (zero :: args) next
 
 internal closure : Int -> Int -> List Int -> Option Int -> Flow.Builder -> Emission
 let closure lambda arity captures slot builder =
@@ -208,3 +226,44 @@ internal field : Int -> Int -> Flow.Builder -> Emission
 let field base index builder =
   let (rawIndex, next) = constant index builder
   call "fai_data_field" [base, rawIndex] next
+
+// A generic constructor may have stored a boxed Float in any slot. Read
+// its descriptor through the common projection and release the temporary.
+let genericFields owner width i reversed builder =
+  if i = width then
+    (List.reverse reversed, builder)
+  else
+    let (value, first) = field owner i builder
+    let (raw, next) = unbox Anf.Real value first
+    genericFields owner width (i + 1) (raw :: reversed) (drop value next)
+
+let rawFields owner width i reversed builder =
+  if i = width then
+    (List.reverse reversed, builder)
+  else
+    let (raw, next) = Flow.emit Machine.F64 (Machine.Load Machine.F64 owner (8 + 8 * i)) builder
+    rawFields owner width (i + 1) (raw :: reversed) next
+
+// An all-Float tuple or closed record of this width has a compact header
+// precisely when its scalar bitmap fits. Test the layout once per owner.
+let explode owner width builder =
+  let (fast, a) = Flow.reserve [] builder
+  let (slow, b) = Flow.reserve [] a
+  let (join, c) = Flow.reserve (NativeLayout.lanes (Anf.Spread width)) b
+  let (header, d) = Flow.emit Machine.I64 (Machine.Load Machine.I64 owner 0) c
+  let scalarBits = Int.shiftLeft (NativeLayout.fullMask width) 51
+  let (mask, e) = constant (Int.or 0x8000000000000000 scalarBits) d
+  let (seen, f) = Flow.emit Machine.I64 (Machine.Bin Machine.BitAnd header mask) e
+  let (ready, g) = Flow.emit Machine.I8 (Machine.Bin Machine.Equal seen mask) f
+  let (raw, h) = rawFields owner width 0 [] (Flow.enter fast (Flow.branch ready fast slow g))
+  let (generic, i) = genericFields owner width 0 [] (Flow.enter slow (Flow.jump join raw h))
+  (join.params, Flow.enter join (Flow.jump join generic i))
+
+internal unwrap : Anf.Rep -> Int -> Flow.Builder -> List Int * Flow.Builder
+let unwrap rep value builder =
+  match rep with
+  | Anf.Spread width -> explode value width builder
+  | Anf.Word -> ([value], builder)
+  | _ ->
+    let (raw, next) = unbox rep value builder
+    ([raw], next)

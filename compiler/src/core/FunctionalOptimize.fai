@@ -6,6 +6,7 @@ internal type Options = {
   inline : Bool,
   loops : Bool,
   reuse : Bool,
+  spread : Bool,
   stack : Bool,
   tokens : Bool
 }
@@ -17,6 +18,7 @@ let enabled = {
   inline = true,
   loops = true,
   reuse = true,
+  spread = true,
   stack = true,
   tokens = true
 }

@@ -6,6 +6,7 @@ module Anf
 internal type Rep =
   | Raw
   | Real
+  | Spread Int
   | Word
 
 internal type Shape = { inputs : List Rep, output : Rep }
@@ -19,6 +20,8 @@ internal type Operator =
   | Arithmetic String Int Int
   | Compare String Int Int
   | Negate Int
+  | Bundle (List Int)
+  | Component Int Int
   | Tag Int
   | Field Int Int Int
   | Update Int Int Int
@@ -77,11 +80,38 @@ let rep ty =
   | Poly.Apply "Float" [] -> Real
   | _ -> Word
 
-internal shape : FunctionInfo.Signature -> Shape
-let shape signature =
+// Only fixed, shallow, resource-free products can cross a direct call
+// without an owner. Both sides select the layout from the signature.
+let floating fields =
+  let width = List.length fields
+  if width > 0 && width <= 8 && List.all (fun field -> rep field = Real) fields then
+    Spread width
+  else
+    Word
+
+internal representation : Bool -> Poly.Ty -> Rep
+let representation enabled ty =
+  if not enabled then
+    rep ty
+  else
+    match ty with
+    | Poly.Apply "*" fields -> floating fields
+    | Poly.Apply name args ->
+      match FieldRow.decode name args with
+      | Some { fields, tail = None } -> floating (Dict.values fields)
+      | _ -> rep ty
+    | _ -> Word
+
+internal shapeWith : Bool -> FunctionInfo.Signature -> Shape
+let shapeWith enabled signature =
   match Poly.split signature.arity signature.scheme with
-  | Some (args, _, result) -> { inputs = List.map rep args, output = rep result }
+  | Some (args, _, result) ->
+    let layout = representation enabled
+    { inputs = List.map layout args, output = layout result }
   | None -> { inputs = [], output = Word }
+
+internal shape : FunctionInfo.Signature -> Shape
+let shape signature = shapeWith true signature
 
 internal words : Int -> List Rep
 let words n = List.map (fun _ -> Word) (List.range 0 n)
@@ -90,9 +120,9 @@ internal inputs : Operator -> List Int
 let inputs op =
   match op with
   | Literal _ | Immediate _ | StringValue _ | GlobalValue _ -> []
-  | Box id | Unbox id | Negate id | Tag id | Field id _ _ -> [id]
+  | Box id | Unbox id | Negate id | Tag id | Field id _ _ | Component id _ -> [id]
   | Arithmetic _ x y | Compare _ x y | Update x _ y -> [x, y]
-  | Make _ args | Closure _ args | Direct _ args | Intrinsic _ args -> args
+  | Bundle args | Make _ args | Closure _ args | Direct _ args | Intrinsic _ args -> args
   | Apply head args -> head :: args
 
 internal operands : Exit -> List Int
@@ -188,6 +218,34 @@ let literal site constant builder =
   | Functional.Boolean b -> add site Word (Immediate (if b then 3 else 1)) builder
   | Functional.Unit -> add site Word (Immediate 1) builder
   | Functional.Text text -> add site Word (StringValue text) builder
+
+internal project : Int -> Int -> Int -> Int -> Builder -> Int * Builder
+let project site base index width builder =
+  match Dict.get base builder.repr with
+  | Some (Spread n) ->
+    if n = width && index >= 0 && index < n then
+      add site Real (Component base index) builder
+    else
+      error "component outside the scalar product" builder
+  | _ -> add site Word (Field base index width) builder
+
+let slot repr pair =
+  match pair with
+  | (index, id) -> if index < 64 && Dict.get id repr = Some Real then Real else Word
+
+internal product : Int -> Rep -> List Int -> Builder -> Int * Builder
+let product site layout fields builder =
+  match layout with
+  | Spread n ->
+    let (values, next) = adapt site (List.map (fun _ -> Real) (List.range 0 n)) fields builder
+    add site layout (Bundle values) next
+  | _ ->
+    let reps = List.map (slot builder.repr) (List.zip (List.range 0 (List.length fields)) fields)
+    let (values, next) = adapt site reps fields builder
+    if List.isEmpty values then
+      add site Word (Immediate 1) next
+    else
+      add site Word (Make 0 values) next
 
 internal adapt : Int -> List Rep -> List Int -> Builder -> List Int * Builder
 let adapt site reps values builder = adaptAll site reps values [] builder

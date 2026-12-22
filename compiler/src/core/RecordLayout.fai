@@ -24,7 +24,7 @@ let select typed site owner value name builder =
   | Some fields ->
     match FieldRow.offset name fields with
     | None -> Anf.error "unknown field in a closed record" builder
-    | Some offset -> Anf.add site Anf.Word (Anf.Field value offset (List.length fields)) builder
+    | Some offset -> Anf.project site value offset (List.length fields) builder
   | None -> Anf.error "an open record requires offset evidence" builder
 
 internal update : Int -> List String -> List String -> List Int -> Int -> Anf.Builder -> Int * Anf.Builder
@@ -39,3 +39,23 @@ let update site fields labels values base builder =
       let (record, last) = Anf.add site Anf.Word (Anf.Update base offset word) next
       update site fields rest more record last
   | _ -> Anf.error "incomplete record update" builder
+
+let components site width source changes fields index reversed builder =
+  match fields with
+  | [] -> Anf.product site (Anf.Spread width) (List.reverse reversed) builder
+  | field :: rest ->
+    let (value, next) =
+      match Dict.get field changes with
+      | Some id -> (id, builder)
+      | None -> Anf.project site source index width builder
+    components site width source changes rest (index + 1) (value :: reversed) next
+
+internal replace : Int -> Anf.Rep -> List String -> List String -> List Int -> Int -> Anf.Builder -> Int * Anf.Builder
+let replace site layout fields names values source builder =
+  match layout with
+  | Anf.Spread width ->
+    let changes = Dict.fromList (List.zip names values)
+    components site width source changes fields 0 [] builder
+  | _ ->
+    let (owner, first) = Anf.coerce site Anf.Word source builder
+    update site fields names values owner first
