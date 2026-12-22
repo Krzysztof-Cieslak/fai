@@ -1,0 +1,108 @@
+module QueryIndex
+
+// A resident family of queries can subscribe to changes. The original
+// completion order is a topological order: each dependency finished before
+// its consumer. Only readers of a changed value enter the work queue.
+internal type Link 'i 'q =
+  | Source 'i
+  | Derived 'q
+
+// A leftist heap gives logarithmic insertion and minimum removal. Multiple
+// changed children enqueue their parent just once.
+type Heap 'q =
+  | Empty
+  | Node Int Int 'q (Heap 'q) (Heap 'q)
+
+internal opaque type Index 'i 'q = {
+  order : Dict 'q Int,
+  pending : Set 'q,
+  queue : Heap 'q,
+  readers : Dict (Link 'i 'q) (Set 'q)
+}
+
+internal empty : Index 'i 'q
+let empty = { order = Dict.empty, pending = Set.empty, queue = Empty, readers = Dict.empty }
+
+let rank heap =
+  match heap with
+  | Empty -> 0
+  | Node height _ _ _ _ -> height
+
+let node priority key left right =
+  if rank left >= rank right then
+    Node (1 + rank right) priority key left right
+  else
+    Node (1 + rank left) priority key right left
+
+let merge a b =
+  match (a, b) with
+  | (Empty, _) -> b
+  | (_, Empty) -> a
+  | (Node _ x k l r, Node _ y other left right) ->
+    if x <= y then node x k l (merge r b) else node y other left (merge a right)
+
+internal contains : 'q -> Index 'i 'q -> Bool
+let contains key index = Dict.member key index.order
+
+internal earlier : 'q -> 'q -> Index 'i 'q -> Bool
+let earlier child parent index =
+  match (Dict.get child index.order, Dict.get parent index.order) with
+  | (Some x, Some y) -> x < y
+  | _ -> false
+
+let subscribe key readers edge =
+  let keys = Dict.getOr Set.empty edge readers
+  Dict.insert edge (Set.insert key keys) readers
+
+let unsubscribe key readers edge =
+  let keys = Set.remove key (Dict.getOr Set.empty edge readers)
+  if Set.isEmpty keys then Dict.remove edge readers else Dict.insert edge keys readers
+
+let known index edge =
+  match edge with
+  | Source _ -> true
+  | Derived key -> contains key index
+
+// After eviction some dependencies can already be absent. Such a memo
+// keeps the ordinary revision checks until all its children are available.
+internal remember : 'q -> List (Link 'i 'q) -> Index 'i 'q -> Index 'i 'q
+let remember key links index =
+  if contains key index || not (List.all (known index) links) then
+    index
+  else
+    let order = Dict.insert key (Dict.size index.order) index.order
+    { index with order = order, readers = List.foldl (subscribe key) index.readers links }
+
+internal replace : 'q -> List (Link 'i 'q) -> List (Link 'i 'q) -> Index 'i 'q -> Index 'i 'q
+let replace key before after index =
+  if before = after then
+    index
+  else
+    let removed = List.foldl (unsubscribe key) index.readers before
+    { index with readers = List.foldl (subscribe key) removed after }
+
+enqueue : 'q -> Index 'i 'q -> Index 'i 'q
+let enqueue key index =
+  if Set.member key index.pending then
+    index
+  else
+    let priority = Dict.getOr 0 key index.order
+    let queue = merge (Node 1 priority key Empty Empty) index.queue
+    { index with pending = Set.insert key index.pending, queue = queue }
+
+internal changed : Link 'i 'q -> Index 'i 'q -> Index 'i 'q
+let changed edge index =
+  match Dict.get edge index.readers with
+  | None -> index
+  | Some readers -> Set.foldl enqueue index readers
+
+// A new root has no established order and can ask for any resident key.
+internal next : 'q -> Index 'i 'q -> Option ('q * Index 'i 'q)
+let next root index =
+  match index.queue with
+  | Empty -> None
+  | Node _ priority key left right ->
+    if priority > Dict.getOr (Dict.size index.order) root index.order then
+      None
+    else
+      Some (key, { index with pending = Set.remove key index.pending, queue = merge left right })

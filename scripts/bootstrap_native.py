@@ -149,8 +149,9 @@ def run(root, out, candidate, adapter, sdk, metadata, cc, oracle):
             "domain": "fai-object-storage-v1", "experiments": scenarios}
 
 
-def query_work(program, count, fillers):
-    run = subprocess.run([program, str(count), str(fillers)], capture_output=True,
+def query_work(program, count, fillers, *, scalar=False):
+    mode = ["scalar"] if scalar else []
+    run = subprocess.run([program, *mode, str(count), str(fillers)], capture_output=True,
                          env={**os.environ, "FAI_REPORT_ALLOCATIONS": "1", "FAI_REPORT_RSS": "1"},
                          timeout=60, check=True, text=True)
     work = json.loads(run.stdout)
@@ -166,10 +167,25 @@ def query_work(program, count, fillers):
           f"query workload copied an array or retained owners: {counters}")
     # Three queries read the bytes directly. A change in comment width moves
     # the syntax ranges and rechecks the item summary once per digit boundary.
-    check(work == {"runs": 3 * count + len(str(count)), "edges": 5 * count},
+    expected = ({"runs": 18 * count, "edges": 28 * count} if scalar else
+                {"runs": 3 * count + len(str(count)), "edges": 5 * count})
+    check(work == expected,
           f"unexpected query work after {count} edits with {fillers} fillers: {work}")
     return {"edits": count, "unrelated": fillers, "work": work, "counters": counters,
             "processPeakRssKiB": rss[0]}
+
+
+def query_series(program, scalar):
+    samples = []
+    for size in (5, 50):
+        small, large = (query_work(program, n, size, scalar=scalar) for n in (64, 10000))
+        a, b = small["counters"], large["counters"]
+        check(b["peakLiveObjects"] <= a["peakLiveObjects"] + 16
+              and b["peakLiveBytes"] <= a["peakLiveBytes"] + 1024
+              and b["peakBackingBytes"] <= a["peakBackingBytes"] + 2 * 65536,
+              f"space grew with the edit count: {a} → {b}")
+        samples.extend([small, large])
+    return samples
 
 
 def queries(root, out, binary):
@@ -177,14 +193,6 @@ def queries(root, out, binary):
     program.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([binary, "--frozen", "--no-local", "--no-daemon", "-C", root / "compiler",
                     "build", "--bin", "query-work", "--out", program], check=True)
-    samples = []
-    for size in (5, 50):
-        small, large = (query_work(program, n, size) for n in (64, 10000))
-        a, b = small["counters"], large["counters"]
-        check(b["peakLiveObjects"] <= a["peakLiveObjects"] + 16
-              and b["peakLiveBytes"] <= a["peakLiveBytes"] + 1024
-              and b["peakBackingBytes"] <= a["peakBackingBytes"] + 2 * 65536,
-              f"space grew with the edit count: {a} → {b}")
-        samples.extend([small, large])
     return {"schemaVersion": 1, "compiler": run_json([binary, "build-info"]),
-            "executable": compiler.file_digest(program), "samples": samples}
+            "executable": compiler.file_digest(program), "samples": query_series(program, False),
+            "scalar": query_series(program, True)}

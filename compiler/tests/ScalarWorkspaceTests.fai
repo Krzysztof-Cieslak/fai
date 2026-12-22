@@ -16,6 +16,20 @@ let loaded fillers text =
 let counts trace =
   (ScalarWorkspace.count ScalarWorkspace.inference trace, ScalarWorkspace.count ScalarWorkspace.analysis trace, ScalarWorkspace.count ScalarWorkspace.emission trace)
 
+let work n expression =
+  let fillers = List.map filler (List.range 0 n)
+  let run = ScalarWorkspace.run ScalarWorkspace.Objects ("Probe" :: "Helper" :: fillers)
+  let cold = run (loaded fillers (helper "x + 1"))
+  let edit = run (set "Helper" (helper expression) cold.db)
+  (List.length edit.trace.runs, edit.trace.edges)
+
+let sameWork expression =
+  let small = work 5 expression
+  let large = work 50 expression
+  match small with
+  | (runs, edges) ->
+    Expect.isTrue "executions and edge visits stay local" (small = large && runs > 0 && edges > 0)
+
 let replay n text expected =
   let fillers = List.map filler (List.range 0 n)
   let run = ScalarWorkspace.run ScalarWorkspace.Objects ("Probe" :: "Helper" :: fillers)
@@ -94,6 +108,8 @@ let privateEdit _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "incremental scalar compiler" [
+  Test.test "preserved loan visits no unrelated dependencies" (fun _ -> sameWork "x + 2"),
+  Test.test "changed loan visits no unrelated dependencies" (fun _ -> sameWork "0"),
   Test.test "small workspace unchanged loan" (fun _ -> replay 5 (helper "x + 2") (1, 1, 1)),
   Test.test "large workspace unchanged loan" (fun _ -> replay 50 (helper "x + 2") (1, 1, 1)),
   Test.test "small workspace changed loan" (fun _ -> replay 5 (helper "0") (1, 2, 2)),

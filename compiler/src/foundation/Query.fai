@@ -18,6 +18,7 @@ internal opaque type Database 'i 'q 'a 'v = {
   clock : Int,
   evaluate : 'q -> Step 'i 'q 'a 'v,
   front : List 'q,
+  index : Option (QueryIndex.Index 'i 'q),
   inputs : Dict 'i (Int * 'a),
   memos : Dict 'q (Memo 'i 'q 'v),
   rear : List 'q,
@@ -42,11 +43,19 @@ let create capacity evaluate same = {
   clock = 1,
   evaluate = evaluate,
   front = [],
+  index = None,
   inputs = Dict.empty,
   memos = Dict.empty,
   rear = [],
   same = same
 }
+
+/// For repeated workspace requests, track the inverse dependency graph
+/// of resident queries as well. Individual, unrelated reads can use create.
+internal indexed : Int -> ('q -> Step 'i 'q 'a 'v) -> ('v -> 'v -> Bool) -> Database 'i 'q 'a 'v
+let indexed capacity evaluate same =
+  let db = create capacity evaluate same
+  { db with index = Some QueryIndex.empty }
 
 internal revision : Database 'i 'q 'a 'v -> Int
 let revision db = db.clock
@@ -62,14 +71,22 @@ let set key value db =
     | None -> true
   if changed then
     let next = db.clock + 1
-    { db with clock = next, inputs = Dict.insert key (next, value) db.inputs }
+    { db with
+      clock = next,
+      index = Option.map (QueryIndex.changed (QueryIndex.Source key)) db.index,
+      inputs = Dict.insert key (next, value) db.inputs
+    }
   else
     db
 
 internal remove : 'i -> Database 'i 'q 'a 'v -> Database 'i 'q 'a 'v
 let remove key db =
   if Dict.member key db.inputs then
-    { db with clock = db.clock + 1, inputs = Dict.remove key db.inputs }
+    { db with
+      clock = db.clock + 1,
+      index = Option.map (QueryIndex.changed (QueryIndex.Source key)) db.index,
+      inputs = Dict.remove key db.inputs
+    }
   else
     db
 
@@ -81,10 +98,15 @@ let read key db =
   | Some (stamp, text) -> (stamp, Some text)
   | None -> (0, None)
 
+let link edge =
+  match edge with
+  | Source key _ -> QueryIndex.Source key
+  | Derived key _ -> QueryIndex.Derived key
+
 // Keep exactly one queue position per resident key. Hits and revalidation
 // never extend the queue. Frames retain their own inputs across eviction.
-save : 'q -> Memo 'i 'q 'v -> Database 'i 'q 'a 'v -> Database 'i 'q 'a 'v * Int
-let save key memo db =
+store : 'q -> Memo 'i 'q 'v -> Database 'i 'q 'a 'v -> Database 'i 'q 'a 'v * Int
+let store key memo db =
   let fresh = db.capacity > 0 && not (Dict.member key db.memos)
   let memos = Dict.insert key memo db.memos
   if fresh then
@@ -102,6 +124,24 @@ let save key memo db =
       ({ db with memos = memos, rear = rear }, 0)
   else
     ({ db with memos = memos }, 0)
+
+save : 'q -> Memo 'i 'q 'v -> Database 'i 'q 'a 'v -> Database 'i 'q 'a 'v * Int
+let save key memo db =
+  let (next, evicted) = store key memo db
+  match next.index with
+  | None -> (next, evicted)
+  | Some index ->
+    let updated =
+      if evicted > 0 then
+        QueryIndex.empty
+      else
+        QueryIndex.remember key (List.map link memo.dependencies) index
+    ({ next with index = Some updated }, evicted)
+
+let subscribed key index =
+  match index with
+  | Some active -> QueryIndex.contains key active
+  | None -> false
 
 type Frame 'i 'q 'a 'v =
   | Verify 'q (Memo 'i 'q 'v) (List (Edge 'i 'q)) Int
@@ -138,7 +178,7 @@ let step budget work stack active trace db =
     else
       match Dict.get key db.memos with
       | Some memo ->
-        if memo.verified = db.clock then
+        if memo.verified = db.clock || subscribed key db.index then
           drive budget (Deliver key memo) stack active { trace with hits = trace.hits + 1 } db
         else
           drive budget (Validate key memo memo.dependencies) stack (Set.insert key active) trace db
@@ -199,15 +239,71 @@ let step budget work stack active trace db =
       let action = if stamp = memo.changed then Validate parent old deps else Start parent
       drive budget action rest remaining trace db
 
+type Refresh 'i 'q 'a 'v =
+  | Next
+  | Update 'q (Step 'i 'q 'a 'v) (List (Edge 'i 'q))
+
+// An edge that points outside the established order needs the full demand
+// stack, including its cycle check. Successful earlier updates are current
+// at this revision. Every other memo must validate before it can be trusted.
+fallback : 'q -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
+let fallback root trace db = drive 128 (Fetch root) [] Set.empty trace { db with
+  index = Some QueryIndex.empty
+}
+
+refresh : Int -> 'q -> Refresh 'i 'q 'a 'v -> QueryIndex.Index 'i 'q -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
+let refresh budget root work index trace db =
+  if budget <= 0 then
+    Pause (fun _ -> refresh 128 root work index trace db)
+  else
+    match work with
+    | Next ->
+      match QueryIndex.next root index with
+      | None -> drive budget (Fetch root) [] Set.empty trace { db with index = Some index }
+      | Some (key, next) ->
+        let task = Update key (db.evaluate key) []
+        refresh (budget - 1) root task next { trace with runs = key :: trace.runs } db
+    | Update key action deps ->
+      match action with
+      | Input input resume ->
+        let (stamp, value) = read input db
+        let task = Update key (resume value) (Source input stamp :: deps)
+        refresh (budget - 1) root task index { trace with edges = trace.edges + 1 } db
+      | Demand child resume ->
+        match Dict.get child db.memos with
+        | Some result ->
+          if QueryIndex.earlier child key index then
+            let task = Update key (resume result.value) (Derived child result.changed :: deps)
+            refresh (budget - 1) root task index { trace with edges = trace.edges + 1 } db
+          else
+            fallback root trace db
+        | None -> fallback root trace db
+      | Done value ->
+        match Dict.get key db.memos with
+        | None -> fallback root trace db
+        | Some memo ->
+          let same = db.same memo.value value
+          let reads = List.reverse deps
+          let changed = if same then memo.changed else db.clock
+          let entry = {
+            changed = changed,
+            dependencies = reads,
+            value = value,
+            verified = db.clock
+          }
+          let replaced =
+            QueryIndex.replace key (List.map link memo.dependencies) (List.map link reads) index
+          let next = if same then replaced else QueryIndex.changed (QueryIndex.Derived key) replaced
+          let updated = { db with memos = Dict.insert key entry db.memos }
+          let stats = if same then { trace with unchanged = trace.unchanged + 1 } else trace
+          refresh (budget - 1) root Next next stats updated
+
 internal begin : 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
 let begin key db =
-  drive 128 (Fetch key) [] Set.empty {
-    edges = 0,
-    evictions = 0,
-    hits = 0,
-    runs = [],
-    unchanged = 0
-  } db
+  let trace = { edges = 0, evictions = 0, hits = 0, runs = [], unchanged = 0 }
+  match db.index with
+  | None -> drive 128 (Fetch key) [] Set.empty trace db
+  | Some index -> refresh 128 key Next index trace { db with index = None }
 
 let drain progress =
   match progress with
@@ -224,7 +320,11 @@ let get key db = drain (begin key db)
 // unrelated results another reader published in the meantime.
 internal merge : List 'q -> Database 'i 'q 'a 'v -> Database 'i 'q 'a 'v -> Database 'i 'q 'a 'v
 let merge keys snapshot db =
-  if snapshot.clock <> db.clock then db else List.foldl (copyMemo snapshot) db keys
+  if snapshot.clock <> db.clock then
+    db
+  else
+    let cleared = { db with index = Option.map (fun _ -> QueryIndex.empty) db.index }
+    List.foldl (copyMemo snapshot) cleared keys
 
 let copyMemo snapshot db key =
   match Dict.get key snapshot.memos with
