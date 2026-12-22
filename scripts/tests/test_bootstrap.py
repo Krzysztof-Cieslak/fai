@@ -168,6 +168,26 @@ class CorpusTests(unittest.TestCase):
         with patch("subprocess.check_output", return_value="β.fai\0a b.fai\0".encode()):
             self.assertEqual(bootstrap_corpus.discover(self.root), ["a b.fai", "β.fai"])
 
+    def test_generated_corpus_is_repeatable(self):
+        cases = list(bootstrap_corpus.generated_sources())
+        self.assertEqual(cases, list(bootstrap_corpus.generated_sources()))
+        self.assertIn("", cases)
+        self.assertTrue(any(len(case) > 10000 for case in cases))
+
+    def test_candidate_failure_is_located(self):
+        def fail(command, **kwargs):
+            kwargs["stdout"].write(b'{"schemaVersion":1,"compiler":"fai-boot"}\n'
+                                   b'{"path":"file.fai","error":"invalid UTF-8"}\n')
+        with patch("subprocess.run", side_effect=fail), self.assertRaisesRegex(
+                ValueError, "file.fai: invalid UTF-8"):
+            bootstrap_corpus.run_candidate(self.root, "candidate", ["file.fai"], self.right)
+
+    def test_incomplete_batch_is_rejected(self):
+        def truncated(command, **kwargs):
+            kwargs["stdout"].write(b'{"schemaVersion":1,"compiler":"fai-boot"}\n')
+        with patch("subprocess.run", side_effect=truncated), self.assertRaises(ValueError):
+            bootstrap_corpus.run_candidate(self.root, "candidate", ["file.fai"], self.right)
+
 
 class ControlTests(unittest.TestCase):
     def setUp(self):

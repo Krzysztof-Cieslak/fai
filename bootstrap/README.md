@@ -10,6 +10,7 @@ python3 scripts/bootstrap.py seed
 python3 scripts/bootstrap.py check
 python3 scripts/bootstrap.py sdk
 python3 scripts/bootstrap.py reference
+python3 scripts/bootstrap.py syntax
 python3 scripts/bootstrap.py inventory
 python3 scripts/bootstrap.py baseline
 ```
@@ -32,7 +33,9 @@ binary in a fresh directory and verifies success and error responses. `main`
 returns `Unit`; process success alone cannot establish request success.
 `--fai /absolute/path/to/fai` checks compatibility with another compiler, as
 in CI. This bypasses seed selection. The executable currently supports
-`identify`; it does not yet compile programs.
+`identify`, `syntax FILE...` and `format FILE`. The latter reports JSON with
+the formatted source or located diagnostics, leaving the file untouched.
+Individual inputs are limited to 16 MiB of valid UTF-8.
 
 ## Native SDK
 
@@ -68,6 +71,12 @@ identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
 - `compare reference.jsonl candidate.jsonl` compares two streams, reporting
   the first differing file and field. Different producer identities are expected;
   a different input, missing row, duplicate or empty stream is an error.
+- `syntax` compares the Rust and Fai implementations, then reparses and
+  reformats the successful outputs. The default corpus includes tracked Fai
+  sources and reproducibly generated malformed and deep inputs. Explicit
+  files narrow the comparison. Use `--candidate target/bootstrap/stage1/fai-boot`
+  to reuse a checked binary; otherwise this command runs `check` first.
+  The reference and candidate streams are kept in the reports directory.
 - `inventory` loads the compiler through its frozen package session, checks
   the package and embedded standard library, and enumerates the actual native
   definitions, primitives and foreign calls in the entry's worker bundle.

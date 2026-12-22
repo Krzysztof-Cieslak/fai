@@ -254,17 +254,37 @@ def report(profile, action):
     return destination
 
 
+def syntax(profile, paths, candidate):
+    files = sorted(set(paths)) if paths else bootstrap_corpus.discover(ROOT)
+    if not paths:
+        files = sorted(files + bootstrap_corpus.generate(ROOT, OUT / "cases"))
+    expected = reference(profile, files)
+    actual = expected.with_name("candidate.jsonl")
+    bootstrap_corpus.run_candidate(ROOT, candidate, files, actual)
+    count = bootstrap_corpus.compare(expected, actual)
+    formatted = bootstrap_corpus.check_formatting(ROOT, candidate, actual)
+    print(f"{count} matching syntax observations; {formatted} formatting round trips")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["seed", "check", "sdk", "reference", "compare",
-                                            "inventory", "baseline"])
+                                            "inventory", "baseline", "syntax"])
     parser.add_argument("files", nargs="*", help="Fai sources for reference, two reports for compare")
     parser.add_argument("--profile", choices=compiler.PROFILES, default="ci")
     parser.add_argument("--no-build", action="store_true", help="require a cached seed")
     parser.add_argument("--fai", type=Path, help="check the private package with another compiler")
+    parser.add_argument("--candidate", type=Path, help="already checked fai-boot executable")
     args = parser.parse_args()
     if args.fai and args.action != "check":
         parser.error("--fai is only valid with check")
+    if args.candidate and args.action != "syntax":
+        parser.error("--candidate is only valid with syntax")
+    if args.action == "syntax":
+        candidate = (args.candidate.resolve(strict=True) if args.candidate else
+                     check_package(seed(args.profile, args.no_build)))
+        syntax(args.profile, args.files, candidate)
+        return
     if args.action == "compare":
         if len(args.files) != 2:
             parser.error("compare requires reference.jsonl and candidate.jsonl")

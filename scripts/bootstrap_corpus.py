@@ -3,7 +3,9 @@
 from itertools import zip_longest
 import json
 from pathlib import Path
+import random
 import subprocess
+import tempfile
 
 
 def discover(root):
@@ -78,3 +80,85 @@ def compare(reference: Path, candidate: Path):
                 raise ValueError(f"{expected['path']}: {delta}")
             count += 1
     return count
+
+
+def generated_sources():
+    """Exercise recovery, lexical limits and changes to the offending token's byte offset."""
+    yield ""
+    yield "(* unterminated (* nested *)"
+    yield "module M\r\n/// 😀\r\nlet c = '\\u{110000}'\r\nlet next = 'λ'\r\n"
+    yield 'module M\nlet x = "a\\q\\u{d800}\\u{fffffffffff}"\nlet ok = true'
+    yield "module M\nlet n = 0b" + "1" * 65 + "\nlet m = 18446744073709551616"
+    for n in (126, 127, 128, 255, 256, 257, 10_000):
+        yield "module M\nlet x = " + "(" * n + "1" + ")" * n + "\nlet after = 1"
+        yield "module M\nlet x = f" + " x" * n + "\nlet after = 1"
+        yield "module M\ntype A = " + "Int -> " * n + "Int\nlet after = 1"
+    rng = random.Random(42)
+    tokens = ("let type interface module public import example forall match with | -> "
+              "fun if then else = e 23 4.5 0b1 'x () a B ( ) {} [ ] [| |] _ \"é\" "
+              "123_ # / + -- _ - : . 😀").split() + ["\n", "\n  ", "\r\n", "   "]
+    for _ in range(512):
+        prefix = rng.choice(["let f x = ", "type A = ", "public f : ", "",
+                             "let f x = match x with | "])
+        yield "module Mutated\n" + prefix + " ".join(rng.choices(tokens, k=rng.randint(1, 60))) + \
+              "\nlet after = 1\n"
+
+
+def generate(root, directory):
+    directory.mkdir(parents=True, exist_ok=True)
+    result = []
+    for i, source in enumerate(generated_sources()):
+        path = directory / f"syntax-{i:04}.fai"
+        path.write_bytes(source.encode())
+        result.append(path.relative_to(root).as_posix())
+    return result
+
+
+def run_candidate(root, binary, paths, output):
+    """Bound argument and result memory; assemble one ordered stream across batches."""
+    with output.open("wb") as out:
+        for offset in range(0, len(paths), 64):
+            batch = paths[offset:offset + 64]
+            with tempfile.TemporaryFile(dir=output.parent) as raw:
+                subprocess.run([binary, "syntax", *batch], stdout=raw, cwd=root,
+                               check=True, timeout=120)
+                raw.seek(0)
+                header = raw.readline()
+                if json.loads(header) != {"schemaVersion": 1, "compiler": "fai-boot"}:
+                    raise ValueError("unexpected compiler response")
+                if not offset:
+                    out.write(header)
+                for name, line in zip(batch, raw, strict=True):
+                    row = json.loads(line)
+                    if row.get("path") != name or "error" in row:
+                        raise ValueError(f"{name}: {row.get('error', 'out-of-order response')}")
+                    out.write(line)
+
+
+def check_formatting(root, binary, report):
+    """Reparse and reformat every successfully formatted input in a separate invocation."""
+    with tempfile.TemporaryDirectory(dir=report.parent) as tmp:
+        directory = Path(tmp)
+        files = []
+        names = {}
+        with report.open(encoding="utf-8") as source:
+            for row in observations(source):
+                formatted = row["observation"]["formatted"]
+                if formatted is None:
+                    continue
+                target = directory / f"{len(files):08}.fai"
+                target.write_bytes(formatted.encode())
+                path = target.relative_to(root).as_posix()
+                files.append(path)
+                names[path] = row["path"]
+        if not files:
+            return 0
+        second = directory / "formatted.jsonl"
+        run_candidate(root, binary, files, second)
+        with second.open(encoding="utf-8") as source:
+            for row in observations(source):
+                path = row["path"]
+                if delta := difference((root / path).read_bytes().decode(),
+                                       row["observation"]["formatted"]):
+                    raise ValueError(f"{names[path]}: formatter is not idempotent{delta}")
+        return len(files)
