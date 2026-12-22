@@ -303,7 +303,7 @@ def replay_tests(root, inputs, binary, folder):
     bad = original.replace(old, '["identify"] -> Err "disabled"')
     options = ["--filter", "identify the compiler", "--timeout-ms", "120000"]
     rows = {}
-    with scalar.session(tools, folder / "warm") as process:
+    with scalar.session(tools, folder / "session") as process:
         for name, text in [("initial", original), ("warm", original), ("changed", bad),
                            ("repair", original)]:
             path.write_text(text)
