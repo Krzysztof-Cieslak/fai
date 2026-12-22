@@ -43,6 +43,15 @@ let addName scope span acc name =
 variantName : String -> Syntax.Span -> Declarations -> Algebra.Variant -> Declarations
 let variantName scope span acc variant = addName scope span acc variant.name.binding
 
+let duplicate tree binders seen =
+  match binders with
+  | [] -> None
+  | id :: rest ->
+    match (Ast.pattern tree id).kind with
+    | Ast.Bind name ->
+      if Set.member name seen then Some name else duplicate tree rest (Set.insert name seen)
+    | _ -> duplicate tree rest seen
+
 declare : TypeSyntax.Context -> Declarations -> Ast.ItemId -> Declarations
 let declare ctx acc id =
   let node = Ast.item ctx.tree id
@@ -91,7 +100,13 @@ let declare ctx acc id =
   | Ast.Forall binders body ->
     let name = "$forall" ++ Int.toString acc.contracts
     let entry = { params = binders, root = Expression body, span = span, visibility = Ast.Private }
-    { acc with bindings = Dict.insert name entry acc.bindings, contracts = acc.contracts + 1 }
+    match duplicate ctx.tree binders Set.empty with
+    | Some repeated ->
+      addError span "FAI2011" ("`forall` repeats the binder `" ++ repeated ++ "`") acc
+    | None -> { acc with
+      bindings = Dict.insert name entry acc.bindings,
+      contracts = acc.contracts + 1
+    }
   | Ast.TypeDecl _ _ _ _ _ | Ast.Interface _ _ _ _ ->
     match Algebra.read ctx id with
     | Err issue -> { acc with errors = issue :: acc.errors }

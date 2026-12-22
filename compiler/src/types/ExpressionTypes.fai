@@ -19,7 +19,7 @@ let applications ctx site callee args demands state =
       match Subsumption.collect argument parameter demands solver with
       | Err problem -> (result, Constraints.problem ctx site "FAI3001" problem a)
       | Ok (more, next) ->
-        let used = Constraints.perform effect { a with solver = next }
+        let used = Constraints.perform site effect { a with solver = next }
         applications ctx site result rest more used
     | _ ->
       let (result, b) = Constraints.apply ctx site (List.isEmpty rest) callee argument { a with

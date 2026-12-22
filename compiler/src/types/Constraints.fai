@@ -18,7 +18,7 @@ internal type State = {
   comparisons : List (Int * Poly.Id),
   errors : List Functional.Problem,
   locals : Dict Int Poly.Ty,
-  performed : List Poly.Id,
+  performed : List (Int * Poly.Id),
   selections : Dict Int (Int * Int),
   solver : Unify.State,
   terms : Dict Int Poly.Id
@@ -92,8 +92,8 @@ let instance ctx site scheme state =
     | Ok (id, next) -> (id, { state with solver = next })
     | Err reason -> fresh ctx (problem ctx site "FAI3001" reason state)
 
-internal perform : Poly.Id -> State -> State
-let perform effect state = { state with performed = effect :: state.performed }
+internal perform : Int -> Poly.Id -> State -> State
+let perform site effect state = { state with performed = (site, effect) :: state.performed }
 
 internal apply : Context -> Int -> Bool -> Poly.Id -> Poly.Id -> State -> Poly.Id * State
 let apply ctx site saturating callee argument state =
@@ -101,13 +101,13 @@ let apply ctx site saturating callee argument state =
   let (effect, second) = if saturating then fresh ctx first else atom "!" first
   let (arrow, third) = node "->" [argument, effect, output] second
   let checked = same ctx site callee arrow third
-  (output, if saturating then perform effect checked else checked)
+  (output, if saturating then perform site effect checked else checked)
 
 internal reference : Context -> Int -> Global.Name -> State -> Poly.Id * State
 let reference ctx site name state =
   match Dict.get name ctx.recursive with
   | Some entry ->
-    let next = if List.isEmpty entry.inputs then perform entry.effect state else state
+    let next = if List.isEmpty entry.inputs then perform site entry.effect state else state
     (entry.value, next)
   | None ->
     match Dict.get name ctx.targets with
@@ -115,7 +115,7 @@ let reference ctx site name state =
       let next =
         if sig.arity = 0 && sig.forcing <> Poly.pure then
           let (row, first) = instance ctx site sig.forcing state
-          perform row first
+          perform site row first
         else
           state
       instance ctx site sig.scheme next
@@ -151,10 +151,15 @@ let entry level arity solver =
   let (value, last) = arrow inputs effect result c
   ({ effect = effect, inputs = inputs, result = result, value = value }, last)
 
+let performedRow item =
+  match item with
+  | (_, effect) -> effect
+
 // Recursion alone contributes no effect. A callback's residual row stays
 // on the enclosing arrow alongside any capabilities used by this body.
 internal effect : Context -> Int -> Set Poly.Id -> State -> Poly.Id * State
 let effect ctx site ignored state =
-  match Unify.unionEffects ignored state.performed state.solver with
+  let rows = List.map performedRow state.performed
+  match Unify.unionEffects ignored rows state.solver with
   | Ok (id, solver) -> (id, { state with solver = solver })
   | Err reason -> atom "!" (problem ctx site "FAI5001" reason state)
