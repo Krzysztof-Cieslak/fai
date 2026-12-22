@@ -882,6 +882,13 @@ mod inline {
     }
 
     #[test]
+    fn a_user_wrapper_keeps_the_native_result_call_boundary() {
+        let src = "module M\nlet cut text a b = RegexEngine.slice text a b\n";
+        assert_eq!(wrapper(src, "cut"), None);
+        assert!(inlined(src, "cut").contains("regexSlice"));
+    }
+
+    #[test]
     fn public_header_enumeration_reaches_the_underlying_primitive() {
         let src = "module M\nlet read headers = Headers.toList headers\n";
         assert_eq!(inlined(src, "read"), "fn0(%0) = (textPairsToList %0)\n");
