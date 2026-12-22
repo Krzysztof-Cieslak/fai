@@ -163,21 +163,34 @@ let emit definition =
     | Err why -> Err why
     | Ok entry -> build definition entry
 
+// The default runtime's only observation in this subset is Console. Use
+// a permanent, zero-arity builder for its token. The runtime's real entry
+// shim still owns finalization, RSS reporting and the process exit code.
+let defaultBuilder =
+  let signature = NativeLayout.uniform "base_runtime"
+  let (token, builder) = Machine.emit (Machine.Const Machine.I64 1) (Machine.begin signature.params)
+  let block = Machine.finish (Machine.Return [token]) builder
+  { blocks = [block], export = false, signature = signature, slots = [] }
+
 internal launcher : Global.Name -> FunctionInfo.Signature -> CallFacts.Signature -> Result Machine.Batch String
 let launcher id signature facts =
   match Poly.split 1 signature.scheme with
   | Some ([Poly.Apply "Runtime" []], effect, Poly.Apply "Unit" []) ->
-    if signature.arity <> 1 || (effect <> Poly.pure && effect <> Poly.console) then
+    if signature.arity <> 1 || facts.shape <> Anf.shape signature || (effect <> Poly.pure && effect <> Poly.console) then
       Err "main must accept the default runtime and use only Console"
     else
       let sig = Machine.signature "main" [Machine.I32, Machine.I64] [Machine.I32]
       let (_, a) = Flow.begin sig.params
       let (unit, b) = NativeOps.constant 1 a
       let (_, c) = NativeOps.call "fai_benchmark_begin" [unit] b
-      let (_, d) = NativeOps.direct id facts [unit] None c
-      let (_, e) = NativeOps.call "fai_benchmark_end" [unit] d
-      let (zero, f) = Flow.emit Machine.I32 (Machine.Const Machine.I32 0) e
-      match Flow.finish (Flow.close (Machine.Return [zero]) f) with
+      let (entry, d) = NativeOps.address (NativeLayout.closureName id) c
+      let (runtime, e) = NativeOps.address "base_runtime_cell" d
+      let invoke = Machine.signature "fai_run_main" [Machine.I64, Machine.I64] [Machine.I32]
+      let (status, f) = ScalarMachine.call invoke [entry, runtime] e
+      let (_, last) = NativeOps.call "fai_benchmark_end" [unit] f
+      match Flow.finish (Flow.close (Machine.Return [status]) last) with
       | Err why -> Err why
-      | Ok blocks -> Ok (batch [Machine.function sig [] blocks] [])
+      | Ok blocks ->
+        let cell = NativeLayout.closure false "base_runtime_cell" defaultBuilder.signature.name 0
+        Ok (batch [Machine.function sig [] blocks, defaultBuilder] [cell])
   | _ -> Err "main must accept Runtime and return Unit"

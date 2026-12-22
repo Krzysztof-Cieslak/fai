@@ -1,0 +1,12 @@
+module Cells
+
+public type Cell =
+  | Pair Int Int
+
+public create : Int -> Int -> Cell
+let create left right = Pair left right
+
+public left : Cell -> Int
+let left value =
+  match value with
+  | Pair x _ -> x

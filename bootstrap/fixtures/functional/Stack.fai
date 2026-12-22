@@ -1,0 +1,12 @@
+module Stack
+
+let repeat n acc =
+  if n = 0 then
+    acc
+  else
+    let shift x = x + n
+    repeat (n - 1) (shift acc)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  rt.console.writeLine (Int.toString (repeat 100000 0))

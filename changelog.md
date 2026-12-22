@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Added
+- Add polymorphic inference, higher-order functions, pattern coverage,
+  closure storage, list reuse and interprocedural ownership to the private
+  Fai compiler. Compare its local types and ownership with Rust.
 - Compile a first subset of Fai directly from source in the experimental
   compiler, including scalar inference, direct register calls, native tail
   loops and incremental object reuse across workspace edits.
@@ -25,6 +28,8 @@
   executable serialization contract, and README walkthrough.
 
 ### Changed
+- Preserve forwarded callback effects in Rust local, pattern and expression
+  type queries for functions with explicit effect-polymorphic signatures.
 - Pass completed HTTP response chunks directly to the sender or the bounded
   writer for simple keep-alive replies. Admission still counts the full head
   and body, and a failed buffered body sends no prefix.

@@ -1,0 +1,39 @@
+module Polymorphism
+
+let identityOf value = value
+
+let apply f argument = f argument
+
+let choose flag left right = if flag then left else right
+
+let prepend a tail = a :: tail
+
+let compose f g x = g (f x)
+
+let headOr fallback xs =
+  match xs with
+  | [] -> fallback
+  | x :: _ -> x
+
+let head xs =
+  match xs with
+  | [] -> None
+  | x :: _ -> Some x
+
+let unwrap fallback option =
+  match option with
+  | None -> fallback
+  | Some x -> x
+
+let nested x =
+  let keep y = x
+  keep
+
+let numeric n =
+  let twice = n * 2
+  let square = twice * twice
+  square
+
+let share f x =
+  let y = f x
+  [x, y]

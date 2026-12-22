@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bootstrap
 import bootstrap_corpus
 import bootstrap_scalar
+import bootstrap_functional
 
 
 class SeedTests(unittest.TestCase):
@@ -267,3 +268,45 @@ class ScalarEvidenceTests(unittest.TestCase):
     def test_missing_allocation_window(self):
         with self.assertRaisesRegex(ValueError, "allocation window"):
             bootstrap_scalar.allocation_report(b"")
+
+
+class FunctionalEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.reference = {"runtime": "{ console : Console }", "definitions": {
+            "M.f": {"type": "'a -> 'a", "names": ["a", "b"], "locals": "'a * 'a"},
+        }}
+        self.candidate = {"ok": True, "diagnostics": [], "signatures": {"M.f": "'c -> 'c"},
+                          "locals": {"M.f": [["b", "'x"], ["a", "'x"]]}}
+
+    def compare(self):
+        bootstrap_functional.compare_types(self.reference, self.candidate, {})
+
+    def test_variable_renumbering(self):
+        self.compare()
+
+    def test_distinct_signature_variables(self):
+        self.candidate["signatures"]["M.f"] = "'c -> 'd"
+        with self.assertRaisesRegex(ValueError, "scheme"):
+            self.compare()
+
+    def test_local_sharing_must_survive(self):
+        self.candidate["locals"]["M.f"][1][1] = "'b"
+        with self.assertRaisesRegex(ValueError, "locals"):
+            self.compare()
+
+    def test_missing_binder(self):
+        self.candidate["locals"]["M.f"].pop()
+        with self.assertRaisesRegex(ValueError, "binders"):
+            self.compare()
+
+    def test_foreign_qualifier(self):
+        self.candidate["signatures"]["M.f"] = "Other.Box"
+        self.reference["definitions"]["M.f"]["type"] = "Box"
+        with self.assertRaisesRegex(ValueError, "scheme"):
+            bootstrap_functional.compare_types(self.reference, self.candidate, {"M": "type Box = | B"})
+
+    def test_ambiguous_nominal_type_names(self):
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            bootstrap_functional.compare_types(self.reference, self.candidate, {
+                "M": "type Box = | A", "N": "type Box = | B",
+            })
