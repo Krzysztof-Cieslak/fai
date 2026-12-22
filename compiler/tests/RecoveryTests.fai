@@ -1,0 +1,239 @@
+module RecoveryTests
+
+let source text = Bytes.fromString ("module M\n" ++ text)
+
+let located bytes item = (item.issue.code, Syntax.spelling bytes item.issue.span)
+
+let diagnostics text expected =
+  let run = DataTests.compile text
+  let found = List.map (located (source text)) run.output.diagnostics
+  let message = String.join "; " (List.map (fun d -> d.issue.message) run.output.diagnostics)
+  Expect.isTrue message (found = expected && Dict.isEmpty run.output.objects)
+
+let pair =
+  "type Pair = | Pair Int Int\npublic f : Pair -> Int\nlet f p =\n  match p with\n  | Pair x -> x"
+
+let color = "type Color = Red | Blue\npublic f : Color -> Int\nlet f value =\n  match value with\n"
+
+let privateArity _ = diagnostics pair [("FAI2015", "Pair"), ("FAI3011", "Pair x")]
+
+let missingArm _ = diagnostics (color ++ "  | Red -> 1") [
+  ("FAI2015", "Color"),
+  ("FAI4001", "value")
+]
+
+let redundant _ = diagnostics (color ++ "  | _ -> 0\n  | Red -> 1") [
+  ("FAI2015", "Color"),
+  ("FAI4002", "| Red -> 1")
+]
+
+let hiddenScheme _ =
+  let validBody = "type A = | A\npublic f : A -> Int\nlet f _ = 1"
+  let run = DataTests.compile validBody
+  let id = Global.name "M" "f"
+  let (_, checked) = Query.get (FunctionalBackend.Frontend (FunctionalQueries.Typed id)) run.db
+  let failed =
+    match checked.result with
+    | Ok (FunctionalBackend.Semantic (FunctionalQueries.Problem issue)) ->
+      issue.reason.code = "FAI2015"
+    | _ -> false
+  Expect.isTrue "a rejected export cannot supply a usable type or native code" (failed && Dict.isEmpty run.output.objects && Dict.isEmpty run.output.signatures)
+
+let foreignPrivate _ =
+  let a = "module A\ntype Secret = { id : Int }\n"
+  let b = "module B\npublic f : A.Secret -> Int\nlet f x = x.id\n"
+  let db = FunctionalBackend.put "A" (Bytes.fromString a) (FunctionalBackend.empty 2048)
+  let next = FunctionalBackend.put "B" (Bytes.fromString b) db
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["A", "B"] next
+  let found = List.map (located (Bytes.fromString b)) run.output.diagnostics
+  Expect.isTrue "a different file cannot inspect the private alias" (found = [
+    ("FAI2015", "A.Secret")
+  ] && Dict.isEmpty run.output.objects)
+
+let aliases _ = diagnostics "type Loop = Loop\ntype Stream = List Stream" [
+  ("FAI3013", "Loop"),
+  ("FAI3013", "Stream")
+]
+
+let unknown _ = diagnostics "// λ\npublic f : Int -> Missing\nlet f v = v" [("FAI3008", "Missing")]
+
+let arity _ =
+  let text = "public f : List Int -> List\nlet f x = x"
+  let finish = Bytes.length (source "public f : List Int -> List")
+  match (DataTests.check text).output.diagnostics with
+  | [d] ->
+    Expect.isTrue d.issue.message (d.issue.code = "FAI3012" && d.issue.span = Syntax.span (finish - 4) finish)
+  | _ -> Expect.fail "expected a single failure on the bare List"
+
+let unknownConstructor _ = diagnostics "let f p = match p with | Nope (x, y) -> x + y | _ -> 0" [
+  ("FAI2012", "Nope (x, y)")
+]
+
+let effectAtom _ =
+  let text =
+    "module Inner =\n  interface Hidden = run : Unit -> Unit / { Hidden }\npublic f : Unit -> Unit / { Inner . Hidden }\nlet f _ = ()"
+  let errors = (DataTests.check text).output.diagnostics
+  match List.filter (fun d -> d.issue.code = "FAI2015") errors with
+  | [d] ->
+    let message = "this public surface exposes the private type `Inner.Hidden`"
+    Expect.isTrue d.issue.message (d.issue.message = message && Syntax.spelling (source text) d.issue.span = "Inner . Hidden" && d.issue.help = Some "widen `Inner.Hidden`'s visibility, or make this surface less visible")
+  | _ -> Expect.fail "missing qualified effect atom"
+
+let effectArgument _ =
+  let text =
+    "interface Hidden = run : Unit -> Unit / { Hidden }\npublic type Delay 'e = | Delay (Unit -> Unit / 'e)\npublic type Exposed = Delay { Hidden }"
+  diagnostics text [("FAI2015", "Hidden")]
+
+let move _ =
+  let run text db =
+    FunctionalWorkspace.run ScalarWorkspace.Check ["M"] (FunctionalBackend.put "M" (source text) db)
+  let semantic key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.Infer _) -> true
+    | _ -> false
+  let first = DataTests.check pair
+  let next = "// 世界\n" ++ pair
+  let moved = run next first.db
+  let fresh = DataTests.check next
+  let fixed = "public type Pair = | Pair Int Int\npublic f : Pair -> Int\nlet f (Pair x _) = x"
+  let repair = run fixed moved.db
+  let restored = run pair repair.db
+  Expect.isTrue "locations move without re-solving the body; the repaired declaration checks" (List.length moved.output.diagnostics = 2 && moved.output = fresh.output && not (List.any semantic moved.trace.runs) && repair.output = (DataTests.check fixed).output && List.isEmpty repair.output.diagnostics && restored.output = first.output)
+
+let cycle _ =
+  let a = Bytes.fromString "module A\npublic let x = B.y\n"
+  let b = "module B\npublic let y = A.x\n"
+  let declared = "module B\npublic y : Int\nlet y = A.x\n"
+  let initial = FunctionalBackend.put "A" a (FunctionalBackend.empty 2048)
+  let run text db =
+    FunctionalWorkspace.run ScalarWorkspace.Check [
+      "A",
+      "B"
+    ] (FunctionalBackend.put "B" (Bytes.fromString text) db)
+  let first = run b initial
+  let fixed = run declared first.db
+  let clean = run declared initial
+  let restored = run b fixed.db
+  let actual result =
+    List.sort (List.map (fun d -> (d.path, d.issue.code)) result.output.diagnostics)
+  let ty = Dict.get (Global.name "A" "x") fixed.output.signatures
+  Expect.isTrue "missing signatures must terminate at their declaring files" (actual first = [
+    ("A", "FAI3003"),
+    ("B", "FAI3003")
+  ] && actual fixed = [
+    ("A", "FAI3003")
+  ] && Option.map (fun s ->
+    s.scheme) ty = Some Poly.int && fixed.output = clean.output && restored.output = first.output)
+
+let reached _ =
+  let main = "module M\npublic main : Runtime -> Unit\nlet main rt = Other.use rt\n"
+  let library = "module Other\npublic let use rt = ()\n"
+  let base = FunctionalBackend.put "M" (Bytes.fromString main) (FunctionalBackend.empty 2048)
+  let compile text db =
+    let loaded = FunctionalBackend.put "Other" (Bytes.fromString text) db
+    FunctionalWorkspace.selected (ScalarWorkspace.Executable "M") ["M", "Other"] ["M"] None loaded
+  let before = compile library base
+  let fixed = "module Other\npublic use : Runtime -> Unit\nlet use rt = ()\n"
+  let warm = compile fixed before.db
+  let restored = compile library warm.db
+  match before.output.diagnostics with
+  | [d] ->
+    Expect.isTrue d.issue.message (d.path = "Other" && d.issue.code = "FAI3003" && d.issue.message = "public binding `use` needs a signature" && Syntax.spelling (Bytes.fromString library) d.issue.span = "public let use rt = ()" && Dict.isEmpty before.output.objects && Dict.member "$launcher" warm.output.objects && warm.output = (compile fixed base).output && restored.output = before.output)
+  | _ -> Expect.fail "a missing cross-file signature must block emission"
+
+let uncovered _ =
+  let source = "let get (Some value) = value"
+  diagnostics source [("FAI4001", "(Some value)")]
+
+let incompatible _ =
+  let text = "type T = A Int | B String\nlet f t = match t with | A n | B n -> 42"
+  match (DataTests.check text).output.diagnostics with
+  | [d] ->
+    Expect.isTrue d.issue.message (d.issue.code = "FAI3001" && d.issue.message = "type mismatch in an or-pattern binding: `Int` vs `String`" && Syntax.spelling (source text) d.issue.span = "n")
+  | _ -> Expect.fail "expected a conflicting binding type"
+
+let effectUse _ =
+  let text =
+    "interface Hidden = write : Int -> Unit / { Hidden }\npublic f : Hidden -> Unit / { Hidden }\nlet f h = h.write 0"
+  diagnostics text [("FAI2015", "Hidden"), ("FAI2015", "Hidden")]
+
+let exact text expected =
+  let result = DataTests.check text
+  let entries =
+    List.map (fun d -> (d.issue.code, d.issue.span, d.issue.message)) result.output.diagnostics
+  Expect.isTrue (String.join "; " (List.map (fun d ->
+    d.issue.message) result.output.diagnostics)) (entries = expected)
+
+let repeatedBinder _ =
+  let text = "let f t = match t with | (a, a) | (a, _) -> a"
+  exact text [("FAI2025", Syntax.span 38 39, "a name is bound more than once in this alternative")]
+
+let collision _ =
+  let text = "\ntype Inner = Int\n\nmodule Inner =\n  let x = 1\n"
+  exact text [("FAI2016", Syntax.span 28 55, "`Inner` is already declared in this module")]
+
+let moduleValue _ =
+  let text = "\nmodule Inner =\n  let x = 1\n\nlet bad = Inner"
+  exact text [("FAI2017", Syntax.span 48 53, "`Inner` is a module, not a value")]
+
+let badRecord _ =
+  let text = "\nlet f =\n  let p = { x = 1, y = 2 }\n  match p with\n  | { x } -> x"
+  exact text [
+    ("FAI4001", Syntax.span 53 54, "this match does not cover every case"),
+    ("FAI3001", Syntax.span 64 69, "type mismatch in a record pattern: `{ x : 'a, y : 'b }` vs `{ x : 'a }`")
+  ]
+
+let recoveredCapability _ =
+  let text =
+    "interface Logger 'e =\n  log : String -> Unit / 'e\npublic useLog : Logger { Console } -> Unit / { Console }\nlet useLog l = l.log \"hi\"\nexample: useLog"
+  diagnostics text [("FAI2015", "Logger"), ("FAI6004", "useLog")]
+
+let application _ =
+  let a =
+    "module Lib\npublic opaque type Function = Int -> Int\npublic function : Function\nlet function = fun n -> n + 1\n"
+  let b = "module Main\nlet invalid = Lib.function 41\n"
+  let earlier = FunctionalBackend.put "Lib" (Bytes.fromString a) (FunctionalBackend.empty 2048)
+  let db = FunctionalBackend.put "Main" (Bytes.fromString b) earlier
+  let checked = FunctionalWorkspace.run ScalarWorkspace.Check ["Lib", "Main"] db
+  match checked.output.diagnostics with
+  | [{ issue, path }] ->
+    Expect.isTrue issue.message (path = "Main" && issue.span = Syntax.span 26 41 && issue.code = "FAI3001" && issue.message = "type mismatch in function application: `Function` vs `'a -> 'b / _`")
+  | _ -> Expect.fail "expected an opaque function mismatch"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "independent declaration and body errors" [
+  Test.test "a nested module cannot use a peer type's name" collision,
+  Test.test "the nested module itself has no value" moduleValue,
+  Test.test "a repeated name cannot share an alternative's slot" repeatedBinder,
+  Test.test "a bad closed record cannot cover a wider scrutinee" badRecord,
+  Test.test "a rejected export still exposes its capability to local contract checking" recoveredCapability,
+  Test.test "an opaque function stays nominal in an application error" application,
+  Test.test "unresolved constructor leaves a missing arm" (fun _ -> diagnostics "type T = | A Int\nf : T -> Int\nlet f t = match t with | Hidden x -> x" [
+    ("FAI4001", "t"),
+    ("FAI2012", "Hidden x")
+  ]),
+  Test.test "a malformed effect argument still exposes a private atom" (fun _ -> diagnostics "interface Hidden = run : Unit -> Unit / { Hidden }\npublic type Surface = Stream Int { Hidden }" [
+    ("FAI3020", "Stream Int { Hidden }"),
+    ("FAI2015", "Hidden")
+  ]),
+  Test.test "recursive imports stop at missing export signatures" cycle,
+  Test.test "recovered reference types cannot reach the native backend" reached,
+  Test.test "a rejected parameter includes its parentheses" uncovered,
+  Test.test "an unused or-pattern binder has one shared type" incompatible,
+  Test.test "a hidden type and its effect have separate ranges" effectUse,
+  Test.test "constructor arity survives an invalid export" privateArity,
+  Test.test "an incomplete match reports its scrutinee" missingArm,
+  Test.test "an unreachable arm retains its complete range" redundant,
+  Test.test "a locally readable signature cannot escape" hiddenScheme,
+  Test.test "foreign private representations stay inaccessible" foreignPrivate,
+  Test.test "report both independent recursive aliases" aliases,
+  Test.test "locate a nested type after multibyte text" unknown,
+  Test.test "distinguish the same type head at two arities" arity,
+  Test.test "a qualified effect name keeps spaces around the dot in its span" effectAtom,
+  Test.test "a type argument identifies the private effect atom" effectArgument,
+  Test.test "a missing constructor does not unbind its fields" unknownConstructor,
+  Test.test "merge identical numeric failures at a single operator" (fun _ -> diagnostics "let f = \"text\" * 2" [
+    ("FAI3001", "\"text\" * 2")
+  ]),
+  Test.test "relocate, repair and restore a rejected signature and body" move
+]

@@ -165,6 +165,7 @@ let accessible scope visibility definition =
 
 type Context = {
   active : Set String,
+  alias : Option Global.Name,
   definitions : Definitions,
   observer : Option String,
   scope : String,
@@ -172,6 +173,31 @@ type Context = {
 }
 
 let failure code message = Err (Global.problem code message)
+
+// A semantic failure identifies the type and applied arity. File-local
+// syntax supplies the current byte coordinates when the issue is reported.
+let typeFailure name count code message =
+  let problem = Global.problem code message
+  Err { problem with typeUse = Some (None, name, count) }
+
+let arityError name kind expected count =
+  let message =
+    "`" ++ name ++ "` takes " ++ Int.toString expected ++ kind ++ " argument(s), but " ++ Int.toString count ++ " were given"
+  typeFailure name count "FAI3012" message
+
+internal exposure : Ast.Visibility -> Ast.Visibility -> String -> Global.Problem
+let exposure surfaceVisibility typeVisibility name =
+  let surface = if surfaceVisibility = Ast.Public then "public" else "internal"
+  let reach = if typeVisibility = Ast.Private then "private" else "internal"
+  let message = "this " ++ surface ++ " surface exposes the " ++ reach ++ " type `" ++ name ++ "`"
+  let issue = Global.problem "FAI2015" message
+  { issue with
+    help = Some ("widen `" ++ name ++ "`'s visibility, or make this surface less visible")
+  }
+
+let surfaceFailure ctx declaration name count =
+  let reason = exposure ctx.visibility declaration.visibility name
+  Err { reason with typeUse = Some (None, name, count) }
 
 effectAtoms : Context -> List String -> Set String -> Result (Set String) Global.Problem
 let effectAtoms ctx pending found =
@@ -182,9 +208,9 @@ let effectAtoms ctx pending found =
     match Dict.get key ctx.definitions with
     | Some ({ form = Methods _ | _ } as declaration) ->
       if declaration.visibility = Ast.Internal && not (Library.sameOrigin ctx.scope declaration.id.scope) then
-        failure "FAI2020" ("internal effect `" ++ key ++ "` belongs to a different origin")
+        typeFailure key (-1) "FAI2020" ("internal effect `" ++ key ++ "` belongs to a different origin")
       else if not (accessible ctx.scope ctx.visibility declaration) then
-        failure "FAI2015" ("inaccessible effect `" ++ key ++ "`")
+        surfaceFailure ctx declaration key (-1)
       else
         effectAtoms ctx rest (Set.insert label found)
     | _ ->
@@ -236,18 +262,22 @@ let named ctx name values count left =
   | None ->
     match TypeSyntax.builtin name with
     | Some n ->
-      if count = n then
-        Ok (Poly.Apply name values, left)
-      else
-        failure "FAI3012" ("wrong type arity for `" ++ name ++ "`")
-    | None -> failure "FAI3008" ("unknown type `" ++ name ++ "`")
+      if count = n then Ok (Poly.Apply name values, left) else arityError name " type" n count
+    | None -> typeFailure name count "FAI3008" ("unknown type `" ++ name ++ "`")
   | Some declaration ->
     if declaration.visibility = Ast.Internal && not (Library.sameOrigin ctx.scope declaration.id.scope) then
-      failure "FAI2020" ("internal type `" ++ name ++ "` belongs to a different origin")
+      typeFailure name count "FAI2020" ("internal type `" ++ name ++ "` belongs to a different origin")
     else if not (accessible ctx.scope ctx.visibility declaration) then
-      failure "FAI2015" ("inaccessible type `" ++ name ++ "`")
+      if ctx.visibility <> Ast.Private && (Global.sameFile ctx.scope declaration.id.scope || declaration.visibility = Ast.Internal) then
+        surfaceFailure ctx declaration name count
+      else
+        typeFailure name count "FAI2015" ("inaccessible type `" ++ name ++ "`")
     else if count <> declaration.arity then
-      failure "FAI3012" ("wrong type arity for `" ++ name ++ "`")
+      let kind =
+        match declaration.form with
+        | Methods _ -> ""
+        | _ -> " type"
+      arityError name kind declaration.arity count
     else
       match declaration.form with
       | Union _ | Methods _ -> Ok (Poly.Apply name values, left)
@@ -255,10 +285,13 @@ let named ctx name values count left =
         if declaration.hidden && Option.isSome ctx.observer && not (Global.sameFile (Option.withDefault "" ctx.observer) declaration.id.scope) then
           Ok (Poly.Apply name values, left)
         else if Set.member name ctx.active then
-          failure "FAI3013" ("recursive type alias `" ++ name ++ "`")
+          let reason =
+            Global.problem "FAI3013" ("the type alias `" ++ Global.member declaration.id ++ "` refers to itself")
+          Err { reason with typeUse = Some (ctx.alias, name, count) }
         else
           let next = { ctx with
             active = Set.insert name ctx.active,
+            alias = Some declaration.id,
             scope = declaration.id.scope,
             visibility = if declaration.hidden then Ast.Private else ctx.visibility
           }
@@ -277,6 +310,7 @@ internal observe : Definitions -> String -> Option String -> Ast.Visibility -> P
 let observe definitions scope observer visibility ty =
   let ctx = {
     active = Set.empty,
+    alias = None,
     definitions = definitions,
     observer = observer,
     scope = scope,
@@ -334,7 +368,11 @@ let construct definitions name declaration result =
       | Union cases ->
         let family = List.map head (List.zip (List.range 0 (List.length cases)) cases)
         constructors definitions declaration target family (List.zip family cases) acc
-    Result.mapError (fun problem -> (declaration.id, problem)) checked
+    let locate problem =
+      match problem.typeUse with
+      | Some (Some owner, _, _) -> (owner, problem)
+      | _ -> (declaration.id, problem)
+    Result.mapError locate checked
 
 let representation definitions name declaration result =
   match (result, declaration.form) with
@@ -386,22 +424,36 @@ let describe _ declaration =
     | Methods methods -> Dict.values methods
   { arity = declaration.arity, id = declaration.id, types = types }
 
-assemble : Definitions -> TypeKinds.Table -> Result Catalog (Global.Name * Global.Problem)
+type Issues = List (Global.Name * Global.Problem)
+
+// A failed declaration cannot supply constructors, but its independent
+// peers can still be checked against the original set of names.
+let collect validate name declaration found =
+  match validate name declaration (Ok found.values) with
+  | Ok values -> { found with values = values }
+  | Err issue -> { found with issues = issue :: found.issues }
+
+let gather definitions validate =
+  Dict.foldl (collect validate) { issues = [], values = Dict.empty } definitions
+
+assemble : Definitions -> TypeKinds.Table -> Result Catalog Issues
 let assemble definitions kinds =
-  match Dict.foldl (construct definitions) (Ok Dict.empty) definitions with
-  | Err e -> Err e
-  | Ok constructors ->
-    match Dict.foldl (representation definitions) (Ok Dict.empty) definitions with
-    | Err e -> Err e
-    | Ok layouts ->
-      match Dict.foldl (interfaces definitions) (Ok Dict.empty) definitions with
-      | Err problem -> Err problem
-      | Ok methods -> Ok {
-        constructors = constructors,
+  let variants = gather definitions (construct definitions)
+  let methods = gather definitions (interfaces definitions)
+  let issues = List.append variants.issues methods.issues
+  if not (List.isEmpty issues) then
+    Err (List.reverse issues)
+  else
+    let layouts = gather definitions (representation definitions)
+    if not (List.isEmpty layouts.issues) then
+      Err (List.reverse layouts.issues)
+    else
+      Ok {
+        constructors = variants.values,
         definitions = definitions,
-        interfaces = methods,
+        interfaces = methods.values,
         kinds = kinds,
-        representations = layouts
+        representations = layouts.values
       }
 
 let contextual kinds _ declaration =
@@ -414,11 +466,30 @@ let contextual kinds _ declaration =
     | Methods methods -> Methods (Dict.map (fun _ ty -> normalize ty) methods)
   { declaration with form = form }
 
-internal build : Definitions -> Result Catalog (Global.Name * Global.Problem)
+// A closed product of nullary type references can neither introduce a kind
+// parameter nor require classification of an argument. In particular a
+// monomorphic import does not need to expand its dependencies here.
+let ordinary ty =
+  match ty with
+  | Poly.Apply name [] -> not (EffectRow.isRow name)
+  | Poly.Apply name args -> (name = "*" || FieldRow.record name) && List.all ordinary args
+  | _ -> false
+
+let kindInput name declaration inputs =
+  let item = describe name declaration
+  if item.arity = 0 && List.all ordinary item.types then inputs else Dict.insert name item inputs
+
+internal kindInputs : Definitions -> Dict String TypeKinds.Declaration
+let kindInputs definitions = Dict.foldl kindInput Dict.empty definitions
+
+internal classified : Definitions -> TypeKinds.Table -> Result Catalog (List (Global.Name * Global.Problem))
+let classified definitions table = assemble (Dict.map (contextual table) definitions) table
+
+internal build : Definitions -> Result Catalog (List (Global.Name * Global.Problem))
 let build definitions =
-  match TypeKinds.build (Dict.map describe definitions) with
-  | Err error -> Err error
-  | Ok table -> assemble (Dict.map (contextual table) definitions) table
+  match TypeKinds.build (kindInputs definitions) with
+  | Err error -> Err [error]
+  | Ok table -> classified definitions table
 
 internal signature : Catalog -> Global.Name -> Ast.Visibility -> Poly.Ty -> Result Poly.Ty Global.Problem
 let signature table id visibility ty =

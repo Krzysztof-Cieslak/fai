@@ -43,8 +43,21 @@ let filterCalls text expected =
 
 let count = "let f xs = List.length (List.filter (fun x -> true) xs)"
 
+let nested _ =
+  let text =
+    "let pair n = (n, n)\nlet make lo hi = List.map pair (List.range lo hi)\nlet f n = make 0 n"
+  let first = run text enabled initial
+  let (_, result) = Query.get (FunctionalBackend.Calls (Global.name "M" "f")) first.db
+  match result.result with
+  | Ok (FunctionalBackend.Definitions ids) ->
+    Expect.isTrue "keep the builder reachable through its owner" (ids = [
+      Global.name "M" "make"
+    ] && List.length (loop first) = 1 && List.isEmpty first.output.diagnostics)
+  | _ -> Expect.fail "missing nested sequence"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "compiler list pipelines" [
+  Test.test "an inlined caller cannot lose a helper's generated builder" nested,
   Test.test "range map emits a direct builder" changed,
   Test.test "a bound range remains materialized" retained,
   Test.test "count string pairs without a temporary list" (fun _ ->

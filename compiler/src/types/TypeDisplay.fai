@@ -58,19 +58,32 @@ let rename names ty =
   | Poly.Parameter id -> Poly.atom (Dict.getOr "_" id names)
   | Poly.Shared _ -> Poly.atom "{unknown}"
 
+let allocateNames table spelling ty =
+  let initial = {
+    effects = TypeKinds.effects table ty,
+    nextEffect = 0,
+    nextValue = 0,
+    spelling = spelling
+  }
+  (collect [ty] initial).spelling
+
+// The local environment shares type variables and has no quantified effect
+// names of its own. An open effect prints as _ here; a standalone signature
+// names it, and the solved trees retain its identity in either view.
+internal together : TypeKinds.Table -> List Poly.Ty -> List String
+let together table types =
+  let environment = Poly.Apply "*" types
+  let unnamed =
+    Set.foldl (fun id acc ->
+      Dict.insert id "_" acc) Dict.empty (TypeKinds.effects table environment)
+  let spelling = allocateNames table unnamed environment
+  List.map (fun ty -> Poly.show (rename spelling ty)) types
+
 internal render : TypeKinds.Table -> Dict Int String -> Poly.Ty -> String
 let render table spelling ty =
   match ty with
   | Poly.Apply _ [] -> Poly.show (rename Dict.empty ty)
-  | _ ->
-    let initial = {
-      effects = TypeKinds.effects table ty,
-      nextEffect = 0,
-      nextValue = 0,
-      spelling = spelling
-    }
-    let names = collect [ty] initial
-    Poly.show (rename names.spelling ty)
+  | _ -> Poly.show (rename (allocateNames table spelling ty) ty)
 
 internal show : Poly.Ty -> String
 let show ty = render Dict.empty Dict.empty ty

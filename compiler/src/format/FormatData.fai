@@ -60,6 +60,9 @@ let row labels tail =
   let names = if List.isEmpty labels then "" else " " ++ String.join ", " labels
   "{" ++ names ++ tailText tail ++ " }"
 
+atoms : List (Ast.Node String) -> List String
+let atoms labels = List.sort (List.map (fun label -> label.kind) labels)
+
 let effect annotation =
   match annotation with
   | None -> ""
@@ -67,7 +70,7 @@ let effect annotation =
     match (eff.labels, eff.tail) with
     | ([], Ast.Closed) -> ""
     | ([], Ast.Named name) -> " / " ++ name
-    | _ -> " / " ++ row (List.sort eff.labels) eff.tail
+    | _ -> " / " ++ row (atoms eff.labels) eff.tail
 
 fieldType : Ast.Module -> Ast.FieldType -> String
 let fieldType tree field = field.name ++ " : " ++ ty tree field.ty
@@ -81,7 +84,7 @@ let ty tree id =
   | Ast.Arrow a b eff -> render a ++ " -> " ++ render b ++ effect eff
   | Ast.TyTuple items -> String.join " * " (List.map render items)
   | Ast.TyRecord fields tail -> row (List.map (fieldType tree) (List.sortBy byName fields)) tail
-  | Ast.EffectRow atoms tail -> row (List.sort atoms) tail
+  | Ast.EffectRow labels tail -> row (atoms labels) tail
   | Ast.TyUnit -> "()"
   | Ast.TyParen inner -> "(" ++ render inner ++ ")"
   | Ast.TyError -> ""

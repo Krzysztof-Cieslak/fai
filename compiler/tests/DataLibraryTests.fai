@@ -25,6 +25,14 @@ let validated _ =
   let invalid entry = not (Library.authenticate entry (Bytes.fromString ("module " ++ entry.name)))
   Expect.isTrue "source identities include the complete input" (List.all invalid Library.modules)
 
+let trusted primitive expected =
+  let path = Library.key "Array"
+  let text = "module Array\nlet f x = Prim." ++ primitive ++ " x"
+  let db = FunctionalBackend.put path (Bytes.fromString text) (FunctionalBackend.empty 2048)
+  let run = FunctionalWorkspace.run ScalarWorkspace.Check [path] db
+  let codes = List.map (fun d -> d.issue.code) run.output.diagnostics
+  Expect.isTrue (String.join "; " codes) (codes = expected && Dict.member (Global.name "Array" "f") run.output.signatures = List.isEmpty expected)
+
 let borrowed name expected =
   match Primitive.lookup name with
   | None -> Expect.fail "missing runtime operation"
@@ -42,6 +50,8 @@ let tests = Test.describe "native data library" [
   Test.test "conditional arithmetic keeps raw Float inputs and results" scalar,
   Test.test "a user path cannot impersonate a library" fake,
   Test.test "modified standard source bytes fail authentication" validated,
+  Test.test "an embedded module can use the registered primitive" (fun _ -> trusted "arrayLength" []),
+  Test.test "an embedded module cannot invent a primitive" (fun _ -> trusted "nope" ["FAI2001"]),
   Test.test "Prim remains private" (fun _ ->
     DataTests.rejected "let f x = Prim.bytesLength x" "FAI2014"),
   Test.test "array reads lend both operands" (fun _ -> borrowed "arrayGet" [true, true]),

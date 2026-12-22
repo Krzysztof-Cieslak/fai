@@ -64,7 +64,7 @@ let tests = Test.describe "specialized sum layout" [
   Test.test "concrete float option" (fun _ -> expect (option (Poly.atom "Float")) Anf.Word),
   Test.test "nested option" (fun _ -> expect (option (option Poly.bool)) Anf.Word),
   Test.test "structural result payload" (fun _ ->
-    expect (result (Poly.Apply "*" [Poly.int, string]) (Poly.list string)) Anf.Outcome),
+    expect (result (Poly.Apply "*" [Poly.int, string]) (Poly.list string)) (Anf.Split 2 0)),
   Test.test "unknown result payload" (fun _ -> expect (result (Poly.Parameter 0) string) Anf.Word),
   Test.test "resource-bearing result" (fun _ ->
     expect (result (Poly.atom "Io.Reader") string) Anf.Word),

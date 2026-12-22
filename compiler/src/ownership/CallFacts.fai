@@ -32,7 +32,10 @@ let inputs table op =
   | Anf.Intrinsic (FunctionInfo.Builtin spec) args -> apply spec.borrowed args
   | Anf.Native code args -> apply (DataOp.borrowed code) args
   | Anf.Pair cursor state -> [(cursor, Read), (state, Consume)]
-  | Anf.Tagged _ id | Anf.Payload id | Anf.Encode id | Anf.Decode id -> [(id, Consume)]
+  | Anf.Tagged _ id | Anf.Payload id | Anf.Encode id | Anf.Decode id | Anf.Unpack id _ -> [
+    (id, Consume)
+  ]
+  | Anf.Pack fields -> all Consume fields
   | Anf.UpdateAt _ _ _ -> all Consume (Anf.inputs op)
   | Anf.Closure _ _ | Anf.Apply _ _ | Anf.Make _ _ | Anf.Update _ _ _ | Anf.Intrinsic _ _ ->
     all Consume (Anf.inputs op)
@@ -42,7 +45,8 @@ internal outgoing : List Bool -> Anf.Exit -> Uses
 let outgoing loans exit =
   match exit with
   | Anf.Recur args -> apply loans args
-  | Anf.Link value args -> (value, Consume) :: apply loans args
+  | Anf.Link holes args ->
+    List.append (List.map (fun h -> (h.cell, Consume)) holes) (apply loans args)
   | Anf.Branch flag _ _ -> [(flag, Read)]
   | _ -> all Consume (Anf.operands exit)
 
@@ -110,7 +114,9 @@ let blockFacts params repr reconstruct facts block =
   let next = List.foldl (uses repr reconstruct) facts block.bindings
   match block.exit with
   | Anf.Recur args -> List.foldl loop next (List.zip params args)
-  | Anf.Link value args -> List.foldl loop (consumes next value) (List.zip params args)
+  | Anf.Link holes args ->
+    let owned = List.foldl (fun state h -> consumes state h.cell) next holes
+    List.foldl loop owned (List.zip params args)
   | exit -> List.foldl ordinary next (outgoing [] exit)
 
 let requirement facts slot = Dict.getOr (ScalarBorrow.Forward []) slot facts

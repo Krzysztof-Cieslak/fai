@@ -14,11 +14,16 @@ fn signature(params: &[Ty], returns: &[Ty], tail: bool) -> Result<()> {
     }
     let win64 = cfg!(all(target_arch = "x86_64", target_os = "windows"));
     if tail {
-        // On Windows x64 a pair of private integer results also needs the
-        // explicit register convention. All runtime entries use the host ABI.
-        let pair = win64 && returns == [Ty::I64, Ty::I64];
-        if !pair && (returns.len() > 8 || returns.iter().any(|ty| *ty != Ty::F64)) {
-            return Err(Fault::new("private return convention requires at most eight f64 results"));
+        // Private entries return either floating components or one tag
+        // and owned words. The host ABI covers up to two integer results
+        // except on Windows x64, which needs the private convention for two.
+        let words = (if win64 { 2..=8 } else { 3..=8 }).contains(&returns.len())
+            && returns.iter().all(|ty| *ty == Ty::I64);
+        let floats = (1..=8).contains(&returns.len()) && returns.iter().all(|ty| *ty == Ty::F64);
+        if !words && !floats {
+            return Err(Fault::new(
+                "private return convention requires up to eight f64 components or a wide group of up to eight i64 words",
+            ));
         }
     } else if returns.len() > if win64 { 1 } else { 2 } {
         return Err(Fault::new("signature exceeds the supported host register limit"));

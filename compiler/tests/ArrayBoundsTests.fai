@@ -1,0 +1,175 @@
+module ArrayBoundsTests
+
+let arrays = Library.key "Array"
+
+let ints = Library.key "Int"
+
+let arraySource =
+  "module Array\npublic length : Array 'a -> Int\nlet length xs = Prim.arrayLength xs\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i xs = Prim.arrayGet xs i\npublic unsafeSet : Int -> 'a -> Array 'a -> Array 'a\nlet unsafeSet i x xs = Prim.arraySet xs i x\npublic push : 'a -> Array 'a -> Array 'a\nlet push x xs = Prim.arrayPush xs x\npublic init : Int -> (Int -> 'a / 'e) -> Array 'a / 'e\nlet init n f = [| f n |]\npublic map : ('a -> 'b / 'e) -> Array 'a -> Array 'b / 'e\nlet map f xs = [| f (Prim.arrayGet xs 0) |]\n"
+
+let intSource = "module Int\npublic and : Int -> Int -> Int\nlet and a b = Prim.intAnd a b\n"
+
+let base =
+  let db =
+    FunctionalBackend.put arrays (Bytes.fromString arraySource) (FunctionalBackend.empty 4096)
+  FunctionalBackend.put ints (Bytes.fromString intSource) db
+
+let run source db =
+  let next = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source ++ "\n")) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M", arrays, ints] next
+
+let build source = run source base
+
+let facts name result =
+  let (_, value) = Query.get (FunctionalBackend.BoundsOf (Global.name "M" name)) result.db
+  match value.result with
+  | Ok (FunctionalBackend.BoundsFor signature _) ->
+    if List.isEmpty result.output.diagnostics then Some signature else None
+  | _ -> None
+
+let checks run name =
+  match Dict.get ("M." ++ name) run.output.objects with
+  | None -> None
+  | Some batch -> Some (List.any (fun sig -> sig.name = "fai_array_index_panic") batch.imports)
+
+let verify source name expected =
+  let result = build source
+  let message = String.join "; " (List.map (fun d -> d.issue.message) result.output.diagnostics)
+  Expect.isTrue (name ++ ": " ++ message) (checks result name = Some expected)
+
+let worker =
+  "at : Int -> Int -> Array Int -> Int\nlet at n i xs = if n <= 0 then Array.unsafeGet i xs else at (n - 1) i xs\n"
+
+let caller = "let ordinary () = at 0 0 [| 42 |]\n"
+
+let use = worker ++ caller
+
+let contract = use ++ "example: at 0 0 [| 42 |] = 42"
+
+let escaped = use ++ "let save () = at"
+
+let difference =
+  "let useIt i xs =\n  let j = i + 1\n  if i >= 0 then if j < Array.length xs then at 0 j xs else 0 else 1"
+
+let count = "let count i n = if i >= n then 0 else count (i + 1) n\nlet start n = count 0 n"
+
+let dot =
+  "let dot i sum xs = if i >= Array.length xs then sum else dot (i + 1) (sum + Array.unsafeGet i xs) xs\nlet start xs = dot 0 0 xs"
+
+let probe =
+  "let probe xs cap i = if Array.unsafeGet i xs = 0 then 1 else probe xs cap (Int.and (i + 1) (cap - 1))\nlet start h xs =\n  let n = Array.length xs\n  if n = 0 then 0 else probe xs n (Int.and h (n - 1))"
+
+let swap =
+  "swap : Int -> Int -> Array Int -> Array Int\nlet swap i j a =\n  let x = Array.unsafeGet i a\n  let y = Array.unsafeGet j a\n  Array.unsafeSet j x (Array.unsafeSet i y a)\n"
+
+let partition =
+  "partition : Int -> Int -> Int -> Array Int -> (Int * Array Int)\nlet partition hi j store a =\n  if j >= hi - 1 then (store, swap store (hi - 1) a)\n  else if Array.unsafeGet j a < Array.unsafeGet (hi - 1) a then partition hi (j + 1) (store + 1) (swap store j a)\n  else partition hi (j + 1) store a\n"
+
+let sort =
+  "qsort : Int -> Int -> Array Int -> Array Int\nlet qsort lo hi a =\n  if hi - lo <= 1 then a\n  else\n    match partition hi lo lo a with\n    | (p, a2) ->\n      if p - lo < hi - p - 1 then qsort (p + 1) hi (qsort lo p a2)\n      else qsort lo p (qsort (p + 1) hi a2)\n"
+
+let consume =
+  "let gen n = Array.init n (fun k -> (k * 2654435761 + 12345) % n)\nlet checksum i acc n a = if i >= n then acc else checksum (i + 1) (acc + i * Array.unsafeGet i a) n a\npublic run : Int -> Int\nlet run n =\n  let xs = gen n\n  checksum 0 0 n (qsort 0 (Array.length xs) xs)"
+
+let program = swap ++ partition ++ sort ++ consume
+
+let length source name pairs =
+  match facts name (build source) with
+  | Some info -> Expect.isTrue name (RangeRelation.preserved info.result = pairs)
+  | _ -> Expect.fail ("no length proof for " ++ name)
+
+let parameter = RangeRelation.Param
+
+let size = RangeRelation.Size
+
+let zero = RangeRelation.Zero
+
+let edge name input left right expected =
+  match facts name (build program) with
+  | Some info ->
+    let edges = if input then info.entry else info.result
+    Expect.isTrue name (Dict.get (left, right) edges = Some expected)
+  | _ -> Expect.fail name
+
+let change before after =
+  let first = build before
+  let revision = run after first.db
+  let clean = build after
+  let restored = run before revision.db
+  let warm = run before restored.db
+  Expect.isTrue "a changed caller must invalidate the proof, restoring it must recover the object" (checks first "at" = Some false && checks revision "at" = Some true && revision.output = clean.output && facts "at" revision = facts "at" clean && restored.output = first.output && List.isEmpty warm.trace.runs)
+
+let growing _ =
+  match facts "count" (build count) with
+  | Some info ->
+    Expect.isTrue "a growing counter loses its initial upper bound" (Dict.get (zero, parameter 0) info.entry = Some 0 && not (Dict.member (parameter 0, zero) info.entry))
+  | _ -> Expect.fail "missing counter"
+
+let noAssumptions source =
+  match facts "at" (build source) with
+  | Some info ->
+    Expect.isTrue "an independently callable entry cannot assume arguments" (Dict.isEmpty info.entry)
+  | _ -> Expect.fail source
+
+let generated expr =
+  use ++ "let mapped input =\n  let xs = [| 42 |]\n  Array.map (fun _ -> " ++ expr ++ ") input"
+
+let safe _ =
+  match facts "at" (build (generated "at 0 0 xs")) with
+  | Some info ->
+    Expect.isTrue "generated calls can prove a nonnegative argument" (Dict.get (zero, parameter 1) info.entry = Some 0)
+  | None -> Expect.fail "missing generated call"
+
+let stable _ =
+  let before = build use
+  let next = run (use ++ "let unrelated x = x + 1") before.db
+  let affected key = key = FunctionalBackend.Object (Global.name "M" "at")
+  Expect.isTrue "a stable projected range cuts off before emission" (checks next "at" = Some false && not (List.any affected next.trace.runs) && facts "at" before = facts "at" next)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "private entry and result bounds" [
+  Test.test "dominating external zero and an ascending loop" (fun _ -> verify dot "dot" false),
+  Test.test "preserve masked buckets across recursive probes" (fun _ -> verify probe "probe" false),
+  Test.test "a growing counter has no invented upper bound" growing,
+  Test.test "an in-place swap returns the input length" (fun _ -> length swap "swap" [(-1, 2)]),
+  Test.test "a recursive partition transfers its array field" (fun _ -> length (swap ++ partition) "partition" [
+    (1, 3)
+  ]),
+  Test.test "a recursive sort preserves its input length" (fun _ -> length (swap ++ partition ++ sort) "qsort" [
+    (-1, 2)
+  ]),
+  Test.test "a growing result cannot claim equal length" (fun _ -> length "let extend xs = Array.push 7 xs" "extend" []),
+  Test.test "a fresh mapped array has no alias proof" (fun _ -> length "let mapped xs = Array.map (fun x -> x + x) xs" "mapped" []),
+  Test.test "a changed recursive argument can invalidate a result length" (fun _ -> length "let grow xs n = if n <= 0 then xs else grow (Array.push n xs) (n - 1)" "grow" []),
+  Test.test "one branch returning another array invalidates both candidates" (fun _ -> length "f : Bool -> Array Int -> Array Int -> Array Int\nlet f b x y = if b then x else y" "f" []),
+  Test.test "a pivot is strictly below the initial upper bound" (fun _ ->
+    edge "partition" false (RangeRelation.Value 0) (parameter 0) (-1)),
+  Test.test "the pivot is nonnegative" (fun _ ->
+    edge "partition" false zero (RangeRelation.Value 0) 0),
+  Test.test "an initialized array is at least as long as its count" (fun _ ->
+    edge "gen" false (parameter 0) (RangeRelation.Length (-1)) 0),
+  Test.test "the recursive upper bound lies below the returned length" (fun _ ->
+    edge "qsort" true (parameter 1) (size 2) 0),
+  Test.test "a checksum receives the size of the original input" (fun _ ->
+    edge "checksum" true (parameter 2) (size 3) 0),
+  Test.test "a partition scan has no redundant check" (fun _ -> verify program "partition" false),
+  Test.test "a checksum loop has no redundant check" (fun _ -> verify program "checksum" false),
+  Test.test "an unrelated public read keeps its check" (fun _ ->
+    verify (program ++ "\npublic peek : Int -> Array Int -> Int\nlet peek i a = Array.unsafeGet i a") "peek" true),
+  Test.test "public arguments are unknown" (fun _ -> noAssumptions ("public " ++ use)),
+  Test.test "internal arguments are unknown" (fun _ -> noAssumptions ("internal " ++ use)),
+  Test.test "a stored function has unknown callers" (fun _ -> noAssumptions escaped),
+  Test.test "a contract has independent inputs" (fun _ -> noAssumptions contract),
+  Test.test "a generated loop can retain a first-class reference" (fun _ ->
+    noAssumptions (generated "at 0")),
+  Test.test "a generated call establishes a lower bound" safe,
+  Test.test "a wrapping caller cannot establish a lower bound" (fun _ ->
+    verify (worker ++ difference) "at" true),
+  Test.test "an invalid second caller weakens a valid first one" (fun _ ->
+    change use (use ++ "let bad () = at 0 1 [| 42 |]")),
+  Test.test "a generated caller contributes to the meet" (fun _ ->
+    change (worker ++ "let good xs = at 0 0 [| 42 |]") (generated "at 0 (-1) xs")),
+  Test.test "adding a contract removes ordinary caller assumptions" (fun _ -> change use contract),
+  Test.test "a first-class edit reintroduces the ordinary check" (fun _ -> change use escaped),
+  Test.test "unrelated edits stop at the projected signature" stable
+]

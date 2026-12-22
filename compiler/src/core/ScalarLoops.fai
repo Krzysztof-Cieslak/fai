@@ -1,0 +1,110 @@
+module ScalarLoops
+
+// In a counted loop, an exact fixed point can skip the remaining transitions.
+// The entry test and the final branch still execute at the terminal counter.
+// Require a single straight-line step: besides a signed unit step it can
+// contain only Float arithmetic, with no path from the counter to the state.
+let scalar rep = rep = Anf.Raw || rep = Anf.Real
+
+let literal binding =
+  match binding.op with
+  | Anf.Literal _ -> true
+  | _ -> false
+
+let floating repr id = Dict.get id repr = Some Anf.Real
+
+let independent repr binding =
+  match binding.op with
+  | Anf.Literal _ -> true
+  | Anf.Negate x -> floating repr x
+  | Anf.Bundle fields -> List.all (floating repr) fields
+  | Anf.Component base index ->
+    match Dict.get base repr with
+    | Some (Anf.Spread width) -> index >= 0 && index < width
+    | _ -> false
+  | Anf.Arithmetic op x y ->
+    floating repr x && floating repr y && List.member op ["+", "-", "*", "/"]
+  | _ -> false
+
+let advance repr counter next delta body binding =
+  if binding.id <> next then
+    independent repr binding
+  else
+    match binding.op with
+    | Anf.Arithmetic op left right ->
+      op = delta && left = counter && List.any (fun def ->
+        def.id = right && def.op = Anf.Literal 1) body
+    | _ -> false
+
+let change repr counter pair =
+  let (old, next) = pair
+  old = counter || old = next || (floating repr old && floating repr next)
+
+let finish counter limit pair =
+  let (old, next) = pair
+  if old = counter then limit else next
+
+// Float equality in Fai compares the complete bit pattern, including
+// signed zeros and NaN payloads. A difference in any lane resumes the loop.
+let guards site resume pending builder =
+  match pending with
+  | [] -> builder
+  | (before, after) :: rest ->
+    let (same, a) = Anf.add site Anf.Word (Anf.Compare "=" before after) builder
+    let (next, b) = Anf.reserve [] a
+    guards site resume rest (Anf.enter next (Anf.branch same next resume b))
+
+shortcut : Anf.Builder -> Anf.Function -> Anf.Block -> Anf.Block -> Anf.Block -> Int -> List (Int * Int) -> List Int -> List Int -> Anf.Function
+let shortcut supply fn entry done step site checks final ordinary =
+  let start = { supply with
+    bindings = List.reverse step.bindings,
+    closed = [],
+    current = step.label
+  }
+  let (resume, a) = Anf.reserve [] start
+  let b = Anf.finish (Anf.Recur final) (guards site resume checks a)
+  let built = Anf.finish (Anf.Recur ordinary) (Anf.enter resume b)
+  { fn with blocks = entry :: done :: List.reverse built.closed, repr = built.repr }
+
+consider : Anf.Builder -> Anf.Function -> Anf.Block -> Anf.Block -> Anf.Block -> Anf.Binding -> List Int -> Anf.Function
+let consider supply fn entry done step test args =
+  match test.op with
+  | Anf.Compare op counter limit ->
+    let pairs = List.zip fn.arguments args
+    let delta = if op = ">=" then "+" else "-"
+    let changed pair =
+      let (old, next) = pair
+      old <> next && floating fn.repr old
+    let lanes = List.filter changed pairs
+    let induction pair =
+      let (old, _) = pair
+      old = counter
+    match List.find induction pairs with
+    | Some (_, next) ->
+      let valid = advance fn.repr counter next delta step.bindings
+      if (op = ">=" || op = "<=") && counter <> limit && Dict.get counter fn.repr = Some Anf.Raw && Dict.get limit fn.repr = Some Anf.Raw && not (List.isEmpty lanes) && List.all (change fn.repr counter) pairs && List.any (fun b ->
+        b.id = next) step.bindings && List.all valid step.bindings then
+        shortcut supply fn entry done step test.origin lanes (List.map (finish counter limit) pairs) args
+      else
+        fn
+    | None -> fn
+  | _ -> fn
+
+internal optimize : Anf.Builder -> Anf.Function -> Anf.Function
+let optimize supply fn =
+  match fn.blocks with
+  | [entry, done, step] ->
+    match (entry.exit, done.exit, step.exit) with
+    | (Anf.Branch flag yes no, Anf.Return _, Anf.Recur args) ->
+      if yes <> done.label.id || no <> step.label.id || List.length args <> List.length fn.arguments || List.length args > 10 || not (List.all scalar fn.shape.inputs) || List.length step.bindings > 128 then
+        fn
+      else
+        match List.reverse entry.bindings with
+        | test :: rest ->
+          if test.id = flag && List.all literal rest then
+            consider supply fn entry done step test args
+          else
+            fn
+        | _ -> fn
+    | _ -> fn
+  | _ -> fn

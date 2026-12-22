@@ -82,6 +82,7 @@ internal type Module = {
   headers : Dict Global.Name Header,
   locations : Dict Global.Name Locations,
   name : String,
+  typeSites : Dict Global.Name TypeSyntax.Sites,
   typeSpans : Dict Global.Name Syntax.Span
 }
 
@@ -94,6 +95,11 @@ let error id origin code message = {
   reason = Global.problem code message
 }
 
+let typeSite target sites =
+  match sites with
+  | [] -> None
+  | (key, site) :: rest -> if key = target then Some site else typeSite target rest
+
 internal locate : Module -> Problem -> Syntax.Issue
 let locate file problem =
   let span =
@@ -105,9 +111,29 @@ let locate file problem =
         let primary = Dict.getOr locations.binding problem.origin locations.positions
         match problem.reason.code with
         | "FAI2008" | "FAI4002" -> Dict.getOr primary problem.origin locations.related
+        | "FAI4001" ->
+          match Dict.get problem.id file.bodies with
+          | Some body ->
+            if Dict.member problem.origin body.nodes then
+              primary
+            else
+              Dict.getOr primary problem.origin locations.related
+          | None -> primary
         | _ -> primary
     | None -> Dict.getOr file.header problem.id file.typeSpans
-  Global.issue span problem.reason
+  let reason = problem.reason
+  match reason.typeUse with
+  | None -> Global.issue span reason
+  | Some (_, name, arity) ->
+    match Option.andThen (typeSite (name, arity)) (Dict.get problem.id file.typeSites) with
+    | None -> Global.issue span reason
+    | Some site ->
+      let quoted = "`" ++ site.kind ++ "`"
+      let display text = String.join quoted (String.split ("`" ++ name ++ "`") text)
+      Global.issue site.span { reason with
+        help = Option.map display reason.help,
+        message = display reason.message
+      }
 
 internal type Context = {
   names : Set String,

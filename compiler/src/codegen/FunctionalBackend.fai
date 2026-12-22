@@ -14,8 +14,10 @@ internal type Key =
   | Storage
   | References String
   | SourceGroups
+  | SourceComponent Global.Name
   | CallGroups (List Global.Name)
   | Eligible Global.Name
+  | Helpers Global.Name
   | Factory Global.Name
   | Lower Global.Name
   | Calls Global.Name
@@ -24,6 +26,11 @@ internal type Key =
   | Component Global.Name
   | Analyze (List Global.Name)
   | Borrow Global.Name
+  | EscapeGroup (List Global.Name)
+  | EscapeOf Global.Name
+  | FileBounds String
+  | BoundsOf Global.Name
+  | CheckedAccess Global.Name
   | Convention Global.Name
   | OwnershipOf Global.Name
   | Emitted Global.Name
@@ -39,10 +46,15 @@ internal type Value =
   | Definitions (List Global.Name)
   | Edges (Dict Global.Name (List Global.Name))
   | Helper (Option FunctionInfo.Typed)
+  | HelpersOf FunctionalOptimize.Helpers
   | Body Anf.Definition
   | Components (Dict Global.Name (List Global.Name))
   | Loans ScalarBorrow.Signatures
   | Borrowed (List Bool)
+  | Profiles Escape.Profiles
+  | Retention (List Escape.Use)
+  | BoundsTable (Dict Global.Name (RangeRelation.Signature * IndexProof.Proof))
+  | BoundsFor RangeRelation.Signature IndexProof.Proof
   | Abi CallFacts.Signature
   | Function Owned.Definition
   | Native Machine.Batch
@@ -79,6 +91,7 @@ let settings key input =
     | _ -> defaults
   if key = Lowering then
     Query.Done (Options { defaults with
+      aggregateHelpers = opts.aggregateHelpers,
       bounds = opts.bounds,
       callbacks = opts.callbacks,
       collections = opts.collections,
@@ -109,9 +122,25 @@ let references value =
     Query.Done (Edges (Dict.map (fun _ body -> body.globals) file.bodies))
   | _ -> Query.Done (Edges Dict.empty)
 
+// A signature can cut an inference cycle without cutting native recursion.
+// Check the full reference component before copying a non-leaf helper.
+let nonrecursive typed graph =
+  match graph with
+  | Definitions [_] -> Query.Done (Helper (Some typed))
+  | _ -> Query.Done (Helper None)
+
 let eligible value =
   match semantic value with
-  | FunctionalQueries.Checked typed -> Query.Done (Helper (FunctionalOptimize.eligible typed))
+  | FunctionalQueries.Checked typed ->
+    match FunctionalOptimize.eligible typed with
+    | None -> Query.Done (Helper None)
+    | Some candidate ->
+      if not (List.isEmpty (TestSite.discarded candidate)) then
+        Query.Done (Helper None)
+      else if FunctionalOptimize.leaf candidate then
+        Query.Done (Helper (Some candidate))
+      else
+        Query.Demand (SourceComponent typed.body.id) (nonrecursive candidate)
   | _ -> Query.Done (Helper None)
 
 let factory value =
@@ -141,36 +170,91 @@ let factories controls helpers typed pending seen known =
           factories controls helpers typed (List.append (DictionaryChoice.dependencies entry) rest) visited (Dict.insert id entry known)
         | _ -> factories controls helpers typed rest visited known)
 
-helpers : FunctionalOptimize.Options -> FunctionInfo.Typed -> List Global.Name -> FunctionalOptimize.Helpers -> Step
-let helpers controls typed pending known =
-  match pending with
-  | [] ->
-    if controls.dictionaries && not (Dict.isEmpty typed.selections) then
-      let exposed = DictionaryChoice.expose typed
-      let roots = DictionaryChoice.requests exposed
-      factories controls known exposed roots (Set.singleton typed.body.id) Dict.empty
-    else
-      lowered controls known typed Dict.empty
-  | id :: rest ->
-    Query.Demand (Eligible id) (fun result ->
-      match result with
-      | Helper (Some candidate) -> helpers controls typed rest (Dict.insert id candidate known)
-      | _ -> helpers controls typed rest known)
+let ready controls typed known =
+  if controls.dictionaries && not (Dict.isEmpty typed.selections) then
+    let exposed = DictionaryChoice.expose typed
+    let roots = DictionaryChoice.requests exposed
+    factories controls known exposed roots (Set.singleton typed.body.id) Dict.empty
+  else
+    lowered controls known typed Dict.empty
 
-let candidate caller id target =
+// Bound the transitive search independently of the instruction copy
+// budget. Visit each definition at most once, including rejected helpers.
+helpers : FunctionalOptimize.Options -> List Global.Name -> Set Global.Name -> FunctionalOptimize.Helpers -> Step
+let helpers controls pending seen known =
+  match pending with
+  | [] -> Query.Done (HelpersOf known)
+  | id :: rest ->
+    if Set.size seen > 32 then
+      Query.Done (HelpersOf known)
+    else if Set.member id seen then
+      helpers controls rest seen known
+    else
+      Query.Demand (Eligible id) (admit controls id rest (Set.insert id seen) known)
+
+admit : FunctionalOptimize.Options -> Global.Name -> List Global.Name -> Set Global.Name -> FunctionalOptimize.Helpers -> Value -> Step
+let admit controls id rest seen known result =
+  match result with
+  | Helper (Some helper) ->
+    let expand = controls.aggregateHelpers
+    if Pipeline.generates controls helper then
+      helpers controls rest seen known
+    else if expand || helper.signature.arity = 0 || (Dict.size helper.body.nodes <= 16 && FunctionalOptimize.leaf helper) then
+      let extra = if expand then candidates controls helper else []
+      helpers controls (List.append extra rest) seen (Dict.insert id helper known)
+    else
+      helpers controls rest seen known
+  | _ -> helpers controls rest seen known
+
+type Candidates = Set Global.Name * Set Global.Name
+
+candidate : FunctionalOptimize.Options -> Global.Name -> Global.Name -> FunctionInfo.Target -> Candidates -> Candidates
+let candidate controls caller id target acc =
   match target with
-  | FunctionInfo.Function sig -> id.scope = caller.scope && id <> caller && sig.arity > 0
-  | _ -> false
+  | FunctionInfo.Function sig ->
+    let (functions, values) = acc
+    if id.scope <> caller.scope || id = caller then
+      acc
+    else if sig.arity > 0 || (controls.aggregateHelpers && FunctionalOptimize.constantType sig) then
+      (Set.insert id functions, values)
+    else if FunctionalOptimize.scalarValue sig then (functions, Set.insert id values) else acc
+  | _ -> acc
+
+// Reading a function value without applying it needs only its signature.
+// Request an initializer body only for direct applications we can reduce.
+let applied body values _ op known =
+  match op with
+  | Functional.Application head [_] ->
+    match FunctionalOptimize.direct body head with
+    | Some name -> if Set.member name values then Set.insert name known else known
+    | None -> known
+  | _ -> known
+
+candidates : FunctionalOptimize.Options -> FunctionInfo.Typed -> List Global.Name
+let candidates controls typed =
+  let (functions, values) =
+    Dict.foldl (candidate controls typed.body.id) (Set.empty, Set.empty) typed.targets
+  if Set.isEmpty values then
+    Set.toList functions
+  else
+    Set.toList (Dict.foldl (applied typed.body values) functions typed.body.nodes)
+
+let gatherHelpers id result options =
+  match (semantic result, options) with
+  | (FunctionalQueries.Checked typed, Options controls) ->
+    helpers controls (candidates controls typed) (Set.singleton id) Dict.empty
+  | _ -> Query.Done (Helper None)
 
 let lower id result options =
   match (semantic result, options) with
   | (FunctionalQueries.Checked typed, Options controls) ->
-    let potential =
-      if controls.inline then
-        Dict.keys (Dict.filter (candidate typed.body.id) typed.targets)
-      else
-        []
-    helpers controls typed potential Dict.empty
+    if controls.inline && not (Dict.isEmpty typed.targets) then
+      Query.Demand (Helpers id) (fun answer ->
+        match answer with
+        | HelpersOf known -> ready controls typed known
+        | _ -> rejected id "missing inline dependencies")
+    else
+      ready controls typed Dict.empty
   | (FunctionalQueries.Problem problem, _) -> Query.Done (Rejected problem)
   | _ -> rejected id "missing typed definition"
 
@@ -301,6 +385,114 @@ let summary members rest local targets result =
     analyze members rest (fact :: local) (Set.union targets (ScalarBorrow.targets fact))
   | _ -> Query.Done result
 
+let profile id group =
+  match group with
+  | Profiles profiles ->
+    match Dict.get id profiles with
+    | Some uses -> Query.Done (Retention uses)
+    | None -> failed "missing closure escape profile"
+  | _ -> Query.Done group
+
+let retention id result =
+  match result with
+  | Definitions members -> Query.Demand (EscapeGroup members) (profile id)
+  | _ -> Query.Done result
+
+profiles : List Global.Name -> Escape.Profiles -> (Escape.Profiles -> Step) -> Step
+let profiles pending known finish =
+  match pending with
+  | [] -> finish known
+  | id :: rest ->
+    Query.Demand (EscapeOf id) (fun answer ->
+      match answer with
+      | Retention uses -> profiles rest (Dict.insert id uses known) finish
+      | _ -> Query.Done answer)
+
+escapeGroup : Set Global.Name -> List Global.Name -> List Escape.Summary -> Set Global.Name -> Step
+let escapeGroup members pending local needed =
+  match pending with
+  | [] ->
+    let outside = Set.toList (Set.difference needed members)
+    profiles outside Dict.empty (fun facts -> Query.Done (Profiles (Escape.solve local facts)))
+  | id :: rest -> Query.Demand (Lower id) (escapeSummary members rest local needed)
+
+let escapeSummary members rest local needed body =
+  match body with
+  | Body def ->
+    let fact = Escape.summarize def
+    escapeGroup members rest (fact :: local) (Set.union needed (Escape.targets fact))
+  | _ -> Query.Done body
+
+// An incomplete caller set cannot prove anything. Check the complete file,
+// including nested modules, or retain the local checks. A private function
+// mentioned in a contract can also receive inputs from its generated harness.
+let contractInputs id body names =
+  if Global.contract id then Set.union names (Set.fromList body.globals) else names
+
+let noBounds = Query.Done (BoundsTable Dict.empty)
+
+rangeBodies : List Global.Name -> Int -> Set Global.Name -> ArrayBounds.Bodies -> Step
+let rangeBodies ids left contracts known =
+  match ids with
+  | [] ->
+    let table = ArrayBounds.solve known contracts
+    let lookup name shape =
+      match Dict.get name known with
+      | Some body -> (shape, ArrayBounds.proof table name body)
+      | None -> (RangeRelation.empty, IndexProof.none)
+    Query.Done (BoundsTable (Dict.map lookup table))
+  | id :: rest ->
+    Query.Demand (Lower id) (fun body ->
+      Query.Demand (Frontend (FunctionalQueries.Represented id)) (rangeBody rest left contracts known body))
+
+let rangeBody rest left contracts known result frontend =
+  match (result, semantic frontend) with
+  | (Body def, FunctionalQueries.Checked typed) ->
+    let cost = ArrayBounds.size def
+    if cost > left then
+      noBounds
+    else
+      let prepared = ArrayBounds.prepare typed def
+      rangeBodies rest (left - cost) contracts (Dict.insert def.id prepared known)
+  | _ -> noBounds
+
+let fileBounds answer =
+  match semantic answer with
+  | FunctionalQueries.Collected file ->
+    if Dict.size file.bodies > 64 then
+      noBounds
+    else
+      let blocked = Dict.foldl contractInputs Set.empty file.bodies
+      let roots = List.filter (fun id -> not (Global.contract id)) (Dict.keys file.bodies)
+      rangeBodies roots 2048 blocked Dict.empty
+  | _ -> noBounds
+
+let boundsOf id result =
+  match result with
+  | BoundsTable table ->
+    let (shape, proof) = Dict.getOr (RangeRelation.empty, IndexProof.none) id table
+    Query.Done (BoundsFor shape proof)
+  | _ -> Query.Done result
+
+let specializeAccess def options result =
+  match result with
+  | BoundsFor _ proof ->
+    if proof = IndexProof.none then
+      Query.Done (Body def)
+    else
+      let next = IndexProof.apply options proof def.entry
+      Query.Done (Body { def with entry = next })
+  | _ -> Query.Done result
+
+let access id result options =
+  match (result, options) with
+  | (Body def, Options settings) ->
+    if settings.bounds && ArrayBounds.needed def.entry && Option.isNone (Global.owner id) && Option.isNone (Global.harness id) then
+      Query.Demand (BoundsOf id) (specializeAccess def settings)
+    else
+      Query.Done result
+  | _ -> Query.Done result
+
 let convention body options =
   match (body, options) with
   | (Body definition, Options controls) ->
@@ -313,16 +505,21 @@ let convention body options =
       Query.Done (Abi (CallFacts.signature controls definition []))
   | _ -> Query.Done body
 
+let insert def controls known cells facts =
+  match Ownership.insertWith controls known cells facts def with
+  | Ok owned ->
+    match OwnershipVerify.check owned with
+    | Ok _ -> Query.Done (Function owned)
+    | Err reason -> rejected def.id reason
+  | Err why -> rejected def.id why
+
 entries : Anf.Definition -> FunctionalOptimize.Options -> List Global.Name -> CallFacts.Table -> Step
 let entries def controls ids known =
   match ids with
   | [] ->
-    match Ownership.insert controls known def with
-    | Ok owned ->
-      match OwnershipVerify.check owned with
-      | Ok _ -> Query.Done (Function owned)
-      | Err reason -> rejected def.id reason
-    | Err why -> rejected def.id why
+    let cells = ClosureUse.analyze known def
+    let needed = if controls.stack then ClosureUse.targets cells else []
+    profiles needed Dict.empty (insert def controls known cells)
   | id :: rest ->
     Query.Demand (Convention id) (fun result ->
       match result with
@@ -386,6 +583,7 @@ let launcher id answer =
       | Abi facts ->
         startup (Result.mapError ProgramEntry.Restricted (NativeBatch.launcher id typed.signature facts))
       | _ -> Query.Done result)
+  | FunctionalQueries.Problem issue -> Query.Done (Rejected issue)
   | _ -> failed "invalid main definition"
 
 entry : Global.Name -> (ProgramEntry.Entry -> Step) -> Step
@@ -397,6 +595,7 @@ let entry id done =
         match result with
         | Abi facts -> done { facts = facts, id = id, signature = typed.signature }
         | _ -> Query.Done result)
+    | FunctionalQueries.Problem issue -> Query.Done (Rejected issue)
     | _ -> failed ("invalid entry declaration " ++ Global.text id))
 
 reachable : List Global.Name -> Set Global.Name -> Step
@@ -419,8 +618,12 @@ let evaluate key =
   | Lowering | Storage -> Query.Input Controls (settings key)
   | References path -> Query.Demand (Frontend (FunctionalQueries.File path)) references
   | SourceGroups -> Query.Input (Front ScalarQueries.Members) sourceGroups
+  | SourceComponent id -> Query.Demand SourceGroups (component id)
   | CallGroups members -> edges members Dict.empty
   | Eligible id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) eligible
+  | Helpers id ->
+    Query.Demand (Frontend (FunctionalQueries.Represented id)) (fun result ->
+      Query.Demand Lowering (gatherHelpers id result))
   | Factory id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) factory
   | Lower id ->
     match Global.owner id with
@@ -437,8 +640,14 @@ let evaluate key =
     | None -> Query.Demand SourceGroups (actualGroup id)
   | Analyze members -> analyze (Set.fromList members) members [] Set.empty
   | Borrow id -> Query.Demand (Component id) (borrow id)
+  | EscapeGroup members -> escapeGroup (Set.fromList members) members [] Set.empty
+  | EscapeOf id -> Query.Demand (Component id) (retention id)
+  | FileBounds scope -> Query.Demand (Frontend (FunctionalQueries.Module scope)) fileBounds
+  | BoundsOf id -> Query.Demand (FileBounds (Global.file id.scope)) (boundsOf id)
+  | CheckedAccess id -> Query.Demand (Lower id) (fun body -> Query.Demand Lowering (access id body))
   | Convention id -> Query.Demand (Lower id) (fun body -> Query.Demand Storage (convention body))
-  | OwnershipOf id -> Query.Demand (Lower id) (fun body -> Query.Demand Storage (owned body))
+  | OwnershipOf id ->
+    Query.Demand (CheckedAccess id) (fun body -> Query.Demand Storage (owned body))
   | Emitted id -> Query.Demand (OwnershipOf id) object
   | Combined members -> combine members Dict.empty
   | Object id -> Query.Demand (Component id) (fun group -> Query.Demand Lowering (choose id group))

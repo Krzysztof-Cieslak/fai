@@ -285,6 +285,7 @@ def required():
         "unrelated-check", "unrelated-jit", "unrelated-aot", "reached-error", "unrelated-again",
         "test-list", "test-pass", "test-human", "test-filter", "test-focus", "test-deny", "test-blocked",
         "test-crash", "test-property", "test-failure", "test-aliased-assertion", "junit-failure",
+        "test-discarded", "test-discarded-list", "test-discarded-check", "test-discarded-repaired",
         "test-discovery-timeout", "test-cancellation",
         "test-active-edit", "test-active-repair",
         "pure-stream-check", "pure-stream-test",
@@ -668,6 +669,24 @@ def test_reports(clients, project):
     site = alias["diagnostics"][0]["primary"]
     check(cases.read_bytes()[site["byteStart"]:site["byteEnd"]] == b"Expect.equal",
           "first-class assertion lost its original range")
+    discarded = ('module Cases\n// λ\nlet unused _ =\n  let _ = Expect.fail "unlinked"\n  Test.pass\n'
+                 'let body _ =\n  let ignored = Expect.fail "lost"\n  let _ = Test.pass\n  Test.pass\n'
+                 'tests : Test.Suite Test.Context { }\n'
+                 'let tests = Test.describe "both" [Test.test "one" body, Test.test "two" body]\n')
+    write(cases, discarded)
+    checked = clients.pair("test-discarded-check", project, "check", "--no-examples")
+    check(not checked["diagnostics"], "discarded checks should only be reported during lowering")
+    for label, extra in (("test-discarded-list", ["--list"]), ("test-discarded", [])):
+        observed = clients.pair(label, project, *options, *extra)
+        diagnostics = observed["diagnostics"]
+        ranges = [d["primary"] for d in diagnostics]
+        check([(d["code"], d["severity"]) for d in diagnostics] == [("FAI6011", "warning")] * 2
+              and [cases.read_bytes()[r["byteStart"]:r["byteEnd"]] for r in ranges] ==
+              [b'Expect.fail "lost"', b'Test.pass'], "missing or duplicated discarded check")
+    write(cases, discarded.replace('Expect.fail "lost"\n  let _ = Test.pass\n  Test.pass',
+                                   "Test.pass\n  let later _ = ignored\n  later ()"))
+    repaired = clients.pair("test-discarded-repaired", project, *options)
+    check(not repaired["diagnostics"], "a captured check is still in use")
     write(cases, CASES)
     write(project / "Arithmetic.fai", ARITHMETIC.replace("inc 1 = 2", "inc 1 = 3"))
     clients.pair("example-failure", project, "check", status=1)

@@ -112,12 +112,34 @@ let validCall ctx binding =
   | Anf.Pair cursor owner ->
     result = Some Anf.IntState && Dict.get cursor table = Some Anf.Raw && word owner
   | Anf.First id -> Dict.get id table = Some Anf.IntState && result = Some Anf.Raw
+  | Anf.Pack ids ->
+    let n = List.length ids
+    n >= 2 && n <= 7 && result = Some (Anf.Fields n) && List.all word ids
+  | Anf.Part id index ->
+    match Dict.get id table with
+    | Some (Anf.Fields n) -> index >= 0 && index < n && word binding.id
+    | _ -> false
+  | Anf.Unpack id tag ->
+    match Dict.get id table with
+    | Some (Anf.Split ok error) -> (tag = 0 || tag = 1) && result = Some (Anf.payload ok error tag)
+    | _ -> false
   | Anf.Tagged tag id ->
-    word id && ((result = Some Anf.Niche && tag = 1) || (result = Some Anf.Outcome && (tag = 0 || tag = 1)))
-  | Anf.Payload id | Anf.Encode id -> special id && word binding.id
+    match result with
+    | Some (Anf.Split ok error) ->
+      (tag = 0 || tag = 1) && Dict.get id table = Some (Anf.payload ok error tag)
+    | _ ->
+      word id && ((result = Some Anf.Niche && tag = 1) || (result = Some Anf.Outcome && (tag = 0 || tag = 1)))
+  | Anf.Payload id ->
+    match Dict.get id table with
+    | Some Anf.Niche | Some Anf.Outcome | Some Anf.IntState -> word binding.id
+    | _ -> false
+  | Anf.Encode id -> special id && word binding.id
   | Anf.Decode id -> word id && special binding.id
   | Anf.Tag id ->
-    Anf.tracked table id && Dict.get id table <> Some Anf.IntState && result = Some Anf.Raw
+    match Dict.get id table with
+    | Some Anf.Word | Some Anf.Niche | Some Anf.Outcome | Some (Anf.Split _ _) ->
+      result = Some Anf.Raw
+    | _ -> false
   | Anf.FieldAt base index ->
     reps table [base, index, binding.id] = [Some Anf.Word, Some Anf.Raw, Some Anf.Word]
   | Anf.UpdateAt base index value ->
@@ -209,6 +231,54 @@ let loop ctx args =
   let forwarded = List.zip ctx.fn.signature.borrowed (List.zip fn.arguments args)
   reps fn.repr args = List.map Some fn.shape.inputs && List.all validLoan forwarded
 
+// Linking writes through a field address. Prove that every destination is
+// a distinct, unpublished compact cell, and that replacing its placeholder
+// cannot discard an owner. The placeholder must be local to this block.
+type Destinations = { empty : Set Int, pending : Dict Int Int }
+
+destination : Dict Int Anf.Rep -> Set Int -> Option Destinations -> Owned.Step -> Option Destinations
+let destination types cells checked step =
+  let untouched id = if Set.member id cells then None else checked
+  match (checked, step) with
+  | (None, _) -> None
+  | (_, Owned.Dup id) | (_, Owned.Drop id) | (_, Owned.Reset id) -> untouched id
+  | (Some state, Owned.Eval binding _) ->
+    if List.any (fun id -> Set.member id cells) (Anf.inputs binding.op) then
+      None
+    else
+      match Dict.get binding.id state.pending with
+      | None ->
+        if binding.op = Anf.Immediate 1 then
+          Some { state with empty = Set.insert binding.id state.empty }
+        else
+          untouched binding.id
+      | Some index ->
+        match binding.op with
+        | Anf.Make tag fields ->
+          let word id = Dict.get id types = Some Anf.Word
+          let empty id = Set.member id state.empty
+          if index < 0 || tag < 0 || tag > 2047 || List.length fields > 15 || not (word binding.id && List.all word fields) then
+            None
+          else if Option.withDefault false (Option.map empty (List.head (List.drop index fields))) then
+            Some { state with pending = Dict.remove binding.id state.pending }
+          else
+            None
+        | _ -> None
+
+links : Context -> List Owned.Step -> List Anf.Hole -> List Int -> Bool
+let links ctx steps holes args =
+  let fields = Dict.fromList (List.map (fun h -> (h.cell, h.index)) holes)
+  let fn = ctx.fn.original
+  if fn.shape.output <> Anf.Word || List.isEmpty holes || Dict.size fields <> List.length holes || List.any (fun id ->
+    Dict.member id fields) args then
+    false
+  else
+    let cells = Set.fromList (Dict.keys fields)
+    let initial = Some { empty = Set.empty, pending = fields }
+    match List.foldl (destination fn.repr cells) initial steps with
+    | Some state -> Dict.isEmpty state.pending
+    | None -> false
+
 block : Context -> Option String -> Owned.Block -> Option String
 let block ctx previous source =
   if Option.isSome previous then
@@ -232,7 +302,14 @@ let block ctx previous source =
     match source.exit with
     | Anf.Branch _ yes no -> both (edge ctx next yes [] source.yes) (edge ctx next no [] source.no)
     | Anf.Jump dest args -> edge ctx next dest args []
-    | Anf.Recur args | Anf.Link _ args ->
+    | Anf.Link holes args ->
+      if not (links ctx source.steps holes args) then
+        Some "invalid recursive construction destination"
+      else if loop ctx args then
+        finish ctx next Set.empty
+      else
+        Some "invalid loop argument transfer"
+    | Anf.Recur args ->
       if loop ctx args then finish ctx next Set.empty else Some "invalid loop argument transfer"
     | Anf.Return id ->
       if Dict.get id ctx.fn.original.repr = Some ctx.fn.signature.shape.output then

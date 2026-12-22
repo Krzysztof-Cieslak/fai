@@ -1,0 +1,94 @@
+module OwnedReturns
+
+type Named = { a : Int, last : String, value : String }
+
+type Token =
+  | Text String
+  | Branch Token Token
+
+words : Int -> Result (String * String * String * Int * Int * Int * Int) (String * Int)
+let words n =
+  let label = Int.toString n
+  if n >= 0 then Ok (label, label, label, n, n, n, n) else Err (label, n)
+
+choose : Bool -> String -> Result Named String
+let choose good text = if good then Ok { a = 42, last = text ++ "!", value = text } else Err text
+
+pair : String -> String * Option String
+let pair name = (name, Some name)
+
+both : Bool -> String -> Result (String * Int) (String * Int)
+let both b text = if b then Ok (text, 20) else Err (text, 22)
+
+wrapped : String -> Result (Token * List Token) String
+let wrapped s =
+  let t = Text s
+  Ok (Branch t t, [t])
+
+let consume value =
+  match value with
+  | Ok (first, second, third, x, y, z, w) ->
+    if first = second && first = third && x = y && z = w then first else "bad"
+  | Err (s, n) -> s ++ ":" ++ Int.toString n
+
+let via f x = f x
+
+let delayed value = fun _ -> value
+
+let render result =
+  match result with
+  | Ok { a, last, value } -> Int.toString a ++ ":" ++ value ++ ":" ++ last
+  | Err s -> "error:" ++ s
+
+let total value =
+  match value with
+  | Ok (_, n) -> n
+  | Err (_, n) -> n
+
+let accumulate n sum =
+  if n = 0 then
+    sum
+  else
+    match both (n % 2 = 0) "repeat" with
+    | Ok (_, k) -> accumulate (n - 1) (sum + k)
+    | Err (_, k) -> accumulate (n - 1) (sum + k)
+
+let report p =
+  match p with
+  | (left, Some right) -> left ++ ":" ++ right
+  | _ -> "bad"
+
+let announce s =
+  let _ = stdConsole.writeLine s
+  s
+
+ordered : Unit -> Result Named String / { Console }
+let ordered _ = Ok { a = 42, last = announce "last", value = announce "value" }
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let print s = rt.console.writeLine s
+  let big = words 9223372036854775807
+  let small = via words (-9223372036854775808)
+  let stored = [| big, small |]
+  let _ = print (consume big)
+  let _ = print (consume small)
+  let _ =
+    print (if Array.unsafeGet 0 stored = big && Array.unsafeGet 1 stored = small then
+      "same"
+    else
+      "bad")
+  let name = Int.toString 17
+  let keep = delayed (via (choose false) name)
+  let _ = print (render (if name = "17" then choose true name else keep ()))
+  let _ = print (render (keep ()))
+  let _ = print (report (via pair name))
+  let _ = print (report (pair name))
+  let _ = print (Int.toString (total (via (both false) name) + total (both true name)))
+  let _ =
+    match wrapped name with
+    | Ok (Branch (Text a) (Text b), [Text c]) -> print (a ++ b ++ c)
+    | _ -> print "bad"
+  let _ = print (render (ordered ()))
+  let _ = words 42
+  print (Int.toString (accumulate 100000 0))

@@ -201,10 +201,11 @@ let ordinary typesOnly tree id =
 type Contents = {
   definitions : Algebra.Definitions,
   resolved : Resolved,
+  typeSites : Dict Global.Name TypeSyntax.Sites,
   typeSpans : Dict Global.Name Syntax.Span
 }
 
-type Children = { entries : Dict String (List Ast.ItemId), errors : List Syntax.Issue }
+type Children = { duplicates : Set String, entries : Dict String (List Ast.ItemId) }
 
 child : Ast.Module -> Children -> Ast.ItemId -> Children
 let child tree seen id =
@@ -212,24 +213,41 @@ let child tree seen id =
   match node.kind with
   | Ast.Nested name roots ->
     if Dict.member name seen.entries then
-      addError node.span "FAI2016" ("duplicate nested module `" ++ name ++ "`") seen
+      { seen with duplicates = Set.insert name seen.duplicates }
     else
       { seen with entries = Dict.insert name roots seen.entries }
   | _ -> seen
+
+// Peer declarations share one upper-case namespace even when a nested
+// module precedes the conflicting declaration. Report both duplicate sites.
+conflict : Ast.Module -> Set String -> List Syntax.Issue -> Ast.ItemId -> List Syntax.Issue
+let conflict tree reserved issues id =
+  let node = Ast.item tree id
+  match node.kind with
+  | Ast.Nested name _ ->
+    if Set.member name reserved then
+      let message = "`" ++ name ++ "` is already declared in this module"
+      let issue = Syntax.issue "FAI2016" node.span.start node.span.finish message
+      { issue with
+        help = Some "a module shares the upper-case namespace with types, interfaces, and constructors"
+      } :: issues
+    else
+      issues
+  | _ -> issues
 
 // Declare every peer before resolving bodies. All children contribute to
 // the same file tables so recursive groups can cross a lexical boundary.
 collectScope : Bool -> Bool -> Ast.Module -> String -> List Ast.ItemId -> ModuleSpace.Names -> Contents -> Contents
 let collectScope prelude trusted tree scope roots parent acc =
   let local = List.foldl (typeName tree) Set.empty roots
-  let children = List.foldl (child tree) { entries = Dict.empty, errors = [] } roots
+  let children = List.foldl (child tree) { duplicates = Set.empty, entries = Dict.empty } roots
   let space = ModuleSpace.extend scope local children.entries parent
   let initial = {
     annotations = Dict.empty,
     bindings = Dict.empty,
     contracts = 0,
     definitions = acc.definitions,
-    errors = children.errors,
+    errors = [],
     names = Set.empty,
     typeSpans = acc.typeSpans
   }
@@ -243,13 +261,20 @@ let collectScope prelude trusted tree scope roots parent acc =
     tree = tree
   }
   let before = acc.resolved
-  let empty = { before with errors = List.append declarations.errors before.errors }
+  let errors =
+    if Dict.isEmpty children.entries then
+      declarations.errors
+    else
+      let reserved = Set.union children.duplicates (Set.union local declarations.names)
+      List.foldl (conflict tree reserved) declarations.errors roots
+  let empty = { before with errors = List.append errors before.errors }
   let checked = Dict.foldl (orphan declarations.bindings) empty declarations.annotations
   let result =
     Dict.foldl (resolve trusted ctx declarations.annotations) checked declarations.bindings
   let here = {
     definitions = declarations.definitions,
     resolved = result,
+    typeSites = List.foldr (TypeSyntax.sites types) acc.typeSites roots,
     typeSpans = declarations.typeSpans
   }
   if Dict.isEmpty children.entries then
@@ -273,6 +298,7 @@ let scoped complete prelude path scope environment tree =
   let empty = {
     definitions = Dict.empty,
     resolved = { bodies = Dict.empty, errors = [], headers = Dict.empty, locations = Dict.empty },
+    typeSites = Dict.empty,
     typeSpans = Dict.empty
   }
   let declarations = collectScope prelude trusted tree scope roots environment empty
@@ -295,6 +321,7 @@ let scoped complete prelude path scope environment tree =
       headers = result.headers,
       locations = result.locations,
       name = scope,
+      typeSites = declarations.typeSites,
       typeSpans = declarations.typeSpans
     }
 

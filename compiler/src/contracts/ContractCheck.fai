@@ -58,7 +58,8 @@ let impure ctx site why hint state =
   let reason = {
     code = "FAI6004",
     help = Some hint,
-    message = "a contract must be pure, but " ++ why
+    message = "a contract must be pure, but " ++ why,
+    typeUse = None
   }
   let entry = { id = ctx.body.id, origin = site, reason = reason }
   { state with errors = entry :: state.errors }

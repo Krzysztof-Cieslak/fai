@@ -107,8 +107,8 @@ let loan acc pair =
   | (id, true) -> Set.insert id acc
   | _ -> acc
 
-function : FunctionalOptimize.Options -> CallFacts.Table -> Dict Int Anf.Function -> CallFacts.Signature -> Anf.Function -> Owned.Function
-let function options calls lambdas signature fn =
+function : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> CallFacts.Signature -> Anf.Function -> Owned.Function
+let function options calls analysis profiles signature fn =
   let pairs = List.zip fn.arguments signature.borrowed
   let loans = List.foldl loan (Set.fromList fn.captures) pairs
   let ctx = { calls = calls, fn = fn, loans = loans, signature = signature }
@@ -116,24 +116,24 @@ let function options calls lambdas signature fn =
   let result = List.foldr (block options.reuse ctx) empty fn.blocks
   {
     blocks = result.blocks,
-    closures = ClosureUse.classify options.stack lambdas fn,
+    closures = ClosureUse.classify options.stack analysis profiles fn,
     loans = loans,
     original = fn,
     signature = signature
   }
 
-lifted : FunctionalOptimize.Options -> CallFacts.Table -> Dict Int Anf.Function -> Int -> Anf.Function -> Owned.Function
-let lifted options calls lambdas _ fn =
+lifted : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Int -> Anf.Function -> Owned.Function
+let lifted options calls analysis profiles _ fn =
   let sig = { borrowed = List.map (fun _ -> false) fn.arguments, reuse = None, shape = fn.shape }
-  function options calls lambdas sig fn
+  function options calls analysis profiles sig fn
 
-internal insert : FunctionalOptimize.Options -> CallFacts.Table -> Anf.Definition -> Result Owned.Definition String
-let insert options calls definition =
+internal insertWith : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Anf.Definition -> Result Owned.Definition String
+let insertWith options calls analysis profiles definition =
   match Dict.get definition.id calls with
   | None -> Err "missing ownership signature"
   | Some signature ->
-    let entry = function options calls definition.lambdas signature definition.entry
-    let lambdas = Dict.map (lifted options calls definition.lambdas) definition.lambdas
+    let entry = function options calls analysis profiles signature definition.entry
+    let lambdas = Dict.map (lifted options calls analysis profiles) definition.lambdas
     Ok {
       calls = calls,
       entry = entry,
@@ -141,3 +141,7 @@ let insert options calls definition =
       lambdas = lambdas,
       targets = definition.targets
     }
+
+internal insert : FunctionalOptimize.Options -> CallFacts.Table -> Anf.Definition -> Result Owned.Definition String
+let insert options calls definition =
+  insertWith options calls (ClosureUse.analyze calls definition) Dict.empty definition

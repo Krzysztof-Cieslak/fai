@@ -50,6 +50,17 @@ let tag index builder =
   let (shifted, b) = word Machine.Shl index one a
   word Machine.BitOr shifted one b
 
+let tagInteger proof value builder =
+  match proof with
+  | DataOp.Checked -> NativeOps.box Anf.Raw value builder
+  | DataOp.Proven -> tag value builder
+  | DataOp.Shadow ->
+    let (encoded, a) = tag value builder
+    let (one, b) = NativeOps.constant 1 a
+    let (decoded, c) = word Machine.Shr encoded one b
+    let (valid, d) = test Machine.Equal value decoded c
+    (encoded, guard valid "fai_bce_unsound_panic" d)
+
 let get elem bounds array index builder =
   let a = checked bounds false array index builder
   match elem with
@@ -173,7 +184,8 @@ let bitwise name =
 internal operation : DataOp.Code -> List Int -> Flow.Builder -> NativeOps.Emission
 let operation op args builder =
   match (op, args) with
-  | (DataOp.Length, [buffer]) -> load buffer 24 builder
+  | (DataOp.Length, [buffer]) | (DataOp.ByteLength, [buffer]) -> load buffer 24 builder
+  | (DataOp.TagInteger proof, [value]) -> tagInteger proof value builder
   | (DataOp.CheckCapacity, [size]) ->
     let (maximum, a) = NativeOps.constant 1152921504606846971 builder
     let (valid, b) = test Machine.AtMost size maximum a

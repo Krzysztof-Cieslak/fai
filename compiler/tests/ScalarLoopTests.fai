@@ -1,0 +1,122 @@
+module ScalarLoopTests
+
+let enabled = FunctionalOptimize.enabled
+
+let name = Global.name "M" "f"
+
+let sum = "let f n = if n <= 0 then 9223372036854775807 else n + f (n - 1)"
+
+let transition step = "let f i n x = if i >= n then i else f " ++ step
+
+let stable = transition "(i + 1) n (x * 0.5)"
+
+let steps source options =
+  let initial = FunctionalBackend.configure options (DataTests.source source)
+  let (_, result) = Query.get (FunctionalBackend.Lower name) initial
+  match result.result with
+  | Ok (FunctionalBackend.Body def) -> Ok def.entry
+  | Ok (FunctionalBackend.Rejected problem) -> Err (FunctionalReport.rejection problem)
+  | _ -> Err "missing lowering"
+
+let count f fn = List.length (List.filter f fn.blocks)
+
+let again block =
+  match block.exit with
+  | Anf.Recur _ -> true
+  | _ -> false
+
+let jump block =
+  match block.exit with
+  | Anf.Jump _ _ -> true
+  | _ -> false
+
+let calls fn =
+  let direct item =
+    match item.op with
+    | Anf.Direct target _ -> target = name
+    | _ -> false
+  List.any (fun block -> List.any direct block.bindings) fn.blocks
+
+let returns source jumps =
+  match (steps source enabled, steps source { enabled with loops = false }) with
+  | (Ok a, Ok b) ->
+    Expect.isTrue source (not (calls a) && calls b && count jump a = jumps && count again a = 0 && a.shape = b.shape && List.length a.arguments = List.length b.arguments)
+  | (Err why, _) | (_, Err why) -> Expect.fail why
+
+let ordinary source =
+  match steps source enabled with
+  | Ok fn -> Expect.isTrue source (calls fn)
+  | Err why -> Expect.fail why
+
+let fixed source expected =
+  match steps source enabled with
+  | Ok fn ->
+    let recurs = count again fn
+    Expect.isTrue (source ++ " back-edges " ++ Int.toString recurs) (recurs = expected)
+  | Err why -> Expect.fail why
+
+let edited before after =
+  let run text db =
+    let loaded = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] loaded
+  let empty = FunctionalBackend.empty 1024
+  let first = run before empty
+  let changed = run after first.db
+  let fresh = run after empty
+  let restored = run before changed.db
+  Expect.isTrue after (List.isEmpty first.output.diagnostics && List.isEmpty changed.output.diagnostics && first.output.objects <> changed.output.objects && changed.output = fresh.output && restored.output = first.output && List.member (FunctionalBackend.Object name) changed.trace.runs)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "scalar loop transitions" [
+  Test.test "add the base to a wrapping sum" (fun _ -> returns sum 2),
+  Test.test "a literal contribution after the recursive call" (fun _ ->
+    returns "let f n = if n <= 0 then 0 else f (n - 1) + 1" 2),
+  Test.test "a local name for the recursive result" (fun _ ->
+    returns "let f n = if n <= 0 then 0 else\n  let term = n + 1\n  let rest = f (n - 1)\n  rest + term" 2),
+  Test.test "a duplicated recursive result keeps the call" (fun _ ->
+    ordinary "let f n = if n <= 0 then 1 else\n  let answer = f (n - 1)\n  answer + answer"),
+  Test.test "a later trap still runs after recursion" (fun _ ->
+    ordinary "let f n = if n <= 0 then 0 else f (n - 1) + 1 / n"),
+  Test.test "a later initializer cannot move before recursion" (fun _ ->
+    ordinary "let other = 1 / 0\nlet f n = if n <= 0 then 0 else f (n - 1) + other"),
+  Test.test "thread a consumed list through a private sum loop" (fun _ ->
+    returns "let f xs = match xs with | [] -> 0 | x :: rest -> x + f rest" 2),
+  Test.test "thread a row offset through a private sum loop" (fun _ ->
+    returns "f : List ({ n : Int | 'r }) -> Int\nlet f xs = match xs with | [] -> 0 | x :: rest -> x.n + f rest" 2),
+  Test.test "keep the accumulator through ordinary recursive edges" (fun _ ->
+    returns "let f n = if n <= 0 then 0 else if n % 2 = 0 then f (n - 1) else n + f (n - 1)" 3),
+  Test.test "keep floating addition ordered" (fun _ ->
+    ordinary "let f n = if n <= 0 then 0.0 else 0.25 + f (n - 1)"),
+  Test.test "retain work after the self-call" (fun _ ->
+    ordinary "let f n = if n <= 0 then 0 else n + (f (n - 1) * 2)"),
+  Test.test "retain subtraction" (fun _ ->
+    ordinary "let f n = if n <= 0 then 0 else n - f (n - 1)"),
+  Test.test "guard an increasing transition" (fun _ -> fixed stable 2),
+  Test.test "guard a decreasing transition" (fun _ ->
+    fixed "let f n x = if n <= 0 then n else f (n - 1) (x * 0.5)" 2),
+  Test.test "a decreasing counter can reach an invariant parameter" (fun _ ->
+    fixed "let f i n x = if i <= n then x else f (i - 1) n (x * 0.5)" 2),
+  Test.test "an increasing counter can reach a literal bound" (fun _ ->
+    fixed "let f i x = if i >= 10 then x else f (i + 1) (x * 0.5)" 2),
+  Test.test "descending by two can wrap past the bound" (fun _ ->
+    fixed "let f n x = if n <= 0 then x else f (n - 2) (x * 0.5)" 1),
+  Test.test "a counter moving away from zero cannot skip" (fun _ ->
+    fixed "let f n x = if n <= 0 then x else f (n + 1) (x * 0.5)" 1),
+  Test.test "a descending counter can reach a later trap" (fun _ ->
+    fixed "let f n x = if n <= 0 then x else\n  let _ = 1 / (n - 2)\n  f (n - 1) (x * 0.5)" 1),
+  Test.test "a recursive terminal branch remains a second ordinary edge" (fun _ ->
+    fixed "let f i n x = if i >= n then f 0 n x else f (i + 1) n (x * 0.5)" 2),
+  Test.test "compare every changing float" (fun _ ->
+    fixed "let f i n x y = if i >= n then x else f (i + 1) n (x + 0.5) (y * 0.5)" 2),
+  Test.test "a larger step might wrap" (fun _ -> fixed (transition "(i + 2) n (x * 0.5)") 1),
+  Test.test "a changing limit is not invariant" (fun _ ->
+    fixed (transition "(i + 1) (n - 1) (x * 0.5)") 1),
+  Test.test "a call can observe the loop" (fun _ ->
+    fixed ("foreign \"scale_value\" scale : Float -> Float / { Clock }\n" ++ transition "(i + 1) n (scale x)") 1),
+  Test.test "preserve a counter-dependent trap" (fun _ ->
+    fixed "let f i n x =\n  if i >= n then i else\n    let _ = 1 / i\n    f (i + 1) n (x * 0.5)" 1),
+  Test.test "lose and restore a signed-step proof across edits" (fun _ ->
+    edited stable (transition "(i + 2) n (x * 0.5)")),
+  Test.test "lose and restore a sum loop across edits" (fun _ ->
+    edited sum "let f n = if n <= 0 then 0 else n - f (n - 1)")
+]

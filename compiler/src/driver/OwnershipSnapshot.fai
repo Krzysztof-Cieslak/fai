@@ -30,6 +30,8 @@ let rep value =
   | Anf.Niche -> text "option"
   | Anf.Outcome -> text "result"
   | Anf.IntState -> text "intState"
+  | Anf.Fields n -> tag "fields" [number n]
+  | Anf.Split ok error -> tag "result" [number ok, number error]
 
 signature : CallFacts.Signature -> String
 let signature sig = object [
@@ -55,6 +57,8 @@ let bounds value =
 let native value =
   match value with
   | DataOp.Length -> tag "length" []
+  | DataOp.ByteLength -> tag "byteLength" []
+  | DataOp.TagInteger policy -> tag "tagInteger" [bounds policy]
   | DataOp.ByteAt policy -> tag "byte" [bounds policy]
   | DataOp.Get ty policy -> tag "get" [element ty, bounds policy]
   | DataOp.SetAt ty policy -> tag "set" [element ty, bounds policy]
@@ -86,6 +90,9 @@ let opcode op =
   | Anf.EmptyOption -> tag "empty" []
   | Anf.Tagged kind _ -> tag "tagged" [number kind]
   | Anf.Pair _ _ -> tag "pair" []
+  | Anf.Pack _ -> tag "pack" []
+  | Anf.Part _ index -> tag "part" [number index]
+  | Anf.Unpack _ kind -> tag "unpack" [number kind]
   | Anf.First _ -> tag "first" []
   | Anf.Payload _ -> tag "payload" []
   | Anf.Encode _ -> tag "encode" []
@@ -137,7 +144,10 @@ let exit value =
   | Anf.Jump target args -> tag "jump" [number target, ids args]
   | Anf.Branch condition yes no -> tag "branch" [number condition, number yes, number no]
   | Anf.Recur args -> tag "recur" [ids args]
-  | Anf.Link id args -> tag "link" [number id, ids args]
+  | Anf.Link holes args -> tag "link" [
+    array (List.map (fun h -> ids [h.cell, h.index]) holes),
+    ids args
+  ]
   | Anf.Trap -> tag "trap" []
 
 let placement place =

@@ -189,6 +189,31 @@ class CostTests(unittest.TestCase):
                     "counters": {"allocations": 450069}}
         verify.controls("Ranges", enabled, disabled)
 
+    def owned_results(self):
+        def entry(width):
+            return {"entry": {"returns": ["i64"] * width, "tail": width > 2}}
+        sizes = {"words": 8, "choose": 4, "both": 3, "pair": 2}
+        enabled = {"native": {f"OwnedReturns.{k}": entry(n) for k, n in sizes.items()},
+                   "counters": {"allocations": 30}, "signatures": "t", "locals": "l"}
+        disabled = {**enabled, "native": {key: entry(1) for key in enabled["native"]},
+                    "counters": {"allocations": 200030}}
+        return enabled, disabled
+
+    def test_direct_owned_group_and_boxed_control(self):
+        verify.controls("OwnedReturns", *self.owned_results())
+
+    def test_private_register_group_must_use_the_private_convention(self):
+        enabled, disabled = self.owned_results()
+        enabled["native"]["OwnedReturns.words"]["entry"]["tail"] = False
+        with self.assertRaisesRegex(ValueError, "OwnedReturns.words"):
+            verify.controls("OwnedReturns", enabled, disabled)
+
+    def test_unboxed_signature_alone_cannot_prove_payload_elimination(self):
+        enabled, disabled = self.owned_results()
+        disabled["counters"]["allocations"] = 100030
+        with self.assertRaisesRegex(ValueError, "allocation savings"):
+            verify.controls("OwnedReturns", enabled, disabled)
+
     def test_private_edit_must_change_its_emitted_caller(self):
         self.baseline["output"]["objects"]["M.f"]["object"] = "original"
         self.fn["object"] = "updated"

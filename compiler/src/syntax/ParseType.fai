@@ -25,7 +25,8 @@ let labels acc state =
   if atEnd state then
     (List.reverse acc, state)
   else if Cursor.peek state = Syntax.UpperIdent then
-    let (label, next) = Cursor.upper state
+    let (name, next) = Cursor.upper state
+    let label = { kind = name, span = Cursor.range (Cursor.start state) next }
     if Cursor.peek next = Syntax.Comma then
       labels (label :: acc) (Cursor.bump next)
     else

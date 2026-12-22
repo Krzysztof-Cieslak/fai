@@ -21,7 +21,7 @@ internal type Tail =
   | Open
   | Named String
 
-internal type Effect = { labels : List String, span : Syntax.Span, tail : Tail }
+internal type Effect = { labels : List (Node String), span : Syntax.Span, tail : Tail }
 
 internal type FieldType = { name : String, span : Syntax.Span, ty : TypeId }
 
@@ -32,7 +32,7 @@ internal type Type =
   | Arrow TypeId TypeId (Option Effect)
   | TyTuple (List TypeId)
   | TyRecord (List FieldType) Tail
-  | EffectRow (List String) Tail
+  | EffectRow (List (Node String)) Tail
   | TyUnit
   | TyParen TypeId
   | TyError

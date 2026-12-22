@@ -1,0 +1,159 @@
+module RangeRelation
+
+// Signatures use positions, independent of a particular caller's registers.
+// Result position -1 denotes a whole value, and nonnegative positions select
+// tuple components. A term that cannot be translated supplies no evidence.
+internal type Term =
+  | Zero
+  | Param Int
+  | Size Int
+  | Value Int
+  | Length Int
+
+internal type Edges = Dict (Term * Term) Int
+
+internal type Shape = { inputs : List Term, outputs : List Term }
+
+internal type Signature = { entry : Edges, result : Edges }
+
+internal type Table = Dict Global.Name Signature
+
+internal empty : Signature
+let empty = { entry = Dict.empty, result = Dict.empty }
+
+let numbered types = List.zip (List.range 0 (List.length types)) types
+
+let position result item =
+  let (index, ty) = item
+  match ty with
+  | Poly.Apply "Int" [] -> [if result then Value index else Param index]
+  | Poly.Apply "Array" [_] -> [if result then Length index else Size index]
+  | _ -> []
+
+internal shape : FunctionInfo.Signature -> Shape
+let shape sig =
+  let unknown = { inputs = [], outputs = [] }
+  match Poly.split sig.arity sig.scheme with
+  | Some (parameters, _, result) ->
+    if not (List.isEmpty (OffsetEvidence.keys sig.scheme)) || sig.arity > 12 then
+      unknown
+    else
+      let outputs =
+        match result with
+        | Poly.Apply "*" fields ->
+          if List.length fields <= 8 then List.concatMap (position true) (numbered fields) else []
+        | _ -> position true (-1, result)
+      { inputs = List.concatMap (position false) (numbered parameters), outputs = outputs }
+  | _ -> unknown
+
+let translate e args result term =
+  let parameter i = List.head (List.drop i args)
+  match term with
+  | Zero -> Some (Bounds.Literal 0)
+  | Param i -> Option.map (IndexProof.index e) (parameter i)
+  | Size i -> Option.map (IndexProof.length e) (parameter i)
+  | Value i -> Some (IndexProof.result e false result i)
+  | Length i -> Some (IndexProof.result e true result i)
+
+internal instantiate : IndexProof.Evidence -> List Int -> Int -> Edges -> List IndexProof.Edge
+let instantiate e args result edges =
+  let add pair k acc =
+    let (a, b) = pair
+    match (translate e args result a, translate e args result b) with
+    | (Some left, Some right) -> (left, right, k) :: acc
+    | _ -> acc
+  Dict.foldl add [] edges
+
+let mapped e args result terms =
+  let choose term =
+    match translate e args result term with
+    | Some value -> [(term, value)]
+    | None -> []
+  List.concatMap choose terms
+
+let record facts a b edges =
+  let (x, left) = a
+  let (y, right) = b
+  if x = y then
+    edges
+  else
+    match Bounds.distance facts left right with
+    | Some k -> if k >= -1073741824 && k <= 1073741824 then Dict.insert (x, y) k edges else edges
+    | None -> edges
+
+let pairs facts left right =
+  let add acc a = List.foldl (fun edges b -> record facts a b edges) acc right
+  List.foldl add Dict.empty left
+
+internal arguments : IndexProof.Evidence -> List Int -> List Term -> Bounds.Facts -> Edges
+let arguments e args inputs facts =
+  let values = mapped e args (-1) (Zero :: inputs)
+  pairs facts values values
+
+internal returned : IndexProof.Evidence -> List Int -> Int -> Shape -> Bounds.Facts -> Edges
+let returned e args id shape facts =
+  let values = mapped e args id (Zero :: shape.inputs)
+  let results = mapped e args id shape.outputs
+  Dict.union (pairs facts values results) (pairs facts results values)
+
+// A larger difference is the weaker fact. At later iterations withdraw
+// a bound that continues to drift, such as i <= 1, i <= 2, ... .
+internal common : Bool -> Edges -> Edges -> Edges
+let common widen previous next =
+  let keep pair k acc =
+    match Dict.get pair next with
+    | Some other ->
+      if other <= k then
+        Dict.insert pair k acc
+      else if widen then acc else Dict.insert pair other acc
+    | None -> acc
+  Dict.foldl keep Dict.empty previous
+
+internal meet : Global.Name -> Edges -> Dict Global.Name Edges -> Dict Global.Name Edges
+let meet id edges table =
+  match Dict.get id table with
+  | Some previous -> Dict.insert id (common false previous edges) table
+  | None -> Dict.insert id edges table
+
+let candidate param output acc =
+  match (param, output) with
+  | (Size _, Length _) -> Dict.insert (param, output) 0 (Dict.insert (output, param) 0 acc)
+  | _ -> acc
+
+// Start with every compatible array pair and remove one whenever any
+// return or recursive edge fails to preserve it.
+internal candidates : Shape -> Edges
+let candidates shape =
+  let add state param =
+    List.foldl (fun acc output -> candidate param output acc) state shape.outputs
+  List.foldl add Dict.empty shape.inputs
+
+internal preserved : Edges -> List (Int * Int)
+let preserved edges =
+  let keep pair weight acc =
+    match pair with
+    | (Length field, Size arg) ->
+      if weight = 0 && Dict.get (Size arg, Length field) edges = Some 0 then
+        (field, arg) :: acc
+      else
+        acc
+    | _ -> acc
+  List.reverse (Dict.foldl keep [] edges)
+
+// The terminating iteration may see a different parameter from the
+// original call. Only propose scalar relations to an invariant argument.
+// A preserved length already inherits all its argument's bounds.
+internal stable : List Int -> List Int -> Edges -> Edges -> Edges
+let stable args changed lengths observed =
+  let fixed term =
+    match term with
+    | Param i | Size i ->
+      match List.head (List.drop i args) with
+      | Some id -> not (List.member id changed)
+      | None -> false
+    | Length _ -> Dict.isEmpty lengths
+    | _ -> true
+  let keep pair _ =
+    let (a, b) = pair
+    fixed a && fixed b
+  Dict.union lengths (Dict.filter keep observed)

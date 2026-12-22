@@ -18,6 +18,13 @@ import compiler
 
 
 CASES = {
+    "CallbackStorage": ("300150000\n171172:171172:17\n2\n-9223372036854775808\n42\n42\n", "no-stack"),
+    "CheckedIndices": ("5\n-4\n-3\n-1\n5\n-1\n42\n-1\n9\n-2\n3\n", "shadow-bounds"),
+    "Construction": ("10000100000\n250500\n125250\n14999950000\n1\n2\n3\n6\n"
+                     "3\n13\n2\n12\n1\n11\n42\n", "no-reuse"),
+    "OwnedReturns": ("9223372036854775807\n-9223372036854775808:-9223372036854775808\n"
+                     "same\n42:17:17!\nerror:17\n17:17\n17:17\n42\n171717\n"
+                     "last\nvalue\n42:value:last\n2100000\n", "no-results"),
     "Ranges": ("lo\nhi\n1\n2\n3\n6\n0\n4\n1\n50000\n", "no-fusion"),
     "State": ("9223372036854775807:9223372036854775807\n"
               "-9223372036854775808:-9223372036854775808\n5:five\nshared\n"
@@ -75,7 +82,35 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "State":
+    if name == "CallbackStorage":
+        for counter in ("closureAllocations", "partialAllocations"):
+            delta = disabled["counters"][counter] - enabled["counters"][counter]
+            check(10_000 <= delta <= 10_010, f"{counter}: expected one confined callback per iteration")
+        check(enabled["counters"]["closureAllocations"] >= 10_000,
+              "a carried callback needs storage across iterations")
+        check(enabled["counters"]["partialAllocations"] >= 2,
+              "a returned partial must retain its argument")
+    elif name == "CheckedIndices":
+        for member in ("pivot", "mask", "repeated"):
+            symbol = f"CheckedIndices.{member}"
+            on = enabled["native"][symbol]["imports"]
+            shadow = disabled["native"][symbol]["imports"]
+            check("fai_array_index_panic" not in on and "fai_bce_unsound_panic" not in on
+                  and "fai_bce_unsound_panic" in shadow, f"{symbol}: missing shadow check")
+    elif name == "Construction":
+        check(savings >= 199_900, "recursive construction failed to reuse the unique spines")
+        for member in ("build", "bump", "expand", "earlier"):
+            fn = enabled["native"][f"Construction.{member}"]
+            check(fn["entry"]["name"] not in fn["imports"], f"{member}: recursive call remained")
+    elif name == "OwnedReturns":
+        check(savings >= 199_900, "missing result and payload allocation savings")
+        for member, width in (("words", 8), ("choose", 4), ("both", 3), ("pair", 2)):
+            symbol = f"{name}.{member}"
+            on = enabled["native"][symbol]["entry"]
+            off = disabled["native"][symbol]["entry"]
+            check(on["returns"] == ["i64"] * width and on.get("tail", False) == (width > 2)
+                  and off["returns"] == ["i64"], f"{symbol}: missing owned return or control")
+    elif name == "State":
         on = enabled["native"]["State.make"]["entry"]
         off = disabled["native"]["State.make"]["entry"]
         check(on["name"].endswith("_p") and on["returns"] == ["i64", "i64"]

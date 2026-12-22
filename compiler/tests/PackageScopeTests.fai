@@ -81,6 +81,40 @@ let hidden _ =
     source "Library" (library "lib" []) "module Library\ninternal secret : Int\nlet secret = 42"
   problem [secret, app [("lib", "lib")] "import lib.Library\nlet answer = Library.secret"] "FAI2020"
 
+let peer text = source "Peer" (library "app" []) ("module Peer\n" ++ text)
+
+let sharedType _ = result [
+  peer "internal type Box = Int",
+  app [] "g : Peer.Box -> Peer.Box\nlet g x = x\nlet answer = g 42"
+]
+
+let sharedValue _ = result [
+  peer "internal value : Int\nlet value = 42",
+  app [] "let answer = Peer.value"
+]
+
+let sharedConstructor _ = result [
+  peer "internal type Box = | Box Int",
+  app [] "let answer = Peer.Box 42"
+]
+
+let sealed _ =
+  problem [peer "internal opaque type Box = | Box Int", app [] "let answer = Peer.Box 42"] "FAI2018"
+
+let exposed _ =
+  let files = [
+    peer "internal type Secret = Int",
+    app [] "public f : Peer.Secret -> Int\nlet f x = x"
+  ]
+  match (cold files).output.diagnostics with
+  | [{ issue, path }] ->
+    Expect.isTrue issue.message (path = "app" && issue.code = "FAI2015" && issue.span = Syntax.span 22 33 && issue.message = "this public surface exposes the internal type `Peer.Secret`")
+  | _ -> Expect.fail "expected one leak on the imported internal type"
+
+let outside declaration use =
+  let lib = source "Library" (library "lib" []) ("module Library\n" ++ declaration)
+  problem [lib, app [("lib", "lib")] ("import lib.Library\n" ++ use)] "FAI2020"
+
 let localNames _ =
   let secret =
     source "Library" (library "lib" []) "module Library\ninternal secret : Int\nlet secret = 42"
@@ -167,6 +201,17 @@ let comment _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "package module resolution" [
+  Test.test "internal aliases stay visible to peers" sharedType,
+  Test.test "internal values stay visible to peers" sharedValue,
+  Test.test "internal constructors stay visible to peers" sharedConstructor,
+  Test.test "an internal opaque constructor is hidden from peers" sealed,
+  Test.test "a public signature cannot expose an internal peer type" exposed,
+  Test.test "an internal alias cannot appear in a different package" (fun _ ->
+    outside "internal type Box = Int" "g : Library.Box -> Library.Box\nlet g x = x"),
+  Test.test "an internal constructor cannot be used in a different package" (fun _ ->
+    outside "internal type Box = | Box Int" "let answer = Library.Box 42"),
+  Test.test "an internal interface cannot be implemented in a different package" (fun _ ->
+    outside "internal interface Service = run : Int -> Int" "let service = { Library.Service with run x = x }"),
   Test.test "public re-exports retain nominal identity" reexport,
   Test.test "nested imports select types and constructors" nested,
   Test.test "unknown dependency spans follow movement" unknown,

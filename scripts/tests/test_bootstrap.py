@@ -442,3 +442,37 @@ class ServiceEvidenceTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "result allocations"):
             bootstrap_services.controls(cases)
+
+
+class AppliedValueControls(unittest.TestCase):
+    def setUp(self):
+        self.runs = {
+            "default": {"counters": {"allocations": 10, "closureAllocations": 0, "partialAllocations": 0},
+                        "native": {"FoldPipeline.run$loop$1": {"imports": []}}},
+            "no-inline": {"counters": {"allocations": 2400010, "closureAllocations": 1600000,
+                                        "partialAllocations": 800000}},
+            "no-fusion": {"counters": {"allocations": 800010}},
+        }
+
+    def test_no_indirect_callback(self):
+        bootstrap_services.applied_values(self.runs)
+
+    def test_remaining_indirect_callback_rejected(self):
+        self.runs["default"]["native"]["FoldPipeline.run$loop$1"]["imports"] = ["fai_apply_n"]
+        with self.assertRaisesRegex(ValueError, "generated loop"):
+            bootstrap_services.applied_values(self.runs)
+
+    def test_remaining_direct_helper_rejected(self):
+        self.runs["default"]["native"]["FoldPipeline.shift"] = {}
+        with self.assertRaisesRegex(ValueError, "generated loop"):
+            bootstrap_services.applied_values(self.runs)
+
+    def test_unobserved_partial_application_rejected(self):
+        self.runs["no-inline"]["counters"]["partialAllocations"] -= 1
+        with self.assertRaisesRegex(ValueError, "closures"):
+            bootstrap_services.applied_values(self.runs)
+
+    def test_unfused_control_must_allocate_the_range(self):
+        self.runs["no-fusion"]["counters"]["allocations"] -= 1
+        with self.assertRaisesRegex(ValueError, "range producer"):
+            bootstrap_services.applied_values(self.runs)

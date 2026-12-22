@@ -53,6 +53,96 @@ let independent _ =
         Expect.isTrue "fresh per use, shared within one use" (types = [idScheme, other])
       | _ -> Expect.fail "failed to reify instantiations"
 
+let localRow _ =
+  let (tail, a) = Unify.fresh 2 Unify.empty
+  let (arg, b) = Unify.fresh 2 a
+  let (row, c) = Unify.effectNode (Set.singleton "Clock") (Some tail) b
+  let (fn, d) = Unify.node "->" [arg, row, arg] c
+  let field = Poly.Parameter 0
+  let shared = Poly.effect (Set.singleton "Clock") (Some (Poly.Shared tail))
+  match Unify.generalize 1 [fn] d with
+  | Ok ([scheme], solver) ->
+    let (console, e) = Unify.atom "!Console" solver
+    match Unify.unify tail console e with
+    | Err _ -> Expect.fail "cannot constrain a local callback"
+    | Ok bound ->
+      match Unify.generalize 1 [fn] bound with
+      | Ok ([closed], _) ->
+        let labels = Poly.effect (Set.fromList ["Clock", "Console"]) None
+        Expect.isTrue "only the open effect tail refers to the enclosing solver" (scheme = Poly.arrow field shared field && closed = Poly.arrow field labels field)
+      | _ -> Expect.fail "could not close the local effect"
+  | _ -> Expect.fail "could not generalize a local effect"
+
+let concrete _ =
+  let (value, first) = Unify.fresh 1 Unify.empty
+  let (integer, second) = Unify.atom "Int" first
+  match Unify.unify value integer second with
+  | Err _ -> Expect.fail "failed to bind a type variable"
+  | Ok solver ->
+    match Unify.generalize 0 [value] solver with
+    | Ok (solved, _) -> Expect.isTrue "a resolved value has its concrete type" (solved = [Poly.int])
+    | _ -> Expect.fail "failed to reify the type"
+
+let defaultNumber _ =
+  let (value, next) = Unify.fresh 1 Unify.empty
+  match Unify.number value next with
+  | Err _ -> Expect.fail "expected a numeric variable"
+  | Ok constrained ->
+    match Unify.generalize (-1) [value] constrained with
+    | Ok (solved, final) ->
+      let (_, cell, _) = Unify.resolve value final
+      Expect.isTrue "default the shared solver cell" (solved = [
+        Poly.int
+      ] && cell = Unify.Node "Int" [])
+    | _ -> Expect.fail "numeric default unavailable"
+
+let deferredNumber _ =
+  let (value, first) = Unify.fresh 2 Unify.empty
+  match Unify.number value first with
+  | Err _ -> Expect.fail "numeric constraint"
+  | Ok constrained ->
+    match Unify.generalize 1 [value] constrained with
+    | Ok ([Poly.Shared id], next) ->
+      let (float, a) = Unify.atom "Float" next
+      match Unify.unify id float a with
+      | Ok solver ->
+        match Unify.generalize (-1) [value] solver with
+        | Ok (types, _) -> Expect.isTrue "a later use selects Float" (types = [Poly.atom "Float"])
+        | Err _ -> Expect.fail "missing final type"
+      | _ -> Expect.fail "premature Int default"
+    | _ -> Expect.fail "a local numeric binding cannot be independently instantiated"
+
+let rejectBool _ =
+  let (value, a) = Unify.fresh 1 Unify.empty
+  let (boolean, b) = Unify.atom "Bool" a
+  let (alias, c) = Unify.fresh 1 b
+  match Unify.number value c with
+  | Ok constrained ->
+    match Unify.unify alias value constrained with
+    | Ok solver ->
+      Expect.isTrue "numeric constraints follow a merge" (Unify.unify alias boolean solver = Err Unify.Mismatch)
+    | _ -> Expect.fail "expected a valid variable alias"
+  | _ -> Expect.fail "invalid numeric constraint"
+
+let incompatible _ =
+  let (integer, next) = Unify.atom "Int" Unify.empty
+  let (boolean, state) = Unify.atom "Bool" next
+  Expect.isTrue "distinct nullary constructors" (Unify.unify integer boolean state = Err Unify.Mismatch)
+
+let recover _ =
+  let run = DataTests.check "let f = (missing + 1, if missing then true else false)"
+  let codes = List.map (fun d -> d.issue.code) run.output.diagnostics
+  Expect.isTrue (String.join ", " codes) (codes = [
+    "FAI2001",
+    "FAI2001"
+  ] && Dict.isEmpty run.output.signatures)
+
+let counters _ =
+  let (id, base) = Unify.fresh 1 Unify.empty
+  let (_, _, a) = Unify.resolve id base
+  let (_, _, b) = Unify.resolve id a
+  Expect.isTrue "work belongs to one immutable solver revision" ((Unify.work a).resolved = 1 && (Unify.work b).resolved = 2 && (Unify.work base).resolved = 0 && Unify.work base = Unify.work Unify.empty)
+
 let rigid _ =
   match Unify.rigid (Poly.Parameter 0) Unify.empty with
   | Err _ -> Expect.fail "failed to instantiate"
@@ -133,10 +223,18 @@ let closedResult _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "polymorphic solver" [
+  Test.test "solve a fresh variable against a concrete type" concrete,
+  Test.test "default free numeric variables to Int" defaultNumber,
+  Test.test "defaulting waits for all local uses" deferredNumber,
+  Test.test "reject Bool through a numeric constraint" rejectBool,
+  Test.test "reject incompatible constructors" incompatible,
+  Test.test "an unknown expression avoids cascading type failures" recover,
+  Test.test "work counters accumulate independently in each solver" counters,
   Test.test "reject an infinite type" occurs,
   Test.test "lower free variables reachable from an outer level" lower,
   Test.test "canonicalize all locals together" sharing,
   Test.test "instantiate independently" independent,
+  Test.test "share only the open tail of a local effect row" localRow,
   Test.test "rigid parameters are arbitrary" rigid,
   Test.test "distinguish arities" wrongArity,
   Test.test "compress ten thousand links" compress,

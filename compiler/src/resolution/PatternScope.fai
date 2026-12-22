@@ -1,6 +1,11 @@
 module PatternScope
 
-type Scope = { bound : Functional.Locals, build : Functional.Builder, shared : Functional.Locals }
+type Scope = {
+  alternative : Bool,
+  bound : Functional.Locals,
+  build : Functional.Builder,
+  shared : Functional.Locals
+}
 
 let error span code message scope = { scope with
   build = Functional.issue span code message scope.build
@@ -9,7 +14,10 @@ let error span code message scope = { scope with
 bind : Syntax.Span -> Int -> String -> Scope -> Int * Scope
 let bind span id name scope =
   if Dict.member name scope.bound then
-    (id, error span "FAI2011" ("duplicate binder `" ++ name ++ "`") scope)
+    if scope.alternative then
+      (id, error span "FAI2025" "a name is bound more than once in this alternative" scope)
+    else
+      (id, error span "FAI2011" ("duplicate binder `" ++ name ++ "`") scope)
   else
     let slot = Dict.getOr id name scope.shared
     let build = scope.build
@@ -55,7 +63,7 @@ let alternatives ctx span outer ids reversed first =
       if Dict.toList next.bound = Dict.toList first.bound then
         next
       else
-        error (Ast.pattern ctx.tree id).span "FAI2025" "pattern alternatives must bind the same names" next
+        error (Ast.pattern ctx.tree id).span "FAI2025" "or-pattern alternatives must bind the same names" next
     alternatives ctx span outer rest (item :: reversed) { first with build = checked.build }
 
 pattern : Functional.Context -> Ast.PatId -> Scope -> Functional.Pattern * Scope
@@ -85,7 +93,9 @@ let pattern ctx pid before =
     match Literal.string raw with
     | Ok text -> make (Functional.Test (Functional.Text text)) scope
     | Err why -> make Functional.Any (error span "FAI7001" why scope)
-  | Ast.PatParen inner -> pattern ctx inner scope
+  | Ast.PatParen inner ->
+    let (item, next) = pattern ctx inner scope
+    (item, { next with build = Functional.related (Functional.site item) span next.build })
   | Ast.PatTuple fields ->
     let (items, next) = patterns ctx fields [] scope
     make (Functional.TuplePattern items) next
@@ -117,13 +127,13 @@ let pattern ctx pid before =
     let (slot, after) = bind span id name next
     make (Functional.As value slot) after
   | Ast.Or (first :: rest) ->
-    let (item, initial) = pattern ctx first scope
+    let (item, initial) = pattern ctx first { scope with alternative = true }
     let (options, final) = alternatives ctx span scope.bound rest [item] initial
-    make (Functional.Either options) final
+    make (Functional.Either options) { final with alternative = scope.alternative }
   | _ -> make Functional.Any (error span "FAI7001" "unsupported pattern" scope)
 
 internal resolve : Functional.Context -> Functional.Locals -> List Ast.PatId -> Functional.Builder -> List Functional.Pattern * Functional.Locals * Functional.Builder
 let resolve ctx outer ids build =
-  let scope = { bound = Dict.empty, build = build, shared = Dict.empty }
+  let scope = { alternative = false, bound = Dict.empty, build = build, shared = Dict.empty }
   let (items, final) = patterns ctx ids [] scope
   (items, Dict.union final.bound outer, final.build)

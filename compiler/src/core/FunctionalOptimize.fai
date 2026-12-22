@@ -1,6 +1,7 @@
 module FunctionalOptimize
 
 internal type Options = {
+  aggregateHelpers : Bool,
   borrow : Bool,
   bounds : Bool,
   callbacks : Bool,
@@ -24,6 +25,7 @@ internal type Options = {
 
 internal enabled : Options
 let enabled = {
+  aggregateHelpers = true,
   borrow = true,
   bounds = true,
   callbacks = true,
@@ -49,22 +51,68 @@ internal type Helpers = Dict Global.Name FunctionInfo.Typed
 
 let simple op =
   match op with
-  | Functional.Lambda _ _ | Functional.External _ _ -> false
+  | Functional.Lambda _ _ -> false
+  | Functional.External target _ -> not target.trusted
   | _ -> true
 
-let leaf target =
+let callable target =
   match target with
-  | FunctionInfo.Primitive _ | FunctionInfo.Variant _ -> true
+  | FunctionInfo.Missing _ -> false
+  | _ -> true
+
+internal leaf : FunctionInfo.Typed -> Bool
+let leaf typed =
+  let terminal target =
+    match target with
+    | FunctionInfo.Primitive _ | FunctionInfo.Variant _ -> true
+    | _ -> false
+  List.all terminal (Dict.values typed.targets)
+
+let floatProduct ty =
+  match ty with
+  | Poly.Apply name fields ->
+    let closed = name = "*" || (FieldRow.record name && not (FieldRow.openRow name))
+    closed && not (List.isEmpty fields) && List.length fields <= 8 && List.all (fun field ->
+      field = Poly.atom "Float") fields
   | _ -> false
+
+// Field projections and reconstruction disappear in a register-only
+// helper. Permit their combined source cost within the shared copy budget.
+let aggregate sig =
+  match Poly.split sig.arity sig.scheme with
+  | Some (inputs, effect, result) ->
+    effect = Poly.pure && floatProduct result && List.all floatProduct inputs
+  | None -> false
+
+internal constantType : FunctionInfo.Signature -> Bool
+let constantType sig =
+  sig.arity = 0 && sig.forcing = Poly.pure && (scalar sig.scheme || floatProduct sig.scheme)
+
+let fixed op =
+  match op with
+  | Functional.Constant _ | Functional.Record _ | Functional.Tuple _ | Functional.Alias _ | Functional.Unary _ _ ->
+    true
+  | Functional.Binary symbol _ _ -> List.member symbol ["+", "-", "*"]
+  | _ -> false
+
+let constant typed =
+  constantType typed.signature && Dict.size typed.body.nodes <= 32 && Dict.isEmpty typed.targets && List.all fixed (Dict.values typed.body.nodes)
 
 // The eligibility query returns only the small bodies that can be used.
 // A rejected body can change without invalidating a candidate caller.
 internal eligible : FunctionInfo.Typed -> Option FunctionInfo.Typed
 let eligible typed =
-  if typed.signature.arity > 0 && Dict.size typed.body.nodes <= 16 && List.all simple (Dict.values typed.body.nodes) && List.all leaf (Dict.values typed.targets) && List.isEmpty (OffsetEvidence.keys typed.signature.scheme) then
-    Some typed
-  else
+  if Dict.member typed.body.id typed.targets then
     None
+  else if typed.signature.arity = 0 then
+    if constant typed || Option.isSome (stages typed) then Some typed else None
+  else
+    let size = Dict.size typed.body.nodes
+    let small = size <= 16 || (size <= 64 && aggregate typed.signature)
+    if small && List.all simple (Dict.values typed.body.nodes) && List.all callable (Dict.values typed.targets) && List.isEmpty (OffsetEvidence.keys typed.signature.scheme) then
+      Some typed
+    else
+      None
 
 internal bare : Functional.Body -> Int -> Int
 let bare body id =
@@ -82,6 +130,92 @@ let flat pattern =
   match pattern with
   | Functional.Pattern _ Functional.Any | Functional.Pattern _ (Functional.Bind _) -> true
   | _ -> false
+
+// A function-valued initializer can disappear at a single-argument call
+// only when constructing it performs no work observable before the actual.
+// Stage bodies still execute in order, even when the next stage ignores its
+// argument. The ordinary initializer remains available for first-class uses.
+internal type Stage =
+  | Body Functional.Pattern Int
+  | Saturate Int Global.Name FunctionInfo.Signature (List Int)
+
+let scalar ty =
+  match ty with
+  | Poly.Apply name [] -> List.member name ["Int", "Float", "Bool", "Char", "Unit"]
+  | _ -> false
+
+let unary ty =
+  match ty with
+  | Poly.Apply "->" [input, effect, result] -> effect = Poly.pure && scalar input && scalar result
+  | _ -> false
+
+internal scalarValue : FunctionInfo.Signature -> Bool
+let scalarValue sig = sig.arity = 0 && sig.forcing = Poly.pure && unary sig.scheme
+
+let literal typed id =
+  match (Dict.get (bare typed.body id) typed.body.nodes, Dict.get id typed.types) with
+  | (Some (Functional.Constant _), Some ty) -> scalar ty
+  | _ -> false
+
+let closed typed parameter site =
+  match Dict.get site typed.body.nodes with
+  | Some (Functional.Local slot) ->
+    match parameter with
+    | Functional.Pattern _ (Functional.Bind name) -> slot = name
+    | _ -> false
+  | Some (Functional.Constant _) -> literal typed site
+  | Some (Functional.Alias inner) | Some (Functional.Unary _ inner) -> closed typed parameter inner
+  | Some (Functional.Binary _ left right) ->
+    closed typed parameter left && closed typed parameter right
+  | Some (Functional.Branch test yes no) ->
+    closed typed parameter test && closed typed parameter yes && closed typed parameter no
+  | _ -> false
+
+let saturated typed head args =
+  match direct typed.body head with
+  | None -> None
+  | Some name ->
+    match Dict.get name typed.targets with
+    | Some (FunctionInfo.Function sig) ->
+      if sig.arity <> List.length args + 1 || sig.forcing <> Poly.pure || not (List.all (literal typed) args) then
+        None
+      else
+        match Poly.split sig.arity sig.scheme with
+        | Some (inputs, effect, result) ->
+          if effect = Poly.pure && List.all scalar inputs && scalar result then
+            Some (Saturate (bare typed.body head) name sig args)
+          else
+            None
+        | None -> None
+    | _ -> None
+
+collect : FunctionInfo.Typed -> List Int -> List Stage -> Option (List Stage)
+let collect typed pending reversed =
+  match pending with
+  | [] -> Some (List.reverse reversed)
+  | id :: rest ->
+    let site = bare typed.body id
+    let next step = collect typed rest (step :: reversed)
+    if not (unary (Dict.getOr Poly.unit site typed.types)) then
+      None
+    else
+      match Dict.get site typed.body.nodes with
+      | Some (Functional.Lambda [parameter] body) ->
+        if flat parameter && closed typed parameter body then next (Body parameter body) else None
+      | Some (Functional.Reference _) -> Option.andThen next (saturated typed site [])
+      | Some (Functional.Application head args) ->
+        match (direct typed.body head, args) with
+        | (Some { binding = ">>", scope = "Prelude" }, [left, right]) ->
+          collect typed (left :: right :: rest) reversed
+        | _ -> Option.andThen next (saturated typed head args)
+      | _ -> None
+
+internal stages : FunctionInfo.Typed -> Option (List Stage)
+let stages typed =
+  if scalarValue typed.signature && Dict.size typed.body.nodes <= 32 then
+    collect typed [typed.body.root] []
+  else
+    None
 
 select : Global.Name -> List Functional.Arm -> Option (List Functional.Pattern * Int)
 let select ctor arms =

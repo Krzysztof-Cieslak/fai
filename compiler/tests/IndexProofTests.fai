@@ -64,6 +64,30 @@ let branch _ =
   ]
   check enabled cases [DataOp.Checked, DataOp.Checked]
 
+let lateEdge _ =
+  let cases = [
+    block 0 [zero, lower] (Anf.Branch 7 1 2),
+    block 1 [read 8 0 2] (Anf.Jump 3 []),
+    block 3 [read 9 0 2] (Anf.Return 9),
+    block 2 [] (Anf.Jump 3 [])
+  ]
+  check enabled cases [DataOp.Checked, DataOp.Checked]
+
+let boxLength operation expected =
+  let pack = binding 10 (Anf.Box 5)
+  let fn = {
+    arguments = [0],
+    blocks = [block 0 [operation, pack] (Anf.Return 10)],
+    captures = [],
+    id = -1,
+    repr = Dict.fromList [(0, Anf.Word), (5, Anf.Raw), (10, Anf.Word)],
+    shape = { inputs = [Anf.Word], output = Anf.Word }
+  }
+  match (IndexProof.optimize enabled fn).blocks with
+  | [{ bindings = [_, item] | _ }] ->
+    Expect.isTrue "select the signed range from the buffer's actual element width" (item.op = expected)
+  | _ -> Expect.fail "missing length conversion"
+
 let update _ =
   let write = operation 10 (DataOp.SetAt DataOp.Integer DataOp.Checked) [0, 2, 8]
   check enabled (single [
@@ -78,8 +102,69 @@ let repetition count expected =
 
 let unchecked = DataOp.Proven
 
+let overflow _ =
+  let huge = binding 10 (Anf.Literal 9223372036854775807)
+  let next = binding 11 (Anf.Arithmetic "+" 2 10)
+  check enabled (single [read 8 0 2, huge, next, read 9 0 11]) [DataOp.Checked, DataOp.Checked]
+
+let previous _ =
+  let one = binding 10 (Anf.Literal 1)
+  let advance = binding 11 (Anf.Arithmetic "-" 2 10)
+  let valid = binding 12 (Anf.Compare ">" 2 4)
+  let high = binding 13 (Anf.Compare "<=" 2 5)
+  check enabled [
+    block 0 [zero, valid] (Anf.Branch 12 1 3),
+    block 1 [length, high] (Anf.Branch 13 2 3),
+    block 2 [one, advance, read 9 0 11] (Anf.Return 9),
+    block 3 [] (Anf.Return 4)
+  ] [DataOp.Proven]
+
+let tag shadow expected =
+  let pack = binding 10 (Anf.Box 2)
+  let fn = {
+    arguments = [0, 2],
+    blocks = [block 0 [read 8 0 2, pack] (Anf.Return 10)],
+    captures = [],
+    id = -1,
+    repr = Dict.fromList [(0, Anf.Word), (2, Anf.Raw), (8, Anf.Raw), (10, Anf.Word)],
+    shape = { inputs = [Anf.Word, Anf.Raw], output = Anf.Word }
+  }
+  let result = IndexProof.optimize { enabled with shadow = shadow } fn
+  match result.blocks with
+  | [{ bindings = [_, item] | _ }] ->
+    Expect.isTrue "tag only the checked index" (item.op = Anf.Native (DataOp.TagInteger expected) [
+      2
+    ])
+  | _ -> Expect.fail "missing integer conversion"
+
+let edit _ =
+  let path = Library.key "Array"
+  let moduleText =
+    "module Array\npublic length : Array 'a -> Int\nlet length xs = Prim.arrayLength xs\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i xs = Prim.arrayGet xs i"
+  let base = FunctionalBackend.put path (Bytes.fromString moduleText) (FunctionalBackend.empty 2048)
+  let run guard db =
+    let code =
+      "module M\nlet f xs i = if i " ++ guard ++ " 0 then 0 else if i >= Array.length xs then 0 else Array.unsafeGet (i - 1) xs"
+    let next = FunctionalBackend.put "M" (Bytes.fromString code) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects [path, "M"] next
+  let first = run "<=" base
+  let changed = run "<" first.db
+  let clean = run "<" base
+  let restored = run "<=" changed.db
+  let checked result =
+    match Dict.get "M.f" result.output.objects with
+    | Some batch ->
+      Some (List.any (fun entry -> entry.name = "fai_array_index_panic") batch.imports)
+    | None -> None
+  Expect.isTrue "losing the predecessor proof restores the bounds failure" (checked first = Some false && checked changed = Some true && changed.output = clean.output && restored.output = first.output)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "index proofs" [
+  Test.test "a successful load does not validate a wrapping offset" overflow,
+  Test.test "a guarded predecessor removes one check" previous,
+  Test.test "a proven index needs no full-width box" (fun _ -> tag false DataOp.Proven),
+  Test.test "a shadow tag rechecks the signed range" (fun _ -> tag true DataOp.Shadow),
+  Test.test "edit the lower bound and restore the guarded load" edit,
   Test.test "retain the first probe" (fun _ -> check enabled (single repeated) [
     DataOp.Checked,
     unchecked
@@ -94,6 +179,11 @@ let tests = Test.describe "index proofs" [
   Test.test "do not transfer to another buffer" unrelated,
   Test.test "wrapping expressions require a new proof" plusOne,
   Test.test "intersect branch evidence" branch,
+  Test.test "a later predecessor can bypass the only checked read" lateEdge,
+  Test.test "a boxed array length needs no element access to prove its range" (fun _ ->
+    boxLength length (Anf.Native (DataOp.TagInteger DataOp.Proven) [5])),
+  Test.test "a byte length keeps its full-width conversion" (fun _ ->
+    boxLength (operation 5 DataOp.ByteLength [0]) (Anf.Box 5)),
   Test.test "updates retain the same length" update,
   Test.test "repeat one" (fun _ -> repetition 1 unchecked),
   Test.test "empty repeat" (fun _ -> repetition 0 DataOp.Checked),

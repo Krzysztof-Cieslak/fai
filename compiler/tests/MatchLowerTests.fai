@@ -1,0 +1,96 @@
+module MatchLowerTests
+
+let id = Global.name "M" "f"
+
+let inspect source =
+  let result = DataTests.compile source
+  let (_, answer) = Query.get (FunctionalBackend.Lower id) result.db
+  match answer.result with
+  | Ok (FunctionalBackend.Body def) ->
+    if Dict.member "M.f" result.output.objects && List.isEmpty result.output.diagnostics then
+      let statements = List.concatMap (fun block -> block.bindings) def.entry.blocks
+      Some (List.length def.entry.blocks + List.length statements, List.map (fun b ->
+        b.op) statements)
+    else
+      None
+  | _ -> None
+
+let tag op =
+  match op with
+  | Anf.Tag value -> [value]
+  | _ -> []
+
+let tags source count =
+  match inspect source with
+  | None -> Expect.fail source
+  | Some (_, operations) ->
+    let actual = List.concatMap tag operations
+    Expect.isTrue source (List.length actual = count)
+
+let cases = "type T = | A Int | B Int\n"
+
+let nested _ =
+  let source =
+    cases ++ "let f left right = match left with | A _ -> (match right with | A _ -> 1 | B _ -> 2) | B _ -> 3"
+  match inspect source with
+  | Some (_, operations) ->
+    let owners = List.concatMap tag operations
+    Expect.isTrue "each scrutinee supplies one independent tag" (List.length owners = 2 && Set.size (Set.fromList owners) = 2)
+  | _ -> Expect.fail source
+
+let once source expected =
+  match inspect source with
+  | Some (_, operations) ->
+    let strings op =
+      match op with
+      | Anf.StringValue value -> [value]
+      | _ -> []
+    let actual = List.concatMap strings operations
+    Expect.isTrue (String.join "; " actual) (List.sort actual = List.sort expected)
+  | _ -> Expect.fail source
+
+let alternatives _ = once "let f xs = match xs with | [(1 | 2), (3 | 4)] -> \"selected\" | _ -> \"other\"" [
+  "selected",
+  "other"
+]
+
+let fallback _ = once "let f xs =\n  match xs with\n  | Some ([1, x], true) -> \"first\"\n  | Some ([2, y], false) -> \"second\"\n  | _ -> \"fallback\"" [
+  "first",
+  "second",
+  "fallback"
+]
+
+let singleton n =
+  let arm i = "  | [\"case" ++ Int.toString i ++ "\"] -> " ++ Int.toString i
+  "let f xs =\n  match xs with\n" ++ String.join "\n" (List.map arm (List.range 0 n)) ++ "\n  | _ -> 99"
+
+let choices n =
+  let item i =
+    let x = "v" ++ Int.toString i
+    "(A " ++ x ++ " | B " ++ x ++ ")"
+  let pattern = String.join ", " (List.map item (List.range 0 n))
+  cases ++ "let f value = match value with | (" ++ pattern ++ ") -> \"chosen\""
+
+let linear source =
+  match (inspect (source 3), inspect (source 6)) with
+  | (Some (small, _), Some (large, _)) ->
+    Expect.isTrue (Int.toString small ++ " -> " ++ Int.toString large) (large > small && large <= small * 2 + 8)
+  | _ -> Expect.fail (source 3)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "lowering match tests and continuations" [
+  Test.test "share one tag across ordinary union arms" (fun _ ->
+    tags "type T = | A Int | B Int | C Int\nlet f t = match t with | A _ -> 1 | B _ -> 2 | C _ -> 3" 1),
+  Test.test "keep nested scrutinee tags separate" nested,
+  Test.test "a payload mismatch still reuses the original tag" (fun _ ->
+    tags (cases ++ "let f t = match t with | A 0 -> 10 | B 1 -> 20 | _ -> 0") 1),
+  Test.test "list tags remain local to the arm" (fun _ ->
+    tags "let f xs = match xs with | [] -> true | _ :: _ -> false" 2),
+  Test.test "alternative success joins at one body" alternatives,
+  Test.test "nested failures share one later fallback" fallback,
+  Test.test "singleton list arms have linear lowered size" (fun _ -> linear singleton),
+  Test.test "independent choices have linear lowered size" (fun _ -> linear choices),
+  Test.test "six independent binding choices share one result" (fun _ -> once (choices 6) [
+    "chosen"
+  ])
+]

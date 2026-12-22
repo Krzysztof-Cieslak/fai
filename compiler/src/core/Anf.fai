@@ -11,6 +11,8 @@ internal type Rep =
   | Niche
   | Outcome
   | IntState
+  | Fields Int
+  | Split Int Int
 
 internal type Shape = { inputs : List Rep, output : Rep }
 
@@ -23,6 +25,9 @@ internal type Operator =
   | EmptyOption
   | Tagged Int Int
   | Pair Int Int
+  | Pack (List Int)
+  | Part Int Int
+  | Unpack Int Int
   | First Int
   | Payload Int
   | Encode Int
@@ -50,12 +55,14 @@ internal type Binding = { id : Int, op : Operator, origin : Int }
 
 internal type Label = { id : Int, params : List Int }
 
+internal type Hole = { cell : Int, index : Int }
+
 internal type Exit =
   | Return Int
   | Jump Int (List Int)
   | Branch Int Int Int
   | Recur (List Int)
-  | Link Int (List Int)
+  | Link (List Hole) (List Int)
   | Trap
 
 internal type Block = { bindings : List Binding, exit : Exit, label : Label }
@@ -118,16 +125,29 @@ let representation enabled ty =
       | _ -> rep ty
     | _ -> Word
 
-// These layouts have exactly one owner. A Result's tag or an integer
-// cursor accompanying a state value occupies one additional raw lane.
+// An owned group moves as a unit. Its owner lanes precede any raw tag or
+// cursor. An unused payload lane holds the immediate Unit value.
+internal owners : Rep -> Int
+let owners rep =
+  match rep with
+  | Word | Niche | Outcome | IntState -> 1
+  | Fields n -> n
+  | Split ok error -> if ok > error then ok else error
+  | _ -> 0
+
+internal payload : Int -> Int -> Int -> Rep
+let payload ok error tag =
+  let count = if tag = 0 then ok else error
+  if count = 0 then Word else Fields count
+
 internal special : Rep -> Bool
-let special rep = rep = Niche || rep = Outcome || rep = IntState
+let special rep = rep <> Word && owners rep > 0
 
 internal tracked : Dict Int Rep -> Int -> Bool
 let tracked table id =
   match Dict.get id table with
-  | Some Word | Some Niche | Some Outcome | Some IntState -> true
-  | _ -> false
+  | Some rep -> owners rep > 0
+  | None -> false
 
 internal resourceFree : Poly.Ty -> Bool
 let resourceFree ty =
@@ -139,8 +159,18 @@ let resourceFree ty =
     (known || record) && List.all resourceFree args
   | _ -> false
 
-internal layout : FunctionalOptimize.Options -> Poly.Ty -> Rep
-let layout options ty =
+// The zero width means an intact payload. A direct Float field has a
+// scalar slot and cannot travel in the uniform owner group.
+let width ty =
+  match ty with
+  | Poly.Apply name fields ->
+    let product = name = "*" || (FieldRow.record name && not (FieldRow.openRow name))
+    let n = List.length fields
+    if product && n >= 2 && n <= 7 && not (List.member (Poly.atom "Float") fields) then n else 0
+  | _ -> 0
+
+internal layoutFor : Set Poly.Ty -> FunctionalOptimize.Options -> Poly.Ty -> Rep
+let layoutFor known options ty =
   match ty with
   | Poly.Apply "*" [Poly.Apply "Int" [], Poly.Apply name _] ->
     let state =
@@ -153,34 +183,61 @@ let layout options ty =
         "List"
       ]
     if state && options.spread && options.intState then IntState else Word
+  | Poly.Apply "*" [_, _] ->
+    if options.spread && options.results && (Set.member ty known || PlainData.eligible None ty) then
+      Fields 2
+    else
+      representation options.spread ty
   | Poly.Apply "Prelude.Option" [arg] ->
     match arg with
     | Poly.Apply "Float" [] | Poly.Apply "Prelude.Option" _ -> Word
     | _ -> if options.niche then Niche else Word
   | Poly.Apply "Prelude.Result" [ok, error] ->
-    if options.results && resourceFree ok && resourceFree error then Outcome else Word
+    if options.results && (Set.member ty known || PlainData.eligible None ty) then
+      let left = width ok
+      let right = width error
+      if options.spread && (left > 0 || right > 0) then Split left right else Outcome
+    else
+      Word
   | _ -> representation options.spread ty
 
-// Pair and Result parameters retain the uniform representation. A direct
-// return transfers both lanes even when an input has the same source type.
+internal layout : FunctionalOptimize.Options -> Poly.Ty -> Rep
+let layout options ty = layoutFor Set.empty options ty
+
+// Pair and Result parameters retain the uniform representation.
 let argument options ty =
   match layout options ty with
-  | Outcome | IntState -> Word
+  | Outcome | IntState | Split _ _ | Fields _ -> Word
   | other -> other
 
-internal shapeWith : FunctionalOptimize.Options -> FunctionInfo.Signature -> Shape
-let shapeWith options signature =
+let concrete ty =
+  match ty with
+  | Poly.Apply _ fields -> List.all concrete fields
+  | _ -> false
+
+returned : Set Poly.Ty -> FunctionalOptimize.Options -> FunctionInfo.Signature -> List Poly.Ty -> List Rep -> Poly.Ty -> Rep
+let returned known options signature args offsets result =
+  let direct = signature.arity > 0 && List.isEmpty offsets
+  match layoutFor known options result with
+  | IntState -> if direct then IntState else Word
+  | Fields _ as pair ->
+    if direct && not (List.member result args) && concrete signature.scheme then pair else Word
+  | (Outcome | Split _ _) as group -> if direct && concrete signature.scheme then group else Word
+  | other -> other
+
+internal shapeFor : Set Poly.Ty -> FunctionalOptimize.Options -> FunctionInfo.Signature -> Shape
+let shapeFor known options signature =
   match Poly.split signature.arity signature.scheme with
   | Some (args, _, result) ->
     let offsets = List.map (fun _ -> Raw) (OffsetEvidence.keys signature.scheme)
     {
       inputs = List.append offsets (List.map (argument options) args),
-      output = layout options result
+      output = returned known options signature args offsets result
     }
   | None -> { inputs = [], output = Word }
 
 internal shape : FunctionInfo.Signature -> Shape
-let shape signature = shapeWith FunctionalOptimize.enabled signature
+let shape signature = shapeFor Set.empty FunctionalOptimize.enabled signature
 
 internal words : Int -> List Rep
 let words n = List.map (fun _ -> Word) (List.range 0 n)
@@ -189,13 +246,13 @@ internal inputs : Operator -> List Int
 let inputs op =
   match op with
   | Literal _ | Immediate _ | StringValue _ | GlobalValue _ | EmptyOption -> []
-  | Tagged _ id | First id | Payload id | Encode id | Decode id -> [id]
+  | Tagged _ id | First id | Payload id | Encode id | Decode id | Part id _ | Unpack id _ -> [id]
   | Pair number owner -> [number, owner]
   | Box id | Unbox id | Negate id | Tag id | Field id _ _ | Component id _ -> [id]
   | Arithmetic _ x y | Compare _ x y | Update x _ y -> [x, y]
   | FieldAt base index -> [base, index]
   | UpdateAt base index value -> [base, index, value]
-  | Bundle args | Make _ args | Closure _ args | Direct _ args | Intrinsic _ args | Native _ args ->
+  | Pack args | Bundle args | Make _ args | Closure _ args | Direct _ args | Intrinsic _ args | Native _ args ->
     args
   | Apply head args -> head :: args
   | External _ args -> args
@@ -205,7 +262,7 @@ let operands exit =
   match exit with
   | Return id | Branch id _ _ -> [id]
   | Recur args | Jump _ args -> args
-  | Link cell args -> cell :: args
+  | Link holes args -> List.append (List.map (fun h -> h.cell) holes) args
   | Trap -> []
 
 internal targets : Exit -> List Int
@@ -289,6 +346,11 @@ let coerce site wanted value builder =
       add site wanted (Unbox value) builder
     else if wanted = Word then
       add site Word (Box value) builder
+    else if special actual && special wanted then
+      // A payload extracted from a Result can have its own independent
+      // local convention, for instance an integer cursor and state.
+      let (word, next) = add site Word (Encode value) builder
+      add site wanted (Decode word) next
     else
       error "mismatched scalar representations" builder
 
@@ -322,6 +384,12 @@ let project site base index width builder =
       add site Raw (First base) builder
     else
       add site Word (Payload base) builder
+  | Some (Fields n) ->
+    if n = width && index >= 0 && index < width then
+      add site Word (Part base index) builder
+    else
+      error "component outside the owned product" builder
+  | Some (Split _ _) -> error "a split payload needs a constructor tag" builder
   | _ -> add site Word (Field base index width) builder
 
 let slot repr pair =
@@ -331,6 +399,9 @@ let slot repr pair =
 internal product : Int -> Rep -> List Int -> Builder -> Int * Builder
 let product site layout fields builder =
   match layout with
+  | Fields width ->
+    let (values, next) = adapt site (words width) fields builder
+    add site layout (Pack values) next
   | IntState ->
     match fields with
     | [cursor, state] ->

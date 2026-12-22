@@ -1,0 +1,143 @@
+module OwnedReturnTests
+
+let name = Global.name "M" "make"
+
+let controls = FunctionalOptimize.enabled
+
+let output text options =
+  let db = FunctionalBackend.configure options (DataTests.source text)
+  let (_, result) = Query.get (FunctionalBackend.OwnershipOf name) db
+  match result.result with
+  | Ok (FunctionalBackend.Function def) -> Some def.entry.signature.shape
+  | _ -> None
+
+let layout text expected =
+  match output text controls with
+  | Some shape -> Expect.isTrue text (shape.output = expected)
+  | _ -> Expect.fail ("no verified ownership for: " ++ text)
+
+let boxed text = layout text Anf.Word
+
+let pair = "make : String -> String * Option String\nlet make s = (s, Some s)"
+
+let split =
+  "make : Bool -> Result (String * Int) (Int * String * Bool)\nlet make b = if b then Ok (\"ok\", 42) else Err (41, \"err\", b)"
+
+let control _ =
+  let simple = { controls with results = false }
+  let narrow = { controls with spread = false }
+  let result code setting = Option.map (fun shape -> shape.output) (output code setting)
+  Expect.isTrue "the controls affect both callers and callees" (result split controls = Some (Anf.Split 2 3) && result split simple = Some Anf.Word && result split narrow = Some Anf.Outcome && result pair simple = Some Anf.Word && result pair narrow = Some Anf.Word)
+
+let registers _ =
+  let source =
+    "make : Int -> Result (Int * Int * Int * Int * Int * Int * Int) String\nlet make n = Ok (n,n,n,n,n,n,n)"
+  let code = (DataTests.compile source).output
+  match Dict.get "M.make" code.objects with
+  | Some { functions = entry :: bridge :: _ | _ } ->
+    let makeCell op =
+      match op with
+      | Machine.Call sig _ -> sig.name = "fai_make_data"
+      | _ -> false
+    let allocates fn = List.any (fun block -> List.any makeCell block.ops) fn.blocks
+    Expect.isTrue "the first-class bridge alone reconstructs both cells" (List.length entry.signature.returns = 8 && List.all (fun t ->
+      t = Machine.I64) entry.signature.returns && not (allocates entry) && allocates bridge && bridge.slots = [
+      56
+    ] && bridge.signature.returns = [Machine.I64])
+  | _ -> Expect.fail "missing generated entry and closure bridge"
+
+let widths _ =
+  let source =
+    "type A = { z : Int, a : String, b : Bytes }\ntype B = { message : String, status : Int }\nmake : A -> Result A B\nlet make a = Ok a"
+  let expected = { inputs = [Anf.Word], output = Anf.Split 3 2 }
+  Expect.isTrue "record parameters stay whole" (output source controls = Some expected)
+
+let concrete _ =
+  let source =
+    "type Token = | End | Lit Float | Word String\nmake : Token -> Result (Token * List Token) String\nlet make t = Ok (t, [t])"
+  layout source (Anf.Split 2 0)
+
+let many _ =
+  let names = List.map (fun i -> "| V" ++ Int.toString i) (List.range 0 256)
+  let source =
+    "type Code = " ++ String.join " " names ++ "\nmake : Code -> Result Code String\nlet make value = Ok value"
+  boxed source
+
+let budget _ =
+  let ty n = Poly.Apply "Prelude.Result" [
+    Poly.Apply "*" (List.map (fun _ -> Poly.int) (List.range 0 n)),
+    Poly.atom "String"
+  ]
+  Expect.isTrue "all product fields spend the same bounded budget" (PlainData.eligible None (ty 255) && not (PlainData.eligible None (ty 256)))
+
+let alias _ =
+  let source =
+    "public opaque type Box = | Good Int | Other (Unit -> Int)\nmake : Int -> Result Box String\nlet make n = Ok (Good n)"
+  boxed source
+
+let alternative _ =
+  let source =
+    "type A = | Base | Go B\ntype B = | Back A | Other (Option (Unit -> Int))\nmake : Int -> Result Int A\nlet make n = Ok n"
+  boxed source
+
+let changed _ =
+  let source field =
+    "module Lib\npublic opaque type Value = | Value Int | Other " ++ field ++ "\npublic make : Int -> Result Value String\nlet make n = Ok (Value n)"
+  let caller = "module M\nlet f n = Lib.make n\nlet unrelated n = n + 1"
+  let base = FunctionalBackend.put "M" (Bytes.fromString caller) (FunctionalBackend.empty 4096)
+  let run field db =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "Lib",
+      "M"
+    ] (FunctionalBackend.put "Lib" (Bytes.fromString (source field)) db)
+  let before = run "String" base
+  let edit = run "(Unit -> String)" before.db
+  let clean = run "(Unit -> String)" base
+  let restored = run "String" edit.db
+  let registers result =
+    match Dict.get "M.f" result.output.objects with
+    | Some { functions = f :: _ | _ } -> List.length f.signature.returns
+    | _ -> 0
+  let emitted binding =
+    List.member (FunctionalBackend.Object (Global.name "M" binding)) edit.trace.runs
+  let inferred = FunctionalBackend.Frontend (FunctionalQueries.Infer [Global.name "M" "f"])
+  Expect.isTrue "only the physical result and its consumers lose the permission to split" (List.isEmpty before.output.diagnostics && List.isEmpty edit.output.diagnostics && registers before = 2 && registers edit = 1 && emitted "f" && not (emitted "unrelated") && not (List.member inferred edit.trace.runs) && edit.output = clean.output && restored.output = before.output)
+
+let malformed _ =
+  let initial = Anf.begin [Anf.Fields 2]
+  let (_, bad) = Anf.project 0 0 2 2 initial
+  let (_, wrong) = Anf.project 0 0 0 3 initial
+  Expect.isTrue "a register group has a fixed length" (not (List.isEmpty bad.errors) && not (List.isEmpty wrong.errors))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "owned native results" [
+  Test.test "return a pair of independent owners" (fun _ -> layout pair (Anf.Fields 2)),
+  Test.test "a matching pair parameter can still supply its own cell" (fun _ ->
+    boxed "make : Bool -> String * String -> String * String\nlet make b p = if b then p else (\"a\", \"b\")"),
+  Test.test "generic owners use uniform storage" (fun _ ->
+    boxed "make : 'a -> String * List 'a\nlet make x = (\"value\", [x])"),
+  Test.test "the signature must be monomorphic even with a concrete result" (fun _ ->
+    boxed "make : 'a -> Result Int String\nlet make _ = Ok 42"),
+  Test.test "the caller and callee share either result width" widths,
+  Test.test "a direct floating payload retains its original slot" (fun _ ->
+    boxed "make : Float -> Result Float String\nlet make f = Ok f"),
+  Test.test "a record containing Float travels as one owner" (fun _ ->
+    layout "type R = { x : Float, name : String }\nmake : R -> Result R String\nlet make r = Ok r" Anf.Outcome),
+  Test.test "a product beyond the return budget travels as one owner" (fun _ ->
+    layout "make : Int -> Result (Int * Int * Int * Int * Int * Int * Int * Int) String\nlet make n = Ok (n,n,n,n,n,n,n,n)" Anf.Outcome),
+  Test.test "a nested option travels as a uniform payload field" (fun _ ->
+    layout "make : String -> Result (Option String * String) String\nlet make s = Ok (Some s, s)" (Anf.Split 2 0)),
+  Test.test "a concrete union retains its own storage" concrete,
+  Test.test "a recursive union needs a finite shape proof" (fun _ ->
+    layout "type Tree = | Leaf | Node Tree Tree\nmake : Tree -> Result Tree String\nlet make x = Ok x" Anf.Outcome),
+  Test.test "unexamined alternatives may capture a resource" alternative,
+  Test.test "hidden fields participate in the proof" alias,
+  Test.test "a generic union is outside the bounded proof" (fun _ ->
+    boxed "type Box 'a = | Box 'a\nmake : Int -> Result (Box Int) String\nlet make x = Ok (Box x)"),
+  Test.test "each nullary constructor has a cost" many,
+  Test.test "the aggregate proof stops at its budget" budget,
+  Test.test "both controls keep the ordinary fallback" control,
+  Test.test "the largest native return fits eight registers" registers,
+  Test.test "an opaque alternative changes the direct convention across files" changed,
+  Test.test "reject the wrong width or index for a projected word" malformed
+]

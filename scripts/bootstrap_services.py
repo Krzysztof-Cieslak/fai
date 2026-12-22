@@ -104,7 +104,6 @@ def normalized(text):
 
 GENERALIZED = {
     ("Rows.main", "change"): "{ key : 'a | 'b } -> { key : Float | 'b }",
-    ("Effects.main", "partial"): "(Unit -> Unit / 'e) -> Unit / 'e",
 }
 
 
@@ -179,6 +178,13 @@ PROGRAMS = {
     "InterfaceDispatch": ("53333466666\n", ["no-dictionaries"]),
     "OptionPath": ("10195000\n", ["no-options"]),
     "FibMemo": ("483944808890094715\n", []),
+    "FoldPipeline": ("640003200000\n", ["no-inline", "no-fusion"]),
+    "AppliedValues": ("actual\n13\n13\n1.5\n0.5\n-9223372036854775807\n"
+                      "initializer\nargument\n40\nstrict\n42\n", ["no-inline"]),
+    "ScalarTransitions": ("-9223371536854275809\n25\n3\n2\n1\n6\n9223372036854775807\n"
+                          "8\n0\n-3\n0.5\n0\nstep\nstep\nstep\n0.0\n", []),
+    "Accumulation": ("4999950000\n4999950000\n41\n42\n24\n5000150000\n"
+                     "-9223372036854675809\n1\n2\n3\n6\n1024\n", []),
 }
 
 
@@ -252,6 +258,23 @@ def program(tools, binary, root, directory, name):
             "output": expected, "jitWork": jit["compilation"]["work"], "runs": runs}
 
 
+def applied_values(runs):
+    enabled = runs["default"]
+    ordinary = runs["no-inline"]["counters"]
+    measured = enabled["counters"]
+    check(measured["closureAllocations"] == measured["partialAllocations"] == 0
+          and ordinary["closureAllocations"] == 1_600_000 and ordinary["partialAllocations"] == 800_000
+          and ordinary["allocations"] - measured["allocations"] == 2_400_000,
+          "an applied scalar function value retained its closures")
+    check(runs["no-fusion"]["counters"]["allocations"] - measured["allocations"] == 800_000,
+          "the range producer was not fused independently")
+    shapes = enabled["native"]
+    loops = [v for name, v in shapes.items() if name.startswith("FoldPipeline.run$loop$")]
+    check(len(loops) == 1 and "fai_apply_n" not in loops[0]["imports"]
+          and "FoldPipeline.transform" not in shapes and "FoldPipeline.shift" not in shapes,
+          "the composed callback retained a call in the generated loop")
+
+
 def controls(cases):
     def savings(name, control):
         runs = cases[name]["runs"]
@@ -273,6 +296,7 @@ def controls(cases):
           "the dispatch loop retained an indirect call")
     check("fai_run_main_concurrent" in cases["Tasks"]["runs"]["default"]["native"]["$launcher"]["imports"],
           "concurrent launcher was not selected")
+    applied_values(cases["FoldPipeline"]["runs"])
 
 
 NEGATIVE = (
@@ -491,7 +515,7 @@ def run(root, out, candidate, adapter, sdk, metadata, linker, binary, oracle):
     identity, digest = native.tool_identity(candidate, adapter, sdk)
     tools = Tools(candidate, adapter, sdk, digest, linker["path"], tuple(metadata["nativeFlags"]))
     sources = root / "bootstrap/fixtures/services"
-    selected = set(PROGRAMS) - {"InterfaceDispatch", "OptionPath", "FibMemo"}
+    selected = set(PROGRAMS) - {"InterfaceDispatch", "OptionPath", "FibMemo", "FoldPipeline"}
     fixtures = selected | set(CONTRACTS) | {"OpaqueContracts", "Secrets", "Suite", "MixedSuite"}
     check(fixtures == {p.stem for p in sources.glob("*.fai")}, "missing or untested service fixture")
     types = semantics(tools, oracle, sources, source_id)

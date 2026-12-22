@@ -22,8 +22,30 @@ let test site value literal failure builder =
   let (actual, next) = Anf.coerce site rep value first
   equal site expected actual failure next
 
-let inspect site value tag failure builder =
-  let (actual, a) = Anf.add site Anf.Raw (Anf.Tag value) builder
+// A tag read for the scrutinee dominates all its arm tests, including
+// failures after matching a payload. Nested fields start their own tests.
+// Lists use a cheap immediate test and need no long-lived tag register.
+let inspects arm =
+  match arm.pattern with
+  | Functional.Pattern _ (Functional.Case name _) -> name.scope <> "$List"
+  | _ -> false
+
+internal observe : Int -> Int -> List Functional.Arm -> Anf.Builder -> Option Int * Anf.Builder
+let observe site input arms builder =
+  match arms with
+  | first :: rest ->
+    if inspects first && List.any inspects rest then
+      let (tag, next) = Anf.add site Anf.Raw (Anf.Tag input) builder
+      (Some tag, next)
+    else
+      (None, builder)
+  | _ -> (None, builder)
+
+let inspect site value observed tag failure builder =
+  let (actual, a) =
+    match observed with
+    | Some id -> (id, builder)
+    | None -> Anf.add site Anf.Raw (Anf.Tag value) builder
   let (expected, b) = Anf.add site Anf.Raw (Anf.Literal tag) a
   equal site expected actual failure b
 
@@ -69,7 +91,10 @@ let recordFields ctx locals site value entries builder =
     recordFields ctx bound site value rest b
 
 internal pattern : Context -> Locals -> Functional.Pattern -> Int -> Anf.Builder -> Locals * Anf.Builder
-let pattern ctx locals pat value builder =
+let pattern ctx locals pat value builder = selected ctx locals pat value None builder
+
+internal selected : Context -> Locals -> Functional.Pattern -> Int -> Option Int -> Anf.Builder -> Locals * Anf.Builder
+let selected ctx locals pat value observed builder =
   match pat with
   | Functional.Pattern site kind ->
     match kind with
@@ -96,8 +121,14 @@ let pattern ctx locals pat value builder =
     | Functional.Case name args ->
       match Dict.get name ctx.typed.targets with
       | Some (FunctionInfo.Variant ctor) ->
-        let checked = inspect site value ctor.head.tag ctx.failure builder
-        fields ctx locals site value ctor.head.count 0 args checked
+        let checked = inspect site value observed ctor.head.tag ctx.failure builder
+        match (Dict.get value checked.repr, args) with
+        | (Some (Anf.Split _ _), [Functional.Pattern _ Functional.Any]) -> (locals, checked)
+        | (Some (Anf.Split ok error), [child]) ->
+          let rep = Anf.payload ok error ctor.head.tag
+          let (payload, ready) = Anf.add site rep (Anf.Unpack value ctor.head.tag) checked
+          pattern ctx locals child payload ready
+        | _ -> fields ctx locals site value ctor.head.count 0 args checked
       | _ -> (locals, Anf.fail "unresolved pattern constructor" builder)
 
 internal parameters : Context -> Locals -> List Functional.Pattern -> List Int -> Anf.Builder -> Locals * Anf.Builder

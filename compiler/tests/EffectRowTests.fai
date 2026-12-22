@@ -138,8 +138,54 @@ let changeResult _ =
     "FAI3001"
   ] && warm.output = clean.output && repaired.output = base.output)
 
+let localApply effects expected =
+  let text =
+    "f : (Int -> Int" ++ effects ++ ") -> Int" ++ effects ++ "\nlet f fn =\n  let apply = fun g -> g 5\n  apply fn"
+  let result = (DataTests.check text).output
+  let locals = Dict.fromList (Dict.getOr [] (Global.name "M" "f") result.locals)
+  match Dict.get "apply" locals with
+  | Some ty ->
+    let display = TypeDisplay.show ty
+    Expect.isTrue display (display = expected && List.isEmpty result.diagnostics)
+  | None -> Expect.fail "missing local callback"
+
+let retainedEffects _ =
+  let source =
+    "f : (Int -> Int / { Clock }) -> Int\nlet f fn =\n  let apply = fun g -> g 5\n  apply fn"
+  DataTests.rejected source "FAI5001"
+
+let localSharing _ =
+  let text = "let f x y =\n  let p = (y, x)\n  p"
+  let result = (DataTests.check text).output
+  let locals = Dict.getOr [] (Global.name "M" "f") result.locals
+  let names = TypeDisplay.together Dict.empty (List.map Functional.fieldValue locals)
+  Expect.isTrue (String.join ", " names) (names = ["'a", "'b", "'b * 'a"])
+
+let localEffect _ =
+  let output = (DataTests.check "let f g x =\n  let y = g x\n  y").output
+  let locals = Dict.getOr [] (Global.name "M" "f") output.locals
+  let types = List.map Functional.fieldValue locals
+  match types with
+  | [Poly.Apply "->" [input, Poly.Parameter effect, result], x, y] ->
+    let names = TypeDisplay.together Dict.empty types
+    Expect.isTrue "preserve both local identities and the open callback effect" (x = input && y = result && input <> result && x <> Poly.Parameter effect && y <> Poly.Parameter effect && names = [
+      "'a -> 'b / _",
+      "'a",
+      "'b"
+    ])
+  | _ -> Expect.fail "missing callback type"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "effect rows" [
+  Test.test "a local result generalizes independently of a pure callback" (fun _ ->
+    localApply "" "(Int -> 'a) -> 'a"),
+  Test.test "a local callback retains the caller's concrete effect" (fun _ ->
+    localApply " / { Clock }" "(Int -> 'a / { Clock }) -> 'a / { Clock }"),
+  Test.test "a quantified callback effect stays arbitrary at local use" (fun _ ->
+    localApply " / 'e" "(Int -> 'a / 'e) -> 'a / 'e"),
+  Test.test "a local callback cannot erase an effect" retainedEffects,
+  Test.test "display one variable numbering across local types" localSharing,
+  Test.test "an applied local shares the callback result and its open effect" localEffect,
   Test.test "union all arguments sharing a row" shared,
   Test.test "nested covariance" (fun _ ->
     Expect.isTrue "admit fewer effects" (related (nested Poly.pure) (nested both))),

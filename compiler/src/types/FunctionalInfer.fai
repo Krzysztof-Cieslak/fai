@@ -182,29 +182,67 @@ let annotation results draft =
   match draft.header.signature with
   | None -> { results with state = checked }
   | Some scheme ->
-    let mismatch =
+    let conflict =
       match Poly.split draft.header.arity scheme with
       | Some (_, written, _) ->
         match (written, Unify.effects entry.effect solver) with
         | (Poly.Apply name [], Ok (actual, _)) ->
-          draft.header.arity > 0 && EffectRow.isRow name && actual.tail = None && EffectRow.labels name <> actual.labels
-        | _ -> false
-      | None -> false
+          if draft.header.arity > 0 && EffectRow.isRow name && actual.tail = None && EffectRow.labels name <> actual.labels then
+            let declared = TypeDisplay.show written
+            let used = TypeDisplay.show (Poly.effect actual.labels None)
+            Some ("the declared effect of `" ++ Global.member ctx.body.id ++ "` is `" ++ declared ++ "`, but its body uses `" ++ used ++ "`")
+          else
+            None
+        | _ -> None
+      | None -> None
     let diagnosed =
-      if mismatch then
-        Constraints.error ctx (-1) "FAI5001" "declared effects do not match the body" checked
-      else
-        checked
-    promise results draft diagnosed scheme mismatch
+      match conflict with
+      | Some message -> Constraints.error ctx (-1) "FAI5001" message checked
+      | None -> checked
+    promise results draft diagnosed scheme (Option.isSome conflict)
 
+// Structural comparisons visit each solver representative once. An
+// unconstrained variable may still be a comparable value, but a known
+// function, interface or effect argument is never comparable.
+comparable : Dict String Algebra.Interface -> List Poly.Id -> Set Poly.Id -> Unify.State -> Bool * Unify.State
+let comparable interfaces remaining seen state =
+  match remaining with
+  | [] -> (true, state)
+  | key :: rest ->
+    let (id, cell, next) = Unify.resolve key state
+    if Set.member id seen then
+      comparable interfaces rest seen next
+    else
+      match cell with
+      | Unify.Node name fields ->
+        if name = "->" || name = "Runtime" || Dict.member name interfaces || EffectRow.isRow name || not (Set.isEmpty (Unify.effectParameters name next)) then
+          (false, next)
+        else
+          comparable interfaces (List.append fields rest) (Set.insert id seen) next
+      | _ -> comparable interfaces rest seen next
+
+comparison : Constraints.Context -> Constraints.State -> (Int * Poly.Id) -> Constraints.State
 let comparison ctx state pair =
   match pair with
   | (site, id) ->
     let (_, cell, solver) = Unify.resolve id state.solver
-    match cell with
-    | Unify.Node "->" _ | Unify.Node "Runtime" _ ->
-      Constraints.error ctx site "FAI3006" "cannot compare functions or runtime capabilities" state
-    | _ -> { state with solver = solver }
+    let equality =
+      match Dict.get site ctx.body.nodes with
+      | Some (Functional.Binary op _ _) -> op = "=" || op = "<>"
+      | _ -> false
+    let (valid, next) = comparable ctx.interfaces [id] Set.empty solver
+    let function =
+      match cell with
+      | Unify.Node "->" _ -> true
+      | _ -> false
+    if valid then
+      { state with solver = next }
+    else if equality && function then
+      Constraints.error ctx site "FAI3006" "equality is not defined on function types" state
+    else
+      let position = if equality then "an equality operand" else "a comparison operand"
+      let (expected, fresh) = Constraints.fresh ctx state
+      Constraints.mismatch ctx site position id expected fresh
 
 let comparisons state draft = List.foldl (comparison draft.ctx) state draft.comparisons
 
@@ -226,14 +264,27 @@ let defaultEffects state draft =
     | Err reason -> Constraints.problem draft.ctx (-1) "FAI5001" reason state
     | Ok next ->
       let ready = { state with solver = next }
-      let pure row =
-        match Unify.effects row next with
-        | Ok (used, _) -> used.tail = None && Set.isEmpty used.labels
-        | Err _ -> false
-      if draft.header.visibility = Ast.Private || pure effect then
+      if draft.header.visibility = Ast.Private then
         ready
       else
-        Constraints.error draft.ctx (-1) "FAI5001" "exported initializers must be pure" ready
+        match Unify.effects effect next with
+        | Err why -> Constraints.problem draft.ctx (-1) "FAI5001" why ready
+        | Ok (used, _) ->
+          if used.tail = None && Set.isEmpty used.labels then
+            ready
+          else
+            let name = Global.member draft.ctx.body.id
+            let actual =
+              EffectRow.format (List.sort (List.map (fun label ->
+                TypeDisplay.show (Poly.atom label)) (Set.toList used.labels))) (Option.map (fun _ ->
+                "_") used.tail)
+            let message =
+              "exported value `" ++ name ++ "` must initialize purely, but reading it performs `" ++ actual ++ "`"
+            let issue = Functional.error draft.ctx.body.id (-1) "FAI5001" message
+            let reason = { issue.reason with
+              help = Some "Expose a Unit-taking function whose effect row declares the initializer's effects."
+            }
+            { ready with errors = { issue with reason = reason } :: ready.errors }
 
 type Output = {
   definitions : Dict Global.Name FunctionInfo.Typed,
@@ -262,6 +313,7 @@ let freeze declarations acc draft =
     let definition = {
       body = body,
       locals = locals,
+      plain = Set.empty,
       selections = draft.selections,
       signature = signature,
       targets = Dict.empty,
@@ -288,8 +340,17 @@ let attach definitions env _ typed =
 let failed errors solver = {
   definitions = Dict.empty,
   errors = List.reverse errors,
+  rejectedEffects = Dict.empty,
   work = Unify.work solver
 }
+
+// Keep the effect inferred before checking the promised signature. A
+// rejected definition cannot provide its declared row as evidence of use.
+usedEffects : Unify.State -> Dict Global.Name (Set String) -> Draft -> Dict Global.Name (Set String)
+let usedEffects solver found draft =
+  match Unify.effects draft.entry.effect solver with
+  | Ok (row, _) -> Dict.insert draft.ctx.body.id row.labels found
+  | Err _ -> found
 
 let implementation surface members targets =
   let initialSolver =
@@ -307,13 +368,17 @@ let implementation surface members targets =
     let complete = List.foldl defaultEffects checked.state pending.drafts
     let state = List.foldl comparisons complete pending.drafts
     if not (List.isEmpty state.errors) then
-      failed state.errors state.solver
+      let failure = failed state.errors state.solver
+      { failure with
+        rejectedEffects = List.foldl (usedEffects state.solver) Dict.empty pending.drafts
+      }
     else
       let empty = { definitions = Dict.empty, errors = [], solver = state.solver }
       let output = List.foldl (freeze checked.declarations) empty pending.drafts
       {
         definitions = Dict.map (attach output.definitions targets) output.definitions,
         errors = List.reverse output.errors,
+        rejectedEffects = Dict.empty,
         work = Unify.work output.solver
       }
 
@@ -331,12 +396,18 @@ let external member native scheme =
     let result = {
       body = body,
       locals = Dict.empty,
+      plain = Set.empty,
       selections = Dict.empty,
       signature = { arity = arity, forcing = Poly.pure, scheme = scheme, visibility = Ast.Private },
       targets = Dict.empty,
       types = Dict.insert arity output (Dict.fromList (List.zip slots inputs))
     }
-    { definitions = Dict.singleton id result, errors = [], work = Unify.work Unify.empty }
+    {
+      definitions = Dict.singleton id result,
+      errors = [],
+      rejectedEffects = Dict.empty,
+      work = Unify.work Unify.empty
+    }
 
 internal group : Algebra.Surface -> List Functional.Member -> FunctionInfo.Environment -> FunctionInfo.Inferred
 let group surface members targets =

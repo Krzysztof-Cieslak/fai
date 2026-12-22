@@ -1,0 +1,94 @@
+module InferenceEditTests
+
+let empty = FunctionalBackend.empty 4096
+
+let put name body db =
+  FunctionalBackend.put name (Bytes.fromString ("module " ++ name ++ "\n" ++ body)) db
+
+let run text db = FunctionalWorkspace.run ScalarWorkspace.Check ["M"] (put "M" text db)
+
+let inferred name revision =
+  List.member (FunctionalBackend.Frontend (FunctionalQueries.Infer [
+    Global.name "M" name
+  ])) revision.trace.runs
+
+let lookup name revision = Dict.get (Global.name "M" name) revision.output.signatures
+
+let forcing _ =
+  let source value =
+    "foreign \"read_clock\" tick : Unit -> Int / { Clock }\nlet value = " ++ value ++ "\nlet use _ = value"
+  let first = run (source "1") empty
+  let second = run (source "2") first.db
+  let changed = run (source "tick ()") second.db
+  let restored = run (source "1") changed.db
+  let reach revision = Option.map FunctionInfo.labels (lookup "use" revision)
+  Expect.isTrue "only a change to the forcing effect reaches the caller" (List.isEmpty first.output.diagnostics && reach first = Some Set.empty && inferred "value" second && not (inferred "use" second) && second.output = (run (source "2") empty).output && inferred "use" changed && reach changed = Some (Set.singleton "Clock") && changed.output = (run (source "tick ()") empty).output && restored.output = first.output)
+
+let fieldOrder _ =
+  let source fields = "let make = { " ++ fields ++ " }\nlet use _ = make"
+  let first = run (source "z = [], a = []") empty
+  let second = run (source "a = [], z = []") first.db
+  let changed = run (source "a = [], z = true") second.db
+  let restored = run (source "z = [], a = []") changed.db
+  let ty revision = Option.map (fun sig -> TypeDisplay.show sig.scheme) (lookup "make" revision)
+  Expect.isTrue "canonical field order preserves the inferred interface" (ty first = Some "{ a : List 'a, z : List 'b }" && ty first = ty second && inferred "make" second && not (inferred "use" second) && second.output = (run (source "a = [], z = []") empty).output && inferred "use" changed && ty changed = Some "{ a : List 'a, z : Bool }" && changed.output = (run (source "a = [], z = true") empty).output && restored.output = first.output)
+
+let forwarded _ =
+  let source row =
+    "public run : ('a -> 'b" ++ row ++ ") -> 'a -> 'b" ++ row ++ "\nlet run action input = action input"
+  let first = run (source "") empty
+  let edit = source " / 'e"
+  let warm = run edit first.db
+  let restored = run (source "") warm.db
+  let local revision =
+    let bindings = Dict.getOr [] (Global.name "M" "run") revision.output.locals
+    Option.map TypeDisplay.show (Dict.get "action" (Dict.fromList bindings))
+  Expect.isTrue "the argument and result share the written effect" (local first = Some "'a -> 'b" && local warm = Some "'a -> 'b / 'e" && inferred "run" warm && warm.output = (run edit empty).output && restored.output = first.output)
+
+let promise _ =
+  let source effect =
+    "public f : Runtime -> (String -> Unit" ++ effect ++ ")\nlet f r = fun s -> r.console.writeLine s\n"
+  let valid = source " / { Console }"
+  let client = put "Client" "let use r = M.f r" empty
+  let check text db =
+    FunctionalWorkspace.run ScalarWorkspace.Check ["M", "Client"] (put "M" text db)
+  let first = check valid client
+  let moved = check ("// λ\n" ++ valid) first.db
+  let changed = check (source "") moved.db
+  let restored = check valid changed.db
+  let solved key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.Infer _) -> true
+    | _ -> false
+  let codes = List.map (fun d -> (d.path, d.issue.code)) changed.output.diagnostics
+  Expect.isTrue "only semantic edits invalidate the returned function's effect" (List.isEmpty first.output.diagnostics && first.output = moved.output && not (List.any solved moved.trace.runs) && codes = [
+    ("M", "FAI3004")
+  ] && changed.output = (check (source "") client).output && restored.output = first.output)
+
+let aliasCycle _ =
+  let a = "public type Value = B.Value\npublic value : Value\nlet value = 1"
+  let b = "public type Value = A.Value"
+  let base = put "A" a empty
+  let check text db = FunctionalWorkspace.run ScalarWorkspace.Check ["A", "B"] (put "B" text db)
+  let before = check b base
+  let moved = check ("// λ\n" ++ b) before.db
+  let fixed = check "public type Value = Int" moved.db
+  let restored = check b fixed.db
+  let diagnostic run =
+    match List.filter (fun d -> d.path = "B") run.output.diagnostics with
+    | [d] ->
+      if d.issue.code = "FAI3013" && d.issue.message = "the type alias `Value` refers to itself" then
+        Some d.issue.span
+      else
+        None
+    | _ -> None
+  Expect.isTrue "a recursive type names its closing edge in the owning file" (diagnostic before = Some (Syntax.span 29 36) && diagnostic moved = Some (Syntax.span 35 42) && moved.output = (check ("// λ\n" ++ b) base).output && List.isEmpty fixed.output.diagnostics && restored.output = before.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "incremental inference" [
+  Test.test "unchanged forcing effects stop at the inferred interface" forcing,
+  Test.test "reordered record fields preserve the use site's type" fieldOrder,
+  Test.test "a forwarded effect survives local type collection after an edit" forwarded,
+  Test.test "a returned callback retains its promised effects across files" promise,
+  Test.test "an imported alias cycle points to the closing type reference" aliasCycle
+]

@@ -117,6 +117,46 @@ let dataWith mask tag fields token builder =
 internal data : Int -> List Int -> Option Int -> Flow.Builder -> Emission
 let data tag fields token builder = dataWith 0 tag fields token builder
 
+// All arms have the same native signature. Pad only the smaller arm,
+// using Unit so that dropping an unobserved result needs no tag test.
+internal tagged : Anf.Rep -> Int -> List Int -> Flow.Builder -> List Int * Flow.Builder
+let tagged rep kind values builder =
+  let missing = Anf.owners rep - List.length values
+  if missing <= 0 then
+    (List.append values [kind], builder)
+  else
+    let (unit, next) = constant 1 builder
+    let padding = List.map (fun _ -> unit) (List.range 0 missing)
+    (List.append values (List.append padding [kind]), next)
+
+let splitTag kind builder =
+  let (left, a) = Flow.reserve [] builder
+  let (right, b) = Flow.reserve [] a
+  let (zero, c) = constant 0 b
+  let (ok, d) = Flow.emit Machine.I8 (Machine.Bin Machine.Equal kind zero) c
+  (left, right, Flow.branch ok left right d)
+
+let assemble width values builder =
+  if width = 0 then
+    (Option.withDefault (-1) (List.head values), builder)
+  else
+    data 0 (List.take width values) None builder
+
+let boxedPayload kind ok error values builder =
+  if ok = error then
+    assemble ok values builder
+  else
+    let (join, a) = Flow.reserve [Machine.I64] builder
+    let (yes, no, b) = splitTag kind a
+    let (left, c) = assemble ok values (Flow.enter yes b)
+    let (right, d) = assemble error values (Flow.enter no (Flow.jump join [left] c))
+    (Option.withDefault (-1) (List.head join.params), Flow.enter join (Flow.jump join [right] d))
+
+let result kind owner builder =
+  let (ptr, a) = spill [owner] builder
+  let (count, b) = constant 1 a
+  call "fai_make_data" [kind, count, ptr] b
+
 internal wrap : Anf.Rep -> List Int -> Flow.Builder -> Emission
 let wrap rep values builder =
   match (rep, values) with
@@ -124,10 +164,12 @@ let wrap rep values builder =
     let (number, next) = box Anf.Raw cursor builder
     data 0 [number, owner] None next
   | (Anf.Niche, [owner]) -> call "fai_niche_b_to_std" [owner] builder
-  | (Anf.Outcome, [owner, tag]) ->
-    let (ptr, a) = spill [owner] builder
-    let (count, b) = constant 1 a
-    call "fai_make_data" [tag, count, ptr] b
+  | (Anf.Outcome, [owner, tag]) -> result tag owner builder
+  | (Anf.Fields _, _) -> data 0 values None builder
+  | (Anf.Split ok error, _) ->
+    let kind = Option.withDefault (-1) (List.head (List.drop (Anf.owners rep) values))
+    let (owner, next) = boxedPayload kind ok error values builder
+    result kind owner next
   | (Anf.Spread n, _) -> dataWith (NativeLayout.fullMask n) 0 values None builder
   | (Anf.Word, [value]) -> (value, builder)
   | (_, [value]) -> box rep value builder
@@ -138,6 +180,18 @@ let apply callee args builder =
   let (ptr, a) = spill args builder
   let (count, b) = constant (List.length args) a
   call "fai_apply_n" [callee, count, ptr] b
+
+// A partial has one static closure target and an owned prefix of uniform
+// arguments. Its final drop scans the prefix and leaves the frame intact.
+internal partial : Int -> Int -> List Int -> Flow.Builder -> Emission
+let partial slot callee args builder =
+  let (ptr, a) = stack slot builder
+  let (one, b) = constant 1 a
+  let (desc, c) = address "FAI_STACK_PAP_DESC" b
+  let (size, d) = constant (40 + 8 * List.length args) c
+  let (count, e) = constant (List.length args) d
+  let header = [one, desc, size, callee, count]
+  (ptr, stores ptr 40 args (stores ptr 0 header e))
 
 internal direct : Global.Name -> CallFacts.Signature -> List (List Int) -> Option Int -> Flow.Builder -> List Int * Flow.Builder
 let direct name facts values token builder =
@@ -273,6 +327,31 @@ let explode owner width builder =
   let (generic, i) = genericFields owner width 0 [] (Flow.enter slow (Flow.jump join raw h))
   (join.params, Flow.enter join (Flow.jump join generic i))
 
+// Each projection acquires its own word before the original product dies.
+// The intact case simply transfers its existing reference.
+let extract value width index reversed builder =
+  if width = 0 then
+    ([value], builder)
+  else if index = width then
+    (List.reverse reversed, drop value builder)
+  else
+    let (word, next) = field value index builder
+    extract value width (index + 1) (word :: reversed) next
+
+let separate rep kind payload width builder =
+  let (fields, next) = extract payload width 0 [] builder
+  tagged rep kind fields next
+
+let splitPayload rep kind payload ok error builder =
+  if ok = error then
+    separate rep kind payload ok builder
+  else
+    let (join, a) = Flow.reserve (NativeLayout.lanes rep) builder
+    let (yes, no, b) = splitTag kind a
+    let (left, c) = separate rep kind payload ok (Flow.enter yes b)
+    let (right, d) = separate rep kind payload error (Flow.enter no (Flow.jump join left c))
+    (join.params, Flow.enter join (Flow.jump join right d))
+
 internal unwrap : Anf.Rep -> Int -> Flow.Builder -> List Int * Flow.Builder
 let unwrap rep value builder =
   match rep with
@@ -290,6 +369,11 @@ let unwrap rep value builder =
     let (kind, a) = tag value builder
     let (payload, b) = field value 0 a
     ([payload, kind], drop value b)
+  | Anf.Fields width -> extract value width 0 [] builder
+  | Anf.Split ok error ->
+    let (kind, a) = tag value builder
+    let (payload, b) = field value 0 a
+    splitPayload rep kind payload ok error (drop value b)
   | _ ->
     let (raw, next) = unbox rep value builder
     ([raw], next)

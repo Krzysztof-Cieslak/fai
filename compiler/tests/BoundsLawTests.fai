@@ -1,0 +1,74 @@
+module BoundsLawTests
+
+// Exercise signed endpoints as well as small offsets. The executable
+// arithmetic below uses ordinary wrapping Int operations.
+let wide sample =
+  let value = Int.and sample 63
+  match sample % 7 with
+  | 1 -> 9223372036854775807 - value
+  | 2 -> -9223372036854775808 + value
+  | 3 -> 4611686018427387903 + sample
+  | 4 -> -4611686018427387904 + sample
+  | _ -> sample
+
+let i = Bounds.Register 0
+
+let j = Bounds.Register 1
+
+let out = Bounds.Register 2
+
+let capacity = Bounds.Length 3
+
+let zero = Bounds.Literal 0
+
+let evidence actual term length facts =
+  let a = Bounds.condition ">=" (actual >= 0) term zero facts
+  Bounds.condition "<" (actual < length) term capacity a
+
+let contains facts term value length =
+  let limits = Bounds.minimum facts term <= value && value <= Bounds.maximum facts term
+  let index = not (Bounds.valid facts term capacity) || (value >= 0 && value < length)
+  let immediate =
+    not (Bounds.tagged facts term) || (value >= -4611686018427387904 && value <= 4611686018427387903)
+  limits && index && immediate
+
+let start length = Bounds.repeated capacity (Bounds.Literal length) Bounds.empty
+
+let offsets sample =
+  let (x, y, z) = sample
+  let length = Int.and z 127
+  let a = wide x
+  let b = wide y
+  let input = evidence a i length (start length)
+  let add = Bounds.arithmetic "+" out i (Bounds.Literal b) input
+  let sub = Bounds.arithmetic "-" out i (Bounds.Literal b) input
+  Expect.isTrue "a scalar offset must contain the actual wrapping result" (contains add out (a + b) length && contains sub out (a - b) length)
+
+let difference sample =
+  let (x, y, z) = sample
+  let length = Int.and z 127
+  let a = wide x
+  let b = wide y
+  let input = evidence b j length (evidence a i length (start length))
+  let sub = Bounds.arithmetic "-" out i j input
+  let compared = Bounds.condition "<=" (a - b <= 1) out (Bounds.Literal 1) sub
+  Expect.isTrue "the selected difference branch preserves both original operands" (contains compared i a length && contains compared j b length && contains compared out (a - b) length)
+
+let joint sample =
+  let (x, y, z) = sample
+  let length = Int.and z 127
+  let a = wide x
+  let b = wide y
+  let left = evidence a i length (start length)
+  let right = evidence b i length (start length)
+  let common = Bounds.merge left right
+  Expect.isTrue "a join represents either incoming value" (contains common i a length && contains common i b length)
+
+let samples = Test.tuple3 Test.int Test.int Test.int
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "bounds soundness" [
+  Test.property "offset propagation contains wrapping arithmetic" samples offsets,
+  Test.property "difference comparisons keep the actual operands" samples difference,
+  Test.property "branch joins contain both alternatives" samples joint
+]

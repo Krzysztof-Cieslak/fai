@@ -1,0 +1,276 @@
+module ArrayBounds
+
+// Each call is interpreted in the graph that holds immediately before it.
+// Extra bodies include lifted functions and synthesized collection loops,
+// whose calls and first-class references can invalidate a private entry.
+type Call = { args : List Int, id : Int, name : Global.Name }
+
+type Frame = {
+  calls : List Call,
+  evidence : IndexProof.Evidence,
+  fn : Anf.Function,
+  values : Set Global.Name
+}
+
+internal opaque type Body = {
+  entry : Frame,
+  extra : List Frame,
+  initializers : Set Global.Name,
+  private : Bool,
+  shape : RangeRelation.Shape
+}
+
+internal type Bodies = Dict Global.Name Body
+
+let initial body site node names =
+  match node with
+  | Functional.Application head [_, _] ->
+    match FunctionalOptimize.direct body head with
+    | Some { binding = "init", scope = "Array" } -> Set.insert (Global.loop body.id site) names
+    | _ -> names
+  | _ -> names
+
+frame : Anf.Function -> Frame
+let frame fn =
+  let visit acc binding =
+    let (calls, values) = acc
+    match binding.op with
+    | Anf.Direct name args -> ({ args = args, id = binding.id, name = name } :: calls, values)
+    | Anf.GlobalValue name -> (calls, Set.insert name values)
+    | _ -> acc
+  let scan acc block = List.foldl visit acc block.bindings
+  let (calls, values) = List.foldl scan ([], Set.empty) fn.blocks
+  { calls = calls, evidence = IndexProof.prepare fn, fn = fn, values = values }
+
+internal prepare : FunctionInfo.Typed -> Anf.Definition -> Body
+let prepare typed def =
+  let signature = typed.signature
+  let extra = List.append (Dict.values def.lambdas) (Dict.values def.generated)
+  {
+    entry = frame def.entry,
+    extra = List.map frame extra,
+    initializers = Dict.foldl (initial typed.body) Set.empty typed.body.nodes,
+    private = signature.visibility = Ast.Private && not (List.member def.id.binding [
+      "main",
+      "runtime",
+      "tests"
+    ]),
+    shape = RangeRelation.shape signature
+  }
+
+let checked binding =
+  match binding.op with
+  | Anf.Native (DataOp.Get _ DataOp.Checked) _ | Anf.Native (DataOp.SetAt _ DataOp.Checked) _ ->
+    true
+  | _ -> false
+
+internal needed : Anf.Function -> Bool
+let needed fn = List.any (fun b -> List.any checked b.bindings) fn.blocks
+
+let cost n block = n + 1 + List.length block.bindings
+
+internal size : Anf.Definition -> Int
+let size def =
+  let add n fn = List.foldl cost n fn.blocks
+  List.foldl add (add 0 def.entry) (List.append (Dict.values def.generated) (Dict.values def.lambdas))
+
+let signature table id = Dict.getOr RangeRelation.empty id table
+
+// A generated Array.init builder starts with an empty array and pushes
+// one element for each cursor below the requested limit. This statement
+// holds on successful return even when the count was negative.
+let generated initializers evidence call =
+  match call.args with
+  | cursor :: limit :: _ ->
+    if Set.member call.name initializers && IndexProof.index evidence cursor = Bounds.Literal 0 then
+      [(IndexProof.index evidence limit, IndexProof.length evidence call.id, 0)]
+    else
+      []
+  | _ -> []
+
+let after initializers table evidence known call =
+  let result = (signature table call.name).result
+  let edges =
+    if Dict.isEmpty result then
+      generated initializers evidence call
+    else
+      RangeRelation.instantiate evidence call.args call.id result
+  if List.isEmpty edges then known else Dict.insert call.id edges known
+
+let basis inputs frame initializers table =
+  let e = frame.evidence
+  let start = RangeRelation.instantiate e frame.fn.arguments (-1) inputs
+  let results = List.foldl (after initializers table e) Dict.empty frame.calls
+  { entry = start, results = results }
+
+internal proof : RangeRelation.Table -> Global.Name -> Body -> IndexProof.Proof
+let proof table id body = basis (signature table id).entry body.entry body.initializers table
+
+type Pass =
+  | Outside
+  | Recursive
+  | Verify
+
+type Context = {
+  bodies : Bodies,
+  eligible : Set Global.Name,
+  pass : Pass,
+  table : RangeRelation.Table
+}
+
+type Relations = Dict Global.Name RangeRelation.Edges
+
+type Round = { inputs : Relations, outputs : Relations }
+
+called : Context -> Global.Name -> IndexProof.Evidence -> Global.Name -> List Int -> Bounds.Facts -> Round -> Round
+let called ctx owner evidence target args facts state =
+  let self = owner = target
+  let selected =
+    match ctx.pass with
+    | Outside -> not self
+    | Recursive -> self
+    | Verify -> true
+  if not selected || not (Set.member target ctx.eligible) then
+    state
+  else
+    match Dict.get target ctx.bodies with
+    | None -> state
+    | Some body ->
+      let edges = RangeRelation.arguments evidence args body.shape.inputs facts
+      { state with inputs = RangeRelation.meet target edges state.inputs }
+
+returned : Global.Name -> Body -> Int -> Bounds.Facts -> Round -> Round
+let returned owner body id facts state =
+  let frame = body.entry
+  let edges = RangeRelation.returned frame.evidence frame.fn.arguments id body.shape facts
+  { state with outputs = RangeRelation.meet owner edges state.outputs }
+
+let assume facts edge =
+  let (left, right, weight) = edge
+  Bounds.constrain left right weight facts
+
+// Model a loop continuation as a call returning into a distinct synthetic
+// register. Any claim about the result relative to the original arguments
+// must still hold after applying the assumed relation to the *new* arguments.
+again : Context -> Global.Name -> Body -> List Int -> Bounds.Facts -> Round -> Round
+let again ctx owner body args facts state =
+  let e = body.entry.evidence
+  let next = called ctx owner e owner args facts state
+  if ctx.pass = Verify then
+    let result = (signature ctx.table owner).result
+    let edges = RangeRelation.instantiate e args (-1) result
+    returned owner body (-1) (List.foldl assume facts edges) next
+  else
+    next
+
+visit : Context -> Global.Name -> Body -> Round -> IndexProof.Point -> Round
+let visit ctx owner body state point =
+  match point.site with
+  | IndexProof.Call name args -> called ctx owner body.entry.evidence name args point.facts state
+  | IndexProof.Return id -> returned owner body id point.facts state
+  | IndexProof.Again args -> again ctx owner body args point.facts state
+
+nested : Context -> Global.Name -> Round -> Frame -> Round
+let nested ctx owner state frame =
+  let known = basis Dict.empty frame Set.empty ctx.table
+  let points = IndexProof.points frame.evidence known frame.fn
+  let inspect acc point =
+    match point.site with
+    | IndexProof.Call name args -> called ctx owner frame.evidence name args point.facts acc
+    | _ -> acc
+  List.foldl inspect state points
+
+observe : Context -> Global.Name -> Body -> Round -> Round
+let observe ctx owner body state =
+  let known = proof ctx.table owner body
+  let points = IndexProof.points body.entry.evidence known body.entry.fn
+  let observed = List.foldl (visit ctx owner body) state points
+  List.foldl (nested ctx owner) observed body.extra
+
+let collect ctx = Dict.foldl (observe ctx) { inputs = Dict.empty, outputs = Dict.empty } ctx.bodies
+
+let exclude _ body names =
+  let add acc frame = Set.union acc frame.values
+  List.foldl add (add names body.entry) body.extra
+
+let candidates _ body = { entry = Dict.empty, result = RangeRelation.candidates body.shape }
+
+let retain widen observed name previous =
+  let meet key value = RangeRelation.common widen value (Dict.getOr Dict.empty name key)
+  { entry = meet observed.inputs previous.entry, result = meet observed.outputs previous.result }
+
+// Every released edge must be supported by every path on a complete
+// verification round. A budget exit discards the entire tentative table.
+let verify ctx remaining =
+  if remaining = 0 then
+    Dict.empty
+  else
+    let observed = collect { ctx with pass = Verify }
+    let next = Dict.map (retain true observed) ctx.table
+    if next = ctx.table then ctx.table else verify { ctx with table = next } (remaining - 1)
+
+let relax widen observed name current =
+  match Dict.get name observed.inputs with
+  | None -> current
+  | Some edges -> { current with entry = RangeRelation.common widen current.entry edges }
+
+// Collect initial call-site bounds separately from the recursive edges.
+// This lets a caller establish a fact that a self-call can preserve but
+// cannot establish from scratch. These are only candidates for verification.
+let recursive ctx remaining =
+  let observed = collect { ctx with pass = Recursive }
+  let next = Dict.map (relax (remaining < 4) observed) ctx.table
+  if next = ctx.table || remaining = 0 then
+    next
+  else
+    recursive { ctx with table = next } (remaining - 1)
+
+let changing fn =
+  let changed pair =
+    let (before, after) = pair
+    if before = after then [] else [before]
+  let edge block =
+    match block.exit with
+    | Anf.Recur args | Anf.Link _ args -> List.concatMap changed (List.zip fn.arguments args)
+    | _ -> []
+  List.concatMap edge fn.blocks
+
+let propose ctx lengths remaining =
+  let outside = collect { ctx with pass = Outside }
+  let external name current = { current with entry = Dict.getOr Dict.empty name outside.inputs }
+  let initial = Dict.map external ctx.table
+  let relaxed = recursive { ctx with table = initial } 4
+  let exits = collect { ctx with pass = Recursive, table = relaxed }
+  let update name current =
+    let result = Dict.getOr Dict.empty name exits.outputs
+    let preserved = (signature lengths name).result
+    let known =
+      match Dict.get name ctx.bodies with
+      | Some body ->
+        let fn = body.entry.fn
+        RangeRelation.stable fn.arguments (changing fn) preserved result
+      | None -> preserved
+    { current with result = known }
+  let next = Dict.map update initial
+  if remaining = 0 || next = ctx.table then
+    recursive { ctx with table = next } 4
+  else
+    propose { ctx with table = next } lengths (remaining - 1)
+
+internal solve : Bodies -> Set Global.Name -> RangeRelation.Table
+let solve bodies contracts =
+  let forbidden = Dict.foldl exclude contracts bodies
+  let local name body = body.private && not (Set.member name forbidden)
+  let eligible = Set.fromList (Dict.keys (Dict.filter local bodies))
+  let ctx = {
+    bodies = bodies,
+    eligible = eligible,
+    pass = Verify,
+    table = Dict.map candidates bodies
+  }
+  let lengths = verify ctx 16
+  if Dict.isEmpty lengths then
+    Dict.empty
+  else
+    let proposed = propose { ctx with table = lengths } lengths 6
+    verify { ctx with table = proposed } 16
