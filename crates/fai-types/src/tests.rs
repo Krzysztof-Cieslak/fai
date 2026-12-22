@@ -56,7 +56,10 @@ fn infers_identity() {
 fn duplicate_record_update_points_to_the_whole_update() {
     let source = "module M\n// λ\nlet f r = { r with x = 1, x = 2 }\n";
     let (db, files) = db_with(&[("M.fai", source)]);
-    let errors = check_diags(&db, files[0]);
+    // Both the definition and body-type queries can report this diagnostic.
+    // Keep every distinct error, as the driver does before rendering.
+    let mut errors = check_diags(&db, files[0]);
+    errors.dedup();
     assert_eq!(errors.len(), 1, "{errors:?}");
     let error = &errors[0];
     assert_eq!(error.code, crate::DUPLICATE_FIELD);
