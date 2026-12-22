@@ -52,6 +52,8 @@ let same id index a b state = unify id index "FAI3001" a b state
 
 let hasType id index ty state = same id index (Scalar.Meta id index) ty state
 
+let operand id index slot ty state = same id index (Scalar.Meta id slot) ty state
+
 let arguments id index code actual expected state =
   match (actual, expected) with
   | ([], []) -> state
@@ -76,10 +78,10 @@ let call env id index callee args state =
 let binary id index symbol a b state =
   match symbol with
   | "&&" | "||" ->
-    let inputs = hasType id b Scalar.Boolean (hasType id a Scalar.Boolean state)
+    let inputs = operand id index b Scalar.Boolean (operand id index a Scalar.Boolean state)
     hasType id index Scalar.Boolean inputs
   | "+" | "-" | "*" | "/" | "%" ->
-    let inputs = hasType id b Scalar.Integer (hasType id a Scalar.Integer state)
+    let inputs = operand id index b Scalar.Integer (operand id index a Scalar.Integer state)
     hasType id index Scalar.Integer inputs
   | _ ->
     let inputs = same id index (Scalar.Meta id a) (Scalar.Meta id b) state
@@ -94,11 +96,11 @@ let constrain env id index op state =
     hasType id index (Scalar.Meta id slot) state
   | Scalar.Unary name arg ->
     let ty = if name = "not" then Scalar.Boolean else Scalar.Integer
-    hasType id index ty (hasType id arg ty state)
+    hasType id index ty (operand id index arg ty state)
   | Scalar.Binary name left right -> binary id index name left right state
   | Scalar.Branch test yes no ->
     let checked = hasType id test Scalar.Boolean state
-    let joined = same id index (Scalar.Meta id yes) (Scalar.Meta id no) checked
+    let joined = same id no (Scalar.Meta id yes) (Scalar.Meta id no) checked
     hasType id index (Scalar.Meta id yes) joined
   | Scalar.Call callee args -> call env id index callee args state
   | Scalar.PrintText host _ ->

@@ -140,6 +140,16 @@ let inferred visibility value =
   | Checked typed -> found visibility typed.signature
   | _ -> missing "FAI3001" "the called definition has no valid inferred type"
 
+absent : Scalar.Name -> Value -> Step
+let absent id value =
+  match value with
+  | Modules modules ->
+    if Dict.member id.scope modules then
+      missing "FAI2001" ("module `" ++ id.scope ++ "` has no member `" ++ id.binding ++ "`")
+    else
+      missing "FAI2008" ("no module named `" ++ id.scope ++ "` in scope")
+  | _ -> Query.Done Absent
+
 // Only an unsigned, local binding needs a body to supply a type. In
 // particular an inaccessible private function cannot induce a query cycle.
 signature : String -> Scalar.Name -> Value -> Step
@@ -147,16 +157,18 @@ let signature caller id value =
   match value with
   | Declared decl ->
     if caller <> id.scope && decl.visibility = Ast.Private then
-      missing "FAI2003" ("private definition `" ++ Scalar.text id ++ "`")
+      missing "FAI2003" ("`" ++ id.binding ++ "` is private to module `" ++ id.scope ++ "`")
     else
       match decl.signature with
       | Some sig -> found decl.visibility sig
       | None -> Query.Demand (Typed id) (inferred decl.visibility)
   | _ ->
     if id.scope = "Prim" then
-      missing "FAI2014" "intrinsics are only available to the embedded standard library"
+      missing "FAI2014" "the intrinsics module `Prim` is only available inside standard-library modules"
+    else if caller = id.scope then
+      missing "FAI2001" ("cannot find `" ++ id.binding ++ "` in scope")
     else
-      missing "FAI2001" ("unbound name `" ++ Scalar.text id ++ "`")
+      Query.Demand Index (absent id)
 
 type GroupInput = { locals : List ScalarInfer.Member, targets : Set Scalar.Name }
 

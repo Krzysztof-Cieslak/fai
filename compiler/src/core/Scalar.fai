@@ -81,6 +81,15 @@ let signatureText shape =
 internal unsupported : Syntax.Span -> String -> Syntax.Issue
 let unsupported span message = Syntax.issue "FAI7001" span.start span.finish message
 
+// Type errors refer to the whole application, name errors to its head.
+// Recover this distinction from the current tree after source movement.
+headSpan : Ast.Module -> String -> Ast.Node Ast.Expr -> Syntax.Span
+let headSpan tree code expr =
+  match expr.kind with
+  | Ast.App callee _ | Ast.Paren callee -> headSpan tree code (Ast.expression tree callee)
+  | Ast.Get base _ -> if code = "FAI2008" then (Ast.expression tree base).span else expr.span
+  | _ -> expr.span
+
 internal locate : File -> Error -> Syntax.Issue
 let locate file error =
   let span =
@@ -91,6 +100,9 @@ let locate file error =
         site.declaration
       else
         match Array.get (site.root - error.node) file.tree.expressions with
-        | Some expr -> expr.span
+        | Some expr ->
+          match error.code with
+          | "FAI2001" | "FAI2003" | "FAI2008" | "FAI2014" -> headSpan file.tree error.code expr
+          | _ -> expr.span
         | None -> site.declaration
   Syntax.issue error.code span.start span.finish error.message
