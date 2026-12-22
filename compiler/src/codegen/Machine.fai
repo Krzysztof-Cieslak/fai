@@ -78,6 +78,7 @@ internal type Builder = { next : Int, params : List Ty, reversed : List Op }
 internal begin : List Ty -> Builder
 let begin params = { next = List.length params, params = params, reversed = [] }
 
+internal width : Op -> Int
 let width op =
   match op with
   | Store _ _ _ -> 0
