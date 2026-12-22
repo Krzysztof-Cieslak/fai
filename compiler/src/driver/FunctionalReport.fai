@@ -70,3 +70,27 @@ let render run objects program times =
     ("objects", JsonText.array (List.map ScalarReport.artifact objects)),
     ("program", JsonText.option JsonText.string program)
   ]
+
+ownership : List Global.Name -> FunctionalBackend.Database -> List (String * String) -> String
+let ownership names db reversed =
+  match names with
+  | [] -> JsonText.object [
+    ("schemaVersion", "1"),
+    ("definitions", JsonText.object (List.reverse reversed))
+  ]
+  | id :: rest ->
+    let (next, answer) = Query.get (FunctionalBackend.OwnershipOf id) db
+    match answer.result with
+    | Ok (FunctionalBackend.Function def) ->
+      let fields = (Global.text id, OwnershipReport.definition def)
+      ownership rest next (fields :: reversed)
+    | Ok (FunctionalBackend.Failed why) -> SourceDriver.failure (Global.text id ++ ": " ++ why)
+    | _ -> SourceDriver.failure ("missing owned function " ++ Global.text id)
+
+internal audit : List String -> FunctionalBackend.Database -> String
+let audit paths db =
+  let checked = FunctionalWorkspace.run ScalarWorkspace.Check paths db
+  if List.isEmpty checked.output.diagnostics then
+    ownership (Dict.keys checked.output.signatures) checked.db []
+  else
+    render checked [] None ScalarReport.empty

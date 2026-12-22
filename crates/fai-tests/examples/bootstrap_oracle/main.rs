@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 
 mod measurements;
 mod native;
+mod ownership;
+mod semantics;
 mod syntax;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -133,6 +135,11 @@ fn main() -> Result<()> {
         }
         Some("kernel") => native::export(),
         Some("verify-rc") => native::verify(),
-        _ => Err("expected syntax, inventory, baseline, kernel or verify-rc".into()),
+        Some("verify-blocks") => ownership::check(),
+        Some("semantics") => semantics::observe(),
+        _ => Err(
+            "expected syntax, semantics, inventory, baseline, kernel, verify-rc or verify-blocks"
+                .into(),
+        ),
     }
 }
