@@ -838,6 +838,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "fai-clif-adapter"
+version = "0.1.0"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-module",
+ "cranelift-object",
+ "object",
+ "serde",
+ "serde_json",
+ "target-lexicon",
+ "tempfile",
+]
+
+[[package]]
 name = "fai-codegen"
 version = "0.1.0"
 dependencies = [

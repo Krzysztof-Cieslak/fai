@@ -14,6 +14,7 @@ members = [
     "crates/fai-core",
     "crates/fai-rc",
     "crates/fai-codegen",
+    "crates/fai-clif-adapter",
     "crates/fai-runtime",
     "crates/fai-contracts",
     "crates/fai-driver",

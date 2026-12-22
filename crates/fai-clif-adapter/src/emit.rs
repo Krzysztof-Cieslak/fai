@@ -1,0 +1,231 @@
+//! Construct Cranelift functions from validated block-local SSA and emit one ELF object.
+
+use std::collections::BTreeMap;
+
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::immediates::Ieee64;
+use cranelift_codegen::ir::{
+    AbiParam, BlockArg, InstBuilder, MemFlags, Signature, StackSlot, StackSlotData, StackSlotKind,
+    TrapCode, Type, Value, types,
+};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::{isa, verify_function};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, default_libcall_names};
+use cranelift_object::{ObjectBuilder, ObjectModule};
+
+use crate::ir::{Batch, Binary, Exit, Fault, Function, Op, Result, Ty};
+
+#[derive(Default)]
+struct Symbols<'a> {
+    functions: BTreeMap<&'a str, FuncId>,
+    data: BTreeMap<&'a str, DataId>,
+}
+
+fn machine(ty: Ty) -> Type {
+    match ty {
+        Ty::I8 => types::I8,
+        Ty::I32 => types::I32,
+        Ty::I64 => types::I64,
+        Ty::F64 => types::F64,
+    }
+}
+
+fn signature(module: &ObjectModule, params: &[Ty], returns: &[Ty]) -> Signature {
+    let mut sig = module.make_signature();
+    let param = |&ty| AbiParam::new(machine(ty));
+    sig.params.extend(params.iter().map(param));
+    sig.returns.extend(returns.iter().map(param));
+    sig
+}
+
+fn binary(builder: &mut FunctionBuilder<'_>, op: Binary, a: Value, b: Value) -> Value {
+    let float = builder.func.dfg.value_type(a) == types::F64;
+    let ins = builder.ins();
+    match op {
+        Binary::Add if float => ins.fadd(a, b),
+        Binary::Sub if float => ins.fsub(a, b),
+        Binary::Mul if float => ins.fmul(a, b),
+        Binary::Div if float => ins.fdiv(a, b),
+        Binary::Add => ins.iadd(a, b),
+        Binary::Sub => ins.isub(a, b),
+        Binary::Mul => ins.imul(a, b),
+        Binary::Div => ins.sdiv(a, b),
+        Binary::Rem => ins.srem(a, b),
+        Binary::And => ins.band(a, b),
+        Binary::Or => ins.bor(a, b),
+        Binary::Xor => ins.bxor(a, b),
+        Binary::Shl => ins.ishl(a, b),
+        Binary::Shr => ins.sshr(a, b),
+        Binary::Ushr => ins.ushr(a, b),
+        Binary::Eq => ins.icmp(IntCC::Equal, a, b),
+        Binary::Ne => ins.icmp(IntCC::NotEqual, a, b),
+        Binary::Lt => ins.icmp(IntCC::SignedLessThan, a, b),
+        Binary::Le => ins.icmp(IntCC::SignedLessThanOrEqual, a, b),
+        Binary::Gt => ins.icmp(IntCC::SignedGreaterThan, a, b),
+        Binary::Ge => ins.icmp(IntCC::SignedGreaterThanOrEqual, a, b),
+    }
+}
+
+fn arguments(indices: &[usize], values: &[Value]) -> Vec<Value> {
+    indices.iter().map(|&i| values[i]).collect()
+}
+
+fn operation(
+    module: &mut ObjectModule,
+    symbols: &Symbols<'_>,
+    builder: &mut FunctionBuilder<'_>,
+    slots: &[StackSlot],
+    values: &mut Vec<Value>,
+    op: &Op,
+) {
+    let word = match op {
+        Op::Const(Ty::F64, bits) => builder.ins().f64const(Ieee64::with_bits(*bits as u64)),
+        Op::Const(ty, n) => builder.ins().iconst(machine(*ty), *n),
+        Op::Bin(op, a, b) => binary(builder, *op, values[*a], values[*b]),
+        Op::Load(ty, pointer, offset) => {
+            builder.ins().load(machine(*ty), MemFlags::new(), values[*pointer], *offset)
+        }
+        Op::Store(source, address, offset) => {
+            builder.ins().store(MemFlags::new(), values[*source], values[*address], *offset);
+            return;
+        }
+        Op::Stack(slot) => builder.ins().stack_addr(types::I64, slots[*slot], 0),
+        Op::Address(name) => {
+            if let Some(&id) = symbols.functions.get(name.as_str()) {
+                let function = module.declare_func_in_func(id, builder.func);
+                builder.ins().func_addr(types::I64, function)
+            } else {
+                let data = module.declare_data_in_func(symbols.data[name.as_str()], builder.func);
+                builder.ins().symbol_value(types::I64, data)
+            }
+        }
+        Op::Call(name, indices) => {
+            let function =
+                module.declare_func_in_func(symbols.functions[name.as_str()], builder.func);
+            let call = builder.ins().call(function, &arguments(indices, values));
+            values.extend(builder.inst_results(call));
+            return;
+        }
+        Op::Indirect(pointer, params, returns, indices) => {
+            let sig = builder.import_signature(signature(module, params, returns));
+            let call =
+                builder.ins().call_indirect(sig, values[*pointer], &arguments(indices, values));
+            values.extend(builder.inst_results(call));
+            return;
+        }
+        Op::Bitcast(ty, id) => builder.ins().bitcast(machine(*ty), MemFlags::new(), values[*id]),
+    };
+    values.push(word);
+}
+
+fn function(module: &mut ObjectModule, symbols: &Symbols<'_>, f: &Function) -> Result<()> {
+    let mut ctx = module.make_context();
+    ctx.func.signature = signature(module, &f.signature.params, &f.signature.returns);
+    let mut context = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut context);
+    let slots: Vec<_> = f
+        .slots
+        .iter()
+        .map(|&size| {
+            builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                size,
+                3,
+            ))
+        })
+        .collect();
+    let mut blocks = Vec::with_capacity(f.blocks.len());
+    for block in &f.blocks {
+        let id = builder.create_block();
+        for &param in &block.params {
+            builder.append_block_param(id, machine(param));
+        }
+        blocks.push(id);
+    }
+    for (&id, block) in blocks.iter().zip(&f.blocks) {
+        builder.switch_to_block(id);
+        let mut values = builder.block_params(id).to_vec();
+        for op in &block.ops {
+            operation(module, symbols, &mut builder, &slots, &mut values, op);
+        }
+        let edge =
+            |args: &[usize]| args.iter().map(|&i| BlockArg::Value(values[i])).collect::<Vec<_>>();
+        match &block.exit {
+            Exit::Return(ids) => {
+                builder.ins().return_(&arguments(ids, &values));
+            }
+            Exit::Jump((target, args)) => {
+                builder.ins().jump(blocks[*target], &edge(args));
+            }
+            Exit::Branch(test, (yes, a), (no, b)) => {
+                builder.ins().brif(values[*test], blocks[*yes], &edge(a), blocks[*no], &edge(b));
+            }
+            Exit::Trap => {
+                builder.ins().trap(TrapCode::unwrap_user(1));
+            }
+        }
+    }
+    builder.seal_all_blocks();
+    builder.finalize();
+    verify_function(&ctx.func, module.isa()).map_err(Fault::new)?;
+    module
+        .define_function(symbols.functions[f.signature.name.as_str()], &mut ctx)
+        .map_err(Fault::new)
+}
+
+fn linkage(export: bool) -> Linkage {
+    if export { Linkage::Export } else { Linkage::Local }
+}
+
+pub(crate) fn object(batch: &Batch) -> Result<Vec<u8>> {
+    let mut flags = settings::builder();
+    flags.set("is_pic", "true").map_err(Fault::new)?;
+    flags.set("use_colocated_libcalls", "false").map_err(Fault::new)?;
+    flags.set("opt_level", &batch.settings.opt_level).map_err(Fault::new)?;
+    flags.set("log2_min_function_alignment", "6").map_err(Fault::new)?;
+    let isa = isa::lookup(target_lexicon::HOST)
+        .map_err(Fault::new)?
+        .finish(settings::Flags::new(flags))
+        .map_err(Fault::new)?;
+    let mut module = ObjectModule::new(
+        ObjectBuilder::new(isa, "fai", default_libcall_names()).map_err(Fault::new)?,
+    );
+    let mut symbols = Symbols::default();
+    let externs = batch.imports.iter().map(|s| (s, Linkage::Import));
+    let definitions = batch.functions.iter().map(|f| (&f.signature, linkage(f.export)));
+    for (sig, visibility) in externs.chain(definitions) {
+        let signature = signature(&module, &sig.params, &sig.returns);
+        let id = module.declare_function(&sig.name, visibility, &signature).map_err(Fault::new)?;
+        symbols.functions.insert(&sig.name, id);
+    }
+    for name in &batch.data_imports {
+        let id = module.declare_data(name, Linkage::Import, false, false).map_err(Fault::new)?;
+        symbols.data.insert(name, id);
+    }
+    for data in &batch.data {
+        let id = module
+            .declare_data(&data.name, linkage(data.export), data.writable, false)
+            .map_err(Fault::new)?;
+        symbols.data.insert(&data.name, id);
+    }
+    for data in &batch.data {
+        let mut desc = DataDescription::new();
+        desc.define(data.bytes.clone().into_boxed_slice());
+        desc.set_align(data.align);
+        for (offset, name) in &data.relocations {
+            if let Some(&id) = symbols.functions.get(name.as_str()) {
+                let reference = module.declare_func_in_data(id, &mut desc);
+                desc.write_function_addr(*offset, reference);
+            } else {
+                let reference = module.declare_data_in_data(symbols.data[name.as_str()], &mut desc);
+                desc.write_data_addr(*offset, reference, 0);
+            }
+        }
+        module.define_data(symbols.data[data.name.as_str()], &desc).map_err(Fault::new)?;
+    }
+    for f in &batch.functions {
+        function(&mut module, &symbols, f).map_err(|e| e.at(&f.signature.name))?;
+    }
+    module.finish().emit().map_err(Fault::new)
+}
