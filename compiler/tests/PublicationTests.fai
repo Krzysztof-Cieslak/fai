@@ -1,0 +1,50 @@
+module PublicationTests
+
+let surface text = Publication.surface "M.fai" (Bytes.fromString ("module M\n" ++ text))
+
+let expected entries = { complete = true, entries = Dict.fromList entries }
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "package API comparison" [
+  Test.test "a signature describes a value independently of its body" (fun _ ->
+    Expect.isTrue "stable" (surface "public f : Int\nlet f = 2\n" = surface "public f:Int\nlet f = 1\n")),
+  Test.test "nested signatures and Unicode comments" (fun _ ->
+    Expect.isTrue "qualified" (surface "module Inner =\n  // λ\n  public f : Int (* ok *) -> String\n  let f x = \"a\"" = expected [
+      ("M.Inner.f", "public f : Int -> String")
+    ])),
+  Test.test "opaque types reveal their arity without the representation" (fun _ ->
+    Expect.isTrue "opaque" (surface "public opaque type T 'a = | Box 'a" = expected [
+      ("M.T", "opaque T 1")
+    ])),
+  Test.test "transparent types expose constructor order" (fun _ ->
+    Expect.isTrue "order" (surface "public type T = A | B" <> surface "public type T = B | A")),
+  Test.test "interface methods are part of the public API" (fun _ ->
+    Expect.isTrue "methods" (surface "public interface Log =\n  log : String -> Unit" = expected [
+      ("M.Log", "public interface Log = log : String -> Unit")
+    ])),
+  Test.test "internal declarations and private imports stay private" (fun _ ->
+    Expect.isTrue "private" (surface "import examplepkg.Lib\ninternal x : Int\nlet x = 1\ntype T = | Box" = expected [])),
+  Test.test "public imports record the alias and mark the comparison incomplete" (fun _ ->
+    Expect.isTrue "alias" (surface "public import dep.Mod as Name" = {
+      complete = false,
+      entries = Dict.fromList [("M.Name", "dep.Mod")]
+    })),
+  Test.test "unaliased imports use the final module name" (fun _ ->
+    Expect.isTrue "default" ((surface "public import dep.Lib").entries = Dict.fromList [
+      ("M.Lib", "dep.Lib")
+    ])),
+  Test.test "a syntax error cannot report an empty but complete API" (fun _ ->
+    Expect.isTrue "diagnostics" (surface "public broken :" = {
+      complete = false,
+      entries = Dict.empty
+    })),
+  Test.test "malformed UTF-8 cannot report a complete API" (fun _ ->
+    Expect.isTrue "bytes" (not (Publication.surface "M" (Bytes.fromList [255])).complete)),
+  Test.test "public API request requires one path" (fun _ ->
+    Expect.isTrue "arity" (Result.isErr (CompilerCommand.parse ["public-api"]))),
+  Test.test "public API paths retain spaces" (fun _ ->
+    Expect.isTrue "preserve" (CompilerCommand.parse [
+      "public-api",
+      "a b.fai"
+    ] = Ok (CompilerCommand.PublicApi "a b.fai")))
+]
