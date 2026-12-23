@@ -7,6 +7,8 @@ type Key =
   | Twice
   | Chain Int
   | Dynamic
+  | Choice
+  | Reader
 
 evaluate : Key -> Query.Step Int Key Int Int
 let evaluate key =
@@ -24,6 +26,9 @@ let evaluate key =
   | Dynamic ->
     Query.Input 3 (fun input ->
       Query.Demand (if input = Some 1 then Dynamic else Choose) Query.Done)
+  | Choice ->
+    Query.Input 4 (fun input -> Query.Demand (if input = Some 1 then Reader else Choose) Query.Done)
+  | Reader -> Query.Demand Choice (fun value -> Query.Done (value + 1))
 
 let initial capacity =
   Query.indexed capacity evaluate (fun a b ->
@@ -80,6 +85,88 @@ let newRead _ =
     Diamond
   ])
 
+let independent later =
+  let (first, _) = Query.get Diamond (initial 0)
+  let both =
+    if later then
+      let (ready, _) = Query.get (Leaf 2) first
+      ready
+    else
+      first
+  let (warm, _) = Query.get (Leaf 4) both
+  let (switched, result) = Query.get Diamond (Query.set 0 2 warm)
+  let (_, other) = Query.get (Leaf 4) switched
+  let (_, old) = Query.get Diamond warm
+  Expect.isTrue "reordering the diamond cannot cool an independent input" (result.result = Ok 23 && other.result = Ok (-1) && other.trace.runs = [] && other.trace.edges = 0 && old.result = Ok 21 && old.trace.edges = 0)
+
+let simultaneous _ =
+  let (first, _) = Query.get Diamond (initial 0)
+  let (both, _) = Query.get (Leaf 2) first
+  let input = both |> Query.set 0 2 |> Query.set 1 15 |> Query.remove 2
+  let (partial, selected) = Query.get Choose input
+  let (complete, joined) = Query.get Diamond (Query.set 2 20 partial)
+  let (_, again) = Query.get Diamond (Query.set 1 9 complete)
+  Expect.isTrue "a late child and its queued sibling both see current inputs" (selected.result = Ok (-1) && joined.result = Ok 50 && again.result = Ok 38)
+
+let gap _ =
+  let (first, _) = Query.get Diamond (initial 0)
+  let (both, _) = Query.get (Leaf 2) first
+  let (switched, _) = Query.get Diamond (Query.set 0 2 both)
+  let (partial, selected) = Query.get Choose (Query.set 2 31 switched)
+  let (_, complete) = Query.get Diamond partial
+  Expect.isTrue "a reinserted reader follows the highest surviving priority" (selected.result = Ok 31 && complete.result = Ok 45)
+
+let backEdge _ =
+  let (first, _) = Query.get Reader (initial 0)
+  let (broken, conflict) = Query.get Choice (Query.set 4 1 first)
+  let (fixed, result) = Query.get Reader (Query.set 0 2 (Query.remove 4 broken))
+  let (_, updated) = Query.get Reader (Query.set 2 17 fixed)
+  Expect.isTrue "the old reader cannot hide a cycle or contaminate a repair" (conflict.result = Err Choice && result.result = Ok 10 && updated.result = Ok 18)
+
+let largeSwitch _ =
+  let root = Chain 10000
+  let (first, _) = Query.get root (Query.set 2 7 (initial 0))
+  let (switched, same) = Query.get root (Query.set 0 2 first)
+  let (_, next) = Query.get root (Query.remove 2 switched)
+  Expect.isTrue "resumed validation preserves equal values and restores reverse subscriptions" (same.result = Ok 10021 && same.trace.runs = [
+    Choose,
+    Leaf 2
+  ] && next.result = Ok 10013 && List.length next.trace.runs = 10004)
+
+let retired _ =
+  let (warm, _) = Query.get Choose (initial 0)
+  let (changed, selected) = Query.get Choose (Query.set 0 2 warm)
+  let (next, unused) = Query.get Choose (Query.set 1 12 changed)
+  let (_, current) = Query.get Choose (Query.set 2 18 next)
+  Expect.isTrue "the displaced reader drops its obsolete subscription" (selected.result = Ok 9 && unused.trace.edges = 1 && unused.trace.runs = [
+    Leaf 1
+  ] && current.result = Ok 18 && current.trace.runs = [Leaf 2, Choose])
+
+let changes pending selector left right db =
+  match pending with
+  | [] -> true
+  | n :: rest ->
+    let value = if Int.and n 8 = 0 then -1 else Int.and n 31
+    let slot = Int.and n 3
+    let update key state = if value = -1 then Query.remove key state else Query.set key value state
+    let mode = if slot = 0 then 1 else if slot = 1 then 2 else selector
+    let a = if slot = 2 then value else left
+    let b = if slot = 3 then value else right
+    let edited = Query.set 0 mode db
+    let latest = if slot > 1 then update (slot - 1) edited else edited
+    let root = if Int.and n 4 = 0 then Diamond else Choose
+    let selected = if mode = 1 then a else b
+    let (next, result) = Query.get root latest
+    let expected = if root = Diamond then selected + 2 * a else selected
+    result.result = Ok expected && changes rest mode a b next
+
+let history edits =
+  let check capacity =
+    let (first, _) = Query.get Diamond (initial capacity)
+    let (second, _) = Query.get (Leaf 2) first
+    changes edits 1 7 9 second
+  Expect.isTrue "selection and the join agree with the input values at each revision" (check 4 && check 16)
+
 let cycle _ =
   let (cold, _) = Query.get Dynamic (initial 0)
   let (bad, failed) = Query.get Dynamic (Query.set 3 1 cold)
@@ -113,6 +200,14 @@ let tests = Test.describe "indexed query revisions" [
   Test.test "replace edges through early cutoff" switch,
   Test.test "change dependency order" reorder,
   Test.test "avoid duplicate evaluation on an unseen dependency" newRead,
+  Test.test "a new dependency preserves an unrelated reader" (fun _ -> independent false),
+  Test.test "a later dependency preserves an unrelated reader" (fun _ -> independent true),
+  Test.test "reorder with other pending updates" simultaneous,
+  Test.test "reuse order after leaving a gap" gap,
+  Test.test "switch to an old reader and back" backEdge,
+  Test.test "detach a ten thousand query chain across pauses" largeSwitch,
+  Test.test "a replaced dependency no longer wakes the old reader" retired,
+  Test.property "dynamic dependency order preserves each requested result" (Test.list Test.int) history,
   Test.test "introduce and repair a cycle" cycle,
   Test.test "propagate across ten thousand edges" deep,
   Test.test "vary roots and membership" (fun _ -> checked 0),

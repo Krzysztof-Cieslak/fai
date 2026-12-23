@@ -43,14 +43,17 @@ internal type Typed = {
   types : Dict Int Poly.Ty
 }
 
-// A document can retain solved types from a rejected body. This view
-// has no callable signature, targets, representation or lowering input.
+// Solved types can inform the editor and further diagnostic checks.
+// This view has no callable targets, representation or lowering input.
 internal type Display = { locals : Dict Int Poly.Ty, scheme : Poly.Ty, types : Dict Int Poly.Ty }
 
 internal display : Typed -> Display
 let display typed = { locals = typed.locals, scheme = typed.signature.scheme, types = typed.types }
 
+// A failed dependency blocks lowering of the entire group. The original
+// problem belongs to that dependency and is reported by its own group.
 internal type Inferred = {
+  blocked : Option Functional.Problem,
   definitions : Dict Global.Name Typed,
   errors : List Functional.Problem,
   provisional : Dict Global.Name Display,

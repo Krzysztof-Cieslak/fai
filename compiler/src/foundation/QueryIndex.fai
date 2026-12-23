@@ -2,7 +2,7 @@ module QueryIndex
 
 // A resident family of queries can subscribe to changes. The original
 // completion order is a topological order: each dependency finished before
-// its consumer. Only readers of a changed value enter the work queue.
+// its consumer. The queue propagates changes and repairs broken order.
 internal type Link 'i 'q =
   | Source 'i
   | Derived 'q
@@ -14,6 +14,7 @@ type Heap 'q =
   | Node Int Int 'q (Heap 'q) (Heap 'q)
 
 internal opaque type Index 'i 'q = {
+  nextPriority : Int,
   order : Dict 'q Int,
   pending : Set 'q,
   queue : Heap 'q,
@@ -21,7 +22,13 @@ internal opaque type Index 'i 'q = {
 }
 
 internal empty : Index 'i 'q
-let empty = { order = Dict.empty, pending = Set.empty, queue = Empty, readers = Dict.empty }
+let empty = {
+  nextPriority = 0,
+  order = Dict.empty,
+  pending = Set.empty,
+  queue = Empty,
+  readers = Dict.empty
+}
 
 let rank heap =
   match heap with
@@ -70,8 +77,14 @@ let remember key links index =
   if contains key index || not (List.all (known index) links) then
     index
   else
-    let order = Dict.insert key (Dict.size index.order) index.order
-    { index with order = order, readers = List.foldl (subscribe key) index.readers links }
+    // A subscription can leave a gap. New readers must follow every
+    // surviving dependency, including one beyond the last gap.
+    let order = Dict.insert key index.nextPriority index.order
+    { index with
+      nextPriority = index.nextPriority + 1,
+      order = order,
+      readers = List.foldl (subscribe key) index.readers links
+    }
 
 internal replace : 'q -> List (Link 'i 'q) -> List (Link 'i 'q) -> Index 'i 'q -> Index 'i 'q
 let replace key before after index =
@@ -96,13 +109,25 @@ let changed edge index =
   | None -> index
   | Some readers -> Set.foldl enqueue index readers
 
+// Removing a subscription also invalidates the order proof for its
+// readers. They join the same queue, once each and after this key.
+internal detach : 'q -> List (Link 'i 'q) -> Index 'i 'q -> Int * Index 'i 'q
+let detach key links index =
+  let readers = Dict.getOr Set.empty (Derived key) index.readers
+  let pending = Set.foldl enqueue index readers
+  let remaining = List.foldl (unsubscribe key) index.readers links
+  (List.length links + Set.size readers, { pending with
+    order = Dict.remove key index.order,
+    readers = Dict.remove (Derived key) remaining
+  })
+
 // A new root has no established order and can ask for any resident key.
 internal next : 'q -> Index 'i 'q -> Option ('q * Index 'i 'q)
 let next root index =
   match index.queue with
   | Empty -> None
   | Node _ priority key left right ->
-    if priority > Dict.getOr (Dict.size index.order) root index.order then
+    if priority > Dict.getOr index.nextPriority root index.order then
       None
     else
       Some (key, { index with pending = Set.remove key index.pending, queue = merge left right })

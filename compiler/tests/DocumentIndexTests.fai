@@ -233,8 +233,265 @@ let nestedCapability _ =
   let (_, _, body) = fresh source
   Expect.isTrue body (String.contains body "\"capabilities\":[[\"Inner.Sink\",\"Inner.Sink\"]]" && String.contains body "\"capabilities\":[[\"sink\",\"Inner.Sink\"]]")
 
+let rejectedBranch = "let bad flag = if flag then 42 else false\n"
+
+let displayed name expected body =
+  match String.splitOnce ("\"key\":\"A." ++ name ++ "\"") body with
+  | None -> false
+  | Some (_, definition) ->
+    match String.splitOnce "\"type\":" definition with
+    | None -> false
+    | Some (_, ty) ->
+      match String.splitOnce ",\"doc\":" ty with
+      | Some (text, _) -> text = "\"" ++ expected ++ "\""
+      | None -> false
+
+let blocked name db =
+  let id = Global.name "A" name
+  let unavailable request =
+    let (_, result) = Query.get (FunctionalBackend.Frontend request) db
+    match result.result with
+    | Ok (FunctionalBackend.Semantic (FunctionalQueries.Problem _)) -> true
+    | _ -> false
+  let (_, emitted) = Query.get (FunctionalBackend.Object id) db
+  let refused =
+    match emitted.result with
+    | Ok (FunctionalBackend.Rejected _) -> true
+    | _ -> false
+  unavailable (FunctionalQueries.Typed id) && unavailable (FunctionalQueries.Represented id) && unavailable (FunctionalQueries.Subject id) && refused
+
+let dependent text expected shape =
+  let (db, _, body) = fresh text
+  let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] db
+  let source = Bytes.fromString ("module A\n" ++ text)
+  let issues =
+    List.map (fun d ->
+      (d.issue.code, Syntax.spelling source d.issue.span)) result.output.diagnostics
+  let id = Global.name "A" "caller"
+  Expect.isTrue text (issues = expected && displayed "caller" shape body && not (Dict.member id result.output.signatures) && Dict.isEmpty result.output.objects && blocked "caller" result.db)
+
+let branchCaller body shape = dependent (rejectedBranch ++ body) [("FAI3001", "false")] shape
+
+let propagatedEdit _ =
+  let suffix = "\nlet through x = bad x\nlet caller y = through y\nlet separate n = n + 1"
+  let broken = "let bad x = if x then 1 else false" ++ suffix
+  let changed = "let bad x = if x then \"one\" else false" ++ suffix
+  let fixed = "let bad x = if x then \"one\" else \"two\"" ++ suffix
+  let check text db =
+    let (next, _, body) = index true text db
+    (FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] next, body)
+  let empty = FunctionalBackend.empty 4096
+  let (a, first) = check broken empty
+  let (b, second) = check changed a.db
+  let (cold, other) = check changed empty
+  let (_, hits, cached) = index true changed b.db
+  let (c, third) = check fixed b.db
+  let (d, restored) = check broken c.db
+  let retained run =
+    Dict.keys run.output.signatures = [
+      Global.name "A" "separate"
+    ] && Dict.isEmpty run.output.objects
+  Expect.isTrue "only a repair releases the dependent definitions for code generation" (retained a && retained b && displayed "caller" "Bool -> Int" first && displayed "caller" "Bool -> String" second && second = other && b.output = cold.output && second = cached && hits = [] && displayed "caller" "Bool -> String" third && List.isEmpty c.output.diagnostics && Dict.member "A.caller" c.output.objects && restored = first && d.output = a.output && blocked "caller" d.db)
+
+let dependentEffect _ =
+  let text =
+    "foreign \"tick\" tick : Unit -> Int / { Clock }\nlet bad = if true then tick () else false\ncaller : Int -> Int\nlet caller n = bad + n"
+  let (db, _, _) = fresh text
+  let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] db
+  let errors = List.map (fun d -> d.issue.code) result.output.diagnostics
+  Expect.isTrue "the private initializer still incurs Clock while checking the caller" (errors = [
+    "FAI3001",
+    "FAI5001"
+  ] && Dict.isEmpty result.output.objects && blocked "caller" result.db)
+
+let shiftedError _ =
+  let text = rejectedBranch ++ "let caller n = bad n"
+  let (db, _, _) = fresh text
+  let moved = "// λ\n" ++ text
+  let (next, work, document) = index true moved db
+  let (cold, _, clean) = fresh moved
+  let run state = (FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] state).output
+  let infer key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.Infer _) -> true
+    | _ -> false
+  let output = run next
+  match output.diagnostics with
+  | [d] ->
+    Expect.isTrue "relocate only the original bad branch" (d.issue.code = "FAI3001" && Syntax.spelling (Bytes.fromString ("module A\n" ++ moved)) d.issue.span = "false" && not (List.any infer work) && document = clean && output = run cold)
+  | _ -> Expect.fail "expected one error in the callee"
+
+let isolated name db =
+  let id = Global.name "A" name
+  let absent request =
+    let (_, reply) = Query.get (FunctionalBackend.Frontend request) db
+    reply.result = Ok (FunctionalBackend.Semantic FunctionalQueries.Absent)
+  let (_, reply) = Query.get (FunctionalBackend.Object id) db
+  let noObject =
+    match reply.result with
+    | Ok (FunctionalBackend.Failed _) | Ok (FunctionalBackend.Rejected _) -> true
+    | _ -> false
+  noObject && absent (FunctionalQueries.Written id) && absent (FunctionalQueries.Typed id) && absent (FunctionalQueries.Represented id) && absent (FunctionalQueries.Subject id)
+
+let intactDeclaration _ =
+  let text = "public inc : Int -> Int\nlet inc n = n + 1\npublic more : Bool -> Int\nlet more = ("
+  let (first, _, body) = fresh text
+  let (second, work, shifted) = index true ("// λ\n" ++ text) first
+  let (_, _, clean) = fresh ("// λ\n" ++ text)
+  let inferred key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.Preview _ _ (FunctionalQueries.Infer _)) -> true
+    | _ -> false
+  Expect.isTrue body (displayed "inc" "Int -> Int" body && not (String.contains body "A.more") && isolated "inc" first && shifted <> body && shifted = clean && not (List.any inferred work) && isolated "inc" second)
+
+let separateErrors _ =
+  let text = "public one wrong\nlet x = 1\npublic two wrong\nlet caller = x + 1\npublic three wrong"
+  let (db, _, body) = fresh text
+  let (_, _, small) = index false text db
+  let run = FunctionalWorkspace.run ScalarWorkspace.Check ["a"] db
+  Expect.isTrue body (displayed "x" "Int" body && displayed "caller" "Int" body && displayed "caller" "Int" small && List.length run.output.diagnostics = 6 && Dict.isEmpty run.output.signatures && isolated "caller" run.db)
+
+let syntaxPeers _ =
+  let text =
+    "public type Mode = | On | Off\npublic read : Mode -> Bool\nlet read m = match m with | On -> true | Off -> false\npublic broken value = 1"
+  let (db, _, body) = fresh text
+  let other = FunctionalBackend.put "b" (Bytes.fromString "module B\nlet invalid = A.read A.On") db
+  let run = FunctionalWorkspace.run ScalarWorkspace.Check ["a", "b"] other
+  let failed = List.filter (fun d -> d.path = "b") run.output.diagnostics
+  Expect.isTrue body (displayed "read" "Mode -> Bool" body && String.contains body "\"A.On\"" && isolated "read" run.db && not (List.isEmpty failed) && not (Dict.member (Global.name "B" "invalid") run.output.signatures))
+
+let malformedSignature _ =
+  let before = "let bad flag = if flag then 42 else false\n"
+  let after = "\nlet caller choice = bad choice"
+  let broken = before ++ "public visible choice = bad choice" ++ after
+  let fixed =
+    "let bad flag = if flag then 42 else 43\npublic visible : Bool -> Int\nlet visible choice = bad choice" ++ after
+  let (db, _, document) = fresh broken
+  let (again, hits, same) = index true broken db
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] again
+  let (repair, _, corrected) = index true fixed run.db
+  let (_, _, clean) = fresh fixed
+  let checked = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] repair
+  let (rejected, _, restored) = index true broken checked.db
+  let errors = List.map (fun d -> d.issue.code) run.output.diagnostics
+  let output = (FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] rejected).output
+  Expect.isTrue "intact declarations are available only in the document" (errors = [
+    "FAI1020",
+    "FAI1020"
+  ] && displayed "bad" "Bool -> Int" document && displayed "caller" "Bool -> Int" document && not (String.contains document "A.visible") && Dict.isEmpty run.output.objects && Dict.isEmpty run.output.signatures && same = document && hits = [] && corrected = clean && displayed "visible" "Bool -> Int" corrected && Dict.member "A.visible" checked.output.objects && output = run.output && restored = document)
+
+let unsignedCaller _ =
+  let text = rejectedBranch ++ "public let caller n = bad n"
+  let (db, _, body) = fresh text
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] db
+  match run.output.diagnostics with
+  | [problem, missing] ->
+    Expect.isTrue body (problem.issue.code = "FAI3001" && missing.issue.code = "FAI3003" && missing.issue.signature = Some "public caller : Bool -> Int" && displayed "caller" "Bool -> Int" body && Dict.isEmpty run.output.signatures && Dict.isEmpty run.output.objects && blocked "caller" run.db)
+  | _ -> Expect.fail "expected a branch error and a missing signature"
+
+let recursiveFailure _ =
+  let text =
+    "let bad n = if n = 0 then 1 else if true then bad (n - 1) else false\nlet caller n = bad n"
+  dependent text [("FAI3001", "if true then bad (n - 1) else false")] "Int -> Bool"
+
+let mutualFailure _ =
+  let text =
+    "let bad n = if n = 0 then 1 else next (n - 1)\nlet next n = if n = 0 then false else bad (n - 1)\nlet caller n = next n"
+  let (db, _, body) = fresh text
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] db
+  let source = Bytes.fromString ("module A\n" ++ text)
+  let observations =
+    List.map (fun d ->
+      (Syntax.spelling source d.issue.span, d.issue.message)) run.output.diagnostics
+  let mismatch ty =
+    ("bad (n - 1)", "type mismatch in the branches of an `if`: `Bool` vs `" ++ ty ++ "`")
+  Expect.isTrue body (observations = [
+    mismatch "'a",
+    mismatch "Int"
+  ] && displayed "caller" "Int -> Int" body && Dict.isEmpty run.output.signatures && Dict.isEmpty run.output.objects && blocked "bad" run.db && blocked "next" run.db && blocked "caller" run.db)
+
+let applicationShape _ =
+  let text = rejectedBranch ++ "let caller n = bad n true"
+  let (db, _, body) = fresh text
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] db
+  match run.output.diagnostics with
+  | [first, second] ->
+    let message = "type mismatch in function application: `Bool -> Int` vs `Bool -> 'a -> 'b / _`"
+    Expect.isTrue second.issue.message (first.issue.code = "FAI3001" && second.issue.message = message && Syntax.spelling (Bytes.fromString ("module A\n" ++ text)) second.issue.span = "bad n true" && displayed "caller" "Bool -> 'a" body && blocked "caller" run.db)
+  | _ -> Expect.fail "expected an over-application"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "editor document queries" [
+  Test.test "a failed occurs check retains a finite function shape" (fun _ ->
+    dependent "let bad x = x x\nlet caller k = bad k" [
+      ("FAI3002", "x x")
+    ] "('a -> 'b / 'e) -> 'b / 'e"),
+  Test.test "a failed occurs check retains every parameter of a call" (fun _ ->
+    dependent "let bad x = x x x\nlet caller k = bad k" [
+      ("FAI3002", "x x x")
+    ] "('a -> 'b -> 'c / 'e) -> 'c / 'e"),
+  Test.test "a recursive call conflict belongs to the wrong branch" recursiveFailure,
+  Test.test "mutual calls are checked against defaulted peer types too" mutualFailure,
+  Test.test "an excessive argument reports the complete callee type" applicationShape,
+  Test.test "a missing public signature can use an inferred caller type" unsignedCaller,
+  Test.test "a malformed signature leaves the other definitions visible" malformedSignature,
+  Test.test "an incomplete annotated binding cannot expose its neighbor for compilation" intactDeclaration,
+  Test.test "collect valid declarations between independent syntax errors" separateErrors,
+  Test.test "a document can use its own intact union without exporting it" syntaxPeers,
+  Test.test "a match mismatch leaves enough information to check a caller" (fun _ ->
+    dependent "type Op = | Add | Sub\nlet pick op = match op with | \"+\" -> Add | _ -> true\nlet caller token = pick token" [
+      ("FAI3001", "true")
+    ] "String -> Op"),
+  Test.test "two valid calls produce one error in the callee" (fun _ ->
+    branchCaller "let caller = (bad true, bad false)" "Int * Int"),
+  Test.test "a failed function can flow through a higher order argument" (fun _ ->
+    branchCaller "let apply f x = f x\nlet caller = apply bad true" "Int"),
+  Test.test "a dependent alias retains the function type" (fun _ ->
+    branchCaller "let caller = bad" "Bool -> Int"),
+  Test.test "infer through two unchecked dependencies" (fun _ ->
+    branchCaller "let apply x = bad x\nlet middle = apply\nlet caller b = middle b" "Bool -> Int"),
+  Test.test "a rejected function still constrains its caller's argument" (fun _ ->
+    dependent (rejectedBranch ++ "let caller = bad 0") [
+      ("FAI3001", "false"),
+      ("FAI3001", "bad 0")
+    ] "Int"),
+  Test.test "an independent error survives in the same caller" (fun _ ->
+    dependent (rejectedBranch ++ "let caller = (bad true, if true then 1 else true)") [
+      ("FAI3001", "false"),
+      ("FAI3001", "true")
+    ] "Int * Int"),
+  Test.test "a failed helper constrains the result of the application" (fun _ ->
+    dependent (rejectedBranch ++ "let caller = bad true ++ \"!\"") [
+      ("FAI3001", "false"),
+      ("FAI3001", "bad true ++ \"!\"")
+    ] "String"),
+  Test.test "related record fields keep their open tail" (fun _ ->
+    dependent "let bad r = if true then r.x + 1 else false\nlet caller x = bad x" [
+      ("FAI3001", "false")
+    ] "{ x : Int | _ } -> Int"),
+  Test.test "a nested private declaration and caller share one file" (fun _ ->
+    dependent "module Inner =\n  let bad b = if b then 1 else false\nlet caller x = Inner.bad x" [
+      ("FAI3001", "false")
+    ] "Bool -> Int"),
+  Test.test "a rejected match retains its parameter and result" (fun _ ->
+    dependent "let bad b = match b with | true -> 7\nlet caller x = bad x" [
+      ("FAI4001", "b")
+    ] "Bool -> Int"),
+  Test.test "a missing value is diagnosed once in its declaration" (fun _ ->
+    dependent "let bad = missing\nlet caller = bad + 1" [("FAI2001", "missing")] "Int"),
+  Test.test "a rejected nullary function value has a latent effect" (fun _ ->
+    dependent "foreign \"tick\" tick : Unit -> Int / { Clock }\nlet bad = fun b -> if b then tick () else false\nlet caller b = bad b" [
+      ("FAI3001", "false")
+    ] "Bool -> Int / { Clock }"),
+  Test.test "a failed private initializer retains its forcing effect" (fun _ ->
+    dependent "foreign \"tick\" tick : Unit -> Int / { Clock }\nlet bad = if true then tick () else false\nlet caller n = n + bad" [
+      ("FAI3001", "false")
+    ] "Int -> Int / { Clock }"),
+  Test.test "an effect promise in the caller is still checked" dependentEffect,
+  Test.test "a transitive error can change type before being repaired" propagatedEdit,
+  Test.test "moving a callee error does not invalidate its callers" shiftedError,
+  Test.test "a rejected callee blocks an entire recursive caller group" (fun _ ->
+    branchCaller "let first b = if b then caller false else bad b\nlet caller b = if b then first false else bad b" "Bool -> Int"),
   Test.test "a rejected tuple argument still determines the later input" argumentEdit,
   Test.test "a rejected product equation has a provisional type until repair" failedProduct,
   Test.test "an infinite equation retains the preceding variable alias only" occurs,

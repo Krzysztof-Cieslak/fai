@@ -16,7 +16,65 @@ def samples(task):
             for index, (kind, text, _) in enumerate(feedback.changes("fai", task, original))]
 
 
+def diagnostics():
+    return [{"case": "setup", "queries": 58791, "edges": 0, "retained": 58791, "revision": 357},
+            {"case": "unchanged", "queries": 0, "edges": 0, "retained": 58791, "revision": 357},
+            {"case": "edit", "queries": 55, "edges": 889, "retained": 58792, "revision": 358},
+            {"case": "error", "queries": 55, "edges": 98, "retained": 58792, "revision": 359},
+            {"case": "repair", "queries": 55, "edges": 99, "retained": 58792, "revision": 360}]
+
+
 class Edits(unittest.TestCase):
+    def test_new_constructor_lookup_in_a_warm_workspace(self):
+        feedback.diagnostic_work(diagnostics())
+
+    def test_local_execution_count_cannot_mask_workspace_revalidation(self):
+        work = diagnostics()
+        work[2]["edges"] = 104548
+        with self.assertRaisesRegex(ValueError, "edit: local diagnostic visited 104548"):
+            feedback.diagnostic_work(work)
+
+    def test_edge_limit_also_applies_to_repairs(self):
+        work = diagnostics()
+        work[-1]["edges"] = 2049
+        with self.assertRaisesRegex(ValueError, "repair: local diagnostic"):
+            feedback.diagnostic_work(work)
+
+    def test_inclusive_edge_budget_on_a_failed_edit(self):
+        work = diagnostics()
+        work[3]["edges"] = 2048
+        feedback.diagnostic_work(work)
+
+    def test_missing_dependency_count_is_detected(self):
+        work = diagnostics()
+        work[3]["edges"] = 0
+        with self.assertRaisesRegex(ValueError, "error: local diagnostic"):
+            feedback.diagnostic_work(work)
+
+    def test_unchanged_input_cannot_walk_edges(self):
+        work = diagnostics()
+        work[1]["edges"] = 1
+        with self.assertRaisesRegex(ValueError, "unchanged request"):
+            feedback.diagnostic_work(work)
+
+    def test_repair_requires_a_new_revision(self):
+        work = diagnostics()
+        work[-1]["revision"] -= 1
+        with self.assertRaisesRegex(ValueError, "incremental diagnostic"):
+            feedback.diagnostic_work(work)
+
+    def test_new_constructor_cannot_retain_unbounded_queries(self):
+        work = diagnostics()
+        work[2]["retained"] += len(feedback.OPERATIONS)
+        with self.assertRaisesRegex(ValueError, "workspace growth"):
+            feedback.diagnostic_work(work)
+
+    def test_repair_cannot_discard_the_workspace(self):
+        work = diagnostics()
+        work[-1]["retained"] = 1
+        with self.assertRaisesRegex(ValueError, "eviction"):
+            feedback.diagnostic_work(work)
+
     def test_compiler_edit_sites_and_repairs_exist(self):
         original = (feedback.ROOT / feedback.RUST_BACKEND).read_text(encoding="utf-8")
         candidate = (feedback.ROOT / "compiler" / feedback.FAI_BACKEND).read_text(encoding="utf-8")

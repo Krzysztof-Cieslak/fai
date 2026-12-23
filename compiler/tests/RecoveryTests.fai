@@ -293,6 +293,33 @@ let applyType _ =
     Expect.isTrue issue.message (issue.message = "type mismatch in function application: `Bool` vs `String`" && Syntax.spelling (source text) issue.span = "f true")
   | _ -> Expect.fail text
 
+let tooMany _ =
+  let text = "let f b = if b then 1 else 2\nlet answer = f 1 2"
+  let found = (DataTests.compile text).output
+  let diagnostic item = (Syntax.spelling (source text) item.issue.span, item.issue.message)
+  let mismatch actual expected =
+    ("f 1 2", "type mismatch in function application: `" ++ actual ++ "` vs `" ++ expected ++ "`")
+  Expect.isTrue "check the arity before matching the first argument" (List.map diagnostic found.diagnostics = [
+    mismatch "Bool -> Int" "Bool -> 'a -> 'b / _",
+    mismatch "'a" "Bool"
+  ] && Dict.isEmpty found.objects)
+
+let overGeneric _ =
+  let text = "let f x y = false\nlet answer = f true () 1"
+  let expected =
+    "type mismatch in function application: `'a -> 'b -> Bool` vs `'a -> 'b -> 'c -> 'd / _`"
+  match (DataTests.check text).output.diagnostics with
+  | [d] ->
+    Expect.isTrue d.issue.message (d.issue.message = expected && Syntax.spelling (source text) d.issue.span = "f true () 1")
+  | _ -> Expect.fail text
+
+let recursiveType _ =
+  let text = "let bad x = (bad false, x)"
+  let result = DataTests.compile text
+  match result.output.diagnostics with
+  | [d] -> Expect.isTrue text (d.issue.code = "FAI3002" && Dict.isEmpty result.output.objects)
+  | _ -> Expect.fail "a recursive result equation must still be checked"
+
 let argument required term actual =
   let call = "consume " ++ term
   let text = "consume : " ++ required ++ " -> Unit\nlet consume _ = ()\nlet f x y = " ++ call
@@ -448,6 +475,13 @@ let tests = Test.describe "independent declaration and body errors" [
   Test.test "a list argument traverses an enclosed callback" (fun _ ->
     argument "List (Bool -> Char)" "[(fun v -> v)]" "List (Bool -> Bool)"),
   Test.test "self-application locates the infinite function type" infinite,
+  Test.test "an excessive argument does not hide a wrong argument type" tooMany,
+  Test.test "report the original polymorphic function shape on over-application" overGeneric,
+  Test.test "an infinite recursive result still blocks native compilation" recursiveType,
+  Test.test "a wrong branch does not hide a conflicting signature" (fun _ -> diagnostics "bad : Int -> Bool\nlet bad b = if true then 42 else false\nlet x = bad 1" [
+    ("FAI3004", "let bad b = if true then 42 else false"),
+    ("FAI3001", "false")
+  ]),
   Test.test "numeric evidence and Unicode positions follow an edit and revert" operandEdit,
   Test.test "a match in a property names the missing option" (fun _ ->
     hint "forall x: (match Some x with | Some n -> n = x)" "add arms for: None"),

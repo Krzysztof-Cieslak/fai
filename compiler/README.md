@@ -48,9 +48,13 @@ workspace. Completion order supplies a topological order. A changed input
 enqueues its immediate readers. A changed result enqueues its own readers;
 equivalent results stop propagation. A priority queue coalesces changes and
 stops at the requested key. If a new dependency breaks the established order,
-the ordinary demand stack revalidates the remaining work. Eviction and
-concurrent publication discard the affected index and retain ordinary memo
-validation. Standalone `Query.create` retains the pull-only behavior.
+the index detaches the unfinished query, the pending queue and their transitive
+readers. All other subscriptions stay current. The ordinary demand stack
+resumes the unfinished query, detects cycles and revalidates detached results
+as needed. They subscribe again after their dependencies. The trace counts
+both directions of the edges visited while detaching. Eviction and concurrent
+publication discard the affected index and retain ordinary memo validation.
+Standalone `Query.create` retains the pull-only behavior.
 
 ## Front end
 
@@ -152,17 +156,35 @@ Structural unification keeps the solutions of completed components for
 diagnostics. Tuple fields are checked left to right. A record literal contributes
 its common fields in written order before a missing-label error, while field
 layout and display keep their canonical order. A failed occurs check never
-installs a recursive binding. A definition without a signature may have a
-provisional editor type after an expression error. Callers and native emission still
-require a successfully checked definition.
+installs a recursive binding. An expression error can leave a provisional
+type for editor queries and for checking other definitions in the same file.
+Callers retain argument, result and effect constraints, including the forcing
+effect of a private initializer. The original error belongs to its declaration.
+A group that depends on a provisional type supplies no checked definition,
+native representation or contract entry. Repairing the declaration restores
+those results through ordinary query invalidation.
+The workspace's opaque type owners are inserted in sorted name order.
+Adding a transparent type can rebalance the declaration dictionary while
+leaving this shared inference input identical.
+After a syntax error, the editor can still inspect intact top-level
+declarations. It omits the affected declaration and any signature left
+without a binding. The document uses separate query keys for this view,
+retaining normal dependency tracking and the original byte ranges. An
+ordinary check still reports the syntax errors. Other files and native
+queries cannot use the recovered declarations. A missing public signature
+can use a provisional type in its suggested edit.
 When comparing a function argument, the solver remembers the first error
 while checking independent tuple components and both sides of an arrow.
 Record comparison stops at its first failing field. These rules also apply
 inside nested products. A callback input reverses the effect inequality
 while preserving the written order of the argument's fields.
 An invalid numeric operand leaves a fresh numeric constraint for the other
-operand. A failed function shape is rendered with fresh parameter variables
-in a separate solver state.
+operand. An over-applied function reports its full type and the required
+arrows before checking the individual arguments. A failed self-application
+retains the finite function shape, with a fresh input replacing the cyclic
+equation. For a failed recursive group the checker also examines each body
+with its peers' defaulted types. A repeated diagnostic at the same site
+appears once, while distinct mismatches remain visible.
 Interface diagnostics retain the written qualifier and the whole method
 assignment separately from the initializer's own range. Missing methods
 are listed in declaration order. The order stays in the declaration used

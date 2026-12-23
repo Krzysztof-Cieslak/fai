@@ -260,7 +260,9 @@ serve as seed, keep the compiler buildable with a pinned previous release.
 
 Qualify package graphs, locks, native inputs, CLI and JSON compatibility,
 daemon transport, editor overlays, LSP, test reporting, distribution and
-recovery. Run native qualification on [all six targets](../scripts/release-targets.json).
+recovery. Run [native CI](../.github/workflows/bootstrap-native.yml) on Linux
+and Windows (x86-64 and ARM64) and macOS (ARM64). Manual compiler releases
+retain the full [release target list](../scripts/release-targets.json).
 Keep a single semantic implementation across clients. Switch the production
 channel only after compatibility, performance and reproducibility review.
 

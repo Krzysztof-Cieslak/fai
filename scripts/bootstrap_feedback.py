@@ -166,6 +166,28 @@ def diagnostic_result(text, key, row):
               for item in row["diagnostics"]), "the type error did not point at the edited branch")
 
 
+def diagnostic_work(samples):
+    """A new instruction name may add one lookup, even if few queries have to run."""
+    cold = samples[0]
+    check(cold["case"] == "setup" and 0 < cold["retained"] <= 196_608, "missing initial workspace")
+    previous = cold
+    for sample in samples[1:]:
+        if sample["case"] == "unchanged":
+            check(sample["queries"] == sample["edges"] == 0
+                  and sample["revision"] == previous["revision"]
+                  and sample["retained"] == previous["retained"], "unchanged request performed query work")
+        else:
+            check(sample["revision"] == previous["revision"] + 1
+                  and 0 < sample["queries"] < cold["queries"], "expected an incremental diagnostic")
+            # Rechecking every dependency in the workspace can leave execution
+            # counts unchanged. Bound visits independently, including repairs.
+            check(0 < sample["edges"] <= 2048,
+                  f"{sample['case']}: local diagnostic visited {sample['edges']} dependency edges")
+            check(cold["retained"] <= sample["retained"] <= min(196_608, cold["retained"] + len(OPERATIONS)),
+                  f"{sample['case']}: unexpected workspace growth or eviction")
+        previous = sample
+
+
 def fai_check(tools, project, folder):
     """Transfer one changed file in a complete package snapshot, as an editor does."""
     work = folder / "work"
@@ -190,12 +212,6 @@ def fai_check(tools, project, folder):
             ok = label != "error"
             check(row["schemaVersion"] == 1 and row["ok"] == ok == (not row["diagnostics"]),
                   f"{label}: incorrect diagnostic response")
-            if label == "unchanged":
-                check(row["executions"] == row["edges"] == 0 and row["revision"] == samples[-1]["revision"],
-                      "unchanged request performed query work")
-            elif label != "setup":
-                check(row["revision"] == samples[-1]["revision"] + 1
-                      and 0 < row["executions"] < samples[0]["queries"], "expected an incremental diagnostic")
             if not ok:
                 diagnostic_result(text, roles[FAI_BACKEND][0], row)
             answer = [row["diagnostics"], row["warnings"]]
@@ -205,6 +221,7 @@ def fai_check(tools, project, folder):
             samples.append({"case": label, "ns": elapsed, "ok": ok, "queries": row["executions"],
                             "edges": row["edges"], "retained": row["retained"], "revision": row["revision"],
                             "input": rebuild.digest(text), "answer": key})
+    diagnostic_work(samples)
     return {"files": len(roles), "answers": answers, "samples": samples}
 
 

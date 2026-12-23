@@ -243,9 +243,7 @@ type Refresh 'i 'q 'a 'v =
   | Next
   | Update 'q (Step 'i 'q 'a 'v) (List (Edge 'i 'q))
 
-// An edge that points outside the established order needs the full demand
-// stack, including its cycle check. Successful earlier updates are current
-// at this revision. Every other memo must validate before it can be trusted.
+// An inconsistent index cannot provide any shortcut to validation.
 fallback : 'q -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
 let fallback root trace db = drive 128 (Fetch root) [] Set.empty trace { db with
   index = Some QueryIndex.empty
@@ -260,12 +258,33 @@ let resumeRoot root progress =
     drive 128 (Fetch root) [] Set.empty { trace with runs = List.reverse trace.runs } db
 
 // The already evaluated prefix read only earlier, current dependencies.
-// Keep that continuation when a new edge needs normal demand traversal.
-continueUpdate : 'q -> 'q -> Step 'i 'q 'a 'v -> List (Edge 'i 'q) -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
-let continueUpdate root key action deps trace db =
-  let next = { db with index = Some QueryIndex.empty }
+// Resume on the demand stack so an unexpected edge still detects cycles.
+continueUpdate : 'q -> 'q -> Step 'i 'q 'a 'v -> List (Edge 'i 'q) -> QueryIndex.Index 'i 'q -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
+let continueUpdate root key action deps index trace db =
+  let next = { db with index = Some index }
   let progress = drive 128 (Compute key action deps) [] (Set.singleton key) trace next
   if key = root then progress else resumeRoot root progress
+
+// The new dependency can reach any resident query. Detach the unfinished
+// reader, all pending updates and their transitive readers before using
+// indexed hits on the demand stack. The remaining graph is current and
+// closed under dependencies. Detached memos retain their stamps and will
+// subscribe again in completion order as they are demanded.
+reorder : Int -> 'q -> 'q -> Step 'i 'q 'a 'v -> List (Edge 'i 'q) -> 'q -> QueryIndex.Index 'i 'q -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
+let reorder budget root key action deps current index trace db =
+  if budget <= 0 then
+    Pause (fun _ -> reorder 128 root key action deps current index trace db)
+  else
+    match Dict.get current db.memos with
+    | None -> continueUpdate root key action deps QueryIndex.empty trace db
+    | Some memo ->
+      let (edges, remaining) = QueryIndex.detach current (List.map link memo.dependencies) index
+      let stats = { trace with edges = trace.edges + edges }
+      // The original key is detached, so its order no longer limits the queue.
+      match QueryIndex.next key remaining with
+      | None -> continueUpdate root key action deps remaining stats db
+      | Some (reader, next) ->
+        reorder (budget - 1 - edges) root key action deps reader next stats db
 
 refresh : Int -> 'q -> Refresh 'i 'q 'a 'v -> QueryIndex.Index 'i 'q -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
 let refresh budget root work index trace db =
@@ -292,8 +311,8 @@ let refresh budget root work index trace db =
             let task = Update key (resume result.value) (Derived child result.changed :: deps)
             refresh (budget - 1) root task index { trace with edges = trace.edges + 1 } db
           else
-            continueUpdate root key action deps trace db
-        | None -> continueUpdate root key action deps trace db
+            reorder budget root key action deps key index trace db
+        | None -> reorder budget root key action deps key index trace db
       | Done value ->
         match Dict.get key db.memos with
         | None -> fallback root trace db

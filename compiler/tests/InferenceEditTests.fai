@@ -84,8 +84,36 @@ let aliasCycle _ =
     | _ -> None
   Expect.isTrue "a recursive type names its closing edge in the owning file" (diagnostic before = Some (Syntax.span 29 36) && diagnostic moved = Some (Syntax.span 35 42) && moved.output = (check ("// λ\n" ++ b) base).output && List.isEmpty fixed.output.diagnostics && restored.output = before.output)
 
+let hiddenOwners _ =
+  let base = "public opaque type T1 = Int\npublic opaque type T2 = Int\nlet unchanged x = x + 1\n"
+  let expanded = base ++ "type Z = { count : Int, items : List Int }\n"
+  let before = run base empty
+  let after = run expanded before.db
+  let restored = run base after.db
+  let stable revision =
+    List.member (FunctionalBackend.Frontend FunctionalQueries.Surface) revision.trace.runs && not (inferred "unchanged" revision)
+  Expect.isTrue "adding a transparent record preserves the owners of every opaque type" (List.isEmpty before.output.diagnostics && stable after && stable restored && after.output = (run expanded empty).output && restored.output = before.output)
+
+let changedOwnership _ =
+  let base = "public type T = { n : Int }\npublic create : Int -> T\nlet create x = { n = x }"
+  let changed =
+    "public opaque type T = { n : Int }\npublic create : Int -> T\nlet create x = { n = x }"
+  let client = put "Client" "let use n = (M.create n).n" empty
+  let check text db =
+    FunctionalWorkspace.run ScalarWorkspace.Check ["M", "Client"] (put "M" text db)
+  let before = check base client
+  let after = check changed before.db
+  let restored = check base after.db
+  let caller = FunctionalBackend.Frontend (FunctionalQueries.Infer [Global.name "Client" "use"])
+  let errors = List.map (fun d -> (d.path, d.issue.code)) after.output.diagnostics
+  Expect.isTrue "an opacity change must still invalidate the projection" (List.isEmpty before.output.diagnostics && errors = [
+    ("Client", "FAI3018")
+  ] && List.member caller after.trace.runs && List.member caller restored.trace.runs && after.output = (check changed client).output && restored.output = before.output)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "incremental inference" [
+  Test.test "unrelated transparent types keep the opaque owner map stable" hiddenOwners,
+  Test.test "a newly hidden representation invalidates a caller" changedOwnership,
   Test.test "unchanged forcing effects stop at the inferred interface" forcing,
   Test.test "reordered record fields preserve the use site's type" fieldOrder,
   Test.test "a forwarded effect survives local type collection after an edit" forwarded,

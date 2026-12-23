@@ -70,7 +70,14 @@ let check surface targets group acc member =
     let initial = Constraints.start acc.solver
     let bound = PatternTypes.parameters ctx body.parameters entry.inputs initial
     let (ty, inferred) = ExpressionTypes.infer ctx body.root bound
-    let unified = Constraints.same ctx body.root ty entry.result inferred
+    let unified =
+      if List.isEmpty inferred.errors then
+        Constraints.same ctx body.root ty entry.result inferred
+      else
+        // A recursive call may already have fixed the result. Keep any
+        // further solutions, but report the conflicting expression once.
+        match Unify.progress ty entry.result inferred.solver with
+        | Ok next | Err (_, next) -> { inferred with solver = next }
     let state =
       if Global.contract body.id then ContractCheck.check ctx entry.inputs ty unified else unified
     let draft = {
@@ -349,6 +356,7 @@ let attach definitions env _ typed =
   { typed with targets = targets }
 
 let failed errors solver = {
+  blocked = None,
   definitions = Dict.empty,
   errors = List.reverse errors,
   provisional = Dict.empty,
@@ -356,33 +364,63 @@ let failed errors solver = {
   work = Unify.work solver
 }
 
-expressionIssue : Functional.Body -> Functional.Problem -> Bool
-let expressionIssue body problem =
-  problem.id = body.id && Dict.member problem.origin body.nodes && (problem.reason.code = "FAI3001" || problem.reason.code = "FAI3002")
+let expressionIssue problem =
+  match problem.reason.code with
+  | "FAI2001" | "FAI3001" | "FAI3002" | "FAI4001" | "FAI4002" -> true
+  | _ -> false
 
-// A failed equation can still determine the enclosing function's
-// parameters, result and effects. Keep these facts for the editor alone.
-// Recovery never discharges a diagnostic or supplies a type to a caller.
+// A peer's defaulted scheme can reveal another mismatch at the same
+// expression. Check each failed group's bodies independently, with only
+// self references monomorphic. These observations never supply a scheme.
+inspect : FunctionInfo.Environment -> Constraints.State -> Draft -> Constraints.State
+let inspect peers state draft =
+  let body = draft.ctx.body
+  let (entry, first) = Constraints.entry 1 draft.header.arity state.solver
+  let (own, solver) = seed draft.header entry first
+  let ctx = { draft.ctx with recursive = Dict.singleton body.id own, targets = peers }
+  let bound = PatternTypes.parameters ctx body.parameters own.inputs (Constraints.start solver)
+  let (_, inferred) = ExpressionTypes.infer ctx body.root bound
+  { inferred with errors = List.append inferred.errors state.errors }
+
+peerErrors : Output -> List Draft -> Constraints.State
+let peerErrors output drafts =
+  let initial = Constraints.start output.solver
+  match drafts with
+  | first :: _ :: _ ->
+    let targets =
+      Dict.foldl (fun id typed peers ->
+        Dict.insert id (FunctionInfo.Function typed.signature) peers) first.ctx.targets output.definitions
+    List.foldl (inspect targets) initial drafts
+  | _ -> initial
+
+recoveredView : Output -> Dict Global.Name FunctionInfo.Display -> Draft -> Dict Global.Name FunctionInfo.Display
+let recoveredView output found draft =
+  let id = draft.ctx.body.id
+  match (draft.header.signature, Dict.get id output.definitions) with
+  | (None, Some typed) -> Dict.insert id (FunctionInfo.display typed) found
+  | _ -> found
+
+// Keep a solved shape for further checking, including the forcing effect
+// of a private initializer. No body or callable target escapes recovery.
 recover : GroupState -> FunctionInfo.Inferred
 let recover pending =
   let failure = failed pending.errors pending.solver
-  match pending.drafts with
-  | [draft] ->
-    let body = draft.ctx.body
-    if Option.isSome draft.header.signature || Global.contract body.id || not (List.all (expressionIssue body) pending.errors) then
-      failure
-    else
-      let state = defaultEffects (effects pending) draft
-      if not (List.isEmpty state.errors) then
-        failure
-      else
-        let initial = { definitions = Dict.empty, errors = [], solver = state.solver }
-        let output = freeze Dict.empty initial draft
-        { failure with
-          provisional = Dict.map (fun _ typed -> FunctionInfo.display typed) output.definitions,
-          work = Unify.work output.solver
-        }
-  | _ -> failure
+  if List.any (fun draft ->
+    Global.contract draft.ctx.body.id) pending.drafts || not (List.all expressionIssue pending.errors) then
+    failure
+  else
+    let initialChecks = { declarations = Dict.empty, state = effects pending }
+    let checked = List.foldl annotation initialChecks pending.drafts
+    let state = List.foldl defaultEffects checked.state pending.drafts
+    let initial = { definitions = Dict.empty, errors = [], solver = state.solver }
+    let output = List.foldl (freeze checked.declarations) initial pending.drafts
+    let extra = peerErrors output pending.drafts
+    { failure with
+      errors = List.concat [failure.errors, List.reverse state.errors, List.reverse extra.errors],
+      provisional = List.foldl (recoveredView output) Dict.empty pending.drafts,
+      rejectedEffects = List.foldl (usedEffects state.solver) Dict.empty pending.drafts,
+      work = Unify.work extra.solver
+    }
 
 // Keep the effect inferred before checking the promised signature. A
 // rejected definition cannot provide its declared row as evidence of use.
@@ -416,6 +454,7 @@ let implementation surface members targets =
       let empty = { definitions = Dict.empty, errors = [], solver = state.solver }
       let output = List.foldl (freeze checked.declarations) empty pending.drafts
       {
+        blocked = None,
         definitions = Dict.map (attach output.definitions targets) output.definitions,
         errors = List.reverse output.errors,
         provisional = Dict.empty,
@@ -452,6 +491,7 @@ let external member native scheme =
         types = Dict.insert arity output (Dict.fromList (List.zip slots inputs))
       }
       {
+        blocked = None,
         definitions = Dict.singleton id result,
         errors = [],
         provisional = Dict.empty,

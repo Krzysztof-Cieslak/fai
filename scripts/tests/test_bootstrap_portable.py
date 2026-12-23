@@ -26,6 +26,12 @@ import bootstrap_rebuild as rebuild
 import bootstrap_workspace as workspace
 
 
+CI_TARGETS = (
+    "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
+)
+
+
 class DocumentStream(unittest.TestCase):
     def setUp(self):
         self.provider = {"schemaVersion": 1, "progress": ["provider", "a" * 64, None]}
@@ -148,13 +154,27 @@ class NativeObjects(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differs from requested source"):
                 portable.source_revision(portable.ROOT)
 
-    def test_all_release_targets_use_the_declared_runners(self):
+    def test_native_ci_uses_the_declared_runners_except_intel_macos(self):
         with redirect_stdout(io.StringIO()) as out:
             portable.matrix()
         rows = dict(line.split("=", 1) for line in out.getvalue().splitlines())
-        self.assertEqual(json.loads(rows["matrix"])["include"],
-                         portable.release.config()["targets"])
+        included = json.loads(rows["matrix"])["include"]
+        self.assertEqual(tuple(item["target"] for item in included), CI_TARGETS)
+        catalog = portable.release.config()["targets"]
+        self.assertEqual(included, [item for item in catalog if item["target"] != "x86_64-apple-darwin"])
+        self.assertNotIn("macos-15-intel", rows["matrix"])
         self.assertEqual(rows["rust"], portable.bootstrap.pin(native=True)["rust"])
+
+    def test_intel_macos_remains_available_for_explicit_native_builds(self):
+        self.assertIn("x86_64-apple-darwin", portable.release_targets())
+        self.assertNotIn("x86_64-apple-darwin", portable.targets())
+
+    def test_missing_apple_silicon_runner_cannot_shrink_the_matrix(self):
+        hosts = dict(portable.release_targets())
+        del hosts["aarch64-apple-darwin"]
+        with patch.object(portable, "release_targets", return_value=hosts):
+            with self.assertRaisesRegex(ValueError, "native CI"):
+                portable.matrix()
 
     def test_wrong_native_host_is_rejected(self):
         with patch.object(portable.compiler, "host", return_value=("aarch64-apple-darwin", "")):
@@ -377,7 +397,7 @@ class CombinedReports(unittest.TestCase):
         self.enterContext(patch.object(portable.compiler, "source_id", return_value=self.digest))
         source_id = rebuild.digest([self.digest, self.files])
         pin = tomllib.loads((portable.ROOT / "bootstrap/seed.toml").read_text())
-        for host in portable.targets():
+        for host in CI_TARGETS:
             settings = {"schemaVersion": 1, "target": host, "profile": "ci", "debugAssertions": True}
             manifest = {"schemaVersion": 1, "compiler": self.digest, "hostToolBuildId": self.digest,
                         "client": self.digest, "adapter": self.digest, "sdk": self.digest,
@@ -416,12 +436,25 @@ class CombinedReports(unittest.TestCase):
 
     def test_valid_native_summary(self):
         report = self.verify()
-        self.assertEqual(sum(line.startswith("| `") for line in report.splitlines()), 6)
+        self.assertEqual(sum(line.startswith("| `") for line in report.splitlines()), 5)
+        self.assertIn("aarch64-apple-darwin", report)
+        self.assertNotIn("x86_64-apple-darwin", report)
         self.assertIn("20 ownership blocks", report)
 
-    def test_five_reports_cannot_qualify(self):
+    def test_four_reports_cannot_qualify(self):
         self.path.unlink()
         with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.verify()
+
+    def test_intel_mac_cannot_replace_the_apple_silicon_report(self):
+        (self.folder / "native-aarch64-apple-darwin.json").rename(
+            self.folder / "native-x86_64-apple-darwin.json")
+        with self.assertRaisesRegex(ValueError, "missing .*native-aarch64-apple-darwin.json"):
+            self.verify()
+
+    def test_unexpected_intel_report_is_not_part_of_this_run(self):
+        shutil.copyfile(self.path, self.folder / "native-x86_64-apple-darwin.json")
+        with self.assertRaisesRegex(ValueError, "unexpected .*native-x86_64-apple-darwin.json"):
             self.verify()
 
     def test_reports_must_use_the_same_checkout(self):
@@ -634,6 +667,69 @@ class Clients(unittest.TestCase):
     def test_a_reverted_callback_cannot_lose_its_original_type(self):
         with self.assertRaisesRegex(ValueError, "reverted callback type"):
             self.callback_history("callback-reverted")
+
+    def caller_history(self, fault=None):
+        sources = {}
+
+        def pair(label, project, *args, **options):
+            self.assertIn(label, compatibility.required())
+            self.assertNotIn(label, sources)
+            source = (project / "Bad.fai").read_bytes()
+            sources[label] = source
+            if args[0] == "check":
+                self.assertEqual((args, options), (("check", "--no-examples"), {"status": 1}))
+                errors = []
+                for term in (b"false", b"through 0"):
+                    if term not in source:
+                        continue
+                    start = source.index(term)
+                    errors.append({"code": "FAI3001", "primary": {
+                        "file": "Bad.fai", "byteStart": start, "byteEnd": start + len(term)}})
+                if label == "caller-diagnostic" and fault == "cascade":
+                    errors.append(errors[0])
+                if label == "caller-conflict" and fault == "missing":
+                    errors.pop()
+                if fault == "offset":
+                    errors[0]["primary"]["byteStart"] -= 1
+                return {"diagnostics": errors}
+            self.assertEqual((args, options), (("query", "type", "Bad.through"), {}))
+            result = "String" if b'"yes"' in source else "Int"
+            return {"target": {"path": args[-1]},
+                    "type": {"display": "{unknown}" if label == fault else f"Bool -> {result}"}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            compatibility.caller_edits(SimpleNamespace(pair=pair), Path(directory))
+        return sources
+
+    def test_caller_reversion_uses_the_same_dependent_sources(self):
+        history = self.caller_history()
+        original = history["caller-diagnostic"]
+        self.assertIn(b"let through b = apply b", original)
+        self.assertEqual(history["caller-provisional"], original)
+        self.assertEqual(history["caller-reverted"], original)
+        self.assertIn(b"let wrong = through 0", history["caller-conflict"])
+        self.assertIn(b"public unfinished", history["caller-incomplete"])
+        self.assertNotEqual(history["caller-repaired"], original)
+
+    def test_matching_clients_cannot_repeat_a_callee_error_at_valid_uses(self):
+        with self.assertRaisesRegex(ValueError, "caller-diagnostic: incorrect errors"):
+            self.caller_history("cascade")
+
+    def test_a_failed_callee_must_still_constrain_a_later_argument(self):
+        with self.assertRaisesRegex(ValueError, "caller-conflict: incorrect errors"):
+            self.caller_history("missing")
+
+    def test_callee_diagnostics_count_utf8_bytes(self):
+        with self.assertRaisesRegex(ValueError, "caller-diagnostic: incorrect errors"):
+            self.caller_history("offset")
+
+    def test_an_incomplete_sibling_must_keep_the_callers_type(self):
+        with self.assertRaisesRegex(ValueError, "caller-incomplete: wrong inferred type"):
+            self.caller_history("caller-incomplete")
+
+    def test_repair_preserves_the_callers_new_result_type(self):
+        with self.assertRaisesRegex(ValueError, "caller-repaired: wrong inferred type"):
+            self.caller_history("caller-repaired")
 
     def test_catalog_rejects_another_platforms_graph(self):
         with tempfile.TemporaryDirectory() as tmp:
