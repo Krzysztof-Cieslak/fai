@@ -266,6 +266,33 @@ retain the full [release target list](../scripts/release-targets.json).
 Keep a single semantic implementation across clients. Switch the production
 channel only after compatibility, performance and reproducibility review.
 
+### Replacement review
+
+Record one candidate commit, its seed and SDK, the isolated rebuild and the
+native reports. A change to the compiler, tests or comparison tools requires
+fresh evidence for the new revision. Before changing the default compiler:
+
+1. Rebuild from the pinned seed and [Fai 0.2.0](../bootstrap/RELEASE_COMPARISON.md).
+   Verify every intermediate producer and compare the resulting object bytes,
+   typed and owned IR, and executables on the same host.
+2. Review the original assertions, Fai counterparts, remaining differences
+   and explicit exclusions separately. Include the public diagnostics for
+   invalid programs and the inferred types of valid programs. Decide which
+   differences users can rely on, especially local generalization, recursive
+   equations and first-class operator values. Document any migration.
+3. Compare [implementation edits and public commands](../bootstrap/README.md#timing-implementation-edits)
+   on the same machine. Report cold costs, unchanged reads, edits, repairs,
+   test latency and build latency separately. Check memory at fixed input size
+   over increasing edit counts.
+4. Exercise the relocated installation from a clean home, including a warm
+   daemon, a restart, a damaged installation and recovery. Verify that the
+   previous compiler still works with its own daemon and cache. Run the
+   release checks for every target intended for distribution.
+
+Record owner approval before landing the open stack. Publishing a compiler
+and changing the stable channel are separate release actions. Retain the
+previous verified compiler, SDK and release manifest for rollback.
+
 ## Evidence required throughout
 
 ### Comparing compiler design tests
@@ -285,6 +312,13 @@ seed and all three generations. A passing counterpart or a successful run
 with one optimization disabled leaves the original difference visible.
 Review changes to the [coverage inventory](../bootstrap/test-coverage.tsv) and
 [case links](../bootstrap/counterparts.tsv) together.
+
+Run the [fault checks](../bootstrap/README.md#checking-what-the-counterpart-tests-detect)
+with the same installed candidate. Each named test must detect its specified
+implementation edit twice and pass again after repair. Verify the failed
+assertion's source, the property counterexample when applicable, and zero
+query executions and dependency visits on the repeated failure. A worker
+crash, compiler error or timeout leaves the case unverified.
 
 Report selected integration tests separately from the full library targets.
 Keep the original Rust assertions run on Fai-built images and installed clients

@@ -61,13 +61,25 @@ let independent _ =
 let reactivation _ =
   let select files db = FunctionalWorkspace.run ScalarWorkspace.Check files db
   let all = select ["A", "B"] (populated start)
-  let one = select ["B"] (FunctionalBackend.remove "A" all.db)
+  let key = parse "A"
+  let read db =
+    let (_, answer) = Query.get key db
+    answer.result
+  let removed = FunctionalBackend.remove "A" all.db
+  let twice = FunctionalBackend.remove "A" removed
+  let absent =
+    Ok (FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.SyntaxValue SyntaxQueries.Absent)))
+  let one = select ["B"] twice
   let none = select [] (FunctionalBackend.remove "B" one.db)
   let edit = put "A" (plain ++ "0") none.db
   let restored = select ["B", "A"] (put "B" other edit)
   let expected = select ["B", "A"] (put "A" (plain ++ "0") (populated start))
   let names r = Dict.keys r.output.signatures
-  Expect.isTrue "removal, an empty workspace and reactivation agree with clean loading" (List.isEmpty all.output.diagnostics && not (List.isEmpty one.output.diagnostics) && List.isEmpty (names none) && names all = names restored && not (List.isEmpty (names all)) && restored.output = expected.output && List.isEmpty restored.output.diagnostics)
+  let revisions =
+    Query.revision removed = Query.revision all.db + 1 && Query.revision twice = Query.revision removed
+  let identity =
+    read removed = absent && read twice = absent && read none.db = absent && read restored.db <> read all.db && read restored.db = read expected.db && read restored.db <> absent
+  Expect.isTrue "removal, an empty workspace and reactivation agree with clean loading" (revisions && identity && List.isEmpty all.output.diagnostics && not (List.isEmpty one.output.diagnostics) && List.isEmpty (names none) && names all = names restored && not (List.isEmpty (names all)) && restored.output = expected.output && List.isEmpty restored.output.diagnostics)
 
 let dependency _ =
   let key = Library.key "TextCells"

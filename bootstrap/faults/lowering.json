@@ -1,0 +1,316 @@
+[
+  {
+    "module": "Ownership",
+    "fault": "Materialize the intermediate Boolean at the join",
+    "before": "BooleanFlow.optimize result",
+    "after": "result",
+    "tests": {
+      "BooleanFlowTests": [
+        "an immediate test keeps its three raw predicates"
+      ]
+    }
+  },
+  {
+    "module": "BooleanFlow",
+    "fault": "Ignore a branch closure capturing the tested value",
+    "before": "let binding uses b = List.foldl count uses (Anf.inputs b.op)",
+    "after": "let binding uses b =\n  match b.op with\n  | Anf.Closure _ _ -> uses\n  | _ -> List.foldl count uses (Anf.inputs b.op)",
+    "tests": {
+      "BooleanFlowTests": [
+        "a captured test stays materialized"
+      ]
+    }
+  },
+  {
+    "module": "BooleanFlow",
+    "fault": "Treat multiple uses of one predicate as a single read",
+    "before": "1 + Dict.getOr 0 slot values",
+    "after": "1",
+    "tests": {
+      "BooleanFlowTests": [
+        "a value reused by one branch stays materialized"
+      ]
+    }
+  },
+  {
+    "module": "BooleanFlow",
+    "fault": "Allow the branch to bypass intervening steps",
+    "before": "| ([flag], Anf.Branch test _ _, []) ->",
+    "after": "| ([flag], Anf.Branch test _ _, _) ->",
+    "tests": {
+      "BooleanFlowTests": [
+        "an intervening binding keeps the test in place",
+        "a release is never reordered across the decision"
+      ]
+    }
+  },
+  {
+    "module": "BooleanFlow",
+    "fault": "Discard the remaining copy budget on a refused continuation",
+    "before": "{ accepted = false, remaining = available }",
+    "after": "{ accepted = false, remaining = 0 }",
+    "tests": {
+      "BooleanFlowTests": [
+        "a refused continuation consumes no copy budget"
+      ]
+    }
+  },
+  {
+    "module": "BooleanFlow",
+    "fault": "Charge only one use for a wide instruction",
+    "before": "total + 1 + List.length (Anf.inputs b.op)",
+    "after": "total + 1",
+    "tests": {
+      "BooleanFlowTests": [
+        "an incomplete use scan cannot prove uniqueness"
+      ]
+    }
+  },
+  {
+    "module": "ScalarSelect",
+    "fault": "Reject even a known nonzero power-of-two divisor",
+    "before": "Option.isSome (Option.andThen DataOp.power (Dict.get divisor ctx.facts.literals))",
+    "after": "false",
+    "tests": {
+      "ScalarSelectTests": [
+        "a positive power of two can divide the minimum value"
+      ]
+    }
+  },
+  {
+    "module": "ScalarSelect",
+    "fault": "Speculate division by any literal, including zero",
+    "before": "Option.isSome (Option.andThen DataOp.power (Dict.get divisor ctx.facts.literals))",
+    "after": "Dict.member divisor ctx.facts.literals",
+    "tests": {
+      "ScalarSelectTests": [
+        "a conditional division by zero stays conditional"
+      ]
+    }
+  },
+  {
+    "module": "ScalarSelect",
+    "fault": "Allow an unknown result just because both arms have the same argument",
+    "before": "(again && x = y) || (raw ctx x && raw ctx y)",
+    "after": "x = y || (raw ctx x && raw ctx y)",
+    "tests": {
+      "ScalarSelectTests": [
+        "an unknown representation cannot be selected"
+      ]
+    }
+  },
+  {
+    "module": "ScalarSelect",
+    "fault": "Give each alternative a full selection budget",
+    "before": "List.length steps + List.length xs > 12",
+    "after": "List.length steps + List.length xs > 24",
+    "tests": {
+      "ScalarSelectTests": [
+        "both alternatives spend one shared work budget"
+      ]
+    }
+  },
+  {
+    "module": "NativeDecimal",
+    "fault": "Permit a substring producer to borrow stack-local decimal text",
+    "before": "\"fai_string_find_borrowed\",",
+    "after": "\"fai_string_find_borrowed\",\n      \"fai_string_split_borrowed\",",
+    "tests": {
+      "DecimalSlotTests": [
+        "a borrowing view producer is excluded"
+      ]
+    }
+  },
+  {
+    "module": "NativeDecimal",
+    "fault": "Accept multiple references to the same temporary in one call",
+    "before": "List.filter same (CallFacts.inputs Dict.empty op) = [(id, CallFacts.Read)]",
+    "after": "List.any same (CallFacts.inputs Dict.empty op)",
+    "tests": {
+      "DecimalSlotTests": [
+        "two aliases cannot be passed to the reader"
+      ]
+    }
+  },
+  {
+    "module": "NativeDecimal",
+    "fault": "Exclude a reader that copies text pairs into the output buffer",
+    "before": "      \"fai_text_pairs_render_list_borrowed\",\n",
+    "after": "",
+    "tests": {
+      "DecimalSlotTests": [
+        "a row encoder can copy a temporary suffix"
+      ]
+    }
+  },
+  {
+    "module": "NativeDecimal",
+    "fault": "Treat the first borrowing read as the end of the temporary lifetime",
+    "before": "readsOnce id binding.op && released id rest 8",
+    "after": "readsOnce id binding.op",
+    "tests": {
+      "DecimalSlotTests": [
+        "a borrow without a final release remains ordinary"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalLower",
+    "fault": "Reverse the two arguments of a string append",
+    "before": "Primitive.concat) [prefix, item] next",
+    "after": "Primitive.concat) [item, prefix] next",
+    "tests": {
+      "NativeTextTests": [
+        "one concatenation preserves its inputs"
+      ]
+    }
+  },
+  {
+    "module": "TextChain",
+    "fault": "Append each precomputed right subtree instead of carrying the left buffer across the chain",
+    "before": "match flatten body [left, right] [] with",
+    "after": "match [left, right] with",
+    "tests": {
+      "NativeTextTests": [
+        "a right chain feeds its left buffer",
+        "a deep chain keeps operand order",
+        "balanced append trees flatten in order",
+        "a chain stays inside its chosen branch",
+        "a local value and its continuation have separate chains",
+        "a branching operand has its own append order"
+      ]
+    }
+  },
+  {
+    "module": "TextChain",
+    "fault": "Leave a literal suffix outside the decimal append",
+    "before": "-> (literal, rest)",
+    "after": "-> (\"\", ids)",
+    "tests": {
+      "NativeTextTests": [
+        "a decimal absorbs a following literal"
+      ]
+    }
+  },
+  {
+    "module": "TextChain",
+    "fault": "Consume a computed suffix without emitting the append",
+    "before": "| _ -> (\"\", ids)",
+    "after": "| _ -> (\"\", rest)",
+    "tests": {
+      "NativeTextTests": [
+        "a computed suffix runs after the decimal append"
+      ]
+    }
+  },
+  {
+    "module": "TextChain",
+    "fault": "Replay a shared append operand",
+    "before": "| None -> collect body rest (Value id :: reversed)",
+    "after": "| None -> collect body rest (Value id :: Value id :: reversed)",
+    "tests": {
+      "NativeTextTests": [
+        "a shared decimal retains one standalone conversion"
+      ]
+    }
+  },
+  {
+    "module": "ValueShape",
+    "fault": "Discard physical field classes for product parameters wider than one slot",
+    "before": "match release 8 ty with",
+    "after": "match release 1 ty with",
+    "tests": {
+      "OwnershipLawTests": [
+        "worker encodings retain the physical classes and comparison instructions"
+      ]
+    }
+  },
+  {
+    "module": "Totality",
+    "fault": "Assume a generic structural primitive is total",
+    "before": "| FunctionInfo.Identity | FunctionInfo.Const | FunctionInfo.Not | FunctionInfo.ShowInt ->",
+    "after": "| FunctionInfo.Builtin _ | FunctionInfo.Identity | FunctionInfo.Const | FunctionInfo.Not | FunctionInfo.ShowInt ->",
+    "tests": {
+      "NativePrimitiveTests": [
+        "generic hashing is not total"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalBackend",
+    "fault": "Request every scalar initializer even in a first-class use",
+    "before": "Set.toList (Dict.foldl (applied typed.body values) functions typed.body.nodes)",
+    "after": "Set.toList (Set.union functions values)",
+    "tests": {
+      "CompositionTests": [
+        "keep first-class users independent of the copied body"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalLower",
+    "fault": "Drop the strict evaluation of the unused argument of const",
+    "before": "let (_, b) = value ctx names second a\n    (saved, b)",
+    "after": "(saved, a)",
+    "tests": {
+      "InlineTests": [
+        "const still evaluates the discarded operand"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalLower",
+    "fault": "Exclude embedded modules from scalar constant expansion",
+    "before": "if FunctionalOptimize.constantType sig then",
+    "after": "if FunctionalOptimize.constantType sig && not (Library.reserved (Global.file name.scope)) then",
+    "tests": {
+      "LowerBoundaryTests": [
+        "the automatic module keeps its scalar expansion"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalLower",
+    "fault": "Reduce standard combinators in their defining library",
+    "before": " && not (Library.reserved (Global.file ctx.typed.body.id.scope)) then",
+    "after": " then",
+    "tests": {
+      "LowerBoundaryTests": [
+        "only user pipelines reduce to their operations"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalLower",
+    "fault": "Repeat the successful prefix test for every remaining fallback arm",
+    "before": "let (locals, b) = MatchLower.selected test names first.pattern input observed a",
+    "after": "let retest state _ =\n      let (_, next) = MatchLower.selected test names first.pattern input observed state\n      next\n    let repeated = List.foldl retest a rest\n    let (locals, b) = MatchLower.selected test names first.pattern input observed repeated",
+    "tests": {
+      "MatchLowerTests": [
+        "singleton list arms have linear lowered size"
+      ]
+    }
+  },
+  {
+    "module": "MatchLower",
+    "fault": "Recheck each pattern for every subsequent field of the same product",
+    "before": "let (names, b) = pattern ctx locals first field a",
+    "after": "let retest state _ =\n      let (_, next) = pattern ctx locals first field state\n      next\n    let repeated = List.foldl retest a rest\n    let (names, b) = pattern ctx locals first field repeated",
+    "tests": {
+      "MatchLowerTests": [
+        "independent choices have linear lowered size"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalLower",
+    "fault": "Copy the selected arm body before continuing to the shared result",
+    "before": "let c = into ctx locals dest first.body b",
+    "after": "let (_, copied) = value ctx locals first.body b\n    let c = into ctx locals dest first.body copied",
+    "tests": {
+      "MatchLowerTests": [
+        "six independent binding choices share one result"
+      ]
+    }
+  }
+]

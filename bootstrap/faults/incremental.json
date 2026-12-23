@@ -1,0 +1,278 @@
+[
+  {
+    "module": "Query",
+    "fault": "Revalidate the unchanged query graph even on an immediate warm hit",
+    "before": "if memo.verified = db.clock || subscribed key db.index then",
+    "after": "if subscribed key db.index then",
+    "tests": {
+      "QueryTests": [
+        "cold demand and warm hit"
+      ]
+    }
+  },
+  {
+    "module": "Query",
+    "fault": "Advance the revision of an equal result during demand validation",
+    "before": "if db.same old.value value then old.changed else db.clock",
+    "after": "db.clock",
+    "tests": {
+      "QueryTests": [
+        "equivalent child cuts off propagation"
+      ]
+    }
+  },
+  {
+    "module": "Query",
+    "fault": "Invalidate every indexed dependent when an equivalent result is recomputed",
+    "before": "let same = db.same memo.value value",
+    "after": "let same = false",
+    "tests": {
+      "DatabaseTests": [
+        "body edits do not invalidate module membership",
+        "comment edits stop at the item tree",
+        "body edits stop at the item tree"
+      ],
+      "EditGuardTests": [
+        "a private edit inside a nested module does not reach clients",
+        "unrelated edits keep private entry bounds and native code warm",
+        "a moved comment reuses every inferred and generated definition",
+        "a local helper edit stays within its module",
+        "a private change behind chained aliases preserves inference",
+        "the public name set is stable across a private body edit",
+        "signature type changes leave the public name set stable",
+        "moving a captured local function reuses its native object",
+        "moving an optional producer preserves its consumer",
+        "moving a union definition preserves its tag observations",
+        "moving shared or-pattern binders preserves native code",
+        "a remote body edit preserves the owned constructor access",
+        "a remote body edit preserves a resource-free search",
+        "one file's diagnostics survive another file's edits",
+        "typed document queries survive an unrelated edit"
+      ],
+      "WrapperEditTests": [
+        "a rejected callback stays behind its signature",
+        "a change within a nonwrapper preserves the direct caller"
+      ]
+    }
+  },
+  {
+    "module": "Query",
+    "fault": "Keep the previous change stamp even when the child value changes",
+    "before": "if db.same old.value value then old.changed else db.clock",
+    "after": "old.changed",
+    "tests": {
+      "QueryTests": [
+        "a changed child recomputes consumers"
+      ]
+    }
+  },
+  {
+    "module": "Query",
+    "fault": "Ignore updates of already registered inputs",
+    "before": "| Some (_, previous) -> previous <> value",
+    "after": "| Some _ -> false",
+    "tests": {
+      "DatabaseTests": [
+        "adding a file invalidates cached membership",
+        "a library dependency changes independently of user inputs"
+      ],
+      "EditGuardTests": [
+        "three consecutive global reads preserve unrelated native code",
+        "only callers of a changed signature are inferred again"
+      ]
+    }
+  },
+  {
+    "module": "Query",
+    "fault": "Rescan the dependencies of a clean sibling instead of trusting its subscription",
+    "before": "if memo.verified = db.clock || subscribed key db.index then",
+    "after": "if memo.verified = db.clock then",
+    "tests": {
+      "DatabaseTests": [
+        "an unrelated addition leaves existing source lookups warm",
+        "a first demand after an edit preserves other files"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalBackend",
+    "fault": "Keep a removed file visible through its old input key",
+    "before": "let remove path db = Query.remove (Front (ScalarQueries.Source path)) db",
+    "after": "let remove path db = db",
+    "tests": {
+      "DatabaseTests": [
+        "removing all sources and reactivating them preserves identities"
+      ]
+    }
+  },
+  {
+    "module": "SourceLines",
+    "fault": "Report zero-based line numbers after multibyte source movement",
+    "before": "end 1, line = row + 1",
+    "after": "end 1, line = row",
+    "tests": {
+      "DatabaseTests": [
+        "resolve multibyte source locations after movement"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalWorkspace",
+    "fault": "Keep only the first error when a file has multiple independent diagnostics",
+    "before": "diagnostics = List.append issues output.diagnostics,",
+    "after": "diagnostics = List.append (List.take 1 issues) output.diagnostics,",
+    "tests": {
+      "DatabaseTests": [
+        "accumulated diagnostics are revision local"
+      ]
+    }
+  },
+  {
+    "module": "WorkspaceRead",
+    "fault": "Allow a stale snapshot to answer after the inputs advance",
+    "before": "if Query.revision current <> read.revision then",
+    "after": "if Query.revision current < read.revision then",
+    "tests": {
+      "DatabaseTests": [
+        "adding a provider cancels an older snapshot"
+      ]
+    }
+  },
+  {
+    "module": "CaseReport",
+    "fault": "Leave the registered membership out of a revision report",
+    "before": "(\"membership\", active),",
+    "after": "(\"membership\", JsonText.array []),",
+    "tests": {
+      "RevisionReportTests": [
+        "report a complete source group and reuse its cached answers"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalReport",
+    "fault": "Stop reporting work before final object emission",
+    "before": "| FunctionalBackend.Object id -> [(\"object\", JsonText.string (Global.text id))]",
+    "after": "| FunctionalBackend.Object id -> []",
+    "tests": {
+      "RevisionReportTests": [
+        "record work through final emission"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalWorkspace",
+    "fault": "Check only the first batch of files in a cold workspace",
+    "before": "let checked = List.foldl check initial (List.sort validation)",
+    "after": "let checked = List.foldl check initial (List.take 64 (List.sort validation))",
+    "tests": {
+      "EditGuardTests": [
+        "cold checking scales with independent files"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalBackend",
+    "fault": "Require callers to observe callee bodies even if the ABI stays equal",
+    "before": "| Abi signature -> entries def controls rest (Dict.insert id signature known)",
+    "after": "| Abi signature -> Query.Demand (Lower id) (fun _ -> entries def controls rest (Dict.insert id signature known))",
+    "tests": {
+      "EditGuardTests": [
+        "a recursive optional producer keeps a separate cross-file body",
+        "a stable exported signature stops at its provider",
+        "a stable reuse signature leaves the forwarding caller warm"
+      ],
+      "FunctionalBackendTests": [
+        "keep a stable calling convention local as the workspace grows"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Suppress the changing reuse convention between the builder and forwarding caller",
+    "before": "  tokens = true",
+    "after": "  tokens = false",
+    "tests": {
+      "EditGuardTests": [
+        "a changed reuse signature reaches only the forwarding caller"
+      ]
+    }
+  },
+  {
+    "module": "CallFacts",
+    "fault": "Ignore a changed argument loan at a call boundary",
+    "before": "let borrowed = if options.borrow then loans else List.map (fun _ -> false) fn.arguments",
+    "after": "let borrowed = List.map (fun _ -> false) fn.arguments",
+    "tests": {
+      "FunctionalBackendTests": [
+        "rebuild only direct consumers of a changed convention"
+      ]
+    }
+  },
+  {
+    "module": "Query",
+    "fault": "Invalidate the database on an identical input write",
+    "before": "else\n    db\n\ninternal remove",
+    "after": "else\n    { db with memos = Dict.empty }\n\ninternal remove",
+    "tests": {
+      "EditGuardTests": [
+        "replacing identical source content reuses all answers"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Keep the combinator implementation and its materialized intermediate in the caller graph",
+    "before": "  fusion = true",
+    "after": "  fusion = false",
+    "tests": {
+      "EditGuardTests": [
+        "a fused loop ignores the combinator implementation"
+      ]
+    }
+  },
+  {
+    "module": "Query",
+    "fault": "Evict the oldest result one slot too soon",
+    "before": "if Dict.size memos > db.capacity then",
+    "after": "if Dict.size memos >= db.capacity then",
+    "tests": {
+      "EditGuardTests": [
+        "an evicted native object has the same bytes on demand"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Walk the solver environment for each generalized variable",
+    "before": "generalized = stats.generalized + 1",
+    "after": "generalized = stats.generalized + 1 + List.length (Dict.keys resolved.cells)",
+    "tests": {
+      "EditGuardTests": [
+        "local polymorphic generalization grows linearly"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Scan all solver variables during each representative lookup",
+    "before": "resolved = stats.resolved + count + 1",
+    "after": "resolved = stats.resolved + count + 1 + List.length (Dict.keys state.cells)",
+    "tests": {
+      "EditGuardTests": [
+        "arithmetic chain resolution grows linearly"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalBackend",
+    "fault": "Discard the operation selected for a cross-file wrapper",
+    "before": "| FunctionalQueries.Checked typed -> Query.Done (Forward (NativeRule.wrapper typed))",
+    "after": "| FunctionalQueries.Checked typed -> Query.Done (Forward None)",
+    "tests": {
+      "WrapperEditTests": [
+        "a changed operation reaches only its direct caller"
+      ]
+    }
+  }
+]

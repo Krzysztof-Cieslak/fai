@@ -237,6 +237,39 @@ class CostTests(unittest.TestCase):
                     "counters": {"allocations": 450069}}
         verify.controls("Ranges", enabled, disabled)
 
+    def wide_fields(self):
+        def sample(reuse):
+            main = {"imports": ["fai_make_data_scalar", "fai_apply_n", "fai_box_float"]}
+            read = {"entry": {"params": ["i64"] * (2 if reuse else 1)},
+                    "imports": ["fai_marshal_float", "fai_reuse" if reuse else "fai_make_data"]}
+            return {"native": {"WideFields.main": main, "WideFields.read": read},
+                    "counters": {"allocations": 49}, "signatures": "t", "locals": "l"}
+        return sample(True), sample(False)
+
+    def test_wide_constructor_crosses_the_bitmap_boundary(self):
+        source = (Path(__file__).resolve().parents[2] / "bootstrap/fixtures/qualification/WideFields.fai").read_text()
+        declaration, = (line for line in source.splitlines() if line.startswith("  | Packet Float "))
+        self.assertEqual(declaration.split()[2:], ["Float", "'a", *(["Unit"] * 61), "Float", "Float", "'a"])
+        verify.controls("WideFields", *self.wide_fields())
+
+    def test_wide_first_class_call_must_reach_apply(self):
+        fast, slow = self.wide_fields()
+        fast["native"]["WideFields.main"]["imports"].remove("fai_apply_n")
+        with self.assertRaisesRegex(ValueError, "first-class"):
+            verify.controls("WideFields", fast, slow)
+
+    def test_wide_projection_cannot_box_the_raw_field(self):
+        fast, slow = self.wide_fields()
+        slow["native"]["WideFields.read"]["imports"].append("fai_box_float")
+        with self.assertRaisesRegex(ValueError, "reboxing"):
+            verify.controls("WideFields", fast, slow)
+
+    def test_wide_result_control_has_no_reuse_slot(self):
+        fast, slow = self.wide_fields()
+        slow["native"]["WideFields.read"]["entry"]["params"].append("i64")
+        with self.assertRaisesRegex(ValueError, "reuse control"):
+            verify.controls("WideFields", fast, slow)
+
     def owned_results(self):
         def entry(width):
             return {"entry": {"returns": ["i64"] * width, "tail": width > 2}}

@@ -543,6 +543,10 @@ layout to the Rust helper. Two tests combine multiple observations in Rust;
 the corresponding Fai tests also exercise the Fai join. A separate native
 [program](fixtures/qualification/VariantFields.fai) exercises construction,
 reuse, first-class calls, generic fields and both recursive link offsets.
+[WideFields](fixtures/qualification/WideFields.fai) checks the last raw
+Float bit at slot 63 and the first uniform Float at slot 64. A direct
+constructor, a first-class call and a partial application must preserve
+the exact values through task transfer, equality and dictionary lookup.
 
 The option tests put each Rust type into a Fai identity signature in its
 original declaration scope, spelling `Prelude.Option` explicitly to preserve
@@ -852,6 +856,44 @@ The archive checker recomputes these identities, assertion receipts and
 control results from the saved reports. [`client-cases.txt`](client-cases.txt)
 is the separate list of installed-client tests. Keep these counts separate
 from the source-package tests and optional property runs.
+
+### Checking what the counterpart tests detect
+
+The [fault cases](faults/) pair specific implementation edits with the Fai
+assertions expected to catch them. The selection comes from all `counterpart`
+and `different` entries in the compiler inventory, the ownership integration
+links, and the solver and literal comparisons above. A single assertion can
+cover several Rust tests. A single fault can exercise several assertions.
+The report counts each separately.
+
+From a clean Linux x86-64 checkout, use the relocated compiler from the same
+revision. The command without arguments checks the selection and each edit
+site. The command with `--kit` runs the edits in a temporary source tree:
+
+```sh
+python3 -B scripts/bootstrap_sensitivity.py
+python3 -B scripts/bootstrap_sensitivity.py --kit "$kit" --output target/bootstrap/sensitivity
+python3 -B scripts/bootstrap_sensitivity.py --kit "$kit" --output target/bootstrap/sensitivity --verify
+```
+
+Only files under `compiler/src` in the temporary tree change. The test
+sources, supervising compiler, adapter and SDK remain fixed. For each case
+one session runs the unchanged code, the edited code twice and the exact
+original again. Every version must compile. The test must pass, report the
+same `FAI6009` assertion failure twice, and pass again. A property also needs
+its seed, settings and counterexample. A crash, timeout or discovery error
+cannot satisfy this check. The second failing request must reuse the query
+results with zero executions. The two passing observations must agree.
+
+`inputs.json` records the test links, implementation edits, tool identity
+and source digests. Each numbered file retains the four worker results and
+query counts. A separate, unchanged workspace resolves the expression keys
+for every test and assertion into `locations.json`. The reader checks the
+byte ranges against the source, including assertions in helper functions.
+`summary.json` records the test and assertion lines for each numbered
+observation. `--verify` checks these sites, results and checksums.
+This is evidence for the specific edits in the catalogue. Other failures of
+the same algorithm may still require additional tests.
 
 ### Native integration assertions
 

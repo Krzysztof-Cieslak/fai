@@ -4,7 +4,15 @@ let id = Global.name "M" "f"
 
 let source body = "let f x =\n  let test = if x = 0 then x < 1 else x > 3\n  " ++ body
 
-let inspect text wanted =
+let shared fn =
+  let counts = BooleanFlow.uses fn.original.blocks
+  let repeated block =
+    match (block.label.params, block.exit) with
+    | ([id], Anf.Branch flag _ _) -> id = flag && Dict.get id counts = Some 2
+    | _ -> false
+  List.any repeated fn.original.blocks
+
+let checked text wanted repeated =
   let output = DataTests.compile text
   let (_, answer) = Query.get (FunctionalBackend.OwnershipOf id) output.db
   let jump b =
@@ -14,8 +22,10 @@ let inspect text wanted =
   match answer.result with
   | Ok (FunctionalBackend.Function def) ->
     let edges = List.filter jump def.entry.blocks
-    Expect.isTrue text (List.isEmpty output.output.diagnostics && OwnershipVerify.check def = Ok () && List.isEmpty edges = wanted)
+    Expect.isTrue text (List.isEmpty output.output.diagnostics && OwnershipVerify.check def = Ok () && List.isEmpty edges = wanted && (not repeated || shared def.entry))
   | _ -> Expect.fail ("missing Boolean function: " ++ text)
+
+let inspect text wanted = checked text wanted false
 
 let direct _ =
   let test entry =
@@ -111,9 +121,9 @@ let tests = Test.describe "single-use Boolean joins" [
   Test.test "a single use needs no Boolean join" (fun _ ->
     inspect (source "if test then 3 else 4") true),
   Test.test "a captured test stays materialized" (fun _ ->
-    inspect (source "if test then (fun _ -> test) else (fun _ -> false)") false),
+    checked (source "if test then (fun _ -> test) else (fun _ -> false)") false true),
   Test.test "a value reused by one branch stays materialized" (fun _ ->
-    inspect (source "if test then test else false") false),
+    checked (source "if test then test else false") false true),
   Test.test "an intervening binding keeps the test in place" (fun _ ->
     inspect (source "let next = x + 1\n  if test then x else next") false),
   Test.test "a release is never reordered across the decision" release,

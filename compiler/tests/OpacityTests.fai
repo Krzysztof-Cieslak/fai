@@ -26,16 +26,34 @@ let constructor _ =
   let a = "public opaque type Hidden = | Token Int"
   rejected (Dict.fromList [("A", a), ("B", "let x = A.Token 1")]) "FAI2018"
 
+let constructorAccess db =
+  let id = Global.name "A" "Token"
+  let lookup caller =
+    let (_, answer) =
+      Query.get (FunctionalBackend.Frontend (FunctionalQueries.Interface caller id)) db
+    match answer.result with
+    | Ok (FunctionalBackend.Semantic (FunctionalQueries.Target target)) -> Some target
+    | _ -> None
+  match (lookup "A", lookup "B") with
+  | (Some (FunctionInfo.Variant ctor), Some (FunctionInfo.Missing problem)) ->
+    ctor.head.name = id && ctor.hidden && problem.code = "FAI2018"
+  | _ -> false
+
 let nameOnly _ =
   let a = "public opaque type Hidden = | Token Int"
   let use = "public keep : A.Hidden -> A.Hidden\nlet keep x = x"
   let initial = build (Dict.fromList [("A", a), ("B", use)])
+  let scheme =
+    Option.map (fun sig ->
+      Poly.show sig.scheme) (Dict.get (Global.name "B" "keep") initial.output.signatures)
   let changed = put "B" (use ++ "\nlet value = A.Token 1") initial.db
   let rejected = FunctionalWorkspace.run ScalarWorkspace.Objects ["A", "B"] changed
+  let restored =
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["A", "B"] (put "B" use rejected.db)
   let codes = List.map (fun d -> d.issue.code) rejected.output.diagnostics
-  Expect.isTrue "only the opaque name is visible outside its declaring file" (List.isEmpty initial.output.diagnostics && Dict.member "B.keep" initial.output.objects && codes = [
+  Expect.isTrue "only the opaque name is visible outside its declaring file" (constructorAccess initial.db && scheme = Some "A.Hidden -> A.Hidden" && List.isEmpty initial.output.diagnostics && Dict.member "B.keep" initial.output.objects && codes = [
     "FAI2018"
-  ] && Dict.isEmpty rejected.output.objects)
+  ] && Dict.isEmpty rejected.output.objects && restored.output = initial.output && constructorAccess restored.db)
 
 let throughAlias _ =
   let b = "public type Pass = A.Token\npublic keep : Pass -> Pass\nlet keep x = x"

@@ -1,0 +1,37 @@
+module WideFields
+
+// The first and last fields in the 64-bit bitmap hold inline Float bits.
+// The next Float and both generic fields must be read from uniform boxes.
+// The 61 Unit fields place the final three arguments at slots 63, 64 and 65.
+type Packet 'a =
+  | Packet Float 'a Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Unit Float Float 'a
+
+let read packet =
+  match packet with
+  | Packet sign first _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ last after tail ->
+    (Float.toBits sign, Float.toBits first, Float.toBits last, Float.toBits after, Float.toBits tail)
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let zero = -0.0
+  let nan = Float.fromBits 0x7ff8000000000042
+  let negative = Float.fromBits 0xfff8000012300000
+  let tiny = Float.fromBits 1
+  let build = Array.unsafeGet 0 [| Packet |]
+  let finish = Array.unsafeGet 0 [|
+    Packet zero nan () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () ()
+  |]
+  let direct =
+    Packet zero nan () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () negative tiny zero
+  let indirect =
+    build zero nan () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () () negative tiny zero
+  let partial = finish negative tiny zero
+  let changed = finish negative nan zero
+  let saved = HashDict.insert direct "same" HashDict.empty
+  let (left, right) =
+    Async.parallel2 rt.concurrency (fun _ -> read indirect) (fun _ -> read partial)
+  let expected = (0x8000000000000000, 0x7ff8000000000042, 0xfff8000012300000, 1, 0x8000000000000000)
+  let exact = read direct = expected && left = expected && right = expected
+  let lookup = HashDict.getOr "missing" partial saved
+  let distinct = direct <> changed && not (HashDict.member changed saved)
+  rt.console.writeLine (if exact && indirect = partial && distinct then lookup else "failed")

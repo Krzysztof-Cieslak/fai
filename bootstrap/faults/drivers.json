@@ -1,0 +1,304 @@
+[
+  {
+    "module": "FunctionalWorkspace",
+    "fault": "Attach a missing entry diagnostic to a fabricated source location",
+    "before": "diagnose \"\" (Syntax.span 0 0) \"FAI0004\"",
+    "after": "diagnose path file.header \"FAI0004\"",
+    "tests": {
+      "ProgramEntryTests": [
+        "report a missing main without a fabricated source site"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalWorkspace",
+    "fault": "Lose the secondary location for a custom runtime",
+    "before": "(run, Some (None, site.binding, \"runtime value selected here\"))",
+    "after": "(run, None)",
+    "tests": {
+      "ProgramEntryTests": [
+        "label a custom runtime in the entry file"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalBackend",
+    "fault": "Stop collecting reachable definitions after the initial root",
+    "before": "reachable (List.append ids rest) (Set.insert first visited)",
+    "after": "reachable rest (Set.insert first visited)",
+    "tests": {
+      "DriverBuildTests": [
+        "only the recursive helper used by the entry is linked"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalWorkspace",
+    "fault": "Return the initial empty response when type errors prevent native emission",
+    "before": "    else\n      checked\n  finish ready",
+    "after": "    else\n      initial\n  finish ready",
+    "tests": {
+      "DriverBuildTests": [
+        "a type error suppresses every artifact until repair"
+      ]
+    }
+  },
+  {
+    "module": "CaseReport",
+    "fault": "Discard the original diagnostic on a failed image request",
+    "before": "(executable.db, ProjectReply.checked executable)",
+    "after": "(executable.db, SourceDriver.failure \"no worker entry\")",
+    "tests": {
+      "DriverBuildTests": [
+        "the image request rejects a module without main"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalResolve",
+    "fault": "Leave first-class less-than unresolved",
+    "before": "if builtin ctx name && (name <> \"++\" || not ctx.prelude) then",
+    "after": "if builtin ctx name && name <> \"<\" && (name <> \"++\" || not ctx.prelude) then",
+    "tests": {
+      "DriverBuildTests": [
+        "a first-class comparison accepts only the declared operands"
+      ]
+    }
+  },
+  {
+    "module": "Query",
+    "fault": "Skip replacements of previously seen input keys",
+    "before": "| Some (_, previous) -> previous <> value",
+    "after": "| Some _ -> false",
+    "tests": {
+      "DriverBuildTests": [
+        "editing the selected definition emits its new body once"
+      ],
+      "WorkerOwnershipTests": [
+        "changing and restoring the first range element matches clean workers"
+      ]
+    }
+  },
+  {
+    "module": "ObjectStore",
+    "fault": "Ignore the tool and instrumentation identity when keying an object request",
+    "before": "    JsonText.string identity,\n    request",
+    "after": "    request",
+    "tests": {
+      "DriverCacheTests": [
+        "code generator counters partition the same request",
+        "runtime counters partition the same request",
+        "a same-version implementation edit changes the object key",
+        "an array allocation cannot hit an incompatible profile"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Keep the materialized intermediate between map and sum",
+    "before": "  fusion = true",
+    "after": "  fusion = false",
+    "tests": {
+      "DriverCacheTests": [
+        "generated calls use the loop's own parameters and result"
+      ]
+    }
+  },
+  {
+    "module": "CallFacts",
+    "fault": "Allow a permanent leaf to claim incoming storage",
+    "before": " && not (staticData && ConstantData.closed repr leaf.bindings base) then",
+    "after": " then",
+    "tests": {
+      "DriverCacheTests": [
+        "constant records and a remote initializer both leave the caller unchanged"
+      ]
+    }
+  },
+  {
+    "module": "CallFacts",
+    "fault": "Ignore the constructor returned by a scalar recursive descent",
+    "before": "if scalarBranches fn then descent name staticData fn else branching fn",
+    "after": "branching fn",
+    "tests": {
+      "DriverCacheTests": [
+        "a new field value preserves the builder convention and the caller key",
+        "replacing a fresh leaf with a remote initializer invalidates the caller",
+        "adding a variable leaf invalidates the cached caller"
+      ]
+    }
+  },
+  {
+    "module": "Reset",
+    "fault": "Restrict incoming storage to the final construction even during recursion",
+    "before": "let first = if Option.isSome width && CallFacts.scalarBranches fn then width else None",
+    "after": "let first = None",
+    "tests": {
+      "DriverCacheTests": [
+        "a scalar recursive builder forwards storage until its fresh leaf"
+      ]
+    }
+  },
+  {
+    "module": "NativeBatch",
+    "fault": "Make direct definitions inaccessible as first-class worker values",
+    "before": "| User _ _ | Predicate _ _ -> true",
+    "after": "| User _ _ | Predicate _ _ -> false",
+    "tests": {
+      "WorkerOwnershipTests": [
+        "a single module exports its uniform entry with its native body"
+      ]
+    }
+  },
+  {
+    "module": "NativeLayout",
+    "fault": "Identify direct symbols by binding alone",
+    "before": "\"ff_\" ++ digest (Global.text name)",
+    "after": "\"ff_\" ++ digest name.binding",
+    "tests": {
+      "WorkerOwnershipTests": [
+        "cross-module calls retain distinct definition identities"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalBackend",
+    "fault": "Cache the AOT encoding in the JIT slot",
+    "before": "Encoded (MachineJson.jitUnit target batch)",
+    "after": "Encoded (MachineJson.encodeFor target batch)",
+    "tests": {
+      "WorkerOwnershipTests": [
+        "locality reporting leaves the owned graph and cached object unchanged"
+      ]
+    }
+  },
+  {
+    "module": "LocalitySnapshot",
+    "fault": "Omit the classified ownership sites from the worker report",
+    "before": "(\"sites\", array (List.map site item.sites))",
+    "after": "(\"sites\", array [])",
+    "tests": {
+      "WorkerOwnershipTests": [
+        "worker emission preserves local and whole-program diagnostic sites"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalBackend",
+    "fault": "Discard the entry and result facts of generated functions",
+    "before": "Query.Done (BoundsFor shape proof)",
+    "after": "Query.Done (BoundsFor (if Option.isSome (Global.owner id) then RangeRelation.empty else shape) proof)",
+    "tests": {
+      "WorkerOwnershipTests": [
+        "generated bounds and result facts reach the encoded loop",
+        "a contract caller retains the generated loop facts"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalWorkspace",
+    "fault": "Exclude loop bodies when assembling a contract launcher",
+    "before": "let included = if keep id then",
+    "after": "let included = if keep id && Option.isNone (Global.owner id) then",
+    "tests": {
+      "WorkerOwnershipTests": [
+        "an example launcher links the exact checked loop units"
+      ]
+    }
+  },
+  {
+    "module": "MatchLower",
+    "fault": "Read the payload tag again in place of its integer field",
+    "before": "NativeRule.emit at DataOp.PayloadInt [value] checked",
+    "after": "NativeRule.emit at DataOp.PayloadBit [value] checked",
+    "tests": {
+      "WorkerOwnershipTests": [
+        "the nested token tag and integer use one payload owner"
+      ]
+    }
+  },
+  {
+    "module": "TagLayout",
+    "fault": "Retain descriptor loads for a list with one immediate tag",
+    "before": "      Bit a.tag",
+    "after": "      General",
+    "tests": {
+      "WorkerOwnershipTests": [
+        "the nested list test and two-slot projection use one owner"
+      ]
+    }
+  },
+  {
+    "module": "NativeTarget",
+    "fault": "Use the default x64 convention for a three-component return",
+    "before": "| LinuxX64 | MacX64 -> count > 2",
+    "after": "| LinuxX64 | MacX64 -> count > 3",
+    "tests": {
+      "WorkerOwnershipTests": [
+        "a scalar factory crosses target-specific return boundaries"
+      ]
+    }
+  },
+  {
+    "module": "Query",
+    "fault": "Advance the change revision on an equal query result after a source movement",
+    "before": "let same = db.same memo.value value",
+    "after": "let same = false",
+    "tests": {
+      "OwnershipEditTests": [
+        "moving a list constructor retains its object",
+        "moving a consuming pair reader retains its object"
+      ],
+      "DriverBuildTests": [
+        "a moved helper leaves both object queries cached"
+      ],
+      "WorkerOwnershipTests": [
+        "a comment edit reuses the generated bounds query"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalBackend",
+    "fault": "Make the caller object depend directly on the body of its first callee",
+    "before": "| Object id -> Query.Demand (Component id) (fun group -> Query.Demand Lowering (choose id group))",
+    "after": "| Object id ->\n    let emit _ = Query.Demand (Component id) (fun group -> Query.Demand Lowering (choose id group))\n    Query.Demand (Calls id) (fun targets ->\n      match targets with\n      | Definitions (first :: _) -> Query.Demand (Lower first) emit\n      | _ -> emit targets)",
+    "tests": {
+      "DriverBuildTests": [
+        "a helper change leaves the calling module cached"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalBackend",
+    "fault": "Make ownership of the caller depend on the entire lowered callee",
+    "before": "| Abi signature -> entries def controls rest (Dict.insert id signature known)",
+    "after": "| Abi signature -> Query.Demand (Lower id) (fun _ -> entries def controls rest (Dict.insert id signature known))",
+    "tests": {
+      "OwnershipEditTests": [
+        "an indexed reader still borrows its source after an index edit",
+        "changing a byte window keeps the calling append cached",
+        "reversing text bounds keeps both caller ownership and native code cached",
+        "a byte span edit keeps caller inference and owned code cached",
+        "an encoding separator edit preserves the caller's field loans",
+        "editing a returned record literal preserves caller code",
+        "editing a returned union branch preserves caller code",
+        "editing a returned pair calculation preserves caller code",
+        "an initializer body edit preserves the caller's forcing boundary",
+        "a header lookup edit preserves the reader's type and image",
+        "a compression option edit preserves the opaque result boundary",
+        "a regex option edit preserves the opaque result boundary"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalQueries",
+    "fault": "Track a private parameter rename through an exported interface",
+    "before": "| Interface caller id -> lookup caller id",
+    "after": "| Interface caller id -> Query.Demand (Body id) (fun _ -> lookup caller id)",
+    "tests": {
+      "OwnershipEditTests": [
+        "a forwarding parameter rename preserves the caller's object"
+      ]
+    }
+  }
+]

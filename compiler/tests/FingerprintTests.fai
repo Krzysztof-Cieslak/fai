@@ -60,7 +60,14 @@ let typedCall ty = change (caller ty "") (caller ty ("g : " ++ ty ++ " -> " ++ t
 
 let arity _ =
   let f = "\nlet f x = g x x"
-  change ("let g x y = x + y" ++ f) ("let g x = fun y -> x + y" ++ f) true
+  let imported count =
+    // The over-applied call also introduces an indirect application. Isolate
+    // the arity by holding the imported name, result and caller code fixed.
+    fingerprint (Machine.batch [Machine.word "g" count] [])
+  Expect.all [
+    change ("let g x y = x + y" ++ f) ("let g x = fun y -> x + y" ++ f) true,
+    Expect.isTrue "the imported argument count changes the object key" (imported 1 <> imported 2)
+  ]
 
 let components _ =
   let pair = "f : (Float * Float) -> Float * Float\nlet f (x, y) = "

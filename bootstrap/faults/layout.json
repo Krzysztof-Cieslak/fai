@@ -1,0 +1,436 @@
+[
+  {
+    "module": "ArrayLayout",
+    "fault": "Hoist a single array layout test",
+    "before": "if List.length inputs >= 2 &&",
+    "after": "if List.length inputs >= 1 &&",
+    "tests": {
+      "ArrayLayoutTests": [
+        "a single buffer keeps its test local to the update"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Keep array writes behind the generic operation boundary",
+    "before": "  native = true,",
+    "after": "  native = false,",
+    "tests": {
+      "NativeArrayTests": [
+        "append checks ownership and spare capacity",
+        "overwrite checks ownership and the index before storing"
+      ]
+    }
+  },
+  {
+    "module": "ScalarMachine",
+    "fault": "Swap the two arithmetic fault targets in the emitted instructions",
+    "before": "if division then \"fai_int_div\" else \"fai_int_rem\"",
+    "after": "if division then \"fai_int_rem\" else \"fai_int_div\"",
+    "tests": {
+      "ScalarCodeTests": [
+        "row-offset division retains a terminal zero fault"
+      ]
+    }
+  },
+  {
+    "module": "Anf",
+    "fault": "Box the result of a nullary floating initializer",
+    "before": "  | IntState -> if direct then IntState else Word",
+    "after": "  | Real -> if signature.arity = 0 then Word else Real\n  | IntState -> if direct then IntState else Word",
+    "tests": {
+      "ScalarCodeTests": [
+        "a cross-module Float initializer returns directly in a Float register"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Disable cursor fusion over concatenation",
+    "before": "  fusion = true,",
+    "after": "  fusion = false,",
+    "tests": {
+      "SequenceTests": [
+        "a direct concatenation has two cursors and no flat list"
+      ]
+    }
+  },
+  {
+    "module": "NativeLiterals",
+    "fault": "Exclude tag-one cells from permanent data generation",
+    "before": "  | ConstantData.Cell tag ids ->",
+    "after": "  | ConstantData.Cell 1 _ -> objects\n  | ConstantData.Cell tag ids ->",
+    "tests": {
+      "SequenceTests": [
+        "repeated folds share all seven cells of the nested list literal"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalBackend",
+    "fault": "Expose every producer body to its consumers",
+    "before": "OrderedFold.eligible typed && List.isEmpty (TestSite.discarded typed)",
+    "after": "List.isEmpty (TestSite.discarded typed)",
+    "tests": {
+      "SequenceTests": [
+        "an ineligible producer edit cuts off before its consumer"
+      ]
+    }
+  },
+  {
+    "module": "RangeRelation",
+    "fault": "Accept arbitrary negative distances as small signature offsets",
+    "before": "if k >= -1073741824 && k <= 1073741824 then",
+    "after": "if k <= 1073741824 then",
+    "tests": {
+      "ArrayBoundsTests": [
+        "the minimum integer argument supplies no small offset"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalLower",
+    "fault": "Treat a same-spelled function in another module as a self-call",
+    "before": "FunctionalOptimize.direct body callee = Some body.id",
+    "after": "Option.map (fun id -> id.binding) (FunctionalOptimize.direct body callee) = Some body.id.binding",
+    "tests": {
+      "ArrayBoundsTests": [
+        "a split call with the same name in another file has a real return"
+      ]
+    }
+  },
+  {
+    "module": "Pipeline",
+    "fault": "Always reuse a materialized input of the result element type",
+    "before": "if ctx.options.mapReuse && element ctx source = result",
+    "after": "if true && element ctx source = result",
+    "tests": {
+      "ArrayBoundsTests": [
+        "a fresh mapped array has no alias proof"
+      ]
+    }
+  },
+  {
+    "module": "Pipeline",
+    "fault": "Never reuse a materialized input of the result element type",
+    "before": "if ctx.options.mapReuse && element ctx source = result",
+    "after": "if false && element ctx source = result",
+    "tests": {
+      "ArrayBoundsTests": [
+        "a slot-replacing map preserves length on every back edge"
+      ]
+    }
+  },
+  {
+    "module": "NativeFunction",
+    "fault": "Release product fields in forward order",
+    "before": "List.foldr action builder (List.take count (lanes reg id))",
+    "after": "List.foldl (fun acc lane -> action lane acc) builder (List.take count (lanes reg id))",
+    "tests": {
+      "LocalCellTests": [
+        "reverse-order field release follows the intervening operation"
+      ]
+    }
+  },
+  {
+    "module": "MutualLoops",
+    "fault": "Ignore entries with frame-dependent operations when deciding whether to combine",
+    "before": " || not (eligible literals fn) then",
+    "after": " then",
+    "tests": {
+      "MutualLoopsTests": [
+        "keep ordinary frames for captured closures"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Keep a saturated identity application in a candidate loop",
+    "before": "  inline = true",
+    "after": "  inline = false",
+    "tests": {
+      "MutualLoopsTests": [
+        "a saturated identity lambda leaves no closure in the loop"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Use the boxed convention for eligible cursor and state pairs",
+    "before": "  intState = true",
+    "after": "  intState = false",
+    "tests": {
+      "StateLayoutTests": [
+        "two register results and a first-class bridge"
+      ]
+    }
+  },
+  {
+    "module": "Anf",
+    "fault": "Assume a type variable denotes a state with a known uniform representation",
+    "before": "| Poly.Apply \"*\" [_, _] ->\n    if options.spread",
+    "after": "| Poly.Apply \"*\" [Poly.Apply \"Int\" [], Poly.Parameter _] -> IntState\n  | Poly.Apply \"*\" [_, _] ->\n    if options.spread",
+    "tests": {
+      "StateLayoutTests": [
+        "a generic state keeps a uniform result"
+      ]
+    }
+  },
+  {
+    "module": "Anf",
+    "fault": "Treat a raw floating result as a uniform owner",
+    "before": "if state && options.spread",
+    "after": "if (state || name = \"Float\") && options.spread",
+    "tests": {
+      "StateLayoutTests": [
+        "a Float state keeps a uniform result"
+      ]
+    }
+  },
+  {
+    "module": "Anf",
+    "fault": "Use the standard result convention for a user-defined Result",
+    "before": "  | _ -> representation options.spread ty",
+    "after": "  | Poly.Apply name [_, _] ->\n    if String.drop (String.length name - 7) name = \".Result\" then Outcome else Word\n  | _ -> representation options.spread ty",
+    "tests": {
+      "SumLayoutTests": [
+        "user type named Result"
+      ]
+    }
+  },
+  {
+    "module": "PlainData",
+    "fault": "Allow one excess type in a product lifetime proof",
+    "before": "remaining = 256,\n      visible = false",
+    "after": "remaining = 257,\n      visible = false",
+    "tests": {
+      "OwnedReturnTests": [
+        "the aggregate proof stops at its budget"
+      ]
+    }
+  },
+  {
+    "module": "NativeCount",
+    "fault": "Use the general release after testing the immediate bit",
+    "before": "ValueShape.CheckBoth -> guarded true true",
+    "after": "ValueShape.CheckBoth -> guarded true false",
+    "tests": {
+      "ValueShapeTests": [
+        "both generic release alternatives check the tag first"
+      ]
+    }
+  },
+  {
+    "module": "NativeLayout",
+    "fault": "Force three- and four-field cells through the slot array",
+    "before": "count >= 1 && count <= 4",
+    "after": "count >= 1 && count <= 2",
+    "tests": {
+      "NativeCallTests": [
+        "a three-field cell uses four arguments",
+        "a four-field cell uses five arguments"
+      ]
+    }
+  },
+  {
+    "module": "NativeLayout",
+    "fault": "Truncate the first extended tag into a compact header",
+    "before": "tag <= 2047",
+    "after": "tag <= 2048",
+    "tests": {
+      "NativeCallTests": [
+        "an extended constructor tag needs the general entry"
+      ]
+    }
+  },
+  {
+    "module": "NativeFields",
+    "fault": "Move the last uniform field to the first register",
+    "before": "fields = List.reverse fields",
+    "after": "fields = fields",
+    "tests": {
+      "NativeFieldTests": [
+        "distinct consecutive reads move before release"
+      ]
+    }
+  },
+  {
+    "module": "NativeFields",
+    "fault": "Lose the distinction between freeing and retaining the parent",
+    "before": "reset = List.head steps = Some (Owned.Reset id)",
+    "after": "reset = false",
+    "tests": {
+      "NativeFieldTests": [
+        "retain the complete parent for reconstruction"
+      ]
+    }
+  },
+  {
+    "module": "NativeFields",
+    "fault": "Start binary constructor slots after a two-word header",
+    "before": "Machine.Load Machine.I64 owner (8 + 8 * index)",
+    "after": "Machine.Load Machine.I64 owner (16 + 8 * index)",
+    "tests": {
+      "NativeFieldTests": [
+        "a generic cons head is the uniform slot at offset eight"
+      ]
+    }
+  },
+  {
+    "module": "NativeFields",
+    "fault": "Accept a duplicate offset as the next distinct field",
+    "before": "n = width && i = index",
+    "after": "n = width && i <= index",
+    "tests": {
+      "NativeFieldTests": [
+        "a repeated field cannot be transferred twice",
+        "an integer conversion cannot disguise a repeated read"
+      ]
+    }
+  },
+  {
+    "module": "NativeFields",
+    "fault": "Allow a transfer without a final release",
+    "before": "    | _ -> None\n  else\n    match steps with",
+    "after": "    | [] -> Some { fields = List.reverse fields, owner = root, reset = false, rest = [] }\n    | _ -> None\n  else\n    match steps with",
+    "tests": {
+      "NativeFieldTests": [
+        "a returned parent has no release"
+      ]
+    }
+  },
+  {
+    "module": "NativeFields",
+    "fault": "Move through an intervening acquisition",
+    "before": "| Owned.Eval { id, op = Anf.Field parent i n | _ } None :: rest ->",
+    "after": "| Owned.Dup _ :: rest -> collect root width index fields rest\n    | Owned.Eval { id, op = Anf.Field parent i n | _ } None :: rest ->",
+    "tests": {
+      "NativeFieldTests": [
+        "an operation between two reads prevents transfer"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Acquire a reference for every read of a borrowed receiver",
+    "before": "  borrow = true",
+    "after": "  borrow = false",
+    "tests": {
+      "NativeFieldTests": [
+        "a condition read borrows before the separate transfer"
+      ],
+      "NativeObjectTests": [
+        "a borrowed generic constructor returns an acquired field",
+        "a borrowed union acquires the correct fields on both widths"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Lose branch-local reconstruction when the other branch returns its input",
+    "before": "  reuse = true",
+    "after": "  reuse = false",
+    "tests": {
+      "NativeFieldTests": [
+        "the branch returning the parent keeps its contents"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Allocate constant records and products at runtime",
+    "before": "  staticData = true",
+    "after": "  staticData = false",
+    "tests": {
+      "NativeLiteralTests": [
+        "array elements can come from two permanent records",
+        "the constant alternative needs no dynamic integer or tuple"
+      ]
+    }
+  },
+  {
+    "module": "NativeOps",
+    "fault": "Keep the field array at a compact reuse site",
+    "before": "if mask = 0 && NativeLayout.compact tag count then",
+    "after": "if mask = 0 && NativeLayout.compact tag count && Option.isNone token then",
+    "tests": {
+      "NativeObjectTests": [
+        "a generic constructor receives the caller's one-slot token",
+        "a list constructor can consume a two-slot token",
+        "a generic triple has three uniform arguments after the header",
+        "all four evaluated fields fit after the token and header"
+      ]
+    }
+  },
+  {
+    "module": "NativeLayout",
+    "fault": "Exceed the four-field compact calling convention",
+    "before": "count >= 1 && count <= 4",
+    "after": "count >= 1 && count <= 5",
+    "tests": {
+      "NativeObjectTests": [
+        "a fifth field retains the general array with or without a token"
+      ]
+    }
+  },
+  {
+    "module": "NativeOps",
+    "fault": "Use an ordinary compact cell for products with raw scalar fields",
+    "before": "if mask = 0 && NativeLayout.compact tag count then",
+    "after": "if NativeLayout.compact tag count then",
+    "tests": {
+      "NativeObjectTests": [
+        "a mixed pair keeps the scalar descriptor across reuse",
+        "a four-slot product keeps its scalar descriptor across reuse"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Allocate a pair in the direct entry and hand it to the wrapper",
+    "before": "  results = true",
+    "after": "  results = false",
+    "tests": {
+      "NativeObjectTests": [
+        "only the first-class wrapper constructs the returned pair"
+      ]
+    }
+  },
+  {
+    "module": "RecordLayout",
+    "fault": "Use one-based record field offsets at a constant update",
+    "before": "Anf.Update base offset word",
+    "after": "Anf.Update base (offset + 1) word",
+    "tests": {
+      "NativeObjectTests": [
+        "record replacement consumes the record and its fourth field"
+      ]
+    }
+  },
+  {
+    "module": "NativeData",
+    "fault": "Send a raw decimal argument to the boxed append entry",
+    "before": "NativeOps.call \"fai_string_append_int_raw\" args builder",
+    "after": "NativeOps.call \"fai_string_append_int\" args builder",
+    "tests": {
+      "NativeObjectTests": [
+        "decimal append transfers both integer boxes with the text"
+      ]
+    }
+  },
+  {
+    "module": "NativeFields",
+    "fault": "Use individual field reads at the final release of a known product",
+    "before": "group fn.original.counts fn.loans steps",
+    "after": "None",
+    "tests": {
+      "NativeObjectTests": [
+        "a callback takes both fields through one shared-safe transfer",
+        "returning a singleton field can transfer the entire parent"
+      ],
+      "NativeFieldTests": [
+        "two disjoint branches can both consume a product"
+      ]
+    }
+  }
+]
