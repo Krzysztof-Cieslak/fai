@@ -11,9 +11,10 @@ use fai_db::SourceFile;
 use fai_ide::repr::{Contract, Doc, Location, SpanJson, SymbolKind, SymbolRef, Visibility};
 use fai_span::{ByteOffset, LineCol, LineIndex, SourceId, Span, TextRange};
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::operations::display;
-use super::transport::{Request, fingerprint, request};
+use super::transport::{Request, Response, fingerprint, request, with_overlays};
 use crate::{QueryRequest, QueryResult, Session};
 
 const VERSION: u32 = fai_ide::repr::SCHEMA_VERSION;
@@ -142,6 +143,53 @@ impl Document {
 #[derive(Deserialize)]
 struct Update(String, String, Option<Document>);
 
+/// Decode one source at a time. The worker can fail after sending a prefix;
+/// no document is published until the final response confirms the whole set.
+#[derive(Default)]
+struct Updates(BTreeMap<String, Update>);
+
+impl Updates {
+    fn receive(&mut self, event: Value, limit: usize) -> Result<(), String> {
+        if self.0.len() >= limit {
+            return Err("too many compiler documents".into());
+        }
+        let update: Update =
+            serde_json::from_value(event).map_err(|e| format!("invalid compiler document: {e}"))?;
+        if self.0.insert(update.0.clone(), update).is_some() {
+            return Err("repeated compiler document".into());
+        }
+        Ok(())
+    }
+
+    fn finish<T>(
+        self,
+        footer: &Value,
+        sources: &BTreeMap<String, T>,
+    ) -> Result<Vec<Update>, String> {
+        if footer.get("documents").is_some()
+            || footer["documentCount"].as_u64() != Some(self.0.len() as u64)
+            || !self.0.keys().eq(sources.keys())
+        {
+            return Err("incomplete compiler document index".into());
+        }
+        Ok(self.0.into_values().collect())
+    }
+}
+
+fn describe(
+    session: &Session,
+    mut job: Request<'_>,
+    edits: &BTreeMap<SourceId, String>,
+) -> Result<(Response, Vec<Update>), String> {
+    let limit = session.db().all_source_files().len();
+    let mut documents = Updates::default();
+    job.events = true;
+    let response =
+        with_overlays(session, job, edits, Some(&mut |value| documents.receive(value, limit)))?;
+    let updates = documents.finish(&response.data, &response.sources)?;
+    Ok((response, updates))
+}
+
 impl Update {
     fn resolve(self, prior: Option<&Arc<Document>>) -> Result<Arc<Document>, String> {
         let Self(path, digest, value) = self;
@@ -230,13 +278,8 @@ fn analyze(session: &Session, detail: Option<String>) -> Result<Analysis<'_>, St
         .collect();
     job.known = prior.values().map(|doc| doc.digest.as_str()).collect();
     job.args = detail.as_slice();
-    let mut reply = request(session, job)?;
+    let (reply, documents) = describe(session, job, &BTreeMap::new())?;
     let db = session.db();
-    let documents: Vec<Update> = serde_json::from_value(reply.data["documents"].take())
-        .map_err(|e| format!("invalid compiler document index: {e}"))?;
-    if documents.len() != reply.sources.len() {
-        return Err("incomplete compiler document index".into());
-    }
     let mut index = Catalog {
         files: BTreeMap::new(),
         detail,
@@ -432,6 +475,66 @@ mod tests {
     fn first() -> Arc<Document> {
         let doc = serde_json::from_value(empty()).unwrap();
         Update("one".into(), "a".repeat(64), Some(doc)).resolve(None).unwrap()
+    }
+
+    #[test]
+    fn complete_stream_combines_changed_and_retained_sources() {
+        let mut docs = Updates::default();
+        docs.receive(json!(["two", "b".repeat(64), null]), 2).unwrap();
+        docs.receive(json!(["one", "a".repeat(64), empty()]), 2).unwrap();
+        let expected = BTreeMap::from([("one".into(), ()), ("two".into(), ())]);
+        let complete = docs.finish(&json!({"documentCount": 2}), &expected).unwrap();
+        assert!(complete[0].2.is_some());
+        assert!(complete[1].2.is_none());
+    }
+
+    #[test]
+    fn no_source_can_supply_two_progress_frames() {
+        let mut docs = Updates::default();
+        let event = json!(["one", "a".repeat(64), empty()]);
+        docs.receive(event.clone(), 2).unwrap();
+        assert!(docs.receive(event, 2).is_err());
+    }
+
+    #[test]
+    fn document_frame_count_is_bounded_by_the_source_set() {
+        let mut docs = Updates::default();
+        docs.receive(json!(["one", "a".repeat(64), empty()]), 1).unwrap();
+        assert!(docs.receive(json!(["two", "b".repeat(64), null]), 1).is_err());
+    }
+
+    #[test]
+    fn a_test_event_is_not_a_document() {
+        assert!(Updates::default().receive(json!({"event":{"status":"passed"}}), 1).is_err());
+    }
+
+    #[test]
+    fn missing_document_footer_cannot_publish_a_complete_prefix() {
+        let mut docs = Updates::default();
+        docs.receive(json!(["one", "b".repeat(64), empty()]), 1).unwrap();
+        assert!(docs.finish(&json!({"ok":true}), &BTreeMap::from([("one".into(), ())])).is_err());
+    }
+
+    #[test]
+    fn a_matching_count_cannot_replace_a_source_with_a_different_one() {
+        let mut docs = Updates::default();
+        docs.receive(json!(["other", "b".repeat(64), null]), 1).unwrap();
+        let expected = BTreeMap::from([("one".into(), ())]);
+        assert!(docs.finish(&json!({"documentCount":1}), &expected).is_err());
+    }
+
+    #[test]
+    fn mixed_document_framing_is_an_error() {
+        let expected = BTreeMap::<String, ()>::new();
+        let result =
+            Updates::default().finish(&json!({"documentCount":0,"documents":[]}), &expected);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn document_footer_must_count_delivered_frames() {
+        let expected = BTreeMap::<String, ()>::new();
+        assert!(Updates::default().finish(&json!({"documentCount":1}), &expected).is_err());
     }
 
     #[test]

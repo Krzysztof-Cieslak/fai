@@ -16,6 +16,7 @@ pub mod bench_summary;
 pub mod benchmark_fixture;
 mod checker;
 pub mod native_peer;
+pub mod observed_types;
 pub mod ocaml;
 
 pub use checker::{

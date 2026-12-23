@@ -246,14 +246,24 @@ const RESPONSE_LIMIT: u64 = 128 << 20;
 
 type Progress<'a> = &'a mut dyn FnMut(Value) -> Result<(), String>;
 
-fn pump(stream: impl Read, results: mpsc::SyncSender<io::Result<Vec<u8>>>) {
+fn pump(stream: impl Read, results: mpsc::SyncSender<io::Result<Vec<u8>>>, limit: u64) {
     let mut reader = BufReader::new(stream);
     loop {
         let mut line = Vec::new();
-        match reader.by_ref().take(RESPONSE_LIMIT + 1).read_until(b'\n', &mut line) {
+        match reader.by_ref().take(limit + 1).read_until(b'\n', &mut line) {
             Ok(0) => break,
-            Ok(n) if n as u64 > RESPONSE_LIMIT || !line.ends_with(b"\n") => {
-                let _ = results.send(Err(io::Error::other("invalid compiler response length")));
+            Ok(n) if n as u64 > limit => {
+                let _ = results.send(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("compiler response exceeds {limit} bytes"),
+                )));
+                break;
+            }
+            Ok(_) if !line.ends_with(b"\n") => {
+                let _ = results.send(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "compiler stopped during a response",
+                )));
                 break;
             }
             Err(error) => {
@@ -264,6 +274,16 @@ fn pump(stream: impl Read, results: mpsc::SyncSender<io::Result<Vec<u8>>>) {
             Ok(_) => {}
         }
     }
+}
+
+fn progress_event(data: &mut Value) -> io::Result<Option<Value>> {
+    if data.get("progress").is_none() {
+        return Ok(None);
+    }
+    if data.as_object().is_none_or(|fields| fields.len() != 2) || data["schemaVersion"] != 1 {
+        return Err(io::Error::other("invalid compiler event envelope"));
+    }
+    Ok(Some(data["progress"].take()))
 }
 
 impl Worker {
@@ -301,7 +321,7 @@ impl Worker {
         };
         std::thread::Builder::new()
             .name("fai-compiler-output".into())
-            .spawn(move || pump(stdout, sender))?;
+            .spawn(move || pump(stdout, sender, RESPONSE_LIMIT))?;
         // The worker creates the directory as part of its session. A harmless
         // round trip also distinguishes failed SDK loading from a live server.
         let ready = worker.exchange("cancel", Duration::from_secs(60), None)?;
@@ -335,10 +355,11 @@ impl Worker {
             if let Some(error) = data.get("error").and_then(Value::as_str) {
                 return Err(io::Error::other(error.to_owned()));
             }
-            if let Some(event) = data.get_mut("progress") {
-                let callback =
-                    progress.as_mut().ok_or_else(|| io::Error::other("unexpected test event"))?;
-                callback(event.take()).map_err(io::Error::other)?;
+            if let Some(event) = progress_event(&mut data)? {
+                let callback = progress
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("unexpected compiler event"))?;
+                callback(event).map_err(io::Error::other)?;
                 continue;
             }
             if !data["ok"].is_boolean() {
@@ -533,13 +554,14 @@ impl Detached {
 }
 
 pub(super) fn request(session: &Session, request: Request<'_>) -> Result<Response, String> {
-    with_overlays(session, request, &BTreeMap::new())
+    with_overlays(session, request, &BTreeMap::new(), None)
 }
 
 pub(super) fn with_overlays(
     session: &Session,
     request: Request<'_>,
     overlays: &BTreeMap<SourceId, String>,
+    progress: Option<Progress<'_>>,
 ) -> Result<Response, String> {
     let kit = super::current().ok_or("no active Fai compiler")?;
     let slot = session.candidate.worker()?;
@@ -556,7 +578,7 @@ pub(super) fn with_overlays(
         *slot = Some(Worker::spawn(kit, session).map_err(|e| e.to_string())?);
     }
     let worker = slot.as_mut().ok_or("compiler failed to start")?;
-    let result = worker.stage(&request, inputs).and_then(|job| worker.perform(job, None));
+    let result = worker.stage(&request, inputs).and_then(|job| worker.perform(job, progress));
     if result.is_err() {
         // Never retry a request that could already have executed user code.
         // Reconstructing the next revision from its full snapshot is safe.
@@ -621,7 +643,44 @@ mod tests {
     #[test]
     fn partial_worker_reply_is_an_error() {
         let (tx, rx) = mpsc::sync_channel(1);
-        pump(&b"{\"ok\":true}"[..], tx);
-        assert!(rx.recv().unwrap().is_err());
+        pump(&b"{\"ok\":true}"[..], tx, RESPONSE_LIMIT);
+        assert_eq!(rx.recv().unwrap().unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn document_payload_is_moved_out_of_the_event() {
+        let row = serde_json::json!(["source", "b".repeat(64), null]);
+        let mut frame = serde_json::json!({"schemaVersion":1, "progress":row});
+        assert_eq!(progress_event(&mut frame).unwrap(), Some(row));
+        assert_eq!(frame["progress"], Value::Null);
+    }
+
+    #[test]
+    fn a_progress_frame_cannot_also_finish_a_request() {
+        let mut data = serde_json::json!({"schemaVersion":1, "progress":[], "ok":true});
+        assert!(progress_event(&mut data).is_err());
+    }
+
+    #[test]
+    fn a_document_footer_is_not_an_event() {
+        let mut data = serde_json::json!({"schemaVersion":1, "documentCount":1, "ok":true});
+        assert_eq!(progress_event(&mut data).unwrap(), None);
+    }
+
+    #[test]
+    fn response_limit_applies_to_each_frame() {
+        let (tx, rx) = mpsc::sync_channel(3);
+        pump(&b"123\n456\n789\n"[..], tx, 4);
+        let lines: io::Result<Vec<_>> = rx.into_iter().collect();
+        assert_eq!(lines.unwrap(), [b"123\n", b"456\n", b"789\n"]);
+    }
+
+    #[test]
+    fn oversized_frame_stops_the_stream_before_the_footer() {
+        let (tx, rx) = mpsc::sync_channel(3);
+        pump(&b"123\n4567\n89\n"[..], tx, 4);
+        assert_eq!(rx.recv().unwrap().unwrap(), b"123\n");
+        assert_eq!(rx.recv().unwrap().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert!(rx.recv().is_err());
     }
 }

@@ -143,12 +143,10 @@ let format paths db = formatFiles paths db [] []
 // The digest covers the complete rendered view, including source identity,
 // positions and observed callee types. Unchanged source text alone cannot
 // justify reusing a document after an edit in a different module.
-describeFiles : List String -> Set String -> Set String -> FunctionalWorkspace.Run -> List String -> FunctionalBackend.Database * String
-let describeFiles pending detailed known run reversed =
+internal documents : ('a -> String -> 'a / 'e) -> 'a -> List String -> Set String -> Set String -> FunctionalWorkspace.Run -> FunctionalWorkspace.Run * Option 'a / 'e
+let documents accept state pending detailed known run =
   match pending with
-  | [] ->
-    let documents = ("documents", JsonText.array (List.reverse reversed))
-    (run.db, JsonText.object (documents :: fields run))
+  | [] -> (run, Some state)
   | path :: rest ->
     let request =
       FunctionalBackend.Frontend (FunctionalQueries.Document path (Set.member path detailed))
@@ -157,8 +155,26 @@ let describeFiles pending detailed known run reversed =
     | FunctionalBackend.Semantic (FunctionalQueries.Indexed digest json) ->
       let body = if Set.member digest known then "null" else json
       let row = JsonText.array [JsonText.string path, JsonText.string digest, body]
-      describeFiles rest detailed known next (row :: reversed)
-    | _ -> (next.db, SourceDriver.failure "missing document index")
+      documents accept (accept state row) rest detailed known next
+    | _ -> (next, None)
+
+let finish run result =
+  match result with
+  | Some entry -> (run.db, JsonText.object (entry :: fields run))
+  | None -> (run.db, SourceDriver.failure "missing document index")
 
 internal describe : List String -> Set String -> Set String -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String
-let describe paths detailed known run = describeFiles paths detailed known run []
+let describe paths detailed known run =
+  let collect rows row = row :: rows
+  let (next, result) = documents collect [] paths detailed known run
+  finish next (Option.map (fun rows -> ("documents", JsonText.array (List.reverse rows))) result)
+
+// Keep the transport bound on each document, independently of how many
+// other files are in the project. The client commits only the complete set.
+internal stream : (String -> Unit / 'e) -> List String -> Set String -> Set String -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String / 'e
+let stream send paths detailed known run =
+  let publish count row =
+    let _ = send (JsonText.object [("schemaVersion", "1"), ("progress", row)])
+    count + 1
+  let (next, result) = documents publish 0 paths detailed known run
+  finish next (Option.map (fun count -> ("documentCount", Int.toString count)) result)

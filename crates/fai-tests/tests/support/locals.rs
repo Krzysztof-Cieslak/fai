@@ -2,15 +2,12 @@
 
 use std::collections::BTreeMap;
 
-#[path = "types.rs"]
-mod types;
-
 #[track_caller]
 fn environment(source: &str, function: &str) {
     if fai_test_cases::enabled() {
         let outcome = fai_tests::check_source(source);
         if !outcome.has_errors() {
-            let solved = types::definitions(&outcome);
+            let solved = fai_tests::observed_types::definitions(&outcome);
             fai_test_cases::program("environment", source, function, &solved[function]);
         }
     }

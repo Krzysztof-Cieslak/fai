@@ -367,6 +367,10 @@ This extension is private to the experimental compiler.
 Computed local data and destructuring bindings stay monomorphic. A later
 constraint on the stored value can establish an earlier projection's layout
 even when the two uses are in different match arms.
+The [structural type comparison](../bootstrap/README.md#comparing-the-compilers-own-types)
+checks every compiler definition and local binding, including repeated names
+and pattern aliases. It records exactly where generalization changes a local
+environment or private scheme.
 
 Direct options use the payload as the `Some` value. `None` is an immediate
 when every payload is a pointer; otherwise it is a distinct immortal sentinel.

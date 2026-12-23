@@ -129,8 +129,8 @@ let fields remaining request =
     else
       fields tail { request with known = Set.insert digest request.known }
   | "events" :: tail ->
-    if request.action <> Tests || request.events then
-      Err "unexpected test event request"
+    if (request.action <> Tests && request.action <> Describe) || request.events then
+      Err "unexpected event request"
     else
       fields tail { request with events = true }
   | "flag" :: value :: tail ->

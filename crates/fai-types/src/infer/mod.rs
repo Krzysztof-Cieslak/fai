@@ -14,7 +14,7 @@ pub use walk::{Env, Walker};
 use fai_db::{Db, SourceFile};
 use fai_resolve::{DefId, ResolvedBodies};
 use fai_syntax::Symbol;
-use fai_syntax::ast::{ItemKind, Module};
+use fai_syntax::ast::{ItemKind, Module, PatKind};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ty::{Scheme, Ty};
@@ -507,10 +507,11 @@ pub fn infer_local_types(
     let mut scc_types: FxHashMap<DefId, SolveTy> = FxHashMap::default();
     scc_types.insert(DefId::new(file.source(db), name), member_ty.clone());
 
-    // Map each local slot to its source variable name (for var/wildcard patterns).
+    // An alias owns its own slot, separate from the inner pattern's binders.
+    // Repeated alternatives can refer to the same slot and spelling.
     let mut local_names: FxHashMap<fai_resolve::LocalId, Symbol> = FxHashMap::default();
     for (pat, local) in &resolved.pat_locals {
-        if let fai_syntax::ast::PatKind::Var(sym) = &module.pat(*pat).kind {
+        if let PatKind::Var(sym) | PatKind::As { name: sym, .. } = &module.pat(*pat).kind {
             local_names.insert(*local, *sym);
         }
     }

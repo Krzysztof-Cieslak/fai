@@ -75,6 +75,19 @@ def native_tools():
     return {name: rebuild.regular(tools[name]) for name in names}
 
 
+def freeze_tools(directory, tools):
+    """Give the entire comparison its own copies of Cargo's replaceable executable paths."""
+    directory.mkdir()
+    frozen = {name: directory / path.name for name, path in tools.items()}
+    expected = {name: compiler.file_digest(path) for name, path in tools.items()}
+    for name, path in tools.items():
+        shutil.copy2(path, frozen[name])
+    for name, path in tools.items():
+        check(compiler.file_digest(path) == expected[name] == compiler.file_digest(frozen[name]),
+              f"{name} changed during tool selection")
+    return frozen
+
+
 def export(directory, tools, target):
     stage = directory / "kit"
     data = json.loads(command([tools["bootstrap_sdk"], stage]).stdout)
@@ -164,6 +177,7 @@ def generation(producer, tools, sdk, metadata, target, root, sources, label):
     folder.mkdir()
     files = [sources / p.removeprefix("/src/") for p in rebuild.source_args(rebuild.inventory(sources))]
     args, identity, linker = build_args(producer, tools, sdk, metadata, target, folder, files)
+    linker_digest = compiler.file_digest(linker)
     start = time.perf_counter_ns()
     result = command(args, cwd=folder)
     elapsed = time.perf_counter_ns() - start
@@ -181,13 +195,15 @@ def generation(producer, tools, sdk, metadata, target, root, sources, label):
     core = rebuild.snapshot(snapshot, objects)
     check(json.loads(command([output, "identify"], cwd=folder).stdout) ==
           {"schemaVersion": 1, "compiler": "fai-boot"}, "new compiler did not start")
+    inputs, observed = tool_identity(producer, tools["fai-clif-adapter"], sdk)
+    check(observed == identity, "producer or adapter changed during the build")
+    check(compiler.file_digest(linker) == linker_digest, "linker changed during the build")
     report = {
-        "producer": compiler.file_digest(producer), "target": target, "sdk": sdk.name,
+        "producer": inputs["compiler"], "target": target, "sdk": sdk.name,
         "executable": compiler.file_digest(output), "objects": objects, "snapshot": core,
         "observations": {k: rebuild.digest(row[k]) for k in ("signatures", "locals", "work")},
         "elapsedNs": elapsed, "args": list(map(str, args)),
-        "linker": compiler.file_digest(linker),
-        "adapter": compiler.file_digest(tools["fai-clif-adapter"]),
+        "linker": linker_digest, "adapter": inputs["adapter"],
     }
     rebuild.write(folder / "generation.json", report)
     print(f"{label}: {len(objects)} objects, {report['executable']}", flush=True)
@@ -334,7 +350,8 @@ def run(target, no_build):
     print(f"Native artifacts: {folder}", flush=True)
     seed = bootstrap.seed("ci", no_build, native=True)
     pin = json.loads((OUT / "seed/ci/manifest.json").read_bytes())
-    tools = native_tools()
+    tools = freeze_tools(folder / "host-tools", native_tools())
+    selected = {name: compiler.file_digest(path) for name, path in tools.items()}
     kit, metadata = export(folder, tools, host)
     group = folder / "compiler"
     files = rebuild.copy_sources(ROOT, group / "src")
@@ -371,7 +388,10 @@ def run(target, no_build):
         failures.append(f"clients: {error}")
     check(not failures, "\n".join(failures))
     check(source_revision(ROOT) == commit and compiler.source_id() == metadata["compiler"]["sourceId"]
-          and compiler.file_digest(seed) == pin["sha256"] and rebuild.inventory(ROOT / "compiler/src") == files,
+          and compiler.file_digest(seed) == pin["sha256"] and rebuild.inventory(ROOT / "compiler/src") == files
+          and all(compiler.file_digest(tools[name]) == digest for name, digest in selected.items())
+          and selected["fai-clif-adapter"] == a["adapter"] == manifest["adapter"]
+          and selected["bootstrap_client"] == manifest["client"],
           "tool or source changed during qualification")
     summary = {
         "schemaVersion": 1, "target": host, "commit": commit, "directory": folder.name,

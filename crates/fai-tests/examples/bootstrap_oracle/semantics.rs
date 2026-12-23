@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 
 use fai_db::{Db, FaiDatabase};
 use fai_syntax::Symbol;
+use fai_syntax::ast::Visibility;
 use fai_types::{Ty, render_canonical};
 use serde_json::json;
 
 use super::Result;
 
-pub(super) fn observe() -> Result<()> {
+pub(super) fn observe(structural: bool) -> Result<()> {
     let mut db = FaiDatabase::new();
     fai_types::std_lib::load_std(&mut db);
     let mut files = Vec::new();
@@ -33,6 +34,18 @@ pub(super) fn observe() -> Result<()> {
         let scope = parsed.module.name.ok_or("expected a module header")?;
         for info in &fai_resolve::module_defs(&db, file).defs {
             let name = format!("{scope}.{}", info.name);
+            if structural {
+                let mut observed = fai_tests::observed_types::binding(&db, file, info.name);
+                observed["visibility"] = json!(match info.visibility {
+                    Visibility::Private => "private",
+                    Visibility::Internal => "internal",
+                    Visibility::Public => "public",
+                });
+                if definitions.insert(name, observed).is_some() {
+                    return Err("duplicate definition".into());
+                }
+                continue;
+            }
             let signature = fai_types::def_type(&db, file, info.name);
             let mut locals = fai_types::def_local_types(&db, file, info.name);
             // Stable sort retains the order of successive bindings of one

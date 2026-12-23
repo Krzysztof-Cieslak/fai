@@ -7,8 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-#[path = "support/types.rs"]
-mod types;
+use fai_tests::observed_types;
 
 fn run_annotated(label: &str, source: &str) {
     fai_tests::run_annotated(label, source);
@@ -20,7 +19,7 @@ fn run_annotated(label: &str, source: &str) {
             .map(|d| (d.severity, d.code.as_str(), d.primary.start().raw(), d.primary.end().raw()))
             .collect();
         let expected = fai_tests::fixture_expectations(source);
-        let solved = (!result.has_errors()).then(|| types::definitions(&result));
+        let solved = (!result.has_errors()).then(|| observed_types::definitions(&result));
         fai_test_cases::program("fixture", source, label, (expected, diagnostics, solved));
     }
 }

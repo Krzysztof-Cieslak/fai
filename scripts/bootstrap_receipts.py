@@ -13,6 +13,7 @@ from bootstrap_observations import same
 import bootstrap_rebuild as rebuild
 import bootstrap_retained as retained
 import bootstrap_services as services
+import bootstrap_types as types
 import bootstrap_verify as verify
 import compiler
 
@@ -94,11 +95,14 @@ def comparisons(directory, summary, inputs, expected_cases, *, properties=None):
     sources = failures["sources"]
     check(rebuild.digest(sources) == inputs["assertionSources"], "Rust assertion sources changed")
     same("Rust failure sites", differences.failure_sites(directory, results, sources), failures["sites"])
-    same("compiler case observations", observed,
-          {k: v for k, v in summary.items() if k not in {"compiler", "reference", "retained", "diagnostics"}})
+    separate = {"compiler", "reference", "retained", "diagnostics", "types"}
+    same("compiler case observations", observed, {k: v for k, v in summary.items() if k not in separate})
     programs = diagnostics.selection(corpus)
     events = diagnostics.read_events(directory / "diagnostics.jsonl")
-    same("public diagnostic comparisons", summary["diagnostics"]["results"], diagnostics.verified(programs, events))
+    public = summary["diagnostics"]
+    verified = diagnostics.verified(programs, events, public["standard"])
+    same("public diagnostic comparisons", public["results"], verified)
+    same("standard sources with diagnostics", sorted(public["standard"]), verified["standard"])
     check(summary["reference"].keys() == corpus.keys(), "incomplete Rust binary selection")
     cases.compare_inventory(directory / "coverage.tsv", rows)
     check(compiler.file_digest(directory / "coverage.tsv") == inputs["inventory"], "coverage differs")
@@ -201,8 +205,12 @@ def verify_all(directory, report, summaries):
     manifest = directory.parent.parent.parent / "sdk" / report["sdk"] / "manifest.json"
     check(compiler.file_digest(rebuild.regular(manifest)) == report["sdk"], "retained image SDK changed")
     sdk = read(manifest)
+    bindings = types.verify(folders["cases"] / "types", sdk["compiler"], report["sources"],
+                            indices["cases"]["inputs"]["specializations"])
+    same("compiler definition and local observations", summaries["cases"]["types"], bindings)
     diagnostics.identity(summaries["cases"]["diagnostics"], sdk["compiler"], report["sources"],
                          generations["two"]["executable"], report["adapter"], report["sdk"])
+    diagnostics.validate_sources(summaries["cases"]["diagnostics"]["standard"], retained.standard(sdk))
     checked = retained.verify(folders["cases"] / "retained", retained.standard(sdk),
                               indices["cases"]["inputs"]["retained"])
     same("retained integration assertions", summaries["cases"]["retained"], checked)

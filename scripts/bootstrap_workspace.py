@@ -6,6 +6,7 @@ from pathlib import Path
 import queue
 import subprocess
 import threading
+import time
 
 from bootstrap_native import check
 import bootstrap_rebuild as rebuild
@@ -18,6 +19,7 @@ def identity(label):
 
 MAIN = identity("Main.fai")
 PROVIDER = identity("Provider.fai")
+RESPONSE_LIMIT = 128 << 20
 PROGRAM = """module Main
 let projected = Provider.item
 public main : Runtime -> Unit / { Console }
@@ -28,6 +30,24 @@ let main rt = rt.console.writeLine (Int.toString (Provider.add 40))
 def provider(offset=2, text=False, comment=""):
     value = 'public item : String\nlet item = "item"' if text else "public item : Int\nlet item = 1"
     return f"module Provider\n{comment}{value}\npublic add : Int -> Int\nlet add x = x + {offset}\n"
+
+
+def document_stream(read, expected):
+    """Require the exact source set before exposing a streamed editor revision."""
+    updates = []
+    remaining = set(expected)
+    while True:
+        frame = read()
+        if "progress" not in frame:
+            count = frame.get("documentCount")
+            check(not remaining and "documents" not in frame and type(count) is int and count == len(updates),
+                  "missing or inconsistent document footer")
+            return {**frame, "documents": updates}
+        row = frame["progress"]
+        check(set(frame) == {"schemaVersion", "progress"} and isinstance(row, list) and len(row) == 3
+              and isinstance(row[0], str) and row[0] in remaining, "unexpected document update")
+        remaining.remove(row[0])
+        updates.append(row)
 
 
 class Workspace:
@@ -76,25 +96,35 @@ class Workspace:
 
     def receive(self):
         try:
-            for line in self.process.stdout:
+            while line := self.process.stdout.readline(RESPONSE_LIMIT + 1):
                 self.replies.put(line)
+                if len(line) > RESPONSE_LIMIT:
+                    break
         finally:
             self.replies.put(None)
 
-    def exchange(self, command):
-        self.process.stdin.write((command + "\n").encode())
-        self.process.stdin.flush()
+    def frame(self, deadline):
+        remaining = deadline - time.monotonic()
+        check(remaining > 0, "workspace reply deadline expired")
         try:
-            raw = self.replies.get(timeout=300)
+            raw = self.replies.get(timeout=remaining)
         except queue.Empty as error:
             raise ValueError("workspace reply deadline expired") from error
-        check(raw and raw.endswith(b"\n"), "incomplete workspace reply")
+        check(raw and len(raw) <= RESPONSE_LIMIT and raw.endswith(b"\n"), "incomplete or oversized workspace reply")
         result = json.loads(raw)
         check(result.get("schemaVersion") == 1 and "error" not in result,
               f"invalid workspace response: {str(result)[:400]}")
         return result
 
-    def request(self, name, action, source, ok=True):
+    def exchange(self, command, *, stream=None):
+        self.process.stdin.write((command + "\n").encode())
+        self.process.stdin.flush()
+        deadline = time.monotonic() + 300
+        if stream is None:
+            return self.frame(deadline)
+        return document_stream(lambda: self.frame(deadline), stream)
+
+    def request(self, name, action, source, ok=True, *, streamed=False):
         files = {MAIN: PROGRAM, PROVIDER: source}
         entry = MAIN if action == "build" else ""
         frame = ["fai-workspace-1", action, entry]
@@ -104,18 +134,20 @@ class Workspace:
                 (self.work / f"{key}.fai").write_bytes(text.encode())
             frame += ["source", key, "read" if change else "keep", "", "", "selected"]
         if action == "describe":
+            if streamed:
+                frame.append("events")
             for digest, _ in self.documents.values():
                 frame += ["known", digest]
         (self.work / "request").write_bytes("\0".join([*frame, "end"]).encode())
-        result = self.exchange("request")
+        result = self.exchange("request", stream={*files, *standard_keys()} if streamed else None)
         rebuild.write(self.directory / (name + ".json"), result)
         check(result["ok"] is ok and bool(result["diagnostics"]) != ok,
               f"{name}: unexpected diagnostics {result['diagnostics'][:3]}")
         self.contents = files
         return result
 
-    def describe(self, name, source, changed):
-        result = self.request(name, "describe", source)
+    def describe(self, name, source, changed, *, streamed=False):
+        result = self.request(name, "describe", source, streamed=streamed)
         documents = {}
         updates = set()
         for path, digest, body in result["documents"]:
@@ -167,14 +199,14 @@ def qualify(cli, root, linker, kit):
         check(first["revision"] == warm["revision"] and warm["executions"] == 0,
               "an unchanged check re-executed queries")
         observations["check"] = {"cold": first["executions"], "warm": warm["executions"]}
-        initial = active.describe("initial", before, None)
-        retained = active.describe("retained", before, set())
+        initial = active.describe("initial", before, None, streamed=True)
+        retained = active.describe("retained", before, set(), streamed=True)
         check(initial["index"] == retained["index"] and retained["recomputed"] == 0,
               "an unchanged document request recomputed its index")
         observations["initial"] = initial
         observations["retained"] = retained
         observations["moved"] = active.describe("moved", provider(comment="// λ\n"), {PROVIDER})
-        change = active.describe("type", provider(text=True), {MAIN, PROVIDER})
+        change = active.describe("type", provider(text=True), {MAIN, PROVIDER}, streamed=True)
         check(initial["type"] == "Int" and change["type"] == "String", "stale consumer signature")
         observations["type"] = change
         invalid = active.request("invalid", "check", "module Provider\nlet value = missing\n", False)

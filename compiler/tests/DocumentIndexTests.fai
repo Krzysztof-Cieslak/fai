@@ -74,6 +74,29 @@ let patch _ =
   let (_, moved) = describe (put ("// λ\n" ++ docs) same)
   Expect.isTrue "only a matching rendered view can be retained" (String.contains unchanged ",null]]" && not (String.contains unchanged "\"definitions\"") && String.contains moved "\"definitions\"")
 
+let transferred _ =
+  let (_, _, body) = fresh docs
+  let known = Set.singleton (SourceDriver.digest (Bytes.fromString body))
+  let input =
+    FunctionalBackend.put "b" (Bytes.fromString "module B\nlet answer = A.inc 41") (put docs (FunctionalBackend.empty 2048))
+  let paths = ["b", "a"]
+  let run = FunctionalWorkspace.run ScalarWorkspace.Check paths input
+  let detail = Set.fromList paths
+  let collect acc row = row :: acc
+  let (next, found) = ProjectReply.documents collect [] paths detail known run
+  let (_, ordinary) = ProjectReply.describe paths detail known run
+  let (_, final) = ProjectReply.stream (fun _ -> ()) paths detail known next
+  match found with
+  | Some [last, first] ->
+    let rendered = JsonText.array [first, last]
+    Expect.isTrue "ordered, complete updates" (String.contains first "\"B.answer\"" && String.contains last ",null]" && String.contains ordinary rendered && String.contains final "\"documentCount\":2" && not (String.contains final "\"documents\""))
+  | _ -> Expect.fail "expected one cold and one retained document"
+
+let emptyStream _ =
+  let run = FunctionalWorkspace.run ScalarWorkspace.Check [] (FunctionalBackend.empty 512)
+  let (_, reply) = ProjectReply.stream (fun _ -> ()) [] Set.empty Set.empty run
+  Expect.isTrue reply (String.contains reply "\"documentCount\":0")
+
 let dependsOnTypes _ =
   let view declared db =
     let provider = "public item : " ++ declared ++ "\nlet item = 1"
@@ -156,6 +179,8 @@ let tests = Test.describe "editor document queries" [
   Test.test "nested declarations and constructor references" nested,
   Test.test "opaque declarations stay abstract in both symbols and type search" hiddenType,
   Test.test "retain matching document views" patch,
+  Test.test "stream one complete document update per source in order" transferred,
+  Test.test "an empty document stream still finishes with its count" emptyStream,
   Test.test "a callee signature refreshes a consumer without a text edit" dependsOnTypes,
   Test.test "preserve a signature spelling and renumber the local independently" variables,
   Test.test "operator expansion introduces no editor binders" operator,

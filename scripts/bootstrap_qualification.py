@@ -11,6 +11,7 @@ import bootstrap_differences as differences
 import bootstrap_measure as measure
 import bootstrap_receipts as receipts
 import bootstrap_retained as retained
+import bootstrap_types as types
 from bootstrap_native import check
 import bootstrap_rebuild as rebuild
 import bootstrap_services as services
@@ -42,13 +43,14 @@ def inputs_for(root, report, part, oracle):
     if part == "cases":
         scripts.extend(["bootstrap_observations", "bootstrap_expression", "bootstrap_history", "bootstrap_intrinsics",
                          "bootstrap_corpus", "bootstrap_space", "bootstrap_origins", "bootstrap_retained",
-                          "bootstrap_differences", "bootstrap_diagnostics", "bootstrap_compatibility",
-                          "bootstrap_portable"])
+                         "bootstrap_differences", "bootstrap_diagnostics", "bootstrap_compatibility",
+                         "bootstrap_portable", "bootstrap_types"])
         sources["fixtures"] = rebuild.inventory(root / "bootstrap/fixtures/intrinsics")
         sources["targetTests"] = compiler.file_digest(root / "compiler/tests/NativeTargetTests.fai")
         sources["compiler"] = compiler.source_id(root)
         sources["assertionSources"] = rebuild.digest(differences.assertion_sources(root))
         sources["inventory"] = compiler.file_digest(root / "bootstrap/test-coverage.tsv")
+        sources["specializations"] = compiler.file_digest(root / "bootstrap/type-specializations.tsv")
         sources["retained"] = compiler.file_digest(root / "bootstrap/retained-cases.txt")
         sources["sample"] = compiler.file_digest(root / "samples/algorithms/Levenshtein.fai")
     if part == "clients":
@@ -99,10 +101,11 @@ def execute(part, root, out, folder, seed, inputs, binaries, baseline, oracle):
         tools = measure.workspace_tools(inputs, compiler_two)
         profile = inputs.metadata["compiler"]["profile"]
         verified = cases.qualify(root, tools, oracle, target, profile)
+        bindings = types.qualify(root, inputs, tools, oracle, target / "types")
         binary = retained.executable(root, profile)
         images = retained.run(root, tools, oracle, binary, target / "retained", retained.selected(binary))
         public = diagnostics.qualify(inputs, compiler_two, target)
-        return {**verified, "retained": images, "diagnostics": public}
+        return {**verified, "retained": images, "diagnostics": public, "types": bindings}
     if part == "clients":
         return clients.qualify(root, inputs, binaries["three"], target)
     if part == "ownership":
