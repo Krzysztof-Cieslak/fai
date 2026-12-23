@@ -163,8 +163,43 @@ let mixed _ =
   let text = "type T = | A Int | B Int Int\nlet f t = match t with | A x -> B x x | B x _ -> A x"
   blocked text
 
+let mergeText =
+  "f : List Int -> List Int -> List Int\nlet f xs ys =\n  match xs with\n  | [] -> ys\n  | x :: xt ->\n    match ys with\n    | [] -> xs\n    | y :: yt -> if x <= y then x :: f xt ys else y :: f xs yt"
+
+let merge _ =
+  let assigned def =
+    let source block =
+      match block.exit with
+      | Anf.Link [hole] _ ->
+        let token step =
+          match step with
+          | Owned.Eval { id, op = Anf.Make 1 _ | _ } (Some (Owned.Recycled idFrom)) ->
+            if id = hole.cell && List.member (Owned.Reset idFrom) block.steps then [idFrom] else []
+          | _ -> []
+        List.concatMap token block.steps
+      | _ -> []
+    List.sort (List.concatMap source def.entry.blocks) = [0, 1] && List.sort (resets def) = [0, 1]
+  check mergeText assigned
+
+let absentProjection _ =
+  let unproved def =
+    let remove step =
+      match step with
+      | Owned.Eval binding None ->
+        match binding.op with
+        | Anf.Field 0 _ _ -> Owned.Eval { binding with op = Anf.Immediate 1 } None
+        | _ -> step
+      | _ -> step
+    let stripped =
+      List.map (fun block -> { block with steps = List.map remove block.steps }) def.entry.blocks
+    let entry = { def.entry with blocks = stripped }
+    OwnershipVerify.function def.calls entry = Err "reset without a projected data cell"
+  check mergeText unproved
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "select reusable storage" [
+  Test.test "each list merge branch reuses the input it advances" merge,
+  Test.test "a release on a branch needs a dominating field read" absentProjection,
   Test.test "a size mismatch keeps the original drop" (fun _ -> same [
     read,
     Owned.Drop 0,

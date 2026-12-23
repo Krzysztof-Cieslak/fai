@@ -416,7 +416,7 @@ proptest! {
 
             let f x = {}
 
-            public main : Runtime -> Unit
+            public main : Runtime -> Unit / {{ Console }}
             let main r =
               let g = f
               r.console.writeLine (Int.toString (g {}))
@@ -445,7 +445,7 @@ proptest! {
 
             let f x = fun w -> {} + w
 
-            public main : Runtime -> Unit
+            public main : Runtime -> Unit / {{ Console }}
             let main r = r.console.writeLine (Int.toString (f {} {}))
         "#,
             render(&e),
@@ -478,7 +478,7 @@ proptest! {
             g : Int -> Int -> Int
             let g a b = a % b
 
-            public main : Runtime -> Unit
+            public main : Runtime -> Unit / {{ Console }}
             let main r =
               r.console.writeLine (Int.toString (f ({a}) ({b})) ++ " " ++ Int.toString (g ({a}) ({b})))
         "#,
@@ -513,7 +513,7 @@ proptest! {
             g : Int -> Int
             let g x = x % {d}
 
-            public main : Runtime -> Unit
+            public main : Runtime -> Unit / {{ Console }}
             let main r =
               r.console.writeLine (Int.toString (f ({x})) ++ " " ++ Int.toString (g ({x})))
         "#,

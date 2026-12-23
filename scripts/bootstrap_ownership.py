@@ -189,7 +189,27 @@ def storage(block):
     return tokens
 
 
-def steps(block, types, tracked, calls, tokens):
+def inherited_width(blocks, block, owner):
+    """Only an uninterrupted chain of unique branch predecessors proves a projection."""
+    for _ in range(8):
+        label = block["label"]
+        if label == 0 or owner not in block["inherited"]:
+            break
+        sources = [b for b in blocks.values() for target in
+                   (b["exit"][2:] if b["exit"][0] == "branch" else
+                    b["exit"][1:2] if b["exit"][0] == "jump" else [])
+                   if target == label]
+        if len(sources) != 1 or sources[0]["exit"][0] != "branch":
+            break
+        block = sources[0]
+        widths = {s[3][2] for s in block["steps"] if s[0] == "eval" and s[3][0] == "field" and s[4] == [owner]}
+        if widths:
+            check(len(widths) == 1 and min(widths) > 0, "inconsistent inherited projection")
+            return next(iter(widths))
+    raise ValueError("reset needs a distinct projected owner")
+
+
+def steps(block, types, tracked, calls, tokens, blocks=None):
     widths = {}
     for step in block["steps"]:
         kind, reg = step[:2]
@@ -198,6 +218,8 @@ def steps(block, types, tracked, calls, tokens):
             yield {kind: reg}
         elif kind == "reset":
             token = token_id(reg)
+            if reg not in widths and blocks is not None:
+                widths[reg] = inherited_width(blocks, block, reg)
             check(reg in widths and token not in tokens, "reset needs a distinct projected owner")
             tokens[token] = widths.pop(reg)
             yield {"reset": [reg, token]}
@@ -493,7 +515,7 @@ def project(fn, calls):
         retained.extend(s[1] for s in block["steps"] if s[0] == "eval" and s[1] in loans)
         tokens = storage(block)
         incoming = [*tokens, *incoming]
-        actions = list(steps(block, types, tracked, calls, tokens))
+        actions = list(steps(block, types, tracked, calls, tokens, blocks))
         exit = block["exit"]
         targets = [(None, [])]
         consumed = []

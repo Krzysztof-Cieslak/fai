@@ -158,6 +158,25 @@ def counters(cases, name, mode="default"):
     return cases[name]["runs"][mode]["counters"]
 
 
+def closure_controls(runs):
+    normal = runs["default"]["counters"]
+    heap = runs["no-stack"]["counters"]
+    check(normal["partialAllocations"] == 1 and heap["partialAllocations"] == 2,
+          "only the returned prefix should require independent storage")
+    check(normal["closureAllocations"] == 1 and heap["closureAllocations"] == 3,
+          "the escaping closure and the local callbacks need distinct lifetimes")
+
+
+def borrow_controls(runs):
+    # Returning a pattern binding transfers the field. Reading it for
+    # arithmetic can borrow the parent through a later use in the caller.
+    for mode, borrow in (("default", True), ("no-borrow", False)):
+        facts = runs[mode]["ownership"]
+        check(facts["Cells.incrementLeft"][0]["borrowed"] == [borrow]
+              and facts["Cells.left"][0]["borrowed"] == [False],
+              f"{mode}: the field inspection and the transfer have different ownership requirements")
+
+
 def validate_controls(cases):
     check(counters(cases, "Shared")["allocations"] - counters(cases, "Unique")["allocations"] == 50,
           "sharing must require 50 additional cons cells")
@@ -168,24 +187,19 @@ def validate_controls(cases):
     check(counters(cases, "Stack")["closureAllocations"] == 0
           and counters(cases, "Stack", "no-stack")["closureAllocations"] == 100000,
           "captured callbacks escaped their frame")
-    check(counters(cases, "Functions")["partialAllocations"] > 0
-          and counters(cases, "Functions")["closureAllocations"] > 0,
-          "missing escaping closures or partial calls")
+    closure_controls(cases["Functions"]["runs"])
     check(counters(cases, "Functions", "no-constructors")["allocations"]
           > counters(cases, "Functions")["allocations"], "no constructor was eliminated")
     normal = cases["Functions"]["runs"]["default"]["objects"]
     check(len(normal) < len(cases["Functions"]["runs"]["no-inline"]["objects"]),
           "helper inlining did not reduce reachable definitions")
-    transfer = cases["Transfer"]["runs"]
-    check(transfer["default"]["ownership"]["Cells.left"][0]["borrowed"] == [True]
-          and transfer["no-borrow"]["ownership"]["Cells.left"][0]["borrowed"] == [False],
-          "borrow control did not affect the observed argument")
+    borrow_controls(cases["Transfer"]["runs"])
 
 
 def fixed_space(tools, base, cases):
     short = {}
     for name, mode, literal, count, answer in [
-        ("Transfer", "no-tokens", "100001", "101", b"42\n33\n"),
+        ("Transfer", "no-tokens", "100001", "101", b"43\n42\n33\n"),
         ("Stack", "no-stack", "100000", "100", b"5050\n"),
     ]:
         sources = cases[name]["sources"].copy()
@@ -251,11 +265,11 @@ def run(root, out, candidate, adapter, sdk, metadata, linker, binary, oracle):
         ("Polymorphism", [], None, []),
         ("Unique", ["Lists"], b"1325\n", ["no-reuse"]),
         ("Shared", ["Lists"], b"2600\n", ["no-reuse"]),
-        ("Transfer", ["Cells"], b"42\n33\n", ["no-tokens", "no-borrow"]),
+        ("Transfer", ["Cells"], b"43\n42\n33\n", ["no-tokens", "no-borrow"]),
         ("Stack", [], b"5000050000\n", ["no-stack"]),
         ("Mutual", [], b"ok\n", []),
         ("Order", ["Lists"], b"1\n2\n3\n11\n12\n13\n36\n4\n5\n4\n6\n", ["no-inline"]),
-        ("Functions", ["Lists"], b"12\n42\n12\n6\n9\n37\n42\n17\n0\n15\n-9223372036854775808\n"
+        ("Functions", ["Lists"], b"12\n42\n42\n12\n6\n9\n37\n42\n17\n0\n15\n-9223372036854775808\n"
          b"9223372036854775807\n1\n1\n1\n8\nend\n", ["no-stack", "no-inline", "no-constructors"]),
     ]
     cases = {}

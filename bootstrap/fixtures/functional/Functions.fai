@@ -1,6 +1,7 @@
 module Functions
 
-type Box 'a = | Box 'a
+type Box 'a =
+  | Box 'a
 
 type Tree 'a =
   | Leaf 'a
@@ -15,6 +16,9 @@ let total tree =
   | Fork left right -> total left + total right
 
 let add a b = a + b
+
+// The returned prefix must outlive the frame that constructed it.
+let save n value = if n <= 0 then add value else save (n - 1) value
 
 let captured a = fun b -> a + b
 
@@ -43,9 +47,11 @@ let id f x = f x
 public main : Runtime -> Unit / { Console }
 let main rt =
   let emit n = rt.console.writeLine (Int.toString n)
+  let saved = save 2 40
   let plus = add 2
   let xs = Lists.map plus [1, 2, 3]
   let _ = emit (Lists.sum 0 xs)
+  let _ = emit (saved 2)
   let _ = emit (useLocal 22)
   let _ = emit (captured 5 7)
   let _ = emit (chooseAdd false 9 3)
@@ -60,5 +66,8 @@ let main rt =
   let _ = emit (if [1, 2] = [1, 2] then 1 else 2)
   let _ = emit (if Some 2 > Some 1 then 1 else 2)
   let _ = emit (if id identity true then 1 else 2)
-  let _ = emit (match Some 8 with | Some n -> n | None -> 0)
+  let _ =
+    emit (match Some 8 with
+    | Some n -> n
+    | None -> 0)
   rt.console.writeLine "end"

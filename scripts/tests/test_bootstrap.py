@@ -272,6 +272,53 @@ class ScalarEvidenceTests(unittest.TestCase):
             bootstrap_scalar.allocation_report(b"")
 
 
+class BorrowControls(unittest.TestCase):
+    def setUp(self):
+        def facts(borrow):
+            return {"ownership": {"Cells.incrementLeft": [{"borrowed": [borrow]}],
+                                  "Cells.left": [{"borrowed": [False]}]}}
+        self.runs = {"default": facts(True), "no-borrow": facts(False)}
+
+    def test_arithmetic_borrows_while_a_matched_return_transfers(self):
+        bootstrap_functional.borrow_controls(self.runs)
+
+    def test_a_direct_return_needs_ownership(self):
+        self.runs["default"]["ownership"]["Cells.left"][0]["borrowed"] = [True]
+        with self.assertRaisesRegex(ValueError, "transfer"):
+            bootstrap_functional.borrow_controls(self.runs)
+
+    def test_the_control_must_disable_borrowing(self):
+        self.runs["no-borrow"] = self.runs["default"]
+        with self.assertRaisesRegex(ValueError, "no-borrow"):
+            bootstrap_functional.borrow_controls(self.runs)
+
+
+class ClosureControls(unittest.TestCase):
+    def setUp(self):
+        self.runs = {
+            "default": {"counters": {"partialAllocations": 1, "closureAllocations": 1}},
+            "no-stack": {"counters": {"partialAllocations": 2, "closureAllocations": 3}},
+        }
+
+    def test_escaping_prefix_and_closure_are_owned(self):
+        bootstrap_functional.closure_controls(self.runs)
+
+    def test_returned_prefix_cannot_borrow_a_dead_frame(self):
+        self.runs["default"]["counters"]["partialAllocations"] = 0
+        with self.assertRaisesRegex(ValueError, "returned prefix"):
+            bootstrap_functional.closure_controls(self.runs)
+
+    def test_local_prefix_stays_on_the_stack(self):
+        self.runs["default"]["counters"]["partialAllocations"] = 2
+        with self.assertRaisesRegex(ValueError, "returned prefix"):
+            bootstrap_functional.closure_controls(self.runs)
+
+    def test_control_must_relocate_both_callbacks(self):
+        self.runs["no-stack"]["counters"]["closureAllocations"] = 2
+        with self.assertRaisesRegex(ValueError, "local callbacks"):
+            bootstrap_functional.closure_controls(self.runs)
+
+
 class FunctionalEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.reference = {"runtime": "{ console : Console }", "definitions": {
@@ -448,7 +495,6 @@ class ServiceEvidenceTests(unittest.TestCase):
         def run(n):
             return {"counters": {"allocations": n}}
         cases = {
-            "InterfaceDispatch": {"runs": {"default": run(10), "no-dictionaries": run(400010)}},
             "Outcomes": {"runs": {"default": run(10), "no-options": run(100010),
                                   "no-results": run(200009)}},
         }
@@ -456,13 +502,82 @@ class ServiceEvidenceTests(unittest.TestCase):
             bootstrap_services.controls(cases)
 
 
+class OutcomeControls(unittest.TestCase):
+    def setUp(self):
+        direct = {
+            "Outcomes.checked": {"entry": {"name": "checked_z", "returns": ["i64", "i64"]}},
+            "Outcomes.lookup": {"entry": {"name": "lookup_n", "returns": ["i64"]}},
+        }
+        self.runs = {"default": {"native": {}, "counters": {"allocations": 3}},
+                     "no-inline": {"native": direct, "counters": {"allocations": 3}}}
+
+    def test_separate_calls_keep_register_returns(self):
+        bootstrap_services.outcome_controls(self.runs)
+
+    def test_both_result_registers_are_required(self):
+        self.runs["no-inline"]["native"]["Outcomes.checked"]["entry"]["returns"].pop()
+        with self.assertRaisesRegex(ValueError, "payload and tag"):
+            bootstrap_services.outcome_controls(self.runs)
+
+    def test_boxed_option_is_not_a_niche(self):
+        self.runs["no-inline"]["native"]["Outcomes.lookup"]["entry"]["name"] = "lookup_v"
+        with self.assertRaisesRegex(ValueError, "niche"):
+            bootstrap_services.outcome_controls(self.runs)
+
+    def test_allocating_only_after_inlining_is_rejected(self):
+        self.runs["default"]["counters"]["allocations"] += 1
+        with self.assertRaisesRegex(ValueError, "allocation behavior"):
+            bootstrap_services.outcome_controls(self.runs)
+
+
+class DictionaryControls(unittest.TestCase):
+    def setUp(self):
+        def runs(name, closures):
+            label = name + ".loop"
+            return {
+                "default": {"native": {label: {"imports": []}},
+                            "counters": {"allocations": 5, "closureAllocations": 0}},
+                "no-dictionaries": {"native": {label: {"imports": ["fai_apply_one"]}},
+                                    "counters": {"allocations": 5 + closures, "closureAllocations": closures}},
+            }
+        self.closed = runs("InterfaceDispatch", 0)
+        self.captured = runs("CapturedDispatch", 400002)
+        for key in ("doubler", "incer", "negator"):
+            method = {"bytes": [0, 0, 0, 0, 64, 0, 0, 136] + [0] * 8,
+                      "relocations": [[8, "lambda_4_closure"]], "writable": False, "export": False}
+            self.closed["no-dictionaries"]["native"]["InterfaceDispatch." + key] = {"methods": [method]}
+
+    def test_both_receiver_kinds_drop_dispatch(self):
+        bootstrap_services.dispatch_controls(self.closed, self.captured)
+
+    def test_static_storage_does_not_substitute_for_dispatch_elimination(self):
+        self.closed["default"]["native"]["InterfaceDispatch.loop"]["imports"].append("fai_apply_one")
+        with self.assertRaisesRegex(ValueError, "retained dispatch"):
+            bootstrap_services.dispatch_controls(self.closed, self.captured)
+
+    def test_missing_literal_method(self):
+        self.closed["no-dictionaries"]["native"].pop("InterfaceDispatch.incer")
+        with self.assertRaisesRegex(ValueError, "permanent"):
+            bootstrap_services.dispatch_controls(self.closed, self.captured)
+
+    def test_captured_closure_must_disappear(self):
+        self.captured["default"]["counters"]["closureAllocations"] = 1
+        with self.assertRaisesRegex(ValueError, "captured choices"):
+            bootstrap_services.dispatch_controls(self.closed, self.captured)
+
+
 class AppliedValueControls(unittest.TestCase):
     def setUp(self):
+        prefix = {"bytes": [n for word in (0x4000000000, 0, 48, 0, 1, 7)
+                            for n in word.to_bytes(8, "little")],
+                  "relocations": [[8, "FAI_PAP_DESC"], [24, "ff_b2208911d031b5a21bce7b25385619cb5e505753beb1daa5dee93aa100140063_closure"]],
+                  "writable": False, "export": False}
         self.runs = {
             "default": {"counters": {"allocations": 10, "closureAllocations": 0, "partialAllocations": 0},
                         "native": {"FoldPipeline.run$loop$1": {"imports": []}}},
-            "no-inline": {"counters": {"allocations": 2400010, "closureAllocations": 1600000,
-                                        "partialAllocations": 800000}},
+            "no-inline": {"counters": {"allocations": 1600010, "closureAllocations": 1600000,
+                                        "partialAllocations": 0},
+                          "native": {"FoldPipeline.transform": {"prefixes": [prefix]}}},
             "no-fusion": {"counters": {"allocations": 800010}},
         }
 
@@ -484,9 +599,19 @@ class AppliedValueControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "generated loop"):
             bootstrap_services.applied_values(self.runs)
 
-    def test_unobserved_partial_application_rejected(self):
-        self.runs["no-inline"]["counters"]["partialAllocations"] -= 1
+    def test_dynamic_partial_application_rejected(self):
+        self.runs["no-inline"]["counters"]["partialAllocations"] += 1
         with self.assertRaisesRegex(ValueError, "closures"):
+            bootstrap_services.applied_values(self.runs)
+
+    def test_wrong_saved_argument_rejected(self):
+        self.runs["no-inline"]["native"]["FoldPipeline.transform"]["prefixes"][0]["bytes"][40] = 5
+        with self.assertRaisesRegex(ValueError, "permanent prefix"):
+            bootstrap_services.applied_values(self.runs)
+
+    def test_missing_permanent_prefix_rejected(self):
+        self.runs["no-inline"]["native"]["FoldPipeline.transform"].clear()
+        with self.assertRaisesRegex(ValueError, "permanent prefix"):
             bootstrap_services.applied_values(self.runs)
 
     def test_unfused_control_must_allocate_the_range(self):

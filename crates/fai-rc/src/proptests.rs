@@ -315,7 +315,7 @@ proptest! {
         "#};
         let r = check_program(&src, "f");
         prop_assert!(r.is_ok(), "{}\n{src}", r.unwrap_err());
-        let out = crate::tests::rc_checked(&src, "f");
+        let out = crate::tests::observed_rc(&src, "f");
         prop_assert!(!out.contains("@cons"), "the smart constructor must be inlined:\n{out}");
     }
 
@@ -364,9 +364,11 @@ proptest! {
             let f x = {expr}
         "#};
         let (db, file) = db_with(&src);
+        prop_assert!(assert_well_typed(&db, file).is_ok(), "ill-typed:\n{src}");
         let def = rc(&db, file, Symbol::intern("f"));
         let r = check_sound(&db, &def);
         prop_assert!(r.is_ok(), "rc unsound: {}\n{}", r.unwrap_err(), pretty_def(&def));
+        fai_test_cases::program("ownership", &src, "f", ());
     }
 }
 
@@ -424,6 +426,7 @@ proptest! {
             let def = rc(&db, file, Symbol::intern(&name));
             let r = check_sound(&db, &def);
             prop_assert!(r.is_ok(), "rc unsound for {name}: {}\n{src}", r.unwrap_err());
+            fai_test_cases::program("ownership", &src, &name, ());
         }
     }
 }

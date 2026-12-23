@@ -119,6 +119,16 @@ let tests = Test.describe "functional inference" [
   Test.test "identity" (fun _ -> expected "let id x = x" "id" "'a -> 'a"),
   Test.test "local types retain sharing" sharing,
   Test.test "let generalization" localPolymorphism,
+  Test.test "a list literal can be used at two element types" (fun _ ->
+    expected "let f =\n  let xs = []\n  (1 :: xs, true :: xs)" "f" "List Int * List Bool"),
+  Test.test "a computed list has one element type at all uses" (fun _ ->
+    problem "let make x = []\nlet f =\n  let xs = make ()\n  (1 :: xs, true :: xs)" "FAI3001"),
+  Test.test "a local alias cannot generalize an earlier computation" (fun _ ->
+    problem "let make x = []\nlet f =\n  let xs = make ()\n  let ys = xs\n  (1 :: xs, true :: ys)" "FAI3001"),
+  Test.test "destructured values retain a single instantiation" (fun _ ->
+    problem "let f =\n  let (xs, _) = ([], ())\n  (1 :: xs, true :: xs)" "FAI3001"),
+  Test.test "a computed value inside a tuple is not generalized" (fun _ ->
+    problem "let make x = []\nlet f =\n  let pair = (make (), ())\n  let (xs, _) = pair\n  let (ys, _) = pair\n  (1 :: xs, true :: ys)" "FAI3001"),
   Test.test "a local integer literal accepts a later Float demand" (fun _ ->
     expected "let f =\n  let n = 1\n  let m = n\n  (n + 1, m + 0.5)" "f" "Float * Float"),
   Test.test "a local arithmetic closure waits for its first application" (fun _ ->

@@ -9,18 +9,31 @@ internal type Objects = { data : List Machine.Data, slots : Dict Int Reference }
 // A token-taking construction may have to recycle a real owner. An open
 // recursive destination will be written by a later iteration. Neither
 // operation is replaceable by a read-only address, even with literal slots.
-let observe repr writable table step =
+observe : CallFacts.Table -> Owned.Function -> Set Int -> ConstantData.Table -> Owned.Step -> ConstantData.Table
+let observe calls fn writable table step =
   match step with
   | Owned.Eval binding None ->
-    if Set.member binding.id writable then table else ConstantData.observe repr table binding
+    if Set.member binding.id writable then
+      table
+    else
+      match binding.op with
+      | Anf.Apply target args ->
+        match (Dict.get target table, Dict.get binding.id fn.closures) with
+        | (Some (ConstantData.Function name), Some ClosureUse.Heap) ->
+          match Dict.get name calls with
+          | None -> table
+          | Some signature ->
+            ConstantData.partial name (List.length signature.shape.inputs) args binding.id table
+        | _ -> table
+      | _ -> ConstantData.observe fn.original.repr table binding
   | _ -> table
 
-let block repr table item =
+let block calls fn table item =
   let writable =
     match item.exit with
     | Anf.Link holes _ -> Set.fromList (List.map (fun h -> h.cell) holes)
     | _ -> Set.empty
-  List.foldl (observe repr writable) table item.steps
+  List.foldl (observe calls fn writable) table item.steps
 
 let empty = { data = [], slots = Dict.empty }
 
@@ -50,19 +63,28 @@ let store prefix id value objects =
     let entry = image label words refs
     slot id (Address label) { objects with data = entry :: objects.data }
   match value with
-  | ConstantData.Raw _ -> objects
+  | ConstantData.Raw _ | ConstantData.Absent -> objects
   | ConstantData.Immediate n -> slot id (Word n) objects
   | ConstantData.Text text -> slot id (Address (NativeLayout.textName text)) objects
+  | ConstantData.Lambda index -> slot id (Address (NativeLayout.lambdaCell index)) objects
+  | ConstantData.Function name -> slot id (Address (NativeLayout.closureName name)) objects
   | ConstantData.Wide n -> save [NativeLayout.immortal, 0, 32, n] [(8, "FAI_INT_DESC")]
+  | ConstantData.Prefix name args ->
+    let count = List.length args
+    let header = [count, 0, 40 + 8 * count, 0, NativeLayout.immortal]
+    let targets = [(24, NativeLayout.closureName name), (8, "FAI_PAP_DESC")]
+    match fields objects.slots args 40 header targets with
+    | Some (words, refs) -> save words refs
+    | None -> objects
   | ConstantData.Cell tag ids ->
     let header = NativeLayout.header tag (List.length ids) - 1
     match fields objects.slots ids 8 [Int.or header NativeLayout.immortal] [] with
     | Some (words, refs) -> save words refs
     | None -> objects
 
-internal collect : String -> Owned.Function -> Objects
-let collect name fn =
-  let table = List.foldl (block fn.original.repr) Dict.empty fn.blocks
+internal collect : String -> CallFacts.Table -> Owned.Function -> Objects
+let collect name calls fn =
+  let table = List.foldl (block calls fn) Dict.empty fn.blocks
   Dict.foldl (store ("lit_" ++ name ++ "_")) empty table
 
 internal disabled : Objects

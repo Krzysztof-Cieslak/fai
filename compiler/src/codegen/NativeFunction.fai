@@ -577,7 +577,7 @@ let emit definition fn =
   let decimals = NativeDecimal.analyze definition.stack frame fn
   let literals =
     if definition.staticData then
-      NativeLiterals.collect signature.name fn
+      NativeLiterals.collect signature.name definition.calls fn
     else
       NativeLiterals.disabled
   let all = List.concatMap (fun block -> block.bindings) fn.original.blocks

@@ -1,0 +1,150 @@
+module FormatLawTests
+
+// Project the generated grammar independently of the printer. Field order
+// is canonical, but every field name, operand and parenthesis contributes.
+type Shape =
+  | Node String (List Shape)
+  | Atom String
+  | Unsupported
+
+let pattern tree id =
+  match (Ast.pattern tree id).kind with
+  | Ast.Bind name -> Atom ("binder:" ++ name)
+  | Ast.Constructor name children -> Node name (List.map (pattern tree) children)
+  | _ -> Unsupported
+
+let shape tree id =
+  let child = shape tree
+  let field item = Node item.name [child item.value]
+  let arm item = Node "arm" [pattern tree item.pat, child item.body]
+  match (Ast.expression tree id).kind with
+  | Ast.Integer n -> Atom ("integer:" ++ n)
+  | Ast.Var name -> Atom ("name:" ++ name)
+  | Ast.App fn arg -> Node "apply" [child fn, child arg]
+  | Ast.Prefix op arg -> Node "prefix" [child op, child arg]
+  | Ast.Infix op left right -> Node "infix" [child op, child left, child right]
+  | Ast.If cond yes no -> Node "if" [child cond, child yes, child no]
+  | Ast.ListValue items -> Node "list" (List.map child items)
+  | Ast.Tuple items -> Node "tuple" (List.map child items)
+  | Ast.Paren item -> Node "parentheses" [child item]
+  | Ast.Block [] tail ->
+    // A line break after a binding can add a layout-only block.
+    child tail
+  | Ast.Record fields -> Node "record" (List.sort (List.map field fields))
+  | Ast.Match root arms -> Node "match" (child root :: List.map arm arms)
+  | _ -> Unsupported
+
+let complete tree =
+  match tree with
+  | Unsupported -> false
+  | Atom _ -> true
+  | Node _ items -> List.all complete items
+
+let bindings tree =
+  let item id =
+    match (Ast.item tree id).kind with
+    | Ast.Binding _ name params expr ->
+      let variables = List.map (pattern tree) params
+      [Node name (shape tree expr :: variables)]
+    | _ -> []
+  List.concatMap item tree.roots
+
+let parse text =
+  let bytes = Bytes.fromString text
+  let raw = Lex.scan bytes
+  let parsed = Parser.parse bytes raw (Layout.apply bytes raw)
+  let comments = List.map (fun c -> Syntax.spelling bytes c.span) raw.comments
+  (parsed, comments, Format.source bytes raw parsed)
+
+let roundtrip text =
+  let (before, trivia, formatted) = parse text
+  match formatted with
+  | None -> Expect.fail ("generated source was rejected: " ++ text)
+  | Some once ->
+    let (after, copied, twice) = parse once
+    let values = bindings before.tree
+    let types tree = Array.toList (Array.map (fun node -> node.kind) tree.types)
+    Expect.isTrue text (List.isEmpty before.diagnostics && List.isEmpty after.diagnostics && ItemTree.collect before.tree = ItemTree.collect after.tree && not (List.isEmpty values) && List.all complete values && values = bindings after.tree && types before.tree = types after.tree && trivia = copied && formatted = twice)
+
+let number x = Int.toString (Int.and x 65535)
+
+let binding input =
+  let (name, n) = input
+  roundtrip ("module M\nlet v" ++ number name ++ "  =  " ++ Int.toString n)
+
+let canonical input =
+  let (name, a, b) = input
+  let body = "let v" ++ number name ++ " = " ++ number a ++ " + " ++ number b ++ " * " ++ number a
+  let expected = "module M\n\n" ++ body ++ "\n"
+  let (_, _, actual) = parse ("module M\n" ++ body)
+  Expect.isTrue expected (actual = Some expected)
+
+let operator n = Array.unsafeGet (Int.and n 7) [| "+", "-", "*", "::", "|>", "++", ">>", "<>" |]
+
+let chain input =
+  let (first, rest) = input
+  let part n = " " ++ operator n ++ " " ++ number n
+  "module M\nlet f x = x" ++ String.join "" (List.map part (first :: List.take 9 rest))
+
+let trailing input =
+  let valid = chain input
+  let (bad, _, result) = parse (valid ++ " let stale = 42")
+  Expect.isTrue valid (result = None && List.any (fun d ->
+    d.code = "FAI1020" && d.span.start = String.length valid + 1) bad.diagnostics)
+
+let nesting text n =
+  let k = number n
+  match Int.and n 3 with
+  | 0 -> "(" ++ text ++ " + " ++ k ++ ")"
+  | 1 -> "(if x then " ++ text ++ " else " ++ k ++ ")"
+  | 2 -> "(v (" ++ text ++ "))"
+  | _ -> "(" ++ k ++ ", " ++ text ++ ")"
+
+let expression values =
+  let body = List.foldl nesting "x" (List.take 9 values)
+  roundtrip ("module M\nlet apply v x = " ++ body)
+
+let fields input =
+  let (first, rest) = input
+  let values = first :: List.take 11 rest
+  let make pair =
+    let (i, n) = pair
+    "item" ++ number n ++ "_" ++ Int.toString i ++ " = " ++ Int.toString n
+  let entries = List.map make (List.zip (List.range 0 (List.length values)) values)
+  roundtrip ("module M\nlet f = {" ++ String.join "," entries ++ "}")
+
+let variants n =
+  let labels = List.map (fun i -> "C" ++ Int.toString i) (List.range 0 (1 + Int.and n 7))
+  let ctor name = "  | " ++ name ++ " Int"
+  let arm name = "  | " ++ name ++ " x -> x + " ++ String.drop 1 name
+  let union = "module M\ntype T =\n" ++ String.join "\n" (List.map ctor labels)
+  let fn =
+    "\npublic f : T -> Int\nlet f t =\n  match t with\n" ++ String.join "\n" (List.map arm labels)
+  roundtrip (union ++ fn)
+
+let comments input =
+  let (first, rest) = input
+  let line n = Int.toString n ++ ", // λ value " ++ Int.toString n ++ "\n"
+  let entries = String.join "" (List.map line (first :: List.take 18 rest))
+  roundtrip ("module M\nlet values = [\n" ++ entries ++ "42 // final\n]\n")
+
+let arbitrary chars =
+  let raw = String.join "" (List.map Char.toString chars)
+  let (input, _, result) = parse raw
+  Expect.isTrue "only a valid input has a replacement" (List.isEmpty input.diagnostics = Option.isSome result)
+
+let operands = Test.tuple2 Test.int (Test.list Test.int)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "parser and formatter round trips" [
+  Test.property "arbitrary Unicode input has a total formatting decision" (Test.list Test.char) arbitrary,
+  Test.property "generated bindings parse and format idempotently" (Test.tuple2 Test.int Test.int) binding,
+  Test.property "simple arithmetic uses the canonical spelling" (Test.tuple3 Test.int Test.int Test.int) canonical,
+  Test.property "nested expressions retain their span-free trees" (Test.list Test.int) expression,
+  Test.property "unparenthesized operator chains retain their grouping" operands (fun input ->
+    roundtrip (chain input)),
+  Test.property "trailing declarations on one line are diagnosed" operands trailing,
+  Test.property "record labels keep the corresponding values" operands fields,
+  Test.property "union constructors and matching arms retain their order" Test.int variants,
+  Test.property "list comments survive without consuming separators" operands comments
+]

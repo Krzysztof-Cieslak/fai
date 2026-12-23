@@ -40,6 +40,7 @@ def scalar_answers():
 
 
 CASES = {
+    "PermanentCalls": ("840000\n42\n43\n44\n", "no-static"),
     "TreeRotations": ("393984\n393984\n393984\n", "no-tokens"),
     "CursorOwners": ("-1\n-1\n9223372036854775807\n99999\n80000\n60000\n1\n2893\n2894\n"
                      "100000\n2895\n1\n2893\n", "no-native"),
@@ -169,7 +170,16 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "TreeRotations":
+    if name == "PermanentCalls":
+        partials = disabled["counters"]["partialAllocations"] - enabled["counters"]["partialAllocations"]
+        check(partials >= 20_000 and savings >= 60_000, "permanent closures or their saved arguments allocated")
+        for member in ("fixed", "eight", "nested"):
+            key = "PermanentCalls." + member
+            apply = {"fai_apply_one", "fai_apply_n"}
+            check(apply.isdisjoint(enabled["native"][key]["imports"])
+                  and not apply.isdisjoint(disabled["native"][key]["imports"]),
+                  f"{key}: a known partial application lost its static control")
+    elif name == "TreeRotations":
         for key, width in (("Dict.balance", 5), ("Set.balance", 4)):
             check(len(enabled["native"][key]["entry"]["params"]) == width
                   and len(disabled["native"][key]["entry"]["params"]) == width - 1,
@@ -583,9 +593,11 @@ def seed_cases(reference):
             row = item["report"]
             summary = row["summary"]
             check(row["schemaVersion"] == 2 and not row.get("focused", True)
+                  and row["seed"] == row["config"]["seed"] and row["notRun"] == 0
                   and summary["named"] == summary["passed"] == summary["total"] == row["total"] == row["passed"]
-                  and all(summary[field] == 0 for field in ("errored", "skipped", "listed", "failed", "crashed",
-                                                          "timedOut", "notRun", "blocked", "filteredOut"))
+                  and all(summary[field] == 0 for field in ("examples", "properties", "errored", "skipped",
+                                                          "listed", "failed", "crashed", "timedOut", "notRun",
+                                                          "blocked", "filteredOut"))
                   and all(all(event[k] == v for k, v in row["config"].items()) for event in row["events"]),
                   f"{path}: incomplete seed suite")
             cases = seed_cases(row)
@@ -628,6 +640,37 @@ def seed_sources(project):
     check(roots and all(re.fullmatch(r"tests/[A-Z][A-Za-z0-9_]*\.fai", p) for p in roots),
           "expected one compiler suite per named test file")
     return roots
+
+
+def suite_declarations(project, record):
+    """Check the private compiler catalogue independently of both discovery implementations.
+
+    Named examples and generated properties share the public event kind
+    `test`. The compiler's test modules use one literal declaration per
+    source line, so the seed's location identifies which one actually ran.
+    """
+    rows, properties = [], []
+    declaration = re.compile(r'^[ \t]*(Test\.(test|property)) +("([^"\\]|\\.)*")')
+    for path in seed_sources(project):
+        lines = rebuild.regular(project / path).read_text(encoding="utf-8").split("\n")
+        sites = {}
+        for line, text in enumerate(lines, 1):
+            match = declaration.match(text)
+            if match:
+                sites[line, match.start(1) + 1] = match[2], match[3]
+        for event in record["reports"][path]["report"]["events"]:
+            location = event["location"]
+            key = location["line"], location["column"]
+            check(all(type(n) is int and n > 0 for n in key) and key in sites,
+                  f"{path}: missing or repeated compiler test site {key}")
+            kind, literal = sites.pop(key)
+            name = event["path"][-1]
+            check(literal == json.dumps(name, ensure_ascii=False), f"{path}: test name differs at {key}")
+            rows.append([path, *key, kind, event["path"]])
+            if kind == "property":
+                properties.append([Path(path).stem, name])
+        check(not sites, f"{path}: unexecuted compiler test declarations: {sorted(sites)[:3]}")
+    return {"sites": rebuild.digest(rows), "properties": sorted(properties)}
 
 
 def check_seed_reports(project, folder, record):
@@ -764,6 +807,7 @@ def suites(root, seed, inputs, binaries, folder):
     print("Running compiler tests with the pinned seed", flush=True)
     cases = run_seed_suites(seed, project, folder)
     seed_report = json.loads((folder / "seed.json").read_bytes())
+    declarations = suite_declarations(project, seed_report)
     roots = sorted((project / "tests").rglob("*.fai"))
     check({name for name, _, _ in cases} == {p.stem for p in roots},
           "compiler test suites missing from seed discovery")
@@ -795,5 +839,6 @@ def suites(root, seed, inputs, binaries, folder):
     control = discovery_control(json.loads((folder / "two.json").read_bytes()), listing)
     check(files == rebuild.inventory(project), "compiler tests altered their sources")
     return {"inputs": files, "count": len(cases), "identities": rebuild.digest(sorted(cases)),
+            "declarations": declarations,
             "seedReport": compiler.file_digest(folder / "seed.json"),
             "candidates": names, "discovery": control}

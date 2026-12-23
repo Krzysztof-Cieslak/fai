@@ -34,6 +34,8 @@ SUITES = {"fai-syntax": ("imports",), "fai-fmt": ("format",),
 SYNTAX = {"syntax", "format"}
 INTERNAL = {"fai-db", "fai-fmt", "fai-contracts", "fai-tests::perf_guards"}
 TESTS = ("--skip", "proptest", "--skip", "prop_test")
+PROPERTY_GROUPS = frozenset(LIBRARIES) | {"fai-syntax::imports", "fai-fmt::format", "fai-tests::reuse"}
+PROPERTY_SEED = 42
 # These helpers supply the source for a more specific assertion in the Rust
 # caller. Passing an arity or an ABI comparison alone cannot establish it.
 PARTIAL = {"lower", "rc", "instructions", "abi", "rejection"}
@@ -57,6 +59,11 @@ CONTROLS = {
         "fai-rc": ("borrow_slots::tests::releasing_the_parent_before_the_field_keeps_release_order",),
     },
 }
+
+
+def targets():
+    """Select every compiler phase library and the individual integration targets."""
+    return set(LIBRARIES) | {f"{pkg}::{name}" for pkg, names in SUITES.items() for name in names}
 
 
 def binaries(root, profile):
@@ -83,13 +90,14 @@ def binaries(root, profile):
             continue
         check(name not in result, f"duplicate test binary for {name}")
         result[name] = Path(item["executable"])
-    expected = set(LIBRARIES) | {f"{pkg}::{name}" for pkg, names in SUITES.items() for name in names}
+    expected = targets()
     check(expected == result.keys(), f"unexpected test selection: {expected ^ result.keys()}")
     return result
 
 
-def list_tests(binary):
-    output = subprocess.check_output([binary, "--list", "--format=terse", *TESTS],
+def list_tests(binary, *, properties=False):
+    skip = () if properties else TESTS
+    output = subprocess.check_output([binary, "--list", "--format=terse", *skip],
                                      text=True, timeout=60)
     cases = [line.removesuffix(": test") for line in output.splitlines() if line.endswith(": test")]
     check(cases and len(set(cases)) == len(cases), f"missing or duplicate tests for {binary}")
@@ -98,10 +106,13 @@ def list_tests(binary):
 
 def run_tests(root, name, binary, folder, names, replay=None, *, mode="execution"):
     folder.mkdir()
-    env = {**os.environ, "FAI_BOOTSTRAP_CASES": str(folder.resolve()), "INSTA_UPDATE": "no"}
-    for key in REPLAYS.values():
-        env.pop(key, None)
-    selective = name.removeprefix("fai-tests::") in history.EXTRA or name == "fai-tests::perceus_storage"
+    # Capture and replay must generate the same ordered cases, independently
+    # of a local trial count, persisted counterexamples or shrinking settings.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PROPTEST_", "FAI_BOOTSTRAP_"))}
+    env.update(FAI_BOOTSTRAP_CASES=str(folder.resolve()), INSTA_UPDATE="no",
+               PROPTEST_RNG_SEED=str(PROPERTY_SEED), PROPTEST_DISABLE_FAILURE_PERSISTENCE="1")
+    selective = (name in PROPERTY_GROUPS or name.removeprefix("fai-tests::") in history.EXTRA
+                 or name == "fai-tests::perceus_storage")
     options = ["--exact", *names] if selective else list(TESTS)
     if replay is not None:
         check((name == "fai-codegen" or mode == "queries") and names, "unexpected replay selection")
@@ -168,7 +179,7 @@ def read_cases(folder, name, names, *, receipts=False):
 
 
 def selected(name, binary):
-    available = list_tests(binary)
+    available = list_tests(binary, properties=name in PROPERTY_GROUPS)
     if name == "fai-tests::perceus_storage":
         check(set(space.STORAGE) <= set(available), "missing storage assertion")
         return sorted(space.STORAGE)
@@ -540,12 +551,18 @@ def verify_replay(test, expected, recorded, answers, instructions, success):
     same("replay inputs", expected[:len(original)], original)
     if success:
         same("complete replay", expected, original)
+    else:
+        check(recorded[-1]["kind"] == receipt, f"{test}: failure did not follow the last measurement")
     requests = [item for item in original if item["kind"] == kind]
     same("replay receipt count", len(requests), len(actual))
-    for request, response in zip(requests, actual, strict=True):
-        source = dict(request["files"])[request["focus"]]
-        given = answers["ir"] if instructions else answers[source]
-        same("delivered measurement", {**request, "kind": receipt, "expected": given}, response)
+    trace = []
+    for request in original:
+        trace.append(request)
+        if request["kind"] == kind:
+            source = dict(request["files"])[request["focus"]]
+            given = answers["ir"] if instructions else answers[source]
+            trace.append({**request, "kind": receipt, "expected": given})
+    same("delivered measurement", trace, recorded)
 
 
 def verify_assertions(root, binary, answers, corpus, directory, *, instructions=False):
@@ -575,6 +592,7 @@ def verify_queries(test, expected, recorded, supplied, success):
             check(pending, f"{test}: orphaned query receipt")
             pending = False
             request = original[-1]
+            same("query receipt origin", request["origin"], item["origin"])
             same("query receipt source", dict(request["files"])[request["focus"]],
                  dict(item["files"])[item["focus"]])
             same("query receipt definition", request["name"], item["name"])
@@ -593,6 +611,8 @@ def verify_queries(test, expected, recorded, supplied, success):
     if success:
         same("complete query inputs", expected, original)
         same("complete query replies", supplied, delivered)
+    else:
+        check(recorded[-1]["kind"] == "replayedQuery", f"{test}: failure did not follow the last measurement")
 
 
 def query_replies(cases, result):
@@ -928,11 +948,14 @@ def counterparts(path):
     return groups
 
 
-def verify_counterparts(groups, identities):
+def verify_counterparts(groups, identities, *, properties=None):
     counts = Counter((module, leaf) for module, _, leaf in identities)
+    generated = {tuple(pair) for pair in properties or []}
     for rust, tests in groups.items():
         for pair in tests:
             check(counts[pair] == 1, f"{rust}: missing or ambiguous Fai counterpart {pair}")
+            if properties is not None and ("proptest" in rust or "prop_test" in rust):
+                check(pair in generated, f"{rust}: expected a generated Fai property at {pair}")
 
 
 def worker_parents(corpus, rows):
@@ -999,9 +1022,24 @@ def summarize(corpus, results, groups):
     summary["counterparts"] = len(groups)
     summary["workers"] = workers
     summary["differences"] = differences.reviewed(corpus, results)
+    summary["properties"] = properties(corpus)
     summary["cases"] = rebuild.digest(corpus)
     summary["results"] = rebuild.digest(results)
     return rows, summary
+
+
+def properties(corpus):
+    """One property can issue many reads. Count tests, source groups and requests separately."""
+    tests = {}
+    for group, entries in corpus.items():
+        for test, inputs in entries.items():
+            if "proptest" not in test and "prop_test" not in test:
+                continue
+            check(group in PROPERTY_GROUPS, f"unexpected property target: {group}")
+            sources = {rebuild.digest([item["library"], item["files"], item["focus"]]) for item in inputs}
+            tests[group + "::" + test] = {"requests": len(inputs), "sources": len(sources)}
+    return {"seed": PROPERTY_SEED, "count": len(tests), "recorded": sum(bool(v["requests"]) for v in tests.values()),
+            "requests": sum(v["requests"] for v in tests.values()), "tests": tests}
 
 
 def qualify(root, tools, oracle, directory, profile):
@@ -1014,6 +1052,9 @@ def qualify(root, tools, oracle, directory, profile):
     mapping = directory / "counterparts.tsv"
     shutil.copyfile(root / "bootstrap/counterparts.tsv", mapping)
     rows, summary = summarize(corpus, results, counterparts(mapping))
+    sources = differences.assertion_sources(root)
+    sites = differences.failure_sites(directory, results, sources)
+    rebuild.write(directory / "failure-sites.json", {"sources": sources, "sites": sites})
     (directory / "coverage.tsv").write_text(render_inventory(rows), encoding="utf-8")
     summary["compiler"] = compiler.file_digest(tools.candidate)
     summary["reference"] = identities

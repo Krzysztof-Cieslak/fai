@@ -1,0 +1,114 @@
+module LiteralLawTests
+
+// Use all 64 bits, including the upper half of the unsigned literal range.
+let generate size seed =
+  let (number, next) = Test.floatAll.gen size seed
+  (Float.toBits number, next)
+
+let words = { gen = generate, show = Int.toString, shrink = Test.int.shrink }
+
+let token expected text =
+  let bytes = Bytes.fromString text
+  let scan = Lex.scan bytes
+  let end = Bytes.length bytes
+  scan.diagnostics = [] && Array.toList scan.tokens = [
+    Syntax.token expected 0 end,
+    Syntax.token Syntax.Eof end end
+  ]
+
+let digits width n acc =
+  let mask = Int.shiftLeft 1 width - 1
+  let digit = String.substring (Int.and n mask) 1 "0123456789abcdef"
+  let remaining = Int.shiftRightLogical n width
+  if remaining = 0 then digit :: acc else digits width remaining (digit :: acc)
+
+// Floor(unsigned(n) / 10) fits in a signed Int. Multiplication and
+// subtraction wrap together to recover the final decimal digit.
+let decimal n =
+  let q = Int.shiftRightLogical n 1 / 5
+  let last = Int.toString (n - q * 10)
+  if q = 0 then last else Int.toString q ++ last
+
+let integer n text = token Syntax.Integer text && LexNumber.integer text = Some n
+
+let signed n =
+  let text = Int.toString n
+  let unsigned = if n < 0 then String.drop 1 text else text
+  let magnitude = if n < 0 then 0 - n else n
+  Expect.isTrue text (integer n (decimal n) && integer magnitude unsigned)
+
+let base prefix width n =
+  let text = prefix ++ String.join "" (digits width n [])
+  Expect.isTrue text (integer n text && integer n (String.toUpper text))
+
+let separators n =
+  let separated prefix width = prefix ++ String.join "_" (digits width n [])
+  Expect.isTrue "separators preserve all significant bits" (integer n (separated "0x" 4) && integer n (separated "0b" 1) && integer n (separated "0o" 3))
+
+let overflow n =
+  let high = Int.or n 0x8000000000000000
+  let beyond prefix width = prefix ++ String.join "" (digits width high []) ++ "0"
+  let invalid text =
+    let errors = (Lex.scan (Bytes.fromString text)).diagnostics
+    match errors with
+    | [error] ->
+      LexNumber.integer text = None && error.code = "FAI1005" && error.span = Syntax.span 0 (String.length text)
+    | _ -> false
+  Expect.isTrue "an extra digit after bit 63 cannot wrap" (List.all invalid [
+    decimal high ++ "0",
+    beyond "0x" 4,
+    beyond "0o" 3,
+    beyond "0b" 1
+  ])
+
+let float value =
+  let text = Float.toString value
+  let raw = if String.contains text "." || String.contains text "e" then text else text ++ ".0"
+  let positive = if String.take 1 raw = "-" then String.drop 1 raw else raw
+  Expect.isTrue raw (token Syntax.Floating positive && FloatLiteral.bits raw = Float.toBits value)
+
+let unicode c = "\\u{" ++ String.join "" (digits 4 (Char.toCode c) []) ++ "}"
+
+let escaped c =
+  match Char.toCode c with
+  | 0 -> "\\0"
+  | 9 -> "\\t"
+  | 10 -> "\\n"
+  | 13 -> "\\r"
+  | 34 -> "\\\""
+  | 92 -> "\\\\"
+  | _ -> Char.toString c
+
+let render chars = String.join "" (List.map Char.toString chars)
+
+let quoted encode chars =
+  let content = List.append ['"', '\\', '\n', '\r', '\t', '\0'] chars
+  let spelling = "\"" ++ String.join "" (List.map encode content) ++ "\""
+  Expect.isTrue spelling (token Syntax.Text spelling && Literal.string spelling = Ok (render content))
+
+let character c =
+  let raw = "'" ++ unicode c ++ "'"
+  Expect.isTrue raw (token Syntax.Character raw && Literal.character raw = Ok (Char.toCode c))
+
+let recover input =
+  let (bits, chars) = input
+  let prefix = Array.unsafeGet (Int.and bits 3) [| "", "\"\\", "\"\\u{", "\"raw" |]
+  let raw = prefix ++ render chars
+  match Literal.string raw with
+  | Ok text -> Expect.isTrue "valid decoded UTF-8" (Bytes.isValidUtf8 (Bytes.fromString text))
+  | Err message -> Expect.isTrue "a decoding error has an explanation" (message <> "")
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "literal decoding laws" [
+  Test.property "signed words and unsigned magnitudes agree" words signed,
+  Test.property "hex literals preserve every bit and accept either case" words (base "0x" 4),
+  Test.property "octal literals preserve every bit" words (base "0o" 3),
+  Test.property "binary literals preserve every bit" words (base "0b" 1),
+  Test.property "interspersed separators leave the word unchanged" words separators,
+  Test.property "magnitudes above one word are rejected at the token" words overflow,
+  Test.property "printed finite decimals recover their original bits" Test.float float,
+  Test.property "quoted strings preserve UTF-8 runs and short escapes" (Test.list Test.char) (quoted escaped),
+  Test.property "Unicode escapes reconstruct the original text" (Test.list Test.char) (quoted unicode),
+  Test.property "Unicode character escapes recover the scalar" Test.char character,
+  Test.property "arbitrary literal spellings return text or a decoding error" (Test.tuple2 Test.int (Test.list Test.char)) recover
+]

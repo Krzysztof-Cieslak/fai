@@ -284,3 +284,109 @@ let route calls candidates width blocks =
     // with the same identity and width from every predecessor.
     let another current _ = routeSlot calls candidates None width current
     List.foldl another primary (List.range 1 Owned.storageLimit)
+
+// A merge can keep both input lists until it compares their heads. Whichever
+// input it advances dies on the selected edge. Only move that cleanup into a
+// successor belonging exclusively to the edge, preserving the release order.
+predecessor : List Owned.Block -> Int -> Option Owned.Block
+let predecessor blocks dest =
+  let reaches block = List.member dest (Anf.targets block.exit)
+  if dest = 0 then
+    None
+  else
+    match List.filter reaches blocks with
+    | [block] ->
+      match block.exit with
+      | Anf.Branch _ yes no -> if yes <> no then Some block else None
+      | _ -> None
+    | _ -> None
+
+// Reconstruct a dominating projection from the actual control flow. A join,
+// a jump with new block arguments or a path outside the budget loses the fact.
+priorWidth : List Owned.Block -> Int -> Int -> Int -> Option Int
+let priorWidth blocks dest owner fuel =
+  if fuel <= 0 then
+    None
+  else
+    match predecessor blocks dest with
+    | None -> None
+    | Some prior ->
+      let widths = List.foldl inspect Dict.empty prior.steps
+      match Dict.get owner widths with
+      | Some width -> if width > 0 then Some width else None
+      | None ->
+        if Set.member owner prior.inherited then
+          priorWidth blocks prior.label.id owner (fuel - 1)
+        else
+          None
+
+internal inheritedWidth : List Owned.Block -> Owned.Block -> Int -> Option Int
+let inheritedWidth blocks block owner =
+  if Set.member owner block.inherited then priorWidth blocks block.label.id owner 8 else None
+
+let cleanup drops owner =
+  List.map (fun id -> if id = owner then Owned.Reset id else Owned.Drop id) drops
+
+let construction hole steps =
+  match steps with
+  | [] -> None
+  | Owned.Eval { id, op = Anf.Make _ fields | _ } None :: _ ->
+    if id = hole then Some (List.length fields) else None
+  | Owned.Eval binding _ :: rest -> if barrier binding.op then None else construction hole rest
+  | Owned.Reset _ :: _ -> None
+  | _ :: rest -> construction hole rest
+
+type Edge = { cell : Int, drops : List Int, owner : Int }
+
+selectEdge : Anf.Function -> Dict Int Int -> List Owned.Block -> Dict Int Edge -> Owned.Block -> Dict Int Edge
+let selectEdge fn parents blocks selected block =
+  match block.exit with
+  | Anf.Link [hole] args ->
+    let dest = block.label.id
+    match (predecessor blocks dest, construction hole.cell block.steps) with
+    | (Some prior, Some width) ->
+      match prior.exit with
+      | Anf.Branch _ yes _ ->
+        let drops = if yes = dest then prior.yes else prior.no
+        let consumed item =
+          let (owner, next) = item
+          List.member owner drops && Dict.get next parents = Some owner && priorWidth blocks dest owner 8 = Some width
+        match List.find consumed (List.zip fn.arguments args) with
+        | Some (owner, _) ->
+          Dict.insert dest { cell = hole.cell, drops = drops, owner = owner } selected
+        | None -> selected
+      | _ -> selected
+    | _ -> selected
+  | _ -> selected
+
+applyEdge : Dict Int Edge -> Owned.Block -> Owned.Block
+let applyEdge selected block =
+  match block.exit with
+  | Anf.Branch _ yes no -> { block with
+    no = if Dict.member no selected then [] else block.no,
+    yes = if Dict.member yes selected then [] else block.yes
+  }
+  | _ ->
+    match Dict.get block.label.id selected with
+    | None -> block
+    | Some edge ->
+      let rebuild step =
+        match step with
+        | Owned.Eval binding None ->
+          if binding.id = edge.cell then
+            Owned.Eval binding (Some (Owned.Recycled edge.owner))
+          else
+            step
+        | _ -> step
+      { block with
+        inherited = Set.union block.inherited (Set.fromList edge.drops),
+        steps = List.append (cleanup edge.drops edge.owner) (List.map rebuild block.steps)
+      }
+
+internal linked : Anf.Function -> Dict Int Int -> List Owned.Block -> List Owned.Block
+let linked fn parents blocks =
+  if Dict.isEmpty parents || List.length blocks > 64 then
+    blocks
+  else
+    let selected = List.foldl (selectEdge fn parents blocks) Dict.empty blocks
+    if Dict.isEmpty selected then blocks else List.map (applyEdge selected) blocks

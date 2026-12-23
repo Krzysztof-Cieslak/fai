@@ -8,12 +8,16 @@ internal type Value =
   | Text String
   | Wide Int
   | Cell Int (List Int)
+  | Absent
+  | Lambda Int
+  | Function Global.Name
+  | Prefix Global.Name (List Int)
 
 internal type Table = Dict Int Value
 
 let slot values id =
   match Dict.get id values with
-  | None | Some (Raw _) -> false
+  | None | Some (Raw _) | Some Absent -> false
   | Some _ -> true
 
 let encoded value =
@@ -39,6 +43,14 @@ let observe repr known binding =
     | None -> known
   | Anf.Immediate n -> if Int.and n 1 = 1 then remember (Immediate n) else known
   | Anf.StringValue text -> remember (Text text)
+  | Anf.Closure index [] -> remember (Lambda index)
+  | Anf.GlobalValue name -> remember (Function name)
+  | Anf.EmptyOption -> remember Absent
+  | Anf.OptionCast arg -> if Dict.get arg known = Some Absent then remember Absent else known
+  | Anf.Encode arg ->
+    // Both private absence markers become the same immediate None in
+    // a uniform slot. A present payload can itself be the immediate 1.
+    if Dict.get arg known = Some Absent then remember (Immediate 1) else known
   | Anf.Box arg | Anf.Native (DataOp.TagInteger DataOp.Proven) [arg] ->
     match integer known arg with
     | Some n -> remember (encoded n)
@@ -49,6 +61,16 @@ let observe repr known binding =
     else
       known
   | _ -> known
+
+// Only a known uniform target can save a strict prefix. Equal or greater
+// arity executes code and cannot be replaced by a constant.
+internal partial : Global.Name -> Int -> List Int -> Int -> Table -> Table
+let partial name arity args id known =
+  let count = List.length args
+  if count > 0 && count <= 8 && count < arity && List.all (slot known) args then
+    Dict.insert id (Prefix name args) known
+  else
+    known
 
 internal closed : Dict Int Anf.Rep -> List Anf.Binding -> Int -> Bool
 let closed repr bindings result =

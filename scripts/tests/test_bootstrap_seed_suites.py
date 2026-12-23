@@ -22,7 +22,8 @@ class SeedSuites(unittest.TestCase):
         self.project = self.folder / "compiler"
         (self.project / "tests").mkdir(parents=True)
         for name in ("First", "Second"):
-            (self.project / "tests" / f"{name}.fai").write_text(f"module {name}\n")
+            (self.project / "tests" / f"{name}.fai").write_text(
+                f'module {name}\n  Test.property "π:λ" Test.int predicate\n')
 
     @staticmethod
     def report(path, package="a"):
@@ -33,10 +34,11 @@ class SeedSuites(unittest.TestCase):
                                 "notRun", "blocked", "filteredOut"), 0)
         config = {"seed": 42, "trials": 128, "maxSize": 100}
         event = {"kind": "test", "status": "passed", "suite": suite, "path": names, "source": source,
+                 "location": {"line": 2, "column": 3},
                  "id": json.dumps([source, suite, "tests", names]), **config}
         return {"schemaVersion": 2, "diagnostics": [], "ok": True, "config": config,
-                "focused": False, "events": [event], "total": 1, "passed": 1,
-                "summary": {**counts, "named": 1, "total": 1, "passed": 1}}
+                "focused": False, "events": [event], "total": 1, "passed": 1, "notRun": 0, "seed": 42,
+                "summary": {**counts, "named": 1, "total": 1, "passed": 1, "examples": 0, "properties": 0}}
 
     def exercise(self):
         def execute(args, capture_output, timeout):
@@ -110,6 +112,37 @@ class SeedSuites(unittest.TestCase):
         record["reports"]["tests/Second.fai"]["report"]["events"][0]["trials"] = 1
         with self.assertRaisesRegex(ValueError, "incomplete"):
             verify.seed_cases(record)
+
+    def test_seed_in_header_must_match_each_report(self):
+        record, _ = self.exercise()
+        record["reports"]["tests/First.fai"]["report"]["seed"] = 99
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            verify.seed_cases(record)
+
+    def test_generated_properties_are_identified_by_their_calls(self):
+        record, _ = self.exercise()
+        (self.project / "tests/Second.fai").write_text('module Second\n  Test.test "π:λ" case\n')
+        self.assertEqual(verify.suite_declarations(self.project, record)["properties"], [["First", "π:λ"]])
+
+    def test_a_declaration_missing_from_both_compilers_is_rejected(self):
+        record, _ = self.exercise()
+        with (self.project / "tests/First.fai").open("a") as stream:
+            stream.write('  Test.test "also checked" case\n')
+        with self.assertRaisesRegex(ValueError, "unexecuted"):
+            verify.suite_declarations(self.project, record)
+
+    def test_a_source_site_may_not_supply_two_tests(self):
+        record, _ = self.exercise()
+        events = record["reports"]["tests/First.fai"]["report"]["events"]
+        events.append(deepcopy(events[0]))
+        with self.assertRaisesRegex(ValueError, "repeated"):
+            verify.suite_declarations(self.project, record)
+
+    def test_name_at_the_recorded_location_must_match(self):
+        record, _ = self.exercise()
+        (self.project / "tests/First.fai").write_text('module First\n  Test.test "different" case\n')
+        with self.assertRaisesRegex(ValueError, "test name differs"):
+            verify.suite_declarations(self.project, record)
 
 
 class DiscoveryTests(unittest.TestCase):

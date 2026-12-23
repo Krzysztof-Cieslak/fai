@@ -33,6 +33,23 @@ let emptyInput _ =
     "sum : Int -> List ({ weight : Int | _ }) -> Int\nlet sum n xs =\n  match xs with\n  | [] -> n\n  | x :: rest -> sum (n + x.weight) rest\n"
   builds (read ++ "example: sum 0 [] = 0")
 
+let localResult _ =
+  builds "keep : Result Int { code : Int } -> Bool\nlet keep r = r <> Err { code = 0 }\nlet f n =\n  let result = Ok n\n  match result with\n  | Err e -> e.code\n  | Ok x -> if keep result then x else 0"
+
+let changedRecord _ =
+  let prefix = "keep : Result Int "
+  let suffix =
+    " -> Bool\nlet keep _ = true\nlet f n =\n  let result = Ok n\n  let saved = result\n  match result with\n  | Err e -> e.code\n  | Ok x -> if keep saved then x else 0"
+  let small = prefix ++ "{ code : Int }" ++ suffix
+  let bigger = prefix ++ "{ a : Bool, code : Int }" ++ suffix
+  let changed text db =
+    let loaded = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] loaded
+  let base = DataTests.compile small
+  let warm = changed bigger base.db
+  let restored = changed small warm.db
+  Expect.isTrue "a later annotation moves the field of the same computed result" (List.isEmpty base.output.diagnostics && List.isEmpty warm.output.diagnostics && warm.output = (DataTests.compile bigger).output && Dict.get "M.f" base.output.objects <> Dict.get "M.f" warm.output.objects && restored.output = base.output)
+
 let residual _ =
   let request = { base = 2, inherited = Some (7, "x") }
   let scope = RecordLayout.scope [(3, "x")] (Dict.singleton (-1) 0)
@@ -117,6 +134,8 @@ let editCallback _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "record evidence" [
+  Test.test "a later use closes a local result's error record" localResult,
+  Test.test "a changed error record updates an earlier projection" changedRecord,
   Test.test "closed record and scalar arrows need no offsets" (fun _ ->
     Expect.isTrue "no offsets" (OffsetEvidence.keys (Poly.arrow Poly.int Poly.pure Poly.int) = [] && OffsetEvidence.keys (row None [
       "x"

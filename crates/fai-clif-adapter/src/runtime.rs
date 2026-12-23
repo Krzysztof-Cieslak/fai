@@ -281,6 +281,7 @@ pub(crate) fn functions() -> Addresses {
 pub(crate) fn data() -> Addresses {
     BTreeMap::from([
         ("FAI_CLOSURE_DESC", (&raw const rt::FAI_CLOSURE_DESC).cast()),
+        ("FAI_PAP_DESC", (&raw const rt::FAI_PAP_DESC).cast()),
         ("FAI_STACK_CLOSURE_DESC", (&raw const rt::FAI_STACK_CLOSURE_DESC).cast()),
         ("FAI_STACK_PAP_DESC", (&raw const rt::FAI_STACK_PAP_DESC).cast()),
         ("FAI_STRING_DESC", (&raw const rt::FAI_STRING_DESC).cast()),

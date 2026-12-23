@@ -40,6 +40,26 @@ class OutcomeTests(unittest.TestCase):
             receipts.outcomes(self.folder, self.expected)
 
 
+class InventoryTests(unittest.TestCase):
+    def test_different_targets_may_have_the_same_leaf_name(self):
+        receipts.independent_tests({"fai-core::map"}, ["fai-tests::array::map"], ["fai-cli::run::map"])
+
+    def test_a_direct_image_test_cannot_also_count_as_an_edit_test(self):
+        case = "fai-tests::ordered_arrays::edit"
+        with self.assertRaisesRegex(ValueError, "duplicate retained image"):
+            receipts.independent_tests({case}, [case], [])
+
+    def test_a_native_client_test_cannot_also_count_as_a_direct_image_test(self):
+        case = "fai-tests::native::build"
+        with self.assertRaisesRegex(ValueError, "duplicate installed client"):
+            receipts.independent_tests(set(), [case], [case])
+
+    def test_a_client_test_cannot_also_count_as_a_compiler_case(self):
+        case = "fai-tests::cli::check"
+        with self.assertRaisesRegex(ValueError, "duplicate installed client"):
+            receipts.independent_tests({case}, [], [case])
+
+
 class NativeTests(unittest.TestCase):
     def setUp(self):
         self.case = {"kind": "execute", "files": [["M.fai", "module M"]], "focus": "M.fai",

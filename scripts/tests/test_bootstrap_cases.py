@@ -160,6 +160,71 @@ class CaptureTests(unittest.TestCase):
             cases.check_trap(-11, "", "aot")
 
 
+class PropertyTests(unittest.TestCase):
+    def test_a_named_unit_case_cannot_replace_a_generated_law(self):
+        groups = {"fai-types::prop_tests::symmetric": {("TypeLawTests", "symmetric")}}
+        names = {("TypeLawTests", "9:symmetric", "symmetric")}
+        with self.assertRaisesRegex(ValueError, "generated Fai property"):
+            cases.verify_counterparts(groups, names, properties=[["OtherTests", "symmetric"]])
+
+    def test_a_generated_counterpart_is_verified_at_its_declaring_module(self):
+        groups = {"fai-rc::proptests::publication": {("OwnershipLawTests", "publication")}}
+        names = {("OwnershipLawTests", "11:publication", "publication")}
+        cases.verify_counterparts(groups, names, properties=[["OwnershipLawTests", "publication"]])
+
+    def test_compiler_libraries_include_the_entire_property_catalog(self):
+        with patch.object(cases.subprocess, "check_output", return_value="prop_tests::unify: test\n") as command:
+            self.assertEqual(cases.selected("fai-types", "binary"), ["prop_tests::unify"])
+            self.assertNotIn("--skip", command.call_args.args[0])
+
+    def test_a_mixed_integration_binary_keeps_its_reviewed_selection(self):
+        with patch.object(cases.subprocess, "check_output", return_value="ordinary: test\n") as command:
+            self.assertEqual(cases.selected("fai-tests::fixtures", "binary"), ["ordinary"])
+            self.assertIn("--skip", command.call_args.args[0])
+
+    def test_the_seed_is_pinned_and_external_case_limits_are_removed(self):
+        test = "proptests::map"
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(cases.os.environ, {"PROPTEST_RNG_SEED": "3", "PROPTEST_CASES": "1",
+                                             "FAI_BOOTSTRAP_REPLAY": "/stale"}), \
+                patch.object(cases.subprocess, "run") as command:
+            command.return_value.returncode = 0
+            command.return_value.stdout = f"test {test} ... ok\n".encode()
+            command.return_value.stderr = b""
+            cases.run_tests(Path(tmp), "fai-codegen", "binary", Path(tmp) / "results", [test])
+            args = command.call_args.args[0]
+            self.assertIn("--exact", args)
+            self.assertNotIn("--skip", args)
+            env = command.call_args.kwargs["env"]
+            self.assertNotIn("PROPTEST_CASES", env)
+            self.assertNotIn("FAI_BOOTSTRAP_REPLAY", env)
+            self.assertEqual(env["PROPTEST_RNG_SEED"], "42")
+            self.assertEqual(env["PROPTEST_DISABLE_FAILURE_PERSISTENCE"], "1")
+
+    def test_many_queries_on_one_input_are_not_many_property_tests(self):
+        sample = program("scheme", "swap", "'a -> 'a")
+        groups = {"fai-types": {"prop_tests::symmetric": [sample, sample], "tests::ordinary": [sample],
+                                "evidence::proptests::rows": []}}
+        summary = cases.properties(groups)
+        self.assertEqual(summary, {"count": 2, "recorded": 1, "requests": 2, "seed": 42, "tests": {
+            "fai-types::prop_tests::symmetric": {"requests": 2, "sources": 1},
+            "fai-types::evidence::proptests::rows": {"requests": 0, "sources": 0},
+        }})
+
+    def test_property_from_an_unreviewed_binary_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "property target"):
+            cases.properties({"fai-tests::native": {"proptests::test": []}})
+
+    def test_smart_constructor_detection_follows_the_actual_callee(self):
+        entry = {"registers": [], "blocks": [{"steps": [
+            ["eval", 1, 10, ["call", ["M", "cons"]], [0], None],
+        ]}]}
+        definition = {"entry": entry, "lambdas": []}
+        self.assertEqual(obs.owner_predicate("ownerOp", ["@cons"], definition), ["@cons", True])
+        entry["blocks"][0]["steps"][0][3][1][0] = "Other"
+        self.assertEqual(obs.owner_predicate("ownerOp", ["@cons"], definition), ["@cons", False])
+
+
 class WorkerIdentityTests(unittest.TestCase):
     def setUp(self):
         self.worker = "fai-tests::bounds_safety::bounds_worker"
@@ -233,6 +298,12 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reach the assertion"):
             self.verify([self.request], False)
 
+    def test_an_unrelated_read_after_an_ir_receipt_cannot_explain_a_failure(self):
+        last = program("ownership", "other", None)
+        with self.assertRaisesRegex(ValueError, "last measurement"):
+            cases.verify_replay(self.test, [self.request, last], [self.request, self.receipt, last],
+                                self.answers, True, False)
+
     def test_altered_ir_is_not_a_match(self):
         with self.assertRaisesRegex(obs.Difference, "delivered measurement"):
             self.verify([self.request, {**self.receipt, "expected": ["function other"]}])
@@ -244,6 +315,17 @@ class ReplayTests(unittest.TestCase):
     def test_repeated_receipt_is_not_an_extra_assertion(self):
         with self.assertRaisesRegex(obs.Difference, "receipt count"):
             self.verify([self.request, self.receipt, self.receipt])
+
+    def test_an_instruction_receipt_cannot_precede_its_request(self):
+        with self.assertRaisesRegex(obs.Difference, "delivered measurement"):
+            self.verify([self.receipt, self.request])
+
+    def test_a_late_receipt_is_not_bound_to_its_execution(self):
+        request = program("execute", "main", [0, "answer", 42, 0, 0])
+        receipt = {**request, "kind": "replayedExecution"}
+        answers = {request["files"][0][1]: request["expected"]}
+        with self.assertRaisesRegex(obs.Difference, "delivered measurement"):
+            cases.verify_replay(self.test, [request] * 2, [request] * 2 + [receipt] * 2, answers, False, True)
 
     def test_shape_failure_wins_over_the_abi(self):
         self.assertEqual(cases.classify([self.request], [self.request], ir=False), "different")
@@ -279,6 +361,11 @@ class QueryReplayTests(unittest.TestCase):
         with self.assertRaisesRegex(obs.Difference, "receipt definition"):
             cases.verify_queries("t", [self.request], log, [self.reply], True)
 
+    def test_receipt_from_another_helper(self):
+        log = [self.request, {**self.receipt, "origin": "crates/fai-types/src/other.rs"}]
+        with self.assertRaisesRegex(obs.Difference, "receipt origin"):
+            cases.verify_queries("t", [self.request], log, [self.reply], True)
+
     def test_repeated_query_has_one_receipt_per_read(self):
         log = [self.request, self.receipt] * 2
         cases.verify_queries("t", [self.request] * 2, log, [self.reply] * 2, True)
@@ -291,6 +378,14 @@ class QueryReplayTests(unittest.TestCase):
     def test_a_passing_query_must_consume_the_final_input(self):
         with self.assertRaisesRegex(obs.Difference, "complete query inputs"):
             cases.verify_queries("t", [self.request] * 2, [self.request, self.receipt], [self.reply] * 2, True)
+
+    def test_a_failed_query_may_stop_immediately_after_its_reply(self):
+        cases.verify_queries("t", [self.request] * 2, [self.request, self.receipt], [self.reply] * 2, False)
+
+    def test_a_later_reference_read_cannot_be_a_failed_query_receipt(self):
+        last = program("ownership", "other", None)
+        with self.assertRaisesRegex(ValueError, "last measurement"):
+            cases.verify_queries("t", [self.request, last], [self.request, self.receipt, last], [self.reply], False)
 
     def test_observation_uses_the_candidate_value(self):
         row = {"module": "M", "bindings": {"M.foo": {"type": "String"}}}

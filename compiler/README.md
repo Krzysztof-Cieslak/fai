@@ -345,6 +345,9 @@ for later instantiations. Rust keeps local row variables monomorphic. The
 answers for multiple record layouts. For single-use generalized locals the
 reference check compares the concrete use and pins the generalized binder.
 This extension is private to the experimental compiler.
+Computed local data and destructuring bindings stay monomorphic. A later
+constraint on the stored value can establish an earlier projection's layout
+even when the two uses are in different match arms.
 
 Direct options use the payload as the `Some` value. `None` is an immediate
 when every payload is a pointer; otherwise it is a distinct immortal sentinel.
@@ -357,14 +360,21 @@ payloads and uncertain shapes remain boxed. Fields,
 closure environments, first-class calls and comparisons cross explicit
 uniform conversions. Bounded same-file dictionary selections can evaluate
 the receiver's branches, bind captures, and run a selected scalar method
-directly. Unknown dictionaries use normal dispatch. Compare identical
+directly. A local choice between two literal instances can keep just the
+Boolean evaluated at its original binding. Up to four direct uses, including
+aliases, read that saved result. Effects and traps in the condition still
+occur once, before intervening statements or method arguments. Computed
+method initializers, escaping aliases and unknown receivers keep ordinary
+dispatch. Compare identical
 source with `no-options`, `no-results` or `no-dictionaries`.
 
 For an eligible `(Int, state)` pair the direct entry returns the owned
 uniform state followed by a raw integer. A first-class return rebuilds the
 boxed pair in source order. Branch joins and compatible recursive transfers
 keep both lanes together. `no-spread` disables this representation and Float
-aggregate spreading. A `List.map` directly over `List.range` can build the
+aggregate spreading. `no-scalar-replacement` additionally disables separate
+Result tags and payloads, matching the Rust allocation control. A `List.map`
+directly over `List.range` can build the
 output spine without the input spine, evaluating each bound once. A length
 consumer can count matches without an intermediate filtered spine when the
 element type is known to be free of native resources. `no-fusion` keeps the
@@ -373,9 +383,12 @@ and reports.
 
 `no-static` disables permanent data construction in the `program` compiler.
 Closed compact cells can contain immediate values and relocations to other
-permanent objects, including full-width integer boxes. A mutable link or a
-pending storage token prevents the substitution. Each copy of a combined
-mutual loop carries its own private literal graph.
+permanent objects, including full-width integer boxes and capture-free
+functions. Both absence markers become the uniform `None` tag in stored fields.
+An escaping partial application of a known function can use a permanent
+prefix of one to eight such slots. A saturated application still runs.
+A mutable link or a pending storage token prevents the substitution.
+Each copy of a combined mutual loop carries its own private literal graph.
 
 ### Comparing compiler generations
 

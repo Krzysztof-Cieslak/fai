@@ -803,7 +803,7 @@ def slot_access(definition, needle):
 
 def owner_positions(definition, needle):
     """Use operation positions, never Rust text offsets, to order ownership predicates."""
-    check(needle in {"bytesSlice", "bytesSliceOwned", "regexSlice", "letmany",
+    check(needle in {"bytesSlice", "bytesSliceOwned", "regexSlice", "letmany", "@cons",
                      "intBox", "(+ ", "dup ", "(dup %0)"}, f"unknown ownership predicate {needle!r}")
     for index, fn in enumerate([definition["entry"], *(f for _, f in definition["lambdas"])]):
         types = dict(fn["registers"])
@@ -839,6 +839,8 @@ def owner_positions(definition, needle):
                 found = op == ["box"] and types[args[0]] == "int" and reg in duplicates
             elif needle == "(+ ":
                 found = op == ["arithmetic", "+"] and types[reg] == "int"
+            elif needle == "@cons":
+                found = op[0] in {"call", "global"} and op[1] == ["M", "cons"]
             if found:
                 yield index, pos, 0
 

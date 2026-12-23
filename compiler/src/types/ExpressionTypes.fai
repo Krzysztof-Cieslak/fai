@@ -66,24 +66,66 @@ let listElements ctx site items state =
       suiteItems ctx site context effect rest [(row, effect)] b
     | _ -> (ty, elements ctx ty rest next)
 
+partial : Context -> Int -> Int -> Bool
+let partial ctx head count =
+  match Dict.get head ctx.body.nodes with
+  | Some (Functional.Alias inner) -> partial ctx inner count
+  | Some (Functional.Reference name) ->
+    match Dict.get name ctx.targets with
+    | Some (FunctionInfo.Function signature) -> count < signature.arity
+    | _ -> false
+  | _ -> false
+
+// A computed value has a single physical layout. Keep its variables in
+// the enclosing solver so a later use can fix the layout of an earlier
+// pattern. A partial call with a known unsaturated entry still constructs
+// a function: its row offsets are supplied at each use of the saved prefix.
+value : Context -> Int -> Bool
+let value ctx site =
+  match Dict.get site ctx.body.nodes with
+  | Some (Functional.Lambda _ _) | Some (Functional.Constant _) | Some (Functional.Local _) | Some (Functional.Reference _) ->
+    true
+  | Some (Functional.Alias inner) -> value ctx inner
+  | Some (Functional.Tuple items) | Some (Functional.ListValue items) | Some (Functional.ArrayValue items) ->
+    List.all (value ctx) items
+  | Some (Functional.Application head args) -> partial ctx head (List.length args)
+  | _ -> false
+
 sequence : Context -> List Functional.Arm -> Int -> State -> Poly.Id * State
 let sequence ctx bindings last state =
   match bindings with
   | [] -> infer ctx last state
   | first :: rest ->
-    let inner = { ctx with level = ctx.level + 1 }
+    let general =
+      match first.pattern with
+      | Functional.Pattern _ (Functional.Bind _) -> value ctx first.body
+      | _ -> false
+    let inner = if general then { ctx with level = ctx.level + 1 } else ctx
     let (ty, next) = infer inner first.body state
-    let checked = PatternTypes.binding ctx first.pattern ty next
+    let checked =
+      if general then
+        PatternTypes.binding ctx first.pattern ty next
+      else
+        PatternTypes.parameter ctx first.pattern ty next
     sequence ctx rest last checked
 
-arms : Context -> Poly.Id -> Poly.Id -> List Functional.Arm -> State -> State
-let arms ctx input output cases state =
+// Only problems in this match's patterns can make its matrix unreliable.
+// A diagnostic in the scrutinee, an arm body or another match is independent.
+arms : Context -> Poly.Id -> Poly.Id -> List Functional.Arm -> List Functional.Problem -> State -> List Functional.Problem * State
+let arms ctx input output cases problems state =
   match cases with
-  | [] -> state
+  | [] -> (problems, state)
   | first :: rest ->
-    let bound = PatternTypes.check ctx first.pattern input state
-    let (ty, next) = infer ctx first.body bound
-    arms ctx input output rest (Constraints.same ctx first.body ty output next)
+    let bound = PatternTypes.check ctx first.pattern input { state with errors = [] }
+    let checked = { bound with errors = List.append bound.errors state.errors }
+    let (ty, next) = infer ctx first.body checked
+    let merged =
+      match Unify.unify ty output next.solver with
+      | Ok solver -> { next with solver = solver }
+      | Err Unify.Mismatch ->
+        Constraints.mismatch ctx first.body "the arms of a `match`" output ty next
+      | Err reason -> Constraints.problem ctx first.body "FAI3001" reason next
+    arms ctx input output rest (List.append bound.errors problems) merged
 
 tuple : Context -> List Int -> List Poly.Id -> State -> Poly.Id * State
 let tuple ctx ids reversed state =
@@ -336,9 +378,9 @@ let expression ctx site op state =
   | Functional.Match scrutinee cases ->
     let (input, first) = infer ctx scrutinee state
     let (result, second) = Constraints.fresh ctx first
-    let checked = arms ctx input result cases second
+    let (problems, checked) = arms ctx input result cases [] second
     let patterns = List.map (fun arm -> arm.pattern) cases
-    (result, PatternTypes.coverage ctx scrutinee patterns checked)
+    (result, PatternTypes.coverage ctx scrutinee patterns problems checked)
 
 internal infer : Context -> Int -> State -> Poly.Id * State
 let infer ctx id state =

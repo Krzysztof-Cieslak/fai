@@ -125,21 +125,19 @@ let check ctx pattern expected before =
 
 cover : Context -> Int -> List Functional.Pattern -> String -> State -> State
 let cover ctx site patterns message state =
-  if not (List.isEmpty state.errors) then
-    state
-  else
-    match PatternMatrix.check ctx.constructors patterns with
-    | PatternMatrix.Complete -> state
-    | PatternMatrix.Incomplete -> Constraints.error ctx site "FAI4001" message state
-    | PatternMatrix.Redundant id ->
-      Constraints.error ctx id "FAI4002" "this match arm is unreachable" state
-    | PatternMatrix.TooLarge ->
-      Constraints.error ctx site "FAI7001" "pattern analysis budget exhausted" state
+  let (status, redundant) = PatternMatrix.check ctx.constructors patterns
+  let report current id = Constraints.error ctx id "FAI4002" "this match arm is unreachable" current
+  let next = List.foldl report state redundant
+  match status with
+  | PatternMatrix.Complete -> next
+  | PatternMatrix.Incomplete -> Constraints.error ctx site "FAI4001" message next
+  | PatternMatrix.TooLarge ->
+    Constraints.error ctx site "FAI7001" "pattern analysis budget exhausted" next
 
-internal coverage : Context -> Int -> List Functional.Pattern -> State -> State
-let coverage ctx site patterns state =
+internal coverage : Context -> Int -> List Functional.Pattern -> List Functional.Problem -> State -> State
+let coverage ctx site patterns problems state =
   let message = "this match does not cover every case"
-  if List.isEmpty state.errors then
+  if List.isEmpty problems then
     cover ctx site patterns message state
   else
     // A missing constructor or an incompatible closed row cannot cover
@@ -155,18 +153,27 @@ let coverage ctx site patterns state =
             problem.reason.code = "FAI3001"
           | Functional.Pattern _ (Functional.Case _ _) -> problem.reason.code = "FAI2012"
           | _ -> false
-      not (List.any invalid state.errors)
+      not (List.any invalid problems)
     let remaining = List.filter valid patterns
-    if List.length remaining < List.length patterns && PatternMatrix.check ctx.constructors remaining = PatternMatrix.Incomplete then
-      Constraints.error ctx site "FAI4001" message state
+    if List.length remaining < List.length patterns then
+      let (status, _) = PatternMatrix.check ctx.constructors remaining
+      if status = PatternMatrix.Incomplete then
+        Constraints.error ctx site "FAI4001" message state
+      else
+        state
     else
       state
 
 internal parameter : Context -> Functional.Pattern -> Poly.Id -> State -> State
 let parameter ctx pattern ty state =
-  cover ctx (Functional.site pattern) [
-    pattern
-  ] "this parameter pattern does not cover every case" (check ctx pattern ty state)
+  let bound = check ctx pattern ty { state with errors = [] }
+  let next = { bound with errors = List.append bound.errors state.errors }
+  if List.isEmpty bound.errors then
+    cover ctx (Functional.site pattern) [
+      pattern
+    ] "this parameter pattern does not cover every case" next
+  else
+    next
 
 internal parameters : Context -> List Functional.Pattern -> List Poly.Id -> State -> State
 let parameters ctx patterns types state =

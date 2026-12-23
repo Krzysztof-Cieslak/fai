@@ -164,6 +164,43 @@ let exact text expected =
   Expect.isTrue (String.join "; " (List.map (fun d ->
     d.issue.message) result.output.diagnostics)) (entries = expected)
 
+let variants = "type T = | A | B\n// λ\n"
+
+let repeatedArms _ = exact (variants ++ "let f x = match x with | A -> 1 | A -> 2 | A -> 3") [
+  ("FAI4001", Syntax.span 48 49, "this match does not cover every case"),
+  ("FAI4002", Syntax.span 64 72, "this match arm is unreachable"),
+  ("FAI4002", Syntax.span 73 81, "this match arm is unreachable")
+]
+
+let armResult _ = exact (variants ++ "let f x = match x with | A -> 1 | A -> 2 | B -> true") [
+  ("FAI4002", Syntax.span 64 72, "this match arm is unreachable"),
+  ("FAI3001", Syntax.span 80 84, "type mismatch in the arms of a `match`: `'a` vs `Bool`")
+]
+
+let independent _ = diagnostics (variants ++ "let f x y =\n  let a = match x with | A -> 1\n  match y with | B -> a") [
+  ("FAI4001", "x"),
+  ("FAI4001", "y")
+]
+
+let nestedMatches _ = diagnostics (variants ++ "let f x y = match x with | A -> (match y with | B -> 2)") [
+  ("FAI4001", "x"),
+  ("FAI4001", "y")
+]
+
+let repairArms _ =
+  let bad = variants ++ "let f x = match x with | A -> 1 | A -> 2 | A -> 3"
+  let moved = "// λ\n" ++ bad
+  let good = variants ++ "let f x = match x with | A -> 1 | B -> 2"
+  let run text db =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.put "M" (source text) db)
+  let first = DataTests.compile bad
+  let shifted = run moved first.db
+  let fixed = run good shifted.db
+  let reverted = run bad fixed.db
+  Expect.isTrue "movement, repair and reversion preserve every diagnostic" (List.length first.output.diagnostics = 3 && Dict.isEmpty first.output.objects && shifted.output = (DataTests.compile moved).output && fixed.output = (DataTests.compile good).output && Dict.member "M.f" fixed.output.objects && reverted.output = first.output)
+
 let repeatedBinder _ =
   let text = "let f t = match t with | (a, a) | (a, _) -> a"
   exact text [("FAI2025", Syntax.span 38 39, "a name is bound more than once in this alternative")]
@@ -202,6 +239,11 @@ let application _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "independent declaration and body errors" [
+  Test.test "every redundant arm and the uncovered scrutinee retain their byte ranges" repeatedArms,
+  Test.test "an incompatible arm result leaves unreachable arms visible" armResult,
+  Test.test "one incomplete match does not suppress a later match" independent,
+  Test.test "a nested match and its parent have separate coverage" nestedMatches,
+  Test.test "all arm diagnostics agree with clean analysis after edits" repairArms,
   Test.test "a nested module cannot use a peer type's name" collision,
   Test.test "the nested module itself has no value" moduleValue,
   Test.test "a repeated name cannot share an alternative's slot" repeatedBinder,

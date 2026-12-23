@@ -147,6 +147,36 @@ let capture _ =
 
 let branches = "if x = 0 then { Score with score y = y + 1 } else { Score with score y = y - 1 }"
 
+let captured =
+  "if x % 2 = 0 then { Score with score y = y + x } else { Score with score y = y - x }"
+
+let saved suffix = "let f x =\n  let d = " ++ captured ++ "\n  let alias = d\n  " ++ suffix
+
+let selectedOnce _ =
+  let source =
+    "foreign \"select_score\" choose : Int -> Bool / { Console }\nlet f x =\n  let d = if choose x then { Score with score n = n + x } else { Score with score n = n - x }\n  let alias = d\n  d.score 1 + alias.score 2"
+  match lower source FunctionalOptimize.enabled with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    let selects binding =
+      match binding.op with
+      | Anf.External { symbol = "select_score" | _ } _ -> true
+      | _ -> false
+    let ops = List.concatMap (fun b -> b.bindings) def.entry.blocks
+    Expect.isTrue source (List.length (List.filter selects ops) = 1 && Dict.isEmpty def.lambdas && not (List.any dispatch ops))
+
+let editCaptured _ =
+  let run expression db =
+    let source = "module M\n" ++ preamble ++ saved expression
+    let loaded = FunctionalBackend.put "M" (Bytes.fromString source) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] loaded
+  let db = FunctionalBackend.empty 4096
+  let a = run "d.score x + alias.score 1" db
+  let b = run "(d, alias.score 1)" a.db
+  let c = run "(d, alias.score 1)" db
+  let d = run "d.score x + alias.score 1" b.db
+  Expect.isTrue "an escaping receiver keeps the dictionary until the last use is repaired" (List.isEmpty a.output.diagnostics && List.isEmpty b.output.diagnostics && a.output.objects <> b.output.objects && b.output = c.output && d.output = a.output)
+
 let large _ =
   let uses = List.map (fun i -> "d.score " ++ Int.toString i) (List.range 0 80)
   indirect true 80 ("let f x =\n  let d = " ++ branches ++ "\n  (" ++ String.join ", " uses ++ ")")
@@ -171,6 +201,18 @@ let tests = Test.describe "dictionary choice reduction" [
   Test.test "receiver used twice" (fun _ ->
     specialized ("let f n =\n  let d = " ++ literal ++ "\n  d.score n + d.score n")),
   Test.test "local aliases keep the same captured input at both calls" alias,
+  Test.test "a saved choice supplies a call inside arithmetic" (fun _ ->
+    specialized ("let f x =\n  let d = " ++ captured ++ "\n  1 + d.score x")),
+  Test.test "captured choices reduce through aliases" (fun _ ->
+    specialized (saved "d.score x + alias.score 1")),
+  Test.test "a saved choice evaluates its effectful test once" selectedOnce,
+  Test.test "an escaping choice alias preserves the dictionary" (fun _ ->
+    dynamic (saved "(d, alias.score 1)")),
+  Test.test "five calls keep one captured choice" (fun _ ->
+    indirect true 5 (saved "alias.score x + d.score 2 + d.score 3 + d.score 4 + d.score 5")),
+  Test.test "a computed field keeps both dictionary branches strict" (fun _ ->
+    indirect true 2 "let f x =\n  let d = if x = 1 then { Score with score = (fun a -> fun b -> a + b) (1 / x) } else { Score with score y = y + 1 }\n  d.score 2 + d.score 3"),
+  Test.test "adding and removing an escape invalidates the choice" editCaptured,
   Test.test "an escaping alias keeps every use of its dictionary" (fun _ ->
     dynamic ("let f n =\n  let d = " ++ literal ++ "\n  let alias = d\n  (alias, d.score n)")),
   Test.test "a choice returned with a method result remains materialized" (fun _ ->

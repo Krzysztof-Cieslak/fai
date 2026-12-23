@@ -72,6 +72,73 @@ let branch _ =
   program "let f flag =\n  let x = if flag then 1 else 2\n  (x, false)" (fun entry objects ->
     List.isEmpty objects && not (List.isEmpty (ScalarCodeTests.calls entry)))
 
+let pair a b =
+  let header = Int.or (NativeLayout.header 0 2 - 1) NativeLayout.immortal
+  NativeLayout.bytes [header, a, b]
+
+let absent _ =
+  let source =
+    "f : Unit -> { name : Option String, code : Option Int }\nlet f _ = { name = None, code = None }"
+  program source (fun entry objects ->
+    match objects with
+    | [slot] ->
+      slot.bytes = pair 1 1 && List.isEmpty slot.relocations && List.isEmpty (ScalarCodeTests.calls entry)
+    | _ -> false)
+
+let dictionary _ =
+  let source =
+    "interface Increment = apply : Int -> Int\nlet f _ = { Increment with apply n = n + 1 }"
+  let closed entry objects =
+    match objects with
+    | [{ relocations = [(8, name)] | _ }] ->
+      String.take 7 name = "lambda_" && List.isEmpty (ScalarCodeTests.calls entry)
+    | _ -> false
+  program source closed
+
+let records _ =
+  let data = "let f _ = [| { x = 10, y = 20 }, { x = 30, y = 40 } |]"
+  program data (fun _ objects ->
+    List.sort (List.map (fun item -> item.bytes) objects) = List.sort [pair 21 41, pair 61 81])
+
+let untaken _ =
+  let data = "f : Bool -> Int -> (Int * Int)\nlet f yes x = if yes then (x + 1, x + 1) else (0, 0)"
+  program data (fun _ objects -> List.map (fun item -> item.bytes) objects = [pair 1 1])
+
+let saved count =
+  let args = List.map (fun i -> "a" ++ Int.toString i) (List.range 0 (count + 1))
+  let prefix = List.map Int.toString (List.range 0 count)
+  "let total " ++ String.join " " args ++ " = " ++ String.join " + " args ++ "\nlet f _ = total " ++ String.join " " prefix
+
+let partial count =
+  let expected =
+    NativeLayout.bytes (List.append [
+      NativeLayout.immortal,
+      0,
+      40 + 8 * count,
+      0,
+      count
+    ] (List.map (fun i -> 2 * i + 1) (List.range 0 count)))
+  let refs = [(8, "FAI_PAP_DESC"), (24, NativeLayout.closureName (Global.name "M" "total"))]
+  program (saved count) (fun entry cells ->
+    match cells with
+    | [cell] ->
+      cell.relocations = refs && cell.bytes = expected && List.isEmpty (ScalarCodeTests.calls entry)
+    | _ -> false)
+
+let noPartial data =
+  let uses cell = List.member (8, "FAI_PAP_DESC") cell.relocations
+  program data (fun _ cells -> not (List.any uses cells))
+
+let nestedPartial _ =
+  let text = "let first x y = x\nlet call g x = g x\nlet f _ = call (first 123)"
+  let observe _ cells =
+    match List.find (fun field -> List.length field.relocations = 3) cells with
+    | None -> false
+    | Some outer ->
+      List.any (fun field ->
+        field.name <> outer.name && List.member (40, field.name) outer.relocations) cells
+  program text observe
+
 let changed _ =
   let initial = DataTests.compile cell
   let off = { FunctionalOptimize.enabled with staticData = false }
@@ -88,6 +155,18 @@ let changed _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "permanent data" [
+  Test.test "both private absence markers store the uniform None" absent,
+  Test.test "a capture-free method supplies a permanent dictionary field" dictionary,
+  Test.test "array elements can come from two permanent records" records,
+  Test.test "the constant alternative needs no dynamic integer or tuple" untaken,
+  Test.test "one argument can be saved in permanent storage" (fun _ -> partial 1),
+  Test.test "eight arguments use the complete prefix budget" (fun _ -> partial 8),
+  Test.test "a ninth argument requires ordinary ownership" (fun _ -> noPartial (saved 9)),
+  Test.test "a dynamic argument prevents a permanent prefix" (fun _ ->
+    noPartial "let g a b = a + b\nlet f x = g x"),
+  Test.test "a saturated application still calls its target" (fun _ ->
+    noPartial "let g a b = a + b\nlet f _ = g 1 2"),
+  Test.test "one permanent prefix can point to another" nestedPartial,
   Test.test "the largest positive immediate is tagged" (fun _ ->
     wide (limit - 1) (ConstantData.Immediate 9223372036854775807)),
   Test.test "the smallest negative immediate is tagged" (fun _ ->

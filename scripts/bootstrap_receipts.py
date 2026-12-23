@@ -6,6 +6,7 @@ import re
 
 import bootstrap_cases as cases
 import bootstrap_cli_cases as clients
+import bootstrap_differences as differences
 from bootstrap_native import check
 from bootstrap_observations import same
 import bootstrap_rebuild as rebuild
@@ -78,15 +79,20 @@ def native(directory, group, results, *, instructions):
         cases.verify_replay(test, group[test], receipts[test], supplied, instructions, passed)
 
 
-def comparisons(directory, summary, inputs, expected_cases):
+def comparisons(directory, summary, inputs, expected_cases, *, properties=None):
     reference = directory / "reference"
     corpus = read(reference / "cases.json")
+    same("compiler test targets", sorted(cases.targets()), sorted(corpus))
     results = read(directory / "results.json")
     mapping = directory / "counterparts.tsv"
     check(compiler.file_digest(mapping) == inputs["counterparts"], "test correspondence changed")
     groups = cases.counterparts(mapping)
-    cases.verify_counterparts(groups, expected_cases)
+    cases.verify_counterparts(groups, expected_cases, properties=properties)
     rows, observed = cases.summarize(corpus, results, groups)
+    failures = read(directory / "failure-sites.json")
+    sources = failures["sources"]
+    check(rebuild.digest(sources) == inputs["assertionSources"], "Rust assertion sources changed")
+    same("Rust failure sites", differences.failure_sites(directory, results, sources), failures["sites"])
     same("compiler case observations", observed,
           {k: v for k, v in summary.items() if k not in {"compiler", "reference", "retained"}})
     check(summary["reference"].keys() == corpus.keys(), "incomplete Rust binary selection")
@@ -109,6 +115,7 @@ def comparisons(directory, summary, inputs, expected_cases):
                 native(folder, group, control[name], instructions=mode == "no-tokens")
             else:
                 queries(folder, name, group, control[name])
+    return set(rows)
 
 
 def installed(directory, summary, inputs):
@@ -135,6 +142,16 @@ def installed(directory, summary, inputs):
     check(compiler.file_digest(path) == inputs["inventory"] and names == path.read_text().splitlines()
           and rebuild.digest(names) == summary["cases"] and len(names) == summary["count"] > 0,
           "client identity inventory differs")
+    return names
+
+
+def independent_tests(compiler_tests, image_tests, client_tests):
+    """One Rust identity can contribute several facts but belongs to only one inventory."""
+    all_names = set(compiler_tests)
+    for label, names in (("retained image", image_tests), ("installed client", client_tests)):
+        for name in names:
+            check(name not in all_names, f"duplicate {label} test: {name}")
+            all_names.add(name)
 
 
 def suites(directory, summary):
@@ -142,6 +159,8 @@ def suites(directory, summary):
     check(compiler.file_digest(path) == summary["seedReport"], "seed report changed")
     reference = read(path)
     expected = verify.check_seed_reports(directory / "compiler", directory, reference)
+    declarations = verify.suite_declarations(directory / "compiler", reference)
+    same("compiler test declarations", summary["declarations"], declarations)
     check(len(expected) == summary["count"] and rebuild.digest(sorted(expected)) == summary["identities"],
           "compiler suite identities differ")
     check(rebuild.inventory(directory / "compiler") == summary["inputs"], "compiler test sources changed")
@@ -173,10 +192,16 @@ def verify_all(directory, report, summaries):
           and summaries["cases"]["retained"]["compiler"] == generations["two"]["executable"]
           and summaries["clients"]["manifest"]["compiler"] == generations["three"]["executable"],
           "comparison used another compiler")
-    comparisons(folders["cases"], summaries["cases"], indices["cases"]["inputs"], expected)
+    compiler_tests = comparisons(folders["cases"], summaries["cases"], indices["cases"]["inputs"], expected,
+                                 properties=summaries["suites"]["declarations"]["properties"])
     manifest = directory.parent.parent.parent / "sdk" / report["sdk"] / "manifest.json"
     check(compiler.file_digest(rebuild.regular(manifest)) == report["sdk"], "retained image SDK changed")
     checked = retained.verify(folders["cases"] / "retained", retained.standard(read(manifest)),
                               indices["cases"]["inputs"]["retained"])
     same("retained integration assertions", summaries["cases"]["retained"], checked)
-    installed(folders["clients"], summaries["clients"], indices["clients"]["inputs"])
+    same("retained differences", sorted(retained.STATIC), checked["differences"])
+    cases.verify_counterparts({name: {("NativeLiteralTests", data[-1])}
+                               for name, data in retained.STATIC.items()}, expected)
+    client_tests = installed(folders["clients"], summaries["clients"], indices["clients"]["inputs"])
+    image_tests = (folders["cases"] / "retained/cases.txt").read_text(encoding="utf-8").splitlines()
+    independent_tests(compiler_tests, image_tests, client_tests)
