@@ -55,12 +55,10 @@ fn definition(body: CExpr) -> LoweredDef {
     }
 }
 fn dup_reasons(body: CExpr) -> Vec<LocalityReason> {
-    report(body)
-        .sites
-        .into_iter()
-        .filter(|s| s.operation == LocalityOperation::Dup)
-        .map(|s| s.reason)
-        .collect()
+    let mut def = definition(body);
+    def.fns[0].params = vec![id(100)];
+    let measured = analyze(def.entry(), Some(0));
+    observations::acquisitions(&[def], &measured, false)
 }
 
 #[test]
@@ -242,7 +240,15 @@ fn branch_unknown_root_keeps_conservative_join() {
 #[test]
 fn loop_inputs_do_not_claim_the_first_iterations_freshness() {
     let loop_body = expr(K::Join { params: vec![id(0)], body: Box::new(dup(0, unit())) });
-    assert_eq!(dup_reasons(bind(0, data(vec![unit()]), loop_body)), vec![LocalityReason::Loop]);
+    // This IR marks a loop without a back edge. Fai detects loops from edges.
+    let report = report(bind(0, data(vec![unit()]), loop_body));
+    let reasons: Vec<_> = report
+        .sites
+        .iter()
+        .filter(|s| s.operation == LocalityOperation::Dup)
+        .map(|s| s.reason)
+        .collect();
+    assert_eq!(reasons, vec![LocalityReason::Loop]);
 }
 
 #[test]
@@ -308,17 +314,26 @@ fn depth_budget_retains_all_sites_conservatively() {
 #[test]
 fn origin_budget_falls_back_without_dropping_sites() {
     let args = (0..ORIGIN_BUDGET + 1).map(|_| data(vec![unit()])).collect();
-    let result = report(data(args));
-    assert!(result.limited);
-    assert_eq!(result.sites.len(), ORIGIN_BUDGET + 2);
+    let mut def = definition(data(args));
+    def.fns[0].params = vec![id(100)];
+    let result = analyze(def.entry(), Some(0));
+    let (limited, count) = observations::local_budget(&def, &result);
+    assert!(limited);
+    assert_eq!(count, ORIGIN_BUDGET + 2);
 }
 
 #[test]
 fn node_budget_handles_wide_constructions_conservatively() {
-    let result = report(data(vec![unit(); NODE_BUDGET + 1]));
-    assert!(result.limited);
-    assert_eq!(result.sites.len(), 1);
-    assert_eq!(result.sites[0].reason, LocalityReason::Limit);
+    let mut def = definition(data(vec![unit(); NODE_BUDGET + 1]));
+    def.fns[0].params = vec![id(100)];
+    let result = analyze(def.entry(), Some(0));
+    let (limited, count) = observations::local_budget(&def, &result);
+    assert!(limited);
+    assert_eq!(count, 1);
+    assert_eq!(
+        observations::first(&[def], 0, false, result.sites[0].reason),
+        LocalityReason::Limit
+    );
 }
 
 #[test]

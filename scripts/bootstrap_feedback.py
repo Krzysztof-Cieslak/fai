@@ -321,7 +321,10 @@ def rust_loop(src, operation, task, env):
               f"{command}: unexpected Cargo status {result.returncode}: {result.stderr[-1500:]!r}")
         rebuilt = re.findall(r"(?m)^\s*(?:Checking|Compiling) ([\w-]+) ", result.stderr.decode())
         if case not in {"setup", "unchanged"}:
-            check(("fai-cli" if task == "command" else "fai-codegen") in rebuilt, "expected a Rust rebuild")
+            check(("fai-cli" if task == "command" else "fai-codegen") in rebuilt,
+                  f"{operation} {task}: expected a Rust rebuild at {case} {len(samples)}; "
+                  f"input {rebuild.digest(text)}, exit {result.returncode}, rebuilt {rebuilt}; "
+                  f"stdout: {result.stdout[-600:]!r}; stderr: {result.stderr[-1500:]!r}")
         sample = {"case": case, "ns": elapsed, "status": result.returncode,
                   "input": rebuild.digest(text), "rebuilt": rebuilt}
         if case == "error":

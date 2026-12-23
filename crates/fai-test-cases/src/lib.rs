@@ -250,6 +250,108 @@ pub fn value<T: Serialize + DeserializeOwned>(
     answer(source, kind, name, actual)
 }
 
+/// Supply an ownership diagnostic with the actual worker IR from a Rust
+/// test. Synthetic graphs never enter a source loader or native emitter.
+#[track_caller]
+#[must_use]
+pub fn ownership<T: Serialize + DeserializeOwned>(
+    kind: &str,
+    definitions: impl Serialize,
+    name: &str,
+    actual: T,
+) -> T {
+    if !enabled() {
+        return actual;
+    }
+    let source = serde_json::to_string(&definitions).unwrap();
+    save(
+        &format!("query:{kind}"),
+        &[("definitions.json", &source)],
+        "ownership",
+        "definitions.json",
+        name,
+        &actual,
+    );
+    answer(&source, kind, name, actual)
+}
+
+/// Replay a bounds query after its ordered transfers and refinements.
+/// A property may also supply a concrete witness used by its assertion.
+#[track_caller]
+#[must_use]
+pub fn bounds<T: Serialize + DeserializeOwned>(
+    events: &[String],
+    witness: Option<i64>,
+    question: &str,
+    actual: T,
+) -> T {
+    if !enabled() {
+        return actual;
+    }
+    let source = serde_json::to_string(&(events, witness)).unwrap();
+    save(
+        "query:boundsProof",
+        &[("bounds.json", &source)],
+        "bounds",
+        "bounds.json",
+        question,
+        &actual,
+    );
+    answer(&source, "boundsProof", question, actual)
+}
+
+/// Ask the other compiler to classify the unprojected type, preserving
+/// constructor applications, structural field order and the actual budget.
+#[track_caller]
+#[must_use]
+pub fn classification<T: Serialize + DeserializeOwned>(
+    kind: &str,
+    ty: &[String],
+    budget: usize,
+    actual: T,
+) -> T {
+    if !enabled() {
+        return actual;
+    }
+    type_query(kind, ty, &budget.to_string(), actual)
+}
+
+/// Observe an operation on a complete type, including the original variable
+/// IDs and the input field order. The answer stays outside the fixture.
+#[track_caller]
+#[must_use]
+pub fn type_query<T: Serialize + DeserializeOwned>(
+    kind: &str,
+    ty: &[String],
+    operation: &str,
+    actual: T,
+) -> T {
+    if !enabled() {
+        return actual;
+    }
+    let source = serde_json::to_string(ty).unwrap();
+    save(
+        &format!("query:{kind}"),
+        &[("type.json", &source)],
+        "type",
+        "type.json",
+        operation,
+        &actual,
+    );
+    answer(&source, kind, operation, actual)
+}
+
+/// Keep a generated lexeme intact, even when it cannot be parsed as source.
+#[track_caller]
+#[must_use]
+pub fn literal_query<T: Serialize + DeserializeOwned>(kind: &str, raw: &str, actual: T) -> T {
+    if !enabled() {
+        return actual;
+    }
+    save(&format!("query:{kind}"), &[("lexeme", raw)], "literal", "lexeme", "", &actual);
+    answer(raw, kind, "", actual)
+}
+
 #[derive(serde::Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Revision {

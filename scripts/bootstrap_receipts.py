@@ -94,6 +94,7 @@ def comparisons(directory, summary, inputs, expected_cases, *, properties=None):
     groups = cases.counterparts(mapping)
     cases.verify_counterparts(groups, expected_cases, properties=properties)
     rows, observed = cases.summarize(corpus, results, groups)
+    cases.analysis.receipt(results, summary["compiler"], inputs["analysisInputs"])
     failures = read(directory / "failure-sites.json")
     sources = failures["sources"]
     check(rebuild.digest(sources) == inputs["assertionSources"], "Rust assertion sources changed")

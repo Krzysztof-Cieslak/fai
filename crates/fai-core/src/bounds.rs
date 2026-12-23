@@ -830,7 +830,11 @@ fn rterm_field_to_term(
 }
 
 #[cfg(test)]
+mod observations;
+
+#[cfg(test)]
 mod tests {
+    use super::observations::Bounds;
     use super::*;
     use fai_types::{Con, Ty};
 
@@ -1213,7 +1217,8 @@ mod tests {
                 b.refine(&local_expr(3), true);
                 b.transfer_let(local(4), &prim(Prim::IntLt, vec![local_expr(2), int_lit(len)]));
                 b.refine(&local_expr(4), true);
-                if value >= 0 && index < len && b.index_in_bounds(local(0), &local_expr(2)) {
+                let proved = b.index_trial(local(0), &local_expr(2), value);
+                if value >= 0 && index < len && proved {
                     prop_assert!(index >= 0, "value={value}, offset={offset}, index={index}");
                 }
             }
@@ -1230,7 +1235,8 @@ mod tests {
                 b.refine(&local_expr(3), true);
                 b.transfer_let(local(4), &prim(Prim::IntGe, vec![local_expr(2), int_lit(0)]));
                 b.refine(&local_expr(4), true);
-                if value <= 0 && index >= 0 && b.index_in_bounds(local(0), &local_expr(2)) {
+                let proved = b.index_trial(local(0), &local_expr(2), value);
+                if value <= 0 && index >= 0 && proved {
                     prop_assert!(index < len, "value={value}, offset={offset}, index={index}");
                 }
             }

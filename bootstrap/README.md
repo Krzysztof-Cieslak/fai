@@ -484,6 +484,29 @@ startup. These are developer workflows; they do not measure language-server
 latency or optimized program speed. `target/bootstrap/feedback/run-*/` retains
 individual observations, tool and source identities and host settings.
 
+### Timing both installed compilers on the same source
+
+```sh
+python3 -B scripts/bootstrap_client_feedback.py "/path/to/relocated candidate" --jobs 4
+```
+
+Use the relocated candidate beside `native.json` and `host-tools/` from
+native qualification. Each of `check`, `test` and `build` gets a fresh copy
+of the Fai compiler package and its own pair of daemons. Each client uses
+a separate home, socket directory and cache. Both see identical source bytes,
+paths and arguments. The first client alternates across the five edits.
+The script checks daemon process IDs before and after the sequence. Use
+`--scratch` with a short directory path if needed for Unix socket names.
+
+`check --no-examples tests` includes invalid edits and checks the exact UTF-8
+byte range of each error. `test` selects the addition instruction test and
+checks its structured failure. `build` links a new compiler, which then
+runs a small arithmetic program outside the timed interval. Each repair must
+restore the original executable for that client. JSON comparison omits only
+the reported test duration. `target/bootstrap/client-feedback/run-*/` keeps
+the original replies and timings. The command measures end-to-end CLI latency,
+including package loading, serialization and the client process.
+
 ## Comparing compiler tests
 
 `python3 -B scripts/bootstrap.py qualify --no-build --part cases` discovers
@@ -511,6 +534,24 @@ The two checks of each determinism input use independent Fai databases. The
 comparison retains every generated diagnostic's code, severity and byte range.
 An invalid definition may still have a written signature. Inspection reports
 that declaration separately; the rejected definition has no executable binding.
+
+For constructors, `inspect-layout` reports the declared fields after physical
+alias expansion, the raw Float bitmap, the possible immediate and boxed tags
+and the traversal safety decision. The reader checks the bits against the
+field types, follows all reachable alternatives and returns the measured
+layout to the Rust helper. Two tests combine multiple observations in Rust;
+the corresponding Fai tests also exercise the Fai join. A separate native
+[program](fixtures/qualification/VariantFields.fai) exercises construction,
+reuse, first-class calls, generic fields and both recursive link offsets.
+
+The option tests put each Rust type into a Fai identity signature in its
+original declaration scope, spelling `Prelude.Option` explicitly to preserve
+its identity. They check the direct and first-class conventions and repeat
+with `no-options`. For the source-based fingerprint tests, every key comes
+from an empty cache in a new compiler process. The verifier recomputes it
+from the exact instruction bytes and build identity, checks the emitted
+object against independent emission and compares all pairwise equality
+relations. The two compilers have different fingerprint formats.
 
 Closure placement is checked at the same stage as the original Rust predicate:
 before helper inlining, with the captured lambda or partial application still
@@ -611,6 +652,51 @@ definition blocks qualification.
 
 ### Other recorded inputs
 
+The [analysis driver](fixtures/analysis/) is a separate Fai executable
+for tests whose input is a type, constraint graph or ownership program.
+It receives no Rust answer or test name. Each response includes the input
+as reconstructed by Fai. The [reader](../scripts/bootstrap_analysis.py)
+checks the operation order, results and driver identity before the Rust
+helper receives a typed answer. These synthetic programs are data for
+analysis; they never reach the native emitter.
+
+- **Bounds:** record every transfer, comparison, chosen branch and query.
+  The driver constructs ANF blocks and uses `IndexProof` and `Bounds`.
+  The reader checks both sides of every guard, register operands and
+  intervals. For the two wrapping arithmetic properties it also checks the
+  concrete signed result independently. The sampled value stays with the
+  assertion, so the analysis cannot assume it is a constant.
+- **Locality:** the input is Rust's actual worker representation. Translate
+  `let` aliases into shared slots, branch results into block parameters
+  and closures into lifted functions with ordered captures. Verify the
+  returned blocks, including every ownership action, and the precise
+  classification site in both the local and whole-program reports. The
+  checks include transitive publication, multiple aliases, resetting an
+  owner, scalar projections, work limits and result provenance. Explicit
+  joins without a back edge, expression nesting and comparisons of the
+  original data structures retain named Fai counterparts.
+- **Storage:** send full types, row tails, field order and work limits.
+  Check release and comparison layouts separately. Classifying an array
+  starts with its complete element type; sending an existing leaf marker
+  would make the child-scan test circular.
+- **Unification:** send the actual generated types with their shared
+  variable IDs. The Fai solver instantiates both operands together, then
+  reifies both answers with a single renaming. Each reverse equation gets
+  a fresh solver. The [reader](../scripts/bootstrap_solver.py) independently
+  solves the equations by substitution and checks every accepted type and
+  rejection. It also checks canonical numbering across field permutations,
+  repeated rendering and reification, and row offsets in first-use order.
+  With seed 42, only three of the 256 independent type pairs in the
+  successful-unification property have a solution. `TypeLawTests` also
+  constructs pairs with a known nested solution on every trial. A second
+  generator introduces an alias through which the occurs check must reject
+  a cycle. Both laws check both directions.
+- **Literals:** preserve all input bytes, including tabs, newlines and
+  malformed quoted text. The original assertions check signed words and
+  UTF-8 byte vectors. For the arbitrary malformed-input property, a complete
+  decoding or a reported error satisfies the termination check. Recovery
+  strings can differ.
+
 For tests that directly require private intrinsics, a separately compiled
 [fixture driver](fixtures/intrinsics/) contains the reviewed programs as
 literals. It checks the SDK sources and takes no source text from the test.
@@ -644,6 +730,12 @@ The comparison retains several kinds of evidence:
   owner transfers and destination links on every branch, including the
   unreachable fallthrough. The order of linked cells and the choice of cell
   to recycle are checked separately.
+- The [mutual recursion comparison](../scripts/bootstrap_mutual.py) checks
+  each original input with loop lowering enabled and disabled. Reconstruct
+  the complete combined entry from the separate machine blocks, including
+  every argument, rebased branch, literal and first-class bridge. Rust's
+  shared-slot assertions remain in Rust. `loopTransfers` checks their
+  equivalent in Fai, where each member has its own typed block parameters.
 - Three Rust tests deliberately bypass ordinary rejection. The independent
   [test driver](../compiler/tests/RejectedLoweringTests.fai) checks each
   refusal, then compares its resolved body with a valid control differing
@@ -725,6 +817,7 @@ reader rechecks their digests and verifies the reason for the disagreement:
 | Repeated sum | Both uses read the same unboxed result. The reference graph has an additional duplication. |
 | Nested list duplication | Both versions link the outer cell first and build the same list. The Rust implementation recycles the outer cell; Fai recycles the inner one. |
 | Mapped array length | The Fai loop takes and restores one slot on every back edge. The result has the source length. `no-map-reuse` selects a fresh builder and reproduces the empty Rust preservation signature. |
+| Mutual recursion containing a lambda | The saturated identity reduces to its argument before combining the two entries. `no-inline` keeps the closure and both calls, reproducing Rust's refusal to combine them. |
 
 For a failed replay, the final observation must be the receipt of a measured
 answer. `failure-sites.json` records the Rust source files, the original test,

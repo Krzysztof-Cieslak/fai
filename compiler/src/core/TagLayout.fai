@@ -19,6 +19,22 @@ internal type Ordinals =
 
 internal type Domain = { boxed : Ordinals, compact : Bool, immediate : Ordinals }
 
+// Only fields declared as Float have a raw slot. A type parameter keeps its
+// uniform ABI even at a construction that happens to supply a Float. Each
+// constructor has its own bitmap and fields beyond bit 63 are always uniform.
+internal scalars : Algebra.Constructor -> Int
+let scalars ctor = mask ctor.head.count ctor.scheme 1 0
+
+let mask count scheme bit seen =
+  if count <= 0 || bit = 0 then
+    seen
+  else
+    match scheme with
+    | Poly.Apply "->" [field, _, rest] ->
+      let bits = if field = Poly.atom "Float" then Int.or bit seen else seen
+      mask (count - 1) rest (Int.shiftLeft bit 1) bits
+    | _ -> seen
+
 let combine left right =
   match (left, right) with
   | (Absent, values) | (values, Absent) -> values

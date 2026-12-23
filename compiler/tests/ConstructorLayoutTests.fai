@@ -1,0 +1,114 @@
+module ConstructorLayoutTests
+
+let options = { FunctionalOptimize.enabled with tokens = false }
+
+let calls = ScalarCodeTests.calls
+
+let count name fn = List.length (List.filter (fun symbol -> symbol = name) (calls fn))
+
+let compile source =
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  (FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db).output
+
+let inspect source check =
+  let output = compile source
+  match Dict.get "M.f" output.objects with
+  | Some batch -> Expect.isTrue source (List.isEmpty output.diagnostics && check batch)
+  | None ->
+    Expect.fail (String.join "; " (List.map (fun row -> row.issue.message) output.diagnostics))
+
+descriptors : List Int -> Machine.Batch -> Bool
+let descriptors masks batch =
+  let expected = List.sort (List.map NativeLayout.descriptor masks)
+  let actual = List.filter (fun data -> String.take 14 data.name = "scalar_fields_") batch.data
+  List.sort actual = expected
+
+let direct source mask boxes =
+  let destination = if mask = 0 then "fai_make_data" else "fai_make_data_scalar"
+  let expected = if mask = 0 then [] else [mask]
+  inspect source (fun batch ->
+    match batch.functions with
+    | entry :: _ ->
+      count "fai_box_float" entry = boxes && count destination entry = 1 && descriptors expected batch
+    | _ -> false)
+
+let many ty n = String.join " " (List.map (fun _ -> ty) (List.range 0 n))
+
+let wide n = "type T = | Small Int | Wide " ++ many "Float" n ++ "\nlet f x = Wide " ++ many "x" n
+
+let polymorphic _ =
+  let text =
+    "type T 'a = | C " ++ many "'a" 9 ++ "\nf : Float -> T Float\nlet f x = C " ++ many "x" 9
+  direct text 0 9
+
+let wrapper rhs =
+  let text = "type T = | Pair Float Float\nlet f " ++ rhs
+  let name = NativeLayout.wrapper (Global.name "M" "Pair")
+  inspect text (fun batch ->
+    match List.filter (fun fn -> fn.signature.name = name) batch.functions with
+    | [entry] ->
+      descriptors [
+        3
+      ] batch && entry.slots = [
+        16
+      ] && count "fai_marshal_float" entry = 2 && count "fai_drop" entry = 2 && count "fai_make_data_scalar" entry = 1
+    | _ -> false)
+
+let shared _ =
+  let text = "type T = | A Float | B Float\nlet f n x = if n then A x else B x"
+  inspect text (fun batch -> descriptors [1] batch && List.length batch.data >= 1)
+
+let read source =
+  ScalarCodeTests.inspect source (fun fn ->
+    count "fai_data_field" fn = 0 && count "fai_box_float" fn = 0 && count "fai_marshal_float" fn = 1 && List.member Machine.BitAnd (ScalarCodeTests.binary fn))
+
+let linked width header =
+  let declaration = "type T = | End | Next " ++ many "Float" width ++ " T\n"
+  let text =
+    declaration ++ "let f n x = if n <= 0 then End else Next " ++ many "x" width ++ " (f (n - 1) x)"
+  ScalarCodeTests.configured options text (fun fn ->
+    count "fai_make_data_scalar" fn = 1 && count "fai_box_float" fn = 0 && count fn.signature.name fn = 0 && List.member (Machine.Const Machine.I64 (header + 8 * width)) (ScalarCodeTests.operations fn))
+
+let changed _ =
+  let run field db =
+    let source = "module M\ntype T 'a = | C " ++ field ++ "\nf : Float -> T Float\nlet f x = C x"
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.put "M" (Bytes.fromString source) db)
+  let base = FunctionalBackend.empty 4096
+  let generic = run "'a" base
+  let scalar = run "Float" generic.db
+  let clean = run "Float" base
+  let again = run "'a" scalar.db
+  Expect.isTrue "the field declaration changes the object without changing the caller signature" (List.isEmpty generic.output.diagnostics && List.isEmpty scalar.output.diagnostics && generic.output.signatures = scalar.output.signatures && generic.output.objects <> scalar.output.objects && scalar.output = clean.output && again.output = generic.output)
+
+let roundTrip mask =
+  let ids = List.range 0 65
+  let reps = Dict.fromList (List.zip ids (Anf.slots mask 65))
+  Expect.isTrue (Int.toString mask) (NativeLayout.bitmap reps ids = mask && Dict.get 64 reps = Some Anf.Word)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "nominal scalar slots" [
+  Test.test "every boxed alternative contributes its own scalar bits" (fun _ ->
+    direct "type T = | Empty | One Int | Pair Int Float\nlet f n x = Pair n x" 2 0),
+  Test.test "generic fields stay uniform beside declared Floats" (fun _ ->
+    direct "type T 'a = | C 'a Float\nf : Float -> T Float\nlet f x = C x x" 2 1),
+  Test.test "nine generic fields remain uniform when instantiated at Float" polymorphic,
+  Test.test "the ninth scalar occupies the extended bitmap" (fun _ -> direct (wide 9) 511 0),
+  Test.test "the high bit belongs to the sixty-fourth field" (fun _ -> direct (wide 64) (-1) 0),
+  Test.test "a sixty-fifth Float needs an owned box" (fun _ -> direct (wide 65) (-1) 1),
+  Test.test "the declared representation follows aliases" (fun _ ->
+    direct "type Weight = Float\ntype T = | C Weight\nlet f x = C x" 1 0),
+  Test.test "constructor values release the incoming Float boxes" (fun _ -> wrapper "= Pair"),
+  Test.test "partial constructors use the same scalar wrapper" (fun _ -> wrapper "x = Pair x"),
+  Test.test "identical masks share a descriptor" shared,
+  Test.test "a Float read has no temporary box" (fun _ ->
+    read "type T = | C Float\nlet f v = match v with | C n -> n"),
+  Test.test "a specialized generic read still accepts its uniform box" (fun _ ->
+    read "type T 'a = | C 'a\nf : T Float -> Float\nlet f v = match v with | C n -> n"),
+  Test.test "compact recursive data links past the scalar prefix" (fun _ -> linked 8 8),
+  Test.test "extended recursive data links past the descriptor and scalar prefix" (fun _ ->
+    linked 9 32),
+  Test.test "a generic-to-concrete edit updates the physical field" changed,
+  Test.property "all sixty-four bitmap bits survive slot selection" Test.int roundTrip
+]

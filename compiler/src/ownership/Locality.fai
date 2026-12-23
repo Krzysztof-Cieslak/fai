@@ -164,7 +164,11 @@ let evaluate ctx state binding =
     else
       barrier heap Provenance.Primitive fields
   | Anf.Field base index _ ->
-    if Option.isSome ctx.calls then
+    // A Float read leaves the physical owner with its parent. It cannot
+    // expose a child origin even when a generic slot held a boxed Float.
+    if Dict.get binding.id ctx.function.original.repr = Some Anf.Real then
+      simple heap Provenance.Representation
+    else if Option.isSome ctx.calls then
       (heap, Provenance.One (Provenance.project heap (get base) index))
     else
       unknown heap Provenance.Projection fields
@@ -187,11 +191,13 @@ let cost item =
   | Owned.Eval binding _ -> 1 + List.length (Anf.inputs binding.op)
   | _ -> 1
 
+let exhausted work = work > 8192
+
 step : Context -> Int -> Int -> State * Walk -> Owned.Step -> State * Walk
 let step ctx label position pair item =
   let (state, walk) = pair
   let work = walk.work + cost item
-  let heap = if work > 8192 then { state.heap with limited = true } else state.heap
+  let heap = if exhausted work then { state.heap with limited = true } else state.heap
   let before = { state with heap = heap }
   let report = { walk with work = work }
   let site id action = observe label position id action before report
@@ -275,8 +281,11 @@ let block ctx walk source =
     match Dict.get label walk.incoming with
     | Some current -> current
     | None -> { heap = { walk.total with limited = true }, locals = Dict.empty }
+  let work =
+    // A block may return its argument without executing another instruction.
+    walk.work + 1
   let heap = { incoming.heap with
-    limited = walk.total.limited || incoming.heap.limited,
+    limited = walk.total.limited || incoming.heap.limited || exhausted work,
     next = walk.total.next
   }
   let start =
@@ -289,7 +298,7 @@ let block ctx walk source =
       }
     else
       { incoming with heap = heap }
-  let initial = { walk with incoming = Dict.remove label walk.incoming, work = walk.work + 1 }
+  let initial = { walk with incoming = Dict.remove label walk.incoming, work = work }
   let (state, after) = steps ctx label 0 (start, initial) source.steps
   let total = Provenance.combine walk.total state.heap
   let drops = List.append source.yes source.no

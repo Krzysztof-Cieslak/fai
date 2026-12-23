@@ -12,12 +12,15 @@ import subprocess
 import tempfile
 
 from bootstrap_native import check
+import bootstrap_analysis as analysis
 import bootstrap_bridges as bridges
 import bootstrap_cache as cache
 import bootstrap_corpus
 import bootstrap_differences as differences
 import bootstrap_history as history
 import bootstrap_intrinsics as intrinsics
+import bootstrap_layouts as layouts
+import bootstrap_mutual as mutual
 import bootstrap_observations as observations
 import bootstrap_origins as origins
 from bootstrap_observations import Difference, same
@@ -81,6 +84,7 @@ CONTROLS = {
     "no-map-reuse": {
         "fai-rc": ("cases::lenpres_map_does_not_preserve",),
     },
+    "no-inline": {"fai-rc": (mutual.LAMBDA,)},
 }
 
 
@@ -179,12 +183,14 @@ def read_cases(folder, name, names, *, receipts=False):
                   f"{name}: unexpected observation origin {origin!r}")
             if entry["kind"].startswith("query:"):
                 entry["kind"] = entry["kind"].removeprefix("query:")
-                check(entry["kind"] in observations.QUERIES | history.KINDS | space.KINDS | cache.KINDS | origins.KINDS.keys(),
+                check(entry["kind"] in observations.QUERIES | history.KINDS | layouts.KINDS | analysis.KINDS | mutual.KINDS
+                      | space.KINDS | cache.KINDS | origins.KINDS.keys(),
                       "unsupported query replay")
                 entry["query"] = True
             replay = {"replayedIr", "replayedExecution", "replayedQuery"} if receipts else set()
             check(entry["kind"] in observations.FRONT | observations.BACK | observations.EXECUTE
-                  | SYNTAX | history.KINDS | space.KINDS | cache.KINDS | origins.KINDS.keys() | replay | {"nativeObject"},
+                  | SYNTAX | history.KINDS | layouts.KINDS | analysis.KINDS | mutual.KINDS | space.KINDS | cache.KINDS
+                  | origins.KINDS.keys() | replay | {"nativeObject"},
                   f"{name}: unrecognized assertion {entry['kind']}")
             if entry["kind"] in history.KINDS:
                 integration = (name.startswith("fai-tests::")
@@ -195,6 +201,12 @@ def read_cases(folder, name, names, *, receipts=False):
             if entry["kind"] in space.KINDS:
                 expected = "perceus_space" if entry["kind"] == "liveSpace" else "perceus_storage"
                 check(entry.get("query") and name == "fai-tests::" + expected, "wrong space test binary")
+            if entry["kind"] in layouts.KINDS:
+                check(name == "fai-rc", "wrong layout test binary")
+                layouts.source(entry)
+            if entry["kind"] in mutual.KINDS:
+                check(name == "fai-rc", "wrong mutual recursion test binary")
+                mutual.identify(entry)
             if entry["kind"] in cache.KINDS:
                 check(name == cache.BINARY and test in cache.STEPS and entry.get("query"), "wrong cold cache test")
             if entry["kind"] == "generatedCheck":
@@ -202,8 +214,11 @@ def read_cases(folder, name, names, *, receipts=False):
             paths = [p for p, _ in entry["files"]]
             check(paths and len(set(paths)) == len(paths) and entry["focus"] in paths,
                   f"invalid file group for {name} {test}")
-            check(entry["library"] in {"sdk", "bare", "synthetic", "embedded", "fixture", "object", "origin"},
+            check(entry["library"] in {"sdk", "bare", "synthetic", "embedded", "fixture", "object", "origin",
+                                      "ownership", "bounds", "type", "literal"},
                   "unknown source origin")
+            if entry["library"] in {"ownership", "bounds", "type", "literal"} or entry["kind"] in analysis.KINDS:
+                analysis.identify(name, entry)
             if entry["library"] == "origin" or entry["kind"] in origins.KINDS:
                 check(origins.KINDS.get(entry["kind"]) == name, "wrong origin fixture owner")
                 origins.identify(entry)
@@ -419,6 +434,7 @@ class Session:
         self.origins = {}
         self.rejected = {}
         self.fixture_tools = None
+        self.analysis = {}
         self.measurements = None
         self.control = control
 
@@ -483,6 +499,8 @@ class Session:
         check(case["library"] != "synthetic", "synthetic trusted sources cannot be replayed")
         if kind in history.KINDS:
             return history.replay(self, case, request)
+        if kind in analysis.KINDS:
+            return analysis.observe(case, self.analysis)
         if kind == "nativeObject":
             check(intrinsics.coff_case(case), "invalid object observation")
             return {"coffObject": 1}, self.fixture_tools["coff"]
@@ -522,6 +540,19 @@ class Session:
             paths = write_inputs(self.folder, case)
         if kind in space.KINDS:
             return self.measurements.observe(self, case, paths, request)
+        if kind in mutual.KINDS:
+            return mutual.observe(self, case, paths, request)
+        if kind in layouts.KINDS:
+            self.last = None
+            row = request(self.process("default"), "inspect-layout", paths)
+            check(row["ok"] and not row["diagnostics"], "missing constructor layout")
+            facts = {"layout": row["layout"], "answer": layouts.answer(case, row["layout"])}
+            try:
+                return layouts.verify(case, facts), facts
+            except Difference as delta:
+                return {}, {**facts, "difference": vars(delta)}
+        if kind == "objectKey":
+            return self.fingerprint(case, paths)
         if kind == "contractLower":
             return self.contract(case, paths)
         if kind in observations.EXECUTE:
@@ -532,6 +563,17 @@ class Session:
                 return counts, values
             return counts, {"execution": values}
         row, info = self.inspect(case, paths)
+        if kind == "optionLayout":
+            other = request(self.process("no-options"), "inspect", ["M.probe", *paths])
+            check(other["ok"] and not other["diagnostics"], "missing ordinary option control")
+            proof = observations.verify_native("M.probe", other, self.tools, self.oracle, self.folder)
+            facts = {**info, "definition": row["definition"], "instructions": row["batch"], "view": row["typed"],
+                     "control": {**proof, "definition": other["definition"], "instructions": other["batch"]},
+                     "answer": layouts.option(row["definition"])}
+            try:
+                return layouts.verify_option(case, facts), facts
+            except Difference as delta:
+                return {}, {**facts, "difference": vars(delta)}
         if kind == "rejection":
             counts = observations.frontend(case, row, paths[0])
             return counts, {"diagnostics": [[d["code"], *d["span"]] for d in row["diagnostics"]]}
@@ -619,6 +661,32 @@ class Session:
         if case.get("query"):
             info = {**info, "answer": answer}
         return counts, info
+
+    def fingerprint(self, case, paths):
+        """Always start a new database, even for repeated text in one Rust assertion."""
+        self.last = None
+        name = "M." + case["name"]
+        with tempfile.TemporaryDirectory(dir=self.folder) as tmp:
+            work = Path(tmp) / "build"
+
+            def new_session(_, mode, folder):
+                return self.tools("workspace", mode, folder)
+
+            with scalar.session(new_session, work) as process:
+                row = request(process, "inspect", [name, *paths])
+                check(row["ok"] and not row["diagnostics"], "failed object-key inspection")
+                proof = observations.verify_native(name, row, self.tools, self.oracle, Path(tmp))
+                built = scalar.validated(request(process, "objects", paths))
+                [item] = [o for o in built["objects"] if o["name"] == name]
+                raw = rebuild.regular(Path(item["object"])).read_bytes()
+                key = item["key"]
+                check(history.digest(key), "invalid emitted object key")
+                stored = rebuild.regular(work.with_suffix(".cache") / key).read_bytes()
+                check(stored == hashlib.sha256(key.encode() + raw).digest() + raw, "invalid object cache bytes")
+                facts = {**proof, "name": name, "identity": self.tools.identity, "answer": key,
+                         "hit": item["hit"], "memory": item["memory"], "artifact": hashlib.sha256(raw).hexdigest(),
+                         "request": observations.instruction_bytes(row).decode()}
+                return layouts.object_key(case, facts), facts
 
     def contract(self, case, paths):
         """Observe failure at parsing, resolution or lowering, or verify the emitted predicate."""
@@ -811,6 +879,8 @@ def control_results(mode, subset, results):
                 space.chunk_control(inputs, ordinary, sample)
             elif mode == "no-map-reuse":
                 differences.map_control(inputs, ordinary, sample)
+            elif mode == "no-inline":
+                mutual.control(inputs, ordinary, sample)
             elif mode == "no-static":
                 field = "execution" if key == "originalAssertions" else "answer"
                 def allocations(record):
@@ -831,6 +901,7 @@ def run(root, tools, oracle, programs, corpus, directory, *, control=None):
     results, answers = {}, {}
     with tempfile.TemporaryDirectory(dir=directory) as tmp, ExitStack() as stack:
         active = Session(stack, tools, oracle, Path(tmp), control=control)
+        active.analysis = analysis.prepare(root, tools, corpus, Path(tmp))
         if any(case["kind"] in space.KINDS for group in corpus.values()
                for cases in group.values() for case in cases):
             active.measurements = space.Worker(root, tools, Path(tmp))
@@ -940,6 +1011,8 @@ def inventory(corpus, results, *, check_controls=True):
                 cache.validate(test, cases, recorded)
             if name == TYPE_PROPERTIES:
                 check_generated(test, cases, result)
+            if any(case["kind"] == "objectKey" for case in cases):
+                layouts.key_relations(cases, recorded)
             same(identity, [rebuild.digest(case) for case in cases], [item["input"] for item in recorded])
             types = []
             for index, (case, item) in enumerate(zip(cases, recorded, strict=True)):
@@ -947,6 +1020,15 @@ def inventory(corpus, results, *, check_controls=True):
                 same("observation kind", kind, item["kind"])
                 if observations.storage_query(case):
                     observations.verify_storage(case, item["evidence"])
+                if kind in layouts.KINDS:
+                    same("layout observations", layouts.verify(case, item["evidence"]), item["assertions"])
+                if kind == "optionLayout":
+                    history.check_object(item["evidence"]["control"])
+                    same("option observations", layouts.verify_option(case, item["evidence"]), item["assertions"])
+                if kind in analysis.KINDS:
+                    same("analysis observations", analysis.verify(case, item["evidence"]), item["assertions"])
+                if kind in mutual.KINDS:
+                    mutual.verify(case, item)
                 if kind in observations.PLACEMENTS:
                     history.check_object(item["evidence"]["inlined"])
                     after = observations.placement_after_inlining(case, item["evidence"])
@@ -1073,6 +1155,10 @@ def counts(results):
                 kinds = {item["kind"] for item in entry["observations"]}
                 if kinds & (history.KINDS | cache.KINDS):
                     family = "incremental"
+                elif kinds & analysis.solver.KINDS:
+                    family = "solver"
+                elif kinds & analysis.KINDS:
+                    family = "analysis"
                 elif kinds & space.KINDS:
                     family = "storage"
                 elif kinds & observations.COUNTERS:
@@ -1247,6 +1333,7 @@ def qualify(root, tools, oracle, directory, profile):
     rebuild.write(directory / "failure-sites.json", {"sources": sources, "sites": sites})
     (directory / "coverage.tsv").write_text(render_inventory(rows), encoding="utf-8")
     summary["compiler"] = compiler.file_digest(tools.candidate)
+    analysis.receipt(results, summary["compiler"], analysis.identity(root))
     summary["reference"] = identities
     rebuild.write(directory / "observations.json", summary)
     check(identities == {key: compiler.file_digest(path) for key, path in programs.items()},

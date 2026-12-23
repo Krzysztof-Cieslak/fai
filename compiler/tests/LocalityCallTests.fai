@@ -36,7 +36,9 @@ let unchanged _ =
   let before = List.map OwnershipSnapshot.definition defs
   let first = Locality.program defs
   let second = Locality.program defs
-  Expect.isTrue "diagnostic work leaves all executable code alone" (first = second && first.converged && first.rounds >= 2 && List.map OwnershipSnapshot.definition defs = before)
+  let keys = List.map (fun report -> report.key) first.reports
+  let expected = List.map (fun def -> (def.id, def.entry.original.id)) defs
+  Expect.isTrue "diagnostic work leaves all executable code alone" (keys = expected && first = second && first.converged && first.rounds >= 2 && List.map OwnershipSnapshot.definition defs = before)
 
 let direct _ =
   let input = subject [call 0 "make" [999], Owned.Dup 0]
@@ -99,6 +101,13 @@ let returned _ =
   let wrap = straight "wrap" [100] [data 0 [100]] 0
   caller [wrap] [fresh 0, call 1 "wrap" [0], publish 1, Owned.Dup 0] [Provenance.Published]
 
+let scalar _ =
+  let source = subject [fresh 0, data 1 [0], project 2 1 0, Owned.Dup 2, publish 2, Owned.Dup 0]
+  let fn = source.entry
+  let original = { fn.original with repr = Dict.insert 2 Anf.Real fn.original.repr }
+  let raw = { source with entry = { fn with original = original } }
+  check [raw] [Provenance.Representation, Provenance.Local]
+
 let closure forwarded =
   let root = [fresh 0, op 1 (Anf.Closure 5 [0])]
   let (before, slot) = if forwarded then (List.append root [call 2 "forward" [1]], 2) else (root, 1)
@@ -151,11 +160,16 @@ let abstracted _ =
   ] [Provenance.Published]
 
 let wide _ =
-  let rows = List.map fresh (List.range 0 257)
-  let caller = subject (List.append rows [data 500 (List.range 0 257), Owned.Dup 500])
-  match (Locality.program [caller]).reports with
-  | [report] ->
-    Expect.isTrue "wide graphs lose their root guarantees" (report.summary.limited && LocalityTests.reasons report = [
+  let run width =
+    let ids = List.range 0 width
+    let rows = List.map fresh ids
+    let caller = straight "wide" [] (List.append rows [data 500 ids, Owned.Dup 500]) 500
+    (Locality.program [caller]).reports
+  match (run 255, run 256) with
+  | ([before], [after]) ->
+    Expect.isTrue "the container itself consumes the last origin" (not before.summary.limited && Dict.size before.summary.fields = 256 && LocalityTests.reasons before = [
+      Provenance.Local
+    ] && after.summary.limited && Dict.isEmpty after.summary.fields && LocalityTests.reasons after = [
       Provenance.Limit
     ])
   | _ -> Expect.fail "no width summary"
@@ -213,6 +227,7 @@ let tests = Test.describe "publication across calls" [
     op 2 (Anf.Component 1 0),
     Owned.Dup 2
   ] [Provenance.Representation]),
+  Test.test "reading raw Float bits does not publish the boxed slot" scalar,
   Test.test "recursion begins with conservative publication" recursive,
   Test.test "a nonreturning branch still publishes" terminal,
   Test.test "reports preserve every input definition" unchanged,

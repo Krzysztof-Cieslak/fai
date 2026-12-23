@@ -40,6 +40,8 @@ mod signature_effect_tests;
 mod stack_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod type_observations;
 
 pub use contracts::check_contracts;
 pub use evidence::{EvidenceReq, evidence_count, evidence_requirements};

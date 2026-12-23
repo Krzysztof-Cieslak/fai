@@ -98,10 +98,45 @@ let canonical ty =
     | Ok ([value], _) -> Some value
     | _ -> None
 
+// Two independently chosen trees often disagree at their roots. Build an
+// equation with a known solution on every trial as well. The second
+// variable can only acquire its type through the callback's result.
+let compatible input =
+  let (first, second) = input
+  let x = sample first
+  let y = sample second
+  let a = Poly.Parameter 4
+  let b = Poly.Parameter 5
+  let product parent child last = Poly.Apply "*" [
+    parent,
+    Poly.arrow parent Poly.pure (Poly.list child),
+    last
+  ]
+  let expected = canonical (product x y y)
+  let solves start endId state =
+    match Unify.unify start endId state with
+    | Err _ -> false
+    | Ok solved ->
+      match Unify.generalize 0 [start, endId] solved with
+      | Ok ([l, r], _) -> l = r && Some l = expected
+      | _ -> false
+  withPair (product a b b) (product x y b) (fun left right state ->
+    Expect.isTrue "both directions must propagate a nested solution to the final field" (solves left right state && solves right left state))
+
+let linkedOccurs input =
+  let a = Poly.Parameter 4
+  let b = Poly.Parameter 5
+  let pair x y = Poly.Apply "*" [x, y]
+  let recursive = Poly.arrow (sample input) Poly.pure (Poly.list a)
+  withPair (pair a b) (pair b recursive) (fun left right state ->
+    Expect.isTrue "the second equation reaches the first variable through its alias" (Unify.unify left right state = Err Unify.Infinite && Unify.unify right left state = Err Unify.Infinite))
+
 let reify input =
-  match canonical (sample input) with
+  let original = sample input
+  match canonical original with
   | None -> Expect.fail "missing reified type"
-  | Some ty -> Expect.isTrue (Poly.show ty) (canonical ty = Some ty)
+  | Some ty ->
+    Expect.isTrue (Poly.show ty) (canonical original = Some ty && canonical ty = Some ty && TypeDisplay.show original = TypeDisplay.show ty)
 
 let display input =
   let ty = sample input
@@ -133,7 +168,20 @@ let permutation input =
     Poly.record { fields = fields, tail = None }
   let left = canonical (record initial)
   let right = canonical (record (List.sort initial))
-  Expect.isTrue "record order cannot change repeated variables" (Option.isSome left && left = right)
+  let pairs =
+    // Both permutations enter the solver in label order. Check sharing
+    // against the original variable IDs as well: a consistently split or
+    // collapsed variable would otherwise compare equal on both sides.
+    List.map value initial
+  let ids = List.foldl appendUnique [] (List.map value (List.sort pairs))
+  let numbering = Dict.fromList (List.zip ids (List.range 0 (List.length ids)))
+  match Option.andThen Poly.fields left with
+  | Some { fields, tail = None } ->
+    let checked pair =
+      let (label, id) = pair
+      Dict.get label fields = Option.map Poly.Parameter (Dict.get id numbering)
+    Expect.isTrue "record order cannot change repeated variables" (left = right && Dict.size fields = List.length pairs && List.all checked pairs)
+  | _ -> Expect.fail "expected a closed reified record"
 
 let openRow item =
   let (index, bits) = item
@@ -198,8 +246,10 @@ let tests = Test.describe "generated solver laws" [
   Test.property "each type unifies with itself and an equal copy" input reflexive,
   Test.property "success is symmetric in independent solver states" (Test.tuple2 input input) symmetric,
   Test.property "a unifier makes both sides identical under one renaming" (Test.tuple2 input input) resolves,
+  Test.property "compatible nested equations have their intended solution" (Test.tuple2 input input) compatible,
   Test.property "a fresh variable can take every generated type" input fresh,
   Test.property "a variable cannot occur within its own solution" input infinite,
+  Test.property "an alias cannot hide a recursive equation" input linkedOccurs,
   Test.property "instantiate and reify is idempotent" input reify,
   Test.property "rendering survives canonical renumbering" input display,
   Test.property "field permutations preserve variable sharing" (Test.tuple3 pair pair (Test.list pair)) permutation,

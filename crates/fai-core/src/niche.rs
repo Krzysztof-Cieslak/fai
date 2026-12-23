@@ -149,7 +149,42 @@ mod tests {
     use fai_syntax::Symbol;
     use fai_types::{Con, Ty};
 
-    use super::{NicheKind, niche_scheme};
+    use super::NicheKind;
+
+    // Preserve the declaring identity even though both modules define Option.
+    // The identity function exposes the selected representation on both sides
+    // of a direct call and in its first-class bridge.
+    fn spelling(db: &FaiDatabase, ty: &Ty) -> String {
+        match ty {
+            Ty::Con(c) => c.name().into(),
+            Ty::Var(id) => format!("'t{}", id.0),
+            Ty::Adt(adt) if Some(adt.file) == prelude_source(db) => format!("Prelude.{}", adt.name),
+            Ty::Adt(adt) => {
+                assert_eq!(db.source_file(adt.file).unwrap().path(db), "M.fai");
+                adt.name.to_string()
+            }
+            Ty::App(head, arg) => format!("({} {})", spelling(db, head), spelling(db, arg)),
+            Ty::Arrow(a, b, effects) if effects.is_pure() => {
+                format!("({} -> {})", spelling(db, a), spelling(db, b))
+            }
+            Ty::Tuple(fields) => {
+                let terms = fields.iter().map(|field| spelling(db, field)).collect::<Vec<_>>();
+                format!("({})", terms.join(" * "))
+            }
+            _ => panic!("unsupported option fixture type: {ty:?}"),
+        }
+    }
+
+    fn niche_scheme(db: &FaiDatabase, ty: &Ty) -> Option<NicheKind> {
+        let actual = super::niche_scheme(db, ty);
+        if !fai_test_cases::enabled() {
+            return actual;
+        }
+        let file = db.all_source_files().into_iter().find(|f| f.path(db) == "M.fai").unwrap();
+        let ty = spelling(db, ty);
+        let source = format!("{}\nprobe : {ty} -> {ty}\nlet probe x = x\n", file.text(db));
+        fai_test_cases::value("optionLayout", &source, "probe", actual)
+    }
 
     /// A database with the standard library loaded plus a user module declaring an
     /// always-boxed ADT (`Boxed`, all constructors non-nullary), a nullary-bearing

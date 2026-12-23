@@ -398,7 +398,8 @@ mod tests {
         let id = db.add_source("M.fai".into(), src.to_owned());
         let file = db.source_file(id).unwrap();
         let lowered = core(&db, file, Symbol::intern(name));
-        fingerprint_def(&lowered, &|d| namer(&db, d), &|_| 0, &|_| FnAbi::default())
+        let key = fingerprint_def(&lowered, &|d| namer(&db, d), &|_| 0, &|_| FnAbi::default());
+        fai_test_cases::value("objectKey", src, name, key)
     }
 
     #[test]

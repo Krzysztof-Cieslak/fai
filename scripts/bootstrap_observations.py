@@ -20,6 +20,7 @@ LOOP_ANALYSES = {"loopLayout", "callbackArity"}
 STORAGE = {"consumingSlice", "invariantLoan", "builderLength", "stackCallback", "hashUpdate", "hashProbe",
            "escapeArity", "choiceAccess", "retainedCallee"} | PLACEMENTS | LOOP_ANALYSES
 BACK = STORAGE | {"ownership", "borrow", "reuse", "update", "loop", "lower", "rc", "instructions", "emittedObject",
+        "objectKey", "optionLayout",
         "ownerOp", "ownerOpCount", "ownerOpOrder",
         "expression", "resolvedCalls", "optionWire", "slotAccess", "ownershipGraph", "tailGraph", "wholeProgram",
         "cellAccess", "cellAccessCount", "boxedControl", "sequenceAccess", "sequenceAccessCount", "chunkFold",
@@ -35,7 +36,7 @@ BACK = STORAGE | {"ownership", "borrow", "reuse", "update", "loop", "lower", "rc
 COUNTERS = {"allocations", "stringCopies", "stringViews", "arrayCopies"}
 EXECUTE = COUNTERS | {"execute", "jit", "aot", "boundsTrap"}
 QUERIES = COUNTERS | STORAGE | {"scheme", "effects", "check", "types", "local", "locals", "abi", "helper", "application", "total", "borrow",
-           "nativeObject", "emittedObject", "format", "generatedCheck",
+           "nativeObject", "emittedObject", "format", "generatedCheck", "objectKey", "optionLayout",
            "ownerOp", "ownerOpCount", "ownerOpOrder",
            "escape", "lengths", "reuseSignature", "slotAccess", "cellAccess", "cellAccessCount",
            "boxedControl", "sequenceAccess", "sequenceAccessCount", "callerAccess", "loopAccess", "variants",

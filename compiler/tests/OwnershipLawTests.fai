@@ -103,9 +103,44 @@ let product sample =
   else
     Poly.Apply "*" fields
 
-// Worker units already contain low-level instructions. Compare their
-// exact bytes with fresh emission and independently check the physical
-// parameter classes, including the all-Float case with no reference counts.
+// The generator uses a closed set of field types. Derive the expected
+// release and comparison evidence directly from those types. A release
+// spends its budget only on possible owners; a comparison inspects every
+// field and cannot inline a raw Float slot.
+let slot ty =
+  match ty with
+  | Poly.Apply "Int" [] -> ValueShape.Integer
+  | Poly.Apply "Float" [] -> ValueShape.Dynamic
+  | Poly.Apply "Char" [] | Poly.Apply "Bool" [] -> ValueShape.Immediate
+  | _ -> ValueShape.Uniform
+
+physical : Poly.Ty -> Owned.Function -> Machine.Function -> Bool
+let physical ty fn entry =
+  let fields =
+    match ty with
+    | Poly.Apply _ items -> List.map slot items
+    | _ -> []
+  let width = List.length fields
+  let immediate = List.length (List.filter (fun kind -> kind = ValueShape.Immediate) fields)
+  let spread = width <= 8 && List.all (fun kind -> kind = ValueShape.Dynamic) fields
+  let fixed = width <= 8 && not (List.member ValueShape.Dynamic fields)
+  let class = if width - immediate <= 8 then ValueShape.Fixed fields else ValueShape.Boxed
+  let classes = if spread then [] else [class, class]
+  let comparison = if fixed then ValueShape.Fields fields else ValueShape.Structural
+  let observed step =
+    match step with
+    | Owned.Eval { op = Anf.Native (DataOp.Structural "=" how) _ | _ } _ -> [how]
+    | _ -> []
+  let loads op =
+    match op with
+    | Machine.Load Machine.I64 _ offset -> [offset]
+    | _ -> []
+  let expected =
+    if fixed then List.concatMap (fun i -> [8 * i, 8 * i]) (List.range 1 (width + 1)) else []
+  let actual = List.concatMap (fun b -> List.concatMap loads b.ops) entry.blocks
+  width >= 2 && Dict.values fn.original.counts = classes && List.concatMap (fun b ->
+    List.concatMap observed b.steps) fn.blocks = [comparison] && actual = expected
+
 let wire sample =
   let ty = product sample
   let text = TypeDisplay.show ty
@@ -118,11 +153,9 @@ let wire sample =
   let (_, fresh) = Query.get key (DataTests.source source)
   let (_, owned) = Query.get (FunctionalBackend.OwnershipOf name) warm
   match (Dict.get "M.f" first.output.objects, owned.result) with
-  | (Some batch, Ok (FunctionalBackend.Function def)) ->
-    let expected = ValueShape.count Set.empty ty
-    let classes = if Anf.representation true ty = Anf.Word then [expected, expected] else []
+  | (Some ({ functions = entry :: _ | _ } as batch), Ok (FunctionalBackend.Function def)) ->
     let unit = MachineJson.jitUnit target batch
-    Expect.isTrue text (OwnershipVerify.check def = Ok () && Dict.values def.entry.original.counts = classes && answer.result = Ok (FunctionalBackend.Encoded unit) && answer.result = fresh.result)
+    Expect.isTrue text (OwnershipVerify.check def = Ok () && physical ty def.entry entry && answer.result = Ok (FunctionalBackend.Encoded unit) && answer.result = fresh.result)
   | _ -> Expect.fail ("worker emission failed for " ++ text)
 
 tests : Test.Suite Test.Context { }

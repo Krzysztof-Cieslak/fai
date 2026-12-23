@@ -1,0 +1,47 @@
+module LayoutReport
+
+// Inspect representation after alias expansion. The uninstantiated scheme
+// distinguishes a concrete Float from a generic slot at a Float call site.
+let ordinal tags =
+  match tags with
+  | TagLayout.Single value -> Int.toString value
+  | _ -> "null"
+
+variant : Algebra.Catalog -> Algebra.Variant -> String
+let variant table item =
+  match Dict.get item.name table.constructors with
+  | None -> "null"
+  | Some ctor ->
+    let physical = { ctor with scheme = PhysicalTypes.expand table.representations ctor.scheme }
+    match Poly.split ctor.head.count physical.scheme with
+    | None -> "null"
+    | Some (fields, _, _) -> JsonText.object [
+      ("name", JsonText.string (Global.text ctor.head.name)),
+      ("tag", Int.toString ctor.head.tag),
+      ("width", Int.toString ctor.head.count),
+      ("mask", Int.toString (TagLayout.scalars physical)),
+      ("fields", JsonText.array (List.map CoreSnapshot.ty fields))
+    ]
+
+declaration : Algebra.Catalog -> String -> Algebra.Definition -> List (String * String) -> List (String * String)
+let declaration table name item entries =
+  match item.form with
+  | Algebra.Union (first :: rest) ->
+    match Dict.get first.name table.constructors with
+    | None -> entries
+    | Some ctor ->
+      let domain = TagLayout.domain ctor.family
+      let layout = JsonText.object [
+        ("arity", Int.toString item.arity),
+        ("hidden", JsonText.boolean item.hidden),
+        ("boxed", ordinal domain.boxed),
+        ("immediate", ordinal domain.immediate),
+        ("alwaysBoxed", JsonText.boolean (domain.immediate = TagLayout.Absent)),
+        ("plain", JsonText.boolean (PlainData.traversableUnion table name)),
+        ("variants", JsonText.array (List.map (variant table) (first :: rest)))
+      ]
+      (name, layout) :: entries
+  | _ -> entries
+
+internal render : Algebra.Catalog -> Algebra.Definitions -> String
+let render table definitions = JsonText.object (Dict.foldl (declaration table) [] definitions)

@@ -1,5 +1,6 @@
 //! Call-result identities and publication obligations at diagnostic boundaries.
 
+use super::super::observations;
 use super::*;
 use fai_core::ir::FnId;
 use fai_span::SourceId;
@@ -80,12 +81,8 @@ fn def(n: &str, params: Vec<LocalId>, body: CExpr) -> LoweredDef {
     }
 }
 fn reasons(defs: &[LoweredDef]) -> Vec<Why> {
-    analyze_program_locality(defs).definitions[0].functions[0]
-        .sites
-        .iter()
-        .filter(|s| s.operation == Op::Dup)
-        .map(|s| s.reason)
-        .collect()
+    let report = analyze_program_locality(defs);
+    observations::acquisitions(defs, &report.definitions[0].functions[0], true)
 }
 
 #[test]
@@ -95,7 +92,7 @@ fn helper_returning_a_fresh_root_establishes_locality() {
         def("make", vec![id(0)], fresh()),
     ];
     assert_eq!(reasons(&defs), vec![Why::ProvenRoot]);
-    assert_eq!(analyze_program_locality(&defs).summaries[1].result, ReturnProvenance::Fresh);
+    assert_eq!(observations::result(&defs, 1), ReturnProvenance::Fresh);
 }
 
 #[test]
@@ -109,7 +106,7 @@ fn identity_result_keeps_the_callers_origin() {
         def("identity", vec![id(0)], local(0)),
     ];
     assert_eq!(reasons(&defs), vec![Why::Published]);
-    assert_eq!(analyze_program_locality(&defs).summaries[1].result, ReturnProvenance::Input(0));
+    assert_eq!(observations::result(&defs, 1), ReturnProvenance::Input(0));
 }
 
 #[test]
@@ -120,7 +117,7 @@ fn a_pure_reader_helper_does_not_publish_its_argument() {
         def("read", vec![id(0)], read),
     ];
     assert_eq!(reasons(&defs), vec![Why::ProvenRoot]);
-    assert_eq!(analyze_program_locality(&defs).summaries[1].may_publish, vec![false]);
+    assert_eq!(observations::publishes(&defs, 1), vec![false]);
 }
 
 #[test]
@@ -182,10 +179,7 @@ fn helper_field_return_reuses_the_exact_child_origin() {
         def("get", vec![id(0)], field(local(0), 0)),
     ];
     assert_eq!(reasons(&defs), vec![Why::ProvenRoot]);
-    assert_eq!(
-        analyze_program_locality(&defs).summaries[1].result,
-        ReturnProvenance::Field { input: 0, path: vec![0] }
-    );
+    assert_eq!(observations::result(&defs, 1), ReturnProvenance::Field { input: 0, path: vec![0] });
 }
 
 #[test]
@@ -227,7 +221,8 @@ fn incoming_roots_remain_unknown_even_with_local_callers() {
         def("inspect", vec![id(0)], crate::dup_(id(0), local(0))),
     ];
     let report = analyze_program_locality(&defs);
-    assert_eq!(report.definitions[1].functions[0].sites[0].reason, Why::Input);
+    let actual = report.definitions[1].functions[0].sites[0].reason;
+    assert_eq!(observations::first(&defs, 1, true, actual), Why::Input);
 }
 
 #[test]
@@ -374,7 +369,15 @@ fn nullary_initializers_use_their_result_summary() {
 fn repeated_loop_inputs_do_not_retain_fresh_first_iteration_proofs() {
     let body = e(K::Join { params: vec![id(0)], body: Box::new(dup(0)) }, Ty::Unit);
     let defs = [def("caller", vec![], bind(0, fresh(), body))];
-    assert_eq!(reasons(&defs), vec![Why::Loop]);
+    // The synthetic Join has no back edge in the block representation.
+    let report = analyze_program_locality(&defs);
+    let reasons: Vec<_> = report.definitions[0].functions[0]
+        .sites
+        .iter()
+        .filter(|s| s.operation == Op::Dup)
+        .map(|s| s.reason)
+        .collect();
+    assert_eq!(reasons, vec![Why::Loop]);
 }
 
 #[test]
@@ -396,8 +399,8 @@ fn wide_result_graphs_fall_back_conservatively() {
     let args = (0..ROOTS + 1).map(|_| fresh()).collect::<Vec<_>>();
     let large = e(K::MakeData { tag: 0, args, reuse: None, scalars: 0, niche: None }, ty());
     let defs = [def("caller", vec![], bind(0, large, dup(0)))];
-    let report = analyze_program_locality(&defs);
-    assert!(report.summaries[0].limited);
+    let (_, limited) = observations::budget(&defs);
+    assert!(limited);
     assert_eq!(reasons(&defs), vec![Why::Limit]);
 }
 
@@ -418,9 +421,9 @@ fn recursive_result_shapes_stabilize_without_exhausting_the_work_bound() {
         ty(),
     );
     let defs = [def("tree", vec![id(0)], body)];
-    let report = analyze_program_locality(&defs);
-    assert!(report.converged, "{report:?}");
-    assert!(!report.summaries[0].limited);
+    let report = observations::budget(&defs);
+    assert!(report.0, "{report:?}");
+    assert!(!report.1);
 }
 
 #[test]

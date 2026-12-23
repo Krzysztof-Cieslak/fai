@@ -50,7 +50,10 @@ def inputs_for(root, report, part, oracle):
                          "bootstrap_differences", "bootstrap_diagnostics", "bootstrap_compatibility",
                          "bootstrap_portable", "bootstrap_types", "bootstrap_bridges", "bootstrap_tail",
                          "bootstrap_rejections", "bootstrap_memory", "bootstrap_readers", "bootstrap_contract_images",
-                         "bootstrap_cache", "bootstrap_driver", "bootstrap_perceus"])
+                         "bootstrap_cache", "bootstrap_driver", "bootstrap_perceus", "bootstrap_layouts",
+                         "bootstrap_analysis", "bootstrap_bounds", "bootstrap_locality", "bootstrap_shapes",
+                         "bootstrap_mutual", "bootstrap_solver"])
+        sources["analysisInputs"] = cases.analysis.identity(root)
         sources["driverSources"] = rebuild.digest(driver.sources(root))
         sources["perceusReview"] = compiler.file_digest(root / "bootstrap" / perceus.REVIEW)
         sources["integrationSources"] = rebuild.digest(perceus.sources(root))

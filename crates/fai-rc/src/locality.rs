@@ -531,4 +531,6 @@ fn children(e: &CExpr) -> Vec<&CExpr> {
 }
 
 #[cfg(test)]
+mod observations;
+#[cfg(test)]
 mod tests;

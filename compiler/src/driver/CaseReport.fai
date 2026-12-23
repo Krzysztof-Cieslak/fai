@@ -330,6 +330,20 @@ let fields kinds spelling run =
   let bindings = JsonText.object (List.map (binding kinds spelling run.output.locals) entries)
   ("bindings", bindings) :: ProjectReply.fields run
 
+internal layout : List String -> List String -> FunctionalBackend.Database -> FunctionalBackend.Database * String
+let layout standard paths db =
+  let (checked, _) = checkedGroup standard paths db
+  match paths with
+  | [path] ->
+    let (next, definitions) = front (FunctionalQueries.File path) checked
+    let (run, catalog) = front FunctionalQueries.Catalog next
+    match (definitions, catalog) with
+    | (FunctionalBackend.Semantic (FunctionalQueries.Collected file), FunctionalBackend.Semantic (FunctionalQueries.Defined table)) ->
+      let data = LayoutReport.render table file.definitions
+      (run.db, JsonText.object (("layout", data) :: ProjectReply.fields run))
+    | _ -> (run.db, ProjectReply.checked run)
+  | _ -> (checked.db, SourceDriver.failure "layout inspection requires one source file")
+
 internal revision : List String -> List String -> FunctionalBackend.Database -> FunctionalBackend.Database * String
 let revision standard paths db =
   let (checked, kinds) = checkedGroup standard paths db

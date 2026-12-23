@@ -35,14 +35,14 @@ type Product = { data : List Machine.Data, functions : List Machine.Function }
 type Wrapper =
   | User CallFacts.Signature (List Bool)
   | Predicate String Bool
-  | Constructor Algebra.Alternative
+  | Constructor Algebra.Alternative Int
   | Intrinsic FunctionInfo.Intrinsic
 
 let arity wrapper =
   match wrapper with
   | User facts _ -> List.length facts.shape.inputs
   | Predicate _ _ -> 2
-  | Constructor head -> head.count
+  | Constructor head _ -> head.count
   | Intrinsic op -> FunctionInfo.arity op
 
 wrap : Global.Name -> Wrapper -> Product -> Result Product String
@@ -62,7 +62,13 @@ let wrap id wrapper product =
         else
           NativeCompare.emit op ValueShape.Words x y b
       | _ -> (-1, b)
-    | Constructor head -> NativeOps.data head.tag inputs None b
+    | Constructor head mask ->
+      if mask = 0 then
+        NativeOps.data head.tag inputs None b
+      else
+        let slots = Anf.slots mask count
+        let (fields, _, ready) = convert inputs slots (List.map (fun _ -> false) slots) [] [] b
+        NativeOps.dataWith mask head.tag (List.concat fields) None ready
     | Intrinsic op ->
       let (result, next) = NativeOps.intrinsic op inputs b
       match op with
@@ -74,7 +80,8 @@ let wrap id wrapper product =
   | Ok blocks ->
     let slots =
       match wrapper with
-      | Constructor head -> if NativeLayout.compact head.tag count then [] else [8 * count]
+      | Constructor head mask ->
+        if mask = 0 && NativeLayout.compact head.tag count then [] else [8 * count]
       | User facts _ -> NativeLayout.scratch facts.shape.output
       | _ -> []
     let export =
@@ -105,7 +112,8 @@ let wrapValue targets result id =
   | Err why -> Err why
   | Ok product ->
     match Dict.get id targets with
-    | Some (FunctionInfo.Variant ctor) -> wrap id (Constructor ctor.head) product
+    | Some (FunctionInfo.Variant ctor) ->
+      wrap id (Constructor ctor.head (TagLayout.scalars ctor)) product
     | Some (FunctionInfo.Primitive op) -> wrap id (Intrinsic op) product
     | Some (FunctionInfo.Function _) -> Ok product
     | _ -> Err ("unknown closure " ++ Global.text id)
@@ -189,6 +197,13 @@ let descriptors masks fn =
     | _ -> masks
   List.foldl (scalarSlots fn.original.repr) initial (instructions fn)
 
+let constructorMask targets id masks =
+  match Dict.get id targets with
+  | Some (FunctionInfo.Variant ctor) ->
+    let mask = TagLayout.scalars ctor
+    if mask = 0 then masks else Set.insert mask masks
+  | _ -> masks
+
 // A single comparison of two unconditionally immediate parameters has
 // the same operands and result in the uniform and register conventions.
 // Emit it in both entries, without a second call from a first-class use.
@@ -209,7 +224,8 @@ let build definition entry literals =
   let code = List.concatMap instructions (definition.entry :: lambdas)
   let symbols = List.foldl firstClass Set.empty code
   let texts = List.foldl staticText Set.empty code
-  let masks = List.foldl descriptors Set.empty (definition.entry :: lambdas)
+  let initial = Set.foldl (constructorMask definition.targets) Set.empty symbols
+  let masks = List.foldl descriptors initial (definition.entry :: lambdas)
   let layouts = List.map NativeLayout.descriptor (Set.toList masks)
   let data = List.append layouts (List.map NativeLayout.text (Set.toList texts))
   let primary =

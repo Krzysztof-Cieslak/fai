@@ -16,6 +16,31 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Check the private compiler's product release classes and comparison
+  loads against the generated fields. Verify first-class worker exports,
+  cross-module names and cache invalidation after edits and repairs.
+- Compare public command timings on identical compiler-source edits in
+  six persistent daemons, checking error locations, assertion details and
+  rebuilt program behavior after every change.
+- Replay generated unification, record sharing, row offsets and literal
+  decoding on the private compiler. Check the solved types independently
+  and keep malformed-input termination separate from exact decoded values.
+  Exercise compatible nested equations and cycles through aliases in
+  both unification directions.
+- Account for the final block in the private compiler's ownership analysis
+  even when it has no instructions. Check the depth, work, field and
+  allocation limits independently at their boundaries.
+- Check the private compiler's mutual recursion groups against separately
+  compiled members, including their typed transfers and first-class wrappers.
+- Replay private bounds, ownership and storage tests against the Fai
+  implementation. The comparison checks the reconstructed inputs and
+  ordered replies, including generated publication and arithmetic cases.
+- Treat a raw Float read as a scalar in the private compiler's ownership
+  diagnostics. Publishing the bits leaves the original box local.
+- Store declared Float fields of union constructors directly in the
+  private compiler, including first-class construction and recursive
+  updates. Generic fields keep uniform storage. Compare the field layouts
+  and recursive resource checks with the original Rust assertions.
 - Keep callers cached in the private compiler when a helper changes from
   returning a parameter to selecting that same parameter with a literal
   Boolean condition. Both call arguments retain strict evaluation.

@@ -670,6 +670,7 @@ let scheduled host tools state pending command =
         inspectRevision host state CaseReport.revision false paths
       | "inspect-locality" :: paths ->
         inspectRevision host state LocalitySnapshot.inspect true paths
+      | "inspect-layout" :: paths -> inspectRevision host state CaseReport.layout true paths
       | "inspect-image" :: path :: others -> inspectImage host tools state path others
       | ["inspect-sdk", name, subject] -> inspectLibrary tools state name subject
       | "check" :: paths -> request host tools ScalarWorkspace.Check paths state

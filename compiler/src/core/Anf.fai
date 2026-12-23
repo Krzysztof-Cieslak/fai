@@ -276,6 +276,14 @@ let shape signature = shapeFor FunctionInfo.unknownLayouts FunctionalOptimize.en
 internal words : Int -> List Rep
 let words n = List.map (fun _ -> Word) (List.range 0 n)
 
+internal slots : Int -> Int -> List Rep
+let slots mask n =
+  if mask = 0 then
+    words n
+  else
+    let field index = if index < 64 && Int.and mask (Int.shiftLeft 1 index) <> 0 then Real else Word
+    List.map field (List.range 0 n)
+
 internal inputs : Operator -> List Int
 let inputs op =
   match op with
@@ -437,7 +445,11 @@ let project site base index width builder =
 // whether releasing the field can run a resource finalizer.
 internal typedField : Bool -> Option Poly.Ty -> Int -> Int -> Int -> Int -> Builder -> Int * Builder
 let typedField nominal ty site base index width builder =
-  let (id, result) = project site base index width builder
+  let (id, result) =
+    if nominal && ty = Some (Poly.atom "Float") && Dict.get base builder.repr = Some Word then
+      add site Real (Field base index width) builder
+    else
+      project site base index width builder
   let known =
     match ty with
     | Some (Poly.Apply name _ as item) ->

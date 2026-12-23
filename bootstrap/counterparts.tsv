@@ -577,6 +577,7 @@ fai-rc::cases::no_mutual_modulo_cons	MutualLoopsTests	mutual construction retain
 fai-rc::cases::no_mutual_non_tail	MutualLoopsTests	retain non-tail calls
 fai-rc::cases::no_mutual_self_recursion_only	MutualLoopsTests	a self call stays outside mutual grouping
 fai-rc::cases::no_mutual_with_nested_lambda	MutualLoopsTests	keep ordinary frames for captured closures
+fai-rc::cases::no_mutual_with_nested_lambda	MutualLoopsTests	a saturated identity lambda leaves no closure in the loop
 fai-rc::cases::no_trmc_nested_reorder_unsafe	TailCellTests	a later nested trap blocks every enclosing layer
 fai-rc::cases::no_trmc_reorder_a_partial_constant_value	TailCellTests	a forced initializer can trap
 fai-rc::cases::no_trmc_reorder_recursive_call	TailCellTests	an unproven recursive helper can diverge
@@ -613,11 +614,15 @@ fai-rc::bounds_sig::tests::minimum_integer_call_argument_does_not_overflow	Array
 fai-rc::cases::spread_entry_reserves_unused_slots_for_reuse_tokens	OwnershipGraphTests	the token and unused spread input have disjoint slots
 fai-rc::data_shapes::tests::a_recursive_resource_field_prevents_retaining_the_root	TreeScanTests	a recursive resource field prevents retaining the root
 fai-rc::data_shapes::tests::a_wide_float_constructor_cannot_claim_a_compact_bitmap	MatchLowerTests	a possible ninth scalar slot keeps the general reader
+fai-rc::data_shapes::tests::a_wide_float_constructor_cannot_claim_a_compact_bitmap	ConstructorLayoutTests	the ninth scalar occupies the extended bitmap
 fai-rc::data_shapes::tests::constructor_bounds_include_every_boxed_variant	MatchLowerTests	tag 2048 keeps the general reader
+fai-rc::data_shapes::tests::constructor_bounds_include_every_boxed_variant	ConstructorLayoutTests	every boxed alternative contributes its own scalar bits
 fai-rc::data_shapes::tests::conflicting_local_observations_lose_unique_tags	MatchLowerTests	conflicting observations lose both unique tags
 fai-rc::data_shapes::tests::generic_constructor_fields_remain_uniform	BorrowSlotTests	a generic constructor uniformly stores its type parameter
+fai-rc::data_shapes::tests::generic_constructor_fields_remain_uniform	ConstructorLayoutTests	nine generic fields remain uniform when instantiated at Float
 fai-rc::data_shapes::tests::generic_payloads_cannot_prove_resource_freedom	TreeScanTests	a generic payload cannot prove resource freedom
 fai-rc::data_shapes::tests::generic_structural_fields_can_arrive_as_raw_floats	ValueShapeTests	a type variable can hide a raw Float
+fai-rc::data_shapes::tests::generic_structural_fields_can_arrive_as_raw_floats	ValueShapeTests	nine generic structural fields all require layout evidence
 fai-rc::data_shapes::tests::mixed_observations_lose_the_always_boxed_fact	MatchLowerTests	a mixed observation clears the always-boxed fact
 fai-rc::data_shapes::tests::multiple_boxed_alternatives_exclude_immediates	MatchLowerTests	a closed constructor family reads one compact tag
 fai-rc::data_shapes::tests::multiple_immediate_alternatives_are_not_always_boxed	MatchLowerTests	an enumeration needs no header read
@@ -691,6 +696,7 @@ fai-rc::locality::program::tests::unknown_callbacks_invalidate_their_arguments	L
 fai-rc::locality::program::tests::unknown_calls_prevent_reusing_old_field_shapes	LocalityCallTests	an opaque call prevents reuse of a previous field shape
 fai-rc::locality::program::tests::unknown_partial_application_is_a_publication_barrier	LocalityCallTests	an unsaturated known call can retain an actual
 fai-rc::locality::program::tests::unsupported_scalar_projection_does_not_claim_a_child_root	LocalityCallTests	a scalar projection cannot establish child ownership
+fai-rc::locality::program::tests::unsupported_scalar_projection_does_not_claim_a_child_root	LocalityCallTests	reading raw Float bits does not publish the boxed slot
 fai-rc::locality::program::tests::wide_result_graphs_fall_back_conservatively	LocalityCallTests	large results respect the root limit
 fai-rc::locality::tests::branch_fresh_roots_can_join	LocalityTests	a join of fresh alternatives stays local
 fai-rc::locality::tests::branch_publication_invalidates_following_use	LocalityTests	publication on one branch survives the join
@@ -704,6 +710,9 @@ fai-rc::locality::tests::local_alias_preserves_identity	LocalityTests	a block al
 fai-rc::locality::tests::loop_inputs_do_not_claim_the_first_iterations_freshness	LocalityTests	a loop input may be from an earlier iteration
 fai-rc::locality::tests::niche_wrapper_does_not_create_a_fresh_root	LocalityTests	a niche wrapper has no independent root
 fai-rc::locality::tests::node_budget_handles_wide_constructions_conservatively	LocalityTests	wide inputs preserve sites at the work limit
+fai-rc::locality::tests::node_budget_handles_wide_constructions_conservatively	LocalityTests	the work limit is independent of graph size
+fai-rc::locality::tests::node_budget_handles_wide_constructions_conservatively	LocalityTests	an empty final block still consumes work
+fai-rc::locality::tests::node_budget_handles_wide_constructions_conservatively	LocalityTests	a single origin can exceed the field limit
 fai-rc::locality::tests::origin_budget_falls_back_without_dropping_sites	LocalityTests	many independent roots exhaust the origin bound
 fai-rc::locality::tests::partial_application_can_retain_an_argument	LocalityTests	a partial application can retain the saved argument
 fai-rc::locality::tests::publication_of_child_does_not_publish_parent	LocalityTests	publishing a child leaves its parent local
@@ -713,6 +722,7 @@ fai-rc::locality::tests::publishing_closure_invalidates_captures	LocalityTests	p
 fai-rc::locality::tests::publishing_unknown_projection_invalidates_possible_referents	LocalityTests	publishing an unknown field reaches its possible inputs
 fai-rc::locality::tests::reconstruction_starts_a_new_logical_lifetime	LocalityTests	reconstruction starts a new lifetime
 fai-rc::locality::tests::reports_do_not_modify_any_function_or_reuse_entry	LocalityTests	collecting sites preserves the owned definition
+fai-rc::locality::tests::reports_do_not_modify_any_function_or_reuse_entry	LocalityTests	the reuse entry and its lifted function each get one report
 fai-rc::locality::tests::scalar_reader_results_do_not_retain_the_input_graph	LocalityTests	a scalar reader result retains no buffer
 fai-rc::locality::tests::structural_reader_preserves_root_locality	LocalityTests	a reader keeps the compared root local
 fai-rc::locality::tests::unknown_call_cannot_reach_unexposed_fresh_root	LocalityTests	an unrelated call cannot reach a fresh root
@@ -869,6 +879,7 @@ fai-types::infer::ctx::tests::mismatch_reported	UnifyTests	reject incompatible c
 fai-types::infer::ctx::tests::numeric_defaults_to_int	UnifyTests	default free numeric variables to Int
 fai-types::infer::ctx::tests::numeric_rejects_bool	UnifyTests	reject Bool through a numeric constraint
 fai-types::infer::ctx::tests::occurs_check_fails	UnifyTests	reject an infinite type
+fai-types::infer::ctx::tests::occurs_check_fails	TypeLawTests	an alias cannot hide a recursive equation
 fai-types::infer::ctx::tests::unifies_vars_and_cons	UnifyTests	solve a fresh variable against a concrete type
 fai-types::instance_scope_tests::cross_origin_internal_interface_is_rejected	PackageScopeTests	an internal interface cannot be implemented in a different package
 fai-types::local_function_effect_tests::body_type_query_preserves_a_forwarded_effect_across_edits	InferenceEditTests	a forwarded effect survives local type collection after an edit
@@ -961,6 +972,7 @@ fai-types::prop_tests::render_is_stable	TypeLawTests	rendering survives canonica
 fai-types::prop_tests::unify_is_reflexive	TypeLawTests	each type unifies with itself and an equal copy
 fai-types::prop_tests::unify_is_symmetric	TypeLawTests	success is symmetric in independent solver states
 fai-types::prop_tests::unify_makes_sides_equal	TypeLawTests	a unifier makes both sides identical under one renaming
+fai-types::prop_tests::unify_makes_sides_equal	TypeLawTests	compatible nested equations have their intended solution
 fai-types::tests::choice_proptests::coverage_matches_a_finite_product	TypeLawTests	coverage and redundant arm offsets agree with a finite product
 fai-core::tests::an_open_projection_without_offset_evidence_records_a_lowering_failure	ContractTests	refuse a missing projection offset before synthesizing the driver
 fai-types::edge_tests::applying_a_non_function_errors	RecoveryTests	an invalid application reports the demanded function shape
