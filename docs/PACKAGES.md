@@ -356,7 +356,7 @@ inject normal dependencies or native requirements into members.
 | `name` | required | Display/local CLI name, not global identity |
 | `version` | required | Canonical package version |
 | `publish` | `true` | Set `false` for a private workspace/example project that must not be published |
-| `fai-version` | local default `*`; explicit for publishing | Supported compiler releases |
+| `fai-version` | unrestricted when absent; explicit for publishing | Supported compiler releases |
 | `source-dir` | `src` | Common library root |
 | `test-dir` | `tests` | Additional test root |
 | `auto-main` | `true` | Infer `<source-dir>/Main.fai` as an executable |
@@ -691,6 +691,13 @@ major/minor/patch core. Union arms are evaluated independently.
 `^2.0.0-rc.1` therefore admits further 2.0.0 previews, 2.0.0, and compatible stable
 2.x releases, but not 2.1.0-beta.1. Sorting below a stable upper bound alone never
 opts a prerelease in.
+
+The same rule applies to an authored `fai-version`, including `*`.
+Write `^0.2.0 || 0.3.0-alpha` to include the exact self-hosted alpha.
+When a manifest omits `fai-version`, an explicitly selected prerelease can
+load the project. The solver uses the selected compiler as an exact match in
+that case. Publishing requires an explicit constraint. Dependency version
+requirements always use the normal prerelease rules.
 
 ### 8.3 Graph construction
 

@@ -63,6 +63,21 @@ pub struct VersionRequirement {
 }
 
 impl VersionRequirement {
+    pub(crate) fn exact(version: &PackageVersion) -> Self {
+        let value = version.as_semver();
+        Self {
+            alternatives: vec![VersionReq {
+                comparators: vec![Comparator {
+                    op: Op::Exact,
+                    major: value.major,
+                    minor: Some(value.minor),
+                    patch: Some(value.patch),
+                    pre: value.pre.clone(),
+                }],
+            }],
+        }
+    }
+
     /// Parses full-version comparators, comma intersections, and `||` alternatives.
     pub fn parse(text: &str) -> Result<Self, MetadataError> {
         let mut alternatives = Vec::new();
