@@ -68,6 +68,8 @@ let external heap symbol fields =
 
 let reader op =
   match op with
+  | DataOp.Hash _ | DataOp.FindBytes _ | DataOp.SpanBytes | DataOp.TextByte | DataOp.TextEnd | DataOp.TextClass ->
+    true
   | DataOp.Structural _ _ | DataOp.RawOrder | DataOp.ImmediateCompare _ | DataOp.Length | DataOp.ByteLength | DataOp.TextLength | DataOp.ByteAt _ | DataOp.Bits _ | DataOp.UnsignedPower _ _ _ | DataOp.TagInteger _ | DataOp.CheckCapacity | DataOp.ToFloat | DataOp.ToInt | DataOp.FromBits | DataOp.ToBits | DataOp.SquareRoot ->
     true
   | _ -> false

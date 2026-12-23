@@ -38,6 +38,22 @@ def scalar_answers():
 
 
 CASES = {
+    "CursorOwners": ("-1\n-1\n9223372036854775807\n99999\n80000\n60000\n1\n2893\n2894\n"
+                     "100000\n2895\n1\n2893\n", "no-native"),
+    "PairStorage": ("100000\nfirst\nsecond\n136\nx1!!-9223372036854775807\n"
+                    "x19223372036854775807\n", "no-native"),
+    "SharedIntegers": ("0\n42\n0\n-2\n9223372036854775807\n-9223372036854775808\n"
+                       "9223372036854775807\n20000\n", "no-constructors"),
+    "SliceOwners": ("λab\nabc\na\nabc\nbc\nabcd\nλ\nerror\nerror\nab\nλ\nλb\n10000\n", "no-results"),
+    "BranchFields": ("100000\n-2\n84\n42\n84\n42\n", "no-static"),
+    "DecimalSlots": ("107788\n20\n23\n64\n1\n0\n4611686018427387904\n"
+                     "bcdefghijklmnopqrstuvwxyz0123456\n1\n5\n", "no-stack"),
+    "BufferLoops": ("5050\n0\n6\n30\n27\n-9223372036854775808\n-9223372036854775807\n"
+                    "3.5\nλabλab\noriginal\nbxyxyxyxy\n305\n1234!\n53\n36\n111\n86\n50\n",
+                    "no-loops"),
+    "Affine": ("1\n2\n1\n2\n1\n0\n1\n1\n1\n", "no-loops"),
+    "ArrayGrowth": ("-4\n-10000\n-8\n-30\n-30\n-31\n-8192\n41\n6\n-2\n83\n"
+                    "9223372036854775807\n-9223372036854775808\n-1024\n-256\n", "no-native"),
     "ArrayLayouts": ("1\n1\n1\n1\n1\n-9223372036854775808\n1\n-9223372036854775808\n1\n"
                      "9223372036854775807\n42\n0\n1\n20000\n", "no-native"),
     "BorrowedSlots": ("5\n0\n9223372036854775807\nold7\n4\nold-8\nmissing\n10\n5\n5\n0\n"
@@ -150,7 +166,65 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "ArrayLayouts":
+    if name == "CursorOwners":
+        for member in ("find", "read"):
+            key = f"CursorOwners.{member}"
+            on, off = enabled["native"][key], disabled["native"][key]
+            check(on["entry"] == off["entry"] and enabled["objects"][key] != disabled["objects"][key]
+                  and "fai_drop" in on["imports"] and "fai_drop" in off["imports"],
+                  f"{key}: expected a local decrement, with final and shared drops retained")
+    elif name == "PairStorage":
+        for member in ("build", "carry", "change"):
+            key = f"PairStorage.{member}"
+            on = enabled["native"][key]["imports"]
+            off = disabled["native"][key]["imports"]
+            check("fai_pool_heads" in on and "fai_note_alloc" in on and "fai_pool_heads" not in off,
+                  f"{key}: missing compact storage path or control")
+        check("fai_reuse_compact2" in enabled["native"]["PairStorage.change"]["imports"],
+              "a mismatched token still requires the runtime fallback")
+    elif name == "SharedIntegers":
+        check(savings >= 20_000, "expected a shared full-width integer peer on each iteration")
+    elif name == "SliceOwners":
+        for run in (enabled, disabled):
+            calls = run["native"]["SliceOwners.split"]["imports"]
+            check({"fai_bytes_slice_raw", "fai_bytes_slice_raw_borrowed"} <= set(calls),
+                  "the two slices must lend then transfer the local buffer")
+        on = enabled["native"]["SliceOwners.measure"]["imports"]
+        off = disabled["native"]["SliceOwners.measure"]["imports"]
+        check("fai_regex_slice_parts_borrowed" in on and "fai_regex_slice_borrowed" in off
+              and savings >= 10_000, "checked slices must avoid one Result cell per iteration")
+    elif name == "BranchFields":
+        for run in (enabled, disabled):
+            check("fai_take_fields" in run["native"]["BranchFields.eval"]["imports"],
+                  "recursive branch lost its child transfers")
+        check(savings > 0, "the constant tree did not exercise permanent storage")
+    elif name == "DecimalSlots":
+        temporary = "fai_format_int_in_slot"
+        targets = {name for name, item in enabled["native"].items() if temporary in item["imports"]}
+        check(any(name.startswith("DecimalSlots.") for name in targets)
+              and {"DecimalSlots.slice", "DecimalSlots.stored"}.isdisjoint(targets)
+              and all(temporary not in entry["imports"] for entry in disabled["native"].values())
+              and savings >= 20_000, "temporary formatting or retention barrier was lost")
+    elif name == "BufferLoops":
+        for key in ("append", "sparse", "fill", "adjust", "change"):
+            symbol = f"BufferLoops.{key}"
+            direct, control = (run["native"][symbol] for run in (enabled, disabled))
+            check(direct["selfCalls"] == 0 and control["selfCalls"] > 0,
+                  f"{key}: expected a native loop with an ordinary call control")
+    elif name == "Affine":
+        symbol = "Affine.scan"
+        active, baseline = (run["native"][symbol] for run in (enabled, disabled))
+        check(active["selfCalls"] == 0 and baseline["selfCalls"] > 0
+              and active["entry"] == baseline["entry"],
+              "the auxiliary counters must stay private to the loop")
+    elif name == "ArrayGrowth":
+        required = {"fai_pool_heads", "fai_alloc_array", "fai_note_alloc", "fai_allocation_size_panic"}
+        entry = "ArrayGrowth.build"
+        check(required | {"fai_free", "fai_array_push"} <= set(enabled["native"][entry]["imports"])
+              and required.isdisjoint(disabled["native"][entry]["imports"]),
+              "missing checked integer growth or shared fallback")
+        check(enabled["counters"]["arrayCopies"] == 1, "a shared prefix must be copied just once")
+    elif name == "ArrayLayouts":
         for key in ("copy", "through"):
             name = f"ArrayLayouts.{key}"
             optimized = enabled["native"][name]

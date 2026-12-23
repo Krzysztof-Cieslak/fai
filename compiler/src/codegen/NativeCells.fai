@@ -1,0 +1,101 @@
+module NativeCells
+
+// Two uniform fields occupy the same 24-byte class for lists, pairs and
+// small record or union values. Limit duplication of the allocation paths.
+internal type Sites = { carry : Bool, pairs : Set Int }
+
+let empty = { carry = false, pairs = Set.empty }
+
+let pair repr literals state action =
+  match action with
+  | Owned.Eval { id, op = Anf.Make tag [x, y] | _ } _ ->
+    if NativeLayout.compact tag 2 && not (Dict.member id literals) && Dict.get x repr = Some Anf.Word && Dict.get y repr = Some Anf.Word then
+      Set.insert id state
+    else
+      state
+  | _ -> state
+
+// A task can resume on a different worker. Keep the thread-local base
+// around a back-edge only for a closed set of non-suspending operations.
+// Even releases are barriers when they might run a resource finalizer.
+let fixed repr permanent action =
+  match action with
+  | Owned.Dup id | Owned.Drop id -> Set.member id permanent
+  | Owned.Eval { op | _ } None ->
+    match op with
+    | Anf.Immediate _ | Anf.Literal _ | Anf.Make _ _ -> true
+    | Anf.Box x -> Dict.get x repr = Some Anf.Raw
+    | Anf.Arithmetic _ x _ | Anf.Compare _ x _ -> Dict.get x repr = Some Anf.Raw
+    | Anf.Native (DataOp.TagInteger _) _ -> true
+    | _ -> false
+  | _ -> false
+
+let safe repr permanent block =
+  let harmless id = Set.member id permanent
+  List.all harmless block.yes && List.all harmless block.no && Option.isNone block.storage && List.all (fixed repr permanent) block.steps
+
+let loop block =
+  match block.exit with
+  | Anf.Recur _ -> true
+  | _ -> false
+
+let immediate shape =
+  match shape with
+  | ValueShape.Skip -> true
+  | ValueShape.Fixed fields -> List.all (fun field -> field = ValueShape.Immediate) fields
+  | _ -> false
+
+internal select : Bool -> Bool -> Owned.Function -> Dict Int NativeLiterals.Reference -> Set Int -> Sites
+let select enabled plainHeader fn literals permanent =
+  // Keep a single compact call for ordinary functions that already have
+  // to dispatch counting operations for nontrivial input owners.
+  if not enabled || List.length fn.blocks > 12 then
+    empty
+  else
+    let scan pairs block = List.foldl (pair fn.original.repr literals) pairs block.steps
+    let pairs = List.foldl scan Set.empty fn.blocks
+    let repeats = List.any loop fn.blocks
+    if Set.isEmpty pairs || Set.size pairs > 2 || (not repeats && not (List.all immediate (Dict.values fn.original.counts))) then
+      empty
+    else
+      let carry = plainHeader && repeats && List.all (safe fn.original.repr permanent) fn.blocks
+      { carry = carry, pairs = pairs }
+
+let fill header x y cell builder =
+  let a = NativeOps.store header cell 0 builder
+  let b = NativeOps.store x cell 8 a
+  NativeOps.store y cell 16 b
+
+// A reset token owns its entire dead shell. Its previous fields and tag
+// no longer matter, but an extended header requires the runtime size check.
+let recycle token header x y slow done builder =
+  match token with
+  | None -> builder
+  | Some cell ->
+    let (fresh, a) = Flow.reserve [] builder
+    let (check, b) = Flow.reserve [] a
+    let (reuse, c) = Flow.reserve [] b
+    let (null, d) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal cell 0) c
+    let start = Flow.enter check (Flow.branch null fresh check d)
+    let (metadata, e) = Flow.emit Machine.I64 (Machine.Load Machine.I64 cell 0) start
+    let (class, f) = Flow.emit Machine.I64 (Machine.Imm Machine.Ushr metadata 59) e
+    let (fits, g) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal class 18) f
+    let rebuilt = fill header x y cell (Flow.enter reuse (Flow.branch fits reuse slow g))
+    Flow.enter fresh (Flow.jump done [cell] rebuilt)
+
+internal construct : Option Int -> Int -> Int -> Int -> Option Int -> Flow.Builder -> NativeOps.Emission
+let construct cached tag x y token builder =
+  let (slow, a) = Flow.reserve [] builder
+  let (done, b) = Flow.reserve [Machine.I64] a
+  let (header, c) = NativeOps.constant (NativeLayout.header tag 2) b
+  let fresh = recycle token header x y slow done c
+  let (base, d) =
+    match cached with
+    | Some ptr -> (ptr, fresh)
+    | None -> NativePool.heads fresh
+  let (size, e) = NativeOps.constant 24 d
+  let (cell, f) = NativePool.pop base size slow e
+  let complete = NativePool.note size (fill header x y cell f)
+  let fallback = Flow.enter slow (Flow.jump done [cell] complete)
+  let (other, g) = NativeOps.data tag [x, y] token fallback
+  (Option.withDefault (-1) (List.head done.params), Flow.enter done (Flow.jump done [other] g))

@@ -94,7 +94,15 @@ let array ctx site inputs builder =
       | _ -> DataOp.Dynamic
     let push result item =
       match result with
-      | (xs, next) -> NativeRule.emit site (DataOp.Push element) [xs, item] next
+      | (xs, next) ->
+        // The complete literal has been evaluated and the private
+        // reservation is exactly its length. No append can grow it.
+        let action =
+          if element <> DataOp.Dynamic && ctx.options.bounds then
+            DataOp.PushReserved element (DataOp.checked true ctx.options.shadow)
+          else
+            DataOp.Push element
+        NativeRule.emit site action [xs, item] next
     List.foldl push initial inputs
   else
     let initial = primitive site "arrayWithCapacity" [count] first
@@ -215,6 +223,15 @@ direct : Context -> EnvMap -> Int -> Int -> Global.Name -> FunctionInfo.Target -
 let direct ctx names site reference name target args builder =
   match target with
   | FunctionInfo.Variant ctor -> variant ctx site ctor.head args builder
+  | FunctionInfo.Primitive (FunctionInfo.Builtin spec as op) ->
+    let code =
+      if ctx.options.native then
+        NativeRule.primitive ctx.options.results ctx.typed reference spec
+      else
+        None
+    match code with
+    | Some action -> NativeRule.emit site action args builder
+    | None -> intrinsic site op args builder
   | FunctionInfo.Primitive op -> intrinsic site op args builder
   | FunctionInfo.Function sig ->
     let shape = shape ctx sig
@@ -509,9 +526,16 @@ let saturated ctx names site head name target inputs builder =
   match NativeRule.select name ty inputs with
   | Some (code, ordered) -> NativeRule.emit site code ordered builder
   | None ->
-    match Option.andThen NativeRule.wrapper (helperFor ctx name builder.budget) with
-    | Some rule -> NativeRule.forward rule ty site inputs builder
-    | None -> direct ctx names site head name target inputs builder
+    match (if ctx.options.inline then NativeRule.forwarding name else None) with
+    | Some op ->
+      match Primitive.lookup op with
+      | Some spec ->
+        direct ctx names site head name (FunctionInfo.Primitive (FunctionInfo.Builtin spec)) inputs builder
+      | None -> Anf.error ("unknown forwarding primitive `" ++ op ++ "`") builder
+    | None ->
+      match Option.andThen NativeRule.wrapper (helperFor ctx name builder.budget) with
+      | Some rule -> NativeRule.forward rule ty site inputs builder
+      | None -> direct ctx names site head name target inputs builder
 
 // The pipe evaluates the actual before the function expression. A direct
 // reference can omit the function value only when it has an argument; a
@@ -742,8 +766,22 @@ let bindings ctx locals statements builder =
     let (names, b) = MatchLower.pattern (matching ctx) locals first.pattern id a
     bindings ctx names rest b
 
-let join ctx names site builder =
+// A selection between existing, boxed Results can keep the chosen owner
+// intact. Only decode at a boundary that needs its tag and payload lanes.
+let joinLayout ctx names site builder =
+  let body = ctx.typed.body
+  let boxedLocal arm =
+    match Dict.get (FunctionalOptimize.bare body arm) body.nodes with
+    | Some (Functional.Local slot) -> Dict.get (argument names slot) builder.repr = Some Anf.Word
+    | _ -> false
   let rep = representation ctx site
+  match (rep, Dict.get site body.nodes) with
+  | (Anf.Outcome, Some (Functional.Branch _ yes no)) | (Anf.Split _ _, Some (Functional.Branch _ yes no)) ->
+    if boxedLocal yes && boxedLocal no then Anf.Word else rep
+  | _ -> rep
+
+let join ctx names site builder =
+  let rep = joinLayout ctx names site builder
   let (label, next) = Anf.reserve [rep] builder
   let after = into ctx names (Yield label rep) site next
   (Option.withDefault (-1) (List.head label.params), Anf.enter label after)
@@ -836,6 +874,10 @@ let value ctx names site builder =
     let wanted = representation ctx site
     match (Dict.get id next.repr, wanted) with
     | (Some Anf.Word, Anf.Fields _) | (Some (Anf.Fields _), Anf.Word) -> (id, next)
+    | (Some Anf.Word, Anf.Outcome) | (Some Anf.Word, Anf.Split _ _) ->
+      match op with
+      | Functional.Local _ | Functional.Alias _ | Functional.Branch _ _ _ -> (id, next)
+      | _ -> Anf.coerce site wanted id next
     | _ -> Anf.coerce site wanted id next
 
 deliver : Context -> Destination -> Int -> Int -> Build -> Build
@@ -1208,7 +1250,12 @@ let lower ctx index captures params root =
         LocalCells.optimize optimized
       else
         optimized
-    (IndexProof.optimize ctx.options privateCells, final.generated)
+    let shared =
+      if ctx.options.inline && ctx.options.constructors then
+        IntegerBoxes.optimize privateCells
+      else
+        privateCells
+    (IndexProof.optimize ctx.options shared, final.generated)
   Result.map complete (Anf.function index ctx.shape env args final)
 
 lift : Context -> Int -> FreeVariables.Lambda -> Result (Dict Int Anf.Function) String -> Result (Dict Int Anf.Function) String

@@ -13,6 +13,13 @@ internal type Bounds =
   | Proven
   | Shadow
 
+internal type HashInput =
+  | RawInt
+  | RawFloat
+  | Immediate
+  | Guarded
+  | Boxed
+
 internal type Code =
   | Length
   | ByteLength
@@ -21,6 +28,12 @@ internal type Code =
   | ImmediateCompare String
   | Structural String ValueShape.Comparison
   | RawOrder
+  | Hash HashInput
+  | FindBytes Bool
+  | SpanBytes
+  | TextByte
+  | TextEnd
+  | TextClass
   | UnsignedPower Bool Int Bounds
   | ByteAt Bounds
   | Get Element Bounds
@@ -47,6 +60,11 @@ internal type Code =
   | Take
   | Drop
   | Slice
+  | SliceOwned
+  | RegexSliceParts
+  | TextPairsParts
+  | PayloadBit
+  | PayloadInt
 
 internal element : Poly.Ty -> Element
 let element ty =
@@ -59,15 +77,24 @@ let element ty =
 internal borrowed : Code -> List Bool
 let borrowed op =
   match op with
-  | Length | ByteLength | TextLength -> [true]
+  | Length | ByteLength | TextLength | Hash _ | PayloadBit | PayloadInt -> [true]
+  | FindBytes _ -> [true, true, false, false]
+  | SpanBytes -> [true, false, false, true]
+  | TextByte -> [true, false]
+  | TextEnd -> [true, false, false]
+  | TextClass -> [true, false, false, false, false]
   | StoreProduct width _ -> List.map (fun _ -> false) (List.range 0 (width + 2))
   | ByteAt _ | Get _ _ | TakeSlot _ _ | ImmediateCompare _ | Structural _ _ | RawOrder -> [
     true,
     true
   ]
   | Slice -> [false, false, true]
-  | SetAt _ _ | PutSlot _ _ | Substring | AppendInt -> [false, false, false]
-  | Take | Drop | Push _ | PushImmediate _ | PushReserved _ _ | Repeat -> [false, false]
+  | RegexSliceParts -> [true, false, false]
+  | SetAt _ _ | PutSlot _ _ | Substring | AppendInt | SliceOwned -> [false, false, false]
+  | Take | Drop | Push _ | PushImmediate _ | PushReserved _ _ | Repeat | TextPairsParts -> [
+    false,
+    false
+  ]
   | Bits "complement" -> [false]
   | Bits _ -> [false, false]
   | _ -> [false]

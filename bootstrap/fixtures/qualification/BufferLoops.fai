@@ -1,0 +1,63 @@
+module BufferLoops
+
+let append n text =
+  if n <= 0 then
+    text
+  else if n % 2 = 0 then append (n - 1) (text ++ "λ") else append (n - 1) (text ++ "ab")
+
+let sparse n text =
+  if n <= 0 then text else if n % 2 = 0 then sparse (n - 1) text else sparse (n - 1) (text ++ "xy")
+
+let fill i xs = if i >= Array.length xs then xs else fill (i + 1) (Array.unsafeSet i (i + 1) xs)
+
+let adjust i xs =
+  if i < 0 then
+    xs
+  else
+    let x = Array.unsafeGet i xs
+    adjust (i - 1) (Array.unsafeSet i (x + 0.5) xs)
+
+let change i xs =
+  if i < 0 then
+    xs
+  else
+    let prior = Array.unsafeGet i xs
+    change (i - 1) (Array.unsafeSet i (prior + 1) xs)
+
+let share i xs =
+  if i < 0 then
+    xs
+  else
+    let changed = Array.unsafeSet i 0 xs
+    let before = Array.unsafeGet i xs
+    share (i - 1) (Array.unsafeSet i (before + 1) changed)
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let print n = rt.console.writeLine (Int.toString n)
+  let _ = print (Array.sum (fill 0 (Array.repeat 100 0)))
+  let _ = print (Array.sum (fill 0 [||]))
+  let original = [| 7, 9, 11 |]
+  let _ = print (Array.sum (fill 0 original))
+  let _ = print (Array.sum (share 2 original))
+  let _ = print (Array.sum original)
+  let wide = change 1 [| 9223372036854775807, -9223372036854775808 |]
+  let _ = print (Array.unsafeGet 0 wide)
+  let _ = print (Array.unsafeGet 1 wide)
+  let reals = adjust 2 [| 0.0, 2.0, 3.0 |]
+  let _ = rt.console.writeLine (Float.toString (Array.unsafeGet 2 reals))
+  let _ = rt.console.writeLine (append 4 "")
+  let _ = rt.console.writeLine (append 0 "original")
+  let _ = rt.console.writeLine (sparse 7 "b")
+  let fresh = Int.toString 1234 ++ "!"
+  let _ = print (String.length (append 200 fresh))
+  let _ = rt.console.writeLine fresh
+  let base = "12345678901234567890123456789012345678901234567890"
+  let view = String.substring 7 36 base
+  let _ = print (String.length (append 11 view))
+  let _ = print (String.length view)
+  let (left, right) =
+    Async.parallel2 rt.concurrency (fun _ -> append 50 view) (fun _ -> sparse 50 view)
+  let _ = print (String.length left)
+  let _ = print (String.length right)
+  print (String.length base)

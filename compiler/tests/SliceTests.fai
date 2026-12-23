@@ -1,0 +1,134 @@
+module SliceTests
+
+let enabled = FunctionalOptimize.enabled
+
+let subject = Global.name "M" "f"
+
+let bytes = Library.key "Bytes"
+
+let engine = Library.key "RegexEngine"
+
+let declarations =
+  "module Bytes\npublic slice : Int -> Int -> Bytes -> Bytes\nlet slice i j b = Prim.bytesSlice i j b\npublic fromString : String -> Bytes\nlet fromString text = Prim.bytesFromString text"
+
+let regex =
+  "module RegexEngine\npublic type Error = | EngineError Int String Int Int\npublic slice : String -> Int -> Int -> Result String Error\nlet slice s i j = Prim.regexSlice s i j"
+
+let run text options =
+  let db = FunctionalBackend.configure options (DataTests.source text)
+  let first = FunctionalBackend.put bytes (Bytes.fromString declarations) db
+  let next = FunctionalBackend.put engine (Bytes.fromString regex) first
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M", bytes, engine] next
+
+let operations step =
+  match step with
+  | Owned.Eval { op = Anf.Native DataOp.Slice _ | _ } _ -> [false]
+  | Owned.Eval { op = Anf.Native DataOp.SliceOwned _ | _ } _ -> [true]
+  | _ -> []
+
+let modes fn = List.concatMap (fun b -> List.concatMap operations b.steps) fn.blocks
+
+let inspect text expect =
+  let result = run text enabled
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf subject) result.db
+  match (reply.result, Dict.get "M.f" result.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some { functions = entry :: _ | _ }) ->
+    Expect.isTrue text (List.isEmpty result.output.diagnostics && OwnershipVerify.check def = Ok () && expect def entry)
+  | _ ->
+    Expect.fail (text ++ String.join "; " (List.map (fun d ->
+      d.issue.message) result.output.diagnostics))
+
+let slices text expected =
+  let selected name =
+    match name with
+    | "fai_bytes_slice_raw_borrowed" -> [false]
+    | "fai_bytes_slice_raw" -> [true]
+    | _ -> []
+  inspect text (fun def entry ->
+    modes def.entry = expected && List.concatMap selected (ScalarCodeTests.calls entry) = expected)
+
+let capture _ =
+  inspect "let f text =\n  let bytes = Bytes.fromString text\n  fun n -> Bytes.slice 0 n bytes" (fun def _ ->
+    List.isEmpty (modes def.entry) && List.map modes (Dict.values def.lambdas) = [[false]])
+
+let checked =
+  "let f text start finish = match RegexEngine.slice text start finish with | Ok piece -> piece | Err _ -> \"error\""
+
+let operands _ =
+  let split step =
+    match step with
+    | Owned.Eval { id, op = Anf.Native DataOp.RegexSliceParts args | _ } None -> [(id, args)]
+    | _ -> []
+  let valid def entry =
+    let fn = def.entry
+    let calls = ScalarCodeTests.calls entry
+    match List.concatMap (fun b -> List.concatMap split b.steps) fn.blocks with
+    | [(id, [source, start, finish])] ->
+      let ty i = Dict.get i fn.original.repr
+      ty id = Some Anf.Outcome && ty source = Some Anf.Word && ty start = Some Anf.Word && ty finish = Some Anf.Word && fn.signature.borrowed = [
+        true,
+        false,
+        false
+      ] && List.member "fai_regex_slice_parts_borrowed" calls && not (List.member "fai_regex_slice_borrowed" calls)
+    | _ -> false
+  inspect checked valid
+
+let disabled _ =
+  let ordinary = run checked { enabled with results = false }
+  match Dict.get "M.f" ordinary.output.objects with
+  | Some { functions = fn :: _ | _ } ->
+    let calls = ScalarCodeTests.calls fn
+    Expect.isTrue checked (List.member "fai_regex_slice_borrowed" calls && not (List.member "fai_regex_slice_parts_borrowed" calls))
+  | _ -> Expect.fail checked
+
+let partial _ =
+  inspect "let f text = RegexEngine.slice text 0" (fun def entry ->
+    def.entry.signature.borrowed = [
+      false
+    ] && not (List.member "fai_regex_slice_parts_borrowed" (ScalarCodeTests.calls entry)))
+
+let table _ =
+  let path = Library.key "TextPairs"
+  let text =
+    "module TextPairs\ninternal opaque type Table = | Storage Int\ninternal f : String -> Array Int -> Result Table String\nlet f text ranges = Prim.textPairsFromRanges text ranges"
+  let db = FunctionalBackend.put path (Bytes.fromString text) (FunctionalBackend.empty 2048)
+  let result =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      path
+    ] (FunctionalBackend.packages Dict.empty db)
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf (Global.name "TextPairs" "f")) result.db
+  match (reply.result, Dict.get "TextPairs.f" result.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some { functions = fn :: _ | _ }) ->
+    Expect.isTrue text (def.entry.signature.borrowed = [
+      false,
+      false
+    ] && OwnershipVerify.check def = Ok () && ScalarCodeTests.calls fn = [
+      "fai_text_pairs_from_ranges_parts"
+    ])
+  | _ -> Expect.fail text
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native slice ownership" [
+  Test.test "a parameter lends its buffer" (fun _ -> slices "let f i j bytes = Bytes.slice i j bytes" [
+    false
+  ]),
+  Test.test "a fresh source transfers its last reference" (fun _ -> slices "let f i j text = Bytes.slice i j (Bytes.fromString text)" [
+    true
+  ]),
+  Test.test "only the last slice consumes a local" (fun _ -> slices "let f i text =\n  let bytes = Bytes.fromString text\n  (Bytes.slice 0 i bytes, Bytes.slice i 9223372036854775807 bytes)" [
+    false,
+    true
+  ]),
+  Test.test "a branch may transfer its own last reference" (fun _ -> slices "let f yes bytes = if yes then Bytes.slice 1 3 bytes else bytes" [
+    true
+  ]),
+  Test.test "a later use through the join keeps both branches borrowed" (fun _ -> slices "let f yes bytes = (if yes then Bytes.slice 1 3 bytes else Bytes.slice 0 1 bytes, bytes)" [
+    false,
+    false
+  ]),
+  Test.test "a capture stays borrowed for subsequent invocations" capture,
+  Test.test "a checked text result has a raw tag and one owned word" operands,
+  Test.test "turning off split results restores the ordinary native entry" disabled,
+  Test.test "a partial text slice still retains its source" partial,
+  Test.test "a table result consumes both native operands" table
+]

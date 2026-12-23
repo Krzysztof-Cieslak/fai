@@ -1,0 +1,38 @@
+module ArrayGrowth
+
+let build n xs =
+  if n <= 0 then
+    xs
+  else
+    let item = if n % 2 = 0 then 9223372036854775807 else -9223372036854775808
+    build (n - 1) (Array.push item xs)
+
+let room capacity n = build n (Array.withCapacity capacity)
+
+let sum capacity n = Array.sum (room capacity n)
+
+let repeated n value = if n = 0 then value else repeated (n - 1) (value + sum 60 64)
+
+let twice xs n = (Array.push (n + 2) (Array.push (n + 1) xs), n)
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let print n = rt.console.writeLine (Int.toString n)
+  let _ = print (sum (-9223372036854775808) 8)
+  let _ = print (sum 0 20000)
+  let _ = print (sum 1 16)
+  let _ = print (sum 59 60)
+  let _ = print (sum 60 60)
+  let _ = print (sum 61 62)
+  let _ = print (repeated 256 0)
+  let saved = room 4 4
+  let (changed, seed) = twice saved 41
+  let _ = print seed
+  let _ = print (Array.length changed)
+  let _ = print (Array.sum saved)
+  let _ = print (Array.sum changed)
+  let _ = print (Array.unsafeGet 2 changed)
+  let _ = print (Array.unsafeGet 3 changed)
+  let (first, second) = Async.parallel2 rt.concurrency (fun _ -> repeated 32 0) (fun _ -> sum 7 512)
+  let _ = print first
+  print second

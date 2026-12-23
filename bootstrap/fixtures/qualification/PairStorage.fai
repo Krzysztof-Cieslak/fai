@@ -1,0 +1,44 @@
+module PairStorage
+
+let build n acc = if n <= 0 then acc else build (n - 1) (true :: acc)
+
+let carry action n acc =
+  if n <= 0 then
+    acc
+  else
+    let _ = action ()
+    carry action (n - 1) (n :: acc)
+
+let count times total =
+  if times <= 0 then total else count (times - 1) (total + List.length (build 1000 []))
+
+type Pair =
+  | Small Bool Bool
+  | Large String Int
+
+let flip value =
+  match value with
+  | Small a b -> Small b a
+  | Large s n -> Large (s ++ "!") (n + 1)
+
+let change n value = if n <= 0 then value else change (n - 1) (flip value)
+
+let show value =
+  match value with
+  | Small a b -> if a && not b then "first" else "second"
+  | Large s n -> s ++ Int.toString n
+
+public main : Runtime -> Unit / { Clock, Concurrency, Console }
+let main rt =
+  let print = rt.console.writeLine
+  let _ = print (Int.toString (count 100 0))
+  let original = Small false true
+  let _ = print (show (change 20001 original))
+  let _ = print (show original)
+  let bytes = Large ("x" ++ Int.toString 1) 9223372036854775807
+  let suspend _ = rt.clock.sleep 1
+  let (xs, next) =
+    Async.parallel2 rt.concurrency (fun _ -> carry suspend 16 []) (fun _ -> change 2 bytes)
+  let _ = print (Int.toString (List.sum xs))
+  let _ = print (show next)
+  print (show bytes)

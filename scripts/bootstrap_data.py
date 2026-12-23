@@ -261,6 +261,8 @@ def traps(tools, directory):
         ("negative", "Array.unsafeGet (-1) [| 1 |]", b"array index out of bounds"),
         ("wide", "Bytes.unsafeGet 9223372036854775807 Bytes.empty", b"Bytes.unsafeGet: index out of bounds"),
         ("capacity", "Array.sum (Array.range 0 9223372036854775807)", b"allocation size exceeds"),
+        ("oversized", "Array.sum (Array.withCapacity 1152921504606846972)", b"allocation size exceeds"),
+        ("wrapped", "Array.sum (Array.withCapacity 2305843009213693952)", b"allocation size exceeds"),
         ("order", "Array.sum (Array.map (fun x -> mark r x) (Array.map (fun x -> 2 / x) "
                   "(Array.range (-1) 2)))", b"division by zero"),
     ]:

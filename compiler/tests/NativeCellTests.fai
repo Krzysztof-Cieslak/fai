@@ -1,0 +1,110 @@
+module NativeCellTests
+
+let inspect = ScalarCodeTests.inspect
+
+let calls = ScalarCodeTests.calls
+
+let operations = ScalarCodeTests.operations
+
+let builder = "let f n acc = if n <= 0 then acc else f (n - 1) (true :: acc)"
+
+let pair = "f : Bool -> Bool * Bool\nlet f b = (b, not b)"
+
+let rebuild =
+  "f : { a : Bool, b : Bool } -> { a : Bool, b : Bool }\nlet f r = { a = r.a, b = not r.b }"
+
+let store op =
+  match op with
+  | Machine.Store _ _ offset -> [offset]
+  | _ -> []
+
+let load op =
+  match op with
+  | Machine.Load Machine.I64 _ 0 -> true
+  | _ -> false
+
+let call op =
+  match op with
+  | Machine.Call sig _ -> [sig.name]
+  | _ -> []
+
+let pop block =
+  List.concatMap store block.ops = [
+    0,
+    0,
+    8,
+    16
+  ] && List.any load block.ops && List.concatMap call block.ops = ["fai_note_alloc"]
+
+let inline fn =
+  List.any pop fn.blocks && List.member (Machine.Const Machine.I64 24) (operations fn) && List.member (Machine.Const Machine.I64 0x9000000000000001) (operations fn)
+
+let recycled _ =
+  let checked op =
+    match op with
+    | Machine.Imm Machine.Ushr _ 59 -> [59]
+    | Machine.Imm Machine.Equal _ 18 -> [18]
+    | _ -> []
+  let writes b = List.concatMap store b.ops = [0, 8, 16] && List.isEmpty (List.concatMap call b.ops)
+  inspect rebuild (fun fn ->
+    List.any writes fn.blocks && List.concatMap checked (operations fn) = [
+      59,
+      18
+    ] && List.member "fai_reuse_compact2" (calls fn))
+
+let cached fn =
+  match fn.blocks with
+  | { exit = Machine.Jump (target, args), ops | _ } :: header :: rest ->
+    let reenters block =
+      match block.exit with
+      | Machine.Jump (id, values) -> id = target && List.length values = List.length args
+      | _ -> false
+    List.concatMap call ops = [
+      "fai_pool_heads"
+    ] && List.length header.params = 3 && List.any reenters rest && List.length (List.filter (fun x ->
+      x = "fai_pool_heads") (calls fn)) = 1
+  | _ -> false
+
+let local fn =
+  match fn.blocks with
+  | entry :: _ ->
+    not (List.member "fai_pool_heads" (List.concatMap call entry.ops)) && List.member "fai_pool_heads" (calls fn)
+  | [] -> false
+
+let control _ =
+  let simple = { FunctionalOptimize.enabled with native = false }
+  let compile db = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+  let first = compile (DataTests.source builder)
+  let off = compile (FunctionalBackend.configure simple first.db)
+  let again = compile (FunctionalBackend.configure FunctionalOptimize.enabled off.db)
+  let observed result =
+    match Dict.get "M.f" result.output.objects with
+    | Some { functions = entry :: _ | _ } -> Some (calls entry)
+    | _ -> None
+  Expect.isTrue builder (first.output = again.output && first.output.objects <> off.output.objects && observed off = Some [
+    "fai_make_compact2"
+  ] && not (List.member (FunctionalBackend.Frontend (FunctionalQueries.Infer [
+    Global.name "M" "f"
+  ])) off.trace.runs))
+
+let skipped text = inspect text (fun fn -> not (List.member "fai_pool_heads" (calls fn)))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native compact cell allocation" [
+  Test.test "a pool hit removes the cell and initializes both slots" (fun _ -> inspect pair inline),
+  Test.test "a matching reuse token rebuilds without calls" recycled,
+  Test.test "a missing reuse token can draw from the pool" (fun _ -> inspect rebuild inline),
+  Test.test "a non-suspending list loop obtains the pool before looping" (fun _ ->
+    inspect builder cached),
+  Test.test "an indirect callback can move execution to another worker" (fun _ ->
+    inspect "let f g n acc = if n <= 0 then acc else f g (n-1) (g n :: acc)" local),
+  Test.test "a foreign call cannot carry the pool pointer over a suspension" (fun _ ->
+    inspect "foreign \"host\" read : Int -> Int / { Clock }\nlet f n acc = if n <= 0 then acc else f (n-1) (read n :: acc)" local),
+  Test.test "a descriptor with a Float uses the general allocation" (fun _ ->
+    skipped "let f x = (x,1.0)"),
+  Test.test "three dynamic cells exceed the inline budget" (fun _ ->
+    skipped "f : Int -> Int -> Int -> List Int\nlet f a b c = [a,b,c]"),
+  Test.test "a single generic pair keeps the compact call" (fun _ -> skipped "let f x y = (x,y)"),
+  Test.test "permanent data requires no pool lookup" (fun _ -> skipped "let f x = (true,false)"),
+  Test.test "disable pool expansion without repeating inference" control
+]

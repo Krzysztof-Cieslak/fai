@@ -62,6 +62,14 @@ let comparison how =
   | ValueShape.Structural -> text "structural"
   | ValueShape.Fields slots -> tag "fields" (List.map field slots)
 
+let hashInput kind =
+  match kind with
+  | DataOp.RawInt -> "int"
+  | DataOp.RawFloat -> "float"
+  | DataOp.Immediate -> "immediate"
+  | DataOp.Guarded -> "guard"
+  | DataOp.Boxed -> "boxed"
+
 let native value =
   match value with
   | DataOp.Length -> tag "length" []
@@ -71,6 +79,12 @@ let native value =
   | DataOp.ImmediateCompare op -> tag "immediateCompare" [text op]
   | DataOp.Structural op how -> tag "structural" [text op, comparison how]
   | DataOp.RawOrder -> tag "rawOrder" []
+  | DataOp.Hash kind -> tag "hash" [text (hashInput kind)]
+  | DataOp.FindBytes utf8 -> tag "findBytes" [bool utf8]
+  | DataOp.SpanBytes -> tag "spanBytes" []
+  | DataOp.TextByte -> tag "textByte" []
+  | DataOp.TextEnd -> tag "textEnd" []
+  | DataOp.TextClass -> tag "textClass" []
   | DataOp.UnsignedPower divide shift policy -> tag "unsignedPower" [
     bool divide,
     number shift,
@@ -101,6 +115,11 @@ let native value =
   | DataOp.Take -> tag "take" []
   | DataOp.Drop -> tag "drop" []
   | DataOp.Slice -> tag "slice" []
+  | DataOp.SliceOwned -> tag "sliceOwned" []
+  | DataOp.RegexSliceParts -> tag "regexSliceParts" []
+  | DataOp.TextPairsParts -> tag "textPairsParts" []
+  | DataOp.PayloadBit -> tag "payloadBit" []
+  | DataOp.PayloadInt -> tag "payloadInt" []
 
 let discriminator layout =
   match layout with

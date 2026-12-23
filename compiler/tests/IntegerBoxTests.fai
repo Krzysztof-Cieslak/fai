@@ -1,0 +1,113 @@
+module IntegerBoxTests
+
+let target = Global.name "M" "f"
+
+let settings = FunctionalOptimize.enabled
+
+let inspect text options =
+  let db = FunctionalBackend.configure options (DataTests.source text)
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf target) db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    if OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def) then
+      Some def.entry
+    else
+      None
+  | _ -> None
+
+let collect step =
+  match step with
+  | Owned.Eval { id, op = Anf.Box raw | _ } _ -> [(id, raw)]
+  | _ -> []
+
+let boxes fn = List.concatMap (fun b -> List.concatMap collect b.steps) fn.blocks
+
+let plus op =
+  match op with
+  | Anf.Arithmetic "+" _ _ -> true
+  | _ -> false
+
+let operations fn =
+  List.concatMap (fun b -> List.map (fun binding -> binding.op) b.bindings) fn.original.blocks
+
+let steps fn = List.concatMap (fun block -> block.steps) fn.blocks
+
+let source = "f : Int -> Int * Int\nlet f x = (x + 1, x + 1)"
+
+let one _ =
+  match inspect source settings with
+  | Some fn ->
+    match boxes fn with
+    | [(id, raw)] ->
+      let ops = operations fn
+      Expect.isTrue source (Dict.get raw fn.original.repr = Some Anf.Raw && List.length (List.filter plus ops) = 1 && List.member (Anf.Make 0 [
+        id,
+        id
+      ]) ops && List.length (List.filter (fun s -> s = Owned.Dup id) (steps fn)) = 1)
+    | _ -> Expect.fail "the repeated sum needs one boxed peer"
+  | _ -> Expect.fail source
+
+let ordinary _ =
+  match inspect source { settings with constructors = false } with
+  | Some fn ->
+    Expect.isTrue source (List.length (boxes fn) = 2 && List.length (List.filter plus (operations fn)) = 2)
+  | _ -> Expect.fail source
+
+let branch _ =
+  let text =
+    "f : Bool -> Int -> Int * Int\nlet f yes x =\n  let n = x + 1\n  if yes then (n,n) else (0,0)"
+  match inspect text settings with
+  | Some ({ blocks = head :: rest | _ } as fn) ->
+    Expect.isTrue text (List.isEmpty (List.concatMap collect head.steps) && List.length (boxes fn) = 2 && List.any (fun b ->
+      List.length (List.concatMap collect b.steps) = 2) rest)
+  | _ -> Expect.fail text
+
+let count text expected =
+  match inspect text settings with
+  | Some fn -> Expect.isTrue text (List.length (boxes fn) = expected)
+  | _ -> Expect.fail text
+
+let field _ =
+  let text = "type Item = | Item Int\nf : Item -> Int * Int\nlet f (Item x) = (x,x)"
+  let conversion op =
+    match op with
+    | Anf.Unbox _ | Anf.Box _ -> true
+    | _ -> false
+  match inspect text settings with
+  | Some fn ->
+    Expect.isTrue text (not (List.any conversion (operations fn)) && List.member (Owned.Dup 2) (steps fn))
+  | _ -> Expect.fail text
+
+let mixed _ =
+  let text = "type Item = | Item Int\nf : Item -> Int * Int * Int\nlet f (Item x) = (x,x+1,x)"
+  let raw op =
+    match op with
+    | Anf.Unbox _ -> true
+    | _ -> false
+  match inspect text settings with
+  | Some fn -> Expect.isTrue text (List.any raw (operations fn) && List.length (boxes fn) = 1)
+  | _ -> Expect.fail text
+
+let bounded _ =
+  let init = List.map (fun i -> "  let t" ++ Int.toString i ++ " = n + 2\n") (List.range 0 90)
+  count ("let f n =\n" ++ String.join "" init ++ "  (n+1,n+1)") 2
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "sharing full-width Int values" [
+  Test.test "the same sum supplies two owned fields from one conversion" one,
+  Test.test "disabling constructor optimization restores both operations" ordinary,
+  Test.test "branch-only conversions remain inside their branch" branch,
+  Test.test "using a field twice preserves its original word" field,
+  Test.test "a raw consumer retains the unbox alongside the original field" mixed,
+  Test.test "share a scalar across distinct calls" (fun _ ->
+    count "let f g x = (g (x+1),g (x+1))" 1),
+  Test.test "different constants remain separate" (fun _ -> count "let f x = (x+1,x+2)" 2),
+  Test.test "operand order is part of the value" (fun _ -> count "let f x y = (x-y,y-x)" 2),
+  Test.test "duplicate divisions retain both possible traps" (fun _ ->
+    count "let f x y = (x/y,x/y)" 2),
+  Test.test "the same calculation on both sides of a closure stays independent" (fun _ ->
+    count "let f x = (x+1,fun y -> x+y,x+1)" 3),
+  Test.test "an open record retains its offset reference" (fun _ ->
+    count "let f r = (r.n,r.n+1,r.n+1)" 3),
+  Test.test "large straight-line functions retain their ordinary conversions" bounded
+]

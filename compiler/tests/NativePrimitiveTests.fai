@@ -1,0 +1,180 @@
+module NativePrimitiveTests
+
+let scope = "TextCells"
+
+let path = Library.key scope
+
+let subject = Global.name scope "f"
+
+let compile text controls =
+  let source = Bytes.fromString ("module " ++ scope ++ "\n" ++ text)
+  let db = FunctionalBackend.configure controls (FunctionalBackend.empty 2048)
+  FunctionalWorkspace.run ScalarWorkspace.Objects [path] (FunctionalBackend.put path source db)
+
+let inspect text check =
+  let result = compile text FunctionalOptimize.enabled
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf subject) result.db
+  match (answer.result, Dict.get (Global.text subject) result.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some { functions = entry :: _ | _ }) ->
+    let all = ScalarCodeTests.operations entry
+    let calls = ScalarCodeTests.calls entry
+    Expect.isTrue (text ++ " " ++ String.join " " calls) (List.isEmpty result.output.diagnostics && OwnershipVerify.check def = Ok () && check def.entry.signature all calls)
+  | _ ->
+    Expect.fail (text ++ String.join "; " (List.map (fun d ->
+      d.issue.message) result.output.diagnostics))
+
+let hash ty = "f : " ++ ty ++ " -> Int\nlet f x = Prim.hash x"
+
+let shift op =
+  match op with
+  | Machine.Imm Machine.Ushr _ n -> [n]
+  | _ -> []
+
+let constants op =
+  match op with
+  | Machine.Const Machine.I64 n -> [n]
+  | _ -> []
+
+let multiply op =
+  match op with
+  | Machine.Bin Machine.Mul _ _ -> true
+  | _ -> false
+
+let cast op =
+  match op with
+  | Machine.Bitcast Machine.I64 _ -> true
+  | _ -> false
+
+let mask op =
+  match op with
+  | Machine.Imm Machine.BitAnd _ 0x3fffffffffffffff -> true
+  | _ -> false
+
+let mixed ops =
+  List.concatMap shift ops = [
+    30,
+    27,
+    31
+  ] && List.length (List.filter multiply ops) = 2 && List.any mask ops && List.concatMap constants ops = [
+    0xbf58476d1ce4e5b9,
+    0x94d049bb133111eb
+  ]
+
+let raw ty rep =
+  inspect (hash ty) (fun sig ops calls ->
+    sig.shape = {
+      inputs = [rep],
+      output = Anf.Raw
+    } && mixed ops && List.isEmpty calls && List.any cast ops = (rep = Anf.Real))
+
+let generic _ =
+  let guarded op =
+    match op with
+    | Machine.Imm Machine.BitAnd _ 1 -> true
+    | _ -> false
+  inspect (hash "'a") (fun sig ops calls ->
+    sig.borrowed = [
+      true
+    ] && sig.shape.output = Anf.Raw && mixed ops && List.length (List.filter guarded ops) = 1 && calls = [
+      "fai_hash_borrowed"
+    ])
+
+let boxed _ =
+  inspect (hash "String") (fun sig ops calls ->
+    sig.borrowed = [true] && calls = ["fai_hash_borrowed"] && not (List.any multiply ops))
+
+let option _ =
+  inspect (hash "Option String") (fun sig _ calls ->
+    sig.shape.inputs = [
+      Anf.PointerOption
+    ] && List.member "fai_niche_a_to_std" calls && List.member "fai_hash_borrowed" calls)
+
+let barrier _ =
+  let result = compile (hash "'a") FunctionalOptimize.enabled
+  let (_, answer) =
+    Query.get (FunctionalBackend.Frontend (FunctionalQueries.Represented subject)) result.db
+  match answer.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Checked fn)) ->
+    Expect.isTrue "a type variable may hide a function" (not (Totality.application Dict.empty fn 1))
+  | _ -> Expect.fail "missing generic hash"
+
+let scan text expected borrowed =
+  inspect text (fun sig _ calls -> calls = [expected] && sig.borrowed = borrowed)
+
+let byte _ =
+  let load op =
+    match op with
+    | Machine.LoadByte _ 32 -> true
+    | _ -> false
+  let guard op =
+    match op with
+    | Machine.Bin Machine.UnsignedLess _ _ -> true
+    | _ -> false
+  let sliced op =
+    match op with
+    | Machine.Load Machine.I64 _ 40 -> true
+    | _ -> false
+  inspect "let f text i = Prim.stringByteAt text i" (fun sig ops calls ->
+    sig.borrowed = [
+      true,
+      false
+    ] && List.isEmpty calls && List.any load ops && List.any guard ops && List.any sliced ops && List.member (-1) (List.concatMap constants ops))
+
+let control _ =
+  let text = hash "Int"
+  let enabled = FunctionalOptimize.enabled
+  let ordinary = compile text enabled
+  let off = FunctionalBackend.configure { enabled with native = false } ordinary.db
+  let disabled = FunctionalWorkspace.run ScalarWorkspace.Objects [path] off
+  let on = FunctionalBackend.configure enabled disabled.db
+  let again = FunctionalWorkspace.run ScalarWorkspace.Objects [path] on
+  let called run =
+    match Dict.get (Global.text subject) run.output.objects with
+    | Some { functions = f :: _ | _ } -> List.member "fai_hash_borrowed" (ScalarCodeTests.calls f)
+    | _ -> false
+  Expect.isTrue "the same definition changes its native path and reverts" (called disabled && not (called ordinary) && ordinary.output = again.output && ordinary.output.signatures = disabled.output.signatures && not (List.member (FunctionalBackend.Frontend (FunctionalQueries.Infer [
+    subject
+  ])) disabled.trace.runs))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "trusted scalar and byte readers" [
+  Test.test "hash an untagged Int with two wrapping multiplications" (fun _ -> raw "Int" Anf.Raw),
+  Test.test "hash the exact Float bit pattern" (fun _ -> raw "Float" Anf.Real),
+  Test.test "mix a tagged Boolean without a runtime call" (fun _ -> raw "Bool" Anf.Word),
+  Test.test "a uniform key needs one tag test and one structural fallback" generic,
+  Test.test "a String uses structural hashing without multiplying its address" boxed,
+  Test.test "a niche key is converted to the ordinary Option layout" option,
+  Test.test "generic hashing is not total" barrier,
+  Test.test "native specialization can be disabled and restored" control,
+  Test.test "binary search borrows two buffers and passes raw bounds" (fun _ -> scan "let f b pat a z = Prim.bytesFind b pat a z" "fai_bytes_find_raw" [
+    true,
+    true,
+    false,
+    false
+  ]),
+  Test.test "UTF-8 search keeps a borrowed String pattern" (fun _ -> scan "let f b pat a z = Prim.bytesFindUtf8 b pat a z" "fai_bytes_find_utf8_raw" [
+    true,
+    true,
+    false,
+    false
+  ]),
+  Test.test "the last span argument remains borrowed" (fun _ -> scan "let f b a z mask = Prim.bytesSpan b a z mask" "fai_bytes_span_raw" [
+    true,
+    false,
+    false,
+    true
+  ]),
+  Test.test "a text byte reads within its own slice window" byte,
+  Test.test "the delimiter scan keeps both scalar arguments raw" (fun _ -> scan "let f s i c = Prim.stringByteEnd s i c" "fai_string_byte_end_raw" [
+    true,
+    false,
+    false
+  ]),
+  Test.test "the byte classifier passes four raw masks" (fun _ -> scan "let f s a b c d = Prim.stringBytesAll s a b c d" "fai_string_bytes_all_raw" [
+    true,
+    false,
+    false,
+    false,
+    false
+  ])
+]

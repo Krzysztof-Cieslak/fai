@@ -1,0 +1,104 @@
+module BufferLoopTests
+
+let target = Global.name "M" "loop"
+
+let proof result =
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf target) result.db
+  match answer.result with
+  | Ok (FunctionalBackend.Function definition) ->
+    let entry = definition.entry
+    let bindings = List.concatMap (fun b -> b.bindings) entry.original.blocks
+    let texts = List.foldl NativeText.collect Dict.empty bindings
+    if OwnershipVerify.check definition = Ok () then
+      Ok (BufferLoop.analyze entry texts)
+    else
+      Err "unverified loop"
+  | _ -> Err "missing definition"
+
+let array text expected =
+  let run = ArrayBoundsTests.build text
+  let check item = item.kind = BufferLoop.ArrayBuffer && not item.recheck
+  match proof run with
+  | Ok value ->
+    Expect.isTrue text (List.isEmpty run.output.diagnostics && Dict.member "M.loop" run.output.objects && Option.map check value = (if expected then
+      Some true
+    else
+      None))
+  | Err why -> Expect.fail (why ++ " " ++ text)
+
+let ordinary =
+  "let loop i xs = if i >= Array.length xs then xs else loop (i+1) (Array.unsafeSet i (i+1) xs)"
+
+let float =
+  "let loop i xs = if i >= Array.length xs then xs else loop (i+1) (Array.unsafeSet i (Array.unsafeGet i xs + 0.5) xs)"
+
+let append value =
+  "let loop n text = if n <= 0 then text else loop (n-1) (text ++ \"" ++ value ++ "\")"
+
+let text source expected =
+  let run = DataTests.compile source
+  match proof run with
+  | Ok actual ->
+    let result = Option.map (fun info -> (info.kind, info.recheck)) actual
+    let wanted = Option.map (fun option -> (BufferLoop.TextBuffer, option)) expected
+    Expect.isTrue source (List.isEmpty run.output.diagnostics && Dict.member "M.loop" run.output.objects && result = wanted)
+  | Err message -> Expect.fail message
+
+let conditional value =
+  "let loop n text = if n <= 0 then text else if n % 2 = 0 then loop (n-1) " ++ value ++ " else loop (n-1) (text ++ \"ab\")"
+
+let changed _ =
+  let a = append "prefix"
+  let b = append "prefix-too-long-for-inline"
+  let run value db =
+    let loaded = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ value)) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] loaded
+  let first = DataTests.compile a
+  let second = run b first.db
+  let again = run a second.db
+  Expect.isTrue "update both copies of the literal append loop" (proof second = Ok None && proof first <> Ok None && second.output = (DataTests.compile b).output && again.output = first.output)
+
+let checks _ =
+  let observed block =
+    let atomic op =
+      match op with
+      | Machine.AtomicLoad _ -> true
+      | _ -> false
+    List.any atomic block.ops
+  let run = ArrayBoundsTests.build ordinary
+  match Dict.get "M.loop" run.output.objects with
+  | Some { functions = f :: _ | _ } ->
+    Expect.isTrue "entry and ordinary path each test one header" (List.length (List.filter observed f.blocks) = 2 && List.member "fai_array_set" (ScalarCodeTests.calls f))
+  | _ -> Expect.fail ordinary
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "private buffer loops" [
+  Test.test "one numeric array can retain ownership across writes" (fun _ -> array ordinary true),
+  Test.test "a raw Float read may precede its replacement" (fun _ -> array float true),
+  Test.test "a second array may alias the first" (fun _ ->
+    array "let loop i xs ys = if i >= Array.length xs then xs else loop (i+1) (Array.unsafeSet i (Array.unsafeGet i ys) xs) ys" false),
+  Test.test "a callback might publish an array" (fun _ ->
+    array "let loop f i xs = if i >= Array.length xs then xs else loop f (i+1) (Array.unsafeSet i (f i) xs)" false),
+  Test.test "array growth does not preserve the current buffer" (fun _ ->
+    array "let loop n xs = if n <= 0 then xs else loop (n-1) (Array.push n xs)" false),
+  Test.test "a retained pre-update alias requires the copy path" (fun _ ->
+    array "let loop i xs = if i < 0 then xs else\n  let original = xs\n  let changed = Array.unsafeSet i (i+1) xs\n  let prior = Array.unsafeGet i original\n  loop (i-1) (Array.unsafeSet i prior changed)" false),
+  Test.test "the fast loop and slow loop have separate header checks" checks,
+  Test.test "literal appends keep one String owner" (fun _ -> text (append "ab") (Some true)),
+  Test.test "both literal branches preserve the String owner" (fun _ ->
+    text (conditional "(text ++ \"λ\")") (Some true)),
+  Test.test "every nonempty step can recheck the new state" (fun _ ->
+    text (append "a") (Some true)),
+  Test.test "a step without growth keeps a single initial check" (fun _ ->
+    text (conditional "text") (Some false)),
+  Test.test "a computed suffix keeps the ordinary loop" (fun _ ->
+    text "let loop n text = if n <= 0 then text else loop (n-1) (text ++ text)" None),
+  Test.test "an old String alias prevents private appends" (fun _ ->
+    text "let loop n text = if n <= 0 then text else\n  let changed = text ++ \"ab\"\n  loop (n-1) (changed ++ text)" None),
+  Test.test "an empty append alone cannot grow" (fun _ -> text (append "") None),
+  Test.test "sixteen UTF-8 bytes fit the literal limit" (fun _ ->
+    text (append "λλλλλλλλ") (Some true)),
+  Test.test "seventeen UTF-8 bytes exceed the literal limit" (fun _ ->
+    text (append "λλλλλλλλx") None),
+  Test.test "an edit can exceed the literal budget and revert" changed
+]

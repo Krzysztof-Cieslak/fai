@@ -1,0 +1,107 @@
+module NativePool
+
+// Eight-byte size classes use an intrusive free list. A worker can change
+// at a suspension: never keep a free-list pointer across a call to user
+// code. A large buffer goes directly to the runtime allocator.
+let constant = NativeOps.constant
+
+let first block = Option.withDefault (-1) (List.head block.params)
+
+let load address = Flow.emit Machine.I64 (Machine.Load Machine.I64 address 0)
+
+let word op a b = Flow.emit Machine.I64 (Machine.Bin op a b)
+
+let test op x value = Flow.emit Machine.I8 (Machine.Imm op x value)
+
+let shift op x value = Flow.emit Machine.I64 (Machine.Imm op x value)
+
+let action name value builder =
+  let sig = Machine.signature name [Machine.I64] []
+  let (_, done) = Flow.apply [] (Machine.Call sig [value]) builder
+  done
+
+internal note : Int -> Flow.Builder -> Flow.Builder
+let note size builder = action "fai_note_alloc" size builder
+
+internal heads : Flow.Builder -> NativeOps.Emission
+let heads builder = NativeOps.call "fai_pool_heads" [] builder
+
+internal pop : Int -> Int -> Flow.Label -> Flow.Builder -> NativeOps.Emission
+let pop base size slow builder =
+  let (slot, a) = word Machine.Add base size builder
+  let (cell, b) = load slot a
+  let (found, c) = test Machine.Different cell 0 b
+  let (fast, d) = Flow.reserve [] c
+  let (next, e) = load cell (Flow.enter fast (Flow.branch found fast slow d))
+  (cell, NativeOps.store next slot 0 e)
+
+// Reject an impossible element count before computing the allocation
+// size or accessing the pool. Negative reservations request zero slots.
+internal maximum : Int
+let maximum = 1152921504606846971
+
+let guard valid builder =
+  let (ok, a) = Flow.reserve [] builder
+  let (fail, b) = Flow.reserve [] a
+  let panic = Machine.signature "fai_allocation_size_panic" [] []
+  let (_, c) = Flow.apply [] (Machine.Call panic []) (Flow.cold fail (Flow.branch valid ok fail b))
+  Flow.enter ok (Flow.close Machine.Trap c)
+
+let buffer capacity builder =
+  let (bytes, a) = shift Machine.Shl capacity 3 builder
+  let (size, b) = shift Machine.Add bytes 32 a
+  let (small, c) = test Machine.AtMost size 512 b
+  let (pool, d) = Flow.reserve [] c
+  let (slow, e) = Flow.reserve [] d
+  let (join, f) = Flow.reserve [Machine.I64] e
+  let (base, g) = heads (Flow.enter pool (Flow.branch small pool slow f))
+  let (cell, h) = pop base size slow g
+  let (one, i) = constant 1 h
+  let (descriptor, j) = NativeOps.address "FAI_ARRAY_DESC" i
+  let k = NativeOps.store one cell 0 j
+  let l = NativeOps.store descriptor cell 8 k
+  let m = NativeOps.store size cell 16 l
+  let n = Flow.jump join [cell] (note size m)
+  let (large, o) = NativeOps.call "fai_alloc_array" [size] (Flow.enter slow n)
+  (first join, Flow.enter join (Flow.jump join [large] o))
+
+internal reserve : Int -> Flow.Builder -> NativeOps.Emission
+let reserve count builder =
+  let (zero, a) = constant 0 builder
+  let (negative, b) = test Machine.Less count 0 a
+  let (cap, c) = Flow.emit Machine.I64 (Machine.Select negative zero count) b
+  let (fits, d) = test Machine.AtMost cap maximum c
+  let (array, e) = buffer cap (guard fits d)
+  (array, NativeOps.store zero array 24 e)
+
+// The old array has one local owner. The new array receives each full
+// slot word unchanged, including any full-width Int box. No slot becomes
+// externally visible and no element count changes during the move.
+let move source target length zero builder =
+  let (head, a) = Flow.reserve [Machine.I64] builder
+  let (copy, b) = Flow.reserve [] a
+  let (done, c) = Flow.reserve [] b
+  let index = first head
+  let start = Flow.enter head (Flow.jump head [zero] c)
+  let (more, d) = Flow.emit Machine.I8 (Machine.Bin Machine.Less index length) start
+  let (offset, e) = shift Machine.Shl index 3 (Flow.enter copy (Flow.branch more copy done d))
+  let (src, f) = word Machine.Add source offset e
+  let (dst, g) = word Machine.Add target offset f
+  let (value, h) = Flow.emit Machine.I64 (Machine.Load Machine.I64 src 32) g
+  let (next, i) = shift Machine.Add index 1 (NativeOps.store value dst 32 h)
+  let j = Flow.enter done (Flow.innerJump head [next] i)
+  action "fai_free" source (NativeOps.store zero source 0 j)
+
+internal grow : Int -> Int -> Flow.Builder -> NativeOps.Emission
+let grow source length builder =
+  let (fits, a) = test Machine.Less length maximum builder
+  let (zero, b) = constant 0 (guard fits a)
+  let (four, c) = constant 4 b
+  let (limit, d) = constant maximum c
+  let (twice, e) = word Machine.Add length length d
+  let (large, f) = test Machine.Greater twice maximum e
+  let (bounded, g) = Flow.emit Machine.I64 (Machine.Select large limit twice) f
+  let (empty, h) = test Machine.Equal length 0 g
+  let (capacity, i) = Flow.emit Machine.I64 (Machine.Select empty four bounded) h
+  let (fresh, j) = buffer capacity i
+  (fresh, move source fresh length zero j)

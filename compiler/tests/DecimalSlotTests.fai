@@ -1,0 +1,102 @@
+module DecimalSlotTests
+
+let enabled = FunctionalOptimize.enabled
+
+let int = Library.key "Int"
+
+let text = Library.key "String"
+
+let base =
+  let numbers = "module Int\npublic toString : Int -> String\nlet toString n = Prim.intToString n"
+  let strings =
+    "module String\npublic length : String -> Int\nlet length s = Prim.stringLength s\npublic take : Int -> String -> String\nlet take n s = Prim.take n s"
+  let initial = FunctionalBackend.put int (Bytes.fromString numbers) (FunctionalBackend.empty 2048)
+  FunctionalBackend.put text (Bytes.fromString strings) initial
+
+let build source options db =
+  let ready = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects [
+    "M",
+    int,
+    text
+  ] (FunctionalBackend.configure options ready)
+
+slots : FunctionalWorkspace.Run -> Int * Int
+let slots result =
+  match Dict.get "M.f" result.output.objects with
+  | Some { functions = fn :: _ | _ } ->
+    let scratch = List.length (List.filter (fun n -> n = 96) fn.slots)
+    let calls = List.filter (fun name -> name = "fai_format_int_in_slot") (ScalarCodeTests.calls fn)
+    (scratch, List.length calls)
+  | _ -> (-1, -1)
+
+let check source count =
+  let actual = build source enabled base
+  let wanted = if count = 0 then 0 else 1
+  Expect.isTrue source (List.isEmpty actual.output.diagnostics && slots actual = (wanted, count))
+
+let body = "let f n = String.length (Int.toString n)"
+
+let control _ =
+  let first = build body enabled base
+  let disabled = build body { enabled with stack = false } first.db
+  let restored = build body enabled disabled.db
+  Expect.isTrue "only the storage decision changes" (slots first = (1, 1) && slots disabled = (0, 0) && restored.output = first.output && first.output.signatures = disabled.output.signatures && not (List.member (FunctionalBackend.Lower (Global.name "M" "f")) disabled.trace.runs))
+
+let primitive name args =
+  match Primitive.lookup name with
+  | Some spec -> Anf.Intrinsic (FunctionInfo.Builtin spec) args
+  | None -> Anf.Immediate 1
+
+let read op = Owned.Eval { id = 5, op = op, origin = 0 } None
+
+let release _ =
+  let reader = read (Anf.Native DataOp.TextLength [0])
+  Expect.isTrue "a borrowed result cannot outlive the slot" (not (NativeDecimal.confined 0 [
+    reader
+  ]) && NativeDecimal.confined 0 [reader, Owned.Drop 1, Owned.Drop 0])
+
+let suffix _ =
+  let op = primitive "textPairsRenderList" [0, 1, 2, 3, 4]
+  Expect.isTrue "the encoder copies the complete suffix" (NativeDecimal.readsOnce 3 op)
+
+let excluded _ =
+  let split = primitive "split" [1, 0]
+  Expect.isTrue "a substring can retain its original source" (not (NativeDecimal.readsOnce 0 split))
+
+let literal extra =
+  let prefix = String.join "" (List.map (fun _ -> "λ") (List.range 0 21))
+  "let f n = String.length (\"" ++ prefix ++ "\" ++ Int.toString n ++ \"ab" ++ extra ++ "\")"
+
+let input count =
+  let reader = read (Anf.Native DataOp.TextLength [0])
+  reader :: List.append (List.map (fun i -> Owned.Drop i) (List.range 1 (count + 1))) [Owned.Drop 0]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "confined decimal Strings" [
+  Test.test "the immediate reader uses one frame slot" (fun _ -> check body 1),
+  Test.test "two consecutive conversions share the slot" (fun _ ->
+    check "let f n = String.length (Int.toString n) + String.length (Int.toString (n+1))" 2),
+  Test.test "a returned decimal needs its own allocation" (fun _ ->
+    check "let f n = Int.toString n" 0),
+  Test.test "a decimal captured by a lambda can escape" (fun _ ->
+    check "let f n =\n  let t = Int.toString n\n  fun x -> t = x" 0),
+  Test.test "a borrowing view producer is excluded" excluded,
+  Test.test "two aliases cannot be passed to the reader" (fun _ ->
+    Expect.isTrue "aliased equality" (not (NativeDecimal.readsOnce 0 (Anf.Compare "=" 0 0)))),
+  Test.test "a row encoder can copy a temporary suffix" suffix,
+  Test.test "a borrow without a final release remains ordinary" release,
+  Test.test "the eighth release fits" (fun _ ->
+    Expect.isTrue "bounded cleanup" (NativeDecimal.confined 0 (input 7))),
+  Test.test "the ninth release stays ordinary" (fun _ ->
+    Expect.isTrue "bounded cleanup" (not (NativeDecimal.confined 0 (input 8)))),
+  Test.test "a slice can survive the current frame" (fun _ ->
+    check "let f n = String.take 3 (Int.toString n)" 0),
+  Test.test "literal text can fill all forty-four bytes" (fun _ -> check (literal "") 1),
+  Test.test "one additional byte requires heap storage" (fun _ -> check (literal "x") 0),
+  Test.test "a dynamic prefix cannot use the frame" (fun _ ->
+    check "let f prefix n = String.length (prefix ++ Int.toString n ++ \"!\")" 0),
+  Test.test "a retained alias prevents the optimization" (fun _ ->
+    check "let f n =\n  let s = Int.toString n\n  (String.length s,s)" 0),
+  Test.test "disable frame formatting without redoing inference" control
+]

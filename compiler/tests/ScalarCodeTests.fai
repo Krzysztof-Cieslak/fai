@@ -79,6 +79,35 @@ let divisorZero _ =
   inspect "let f n = n / 0" (fun entry ->
     List.any (terminal "fai_int_div") entry.blocks && not (List.member Machine.Div (binary entry)))
 
+let rowDivision _ =
+  let code = "f : { value : Int | _ } -> Int -> Int\nlet f r y = r.value / y"
+  inspect code (fun entry ->
+    entry.signature.params = [
+      Machine.I64,
+      Machine.I64,
+      Machine.I64
+    ] && List.member "fai_data_field" (calls entry) && List.member Machine.Div (binary entry) && List.any (terminal "fai_int_div") entry.blocks)
+
+let floatValue _ =
+  let name = Library.key "Float"
+  let library = "module Float\npublic pi : Float\nlet pi = 3.141592653589793"
+  let db =
+    FunctionalBackend.put name (Bytes.fromString library) (DataTests.source "f : Unit -> Float\nlet f x = Float.pi")
+  let output = (FunctionalWorkspace.run ScalarWorkspace.Objects ["M", name] db).output
+  match Dict.get "M.f" output.objects with
+  | Some { functions = fn :: _ | _ } ->
+    let direct op =
+      match op with
+      | Machine.Call sig [] -> sig.returns = [Machine.F64]
+      | _ -> false
+    Expect.isTrue "one raw Float initializer, no slot or reboxing call" (fn.signature.returns = [
+      Machine.F64
+    ] && List.length (calls fn) = 1 && List.any direct (operations fn) && not (List.any (fun op ->
+      match op with
+      | Machine.Load _ _ _ -> true
+      | _ -> false) (operations fn)))
+  | _ -> Expect.fail "missing cross-module Float reader"
+
 let comparison op kind =
   inspect ("f : Int -> Int -> Bool\nlet f x y = x " ++ op ++ " y") (fun entry ->
     pure entry && List.head (binary entry) = Some kind)
@@ -143,6 +172,8 @@ let tests = Test.describe "scalar native operations" [
   Test.test "positive Float constants compare signed bits" floatOrder,
   Test.test "dynamic division guards zero and negative one" (fun _ ->
     dynamic "/" Machine.Div "fai_int_div"),
+  Test.test "row-offset division retains a terminal zero fault" rowDivision,
+  Test.test "a cross-module Float initializer returns directly in a Float register" floatValue,
   Test.test "dynamic remainder guards zero and negative one" (fun _ ->
     dynamic "%" Machine.Rem "fai_int_rem"),
   Test.test "a literal zero reaches only the runtime fault" divisorZero,

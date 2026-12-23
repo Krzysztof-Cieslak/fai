@@ -1,0 +1,116 @@
+module NativeDecimal
+
+// The 96-byte frame slot holds a complete String, with 20 bytes reserved
+// for the signed integer and 44 for literal surroundings. A single slot
+// suffices because the consuming read and final release are adjacent.
+internal type Storage = { locals : Set Int, slot : Int }
+
+let independent op =
+  match op with
+  | Anf.Native DataOp.TextLength _ | Anf.Native DataOp.TextByte _ | Anf.Native DataOp.TextEnd _ | Anf.Native DataOp.TextClass _ | Anf.Native (DataOp.Hash _) _ | Anf.Native (DataOp.FindBytes true) _ | Anf.Native (DataOp.Structural _ _) _ | Anf.Compare _ _ _ ->
+    true
+  | Anf.Intrinsic (FunctionInfo.Builtin spec) args ->
+    List.length args = List.length spec.inputs && List.member spec.symbol [
+      "fai_string_length_borrowed",
+      "fai_string_contains_borrowed",
+      "fai_string_find_borrowed",
+      "fai_text_pairs_render_list_borrowed",
+      "fai_text_pairs_render_rows_borrowed"
+    ]
+  | _ -> false
+
+internal readsOnce : Int -> Anf.Operator -> Bool
+let readsOnce id op =
+  let same pair =
+    match pair with
+    | (slot, _) -> slot = id
+  independent op && List.filter same (CallFacts.inputs Dict.empty op) = [(id, CallFacts.Read)]
+
+let released id steps budget =
+  if budget <= 0 then
+    false
+  else
+    match steps with
+    | Owned.Drop slot :: rest -> id = slot || released id rest (budget - 1)
+    | _ -> false
+
+let immediate op =
+  match op with
+  | Anf.Literal _ | Anf.Immediate _ | Anf.StringValue _ -> true
+  | _ -> false
+
+let reader id steps budget =
+  if budget <= 0 then
+    false
+  else
+    match steps with
+    | Owned.Eval binding None :: rest ->
+      if immediate binding.op then
+        reader id rest (budget - 1)
+      else
+        readsOnce id binding.op && released id rest 8
+    | _ -> false
+
+internal confined : Int -> List Owned.Step -> Bool
+let confined id steps = reader id steps 16
+
+let format literals op =
+  match op with
+  | Anf.Native DataOp.ShowInt [_] -> true
+  | Anf.Native DataOp.AppendInt [prefix, _, suffix] ->
+    Dict.getOr 45 prefix literals + Dict.getOr 45 suffix literals <= 44
+  | _ -> false
+
+let scan pending literals candidates =
+  match pending with
+  | [] -> candidates
+  | Owned.Eval binding None :: rest ->
+    match binding.op with
+    | Anf.StringValue text ->
+      let n = Bytes.length (Bytes.fromString text)
+      scan rest (Dict.insert binding.id n literals) candidates
+    | op ->
+      if format literals op && confined binding.id rest then
+        scan rest literals (Set.insert binding.id candidates)
+      else
+        scan rest literals candidates
+  | _ :: rest -> scan rest literals candidates
+
+let producer step =
+  match step with
+  | Owned.Eval { op = Anf.Native DataOp.ShowInt _ | _ } None | Owned.Eval { op = Anf.Native DataOp.AppendInt _ | _ } None ->
+    true
+  | _ -> false
+
+internal analyze : Bool -> NativeLayout.Frame -> Owned.Function -> Storage
+let analyze enabled frame fn =
+  let block known body =
+    if List.any producer body.steps then scan body.steps Dict.empty known else known
+  let locals = if enabled then List.foldl block Set.empty fn.blocks else Set.empty
+  { locals = locals, slot = List.length frame.sizes }
+
+internal slots : Storage -> List Int -> List Int
+let slots storage sizes = if Set.isEmpty storage.locals then sizes else List.append sizes [96]
+
+let name = "fai_format_int_in_slot"
+
+internal needsEmpty : List Machine.Function -> Bool
+let needsEmpty functions =
+  let used op =
+    match op with
+    | Machine.Call sig _ -> sig.name = name
+    | _ -> false
+  List.any (fun fn -> List.any (fun block -> List.any used block.ops) fn.blocks) functions
+
+internal emit : Storage -> List Int -> Flow.Builder -> NativeOps.Emission
+let emit storage args builder =
+  let (address, a) = NativeOps.stack storage.slot builder
+  let (inputs, b) =
+    match args with
+    | [x] ->
+      let (empty, ready) = NativeOps.address (NativeLayout.textName "") a
+      ([empty, x, empty], ready)
+    | _ -> (args, a)
+  let sig = Machine.signature name [Machine.I64, Machine.I64, Machine.I64, Machine.I64] []
+  let (_, c) = Flow.apply [] (Machine.Call sig (address :: inputs)) b
+  (address, c)

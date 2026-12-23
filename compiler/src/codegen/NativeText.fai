@@ -68,6 +68,21 @@ let base value builder =
   let (window, h) = Flow.emit Machine.I64 (Machine.Bin Machine.Add owner offset) g
   (first join, Flow.enter join (Flow.jump join [window] h))
 
+// The private UTF-8 byte reader accepts every signed index and returns
+// -1 for a miss. Test the visible window before dereferencing its base.
+internal byteAt : Int -> Int -> Flow.Builder -> NativeOps.Emission
+let byteAt value index builder =
+  let (read, a) = Flow.reserve [] builder
+  let (join, b) = Flow.reserve [Machine.I64] a
+  let (length, c) = load value 24 b
+  let (missing, d) = NativeOps.constant (-1) c
+  let (ok, e) = Flow.emit Machine.I8 (Machine.Bin Machine.UnsignedLess index length) d
+  let f = Flow.close (Machine.Branch ok (Flow.edge read []) (Flow.edge join [missing])) e
+  let (window, g) = base value (Flow.enter read f)
+  let (start, h) = Flow.emit Machine.I64 (Machine.Bin Machine.Add window index) g
+  let (result, i) = Flow.emit Machine.I64 (Machine.LoadByte start 32) h
+  (first join, Flow.enter join (Flow.jump join [result] i))
+
 let matches window piece builder =
   let (actual, a) = Flow.emit piece.ty (Machine.Load piece.ty window (32 + piece.offset)) builder
   let (expected, b) = Flow.emit piece.ty (Machine.Const piece.ty piece.value) a
@@ -128,21 +143,37 @@ let write destination builder piece =
 // Only a unique local inline allocation is writable. A shared object,
 // a permanent literal, a slice or a full buffer takes the ordinary call.
 // The largest capacity is bounded by the signed allocation-size limit.
-let appendLiteral left right data builder =
-  let (fast, a) = Flow.reserve [] builder
-  let (slow, b) = Flow.reserve [] a
-  let (done, c) = Flow.reserve [Machine.I64] b
-  let (count, d) = Flow.emit Machine.I64 (Machine.AtomicLoad left) c
+let inlineOwner left builder =
+  let (count, d) = Flow.emit Machine.I64 (Machine.AtomicLoad left) builder
   let (unique, e) = test Machine.Equal count 1 d
   let (kind, f) = descriptor left e
   let (inline, g) = test Machine.Equal kind 0 f
-  let (local, h) = both unique inline g
-  let (length, i) = load left 24 h
+  both unique inline g
+
+// An empty left operand may be replaced by the permanent literal on
+// growth. Only a nonempty owner can preserve uniqueness unconditionally.
+internal loopOwner : Int -> Flow.Builder -> NativeOps.Emission
+let loopOwner text builder =
+  let (owner, a) = inlineOwner text builder
+  let (length, b) = load text 24 a
+  let (nonempty, c) = test Machine.Different length 0 b
+  both owner nonempty c
+
+let appendLiteral known left right data builder =
+  let (fast, a) = Flow.reserve [] builder
+  let (slow, b) = Flow.reserve [] a
+  let (done, c) = Flow.reserve [Machine.I64] b
+  let (length, i) = load left 24 c
   let (need, j) = immediate Machine.Add length (Bytes.length data) i
   let (size, k) = load left 16 j
   let (limit, l) = immediate Machine.Add size (-31) k
   let (room, m) = Flow.emit Machine.I8 (Machine.Bin Machine.UnsignedLess need limit) l
-  let (allowed, n) = both local room m
+  let (allowed, n) =
+    if known then
+      (room, m)
+    else
+      let (owner, checked) = inlineOwner left m
+      both owner room checked
   let o = Flow.enter fast (Flow.branch allowed fast slow n)
   let (destination, p) = Flow.emit Machine.I64 (Machine.Bin Machine.Add left length) o
   let stored = List.foldl (write destination) p (writes data)
@@ -157,10 +188,11 @@ let appendLiteral left right data builder =
   let (copy, q) = NativeOps.call "fai_string_concat" [left, right] fallback
   (first done, Flow.enter done (Flow.jump done [copy] q))
 
-internal append : Dict Int Bytes -> Int -> Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
-let append texts a b x y builder =
+internal append : Bool -> Dict Int Bytes -> Int -> Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let append known texts a b x y builder =
   match Dict.get b texts with
-  | Some data -> if Bytes.length data = 0 then (x, builder) else appendLiteral x y data builder
+  | Some data ->
+    if Bytes.length data = 0 then (x, builder) else appendLiteral known x y data builder
   | None ->
     if Dict.get a texts = Some Bytes.empty then
       (y, builder)

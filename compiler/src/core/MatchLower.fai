@@ -81,6 +81,36 @@ let inspect site value observed ctor failure builder =
 
 let read locals name = Dict.getOr (-1) name locals
 
+// In an already split Result, a two-alternative payload such as
+// End | Number Int can be tested and read through the owner's first lane.
+// Both reads borrow the owner, so a rejected nested pattern can continue
+// to the next arm without duplicating the payload. Only a declared Int
+// field of the sole boxed constructor has this physical layout.
+let integerCase ctor =
+  match (ctor.family, Poly.split 1 ctor.scheme) with
+  | ([_, _], Some ([field], _, _)) ->
+    match TagLayout.classify ctor.family with
+    | TagLayout.Bit immediate ->
+      ctor.head.tag <> immediate && ctor.head.tag >= 0 && ctor.head.tag <= 2047 && ctor.head.count = 1 && field = Poly.int
+    | _ -> false
+  | _ -> false
+
+let nested ctx value args builder =
+  match args with
+  | [Functional.Pattern site (Functional.Case name [Functional.Pattern at (Functional.Bind slot)])] ->
+    match Dict.get name ctx.typed.targets with
+    | Some (FunctionInfo.Variant ctor) ->
+      if integerCase ctor && Dict.get at ctx.typed.types = Some Poly.int then
+        let (bit, a) = NativeRule.emit site DataOp.PayloadBit [value] builder
+        let (zero, b) = Anf.add site Anf.Raw (Anf.Literal 0) a
+        let checked = equal site zero bit ctx.failure b
+        let (field, ready) = NativeRule.emit at DataOp.PayloadInt [value] checked
+        Some (slot, field, ready)
+      else
+        None
+    | _ -> None
+  | _ -> None
+
 // An alternative's successful reads flow into a single join. A failing
 // test transfers control directly to the next alternative or arm; lifetime
 // analysis will release fields that are dead on that edge.
@@ -154,6 +184,10 @@ let selected ctx locals pat value observed builder =
       | Some (FunctionInfo.Variant ctor) ->
         let checked = inspect site value observed ctor ctx.failure builder
         match (Dict.get value checked.repr, args) with
+        | (Some Anf.Outcome, _) ->
+          match nested ctx value args checked with
+          | Some (slot, field, ready) -> (Dict.insert slot field locals, ready)
+          | None -> fields ctx true locals site value ctor.head.count 0 args checked
         | (Some (Anf.Split _ _), [Functional.Pattern _ Functional.Any]) -> (locals, checked)
         | (Some (Anf.Split ok error), [child]) ->
           let rep = Anf.payload ok error ctor.head.tag

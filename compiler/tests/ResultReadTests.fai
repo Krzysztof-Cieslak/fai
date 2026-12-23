@@ -1,0 +1,93 @@
+module ResultReadTests
+
+let choices =
+  "type Token = | End | Number Int\ntype Problem = | Bad Int | Empty\nchoose : Int -> Result Token Problem\nlet choose i = if i = 0 then Ok End else if i = 1 then Err Empty else if i = 2 then choose 3 else if i < 0 then Err (Bad i) else Ok (Number i)\n"
+
+let source =
+  choices ++ "let f i = match choose i with | Ok (Number n) -> n | Err (Bad n) -> n | _ -> 9"
+
+let read step =
+  match step with
+  | Owned.Eval { op = Anf.Native DataOp.PayloadBit [id] | _ } None -> [(id, false)]
+  | Owned.Eval { op = Anf.Native DataOp.PayloadInt [id] | _ } None -> [(id, true)]
+  | _ -> []
+
+let inside source options test =
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  let (_, result) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) db
+  match result.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let steps = List.concatMap (fun b -> b.steps) def.entry.blocks
+    Expect.isTrue source (OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def) && test steps (List.concatMap read steps))
+  | _ -> Expect.fail source
+
+let enabled = FunctionalOptimize.enabled
+
+let nested _ =
+  let inspect steps reads =
+    match reads with
+    | [(id, false), (ok, true), (fallback, false), (bad, true)] ->
+      ok = id && fallback = id && bad = id && not (List.member (Owned.Dup id) steps)
+    | _ -> false
+  inside source enabled inspect
+
+let machine _ =
+  let direct op =
+    match op with
+    | Machine.Call sig _ -> [sig.returns]
+    | _ -> []
+  let load offset op =
+    match op with
+    | Machine.Load Machine.I64 _ n -> offset = n
+    | _ -> false
+  let check fn =
+    let ops = ScalarCodeTests.operations fn
+    let returns = List.concatMap direct ops
+    let drops = List.filter (fun name -> name = "fai_drop") (ScalarCodeTests.calls fn)
+    List.filter (fun types ->
+      not (List.isEmpty types)) returns = [
+      [Machine.I64, Machine.I64]
+    ] && List.length returns = 5 && List.length drops = 4 && List.length (List.filter (load 8) ops) = 2 && List.length (List.filter (load 24) ops) = 2
+  ScalarCodeTests.inspect source check
+
+let ordinary code = inside code enabled (fun _ reads -> List.isEmpty reads)
+
+let noSplit _ = inside source { enabled with results = false } (fun _ reads -> List.isEmpty reads)
+
+let unguarded _ =
+  let (_, reply) =
+    Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) (DataTests.source source)
+  let invert step =
+    match step with
+    | Owned.Eval ({ op = Anf.Compare "=" left right | _ } as b) None ->
+      Owned.Eval { b with op = Anf.Compare "<>" left right } None
+    | _ -> step
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let corrupt b = { b with steps = List.map invert b.steps }
+    let fn = { def.entry with blocks = List.map corrupt def.entry.blocks }
+    Expect.isTrue "the immediate arm cannot supply a field" (OwnershipVerify.check def = Ok () && OwnershipVerify.function def.calls fn = Err "nested payload read lacks a dominating boxed alternative")
+  | _ -> Expect.fail source
+
+let pattern definition create pat =
+  definition ++ "\nchoose : Int -> Result T String\nlet choose i = if i = 0 then Err \"bad\" else if i = 1 then choose 2 else Ok (" ++ create ++ ")\nlet f i = match choose i with | Ok (" ++ pat ++ ") -> true | _ -> false"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "borrowing a nested Result payload" [
+  Test.test "both constructor orders borrow through the same Result" nested,
+  Test.test "only the producer returns a value and each exit releases once" machine,
+  Test.test "boxed results use ordinary pattern projection" noSplit,
+  Test.test "the verifier rejects an inverted nested payload guard" unguarded,
+  Test.test "do not inspect a second boxed alternative by its low bit" (fun _ ->
+    ordinary (pattern "type T = | A Int | B Int" "A i" "A n")),
+  Test.test "a larger constructor family keeps its ordinal test" (fun _ ->
+    ordinary (pattern "type T = | A Int | B | C" "A i" "A n")),
+  Test.test "a Float field cannot be decoded as an integer" (fun _ ->
+    ordinary (pattern "type T = | A Float | B" "A 1.0" "A x")),
+  Test.test "additional fields keep their full lifetime" (fun _ ->
+    ordinary (pattern "type T = | A Int String | B" "A i \"s\"" "A x _")),
+  Test.test "a refutable integer subpattern keeps its value check" (fun _ ->
+    ordinary (pattern "type T = | A Int | B" "A i" "A 3")),
+  Test.test "a nested option still crosses its generic boundary" (fun _ ->
+    ordinary "let choose n = if n = 0 then Ok None else if n < 0 then Err \"error\" else Ok (Some n)\nlet f n = match choose n with | Ok (Some v) -> v | _ -> 3")
+]

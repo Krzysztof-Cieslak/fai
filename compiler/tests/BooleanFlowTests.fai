@@ -1,0 +1,125 @@
+module BooleanFlowTests
+
+let id = Global.name "M" "f"
+
+let source body = "let f x =\n  let test = if x = 0 then x < 1 else x > 3\n  " ++ body
+
+let inspect text wanted =
+  let output = DataTests.compile text
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf id) output.db
+  let jump b =
+    match b.exit with
+    | Anf.Jump _ [_] -> true
+    | _ -> false
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let edges = List.filter jump def.entry.blocks
+    Expect.isTrue text (List.isEmpty output.output.diagnostics && OwnershipVerify.check def = Ok () && List.isEmpty edges = wanted)
+  | _ -> Expect.fail ("missing Boolean function: " ++ text)
+
+let direct _ =
+  let test entry =
+    let operations = ScalarCodeTests.binary entry
+    operations = [
+      Machine.Equal,
+      Machine.Less,
+      Machine.Greater
+    ] && List.isEmpty (ScalarCodeTests.calls entry)
+  ScalarCodeTests.inspect (source "if test then 1.0 else 2.0") test
+
+let synthetic steps =
+  let flag = 11
+  let join = {
+    exit = Anf.Branch flag 2 3,
+    freeNo = None,
+    freeYes = None,
+    inherited = Set.singleton 1,
+    label = { id = 1, params = [flag] },
+    no = [flag],
+    steps = steps,
+    storage = None,
+    yes = [flag]
+  }
+  let binding = { id = 10, op = Anf.Compare "=" 0 0, origin = 12 }
+  let first = { join with
+    exit = Anf.Jump 1 [10],
+    inherited = Set.empty,
+    label = { id = 0, params = [0, 1] },
+    no = [],
+    steps = [Owned.Eval binding None],
+    yes = []
+  }
+  let shape = { inputs = [Anf.Raw, Anf.Word], output = Anf.Word }
+  let original = {
+    arguments = [0, 1],
+    blocks = [
+      { bindings = [binding], exit = first.exit, label = first.label },
+      { bindings = [], exit = join.exit, label = join.label }
+    ],
+    captures = [],
+    counts = Dict.empty,
+    id = -1,
+    projections = Dict.empty,
+    repr = Dict.fromList [(0, Anf.Raw), (1, Anf.Word), (10, Anf.Word), (11, Anf.Word)],
+    shape = shape
+  }
+  {
+    blocks = [first, join],
+    closures = Dict.empty,
+    cursors = Set.empty,
+    loans = Set.empty,
+    original = original,
+    peeks = Dict.empty,
+    signature = { borrowed = [false, false], reuse = None, shape = shape },
+    tree = None
+  }
+
+let release _ =
+  let before = synthetic [Owned.Drop 1]
+  let ordinary = synthetic []
+  Expect.isTrue "an intervening release blocks forwarding" (BooleanFlow.optimize before = before && BooleanFlow.optimize ordinary <> ordinary)
+
+let budget _ =
+  let rejected = BooleanFlow.charge 2 1 3
+  let accepted = BooleanFlow.charge rejected.remaining 2 1
+  Expect.isTrue "checked before debiting" (rejected = {
+    accepted = false,
+    remaining = 2
+  } && accepted = { accepted = true, remaining = 0 })
+
+let incomplete _ =
+  let item = { id = 2, op = Anf.Make 0 (List.range 0 8192), origin = 0 }
+  let block = { bindings = [item], exit = Anf.Return 3, label = { id = 0, params = [] } }
+  Expect.isTrue "a partial use index must never justify a transfer" (Dict.isEmpty (BooleanFlow.uses [
+    block
+  ]))
+
+let edit _ =
+  let before = source "if test then 1.0 else 2.0"
+  let after = source "if test then (if test then 1.0 else 3.0) else 2.0"
+  let first = DataTests.compile before
+  let revise text db =
+    let loaded = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] loaded
+  let next = revise after first.db
+  let back = revise before next.db
+  Expect.isTrue "a second use restores a materialized Boolean" (List.isEmpty next.output.diagnostics && next.output = (DataTests.compile after).output && first.output = back.output && first.output.objects <> next.output.objects)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "single-use Boolean joins" [
+  Test.test "an immediate test keeps its three raw predicates" direct,
+  Test.test "a single use needs no Boolean join" (fun _ ->
+    inspect (source "if test then 3 else 4") true),
+  Test.test "a captured test stays materialized" (fun _ ->
+    inspect (source "if test then (fun _ -> test) else (fun _ -> false)") false),
+  Test.test "a value reused by one branch stays materialized" (fun _ ->
+    inspect (source "if test then test else false") false),
+  Test.test "an intervening binding keeps the test in place" (fun _ ->
+    inspect (source "let next = x + 1\n  if test then x else next") false),
+  Test.test "a release is never reordered across the decision" release,
+  Test.test "a refused continuation consumes no copy budget" budget,
+  Test.test "an incomplete use scan cannot prove uniqueness" incomplete,
+  Test.test "a short-circuit predicate can use the original edges" (fun _ ->
+    inspect "let f n = if n > 0 && n < 12 then 1 else 2" true),
+  Test.test "an edit can restore the original value boundary" edit
+]

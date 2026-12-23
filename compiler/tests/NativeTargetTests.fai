@@ -47,6 +47,39 @@ let coffAddressing _ =
   let elf = MachineJson.encodeFor NativeTarget.LinuxArm64 batch
   Expect.isTrue "only ARM64 COFF needs absolute symbol addressing" (String.contains arm "\"pic\":false" && String.contains x64 "\"pic\":true" && String.contains elf "\"pic\":true")
 
+let coffSymbols _ =
+  let sig = Machine.word "local" 0
+  let local = Machine.function sig [] [
+    { exit = Machine.Return [0], ops = [Machine.Const Machine.I64 7], params = [] }
+  ]
+  let item = {
+    align = 8,
+    bytes = Bytes.fromList [0, 0, 0, 0, 0, 0, 0, 0],
+    export = false,
+    name = "cell",
+    relocations = [],
+    writable = false
+  }
+  let ops = [
+    Machine.Address "cell",
+    Machine.Address "external",
+    Machine.Address "local",
+    Machine.Call sig [],
+    Machine.Bin Machine.Add 0 1,
+    Machine.Bin Machine.Add 2 3,
+    Machine.Bin Machine.Add 4 5
+  ]
+  let entry = Machine.function (Machine.word "entry" 0) [] [
+    { exit = Machine.Return [6], ops = ops, params = [] }
+  ]
+  let batch = NativeBatch.batch [{ local with export = false }, entry] [item]
+  let encoded = MachineJson.encodeFor NativeTarget.WindowsArm64 batch
+  let references =
+    "{\"address\":\"cell\"},{\"address\":\"external\"},{\"address\":\"local\"},{\"call\":[\"local\",[]]}"
+  Expect.isTrue "ARM64 COFF addresses retain local and imported symbol identities" (batch.dataImports = [
+    "external"
+  ] && List.isEmpty batch.imports && String.contains encoded references && String.contains encoded "\"pic\":false")
+
 let response args expected =
   Expect.isTrue "exact little endian units" (NativeLink.msvcResponse args = Ok (Bytes.fromList expected))
 
@@ -72,6 +105,7 @@ let tests = Test.describe "native targets" [
   Test.test "include the triple in object identities" identityDiffers,
   Test.test "select the private pair ABI on Windows x64" privateAbi,
   Test.test "choose the relocation model by architecture and object format" coffAddressing,
+  Test.test "serialize imported and local ARM64 COFF symbol references" coffSymbols,
   Test.test "ARM64 ELF" (fun _ -> target NativeTarget.LinuxArm64 NativeTarget.LinuxX64 [
     127,
     69,

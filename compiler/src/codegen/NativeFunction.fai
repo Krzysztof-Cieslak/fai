@@ -1,8 +1,13 @@
 module NativeFunction
 
 type Context = {
+  affine : NativeAffine.Limits,
   callback : Option (NativeCallback.Target * Int),
+  cells : NativeCells.Sites,
   choices : Dict Int ScalarSelect.Choice,
+  compact : Set Int,
+  cursorDrops : Set Int,
+  decimals : NativeDecimal.Storage,
   definition : Owned.Definition,
   fn : Owned.Function,
   frame : NativeLayout.Frame,
@@ -19,7 +24,8 @@ type Context = {
   scalars : NativeScalar.Facts,
   storage : Dict Int Owned.Token,
   texts : Dict Int Bytes,
-  traps : Set Int
+  traps : Set Int,
+  unique : Set Int
 }
 
 type State = {
@@ -58,7 +64,19 @@ let callback ctx id =
   | Some (target, code) -> if target.parameter = id then Some code else None
   | None -> None
 
-let again ctx values builder = Flow.jump ctx.header (List.append ctx.prefix values) builder
+again : Context -> List Int -> Flow.Builder -> Flow.Builder
+let again ctx values builder =
+  let (args, next) = NativeAffine.advance ctx.affine values builder
+  let fixed = List.take (List.length ctx.prefix - List.length ctx.affine.adjustments) ctx.prefix
+  Flow.jump ctx.header (List.append fixed args) next
+
+// Both native operations write one owned word on either tag. Load it
+// immediately, before the next call can reuse the frame's scratch slot.
+let nativeResult symbol args builder =
+  let (slot, a) = NativeOps.stack 0 builder
+  let (tag, b) = NativeOps.call symbol (List.append args [slot]) a
+  let (payload, c) = Flow.emit Machine.I64 (Machine.Load Machine.I64 slot 0) b
+  ([payload, tag], c)
 
 operation : Context -> State -> Anf.Binding -> Option Int -> List Int * Flow.Builder
 let operation ctx state binding reuse =
@@ -94,13 +112,20 @@ let operation ctx state binding reuse =
   | Anf.Encode id -> one (NativeOps.wrap (rep id) (group id) builder)
   | Anf.Decode id -> NativeOps.unwrap (rep binding.id) (reg id) builder
   | Anf.Arithmetic name a b ->
-    one (NativeScalar.arithmetic ctx.scalars (rep a) binding.id name a b (reg a) (reg b) builder)
+    match Dict.get binding.id ctx.affine.differences with
+    | Some operand -> ([reg operand], builder)
+    | None ->
+      one (NativeScalar.arithmetic ctx.scalars (rep a) binding.id name a b (reg a) (reg b) builder)
   | Anf.Negate a -> one (NativeOps.negate (rep a) (reg a) builder)
   | Anf.Compare name a b ->
     match NativeText.comparison ctx.texts name a b (reg a) (reg b) builder with
     | Some result -> one result
     | None ->
-      one (NativeScalar.comparison ctx.scalars (rep a) binding.id name a b (reg a) (reg b) builder)
+      let (x, y) =
+        match Dict.get binding.id ctx.affine.tests with
+        | Some (difference, limit) -> if a = difference then (reg a, limit) else (limit, reg b)
+        | None -> (reg a, reg b)
+      one (NativeScalar.comparison ctx.scalars (rep a) binding.id name a b x y builder)
   | Anf.Native (DataOp.Structural op how) [a, b] ->
     match NativeText.comparison ctx.texts op a b (reg a) (reg b) builder with
     | Some result -> one result
@@ -129,8 +154,13 @@ let operation ctx state binding reuse =
     let (offset, next) = NativeOps.constant (index * 2 + 1) builder
     one (NativeOps.call "fai_record_update" [reg base, offset, reg replacement] next)
   | Anf.Make tag fields ->
-    let mask = NativeLayout.bitmap ctx.fn.original.repr fields
-    one (NativeOps.dataWith mask tag (List.map reg fields) reuse builder)
+    match (Set.member binding.id ctx.cells.pairs, fields) with
+    | (true, [x, y]) ->
+      let base = if ctx.cells.carry then List.head ctx.prefix else None
+      one (NativeCells.construct base tag (reg x) (reg y) reuse builder)
+    | _ ->
+      let mask = NativeLayout.bitmap ctx.fn.original.repr fields
+      one (NativeOps.dataWith mask tag (List.map reg fields) reuse builder)
   | Anf.GlobalValue id -> one (NativeOps.address (NativeLayout.closureName id) builder)
   | Anf.Closure index captures ->
     match Dict.get index ctx.definition.lambdas with
@@ -165,8 +195,17 @@ let operation ctx state binding reuse =
     | None -> ([], builder)
     | Some signature -> NativeOps.direct name signature (List.map group args) reuse builder
   | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_string_concat" | _ }) [a, b] ->
-    one (NativeText.append ctx.texts a b (reg a) (reg b) builder)
+    one (NativeText.append (Set.member binding.id ctx.unique) ctx.texts a b (reg a) (reg b) builder)
   | Anf.Intrinsic builtin args -> one (NativeOps.intrinsic builtin (List.map reg args) builder)
+  | Anf.Native DataOp.RegexSliceParts args ->
+    nativeResult "fai_regex_slice_parts_borrowed" (List.map reg args) builder
+  | Anf.Native DataOp.TextPairsParts args ->
+    nativeResult "fai_text_pairs_from_ranges_parts" (List.map reg args) builder
+  | Anf.Native (DataOp.SetAt kind proof as code) [array, index, item] ->
+    if Set.member binding.id ctx.unique then
+      one (NativeData.overwrite kind proof (reg array) (reg index) (reg item) builder)
+    else
+      one (NativeData.operation false code [reg array, reg index, reg item] builder)
   | Anf.Native (DataOp.Get DataOp.Uniform bounds as code) [array, index] ->
     let borrowed = Set.member array ctx.fn.loans && not (Dict.member array ctx.fn.peeks)
     if Dict.member binding.id ctx.fn.peeks then
@@ -176,7 +215,10 @@ let operation ctx state binding reuse =
   | Anf.Native code args ->
     let source = first args
     let borrowed = Set.member source ctx.fn.loans && not (Dict.member source ctx.fn.peeks)
-    one (NativeData.operation borrowed code (List.map reg args) builder)
+    if Set.member binding.id ctx.decimals.locals then
+      one (NativeDecimal.emit ctx.decimals (List.map reg args) builder)
+    else
+      one (NativeData.operation borrowed code (List.map reg args) builder)
   | Anf.External spec args -> one (NativeForeign.call spec (List.map reg args) builder)
 
 let lifted known binding =
@@ -201,6 +243,8 @@ account : Context -> Dict Int (List Int) -> Bool -> Flow.Builder -> Int -> Flow.
 let account ctx reg duplicate builder id =
   if Set.member id ctx.permanent then
     builder
+  else if not duplicate && Set.member id ctx.cursorDrops then
+    NativeCount.dropCursor (slot reg id) builder
   else
     let count = Anf.owners (Dict.getOr Anf.Word id ctx.fn.original.repr)
     if count = 1 then
@@ -264,7 +308,7 @@ let steps ctx state remaining =
   | [] -> state
   | first :: rest ->
     let fn = ctx.fn.original
-    match NativeFields.group fn.counts ctx.fn.loans remaining with
+    match NativeFields.select ctx.compact ctx.fn remaining with
     | Some group ->
       let owner = slot state.registers group.owner
       let (reg, tokens, next) =
@@ -486,6 +530,35 @@ let layouts incoming arrays args builder =
     let (raw, next) = NativeData.layout (slot incoming id) builder
     layouts incoming rest (raw :: args) next
 
+// Both versions have the same incoming owners, scalar slots and exit
+// actions. Only the proved updates omit their count test. A slow String
+// transition may return to the guard after producing a nonempty result.
+versioned : Context -> List Owned.Block -> BufferLoop.Proof -> List Int -> Flow.Builder -> State
+let versioned ctx blocks proof input builder =
+  let fn = ctx.fn.original
+  let (fast, a) = reserve fn.repr [] blocks Dict.empty builder
+  let (guard, b) = Flow.reserve (List.concatMap NativeLayout.lanes fn.shape.inputs) a
+  let incoming = install fn.repr Dict.empty fn.arguments guard.params
+  let root = slot incoming proof.root
+  let started = Flow.enter guard (Flow.jump guard input b)
+  let (unique, c) =
+    match proof.kind with
+    | BufferLoop.ArrayBuffer -> NativeData.localOwner root started
+    | BufferLoop.TextBuffer -> NativeText.loopOwner root started
+  let header = label fast 0
+  let d =
+    Flow.close (Machine.Branch unique (Flow.edge header guard.params) (Flow.edge ctx.header guard.params)) c
+  let initial start = {
+    builder = start,
+    layouts = Dict.empty,
+    registers = Dict.empty,
+    tokens = Dict.empty
+  }
+  let direct = { ctx with header = header, labels = fast, unique = proof.updates }
+  let ordinary = if proof.recheck then { ctx with header = guard } else ctx
+  let emitted = List.foldl (emitBlock direct) (initial d) blocks
+  List.foldl (emitBlock ordinary) (initial emitted.builder) blocks
+
 internal emit : Owned.Definition -> Owned.Function -> Result (Machine.Function * List Machine.Data) String
 let emit definition fn =
   let global = fn.original.id < 0
@@ -495,6 +568,7 @@ let emit definition fn =
     else
       NativeLayout.uniform (NativeLayout.lifted fn.original.id)
   let frame = NativeLayout.frame fn
+  let decimals = NativeDecimal.analyze definition.stack frame fn
   let literals =
     if definition.staticData then
       NativeLiterals.collect signature.name fn
@@ -507,7 +581,17 @@ let emit definition fn =
     if definition.callbacks && not frame.linked then NativeCallback.invariant fn.original else None
   let arrays = if frame.linked then [] else ArrayLayout.carried fn.original
   let flags = List.map (fun _ -> Machine.I8) arrays
-  let prefix = if frame.linked || Option.isSome target then Machine.I64 :: flags else flags
+  let fixed = if frame.linked || Option.isSome target then Machine.I64 :: flags else flags
+  let affine = if frame.linked then [] else NativeAffine.analyze fn.original scalars all
+  let permanent =
+    List.foldl permanent (Set.union decimals.locals (Set.fromList (Dict.keys literals.slots))) all
+  let cells =
+    NativeCells.select definition.native (List.isEmpty fixed && List.isEmpty affine) fn literals.slots permanent
+  let prefix =
+    if cells.carry then
+      [Machine.I64]
+    else
+      List.append fixed (List.map (fun _ -> Machine.I64) affine)
   let (entry, first) = Flow.begin signature.params
   let (labels, a) = reserve fn.original.repr prefix selection.blocks Dict.empty first
   let header = label labels 0
@@ -516,11 +600,15 @@ let emit definition fn =
     if frame.linked then
       let (ptr, next) = NativeOps.stack 1 b
       (ptr :: params, next)
+    else if cells.carry then
+      let (base, next) = NativePool.heads b
+      (base :: params, next)
     else if List.isEmpty prefix then
       (params, b)
     else
       let incoming = install fn.original.repr Dict.empty fn.original.arguments params
-      let (args, ready) = layouts incoming (List.reverse arrays) params b
+      let (counters, initial) = NativeAffine.start affine (slot incoming) params b
+      let (args, ready) = layouts incoming (List.reverse arrays) counters initial
       match target with
       | None -> (args, ready)
       | Some info ->
@@ -530,9 +618,14 @@ let emit definition fn =
   let bits = if Option.isSome target then List.tail carried else carried
   let invariant = Dict.fromList (List.zip arrays bits)
   let context = {
+    affine = NativeAffine.limits affine (List.drop (List.length fixed) carried),
     callback = Option.map (fun info ->
       (info, Option.withDefault (-1) (List.head header.params))) target,
+    cells = cells,
     choices = selection.choices,
+    compact = List.foldl NativeFields.tagged Set.empty all,
+    cursorDrops = if definition.native then NativeCount.cursors fn else Set.empty,
+    decimals = decimals,
     definition = definition,
     fn = fn,
     frame = frame,
@@ -543,7 +636,7 @@ let emit definition fn =
     lifted = List.foldl lifted Dict.empty all,
     literals = literals.slots,
     locals = List.foldl (NativeCount.local fn.original.repr) Dict.empty all,
-    permanent = List.foldl permanent (Set.fromList (Dict.keys literals.slots)) all,
+    permanent = permanent,
     prefix = carried,
     scalarCalls = if definition.callbacks then
       NativeCallback.scalarCalls fn.original
@@ -552,15 +645,21 @@ let emit definition fn =
     scalars = scalars,
     storage = List.foldl storage Dict.empty fn.blocks,
     texts = List.foldl NativeText.collect Dict.empty all,
-    traps = List.foldl trap Set.empty fn.blocks
+    traps = List.foldl trap Set.empty fn.blocks,
+    unique = Set.empty
   }
-  let initial = {
-    builder = Flow.jump header input c,
-    layouts = Dict.empty,
-    registers = Dict.empty,
-    tokens = tokens
-  }
-  let result = List.foldl (emitBlock context) initial selection.blocks
+  let versions = if List.isEmpty prefix then BufferLoop.analyze fn context.texts else None
+  let result =
+    match versions with
+    | Some proof -> versioned context selection.blocks proof input c
+    | None ->
+      let initial = {
+        builder = Flow.jump header input c,
+        layouts = Dict.empty,
+        registers = Dict.empty,
+        tokens = tokens
+      }
+      List.foldl (emitBlock context) initial selection.blocks
   match Flow.finish result.builder with
   | Err why -> Err why
   | Ok blocks ->
@@ -568,5 +667,5 @@ let emit definition fn =
       blocks = blocks,
       export = global,
       signature = signature,
-      slots = frame.sizes
+      slots = NativeDecimal.slots decimals frame.sizes
     }, literals.data)

@@ -74,6 +74,25 @@ let omitted _ =
   let result = Flow.finish (Flow.close (Machine.Return []) f)
   Expect.isTrue "the back-edge did not carry the predicate" (result = Err "unbound virtual register on a control-flow edge")
 
+let liveThrough _ =
+  let (_, first) = Flow.begin [Machine.I64, Machine.I8]
+  let (head, a) = Flow.reserve [] first
+  let (body, b) = Flow.reserve [] a
+  let (done, c) = Flow.reserve [] b
+  let d = Flow.enter head (Flow.jump head [] c)
+  let e = Flow.enter body (Flow.branch 1 body done d)
+  let f = Flow.enter done (Flow.innerJump head [] e)
+  match Flow.finish (Flow.close (Machine.Return [0]) f) with
+  | Ok [_, header, step, final] ->
+    Expect.isTrue "a nested back-edge keeps the outer live values" (header.params = [
+      Machine.I64,
+      Machine.I8
+    ] && step.params = header.params && step.exit = Machine.Jump (1, [
+      0,
+      1
+    ]) && final.params = [Machine.I64])
+  | _ -> Expect.fail "invalid inner loop"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native block parameters" [
   Test.test "preserve immediate, stack, and select operands" constants,
@@ -81,5 +100,6 @@ let tests = Test.describe "native block parameters" [
   Test.test "reject a missing register" unbound,
   Test.test "reject an unfinished block" missing,
   Test.test "a loop must carry its full state" omitted,
+  Test.test "retain outer registers across an internal copy loop" liveThrough,
   Test.test "reject duplicate termination" duplicate
 ]

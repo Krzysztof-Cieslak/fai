@@ -20,6 +20,14 @@ let shape op =
   | DataOp.Structural "compare" _ -> sig [v, v] i
   | DataOp.Structural _ _ -> sig [v, v] v
   | DataOp.RawOrder -> sig [i, i] i
+  | DataOp.Hash DataOp.RawInt -> sig [i] i
+  | DataOp.Hash DataOp.RawFloat -> sig [f] i
+  | DataOp.Hash _ -> sig [v] i
+  | DataOp.FindBytes _ -> sig [v, v, i, i] i
+  | DataOp.SpanBytes -> sig [v, i, i, v] i
+  | DataOp.TextByte -> sig [v, i] i
+  | DataOp.TextEnd -> sig [v, i, i] i
+  | DataOp.TextClass -> sig [v, i, i, i, i] v
   | DataOp.UnsignedPower _ _ _ -> sig [i] i
   | DataOp.ByteAt _ -> sig [v, i] i
   | DataOp.Get elem _ | DataOp.TakeSlot elem _ -> sig [v, i] (rep elem)
@@ -38,7 +46,10 @@ let shape op =
   | DataOp.SquareRoot -> sig [f] f
   | DataOp.ShowInt -> sig [i] v
   | DataOp.AppendInt -> sig [v, i, v] v
-  | DataOp.Substring | DataOp.Slice -> sig [i, i, v] v
+  | DataOp.Substring | DataOp.Slice | DataOp.SliceOwned -> sig [i, i, v] v
+  | DataOp.RegexSliceParts -> sig [v, v, v] Anf.Outcome
+  | DataOp.TextPairsParts -> sig [v, v] Anf.Outcome
+  | DataOp.PayloadBit | DataOp.PayloadInt -> sig [Anf.Outcome] i
   | DataOp.Take | DataOp.Drop -> sig [i, v] v
 
 internal emit : Int -> DataOp.Code -> List Int -> Anf.Builder -> Int * Anf.Builder
@@ -46,6 +57,36 @@ let emit site code args builder =
   let sig = shape code
   let (inputs, next) = Anf.adapt site sig.inputs args builder
   Anf.add site sig.output (Anf.Native code inputs) next
+
+let hashInput boxed ty =
+  match Anf.rep ty with
+  | Anf.Raw -> DataOp.RawInt
+  | Anf.Real -> DataOp.RawFloat
+  | _ ->
+    match ValueShape.count boxed ty with
+    | ValueShape.Skip -> DataOp.Immediate
+    | ValueShape.CheckTag | ValueShape.CheckBoth -> DataOp.Guarded
+    | _ -> DataOp.Boxed
+
+// Only resolved private primitives can enter this path. Their ordinary
+// prelude declarations keep the uniform ABI for all unapplied uses.
+internal primitive : Bool -> FunctionInfo.Typed -> Int -> Primitive.Spec -> Option DataOp.Code
+let primitive results typed head spec =
+  match spec.symbol with
+  | "fai_hash_borrowed" ->
+    match Option.andThen (Poly.split 1) (Dict.get head typed.types) with
+    | Some ([ty], _, _) -> Some (DataOp.Hash (hashInput typed.layouts.boxed ty))
+    | _ -> None
+  | "fai_bytes_find_borrowed" -> Some (DataOp.FindBytes false)
+  | "fai_bytes_find_utf8_borrowed" -> Some (DataOp.FindBytes true)
+  | "fai_bytes_span_borrowed" -> Some DataOp.SpanBytes
+  | "fai_string_byte_at_borrowed" -> Some DataOp.TextByte
+  | "fai_string_byte_end_borrowed" -> Some DataOp.TextEnd
+  | "fai_string_bytes_all_borrowed" -> Some DataOp.TextClass
+  | "fai_array_with_capacity" -> Some DataOp.Reserve
+  | "fai_regex_slice_borrowed" -> if results then Some DataOp.RegexSliceParts else None
+  | "fai_text_pairs_from_ranges" -> if results then Some DataOp.TextPairsParts else None
+  | _ -> None
 
 let scalar scope member =
   match (scope, member) with
@@ -86,6 +127,18 @@ let select name result args =
   | ("Array", "push", [item, array]) -> Some (DataOp.Push (elementOf result), [array, item])
   | ("Bytes", "unsafeGet", [index, bytes]) -> Some (DataOp.ByteAt DataOp.Checked, [bytes, index])
   | _ -> Option.map (fun code -> (code, args)) (scalar name.scope name.binding)
+
+// The authenticated SDK fixes the argument order and representation
+// of these forwarding definitions. Retain the primitive's exact loans.
+internal forwarding : Global.Name -> Option String
+let forwarding name =
+  match (name.scope, name.binding) with
+  | ("Headers", "toList") | ("TextPairs", "toList") -> Some "textPairsToList"
+  | ("Headers", "fromRanges") | ("TextPairs", "fromRanges") -> Some "textPairsFromRanges"
+  | ("RegexEngine", "slice") -> Some "regexSlice"
+  | ("String", "contains") -> Some "stringContains"
+  | ("String", "split") -> Some "split"
+  | _ -> None
 
 // A forwarding wrapper must account for every source parameter exactly
 // once. Retain the permutation, never a reordered list of expressions.
