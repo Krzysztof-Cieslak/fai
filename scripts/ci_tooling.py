@@ -11,7 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = {
-    "release": ("test_release.py", "test_install_ps1.py", "test_tooling_packaging.py"),
+    "release": ("test_release.py", "test_install_ps1.py", "test_tooling_packaging.py", "test_self_hosted.py"),
     "performance": ("test_performance.py",),
     "junit": ("test_junit_summary.py",),
 }
