@@ -192,7 +192,7 @@ class CompilerTests(unittest.TestCase):
         info = {"sourceId": expected["sourceId"], "target": HOST[0], "profile": "ci", "debugAssertions": True}
         return expected, binary, info
 
-    def test_unit_build_produces_a_bundle_without_a_second_cargo_build(self):
+    def test_unit_build_selects_only_the_native_default_members(self):
         expected, built, info = self.build_fixture()
         with patch.dict("os.environ", {}, clear=True), patch.object(compiler, "host", return_value=HOST), \
                 patch.object(subprocess, "run") as run, \
@@ -200,7 +200,7 @@ class CompilerTests(unittest.TestCase):
             binary = compiler.build_tests("unit", self.root, self.cache)
             reused = compiler.ensure(self.root, self.cache, offline=True, no_build=True, profile="ci")
         run.assert_called_once()
-        self.assertEqual(run.call_args.args[0], ["cargo", "nextest", "run", "--workspace", "--locked",
+        self.assertEqual(run.call_args.args[0], ["cargo", "nextest", "run", "--locked",
                                                "--cargo-profile", "ci", "--profile", "unit", "--no-run"])
         self.assertEqual(run.call_args.kwargs["env"]["FAI_BUILD_PROFILE"], "ci")
         self.assertNotIn("FAI_TOOL_INPUT_ID", run.call_args.kwargs["env"])

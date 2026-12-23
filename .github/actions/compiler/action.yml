@@ -2,7 +2,7 @@ name: Cached Fai compiler
 description: Restore an exact compiler bundle, or build just the compiler on a miss.
 inputs:
   prepared:
-    description: Require the compiler bundle produced by this job's Rust test build.
+    description: Require the self-hosted compiler assembled alongside this job's native tests.
     default: 'false'
   profile:
     description: Cargo profile included in the compiler bundle identity.
@@ -37,7 +37,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: ${{ steps.identity.outputs.cacheDir }}
-        key: fai-compiler-v1-${{ runner.os }}-${{ steps.identity.outputs.key }}
+        key: fai-compiler-v2-${{ runner.os }}-${{ steps.identity.outputs.key }}
         # Keep the just-tested compiler in place while retaining save-on-success.
         lookup-only: ${{ inputs.prepared == 'true' }}
 
@@ -77,6 +77,8 @@ runs:
         BUNDLE_PROFILE: ${{ inputs.profile }}
       run: |
         import os, subprocess, sys
+        subprocess.run([sys.executable, "scripts/compiler.py", "check-graph"], check=True)
+        subprocess.run([sys.executable, "scripts/compiler.py", "fetch-producer"], check=True)
         subprocess.run([sys.executable, "scripts/compiler.py", "ensure", "--profile", os.environ["BUNDLE_PROFILE"], "--offline"], check=True)
 
     - name: Report built Rust artifacts
