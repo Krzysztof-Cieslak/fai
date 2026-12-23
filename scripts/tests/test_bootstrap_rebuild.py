@@ -1,12 +1,15 @@
 """Fail-closed checks for isolated generation comparisons."""
 
 from copy import deepcopy
+import gzip
 import hashlib
+import io
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bootstrap_rebuild as rebuild
@@ -88,6 +91,100 @@ class SandboxTests(unittest.TestCase):
     def test_malformed_source_inventory(self):
         with self.assertRaisesRegex(ValueError, "missing compiler entry"):
             rebuild.source_args({"Other.fai": "sha"})
+
+
+class SnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.expected = {"$launcher": {"instructions": "entry"}, "M.f": {"instructions": "body"}}
+        self.start = b'{"schemaVersion":1,"ok":true,"count":1,"launcher":"entry"}\n'
+        self.line = b'{"name": "M.f"}\n'
+
+    def inspect(self, raw):
+        with patch.object(rebuild, "validate_core", return_value={"moving": False}):
+            return rebuild.inspect_snapshot(io.BytesIO(raw), self.expected)
+
+    def test_even_equivalent_json_must_preserve_the_raw_stream(self):
+        raw = self.start + self.line
+        left = self.inspect(raw)
+        right = self.inspect(raw.replace(b": ", b":"))
+        self.assertEqual(left["definitions"], right["definitions"])
+        self.assertEqual(left["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertNotEqual(left["sha256"], right["sha256"])
+
+    def test_repeated_ir_cannot_match_a_header(self):
+        with self.assertRaisesRegex(ValueError, "repeated"):
+            self.inspect(self.start + self.line + self.line)
+
+    def test_truncated_stream_cannot_omit_an_object(self):
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.inspect(self.start)
+
+    def test_the_launcher_is_bound_to_the_build(self):
+        with self.assertRaisesRegex(ValueError, "header"):
+            self.inspect(self.start.replace(b"entry", b"other") + self.line)
+
+
+class GenerationTests(unittest.TestCase):
+    """Exercise the reader with synthetic traces; none of the files is executable."""
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        producer = self.root / "producer"
+        adapter = self.root / "adapter"
+        producer.write_bytes(b"producer")
+        adapter.write_bytes(b"adapter")
+        self.inputs = rebuild.Inputs(self.root / "sources", {"Main.fai": "input"}, self.root / "sdk",
+                                      {"nativeFlags": []}, adapter, isolation.Linker({}, (), (), {}))
+        tools, identity = rebuild.tool_identity(producer, adapter, self.inputs.sdk)
+        header = b'{"schemaVersion":1,"ok":true,"count":0,"launcher":"entry"}\n'
+        self.observed = {"objects": {"$launcher": {"instructions": "entry"}}}
+        self.saved = {"identity": identity, "adapter": tools["adapter"], "producer": tools["compiler"],
+                      "mode": "default", "sdk": "sdk", "sources": self.inputs.files, "linker": {},
+                      "output": self.observed,
+                      "snapshot": {"sha256": hashlib.sha256(header).hexdigest(), "definitions": {}}}
+        for name, label, command in (
+                ("build", "trace", self.inputs.command(identity)),
+                ("core", "snapshotTrace", ["program", "snapshot", "default", "/sdk", "/src/Main.fai"])):
+            directory = self.root / name
+            (directory / "trace").mkdir(parents=True)
+            (directory / "stderr").touch()
+            tools = ["/host/compiler", "/usr/bin/bwrap"]
+            self.saved[label] = {"tools": tools, "args": command}
+            lines = [f'execve("{tool}", {json.dumps([tool, *command])}, []) = 0\n' for tool in tools]
+            (directory / "trace/exec.1").write_text("".join(lines))
+        rebuild.write(self.root / "build/stdout.json", {})
+        (self.root / "core/stdout.jsonl.gz").write_bytes(gzip.compress(header))
+
+    def verify(self):
+        with patch.object(rebuild, "artifacts", return_value=(self.root / "binary", self.observed)), \
+                patch.object(rebuild.subprocess, "run", side_effect=AssertionError("ran an archive tool")):
+            return rebuild.verify_generation(self.inputs, self.root, self.root / "producer", self.saved)
+
+    def test_replay_needs_no_software_from_the_archived_machine(self):
+        self.assertEqual(self.verify(), self.root / "binary")
+
+    def test_replacing_the_compiler_that_built_a_generation_fails(self):
+        (self.root / "producer").write_bytes(b"another")
+        with self.assertRaisesRegex(ValueError, "producer changed"):
+            self.verify()
+
+    def test_a_consistently_modified_trace_cannot_disguise_a_changed_source_list(self):
+        path = self.root / "core/trace/exec.1"
+        path.write_text(path.read_text().replace("Main.fai", "Other.fai"))
+        self.saved["snapshotTrace"]["args"][-1] = "/src/Other.fai"
+        with self.assertRaisesRegex(ValueError, "changed execution trace"):
+            self.verify()
+
+    def test_stderr_is_part_of_the_original_success_criteria(self):
+        (self.root / "build/stderr").write_text("failed tool")
+        with self.assertRaisesRegex(ValueError, "changed execution trace"):
+            self.verify()
+
+    def test_saved_projection_must_be_derived_from_the_actual_stream(self):
+        self.saved["snapshot"]["definitions"]["M.f"] = {"projection": "other"}
+        with self.assertRaisesRegex(ValueError, "ownership projection"):
+            self.verify()
 
 
 class ComparisonTests(unittest.TestCase):

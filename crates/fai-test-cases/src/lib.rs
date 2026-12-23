@@ -387,6 +387,52 @@ pub fn checked_value<T: Serialize + DeserializeOwned>(
     answer(file.text(db), kind, name, actual)
 }
 
+/// Diagnostic facts used by the visibility assertions.
+pub type Located = (String, String, u32, u32, String);
+
+/// A small resolver fixture with synthetic library origins. Record the
+/// complete pair, even when both the provider and observer are embedded.
+/// The separate fixture binary contains the only permitted source texts.
+#[track_caller]
+#[must_use]
+pub fn origin_diagnostics<'a>(
+    db: &dyn Db,
+    file: SourceFile,
+    kind: &str,
+    errors: impl IntoIterator<Item = &'a Diagnostic>,
+) -> Vec<Located> {
+    // Definition and body queries can emit the same issue. Keep one
+    // diagnostic per distinct use, as in the rendered driver output.
+    let mut actual: Vec<_> = errors
+        .into_iter()
+        .map(|d| {
+            assert_eq!(d.primary.source(), file.source(db));
+            (
+                d.code.as_str().to_owned(),
+                d.severity.as_str().to_owned(),
+                d.primary.start().raw(),
+                d.primary.end().raw(),
+                d.message.clone(),
+            )
+        })
+        .collect();
+    actual.sort_unstable();
+    actual.dedup();
+    assert!(enabled());
+    let sources = db.all_source_files();
+    assert!(matches!(sources.len(), 1 | 2));
+    assert!(sources.iter().any(|f| f.is_std(db)));
+    let mut files = Vec::new();
+    for source in sources {
+        assert!(source == file || source.is_std(db));
+        files.push((source.path(db).as_str(), source.text(db).as_str()));
+    }
+    files.sort_unstable();
+    let observer = if file.is_std(db) { "standard" } else { "user" };
+    save(&format!("query:{kind}"), &files, "origin", file.path(db).as_str(), observer, &actual);
+    answer(file.text(db), kind, observer, actual)
+}
+
 /// Return ordinary query diagnostics unchanged outside replay. Record the
 /// driver's deduplicated, file-local observations independently of what
 /// the assertion does with its list of codes.

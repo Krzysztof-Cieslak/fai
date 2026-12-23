@@ -70,7 +70,11 @@ let main rt =
     | Err why -> rt.console.writeLine (SourceDriver.failure why)
     | Ok (keys, db) ->
       let request = MachineJson.encodeFor NativeTarget.WindowsArm64 NativeTargetTests.coffRequest
-      let _ = rt.console.writeLine (JsonText.object [("coff", request)])
+      let _ =
+        rt.console.writeLine (JsonText.object [
+          ("coff", request),
+          ("origins", JsonText.array OriginSources.observations)
+        ])
       let _ = List.foldl (inspect keys rt.console) db IntrinsicSources.examples
       ()
   | _ -> rt.console.writeLine (SourceDriver.failure "expected one SDK directory")

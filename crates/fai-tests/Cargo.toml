@@ -9,12 +9,20 @@ license.workspace = true
 
 [features]
 allocation-stats = ["fai-driver/allocation-stats", "fai-codegen/allocation-stats", "fai-runtime/allocation-stats"]
+bootstrap-images = ["dep:fai-clif-adapter"]
+
+[[test]]
+name = "retained_images"
+path = "bootstrap/retained_images.rs"
+test = false
+required-features = ["bootstrap-images"]
 
 # The library target carries the reusable incremental-verifier harness; the
 # golden/e2e tests live under `tests/`.
 [dependencies]
 fai-bench-workloads.workspace = true
 fai-test-cases.workspace = true
+fai-clif-adapter = { workspace = true, optional = true, features = ["test-images"] }
 fai-span.workspace = true
 fai-db.workspace = true
 fai-diagnostics.workspace = true

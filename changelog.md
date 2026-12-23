@@ -43,6 +43,12 @@
   declarations and pattern matches after export errors. Preserve local
   callback effects. Successful package executable builds report warnings
   from the files they link.
+- Report repeated internal type uses at each written name in the private
+  compiler and preserve the intrinsic-specific message for missing
+  `Prim` operations. Compare synthetic source origins in a separate test binary.
+- Exercise the Fai compiler's exported functions with the original Rust
+  integration tests, including generated inputs, buffer sharing and exact
+  allocation checks. Run editor scenarios against a relocated `fai lsp`.
 - Reduce applied scalar compositions in the Fai-written compiler. Carry
   wrapping integer sums in loops and skip repeated pure floating-point
   transitions when every changing component is bitwise unchanged.

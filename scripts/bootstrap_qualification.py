@@ -8,6 +8,7 @@ import bootstrap_cases as cases
 import bootstrap_cli_cases as clients
 import bootstrap_measure as measure
 import bootstrap_receipts as receipts
+import bootstrap_retained as retained
 from bootstrap_native import check
 import bootstrap_rebuild as rebuild
 import bootstrap_services as services
@@ -38,11 +39,14 @@ def inputs_for(root, report, part, oracle):
         scripts.append("bootstrap_receipts")
     if part == "cases":
         scripts.extend(["bootstrap_observations", "bootstrap_expression", "bootstrap_history", "bootstrap_intrinsics",
-                        "bootstrap_corpus", "bootstrap_space"])
+                         "bootstrap_corpus", "bootstrap_space", "bootstrap_origins", "bootstrap_retained",
+                         "bootstrap_differences"])
         sources["fixtures"] = rebuild.inventory(root / "bootstrap/fixtures/intrinsics")
         sources["targetTests"] = compiler.file_digest(root / "compiler/tests/NativeTargetTests.fai")
         sources["compiler"] = compiler.source_id(root)
         sources["inventory"] = compiler.file_digest(root / "bootstrap/test-coverage.tsv")
+        sources["retained"] = compiler.file_digest(root / "bootstrap/retained-cases.txt")
+        sources["sample"] = compiler.file_digest(root / "samples/algorithms/Levenshtein.fai")
     if part == "clients":
         scripts.extend(["bootstrap_cases", "bootstrap_cli_cases", "bootstrap_portable"])
         sources["compiler"] = compiler.source_id(root)
@@ -89,7 +93,11 @@ def execute(part, root, out, folder, seed, inputs, binaries, baseline, oracle):
         return {**verified, "counterparts": len(groups)}
     if part == "cases":
         tools = measure.workspace_tools(inputs, compiler_two)
-        return cases.qualify(root, tools, oracle, target, inputs.metadata["compiler"]["profile"])
+        profile = inputs.metadata["compiler"]["profile"]
+        verified = cases.qualify(root, tools, oracle, target, profile)
+        binary = retained.executable(root, profile)
+        images = retained.run(root, tools, oracle, binary, target / "retained", retained.selected(binary))
+        return {**verified, "retained": images}
     if part == "clients":
         return clients.qualify(root, inputs, binaries["three"], target)
     if part == "ownership":

@@ -179,6 +179,7 @@ fai-cli = { path = "crates/fai-cli" }
 fai-toolchain = { path = "crates/fai-toolchain" }
 fai-corpus = { path = "crates/fai-corpus" }
 fai-test-cases = { path = "crates/fai-test-cases" }
+fai-clif-adapter = { path = "crates/fai-clif-adapter" }
 fai-bench-workloads = { path = "crates/fai-bench-workloads" }
 
 # Lints denied workspace-wide (decision Q3: "deny in table, hard everywhere").

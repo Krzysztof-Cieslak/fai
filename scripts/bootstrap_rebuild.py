@@ -136,7 +136,7 @@ def identify_object(directory, item, identity):
             "abi": data["functions"][0]["signature"], "exports": response["symbols"]}
 
 
-def artifacts(folder, row, trace, identity, linker, sdk):
+def artifacts(folder, row, trace, identity, linker, sdk, *, sandbox=None):
     directory = folder / "out"
     check(row["ok"] and not row["diagnostics"] and row["objects"] and row["program"],
           f"compiler failed: {row.get('error', row.get('diagnostics', [])[:3])}")
@@ -144,7 +144,7 @@ def artifacts(folder, row, trace, identity, linker, sdk):
     check(names == sorted(set(names)), "unordered or repeated linked definition")
     check({"Main.main", "Main.runtime", "$launcher"} <= set(names), "missing startup objects")
     check(row["signatures"].keys() == row["locals"].keys(), "incomplete semantic observations")
-    expected_tools = Counter(["/host/compiler", str(isolation.command("bwrap")), *linker.executables])
+    expected_tools = Counter(["/host/compiler", sandbox or str(isolation.command("bwrap")), *linker.executables])
     expected_tools["/host/adapter"] = (len(names) + 31) // 32
     check(Counter(trace["tools"]) == expected_tools, "execution trace differs from native batches")
     objects = {item["name"]: identify_object(directory, item, identity) for item in row["objects"]}
@@ -218,34 +218,43 @@ def validate_core(name, row, expected):
                       sum(len(fn["blocks"]) for _, fn in owned["lambdas"])}
 
 
-def snapshot(path, expected):
-    """Retain the exact serialized stream, including binder sharing and ownership order."""
+def inspect_snapshot(stream, expected):
+    """Reconstruct each ownership projection and hash the original bytes in one pass."""
+    checksum = hashlib.sha256()
     records = {}
-    with path.open("rb") as stream:
-        header = json.loads(stream.readline())
-        check(header.get("ok") and header.get("schemaVersion") == 1
-              and header["count"] == len(expected) - 1
-              and header["launcher"] == expected["$launcher"]["instructions"],
-              "snapshot header differs from linked definitions")
-        for line in stream:
-            row = json.loads(line)
-            name = row.get("name")
-            check(name in expected and name != "$launcher" and name not in records,
-                  f"unknown or repeated snapshot definition: {name}")
-            records[name] = validate_core(name, row, expected)
+    first = stream.readline()
+    checksum.update(first)
+    header = json.loads(first)
+    check(header.get("ok") and header.get("schemaVersion") == 1
+          and header["count"] == len(expected) - 1
+          and header["launcher"] == expected["$launcher"]["instructions"],
+          "snapshot header differs from linked definitions")
+    for line in stream:
+        checksum.update(line)
+        row = json.loads(line)
+        name = row.get("name")
+        check(name in expected and name != "$launcher" and name not in records,
+              f"unknown or repeated snapshot definition: {name}")
+        records[name] = validate_core(name, row, expected)
     check(list(records) == sorted(set(expected) - {"$launcher"}), "incomplete or unordered snapshot")
     for name, record in records.items():
         if record["moving"]:
             owner, delimiter, _ = name.rpartition("$loop$")
             check(delimiter and name in records[owner]["privateArrays"],
                   f"{name}: missing unique array input at the generating call")
-    sha = compiler.file_digest(path)
+    return {"sha256": checksum.hexdigest(), "definitions": records}
+
+
+def snapshot(path, expected):
+    """Retain the exact serialized stream, including binder sharing and ownership order."""
+    with path.open("rb") as stream:
+        record = inspect_snapshot(stream, expected)
     with path.with_suffix(".jsonl.gz").open("wb") as output:
         with path.open("rb") as source, gzip.GzipFile(fileobj=output, filename="", mode="wb",
                                                      compresslevel=3, mtime=0) as compressed:
             shutil.copyfileobj(source, compressed)
     path.unlink()
-    return {"sha256": sha, "definitions": records}
+    return record
 
 
 def same_build(left, right):
@@ -415,6 +424,72 @@ def finish(folder, description, inputs, first, one, second, two):
     return report
 
 
+def verify_generation(inputs, folder, producer, saved, *, sandbox="/usr/bin/bwrap"):
+    """Read the trace, objects, cache and IR again without running the archived tools."""
+    tools, identity = tool_identity(regular(producer), regular(inputs.adapter), inputs.sdk)
+    check(saved["identity"] == identity and saved["producer"] == tools["compiler"]
+          and saved["adapter"] == tools["adapter"] and saved["sdk"] == tools["sdk"]
+          and saved["mode"] == "default" and saved["sources"] == inputs.files
+          and saved["linker"] == inputs.linker.hashes, "generation inputs or producer changed")
+    allowed = {sandbox, "/host/compiler", "/host/adapter", *inputs.linker.executables}
+    snapshot_command = ["program", "snapshot", "default", "/sdk", *source_args(inputs.files)]
+    for step, field, args in (("build", "trace", inputs.command(identity)), ("core", "snapshotTrace", snapshot_command)):
+        log = folder / step / "trace"
+        tools = isolation.processes(log, allowed)
+        check(tools == saved[field]["tools"] and saved[field]["args"] == args
+              and isolation.requests(log, "/host/compiler") == [args]
+              and not regular(folder / step / "stderr").read_bytes(), f"changed execution trace for {step}")
+        if step == "core":
+            check(tools == sorted([sandbox, "/host/compiler"]), "unexpected tools producing compiler IR")
+    row = json.loads(regular(folder / "build/stdout.json").read_bytes())
+    exe, observed = artifacts(folder / "build", row, saved["trace"], identity, inputs.linker,
+                              inputs.metadata, sandbox=sandbox)
+    check(observed == saved["output"], "modified rebuild artifacts")
+    with gzip.open(regular(folder / "core/stdout.jsonl.gz"), "rb") as stream:
+        check(inspect_snapshot(stream, observed["objects"]) == saved["snapshot"],
+              "modified compiler IR or ownership projection")
+    return exe
+
+
+def archived(out, report, generations, profile):
+    """Verify the closed set of archived inputs independently of the reader's installed SDK."""
+    folder = out / "rebuilds" / report["directory"]
+    check(folder.parent == out / "rebuilds" and folder.resolve(strict=True) == folder, "invalid archive root")
+    check(all(len(report[key]) == 64 and set(report[key]) <= set("0123456789abcdef")
+              for key in ("sdk", "adapter", "core")), "invalid compiler digest")
+    check(report["seed"] == json.loads(regular(out / "seed" / profile / "manifest.json").read_bytes())
+          and report["environment"] == isolation.ENVIRONMENT, "different seed or execution environment")
+    sdk = out / "sdk" / report["sdk"]
+    check(sdk.resolve(strict=True) == sdk and compiler.file_digest(regular(sdk / "manifest.json")) == sdk.name,
+          "changed SDK manifest")
+    metadata = json.loads((sdk / "manifest.json").read_bytes())
+    check(metadata["compiler"]["profile"] == profile and metadata["nativeFlags"] == report["nativeFlags"],
+          "changed SDK settings")
+    one = generations["one"]
+    producer = regular(folder / "one/compiler-1")
+    check(one["producer"] == report["seed"] and compiler.file_digest(producer) == one["binary"]
+          == report["generations"]["one"]["executable"] and inventory(folder / "one/compiler") == one["inputs"],
+          "changed compiler built by the seed")
+    check(inventory(folder / "one/compiler/src") == report["sources"] and
+          compiler.file_digest(regular(folder / "adapter")) == report["adapter"], "changed compiler inputs")
+    native = report["hostInputs"]
+    [collect] = [path for path in native if path.endswith("/collect2")]
+    links = generations["two"]["output"]["linkedInputs"]
+    startup = tuple(name for name, _ in links if not name.startswith(("/out/", "/sdk/")))
+    # The archive records the original host dependencies by content. The
+    # reader does not need the original system files or a native toolchain.
+    linker = isolation.Linker({}, ("/usr/bin/cc", collect, "/usr/bin/ld"), startup, native)
+    inputs = Inputs(folder / "sources", report["sources"], sdk, metadata, folder / "adapter", linker)
+    check(inventory(inputs.sources) == inputs.files and
+          inventory(sdk) == {**metadata["files"], "manifest.json": sdk.name}, "changed source or SDK bytes")
+    for key in ("two", "three"):
+        saved = generations[key]
+        producer = verify_generation(inputs, folder / key, producer, saved)
+        check(compiler.file_digest(producer) == report["generations"][key]["executable"]
+              and saved["snapshot"]["sha256"] == report["core"]
+              and len(saved["output"]["objects"]) == report["objects"], f"generation {key} summary differs")
+
+
 def restore(root, out, manifest, adapter, sdk, metadata, linker, report):
     """Revalidate a completed artifact before using its binaries for measurements."""
     folder = out / "rebuilds" / report["directory"]
@@ -447,21 +522,9 @@ def restore(root, out, manifest, adapter, sdk, metadata, linker, report):
     inputs = Inputs(folder / "sources", report["sources"], sdk, metadata, folder / "adapter", native)
     inputs.verify()
     same_build(data["two"], data["three"])
-    for key in ("two", "three"):
-        directory = folder / key
-        saved = data[key]
-        allowed = {str(isolation.command("bwrap")), "/host/compiler", "/host/adapter",
-                   *native.executables}
-        for step, field in (("build", "trace"), ("core", "snapshotTrace")):
-            log = directory / step / "trace"
-            check(isolation.processes(log, allowed) == saved[field]["tools"] and
-                  isolation.requests(log, "/host/compiler") == [saved[field]["args"]],
-                  f"changed execution trace for {key}/{step}")
-        row = json.loads(regular(directory / "build/stdout.json").read_bytes())
-        _, observed = artifacts(directory / "build", row, saved["trace"], saved["identity"],
-                                native, metadata)
-        check(observed == saved["output"], f"modified rebuild artifacts: {key}")
-        with gzip.open(regular(directory / "core/stdout.jsonl.gz"), "rb") as source:
-            check(hashlib.file_digest(source, "sha256").hexdigest() == report["core"],
-                  f"modified compiler IR: {key}")
+    for key, previous in (("two", "one"), ("three", "two")):
+        executable = verify_generation(inputs, folder / key, binaries[previous], data[key],
+                                       sandbox=str(isolation.command("bwrap")))
+        check(executable == binaries[key] and data[key]["snapshot"]["sha256"] == report["core"],
+              f"generation {key} summary differs")
     return inputs, binaries, data["two"]

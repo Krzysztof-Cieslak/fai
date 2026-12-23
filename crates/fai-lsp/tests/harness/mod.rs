@@ -1,13 +1,15 @@
 //! Shared test harness for the language-server end-to-end tests.
 //!
-//! Each test stands up a real workspace on disk, runs [`fai_lsp::serve`] on a
-//! background thread against one half of an in-memory [`Connection`], and drives
-//! the other half as a client: it performs the initialize handshake, then opens
-//! documents and issues requests, asserting on the JSON the server returns.
+//! Each test creates a real workspace and drives the client half of a
+//! [`Connection`]. The server half runs [`fai_lsp::serve`] or forwards the
+//! same messages to an explicitly selected installation over stdio. Both
+//! paths perform the initialize handshake and check the original JSON replies.
 //!
 //! Not every scenario file uses every helper, so dead-code warnings are allowed.
 
 #![allow(dead_code)]
+
+mod transport;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,10 +69,7 @@ impl Harness {
             std::fs::write(workspace.join(name), contents).unwrap();
         }
         let root = Utf8PathBuf::from_path_buf(workspace.clone()).unwrap();
-        let (server_conn, client) = Connection::memory();
-        let server = std::thread::spawn(move || {
-            let _ = fai_lsp::serve(&server_conn, root);
-        });
+        let (client, server) = transport::start(root);
 
         // Client side of the initialize handshake: request, await result,
         // confirm with the `initialized` notification.
@@ -429,7 +428,7 @@ impl Harness {
         let _ = self.request("shutdown", Value::Null);
         self.notify("exit", Value::Null);
         if let Some(server) = self.server.take() {
-            let _ = server.join();
+            server.join().expect("language server exited cleanly");
         }
     }
 }

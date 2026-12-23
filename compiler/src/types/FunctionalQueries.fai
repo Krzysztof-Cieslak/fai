@@ -392,7 +392,7 @@ let primitive caller id index =
   if provider caller index then
     match Primitive.lookup id.binding with
     | Some spec -> target (FunctionInfo.Primitive (FunctionInfo.Builtin spec))
-    | None -> missing "FAI2001" ("unknown primitive `" ++ id.binding ++ "`")
+    | None -> missing "FAI2001" ("`Prim` has no intrinsic `" ++ id.binding ++ "`")
   else
     missing "FAI2014" denied
 
@@ -563,7 +563,11 @@ let qualifiedIssue sites origin issue =
     let head = Global.file written
     let name = (Global.qualified "" written).binding
     match issue.code with
-    | "FAI2001" -> { issue with message = "module `" ++ head ++ "` has no member `" ++ name ++ "`" }
+    | "FAI2001" ->
+      if head = "Prim" then
+        issue
+      else
+        { issue with message = "module `" ++ head ++ "` has no member `" ++ name ++ "`" }
     | "FAI2003" ->
       let prefix = if Global.upper name then "constructor " else ""
       { issue with message = prefix ++ "`" ++ name ++ "` is private to module `" ++ head ++ "`" }
@@ -595,11 +599,11 @@ let located file kinds problem =
       }
     | _ -> issue
 
-groups : Functional.Module -> TypeKinds.Table -> List (List Global.Name) -> Report -> Step
-let groups file kinds pending report =
+groups : Functional.Module -> Algebra.Catalog -> List (List Global.Name) -> Report -> Step
+let groups file catalog pending report =
   match pending with
   | [] -> Query.Done (Reported (Dict.foldl (unsigned file) report file.headers))
-  | ids :: rest -> Query.Demand (Infer ids) (checkedGroup file kinds rest report)
+  | ids :: rest -> Query.Demand (Infer ids) (checkedGroup file catalog rest report)
 
 // Normalization stops at the first inaccessible type. On a failed export,
 // also diagnose the other written occurrences in the same file, including
@@ -616,12 +620,29 @@ let narrower file visibility use =
       []
   | None -> []
 
-let groupIssues file kinds problem =
-  let issue = located file kinds problem
+// Normalization stops at the first inaccessible type. Recover every
+// written occurrence from the current source, including distinct aliases
+// for the same declaration. An effect label has its own diagnostic.
+hiddenTypeUse : Algebra.Definitions -> String -> ((String * Int) * Ast.Node String) -> List Syntax.Issue
+let hiddenTypeUse table scope use =
+  let ((key, count), site) = use
+  match Dict.get key table with
+  | Some { id, visibility = Ast.Internal | _ } ->
+    if count >= 0 && not (Library.sameOrigin scope id.scope) then
+      [Global.issue site.span (Global.problem "FAI2020" (Algebra.hiddenType id.scope site.kind))]
+    else
+      []
+  | _ -> []
+
+let groupIssues file catalog problem =
+  let issue = located file catalog.kinds problem
   if issue.code = "FAI2015" && problem.origin = -2 then
     match (Dict.get problem.id file.headers, Dict.get problem.id file.typeSites) with
     | (Some header, Some sites) -> issue :: List.concatMap (narrower file header.visibility) sites
     | _ -> [issue]
+  else if issue.code = "FAI2020" && problem.origin = -2 then
+    let sites = Dict.getOr [] problem.id file.typeSites
+    issue :: List.concatMap (hiddenTypeUse catalog.definitions problem.id.scope) sites
   else
     [issue]
 
@@ -654,25 +675,25 @@ let discarded file id typed pending =
     let warning site = Functional.locate file (Functional.error id site "FAI6011" message)
     Dict.insert id (List.map warning sites) pending
 
-checkedGroup : Functional.Module -> TypeKinds.Table -> List (List Global.Name) -> Report -> Value -> Step
-let checkedGroup file kinds rest report result =
+checkedGroup : Functional.Module -> Algebra.Catalog -> List (List Global.Name) -> Report -> Value -> Step
+let checkedGroup file catalog rest report result =
   match result with
   | Inferred info ->
-    let errors = List.concatMap (groupIssues file kinds) info.errors
+    let errors = List.concatMap (groupIssues file catalog) info.errors
     let distinct =
       match errors with
       | _ :: _ :: _ -> uniqueErrors errors Set.empty []
       | _ -> errors
     let signatures = Dict.map (fun _ typed -> typed.signature) info.definitions
-    groups file kinds rest { report with
+    groups file catalog rest { report with
       discarded = Dict.foldl (discarded file) report.discarded info.definitions,
       errors = List.append distinct report.errors,
       locals = Dict.union (Dict.map (locals file) info.definitions) report.locals,
       signatures = Dict.union signatures report.signatures
     }
-  | Problem problem -> groups file kinds rest { report with
-    errors = located file kinds problem :: report.errors
-  }
+  | Problem problem ->
+    let distinct = uniqueErrors (groupIssues file catalog problem) Set.empty []
+    groups file catalog rest { report with errors = List.append distinct report.errors }
   | _ -> failed [Scalar.unsupported file.header "missing inference group"]
 
 shadow : Functional.Module -> Global.Name -> Functional.Header -> List Syntax.Issue -> List Syntax.Issue
@@ -693,7 +714,7 @@ let checkTypes file result =
     let components = Set.toList (Set.fromList (Dict.values file.groups))
     let warnings =
       if Library.reserved file.name then [] else Dict.foldl (shadow file) [] file.headers
-    groups file catalog.kinds components {
+    groups file catalog components {
       discarded = Dict.empty,
       errors = [],
       locals = Dict.empty,

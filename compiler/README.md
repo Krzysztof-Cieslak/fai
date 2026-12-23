@@ -432,9 +432,10 @@ dependencies, diagnostics, signatures, shared local types and query work.
 analyses on verified definitions. It includes sites, reasons, escape paths,
 field summaries and convergence information. These facts are diagnostic:
 they grant no permission to mutate data or use non-atomic counts.
-`inspect-image FILE` includes the ordinary launcher and the file's exported
-functions. This lets a test worker call an exported closure with the same
-allocation measurement window as the Rust test.
+`inspect-image FILE [DEPENDENCY...]` includes the ordinary launcher, the
+first file's exported functions and all definitions they reference in the
+same source group. This lets a test worker call an exported closure with
+the same allocation measurement window as the Rust test.
 
 `run` and `test` use [isolated native workers](../bootstrap/PROTOCOL.md#jit-worker).
 Compiler queries and objects stay warm across requests, while worker

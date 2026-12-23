@@ -612,14 +612,14 @@ let inspectRevision host state observe library paths =
       ({ loaded with db = WithLibrary keys next, request = loaded.request + 1 }, reply)
     | _ -> (state, SourceDriver.failure "inspection requires a library workspace")
 
-inspectImage : Host -> Tools -> SessionState -> String -> SessionState * String / { FileSystem }
-let inspectImage host tools state path =
-  match read host.fs [path] state with
+inspectImage : Host -> Tools -> SessionState -> String -> List String -> SessionState * String / { FileSystem }
+let inspectImage host tools state path others =
+  match read host.fs (path :: others) state with
   | Err why -> (state, SourceDriver.failure why)
   | Ok loaded ->
     match loaded.db with
     | WithLibrary keys db ->
-      let (next, reply) = CaseReport.image tools.native.target keys path db
+      let (next, reply) = CaseReport.image tools.native.target keys path others db
       ({ loaded with db = WithLibrary keys next, request = loaded.request + 1 }, reply)
     | _ -> (state, SourceDriver.failure "inspection requires a library workspace")
 
@@ -665,7 +665,7 @@ let scheduled host tools state pending command =
         inspectRevision host state CaseReport.revision false paths
       | "inspect-locality" :: paths ->
         inspectRevision host state LocalitySnapshot.inspect true paths
-      | ["inspect-image", path] -> inspectImage host tools state path
+      | "inspect-image" :: path :: others -> inspectImage host tools state path others
       | ["inspect-sdk", name, subject] -> inspectLibrary tools state name subject
       | "check" :: paths -> request host tools ScalarWorkspace.Check paths state
       | "objects" :: paths -> request host tools ScalarWorkspace.Objects paths state

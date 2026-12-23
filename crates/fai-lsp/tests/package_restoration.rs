@@ -1,5 +1,8 @@
 //! A held metadata lock cannot block the editor's request loop during restoration.
 
+#[path = "harness/transport.rs"]
+mod transport;
+
 use lsp_server::{Connection, Message, Notification, Request};
 use serde_json::json;
 use std::time::Duration;
@@ -33,8 +36,7 @@ fn editor_requests_are_served_while_dependency_publication_waits() {
         .open(root.join(".fai/metadata.lock"))
         .unwrap();
     held.lock().unwrap();
-    let (server, client) = Connection::memory();
-    let worker = std::thread::spawn(move || fai_lsp::serve(&server, root).unwrap());
+    let (client, worker) = transport::start(root);
     client
         .sender
         .send(Message::Request(Request::new(
@@ -90,8 +92,7 @@ fn navigation_preserves_the_editors_workspace_alias() {
     let source = "module Main\nlet value = 1\nlet answer = value\n";
     std::fs::write(root.join("Main.fai"), source).unwrap();
     let uri = lsp_types::Url::from_file_path(root.join("Main.fai")).unwrap();
-    let (server, client) = Connection::memory();
-    let worker = std::thread::spawn(move || fai_lsp::serve(&server, root).unwrap());
+    let (client, worker) = transport::start(root);
     client
         .sender
         .send(Message::Request(Request::new(

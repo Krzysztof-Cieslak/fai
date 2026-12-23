@@ -1253,6 +1253,7 @@ dependencies = [
  "divan",
  "fai-bench-workloads",
  "fai-cli",
+ "fai-clif-adapter",
  "fai-codegen",
  "fai-contracts",
  "fai-core",

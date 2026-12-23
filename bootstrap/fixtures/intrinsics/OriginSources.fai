@@ -1,0 +1,74 @@
+module OriginSources
+
+// These in-memory modules are disjoint from the SDK and from the ordinary
+// source loader. Use reserved module identities only for the library side
+// of a fixture. The test host verifies both spellings and the original spans.
+type File = { key : String, mapped : String, original : String, standard : Bool }
+
+file : Bool -> String -> String -> String -> File
+let file standard name scope body =
+  let relocated = String.join "TextCells." (String.split "A." body)
+  {
+    key = if standard then Library.key scope else scope ++ ".fai",
+    mapped = "module " ++ scope ++ "\n\n" ++ relocated ++ "\n",
+    original = "module " ++ name ++ "\n\n" ++ body ++ "\n",
+    standard = standard
+  }
+
+let library = file true "A" "TextCells"
+
+let peer = file true "B" "TerminalHost"
+
+let user = file false "User" "User"
+
+let helper = library "internal helper : Int -> Int\nlet helper x = x"
+
+let constructor = library "internal type T =\n  | MkT Int"
+
+let hidden = library "internal opaque type T =\n  | MkT Int"
+
+let alias = library "internal type Box = Int"
+
+let useType = "g : A.Box -> A.Box\nlet g x = x"
+
+let useConstructor = "let make = A.MkT 1"
+
+let useHidden = "let bad = A.MkT 1"
+
+let sources = [
+  (peer "public use : Int -> Int\nlet use x = A.helper x", [helper]),
+  (user "let bad = A.helper 1", [helper]),
+  (peer useConstructor, [constructor]),
+  (user useHidden, [constructor]),
+  (peer useConstructor, [hidden]),
+  (user useHidden, [hidden]),
+  (peer "public f : A.Secret -> Int\nlet f x = x", [library "internal type Secret = Int"]),
+  (peer useType, [alias]),
+  (user useType, [alias]),
+  (file true "Bool" "TextCells" "public neg : Bool -> Bool\nlet neg b = Prim.not b", []),
+  (file true "M" "TextCells" "public f : Int -> Int\nlet f x = Prim.nope x", []),
+  (file false "M" "M" "let not x = x", [
+    file true "Prelude" "Prelude" "public not : Bool -> Bool\nlet not b = b"
+  ])
+]
+
+let sourceIdentity item =
+  let digest text = JsonText.string (SourceDriver.digest (Bytes.fromString text))
+  JsonText.array [JsonText.boolean item.standard, digest item.original, digest item.mapped]
+
+let inspect pair =
+  let (focus, others) = pair
+  let files = focus :: others
+  let load db item = FunctionalBackend.put item.key (Bytes.fromString item.mapped) db
+  let db = List.foldl load (FunctionalBackend.empty 4096) files
+  let (_, result) =
+    CaseReport.inspect NativeTarget.LinuxX64 (List.map (fun entry ->
+      entry.key) others) [focus.key] "-" db
+  JsonText.object [
+    ("files", JsonText.array (List.map sourceIdentity files)),
+    ("focus", JsonText.string focus.key),
+    ("observation", result)
+  ]
+
+internal observations : List String
+let observations = List.map inspect sources

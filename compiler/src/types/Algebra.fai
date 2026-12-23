@@ -180,6 +180,11 @@ let typeFailure name count code message =
   let problem = Global.problem code message
   Err { problem with typeUse = Some (None, name, count) }
 
+internal hiddenType : String -> String -> String
+let hiddenType scope name =
+  let owner = if Library.reserved (Global.file scope) then "the standard library" else "its package"
+  "the type `" ++ name ++ "` is internal to " ++ owner
+
 let arityError name kind expected count =
   let message =
     "`" ++ name ++ "` takes " ++ Int.toString expected ++ kind ++ " argument(s), but " ++ Int.toString count ++ " were given"
@@ -266,7 +271,7 @@ let named ctx name values count left =
     | None -> typeFailure name count "FAI3008" ("unknown type `" ++ name ++ "`")
   | Some declaration ->
     if declaration.visibility = Ast.Internal && not (Library.sameOrigin ctx.scope declaration.id.scope) then
-      typeFailure name count "FAI2020" ("internal type `" ++ name ++ "` belongs to a different origin")
+      typeFailure name count "FAI2020" (hiddenType declaration.id.scope name)
     else if not (accessible ctx.scope ctx.visibility declaration) then
       if ctx.visibility <> Ast.Private && (Global.sameFile ctx.scope declaration.id.scope || declaration.visibility = Ast.Internal) then
         surfaceFailure ctx declaration name count

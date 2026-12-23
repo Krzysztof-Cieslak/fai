@@ -33,6 +33,16 @@ let trusted primitive expected =
   let codes = List.map (fun d -> d.issue.code) run.output.diagnostics
   Expect.isTrue (String.join "; " codes) (codes = expected && Dict.member (Global.name "Array" "f") run.output.signatures = List.isEmpty expected)
 
+let missingIntrinsic _ =
+  let path = Library.key "Array"
+  let source = "module Array\n// λ\nlet f x = Prim.nope x"
+  let db = FunctionalBackend.put path (Bytes.fromString source) (FunctionalBackend.empty 2048)
+  let run = FunctionalWorkspace.run ScalarWorkspace.Check [path] db
+  match run.output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue issue.message (issue.code = "FAI2001" && issue.message = "`Prim` has no intrinsic `nope`" && Syntax.spelling (Bytes.fromString source) issue.span = "Prim.nope")
+  | _ -> Expect.fail "expected a single missing intrinsic diagnostic"
+
 let borrowed name expected =
   match Primitive.lookup name with
   | None -> Expect.fail "missing runtime operation"
@@ -52,6 +62,7 @@ let tests = Test.describe "native data library" [
   Test.test "modified standard source bytes fail authentication" validated,
   Test.test "an embedded module can use the registered primitive" (fun _ -> trusted "arrayLength" []),
   Test.test "an embedded module cannot invent a primitive" (fun _ -> trusted "nope" ["FAI2001"]),
+  Test.test "a missing intrinsic identifies the qualified primitive reference" missingIntrinsic,
   Test.test "Prim remains private" (fun _ ->
     DataTests.rejected "let f x = Prim.bytesLength x" "FAI2014"),
   Test.test "array reads lend both operands" (fun _ -> borrowed "arrayGet" [true, true]),
