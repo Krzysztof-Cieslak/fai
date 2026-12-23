@@ -27,7 +27,7 @@ source) and either put it on your `PATH` or point `fai.server.path` at it.
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `fai.server.path` | `fai` | Path to the `fai` executable. For a build from source, set this to e.g. `${workspaceFolder}/target/debug/fai`. |
+| `fai.server.path` | `fai` | Path to the launcher or the `bin/fai` client in a complete compiler installation. |
 | `fai.server.args` | `[]` | Extra arguments appended to `fai lsp`. |
 | `fai.examples` | `true` | Evaluate a file's closed `example` contracts on save, reporting a failing one as `FAI6001` without running `fai test`. Disable for a pure type-check. |
 | `fai.trace.server` | `off` | Trace LSP traffic in the **Fai Language Server** output channel (`off`/`messages`/`verbose`). |
@@ -56,17 +56,19 @@ npm run package         # produce fai.vsix with @vscode/vsce
 
 Press <kbd>F5</kbd> in VS Code (with this folder open) to launch an Extension
 Development Host. The grammar is `syntaxes/fai.tmLanguage.json`; it mirrors the
-`fai-syntax` lexer and is pinned by `npm test` against the repository's
+Fai lexer in `compiler/src/syntax/` and is pinned by `npm test` against the repository's
 `samples/` corpus so it cannot silently drift.
 
 Required repository CI runs these checks and VSIX packaging for extension-only
-changes without building the Rust compiler. Full compiler changes also run the
+changes without building the compiler. Full compiler changes also run the
 grammar checks. CI uses Node 24 and `npm ci`; the manual Editors workflow runs the
 same action. The packaged extension is uploaded as `fai-vscode-extension`.
 
 ### Smoke test
 
-1. Build the compiler: `cargo build` (from the repository root).
-2. Set `fai.server.path` to the built binary (e.g. `target/debug/fai`).
+1. From the repository root, run `python3 scripts/compiler.py fetch-producer`
+   and `python3 scripts/compiler.py ensure --profile ci`.
+2. Set `fai.server.path` to the absolute path printed by `ensure`. Keep the
+   adjacent `libexec/` and `sdk/` directories with the client.
 3. Open the repository's `samples/` folder and open any `.fai` file.
 4. Confirm syntax highlighting, and that edits produce diagnostics.
