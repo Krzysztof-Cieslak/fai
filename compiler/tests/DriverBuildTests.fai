@@ -1,0 +1,96 @@
+module DriverBuildTests
+
+let empty = FunctionalBackend.empty 8192
+
+let put path source db = FunctionalBackend.put path (Bytes.fromString source) db
+
+let prelude = Library.key "Prelude"
+
+let base = put prelude "module Prelude\npublic defaultRuntime : Int\nlet defaultRuntime = 42" empty
+
+let main =
+  "module Entry\npublic main : Int -> Unit\nlet main n =\n  let value = Helper.helper n\n  ()"
+
+let original = "module Helper\npublic helper : Int -> Int\nlet helper x = x + 1"
+
+let edits source expected =
+  let load text db =
+    let ready = put "Entry" main (put "Helper" text db)
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["Entry", "Helper"] ready
+  let cold = load original empty
+  let warm = load source cold.db
+  let fresh = load source empty
+  let back = load original warm.db
+  let emitted key =
+    match key with
+    | FunctionalBackend.Object id -> [Global.text id]
+    | _ -> []
+  let probe run =
+    List.isEmpty run.output.diagnostics && Dict.keys run.output.objects = [
+      "Entry.main",
+      "Helper.helper"
+    ] && List.concatMap emitted run.trace.runs = expected
+  let caller run = Dict.get "Entry.main" run.output.objects
+  Expect.isTrue source (probe warm && probe back && warm.output = fresh.output && back.output = cold.output && caller cold = caller warm)
+
+let local _ =
+  let change value db =
+    let ready = put "M" ("module M\nlet answer () = " ++ value) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] ready
+  let cold = change "1" empty
+  let warm = change "2" cold.db
+  let clean = change "2" empty
+  let key = FunctionalBackend.Object (Global.name "M" "answer")
+  Expect.isTrue "a changed body emits one object" (List.isEmpty warm.output.diagnostics && List.filter (fun k ->
+    k = key) warm.trace.runs = [
+    key
+  ] && warm.output.objects <> cold.output.objects && warm.output = clean.output)
+
+let selected text db =
+  FunctionalWorkspace.run (ScalarWorkspace.Executable "M") [
+    "M",
+    prelude
+  ] (put "M" ("module M\n" ++ text) db)
+
+let reachable _ =
+  let code =
+    "let used x = if x <= 0 then 0 else used (x-1)\nlet unused x = x + 2\npublic main : Int -> Unit\nlet main n = if used n = 0 then () else ()"
+  let result = selected code base
+  let names = Dict.keys result.output.objects
+  Expect.isTrue (String.join ", " names) (List.isEmpty result.output.diagnostics && List.member "M.used" names && List.member "M.main" names && not (List.member "M.unused" names))
+
+let invalid _ =
+  let prefix = "public main : Int -> Unit\nlet main n = "
+  let ok = selected (prefix ++ "()") base
+  let failed = selected (prefix ++ "n + 1") ok.db
+  let again = selected (prefix ++ "()") failed.db
+  let codes = List.map (fun issue -> issue.issue.code) failed.output.diagnostics
+  Expect.isTrue (String.join ", " codes) (not (Dict.isEmpty ok.output.objects) && Dict.isEmpty failed.output.objects && List.any (fun code ->
+    String.take 4 code = "FAI3") codes && again.output = ok.output)
+
+let missing _ =
+  let ready = put "M" "module M\npublic answer : Int\nlet answer = 1" base
+  let (_, reply) = CaseReport.image NativeTarget.LinuxX64 [prelude] "M" [] ready
+  Expect.isTrue reply (String.contains reply "\"code\":\"FAI0004\"" && not (String.contains reply "\"image\":"))
+
+let operator _ =
+  let definition = "public lt : Int -> Int -> Bool\nlet lt = (<)\n"
+  let use = "public main : Int -> Unit\nlet main n = if lt n 2 then () else ()"
+  let clean = selected (definition ++ use) base
+  let rejected =
+    selected (definition ++ "public main : Int -> Unit\nlet main n = if lt n true then () else ()") clean.db
+  let back = selected (definition ++ use) rejected.db
+  Expect.isTrue "comparison as a value must retain its operand types" (List.isEmpty clean.output.diagnostics && Dict.member "M.lt" clean.output.objects && not (List.isEmpty rejected.output.diagnostics) && Dict.isEmpty rejected.output.objects && back.output = clean.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "driver entry points and emitted definitions" [
+  Test.test "a moved helper leaves both object queries cached" (fun _ -> edits ("// moved λ\n" ++ original) []),
+  Test.test "editing the selected definition emits its new body once" local,
+  Test.test "a helper change leaves the calling module cached" (fun _ -> edits "module Helper\npublic helper : Int -> Int\nlet helper x = x + 2" [
+    "Helper.helper"
+  ]),
+  Test.test "only the recursive helper used by the entry is linked" reachable,
+  Test.test "a type error suppresses every artifact until repair" invalid,
+  Test.test "the image request rejects a module without main" missing,
+  Test.test "a first-class comparison accepts only the declared operands" operator
+]

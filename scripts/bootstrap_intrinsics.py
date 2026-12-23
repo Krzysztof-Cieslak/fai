@@ -164,7 +164,8 @@ def prepare(root, tools, corpus, destination):
     inputs = {"inputs": rebuild.digest(inventory), "candidate": compiler.file_digest(tools.candidate)}
     with tempfile.TemporaryDirectory(dir=destination) as tmp:
         folder = Path(tmp)
-        built, _ = services.build(tools, folder / "driver", sources)
+        # This executable includes the compiler itself and several thousand objects.
+        built, _ = services.build(tools, folder / "driver", sources, timeout=900)
         program = Path(built["program"])
         inputs["fixtureCompiler"] = compiler.file_digest(program)
         results = {}

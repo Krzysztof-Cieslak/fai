@@ -102,7 +102,8 @@ mod tests {
             types.insert(local.index(), (**from).clone());
             ty = to;
         }
-        invariant(lowered.entry(), &types).map(|(_, arity)| arity)
+        let arity = invariant(lowered.entry(), &types).map(|(_, arity)| arity);
+        fai_test_cases::checked_value(&db, file, "callbackArity", "loop", arity)
     }
 
     #[test]

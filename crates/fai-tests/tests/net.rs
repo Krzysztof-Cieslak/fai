@@ -10,6 +10,9 @@ use std::sync::Mutex;
 use fai_db::Db;
 use indoc::indoc;
 
+#[path = "support/client.rs"]
+mod client;
+
 /// Serializes these tests: the console-capture sink, the live-object counter, and
 /// the scheduler/reactor are process-global (see the concurrency suite).
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -129,7 +132,7 @@ fn aot_built_tcp_echo_runs() {
 
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = fai_cli::run(
+    let code = client::run(
         [
             "fai",
             "build",

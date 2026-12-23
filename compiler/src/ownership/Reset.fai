@@ -273,17 +273,21 @@ let routeSlot calls candidates width nested blocks =
     let starts = List.foldl saved Dict.empty result.reversed
     List.foldl (fun acc item -> complete starts item acc) [] result.reversed
 
-internal route : CallFacts.Table -> Dict Int (Dict Int Int) -> Option Int -> List Owned.Block -> List Owned.Block
-let route calls candidates width blocks =
-  let primary = routeSlot calls candidates width None blocks
+internal route : CallFacts.Table -> Dict Int (Dict Int Int) -> Option Int -> Anf.Function -> List Owned.Block -> List Owned.Block
+let route calls candidates width fn blocks =
+  // For a scalar builder the signature proves that the first consumer is
+  // either the fresh leaf or the recursive call whose result we rebuild.
+  // Forward before that call; its result already supplies the local reset.
+  let first = if Option.isSome width && CallFacts.scalarBranches fn then width else None
+  let primary = routeSlot calls candidates width first blocks
   if Option.isNone width || Dict.isEmpty candidates || List.length blocks < 2 then
     primary
   else
     // An earlier pass has already marked its drops and constructions, so
     // neither can be assigned again. Each join keeps only a slot received
     // with the same identity and width from every predecessor.
-    let another current _ = routeSlot calls candidates None width current
-    List.foldl another primary (List.range 1 Owned.storageLimit)
+    List.foldl (fun current _ ->
+      routeSlot calls candidates None width current) primary (List.range 1 Owned.storageLimit)
 
 // A merge can keep both input lists until it compares their heads. Whichever
 // input it advances dies on the selected edge. Only move that cleanup into a

@@ -1,0 +1,183 @@
+module OwnershipEditTests
+
+// Demand the caller on every revision. Check the exact object and the
+// executed queries separately: re-emitting identical code is still work.
+let put path source db = FunctionalBackend.put path (Bytes.fromString source) db
+
+let base = FunctionalBackend.packages Dict.empty (FunctionalBackend.empty 16384)
+
+let install db item =
+  let (scope, source) = item
+  put (Library.key scope) ("module " ++ scope ++ "\n" ++ source) db
+
+let change modules left right client caller changed =
+  let empty = List.foldl install base modules
+  let path item =
+    let (name, _) = item
+    Library.key name
+  let paths = "A" :: "B" :: List.map path modules
+  let load source db =
+    let a = put "A" ("module A\n" ++ source) db
+    let b = put "B" ("module B\n" ++ client) a
+    FunctionalWorkspace.run ScalarWorkspace.Objects paths b
+  let id = Global.name "B" caller
+  let object run = Dict.get ("B." ++ caller) run.output.objects
+  let cold = load left empty
+  let warm = load right cold.db
+  let clean = load right empty
+  let back = load left warm.db
+  let cached run =
+    let ran key = List.member key run.trace.runs
+    not (ran (FunctionalBackend.Object id) || ran (FunctionalBackend.OwnershipOf id) || ran (FunctionalBackend.Frontend (FunctionalQueries.Infer [
+      id
+    ])))
+  let observed run =
+    let (_, result) = Query.get (FunctionalBackend.OwnershipOf id) run.db
+    match result.result with
+    | Ok (FunctionalBackend.Function def) ->
+      if OwnershipVerify.check def = Ok () then Some def else None
+    | _ -> None
+  let edited =
+    match changed with
+    | Some name ->
+      let value run = Dict.get ("A." ++ name) run.output.objects
+      Option.isSome (value cold) && Option.isSome (value warm) && value cold <> value warm
+    | None -> true
+  let valid run = List.isEmpty run.output.diagnostics && run.trace.evictions = 0
+  let why =
+    String.join "; " (List.map (fun d ->
+      d.issue.message) (List.append cold.output.diagnostics warm.output.diagnostics))
+  let message = left ++ "\n" ++ right ++ "\n" ++ client ++ "\n" ++ why
+  if not (valid cold && valid warm && valid back) then
+    Expect.fail message
+  else if not edited then
+    Expect.fail ("unchanged provider: " ++ message)
+  else if not (cached warm && cached back) then
+    Expect.fail ("caller recomputed: " ++ message)
+  else
+    Expect.isTrue message (Option.isSome (object cold) && object cold = object warm && Option.isSome (observed cold) && observed cold = observed warm && observed warm = observed clean && clean.output = warm.output && back.output = cold.output)
+
+let moved source name =
+  let load text db = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] (put "M" text db)
+  let original = "module M\n" ++ source
+  let shifted = "// shifted λ\n" ++ original
+  let first = load original base
+  let next = load shifted first.db
+  let last = load original next.db
+  let id = Global.name "M" name
+  let cached result =
+    not (List.member (FunctionalBackend.OwnershipOf id) result.trace.runs || List.member (FunctionalBackend.Object id) result.trace.runs)
+  Expect.isTrue source (List.isEmpty first.output.diagnostics && Dict.member ("M." ++ name) first.output.objects && cached next && cached last && next.output = (load shifted base).output && first.output = last.output)
+
+let bytes =
+  ("Bytes", "public unsafeGet : Int -> Bytes -> Int\nlet unsafeGet i b = Prim.bytesGet b i\npublic slice : Int -> Int -> Bytes -> Bytes\nlet slice i j b = Prim.bytesSlice i j b\npublic concat : Bytes -> Bytes -> Bytes\nlet concat a b = Prim.bytesConcat a b\npublic length : Bytes -> Int\nlet length b = Prim.bytesLength b\npublic testSpan : Bytes -> Int -> Int -> (Int * Int * Int * Int) -> Int\nlet testSpan b i j words = Prim.bytesSpan b i j words")
+
+let engine =
+  ("RegexEngine", "public type Error = | EngineError Int String Int Int\npublic slice : String -> Int -> Int -> Result String Error\nlet slice s i j = Prim.regexSlice s i j")
+
+let byteRead _ =
+  let source n = "public read : Bytes -> Int\nlet read bytes = Bytes.unsafeGet " ++ n ++ " bytes"
+  change [
+    bytes
+  ] (source "0") (source "1") "public read : Bytes -> Int\nlet read bytes = A.read bytes" "read" (Some "read")
+
+let window _ =
+  let source indices =
+    "public extract : Bytes -> Bytes\nlet extract b = Bytes.slice " ++ indices ++ " b"
+  change [
+    bytes
+  ] (source "1 3") (source "2 4") "let append b =\n  let part = A.extract b\n  Bytes.concat b part" "append" (Some "extract")
+
+let slice _ =
+  let source args =
+    "public cut : String -> Int -> Int -> Result String RegexEngine.Error\nlet cut text start finish = RegexEngine.slice text " ++ args
+  change [
+    engine
+  ] (source "start finish") (source "finish start") "let inspect text = A.cut text 0 1" "inspect" (Some "cut")
+
+let span _ =
+  let source start =
+    "public scan : Bytes -> Int\nlet scan b = Bytes.testSpan b " ++ start ++ " (Bytes.length b) (-1,-1,-1,-1)"
+  change [
+    bytes
+  ] (source "0") (source "1") "public scan : Bytes -> Int\nlet scan b = A.scan b" "scan" (Some "scan")
+
+let rows _ =
+  let text =
+    ("String", "public pairs : String -> String -> String -> String -> List (String * String) -> Bytes\nlet pairs a b c d e = Prim.textPairsRenderList a b c d e")
+  let source sep =
+    "public fields : List (String * String) -> Bytes\nlet fields xs = String.pairs \"[\" \"=\" \"" ++ sep ++ "\" \"]\" xs"
+  change [
+    text
+  ] (source ";") (source "!") "let fields pairs = A.fields pairs" "fields" (Some "fields")
+
+let record _ =
+  let source label =
+    "public make : Int -> Result { text : String, id : Int } String\nlet make n = Ok { id = n, text = \"" ++ label ++ "\" }"
+  change [] (source "before") (source "after") "let read n = match A.make n with | Ok r -> r.text | Err e -> e" "read" (Some "make")
+
+let union _ =
+  let source n =
+    "public type T = | Empty | Number Int | Node String T\npublic make : Int -> Result T String\nlet make n = if n = " ++ n ++ " then Err \"no\" else Ok (Number n)"
+  change [] (source "0") (source "1") "let read n = match A.make n with | Ok (A.Number x) -> x | _ -> 0" "read" (Some "make")
+
+let pair _ =
+  let source n =
+    "public make : Int -> Result (Int * String) String\nlet make n = Ok (n + " ++ n ++ ", \"text\")"
+  change [] (source "1") (source "2") "let run n = match A.make n with | Ok (x,_) -> x | Err _ -> 0" "run" (Some "make")
+
+let initializer _ =
+  let source body = "public id : String -> String\nlet id = fun x -> " ++ body
+  change [] (source "x") (source "x ++ x") "let run x =\n  let f = A.id\n  (f x, f x)" "run" (Some "id")
+
+let rename _ =
+  let array =
+    ("Array", "public unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i a = Prim.arrayGet a i")
+  let source name =
+    "public get : Int -> Array 'a -> 'a\nlet get " ++ name ++ " xs = Array.unsafeGet " ++ name ++ " xs"
+  change [array] (source "index") (source "position") "let read i xs = A.get i xs" "read" None
+
+let headers _ =
+  let pairs =
+    ("TextPairs", "internal opaque type Table = | Storage Int\ninternal get : String -> Table -> Option String\nlet get key h = Prim.textPairsGet h key")
+  let header =
+    ("Headers", "public opaque type Headers = TextPairs.Table\npublic get : String -> Headers -> Option String\nlet get key h = TextPairs.get key h")
+  let source name =
+    "public find : Headers.Headers -> Option String\nlet find h = Headers.get \"" ++ name ++ "\" h"
+  change [
+    pairs,
+    header
+  ] (source "X") (source "Y") "public find : Headers.Headers -> Option String\nlet find h = A.find h" "find" (Some "find")
+
+let hiddenResult name cell configure before after =
+  let result =
+    ("Result", "public isOk : Result 'a 'b -> Bool\nlet isOk x = match x with | Ok _ -> true | Err _ -> false")
+  let library =
+    (name, "public opaque type " ++ cell ++ " = | Handle Int\npublic type Error = | Failed String\n" ++ configure)
+  let caller = "public check : Int -> Bool\nlet check x = Result.isOk (A.make x)"
+  let source arg =
+    "public make : Int -> Result " ++ name ++ "." ++ cell ++ " " ++ name ++ ".Error\nlet make n = " ++ name ++ ".make " ++ arg
+  change [library, result] (source before) (source after) caller "check" (Some "make")
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "edits across ownership boundaries" [
+  Test.test "moving a list constructor retains its object" (fun _ ->
+    moved "public cons : 'a -> List 'a -> List 'a\nlet cons head tail = head :: tail" "cons"),
+  Test.test "moving a consuming pair reader retains its object" (fun _ ->
+    moved "public use : (String -> String -> String) -> (String * String) -> String\nlet use g p = match p with | (x,y) -> g x y" "use"),
+  Test.test "an indexed reader still borrows its source after an index edit" byteRead,
+  Test.test "changing a byte window keeps the calling append cached" window,
+  Test.test "reversing text bounds keeps both caller ownership and native code cached" slice,
+  Test.test "a byte span edit keeps caller inference and owned code cached" span,
+  Test.test "an encoding separator edit preserves the caller's field loans" rows,
+  Test.test "editing a returned record literal preserves caller code" record,
+  Test.test "editing a returned union branch preserves caller code" union,
+  Test.test "editing a returned pair calculation preserves caller code" pair,
+  Test.test "an initializer body edit preserves the caller's forcing boundary" initializer,
+  Test.test "a forwarding parameter rename preserves the caller's object" rename,
+  Test.test "a header lookup edit preserves the reader's type and image" headers,
+  Test.test "a compression option edit preserves the opaque result boundary" (fun _ ->
+    hiddenResult "CompressionEngine" "State" "public make : Int -> Result State Error\nlet make n = Ok (Handle n)" "n" "(n + 1)"),
+  Test.test "a regex option edit preserves the opaque result boundary" (fun _ ->
+    hiddenResult "RegexEngine" "Program" "public make : Int -> Result Program Error\nlet make n = Ok (Handle n)" "n" "(n + 1)")
+]

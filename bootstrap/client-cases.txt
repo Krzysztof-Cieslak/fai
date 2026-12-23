@@ -494,6 +494,8 @@ fai-tests::cli::query_outline_nests_modules
 fai-tests::cli::query_search_finds_functions_by_type
 fai-tests::cli::query_type_json_output
 fai-tests::cli::query_type_of_nested_member_via_dotted_path
+fai-tests::concurrency::aot_built_concurrent_program_runs
+fai-tests::concurrency::aot_concurrent_program_runs_on_a_single_worker
 fai-tests::native::a_checked_array_does_not_remove_another_arrays_native_check
 fai-tests::native::a_zero_divisor_is_not_a_divisibility_shortcut
 fai-tests::native::addition_tail_recursion_keeps_effect_order
@@ -622,3 +624,4 @@ fai-tests::native::wide_float_return_crosses_the_native_first_class_wrapper
 fai-tests::native::wrapping_addition_keeps_the_native_bounds_check
 fai-tests::native::wrapping_subtraction_keeps_the_native_bounds_check
 fai-tests::native::year_then_month_periods_round_trip_leap_day_in_native_code
+fai-tests::net::aot_built_tcp_echo_runs

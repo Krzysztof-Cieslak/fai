@@ -36,6 +36,7 @@ internal type Context = {
   helpers : FunctionalOptimize.Helpers,
   lambdas : Dict Int FreeVariables.Lambda,
   options : FunctionalOptimize.Options,
+  totals : Set Global.Name,
   typed : FunctionInfo.Typed
 }
 
@@ -151,6 +152,81 @@ let tree typed strict fuel pending =
       else
         tree typed strict (fuel - 1) (List.append (Functional.children op) rest)
 
+// A remote function stays a direct call. Only this bounded proof can cross
+// the module boundary when deciding to interleave two traversals.
+scalarSignature : FunctionInfo.Signature -> Bool
+let scalarSignature sig =
+  if sig.forcing <> Poly.pure || (sig.arity <> 1 && sig.arity <> 2) then
+    false
+  else
+    match Poly.split sig.arity sig.scheme with
+    | Some (inputs, effects, result) ->
+      effects = Poly.pure && List.all scalar inputs && scalar result
+    | None -> false
+
+internal totalFunction : FunctionInfo.Typed -> Bool
+let totalFunction typed = scalarSignature typed.signature && tree typed true 64 [typed.body.root]
+
+let candidate typed count site known =
+  match FunctionalOptimize.direct typed.body site with
+  | Some name ->
+    if name.scope = typed.body.id.scope || Library.reserved (Global.file name.scope) then
+      known
+    else
+      match Dict.get name typed.targets with
+      | Some (FunctionInfo.Function sig) ->
+        if sig.arity = count && scalarSignature sig then Set.insert name known else known
+      | _ -> known
+  | None -> known
+
+// An isolated array operation preserves callback order regardless of
+// totality. Only a producer inside another combinator needs the fact.
+let producer typed scope site known =
+  match application typed site with
+  | Some (owner, name, [first, second]) ->
+    if owner <> scope then
+      known
+    else if name = "map" || name = "filter" then
+      candidate typed 1 first known
+    else if scope = "Array" && name = "init" then candidate typed 1 second known else known
+  | _ -> known
+
+let requested typed site op known =
+  match op with
+  | Functional.Application _ _ ->
+    match application typed site with
+    | Some (scope, name, args) ->
+      if scope <> "List" && scope <> "Array" then
+        known
+      else
+        match (name, args) with
+        | ("sum", [source]) | ("length", [source]) -> producer typed scope source known
+        | ("foldl", [callback, _, source]) ->
+          let stages = producer typed scope source known
+          if scope = "List" then candidate typed 2 callback stages else stages
+        | ("map", [callback, source]) ->
+          let stages = producer typed scope source known
+          if scope = "List" && parameter typed.body source then
+            candidate typed 1 callback stages
+          else
+            stages
+        | (_, [_, source]) ->
+          if List.member name ["filter", "all", "any", "find", "member"] then
+            producer typed scope source known
+          else
+            known
+        | _ -> known
+    | None -> known
+  | _ -> known
+
+internal requests : FunctionalOptimize.Options -> FunctionInfo.Typed -> Set Global.Name
+let requests options typed =
+  if not (options.collections && options.loops && options.fusion) || Library.reserved (Global.file typed.body.id.scope) || not (List.any (fun id ->
+    id.scope = "List" || id.scope = "Array") (Dict.keys typed.targets)) then
+    Set.empty
+  else
+    Dict.foldl (requested typed) Set.empty typed.body.nodes
+
 let total ctx f =
   match f with
   | Literal _ lambda -> tree ctx.typed true 64 [lambda.body]
@@ -158,7 +234,7 @@ let total ctx f =
   | Named _ name ->
     match Dict.get name ctx.helpers with
     | Some helper -> tree helper true 64 [helper.body.root]
-    | None -> false
+    | None -> Set.member name ctx.totals
 
 resolve : Context -> Int -> Int -> Option Callback
 let resolve ctx arity id =
@@ -429,5 +505,13 @@ let generates options typed =
   if not (List.any sequence (Dict.keys typed.targets)) then
     false
   else
-    let ctx = { helpers = Dict.empty, lambdas = Dict.empty, options = options, typed = typed }
+    // Keep a potential loop with its own definition before eligibility
+    // is known. No body or proof is needed for this conservative check.
+    let ctx = {
+      helpers = Dict.empty,
+      lambdas = Dict.empty,
+      options = options,
+      totals = requests options typed,
+      typed = typed
+    }
     List.any (fun site -> Option.isSome (identify ctx site)) (Dict.keys typed.body.nodes)

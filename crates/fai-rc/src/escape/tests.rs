@@ -4,14 +4,15 @@ use fai_db::{Db, FaiDatabase};
 
 use super::*;
 
-fn marked(body: &str) -> String {
+fn marked(body: &str) -> fai_test_cases::Printed<'static> {
     let mut db = FaiDatabase::new();
     fai_types::std_lib::load_std(&mut db);
-    let id = db.add_source("M.fai".into(), format!("module M\n{body}\n"));
+    let source = format!("module M\n{body}\n");
+    let id = db.add_source("M.fai".into(), source.clone());
     let file = db.source_file(id).unwrap();
     let mut lowered = (*core(&db, file, Symbol::intern("make"))).clone();
     mark_escaping_closures(&db, &mut lowered);
-    fai_core::pretty_def(&lowered)
+    fai_test_cases::Printed::new("closureAccess", source, "make", fai_core::pretty_def(&lowered))
 }
 
 #[test]
@@ -33,7 +34,7 @@ fn returned_conditional_alias_keeps_both_closures_on_the_heap() {
     let body = marked(
         "let make seed flag =\n  let first = fun x -> seed + x\n  let second = fun x -> seed - x\n  let chosen = if flag then first else second\n  chosen",
     );
-    assert_eq!(body.matches("closure/heap").count(), 2, "{body}");
+    assert_eq!(body.occurrences("closure/heap"), 2, "{body}");
     assert!(!body.contains("closure/stack"), "{body}");
 }
 
@@ -55,7 +56,7 @@ fn both_conditional_aliases_of_carried_partials_own_their_storage() {
     let body = marked(
         "let add a b = a + b\nlet make n f =\n  let left = add n\n  let right = add (n + 1)\n  let next = if n = 1 then left else right\n  if n = 0 then f 1 else make (n - 1) next",
     );
-    assert_eq!(body.matches("(app @add").count(), 2, "{body}");
+    assert_eq!(body.occurrences("(app @add"), 2, "{body}");
     assert!(!body.contains("app stack"), "{body}");
 }
 
@@ -71,10 +72,24 @@ fn a_callback_from_an_outer_frame_can_still_be_lent_to_a_loop() {
 fn generic_map_records_an_arity_requirement() {
     let mut db = FaiDatabase::new();
     let id = db.add_source("M.fai".into(), "module M\nlet map f xs =\n  match xs with\n  | [] -> []\n  | x :: rest -> f x :: map f rest\n".into());
-    assert_eq!(
-        escape_profile(&db, db.source_file(id).unwrap(), Symbol::intern("map")),
-        [EscapeUse::Applied(1), EscapeUse::Always]
-    );
+    let file = db.source_file(id).unwrap();
+    let actual: Vec<i64> = escape_profile(&db, file, Symbol::intern("map"))
+        .into_iter()
+        .map(|usage| match usage {
+            EscapeUse::Applied(n) => i64::try_from(n).unwrap(),
+            EscapeUse::Never => -1,
+            EscapeUse::Always => -2,
+        })
+        .collect();
+    let observed: Vec<_> = fai_test_cases::checked_value(&db, file, "escapeArity", "map", actual)
+        .into_iter()
+        .map(|usage| match usage {
+            -1 => EscapeUse::Never,
+            -2 => EscapeUse::Always,
+            n => EscapeUse::Applied(usize::try_from(n).unwrap()),
+        })
+        .collect();
+    assert_eq!(observed, [EscapeUse::Applied(1), EscapeUse::Always]);
 }
 
 #[test]
@@ -108,7 +123,8 @@ fn arity_profile_changes_update_callers_and_match_clean_analysis() {
     let before = crate::rc(&db, file, name);
     assert!(fai_core::pretty_def(&before).contains("closure/stack"));
     db.enable_event_log();
-    db.add_source("Helper.fai".into(), format!("{helper}// comment\n"));
+    let commented = format!("{helper}// comment\n");
+    db.add_source("Helper.fai".into(), commented.clone());
     assert_eq!(before, crate::rc(&db, file, name));
     let events = db.take_events();
     assert!(!events.iter().any(|e| e.contains("rc(")), "{events:?}");
@@ -119,4 +135,18 @@ fn arity_profile_changes_update_callers_and_match_clean_analysis() {
     assert!(fai_core::pretty_def(&after).contains("closure/heap"));
     let (clean, clean_file) = load(&changed);
     assert_eq!(after, crate::rc(&clean, clean_file, name));
+    let revisions = [
+        &[("Caller.fai", caller), ("Helper.fai", helper)][..],
+        &[("Caller.fai", caller), ("Helper.fai", &commented)][..],
+        &[("Caller.fai", caller), ("Helper.fai", &changed)][..],
+    ];
+    if let Some(observed) = fai_test_cases::revisions(&revisions, true) {
+        let first = &observed[0].0["definitions"]["Caller.make"];
+        let moved = &observed[1].0["definitions"]["Caller.make"];
+        let edited = &observed[2].0["definitions"]["Caller.make"];
+        assert_eq!(first["definition"]["entry"]["closures"][0][1], "stack");
+        assert_eq!(first["owned"], moved["owned"]);
+        assert_eq!(edited["definition"]["entry"]["closures"][0][1], "heap");
+        assert_eq!(observed[2].0, observed[2].1);
+    }
 }

@@ -284,9 +284,53 @@ let branching fn =
     let parents = List.foldl (fun acc b -> List.foldl inspect acc b.bindings) Dict.empty fn.blocks
     if Dict.isEmpty parents then None else List.head (List.concatMap (returned parents) fn.blocks)
 
+// A scalar descent has no data parameter to recycle. Its leaf can use a
+// caller's cell, and each recursive return can reset the cell it just read.
+internal scalarBranches : Anf.Function -> Bool
+let scalarBranches fn =
+  match fn.blocks with
+  | [_, _, _] ->
+    fn.shape.output = Anf.Word && not (List.isEmpty fn.arguments) && List.all (fun rep ->
+      rep = Anf.Raw) fn.shape.inputs
+  | _ -> false
+
+consumer : Anf.Binding -> Bool
+let consumer binding =
+  match binding.op with
+  | Anf.Make _ _ | Anf.Direct _ _ -> true
+  | _ -> false
+
+rebuilding : Global.Name -> Bool -> Dict Int Anf.Rep -> Anf.Block -> Anf.Block -> Option Int
+let rebuilding name staticData repr leaf step =
+  match (leaf.exit, step.exit, List.filter consumer leaf.bindings, List.filter consumer step.bindings) with
+  | (Anf.Return base, Anf.Return result, [{ id, op = Anf.Make _ fields | _ }], [{ id = inner, op = Anf.Direct callee _ | _ }, { id = outer, op = Anf.Make _ output | _ }]) ->
+    let width = List.length fields
+    let projected =
+      List.any (fun binding ->
+        match binding.op with
+        | Anf.Field root _ count -> root = inner && count = width
+        | _ -> false) step.bindings
+    if name = callee && base = id && result = outer && width > 0 && width = List.length output && not (List.member inner output) && projected && not (staticData && ConstantData.closed repr leaf.bindings base) then
+      Some width
+    else
+      None
+  | _ -> None
+
+descent : Global.Name -> Bool -> Anf.Function -> Option Int
+let descent name staticData fn =
+  match fn.blocks with
+  | [{ bindings, exit = Anf.Branch _ yes no | _ }, left, right] ->
+    if yes = no || List.any consumer bindings then
+      None
+    else
+      match rebuilding name staticData fn.repr left right with
+      | Some width -> Some width
+      | None -> rebuilding name staticData fn.repr right left
+  | _ -> None
+
 // Both direct and first-class entries accept a null token.
-reuse : Bool -> Anf.Function -> Option Int
-let reuse staticData fn =
+reuse : Global.Name -> Bool -> Anf.Function -> Option Int
+let reuse name staticData fn =
   match fn.blocks with
   | [block] ->
     match (block.exit, List.head (List.reverse block.bindings)) with
@@ -305,7 +349,7 @@ let reuse staticData fn =
           Some width
       | _ -> None
     | _ -> None
-  | _ -> branching fn
+  | _ -> if scalarBranches fn then descent name staticData fn else branching fn
 
 internal signature : FunctionalOptimize.Options -> Anf.Definition -> List Bool -> Signature
 let signature options definition loans =
@@ -313,7 +357,7 @@ let signature options definition loans =
   let borrowed = if options.borrow then loans else List.map (fun _ -> false) fn.arguments
   let token =
     if options.reuse && options.tokens && List.length fn.arguments < 256 then
-      reuse options.staticData fn
+      reuse definition.id options.staticData fn
     else
       None
   { borrowed = borrowed, reuse = token, shape = fn.shape }

@@ -1,15 +1,17 @@
 //! Fusion must preserve strict evaluation, traps, and termination.
 
 use std::io::BufRead;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use fai_db::{Db, FaiDatabase};
 use wait_timeout::ChildExt;
 
+#[path = "support/worker.rs"]
+mod support;
+
 fn worker(case: &str) -> std::process::Child {
-    Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "fusion_worker", "--nocapture"])
+    support::command("fusion_worker")
         .env("FAI_FUSION_CASE", case)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -26,11 +28,8 @@ fn assert_trap(case: &str, message: &str) {
     }
     let output = child.wait_with_output().unwrap();
     assert!(finished && !output.status.success(), "{case}: unexpected successful return or hang");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains(message),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let stderr = support::stderr(&output.stderr);
+    assert!(stderr.contains(message), "{stderr}");
 }
 
 #[test]
@@ -115,7 +114,8 @@ fn short_circuiting_does_not_skip_a_diverging_map() {
         child.kill().unwrap();
     }
     let output = child.wait_with_output().unwrap();
-    assert!(!finished, "a diverging map returned: {:?}", output.status);
+    let stderr = support::stderr(&output.stderr);
+    assert!(!finished, "a diverging map returned: {:?}: {stderr}", output.status);
 }
 
 #[test]

@@ -88,6 +88,40 @@ class FailureSiteTests(unittest.TestCase):
         self.assertEqual(differences.failure_sites(None, records, {}), {})
 
 
+class UniformHeadTests(unittest.TestCase):
+    def setUp(self):
+        self.entry = {"signature": {"borrowed": [False, True]}, "parameters": [0, 1], "loans": [1],
+                      "projections": [[8, False]], "blocks": [{"steps": [], "exit": ["return", 0]},
+                      {"steps": [["eval", 8, 5, ["field", 0, 2], [1], None]], "exit": ["return", 8]}]}
+        self.blocks = [{"ops": [{"imm": ["and", 0, 1]}, {"const": ["i64", 0]}, {"imm": ["eq", 1, 0]}],
+                        "exit": {"branch": [3, [1, [0]], [2, []]]}},
+                       {"params": ["i64"], "ops": [{"load": ["i64", 0, 8]}, {"call": ["fai_dup", [1]]}],
+                        "exit": {"return": [2]}}, {"ops": [{"call": ["fai_drop", [0]]}], "exit": "trap"}]
+
+    def test_the_slot_is_both_acquired_and_returned(self):
+        differences.uniform_head(self.entry, self.blocks)
+
+    def test_a_second_load_can_be_a_descriptor_lookup(self):
+        self.blocks[1]["ops"].insert(1, {"load": ["i64", 1, 8]})
+        with self.assertRaisesRegex(Difference, "one compact slot"):
+            differences.uniform_head(self.entry, self.blocks)
+
+    def test_the_original_list_cannot_replace_the_acquired_result(self):
+        self.blocks[1]["exit"]["return"] = [0]
+        with self.assertRaisesRegex(Difference, "acquire"):
+            differences.uniform_head(self.entry, self.blocks)
+
+    def test_a_reversed_tag_test_would_load_from_an_immediate(self):
+        self.blocks[0]["ops"][2]["imm"][0] = "ne"
+        with self.assertRaisesRegex(Difference, "nonempty list guard"):
+            differences.uniform_head(self.entry, self.blocks)
+
+    def test_a_borrowed_head_cannot_escape_its_list(self):
+        self.entry["loans"].append(8)
+        with self.assertRaisesRegex(Difference, "sole list loan"):
+            differences.uniform_head(self.entry, self.blocks)
+
+
 class ComparisonTests(unittest.TestCase):
     def setUp(self):
         self.case = {"name": "run", "test": "tests::a_nullary_float_initializer_returns_bits_without_a_temporary_box",

@@ -155,7 +155,10 @@ fn the_array_controls_lend_one_parameter_and_consume_the_other() {
     fai_types::std_lib::load_std(&mut db);
     let id = db.add_source("Producer.fai".into(), PRODUCER.into());
     let file = db.source_file(id).unwrap();
-    let signature = |name| fai_rc::borrow_signature(&db, file, Symbol::intern(name)).0;
+    let signature = |name| {
+        let actual = fai_rc::borrow_signature(&db, file, Symbol::intern(name)).0;
+        fai_test_cases::checked_value(&db, file, "borrow", name, actual)
+    };
     assert_eq!(signature("edit"), [false, true]);
     assert_eq!(signature("inspect"), [true, false]);
 }

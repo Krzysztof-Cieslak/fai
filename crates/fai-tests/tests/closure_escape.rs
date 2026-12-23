@@ -6,10 +6,12 @@ use std::time::Duration;
 use fai_db::{Db, FaiDatabase};
 use wait_timeout::ChildExt;
 
+#[path = "support/worker.rs"]
+mod worker;
+
 #[track_caller]
 fn check(case: &str, native: bool) {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "closure_worker", "--nocapture"])
+    let mut child = worker::command("closure_worker")
         .env("FAI_ESCAPE_CASE", case)
         .env("FAI_ESCAPE_NATIVE", if native { "1" } else { "0" })
         .stdout(Stdio::piped())
@@ -21,11 +23,12 @@ fn check(case: &str, native: bool) {
         child.kill().unwrap();
     }
     let output = child.wait_with_output().unwrap();
+    let errors = worker::stderr(&output.stderr);
     assert!(
         finished && output.status.success(),
         "{case}: {}{}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        errors
     );
 }
 

@@ -1,6 +1,9 @@
 //! Native and worker byte reads preserve checked indexing over full-width Ints.
 use fai_db::{Db, FaiDatabase};
 
+#[path = "support/worker.rs"]
+mod worker;
+
 fn source(index: &str, bytes: &str) -> String {
     format!(
         "module Main\npublic main : Runtime -> Unit / {{ Console }}\nlet main runtime = runtime.console.writeLine (Int.toString (Bytes.unsafeGet ({index}) (Bytes.fromList {bytes})))\n"
@@ -9,14 +12,13 @@ fn source(index: &str, bytes: &str) -> String {
 
 #[track_caller]
 fn worker_fault(index: &str, bytes: &str, wire: bool) {
-    let result = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "byte_fault_worker", "--nocapture"])
+    let result = worker::command("byte_fault_worker")
         .env("FAI_BYTE_FAULT_SOURCE", source(index, bytes))
         .env("FAI_BYTE_FAULT_WIRE", if wire { "1" } else { "0" })
         .output()
         .unwrap();
     assert!(!result.status.success());
-    let stderr = String::from_utf8_lossy(&result.stderr);
+    let stderr = worker::stderr(&result.stderr);
     assert!(stderr.contains("Bytes.unsafeGet: index out of bounds"), "{stderr}");
 }
 

@@ -1,0 +1,47 @@
+Rust test	Fai module	Case
+fai-tests::bundle::builds_a_bundle_for_a_single_module	WorkerOwnershipTests	a single module exports its uniform entry with its native body
+fai-tests::bundle::cross_module_bundle_reconstructs_distinct_modules	WorkerOwnershipTests	cross-module calls retain distinct definition identities
+fai-tests::bundle::no_main_reports_no_entry_point_and_no_bundle	ProgramEntryTests	report a missing main without a fabricated source site
+fai-tests::byte_spans::byte_span_reader_edits_preserve_caller_types_and_match_clean_compilation	OwnershipEditTests	a byte span edit keeps caller inference and owned code cached
+fai-tests::bytes::a_borrow_preserving_callee_edit_cuts_off_at_the_caller	OwnershipEditTests	an indexed reader still borrows its source after an index edit
+fai-tests::compact_construction::a_comment_edit_preserves_the_constructor_object	OwnershipEditTests	moving a list constructor retains its object
+fai-tests::compact_construction::a_fifth_slot_keeps_the_general_constructor	NativeObjectTests	a fifth field retains the general array with or without a token
+fai-tests::compact_construction::a_float_slot_uses_the_scalar_descriptor	NativeObjectTests	a mixed pair keeps the scalar descriptor across reuse
+fai-tests::compact_construction::a_four_field_value_with_raw_float_storage_keeps_its_descriptor	NativeObjectTests	a four-slot product keeps its scalar descriptor across reuse
+fai-tests::compact_construction::a_generic_three_field_constructor_uses_uniform_words	NativeObjectTests	a generic triple has three uniform arguments after the header
+fai-tests::compact_construction::constructing_a_four_field_record_uses_the_available_argument_registers	NativeObjectTests	all four evaluated fields fit after the token and header
+fai-tests::compact_construction::extended_tags_use_the_general_entry	NativeCallTests	an extended constructor tag needs the general entry
+fai-tests::compact_construction::generic_wrapper_has_a_uniform_slot	NativeObjectTests	a generic constructor receives the caller's one-slot token
+fai-tests::compact_construction::list_cells_use_the_two_field_entry	NativeObjectTests	a list constructor can consume a two-slot token
+fai-tests::compact_construction::single_threaded_construction_retains_inline_allocation	NativeObjectTests	only the first-class wrapper constructs the returned pair
+fai-tests::compact_construction::updating_a_four_field_record_uses_the_available_argument_registers	NativeObjectTests	record replacement consumes the record and its fourth field
+fai-tests::compression::compression_bridge_preserves_signature_firewalls	OwnershipEditTests	a compression option edit preserves the opaque result boundary
+fai-tests::consume_fields::a_borrowed_triple_cannot_transfer_its_integer_boxes	NativeObjectTests	decimal append transfers both integer boxes with the text
+fai-tests::consume_fields::a_comment_edit_preserves_the_consuming_object	OwnershipEditTests	moving a consuming pair reader retains its object
+fai-tests::consume_fields::a_mixed_arity_union_has_a_complete_transfer_on_its_widest_arm	NativeObjectTests	a borrowed union acquires the correct fields on both widths
+fai-tests::consume_fields::a_uniform_constructor_payload_can_transfer	NativeObjectTests	a borrowed generic constructor returns an acquired field
+fai-tests::consume_fields::nonconcurrent_code_retains_inline_field_moves	NativeObjectTests	a callback takes both fields through one shared-safe transfer
+fai-tests::data_projections::concurrent_field_dup_uses_the_biased_runtime	NativeObjectTests	returning a singleton field can transfer the entire parent
+fai-tests::direct_result_returns::result_abi_preserves_the_cross_module_body_edit_firewall	OwnershipEditTests	editing a returned pair calculation preserves caller code
+fai-tests::generated_loop_facts::comment_edits_keep_generated_fact_queries_unchanged	WorkerOwnershipTests	a comment edit reuses the generated bounds query
+fai-tests::generated_loop_facts::contract_workers_receive_generated_entry_and_result_facts	WorkerOwnershipTests	a contract caller retains the generated loop facts
+fai-tests::generated_loop_facts::contract_workers_receive_generated_entry_and_result_facts	WorkerOwnershipTests	an example launcher links the exact checked loop units
+fai-tests::generated_loop_facts::generated_loop_fact_edits_match_clean_bundles	WorkerOwnershipTests	changing and restoring the first range element matches clean workers
+fai-tests::generated_loop_facts::run_workers_receive_generated_entry_and_result_facts	WorkerOwnershipTests	generated bounds and result facts reach the encoded loop
+fai-tests::http_headers::header_lookup_body_edits_keep_the_callers_cached_types	OwnershipEditTests	a header lookup edit preserves the reader's type and image
+fai-tests::initializer_order::a_same_arity_body_edit_keeps_the_callers_native_object_cached	OwnershipEditTests	an initializer body edit preserves the caller's forcing boundary
+fai-tests::locality::reporting_preserves_cached_ir_and_native_objects	WorkerOwnershipTests	locality reporting leaves the owned graph and cached object unchanged
+fai-tests::locality::worker_roundtrip_preserves_diagnostic_sites	WorkerOwnershipTests	worker emission preserves local and whole-program diagnostic sites
+fai-tests::owned_maps::record_update_reuses_uniquely_owned_elements	NativeLiteralTests	array elements can come from two permanent records
+fai-tests::owned_returns::a_record_body_edit_does_not_invalidate_an_unchanged_caller	OwnershipEditTests	editing a returned record literal preserves caller code
+fai-tests::primitive_forwarding::renaming_a_forwarding_parameter_preserves_the_callers_object	OwnershipEditTests	a forwarding parameter rename preserves the caller's object
+fai-tests::regex::native_regex_types_preserve_the_cross_module_firewall	OwnershipEditTests	a regex option edit preserves the opaque result boundary
+fai-tests::shared_int_boxes::an_untaken_branch_does_not_allocate_its_integer_box	NativeLiteralTests	the constant alternative needs no dynamic integer or tuple
+fai-tests::sroa::scalar_only_factory_keeps_its_previous_return_budget	WorkerOwnershipTests	a scalar factory crosses target-specific return boundaries
+fai-tests::string_indices::changing_the_window_keeps_the_callers_object_cached	OwnershipEditTests	changing a byte window keeps the calling append cached
+fai-tests::text_pair_encoding::encoder_body_edits_preserve_caller_types_and_match_clean_compilation	OwnershipEditTests	an encoding separator edit preserves the caller's field loans
+fai-tests::text_slicing::a_slice_range_edit_keeps_the_callers_ownership_code	OwnershipEditTests	reversing text bounds keeps both caller ownership and native code cached
+fai-tests::text_slicing::swapping_slice_bounds_only_rebuilds_the_wrappers_native_object	OwnershipEditTests	reversing text bounds keeps both caller ownership and native code cached
+fai-tests::union_returns::layouts::a_nested_list_keeps_its_cons_layout_across_a_split_result	WorkerOwnershipTests	the nested list test and two-slot projection use one owner
+fai-tests::union_returns::layouts::a_nested_tag_and_its_projection_retain_the_constructor_shape	WorkerOwnershipTests	the nested token tag and integer use one payload owner
+fai-tests::union_returns::updating_a_body_without_changing_the_union_keeps_caller_code_cached	OwnershipEditTests	editing a returned union branch preserves caller code

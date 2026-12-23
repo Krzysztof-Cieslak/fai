@@ -571,22 +571,26 @@ mod tests {
         (db, file)
     }
 
-    fn reduced(source: &str) -> String {
+    fn reduced(source: &str) -> fai_test_cases::Printed<'static> {
         let (db, file) = database(source);
-        crate::pretty_def(&super::super::simplified(&db, file, Symbol::intern("run")))
+        let text = crate::pretty_def(&super::super::simplified(&db, file, Symbol::intern("run")));
+        fai_test_cases::Printed::new("choiceAccess", source.to_owned(), "run", text)
     }
 
     #[test]
     fn scorer_choice_reduces_to_direct_arithmetic() {
         let mut db = fai_db::FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
-        let id = db.add_source(
-            "InterfaceDispatch.fai".into(),
-            include_str!("../../../samples/algorithms/InterfaceDispatch.fai").into(),
-        );
+        let source = include_str!("../../../samples/algorithms/InterfaceDispatch.fai");
+        let id = db.add_source("InterfaceDispatch.fai".into(), source.into());
         let result =
             super::super::simplified(&db, db.source_file(id).unwrap(), Symbol::intern("loop"));
-        let text = crate::pretty_def(&result);
+        let text = fai_test_cases::Printed::new(
+            "choiceAccess",
+            source,
+            "loop",
+            crate::pretty_def(&result),
+        );
         assert!(
             !text.contains("@pick") && !text.contains("(field ") && !text.contains("closure"),
             "{text}"
@@ -656,13 +660,16 @@ mod tests {
         let (mut db, file) = database(source);
         let before = super::super::simplified(&db, file, Symbol::intern("run"));
         db.enable_event_log();
-        db.add_source(
-            "M.fai".into(),
-            source.replace("let keep s = s", "let keep s = if true then s else s"),
-        );
+        let changed = source.replace("let keep s = s", "let keep s = if true then s else s");
+        db.add_source("M.fai".into(), changed.clone());
         assert_eq!(before, super::super::simplified(&db, file, Symbol::intern("run")));
         let events = db.take_events();
         assert_eq!(events.iter().filter(|e| e.contains("simplified")).count(), 1, "{events:?}");
+        fai_test_cases::definition_edits(
+            &[&[("M.fai", source)], &[("M.fai", &changed)]],
+            "M.run",
+            &[false],
+        );
     }
 
     #[test]
@@ -693,14 +700,23 @@ mod tests {
         let mut db = fai_db::FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         db.add_source("Factory.fai".into(), factory.into());
-        let id = db
-            .add_source("M.fai".into(), "module M\nlet run x = (Factory.make x).score x\n".into());
+        let main = "module M\nlet run x = (Factory.make x).score x\n";
+        let id = db.add_source("M.fai".into(), main.into());
         let file = db.source_file(id).unwrap();
         let before = super::super::simplified(&db, file, Symbol::intern("run"));
         assert!(crate::pretty_def(&before).contains("(field "));
         db.enable_event_log();
-        db.add_source("Factory.fai".into(), factory.replace("n + 1", "n + 2"));
+        let changed = factory.replace("n + 1", "n + 2");
+        db.add_source("Factory.fai".into(), changed.clone());
         assert_eq!(before, super::super::simplified(&db, file, Symbol::intern("run")));
         assert!(!db.take_events().iter().any(|e| e.contains("simplified")));
+        fai_test_cases::definition_edits(
+            &[
+                &[("M.fai", main), ("Factory.fai", factory)],
+                &[("M.fai", main), ("Factory.fai", &changed)],
+            ],
+            "M.run",
+            &[false],
+        );
     }
 }

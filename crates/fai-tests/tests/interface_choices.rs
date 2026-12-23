@@ -175,10 +175,12 @@ fn method_and_condition_edits_match_clean_objects() {
     );
 }
 
+#[path = "support/worker.rs"]
+mod worker;
+
 #[track_caller]
 fn trap(case: &str, present: &str, absent: &str) {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "trap_worker", "--nocapture"])
+    let mut child = worker::command("trap_worker")
         .env("FAI_CHOICE_TRAP", case)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -192,7 +194,7 @@ fn trap(case: &str, present: &str, absent: &str) {
     assert!(finished && !output.status.success());
     let out = String::from_utf8_lossy(&output.stdout);
     assert!(out.contains(present) && !out.contains(absent), "{out}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("division by zero"));
+    assert!(worker::stderr(&output.stderr).contains("division by zero"));
 }
 
 #[test]

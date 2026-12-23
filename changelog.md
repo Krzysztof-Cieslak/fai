@@ -16,6 +16,45 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Keep callers cached in the private compiler when a helper changes from
+  returning a parameter to selecting that same parameter with a literal
+  Boolean condition. Both call arguments retain strict evaluation.
+- Fuse eligible list and array operations across module boundaries in
+  the private compiler. An imported scalar callback stays a direct call;
+  only a change to its totality proof affects the caller's fusion decision.
+- Compare loop invariants, dictionary reductions and closure placement
+  directly with Rust's compiler tests. Preserve the results before and
+  after inlining and check large ownership blocks in the test interpreter.
+- Forward a caller's released cell through scalar recursion in the private
+  compiler when the base case builds a fresh record and the other branch
+  rebuilds the recursive result. Check the affected caller objects, cache
+  partitioning, retained aliases and allocation costs.
+- Keep incomplete bindings, missing field names, and overflowing integers
+  visible in the private compiler's document queries. Invalid expressions
+  and patterns retain error nodes and cannot produce executable code.
+- Check the private compiler's recursive result equations, forwarded effects,
+  first-class result reconstruction and list ownership against independent
+  tests. Replay the formatter assertions on its actual output.
+- Compare self-builds from the pinned seed and the published Fai 0.2.0
+  compiler. Exercise callback arguments, task suspension, channel transfers
+  and structural keys through the private client.
+- Verify more ownership tests with the private compiler, including native
+  executables, serialized workers, cross-thread buffer release and bounded
+  HTTP header retention. Store constant list-backed text tables and their
+  literal pairs in read-only data.
+- Keep checked text slices and indexed table results unboxed through an
+  immediate match in library code. Preserve full-width integer owners during
+  tuple matching and load proven uniform list fields directly. Check the
+  private compiler's emitted objects with the original symbol assertions.
+- Emit scalar and vector byte membership tables for constant classes in the
+  private compiler. Repeated arrays of `Float`, `Bool`, `Char` or `Unit`
+  keep their fast final release through updates and worker serialization.
+- Infer entry and result bounds for generated collection loops in the private
+  compiler. Same-type array maps can preserve a caller's length proof. Check
+  fresh-process cache behavior when adding or removing a reuse parameter.
+- Check the private compiler with generated expression types and pattern
+  coverage, and run the original contract leak guards on its worker images,
+  including contracts in authenticated standard modules.
 - Preserve intact symbols around a syntax error in the private compiler's
   editor index. Use provisional types in missing-signature suggestions.
   Recovery remains local to the document. Compare dependent errors and

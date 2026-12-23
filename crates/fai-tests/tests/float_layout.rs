@@ -6,13 +6,15 @@ use std::time::Duration;
 use fai_db::{Db, FaiDatabase};
 use wait_timeout::ChildExt;
 
+#[path = "support/worker.rs"]
+mod worker;
+
 const MAKER: &str = "module Maker\npublic box : 'a -> { x : 'a, y : Int }\nlet box x = { x = x, y = 0 }\npublic pair : 'a -> 'b -> 'a * 'b\nlet pair a b = (a, b)\npublic first : { x : 'a, y : Int } -> 'a\nlet first r = r.x\npublic equal : { x : 'a, y : Int } -> { x : 'a, y : Int } -> Bool\nlet equal a b = a = b\npublic apply : ('a -> 'b / 'e) -> 'a -> 'b / 'e\nlet apply f x = f x\n";
 const READER: &str = "module Reader\npublic record : Float -> { x : Float, y : Int }\nlet record x = { x = x, y = 0 }\npublic x : { x : Float | _ } -> Float\nlet x r = r.x\npublic sum : Float * Float -> Float\nlet sum p =\n  let (x, y) = p\n  x + y\npublic pass : Float * Float -> Float * Float\nlet pass p = p\n";
 
 #[track_caller]
 fn check(case: &str, native: bool) {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "float_worker", "--nocapture"])
+    let mut child = worker::command("float_worker")
         .env("FAI_FLOAT_LAYOUT_CASE", case)
         .env("FAI_FLOAT_LAYOUT_NATIVE", if native { "1" } else { "0" })
         .stdout(Stdio::piped())
@@ -24,11 +26,12 @@ fn check(case: &str, native: bool) {
         child.kill().unwrap();
     }
     let output = child.wait_with_output().unwrap();
+    let errors = worker::stderr(&output.stderr);
     assert!(
         finished && output.status.success(),
         "{case}: {}{}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        errors
     );
 }
 

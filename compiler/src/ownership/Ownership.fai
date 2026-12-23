@@ -142,7 +142,7 @@ let function options calls analysis profiles scan signature fn =
   let result = List.foldr (block options.reuse parents ctx) empty fn.blocks
   let blocks =
     if options.reuse then
-      let routed = Reset.route calls result.candidates signature.reuse result.blocks
+      let routed = Reset.route calls result.candidates signature.reuse fn result.blocks
       Reset.linked fn parents routed
     else
       result.blocks

@@ -44,6 +44,11 @@ class InventoryTests(unittest.TestCase):
     def test_different_targets_may_have_the_same_leaf_name(self):
         receipts.independent_tests({"fai-core::map"}, ["fai-tests::array::map"], ["fai-cli::run::map"])
 
+    def test_an_object_inspection_cannot_also_count_as_an_image_invocation(self):
+        case = "fai-tests::consume_fields::a_complete_pair_can_transfer"
+        with self.assertRaisesRegex(ValueError, "duplicate object reader"):
+            receipts.independent_tests(set(), [case], [], [case])
+
     def test_a_direct_image_test_cannot_also_count_as_an_edit_test(self):
         case = "fai-tests::ordered_arrays::edit"
         with self.assertRaisesRegex(ValueError, "duplicate retained image"):

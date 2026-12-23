@@ -106,10 +106,16 @@ fn unrelated_constant_edits_cut_off_before_caller_reduction() {
     let (mut db, file) = database(before);
     let old = simplified(&db, file, Symbol::intern("run"));
     db.enable_event_log();
-    db.add_source("M.fai".into(), before.replace("unused = 1", "unused = 3"));
+    let after = before.replace("unused = 1", "unused = 3");
+    db.add_source("M.fai".into(), after.clone());
     assert_eq!(old, simplified(&db, file, Symbol::intern("run")));
     let events = db.take_events();
     assert!(!events.iter().any(|e| e.contains("simplified")), "{events:?}");
+    fai_test_cases::definition_edits(
+        &[&[("M.fai", before)], &[("M.fai", &after)]],
+        "M.run",
+        &[false],
+    );
 }
 
 #[test]
@@ -118,22 +124,36 @@ fn ineligible_initializer_edits_cut_off_before_caller_reduction() {
     let (mut db, file) = database(before);
     let old = simplified(&db, file, Symbol::intern("run"));
     db.enable_event_log();
-    db.add_source("M.fai".into(), before.replace("value = 2", "value = 3"));
+    let after = before.replace("value = 2", "value = 3");
+    db.add_source("M.fai".into(), after.clone());
     assert_eq!(old, simplified(&db, file, Symbol::intern("run")));
     let events = db.take_events();
     // Only the initializer is reduced again; its ineligible summary cuts off run.
     assert_eq!(events.iter().filter(|e| e.contains("simplified")).count(), 1, "{events:?}");
+    fai_test_cases::definition_edits(
+        &[&[("M.fai", before)], &[("M.fai", &after)]],
+        "M.run",
+        &[false],
+    );
 }
 
 #[test]
 fn cross_file_constant_edits_preserve_the_body_firewall() {
-    let (mut db, file) = database("module M\npublic run : Int -> Int\nlet run x = x + A.value\n");
-    db.add_source("A.fai".into(), "module A\npublic value : Int\nlet value = 2\n".into());
+    let main = "module M\npublic run : Int -> Int\nlet run x = x + A.value\n";
+    let before = "module A\npublic value : Int\nlet value = 2\n";
+    let after = "module A\npublic value : Int\nlet value = 3\n";
+    let (mut db, file) = database(main);
+    db.add_source("A.fai".into(), before.into());
     let old = simplified(&db, file, Symbol::intern("run"));
     assert!(pretty_def(&old).contains("@value"));
     db.enable_event_log();
-    db.add_source("A.fai".into(), "module A\npublic value : Int\nlet value = 3\n".into());
+    db.add_source("A.fai".into(), after.into());
     assert_eq!(old, simplified(&db, file, Symbol::intern("run")));
     let events = db.take_events();
     assert!(!events.iter().any(|e| e.contains("simplified")), "{events:?}");
+    fai_test_cases::definition_edits(
+        &[&[("M.fai", main), ("A.fai", before)], &[("M.fai", main), ("A.fai", after)]],
+        "M.run",
+        &[false],
+    );
 }

@@ -12,10 +12,14 @@ import bootstrap_ownership
 from bootstrap_rebuild import canonical, digest, validate_view
 
 
-FRONT = {"scheme", "local", "locals", "kinds", "effects", "groups", "types", "resolve",
+FRONT = {"scheme", "local", "locals", "kinds", "effects", "groups", "types", "resolve", "generatedCheck",
          "diagnostics", "check", "span", "redundancy", "fixture", "visibility", "header",
          "exports", "recursive", "contracts", "typeErrors", "rejection", "invalidCore", "environment", "contractLower"}
-BACK = {"ownership", "borrow", "reuse", "update", "loop", "lower", "rc", "instructions",
+PLACEMENTS = {"closureAccess", "closureAccessCount"}
+LOOP_ANALYSES = {"loopLayout", "callbackArity"}
+STORAGE = {"consumingSlice", "invariantLoan", "builderLength", "stackCallback", "hashUpdate", "hashProbe",
+           "escapeArity", "choiceAccess", "retainedCallee"} | PLACEMENTS | LOOP_ANALYSES
+BACK = STORAGE | {"ownership", "borrow", "reuse", "update", "loop", "lower", "rc", "instructions", "emittedObject",
         "ownerOp", "ownerOpCount", "ownerOpOrder",
         "expression", "resolvedCalls", "optionWire", "slotAccess", "ownershipGraph", "tailGraph", "wholeProgram",
         "cellAccess", "cellAccessCount", "boxedControl", "sequenceAccess", "sequenceAccessCount", "chunkFold",
@@ -30,8 +34,8 @@ BACK = {"ownership", "borrow", "reuse", "update", "loop", "lower", "rc", "instru
         "recursiveStorage"}
 COUNTERS = {"allocations", "stringCopies", "stringViews", "arrayCopies"}
 EXECUTE = COUNTERS | {"execute", "jit", "aot", "boundsTrap"}
-QUERIES = COUNTERS | {"scheme", "effects", "check", "types", "local", "locals", "abi", "helper", "application", "total", "borrow",
-           "nativeObject", "format",
+QUERIES = COUNTERS | STORAGE | {"scheme", "effects", "check", "types", "local", "locals", "abi", "helper", "application", "total", "borrow",
+           "nativeObject", "emittedObject", "format", "generatedCheck",
            "ownerOp", "ownerOpCount", "ownerOpOrder",
            "escape", "lengths", "reuseSignature", "slotAccess", "cellAccess", "cellAccessCount",
            "boxedControl", "sequenceAccess", "sequenceAccessCount", "callerAccess", "loopAccess", "variants",
@@ -162,9 +166,17 @@ def codes(kind, issues):
     return values
 
 
+def generated_check(reference, answer):
+    same("generated schemes", reference[0], answer[0])
+    same("generated diagnostic codes, severities and ranges", sorted(reference[1]), sorted(answer[1]))
+
+
 def frontend(case, row, focus):
     name, kind, expected = case["name"], case["kind"], case["expected"]
     issues = diagnostics(row, focus)
+    if kind == "generatedCheck":
+        generated_check(expected, query_answer(case, row, focus))
+        return {kind: 1}
     if kind == "fixture":
         assertions, locations, types = expected
         checks = annotations(row, issues, assertions)
@@ -282,6 +294,23 @@ def query_rep(rep):
 def query_answer(case, row, focus=None):
     """Project only the measured value. The expected value is not an input to the compiler."""
     kind, name = case["kind"], case["name"]
+    if kind in PLACEMENTS:
+        return closure_access(case, row["definition"]["entry"])
+    if kind in {"choiceAccess", "retainedCallee"}:
+        return reduced_access(case, row["definition"])
+    if kind in STORAGE:
+        return storage_answer(kind, row)
+    if kind == "generatedCheck":
+        prefix = row["module"] + "."
+        definitions = {key.removeprefix(prefix): value["type"] for key, value in row["bindings"].items()
+                       if key.startswith(prefix)}
+        for key, ty in row.get("rejectedSignatures", {}).items():
+            check(not row["ok"] and key.startswith(prefix) and key not in row["bindings"]
+                  and row["headers"][key][1] is True, "unverified signature of a rejected definition")
+            definitions[key.removeprefix(prefix)] = ty
+        issues = [[code, severity == "error", start, end]
+                  for severity, code, start, end, _ in diagnostics(row, focus)]
+        return [definitions, issues]
     if kind == "scheme":
         return binding(row, name)["type"]
     if kind == "local":
@@ -804,6 +833,222 @@ def slot_access(definition, needle):
     return False
 
 
+def callback_count(entry, parameter):
+    """Maximum callback applications on one path, stopping at the next loop iteration."""
+    blocks = {b["label"]: b for b in entry["blocks"]}
+    check(len(blocks) == len(entry["blocks"]), "duplicate update block")
+    counts = {}
+    active = set()
+
+    def visit(label):
+        check(label not in active, "unexpected internal cycle in update operation")
+        if label in counts:
+            return counts[label]
+        active.add(label)
+        block = blocks[label]
+        calls = sum(s[0] == "eval" and s[3] == ["apply"] and s[4][0] == parameter for s in block["steps"])
+        exit = block["exit"]
+        if exit[0] == "branch":
+            calls += max(visit(exit[2]), visit(exit[3]))
+        elif exit[0] == "jump":
+            calls += visit(exit[1])
+        else:
+            check(exit[0] in {"return", "recur", "trap"}, "unexpected update terminator")
+        active.remove(label)
+        counts[label] = calls
+        return calls
+
+    value = visit(0)
+    same("reachable update blocks", len(blocks), len(counts))
+    return value
+
+
+def storage_query(case):
+    return case["kind"] in STORAGE or (case["kind"] == "borrow" and
+                                      case.get("origin", "").startswith("crates/fai-tests/tests/"))
+
+
+def reduced_access(case, definition):
+    """Inspect the actual receiver projections, calls and materialized cells after reduction."""
+    entry = definition["entry"]
+    steps = [s for b in entry["blocks"] for s in b["steps"] if s[0] == "eval"]
+    ops = [s[3] for s in steps]
+    targets = [op[1] for op in ops if op[0] in {"call", "global"}]
+    if case["kind"] == "retainedCallee":
+        module, name, _ = case["expected"]
+        return [module, name, [module, name] in targets]
+    needle, _ = case["expected"]
+    if needle in {"@pick", "@action", "@fail", "@>>"}:
+        found = [definition["id"][0], needle[1:]] in targets
+    elif needle == "(field ":
+        # A scalar-replaced one-slot receiver keeps an explicit `part`
+        # projection on the way to the indirect call.
+        called = {s[4][0] for s in steps if s[3] == ["apply"]}
+        projections = [s[1] for s in steps if s[3][0] in {"field", "part"}]
+        check(not projections or called.intersection(projections), "projection is unrelated to receiver dispatch")
+        found = bool(projections)
+    elif needle == "(data ":
+        found = any(op[0] in {"make", "pack"} for op in ops)
+    elif needle == "closure":
+        found = any(op[0] == "closure" for op in ops)
+    elif needle == '"once"':
+        found = ["text", "once"] in ops
+    else:
+        raise ValueError(f"unrecognized reduction predicate {needle!r}")
+    return [needle, found]
+
+
+def closure_access(case, entry):
+    """Distinguish a captured lambda from a partially applied global."""
+    needle, _ = case["expected"]
+    check(needle in {"closure/heap", "closure/stack", "(app @add", "app stack"}, "unexpected placement query")
+    steps = {s[1]: s for block in entry["blocks"] for s in block["steps"] if s[0] == "eval"}
+    sites = dict(entry["closures"])
+    check(sites and len(sites) == len(entry["closures"]), "missing or duplicate closure placements")
+    counts = Counter()
+    for local, storage in sites.items():
+        step = steps[local]
+        check(storage in {"heap", "stack"}, "expected a captured or partial closure")
+        if step[3][0] == "closure":
+            check(step[4], "expected a capturing closure")
+            counts["closure/" + storage] += 1
+        else:
+            same("partial application", ["apply"], step[3])
+            callee, _ = step[4]
+            same("partial application target", ["global", ["M", "add"]], steps[callee][3])
+            counts["app stack" if storage == "stack" else "(app @add"] += 1
+    count = counts[needle]
+    return [needle, count if case["kind"] == "closureAccessCount" else count > 0]
+
+
+def placement_after_inlining(case, evidence):
+    """Verify the ordinary optimized body alongside the pre-inlining escape decision."""
+    normal = evidence["inlined"]
+    definition = normal["definition"]
+    same("inlined subject", evidence["storage"]["definition"]["id"], definition["id"])
+    same("inlined source", evidence["typed"], normal["typed"])
+    same("inlined ownership", normal["owned"], digest(definition))
+    same("inlined instructions", normal["batch"], digest(normal["instructions"]))
+    entry = definition["entry"]
+    verify_signature(".".join(definition["id"]), entry["signature"], normal["instructions"])
+    if entry["closures"]:
+        same("ordinary placement", evidence["answer"], closure_access(case, entry))
+        return "same"
+    check(case["test"] == "escape::tests::saturated_inline_lambda_still_stack_allocates"
+          and evidence["answer"] == ["closure/stack", True],
+          "the ordinary body lost an escaping closure")
+    [block] = entry["blocks"]
+    one, add = block["steps"]
+    [argument] = entry["parameters"]
+    same("inlined literal", ["literal", 1], one[3])
+    same("inlined lambda", [["arithmetic", "+"], [argument, one[1]]], add[3:5])
+    same("inlined return", ["return", add[1]], block["exit"])
+    return "arithmetic"
+
+
+def loop_analysis(kind, row):
+    """Cross-check the recorded decision against every actual loop edge and use."""
+    entry = row["definition"]["entry"]
+    params = entry["parameters"]
+    origins = {p: p for p in params}
+    arities = {}
+    edges = []
+    for block in entry["blocks"]:
+        for step in block["steps"]:
+            if step[0] != "eval":
+                continue
+            op, args = step[3:5]
+            if op[0] == "native" and op[1][0] in {"set", "unique"}:
+                origins[step[1]] = origins.get(args[0])
+            if op[0] == "apply":
+                arities.setdefault(args[0], set()).add(len(args) - 1)
+        if block["exit"][0] == "recur":
+            args = block["exit"][1]
+            same("loop back-edge arity", len(params), len(args))
+            edges.append(args)
+    if kind == "loopLayout":
+        check(edges, "layout query lost its recursive loop")
+        expected = [all(origins.get(args[i]) == param for args in edges) for i, param in enumerate(params)]
+        actual = row["loopFacts"]["layout"]
+        same("loop layout on every edge", expected, actual)
+        return actual
+    counts = dict(entry["counts"])
+    eligible = [[param, next(iter(arities[param]))] for i, param in enumerate(params)
+                if edges and counts.get(param) == "header" and len(arities.get(param, ())) == 1
+                and 0 not in arities[param] and all(args[i] == param for args in edges)]
+    target = row["loopFacts"]["callback"]
+    same("invariant callback and arity", eligible[0] if eligible else None, target)
+    return target[1] if target else None
+
+
+def verify_storage(case, evidence):
+    """Recompute each storage query from the stored ownership and instruction graphs."""
+    row = evidence["storage"]
+    module = re.search(r"(?m)^\s*module\s+([A-Za-z_][\w']*)", dict(case["files"])[case["focus"]])
+    check(module and case.get("query") is True, "invalid storage query source")
+    same("storage subject", [module[1], case["name"]], row["definition"]["id"])
+    same("storage ownership", evidence["owned"], digest(row["definition"]))
+    same("storage instructions", evidence["batch"], digest(row["batch"]))
+    verify_signature(module[1] + "." + case["name"], row["definition"]["entry"]["signature"], row["batch"])
+    answer = query_answer(case, row)
+    same("storage answer", answer, evidence["answer"])
+    same("storage predicate", case["expected"], answer)
+
+
+def storage_answer(kind, row):
+    if kind in LOOP_ANALYSES:
+        return loop_analysis(kind, row)
+    if kind == "escapeArity":
+        uses = row["escape"]
+        check(len(uses) == len(row["definition"]["entry"]["parameters"])
+              and all(v in ("inspected", "retained") or type(v) is int and v > 0 for v in uses),
+              "invalid escape profile")
+        return [{"inspected": -1, "retained": -2}.get(v, v) for v in uses]
+    entry = row["definition"]["entry"]
+    shape = entry["signature"]
+    steps = [step for b in entry["blocks"] for step in b["steps"]]
+    evaluated = {s[1]: s for s in steps if s[0] == "eval"}
+    ops = [s[3] for s in evaluated.values()]
+    if kind == "builderLength":
+        return [{"Param": 0}, {"ResultLen": 4294967295}, 0] in row["resultBounds"]
+    if kind == "consumingSlice":
+        return any(op[0] == "intrinsic" and op[1][:2] == ["primitive", "fai_bytes_slice"]
+                   and op[1][4] == [False] * 3 for op in ops)
+    if kind == "invariantLoan":
+        owner = entry["parameters"][2]
+        loops = [b["exit"][1] for b in entry["blocks"] if b["exit"][0] == "recur"]
+        check(loops and all(args[2] == owner for args in loops), "not an invariant array owner")
+        return [shape["borrowed"][2], ["dup", owner] in steps, ["drop", owner] in steps]
+    if kind in {"hashUpdate", "hashProbe"}:
+        callbacks = callback_count(entry, entry["parameters"][1])
+        hashes = sum(op[0] == "native" and op[1][0] == "hash" for op in ops)
+        if kind == "hashUpdate":
+            return [hashes, callbacks]
+        loads = sum(op[0] == "native" and op[1][0] == "get" for op in ops)
+        targets = [op[1][1] for op in ops if op[0] in {"call", "global"}]
+        return [hashes, loads, "insert" in targets, "getOr" in targets, callbacks]
+    if kind == "stackCallback":
+        [(local, placement)] = entry["closures"]
+        binding = evaluated[local]
+        if binding[3] == ["apply"]:
+            function, _ = binding[4]
+            target = evaluated[function][3]
+            same("partial target", "global", target[0])
+            marker = "app stack @" + target[1][1]
+        else:
+            same("capturing callback", "closure", binding[3][0])
+            marker = "closure/stack"
+        [block] = [b for b in entry["blocks"] if binding in b["steps"]]
+        after = block["steps"][block["steps"].index(binding) + 1:]
+        used = any(s[0] == "eval" and s[3] == ["call", ["ResultCallbacks", "invoke"]]
+                   and s[4][0] == local for s in after)
+        direct = row["batch"]["functions"][0]
+        loop = any(b["exit"][0] == "recur" for b in entry["blocks"])
+        return [marker, placement == "stack" and used, shape["result"] == "result",
+                loop and direct["signature"]["returns"] == ["i64", "i64"]]
+    raise ValueError(f"unknown ownership query: {kind}")
+
+
 def owner_positions(definition, needle):
     """Use operation positions, never Rust text offsets, to order ownership predicates."""
     check(needle in {"bytesSlice", "bytesSliceOwned", "regexSlice", "letmany", "@cons",
@@ -1028,7 +1273,9 @@ def backend(case, row):
     shape = entry["signature"]
     steps = [step for block in entry["blocks"] for step in block["steps"]]
     ops = [step[3] for step in steps if step[0] == "eval"]
-    if kind == "ownership":
+    if kind in STORAGE:
+        same("storage predicate", expected, query_answer(case, row))
+    elif kind == "ownership":
         same("soundness request", None, expected)
     elif kind == "ownershipGraph":
         bootstrap_expression.ownership(expected, row["definition"], same)

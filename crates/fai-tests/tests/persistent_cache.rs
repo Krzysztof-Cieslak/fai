@@ -51,7 +51,14 @@ fn build_and_run(root: &Utf8Path, out: &Utf8Path) -> String {
     let artifact = outcome.artifact.expect("artifact path");
     let run = Command::new(artifact.as_std_path()).output().expect("run binary");
     assert_eq!(run.status.code(), Some(0), "binary should exit cleanly");
-    String::from_utf8_lossy(&run.stdout).into_owned()
+    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
+    fai_test_cases::checked_value(
+        session.db(),
+        entry,
+        "coldBuild",
+        out.file_name().unwrap(),
+        stdout,
+    )
 }
 
 #[test]
@@ -68,11 +75,11 @@ fn second_cold_build_reuses_cached_objects() {
     reset_stats();
     let out1 = workspace.join("prog1");
     assert_eq!(build_and_run(&workspace, &out1), "42\n");
-    let (_, misses1) = cache_stats();
+    let (_, misses1) = fai_test_cases::value("coldStats", SRC, "prog1", cache_stats());
     assert!(misses1 > 0, "first build should populate the cache (misses), got {misses1}");
 
     // The cache directory now holds at least one object file.
-    let object_count = walk_objects(&cache);
+    let object_count = fai_test_cases::value("coldCount", SRC, "prog1", walk_objects(&cache));
     assert!(object_count > 0, "expected cached .o files under {cache:?}");
 
     // Second cold build (fresh database): objects come from disk (hits, no
@@ -80,7 +87,7 @@ fn second_cold_build_reuses_cached_objects() {
     reset_stats();
     let out2 = workspace.join("prog2");
     assert_eq!(build_and_run(&workspace, &out2), "42\n");
-    let (hits2, misses2) = cache_stats();
+    let (hits2, misses2) = fai_test_cases::value("coldStats", SRC, "prog2", cache_stats());
     assert!(hits2 > 0, "second build should hit the disk cache, got {hits2} hits");
     assert_eq!(misses2, 0, "second build should regenerate nothing, got {misses2} misses");
 
@@ -187,6 +194,8 @@ fn assert_reuse_signature_cache_change(remove_reuse: bool) {
         .unwrap()
         .flat_map(|shard| std::fs::read_dir(shard.unwrap().path()).unwrap())
         .any(|file| std::fs::read(file.unwrap().path()).unwrap() == *expected);
+    let has_fresh =
+        fai_test_cases::checked_value(clean.db(), file, "cachedCaller", "probe", has_fresh);
     assert!(has_fresh, "the disk cache retained a pre-forwarding caller object");
 
     let clean_cache = unique_dir("reuse-clean-cache");

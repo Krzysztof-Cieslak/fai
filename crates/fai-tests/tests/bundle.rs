@@ -2,17 +2,41 @@
 //! front end) and `jit_run_bundle` (the database-free worker side), including
 //! cross-module reconstruction, the JSON transport hop, and failure reporting.
 
+extern crate fai_driver as rust_driver;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use fai_core::from_wire;
 use fai_db::SourceFile;
-use fai_driver::{Session, build_run_bundle, jit_run_bundle};
+use fai_driver::{build_run_bundle, jit_run_bundle};
 use indoc::indoc;
+use rust_driver::Session;
 
 /// Serializes the in-process JIT runs (the runtime's output sink is global).
 static RUN_LOCK: Mutex<()> = Mutex::new(());
+
+// The Rust wire carries representation facts on a recursive expression
+// tree. A worker receiving selected instructions instead checks its own
+// release operations and the complete serialized instruction sequence.
+pub(crate) trait WorkerEvidence {
+    fn assert_leaf_arrays(&self, encoded: &str);
+    fn assert_nested(&self, json: &[u8]);
+}
+
+impl WorkerEvidence for rust_driver::WireBundle {
+    fn assert_leaf_arrays(&self, encoded: &str) {
+        assert!(encoded.contains("LeafArray"));
+    }
+
+    fn assert_nested(&self, json: &[u8]) {
+        assert!(
+            serde_json::from_slice::<rust_driver::WireBundle>(json).is_err(),
+            "this program is meant to nest past serde_json's default recursion limit"
+        );
+    }
+}
 
 #[test]
 fn invariant_array_layout_keeps_worker_shared_and_float_values() {
@@ -87,7 +111,7 @@ fn reference_free_array_classes_survive_the_worker_boundary() {
     let session = Session::open(dir).unwrap();
     let bundle = build_run_bundle(session.db(), entry(&session, "Main.fai")).bundle.unwrap();
     let encoded = serde_json::to_string(&bundle).unwrap();
-    assert!(encoded.contains("LeafArray"));
+    bundle.assert_leaf_arrays(&encoded);
     let rebuilt = fai_driver::bundle_from_slice(encoded.as_bytes()).unwrap();
     let _guard = RUN_LOCK.lock().unwrap();
     fai_runtime::capture_start();
@@ -167,7 +191,7 @@ const ARITH: &str = indoc! {r#"
 fn builds_a_bundle_for_a_single_module() {
     let dir = workspace(&[("Main.fai", ARITH)]);
     let session = Session::open(dir).unwrap();
-    let result = build_run_bundle(session.db(), entry(&session, "Main.fai"));
+    let result = rust_driver::build_run_bundle(session.db(), entry(&session, "Main.fai"));
     let bundle = result.bundle.expect("a clean program yields a bundle");
     assert_eq!(bundle.entry.module, "Main");
     assert_eq!(bundle.entry.name, "main");
@@ -191,7 +215,8 @@ fn cross_module_bundle_reconstructs_distinct_modules() {
     let dir = workspace(&[("Main.fai", main), ("Lib.fai", lib)]);
     let session = Session::open(dir).unwrap();
 
-    let bundle = build_run_bundle(session.db(), entry(&session, "Main.fai")).bundle.unwrap();
+    let bundle =
+        rust_driver::build_run_bundle(session.db(), entry(&session, "Main.fai")).bundle.unwrap();
     // Both modules are present and reconstruct to distinct synthetic source ids.
     let rebuilt = from_wire(&bundle);
     let labels: std::collections::BTreeSet<&str> =
@@ -246,15 +271,15 @@ fn native_capability_sample_recipe_runs() {
     }
 
     let session = Session::open(dir.clone()).unwrap();
-    let native = fai_driver::read_native_manifest(&dir).unwrap();
+    let native = rust_driver::read_native_manifest(&dir).unwrap();
     let bundle =
-        fai_driver::build_run_bundle_with_deps(session.db(), entry(&session, "Main.fai"), &native)
+        rust_driver::build_run_bundle_with_deps(session.db(), entry(&session, "Main.fai"), &native)
             .bundle
             .expect("the sample compiles to a bundle");
 
     let _guard = RUN_LOCK.lock().unwrap();
     fai_runtime::capture_start();
-    let exit = jit_run_bundle(&bundle);
+    let exit = rust_driver::jit_run_bundle(&bundle);
     let output = fai_runtime::capture_take();
     assert_eq!(exit, 0, "the sample runs cleanly");
     // `getpid` varies; assert the documented shape (`pid = <digits>`).
@@ -308,16 +333,16 @@ fn jit_run_bundle_calls_a_user_foreign_via_a_loaded_library() {
     }
 
     let session = Session::open(dir.clone()).unwrap();
-    let native = fai_driver::read_native_manifest(&dir).unwrap();
+    let native = rust_driver::read_native_manifest(&dir).unwrap();
     let bundle =
-        fai_driver::build_run_bundle_with_deps(session.db(), entry(&session, "Main.fai"), &native)
+        rust_driver::build_run_bundle_with_deps(session.db(), entry(&session, "Main.fai"), &native)
             .bundle
             .expect("a clean program yields a bundle");
     assert!(!bundle.libraries.is_empty(), "the bundle records the native library to load");
 
     let _guard = RUN_LOCK.lock().unwrap();
     fai_runtime::capture_start();
-    let exit = jit_run_bundle(&bundle);
+    let exit = rust_driver::jit_run_bundle(&bundle);
     let output = fai_runtime::capture_take();
     assert_eq!(exit, 0, "the foreign-calling program runs cleanly");
     assert_eq!(output, "42\n");
@@ -850,10 +875,7 @@ fn deeply_nested_bundle_survives_the_json_hop() {
 
     let json = serde_json::to_vec(&bundle).unwrap();
     // The default guard rejects the deeply nested bundle (so the regression is real)...
-    assert!(
-        serde_json::from_slice::<fai_driver::WireBundle>(&json).is_err(),
-        "this program is meant to nest past serde_json's default recursion limit"
-    );
+    bundle.assert_nested(&json);
     // ...but the recursion-limit-disabled reader (used by the run/test workers) accepts it.
     let decoded = fai_driver::bundle_from_slice(&json).expect("trusted bundle round-trips");
 
@@ -877,10 +899,10 @@ fn no_main_reports_no_entry_point_and_no_bundle() {
         "#},
     )]);
     let session = Session::open(dir).unwrap();
-    let result = build_run_bundle(session.db(), entry(&session, "M.fai"));
+    let result = rust_driver::build_run_bundle(session.db(), entry(&session, "M.fai"));
     assert!(result.bundle.is_none());
     assert!(
-        result.diagnostics.iter().any(|d| d.code == fai_driver::NO_ENTRY_POINT),
+        result.diagnostics.iter().any(|d| d.code == rust_driver::NO_ENTRY_POINT),
         "expected NO_ENTRY_POINT, got {:?}",
         result.diagnostics.iter().map(|d| d.code.as_str()).collect::<Vec<_>>()
     );
@@ -901,7 +923,7 @@ fn reachable_unsupported_construct_blocks_the_bundle() {
     "#};
     let dir = workspace(&[("Main.fai", src)]);
     let session = Session::open(dir).unwrap();
-    let result = build_run_bundle(session.db(), entry(&session, "Main.fai"));
+    let result = rust_driver::build_run_bundle(session.db(), entry(&session, "Main.fai"));
     assert!(result.bundle.is_none(), "an unsupported construct must block the bundle");
     assert!(result.diagnostics.iter().any(|d| d.code.as_str() == "FAI7001"));
 }

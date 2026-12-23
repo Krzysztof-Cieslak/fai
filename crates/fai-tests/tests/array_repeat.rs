@@ -6,6 +6,9 @@ use fai_db::{Db, FaiDatabase};
 use fai_runtime as rt;
 use fai_syntax::Symbol;
 
+#[path = "support/worker.rs"]
+mod worker;
+
 static LOCK: Mutex<()> = Mutex::new(());
 const SOURCE: &str = "module M\npublic factory : Unit -> (Int -> 'a -> Array 'a)\nlet factory _ = Array.repeat\npublic records : (Int -> { value : Int } -> Array { value : Int }) -> Int\nlet records repeat =\n  let original = { value = 7 }\n  let values = repeat 3 original\n  let first = Array.unsafeGet 0 values\n  let changed = { first with value = 99 }\n  let updated = Array.unsafeSet 0 changed values\n  original.value + (Array.unsafeGet 0 updated).value + (Array.unsafeGet 1 updated).value\npublic main : Runtime -> Unit\nlet main _ = ()\n";
 
@@ -122,17 +125,11 @@ fn partial_repeat_keeps_its_count() {
 
 #[test]
 fn full_width_repeat_count_checks_the_allocation_limit() {
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "repeat_overflow_worker", "--nocapture"])
-        .env("FAI_REPEAT_OVERFLOW", "1")
-        .output()
-        .unwrap();
+    let output =
+        worker::command("repeat_overflow_worker").env("FAI_REPEAT_OVERFLOW", "1").output().unwrap();
     assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("allocation size exceeds supported range"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let errors = worker::stderr(&output.stderr);
+    assert!(errors.contains("allocation size exceeds supported range"), "{errors}");
 }
 
 #[test]

@@ -18,8 +18,8 @@ def check(condition, message):
         raise ValueError(message)
 
 
-def run_json(args, **options):
-    return json.loads(subprocess.check_output(args, timeout=150, **options))
+def run_json(args, *, timeout=150, **options):
+    return json.loads(subprocess.check_output(args, timeout=timeout, **options))
 
 
 def tool_identity(candidate, adapter, sdk):

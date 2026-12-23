@@ -1,0 +1,166 @@
+module GeneratedTypeTests
+
+// Build only well-typed subexpressions. The generator chooses the operand
+// type before it chooses the operators, independently of the type checker.
+let number n = Int.toString (Int.and n 65535)
+
+let operand real n =
+  let value = number n ++ (if real then ".25" else "")
+  if n >= 0 then value else "(0" ++ (if real then ".0" else "") ++ " - " ++ value ++ ")"
+
+let arithmetic real expression n =
+  let value = operand real n
+  let binary op = "(" ++ expression ++ op ++ value ++ ")"
+  match Int.and n 3 with
+  | 0 -> binary " + "
+  | 1 -> binary " - "
+  | 2 -> binary " * "
+  | _ -> if real then binary " / " else "(if " ++ value ++ " < 42 then " ++ expression ++ " else 0)"
+
+let numeric real input =
+  let (first, rest) = input
+  List.foldl (arithmetic real) (operand real first) (List.take 9 rest)
+
+let condition input =
+  let (n, rest) = input
+  let compare = "(" ++ numeric false input ++ " < " ++ number n ++ ")"
+  let extend body k =
+    let equal = "(" ++ number k ++ " = " ++ number n ++ ")"
+    if Int.and k 1 = 0 then
+      "(" ++ body ++ " && " ++ equal ++ ")"
+    else
+      "(if " ++ equal ++ " then true else " ++ body ++ ")"
+  List.foldl extend compare (List.take 4 rest)
+
+let inferred output name =
+  Option.map (fun sig -> sig.scheme) (Dict.get (Global.name "M" name) output.signatures)
+
+let typeOf name expected text =
+  let output = (DataTests.check text).output
+  Expect.isTrue text (List.isEmpty output.diagnostics && inferred output name = Some expected)
+
+let integer input = typeOf "f" Poly.int ("let f = " ++ numeric false input)
+
+let local input =
+  let source = "let f =\n  let value = " ++ numeric false input ++ "\n  value"
+  let output = (DataTests.check source).output
+  let locals = Dict.getOr [] (Global.name "M" "f") output.locals
+  Expect.isTrue source (List.isEmpty output.diagnostics && inferred output "f" = Some Poly.int && locals = [
+    ("value", Poly.int)
+  ])
+
+let boolean input = typeOf "flag" Poly.bool ("let flag = " ++ condition input)
+
+let declared input = typeOf "f" Poly.int ("public f : Int\nlet f = " ++ numeric false input)
+
+let deterministic input =
+  let (n, _) = input
+  let text = "let f = " ++ (if Int.and n 1 = 0 then numeric false input else condition input)
+  let before = DataTests.check text
+  let changed = FunctionalBackend.put "M" (Bytes.fromString "module M\nlet f = broken") before.db
+  let rejected = FunctionalWorkspace.run ScalarWorkspace.Check ["M"] changed
+  let back = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) rejected.db
+  let actual = FunctionalWorkspace.run ScalarWorkspace.Check ["M"] back
+  Expect.isTrue text (List.isEmpty before.output.diagnostics && not (List.isEmpty rejected.output.diagnostics) && actual.output = before.output && actual.output = (DataTests.check text).output)
+
+let validName input =
+  let (n, rest) = input
+  let suffix x =
+    let code = Int.and x 255 % 36
+    if code < 10 then
+      Int.toString code
+    else
+      String.substring (code - 10) 1 "abcdefghijklmnopqrstuvwxyz"
+  let name = "v" ++ String.join "" (List.map suffix (List.take 8 rest))
+  typeOf name Poly.int ("let " ++ name ++ " = " ++ number n)
+
+let comparison input =
+  let (x, y) = input
+  typeOf "f" Poly.bool ("let f = " ++ numeric false x ++ " < " ++ numeric false y)
+
+let floating input = typeOf "f" (Poly.atom "Float") ("let f = " ++ numeric true input)
+
+let record input =
+  let (n, rest) = input
+  let label pair =
+    let (value, index) = pair
+    "item" ++ number value ++ "_" ++ Int.toString index
+  let labels = List.map label (List.zip (n :: List.take 6 rest) (List.range 0 7))
+  let fields = String.join ", " (List.map (fun name -> name ++ " = 1") labels)
+  let reads = String.join " + " (List.map (fun name -> "r." ++ name) labels)
+  let expected =
+    "{ " ++ String.join ", " (List.map (fun name -> name ++ " : Int") (List.sort labels)) ++ " }"
+  let source = "let r = { " ++ fields ++ " }\nlet f = " ++ reads
+  let output = (DataTests.check source).output
+  Expect.isTrue source (List.isEmpty output.diagnostics && inferred output "f" = Some Poly.int && Option.map Poly.show (inferred output "r") = Some expected)
+
+let alternatives count = List.map (fun i -> "C" ++ Int.toString i) (List.range 0 count)
+
+let union labels prefix count =
+  let header = "public type T = " ++ prefix ++ String.join " | " labels
+  let arm label = "  | " ++ label ++ " -> " ++ String.drop 1 label
+  header ++ "\npublic f : T -> Int\nlet f x =\n  match x with\n" ++ String.join "\n" (List.map arm (List.take count labels))
+
+let exhaustive n =
+  let count = 1 + Int.and n 7
+  let labels = alternatives count
+  let complete = union labels "| " count
+  let clean = List.isEmpty (DataTests.check complete).output.diagnostics
+  let omitted = union labels "| " (count - 1)
+  let missing =
+    count = 1 || List.map (fun d ->
+      d.issue.code) (DataTests.check omitted).output.diagnostics = ["FAI4001"]
+  Expect.isTrue complete (clean && missing)
+
+let leading n =
+  let count = 2 + Int.and n 7
+  let labels = alternatives count
+  let compact = (DataTests.check (union labels "" count)).output
+  let canonical = (DataTests.check (union labels "| " count)).output
+  Expect.isTrue "the first constructor starts the same union" (List.isEmpty canonical.diagnostics && List.isEmpty compact.diagnostics && Option.isSome (inferred compact "f") && compact.signatures = canonical.signatures)
+
+// Each row is a record pattern over a four-value domain. Test both
+// field orders against direct enumeration of all Boolean assignments.
+let arm state n =
+  let (source, covered, dead) = state
+  let choice shift = Int.and (Int.shiftRightLogical n shift) 3
+  let pattern k = if k = 0 then "false" else if k = 1 then "true" else "_"
+  let field label k = label ++ " = " ++ pattern k
+  let left = field "left" (choice 0)
+  let right = field "right" (choice 2)
+  let fields = if choice 4 < 2 then [left, right] else [right, left]
+  let accepts k bit = k > 1 || k = bit
+  let matches x = accepts (choice 0) (x % 2) && accepts (choice 2) (x / 2)
+  let next = Set.union covered (Set.fromList (List.filter matches [0, 1, 2, 3]))
+  let start = Bytes.length (Bytes.fromString ("module M\n" ++ source)) + 2
+  let line = "  | { " ++ String.join ", " fields ++ " } -> 0\n"
+  (source ++ line, next, if Set.size next = Set.size covered then start :: dead else dead)
+
+let truth input =
+  let (first, rest) = input
+  let prefix = "public f : { left : Bool, right : Bool } -> Int\nlet f x =\n  match x with\n"
+  let (text, covered, redundant) =
+    List.foldl arm (prefix, Set.empty, []) (first :: List.take 7 rest)
+  let issues = (DataTests.check text).output.diagnostics
+  let positions code =
+    List.map (fun d -> d.issue.span.start) (List.filter (fun d -> d.issue.code = code) issues)
+  let missing = if Set.size covered = 4 then 0 else 1
+  Expect.isTrue text (List.sort (positions "FAI4002") = List.sort redundant && List.length (positions "FAI4001") = missing && List.length issues = missing + List.length redundant)
+
+let values = Test.tuple2 Test.int (Test.list Test.int)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "generated expression and pattern types" [
+  Test.property "integer expressions infer Int" values integer,
+  Test.property "local integer bindings and their uses agree" values local,
+  Test.property "Boolean expressions infer Bool" values boolean,
+  Test.property "a correct integer signature is accepted" values declared,
+  Test.property "reverting an error reproduces the clean inferred types" values deterministic,
+  Test.property "generated binding names keep the type of their initializer" values validName,
+  Test.property "comparison of integer expressions infers Bool" (Test.tuple2 values values) comparison,
+  Test.property "binary64 arithmetic infers Float" values floating,
+  Test.property "closed record fields sort by name and project as Int" values record,
+  Test.property "removing the final constructor uncovers a case" Test.int exhaustive,
+  Test.property "record patterns agree with the Boolean truth table" values truth,
+  Test.property "omitting the initial pipe preserves a multi-constructor union" Test.int leading
+]

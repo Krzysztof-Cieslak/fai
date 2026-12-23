@@ -14,6 +14,7 @@ type Context = {
   routes : Dict Int TailCells.Route,
   self : Bool,
   shape : Anf.Shape,
+  totals : Set Global.Name,
   typed : FunctionInfo.Typed,
   wrappers : NativeRule.Wrappers
 }
@@ -378,6 +379,7 @@ let application ctx names site head args builder =
     helpers = ctx.helpers,
     lambdas = ctx.lambdas,
     options = ctx.options,
+    totals = ctx.totals,
     typed = ctx.typed
   }
   let prefix = if ctx.self then Pipeline.reversedPrefix environment site else None
@@ -1361,7 +1363,7 @@ let relocate ctx used index method previous =
 
 internal definition : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
 let definition options helpers typed =
-  specialize options helpers Dict.empty Dict.empty Dict.empty typed
+  specialize options helpers Dict.empty Dict.empty Dict.empty Set.empty typed
 
 // A scalar entry may call another generated level, or inline a leaf. Emit
 // only members still reachable from actual calls, including a call in
@@ -1378,7 +1380,7 @@ let members options family pending def =
       if Dict.member id def.generated then
         members options family rest def
       else
-        match specialize options family.leaves Dict.empty Dict.empty Dict.empty typed with
+        match specialize options family.leaves Dict.empty Dict.empty Dict.empty Set.empty typed with
         | Err reason -> Err reason
         | Ok variant ->
           let next = { def with
@@ -1387,10 +1389,10 @@ let members options family pending def =
           }
           members options family (List.append (CallFacts.calls variant) rest) next
 
-internal family : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> ScalarVariants.Family -> Result Anf.Definition String
-let family options helpers factories producers wrappers variants =
+internal family : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> ScalarVariants.Family -> Result Anf.Definition String
+let family options helpers factories producers wrappers totals variants =
   let available = Dict.union variants.leaves helpers
-  match specialize options available factories producers wrappers variants.caller with
+  match specialize options available factories producers wrappers totals variants.caller with
   | Err reason -> Err reason
   | Ok def ->
     if Dict.isEmpty variants.members then
@@ -1402,8 +1404,8 @@ let family options helpers factories producers wrappers variants =
       let targets = Dict.foldl nested (CallFacts.calls def) def.generated
       members options variants targets def
 
-context : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> FunctionInfo.Typed -> Context
-let context options helpers factories producers wrappers typed =
+context : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> FunctionInfo.Typed -> Context
+let context options helpers factories producers wrappers totals typed =
   let local = LocalEvidence.analyze typed
   let lambdas = Dict.map (capture local) (FreeVariables.collect typed.body)
   let shape = Anf.shapeFor typed.layouts options typed.signature
@@ -1423,13 +1425,14 @@ let context options helpers factories producers wrappers typed =
     routes = routes,
     self = true,
     shape = shape,
+    totals = totals,
     typed = typed,
     wrappers = wrappers
   }
 
 internal repeated : FunctionalOptimize.Options -> FunctionInfo.Typed -> MapIterations.Loop -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
 let repeated options typed loop helpers step =
-  let ctx = context options helpers Dict.empty Dict.empty Dict.empty typed
+  let ctx = context options helpers Dict.empty Dict.empty Dict.empty Set.empty typed
   let transition failure item builder =
     inlineBody { ctx with failure = failure } step [item] builder
   let definition pair =
@@ -1444,10 +1447,10 @@ let repeated options typed loop helpers step =
     }
   Result.map definition (RepeatedMap.lower options typed loop transition)
 
-specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> FunctionInfo.Typed -> Result Anf.Definition String
-let specialize options helpers factories producers wrappers source =
+specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> FunctionInfo.Typed -> Result Anf.Definition String
+let specialize options helpers factories producers wrappers totals source =
   let typed = FunctionAliases.expose (ChunkFold.expose options source)
-  let ctx = context options helpers factories producers wrappers typed
+  let ctx = context options helpers factories producers wrappers totals typed
   let lambdas = ctx.lambdas
   match lower ctx (-1) [] typed.body.parameters typed.body.root with
   | Err message -> Err message

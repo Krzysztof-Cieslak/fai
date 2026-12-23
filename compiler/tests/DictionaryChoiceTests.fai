@@ -102,10 +102,10 @@ let alias _ =
     Expect.isTrue source (not (List.any dispatch ops) && Dict.isEmpty def.lambdas && List.length (List.filter captured ops) = 3)
   | Err why -> Expect.fail why
 
-let ineligible _ =
+let ineligible inline =
   let inputs =
     FunctionalBackend.configure { FunctionalOptimize.enabled with
-      inline = false
+      inline = inline
     } (FunctionalBackend.members ["M"] (FunctionalBackend.empty 2048))
   let read rhs db =
     let text =
@@ -116,8 +116,9 @@ let ineligible _ =
   let (_, fresh) = read "if true then d else d" inputs
   let fact = FunctionalBackend.Factory (Global.name "M" "keep")
   match first.result with
-  | Ok (FunctionalBackend.Body _) ->
-    Expect.isTrue "eligibility stays false across an implementation edit" (edited.result = first.result && edited.result = fresh.result && List.member fact edited.trace.runs && not (List.member (FunctionalBackend.Lower target) edited.trace.runs))
+  | Ok (FunctionalBackend.Body def) ->
+    let calls = if inline then [] else [Global.name "M" "keep"]
+    Expect.isTrue "eligibility stays false across an implementation edit" (CallFacts.calls def = calls && edited.result = first.result && edited.result = fresh.result && List.member fact edited.trace.runs && not (List.member (FunctionalBackend.Lower target) edited.trace.runs))
   | _ -> Expect.fail "missing caller"
 
 let forced initializer =
@@ -223,7 +224,9 @@ let tests = Test.describe "dictionary choice reduction" [
     indirect true 1 "interface Box 'a = get : Unit -> 'a\nlet f value =\n  let d = { Box with get u = value }\n  d.get ()"),
   Test.test "large continuations stay shared" large,
   Test.test "five alternatives retain the shared factory" factory,
-  Test.test "an ineligible factory edit cuts off at the summary" ineligible,
+  Test.test "an ineligible factory edit cuts off at the summary" (fun _ -> ineligible false),
+  Test.test "a forwarding helper retains the cutoff with inlining enabled" (fun _ ->
+    ineligible true),
   Test.test "a discarded trapping initializer is still forced" (fun _ -> forced "1 / 0"),
   Test.test "a discarded function initializer still performs its effect" (fun _ ->
     forced "\n  let printed = emit \"once\"\n  fun x -> x + 1"),

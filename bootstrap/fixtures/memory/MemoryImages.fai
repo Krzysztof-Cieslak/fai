@@ -1,0 +1,200 @@
+module MemoryImages
+
+// The test binary contains only reviewed additions to exact SDK sources.
+// Ordinary files use generated paths and never supply a library key.
+type Extension = { name : String, text : String }
+
+let extend item extra bytes =
+  if item.name <> extra.name then
+    bytes
+  else if extra.name = "TextCells" then
+    // The private table fixture needs an independent embedded module.
+    // TextCells is outside its dependencies. Only the module name changes.
+    Bytes.fromString ("module TextCells" ++ String.drop 12 extra.text)
+  else
+    Bytes.concat bytes (Bytes.fromString extra.text)
+
+library : FileSystem -> String -> Extension -> List Library.Module -> FunctionalBackend.Database -> Result FunctionalBackend.Database String / { FileSystem }
+let library fs root extra pending db =
+  match pending with
+  | [] -> Ok db
+  | item :: rest ->
+    match SourceDriver.load fs (root ++ "/" ++ item.path) with
+    | Err reason -> Err reason
+    | Ok bytes ->
+      if Library.authenticate item bytes then
+        let next = FunctionalBackend.put (Library.key item.name) (extend item extra bytes) db
+        library fs root extra rest next
+      else
+        Err ("unexpected SDK source " ++ item.name)
+
+ordinary : FileSystem -> List String -> FunctionalBackend.Database -> Result FunctionalBackend.Database String / { FileSystem }
+let ordinary fs paths db =
+  match paths with
+  | [] -> Ok db
+  | first :: rest ->
+    match SourceDriver.load fs first with
+    | Err reason -> Err reason
+    | Ok bytes -> ordinary fs rest (FunctionalBackend.put first bytes db)
+
+inspect : Console -> List String -> List String -> List String -> FunctionalBackend.Database -> Unit / { Console }
+let inspect console standard paths names db =
+  match names with
+  | [] -> ()
+  | name :: rest ->
+    let owner = Option.withDefault "" (List.head (String.split "." name))
+    let key = Library.key owner
+    let (keys, inputs) =
+      if List.member key standard then
+        (List.filter (fun other -> other <> key) standard, key :: paths)
+      else
+        (standard, paths)
+    let (next, result) = CaseReport.inspect NativeTarget.LinuxX64 keys inputs name db
+    let _ = console.writeLine result
+    inspect console standard paths rest next
+
+// For native runs keep the linker's complete input separate from the
+// image with additional callable exports used by the in-process tests.
+let native keys focus other db =
+  let users = focus :: other
+  let files = List.append users keys
+  let run = FunctionalWorkspace.selected (ScalarWorkspace.Executable focus) files users None db
+  let objects = run.output.objects
+  let target = NativeTarget.LinuxX64
+  let encode _ batch = MachineJson.encodeFor target batch
+  match MachineJson.image target objects [] [] with
+  | Err why -> (run.db, SourceDriver.failure why)
+  | Ok image ->
+    let row = JsonText.object [
+      ("ok", "true"),
+      ("diagnostics", "[]"),
+      ("units", JsonText.array (List.map JsonText.string (Dict.keys objects))),
+      ("image", image),
+      ("aot", JsonText.object (Dict.toList (Dict.map encode objects)))
+    ]
+    (run.db, row)
+
+report : Console -> Bool -> Extension -> List String -> String -> FunctionalBackend.Database -> Unit / { Console }
+let report console linked extra paths names db =
+  let (focus, other, keys) =
+    match paths with
+    | [] ->
+      let root = Library.key extra.name
+      (root, [], List.filter (fun key -> key <> root) Library.keys)
+    | first :: rest -> (first, rest, Library.keys)
+  let (ready, image) =
+    if linked then
+      native keys focus other db
+    else
+      CaseReport.image NativeTarget.LinuxX64 keys focus other db
+  let _ = console.writeLine image
+  inspect console keys (focus :: other) (String.split "," names) ready
+
+// Each inline contract has its own launcher. Emit the actual worker
+// program without embedding command-line arguments or execution results.
+emitContracts : Console -> String -> Int -> Int -> List Global.Name -> FunctionalWorkspace.Run -> FunctionalWorkspace.Run / { Console }
+let emitContracts console path index ordinal pending run =
+  match pending with
+  | [] -> run
+  | id :: rest ->
+    let runner = Global.runner Global.Contract id
+    let (next, result) = FunctionalWorkspace.test NativeTarget.LinuxX64 path runner run
+    match result with
+    | Err problem ->
+      let _ = console.writeLine (SourceDriver.failure (Global.text id ++ ": " ++ problem.message))
+      next
+    | Ok program ->
+      let kind = if String.take 7 id.binding = "$forall" then "forall" else "example"
+      let _ =
+        console.writeLine (JsonText.object [
+          ("index", Int.toString index),
+          ("ordinal", Int.toString ordinal),
+          ("subject", JsonText.string (Global.text id)),
+          ("kind", JsonText.string kind),
+          ("image", MachineJson.request program [] [])
+        ])
+      emitContracts console path index (ordinal + 1) rest next
+
+contractFile : Console -> List String -> FunctionalWorkspace.Run -> String -> FunctionalWorkspace.Run / { Console }
+let contractFile console users run request =
+  match String.splitOnce ":" request with
+  | None -> run
+  | Some (index, file) ->
+    let path =
+      match Int.fromString file with
+      | Some i -> Option.withDefault "" (List.head (List.drop i users))
+      | None -> Library.key file
+    let key = FunctionalBackend.Frontend (FunctionalQueries.File path)
+    let (next, answer) = FunctionalWorkspace.demand key run
+    match answer with
+    | FunctionalBackend.Semantic (FunctionalQueries.Collected moduleFile) ->
+      let position id =
+        match Dict.get id moduleFile.locations with
+        | Some site -> site.binding.start
+        | None -> -1
+      let ids = List.filter Global.contract (Dict.keys moduleFile.headers)
+      let sorted = List.sortBy (fun a b -> compare (position a) (position b)) ids
+      emitContracts console path (Option.withDefault (-1) (Int.fromString index)) 0 sorted next
+    | _ ->
+      let _ = console.writeLine (SourceDriver.failure "missing contract source")
+      next
+
+let contracts console paths selection db =
+  let files = List.append Library.keys paths
+  let requests = String.split "," selection
+  let includeModule state request =
+    match String.splitOnce ":" request with
+    | Some (_, name) ->
+      let key = Library.key name
+      if Library.trusted name key then FunctionalBackend.libraryContracts key true state else state
+    | None -> state
+  let selected = List.foldl includeModule db requests
+  let initial = FunctionalWorkspace.run ScalarWorkspace.Check files selected
+  if List.isEmpty initial.output.diagnostics then
+    let result = List.foldl (contractFile console paths) initial requests
+    console.writeLine (ProjectReply.checked result)
+  else
+    console.writeLine (ProjectReply.checked initial)
+
+// Keep dependency identities and library roles when the reference database
+// contains package sources. Only the normal project loader reads those files.
+packaged : Runtime -> Bool -> Extension -> String -> String -> FunctionalBackend.Database -> Unit / { Console, FileSystem }
+let packaged rt linked extra names directory db =
+  match ProjectInput.load rt.fs directory Set.empty db with
+  | Ok { db = loaded, paths, request = { action = ProjectInput.Image, entry | _ } } ->
+    let rest = Set.toList (Set.remove entry paths)
+    report rt.console linked extra (entry :: rest) names loaded
+  | _ -> rt.console.writeLine (SourceDriver.failure "invalid package image request")
+
+run : Runtime -> String -> String -> String -> String -> List String -> Unit / { Console, FileSystem }
+let run rt sdk mode key names paths =
+  let lookup =
+    if key = "-" && ((mode = "native" && not (List.isEmpty paths)) || mode = "contracts" || mode = "packages" || mode = "packages-native") then
+      Some ("", "")
+    else
+      MemoryFixtures.lookup key
+  match lookup with
+  | None -> rt.console.writeLine (SourceDriver.failure "unknown memory fixture")
+  | Some (name, suffix) ->
+    let extra = { name = name, text = suffix }
+    let db = FunctionalBackend.packages Dict.empty (FunctionalBackend.empty 131072)
+    match library rt.fs sdk extra Library.complete db with
+    | Err reason -> rt.console.writeLine (SourceDriver.failure reason)
+    | Ok initial ->
+      match (mode, paths) with
+      | ("packages", [directory]) -> packaged rt false extra names directory initial
+      | ("packages-native", [directory]) -> packaged rt true extra names directory initial
+      | _ ->
+        match ordinary rt.fs paths initial with
+        | Err reason -> rt.console.writeLine (SourceDriver.failure reason)
+        | Ok db ->
+          if mode = "contracts" && key = "-" then
+            contracts rt.console paths names db
+          else
+            report rt.console (mode = "native") extra paths names db
+
+public main : Runtime -> Unit / { Console, Env, FileSystem }
+let main rt =
+  match rt.env.args () with
+  | sdk :: mode :: key :: names :: paths -> run rt sdk mode key names paths
+  | _ -> rt.console.writeLine (SourceDriver.failure "expected an SDK, fixture and exports")

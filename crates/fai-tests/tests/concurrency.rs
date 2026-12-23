@@ -12,6 +12,9 @@ use std::sync::Mutex;
 use fai_db::Db;
 use indoc::indoc;
 
+#[path = "support/client.rs"]
+mod client;
+
 /// Serializes these tests: the console-capture sink, the live-object counter, and
 /// the scheduler are process-global, so two captures running at once on the test
 /// binary's threads (under `cargo test`) would clobber each other. (Under nextest,
@@ -540,7 +543,7 @@ fn aot_built_concurrent_program_runs() {
 
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = fai_cli::run(
+    let code = client::run(
         [
             "fai",
             "build",
@@ -693,7 +696,13 @@ fn tasks_do_file_io_concurrently() {
     // the blocking pool while the tasks park (so they never stall a worker), and
     // each task dispatches the `fs` capability from inside a spawn thunk (a
     // capability captured by a closure). Four 7-byte payloads sum to 28.
-    let dir = std::env::temp_dir().join(format!("fai-conc-fs-{}", std::process::id()));
+    let dir = if std::env::var_os("FAI_RETAINED_TEST").is_some() {
+        // The image comparison supplies a fresh working directory to each
+        // process. Keep the path embedded in the source identical.
+        std::path::PathBuf::from("io")
+    } else {
+        std::env::temp_dir().join(format!("fai-conc-fs-{}", std::process::id()))
+    };
     std::fs::create_dir_all(&dir).unwrap();
     let path = |i: usize| dir.join(format!("f{i}")).to_str().unwrap().replace('\\', "/");
     let src = format!(
@@ -755,7 +764,7 @@ fn aot_concurrent_program_runs_on_a_single_worker() {
 
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = fai_cli::run(
+    let code = client::run(
         [
             "fai",
             "build",
