@@ -212,6 +212,50 @@ ERRORS = {
     "unbound": ("let value = missing", ["FAI2001"]),
     "signature": ("public let f x = x + 1", ["FAI3003"]),
     "mismatch": ('public value : Int\nlet value = "abc"', ["FAI3004"]),
+    "arithmetic-operand": ("let x = 1 + true", ["FAI3001"]),
+    "boolean-operand": ("let x = 1 && true", ["FAI3001"]),
+    "if-branches": ('let x = if true then 1 else "no"', ["FAI3001"]),
+    "cons-tail": ("let xs = 1 :: [true]", ["FAI3001"]),
+    "list-element": ("let xs = [1, true]", ["FAI3001"]),
+    "application-shape": ("let x = 3 true false", ["FAI3001"]),
+    "self-application": ("let f x = x x", ["FAI3002"]),
+    "function-equality": ("let x = 1 = (fun y -> y)", ["FAI3001", "FAI3006"]),
+    "orphan": ("public missing : Int", ["FAI2005"]),
+    "marker": ("public f : Int -> Int\ninternal let f x = x", ["FAI2009"]),
+    "alternative": ("let f v = match v with | [x] | [] -> x | _ -> 0", ["FAI2025"]),
+    "foreign-private": ('public foreign "host" tick : Unit -> Int / { Clock }', ["FAI2019"]),
+    "foreign-effect": ('internal foreign "host" read : Int -> Int', ["FAI2019", "FAI5002"]),
+    "foreign-arguments": ('foreign "host" read : Int -> List Bool -> Array Int', ["FAI5002", "FAI5003"]),
+    "foreign-result": ('type External = Unit -> List String / { Console }\nforeign "host" read : External',
+                       ["FAI5003"]),
+    "interface-kind": ("interface Odd 'item = run : 'item -> Unit / 'item", ["FAI3019"]),
+    "union-kind": ("type Bad 'a 'e = | Bad 'a 'e (Unit -> Unit / 'e)", ["FAI3019"]),
+    "value-as-effect": ("interface Logger 'e = log : String -> Unit / 'e\n"
+                        "useIt : Logger {} -> Logger Int -> Unit\nlet useIt a b = ()", ["FAI3020"]),
+    "effect-as-value": ("interface Box 'a = read : Unit -> 'a\n"
+                        "useIt : Box { Console } -> Unit\nlet useIt b = ()", ["FAI3020"]),
+    "effect-argument": ("call : (Int -> Unit) -> Unit\nlet call f = ()\n"
+                        'let bad = call (fun n -> stdConsole.writeLine "x")', ["FAI3001"]),
+    "effect-handler": ("call : ((Int -> Unit / { Console }) -> Unit) -> Unit\nlet call h = ()\n"
+                       "narrow : (Int -> Unit) -> Unit\nlet narrow f = ()\nlet bad = call narrow",
+                       ["FAI3001"]),
+    "record-pattern": ("f : { flag : Bool, other : Int } -> Int\nlet f x =\n  match x with\n"
+                       "  | { flag = true } -> 1\n  | { unknown = false | _ } -> 2\n  | _ -> 0",
+                       ["FAI3001", "FAI3001"]),
+    "record-witness": ("let f r =\n  let p = { x = 1, y = 2 }\n  match p with\n  | { x } -> x",
+                       ["FAI4001", "FAI3001"]),
+    "task-witness": ("peek : Task Int -> Int\nlet peek t = match t with | TaskCell n -> n",
+                     ["FAI4001", "FAI2012"]),
+    "interface-projection": ("interface Box = get : Unit -> Int\n"
+                             "take : Box -> Int\nlet take b = b.missing ()", ["FAI3014"]),
+    "interface-extra": ("interface Box = get : Unit -> Int\n"
+                        "let box = { Box with get () = 1, extra = true }", ["FAI3014"]),
+    "interface-order": ("interface Pair =\n  z : Unit -> Int\n  a : Unit -> Int\n"
+                        "let pair = { Pair with }", ["FAI3015"]),
+    "interface-name": ("type Other = Int\nlet box = { Other with run x = 1 + true }",
+                       ["FAI3016", "FAI3001"]),
+    "interface-initializer": ("interface Service = run : Int -> Int\n"
+                              "let service = { Service with run = true }", ["FAI3001"]),
     "integer": ("let x = 18446744073709551616", ["FAI1005"]),
     "intrinsic": ("let a = Prim.hash 42", ["FAI2014"]),
     "contract": ("example: 42", ["FAI3007"]),
@@ -230,6 +274,17 @@ ERRORS = {
                         ["FAI3004"]),
     "duplicate": ("let x = 1\nlet x = 2", ["FAI2004"]),
     "parse": ("let value = (", ["FAI1020", "FAI1020"]),
+}
+
+RELATED_ERRORS = {
+    "module": ("module Same\nlet x = 1", "module Same\nlet y = 2", ["FAI2007", "FAI2007"]),
+    "standard": ("module List\nlet bad = 99",
+                 "module User\nmodule List =\n  let good = 42\nlet chosen = List.good", ["FAI2007"]),
+    "opaque-constructor": ("module Provider\npublic opaque type T = | Hidden Int",
+                           "module User\nlet read t = match t with | Provider.Hidden x -> x",
+                           ["FAI4001", "FAI2018"]),
+    "opaque-record": ("module Provider\npublic opaque type P = { x : Int, y : Int }",
+                      "module User\npublic mk : Provider.P\nlet mk = { x = 1, y = 2 }", ["FAI3018"]),
 }
 
 PACKAGE_ERRORS = {
@@ -288,6 +343,8 @@ def required():
         "test-discarded", "test-discarded-list", "test-discarded-check", "test-discarded-repaired",
         "test-discovery-timeout", "test-cancellation",
         "test-active-edit", "test-active-repair",
+        "headers-generated", "headers-shrink", "headers-custom", "headers-ambiguous",
+        "headers-restored", "headers-internal", "test-nonfinite", "test-unsupported", "test-missing-arm",
         "pure-stream-check", "pure-stream-test",
         "example-failure", "skip-examples", "resolve", "package-check", "package-identity",
         "package-tests", "package-run", "package-build", "invalid-lock", "lock-repaired",
@@ -297,13 +354,15 @@ def required():
         "libraries-check", "libraries-jit", "libraries-aot", "standard-docs", "standard-signature",
         "compiler-project", "compiler-tests", "compiler-query", "compiler-symbols", "compiler-edit-test",
         "compiler-package-build", "compiler-package-self-check", "compiler-query-work",
-        "sample-check", "sample-format", "sample-stream", "sample-row-offsets", "sample-symbols", "sample-tests",
+        "sample-check", "sample-format", "sample-stream", "sample-scopes", "sample-inner-callees",
+        "sample-inner-refs", "sample-row-offsets", "sample-symbols", "sample-tests",
         "sample-foreign-outline",
         "store-symbols", "store-operators", "store-references", "store-jit", "store-aot", "store-tests",
         "catalog-resolve", *("catalog-" + name for name in catalog()[1]),
         *("catalog-member-" + name for name in projects()),
         *("query-" + query[0] for query in QUERIES),
         *("error-" + name for name in ERRORS),
+        *("related-error-" + name for name in RELATED_ERRORS),
         *("package-error-" + name for name in PACKAGE_ERRORS),
     }
 
@@ -517,6 +576,14 @@ def commands(clients, project):
         write(broken, f"module Bad\n// λ\n{source}\n")
         response = clients.pair("error-" + key, project, "check", "--no-examples", status=1)
         check([d["code"] for d in response["diagnostics"]] == codes, f"unexpected {key} diagnostics")
+    peer = project / "Peer.fai"
+    for key, (first, second, codes) in RELATED_ERRORS.items():
+        write(broken, first + "\n")
+        write(peer, "// λ\n" + second + "\n")
+        response = clients.pair("related-error-" + key, project, "check", "--no-examples", status=1)
+        check([d["code"] for d in response["diagnostics"]] == codes,
+              f"unexpected cross-file {key} diagnostics")
+    peer.unlink()
     broken.unlink()
     clients.pair("check-repaired", project, "check", "--no-examples")
     check(clients.status(project) == pids, "daemon restarted after an invalid edit")
@@ -713,6 +780,50 @@ def test_reports(clients, project):
     clients.pair("pure-stream-check", project, "check", "Streams.fai")
     streams = clients.pair("pure-stream-test", project, *options, "Streams.fai")
     check(streams["passed"] == streams["total"] == 3, "incomplete pure stream checks")
+
+
+def generators(clients, project):
+    """Switch the generator for one opaque header type in a warm test session."""
+    path = project / "Cases.fai"
+    options = ["test", "--seed", "42", "--count", "24", "--max-size", "16"]
+    ordinary = ("module Cases\nforall h: Headers.fromList (Headers.toList h) = h\n"
+                "forall hs: List.map (fun h -> Headers.fromList (Headers.toList h)) hs = hs\n")
+    write(path, ordinary)
+    original = clients.pair("headers-generated", project, *options)
+    check(original["total"] == original["passed"] == 2, "incomplete header generators")
+    write(path, "module Cases\nforall h: Headers.toList h = []\nexample: true\n")
+    failure = clients.pair("headers-shrink", project, *options, status=1)
+    first, second = failure["events"]
+    check(first["status"] == "failed" and first["counterexample"] == 'h = [("", "")]'
+          and second["status"] == "passed", "header fields did not generate, shrink or render")
+    custom = ('module Cases\nchosen : Test.Arbitrary Headers\n'
+              'let chosen = { gen = fun size seed -> (Headers.fromList [("X", "chosen")], seed), '
+              'show = fun h -> "chosen", shrink = fun h -> [] }\n')
+    law = 'forall h: Headers.get "X" h = Some "chosen"\n'
+    write(path, custom + law)
+    selected = clients.pair("headers-custom", project, *options)
+    check(selected["total"] == selected["passed"] == 1, "missing custom header generator")
+    write(path, custom + "let other = chosen\n" + law)
+    ambiguous = clients.pair("headers-ambiguous", project, *options, status=1)
+    check(ambiguous["notRun"] == 1 and ambiguous["diagnostics"][0]["code"] == "FAI6006",
+          "multiple header overrides did not prevent generation")
+    write(path, ordinary)
+    equal("default header generator after removal", original, clients.pair("headers-restored", project, *options))
+    write(path, "module Cases\nlet attempt = TextPairs.arbitrary\n")
+    hidden = clients.pair("headers-internal", project, "check", "--no-examples", status=1)
+    check([d["code"] for d in hidden["diagnostics"]] == ["FAI2020"], "the SDK generator escaped its scope")
+    write(path, "module Cases\ntype Ring = | Loop Ring\nlet visit (Loop r) = true\nforall r: visit r\n")
+    recursive = clients.pair("test-nonfinite", project, *options, status=1)
+    check(recursive["notRun"] == 1 and recursive["diagnostics"][0]["code"] == "FAI6005",
+          "an uninhabited recursive binder reached generation")
+    write(path, "module Cases\nexample: const true (fun r -> r.value)\n")
+    unsupported = clients.pair("test-unsupported", project, *options, status=1)
+    check(unsupported["notRun"] == 1 and unsupported["diagnostics"][0]["code"] == "FAI6002",
+          "a missing field offset reached execution")
+    write(path, "module Cases\nforall x: (match Some x with | Some n -> n = x)\n")
+    incomplete = clients.pair("test-missing-arm", project, *options, status=1)
+    check(incomplete["summary"]["blocked"] == 1 and not incomplete["events"]
+          and incomplete["diagnostics"][0]["help"] == "add arms for: None", "missing constructor hint")
 
 
 def deadlines(clients, project):
@@ -1064,7 +1175,7 @@ def samples(clients, project):
     for file in sorted((compiler.ROOT / "samples").glob("*.fai")):
         shutil.copyfile(rebuild.regular(file), project / file.name)
     inventory = rebuild.inventory(project)
-    check({"Streams.fai", "Opaque.fai", "OpaqueClient.fai", "Operators.fai"} <= inventory.keys(),
+    check({"Streams.fai", "InterfaceScopes.fai", "Opaque.fai", "OpaqueClient.fai", "Operators.fai"} <= inventory.keys(),
           "missing language samples")
     clients.pair("sample-check", project, "check", "--no-examples")
     symbols = clients.pair("sample-symbols", project, "query", "symbols")
@@ -1082,6 +1193,20 @@ def samples(clients, project):
     check(result["changed"] == [], "language samples are not canonical")
     answer = clients.pair("sample-stream", project, "run", "Streams.fai", structured=False)
     check(answer == "120\n", "incorrect stream example output")
+    answer = clients.pair("sample-scopes", project, "run", "InterfaceScopes.fai", structured=False)
+    check(answer == "42\n", "an enclosing service displaced the inner instance")
+    children = clients.pair("sample-inner-callees", project, "query", "callees", "InterfaceScopes.Inner.run")
+    inner = "InterfaceScopes.Inner.service"
+    refs = clients.pair("sample-inner-refs", project, "query", "refs", inner)
+    check([edge["symbol"]["path"] for edge in children["edges"]] == [inner],
+          "the inner method uses an enclosing instance")
+    edge, = children["edges"]
+    site, = edge["sites"]
+    span = site["span"]
+    text = (project / "InterfaceScopes.fai").read_bytes()
+    check(refs["target"] == edge["symbol"] and not refs["truncated"] and refs["references"] == [site]
+          and span["file"] == "InterfaceScopes.fai" and text[span["byteStart"]:span["byteEnd"]] == b"service",
+          "the nested declaration and its use have different identities")
     tests = clients.pair("sample-row-offsets", project, "test", "--seed", "42", "--match",
                          "sumWeights", "TailLoops.fai")
     check(tests["total"] == tests["passed"] == 2, "missing empty or concrete row invocation")
@@ -1148,7 +1273,8 @@ def qualify(reference, candidate, folder):
         clients = Clients(reference, candidate, environment(root), output)
         for run, name in ((commands, "workspace"), (capability_queries, "capabilities"),
                           (entry_points, "entry"), (reachability, "reachability"),
-                          (test_reports, "tests"), (deadlines, "deadlines"), (active_edit, "active"),
+                          (test_reports, "tests"), (generators, "generators"),
+                          (deadlines, "deadlines"), (active_edit, "active"),
                           (packages, "packages"), (native_inputs, "native"), (libraries, "libraries"),
                           (samples, "samples"), (store, "store"), (compiler_project, "compiler"),
                           (compiler_build, "compiler-build"), (query_benchmark, "query-work"),

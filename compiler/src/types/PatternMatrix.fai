@@ -119,6 +119,42 @@ let member symbols pair =
   match pair with
   | (symbol, _) -> Set.member symbol symbols
 
+let spelling pair =
+  match pair with
+  | (Constructor id, _) ->
+    if id = Global.nil then "[]" else if id = Global.cons then "_ :: _" else Global.member id
+  | (Literal (Functional.Boolean value), _) -> if value then "true" else "false"
+  | _ -> "_"
+
+// A missing outer constructor can be named without expanding its fields.
+// A gap inside a constructor that already has an arm needs a catch-all.
+internal hint : Dict Global.Name Algebra.Constructor -> List Functional.Pattern -> String
+let hint catalog patterns =
+  let rows = choices (List.map (fun pattern -> [pattern]) patterns) []
+  let present = List.foldl heads Set.empty rows
+  let missing =
+    List.filter (fun item -> not (member present item)) (family catalog (Set.toList present))
+  if List.isEmpty missing then
+    "add the missing arms, or a `_` catch-all"
+  else
+    "add arms for: " ++ String.join ", " (List.map spelling missing)
+
+internal witnesses : Algebra.Definitions -> String -> List String
+let witnesses definitions name =
+  match name with
+  | "Bool" -> ["false", "true"]
+  | "List" -> ["[]", "_ :: _"]
+  | "Unit" -> ["()"]
+  | "*" -> ["(…)"]
+  | _ ->
+    if FieldRow.record name then
+      ["{ … }"]
+    else
+      match Dict.get name definitions with
+      | Some { form = Algebra.Union cases | _ } ->
+        List.map (fun item -> Global.member item.name) cases
+      | _ -> []
+
 let candidates catalog matrix first tail =
   match head first with
   | Functional.Either options ->

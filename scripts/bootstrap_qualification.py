@@ -6,6 +6,7 @@ import tempfile
 
 import bootstrap_cases as cases
 import bootstrap_cli_cases as clients
+import bootstrap_diagnostics as diagnostics
 import bootstrap_differences as differences
 import bootstrap_measure as measure
 import bootstrap_receipts as receipts
@@ -41,7 +42,8 @@ def inputs_for(root, report, part, oracle):
     if part == "cases":
         scripts.extend(["bootstrap_observations", "bootstrap_expression", "bootstrap_history", "bootstrap_intrinsics",
                          "bootstrap_corpus", "bootstrap_space", "bootstrap_origins", "bootstrap_retained",
-                         "bootstrap_differences"])
+                          "bootstrap_differences", "bootstrap_diagnostics", "bootstrap_compatibility",
+                          "bootstrap_portable"])
         sources["fixtures"] = rebuild.inventory(root / "bootstrap/fixtures/intrinsics")
         sources["targetTests"] = compiler.file_digest(root / "compiler/tests/NativeTargetTests.fai")
         sources["compiler"] = compiler.source_id(root)
@@ -99,7 +101,8 @@ def execute(part, root, out, folder, seed, inputs, binaries, baseline, oracle):
         verified = cases.qualify(root, tools, oracle, target, profile)
         binary = retained.executable(root, profile)
         images = retained.run(root, tools, oracle, binary, target / "retained", retained.selected(binary))
-        return {**verified, "retained": images}
+        public = diagnostics.qualify(inputs, compiler_two, target)
+        return {**verified, "retained": images, "diagnostics": public}
     if part == "clients":
         return clients.qualify(root, inputs, binaries["three"], target)
     if part == "ownership":

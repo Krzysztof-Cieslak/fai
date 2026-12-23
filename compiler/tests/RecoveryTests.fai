@@ -237,8 +237,138 @@ let application _ =
     Expect.isTrue issue.message (path = "Main" && issue.span = Syntax.span 26 41 && issue.code = "FAI3001" && issue.message = "type mismatch in function application: `Function` vs `'a -> 'b / _`")
   | _ -> Expect.fail "expected an opaque function mismatch"
 
+let hint text expected =
+  match (DataTests.check text).output.diagnostics with
+  | [{ issue | _ }] -> Expect.isTrue text (issue.code = "FAI4001" && issue.help = Some expected)
+  | _ -> Expect.fail ("expected one coverage error: " ++ text)
+
+let genericHint = "add the missing arms, or a `_` catch-all"
+
+let mismatch term fragment role actual required =
+  let text = "// π\nlet value = " ++ term
+  let expected = "type mismatch in " ++ role ++ ": `" ++ actual ++ "` vs `" ++ required ++ "`"
+  match (DataTests.check text).output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue issue.message (issue.code = "FAI3001" && issue.message = expected && Syntax.spelling (source text) issue.span = fragment)
+  | _ -> Expect.fail term
+
+let operands _ =
+  let text = "let value = true + \"not a number\""
+  match (DataTests.check text).output.diagnostics with
+  | [left, right] ->
+    Expect.isTrue "both operands are checked against the same numeric requirement" (left.issue.message = "type mismatch in an arithmetic operand: `Bool` vs `'a`" && right.issue.message = "type mismatch in an arithmetic operand: `String` vs `'a`" && left.issue.span = right.issue.span)
+  | _ -> Expect.fail text
+
+let infinite _ =
+  let text = "let omega x = x x"
+  match (DataTests.check text).output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue issue.message (issue.code = "FAI3002" && issue.message = "infinite type while checking function application" && Syntax.spelling (source text) issue.span = "x x")
+  | _ -> Expect.fail text
+
+let applyType _ =
+  let text = "f : String -> Int\nlet f _ = 0\nlet n = f true"
+  match (DataTests.check text).output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue issue.message (issue.message = "type mismatch in function application: `Bool` vs `String`" && Syntax.spelling (source text) issue.span = "f true")
+  | _ -> Expect.fail text
+
+let compareFunction _ =
+  let text = "let f = 1 = (fun x -> x)"
+  match (DataTests.check text).output.diagnostics with
+  | [first, second] ->
+    Expect.isTrue text (first.issue.message = "type mismatch in the operands of `=`: `'a` vs `'a -> 'a`" && second.issue.code = "FAI3006" && first.issue.span = second.issue.span)
+  | _ -> Expect.fail text
+
+let operandEdit _ =
+  let program expression = "let stable x = x\nlet value = " ++ expression
+  let change text db =
+    FunctionalWorkspace.run ScalarWorkspace.Check ["M"] (FunctionalBackend.put "M" (source text) db)
+  let original = program "1 + true"
+  let initial = DataTests.check original
+  let edited = "// λ\n" ++ program "1.0 + true"
+  let changed = change edited initial.db
+  let good = program "1.0 + 2"
+  let fixed = change good changed.db
+  let restored = change original fixed.db
+  let stable = FunctionalBackend.Frontend (FunctionalQueries.Infer [Global.name "M" "stable"])
+  match (initial.output.diagnostics, changed.output.diagnostics) with
+  | ([a], [b]) ->
+    Expect.isTrue b.issue.message (a.issue.message = "type mismatch in an arithmetic operand: `Bool` vs `'a`" && b.issue.message = "type mismatch in an arithmetic operand: `Bool` vs `Float`" && Syntax.spelling (source edited) b.issue.span = "1.0 + true" && not (List.member stable changed.trace.runs) && changed.output = (DataTests.check edited).output && fixed.output = (DataTests.check good).output && List.isEmpty fixed.output.diagnostics && restored.output = initial.output)
+  | _ -> Expect.fail "expected one mismatch on each edit"
+
+let hintEdit _ =
+  let body = "let f x = match x with | Red -> 1"
+  let first = "type Color = Red | Blue\n" ++ body
+  let changed = "type Color = Red | Yellow | Blue\n" ++ body
+  let run text db =
+    FunctionalWorkspace.run ScalarWorkspace.Check ["M"] (FunctionalBackend.put "M" (source text) db)
+  let initial = DataTests.check first
+  let edited = run changed initial.db
+  let restored = run first edited.db
+  match edited.output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue "a new constructor changes the hint without moving the use in its body" (issue.help = Some "add arms for: Yellow, Blue" && edited.output = (DataTests.check changed).output && initial.output = restored.output)
+  | _ -> Expect.fail "missing updated coverage error"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "independent declaration and body errors" [
+  Test.test "report a number used as a Boolean before defaulting" (fun _ ->
+    mismatch "1 && true" "1 && true" "a boolean operand" "'a" "Bool"),
+  Test.test "the right arithmetic operand is measured against the left" (fun _ ->
+    mismatch "1.5 + false" "1.5 + false" "an arithmetic operand" "Bool" "Float"),
+  Test.test "an invalid left operand cannot determine the numeric result" (fun _ ->
+    mismatch "true + 1" "true + 1" "an arithmetic operand" "Bool" "'a"),
+  Test.test "two different invalid arithmetic operands have separate descriptions" operands,
+  Test.test "negation requires a number" (fun _ ->
+    mismatch "-false" "-false" "a negation" "Bool" "'a"),
+  Test.test "a cons tail must be a list of the head type" (fun _ ->
+    mismatch "1 :: false" "1 :: false" "a `::` tail" "Bool" "List 'a"),
+  Test.test "a list element mismatch names the previously established type first" (fun _ ->
+    mismatch "[1, true]" "true" "a list element" "'a" "Bool"),
+  Test.test "an array element mismatch is located on the element" (fun _ ->
+    mismatch "[| true, 3 |]" "3" "an array element" "Bool" "'a"),
+  Test.test "the condition is checked independently of the branches" (fun _ ->
+    mismatch "if 3 then true else true" "3" "an `if` condition" "'a" "Bool"),
+  Test.test "an if mismatch displays the unresolved integer" (fun _ ->
+    mismatch "if true then 1 else false" "false" "the branches of an `if`" "'a" "Bool"),
+  Test.test "ordering operands display the numeric constraint" (fun _ ->
+    mismatch "3 < true" "3 < true" "a comparison operand" "Bool" "'a"),
+  Test.test "equality operands display the required Boolean" (fun _ ->
+    mismatch "true = 1" "true = 1" "an equality operand" "'a" "Bool"),
+  Test.test "an incompatible function on the right still reports invalid equality" compareFunction,
+  Test.test "concatenation keeps the operator application label" (fun _ ->
+    mismatch "true ++ \"a\"" "true ++ \"a\"" "an operator application" "Bool" "String"),
+  Test.test "a field access describes the open record shape" (fun _ ->
+    mismatch "true.foo" "true.foo" "a record field access" "Bool" "{ foo : 'a | _ }"),
+  Test.test "an update describes the required old record shape" (fun _ ->
+    mismatch "{ true with x = 2 }" "{ true with x = 2 }" "a record update" "Bool" "{ x : 'a | _ }"),
+  Test.test "an invalid application reports the demanded function shape" (fun _ ->
+    mismatch "3 true" "3 true" "function application" "'a" "'a -> 'b / _"),
+  Test.test "a known function reports the argument and expected parameter" applyType,
+  Test.test "self-application locates the infinite function type" infinite,
+  Test.test "numeric evidence and Unicode positions follow an edit and revert" operandEdit,
+  Test.test "a match in a property names the missing option" (fun _ ->
+    hint "forall x: (match Some x with | Some n -> n = x)" "add arms for: None"),
+  Test.test "missing arms follow declaration order" (fun _ ->
+    hint "type Color = Red | Yellow | Blue\nlet f x = match x with | Red -> 1" "add arms for: Yellow, Blue"),
+  Test.test "all or-pattern alternatives contribute to the hint" (fun _ ->
+    hint "type T = A | B | C\nlet f x = match x with | (A | C) -> 0" "add arms for: B"),
+  Test.test "a nested constructor keeps its lexical qualifier" (fun _ ->
+    hint "module A =\n  type T = A | B\n  let f x = match x with | A -> 1" "add arms for: A.B"),
+  Test.test "a missing list tail case uses cons notation" (fun _ ->
+    hint "let f xs = match xs with | [] -> 0" "add arms for: _ :: _"),
+  Test.test "a missing empty list uses brackets" (fun _ ->
+    hint "let f xs = match xs with | x :: _ -> x" "add arms for: []"),
+  Test.test "a Boolean under an as-pattern keeps its missing alternative" (fun _ ->
+    hint "let f x = match x with | true as t -> t" "add arms for: false"),
+  Test.test "a missing inner field does not name a covered constructor" (fun _ ->
+    hint "let f x = match x with | Some 1 -> 1 | None -> 0" genericHint),
+  Test.test "integer literal domains use a catch-all hint" (fun _ ->
+    hint "let f x = match x with | 4 -> 4" genericHint),
+  Test.test "a refutable parameter suggests a match" (fun _ ->
+    hint "let f (Some n) = n" "bind a variable and handle the alternatives with `match`"),
+  Test.test "editing the declaration updates the missing arms and reverts cleanly" hintEdit,
   Test.test "every redundant arm and the uncovered scrutinee retain their byte ranges" repeatedArms,
   Test.test "an incompatible arm result leaves unreachable arms visible" armResult,
   Test.test "one incomplete match does not suppress a later match" independent,
@@ -255,7 +385,7 @@ let tests = Test.describe "independent declaration and body errors" [
     ("FAI2012", "Hidden x")
   ]),
   Test.test "a malformed effect argument still exposes a private atom" (fun _ -> diagnostics "interface Hidden = run : Unit -> Unit / { Hidden }\npublic type Surface = Stream Int { Hidden }" [
-    ("FAI3020", "Stream Int { Hidden }"),
+    ("FAI3020", "{ Hidden }"),
     ("FAI2015", "Hidden")
   ]),
   Test.test "recursive imports stop at missing export signatures" cycle,

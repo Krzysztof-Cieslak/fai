@@ -17,6 +17,36 @@ let shadow _ =
     "let number = 40\nmodule N =\n  let number = true\n  module Deeper =\n    let choose = if number then M.number else 0\nlet answer = N.Deeper.choose + 2"
   successful source "let answer = 42"
 
+let reference source binding expected =
+  let db = FunctionalBackend.members ["M", "Use"] (start source "let answer = 0")
+  let query = FunctionalQueries.Body (Global.name "M.Inner" binding)
+  let (_, result) = Query.get (FunctionalBackend.Frontend query) db
+  match result.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Definition body)) ->
+    Expect.isTrue source (List.sort body.globals = List.sort expected)
+  | _ -> Expect.fail ("missing resolved body: " ++ source)
+
+let service _ =
+  let source =
+    "interface Service = run : Int -> Int\nmodule Inner =\n  let service = { Service with run x = x + 1 }\n  let run x = service.run x\nlet service = { Service with run x = x + 2 }"
+  reference source "run" [Global.name "M.Inner" "service"]
+
+let shadowEdit _ =
+  let text declaration =
+    "let flag = 42\nmodule Inner =\n  let read = flag\n" ++ declaration ++ "let outside = flag"
+  let before = text ""
+  let after = text "  let flag = true\n"
+  let initial = compile (start before "let answer = 0")
+  let change source db = compile (put "M" ("module M\n" ++ source) db)
+  let inner = change after initial.db
+  let fresh = compile (start after "let answer = 0")
+  let restored = change before inner.db
+  let scheme run scope name =
+    Option.map (fun sig -> sig.scheme) (Dict.get (Global.name scope name) run.output.signatures)
+  let reader = FunctionalBackend.Object (Global.name "M.Inner" "read")
+  let outside = FunctionalBackend.Object (Global.name "M" "outside")
+  Expect.isTrue "adding a later declaration redirects only the nested lookup" (List.isEmpty initial.output.diagnostics && List.isEmpty inner.output.diagnostics && scheme initial "M.Inner" "read" = Some Poly.int && scheme inner "M.Inner" "read" = Some Poly.bool && scheme inner "M" "outside" = Some Poly.int && List.member reader inner.trace.runs && not (List.member outside inner.trace.runs) && inner.output = fresh.output && restored.output = initial.output)
+
 let constructors _ =
   let source =
     "module Inner =\n  public type Value = | Value Int\n  public extract : Value -> Int\n  let extract (Value n) = n"
@@ -61,6 +91,22 @@ let moved _ =
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "nested scopes" [
   Test.test "prefer the nearest lexical binding" shadow,
+  Test.test "a local service wins even when the outer method has the same type" service,
+  Test.test "a nested function calls itself before an outer namesake" (fun _ -> reference "let f x = x\nmodule Inner =\n  let f n = if n = 0 then 0 else f (n - 1)" "f" [
+    Global.name "M.Inner" "f"
+  ]),
+  Test.test "a bare value and its qualified parent can occur together" (fun _ -> reference "let x = 1\nmodule Inner =\n  let x = 2\n  let both = (x, M.x)" "both" [
+    Global.name "M.Inner" "x",
+    Global.name "M" "x"
+  ]),
+  Test.test "a parameter wins over both module bindings" (fun _ -> reference "let x = 1\nmodule Inner =\n  let x = 2\n  let local x = x" "local" []),
+  Test.test "the nearest constructor is used in patterns and expressions" (fun _ -> reference "type Outer = | Pick String\nmodule Inner =\n  type Value = | Pick Int\n  let run x = match x with | Pick n -> Pick (n + 1)" "run" [
+    Global.name "M.Inner" "Pick"
+  ]),
+  Test.test "a symbolic name follows the same lexical order" (fun _ -> reference "let (<+>) a b = a + b\nmodule Inner =\n  let (<+>) a b = a - b\n  let pair a b = a <+> b" "pair" [
+    Global.name "M.Inner" "<+>"
+  ]),
+  Test.test "adding and removing a local shadow restores the earlier dependency" shadowEdit,
   Test.test "qualify nested constructors and values" constructors,
   Test.test "resolve a parent interface in a nested instance" enclosingInterface,
   Test.test "observe opacity at the file boundary" opacity,

@@ -413,6 +413,26 @@ let equations pending seen state =
 internal unify : Poly.Id -> Poly.Id -> State -> Result State Problem
 let unify left right state = equations [(left, right)] Set.empty state
 
+// Even when a record pattern has the wrong labels, its known fields have
+// the scrutinee's types. The fresh variables for unknown fields stay free
+// until their subpatterns are checked.
+internal recoverFields : Poly.Id -> Dict String Poly.Id -> State -> State
+let recoverFields expected fields state =
+  let (_, cell, next) = resolve expected state
+  match cell with
+  | Node name args ->
+    match FieldRow.decode name args with
+    | Some row ->
+      match flatten row next with
+      | Ok (actual, ready) ->
+        let pairs = Dict.foldl (common fields) [] actual.fields
+        match equations pairs Set.empty ready with
+        | Ok solved -> solved
+        | Err _ -> state
+      | Err _ -> state
+    | None -> state
+  | _ -> state
+
 let share tail remaining state =
   match remaining with
   | [] -> Ok state

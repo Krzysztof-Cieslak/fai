@@ -1,0 +1,117 @@
+module DeclarationTests
+
+let observed text item =
+  let issue = item.issue
+  (issue.code, Syntax.spelling (Bytes.fromString ("module M\n" ++ text)) issue.span, issue.message, issue.help)
+
+let diagnose text expected =
+  let result = DataTests.compile text
+  let details = List.map (observed text) result.output.diagnostics
+  Expect.isTrue text (details = expected && Dict.isEmpty result.output.objects)
+
+let foreignVisibility target marker name =
+  ("FAI2019", target, "the foreign declaration `" ++ name ++ "` cannot be `" ++ marker ++ "`", Some "expose a foreign function through a capability interface, not directly")
+
+let missingCapability target name =
+  ("FAI5002", target, "the foreign declaration `" ++ name ++ "` must name a capability in its effect row, e.g. `/ { Console }`", None)
+
+let unsupported target name bad =
+  ("FAI5003", target, "the foreign declaration `" ++ name ++ "` uses the type `" ++ bad ++ "`, which cannot cross the FFI boundary (use `Int`, `Float`, `Bool`, or `String`)", None)
+
+let exported _ =
+  let text = "public foreign \"clock\" tick : Unit -> Int / { Clock }"
+  diagnose text [foreignVisibility text "public" "tick"]
+
+let internalForeign _ =
+  let text = "internal foreign \"sym\" f : Int -> Int"
+  diagnose ("// λ\n" ++ text) [foreignVisibility text "internal" "f", missingCapability text "f"]
+
+let independent _ =
+  let text = "internal foreign \"foreign_list\" wrap : Int -> List Bool -> Array Int"
+  diagnose text [
+    foreignVisibility text "internal" "wrap",
+    missingCapability text "wrap",
+    unsupported text "wrap" "List Bool"
+  ]
+
+let noEffect _ =
+  let text = "foreign \"clock\" now : Unit -> Int"
+  diagnose text [missingCapability text "now"]
+
+let wrongType _ =
+  let text = "foreign \"host_sum\" sumList : List Int -> Int / { Console }"
+  diagnose text [unsupported text "sumList" "List Int"]
+
+let badAlias _ =
+  let text = "foreign \"host\" read : FromHost"
+  diagnose ("type FromHost = Int -> List String / { Console }\n" ++ text) [
+    unsupported text "read" "List String"
+  ]
+
+let opaqueForeign _ =
+  let text = "public foreign \"host\" read : Int -> Int / { Console }"
+  let first =
+    FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) (FunctionalBackend.empty 2048)
+  let user =
+    FunctionalBackend.put "User" (Bytes.fromString "module User\nlet useIt = M.read 1") first
+  let output = (FunctionalWorkspace.run ScalarWorkspace.Objects ["M", "User"] user).output
+  Expect.isTrue "an invalid marker cannot publish a callable foreign function" (List.map (fun d ->
+    (d.path, d.issue.code)) output.diagnostics = [
+    ("M", "FAI2019"),
+    ("User", "FAI2003")
+  ] && Dict.isEmpty output.objects && Dict.isEmpty output.signatures)
+
+let foreignEdit _ =
+  let original = "type Action = Unit -> Int\ninternal foreign \"clock\" tick : Action"
+  let repair = "type Action = Unit -> Int / { Clock }\nforeign \"clock\" tick : Action"
+  let run text db =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db)
+  let bad = DataTests.compile original
+  let good = run repair bad.db
+  let shifted = run ("// 界\n" ++ original) good.db
+  let restored = run original shifted.db
+  let codes row = List.map (fun d -> d.issue.code) row.output.diagnostics
+  Expect.isTrue "the expanded type governs capability checking" (codes bad = [
+    "FAI2019",
+    "FAI5002"
+  ] && good.output = (DataTests.compile repair).output && codes good = [] && Dict.member "M.tick" good.output.objects && shifted.output = (DataTests.compile ("// 界\n" ++ original)).output && restored.output = bad.output)
+
+let orphan _ =
+  let text = "public f : Int"
+  diagnose text [("FAI2005", text, "`f` has a signature but no binding", None)]
+
+let visibility _ =
+  let binding = "internal let f x = x"
+  diagnose ("public f : Int -> Int\n" ++ binding) [
+    ("FAI2009", binding, "`f` has a signature, so its visibility must be declared there, not on the binding", None)
+  ]
+
+let alternative _ =
+  let text = "(* λ *) let f x = match x with | [n] | [] -> n | _ -> 0"
+  diagnose text [
+    ("FAI2025", "[]", "or-pattern alternatives must bind the same names", Some "bind the same names as the first alternative, or use separate arms")
+  ]
+
+let nested _ =
+  let text = "let f x = match x with | [([a] | [b])] -> a | _ -> 0"
+  diagnose text [
+    ("FAI2025", "[b]", "or-pattern alternatives must bind the same names", Some "bind the same names as the first alternative, or use separate arms")
+  ]
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "declaration diagnostics" [
+  Test.test "an exported native declaration names the forbidden marker" exported,
+  Test.test "an internal foreign declaration still needs an effect" internalForeign,
+  Test.test "visibility, capability and the first unsupported argument are independent" independent,
+  Test.test "a missing capability identifies the source name" noEffect,
+  Test.test "the unsupported native argument keeps its complete applied type" wrongType,
+  Test.test "a native return alias expands before boundary validation" badAlias,
+  Test.test "a rejected foreign export remains private to its file" opaqueForeign,
+  Test.test "a repaired native signature emits code and a revert restores both diagnostics" foreignEdit,
+  Test.test "an orphan signature identifies its missing binding" orphan,
+  Test.test "a repeated visibility marker points to the binding" visibility,
+  Test.test "missing names in an alternative carry repair guidance" alternative,
+  Test.test "nested alternatives identify the inconsistent branch" nested
+]

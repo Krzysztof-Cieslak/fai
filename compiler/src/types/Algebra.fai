@@ -5,7 +5,7 @@ internal type Variant = { fields : List Poly.Ty, name : Global.Name }
 internal type Form =
   | Alias Poly.Ty
   | Union (List Variant)
-  | Methods (Dict String Poly.Ty)
+  | Methods { names : List String, types : Dict String Poly.Ty }
 
 internal type Definition = {
   arity : Int,
@@ -107,10 +107,10 @@ let variants ctx params ids reversed =
         let entry = variant (Global.name ctx.scope first.name) types
         variants ctx params rest (entry :: reversed)
 
-methods : TypeSyntax.Context -> List String -> List Ast.MethodSig -> Dict String Poly.Ty -> Result Form Syntax.Issue
+methods : TypeSyntax.Context -> List String -> List Ast.MethodSig -> Dict String Poly.Ty -> Result (Dict String Poly.Ty) Syntax.Issue
 let methods ctx parameters pending types =
   match pending with
-  | [] -> Ok (Methods types)
+  | [] -> Ok types
   | first :: rest ->
     if Dict.member first.name types then
       Err (issue "FAI2004" first.span ("duplicate method `" ++ first.name ++ "`"))
@@ -129,9 +129,9 @@ let read ctx id =
     else
       match methods ctx parameters signatures Dict.empty with
       | Err e -> Err e
-      | Ok form -> Ok {
+      | Ok types -> Ok {
         arity = List.length parameters,
-        form = form,
+        form = Methods { names = List.map (fun item -> item.name) signatures, types = types },
         hidden = false,
         id = Global.name ctx.scope name,
         visibility = visibility
@@ -178,7 +178,7 @@ let failure code message = Err (Global.problem code message)
 // syntax supplies the current byte coordinates when the issue is reported.
 let typeFailure name count code message =
   let problem = Global.problem code message
-  Err { problem with typeUse = Some (None, name, count) }
+  Err { problem with detail = Global.TypeUse None name count }
 
 internal hiddenType : String -> String -> String
 let hiddenType scope name =
@@ -202,7 +202,7 @@ let exposure surfaceVisibility typeVisibility name =
 
 let surfaceFailure ctx declaration name count =
   let reason = exposure ctx.visibility declaration.visibility name
-  Err { reason with typeUse = Some (None, name, count) }
+  Err { reason with detail = Global.TypeUse None name count }
 
 effectAtoms : Context -> List String -> Set String -> Result (Set String) Global.Problem
 let effectAtoms ctx pending found =
@@ -292,7 +292,7 @@ let named ctx name values count left =
         else if Set.member name ctx.active then
           let reason =
             Global.problem "FAI3013" ("the type alias `" ++ Global.member declaration.id ++ "` refers to itself")
-          Err { reason with typeUse = Some (ctx.alias, name, count) }
+          Err { reason with detail = Global.TypeUse ctx.alias name count }
         else
           let next = { ctx with
             active = Set.insert name ctx.active,
@@ -374,8 +374,8 @@ let construct definitions name declaration result =
         let family = List.map head (List.zip (List.range 0 (List.length cases)) cases)
         constructors definitions declaration target family (List.zip family cases) acc
     let locate problem =
-      match problem.typeUse with
-      | Some (Some owner, _, _) -> (owner, problem)
+      match problem.detail with
+      | Global.TypeUse (Some owner) _ _ -> (owner, problem)
       | _ -> (declaration.id, problem)
     Result.mapError locate checked
 
@@ -407,7 +407,7 @@ let interfaces definitions name declaration result =
   match (result, declaration.form) with
   | (Ok known, Methods methods) ->
     let view scope =
-      Dict.foldl (normalizeMethod definitions declaration scope) (Ok Dict.empty) methods
+      Dict.foldl (normalizeMethod definitions declaration scope) (Ok Dict.empty) methods.types
     match (view declaration.id.scope, view "") with
     | (Ok local, Ok exported) ->
       let info = {
@@ -426,7 +426,7 @@ let describe _ declaration =
     match declaration.form with
     | Alias ty -> [ty]
     | Union cases -> List.concatMap (fun v -> v.fields) cases
-    | Methods methods -> Dict.values methods
+    | Methods methods -> Dict.values methods.types
   { arity = declaration.arity, id = declaration.id, types = types }
 
 type Issues = List (Global.Name * Global.Problem)
@@ -468,7 +468,9 @@ let contextual kinds _ declaration =
     | Alias body -> Alias (normalize body)
     | Union cases ->
       Union (List.map (fun v -> { v with fields = List.map normalize v.fields }) cases)
-    | Methods methods -> Methods (Dict.map (fun _ ty -> normalize ty) methods)
+    | Methods methods -> Methods { methods with
+      types = Dict.map (fun _ ty -> normalize ty) methods.types
+    }
   { declaration with form = form }
 
 // A closed product of nullary type references can neither introduce a kind

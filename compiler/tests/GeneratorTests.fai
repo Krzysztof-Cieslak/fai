@@ -92,6 +92,47 @@ let customType ty =
     | Ok graph -> Dict.get ty graph.shapes = Some (ArbitraryGraph.Custom customId)
     | Err _ -> false
 
+let nativeTable moduleName overrides nested =
+  let table = Global.name moduleName "Table"
+  let element = Poly.atom (Global.text table)
+  let header = Poly.atom "Headers.Headers"
+  let declaration = {
+    arity = 0,
+    form = Algebra.Union [{ fields = [Poly.int], name = Global.name moduleName "Storage" }],
+    hidden = true,
+    id = table,
+    visibility = Ast.Internal
+  }
+  let definitions = Dict.insert (Global.text table) declaration Algebra.defaults
+  match Algebra.build definitions with
+  | Err _ -> Expect.fail "missing table type"
+  | Ok env ->
+    let catalog = { env with representations = Dict.singleton "Headers.Headers" element }
+    let input = if nested then Poly.list header else header
+    let ty = if Dict.isEmpty overrides then element else header
+    match ArbitraryGraph.build catalog overrides driver input with
+    | Err issue -> Expect.fail issue.message
+    | Ok graph ->
+      let expected =
+        if Dict.isEmpty overrides then Global.name "TextPairs" "arbitrary" else customId
+      let selected = Dict.get ty graph.shapes
+      if moduleName = "TextPairs" then
+        Expect.isTrue "the logical generator replaces the native placeholder" (selected = Some (ArbitraryGraph.Custom expected) && Dict.isEmpty graph.helpers && not (Dict.member Poly.int graph.shapes))
+      else
+        Expect.isTrue "a user table keeps its constructor" (Dict.member element graph.helpers && Dict.member Poly.int graph.shapes)
+
+let refusal source code message =
+  let (_, result) = fresh source
+  match result.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Problem error)) ->
+    Expect.isTrue error.reason.message (error.reason.code = code && error.reason.message = message)
+  | _ -> Expect.fail ("expected " ++ code)
+
+let ambiguous _ =
+  let text =
+    "type Color = Red | Blue\nlet arb = { gen = fun size seed -> (Red, seed + size), show = fun c -> if c = Blue then \"B\" else \"R\", shrink = fun c -> if c = Blue then [Red] else [Blue] }\nlet other = arb\nforall c: c = Red"
+  refusal text "FAI6006" "more than one `Arbitrary` is defined for `Color`"
+
 let recursiveSequence kind helper =
   let source =
     "type Rose = | Rose (" ++ kind ++ " Rose)\nlet root (Rose xs) = true\nforall value: root value"
@@ -146,6 +187,17 @@ let tests = Test.describe "property generators" [
       fields = Dict.empty,
       tail = None
     }))),
+  Test.test "a header uses the logical pair generator" (fun _ ->
+    nativeTable "TextPairs" Dict.empty false),
+  Test.test "headers nested in lists still use the logical generator" (fun _ ->
+    nativeTable "TextPairs" Dict.empty true),
+  Test.test "a header override wins before expanding the opaque alias" (fun _ ->
+    nativeTable "TextPairs" (entries (Poly.atom "Headers.Headers")) true),
+  Test.test "another module may define its own Table and Storage" (fun _ ->
+    nativeTable "M.TextPairs" Dict.empty false),
+  Test.test "ambiguous generator errors use the declared type name" ambiguous,
+  Test.test "an uninhabited binder names the recursive type" (fun _ ->
+    refusal "type Ring = | Loop Ring\nlet visit (Loop r) = true\nforall r: visit r" "FAI6005" "type `Ring` has no finite value (every constructor is recursive)"),
   Test.test "builtins retain their own generators" (fun _ ->
     Expect.isTrue "builtins and standard wrappers" (not (List.any customType [
       Poly.int,

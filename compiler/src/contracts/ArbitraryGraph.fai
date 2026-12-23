@@ -69,7 +69,10 @@ let ground ty =
   | _ -> ty
 
 let unsupported ty =
-  Err (Global.problem "FAI6002" ("cannot generate values of type `" ++ Poly.show ty ++ "`"))
+  Err (Global.problem "FAI6002" ("cannot generate values of type `" ++ TypeDisplay.show ty ++ "`"))
+
+internal textPairs : Global.Name
+let textPairs = Global.name "TextPairs" "arbitrary"
 
 // Keep nominal custom generators distinct even for two opaque aliases
 // with identical representations. Only the generator implementation sees
@@ -114,8 +117,12 @@ let structural catalog overrides ty name args =
   match (Poly.fields ty, Dict.get name catalog.definitions) with
   | (Some { fields, tail = None }, _) ->
     if Dict.size fields <= 32 then Ok (Record (Dict.toList fields)) else Err limit
-  | (_, Some { form = Algebra.Union cases | _ }) ->
-    if List.length cases <= 64 then variants catalog overrides args cases [] else Err limit
+  | (_, Some { form = Algebra.Union cases, id | _ }) ->
+    // The native table's Storage constructor describes its type only.
+    // Generate, shrink and render its logical ordered pairs through the SDK.
+    if id = Global.name "TextPairs" "Table" && List.isEmpty args then
+      Ok (Custom textPairs)
+    else if List.length cases <= 64 then variants catalog overrides args cases [] else Err limit
   | _ -> unsupported ty
 
 let inspect catalog overrides ty =
@@ -127,7 +134,8 @@ let inspect catalog overrides ty =
       match Dict.getOr [] ty overrides with
       | [] -> structural catalog overrides ty name args
       | [id] -> Ok (Custom id)
-      | _ -> Err (Global.problem "FAI6006" ("more than one Arbitrary for `" ++ Poly.show ty ++ "`"))
+      | _ ->
+        Err (Global.problem "FAI6006" ("more than one `Arbitrary` is defined for `" ++ TypeDisplay.show ty ++ "`"))
   | _ -> unsupported ty
 
 let children shape =
@@ -218,7 +226,7 @@ let build catalog overrides id ty =
     let ranks = rank shapes Dict.empty
     match List.find (fun key -> not (Dict.member key ranks)) (Dict.keys shapes) with
     | Some key ->
-      Err (Global.problem "FAI6005" ("no finite value of type `" ++ Poly.show key ++ "`"))
+      Err (Global.problem "FAI6005" ("type `" ++ TypeDisplay.show key ++ "` has no finite value (every constructor is recursive)"))
     | None -> Ok {
       helpers = Dict.foldl (assign id) Dict.empty shapes,
       ranks = ranks,

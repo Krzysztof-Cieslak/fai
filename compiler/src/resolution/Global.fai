@@ -95,15 +95,19 @@ let nil = name "$List" "Nil"
 internal cons : Name
 let cons = name "$List" "Cons"
 
-internal type Problem = {
-  code : String,
-  help : Option String,
-  message : String,
-  typeUse : Option (Option Name * String * Int)
-}
+// Stable identities and parameter positions survive movement and renaming.
+// The current file supplies spellings and ranges only at diagnostic time.
+internal type Detail =
+  | Plain
+  | TypeUse (Option Name) String Int
+  | MixedParameters (List Int)
+  | ArgumentKinds (Dict String (Set Int))
+  | MissingFamily String
+
+internal type Problem = { code : String, detail : Detail, help : Option String, message : String }
 
 internal problem : String -> String -> Problem
-let problem code message = { code = code, help = None, message = message, typeUse = None }
+let problem code message = { code = code, detail = Plain, help = None, message = message }
 
 internal issue : Syntax.Span -> Problem -> Syntax.Issue
 let issue span error =

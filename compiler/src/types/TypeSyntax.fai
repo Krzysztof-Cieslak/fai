@@ -170,41 +170,86 @@ let signature ctx id = method ctx [] id
 
 // On a type application the location belongs to the head name. Retain its
 // argument count so a correct `List Int` cannot hide a later bare `List`.
-internal type Sites = List ((String * Int) * Ast.Node String)
+internal type Argument =
+  | Either
+  | Effect
+  | Value
 
-let effectSite ctx atom rest = ((EffectRow.interfaceName (label ctx atom), -1), atom) :: rest
+internal type Use = (String * Int) * { arguments : List (Ast.Node Argument), kind : String, span : Syntax.Span }
 
-collectSites : Context -> Int -> Ast.TypeId -> Sites -> Sites
-let collectSites ctx arity id rest =
+internal type Sites = { parameters : List String, span : Syntax.Span, uses : List Use }
+
+let effectSite ctx atom rest =
+  let site = { arguments = [], kind = atom.kind, span = atom.span }
+  ((EffectRow.interfaceName (label ctx atom), -1), site) :: rest
+
+let argument tree id =
+  let node = Ast.ty tree id
+  let kind =
+    match node.kind with
+    | Ast.TyVar _ | Ast.TyRecord [] Ast.Closed -> Either
+    | Ast.EffectRow _ _ -> Effect
+    | _ -> Value
+  { kind = kind, span = node.span }
+
+collectSites : Context -> List (Ast.Node Argument) -> Ast.TypeId -> List Use -> List Use
+let collectSites ctx args id rest =
   let node = Ast.ty ctx.tree id
   match node.kind with
-  | Ast.TyCon name -> ((resolve ctx name, arity), { kind = name, span = node.span }) :: rest
-  | Ast.TyApp head arg -> collectSites ctx (arity + 1) head (collectSites ctx 0 arg rest)
-  | Ast.TyParen inner -> collectSites ctx arity inner rest
-  | Ast.TyTuple items -> List.foldr (collectSites ctx 0) rest items
+  | Ast.TyCon name ->
+    let site = { arguments = args, kind = name, span = node.span }
+    ((resolve ctx name, List.length args), site) :: rest
+  | Ast.TyApp head arg ->
+    collectSites ctx (argument ctx.tree arg :: args) head (collectSites ctx [] arg rest)
+  | Ast.TyParen inner -> collectSites ctx args inner rest
+  | Ast.TyTuple items -> List.foldr (collectSites ctx []) rest items
   | Ast.TyRecord fields _ ->
-    List.foldr (fun field acc -> collectSites ctx 0 field.ty acc) rest fields
+    List.foldr (fun field acc -> collectSites ctx [] field.ty acc) rest fields
   | Ast.Arrow left right annotation ->
     let more =
       match annotation with
       | Some eff -> List.foldr (effectSite ctx) rest eff.labels
       | None -> rest
-    collectSites ctx 0 left (collectSites ctx 0 right more)
+    collectSites ctx [] left (collectSites ctx [] right more)
   | Ast.EffectRow labels _ -> List.foldr (effectSite ctx) rest labels
   | _ -> rest
 
 internal sites : Context -> Ast.ItemId -> Dict Global.Name Sites -> Dict Global.Name Sites
 let sites ctx id table =
-  let add name types =
-    let uses = List.foldr (collectSites ctx 0) [] types
-    if List.isEmpty uses then table else Dict.insert (Global.name ctx.scope name) uses table
-  match (Ast.item ctx.tree id).kind with
-  | Ast.Signature _ name ty | Ast.Foreign _ _ name ty | Ast.TypeDecl _ _ name _ (Ast.Alias ty) -> add name [
-    ty
-  ]
-  | Ast.TypeDecl _ _ name _ (Ast.Union cases) -> add name (List.concatMap (fun v -> v.fields) cases)
-  | Ast.Interface _ name _ entries -> add name (List.map (fun entry -> entry.ty) entries)
+  let node = Ast.item ctx.tree id
+  let add name parameters types =
+    let uses = List.foldr (collectSites ctx []) [] types
+    if List.isEmpty uses && List.isEmpty parameters then
+      table
+    else
+      let info = { parameters = parameters, span = node.span, uses = uses }
+      Dict.insert (Global.name ctx.scope name) info table
+  match node.kind with
+  | Ast.Signature _ name ty | Ast.Foreign _ _ name ty -> add name [] [ty]
+  | Ast.TypeDecl _ _ name params (Ast.Alias ty) -> add name params [ty]
+  | Ast.TypeDecl _ _ name params (Ast.Union cases) ->
+    add name params (List.concatMap (fun v -> v.fields) cases)
+  | Ast.Interface _ name params entries ->
+    add name params (List.map (fun entry -> entry.ty) entries)
   | _ -> table
+
+let argumentErrors roles index remaining =
+  match remaining with
+  | [] -> []
+  | site :: rest ->
+    let more = argumentErrors roles (index + 1) rest
+    let invalid message = Syntax.issue "FAI3020" site.span.start site.span.finish message :: more
+    match (Set.member index roles, site.kind) with
+    | (true, Value) -> invalid "expected an effect row for an effect parameter"
+    | (false, Effect) -> invalid "expected a type argument, found an effect row"
+    | _ -> more
+
+internal kindErrors : Dict String (Set Int) -> Sites -> List Syntax.Issue
+let kindErrors table locations =
+  let inspect item =
+    let ((key, _), use) = item
+    argumentErrors (Dict.getOr Set.empty key table) 0 use.arguments
+  List.concatMap inspect locations.uses
 
 // Reconstruct only the presentation names of a written signature. Using the
 // same type traversal preserves allocation order for anonymous row tails.

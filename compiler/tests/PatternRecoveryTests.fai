@@ -1,0 +1,134 @@
+module PatternRecoveryTests
+
+let source text = Bytes.fromString ("module M\n" ++ text)
+
+let diagnose text expected =
+  let output = (DataTests.compile text).output
+  let issue d =
+    (d.issue.code, Syntax.spelling (source text) d.issue.span, d.issue.message, d.issue.help)
+  Expect.isTrue (String.join "\n" (List.map (fun d ->
+    d.issue.message) output.diagnostics)) (List.map issue output.diagnostics = expected && Dict.isEmpty output.objects)
+
+let missing subject hint = ("FAI4001", subject, "this match does not cover every case", Some hint)
+
+let shape row expected =
+  ("FAI3001", row, "type mismatch in a record pattern: `{ flag : Bool, other : Int }` vs `" ++ expected ++ "`", None)
+
+let prefix = "public f : { flag : Bool, other : Int } -> Int\nlet f r =\n  match r with\n"
+
+let wrongFields _ =
+  let text = prefix ++ "  | { flag = true } -> 1\n  | { unknown = false | _ } -> 2\n  | _ -> 0"
+  diagnose text [
+    shape "{ flag = true }" "{ flag : Bool }",
+    shape "{ unknown = false | _ }" "{ unknown : 'a | _ }"
+  ]
+
+let incomplete _ =
+  let text = prefix ++ "  | { flag } -> 0"
+  diagnose text [missing "r" "add arms for: { … }", shape "{ flag }" "{ flag : Bool }"]
+
+let extra _ =
+  let text = prefix ++ "  | { unknown = false | _ } -> 1"
+  diagnose text [
+    missing "r" "add arms for: { … }",
+    shape "{ unknown = false | _ }" "{ unknown : 'a | _ }"
+  ]
+
+let typedUnknown _ =
+  let text = "type Color = Red | Blue\nf : Color -> Int\nlet f c = match c with | Other -> 2"
+  diagnose text [
+    missing "c" "add arms for: Red, Blue",
+    ("FAI2012", "Other", "cannot find constructor `Other` in scope", None)
+  ]
+
+let unresolved _ =
+  let text = "let f v = match v with | Missing x -> x"
+  diagnose text [
+    missing "v" "add the missing arms, or a `_` catch-all",
+    ("FAI2012", "Missing x", "cannot find constructor `Missing` in scope", None)
+  ]
+
+let covered _ =
+  let text =
+    "type Color = Red | Blue\nf : Color -> Int\nlet f c = match c with | Other -> 2 | Red -> 3"
+  diagnose text [
+    missing "c" "add arms for: Blue",
+    ("FAI2012", "Other", "cannot find constructor `Other` in scope", None)
+  ]
+
+let paired lib text db =
+  let first = FunctionalBackend.put "Lib" (Bytes.fromString ("module Lib\n" ++ lib)) db
+  let next = FunctionalBackend.put "M" (source text) first
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["Lib", "M"] next
+
+let opaquePattern _ =
+  let lib = "public opaque type T = | MkT Int"
+  let text = "let read t = match t with | Lib.MkT n -> n"
+  let answer = paired lib text (FunctionalBackend.empty 2048)
+  match answer.output.diagnostics with
+  | [coverage, hidden] ->
+    let partial = coverage.issue
+    let issue = hidden.issue
+    Expect.isTrue issue.message (partial.code = "FAI4001" && Syntax.spelling (source text) partial.span = "t" && partial.help = Some "add the missing arms, or a `_` catch-all" && issue.code = "FAI2018" && Syntax.spelling (source text) issue.span = "Lib.MkT n" && issue.help = Some "the type is opaque outside its module; build and match values through `Lib`'s operations instead" && Dict.isEmpty answer.output.objects)
+  | _ -> Expect.fail "a hidden constructor cannot establish coverage"
+
+let hiddenFamily _ =
+  let lib = "public opaque type T = | PrivateName Int"
+  let text = "f : Lib.T -> Int\nlet f x = match x with | Other n -> n"
+  let answer = paired lib text (FunctionalBackend.empty 2048)
+  match answer.output.diagnostics with
+  | [missing, hidden] ->
+    Expect.isTrue "the type establishes the family without granting access to the constructor" (missing.issue.code = "FAI4001" && missing.issue.help = Some "add arms for: PrivateName" && hidden.issue.code = "FAI2012" && Dict.isEmpty answer.output.signatures)
+  | _ -> Expect.fail "expected a missing arm and unresolved name"
+
+let changed _ =
+  let before = "public type Color = Red | Blue"
+  let after = "public type Color = Red | Yellow | Blue"
+  let text = "f : Lib.Color -> Int\nlet f x = match x with | Unknown -> 0"
+  let cold = FunctionalBackend.empty 2048
+  let first = paired before text cold
+  let second = paired after text first.db
+  let back = paired before text second.db
+  match second.output.diagnostics with
+  | [d, _] ->
+    Expect.isTrue "the consumer gets witnesses from this revision's family" (d.issue.help = Some "add arms for: Red, Yellow, Blue" && second.output = (paired after text cold).output && back.output = first.output)
+  | _ -> Expect.fail "the unknown constructor should leave the match incomplete"
+
+let built _ =
+  let text = "public mk : Lib.P\nlet mk = { x = 1, y = 2 }"
+  let output =
+    (paired "public opaque type P = { x : Int, y : Int }" text (FunctionalBackend.empty 2048)).output
+  match output.diagnostics with
+  | [d] ->
+    Expect.isTrue d.issue.message (d.issue.code = "FAI3018" && Syntax.spelling (source text) d.issue.span = "let mk = { x = 1, y = 2 }" && d.issue.message = "the type `P` is opaque; its values cannot be built by record construction from this file" && List.isEmpty d.issue.related && Dict.isEmpty output.objects)
+  | _ -> Expect.fail "opaque record creation has its own diagnostic"
+
+let task _ =
+  let path = Library.key "Concurrency"
+  let library = Bytes.fromString "module Concurrency\npublic opaque type Task 'a = | TaskCell Int"
+  let client = source "public peek : Task Int -> Int\nlet peek t = match t with | TaskCell n -> n"
+  let db = FunctionalBackend.put path library (FunctionalBackend.empty 2048)
+  let result =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      path,
+      "M"
+    ] (FunctionalBackend.put "M" client db)
+  match result.output.diagnostics with
+  | [coverage, unknown] ->
+    Expect.isTrue coverage.issue.message (coverage.issue.code = "FAI4001" && Syntax.spelling client coverage.issue.span = "t" && coverage.issue.help = Some "add arms for: TaskCell" && unknown.issue.code = "FAI2012" && Syntax.spelling client unknown.issue.span = "TaskCell n" && Dict.isEmpty result.output.objects)
+  | _ -> Expect.fail "a private handle pattern cannot match an opaque task"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "recovery after invalid patterns" [
+  Test.test "known and unknown fields have separate shape constraints" wrongFields,
+  Test.test "a rejected closed record leaves a record witness" incomplete,
+  Test.test "an unknown field in an open row cannot cover the record" extra,
+  Test.test "a missing constructor leaves the entire annotated family" typedUnknown,
+  Test.test "unknown scrutinees use catch-all guidance" unresolved,
+  Test.test "a valid row still contributes its constructor" covered,
+  Test.test "a hidden constructor leaves an uncovered scrutinee" opaquePattern,
+  Test.test "a nominal scrutinee retains the family in a recovery hint" hiddenFamily,
+  Test.test "an opaque Task can be named without making its constructor a local pattern" task,
+  Test.test "recovery hints change and revert with constructor declarations" changed,
+  Test.test "building an opaque record differs from reading a field" built
+]

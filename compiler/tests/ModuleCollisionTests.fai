@@ -1,0 +1,146 @@
+module ModuleCollisionTests
+
+let base = FunctionalBackend.empty 2048
+
+let load db item =
+  let (path, text) = item
+  FunctionalBackend.put path (Bytes.fromString text) db
+
+let evaluate owners sources db =
+  let name item =
+    let (path, _) = item
+    path
+  let all = List.map name sources
+  let inputs = List.foldl load db sources
+  let configured =
+    match owners with
+    | None -> FunctionalBackend.unscoped inputs
+    | Some env -> FunctionalBackend.packages env inputs
+  FunctionalWorkspace.run ScalarWorkspace.Check all configured
+
+let first = ("A", "module Dup\nlet a = 1")
+
+let second = ("B", "module Dup\nlet b = 2")
+
+let other = ("C", "module Free\nlet c = 3")
+
+let header = Syntax.span 0 10
+
+let help = "top-level module names must be unique within the source's package and target scope"
+
+let isDuplicate name path range related diagnostic =
+  let issue = diagnostic.issue
+  let label item =
+    let (file, span) = item
+    (Some file, span, "also declared here")
+  diagnostic.path = path && issue.code = "FAI2007" && issue.span = range && issue.message = "module `" ++ name ++ "` is declared in more than one file" && issue.help = Some help && issue.related = List.map label related
+
+let duplicates owners =
+  let output = (evaluate owners [second, other, first] base).output
+  match output.diagnostics with
+  | [a, b] ->
+    Expect.isTrue "both files label the other header" (isDuplicate "Dup" "A" header [
+      ("B", header)
+    ] a && isDuplicate "Dup" "B" header [("A", header)] b && Dict.size output.signatures = 1)
+  | _ -> Expect.fail "expected exactly two duplicate headers"
+
+let move _ =
+  let initial = evaluate (Some Dict.empty) [first, second, other] base
+  let moved = [first, ("B", "// λ\nmodule Dup\nlet b = 3"), other]
+  let next = evaluate (Some Dict.empty) moved initial.db
+  let fixed = [first, ("B", "module Fresh\nlet b = 3"), other]
+  let repaired = evaluate (Some Dict.empty) fixed next.db
+  let restored = evaluate (Some Dict.empty) [first, second, other] repaired.db
+  let untouched = FunctionalBackend.Frontend (FunctionalQueries.Infer [Global.name "Free" "c"])
+  let shifted = Syntax.span 6 16
+  match next.output.diagnostics with
+  | [a, b] ->
+    Expect.isTrue "the secondary site follows its source" (isDuplicate "Dup" "A" header [
+      ("B", shifted)
+    ] a && isDuplicate "Dup" "B" shifted [
+      ("A", header)
+    ] b && not (List.member untouched next.trace.runs) && next.output = (evaluate (Some Dict.empty) moved base).output && List.isEmpty repaired.output.diagnostics && repaired.output = (evaluate (Some Dict.empty) fixed base).output && restored.output = initial.output)
+  | _ -> Expect.fail "expected both errors after a move"
+
+let multiple _ =
+  let sources = [second, ("C", "module Dup\nlet c = 3"), first]
+  match (evaluate (Some Dict.empty) sources base).output.diagnostics with
+  | [a, b, c] ->
+    Expect.isTrue "every conflicting file has two distinct labels" (isDuplicate "Dup" "A" header [
+      ("B", header),
+      ("C", header)
+    ] a && isDuplicate "Dup" "B" header [
+      ("A", header),
+      ("C", header)
+    ] b && isDuplicate "Dup" "C" header [("A", header), ("B", header)] c)
+  | _ -> Expect.fail "missing duplicate module"
+
+let package role = { dependencies = Dict.empty, package = "demo", role = role }
+
+let shadow _ =
+  let env = Dict.fromList [("A", package "L"), ("B", package "T")]
+  let result = evaluate (Some env) [first, second] base
+  match result.output.diagnostics with
+  | [d] ->
+    Expect.isTrue "the library cannot see the test module" (isDuplicate "Dup" "B" header [
+      ("A", header)
+    ] d && Dict.member (Global.name "Pdemo$L$Dup" "a") result.output.signatures)
+  | _ -> Expect.fail "only the consuming scope has a collision"
+
+let separate _ =
+  let env = Dict.fromList [("A", package "T"), ("B", package "E:runner")]
+  let output = (evaluate (Some env) [first, second] base).output
+  Expect.isTrue "independent targets share a spelling" (List.isEmpty output.diagnostics && Dict.size output.signatures = 2)
+
+let embedded owner =
+  let path = Library.key "List"
+  let original = (path, "module List\npublic good : Int\nlet good = 42")
+  let forged = ("copy", "module List\npublic bad : Int\nlet bad = 99")
+  let caller = (Library.key "Array", "module Array\nlet answer = List.good")
+  let input = Some (Dict.singleton "copy" owner)
+  let libraries = [original, caller]
+  let clean = evaluate input libraries base
+  let clash = evaluate input (forged :: libraries) clean.db
+  let restored = evaluate input libraries clash.db
+  let site = Syntax.span 0 11
+  match clash.output.diagnostics with
+  | [d] ->
+    Expect.isTrue "trusted library lookup cannot be disabled by a disk source" (isDuplicate "List" "copy" site [
+      (path, site)
+    ] d && List.isEmpty clean.output.diagnostics && clean.output.signatures = clash.output.signatures && clash.output = (evaluate input (forged :: libraries) base).output && clean.output = restored.output)
+  | _ -> Expect.fail "only the disk source should report a duplicate"
+
+let nearest _ =
+  let peer = "module Values\npublic good : Bool\nlet good = false"
+  let local = "module Client\nmodule Values =\n  let good = 1\nlet pick = Values.good"
+  let original = "module Client\nlet pick = Values.good"
+  let run src db = evaluate (Some Dict.empty) [("Values", peer), ("Client", src)] db
+  let before = run original base
+  let shadowed = run local before.db
+  let restored = run original shadowed.db
+  let pick row =
+    Option.map (fun sig ->
+      sig.scheme) (Dict.get (Global.name "Client" "pick") row.output.signatures)
+  let query = FunctionalBackend.Frontend (FunctionalQueries.Body (Global.name "Client" "pick"))
+  let (_, answer) = Query.get query shadowed.db
+  match answer.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Definition body)) ->
+    Expect.isTrue "lexical selection also changes the dependency" (body.globals = [
+      Global.name "Client.Values" "good"
+    ] && List.isEmpty shadowed.output.diagnostics && pick before = Some Poly.bool && pick shadowed = Some Poly.int && shadowed.output = (run local base).output && restored.output = before.output)
+  | _ -> Expect.fail "the nested selection lost the client body"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "module collisions" [
+  Test.test "both bare module headers name their peer" (fun _ -> duplicates None),
+  Test.test "both workspace headers name their peer" (fun _ -> duplicates (Some Dict.empty)),
+  Test.test "every duplicate gets every other header exactly once" multiple,
+  Test.test "header movements, renames and reversions refresh dependent labels" move,
+  Test.test "a target sees a conflicting library while the library stays valid" shadow,
+  Test.test "separate targets can use the same module name" separate,
+  Test.test "a nested module wins over a cross-file module with the same member" nearest,
+  Test.test "a duplicate disk module preserves the standard module and its users" (fun _ ->
+    embedded PackageScope.legacy),
+  Test.test "a package cannot replace the embedded standard module" (fun _ ->
+    embedded (package "L"))
+]

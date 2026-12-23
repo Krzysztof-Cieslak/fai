@@ -64,16 +64,16 @@ let declare ctx acc id =
     else
       addName ctx.scope span { acc with bindings = Dict.insert name entry acc.bindings } name
   | Ast.Foreign visibility raw name ty ->
-    if visibility <> Ast.Private then
-      addError span "FAI2019" "foreign declarations cannot be exported" acc
-    else if Dict.member name acc.annotations then
+    if Dict.member name acc.annotations then
       addError span "FAI2006" ("multiple signatures for `" ++ name ++ "`") acc
     else
       match (Literal.string raw, TypeSyntax.signature ctx ty) with
       | (Err why, _) -> addError span "FAI7001" why acc
       | (_, Err issue) -> { acc with errors = issue :: acc.errors }
       | (Ok symbol, Ok scheme) ->
-        let entry = { params = [], root = External symbol, span = span, visibility = visibility }
+        // Retain an invalid marker on the annotation so the expanded type
+        // can be checked independently. The native binding stays private.
+        let entry = { params = [], root = External symbol, span = span, visibility = Ast.Private }
         let signature = { scheme = scheme, span = span, visibility = visibility }
         addName ctx.scope span { acc with
           annotations = Dict.insert name signature acc.annotations,
@@ -141,7 +141,7 @@ let resolve trusted ctx annotations name binding acc =
   let id = Global.name ctx.scope name
   let annotation = Dict.get name annotations
   if binding.visibility <> Ast.Private && Option.isSome annotation then
-    addError binding.span "FAI2009" "place visibility on the signature" acc
+    addError binding.span "FAI2009" ("`" ++ name ++ "` has a signature, so its visibility must be declared there, not on the binding") acc
   else
     let (visibility, signature, at) =
       match annotation with
@@ -181,7 +181,7 @@ let orphan bindings name annotation result =
   if Dict.member name bindings then
     result
   else
-    addError annotation.span "FAI2005" ("no definition for `" ++ name ++ "`") result
+    addError annotation.span "FAI2005" ("`" ++ name ++ "` has a signature but no binding") result
 
 dependencies : Dict Global.Name Functional.Header -> Global.Name -> Functional.Body -> List Global.Name
 let dependencies headers id body =

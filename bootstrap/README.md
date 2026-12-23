@@ -133,6 +133,20 @@ The directory replay also keeps a broken file visible to workspace checks,
 builds an independent entry, then adds and removes its only call into that
 file. An unsuccessful build must preserve the previous executable.
 
+Diagnostic comparisons use the full public JSON from both clients. Edits
+exercise type and effect arguments, callback variance, record patterns,
+inaccessible constructors, or-pattern bindings and native signatures.
+For duplicate modules they check primary and secondary header locations,
+including a duplicate of an embedded module. The project must check cleanly
+again after removing the invalid files, with the original daemons still running.
+
+The generator comparisons run properties over opaque HTTP headers and
+lists of headers, then shrink a false law to one empty name/value pair.
+They add a custom generator, make it ambiguous, and restore the original
+source in the same session. User access to the SDK's internal generator
+must still fail. The clients also compare diagnostics for an uninhabited
+type, a projection without a known field offset and a missing match arm.
+
 The frozen compiler project contains the complete library, both executable
 entries and all compiler test modules. Both clients check the test directory
 in its package role and execute a named document edit test. They compare
@@ -431,6 +445,18 @@ Generated arithmetic programs run through the JIT and native linker before
 the Rust evaluator receives the Fai outputs. For tests of private solver
 objects, named Fai properties independently check unification, reification,
 variable sharing, row offsets and match coverage.
+
+The `cases` check also compares the public `check --no-examples` command
+on distinct ordinary source groups from `fai-types`, `fai-resolve` and the
+`cross_module`, `fixtures`, `local_inference` and `real_world_locals`
+integration binaries. This includes fixed negative fixtures. Each compiler
+uses a separate daemon across replacements, additions and removals. Both
+commands have the SDK loaded, including for programs originally tested in
+a bare database. Their exit codes and complete diagnostic JSON must match.
+`diagnostics.jsonl` records every input digest and both replies in order.
+Generated programs retain their original property checks separately. These
+additional observations do not change the test counts or replace checks
+in the original source environment.
 
 For tests that directly require private intrinsics, a separately compiled
 [fixture driver](fixtures/intrinsics/) contains the reviewed programs as

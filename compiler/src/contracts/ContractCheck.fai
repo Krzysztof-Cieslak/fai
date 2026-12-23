@@ -55,12 +55,8 @@ let boolean ctx actual rendered state =
 
 impure : Constraints.Context -> Int -> String -> String -> Constraints.State -> Constraints.State
 let impure ctx site why hint state =
-  let reason = {
-    code = "FAI6004",
-    help = Some hint,
-    message = "a contract must be pure, but " ++ why,
-    typeUse = None
-  }
+  let problem = Global.problem "FAI6004" ("a contract must be pure, but " ++ why)
+  let reason = { problem with help = Some hint }
   let entry = { id = ctx.body.id, origin = site, reason = reason }
   { state with errors = entry :: state.errors }
 
