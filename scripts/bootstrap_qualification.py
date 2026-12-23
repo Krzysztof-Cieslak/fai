@@ -37,8 +37,8 @@ def inputs_for(root, report, part, oracle):
     if part in {"cases", "suites", "clients"}:
         scripts.append("bootstrap_receipts")
     if part == "cases":
-        scripts.extend(["bootstrap_observations", "bootstrap_expression", "bootstrap_intrinsics",
-                        "bootstrap_corpus"])
+        scripts.extend(["bootstrap_observations", "bootstrap_expression", "bootstrap_history", "bootstrap_intrinsics",
+                        "bootstrap_corpus", "bootstrap_space"])
         sources["fixtures"] = rebuild.inventory(root / "bootstrap/fixtures/intrinsics")
         sources["targetTests"] = compiler.file_digest(root / "compiler/tests/NativeTargetTests.fai")
         sources["compiler"] = compiler.source_id(root)

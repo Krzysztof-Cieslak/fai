@@ -15,7 +15,8 @@ let lower source options =
 
 let dispatch binding =
   match binding.op with
-  | Anf.Apply _ _ | Anf.Closure _ _ | Anf.Make _ _ | Anf.Field _ _ _ -> true
+  | Anf.Apply _ _ | Anf.Closure _ _ | Anf.Make _ _ | Anf.Field _ _ _ | Anf.Pack _ | Anf.Part _ _ ->
+    true
   | _ -> false
 
 let specialized source =
@@ -26,20 +27,33 @@ let specialized source =
     Expect.isTrue "control retains the indirect method" (not (observed enabled) && observed disabled && Dict.isEmpty enabled.lambdas && List.isEmpty (CallFacts.calls enabled))
   | (Err why, _) | (_, Err why) -> Expect.fail why
 
-let dynamic source =
-  match lower source FunctionalOptimize.enabled with
-  | Ok def ->
-    let ops = List.concatMap (fun b -> b.bindings) def.entry.blocks
-    let method b =
-      match b.op with
-      | Anf.Field _ _ _ -> true
-      | _ -> false
-    let indirect b =
-      match b.op with
-      | Anf.Apply _ _ -> true
-      | _ -> false
-    Expect.isTrue source (List.any method ops && List.any indirect ops)
-  | Err why -> Expect.fail why
+// A private record or dictionary can lose its container and still call
+// its stored closure. Trace every indirect call to its actual projection.
+calls : Bool -> Int -> Anf.Function -> Bool
+let calls packed expected fn =
+  let bindings = List.concatMap (fun b -> b.bindings) fn.blocks
+  let operations = Dict.fromList (List.map (fun item -> (item.id, item.op)) bindings)
+  let projected id =
+    match Dict.get id operations with
+    | Some (Anf.Field owner 0 1) -> not packed && Dict.get owner fn.repr = Some Anf.Word
+    | Some (Anf.Part owner 0) -> packed && Dict.get owner fn.repr = Some (Anf.Fields 1)
+    | _ -> false
+  let inspect binding =
+    match binding.op with
+    | Anf.Apply callee [_] -> [projected callee]
+    | Anf.Apply _ _ -> [false]
+    | _ -> []
+  let observed = List.concatMap inspect bindings
+  List.length observed = expected && List.all identity observed
+
+let indirect packed count source =
+  let options = FunctionalOptimize.enabled
+  match (lower source options, lower source { options with spread = false }) with
+  | (Ok enabled, Ok boxed) ->
+    Expect.isTrue source (calls packed count enabled.entry && calls false count boxed.entry)
+  | (Err why, _) | (_, Err why) -> Expect.fail why
+
+let dynamic source = indirect false 1 source
 
 let literal = "{ Score with score x = x + 1 }"
 
@@ -135,7 +149,7 @@ let branches = "if x = 0 then { Score with score y = y + 1 } else { Score with s
 
 let large _ =
   let uses = List.map (fun i -> "d.score " ++ Int.toString i) (List.range 0 80)
-  dynamic ("let f x =\n  let d = " ++ branches ++ "\n  (" ++ String.join ", " uses ++ ")")
+  indirect true 80 ("let f x =\n  let d = " ++ branches ++ "\n  (" ++ String.join ", " uses ++ ")")
 
 let factory _ =
   let nested =
@@ -162,9 +176,9 @@ let tests = Test.describe "dictionary choice reduction" [
   Test.test "a choice returned with a method result remains materialized" (fun _ ->
     dynamic ("let f x =\n  let d = " ++ branches ++ "\n  (d, d.score x)")),
   Test.test "ordinary function fields have no method selection" (fun _ ->
-    dynamic "let f x =\n  let d = { score = fun y -> x + y }\n  d.score x"),
+    indirect true 1 "let f x =\n  let d = { score = fun y -> x + y }\n  d.score x"),
   Test.test "a generic dictionary retains uniform dispatch" (fun _ ->
-    dynamic "interface Box 'a = get : Unit -> 'a\nlet f value =\n  let d = { Box with get u = value }\n  d.get ()"),
+    indirect true 1 "interface Box 'a = get : Unit -> 'a\nlet f value =\n  let d = { Box with get u = value }\n  d.get ()"),
   Test.test "large continuations stay shared" large,
   Test.test "five alternatives retain the shared factory" factory,
   Test.test "an ineligible factory edit cuts off at the summary" ineligible,
@@ -173,9 +187,9 @@ let tests = Test.describe "dictionary choice reduction" [
     forced "\n  let printed = emit \"once\"\n  fun x -> x + 1"),
   Test.test "an unused closure still acquires its environment" capture,
   Test.test "a computed field cannot move into repeated selections" (fun _ ->
-    dynamic "let f n =\n  let d = { Score with score = if n = 0 then (fun x -> x + 1) else (fun y -> y - 1) }\n  d.score n + d.score n"),
+    indirect true 2 "let f n =\n  let d = { Score with score = if n = 0 then (fun x -> x + 1) else (fun y -> y - 1) }\n  d.score n + d.score n"),
   Test.test "five references do not duplicate the instance" (fun _ ->
-    dynamic ("let f n =\n  let d = " ++ literal ++ "\n  d.score n + d.score n + d.score n + d.score n + d.score n")),
+    indirect true 5 ("let f n =\n  let d = " ++ literal ++ "\n  d.score n + d.score n + d.score n + d.score n + d.score n")),
   Test.test "one unknown branch" (fun _ ->
     dynamic ("f : Score -> Int -> Int\nlet f d n = (if n = 0 then d else " ++ literal ++ ").score n")),
   Test.test "one method changes the reducing caller" changed,

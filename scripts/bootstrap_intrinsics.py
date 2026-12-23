@@ -112,10 +112,7 @@ def coff_case(case):
             and case["name"] == "entry")
 
 
-def coff(root, request, directory, profile):
-    """Emit the exact Fai request with the adapter test's ARM64 backend on Linux."""
-    path = directory / "addresses.json"
-    path.write_bytes(encode(request))
+def adapter_tests(root, profile):
     check(profile in compiler.PROFILES, "unknown adapter build profile")
     args = ["cargo", "test", "--locked", "--profile", profile, "-p", "fai-clif-adapter",
             "--bin", "fai-clif-adapter", "--no-run", "--message-format=json-render-diagnostics"]
@@ -123,6 +120,14 @@ def coff(root, request, directory, profile):
     [binary] = [Path(item["executable"]) for item in map(json.loads, built.splitlines())
                 if item["reason"] == "compiler-artifact" and item.get("executable")
                 and item["target"]["name"] == "fai-clif-adapter"]
+    return binary
+
+
+def coff(root, request, directory, profile):
+    """Emit the exact Fai request with the adapter test's ARM64 backend on Linux."""
+    path = directory / "addresses.json"
+    path.write_bytes(encode(request))
+    binary = adapter_tests(root, profile)
     test = "emit::tests::arm64_coff_uses_absolute_local_and_imported_symbol_slots"
     raw = subprocess.check_output([binary, "--exact", test, "--nocapture"], cwd=root,
                                   env={**os.environ, "FAI_TEST_COFF_REQUEST": str(path.resolve())},

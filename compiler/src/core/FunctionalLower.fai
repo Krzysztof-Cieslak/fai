@@ -14,7 +14,8 @@ type Context = {
   routes : Dict Int TailCells.Route,
   self : Bool,
   shape : Anf.Shape,
-  typed : FunctionInfo.Typed
+  typed : FunctionInfo.Typed,
+  wrappers : NativeRule.Wrappers
 }
 
 type Destination =
@@ -279,7 +280,10 @@ let invoke ctx failure env callback args builder =
       let builtin = if ctx.options.native then NativeRule.select name result args else None
       match (builtin, Dict.get name ctx.typed.targets) with
       | (Some (code, ordered), _) -> NativeRule.emit id code ordered builder
-      | (None, Some target) -> direct nested env id id name target args builder
+      | (None, Some target) ->
+        match Dict.get name ctx.wrappers with
+        | Some rule -> NativeRule.forward rule result id args builder
+        | None -> direct nested env id id name target args builder
       | _ -> Anf.error "missing sequence callback" builder
 
 unroll : Context -> EnvMap -> Int -> Pipeline.Loop -> List Int -> Build -> Int * Build
@@ -533,7 +537,11 @@ let saturated ctx names site head name target inputs builder =
         direct ctx names site head name (FunctionInfo.Primitive (FunctionInfo.Builtin spec)) inputs builder
       | None -> Anf.error ("unknown forwarding primitive `" ++ op ++ "`") builder
     | None ->
-      match Option.andThen NativeRule.wrapper (helperFor ctx name builder.budget) with
+      let projection =
+        match Dict.get name ctx.wrappers with
+        | Some rule -> Some rule
+        | None -> Option.andThen NativeRule.wrapper (helperFor ctx name builder.budget)
+      match projection with
       | Some rule -> NativeRule.forward rule ty site inputs builder
       | None -> direct ctx names site head name target inputs builder
 
@@ -1320,7 +1328,8 @@ let relocate ctx used index method previous =
         | None -> Err "missing relocated method"
 
 internal definition : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
-let definition options helpers typed = specialize options helpers Dict.empty Dict.empty typed
+let definition options helpers typed =
+  specialize options helpers Dict.empty Dict.empty Dict.empty typed
 
 // A scalar entry may call another generated level, or inline a leaf. Emit
 // only members still reachable from actual calls, including a call in
@@ -1337,7 +1346,7 @@ let members options family pending def =
       if Dict.member id def.generated then
         members options family rest def
       else
-        match specialize options family.leaves Dict.empty Dict.empty typed with
+        match specialize options family.leaves Dict.empty Dict.empty Dict.empty typed with
         | Err reason -> Err reason
         | Ok variant ->
           let next = { def with
@@ -1346,10 +1355,10 @@ let members options family pending def =
           }
           members options family (List.append (CallFacts.calls variant) rest) next
 
-internal family : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> ScalarVariants.Family -> Result Anf.Definition String
-let family options helpers factories producers variants =
+internal family : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> ScalarVariants.Family -> Result Anf.Definition String
+let family options helpers factories producers wrappers variants =
   let available = Dict.union variants.leaves helpers
-  match specialize options available factories producers variants.caller with
+  match specialize options available factories producers wrappers variants.caller with
   | Err reason -> Err reason
   | Ok def ->
     if Dict.isEmpty variants.members then
@@ -1361,8 +1370,8 @@ let family options helpers factories producers variants =
       let targets = Dict.foldl nested (CallFacts.calls def) def.generated
       members options variants targets def
 
-context : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Context
-let context options helpers factories producers typed =
+context : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> FunctionInfo.Typed -> Context
+let context options helpers factories producers wrappers typed =
   let local = LocalEvidence.analyze typed
   let lambdas = Dict.map (capture local) (FreeVariables.collect typed.body)
   let shape = Anf.shapeFor typed.layouts options typed.signature
@@ -1382,12 +1391,13 @@ let context options helpers factories producers typed =
     routes = routes,
     self = true,
     shape = shape,
-    typed = typed
+    typed = typed,
+    wrappers = wrappers
   }
 
 internal repeated : FunctionalOptimize.Options -> FunctionInfo.Typed -> MapIterations.Loop -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
 let repeated options typed loop helpers step =
-  let ctx = context options helpers Dict.empty Dict.empty typed
+  let ctx = context options helpers Dict.empty Dict.empty Dict.empty typed
   let transition failure item builder =
     inlineBody { ctx with failure = failure } step [item] builder
   let definition pair =
@@ -1402,10 +1412,10 @@ let repeated options typed loop helpers step =
     }
   Result.map definition (RepeatedMap.lower options typed loop transition)
 
-internal specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
-let specialize options helpers factories producers source =
+specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> FunctionInfo.Typed -> Result Anf.Definition String
+let specialize options helpers factories producers wrappers source =
   let typed = FunctionAliases.expose (ChunkFold.expose options source)
-  let ctx = context options helpers factories producers typed
+  let ctx = context options helpers factories producers wrappers typed
   let lambdas = ctx.lambdas
   match lower ctx (-1) [] typed.body.parameters typed.body.root with
   | Err message -> Err message

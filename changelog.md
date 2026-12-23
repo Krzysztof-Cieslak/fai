@@ -14,6 +14,31 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Shorten repeated test preparation in the private compiler by compiling
+  verified functions in parallel and sharing a bounded Cranelift cache across
+  isolated named-test workers. Revalidate each image and bind its current
+  symbols before execution.
+- Recycle complete product fields and specialize callback dispatch, option
+  layouts, literal data, UTF-8 comparisons, decimal appends and generic array
+  operations in the Fai-written backend. Retain the compiler's full working
+  set across local edits.
+- Compare the private Fai compiler with programs exercised by the Rust
+  syntax, inference, lowering, ownership and code generation tests. Keep
+  fixture annotations, solved local types, edit histories, native answers
+  and storage assertions tied to their original test identities. Recheck
+  the recorded assertions and installed-client logs in archived evidence.
+- Track the operation and parameter order of arithmetic and array wrappers
+  across files in the Fai-written compiler, including callbacks inside
+  generated folds. Unrelated body edits preserve cached caller code.
+- Locate invalid types at their applied names and keep checking independent
+  declarations and pattern matches after export errors. Preserve local
+  callback effects. Successful package executable builds report warnings
+  from the files they link.
+- Reduce applied scalar compositions in the Fai-written compiler. Carry
+  wrapping integer sums in loops and skip repeated pure floating-point
+  transitions when every changing component is bitwise unchanged.
+- Allow the private native adapter to return up to eight integer words
+  from a generated function, including the tag and fields of a `Result`.
 - Exercise an opt-in native client for the Fai-written compiler with package
   graphs, editor overlays, typed queries, test events and JUnit. Verify
   relocated compiler archives independently on each release host. Limit

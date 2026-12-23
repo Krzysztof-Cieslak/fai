@@ -1,5 +1,6 @@
 //! Export the actual programs and observations exercised by Rust tests.
-//! Only dev dependencies link this crate. An ordinary test run does no file I/O.
+//! Linked by the test harness and compiler dev dependencies only. An ordinary
+//! test run does no file I/O here.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::OpenOptions;
@@ -246,6 +247,61 @@ pub fn value<T: Serialize + DeserializeOwned>(
     }
     program(&format!("query:{kind}"), source, name, &actual);
     answer(source, kind, name, actual)
+}
+
+#[derive(serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Revision {
+    files: Vec<(String, String)>,
+    warm: serde_json::Value,
+    clean: serde_json::Value,
+}
+
+/// Capture a verifier's full ordered source groups, including empty workspaces.
+/// A replay supplies one pair of independent observations per original revision.
+#[track_caller]
+#[must_use]
+pub fn revisions(
+    groups: &[&[(&str, &str)]],
+    with_std: bool,
+) -> Option<Vec<(serde_json::Value, serde_json::Value)>> {
+    if !enabled() {
+        return None;
+    }
+    let file = std::path::Path::new(Location::caller().file());
+    let kind = match file.file_stem()?.to_str()? {
+        "incremental" | "source_origin" => "sourceEdits",
+        "parse_queries" | "syntax_nesting" => "parseEdits",
+        "resolve_queries" => "resolveEdits",
+        "type_queries"
+        | "forcing_effects"
+        | "exported_reachability"
+        | "interface_instances"
+        | "literal_patterns" => "typeEdits",
+        _ => "backendEdits",
+    };
+    let (initial, following) = groups.split_first().expect("expected a revision sequence");
+    let (path, text) = initial.first().expect("expected an initial input");
+    let library = if with_std { "sdk" } else { "bare" };
+    save(&format!("query:{kind}"), initial, library, path, "", following);
+    let rows = answer(text, kind, "", None::<Vec<Revision>>)?;
+    assert_eq!(rows.len(), groups.len(), "missing or additional revisions");
+    Some(
+        rows.into_iter()
+            .zip(groups)
+            .map(|(row, sources)| {
+                assert!(
+                    row.files
+                        .iter()
+                        .map(|(p, s)| (p.as_str(), s.as_str()))
+                        .eq(sources.iter().copied()),
+                    "a measured revision belongs to different sources"
+                );
+                assert!(row.warm.is_object() && row.clean.is_object());
+                (row.warm, row.clean)
+            })
+            .collect(),
+    )
 }
 
 /// A test of a property printed by the Rust compiler. The other compiler

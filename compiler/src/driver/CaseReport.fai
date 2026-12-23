@@ -74,16 +74,22 @@ let code target id run =
     let (ready, result) = FunctionalWorkspace.demand (FunctionalBackend.Object id) checked
     match result with
     | FunctionalBackend.Native batch ->
-      let encoded = MachineJson.encodeFor target batch
-      let observed = [
-        ("definition", OwnershipSnapshot.definition def),
-        ("audit", OwnershipReport.definition def),
-        ("affine", affine def.entry.original),
-        ("buffer", buffer def.entry),
-        ("batchDigest", JsonText.string (SourceDriver.digest (Bytes.fromString encoded))),
-        ("batch", encoded)
-      ]
-      (ready, Ok observed)
+      let (done, worker) = FunctionalWorkspace.demand (FunctionalBackend.WorkerUnit target id) ready
+      match worker with
+      | FunctionalBackend.Encoded unit ->
+        let encoded = MachineJson.encodeFor target batch
+        let hash text = JsonText.string (SourceDriver.digest (Bytes.fromString text))
+        let observed = [
+          ("definition", OwnershipSnapshot.definition def),
+          ("audit", OwnershipReport.definition def),
+          ("affine", affine def.entry.original),
+          ("buffer", buffer def.entry),
+          ("batchDigest", hash encoded),
+          ("workerDigest", hash unit),
+          ("batch", encoded)
+        ]
+        (done, Ok observed)
+      | _ -> (done, Err worker)
     | _ -> (ready, Err result)
   | _ -> (checked, Err owner)
 
@@ -94,7 +100,8 @@ let generated target fields pending loops run =
   match pending with
   | [] ->
     let extra = JsonText.object (List.reverse loops)
-    (run.db, JsonText.object (("generated", extra) :: fields))
+    let work = ("work", FunctionalReport.work run.trace)
+    (run.db, JsonText.object (work :: ("generated", extra) :: fields))
   | id :: rest ->
     let (next, result) = code target id run
     match result with
@@ -242,7 +249,7 @@ let written names id sites acc =
     | _ -> (next, entries)
   | None -> acc
 
-let summary kinds path base =
+let summary extended kinds path base =
   let (run, value) = front (FunctionalQueries.File path) base
   match value with
   | FunctionalBackend.Semantic (FunctionalQueries.Collected file) ->
@@ -263,7 +270,7 @@ let summary kinds path base =
         (prepared, [])
       else
         List.foldl recovered (prepared, []) groups
-    (ready, spelling, [
+    let details = [
       ("module", JsonText.string file.name),
       ("headers", JsonText.object (List.map header (Dict.toList file.headers))),
       ("recursive", names (recursive edges)),
@@ -271,11 +278,12 @@ let summary kinds path base =
       ("rejectedEffects", JsonText.object rejected),
       ("groups", JsonText.array (List.map names groups)),
       ("kinds", JsonText.object entries)
-    ])
+    ]
+    let extra = if extended then RevisionReport.resolved file else []
+    (ready, spelling, List.append details extra)
   | _ -> (run, Dict.empty, [])
 
-internal inspect : NativeTarget.Target -> List String -> List String -> String -> FunctionalBackend.Database -> FunctionalBackend.Database * String
-let inspect target standard paths subject db =
+let checkedGroup standard paths db =
   let start =
     FunctionalWorkspace.selected ScalarWorkspace.Check (List.append standard paths) paths None db
   let (checked, catalog) = front FunctionalQueries.Catalog start
@@ -283,13 +291,64 @@ let inspect target standard paths subject db =
     match catalog with
     | FunctionalBackend.Semantic (FunctionalQueries.Defined table) -> table.kinds
     | _ -> Dict.empty
+  (checked, kinds)
+
+let fields kinds spelling run =
+  let entries = Dict.toList run.output.signatures
+  let bindings = JsonText.object (List.map (binding kinds spelling run.output.locals) entries)
+  ("bindings", bindings) :: ProjectReply.fields run
+
+internal revision : List String -> List String -> FunctionalBackend.Database -> FunctionalBackend.Database * String
+let revision standard paths db =
+  let (checked, kinds) = checkedGroup standard paths db
+  let document state path =
+    let (before, spellings, documents) = state
+    let (a, source) = RevisionReport.source path before
+    let (b, spelling, details) = summary true kinds path a
+    (b, Dict.union spelling spellings, JsonText.object (List.append source details) :: documents)
+  let (next, spellings, docs) = List.foldl document (checked, Dict.empty, []) paths
+  let (run, active) = RevisionReport.membership standard next
+  let extra = [
+    ("membership", active),
+    ("sources", JsonText.array (List.reverse docs)),
+    ("work", FunctionalReport.work run.trace)
+  ]
+  (run.db, JsonText.object (List.append extra (fields kinds spellings run)))
+
+// A space measurement calls a public function through its uniform closure,
+// outside startup and teardown. Use the ordinary launcher and include the
+// exported roots even when the test program's main does no work.
+internal image : NativeTarget.Target -> List String -> String -> FunctionalBackend.Database -> FunctionalBackend.Database * String
+let image target standard path db =
+  let paths = path :: standard
+  let executable =
+    FunctionalWorkspace.selected (ScalarWorkspace.Executable path) paths [path] None db
+  if not (List.isEmpty executable.output.diagnostics) then
+    (executable.db, ProjectReply.checked executable)
+  else
+    let exports =
+      FunctionalWorkspace.selected ScalarWorkspace.Objects paths [path] (Some [path]) executable.db
+    if not (List.isEmpty exports.output.diagnostics) then
+      (exports.db, ProjectReply.checked exports)
+    else
+      let units = Dict.union executable.output.objects exports.output.objects
+      match MachineJson.image target units [] [] with
+      | Err why -> (exports.db, SourceDriver.failure why)
+      | Ok program ->
+        let extra = [
+          ("image", program),
+          ("units", JsonText.array (List.map JsonText.string (Dict.keys units)))
+        ]
+        (exports.db, JsonText.object (List.append extra (ProjectReply.fields exports)))
+
+internal inspect : NativeTarget.Target -> List String -> List String -> String -> FunctionalBackend.Database -> FunctionalBackend.Database * String
+let inspect target standard paths subject db =
+  let (checked, kinds) = checkedGroup standard paths db
   let (run, spelling, details) =
     match paths with
     | [] -> (checked, Dict.empty, [])
-    | first :: _ -> summary kinds first checked
-  let entries = Dict.toList run.output.signatures
-  let bindings = JsonText.object (List.map (binding kinds spelling run.output.locals) entries)
-  let fields = ("bindings", bindings) :: List.append details (ProjectReply.fields run)
+    | first :: _ -> summary false kinds first checked
+  let fields = List.append details (fields kinds spelling run)
   if subject = "-" || not (List.isEmpty run.output.diagnostics) then
     (run.db, JsonText.object fields)
   else

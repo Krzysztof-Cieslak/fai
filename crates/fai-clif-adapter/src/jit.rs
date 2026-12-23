@@ -12,6 +12,9 @@ use serde::Deserialize;
 use crate::ir::{Batch, Data, Fault, Result, Ty, VERSION};
 use crate::{cache::Cache, emit, runtime, validate};
 
+#[cfg(test)]
+mod measurements;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -117,7 +120,16 @@ fn address(module: &JITModule, name: &str) -> Result<fai_runtime::Value> {
 pub(crate) enum Execution {
     Ordinary,
     NoForeign,
-    Cancellable { ready: mpsc::Sender<()>, cancellation: mpsc::Receiver<()> },
+    Cancellable {
+        ready: mpsc::Sender<()>,
+        cancellation: mpsc::Receiver<()>,
+    },
+    #[cfg(test)]
+    Measure {
+        symbol: String,
+        input: i64,
+        output: mpsc::Sender<serde_json::Value>,
+    },
 }
 
 pub(crate) fn run(bytes: &[u8], execution: Execution, storage: Option<&Path>) -> Result<i32> {
@@ -125,6 +137,15 @@ pub(crate) fn run(bytes: &[u8], execution: Execution, storage: Option<&Path>) ->
     let functions = runtime::functions();
     let data = runtime::data();
     let external = validate_request(&request, &functions, &data)?;
+    #[cfg(test)]
+    if let Execution::Measure { symbol, .. } = &execution {
+        if !external.is_empty() || !request.libraries.is_empty() || request.concurrent {
+            return Err(Fault::new(
+                "measurements require a serial image without foreign functions",
+            ));
+        }
+        measurements::validate(&request, symbol)?;
+    }
     // Loading a shared library can run its initializers. A pure probe may
     // retain a foreign function in an uncalled closure, but cannot invoke it.
     let resolver = if matches!(execution, Execution::NoForeign) {
@@ -157,6 +178,12 @@ pub(crate) fn run(bytes: &[u8], execution: Execution, storage: Option<&Path>) ->
     if let (Some(cache), Some(path)) = (cache, storage) {
         // A cache is optional, including when the private directory is full.
         let _ = cache.publish(path);
+    }
+    #[cfg(test)]
+    if let Execution::Measure { symbol, input, output } = execution {
+        let function = address(&module, &symbol)?;
+        output.send(measurements::observe(function, input)).map_err(Fault::new)?;
+        return Ok(0);
     }
     fai_runtime::with_program_args(&request.arguments, || {
         if let Execution::Cancellable { ready, cancellation } = execution {

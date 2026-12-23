@@ -1,0 +1,125 @@
+module LocalitySnapshot
+
+// This is a diagnostic view. It reads the verified definitions and has
+// no influence on the choice or placement of executable count operations.
+let text = JsonText.string
+
+let number = Int.toString
+
+let array = JsonText.array
+
+let key value =
+  let (id, index) = value
+  array [text (Global.text id), number index]
+
+let origin value =
+  match value with
+  | Provenance.Fresh site -> array [text "fresh", number site]
+  | Provenance.Parameter slot path -> array [text "parameter", number slot, CoreSnapshot.ids path]
+
+let origins values = array (List.map origin (Set.toList values))
+
+let reason value =
+  match value with
+  | Provenance.Local -> "local"
+  | Provenance.Immediate -> "immediate"
+  | Provenance.Permanent -> "permanent"
+  | Provenance.Input -> "input"
+  | Provenance.GlobalValue -> "global"
+  | Provenance.Call -> "call"
+  | Provenance.Foreign -> "foreign"
+  | Provenance.Published -> "published"
+  | Provenance.Primitive -> "primitive"
+  | Provenance.Projection -> "projection"
+  | Provenance.Representation -> "representation"
+  | Provenance.Merge -> "merge"
+  | Provenance.Loop -> "loop"
+  | Provenance.Destination -> "destination"
+  | Provenance.Reset -> "reset"
+  | Provenance.Depth -> "depth"
+  | Provenance.Limit -> "limit"
+
+fact : Provenance.Fact -> String
+let fact value = JsonText.object [
+  ("callable", JsonText.option key value.callable),
+  ("depth", number value.depth),
+  ("reachable", origins value.reachable),
+  ("reason", JsonText.option (fun why -> text (reason why)) value.reason),
+  ("roots", origins value.roots)
+]
+
+let value result =
+  match result with
+  | Provenance.One single -> fact single
+  | Provenance.Group slots -> array (List.map fact slots)
+
+let fields pair =
+  let (root, items) = pair
+  array [origin root, array (List.map fact items)]
+
+let action item =
+  match item with
+  | Locality.Acquire -> "acquire"
+  | Locality.Release -> "release"
+  | Locality.Reset -> "reset"
+  | Locality.Allocate -> "allocate"
+  | Locality.Reconstruct -> "reconstruct"
+  | Locality.Closure -> "closure"
+
+site : Locality.Site -> String
+let site entry = array [
+  number entry.block,
+  number entry.position,
+  number entry.local,
+  text (action entry.action),
+  text (reason entry.reason)
+]
+
+report : Locality.Report -> String
+let report item =
+  let summary = item.summary
+  JsonText.object [
+    ("key", key item.key),
+    ("work", number item.work),
+    ("sites", array (List.map site item.sites)),
+    ("arity", number summary.arity),
+    ("captures", number summary.captures),
+    ("fields", array (List.map fields (Dict.toList summary.fields))),
+    ("limited", JsonText.boolean summary.limited),
+    ("publishes", CoreSnapshot.ids (Set.toList summary.publishes)),
+    ("result", value summary.result)
+  ]
+
+let render defs =
+  let ordinary = List.concatMap Locality.local defs
+  let program = Locality.program defs
+  [
+    ("local", array (List.map report ordinary)),
+    ("program", array (List.map report program.reports)),
+    ("rounds", number program.rounds),
+    ("converged", JsonText.boolean program.converged)
+  ]
+
+collect : List Global.Name -> List Owned.Definition -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String
+let collect names definitions run =
+  match names with
+  | [] ->
+    let info = render (List.reverse definitions)
+    (run.db, JsonText.object (List.append info (ProjectReply.fields run)))
+  | id :: rest ->
+    let (next, answer) = FunctionalWorkspace.demand (FunctionalBackend.OwnershipOf id) run
+    let (checked, body) = FunctionalWorkspace.demand (FunctionalBackend.Lower id) next
+    match (answer, body) with
+    | (FunctionalBackend.Function fn, FunctionalBackend.Body lower) ->
+      let pending = List.append (Dict.keys lower.generated) rest
+      collect pending (fn :: definitions) checked
+    | _ -> (checked.db, SourceDriver.failure ("missing ownership of " ++ Global.text id))
+
+internal inspect : List String -> List String -> FunctionalBackend.Database -> FunctionalBackend.Database * String
+let inspect standard paths db =
+  let run =
+    FunctionalWorkspace.selected ScalarWorkspace.Check (List.append standard paths) paths None db
+  if List.isEmpty run.output.diagnostics then
+    collect (Dict.keys run.output.signatures) [] run
+  else
+    (run.db, ProjectReply.checked run)

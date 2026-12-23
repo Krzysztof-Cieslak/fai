@@ -154,22 +154,29 @@ fn observe(name: &'static str, iterations: i64, expected: i64) -> Observation {
         let baseline = (rt::live_count(), rt::live_bytes());
         rt::reset_allocations();
         let value = rt::apply(function, &[rt::make_int(iterations)]);
-        assert_eq!(rt::read_int(value), expected);
+        let actual = rt::read_int(value);
+        assert_eq!(actual, expected);
         rt::fai_drop(value);
         assert_eq!((rt::live_count(), rt::live_bytes()), baseline);
         let retained = storage::current();
         assert_eq!(retained.mapped_bytes, 0, "large mappings release at the final drop");
         assert_eq!(retained.system_bytes, 0, "unpooled allocations release at the final drop");
-        Observation {
-            peak_live: rt::peak_live_bytes() - baseline.1,
-            peak_storage: storage::peak_bytes(),
-            retained,
-        }
+        (actual, rt::peak_live_bytes() - baseline.1, storage::peak_bytes(), retained)
     })
     .join()
     .unwrap();
     assert_eq!(storage::current(), storage::Storage::default(), "thread exit releases slabs");
-    result
+    let (value, live, peak, retained) = result;
+    let bytes = [retained.slab_bytes, retained.mapped_bytes, retained.system_bytes];
+    let (measured, actual, peak_live, peak_storage, [slab_bytes, mapped_bytes, system_bytes]) =
+        fai_test_cases::value("backingSpace", SOURCE, name, (iterations, value, live, peak, bytes));
+    assert_eq!((measured, actual), (iterations, expected));
+    assert_eq!((mapped_bytes, system_bytes), (0, 0));
+    Observation {
+        peak_live,
+        peak_storage,
+        retained: storage::Storage { slab_bytes, mapped_bytes, system_bytes },
+    }
 }
 
 #[track_caller]

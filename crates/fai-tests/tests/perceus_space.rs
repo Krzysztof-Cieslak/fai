@@ -152,7 +152,8 @@ public main : Runtime -> Unit
 let main r = ()
 "#;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 struct Space {
     peak_objects: i64,
     peak_bytes: i64,
@@ -180,7 +181,8 @@ impl Harness {
         let baseline = (rt::live_count(), rt::live_bytes());
         rt::reset_allocations();
         let result = rt::apply(function, &[rt::make_int(iterations)]);
-        assert_eq!(rt::read_int(result), expected);
+        let value = rt::read_int(result);
+        assert_eq!(value, expected);
         let space = Space {
             peak_objects: rt::peak_live_count() - baseline.0,
             peak_bytes: rt::peak_live_bytes() - baseline.1,
@@ -189,6 +191,9 @@ impl Harness {
         };
         rt::fai_drop(result);
         assert_eq!((rt::live_count(), rt::live_bytes()), baseline, "all live storage is released");
+        let (measured, value, space) =
+            fai_test_cases::value("liveSpace", SOURCE, name, (iterations, value, space));
+        assert_eq!((measured, value), (iterations, expected));
         space
     }
 }

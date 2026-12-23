@@ -1,0 +1,80 @@
+module RecordUpdateTests
+
+let definitions =
+  "type R = { a : Int, n : Int }\nbump : R -> R\nlet bump rec =\n  if rec.n < 0 then bump { rec with n = 0 }\n  else { rec with n = rec.n + 1 }\ngetN : R -> Int\nlet getN rec = rec.n\nuse : R -> Int\nlet use rec = getN (bump rec)"
+
+let program shared dynamic =
+  let extra = if shared then " + getN rec" else ""
+  let field = if dynamic then "n" else "10"
+  definitions ++ extra ++ "\nlet f n = use { a = 0, n = " ++ field ++ " }"
+
+let inspect source options =
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+
+let storage run =
+  match Dict.get "M.f" run.output.objects with
+  | Some batch ->
+    let record = NativeLayout.bytes [
+      Int.or NativeLayout.immortal (NativeLayout.header 0 2 - 1),
+      1,
+      21
+    ]
+    let fixed item =
+      not item.writable && not item.export && item.align = 8 && item.bytes = record && item.relocations = []
+    Some (List.length (List.filter fixed batch.data))
+  | None -> None
+
+let updated run =
+  match Dict.get "M.bump" run.output.objects with
+  | Some batch -> List.any (fun sig -> sig.name = "fai_record_update") batch.imports
+  | _ -> false
+
+let uses shared run =
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) run.db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let steps = List.concatMap (fun block -> block.steps) def.entry.blocks
+    let record step =
+      match step with
+      | Owned.Eval { id, op = Anf.Make 0 [_, _] | _ } None -> [id]
+      | _ -> []
+    match List.concatMap record steps with
+    | [owner] ->
+      let updated step =
+        match step with
+        | Owned.Eval { op = Anf.Direct { binding = "bump", scope = "M" } [id] | _ } _ -> id = owner
+        | _ -> false
+      let copied = List.length (List.filter (fun s -> s = Owned.Dup owner) steps)
+      List.any updated steps && copied = (if shared then
+        1
+      else
+        0) && OwnershipVerify.check def = Ok ()
+    | _ -> false
+  | _ -> false
+
+let literal shared =
+  let source = program shared false
+  let options = FunctionalOptimize.enabled
+  let plain = { options with staticData = false }
+  let first = inspect source options
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"]
+  let off = run (FunctionalBackend.configure plain first.db)
+  let back = run (FunctionalBackend.configure options off.db)
+  Expect.isTrue "a permanent record has the same update and ownership obligations as a dynamic one" (updated first && updated off && storage first = Some 1 && storage off = Some 0 && uses shared first && uses shared off && off.output = (inspect source plain).output && back.output = first.output)
+
+let dynamic shared =
+  let source = program shared true
+  let run = inspect source FunctionalOptimize.enabled
+  Expect.isTrue "a computed field needs a runtime owner; retain the original only when read after the update" (storage run = Some 0 && updated run && uses shared run)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "ownership of record updates" [
+  Test.test "a consumed literal record uses one permanent input" (fun _ -> literal false),
+  Test.test "a shared literal record keeps its old value when permanent data is disabled" (fun _ ->
+    literal true),
+  Test.test "a dynamic unique record reaches the updater without duplication" (fun _ ->
+    dynamic false),
+  Test.test "a dynamic shared record acquires one extra owner before updating" (fun _ ->
+    dynamic true)
+]

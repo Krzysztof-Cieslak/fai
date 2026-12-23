@@ -144,6 +144,64 @@ let forwarding name =
 // once. Retain the permutation, never a reordered list of expressions.
 internal type Wrapper = { operation : String, slots : List Int }
 
+internal type Wrappers = Dict Global.Name Wrapper
+
+// Ask for the operation and its argument permutation, without bringing
+// an external definition's body into the caller's helper table.
+let numeric ty = ty = Poly.int || ty = Poly.atom "Float"
+
+let array ty =
+  match ty with
+  | Poly.Apply "Array" [_] -> true
+  | _ -> false
+
+candidate : Int -> FunctionInfo.Signature -> Bool
+let candidate count sig =
+  if sig.arity <> count || count < 2 || count > 3 then
+    false
+  else
+    match Poly.split count sig.scheme with
+    | Some (inputs, effect, output) ->
+      let arithmetic = count = 2 && numeric output && inputs = [output, output]
+      effect = Poly.pure && (arithmetic || List.any array inputs)
+    | _ -> false
+
+demand : FunctionInfo.Typed -> Int -> Global.Name -> Set Global.Name -> Set Global.Name
+let demand typed count id known =
+  if Global.sameFile id.scope typed.body.id.scope || Library.reserved id.scope then
+    known
+  else
+    match Dict.get id typed.targets with
+    | Some (FunctionInfo.Function sig) -> if candidate count sig then Set.insert id known else known
+    | _ -> known
+
+request : FunctionInfo.Typed -> Bool -> Int -> Functional.Op -> Set Global.Name -> Set Global.Name
+let request typed callbacks _ node known =
+  match node with
+  | Functional.Application head args ->
+    match FunctionalOptimize.direct typed.body head with
+    | None -> known
+    | Some id ->
+      let direct = demand typed (List.length args) id known
+      match args with
+      | [fn, _, _] ->
+        if callbacks && (id.scope = "List" || id.scope = "Array") && (id.binding = "foldl" || id.binding = "foldr") then
+          match FunctionalOptimize.direct typed.body fn with
+          | Some callback -> demand typed 2 callback direct
+          | _ -> direct
+        else
+          direct
+      | _ -> direct
+  | _ -> known
+
+internal requests : FunctionalOptimize.Options -> FunctionInfo.Typed -> List Global.Name
+let requests options typed =
+  if not (options.inline && options.native) || Dict.isEmpty typed.targets || Library.reserved typed.body.id.scope then
+    []
+  else
+    let callbacks = options.collections && options.callbacks
+    Set.toList (Dict.foldl (request typed callbacks) Set.empty typed.body.nodes)
+
 let parameters patterns index found =
   match patterns with
   | [] -> Some found
@@ -200,5 +258,9 @@ let forward rule ty site inputs builder =
   | ("arrayGet", _) -> emit site (DataOp.Get (DataOp.element ty) DataOp.Checked) args builder
   | ("arraySet", _) -> emit site (DataOp.SetAt (elementOf ty) DataOp.Checked) args builder
   | ("arrayPush", _) -> emit site (DataOp.Push (elementOf ty)) args builder
-  | (symbol, [a, b]) -> Anf.add site (Anf.rep ty) (Anf.Arithmetic symbol a b) builder
+  | (symbol, [a, b]) ->
+    let result = Anf.rep ty
+    let (left, first) = Anf.coerce site result a builder
+    let (right, ready) = Anf.coerce site result b first
+    Anf.add site result (Anf.Arithmetic symbol left right) ready
   | _ -> Anf.error "invalid primitive wrapper" builder

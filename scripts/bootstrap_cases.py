@@ -13,28 +13,46 @@ import tempfile
 
 from bootstrap_native import check
 import bootstrap_corpus
+import bootstrap_history as history
 import bootstrap_intrinsics as intrinsics
 import bootstrap_observations as observations
 from bootstrap_observations import Difference, same
 import bootstrap_rebuild as rebuild
 import bootstrap_scalar as scalar
 import bootstrap_services as services
+import bootstrap_space as space
 import compiler
 
 
-LIBRARIES = ("fai-syntax", "fai-fmt", "fai-resolve", "fai-types", "fai-core", "fai-rc",
+LIBRARIES = ("fai-db", "fai-syntax", "fai-fmt", "fai-resolve", "fai-types", "fai-core", "fai-rc",
              "fai-codegen", "fai-contracts")
 SUITES = {"fai-syntax": ("imports",), "fai-fmt": ("format",),
           "fai-tests": ("local_inference", "real_world_locals", "cross_module", "fixtures",
-                        "real_world", "bounds_safety")}
+                        "real_world", *history.SUITES, "perf_guards", "perceus_space", "perceus_storage")}
 SYNTAX = {"syntax", "format"}
-INTERNAL = {"fai-fmt", "fai-contracts"}
+INTERNAL = {"fai-db", "fai-fmt", "fai-contracts", "fai-tests::perf_guards"}
 TESTS = ("--skip", "proptest", "--skip", "prop_test")
 # These helpers supply the source for a more specific assertion in the Rust
 # caller. Passing an arity or an ABI comparison alone cannot establish it.
 PARTIAL = {"lower", "rc", "instructions", "abi", "rejection"}
 REPLAYS = {"execution": "FAI_BOOTSTRAP_REPLAY", "instructions": "FAI_BOOTSTRAP_REPLAY_IR",
            "queries": "FAI_BOOTSTRAP_REPLAY_QUERIES"}
+# Keep the ordinary result even when a source-identical control explains it.
+# Each control must reach and pass the original assertion independently.
+CONTROLS = {
+    "no-static": {
+        "fai-codegen": ("reuse_tests::record_update_copies_when_shared",
+                        "tests::record_update_copies_a_shared_record"),
+        "fai-tests::reuse": ("record_update_shared_copies_once",),
+    },
+    "no-tokens": {
+        "fai-codegen": ("tests::concurrent_three_field_construction_uses_four_arguments",
+                        "tests::concurrent_four_field_construction_respects_the_argument_register_budget"),
+    },
+    "no-borrow": {
+        "fai-rc": ("borrow_slots::tests::releasing_the_parent_before_the_field_keeps_release_order",),
+    },
+}
 
 
 def binaries(root, profile):
@@ -79,7 +97,8 @@ def run_tests(root, name, binary, folder, names, replay=None, *, mode="execution
     env = {**os.environ, "FAI_BOOTSTRAP_CASES": str(folder.resolve()), "INSTA_UPDATE": "no"}
     for key in REPLAYS.values():
         env.pop(key, None)
-    options = list(TESTS)
+    selective = name.removeprefix("fai-tests::") in history.EXTRA or name == "fai-tests::perceus_storage"
+    options = ["--exact", *names] if selective else list(TESTS)
     if replay is not None:
         check((name == "fai-codegen" or mode == "queries") and names, "unexpected replay selection")
         env[REPLAYS[mode]] = str(replay.resolve(strict=True))
@@ -111,11 +130,20 @@ def read_cases(folder, name, names, *, receipts=False):
                   f"{name}: unexpected observation origin {origin!r}")
             if entry["kind"].startswith("query:"):
                 entry["kind"] = entry["kind"].removeprefix("query:")
-                check(entry["kind"] in observations.QUERIES, "unsupported query replay")
+                check(entry["kind"] in observations.QUERIES | history.KINDS | space.KINDS, "unsupported query replay")
                 entry["query"] = True
             replay = {"replayedIr", "replayedExecution", "replayedQuery"} if receipts else set()
-            check(entry["kind"] in observations.FRONT | observations.BACK | observations.EXECUTE | SYNTAX | replay | {"nativeObject"},
+            check(entry["kind"] in observations.FRONT | observations.BACK | observations.EXECUTE
+                  | SYNTAX | history.KINDS | space.KINDS | replay | {"nativeObject"},
                   f"{name}: unrecognized assertion {entry['kind']}")
+            if entry["kind"] in history.KINDS:
+                check(entry.get("query") and name.startswith("fai-tests::")
+                      and history.SUITES.get(name.partition("::")[2]) == entry["kind"],
+                      "wrong incremental test binary or query")
+                history.revisions(entry)
+            if entry["kind"] in space.KINDS:
+                expected = "perceus_space" if entry["kind"] == "liveSpace" else "perceus_storage"
+                check(entry.get("query") and name == "fai-tests::" + expected, "wrong space test binary")
             paths = [p for p, _ in entry["files"]]
             check(paths and len(set(paths)) == len(paths) and entry["focus"] in paths,
                   f"invalid file group for {name} {test}")
@@ -130,14 +158,25 @@ def read_cases(folder, name, names, *, receipts=False):
     return {test: records[test] for test in names}
 
 
+def selected(name, binary):
+    available = list_tests(binary)
+    if name == "fai-tests::perceus_storage":
+        check(set(space.STORAGE) <= set(available), "missing storage assertion")
+        return sorted(space.STORAGE)
+    return history.selected(name, available)
+
+
 def capture(root, programs, dest):
     dest.mkdir()
     corpus = {}
     for name, binary in sorted(programs.items()):
-        names = list_tests(binary)
+        names = selected(name, binary)
         folder = dest / name.replace("::", "-")
         run_tests(root, name, binary, folder, names)
         cases = read_cases(folder, name, names)
+        if name.removeprefix("fai-tests::") in history.EXTRA:
+            check(all(any(c["kind"] in history.KINDS for c in items) for items in cases.values()),
+                  f"{name}: missing edit observations")
         print(f"{name}: {len(names)} Rust tests passed; {sum(map(bool, cases.values()))} exported inputs",
               flush=True)
         corpus[name] = cases
@@ -277,6 +316,9 @@ def execute(process, paths, work, case):
         program.unlink()
     same("aot", expected, [0, output.decode()])
     counts = usage["counters"]
+    if kind in observations.COUNTERS:
+        return {"jit": 1, "aot": 1, kind: 1}, {"answer": [0, output.decode(), counts[kind]],
+                                               "counters": counts}
     values = [0, output.decode(), counts["allocations"], counts["closureAllocations"],
               counts["partialAllocations"]]
     return ({"aot": 1} if kind == "aot" else {"jit": 1, "aot": 1}), values
@@ -285,7 +327,7 @@ def execute(process, paths, work, case):
 class Session:
     """Keep incremental state across source replacements, including failures and repairs."""
 
-    def __init__(self, stack, tools, oracle, folder):
+    def __init__(self, stack, tools, oracle, folder, *, control=None):
         self.tools, self.oracle, self.folder = tools, oracle, folder
         self.stack = stack
         self.processes = {}
@@ -293,11 +335,15 @@ class Session:
         self.inspections = {}
         self.fixtures = {}
         self.fixture_tools = None
+        self.measurements = None
+        self.control = control
 
     def process(self, mode):
+        selected = self.control or mode
+        check(not self.control or mode == "default", "a control cannot override another experimental setting")
         if mode not in self.processes:
             def command(_, unused, work):
-                return self.tools("workspace", mode, work)
+                return self.tools("workspace", selected, work)
             self.processes[mode] = self.stack.enter_context(scalar.session(command, self.folder / mode))
         return self.processes[mode]
 
@@ -351,6 +397,8 @@ class Session:
     def observe(self, case):
         kind = case["kind"]
         check(case["library"] != "synthetic", "synthetic trusted sources cannot be replayed")
+        if kind in history.KINDS:
+            return history.replay(self, case, request)
         if kind == "nativeObject":
             check(intrinsics.coff_case(case), "invalid object observation")
             return {"coffObject": 1}, self.fixture_tools["coff"]
@@ -370,12 +418,16 @@ class Session:
             paths = ["\0standard:" + embedded_module(self.tools.sdk, case)]
         else:
             paths = write_inputs(self.folder, case)
+        if kind in space.KINDS:
+            return self.measurements.observe(self, case, paths, request)
         if kind == "contractLower":
             return self.contract(case, paths)
         if kind in observations.EXECUTE:
             self.last = None
             mode = "shadow-bounds" if kind == "boundsTrap" and case["expected"] else "default"
             counts, values = execute(self.process(mode), paths, self.folder / mode, case)
+            if kind in observations.COUNTERS:
+                return counts, values
             return counts, {"execution": values}
         row, info = self.inspect(case, paths)
         if kind == "retainedResult":
@@ -585,10 +637,53 @@ def classify(cases, inputs=None, *, ir=None):
     return "observed"
 
 
-def run(root, tools, oracle, programs, corpus, directory):
+def selections(corpus):
+    for mode, binaries in CONTROLS.items():
+        subset = {}
+        for name, tests in binaries.items():
+            group = corpus.get(name, {})
+            selected = {test: group[test] for test in tests if test in group}
+            if selected:
+                subset[name] = selected
+        if subset:
+            yield mode, subset
+
+
+def control_results(mode, subset, results):
+    """Rebuild one control inventory from the evidence attached to its original tests."""
+    controls = {}
+    for binary, tests in subset.items():
+        controls[binary] = {}
+        for test, inputs in tests.items():
+            ordinary = results[binary][test]
+            sample = ordinary["controls"][mode]
+            key = ("instructionAssertions" if mode == "no-tokens" else
+                   "originalAssertions" if binary == "fai-codegen" else "queryAssertions")
+            check(sample[key] is True and key in ordinary and sample["status"] == "observed"
+                  and not sample.get("controls"), f"{test}: missing successful {mode} assertion")
+            if mode == "no-static":
+                field = "execution" if key == "originalAssertions" else "answer"
+                def allocations(record):
+                    rows = [entry["evidence"][field] for entry in record["observations"]]
+                    same("record outputs", [item["expected"][:2] for item in inputs],
+                         [row[:2] for row in rows])
+                    return [row[2] for row in rows]
+                unique, shared = allocations(ordinary)
+                local, copied = allocations(sample)
+                check(unique == shared and copied == local + 1 and unique <= local,
+                      "incorrect permanent or dynamic record cost")
+            controls[binary][test] = sample
+    inventory(subset, controls, check_controls=False)
+    return controls
+
+
+def run(root, tools, oracle, programs, corpus, directory, *, control=None):
     results, answers = {}, {}
     with tempfile.TemporaryDirectory(dir=directory) as tmp, ExitStack() as stack:
-        active = Session(stack, tools, oracle, Path(tmp))
+        active = Session(stack, tools, oracle, Path(tmp), control=control)
+        if any(case["kind"] in space.KINDS for group in corpus.values()
+               for cases in group.values() for case in cases):
+            active.measurements = space.Worker(root, tools, Path(tmp))
         active.fixtures, active.fixture_tools = intrinsics.prepare(root, tools, corpus, Path(tmp) / "intrinsics")
         syntax = syntax_cases(root, corpus, tools, oracle, Path(tmp))
         for binary, group in sorted(corpus.items()):
@@ -646,14 +741,31 @@ def run(root, tools, oracle, programs, corpus, directory):
             test["status"] = classify(test["observations"], group[name], ir=name not in failures)
         print(f"Original instruction assertions: {len(inspections)-len(failures)}/{len(inspections)}",
               flush=True)
+    if not control:
+        for mode, subset in selections(corpus):
+            target = directory / mode
+            target.mkdir()
+            print(f"Replaying original assertions with {mode}", flush=True)
+            alternative = run(root, tools, oracle, programs, subset, target, control=mode)
+            for binary, tests in alternative.items():
+                for test, result in tests.items():
+                    results[binary][test].setdefault("controls", {})[mode] = result
+            control_results(mode, subset, results)
     rebuild.write(directory / "results.json", results)
     return results
 
 
-def inventory(corpus, results):
+def inventory(corpus, results, *, check_controls=True):
     """Describe exactly what a test contributed. A reused input alone proves no assertion."""
     same("test binaries", sorted(corpus), sorted(results))
     rows = {}
+    expected_controls = defaultdict(set)
+    if check_controls:
+        for mode, subset in selections(corpus):
+            control_results(mode, subset, results)
+            for binary, tests in subset.items():
+                for test in tests:
+                    expected_controls[binary, test].add(mode)
     for name, group in sorted(corpus.items()):
         same(name, sorted(group), sorted(results[name]))
         for test, cases in sorted(group.items()):
@@ -673,7 +785,19 @@ def inventory(corpus, results):
                 else:
                     check(item["assertions"] and sum(item["assertions"].values()) > 0,
                           f"missing assertions for {identity}")
-                    if kind == "literal" and case["expected"][1] is None:
+                    if kind in space.KINDS:
+                        facts = item["evidence"]
+                        same("measured storage", space.project(case, facts["counters"]), facts["answer"])
+                        history.check_object(facts)
+                    elif kind in observations.COUNTERS:
+                        facts = item["evidence"]
+                        value = facts["counters"][kind]
+                        check(case.get("query") and type(value) is int and value >= 0,
+                              f"invalid native counter for {identity}")
+                        same("measured program counter", [*case["expected"][:2], value], facts["answer"])
+                    elif kind in history.KINDS:
+                        same("incremental receipts", item["assertions"], history.validate(case, item["evidence"]))
+                    elif kind == "literal" and case["expected"][1] is None:
                         same("rejected literal", {"rejected": True}, item["evidence"])
                     elif kind in observations.BACK:
                         check(item["evidence"]["blocks"] > 0 and item["evidence"]["object"],
@@ -702,6 +826,9 @@ def inventory(corpus, results):
                     types.append("rust-assertions!counters")
                     state = "different"
             same("test status", state, result["status"])
+            controls = result.get("controls", {})
+            same("control modes", sorted(expected_controls[name, test]), sorted(controls))
+            types.extend(f"control:{mode}" for mode in controls)
             labels = {"lower": "lower-arity", "rc": "rc-arity", "instructions": "instruction-abi"}
             kinds = Counter(labels.get(kind, kind) for kind in types)
             rows[identity] = (state, ",".join(f"{kind}*{count}" if count > 1 else kind
@@ -716,22 +843,38 @@ def render_inventory(rows):
 
 
 def counts(results):
-    by_binary, assertions, executions, blocks = {}, Counter(), 0, 0
-    instructions, queries = Counter(), Counter()
+    by_binary, assertions, executions, blocks = {}, Counter(), Counter(), 0
+    instructions, queries, controls = Counter(), Counter(), Counter()
+    families = defaultdict(Counter)
     for name, group in results.items():
         by_binary[name] = dict(Counter(entry["status"] for entry in group.values()))
         for entry in group.values():
-            executions += entry.get("originalAssertions") is True
+            controls.update(entry.get("controls", {}).keys())
+            if "originalAssertions" in entry:
+                executions["passed" if entry["originalAssertions"] else "different"] += 1
             if "instructionAssertions" in entry:
                 instructions["passed" if entry["instructionAssertions"] else "different"] += 1
             if "queryAssertions" in entry:
-                queries["passed" if entry["queryAssertions"] else "different"] += 1
+                outcome = "passed" if entry["queryAssertions"] else "different"
+                queries[outcome] += 1
+                kinds = {item["kind"] for item in entry["observations"]}
+                if kinds & history.KINDS:
+                    family = "incremental"
+                elif kinds & space.KINDS:
+                    family = "storage"
+                elif kinds & observations.COUNTERS:
+                    family = "counters"
+                else:
+                    family = "queries"
+                families[family][outcome] += 1
             for item in entry["observations"]:
                 assertions.update(item.get("assertions", {}))
                 blocks += item.get("evidence", {}).get("blocks", 0)
     return {"suites": by_binary, "observations": dict(assertions),
-            "originalAssertions": executions, "instructionAssertions": dict(instructions),
-            "queryAssertions": dict(queries),
+            "originalAssertions": executions["passed"], "executionAssertions": dict(executions),
+            "instructionAssertions": dict(instructions),
+            "queryFamilies": {name: dict(items) for name, items in families.items()},
+            "queryAssertions": dict(queries), "controls": dict(controls),
             "blockObservations": blocks}
 
 

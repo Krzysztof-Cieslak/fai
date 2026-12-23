@@ -17,6 +17,7 @@ internal type Key =
   | SourceComponent Global.Name
   | CallGroups (List Global.Name)
   | Eligible Global.Name
+  | Wrapper Global.Name
   | Helpers Global.Name
   | Factory Global.Name
   | LiteralProducer Global.Name
@@ -50,6 +51,7 @@ internal type Value =
   | Definitions (List Global.Name)
   | Edges (Dict Global.Name (List Global.Name))
   | Helper (Option FunctionInfo.Typed)
+  | Forward (Option NativeRule.Wrapper)
   | HelpersOf FunctionalOptimize.Helpers
   | Body Anf.Definition
   | Components (Dict Global.Name (List Global.Name))
@@ -151,6 +153,11 @@ let eligible value =
         Query.Demand (SourceComponent typed.body.id) (nonrecursive candidate)
   | _ -> Query.Done (Helper None)
 
+let wrapper value =
+  match semantic value with
+  | FunctionalQueries.Checked typed -> Query.Done (Forward (NativeRule.wrapper typed))
+  | _ -> Query.Done (Forward None)
+
 let factory value =
   match semantic value with
   | FunctionalQueries.Checked typed -> Query.Done (Helper (DictionaryChoice.eligible typed))
@@ -236,9 +243,21 @@ let lowerWith controls helpers typed factories literals =
 
 let emitBody controls helpers typed factories literals scalar =
   let family = ScalarVariants.prepare typed scalar
-  match FunctionalLower.family controls helpers factories literals family with
-  | Ok definition -> Query.Done (Body definition)
-  | Err why -> rejected typed.body.id why
+  let emit known =
+    match FunctionalLower.family controls helpers factories literals known family with
+    | Ok definition -> Query.Done (Body definition)
+    | Err why -> rejected typed.body.id why
+  wrappers (NativeRule.requests controls family.caller) Dict.empty emit
+
+wrappers : List Global.Name -> NativeRule.Wrappers -> (NativeRule.Wrappers -> Step) -> Step
+let wrappers pending known emit =
+  match pending with
+  | [] -> emit known
+  | id :: rest ->
+    Query.Demand (Wrapper id) (fun answer ->
+      match answer with
+      | Forward (Some rule) -> wrappers rest (Dict.insert id rule known) emit
+      | _ -> wrappers rest known emit)
 
 factories : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> List Global.Name -> Set Global.Name -> DictionaryChoice.Table -> Step
 let factories controls helpers typed pending seen known =
@@ -725,6 +744,7 @@ let evaluate key =
   | SourceComponent id -> Query.Demand SourceGroups (component id)
   | CallGroups members -> edges members Dict.empty
   | Eligible id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) eligible
+  | Wrapper id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) wrapper
   | Helpers id ->
     Query.Demand (Frontend (FunctionalQueries.Represented id)) (fun result ->
       Query.Demand Lowering (gatherHelpers id result))

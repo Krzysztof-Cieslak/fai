@@ -1,4 +1,8 @@
 Rust test	Fai module	Case
+fai-codegen::reuse_tests::record_update_copies_when_shared	RecordUpdateTests	a consumed literal record uses one permanent input
+fai-codegen::reuse_tests::record_update_copies_when_shared	RecordUpdateTests	a shared literal record keeps its old value when permanent data is disabled
+fai-codegen::tests::record_update_copies_a_shared_record	RecordUpdateTests	a dynamic unique record reaches the updater without duplication
+fai-codegen::tests::record_update_copies_a_shared_record	RecordUpdateTests	a dynamic shared record acquires one extra owner before updating
 fai-codegen::tests::unmatched_pattern_fallthrough_emits_a_trap	ValueShapeTests	match fallthrough retains the trap without a third release
 fai-codegen::tests::concurrent_boxed_union_dup_needs_no_header_or_tag_guard	ValueShapeTests	a boxed user union needs no immediate check
 fai-codegen::tests::concurrent_generic_dup_skips_immediates_before_reading_the_header	ValueShapeTests	a generalized argument tests both tag and header
@@ -713,6 +717,28 @@ fai-rc::tests::inspected_parameter_does_not_escape	EscapeTests	a scalar projecti
 fai-rc::tests::map_like_combinator_param_requires_saturation_evidence	EscapeTests	a generic map requires unary saturation
 fai-rc::tests::parameter_stored_in_a_constructor_escapes	EscapeTests	a tuple retains both uses of a parameter
 fai-rc::tests::returned_parameter_escapes	EscapeTests	a returned parameter escapes
+fai-db::tests::a_first_lookup_after_an_edit_keeps_other_file_lookups_warm	DatabaseTests	a first demand after an edit preserves other files
+fai-db::tests::accumulator_collects_emitted_diagnostics	DatabaseTests	accumulated diagnostics are revision local
+fai-db::tests::adding_a_source_invalidates_cached_membership_queries	DatabaseTests	adding a file invalidates cached membership
+fai-db::tests::db_span_resolver_maps_positions	DatabaseTests	resolve multibyte source locations after movement
+fai-db::tests::durability_can_be_set_on_inputs	DatabaseTests	a library dependency changes independently of user inputs
+fai-db::tests::interning_returns_stable_ids	NameIdentityTests	two occurrences of a spelling have one identity
+fai-db::tests::membership_addition_cancels_an_old_snapshot	DatabaseTests	adding a provider cancels an older snapshot
+fai-db::tests::memoizes_reruns_and_cuts_off_early	QueryTests	cold demand and warm hit
+fai-db::tests::memoizes_reruns_and_cuts_off_early	QueryTests	equivalent child cuts off propagation
+fai-db::tests::memoizes_reruns_and_cuts_off_early	QueryTests	a changed child recomputes consumers
+fai-db::tests::removal_and_reactivation_keep_the_source_identity	DatabaseTests	removing all sources and reactivating them preserves identities
+fai-db::tests::text_edits_do_not_invalidate_membership	DatabaseTests	body edits do not invalidate module membership
+fai-db::tests::unrelated_addition_cuts_off_at_source_lookup	DatabaseTests	an unrelated addition leaves existing source lookups warm
+fai-tests::backend_incremental::comments_preserve_captured_local_function_lowering	EditGuardTests	moving a captured local function reuses its native object
+fai-tests::backend_incremental::constructor_domain_keeps_comment_edit_cutoff	EditGuardTests	moving a union definition preserves its tag observations
+fai-tests::backend_incremental::demanded_result_comment_edits_cut_off_native_recomputation	EditGuardTests	moving an optional producer preserves its consumer
+fai-tests::backend_incremental::demanded_result_helpers_keep_the_cross_file_body_firewall	EditGuardTests	a recursive optional producer keeps a separate cross-file body
+fai-tests::backend_incremental::nonwrapper_body_edits_keep_the_generated_caller_firewall	WrapperEditTests	a rejected callback stays behind its signature
+fai-tests::backend_incremental::rejected_literal_producer_edits_stop_at_the_eligibility_query	SequenceTests	an ineligible producer edit cuts off before its consumer
+fai-tests::backend_incremental::synthesized_wrapper_edits_match_clean_loops	WrapperEditTests	a changed callback operation reaches the generated loop
+fai-tests::backend_incremental::unrelated_body_edits_preserve_data_layout_cutoff	EditGuardTests	a remote body edit preserves the owned constructor access
+fai-tests::backend_incremental::unrelated_body_edits_preserve_search_cutoff	EditGuardTests	a remote body edit preserves a resource-free search
 fai-tests::bounds_safety::contract_dependencies_remove_private_entry_assumptions	ArrayBoundsTests	a contract has independent inputs
 fai-tests::bounds_safety::contract_dependency_edits_match_clean_bounds	ArrayBoundsTests	adding a contract removes ordinary caller assumptions
 fai-tests::bounds_safety::generated_caller_edits_match_clean_inference	ArrayBoundsTests	a generated caller contributes to the meet
@@ -720,6 +746,47 @@ fai-tests::bounds_safety::generated_callers_supply_entry_facts	ArrayBoundsTests	
 fai-tests::bounds_safety::generated_first_class_uses_keep_unknown_callers_conservative	ArrayBoundsTests	a generated loop can retain a first-class reference
 fai-tests::bounds_safety::wrapping_fact_edits_match_clean_inference	ArrayBoundsTests	a wrapping caller edit and revert match fresh facts and objects
 fai-tests::local_inference::monomorphic_local_not_generalized_through_application	EffectRowTests	an applied local shares the callback result and its open effect
+fai-tests::incremental::active_sources_match_clean_after_removal_and_readdition	RevisionReportTests	drop the last source before reactivating its client
+fai-tests::incremental::line_count_incremental_matches_clean	DatabaseTests	line index revisions agree with fresh indexes
+fai-tests::parse_queries::body_edit_cuts_off_at_the_item_tree	DatabaseTests	body edits stop at the item tree
+fai-tests::parse_queries::comment_edit_cuts_off_at_the_item_tree	DatabaseTests	comment edits stop at the item tree
+fai-tests::parse_queries::trailing_token_diagnostics_match_clean_after_edits	RevisionReportTests	inspect parser recovery and repair
+fai-tests::perf_guards::borrow_signature_change_ripples_only_to_forwarding_caller	FunctionalBackendTests	rebuild only direct consumers of a changed convention
+fai-tests::perf_guards::borrow_signature_firewall_is_independent_of_workspace_size	FunctionalBackendTests	keep a stable calling convention local as the workspace grows
+fai-tests::perf_guards::bounded_object_cache_evicts_then_recomputes	EditGuardTests	an evicted native object has the same bytes on demand
+fai-tests::perf_guards::bounds_check_elimination_preserves_the_cross_module_firewall	EditGuardTests	unrelated edits keep private entry bounds and native code warm
+fai-tests::perf_guards::chain_resolution_work_is_linear	EditGuardTests	arithmetic chain resolution grows linearly
+fai-tests::perf_guards::codegen_firewall_is_independent_of_workspace_size	EditGuardTests	a stable exported signature stops at its provider
+fai-tests::perf_guards::cold_check_is_linear_in_workspace_size	EditGuardTests	cold checking scales with independent files
+fai-tests::perf_guards::comment_edit_does_not_recheck_other_modules	EditGuardTests	a moved comment reuses every inferred and generated definition
+fai-tests::perf_guards::content_preserving_resync_reinfers_nothing	EditGuardTests	replacing identical source content reuses all answers
+fai-tests::perf_guards::diagnostics_for_one_file_are_unaffected_by_edits_to_another	EditGuardTests	one file's diagnostics survive another file's edits
+fai-tests::perf_guards::editing_content_reinfers_the_changed_module	EditGuardTests	a stable exported signature stops at its provider
+fai-tests::perf_guards::fusion_is_firewalled_from_combinator_body_edits	EditGuardTests	a fused loop ignores the combinator implementation
+fai-tests::perf_guards::generalization_work_is_linear_in_block_size	EditGuardTests	local polymorphic generalization grows linearly
+fai-tests::perf_guards::helper_inliner_preserves_the_cross_module_firewall	EditGuardTests	a local helper edit stays within its module
+fai-tests::perf_guards::hover_and_definition_on_one_file_are_unaffected_by_edits_to_another	EditGuardTests	typed document queries survive an unrelated edit
+fai-tests::perf_guards::inliner_firewall_is_independent_of_workspace_size	EditGuardTests	a stable exported signature stops at its provider
+fai-tests::perf_guards::inliner_firewall_is_independent_of_workspace_size	WrapperEditTests	a change within a nonwrapper preserves the direct caller
+fai-tests::perf_guards::inliner_wrapper_change_ripples_only_to_direct_caller	WrapperEditTests	a changed operation reaches only its direct caller
+fai-tests::perf_guards::introducing_a_global_read_leaves_unrelated_objects_warm	EditGuardTests	three consecutive global reads preserve unrelated native code
+fai-tests::perf_guards::moving_shared_pattern_binders_preserves_native_objects	EditGuardTests	moving shared or-pattern binders preserves native code
+fai-tests::perf_guards::nested_private_body_edit_does_not_recheck_dependents	EditGuardTests	a private edit inside a nested module does not reach clients
+fai-tests::perf_guards::private_body_edit_work_is_independent_of_workspace_size	EditGuardTests	a local helper edit stays within its module
+fai-tests::perf_guards::public_signature_edit_invalidates_dependents_but_not_everything	EditGuardTests	only callers of a changed signature are inferred again
+fai-tests::perf_guards::reuse_signature_change_ripples_only_to_forwarding_caller	EditGuardTests	a changed reuse signature reaches only the forwarding caller
+fai-tests::perf_guards::reuse_signature_firewall_is_independent_of_workspace_size	EditGuardTests	a stable reuse signature leaves the forwarding caller warm
+fai-tests::perf_guards::warm_reverify_with_no_edit_is_free	RevisionReportTests	report a complete source group and reuse its cached answers
+fai-tests::perf_guards::warm_reverify_with_no_edit_is_free	RevisionReportTests	record work through final emission
+fai-tests::primitive_forwarding::adding_argument_work_invalidates_the_forwarder	WrapperEditTests	a remote reader retains Float layout and loses eligibility after an index edit
+fai-tests::resolve_queries::module_interface_stable_across_private_body_edit	EditGuardTests	the public name set is stable across a private body edit
+fai-tests::resolve_queries::public_signature_edit_changes_interface	EditGuardTests	signature type changes leave the public name set stable
+fai-tests::reuse::record_update_shared_copies_once	RecordUpdateTests	a shared literal record keeps its old value when permanent data is disabled
+fai-tests::reuse::record_update_shared_copies_once	RecordUpdateTests	a dynamic shared record acquires one extra owner before updating
+fai-tests::type_queries::private_body_edit_does_not_recheck_dependent_inference	EditGuardTests	a local helper edit stays within its module
+fai-tests::type_queries::private_body_edit_keeps_interface_value_stable	EditGuardTests	the public name set is stable across a private body edit
+fai-tests::type_queries::public_signature_edit_invalidates_dependent_inference	EditGuardTests	only callers of a changed signature are inferred again
+fai-tests::type_queries::same_named_alias_private_body_edit_keeps_consumer_inference_cached	EditGuardTests	a private change behind chained aliases preserves inference
 fai-rc::cases::trmc_rowpoly_wrapping_addition	ScalarLoopTests	thread a row offset through a private sum loop
 fai-rc::cases::wrapping_addition_carries_an_internal_tail_accumulator	ScalarLoopTests	add the base to a wrapping sum
 fai-resolve::ids::tests::casing_matches_lexer_rule	NameIdentityTests	an upper identifier begins with an ASCII capital
