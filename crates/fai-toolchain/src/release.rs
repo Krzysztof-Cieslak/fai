@@ -57,7 +57,7 @@ pub struct Artifact {
 pub struct TargetRelease {
     /// Tested operating-system or libc baseline.
     pub minimum_system: String,
-    /// Standalone compiler archive.
+    /// Complete compiler installation archive.
     pub compiler: Artifact,
     /// Native launcher archive.
     pub installer: Artifact,
@@ -88,8 +88,12 @@ pub struct Release {
 impl Release {
     /// Validates names, identities, checksums, and supported schema before any download.
     pub fn validate(&self) -> Result<()> {
-        validate_version(&self.version)?;
-        validate_version(&self.minimum_installer)?;
+        let version = validate_version(&self.version)?;
+        let minimum = validate_version(&self.minimum_installer)?;
+        let first_hosted = validate_version("0.3.0-alpha")?;
+        if minimum > version || (version >= first_hosted && minimum < first_hosted) {
+            return Err(invalid("incompatible minimum installer version"));
+        }
         if self.schema_version != 1 || self.kind != "fai-compiler" {
             return Err(invalid("unsupported release manifest; run fai installer upgrade"));
         }
@@ -125,6 +129,17 @@ impl Release {
             for field in ["sourceId", "toolBuildId", "backendBuildId"] {
                 if !target.build_info[field].as_str().is_some_and(checksum) {
                     return Err(invalid(format!("invalid compiler {field}")));
+                }
+            }
+            if version >= first_hosted || target.build_info.get("selfHosted").is_some() {
+                let components = &target.build_info["selfHosted"];
+                for field in ["compilerSha256", "adapterSha256", "sdkSha256"] {
+                    if !components[field].as_str().is_some_and(checksum) {
+                        return Err(invalid(format!("invalid self-hosted compiler {field}")));
+                    }
+                }
+                if target.build_info["toolBuildId"] != target.build_info["backendBuildId"] {
+                    return Err(invalid("mismatched self-hosted compiler identity"));
                 }
             }
             let extension = if host.contains("windows") { "zip" } else { "tar.gz" };

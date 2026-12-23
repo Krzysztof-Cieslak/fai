@@ -50,6 +50,23 @@ installs one coherent stable release even if a newer release appears mid-install
 For a first prerelease, use its `/releases/download/vVERSION/install.sh` or
 `install.ps1` URL directly.
 
+### The self-hosted alpha
+
+Fai 0.2.0 remains the stable download. To try `0.3.0-alpha` from source,
+follow [the development instructions](DEVELOPMENT.md#building-the-self-hosted-compiler).
+For a published alpha, use the **versioned installer from that release**.
+The 0.2.0 launcher only understands single-executable compiler archives.
+`fai installer upgrade` follows the stable channel and preserves a newer
+prerelease launcher.
+
+After installing both releases, use `fai +0.3.0-alpha build-info` to check
+the `selfHosted` component digests. Run `fai +0.3.0-alpha check` for an
+unpinned project. To keep using the Rust compiler elsewhere, leave `0.2.0`
+as the global default. Changing a project's exact toolchain pin also requires
+that every package's declared `fai-version` admits the selected compiler.
+For example, `^0.2.0 || 0.3.0-alpha` admits both. The published `json` 0.1.1
+example uses 0.2.0; its dependency was released before the alpha.
+
 ## Updates and side-by-side compilers
 
 ```sh
@@ -102,8 +119,13 @@ version's absolute compiler path, as listed by `fai toolchain list`:
 
 ## Building native programs
 
-The compiler embeds std, its runtime, and non-system native archives. AOT output
-still requires platform development tools:
+The self-hosted compiler ships as a directory. Keep `bin/fai`, `libexec/`,
+`candidate.json` and `sdk/` together when relocating it. The client verifies
+the Fai compiler executable, the Cranelift adapter, the runtime libraries and
+the standard sources on startup. A missing or damaged component stops the
+command. Reinstall the exact version or choose a working installed version.
+The earlier 0.2.0 compiler embeds these library inputs in its executable.
+AOT output requires platform development tools:
 
 - Linux: a C toolchain and system development libraries, e.g. `build-essential`.
 - macOS: Command Line Tools (`xcode-select --install`).

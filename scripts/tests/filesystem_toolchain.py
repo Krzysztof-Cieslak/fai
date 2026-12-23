@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 
+from smoke_compiler import relocate
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -21,8 +23,7 @@ def main():
     base = Path("/tmp/opencode") if Path("/tmp/opencode").is_dir() else None
     with tempfile.TemporaryDirectory(prefix="fai-filesystem-", dir=base) as temporary:
         root = Path(temporary)
-        relocated = root / compiler.name
-        shutil.copy2(compiler, relocated)
+        relocated = relocate(compiler, root / "toolchain")
         shutil.copy2(Path(__file__).parent / "fixtures" / "FilesystemChecks.fai", root / "Main.fai")
         environment = {**os.environ, "CARGO_HOME": str(root / "cargo"), "RUSTUP_HOME": str(root / "rustup")}
 

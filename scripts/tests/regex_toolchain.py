@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 from package_fixture import prepare
+from smoke_compiler import relocate
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -48,8 +49,7 @@ def main():
     temporary_base = Path("/tmp/opencode") if Path("/tmp/opencode").is_dir() else None
     with tempfile.TemporaryDirectory(prefix="fai-regex-", dir=temporary_base) as temporary:
         root = Path(temporary)
-        relocated = root / Path(compiler).name
-        shutil.copy2(compiler, relocated)
+        relocated = relocate(compiler, root / "toolchain")
         environment = {**os.environ, "CARGO_HOME": str(root / "cargo"), "RUSTUP_HOME": str(root / "rustup")}
         cases = [
             ("NativeChecks", b"regex native checks passed\n"),

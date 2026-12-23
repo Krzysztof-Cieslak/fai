@@ -20,6 +20,8 @@ import tomllib
 import uuid
 import zipfile
 
+import compiler
+
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z")
 HEADING = re.compile(r"^## \[([^\]]+)\](?: - (\d{4}-\d{2}-\d{2}))?\s*$", re.MULTILINE)
@@ -115,8 +117,9 @@ def notes(text, version):
 
 
 def requires_changelog(paths):
-    roots = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rustfmt.toml", ".gitattributes", ".gitignore"}
-    prefixes = ("crates/", "std/", "scripts/", "editors/", ".github/", ".cargo/", ".config/")
+    roots = {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rustfmt.toml", ".gitattributes", ".gitignore",
+             "docs/ERROR_CODES.md", "bootstrap/producer.json"}
+    prefixes = ("crates/", "compiler/", "std/", "scripts/", "editors/", ".github/", ".cargo/", ".config/")
     return any(path in roots or path.startswith(prefixes) for path in paths if not path.startswith("packages/"))
 
 
@@ -277,7 +280,7 @@ def make_archive(path, files):
             for name, content in sorted(files.items()):
                 info = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
                 info.create_system = 3
-                info.external_attr = (0o100755 if name.startswith("bin/") else 0o100644) << 16
+                info.external_attr = (0o100755 if name.startswith(("bin/", "libexec/")) else 0o100644) << 16
                 info.compress_type = zipfile.ZIP_DEFLATED
                 archive.writestr(info, content)
     else:
@@ -286,7 +289,7 @@ def make_archive(path, files):
                 for name, content in sorted(files.items()):
                     info = tarfile.TarInfo(name)
                     info.size = len(content)
-                    info.mode = 0o755 if name.startswith("bin/") else 0o644
+                    info.mode = 0o755 if name.startswith(("bin/", "libexec/")) else 0o644
                     archive.addfile(info, io.BytesIO(content))
 
 
@@ -324,6 +327,8 @@ def release_environment(target, deployment_target="", environ=None):
 
 
 def pack(target, output, root=ROOT, build=True):
+    import self_hosted
+
     version = workspace(root)["package"]["version"]
     version_key(version)
     spec = next((item for item in config(root)["targets"] if item["target"] == target), None)
@@ -333,36 +338,50 @@ def pack(target, output, root=ROOT, build=True):
     if rust_host != target:
         raise ReleaseError(f"release build requires native {target}; rustc host is {rust_host}")
     environment = release_environment(target, spec["deploymentTarget"])
-    if build:
-        subprocess.run(["cargo", "build", "--release", "--locked", "--target", target, "-p", "fai-cli", "-p", "fai-installer"],
-                       cwd=root, env=environment, stdout=sys.stderr, check=True)
-    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", root / "target"))
-    if not target_dir.is_absolute():
-        target_dir = root / target_dir
-    target_dir /= target
-    binary_dir = target_dir / "release"
+    self_hosted.native_graph(root, environment)
+    seed = self_hosted.producer(root, target, compiler.cache_root())
+    tools = self_hosted.native_tools(root, environment, "release", target, release=True, build=build)
     suffix = ".exe" if "windows" in target else ""
-    info = json.loads(run(str(binary_dir / f"fai{suffix}"), "build-info", root=root))
-    import compiler
-    if (info["version"] != version or info["target"] != target or info["profile"] != "release"
-            or info["debugAssertions"] is not False or info["sourceId"] != compiler.source_id(root)):
-        raise ReleaseError("compiler is not an optimized release build for the requested identity")
     output.mkdir(parents=True, exist_ok=True)
-    report = {"version": version, "commit": git("rev-parse", "HEAD", root=root), "target": target,
-              "dirty": bool(git("status", "--porcelain", root=root)),
-              "minimumSystem": spec["minimumSystem"], "buildInfo": info}
-    for kind, binary_name in (("compiler", "fai"), ("installer", "fai-installer")):
-        binary = binary_dir / f"{binary_name}{suffix}"
-        metadata = info if kind == "compiler" else json.loads(run(str(binary), "installer", "--version", "--message-format=json", root=root))
-        if metadata["version"] != version or metadata["target"] != target:
-            raise ReleaseError("installer identity does not match compiler")
-        extension = "zip" if suffix else "tar.gz"
-        archive = output / f"{binary_name}-{version}-{target}.{extension}"
-        make_archive(archive, {f"bin/fai{suffix}": binary.read_bytes(), "LICENSE": (root / "LICENSE").read_bytes(),
-                               "metadata.json": (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode()})
-        report[kind] = {"name": archive.name, "size": archive.stat().st_size, "sha256": sha(archive), "executableSha256": sha(binary)}
+    with tempfile.TemporaryDirectory(prefix="fai-release-build-") as directory:
+        kit = Path(directory) / "toolchain"
+        info, proof = self_hosted.build_kit(root, kit, tools, seed, target, environment, reproduce=True)
+        if (info["version"] != version or info["target"] != target or info["profile"] != "release"
+                or info["debugAssertions"] is not False or info["sourceId"] != self_hosted.sources(root)):
+            raise ReleaseError("compiler is not an optimized release build for the requested identity")
+        report = {"version": version, "commit": git("rev-parse", "HEAD", root=root), "target": target,
+                  "dirty": bool(git("status", "--porcelain", root=root)), "selfBuild": proof,
+                  "minimumSystem": spec["minimumSystem"], "buildInfo": info}
+        verify_self_build(report, root)
+        for kind, binary_name in (("compiler", "fai"), ("installer", "fai-installer")):
+            if kind == "compiler":
+                binary = kit / "bin" / ("fai" + suffix)
+                metadata = info
+                files = {name: path.read_bytes() for name, path in self_hosted.files(kit, target).items()}
+            else:
+                binary = tools["bootstrap_client"].with_name("fai-installer" + suffix)
+                metadata = json.loads(run(str(binary), "installer", "--version", "--message-format=json", root=root))
+                files = {f"bin/fai{suffix}": binary.read_bytes()}
+            if metadata["version"] != version or metadata["target"] != target:
+                raise ReleaseError("installer identity does not match compiler")
+            extension = "zip" if suffix else "tar.gz"
+            archive = output / f"{binary_name}-{version}-{target}.{extension}"
+            make_archive(archive, {**files, "LICENSE": (root / "LICENSE").read_bytes(),
+                                   "metadata.json": (json.dumps(metadata, sort_keys=True, indent=2) + "\n").encode()})
+            report[kind] = {"name": archive.name, "size": archive.stat().st_size,
+                            "sha256": sha(archive), "executableSha256": sha(binary)}
     atomic_write(output / f"target-{target}.json", (json.dumps(report, sort_keys=True, indent=2) + "\n").encode())
     return report
+
+
+def verify_self_build(report, root=ROOT):
+    """Qualify the actual self-compiled executable, including the independent rebuild."""
+    import self_hosted
+    try:
+        self_hosted.verify_build(report["buildInfo"], report.get("selfBuild", {}),
+                                 pinned=self_hosted.pinned(root, report["target"]), reproduce=True)
+    except (compiler.BundleError, AttributeError, KeyError, TypeError) as error:
+        raise ReleaseError(f"invalid compiler self-build: {error}") from error
 
 
 def asset_names(manifest):
@@ -372,8 +391,10 @@ def asset_names(manifest):
 
 def validate_manifest(manifest, root=ROOT, complete=True):
     version = manifest["version"]
-    version_key(version)
-    version_key(manifest["minimumInstaller"])
+    hosted = version_key(version) >= version_key("0.3.0-alpha")
+    minimum = version_key(manifest["minimumInstaller"])
+    if minimum > version_key(version) or (hosted and minimum < version_key("0.3.0-alpha")):
+        raise ReleaseError("invalid minimum installer for this compiler release")
     if (manifest["schemaVersion"] != 1 or manifest["kind"] != "fai-compiler"
             or manifest["tag"] != f"v{version}" or not re.fullmatch(r"[0-9a-f]{40}", manifest["commit"])):
         raise ReleaseError("invalid public release identity")
@@ -388,6 +409,12 @@ def validate_manifest(manifest, root=ROOT, complete=True):
         for field in ("sourceId", "toolBuildId", "backendBuildId"):
             if not re.fullmatch(r"[0-9a-f]{64}", info[field]):
                 raise ReleaseError(f"invalid {field}")
+        if hosted:
+            components = info.get("selfHosted", {})
+            if (info["toolBuildId"] != info["backendBuildId"] or
+                    not all(re.fullmatch("[a-f0-9]{64}", components.get(key, "")) for key in
+                            ("compilerSha256", "adapterSha256", "sdkSha256"))):
+                raise ReleaseError("missing or invalid self-hosted compiler identity")
         for kind, prefix in (("compiler", "fai"), ("installer", "fai-installer")):
             artifact = entry[kind]
             extension = "zip" if "windows" in target else "tar.gz"
@@ -402,6 +429,7 @@ def assemble(version, source, output, root=ROOT):
     catalog = config(root)
     expected = {item["target"]: item for item in catalog["targets"]}
     targets = {}
+    semantics = None
     commit = git("rev-parse", "HEAD", root=root)
     output.mkdir(parents=True, exist_ok=True)
     for report_path in sorted(source.rglob("target-*.json")):
@@ -414,6 +442,12 @@ def assemble(version, source, output, root=ROOT):
             raise ReleaseError("release target reports the wrong compiler identity")
         if report["minimumSystem"] != expected[target]["minimumSystem"]:
             raise ReleaseError("release target compatibility disagrees with catalog")
+        if version_key(version) >= version_key("0.3.0-alpha"):
+            verify_self_build(report, root)
+            observed = report["selfBuild"]["semantics"]
+            if semantics is not None and observed != semantics:
+                raise ReleaseError("the native builds disagree on compiler types, ownership or layouts")
+            semantics = observed
         for kind, prefix in (("compiler", "fai"), ("installer", "fai-installer")):
             artifact = report[kind]
             extension = "zip" if "windows" in target else "tar.gz"
@@ -430,6 +464,11 @@ def assemble(version, source, output, root=ROOT):
         raise ReleaseError(f"incomplete release matrix; missing {sorted(set(expected) - set(targets))}")
     if len({item["buildInfo"]["sourceId"] for item in targets.values()}) != 1:
         raise ReleaseError("release targets were built from different source inputs")
+    if semantics is not None:
+        import self_hosted
+        source_id = self_hosted.sources(root)
+        if any(item["buildInfo"]["sourceId"] != source_id for item in targets.values()):
+            raise ReleaseError("release builds do not match the selected compiler sources")
     manifest = {"schemaVersion": 1, "kind": "fai-compiler", "version": version, "tag": f"v{version}",
                 "commit": commit, "minimumInstaller": catalog["minimumInstaller"], "targets": targets}
     validate_manifest(manifest, root)
@@ -601,8 +640,8 @@ def publish(version, directory, root=ROOT):
     prepared = validate(version, root=root, ancestry=True)
     manifest = json.loads((directory / "release.json").read_text(encoding="utf-8"))
     validate_manifest(manifest, root)
-    import compiler
-    source_id = compiler.source_id(root)
+    import self_hosted
+    source_id = self_hosted.sources(root)
     if any(target["buildInfo"]["sourceId"] != source_id for target in manifest["targets"].values()):
         raise ReleaseError("release artifacts do not match the selected compiler source inputs")
     if manifest["version"] != version or manifest["commit"] != prepared["commit"]:
@@ -717,7 +756,8 @@ def main():
         elif args.command == "resume": result = resume(args.version, args.run_id)
         else: result = verify(args.version, args.directory.resolve() if args.directory else None)
         print(json.dumps({"schemaVersion": 1, "ok": True, "result": result}, sort_keys=True))
-    except (ReleaseError, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+    except (ReleaseError, compiler.BundleError, OSError, ValueError, KeyError, TypeError,
+            subprocess.SubprocessError, tarfile.TarError, zipfile.BadZipFile) as error:
         print(json.dumps({"schemaVersion": 1, "ok": False, "error": str(error)}))
         sys.exit(1)
 

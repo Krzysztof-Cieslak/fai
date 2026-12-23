@@ -14,6 +14,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import release
+import self_hosted
 
 
 def contents(path):
@@ -37,6 +38,9 @@ def run(binary, root=release.ROOT):
     name = "fai.exe" if os.name == "nt" else "fai"
     files = {f"bin/{name}": binary.read_bytes(), "LICENSE": (root / "LICENSE").read_bytes(),
              "metadata.json": json.dumps({"kind": "ci-tooling-smoke", "buildInfo": info}, sort_keys=True).encode()}
+    if "selfHosted" in info:
+        kit = binary.parent.parent
+        files.update({path: (kit / path).read_bytes() for path in self_hosted.verify_identity(kit, info)})
     parent = Path("/tmp/opencode") if Path("/tmp/opencode").is_dir() else None
     with tempfile.TemporaryDirectory(prefix="fai-tooling-package-", dir=parent) as directory:
         temporary = Path(directory)
@@ -48,9 +52,16 @@ def run(binary, root=release.ROOT):
             if payload != files:
                 raise ValueError(f"{extension} packaging changed compiler payloads")
             if extension == ("zip" if os.name == "nt" else "tar.gz"):
-                restored = temporary / name
-                restored.write_bytes(payload[f"bin/{name}"])
-                restored.chmod(0o755)
+                restored = temporary / "bin" / name
+                for label, content in payload.items():
+                    path = temporary / label
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(content)
+                    if label.startswith(("bin/", "libexec/")):
+                        path.chmod(0o755)
+                if "selfHosted" in info:
+                    self_hosted.verify_identity(temporary, info)
+            del payload
         subprocess.run([sys.executable, str(root / "scripts/tests/smoke_compiler.py"), "--fai", str(restored)], check=True)
     print("Release archive round trips and relocated compiler checks passed")
 

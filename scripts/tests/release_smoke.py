@@ -79,9 +79,15 @@ def qualify(directory, target, fetch_previous=False):
         for kind in ("compiler", "installer"):
             shutil.copy2(directory / report[kind]["name"], tagged / report[kind]["name"])
         put(tagged, "release.json", manifest)
-        put(mirror, "latest/download/release.json", manifest)
-        put(mirror, "index.json", [{"tag_name": f"v{version}", "draft": False}])
         old = previous_release(mirror, target, version) if fetch_previous else None
+        published = [dict(tag_name=f"v{version}", draft=False, prerelease="-" in version)]
+        if old and "-" in version:
+            previous = json.loads((mirror / "download" / f"v{old}" / "release.json").read_bytes())
+            put(mirror, "latest/download/release.json", previous)
+            published.append(dict(tag_name=f"v{old}", draft=False, prerelease=False))
+        elif "-" not in version:
+            put(mirror, "latest/download/release.json", manifest)
+        put(mirror, "index.json", published)
         for name in ("install.sh", "install.ps1"):
             template = (release.ROOT / "scripts/install" / name).read_text(encoding="utf-8")
             (tagged / name).write_text(template.replace("@VERSION@", version), encoding="utf-8")
@@ -134,6 +140,11 @@ def qualify(directory, target, fetch_previous=False):
             assert version in invoke("--version")
             info = json.loads(invoke("build-info"))
             assert info == report["buildInfo"]
+            if "selfHosted" in info:
+                release.verify_self_build(report)
+                client = tools / f"{version}-{target}" / "bin" / executable
+                subprocess.run([sys.executable, str(Path(__file__).with_name("smoke_compiler.py")),
+                                "--fai", str(client), "--launcher", str(launcher)], check=True, timeout=600)
             invoke("toolchain", "install", version)
             concurrent = {**environment, "FAI_HOME": str(root / "concurrent-home"), "FAI_TOOLCHAIN_DIR": str(root / "concurrent-tools")}
             processes = [subprocess.Popen([str(launcher), "toolchain", "install", version], cwd=root, env=concurrent,
@@ -149,6 +160,10 @@ def qualify(directory, target, fetch_previous=False):
                 invoke("toolchain", "default", old)
                 assert old in invoke("--version", cwd=root)
                 assert version in invoke("--version")
+                if "-" in version:
+                    invoke("installer", "upgrade")
+                    assert json.loads(invoke("installer", "--version", "--message-format=json"))["version"] == version
+                    assert old in invoke("--version", cwd=root)
                 invoke("toolchain", "default", version)
             selected = json.loads(invoke("toolchain", "which", "--message-format=json"))
             assert selected["result"]["reason"] == "project"

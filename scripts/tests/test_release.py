@@ -16,6 +16,9 @@ import release
 
 
 class ChangelogTests(unittest.TestCase):
+    def test_fai_compiler_changes_require_an_entry(self):
+        self.assertTrue(release.requires_changelog(["compiler/src/Main.fai"]))
+
     def test_compiler_changes_require_an_entry(self):
         self.assertTrue(release.requires_changelog(["crates/fai-cli/src/lib.rs"]))
 
@@ -293,7 +296,8 @@ class RepositoryTests(unittest.TestCase):
         self.write("Cargo.lock", 'version = 4\n\n[[package]]\nname = "fai-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "third-party"\nversion = "0.1.0"\nsource = "registry+https://example.invalid"\n')
         self.write("rust-toolchain.toml", '[toolchain]\nchannel = "1.96.0"\n')
         self.write("changelog.md", "# Changelog\n\n## [Unreleased]\n\n### Added\n- A compiler feature.\n")
-        self.write("scripts/release-targets.json", (release.ROOT / "scripts/release-targets.json").read_text())
+        # This fixture prepares historical versions with the single-file layout.
+        self.write("scripts/release-targets.json", json.dumps({**release.config(), "minimumInstaller": "0.0.1"}))
         self.git("init", "-b", "main")
         self.git("config", "user.name", "Test")
         self.git("config", "user.email", "test@example.invalid")
@@ -454,6 +458,23 @@ class RepositoryTests(unittest.TestCase):
 
 
 class ArtifactTests(unittest.TestCase):
+    def test_old_compiler_can_still_be_used_for_rollback(self):
+        release.validate_manifest(json.loads((release.ROOT / "bootstrap/producer.json").read_bytes()))
+
+    def test_self_hosted_compiler_requires_a_launcher_that_understands_its_layout(self):
+        self.assertEqual(release.config()["minimumInstaller"], "0.3.0-alpha")
+        with self.assertRaisesRegex(release.ReleaseError, "minimum installer"):
+            release.validate_manifest({"version": "0.3.0-alpha", "minimumInstaller": "0.2.0"})
+
+    def test_build_only_matrix_has_no_publication_permissions_or_tag_commands(self):
+        workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
+        gate = workflow.split("\n  qualify:\n")[1].split("\n  publish:\n")[0]
+        self.assertIn("inputs.build_only && !inputs.qualification_target", gate)
+        self.assertIn("release.py assemble", gate)
+        self.assertNotIn("contents: write", gate)
+        self.assertNotIn("release.py publish", gate)
+        self.assertIn("if: ${{ !inputs.build_only }}", workflow.split("\n  publish:\n")[1])
+
     def test_local_publication_cannot_bypass_the_manual_workflow(self):
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(release, "require_repository") as repository:
             with self.assertRaisesRegex(release.ReleaseError, "manually dispatched"):
@@ -466,7 +487,8 @@ class ArtifactTests(unittest.TestCase):
             source, output = root / "inputs", root / "output"
             source.mkdir()
             (root / "scripts").mkdir()
-            shutil.copy2(release.ROOT / "scripts/release-targets.json", root / "scripts/release-targets.json")
+            (root / "scripts/release-targets.json").write_text(
+                json.dumps({**release.config(), "minimumInstaller": "0.0.1"}))
             shutil.copytree(release.ROOT / "scripts/install", root / "scripts/install")
             for spec in release.config(root)["targets"]:
                 target = spec["target"]
