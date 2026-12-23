@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use fai_contracts::ContractKind;
 use fai_db::SourceFile;
+use fai_diagnostics::ContractKind;
 use fai_diagnostics::Diagnostic;
 use fai_span::{ByteOffset, SourceMap, Span, SpanResolver, TextRange};
 use serde::Deserialize;
@@ -250,10 +250,10 @@ impl Cases<'_> {
             let message = match row.termination {
                 None => row.message,
                 Some(Termination::Timeout) => {
-                    named::discovery_error(&named::Completion::TimedOut(row.message, vec![]))
+                    format!("could not discover test suite: TimedOut({:?}, [])", row.message)
                 }
                 Some(Termination::Crash) => {
-                    named::discovery_error(&named::Completion::Crashed(row.message))
+                    format!("could not discover test suite: Crashed({:?})", row.message)
                 }
             };
             self.diagnostics.push(Diagnostic::error(code(&row.code)?, message, root));

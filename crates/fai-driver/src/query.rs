@@ -5,6 +5,7 @@
 //! command produces a typed `fai-ide` result, serialized here into a
 //! [`QueryResult`] (JSON plus a human rendering).
 
+#[cfg(feature = "rust-reference")]
 use fai_ide::ListOpts;
 use serde::{Deserialize, Serialize};
 
@@ -64,9 +65,15 @@ impl QueryResult {
 /// Runs a query against `session`.
 #[must_use]
 pub fn run_query(session: &Session, request: &QueryRequest) -> QueryResult {
-    if crate::candidate::active() {
-        return crate::candidate::query(session, request);
+    #[cfg(feature = "rust-reference")]
+    if !crate::candidate::active() {
+        return reference_query(session, request);
     }
+    crate::candidate::query(session, request)
+}
+
+#[cfg(feature = "rust-reference")]
+fn reference_query(session: &Session, request: &QueryRequest) -> QueryResult {
     let db = session.db();
     let files = session.select_files(None);
     let resolver = session.resolver();

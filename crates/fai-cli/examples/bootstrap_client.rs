@@ -1,4 +1,4 @@
-//! Private distribution entry. The regular `fai` executable never selects this mode.
+//! Entry used for historical comparisons with a second client from the same checkout.
 
 use std::process::ExitCode;
 

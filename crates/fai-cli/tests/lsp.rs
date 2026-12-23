@@ -5,6 +5,8 @@
 //! `fai_lsp::run_stdio` / `lsp_server::Connection::stdio`, the transport the
 //! in-memory `serve` tests cannot reach — over an actual `samples/` project.
 
+mod support;
+
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -58,7 +60,7 @@ impl Lsp {
     /// Like [`start`](Self::start), but with caller-supplied `initialize` params
     /// (e.g. to set `initializationOptions.examples`).
     fn start_with_init(workspace: PathBuf, init_params: Value) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_fai"))
+        let mut child = Command::new(support::client())
             .arg("lsp")
             .arg("-C")
             .arg(&workspace)

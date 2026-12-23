@@ -1,6 +1,6 @@
-//! Opt-in native host for a self-built compiler. Package retrieval and lock
-//! policy stay in the regular project loader. All language operations on a
-//! candidate session go through the Fai compiler, including editor overlays.
+//! Native host for the self-built compiler. Package retrieval and lock policy
+//! stay in the project loader. All language operations on a session go
+//! through the Fai compiler, including editor overlays.
 
 mod index;
 mod installation;
@@ -19,21 +19,36 @@ pub use transport::close_idle;
 
 static ACTIVE: OnceLock<Installation> = OnceLock::new();
 
-/// Activate the verified installation next to the private client executable.
+/// Activate the verified installation next to the client executable.
 /// No environment variable or project metadata can select a compiler here.
 pub fn activate() -> Result<(), String> {
     let path = std::env::current_exe().map_err(|error| error.to_string())?;
     let root = path.parent().and_then(|p| p.parent()).ok_or("missing installation root")?;
+    activate_at(root)
+}
+
+/// Connect an embedding host to a matching installation, before opening any
+/// sessions. The native host identity and every file are checked on activation.
+pub fn activate_at(root: &std::path::Path) -> Result<(), String> {
+    if !root.is_absolute() {
+        return Err("expected an absolute compiler installation root".into());
+    }
     let kit = Installation::open(root)?;
-    ACTIVE.set(kit).map_err(|_| "candidate compiler already selected".into())
+    ACTIVE.set(kit).map_err(|_| "compiler already selected".into())
 }
 
 pub(crate) fn current() -> Option<&'static Installation> {
     ACTIVE.get()
 }
 
-/// True only in the private distribution's client, daemon and language server.
+/// Whether this process has selected its Fai compiler.
 #[must_use]
 pub fn active() -> bool {
     current().is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn source_identity(session: &crate::Session, file: fai_db::SourceFile) -> blake3::Hash {
+    transport::fingerprint(session, &transport::Request::new("check", &[file]))
+        .expect("registered workspace input")
 }

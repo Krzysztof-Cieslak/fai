@@ -1,5 +1,7 @@
 //! Pattern continuations retain scalar result types through helper inlining.
 
+mod support;
+
 use std::process::Command;
 
 #[track_caller]
@@ -10,7 +12,7 @@ fn float_result(tag: &str, definition: &str, input: &str, native: bool) {
         "module Main\n{definition}\npublic main : Runtime -> Unit / {{ Console }}\nlet main r = r.console.writeLine (Float.toString (read ({input})))\n"
     );
     std::fs::write(dir.join("Main.fai"), source).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_fai"));
+    let mut command = Command::new(support::client());
     command.args(["--no-daemon", "-C"]).arg(&dir);
     let output = if native {
         let exe = dir.join(format!("program{}", std::env::consts::EXE_SUFFIX));

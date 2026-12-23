@@ -23,9 +23,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use camino::{Utf8Path, Utf8PathBuf};
+#[cfg(feature = "rust-reference")]
+use fai_driver::{ContractEvent, EXIT_FAILURES, EXIT_INTERNAL, EXIT_OK, TestPlan, WireBundle};
 use fai_driver::{
-    ContractEvent, DirtyFile, EXIT_FAILURES, EXIT_INTERNAL, EXIT_OK, OutputFormat, RenderOpts,
-    Rendered, Session, TestConfig, TestPlan, WireBundle, catch_cancellation, run_command,
+    DirtyFile, OutputFormat, RenderOpts, Rendered, Session, TestConfig, catch_cancellation,
+    run_command,
 };
 use interprocess::TryClone;
 use interprocess::local_socket::Stream;
@@ -57,9 +59,11 @@ const DEFAULT_IDLE_SECS: u64 = 600;
 
 /// Default cap on the warm database's in-memory native-object cache (number of
 /// `object_code` blobs; 0 = unbounded). Overridable via `FAI_DAEMON_OBJECT_CACHE`.
+#[cfg(feature = "rust-reference")]
 const DEFAULT_OBJECT_CACHE: usize = 1024;
 
 /// The configured native-object cache cap (see [`DEFAULT_OBJECT_CACHE`]).
+#[cfg(feature = "rust-reference")]
 fn object_cache_capacity() -> usize {
     std::env::var("FAI_DAEMON_OBJECT_CACHE")
         .ok()
@@ -173,8 +177,13 @@ fn with_fresh_snapshot<T>(
         let mut sessions = lock_session(daemon);
         match sessions.entry(project.no_local) {
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let mut session = Session::open_prepared(prepared).map_err(&render_error)?;
-                session.set_object_cache_capacity(object_cache_capacity());
+                let session = Session::open_prepared(prepared).map_err(&render_error)?;
+                #[cfg(feature = "rust-reference")]
+                let session = {
+                    let mut session = session;
+                    session.set_object_cache_capacity(object_cache_capacity());
+                    session
+                };
                 entry.insert(session);
             }
             std::collections::btree_map::Entry::Occupied(mut entry) => {
@@ -514,18 +523,20 @@ fn sync_error(message: &str) -> Rendered {
 /// worker, streaming its output and enforcing a timeout. Writes its own
 /// `$/output` frames and terminal `RunExit`.
 fn handle_run(conn: &mut Conn, request: &RunRequest) -> std::io::Result<()> {
-    let (bundle, notices) = match prepare_run(conn.daemon, request) {
-        Prepared::Bundle(bundle, notices) => (bundle, notices),
-        Prepared::Image(path, notices) => {
-            if !notices.is_empty() {
+    let (path, notices) = match prepare_run(conn.daemon, request) {
+        #[cfg(feature = "rust-reference")]
+        Prepared::Bundle(bundle, notices) => match write_bundle(&bundle) {
+            Ok(path) => (path, notices),
+            Err(message) => {
                 conn.send(&ServerMessage::Output {
                     stream: OutputStream::Stderr,
-                    chunk: notices.into_bytes(),
+                    chunk: format!("error: {message}\n").into_bytes(),
                 })?;
+                return conn
+                    .send(&ServerMessage::Result(Response::RunExit(fai_driver::EXIT_WORKSPACE)));
             }
-            let exit = supervise(conn, &path, &request.args)?;
-            return conn.send(&ServerMessage::Result(Response::RunExit(exit)));
-        }
+        },
+        Prepared::Image(path, notices) => (path, notices),
         Prepared::Failed(message) => {
             if !message.is_empty() {
                 conn.send(&ServerMessage::Output {
@@ -543,25 +554,13 @@ fn handle_run(conn: &mut Conn, request: &RunRequest) -> std::io::Result<()> {
         })?;
     }
 
-    let bundle_path = match write_bundle(&bundle) {
-        Ok(path) => path,
-        Err(message) => {
-            conn.send(&ServerMessage::Output {
-                stream: OutputStream::Stderr,
-                chunk: format!("error: {message}\n").into_bytes(),
-            })?;
-            return conn
-                .send(&ServerMessage::Result(Response::RunExit(fai_driver::EXIT_WORKSPACE)));
-        }
-    };
-
-    let exit = supervise(conn, &bundle_path, &request.args);
-    let _ = std::fs::remove_file(&bundle_path);
-    conn.send(&ServerMessage::Result(Response::RunExit(exit?)))
+    let exit = supervise(conn, &path, &request.args)?;
+    conn.send(&ServerMessage::Result(Response::RunExit(exit)))
 }
 
 /// The result of preparing a run: a ready bundle, or rendered failure text.
 enum Prepared {
+    #[cfg(feature = "rust-reference")]
     Bundle(WireBundle, String),
     Image(tempfile::TempPath, String),
     Failed(String),
@@ -577,34 +576,39 @@ fn prepare_run(daemon: &Daemon, request: &RunRequest) -> Prepared {
                 Ok(entry) => entry,
                 Err(error) => return Prepared::Failed(format!("error: {error}\n")),
             };
-            if fai_driver::candidate::active() {
-                return match fai_driver::candidate::image(snapshot, entry, &request.args) {
-                    Ok(path) => Prepared::Image(path, package_notices(snapshot)),
-                    Err(reason) => Prepared::Failed(reason),
-                };
+            #[cfg(feature = "rust-reference")]
+            if !fai_driver::candidate::active() {
+                return prepare_reference(snapshot, entry);
             }
-            if snapshot.is_package_project() {
-                let checked = fai_driver::check(snapshot.db(), &[entry]);
-                if !checked.ok {
-                    return Prepared::Failed(checked.render_human(&snapshot.resolver(), false));
-                }
-            }
-            // Native dependencies for user `foreign` functions (from `fai.toml`).
-            let native = match snapshot.native_dependencies(entry) {
-                Ok(deps) => deps,
-                Err(message) => return Prepared::Failed(format!("error: {message}\n")),
-            };
-            let result = fai_driver::build_run_bundle_with_deps(snapshot.db(), entry, &native);
-            match result.bundle {
-                Some(bundle) => Prepared::Bundle(bundle, package_notices(snapshot)),
-                None => {
-                    let resolver = snapshot.resolver();
-                    Prepared::Failed(fai_driver::render_diagnostics(&result.diagnostics, &resolver))
-                }
+            match fai_driver::candidate::image(snapshot, entry, &request.args) {
+                Ok(path) => Prepared::Image(path, package_notices(snapshot)),
+                Err(reason) => Prepared::Failed(reason),
             }
         });
-    // A sync failure renders as plain `error: …` text (matching the prior path).
     prepared.unwrap_or_else(|rendered| Prepared::Failed(rendered.stderr))
+}
+
+#[cfg(feature = "rust-reference")]
+fn prepare_reference(snapshot: &Session, entry: fai_driver::SourceFile) -> Prepared {
+    if snapshot.is_package_project() {
+        let checked = fai_driver::check(snapshot.db(), &[entry]);
+        if !checked.ok {
+            return Prepared::Failed(checked.render_human(&snapshot.resolver(), false));
+        }
+    }
+    // Native dependencies for user `foreign` functions (from `fai.toml`).
+    let native = match snapshot.native_dependencies(entry) {
+        Ok(deps) => deps,
+        Err(message) => return Prepared::Failed(format!("error: {message}\n")),
+    };
+    let result = fai_driver::build_run_bundle_with_deps(snapshot.db(), entry, &native);
+    match result.bundle {
+        Some(bundle) => Prepared::Bundle(bundle, package_notices(snapshot)),
+        None => {
+            let resolver = snapshot.resolver();
+            Prepared::Failed(fai_driver::render_diagnostics(&result.diagnostics, &resolver))
+        }
+    }
 }
 
 /// Handles a `test` request: build the plan warm (on a snapshot), then supervise
@@ -615,9 +619,15 @@ fn prepare_run(daemon: &Daemon, request: &RunRequest) -> Prepared {
 /// concurrent edit is never blocked; a crashing contract is a separate process,
 /// so the daemon always survives.
 fn handle_test(conn: &mut Conn, request: &TestRequest) -> std::io::Result<()> {
-    if fai_driver::candidate::active() {
-        return candidate_test(conn, request);
+    #[cfg(feature = "rust-reference")]
+    if !fai_driver::candidate::active() {
+        return reference_test(conn, request);
     }
+    candidate_test(conn, request)
+}
+
+#[cfg(feature = "rust-reference")]
+fn reference_test(conn: &mut Conn, request: &TestRequest) -> std::io::Result<()> {
     let (plan, notices) = match prepare_test(conn.daemon, request) {
         Ok(plan) => plan,
         Err(rendered) => {
@@ -668,6 +678,7 @@ fn handle_test(conn: &mut Conn, request: &TestRequest) -> std::io::Result<()> {
 /// Builds the test plan on a warm off-lock snapshot (front end). The snapshot is
 /// dropped before the worker(s) run, so a concurrent edit is never blocked behind
 /// the (potentially long) test execution.
+#[cfg(feature = "rust-reference")]
 fn prepare_test(daemon: &Daemon, request: &TestRequest) -> Result<(TestPlan, String), Rendered> {
     with_fresh_snapshot(daemon, &request.dirty, &request.project, Some(request.opts), |snapshot| {
         let files = snapshot
@@ -783,6 +794,7 @@ fn package_notices(session: &Session) -> String {
 
 /// Renders the outcome using coordinates captured before worker execution, so a
 /// concurrent edit cannot reinterpret old byte spans in new source text.
+#[cfg(feature = "rust-reference")]
 fn render_test(
     request: &TestRequest,
     plan: &TestPlan,
@@ -964,14 +976,9 @@ fn run_timeout() -> Duration {
 }
 
 /// Serializes a run bundle to a unique temp file (JSON), returning its path.
-fn write_bundle(bundle: &WireBundle) -> Result<PathBuf, String> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "fai-run-bundle-{}-{}.json",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let json = serde_json::to_vec(bundle).map_err(|e| format!("serializing run bundle: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("writing run bundle: {e}"))?;
-    Ok(path)
+#[cfg(feature = "rust-reference")]
+fn write_bundle(bundle: &WireBundle) -> Result<tempfile::TempPath, String> {
+    let mut file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut file, bundle).map_err(|e| format!("writing run bundle: {e}"))?;
+    Ok(file.into_temp_path())
 }

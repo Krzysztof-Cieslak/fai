@@ -14,7 +14,7 @@ use std::error::Error;
 
 use camino::Utf8PathBuf;
 use fai_db::SourceFile;
-use fai_driver::{Session, candidate, check, check_examples, fmt};
+use fai_driver::{Session, candidate};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::{
     CodeAction as LspCodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams,
@@ -260,6 +260,12 @@ fn server_capabilities(encoding: Encoding) -> ServerCapabilities {
 }
 
 /// The server's mutable state: the warm session plus the open buffers.
+enum Index<'a> {
+    Workspace(candidate::Analysis<'a>),
+    #[cfg(feature = "rust-reference")]
+    Reference,
+}
+
 struct Server {
     session: Session,
     root: Utf8PathBuf,
@@ -676,28 +682,35 @@ impl Server {
         }
     }
 
-    fn index(&self) -> Result<Option<candidate::Analysis<'_>>, String> {
-        candidate::active().then(|| candidate::analysis(&self.session)).transpose()
+    fn index(&self) -> Result<Index<'_>, String> {
+        #[cfg(feature = "rust-reference")]
+        if !candidate::active() {
+            return Ok(Index::Reference);
+        }
+        candidate::analysis(&self.session).map(Index::Workspace)
     }
 
-    fn index_at(&self, file: SourceFile) -> Result<Option<candidate::Analysis<'_>>, String> {
-        candidate::active().then(|| candidate::document(&self.session, file)).transpose()
+    fn index_at(&self, file: SourceFile) -> Result<Index<'_>, String> {
+        #[cfg(feature = "rust-reference")]
+        if !candidate::active() {
+            return Ok(Index::Reference);
+        }
+        candidate::document(&self.session, file).map(Index::Workspace)
     }
 
     fn format_buffer(&self, file: SourceFile) -> fai_driver::FmtResult {
-        if candidate::active() {
-            candidate::format(&self.session, &[file])
-        } else {
-            fmt(self.session.db(), &[file])
-        }
+        self.session.format(&[file])
     }
 
     fn hover(&self, params: &HoverParams) -> Option<Hover> {
         let pos = &params.text_document_position_params;
         let (file, offset) = self.locate(&pos.text_document.uri, pos.position)?;
         let result = match self.index_at(file).ok()? {
-            Some(index) => index.hover(file, offset)?,
-            None => fai_ide::hover_at(self.session.db(), file, offset, &self.session.resolver()),
+            Index::Workspace(index) => index.hover(file, offset)?,
+            #[cfg(feature = "rust-reference")]
+            Index::Reference => {
+                fai_ide::hover_at(self.session.db(), file, offset, &self.session.resolver())
+            }
         };
         let ty = result.ty?;
         // The type, labelled with the referenced name when there is one, …
@@ -731,8 +744,9 @@ impl Server {
         let pos = &params.text_document_position_params;
         let (file, offset) = self.locate(&pos.text_document.uri, pos.position)?;
         let result = match self.index_at(file).ok()? {
-            Some(index) => index.definition(file, offset)?,
-            None => {
+            Index::Workspace(index) => index.definition(file, offset)?,
+            #[cfg(feature = "rust-reference")]
+            Index::Reference => {
                 fai_ide::definition_at(self.session.db(), file, offset, &self.session.resolver())
             }
         };
@@ -798,8 +812,11 @@ impl Server {
         let rel = self.relative(uri)?;
         let file = *self.session.analysis_files(Some(&rel)).first()?;
         let result = match self.index().ok()? {
-            Some(index) => index.outline(file),
-            None => fai_ide::document_symbols(self.session.db(), file, &self.session.resolver()),
+            Index::Workspace(index) => index.outline(file),
+            #[cfg(feature = "rust-reference")]
+            Index::Reference => {
+                fai_ide::document_symbols(self.session.db(), file, &self.session.resolver())
+            }
         };
         let symbols: Vec<DocumentSymbol> =
             result.outline.iter().filter_map(|n| self.to_document_symbol(n)).collect();
@@ -808,8 +825,9 @@ impl Server {
 
     fn workspace_symbols(&self, params: &WorkspaceSymbolParams) -> Option<Vec<SymbolInformation>> {
         let result = match self.index().ok()? {
-            Some(index) => index.symbols(None, &params.query, None),
-            None => fai_ide::workspace_symbols(
+            Index::Workspace(index) => index.symbols(None, &params.query, None),
+            #[cfg(feature = "rust-reference")]
+            Index::Reference => fai_ide::workspace_symbols(
                 self.session.db(),
                 &self.session.user_files(),
                 &params.query,
@@ -824,8 +842,11 @@ impl Server {
         let pos = &params.text_document_position;
         let (file, offset) = self.locate(&pos.text_document.uri, pos.position)?;
         let locations = match self.index_at(file).ok()? {
-            Some(index) => index.references(file, offset, params.context.include_declaration),
-            None => fai_ide::references_at(
+            Index::Workspace(index) => {
+                index.references(file, offset, params.context.include_declaration)
+            }
+            #[cfg(feature = "rust-reference")]
+            Index::Reference => fai_ide::references_at(
                 self.session.db(),
                 &self.session.analysis_files(None),
                 file,
@@ -840,8 +861,9 @@ impl Server {
     fn prepare_rename(&self, params: &TextDocumentPositionParams) -> Option<PrepareRenameResponse> {
         let (file, offset) = self.locate(&params.text_document.uri, params.position)?;
         let target = match self.index_at(file).ok()? {
-            Some(index) => index.prepare_rename(file, offset),
-            None => fai_ide::prepare_rename_at(
+            Index::Workspace(index) => index.prepare_rename(file, offset),
+            #[cfg(feature = "rust-reference")]
+            Index::Reference => fai_ide::prepare_rename_at(
                 self.session.db(),
                 file,
                 offset,
@@ -866,8 +888,9 @@ impl Server {
             .locate(&pos.text_document.uri, pos.position)
             .ok_or_else(|| "no renameable symbol at this position".to_owned())?;
         let locations = match self.index_at(file)? {
-            Some(index) => index.rename(file, offset, &params.new_name),
-            None => fai_ide::checked_rename_at(
+            Index::Workspace(index) => index.rename(file, offset, &params.new_name),
+            #[cfg(feature = "rust-reference")]
+            Index::Reference => fai_ide::checked_rename_at(
                 self.session.db(),
                 &self.session.analysis_files(None),
                 file,
@@ -908,8 +931,9 @@ impl Server {
         let pos = &params.text_document_position;
         let (file, offset) = self.locate(&pos.text_document.uri, pos.position)?;
         let result = match self.index_at(file).ok()? {
-            Some(index) => index.completions(file, offset)?,
-            None => fai_ide::completions_at(self.session.db(), file, offset),
+            Index::Workspace(index) => index.completions(file, offset)?,
+            #[cfg(feature = "rust-reference")]
+            Index::Reference => fai_ide::completions_at(self.session.db(), file, offset),
         };
         let items: Vec<CompletionItem> = result
             .items
@@ -934,11 +958,12 @@ impl Server {
         let Some(raw) = item.data.clone() else { return item };
         let Ok(data) = serde_json::from_value::<fai_ide::CompletionData>(raw) else { return item };
         let resolved = match self.index() {
-            Ok(Some(index)) => match index.completion_docs(&data) {
+            Ok(Index::Workspace(index)) => match index.completion_docs(&data) {
                 Some(result) => result,
                 None => return item,
             },
-            Ok(None) => fai_ide::completion_docs(
+            #[cfg(feature = "rust-reference")]
+            Ok(Index::Reference) => fai_ide::completion_docs(
                 self.session.db(),
                 data.file,
                 &data.name,
@@ -983,8 +1008,9 @@ impl Server {
         let pos = &params.text_document_position_params;
         let (file, offset) = self.locate(&pos.text_document.uri, pos.position)?;
         let help = match self.index_at(file).ok()? {
-            Some(index) => index.signature_help(file, offset),
-            None => fai_ide::signature_help_at(self.session.db(), file, offset),
+            Index::Workspace(index) => index.signature_help(file, offset),
+            #[cfg(feature = "rust-reference")]
+            Index::Reference => fai_ide::signature_help_at(self.session.db(), file, offset),
         }?;
         let parameters = help
             .parameters
@@ -1016,8 +1042,9 @@ impl Server {
         let start = lines.offset(params.range.start) as u32;
         let end = lines.offset(params.range.end) as u32;
         let actions = match self.index_at(file).ok()? {
-            Some(index) => index.code_actions(file, start, end),
-            None => fai_ide::code_actions_at(
+            Index::Workspace(index) => index.code_actions(file, start, end),
+            #[cfg(feature = "rust-reference")]
+            Index::Reference => fai_ide::code_actions_at(
                 self.session.db(),
                 &self.session.user_files(),
                 file,
@@ -1064,8 +1091,9 @@ impl Server {
         let start = lines.offset(params.range.start) as u32;
         let end = lines.offset(params.range.end) as u32;
         let hints = match self.index_at(file).ok()? {
-            Some(index) => index.inlay_hints(file, start, end),
-            None => fai_ide::inlay_hints(self.session.db(), file, start, end),
+            Index::Workspace(index) => index.inlay_hints(file, start, end),
+            #[cfg(feature = "rust-reference")]
+            Index::Reference => fai_ide::inlay_hints(self.session.db(), file, start, end),
         };
         Some(
             hints
@@ -1091,8 +1119,9 @@ impl Server {
         let text = self.open.get(uri)?;
         let lines = self.line_map(text);
         let tokens = match self.index_at(file).ok()? {
-            Some(index) => index.tokens(file),
-            None => fai_ide::semantic_tokens(self.session.db(), file),
+            Index::Workspace(index) => index.tokens(file),
+            #[cfg(feature = "rust-reference")]
+            Index::Reference => fai_ide::semantic_tokens(self.session.db(), file),
         };
         let data = encode_semantic_tokens(text, &lines, &tokens);
         Some(SemanticTokensResult::Tokens(SemanticTokens { result_id: None, data }))
@@ -1238,17 +1267,20 @@ impl Server {
         }
         let failures = match self.relative(uri) {
             Some(rel) => match self.session.analysis_files(Some(&rel)).first() {
-                Some(&file) if candidate::active() => {
-                    candidate::check(&self.session, &[file], true)
-                        .diagnostics
-                        .into_iter()
-                        .filter(|d| {
-                            d.primary.source() == file.source(self.session.db())
-                                && d.code.as_str().starts_with("FAI6")
-                        })
-                        .collect()
+                #[cfg(feature = "rust-reference")]
+                Some(&file) if !candidate::active() => {
+                    fai_driver::check_examples(self.session.db(), &[file])
                 }
-                Some(&file) => check_examples(self.session.db(), &[file]),
+                Some(&file) => self
+                    .session
+                    .check(&[file], true)
+                    .diagnostics
+                    .into_iter()
+                    .filter(|d| {
+                        d.primary.source() == file.source(self.session.db())
+                            && d.code.as_str().starts_with("FAI6")
+                    })
+                    .collect(),
                 None => Vec::new(),
             },
             None => Vec::new(),
@@ -1275,11 +1307,13 @@ impl Server {
             let diagnostics = match self.relative(uri) {
                 Some(rel) => match self.session.analysis_files(Some(&rel)).first() {
                     Some(&file) => {
+                        #[cfg(feature = "rust-reference")]
                         let result;
                         let diagnostics = match &index {
-                            Ok(Some(index)) => index.diagnostics(),
-                            Ok(None) => {
-                                result = check(self.session.db(), &[file]);
+                            Ok(Index::Workspace(index)) => index.diagnostics(),
+                            #[cfg(feature = "rust-reference")]
+                            Ok(Index::Reference) => {
+                                result = self.session.check(&[file], false);
                                 &result.diagnostics
                             }
                             Err(problem) => {

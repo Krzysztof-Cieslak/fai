@@ -35,6 +35,34 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const CONTRACT_IMPURE: DiagnosticCode = DiagnosticCode::new("FAI6004");
 /// A structured test check was computed but not observed.
 pub const DISCARDED_TEST_CHECK: DiagnosticCode = DiagnosticCode::new("FAI6011");
+/// A named test returned a failed expectation.
+pub const NAMED_TEST_FAILED: DiagnosticCode = DiagnosticCode::new("FAI6009");
+/// A named test could not execute or clean up successfully.
+pub const NAMED_TEST_ERROR: DiagnosticCode = DiagnosticCode::new("FAI6010");
+/// An example or generated property failed.
+pub const CONTRACT_FAILED: DiagnosticCode = DiagnosticCode::new("FAI6001");
+/// Execution of an inline contract stopped before returning a result.
+pub const CONTRACT_ABORTED: DiagnosticCode = DiagnosticCode::new("FAI6003");
+
+/// An inline contract in a compiler diagnostic or test report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContractKind {
+    /// A closed example.
+    Example,
+    /// A generated property.
+    Forall,
+}
+
+impl ContractKind {
+    /// The source keyword.
+    #[must_use]
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Example => "example",
+            Self::Forall => "forall",
+        }
+    }
+}
 
 /// Diagnostic codes owned by this crate. `fai-diagnostics` defines the code
 /// machinery and emits none of its own; shared contract/test constants are

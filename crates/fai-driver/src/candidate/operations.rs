@@ -19,20 +19,19 @@ use super::transport::{Request, Response, request};
 use crate::{BuildOutcome, CommandResult, FmtResult, FormattedFile, NativeDeps, Session};
 
 pub(crate) fn code(name: &str) -> Result<DiagnosticCode, String> {
-    [
-        crate::CODES,
-        fai_diagnostics::CODES,
-        fai_syntax::CODES,
-        fai_resolve::CODES,
-        fai_types::CODES,
-        fai_core::CODES,
-        fai_contracts::CODES,
-    ]
-    .into_iter()
-    .flatten()
-    .find(|entry| entry.code.as_str() == name)
-    .map(|entry| entry.code)
-    .ok_or_else(|| format!("unknown compiler diagnostic {name}"))
+    // Use the public catalog for the static spelling. An unknown code from
+    // a mismatched compiler must never become a successful observation.
+    static CATALOG: std::sync::LazyLock<BTreeSet<&'static str>> = std::sync::LazyLock::new(|| {
+        include_str!("../../../../docs/ERROR_CODES.md")
+            .lines()
+            .filter_map(|line| line.strip_prefix("### ")?.split_once(" — ").map(|v| v.0))
+            .filter(|text| DiagnosticCode::new(text).has_valid_format())
+            .collect()
+    });
+    CATALOG
+        .get(name)
+        .map(|name| DiagnosticCode::new(name))
+        .ok_or_else(|| format!("unknown compiler diagnostic {name}"))
 }
 
 /// Render nominal types without the non-source package and target prefixes.
@@ -182,7 +181,7 @@ impl Response {
 }
 
 pub(crate) fn warning(name: &str, message: &str, span: Span) -> Result<Diagnostic, String> {
-    let code = [fai_resolve::SHADOWS_PRELUDE, fai_diagnostics::DISCARDED_TEST_CHECK]
+    let code = [DiagnosticCode::new("FAI2010"), fai_diagnostics::DISCARDED_TEST_CHECK]
         .into_iter()
         .find(|code| code.as_str() == name)
         .ok_or_else(|| format!("unexpected compiler warning {name}"))?;
@@ -234,7 +233,7 @@ fn collect_check(
                 let span =
                     serde_json::from_value(case["span"].clone()).map_err(|e| e.to_string())?;
                 diagnostics.push(Diagnostic::error(
-                    fai_contracts::CONTRACT_FAILED,
+                    fai_diagnostics::CONTRACT_FAILED,
                     "this example does not hold",
                     reply.span(session.db(), path, span)?,
                 ));

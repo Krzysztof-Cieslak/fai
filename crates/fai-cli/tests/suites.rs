@@ -1,5 +1,7 @@
 //! Named suite discovery, selection, effects, failures and worker isolation.
 
+mod support;
+
 use std::process::{Command, Output};
 
 struct Workspace(tempfile::TempDir);
@@ -11,7 +13,7 @@ impl Workspace {
         Self(root)
     }
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_fai"))
+        Command::new(support::client())
             .args(["test", "--color=never", "--message-format=json", "-C"])
             .arg(self.0.path())
             .args(args)
@@ -25,7 +27,7 @@ impl Workspace {
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_fai"))
+        let _ = Command::new(support::client())
             .args(["daemon", "stop", "-C"])
             .arg(self.0.path())
             .output();
@@ -282,7 +284,7 @@ fn a_timed_out_case_is_cancelled_and_the_next_case_runs() {
     let workspace = Workspace::new(
         "module Suite\nslow : Test.Context -> Test.Check / { Clock }\nlet slow ctx =\n  let slept = ctx.runtime.clock.sleep 10000\n  Test.pass\ntests : Test.Suite Test.Context { Clock }\nlet tests = Test.describe \"deadline\" [Test.test \"slow\" slow, Test.test \"next\" (fun _ -> Test.pass)]\n",
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_fai"))
+    let output = Command::new(support::client())
         .args(["test", "--no-daemon", "--message-format=json", "-C"])
         .arg(workspace.0.path())
         .env("FAI_TEST_TIMEOUT_MS", "1000")
@@ -299,7 +301,7 @@ fn pure_discovery_loops_are_bounded() {
     let workspace = Workspace::new(
         "module Suite\nlet forever n = forever (n + 1)\ntests : Test.Suite Test.Context {}\nlet tests = forever 0\n",
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_fai"))
+    let output = Command::new(support::client())
         .args(["test", "--no-daemon", "--message-format=json", "-C"])
         .arg(workspace.0.path())
         .env("FAI_TEST_DISCOVERY_TIMEOUT_MS", "100")
@@ -380,7 +382,7 @@ fn cancellation_masks_fixture_release_operations() {
     let workspace = Workspace::new(
         "module Suite\nbody : Test.Context -> Test.Check / { Clock }\nlet body ctx =\n  let slept = ctx.runtime.clock.sleep 10000\n  Test.pass\nrelease : Test.Context -> Result Unit String / { FileSystem, Console }\nlet release ctx =\n  let path = Path.join ctx.tempRoot (Result.withDefault Path.empty (Path.fromString \"cleanup.txt\"))\n  match ctx.runtime.fs.writeFile path \"released\" with\n  | Err error -> Err (FileSystem.errorToString error)\n  | Ok _ ->\n    let printed = ctx.runtime.console.writeLine \"RELEASED\"\n    Ok ()\ntests : Test.Suite Test.Context { Clock, Console, FileSystem, Concurrency }\nlet tests = Test.bracket (fun ctx -> Ok ctx) release (Test.test \"cancel\" body)\n",
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_fai"))
+    let output = Command::new(support::client())
         .args(["test", "--no-daemon", "--message-format=json", "-C"])
         .arg(workspace.0.path())
         .env("FAI_TEST_TIMEOUT_MS", "1000")

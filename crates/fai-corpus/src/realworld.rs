@@ -143,7 +143,7 @@ pub fn app_sources() -> Vec<(&'static str, String)> {
 #[must_use]
 pub fn load_app() -> (FaiDatabase, BTreeMap<&'static str, SourceFile>) {
     let mut db = FaiDatabase::new();
-    fai_types::std_lib::load_std(&mut db);
+    fai_db::load_std(&mut db);
     let mut files = BTreeMap::new();
     for (path, source) in app_sources() {
         let id = db.add_source(Utf8PathBuf::from(path), source);

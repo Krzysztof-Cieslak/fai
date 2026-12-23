@@ -47,13 +47,13 @@ flate2.workspace = true
 
 [dev-dependencies]
 fai-package.workspace = true
-fai-cli.workspace = true
+fai-cli = { workspace = true, features = ["rust-reference"] }
 fai-corpus.workspace = true
-fai-driver.workspace = true
-fai-server.workspace = true
-fai-lsp.workspace = true
+fai-driver = { workspace = true, features = ["rust-reference"] }
+fai-server = { workspace = true, features = ["rust-reference"] }
+fai-lsp = { workspace = true, features = ["rust-reference"] }
 fai-fmt.workspace = true
-fai-ide.workspace = true
+fai-ide = { workspace = true, features = ["rust-reference"] }
 fai-core.workspace = true
 fai-rc.workspace = true
 fai-codegen.workspace = true

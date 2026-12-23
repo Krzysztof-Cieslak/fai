@@ -14,9 +14,10 @@
 //! builds across processes are safe. The cache is a pure optimization: any I/O
 //! error falls back to in-memory code generation.
 
+use crate::storage::cache_dir;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 use fai_core::fingerprint_def;
 use fai_db::{Db, SourceFile};
@@ -87,19 +88,6 @@ use crate::backend::{CallMetadata, bounds_entry_of, bounds_result_of, object_cod
 /// `mixed-float-layouts` respects descriptors at projection, drop, and ABI boundaries.
 /// `niche-alias-identity` keeps payload and Option interpretations distinct.
 const CODEGEN_CONFIG: &str = "opt=speed;int-prims-inlined;reg-direct-call;divrem-inlined;scalar-float-fields;early-drop;poly-cmp-inlined;array-access-inlined;hash-inlined;bounds-check-elim;result-bounds;array-float-unboxed;spread-aggregate;array-tag-hoisted;reuse-lambda-export;error-trap;checked-array-capacity;int-merge-repr;nowrap-bounds;symbols-v2;emit-ready-key;arity-safe-escape;mixed-float-layouts;niche-alias-identity";
-
-/// An explicit cache-directory override (set by embedders/tests), taking
-/// precedence over `$FAI_CACHE_DIR`. `None` (the default) falls back to the
-/// environment and platform defaults.
-static CACHE_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
-
-/// Overrides the cache directory for this process (embedders/tests). `None`
-/// restores the default (`$FAI_CACHE_DIR`, then the platform cache dir).
-pub fn set_cache_dir(dir: Option<PathBuf>) {
-    if let Ok(mut guard) = CACHE_DIR_OVERRIDE.lock() {
-        *guard = dir;
-    }
-}
 
 /// Counts disk-cache hits (object reused from disk), for tests/diagnostics.
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -248,38 +236,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) {
     if std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-}
-
-/// The cache root: an explicit override, else `$FAI_CACHE_DIR`, else the platform
-/// user cache dir + `fai`, else `None` (caching disabled).
-pub(crate) fn cache_dir() -> Option<PathBuf> {
-    if let Ok(guard) = CACHE_DIR_OVERRIDE.lock()
-        && let Some(dir) = guard.as_ref()
-    {
-        return Some(dir.clone());
-    }
-    if let Some(dir) = std::env::var_os("FAI_CACHE_DIR") {
-        return Some(PathBuf::from(dir));
-    }
-    user_cache_root().map(|root| root.join("fai"))
-}
-
-/// The platform user cache directory (no extra dependency).
-#[cfg(not(windows))]
-fn user_cache_root() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
-        let path = PathBuf::from(xdg);
-        if path.is_absolute() {
-            return Some(path);
-        }
-    }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"))
-}
-
-/// The platform user cache directory on Windows (`%LOCALAPPDATA%`).
-#[cfg(windows)]
-fn user_cache_root() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
 //! Application argv parity across native binaries and both JIT worker paths.
 
+mod support;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +36,7 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fai"));
+        let mut command = Command::new(support::client());
         command
             .arg("-C")
             .arg(&self.root)

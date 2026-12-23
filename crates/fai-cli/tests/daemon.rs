@@ -9,6 +9,8 @@
 //! client's stdio pipes, so a piped client returns promptly instead of blocking
 //! until the daemon's idle timeout.
 
+mod support;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -111,7 +113,7 @@ impl Daemon {
 
     /// A `fai` command with this workspace's isolated environment.
     fn cmd(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fai"));
+        let mut command = Command::new(support::client());
         command
             .env("FAI_RUNTIME_DIR", &self.runtime_dir)
             .env("FAI_CACHE_DIR", &self.cache_dir)

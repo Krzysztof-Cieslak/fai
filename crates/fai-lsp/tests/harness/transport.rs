@@ -13,6 +13,9 @@ pub fn start(root: Utf8PathBuf) -> (Connection, JoinHandle<()>) {
     let (server, client) = Connection::memory();
     let worker = thread::spawn(move || {
         let Some(executable) = std::env::var_os("FAI_BOOTSTRAP_TEST_CLIENT") else {
+            #[cfg(not(feature = "rust-reference"))]
+            panic!("set FAI_BOOTSTRAP_TEST_CLIENT to the client from scripts/compiler.py ensure");
+            #[cfg(feature = "rust-reference")]
             return fai_lsp::serve(&server, root).unwrap();
         };
         assert!(Path::new(&executable).is_absolute());

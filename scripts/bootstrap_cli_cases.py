@@ -23,8 +23,11 @@ NATIVE = {
 def suites(root):
     # Adding a CLI integration binary must change the reviewed inventory.
     targets = {}
+    support = (root / "crates/fai-cli/tests/support/mod.rs").read_text(encoding="utf-8")
+    check('env!("CARGO_BIN_EXE_fai")' in support and 'std::env::var("FAI_BOOTSTRAP_TEST_CLIENT")' in support,
+          "CLI integration tests must select the assembled client")
     for path in sorted((root / "crates/fai-cli/tests").glob("*.rs")):
-        check('env!("CARGO_BIN_EXE_fai")' in path.read_text(encoding="utf-8"),
+        check("support::client()" in path.read_text(encoding="utf-8"),
               f"{path}: verify how this test invokes the compiler")
         targets[f"fai-cli::{path.stem}"] = path
     for name in ("cli", "native", *NATIVE):

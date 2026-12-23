@@ -34,8 +34,10 @@ fn main() {
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let target = std::env::var("TARGET").expect("Cargo target");
-    let build_id = compiler_build_id(&Path::new(&manifest).join("../.."));
-    println!("cargo:rustc-env=FAI_COMPILER_BUILD_ID={build_id}");
+    if std::env::var_os("CARGO_FEATURE_RUST_REFERENCE").is_some() {
+        let build_id = compiler_build_id(&Path::new(&manifest).join("../.."));
+        println!("cargo:rustc-env=FAI_COMPILER_BUILD_ID={build_id}");
+    }
     tool_metadata(&Path::new(&manifest).join("../.."));
 
     // A private target directory for the nested build, so its lock is independent

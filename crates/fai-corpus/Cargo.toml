@@ -9,7 +9,6 @@ license.workspace = true
 
 [dependencies]
 fai-db.workspace = true
-fai-types.workspace = true
 camino.workspace = true
 
 [lints]

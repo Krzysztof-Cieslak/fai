@@ -9,33 +9,13 @@
 //!   into "qualify as `Module.name`" fixes, one per module that publicly exports
 //!   that name — the qualified form Fai requires for cross-module access.
 
+pub use crate::model::{CodeAction, CodeActionEdit};
 use fai_db::{Db, SourceFile};
 use fai_diagnostics::Diagnostic;
 use fai_span::{SpanResolver, TextRange};
 use fai_syntax::Symbol;
-use serde::Serialize;
 
 use crate::repr::SpanJson;
-
-/// A single text replacement within a file.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct CodeActionEdit {
-    /// The span to replace.
-    pub span: SpanJson,
-    /// The replacement text.
-    pub new_text: String,
-}
-
-/// One offered code action: a titled set of edits.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct CodeAction {
-    /// The human-readable action title.
-    pub title: String,
-    /// The action kind (always `"quickfix"` for now).
-    pub kind: String,
-    /// The edits the action applies.
-    pub edits: Vec<CodeActionEdit>,
-}
 
 /// The code actions offered for the diagnostics overlapping `[start, end)` in
 /// `file`. `files` bounds the workspace searched for qualification candidates.

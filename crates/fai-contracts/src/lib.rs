@@ -35,23 +35,13 @@ pub use fai_diagnostics::DISCARDED_TEST_CHECK;
 pub const INVALID_SUITE: DiagnosticCode = DiagnosticCode::new("FAI6007");
 /// Named suite construction or selection failed.
 pub const SUITE_DISCOVERY: DiagnosticCode = DiagnosticCode::new("FAI6008");
-/// A named test returned a failed expectation.
-pub const NAMED_TEST_FAILED: DiagnosticCode = DiagnosticCode::new("FAI6009");
-/// A named test could not execute or clean up successfully.
-pub const NAMED_TEST_ERROR: DiagnosticCode = DiagnosticCode::new("FAI6010");
-
-/// A contract failed: an `example` evaluated to false, or a `forall` found a
-/// counterexample.
-pub const CONTRACT_FAILED: DiagnosticCode = DiagnosticCode::new("FAI6001");
+pub use fai_diagnostics::{
+    CONTRACT_ABORTED, CONTRACT_FAILED, ContractKind, NAMED_TEST_ERROR, NAMED_TEST_FAILED,
+};
 
 /// A contract cannot be run: a binder's type has no value generator (a
 /// function-typed binder, an unsupported type, or too many binders).
 pub const CONTRACT_NOT_RUNNABLE: DiagnosticCode = DiagnosticCode::new("FAI6002");
-
-/// A contract aborted at runtime before producing a result: a generated input
-/// drove the body into a runtime trap (e.g. division by zero), or it did not
-/// finish within the time limit.
-pub const CONTRACT_ABORTED: DiagnosticCode = DiagnosticCode::new("FAI6003");
 
 /// A contract cannot be run: a binder's type has no finite value, so generation
 /// would never terminate (every constructor is recursive, with no base case).
@@ -148,26 +138,6 @@ pub const CODES: &[CodeInfo] = &[
                       `Arbitrary` for the type in the contract's module.",
     },
 ];
-
-/// Whether a contract is an `example` or a `forall`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContractKind {
-    /// A constant `example: e`.
-    Example,
-    /// A universally-quantified `forall binders: e`.
-    Forall,
-}
-
-impl ContractKind {
-    /// The keyword spelling.
-    #[must_use]
-    pub fn keyword(self) -> &'static str {
-        match self {
-            ContractKind::Example => "example",
-            ContractKind::Forall => "forall",
-        }
-    }
-}
 
 /// A collected contract declaration.
 #[derive(Debug, Clone)]

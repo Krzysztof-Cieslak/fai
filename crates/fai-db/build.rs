@@ -5,8 +5,8 @@
 //! as a `STD_SOURCES` table of `(name, source text)` pairs, sorted by name for
 //! determinism. The name is the path relative to `std/` with forward slashes
 //! (e.g. `datetime/Instant.fai`), so files in subfolders keep a stable,
-//! platform-independent, collision-free name. `fai-types` then loads them into
-//! the query database as synthetic high-durability inputs.
+//! platform-independent, collision-free name. The workspace host loads them as
+//! synthetic high-durability inputs, including their diagnostic coordinates.
 
 use std::path::{Path, PathBuf};
 use std::{env, fs};
@@ -34,7 +34,7 @@ fn collect(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) {
 }
 
 fn main() {
-    // `crates/fai-types` → workspace root → `std`.
+    // `crates/fai-db` → workspace root → `std`.
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let std_dir = manifest.join("../../std").canonicalize().expect("std/ directory must exist");
 

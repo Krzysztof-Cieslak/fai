@@ -953,7 +953,6 @@ version = "0.2.0"
 dependencies = [
  "camino",
  "fai-db",
- "fai-types",
 ]
 
 [[package]]

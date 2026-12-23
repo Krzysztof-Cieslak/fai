@@ -4,13 +4,15 @@
 //! input (here, integer division by zero) fails *that* contract and the run
 //! continues — the supervisor records it and resumes the rest.
 
+mod support;
+
 use std::path::PathBuf;
 use std::process::Command;
 
 use indoc::indoc;
 
 fn fai() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_fai"))
+    Command::new(support::client())
 }
 
 fn workspace(name: &str, files: &[(&str, &str)]) -> PathBuf {

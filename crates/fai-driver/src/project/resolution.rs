@@ -78,7 +78,7 @@ impl State {
             .cache_dir
             .clone()
             .map(Utf8PathBuf::into_std_path_buf)
-            .or_else(crate::cache::cache_dir)
+            .or_else(crate::storage::cache_dir)
             .unwrap_or_else(|| std::env::temp_dir().join("fai-cache"));
         let cache = Utf8PathBuf::from_path_buf(cache)
             .map_err(|path| DriverError::NonUtf8Path(path.to_string_lossy().into_owned()))?;

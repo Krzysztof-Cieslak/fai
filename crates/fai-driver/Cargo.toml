@@ -8,7 +8,12 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-allocation-stats = ["fai-runtime/allocation-stats", "fai-codegen/allocation-stats"]
+allocation-stats = ["fai-runtime/allocation-stats", "fai-codegen?/allocation-stats"]
+rust-reference = [
+    "dep:fai-syntax", "dep:fai-fmt", "dep:fai-resolve", "dep:fai-types",
+    "dep:fai-core", "dep:fai-rc", "dep:fai-codegen", "dep:fai-contracts",
+    "dep:rayon", "dep:salsa", "fai-ide/rust-reference",
+]
 
 [dependencies]
 fai-toolchain.workspace = true
@@ -17,19 +22,19 @@ fai-diagnostics.workspace = true
 fai-package.workspace = true
 fai-package-store.workspace = true
 fai-db.workspace = true
-fai-syntax.workspace = true
-fai-fmt.workspace = true
-fai-resolve.workspace = true
-fai-types.workspace = true
+fai-syntax = { workspace = true, optional = true }
+fai-fmt = { workspace = true, optional = true }
+fai-resolve = { workspace = true, optional = true }
+fai-types = { workspace = true, optional = true }
 fai-ide.workspace = true
-fai-core.workspace = true
-fai-rc.workspace = true
-fai-codegen.workspace = true
+fai-core = { workspace = true, optional = true }
+fai-rc = { workspace = true, optional = true }
+fai-codegen = { workspace = true, optional = true }
 fai-runtime = { workspace = true, features = ["native-libraries"] }
-fai-contracts.workspace = true
-salsa.workspace = true
+fai-contracts = { workspace = true, optional = true }
+salsa = { workspace = true, optional = true }
 rustc-hash.workspace = true
-rayon.workspace = true
+rayon = { workspace = true, optional = true }
 serde = { workspace = true }
 # `unbounded_depth` exposes `Deserializer::disable_recursion_limit`, used to read the
 # trusted run/test bundle (whose inlined IR can nest past serde_json's default guard).

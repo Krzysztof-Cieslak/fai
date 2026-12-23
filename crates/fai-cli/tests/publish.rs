@@ -1,5 +1,7 @@
 //! Release plans, candidate validation, atomic pushes, and exact retry identities.
 
+mod support;
+
 use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -46,7 +48,7 @@ impl Fixture {
         git(&self.root, &["commit", "-q", "-m", "committed package code"]);
     }
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_fai"))
+        Command::new(support::client())
             .arg("-C")
             .arg(&self.root)
             .args(args)

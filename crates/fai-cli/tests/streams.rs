@@ -1,12 +1,14 @@
 //! Pull-demand and effect timing of lazy stream producers through the run worker.
 
+mod support;
+
 use std::process::{Command, Output};
 
 fn run(name: &str, source: &str) -> Output {
     let dir = std::env::temp_dir().join(format!("fai-stream-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("Main.fai"), source).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_fai"))
+    Command::new(support::client())
         .args(["run", "--no-daemon", "-C"])
         .arg(dir)
         .arg("Main.fai")
