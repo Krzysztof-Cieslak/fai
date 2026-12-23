@@ -99,6 +99,14 @@ def reports(directory):
 def isolated():
     target = "x86_64-unknown-linux-gnu"
     revision, seed, graph, tools = prepare(target)
+    # Another Cargo build can replace the paths in target/ci while the
+    # isolated generations run. Reopen the same verified adapter throughout.
+    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+        frozen = portable.freeze_tools(Path(tmp) / "host", tools)
+        isolated_build(target, revision, seed, graph, frozen)
+
+
+def isolated_build(target, revision, seed, graph, tools):
     binaries = OUT / "sdk"
     binaries.mkdir(exist_ok=True)
     sdk, metadata = self_hosted.export_sdk(ROOT, binaries, tools, target, "ci")
