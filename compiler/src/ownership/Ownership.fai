@@ -140,11 +140,14 @@ let function options calls analysis profiles scan signature fn =
   let empty = { blocks = [], candidates = Dict.empty, inherited = Dict.empty }
   let parents = if options.reuse then Reset.parents fn else Dict.empty
   let result = List.foldr (block options.reuse parents ctx) empty fn.blocks
-  let owned = {
-    blocks = if options.reuse then
-      Reset.route calls result.candidates signature.reuse result.blocks
+  let blocks =
+    if options.reuse then
+      let routed = Reset.route calls result.candidates signature.reuse result.blocks
+      Reset.linked fn parents routed
     else
-      result.blocks,
+      result.blocks
+  let owned = {
+    blocks = blocks,
     closures = ClosureUse.classify options.stack analysis profiles fn,
     cursors = cursors,
     loans = loans,

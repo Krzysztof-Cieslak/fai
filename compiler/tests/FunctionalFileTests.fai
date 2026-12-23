@@ -37,7 +37,7 @@ let shadow _ =
       ] && body.globals = [])
     | _ -> Expect.fail "missing binder map"
 
-let coverage source expected =
+let coverage source expected indices =
   match parsed ("let f xs =\n  match xs with\n" ++ source) with
   | Err issues -> Expect.fail (SyntaxReport.issues issues)
   | Ok file ->
@@ -45,13 +45,11 @@ let coverage source expected =
     | (Some body, Ok catalog) ->
       match Dict.get body.root body.nodes with
       | Some (Functional.Match _ arms) ->
-        let actual = PatternMatrix.check catalog.constructors (List.map (fun a -> a.pattern) arms)
-        match (actual, expected) with
-        | (PatternMatrix.Redundant site, PatternMatrix.Redundant index) ->
-          let pattern =
-            Option.map (fun a -> Functional.site a.pattern) (List.head (List.drop index arms))
-          Expect.isTrue "redundant arm position" (pattern = Some site)
-        | _ -> Expect.isTrue "matrix result" (actual = expected)
+        let (actual, sites) =
+          PatternMatrix.check catalog.constructors (List.map (fun a -> a.pattern) arms)
+        let pattern index =
+          Option.map (fun a -> Functional.site a.pattern) (List.head (List.drop index arms))
+        Expect.isTrue "matrix result and all redundant arms" (actual = expected && List.map Some sites = List.map pattern indices)
       | _ -> Expect.fail "missing match"
     | _ -> Expect.fail "missing definition"
 
@@ -74,18 +72,19 @@ let tests = Test.describe "functional resolution" [
   Test.test "reject duplicate binders" (fun _ -> invalid "let f x x = x" "FAI2011"),
   Test.test "reject duplicate declarations" (fun _ -> invalid "let f = 1\nlet f = 2" "FAI2004"),
   Test.test "reject orphan signatures" (fun _ -> invalid "f : Int" "FAI2005"),
-  Test.test "list lengths leave an open tail" (fun _ ->
-    coverage "  | [] -> 0\n  | [x] -> 1" PatternMatrix.Incomplete),
-  Test.test "cover all list lengths" (fun _ ->
-    coverage "  | [] -> 0\n  | [x] -> 1\n  | x :: y :: rest -> 2" PatternMatrix.Complete),
-  Test.test "nested constructor payload" (fun _ ->
-    coverage "  | None -> 0\n  | Some true -> 1\n  | Some false -> 2" PatternMatrix.Complete),
-  Test.test "preserve a missing constructor payload" (fun _ ->
-    coverage "  | None -> 0\n  | Some true -> 1" PatternMatrix.Incomplete),
-  Test.test "redundancy across patterns" (fun _ ->
-    coverage "  | None -> 0\n  | Some _ -> 1\n  | Some false -> 2" (PatternMatrix.Redundant 2)),
-  Test.test "normalize radix variants" (fun _ ->
-    coverage "  | 0x1 -> 0\n  | 1 -> 1\n  | _ -> 2" (PatternMatrix.Redundant 1)),
-  Test.test "nested alternatives" (fun _ ->
-    coverage "  | Some (true | false) -> 1\n  | None -> 0" PatternMatrix.Complete)
+  Test.test "list lengths leave an open tail" (fun _ -> coverage "  | [] -> 0\n  | [x] -> 1" PatternMatrix.Incomplete []),
+  Test.test "cover all list lengths" (fun _ -> coverage "  | [] -> 0\n  | [x] -> 1\n  | x :: y :: rest -> 2" PatternMatrix.Complete []),
+  Test.test "nested constructor payload" (fun _ -> coverage "  | None -> 0\n  | Some true -> 1\n  | Some false -> 2" PatternMatrix.Complete []),
+  Test.test "preserve a missing constructor payload" (fun _ -> coverage "  | None -> 0\n  | Some true -> 1" PatternMatrix.Incomplete []),
+  Test.test "redundancy across patterns" (fun _ -> coverage "  | None -> 0\n  | Some _ -> 1\n  | Some false -> 2" PatternMatrix.Complete [
+    2
+  ]),
+  Test.test "normalize radix variants" (fun _ -> coverage "  | 0x1 -> 0\n  | 1 -> 1\n  | _ -> 2" PatternMatrix.Complete [
+    1
+  ]),
+  Test.test "redundant arms can still leave a hole" (fun _ -> coverage "  | Some _ -> 0\n  | Some true -> 1\n  | Some false -> 2" PatternMatrix.Incomplete [
+    1,
+    2
+  ]),
+  Test.test "nested alternatives" (fun _ -> coverage "  | Some (true | false) -> 1\n  | None -> 0" PatternMatrix.Complete [])
 ]

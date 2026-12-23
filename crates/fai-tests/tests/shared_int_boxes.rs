@@ -45,14 +45,22 @@ fn repeated_full_width_fields_share_one_owned_box() {
 fn an_untaken_branch_does_not_allocate_its_integer_box() {
     let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut program = program();
+    let baseline = (rt::live_count(), rt::live_bytes());
     let argument = rt::make_int(i64::MAX - 1);
     rt::reset_allocations();
     let result = rt::apply(
         program.function(Symbol::intern("choose")).unwrap(),
         &[rt::make_int(0), argument],
     );
-    assert_eq!(rt::allocations(), 1);
+    let allocations = rt::allocations();
+    let first = rt::fai_data_field(result, 0);
+    let second = rt::fai_data_field(result, 1);
+    assert_eq!((rt::read_int(first), rt::read_int(second)), (0, 0));
+    rt::fai_drop(first);
+    rt::fai_drop(second);
     rt::fai_drop(result);
+    assert_eq!((rt::live_count(), rt::live_bytes()), baseline);
+    assert_eq!(allocations, 1, "only the selected tuple is constructed");
 }
 
 #[test]

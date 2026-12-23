@@ -1,0 +1,187 @@
+module SyntaxLawTests
+
+// Mix arbitrary Unicode with syntax that opens blocks, suspends layout,
+// starts comments and produces recoverable lexical errors.
+let piece input =
+  let (kind, scalar) = input
+  match Int.and kind 15 with
+  | 0 -> "\nlet x ="
+  | 1 -> "\r\n  "
+  | 2 -> "\n    "
+  | 3 -> "(*"
+  | 4 -> "*)"
+  | 5 -> "//"
+  | 6 -> "\""
+  | 7 -> "\\"
+  | 8 -> " -> "
+  | 9 -> "["
+  | 10 -> "]"
+  | 11 -> " | K -> 3"
+  | _ -> Char.toString scalar
+
+let source values = "module M\n" ++ String.join "" (List.map piece values)
+
+let scan values =
+  let bytes = Bytes.fromString (source values)
+  let raw = Lex.scan bytes
+  (bytes, raw, Layout.apply bytes raw)
+
+let mixed = Test.list (Test.tuple2 Test.int Test.char)
+
+let boundary bytes i =
+  i >= 0 && i <= Bytes.length bytes && Bytes.isValidUtf8 (Bytes.slice 0 i bytes)
+
+let valid bytes range =
+  range.start <= range.finish && boundary bytes range.start && boundary bytes range.finish
+
+let inside bytes node = valid bytes node.span
+
+let ranges input =
+  let (bytes, raw, laid) = scan input
+  Expect.isTrue "token, comment and diagnostic ranges use scalar boundaries" (Array.all (inside bytes) raw.tokens && Array.all (inside bytes) laid.tokens && List.all (inside bytes) raw.comments && List.all (inside bytes) raw.diagnostics && List.all (inside bytes) laid.diagnostics)
+
+let nodes input =
+  let (bytes, raw, placed) = scan input
+  let parsed = Parser.parse bytes raw placed
+  let tree = parsed.tree
+  Expect.isTrue "every syntax arena and diagnostic is located" (valid bytes tree.header && Array.all (inside bytes) tree.expressions && Array.all (inside bytes) tree.patterns && Array.all (inside bytes) tree.types && Array.all (inside bytes) tree.items && List.all (inside bytes) parsed.diagnostics)
+
+let virtual kind =
+  match kind with
+  | Syntax.LayoutOpen | Syntax.LayoutClose | Syntax.LayoutSep -> true
+  | _ -> false
+
+let unchanged input =
+  let (_, raw, placed) = scan input
+  let tokens = List.filter (fun t -> not (virtual t.kind)) (Array.toList placed.tokens)
+  Expect.isTrue "real token kinds and byte ranges agree" (tokens = Array.toList raw.tokens)
+
+let depth pending count =
+  match pending with
+  | [] -> count = 0
+  | Syntax.LayoutOpen :: rest -> depth rest (count + 1)
+  | Syntax.LayoutClose :: rest -> count > 0 && depth rest (count - 1)
+  | _ :: rest -> depth rest count
+
+let balanced input =
+  let (_, _, placed) = scan input
+  let tokens = Array.toList placed.tokens
+  let kinds = List.map (fun t -> t.kind) tokens
+  let count kind = List.length (List.filter (fun k -> k = kind) kinds)
+  Expect.isTrue "no prefix closes a missing block" (depth kinds 0 && count Syntax.LayoutOpen = count Syntax.LayoutClose)
+
+let inserted input =
+  let (_, _, placed) = scan input
+  let tokens = List.filter (fun t -> virtual t.kind) (Array.toList placed.tokens)
+  Expect.isTrue "insertions consume no source bytes" (List.all (fun t ->
+    t.span.start = t.span.finish) tokens)
+
+let eof input =
+  let (bytes, raw, placed) = scan input
+  let end = Bytes.length bytes
+  let unique tokens =
+    match List.reverse (Array.toList tokens) with
+    | [] -> false
+    | final :: previous ->
+      final = Syntax.token Syntax.Eof end end && not (List.any (fun t ->
+        t.kind = Syntax.Eof) previous)
+  Expect.isTrue "both streams end in exactly one EOF" (unique raw.tokens && unique placed.tokens)
+
+let positions input =
+  let (bytes, raw, _) = scan input
+  let index = SourceLines.index bytes
+  let agrees token =
+    let start = token.span.start
+    let prefix = Syntax.spelling bytes (Syntax.span 0 start)
+    let lines = String.split "\n" prefix
+    let last = Option.withDefault "" (List.head (List.reverse lines))
+    SourceLines.at start index = { column = String.length last + 1, line = List.length lines }
+  Expect.isTrue "Unicode columns agree with independently split prefixes" (Array.all agrees raw.tokens)
+
+let one kind text =
+  let bytes = Bytes.fromString text
+  let result = Lex.scan bytes
+  let n = Bytes.length bytes
+  result.diagnostics = [] && Array.toList result.tokens = [
+    Syntax.token kind 0 n,
+    Syntax.token Syntax.Eof n n
+  ]
+
+let identifiers values =
+  let suffix =
+    String.join "" (List.map (fun x -> String.substring (Int.and x 7) 1 "_01a2B3c") values)
+  Expect.isTrue suffix (one Syntax.LowerIdent ("lower" ++ suffix) && one Syntax.UpperIdent ("Upper" ++ suffix) && one Syntax.TypeVar ("'a" ++ suffix))
+
+let keywords = [
+  ("module", Syntax.Module),
+  ("import", Syntax.Import),
+  ("let", Syntax.Let),
+  ("type", Syntax.Type),
+  ("interface", Syntax.Interface),
+  ("match", Syntax.Match),
+  ("with", Syntax.With),
+  ("if", Syntax.If),
+  ("then", Syntax.Then),
+  ("else", Syntax.Else),
+  ("fun", Syntax.Fun),
+  ("public", Syntax.Public),
+  ("internal", Syntax.Internal),
+  ("opaque", Syntax.Opaque),
+  ("example", Syntax.Example),
+  ("forall", Syntax.Forall),
+  ("as", Syntax.As),
+  ("foreign", Syntax.Foreign)
+]
+
+let keyword value =
+  let n = Int.and value 65535 % List.length keywords
+  let (name, expected) = Array.unsafeGet n (Array.fromList keywords)
+  Expect.isTrue name (one expected name && one Syntax.LowerIdent (name ++ "0"))
+
+let operators values =
+  let symbols = ["+", "-", "*", "%", "=", ">", "<", "?", ":", "|", "^", "!", "~", "@", "&", "$"]
+  let symbol value = Array.unsafeGet (Int.and value 15) (Array.fromList symbols)
+  let text = String.join "" (List.map symbol values)
+  let kind =
+    match text with
+    | "=" -> Syntax.Equals
+    | "|" -> Syntax.Pipe
+    | ":" -> Syntax.Colon
+    | "::" -> Syntax.ColonColon
+    | "->" -> Syntax.Arrow
+    | _ -> Syntax.Operator
+  Expect.isTrue text (one kind (if text = "" then "/" else text))
+
+let recover value =
+  let wrap text n =
+    match Int.and n 3 with
+    | 0 -> "(" ++ text ++ ")"
+    | 1 -> "[" ++ text ++ "]"
+    | 2 -> "[| " ++ text ++ " |]"
+    | _ -> "(fun _ -> " ++ text ++ ")"
+  let indices = List.range 0 (150 + Int.and value 31)
+  let body = List.foldl wrap "0" (List.map (fun n -> n + value) indices)
+  let bytes = Bytes.fromString ("module M\nlet deep = " ++ body ++ "\nlet after = 1")
+  let raw = Lex.scan bytes
+  let parsed = Parser.parse bytes raw (Layout.apply bytes raw)
+  let restored =
+    match List.reverse parsed.tree.roots with
+    | last :: _ -> Syntax.spelling bytes (Ast.item parsed.tree last).span = "let after = 1"
+    | _ -> false
+  Expect.isTrue "bounded nesting recovers at the next binding" (restored && List.map (fun d ->
+    d.code) parsed.diagnostics = ["FAI1023"])
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "syntax laws" [
+  Test.property "lexical and layout ranges stay on UTF-8 boundaries" mixed ranges,
+  Test.property "all parser arenas stay within the input" mixed nodes,
+  Test.property "layout preserves all significant tokens in order" mixed unchanged,
+  Test.property "layout opens and closes balance at every prefix" mixed balanced,
+  Test.property "every virtual token is zero width" mixed inserted,
+  Test.property "exactly one EOF follows the final byte" mixed eof,
+  Test.property "token positions agree with lines and scalar columns" mixed positions,
+  Test.property "identifier suffixes survive tokenization" (Test.list Test.int) identifiers,
+  Test.property "a keyword is reserved only as an entire word" Test.int keyword,
+  Test.property "operator glyphs form one token of the expected kind" (Test.list Test.int) operators,
+  Test.property "deep mixed nesting preserves the next declaration" Test.int recover
+]

@@ -2,8 +2,10 @@
 """Render a retained self-build comparison without executing a compiler."""
 
 import argparse
+from collections import Counter
 from pathlib import Path
 
+import bootstrap_cases as compiler_cases
 import bootstrap_measure as measure
 from bootstrap_native import check
 import bootstrap_qualification as qualification
@@ -48,6 +50,23 @@ def mib(value):
     return f"{value / 2**20:,.1f}"
 
 
+def grouped_results(suites):
+    """Report complete phase libraries separately from selected integration tests."""
+    groups = {"Compiler libraries": Counter(), "Integration tests": Counter()}
+    check(set(suites) == compiler_cases.targets(), "incomplete compiler test selection")
+    for name, counts in suites.items():
+        key = "Compiler libraries" if name in compiler_cases.LIBRARIES else "Integration tests"
+        groups[key].update(counts)
+    return groups
+
+
+def test_counts(name, counts):
+    values = [counts.get(k, 0) for k in
+              ("observed", "partial", "counterpart", "different", "unavailable", "worker", "unmapped")]
+    check(sum(values) == sum(counts.values()), f"{name}: unknown test classification")
+    print(f"| {name} | {sum(values):,} | " + " | ".join(f"{x:,}" for x in values) + " |")
+
+
 def render(report, generations, checks):
     second = generations["two"]
     print("## Compiler self-build\n")
@@ -60,7 +79,9 @@ def render(report, generations, checks):
     print(f"- Typed and owned IR SHA-256: `{report['core']}`")
     print(f"- Independent ownership checks: {checks['ownership']['two']['blocks']:,} blocks "
           f"across {checks['ownership']['two']['definitions']:,} definitions per compiler.")
-    print(f"- Compiler tests: {checks['suites']['count']:,} cases with the seed and each generation.")
+    generated = checks["suites"]["declarations"]["properties"]
+    print(f"- Compiler tests: {checks['suites']['count']:,} cases with the seed and each generation, "
+          f"including {len(generated):,} generated properties at 128 trials each.")
     discovery = checks["suites"]["discovery"]
     print(f"- Discovery agreed on every name and source location. "
           f"{discovery['smaller']:,} of {discovery['suites']:,} worker images shrank "
@@ -70,18 +91,24 @@ def render(report, generations, checks):
     cases = checks["cases"]
     print("\n### Rust test inputs and assertions\n")
     check(cases["counterparts"] == checks["suites"]["counterparts"], "different test correspondence")
-    print("| Suite | Matching observations | Partial | Fai counterparts only | Differences | Unavailable inputs | Workers | Unmapped |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|")
+    print(f"The {len(compiler_cases.LIBRARIES)} phase libraries include every unit test and property. "
+          "Integration targets have their own selections. The separate retained-image and installed-client "
+          "runs below share no test identities with this table.\n")
+    print("| Suite | Total | Matching observations | Partial | Fai counterparts only | Differences | Unavailable inputs | Workers | Unmapped |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for name, counts in grouped_results(cases["suites"]).items():
+        test_counts(f"**{name} subtotal**", counts)
     for name, counts in sorted(cases["suites"].items()):
-        values = [counts.get(k, 0) for k in
-                  ("observed", "partial", "counterpart", "different", "unavailable", "worker", "unmapped")]
-        check(sum(values) == sum(counts.values()), f"{name}: unknown test classification")
-        print(f"| `{name}` | " + " | ".join(f"{x:,}" for x in values) + " |")
+        test_counts(f"`{name}`", counts)
     print("\nPartial checks compare arity or representation and verify ownership and native emission, "
           "or check rejection of deliberately invalid backend inputs. The original Rust assertions "
           "can also require a particular optimization, instruction sequence or recovery node.")
     print("\nWorker entries run only under their parent tests. The evidence lists each verified "
           "parent and its input digest. The parent rows contain the observations.")
+    properties = cases["properties"]
+    print(f"\nThe table includes {properties['count']:,} Rust properties with seed {properties['seed']}. "
+          f"{properties['recorded']:,} exported {properties['requests']:,} observation requests. "
+          "Properties that manipulate private compiler data directly have named Fai counterparts.")
     print("\n### Original assertions evaluated with Fai answers\n")
     print("| Input to the Rust test | Passed | Different | Total |")
     print("|---|---:|---:|---:|")
@@ -110,9 +137,10 @@ def render(report, generations, checks):
         print("\nVerified causes of differing results: " +
               ", ".join(f"`{key}`: {n}" for key, n in sorted(verified.items())) + ".")
     direct = cases["retained"]
-    print(f"\nThe retained-image runner passed {direct['count']:,} additional Rust integration "
-          f"tests, including {direct['properties']:,} property tests. They executed "
-          f"{direct['exports']:,} functions across {direct['programs']:,} source groups. "
+    print(f"\nThe retained-image runner passed {direct['passed']:,} of {direct['count']:,} "
+          f"additional Rust integration tests, including {direct['properties']:,} property tests. "
+          f"The {len(direct['differences'])} allocation differences passed with `no-static`. "
+          f"These tests used {direct['exports']:,} exports across {direct['programs']:,} source/control groups. "
           "The original tests supplied arguments and checked returned values, ownership "
           "and allocation behavior in the same process as each linked program.")
     clients = checks["clients"]

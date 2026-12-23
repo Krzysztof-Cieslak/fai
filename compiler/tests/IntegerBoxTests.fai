@@ -92,8 +92,45 @@ let bounded _ =
   let init = List.map (fun i -> "  let t" ++ Int.toString i ++ " = n + 2\n") (List.range 0 90)
   count ("let f n =\n" ++ String.join "" init ++ "  (n+1,n+1)") 2
 
+let forwards _ =
+  let text =
+    "f : Int * String -> (Int * String * Bool)\nlet f pair =\n  let (n, label) = pair\n  (n, label, true)"
+  match inspect text settings with
+  | Some fn ->
+    Expect.isTrue text (List.isEmpty (boxes fn) && List.member (Anf.Field 0 0 2) (operations fn) && not (List.member (Anf.Decode 0) (operations fn)))
+  | None -> Expect.fail text
+
+let some _ =
+  let text =
+    "f : Option Int -> (Int * Int)\nlet f item = match item with | None -> (0,0) | Some n -> (n,n)"
+  let forwarding block =
+    match block.steps with
+    | Owned.Eval { id, op = Anf.Payload 0 | _ } None :: Owned.Dup same :: Owned.Eval { op = Anf.Make 0 [a, b] | _ } _ :: [] ->
+      id = same && id = a && id = b
+    | _ -> false
+  match inspect text settings with
+  | Some fn -> Expect.isTrue text (List.any forwarding fn.blocks)
+  | None -> Expect.fail text
+
+let resultAlias _ =
+  let text =
+    "make : Int -> Result Int String\nlet make n = if n = 0 then Err \"empty\" else Ok n\nf : Int -> (Result Int String * Result Int String * Bool)\nlet f n =\n  let answer = make n\n  (answer, answer, true)"
+  let materialized step =
+    match step with
+    | Owned.Eval { id, op = Anf.Encode _ | _ } _ -> [id]
+    | _ -> []
+  match inspect text settings with
+  | Some fn ->
+    match List.concatMap materialized (steps fn) with
+    | [id] -> Expect.isTrue text (List.member (Owned.Dup id) (steps fn))
+    | _ -> Expect.fail "expected exactly one materialized Result"
+  | None -> Expect.fail text
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "sharing full-width Int values" [
+  Test.test "destructuring a boxed pair forwards the original Int slot" forwards,
+  Test.test "a returned pair owns both copies of its Some payload" some,
+  Test.test "two stored aliases share one materialized Result" resultAlias,
   Test.test "the same sum supplies two owned fields from one conversion" one,
   Test.test "disabling constructor optimization restores both operations" ordinary,
   Test.test "branch-only conversions remain inside their branch" branch,

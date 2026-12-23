@@ -763,7 +763,18 @@ let initializer ctx names binding builder =
   | Some { source = LocalEvidence.Alias parent | _ } -> (argument names parent, builder)
   | Some { source = LocalEvidence.TooLarge | _ } ->
     Anf.error "local record evidence exceeds the expansion limit" builder
-  | _ -> value ctx names binding.body builder
+  | _ ->
+    // A tuple parameter already owns its boxed fields. Destructuring it
+    // does not cross a return boundary, so keep its first Int's original
+    // word instead of forcing it through the raw cursor representation.
+    match (binding.pattern, Dict.get binding.body ctx.typed.body.nodes) with
+    | (Functional.Pattern _ (Functional.TuplePattern _), Some (Functional.Local slot)) ->
+      let original = argument names slot
+      if Dict.get original builder.repr = Some Anf.Word && representation ctx binding.body = Anf.IntState then
+        (original, builder)
+      else
+        value ctx names binding.body builder
+    | _ -> value ctx names binding.body builder
 
 bindings : Context -> EnvMap -> List Functional.Arm -> Build -> EnvMap * Build
 let bindings ctx locals statements builder =

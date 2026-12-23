@@ -1,0 +1,34 @@
+module PermanentCalls
+
+let add a b = a + b
+
+let apply fn x = fn x
+
+let join k values x = if k = 9223372036854775807 then x + List.sum values else -1
+
+let wide a b c d e f g h i j = a + b + c + d + e + f + g + h + i + j
+
+// Keep each partial as a first-class result across an ordinary call.
+let fixed n = if n <= 0 then join 9223372036854775807 [1, 2, 3] else fixed (n - 1)
+
+let eight n = if n <= 0 then wide 1 2 3 4 5 6 7 8 else eight (n - 1)
+
+let nested n = if n <= 0 then apply (add 40) else nested (n - 1)
+
+let measure n total =
+  if n <= 0 then
+    total
+  else
+    let f = fixed 1
+    let g = eight 1
+    measure (n - 1) (total + f 36 + g 5 1)
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let show value = rt.console.writeLine (Int.toString value)
+  let _ = show (measure 10000 0)
+  let fn = nested 2
+  let (a, b) = Async.parallel2 rt.concurrency (fun _ -> fn 2) (fun _ -> fn 3)
+  let _ = show a
+  let _ = show b
+  show (fn 4)

@@ -10,3 +10,8 @@ public left : Cell -> Int
 let left value =
   match value with
   | Pair x _ -> x
+
+public incrementLeft : Cell -> Int
+let incrementLeft value =
+  match value with
+  | Pair x _ -> x + 1

@@ -1,0 +1,133 @@
+module OwnershipLawTests
+
+// Give the synthetic straight-line functions the same uniform register
+// table as lowering. Verify the owners before asking for publication facts.
+let named = LocalityTests.name
+
+let straight name arguments steps result =
+  let definition = LocalityTests.straight name arguments steps result
+  let fn = definition.entry
+  let register table step =
+    match step with
+    | Owned.Eval binding _ -> Dict.insert binding.id Anf.Word table
+    | _ -> table
+  let typed =
+    List.foldl register fn.original.repr (List.concatMap (fun block -> block.steps) fn.blocks)
+  { definition with entry = { fn with original = { fn.original with repr = typed } } }
+
+let parent values index = Int.and (Array.unsafeGet index values) 15 % index
+
+let reaches values root observed =
+  if root = observed then
+    true
+  else if root = 0 then false else reaches values (parent values root) observed
+
+let graph sample =
+  let (parents, from, to) = sample
+  let values = Array.fromList (0 :: List.take 30 parents)
+  let count = Array.length values
+  let published = Int.and from 65535 % count
+  let observed = Int.and to 65535 % count
+  let child id =
+    let p = parent values id
+    [Owned.Dup p, LocalityTests.data id [p]]
+  let construct = LocalityTests.fresh 0 :: List.concatMap child (List.range 1 count)
+  let inspect =
+    // The external operation borrows its handle for the duration of the
+    // call. The original owner remains available for the subsequent read.
+    [LocalityTests.publish published, Owned.Dup observed, Owned.Drop observed]
+  let cleanup = List.map Owned.Drop (List.range 0 count)
+  let def = straight "subject" [] (List.concat [construct, inspect, cleanup]) 900
+  let expected =
+    if reaches values published observed then Provenance.Published else Provenance.Local
+  match Locality.local def with
+  | [report] ->
+    let last = List.head (List.reverse (LocalityTests.reasons report))
+    match OwnershipVerify.check def with
+    | Err why -> Expect.fail why
+    | Ok () -> Expect.isTrue "publication follows precisely the stored edges" (last = Some expected)
+  | _ -> Expect.fail "missing locality report"
+
+let helper n = "helper" ++ Int.toString n
+
+let transitive sample =
+  let (n, published) = sample
+  let depth = 1 + Int.and n 65535 % 7
+  let stage i =
+    let body =
+      if i + 1 < depth then
+        [LocalityTests.call 1 (helper (i + 1)) [100], Owned.Drop 1]
+      else if published then
+        [LocalityTests.publish 100, Owned.Drop 100, Owned.Drop 900]
+      else
+        [Owned.Drop 100]
+    straight (helper i) [100] body 999
+  let chain = List.map stage (List.range 0 depth)
+  let signatures = Dict.fromList (List.map (fun d -> (d.id, d.entry.signature)) chain)
+  let caller =
+    straight "caller" [] [
+      LocalityTests.fresh 0,
+      Owned.Dup 0,
+      LocalityTests.call 1 (helper 0) [0],
+      Owned.Drop 1,
+      Owned.Dup 0,
+      Owned.Drop 0
+    ] 0
+  let defs = List.map (fun d -> { d with calls = signatures }) (caller :: chain)
+  let result = Locality.program defs
+  match result.reports with
+  | first :: _ ->
+    let actual = List.head (List.reverse (LocalityTests.reasons first))
+    let expected = if published then Provenance.Call else Provenance.Local
+    Expect.isTrue "a helper must account for publication in its transitive callees" (List.all (fun d ->
+      OwnershipVerify.check d = Ok ()) defs && result.converged && actual = Some expected)
+  | [] -> Expect.fail "missing caller report"
+
+let field n =
+  match Int.and n 7 with
+  | 0 -> Poly.int
+  | 1 -> Poly.atom "Float"
+  | 2 -> Poly.bool
+  | 3 -> Poly.atom "String"
+  | 4 -> Poly.atom "Char"
+  | 5 -> Poly.list Poly.int
+  | 6 -> Poly.Apply "Array" [Poly.atom "Float"]
+  | _ -> Poly.Apply "Array" [Poly.bool]
+
+let product sample =
+  let (record, a, b, more) = sample
+  let fields = List.map field (a :: b :: List.take 10 more)
+  if record then
+    let names = List.map (fun i -> "f" ++ Int.toString i) (List.range 0 (List.length fields))
+    Poly.record { fields = Dict.fromList (List.zip names fields), tail = None }
+  else
+    Poly.Apply "*" fields
+
+// Worker units already contain low-level instructions. Compare their
+// exact bytes with fresh emission and independently check the physical
+// parameter classes, including the all-Float case with no reference counts.
+let wire sample =
+  let ty = product sample
+  let text = TypeDisplay.show ty
+  let source = "f : " ++ text ++ " -> " ++ text ++ " -> Bool\nlet f x y = x = y"
+  let first = DataTests.compile source
+  let name = named "f"
+  let target = NativeTarget.LinuxX64
+  let key = FunctionalBackend.WorkerUnit target name
+  let (warm, answer) = Query.get key first.db
+  let (_, fresh) = Query.get key (DataTests.source source)
+  let (_, owned) = Query.get (FunctionalBackend.OwnershipOf name) warm
+  match (Dict.get "M.f" first.output.objects, owned.result) with
+  | (Some batch, Ok (FunctionalBackend.Function def)) ->
+    let expected = ValueShape.count Set.empty ty
+    let classes = if Anf.representation true ty = Anf.Word then [expected, expected] else []
+    let unit = MachineJson.jitUnit target batch
+    Expect.isTrue text (OwnershipVerify.check def = Ok () && Dict.values def.entry.original.counts = classes && answer.result = Ok (FunctionalBackend.Encoded unit) && answer.result = fresh.result)
+  | _ -> Expect.fail ("worker emission failed for " ++ text)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "generated ownership and storage laws" [
+  Test.property "publication agrees with independent graph reachability" (Test.tuple3 (Test.list Test.int) Test.int Test.int) graph,
+  Test.property "transitive call summaries preserve publication" (Test.tuple2 Test.int Test.bool) transitive,
+  Test.property "worker encodings retain the physical classes and comparison instructions" (Test.tuple4 Test.bool Test.int Test.int (Test.list Test.int)) wire
+]

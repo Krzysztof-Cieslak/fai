@@ -18,7 +18,6 @@ type Families = Dict Global.Name Algebra.Constructor
 
 internal type Coverage =
   | Complete
-  | Redundant Int
   | Incomplete
   | TooLarge
 
@@ -159,18 +158,24 @@ let useful catalog fuel pending =
           candidates catalog (List.map (normalizeRow keys) rows) (normalize keys first) tail
         useful catalog (fuel - List.length rows - 1) (List.append next rest)
 
-let checkRows catalog matrix fuel patterns =
+// An unreachable arm contributes no new values. Keep its site, skip the
+// redundant row and spend the remaining budget on later arms and the
+// final wildcard query. Neither a duplicate nor an error resets the budget.
+let checkRows catalog matrix fuel patterns dead =
   match patterns with
   | [] ->
-    match useful catalog fuel [{ matrix = matrix, row = [wildcard] }] with
-    | None -> TooLarge
-    | Some (true, _) -> Incomplete
-    | Some (false, _) -> Complete
+    let status =
+      match useful catalog fuel [{ matrix = matrix, row = [wildcard] }] with
+      | None -> TooLarge
+      | Some (true, _) -> Incomplete
+      | Some (false, _) -> Complete
+    (status, List.reverse dead)
   | pattern :: rest ->
     match useful catalog fuel [{ matrix = matrix, row = [pattern] }] with
-    | None -> TooLarge
-    | Some (false, _) -> Redundant (Functional.site pattern)
-    | Some (true, remaining) -> checkRows catalog ([pattern] :: matrix) remaining rest
+    | None -> (TooLarge, List.reverse dead)
+    | Some (false, remaining) ->
+      checkRows catalog matrix remaining rest (Functional.site pattern :: dead)
+    | Some (true, remaining) -> checkRows catalog ([pattern] :: matrix) remaining rest dead
 
-internal check : Dict Global.Name Algebra.Constructor -> List Functional.Pattern -> Coverage
-let check catalog patterns = checkRows catalog [] 1000000 patterns
+internal check : Dict Global.Name Algebra.Constructor -> List Functional.Pattern -> Coverage * List Int
+let check catalog patterns = checkRows catalog [] 1000000 patterns []

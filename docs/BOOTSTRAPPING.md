@@ -266,6 +266,32 @@ channel only after compatibility, performance and reproducibility review.
 
 ## Evidence required throughout
 
+### Comparing compiler design tests
+
+Run every Rust library test, including properties, in `fai-db`, `fai-syntax`,
+`fai-fmt`, `fai-resolve`, `fai-types`, `fai-core`, `fai-rc`, `fai-codegen` and
+`fai-contracts`. Record the original input and the facts each test checks.
+When a Rust assertion can consume a Fai answer, run it again and retain the
+ordered replies. For example, a local type comparison must preserve sharing
+between variables, and an instruction check must see the actual instructions.
+Record weaker checks such as matching arity separately.
+
+Tests of private data structures need an independently executable equivalent.
+Link each uncovered, partial or differing test to a named Fai case, using
+generated properties for generated laws. Require those cases to pass on the
+seed and all three generations. A passing counterpart or a successful run
+with one optimization disabled leaves the original difference visible.
+Review changes to the [coverage inventory](../bootstrap/test-coverage.tsv) and
+[case links](../bootstrap/counterparts.tsv) together.
+
+Report selected integration tests separately from the full library targets.
+Keep the original Rust assertions run on Fai-built images and installed clients
+in disjoint inventories. The [comparison guide](../bootstrap/README.md#comparing-compiler-tests)
+describes which checks exercise the implementation directly and how to replay
+the evidence.
+
+### Acceptance criteria
+
 | Property | Evidence |
 |---|---|
 | Semantics | Independent answers, reference comparisons, malformed-input recovery and precise byte spans |

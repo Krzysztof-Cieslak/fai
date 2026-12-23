@@ -1,6 +1,7 @@
 """Verify the precise code and ownership choices behind differing Rust assertions."""
 
 from collections import Counter
+import re
 
 import bootstrap_expression as expression
 from bootstrap_native import check
@@ -23,6 +24,77 @@ CASES = {
     "borrow_slots::tests::releasing_the_parent_before_the_field_keeps_release_order": "borrowed-slot",
     "tests::reused_binding_is_duplicated_once": "raw-sum",
 }
+
+
+# Rust libtest reports the caller's location for a tracked helper. Check the
+# assertion (or that helper's call) inside the named test so that two predicates
+# using the same printed IR cannot silently trade places.
+CODEGEN = "crates/fai-codegen/src/tests.rs"
+REUSE = "crates/fai-tests/tests/reuse.rs"
+SITES = {
+    "float-return": (CODEGEN, 'assert!(ir.contains("bitcast.f64"),'),
+    "word-append": (CODEGEN, 'assert_eq!(ir.matches("store.i64").count(), 2,'),
+    "float-store": (CODEGEN, 'assert_eq!(ir.matches("store.i64").count(), 1,'),
+    "reuse-three": (CODEGEN, 'assert!(ir.contains("= (i64, i64, i64, i64) -> i64"),'),
+    "reuse-four": (CODEGEN, 'assert!(ir.contains("= (i64, i64, i64, i64, i64) -> i64"),'),
+    "tag-and-header": (CODEGEN, 'assert_eq!(ir.matches("band_imm").count(), 2,'),
+    "borrowed-root": (CODEGEN, 'assert_eq!(ir.lines().filter(|line| line.trim_start().starts_with("store")).count(), 1,'),
+    "one-descriptor": (CODEGEN, 'assert_eq!(reads, 2,'),
+    "borrowed-slot": ("crates/fai-rc/src/borrow_slots.rs", 'assert!(out.contains("(field 1"),'),
+    "reuse_tests::record_update_copies_when_shared": ("crates/fai-codegen/src/reuse_tests.rs",
+                                                       "assert_eq!(s - u, 1,"),
+    "tests::record_update_copies_a_shared_record": (CODEGEN, "assert_eq!(allocs_s - allocs_u, 1,"),
+    "record_update_shared_copies_once": (REUSE, "assert_eq!(s - u, 1,"),
+    "reuse_skips_a_differently_sized_prefix_constructor": (REUSE, "assert_eq!(shared - unique, 1,"),
+    "repeated_chunk_folds_keep_constant_storage": ("crates/fai-tests/tests/perceus_space.rs",
+                                                    'bounded_reuse("chunks", |n| n * 10);'),
+}
+
+
+def assertion_sources(root):
+    return {path: rebuild.regular(root / path).read_text(encoding="utf-8")
+            for path in sorted({path for path, _ in SITES.values()})}
+
+
+def failure_site(test, text, sources):
+    """Find a single failure in its original test and verify the executed predicate."""
+    label = CASES.get(test, test)
+    check(label in SITES, f"{test}: unreviewed Rust failure")
+    path, predicate = SITES[label]
+    pattern = rf"^thread '{re.escape(test)}'(?: \(\d+\))? panicked at (.+):(\d+):(\d+):$"
+    locations = re.findall(pattern, text, re.M)
+    check(len(locations) == 1 and locations[0][0] == path, f"{test}: missing or ambiguous Rust failure site")
+    _, line, column = locations[0]
+    line, column = int(line), int(column)
+    lines = sources[path].splitlines()
+    check(0 < line <= len(lines) and column > 0, f"{test}: invalid Rust assertion location")
+    leaf = test.split("::")[-1]
+    header = f"fn {leaf}() {{"
+    start = next((s.strip() for s in reversed(lines[:line - 1]) if s.lstrip().startswith("fn ")), None)
+    check(start == header, f"{test}: failure in a different Rust function")
+    statement = lines[line - 1]
+    check(column == len(statement) - len(statement.lstrip()) + 1, f"{test}: different assertion column")
+    actual = " ".join(s.strip() for s in lines[line - 1:line + 4]).replace("!( ", "!(")
+    check(actual.startswith(predicate), f"{test}: different Rust predicate: {actual[:120]}")
+    return {"file": path, "line": line, "column": column, "predicate": predicate}
+
+
+def failure_sites(directory, results, sources):
+    """Pair each failed replay with its libtest log; comparison-only differences have no such log."""
+    sites = {}
+    for binary, tests in results.items():
+        for kind, folder in (("instructionAssertions", "replayed-instructions"),
+                             ("originalAssertions", "replayed-assertions"),
+                             ("queryAssertions", binary + "-assertions")):
+            failed = [test for test, item in tests.items() if item.get(kind) is False]
+            if not failed:
+                continue
+            log = rebuild.regular(directory / folder / "stdout").read_text(encoding="utf-8")
+            for test in failed:
+                key = f"{binary}::{test}"
+                check(key not in sites, f"{key}: multiple failed assertions")
+                sites[key] = {**failure_site(test, log, sources), "kind": kind}
+    return sites
 
 
 def retain(case, row, proof):

@@ -1,6 +1,7 @@
 """Independent semantic, native, worker and incremental checks for the Fai compiler."""
 
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -176,8 +177,10 @@ PROGRAMS = {
                    "hello0hello0\n92233720368547758079223372036854775807\nequal\narray\nfloat\nnested\n",
                    ["no-options", "no-results"]),
     "ShadowSums": ("84\n", []),
-    "Outcomes": ("20000400000\n", ["no-options", "no-results"]),
+    "Outcomes": ("20000400000\n", ["no-options", "no-results", "no-inline"]),
     "InterfaceDispatch": ("53333466666\n", ["no-dictionaries"]),
+    "CapturedDispatch": ("select\nbound\nfirst\nsecond\n23\nselect\nbound\nfirst\nsecond\n-17\n79999800000\n",
+                         ["no-dictionaries"]),
     "OptionPath": ("10195000\n", ["no-options"]),
     "FibMemo": ("483944808890094715\n", []),
     "FoldPipeline": ("640003200000\n", ["no-inline", "no-fusion"]),
@@ -265,9 +268,19 @@ def applied_values(runs):
     ordinary = runs["no-inline"]["counters"]
     measured = enabled["counters"]
     check(measured["closureAllocations"] == measured["partialAllocations"] == 0
-          and ordinary["closureAllocations"] == 1_600_000 and ordinary["partialAllocations"] == 800_000
-          and ordinary["allocations"] - measured["allocations"] == 2_400_000,
+          and ordinary["closureAllocations"] == 1_600_000 and ordinary["partialAllocations"] == 0
+          and ordinary["allocations"] - measured["allocations"] == 1_600_000,
           "an applied scalar function value retained its closures")
+    # Without inlining, both compositions are rebuilt on every iteration.
+    # The partial application of shift 3 still has a single permanent image.
+    transform = runs["no-inline"]["native"]["FoldPipeline.transform"]
+    target = "ff_" + hashlib.sha256(b"FoldPipeline.shift").hexdigest() + "_closure"
+    words = (1 << 38, 0, 48, 0, 1, 7)
+    prefixes = transform.get("prefixes", [])
+    check(len(prefixes) == 1 and not prefixes[0]["writable"] and not prefixes[0]["export"]
+          and prefixes[0]["relocations"] == [[8, "FAI_PAP_DESC"], [24, target]]
+          and bytes(prefixes[0]["bytes"]) == b"".join(word.to_bytes(8, "little") for word in words),
+          "missing permanent prefix for shift 3")
     check(runs["no-fusion"]["counters"]["allocations"] - measured["allocations"] == 800_000,
           "the range producer was not fused independently")
     shapes = enabled["native"]
@@ -277,25 +290,62 @@ def applied_values(runs):
           "the composed callback retained a call in the generated loop")
 
 
+def dispatch_controls(closed, captured):
+    """A closed method can be permanent even when its dispatch stays indirect."""
+    indirect = {"fai_apply_n", "fai_apply_one"}
+    for name, runs in (("InterfaceDispatch", closed), ("CapturedDispatch", captured)):
+        loop = name + ".loop"
+        enabled = runs["default"]["native"]
+        disabled = runs["no-dictionaries"]["native"]
+        check(loop in enabled and loop in disabled and name + ".pick" not in enabled
+              and indirect.isdisjoint(enabled[loop]["imports"])
+              and not indirect.isdisjoint(disabled[loop]["imports"]),
+              f"{name}: missing indirect call control or retained dispatch")
+    before = closed["default"]
+    after = closed["no-dictionaries"]
+    check(before["counters"]["allocations"] == after["counters"]["allocations"],
+          "closed methods allocated during dispatch")
+    for member in ("doubler", "incer", "negator"):
+        owner = "InterfaceDispatch." + member
+        methods = after["native"].get(owner, {}).get("methods", [])
+        check(owner not in before["native"] and len(methods) == 1 and not methods[0]["writable"]
+              and not methods[0]["export"] and len(methods[0]["relocations"]) == 1
+              and bytes(methods[0]["bytes"]) == (1 << 63 | 1 << 59 | 1 << 38).to_bytes(16, "little"),
+              f"{member}: missing permanent single-method instance in dispatch control")
+    normal = captured["default"]["counters"]
+    boxed = captured["no-dictionaries"]["counters"]
+    check(normal["closureAllocations"] == 0 and boxed["closureAllocations"] == 400_002
+          and boxed["allocations"] - normal["allocations"] == 400_002,
+          "captured choices did not eliminate one closure per selection")
+
+
+def outcome_controls(runs):
+    # The default loop consumes the two producers in place. Switch off
+    # helper expansion to inspect the same producers' direct entry layouts.
+    ordinary = runs["default"]
+    separate = runs["no-inline"]
+    helpers = {"Outcomes.checked", "Outcomes.lookup"}
+    check(helpers.isdisjoint(ordinary["native"]) and helpers <= separate["native"].keys()
+          and ordinary["counters"]["allocations"] == separate["counters"]["allocations"],
+          "inlined and separate outcome producers must keep their allocation behavior")
+    checked = separate["native"]["Outcomes.checked"]["entry"]
+    lookup = separate["native"]["Outcomes.lookup"]["entry"]
+    check(checked["returns"] == ["i64", "i64"] and checked["name"].endswith("_z"),
+          "missing payload and tag registers")
+    check(lookup["name"].endswith("_n") and lookup["returns"] == ["i64"],
+          "missing niche option convention")
+
+
 def controls(cases):
     def savings(name, control):
         runs = cases[name]["runs"]
         return runs[control]["counters"]["allocations"] - runs["default"]["counters"]["allocations"]
 
-    check(savings("InterfaceDispatch", "no-dictionaries") == 400000,
-          "dictionary choice did not eliminate one allocation per iteration")
     check(savings("Outcomes", "no-options") == 100000, "unexpected option allocations")
     check(savings("Outcomes", "no-results") == 200000, "unexpected result allocations")
     check(savings("OptionPath", "no-options") == 200000, "generic lookup allocated Some wrappers")
-    normal = cases["Outcomes"]["runs"]["default"]["native"]
-    check(normal["Outcomes.checked"]["entry"]["returns"] == ["i64", "i64"],
-          "missing payload and tag registers")
-    check(normal["Outcomes.lookup"]["entry"]["name"].endswith("_n"),
-          "missing niche option convention")
-    dispatch = cases["InterfaceDispatch"]["runs"]["default"]["native"]
-    check("InterfaceDispatch.loop" in dispatch and "InterfaceDispatch.pick" not in dispatch
-          and {"fai_apply_n", "fai_apply_one"}.isdisjoint(dispatch["InterfaceDispatch.loop"]["imports"]),
-          "the dispatch loop retained an indirect call")
+    outcome_controls(cases["Outcomes"]["runs"])
+    dispatch_controls(cases["InterfaceDispatch"]["runs"], cases["CapturedDispatch"]["runs"])
     check("fai_run_main_concurrent" in cases["Tasks"]["runs"]["default"]["native"]["$launcher"]["imports"],
           "concurrent launcher was not selected")
     applied_values(cases["FoldPipeline"]["runs"])

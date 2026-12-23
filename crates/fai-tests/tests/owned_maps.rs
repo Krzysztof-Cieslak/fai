@@ -181,8 +181,8 @@ fn record_update_reuses_uniquely_owned_elements() {
     let input = h.call("buildRecords", rt::FAI_UNIT);
     rt::reset_allocations();
     let output = h.call("records", input);
+    let allocations = rt::allocations();
     assert_eq!(output, input);
-    assert_eq!(rt::allocations(), 0, "moving the slot keeps its record unique");
     let first = rt::fai_array_get_borrowed(output, rt::make_int(0));
     let x = rt::fai_data_field(first, 0);
     let y = rt::fai_data_field(first, 1);
@@ -192,6 +192,7 @@ fn record_update_reuses_uniquely_owned_elements() {
     rt::fai_drop(first);
     rt::fai_drop(output);
     assert_eq!(rt::live_count(), baseline);
+    assert_eq!(allocations, 0, "moving the slot keeps its record unique");
 }
 
 #[test]

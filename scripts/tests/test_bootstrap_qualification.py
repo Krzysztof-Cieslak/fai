@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bootstrap_cases as cases
 import bootstrap_measure as measure
 import bootstrap_qualification as qualification
 import bootstrap_rebuild as rebuild
@@ -56,6 +57,24 @@ class EvidenceTests(unittest.TestCase):
         rebuild.write(self.path, {**self.record, "directory": "../edits-x"})
         with self.assertRaisesRegex(ValueError, "invalid"):
             qualification.completed(self.path, "edits", self.inputs)
+
+
+class CoverageReportTests(unittest.TestCase):
+    def test_full_libraries_and_selected_integration_targets_have_separate_totals(self):
+        suites = {name: {} for name in cases.targets()}
+        suites["fai-types"] = {"observed": 4, "counterpart": 3}
+        suites["fai-core"] = {"observed": 1, "different": 2}
+        suites["fai-fmt::format"] = {"partial": 1}
+        suites["fai-tests::reuse"] = {"observed": 3, "different": 1}
+        self.assertEqual(report.grouped_results(suites), {
+            "Compiler libraries": {"observed": 5, "counterpart": 3, "different": 2},
+            "Integration tests": {"observed": 3, "partial": 1, "different": 1},
+        })
+
+    def test_missing_compiler_library(self):
+        suites = {name: {} for name in cases.targets() if name != "fai-types"}
+        with self.assertRaisesRegex(ValueError, "incomplete compiler test selection"):
+            report.grouped_results(suites)
 
 
 class IndependentTests(unittest.TestCase):

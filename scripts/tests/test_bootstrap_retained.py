@@ -86,6 +86,31 @@ class InvocationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "program input"):
             self.requests()
 
+    def test_static_control_changes_only_the_mode_and_image_key(self):
+        name = "owned_maps::record_update_reuses_uniquely_owned_elements"
+        self.row["test"] = name
+        inputs, targets, control = retained.programs({name: [self.row]}, self.standard)
+        changed = {**self.data, "mode": "no-static"}
+        other = rebuild.digest(changed)
+        self.assertEqual(inputs, {self.key: self.data, other: changed})
+        self.assertEqual(targets[self.key], targets[other])
+        self.assertEqual(control[name], [{**self.row, "input": changed}])
+
+    def test_explicit_control_cannot_supply_the_ordinary_capture(self):
+        self.data["mode"] = "no-static"
+        with self.assertRaisesRegex(ValueError, "program input"):
+            self.requests()
+
+    def test_an_unrelated_image_cannot_receive_a_control(self):
+        self.assertFalse(retained.controls({self.name: [self.row]}))
+
+    def test_the_result_control_disables_both_aggregate_and_tagged_returns(self):
+        self.data["mode"] = "no-scalar-replacement"
+        self.assertTrue(self.requests()[0])
+        self.data["mode"] = "no-spread"
+        with self.assertRaisesRegex(ValueError, "program input"):
+            self.requests()
+
     def test_unlisted_standard_source_cannot_reach_the_compiler(self):
         self.data["standard"] = {**self.standard, "<std>/core/Custom.fai": "a" * 64}
         with self.assertRaisesRegex(Difference, "standard-library sources"):
@@ -129,6 +154,125 @@ class InvocationTests(unittest.TestCase):
                 self.assertEqual(args.kwargs["env"]["PROPTEST_RNG_SEED"], "42")
                 self.assertNotIn("PROPTEST_CASES", args.kwargs["env"])
                 self.assertNotIn("FAI_RETAINED_IMAGES", args.kwargs["env"])
+
+
+class ControlTests(unittest.TestCase):
+    def setUp(self):
+        self.name = "allocation_controls::disabling_fusion_materializes_the_same_source_pipeline"
+        self.first = {"input": {"mode": "default", "files": {"M.fai": "module M"}},
+                      "lookups": {"run": 1}, "test": self.name, "image": "1" * 64}
+        self.off = {"input": {**self.first["input"], "mode": "no-fusion"},
+                    "lookups": {"run": 1}, "test": self.name, "image": "2" * 64}
+        self.restored = deepcopy(self.first)
+
+    def verify(self):
+        retained.allocation_controls({self.name: [self.first, self.off, self.restored]})
+
+    def test_control_between_ordinary_invocations(self):
+        self.verify()
+
+    def test_wrong_mechanism(self):
+        self.off["input"]["mode"] = "no-reuse"
+        with self.assertRaisesRegex(Difference, "control inputs"):
+            self.verify()
+
+    def test_control_must_have_a_distinct_image(self):
+        self.off["image"] = self.first["image"]
+        with self.assertRaisesRegex(ValueError, "unchanged control image"):
+            self.verify()
+
+    def test_input_edit_does_not_count_as_a_control(self):
+        self.off["input"]["files"] = {"M.fai": "module Other"}
+        with self.assertRaisesRegex(Difference, "control inputs"):
+            self.verify()
+
+    def test_restore_must_use_the_original_image(self):
+        self.restored["image"] = self.off["image"]
+        with self.assertRaisesRegex(Difference, "restored allocation"):
+            self.verify()
+
+    def test_missing_restore_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "incomplete allocation"):
+            retained.allocation_controls({self.name: [self.first, self.off]})
+
+
+class AllocationTests(unittest.TestCase):
+    def setUp(self):
+        self.name = "shared_int_boxes::an_untaken_branch_does_not_allocate_its_integer_box"
+        self.row = {"test": self.name, "lookups": {"choose": 1}}
+        self.raw = (f"test {self.name} ... FAILED\nthread '{self.name}' panicked at shared_int_boxes.rs:\n".encode()
+                    + b"assertion `left == right` failed: only the selected tuple is constructed\n"
+                    + b"  left: 0\n right: 1\n" + retained.MARKER + rebuild.canonical(self.row)
+                    + b"\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 filtered out;\n")
+
+    def test_the_original_failed_result_is_required(self):
+        self.assertEqual(retained.receipts(self.name, self.raw, difference=True), [self.row])
+
+    def test_the_reference_and_control_must_still_pass(self):
+        with self.assertRaisesRegex(ValueError, "original assertion"):
+            retained.receipts(self.name, self.raw)
+
+    def test_a_different_allocation_delta_is_not_accepted(self):
+        with self.assertRaisesRegex(ValueError, "allocation assertion"):
+            retained.receipts(self.name, self.raw.replace(b"left: 0", b"left: 2"), difference=True)
+
+    def test_a_wrong_return_value_cannot_look_like_the_known_difference(self):
+        with self.assertRaisesRegex(ValueError, "allocation assertion"):
+            retained.receipts(self.name, self.raw.replace(b"only the selected tuple is constructed", b"bad value"),
+                              difference=True)
+
+    def test_an_unreviewed_failure_cannot_be_whitelisted_by_output_text(self):
+        with self.assertRaisesRegex(ValueError, "unreviewed"):
+            retained.receipts("some::other_case", self.raw, difference=True)
+
+    def test_a_panic_does_not_excuse_a_missing_closure_receipt(self):
+        with self.assertRaisesRegex(ValueError, "missing test invocation"):
+            retained.receipts(self.name, self.raw.replace(retained.MARKER, b""), difference=True)
+
+
+class LiteralStorageTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.name = "shared_int_boxes::an_untaken_branch_does_not_allocate_its_integer_box"
+        self.literal = {"name": "lit_pair", "export": False, "writable": False,
+                        "relocations": [], "align": 8,
+                        "bytes": list(bytes.fromhex("0000000040000090 0100000000000000 0100000000000000"))}
+
+    def compare(self):
+        ordinary = {self.name: [{"input": {"mode": "default"}}]}
+        dynamic = retained.controls(ordinary)
+        images = {}
+        for records, worker, objects in ((ordinary, "a", [self.literal]), (dynamic, "b", [])):
+            key = rebuild.digest(records[self.name][0]["input"])
+            rebuild.write(self.folder / f"{key}.json", {"units": [{"data": objects}]})
+            images[key] = {"order": ["Main.choose"],
+                           "exports": {"Main.choose": {"typed": "c" * 64, "worker": worker * 64}}}
+        retained.check_static(self.folder, images, ordinary, dynamic)
+
+    def test_immortal_pair_of_tagged_zeroes(self):
+        self.compare()
+
+    def test_a_pair_with_a_local_count_cannot_explain_a_permanent_result(self):
+        self.literal["bytes"][:8] = (0x9000000000000001).to_bytes(8, "little")
+        with self.assertRaisesRegex(Difference, "permanent pair"):
+            self.compare()
+
+    def test_an_immortal_pair_with_a_scalar_slot_is_a_different_value(self):
+        self.literal["bytes"][6] |= 8
+        with self.assertRaisesRegex(Difference, "permanent pair"):
+            self.compare()
+
+    def test_permanent_storage_requires_word_alignment(self):
+        self.literal["align"] = 1
+        with self.assertRaisesRegex(ValueError, "permanent record layout"):
+            self.compare()
+
+    def test_a_tagged_one_is_not_a_tagged_zero(self):
+        self.literal["bytes"][8] = 3
+        with self.assertRaisesRegex(Difference, "permanent pair"):
+            self.compare()
 
 
 class ImageTests(unittest.TestCase):

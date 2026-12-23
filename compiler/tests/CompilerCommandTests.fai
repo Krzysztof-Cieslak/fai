@@ -56,6 +56,14 @@ let tests = Test.describe "compiler commands" [
       "default",
       "sdk"
     ]))),
+  Test.test "the allocation control can box aggregates and Result returns together" (fun _ ->
+    Expect.isTrue "allocation control" (Result.isOk (CompilerCommand.parse [
+      "program",
+      "snapshot",
+      "no-scalar-replacement",
+      "sdk",
+      "Main.fai"
+    ]))),
   Test.test "reject profiling an unknown control" (fun _ ->
     Expect.isTrue "control" (Result.isErr (CompilerCommand.parse [
       "program",

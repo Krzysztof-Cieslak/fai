@@ -3,12 +3,88 @@
 from copy import deepcopy
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bootstrap_differences as differences
 from bootstrap_observations import Difference
 import bootstrap_rebuild as rebuild
+
+
+class FailureSiteTests(unittest.TestCase):
+    def setUp(self):
+        self.test = "tests::a_nullary_float_initializer_returns_bits_without_a_temporary_box"
+        self.source = ('#[test]\nfn a_nullary_float_initializer_returns_bits_without_a_temporary_box() {\n'
+                       '    assert_eq!(call_count(&ir), 1);\n'
+                       '    assert!(ir.contains("bitcast.f64"), "{ir}");\n}\n')
+        self.message = f"thread '{self.test}' (13) panicked at {differences.CODEGEN}:4:5:\n"
+
+    def verify(self):
+        return differences.failure_site(self.test, self.message, {differences.CODEGEN: self.source})
+
+    def test_match_the_predicate_within_the_original_test(self):
+        self.assertEqual(self.verify(), {"file": differences.CODEGEN, "line": 4, "column": 5,
+                                         "predicate": 'assert!(ir.contains("bitcast.f64"),'})
+
+    def test_a_different_check_in_the_same_test_cannot_explain_a_failure(self):
+        self.message = self.message.replace(":4:5:", ":3:5:")
+        with self.assertRaisesRegex(ValueError, "different Rust predicate"):
+            self.verify()
+
+    def test_a_location_outside_the_file_is_rejected(self):
+        self.message = self.message.replace(":4:5:", ":0:5:")
+        with self.assertRaisesRegex(ValueError, "invalid Rust assertion location"):
+            self.verify()
+
+    def test_a_column_inside_the_expression_is_rejected(self):
+        self.message = self.message.replace(":4:5:", ":4:13:")
+        with self.assertRaisesRegex(ValueError, "different assertion column"):
+            self.verify()
+
+    def test_the_same_predicate_in_another_test_is_rejected(self):
+        self.source = self.source.replace(self.test.split("::")[-1], "other")
+        with self.assertRaisesRegex(ValueError, "different Rust function"):
+            self.verify()
+
+    def test_a_different_module_cannot_supply_the_panic(self):
+        self.message = self.message.replace(differences.CODEGEN, "other/tests.rs")
+        with self.assertRaisesRegex(ValueError, "failure site"):
+            self.verify()
+
+    def test_a_second_panic_is_rejected(self):
+        self.message += self.message
+        with self.assertRaisesRegex(ValueError, "ambiguous Rust failure"):
+            self.verify()
+
+    def test_a_different_test_cannot_supply_the_panic(self):
+        self.message = self.message.replace(self.test, "another")
+        with self.assertRaisesRegex(ValueError, "missing or ambiguous"):
+            self.verify()
+
+    def test_a_multiline_predicate_with_the_same_leading_macro_is_checked(self):
+        self.test = "tests::generic_local_drops_test_the_immediate_tag_before_calling_runtime"
+        self.message = f"thread '{self.test}' (13) panicked at {differences.CODEGEN}:2:5:\n"
+        self.source = ('fn generic_local_drops_test_the_immediate_tag_before_calling_runtime() {\n'
+                       '    assert_eq!(\n        ir.matches("band_imm").count(),\n        2,\n        "{ir}"\n    );\n}\n')
+        self.assertEqual(self.verify()["line"], 2)
+        self.source = self.source.replace("band_imm", "atomic_load")
+        with self.assertRaisesRegex(ValueError, "different Rust predicate"):
+            self.verify()
+
+    def test_a_failed_replay_needs_the_log_for_that_kind_of_assertion(self):
+        records = {"fai-codegen": {self.test: {"instructionAssertions": False}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            dest = folder / "replayed-instructions"
+            dest.mkdir()
+            (dest / "stdout").write_text(self.message)
+            sites = differences.failure_sites(folder, records, {differences.CODEGEN: self.source})
+            self.assertEqual(sites, {"fai-codegen::" + self.test: {**self.verify(), "kind": "instructionAssertions"}})
+
+    def test_a_passing_predicate_with_a_different_abi_needs_no_panic(self):
+        records = {"fai-codegen": {"tagged_division": {"status": "different", "instructionAssertions": True}}}
+        self.assertEqual(differences.failure_sites(None, records, {}), {})
 
 
 class ComparisonTests(unittest.TestCase):

@@ -52,10 +52,18 @@ fn inputs(db: &dyn Db, entry: SourceFile) -> Value {
     let mode = match (fai_db::allocation_control(db), SHADOW.get()) {
         (AllocationControl::Enabled, false) => "default",
         (AllocationControl::Enabled, true) => "shadow-bounds",
-        (AllocationControl::NoScalarReplacement, false) => "no-spread",
+        (AllocationControl::NoScalarReplacement, false) => "no-scalar-replacement",
         (AllocationControl::NoFusion, false) => "no-fusion",
         (AllocationControl::NoReuse, false) => "no-reuse",
         _ => panic!("unsupported combination of test controls"),
+    };
+    let mode = if let Some(control) = std::env::var_os("FAI_RETAINED_CONTROL") {
+        assert!(std::env::var_os("FAI_RETAINED_IMAGES").is_some());
+        assert_eq!(mode, "default");
+        assert_eq!(control, "no-static");
+        "no-static"
+    } else {
+        mode
     };
     json!({
         "files": files,
@@ -157,6 +165,8 @@ fn jit_compile(db: &dyn Db, file: SourceFile) -> Result<CompiledProgram, Vec<Dia
 // separate test process is used for every case on both sides.
 #[path = "../tests/affine_predicates.rs"]
 mod affine_predicates;
+#[path = "../tests/allocation_controls.rs"]
+mod allocation_controls;
 #[path = "../tests/array_repeat.rs"]
 mod array_repeat;
 #[path = "../tests/arrays.rs"]
@@ -165,14 +175,22 @@ mod arrays;
 mod borrowed_result_inputs;
 #[path = "../tests/bytes.rs"]
 mod bytes;
+#[path = "../tests/bytes_search.rs"]
+mod bytes_search;
 #[path = "../tests/calendar_limits.rs"]
 mod calendar_limits;
 #[path = "../tests/canonical_comparator.rs"]
 mod canonical_comparator;
+#[path = "../tests/compact_data.rs"]
+mod compact_data;
 #[path = "../tests/concurrent_arrays.rs"]
 mod concurrent_arrays;
 #[path = "../tests/concurrent_literals.rs"]
 mod concurrent_literals;
+#[path = "../tests/constants.rs"]
+mod constants;
+#[path = "../tests/data_projections.rs"]
+mod data_projections;
 #[path = "../tests/data_searches.rs"]
 mod data_searches;
 #[path = "../tests/datetime_format.rs"]
@@ -199,12 +217,20 @@ mod hash_containers;
 mod hash_rehash;
 #[path = "../tests/integer_state_returns.rs"]
 mod integer_state_returns;
+#[path = "../tests/interface_choices.rs"]
+mod interface_choices;
+#[path = "../tests/interface_instances.rs"]
+mod interface_instances;
 #[path = "../tests/levenshtein.rs"]
 mod levenshtein;
 #[path = "../tests/list_concat.rs"]
 mod list_concat;
 #[path = "../tests/list_sort.rs"]
 mod list_sort;
+#[path = "../tests/local_constructors.rs"]
+mod local_constructors;
+#[path = "../tests/match_fallthrough.rs"]
+mod match_fallthrough;
 #[path = "../tests/materialized_streams.rs"]
 mod materialized_streams;
 #[path = "../tests/merge_reuse.rs"]
@@ -217,6 +243,8 @@ mod niche;
 mod nonnegative_division;
 #[path = "../tests/numeric_array_loops.rs"]
 mod numeric_array_loops;
+#[path = "../tests/ordered_arrays.rs"]
+mod ordered_arrays;
 #[path = "../tests/ordered_literal_folds.rs"]
 mod ordered_literal_folds;
 #[path = "../tests/owned_maps.rs"]
@@ -249,8 +277,18 @@ mod sroa;
 mod static_partials;
 #[path = "../tests/std_stack_safety.rs"]
 mod std_stack_safety;
+#[path = "../tests/string_append.rs"]
+mod string_append;
+#[path = "../tests/string_literal_eq.rs"]
+mod string_literal_eq;
 #[path = "../tests/string_loop_reentry.rs"]
 mod string_loop_reentry;
+#[path = "../tests/temporary_decimal.rs"]
+mod temporary_decimal;
+#[path = "../tests/text_parsing.rs"]
+mod text_parsing;
+#[path = "../tests/text_slicing.rs"]
+mod text_slicing;
 #[path = "../tests/time_arithmetic.rs"]
 mod time_arithmetic;
 #[path = "../tests/uniform_int_callbacks.rs"]

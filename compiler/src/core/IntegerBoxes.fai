@@ -1,8 +1,9 @@
 module IntegerBoxes
 
 // A full-width Int can cross several uniform boundaries. Share its first
-// boxed word, leaving arithmetic on the raw value. Ownership insertion
-// then acquires one reference per consuming use, including on the same call.
+// boxed word, leaving arithmetic on the raw value. Repeated conversions
+// of the same split Result likewise use one materialized wrapper. Ownership
+// insertion then acquires one reference per consuming use.
 type State = {
   aliases : Dict Int Int,
   bindings : List Anf.Binding,
@@ -29,7 +30,7 @@ let size cost binding =
 
 let boxed binding =
   match binding.op with
-  | Anf.Box _ -> true
+  | Anf.Box _ | Anf.Encode _ -> true
   | _ -> false
 
 let rename aliases id = Dict.getOr id id aliases
@@ -97,6 +98,11 @@ let visit repr state original =
   let id = binding.id
   match binding.op with
   | Anf.Field _ _ _ -> keep { state with fields = Set.insert id state.fields } binding
+  | Anf.Payload owner ->
+    if Dict.get owner repr = Some Anf.Niche then
+      keep { state with fields = Set.insert id state.fields } binding
+    else
+      keep state binding
   | Anf.Unbox source ->
     if raw id && Set.member source state.fields then
       keep { state with sources = Dict.insert id source state.sources } binding
@@ -109,6 +115,10 @@ let visit repr state original =
       match Dict.get input state.sources with
       | Some field -> alias state id field true
       | None -> common state binding true
+  | Anf.Encode input ->
+    match Dict.get input repr with
+    | Some Anf.Outcome | Some (Anf.Split _ _) -> common state binding true
+    | _ -> keep state binding
   | op -> if raw id && total op then common state binding false else keep state binding
 
 let finish sources state binding =
@@ -119,25 +129,41 @@ let finish sources state binding =
     let uses = List.foldl (fun known id -> Set.insert id known) live (Anf.inputs binding.op)
     (uses, binding :: items)
 
-internal optimize : Anf.Function -> Anf.Function
-let optimize fn =
-  match fn.blocks with
-  | [{ exit = Anf.Return result | _ } as block] ->
-    if not (List.isEmpty fn.captures) || not (List.any boxed block.bindings) || List.foldl size 0 block.bindings > 256 then
-      fn
+let payload binding =
+  match binding.op with
+  | Anf.Payload _ | Anf.Encode _ -> true
+  | _ -> false
+
+// A terminal block can forward an Option payload or encode one selected
+// Result several times. Only use values already in that block. No conversion
+// moves into a predecessor or across the branch that selected the value.
+rewrite : Bool -> Dict Int Anf.Rep -> Anf.Block -> (List Anf.Block * Dict Int Anf.Rep) -> List Anf.Block * Dict Int Anf.Rep
+let rewrite straight original block rest =
+  let (later, table) = rest
+  let unchanged = (block :: later, table)
+  match block.exit with
+  | Anf.Return result ->
+    if not (straight || List.any payload block.bindings) || not (List.any boxed block.bindings) || List.foldl size 0 block.bindings > 256 then
+      unchanged
     else
-      let state = List.foldl (visit fn.repr) empty block.bindings
+      let state = List.foldl (visit original) empty block.bindings
       if not state.shared then
-        fn
+        unchanged
       else
         let output = rename state.aliases result
         let (_, bindings) =
           List.foldl (finish state.sources) (Set.singleton output, []) state.bindings
-        let used =
-          List.foldl (fun ids b -> Set.insert b.id ids) (Set.fromList fn.arguments) bindings
-        let repr = Dict.filter (fun id _ -> Set.member id used) fn.repr
-        { fn with
-          blocks = [{ block with bindings = bindings, exit = Anf.Return output }],
-          repr = repr
-        }
-  | _ -> fn
+        let used = Set.fromList (List.map (fun b -> b.id) bindings)
+        let prune repr b = if Set.member b.id used then repr else Dict.remove b.id repr
+        let repr = List.foldl prune table block.bindings
+        ({ block with bindings = bindings, exit = Anf.Return output } :: later, repr)
+  | _ -> unchanged
+
+internal optimize : Anf.Function -> Anf.Function
+let optimize fn =
+  if not (List.isEmpty fn.captures) then
+    fn
+  else
+    let one = List.length fn.blocks = 1
+    let (blocks, repr) = List.foldr (rewrite one fn.repr) ([], fn.repr) fn.blocks
+    { fn with blocks = blocks, repr = repr }

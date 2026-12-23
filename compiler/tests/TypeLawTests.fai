@@ -1,0 +1,208 @@
+module TypeLawTests
+
+// Type parameters come from a small shared pool. In particular the two
+// operands of a unification can contain the same free variable at any depth.
+let leaf n =
+  match Int.and n 15 with
+  | 4 -> Poly.int
+  | 5 -> Poly.bool
+  | 6 -> Poly.atom "String"
+  | 7 -> Poly.unit
+  | 8 -> Poly.atom "Char"
+  | 9 -> Poly.atom "Float"
+  | _ -> Poly.Parameter (Int.and n 3)
+
+let generate depth input =
+  match input with
+  | [] -> (Poly.Parameter 0, [])
+  | n :: rest ->
+    let tag = Int.and n 15
+    if depth = 0 || tag < 10 then
+      (leaf n, rest)
+    else
+      let (left, more) = generate (depth - 1) rest
+      if tag = 10 then
+        (Poly.list left, more)
+      else
+        let (right, last) = generate (depth - 1) more
+        if tag <= 12 then
+          (Poly.arrow left Poly.pure right, last)
+        else if tag <= 14 then
+          (Poly.Apply "*" [left, right], last)
+        else
+          let (third, final) = generate (depth - 1) last
+          (Poly.Apply "*" [left, right, third], final)
+
+let sample input =
+  let (ty, _) = generate 5 (List.take 32 input)
+  ty
+
+let withPair a b test =
+  match Unify.instantiate 1 (Poly.Apply "*" [a, b]) Unify.empty with
+  | Err _ -> Expect.fail "a generated type did not instantiate"
+  | Ok (pair, state) ->
+    let (_, cell, ready) = Unify.resolve pair state
+    match cell with
+    | Unify.Node "*" [left, right] -> test left right ready
+    | _ -> Expect.fail "expected two operands in a shared solver"
+
+let equalAfter left right state =
+  match Unify.generalize 0 [left, right] state with
+  | Ok ([a, b], _) -> a = b
+  | _ -> false
+
+let reflexive input =
+  let ty = sample input
+  withPair ty ty (fun left right state ->
+    Expect.isTrue (Poly.show ty) (Result.isOk (Unify.unify left left state) && Result.isOk (Unify.unify left right state)))
+
+let opposite left right state =
+  let forward = Unify.unify left right state
+  let backward = Unify.unify right left state
+  Expect.isTrue "opposite unifications must agree on success" (Result.isOk forward = Result.isOk backward)
+
+let symmetric input =
+  let (a, b) = input
+  withPair (sample a) (sample b) opposite
+
+let resolves input =
+  let (a, b) = input
+  withPair (sample a) (sample b) (fun left right state ->
+    match Unify.unify left right state with
+    | Ok solved ->
+      Expect.isTrue "joint reification keeps the same variables" (equalAfter left right solved)
+    | Err _ ->
+      Expect.isTrue "no unifier in either direction" (Result.isErr (Unify.unify right left state)))
+
+let fresh input =
+  match Unify.instantiate 1 (sample input) Unify.empty with
+  | Err _ -> Expect.fail "generated type did not instantiate"
+  | Ok (id, state) ->
+    let (other, next) = Unify.fresh 1 state
+    match Unify.unify other id next with
+    | Err _ -> Expect.fail "binding a fresh variable failed"
+    | Ok solved ->
+      Expect.isTrue "fresh variable and type resolve together" (equalAfter other id solved)
+
+let infinite input =
+  let ty = sample input
+  let nested = Poly.arrow ty Poly.pure (Poly.list (Poly.Parameter 4))
+  withPair (Poly.Parameter 4) nested (fun left right state ->
+    Expect.isTrue "occurs check through the result list" (Unify.unify left right state = Err Unify.Infinite && Unify.unify right left state = Err Unify.Infinite))
+
+let canonical ty =
+  match Unify.instantiate 1 ty Unify.empty with
+  | Err _ -> None
+  | Ok (id, solver) ->
+    match Unify.generalize 0 [id] solver with
+    | Ok ([value], _) -> Some value
+    | _ -> None
+
+let reify input =
+  match canonical (sample input) with
+  | None -> Expect.fail "missing reified type"
+  | Some ty -> Expect.isTrue (Poly.show ty) (canonical ty = Some ty)
+
+let display input =
+  let ty = sample input
+  let shown = TypeDisplay.show ty
+  match canonical ty with
+  | None -> Expect.fail "missing reified type"
+  | Some reified ->
+    Expect.isTrue shown (shown <> "" && shown = TypeDisplay.show ty && shown = TypeDisplay.show reified)
+
+let key item =
+  let (first, _) = item
+  first
+
+let value item =
+  let (_, second) = item
+  second
+
+let appendUnique prior value = if List.member value prior then prior else List.append prior [value]
+
+let permutation input =
+  let (a, b, rest) = input
+  let entries = a :: b :: List.take 15 rest
+  let field pair =
+    let (index, (variable, weight)) = pair
+    (weight, ("item" ++ Int.toString index, Poly.Parameter (Int.and variable 3)))
+  let initial = List.map field (List.zip (List.range 0 (List.length entries)) entries)
+  let record items =
+    let fields = Dict.fromList (List.map value items)
+    Poly.record { fields = fields, tail = None }
+  let left = canonical (record initial)
+  let right = canonical (record (List.sort initial))
+  Expect.isTrue "record order cannot change repeated variables" (Option.isSome left && left = right)
+
+let openRow item =
+  let (index, bits) = item
+  let mask = 1 + Int.and bits 65535 % 15
+  let selected = List.filter (fun pair ->
+    Int.and (key pair) mask <> 0) [(1, "a"), (2, "b"), (4, "c"), (8, "d")]
+  (Int.and index 65535 % 3, List.map value selected)
+
+let offsets input =
+  let (first, rest) = input
+  let rows = List.map openRow (first :: List.take 4 rest)
+  let record pair =
+    let (id, names) = pair
+    let fields = Dict.fromList (List.map (fun name -> (name, Poly.int)) names)
+    Poly.record { fields = fields, tail = Some (Poly.Parameter id) }
+  let order = List.foldl appendUnique [] (List.map key rows)
+  let needs id =
+    let labels = List.concatMap (fun row -> if id = key row then value row else []) rows
+    List.map (fun name -> (id, name)) (List.sort (List.foldl appendUnique [] labels))
+  let scheme = Poly.function (List.map record rows) Poly.pure Poly.unit
+  Expect.isTrue (Poly.show scheme) (OffsetEvidence.keys scheme = List.concatMap needs order)
+
+// Interpret each product pattern by enumerating the nine possible inputs.
+// Remember the byte offset of every arm which added no new input.
+let members bits =
+  let mask = 1 + Int.and bits 65535 % 7
+  let choices = [(1, "A"), (2, "B"), (4, "C")]
+  List.map value (List.filter (fun pair -> Int.and (key pair) mask <> 0) choices)
+
+let arm state input =
+  let (source, covered, dead) = state
+  let (a, b) = input
+  let left = members a
+  let right = members b
+  let values = List.concatMap (fun x -> List.map (fun y -> (x, y)) right) left
+  let redundant = List.all (fun value -> List.member value covered) values
+  let start = Bytes.length (Bytes.fromString ("module M\n" ++ source)) + 2
+  let render names = "(" ++ String.join " | " names ++ ")"
+  let line = "  | (" ++ render left ++ ", " ++ render right ++ ") -> 0\n"
+  (source ++ line, List.append values covered, if redundant then start :: dead else dead)
+
+let products input =
+  let (first, rest) = input
+  let prefix = "type T = | A | B | C\nlet f x =\n  match x with\n"
+  let (source, values, dead) = List.foldl arm (prefix, [], []) (first :: List.take 6 rest)
+  let errors = (DataTests.check source).output.diagnostics
+  let unreachable = List.filter (fun d -> d.issue.code = "FAI4002") errors
+  let positions = List.map (fun d -> d.issue.span.start) unreachable
+  let missing = Set.size (Set.fromList values) < 9
+  let uncovered = List.filter (fun d -> d.issue.code = "FAI4001") errors
+  let count = if missing then 1 else 0
+  Expect.isTrue source (List.sort positions = List.sort dead && List.length uncovered = count && List.length errors = List.length dead + count)
+
+let input = Test.list Test.int
+
+let pair = Test.tuple2 Test.int Test.int
+
+let rows = Test.tuple2 pair (Test.list pair)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "generated solver laws" [
+  Test.property "each type unifies with itself and an equal copy" input reflexive,
+  Test.property "success is symmetric in independent solver states" (Test.tuple2 input input) symmetric,
+  Test.property "a unifier makes both sides identical under one renaming" (Test.tuple2 input input) resolves,
+  Test.property "a fresh variable can take every generated type" input fresh,
+  Test.property "a variable cannot occur within its own solution" input infinite,
+  Test.property "instantiate and reify is idempotent" input reify,
+  Test.property "rendering survives canonical renumbering" input display,
+  Test.property "field permutations preserve variable sharing" (Test.tuple3 pair pair (Test.list pair)) permutation,
+  Test.property "row evidence is complete unique and in first-use order" rows offsets,
+  Test.property "coverage and redundant arm offsets agree with a finite product" rows products
+]

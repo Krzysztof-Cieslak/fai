@@ -73,8 +73,8 @@ let expose typed =
   if Dict.isEmpty typed.selections then
     typed
   else
-    let body = exposeAliases typed
-    let prepared = { typed with body = body }
+    let prepared = exposeAliases typed
+    let body = prepared.body
     let counts = Dict.foldl uses Dict.empty body.nodes
     let nodes = Dict.foldl (exposeSequence prepared counts) body.nodes body.nodes
     { prepared with body = { body with nodes = nodes } }
@@ -184,8 +184,12 @@ let methodBody typed lambdas label arity entries remaining =
 
 // A dictionary made exclusively of literal methods can be substituted at
 // several calls. A single escaping alias keeps the entire group materialized.
-// Never substitute a factory call or a method initializer that does work.
-type Aliases = { bindings : Dict Int Int, copies : Set Int }
+// For a choice between two literal instances, retain its predicate at
+// the original let. A later call may read the result several times, even
+// across an effect. Never repeat a method initializer that does work.
+type Decision = { no : Int, slot : Int, test : Int, yes : Int }
+
+type Aliases = { bindings : Dict Int Int, copies : Set Int, decisions : Dict Int Decision }
 
 remember : Functional.Body -> Aliases -> Functional.Arm -> Aliases
 let remember body state arm =
@@ -196,9 +200,18 @@ let remember body state arm =
     | Some (Functional.Instance _ _) -> { state with
       bindings = Dict.insert slot site state.bindings
     }
+    | Some (Functional.Branch test yes no) ->
+      match (node body yes, node body no) with
+      | (Some (Functional.Instance _ _), Some (Functional.Instance _ _)) ->
+        let decision = { no = no, slot = slot, test = test, yes = yes }
+        { state with
+          bindings = Dict.insert slot site state.bindings,
+          decisions = Dict.insert site decision state.decisions
+        }
+      | _ -> state
     | Some (Functional.Local parent) ->
       match Dict.get parent state.bindings with
-      | Some root -> {
+      | Some root -> { state with
         bindings = Dict.insert slot root state.bindings,
         copies = Set.insert site state.copies
       }
@@ -221,6 +234,16 @@ let applications typed _ op calls =
 
 type Checks = { accepted : Dict Int Int, blocked : Set Int }
 
+let available typed lambdas decisions root label args =
+  let method site =
+    match node typed.body site with
+    | Some (Functional.Instance _ entries) ->
+      Option.isSome (methodBody typed lambdas label (List.length args) entries 24)
+    | _ -> false
+  match Dict.get root decisions with
+  | None -> method root
+  | Some decision -> method decision.yes && method decision.no
+
 checkAlias : FunctionInfo.Typed -> Dict Int FreeVariables.Lambda -> Aliases -> Dict Int (String * List Int) -> Set Int -> Int -> Functional.Op -> Checks -> Checks
 let checkAlias typed lambdas aliases calls captured site op state =
   match op with
@@ -235,53 +258,79 @@ let checkAlias typed lambdas aliases calls captured site op state =
         state
       else
         let count = Dict.getOr 0 root state.accepted
-        match (Dict.get site calls, Dict.get root typed.body.nodes) with
-        | (Some (label, args), Some (Functional.Instance _ entries)) ->
-          if count >= 4 || Option.isNone (bounded typed 24 args) || Option.isNone (methodBody typed lambdas label (List.length args) entries 24) then
+        match Dict.get site calls with
+        | Some (label, args) ->
+          if count >= 4 || Option.isNone (bounded typed 24 args) || not (available typed lambdas aliases.decisions root label args) then
             reject
           else
             { state with accepted = Dict.insert root (count + 1) state.accepted }
         | _ -> reject
   | _ -> state
 
-let substitute bindings _ op =
+rewriteBinding : Dict Int Int -> Dict Int Decision -> Functional.Arm -> List Functional.Arm
+let rewriteBinding bindings decisions arm =
+  match arm.pattern with
+  | Functional.Pattern _ (Functional.Bind slot) ->
+    match Dict.get slot bindings with
+    | None -> [arm]
+    | Some root ->
+      match Dict.get root decisions with
+      | Some choice -> if slot = choice.slot then [{ arm with body = choice.test }] else []
+      | None -> []
+  | _ -> [arm]
+
+let substitute bindings decisions site op =
   match op with
   | Functional.Local slot ->
     match Dict.get slot bindings with
-    | Some root -> Functional.Alias root
+    | Some root ->
+      match Dict.get root decisions with
+      | Some choice -> Functional.Branch root choice.yes choice.no
+      | None -> Functional.Alias root
     | None -> op
   | Functional.Sequence statements result ->
-    let keep arm =
-      match arm.pattern with
-      | Functional.Pattern _ (Functional.Bind slot) -> not (Dict.member slot bindings)
-      | _ -> true
-    match List.filter keep statements with
+    match List.concatMap (rewriteBinding bindings decisions) statements with
     | [] -> Functional.Alias result
     | rest -> Functional.Sequence rest result
+  | Functional.Branch _ _ _ ->
+    // This site follows both literals and precedes the uses of the
+    // binding. Reusing it for the Boolean read keeps nodes in postorder.
+    match Dict.get site decisions with
+    | Some choice -> Functional.Local choice.slot
+    | None -> op
   | _ -> op
 
-exposeAliases : FunctionInfo.Typed -> Functional.Body
+predicate : Int -> Decision -> FunctionInfo.Typed -> FunctionInfo.Typed
+let predicate root choice typed = { typed with
+  locals = Dict.insert choice.slot Poly.bool typed.locals,
+  types = Dict.insert root Poly.bool (Dict.insert choice.slot Poly.bool typed.types)
+}
+
+exposeAliases : FunctionInfo.Typed -> FunctionInfo.Typed
 let exposeAliases typed =
   let body = typed.body
   if Dict.size body.nodes > 96 then
-    body
+    typed
   else
-    let initial = { bindings = Dict.empty, copies = Set.empty }
+    let initial = { bindings = Dict.empty, copies = Set.empty, decisions = Dict.empty }
     let aliases = Dict.foldl (collect body) initial body.nodes
     if Dict.isEmpty aliases.bindings then
-      body
+      typed
     else
       let lambdas = FreeVariables.collect body
       let captured = Set.fromList (List.concatMap (fun fn -> fn.captures) (Dict.values lambdas))
       let calls = Dict.foldl (applications typed) Dict.empty body.nodes
       let inspectUse = checkAlias typed lambdas aliases calls captured
       let checked = Dict.foldl inspectUse { accepted = Dict.empty, blocked = Set.empty } body.nodes
-      let safe _ root = Dict.member root checked.accepted && not (Set.member root checked.blocked)
-      let eligible = Dict.filter safe aliases.bindings
+      let safe root = Dict.member root checked.accepted && not (Set.member root checked.blocked)
+      let eligible = Dict.filter (fun _ root -> safe root) aliases.bindings
       if Dict.isEmpty eligible then
-        body
+        typed
       else
-        { body with nodes = Dict.map (substitute eligible) body.nodes }
+        let decisions = Dict.filter (fun root _ -> safe root) aliases.decisions
+        let selected = Dict.foldl predicate typed decisions
+        let nodes = Dict.map (substitute eligible decisions) body.nodes
+        { selected with body = { body with nodes = nodes } }
 
 type Goal = { arity : Int, cost : Int, label : String, table : Table }
 

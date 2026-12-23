@@ -1,0 +1,35 @@
+module CapturedDispatch
+
+interface Scorer =
+  score : Int -> Int
+
+// Unlike a closed dictionary, each choice stores a different integer.
+let loop i n total =
+  if i >= n then
+    total
+  else
+    let scorer =
+      if i % 2 = 0 then { Scorer with score x = x + i } else { Scorer with score x = x - i }
+    let alias = scorer
+    loop (i + 1) n (total + scorer.score i + alias.score 1)
+
+let signal label value =
+  let _ = stdConsole.writeLine label
+  value
+
+let ordered flag bias =
+  let chosen =
+    if signal "select" flag then
+      { Scorer with score x = x + bias }
+    else
+      { Scorer with score x = x - bias }
+  let alias = chosen
+  let _ = stdConsole.writeLine "bound"
+  chosen.score (signal "first" 1) + alias.score (signal "second" 2)
+
+public main : Runtime -> Unit / { Console }
+let main runtime =
+  let show n = runtime.console.writeLine (Int.toString n)
+  let _ = show (ordered true 10)
+  let _ = show (ordered false 10)
+  show (loop 0 400000 0)

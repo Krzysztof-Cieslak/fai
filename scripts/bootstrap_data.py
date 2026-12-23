@@ -140,6 +140,15 @@ def shapes(row):
             "imports": [entry["name"] for entry in batch["imports"]],
             "blocks": sum(len(fn["blocks"]) for fn in batch["functions"]),
         }
+        prefixes = [item for item in batch["data"] if [8, "FAI_PAP_DESC"] in item["relocations"]]
+        if prefixes:
+            result[obj["name"]]["prefixes"] = prefixes
+        lambdas = {item["name"] for item in batch["data"] if not item["writable"] and not item["export"]
+                   and [8, "FAI_CLOSURE_DESC"] in item["relocations"]}
+        methods = [item for item in batch["data"] if item["name"].startswith("lit_")
+                   and any(offset == 8 and target in lambdas for offset, target in item["relocations"])]
+        if methods:
+            result[obj["name"]]["methods"] = methods
     return result
 
 

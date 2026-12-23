@@ -241,6 +241,12 @@ identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
   unambiguous nominal qualifiers. It runs Rust's reference-count interpreter
   on the reference definitions and on a per-block projection of the Fai
   compiler's actual ownership actions. Removing one reset must fail.
+  The closure fixture retains a returned partial application across a
+  separate list traversal. Its local map callback can stay in the caller's
+  frame. `no-stack` must allocate both prefixes and the two local closures.
+  Another fixture uses the same cell for arithmetic and a direct return
+  of a matched field. Only the arithmetic helper borrows the cell; the
+  `no-borrow` control makes both calls take ownership.
   `functional.json` also records negative fixture ranges, native outputs,
   the compiler's edit work, adapter transport, object bytes by digest, live
   and backing storage, and process RSS. The C probe calls the Fai-generated
@@ -267,7 +273,12 @@ identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
   failures and shrunk values. Worker checks cover timeouts, traps, continuation
   after failure, named discovery and isolated case execution. The session
   checks replay edits, failed checks, moved diagnostics and repairs against
-  fresh databases. `services.json` records the inputs, controls, executable
+  fresh databases. With dictionary reduction disabled, `InterfaceDispatch`
+  still loads three permanent instances and uses indirect calls. The separate
+  `CapturedDispatch` fixture captures a different integer on each iteration.
+  It checks both the allocation delta and the order of the receiver effect,
+  intervening statement and argument effects.
+  `services.json` records the inputs, controls, executable
   identity, timings, allocation counters and query events. See the
   [compiler guide](../compiler/README.md#compiler-services) for the private
   protocol and the scope of the local row experiment.
@@ -410,6 +421,17 @@ run stops the comparison. The private Fai workspace then receives the source
 group and requested definition. Expected answers stay in the host process.
 Disk inputs have ordinary user privileges. An embedded source is selected by
 module name only after checking its exact bytes against the SDK.
+The compiler libraries, syntax imports, formatter and reuse suites also
+run their property tests with `PROPTEST_RNG_SEED=42`. Each generator keeps
+its original trial count. Both invocations ignore external case limits and
+persisted failures. The comparison counts tests, distinct inputs within a
+test and observation requests separately. For example, a generated forwarding
+graph has one source group and a separate ownership check for each function.
+Generated arithmetic programs run through the JIT and native linker before
+the Rust evaluator receives the Fai outputs. For tests of private solver
+objects, named Fai properties independently check unification, reification,
+variable sharing, row offsets and match coverage.
+
 For tests that directly require private intrinsics, a separately compiled
 [fixture driver](fixtures/intrinsics/) contains the reviewed programs as
 literals. It checks the SDK sources and takes no source text from the test.
@@ -502,8 +524,13 @@ reader rechecks their digests and verifies the reason for the disagreement:
 | Parent and field lifetime | The parent is borrowed and only the escaping field is acquired. |
 | Repeated sum | Both uses read the same unboxed result. The reference graph has an additional duplication. |
 
-An unrelated failure of the same assertion must fail review. These checks
-and the independently executed Fai cases leave the original outcomes visible.
+For a failed replay, the final observation must be the receipt of a measured
+answer. `failure-sites.json` records the Rust source files, the original test,
+and the line, column and predicate reported by the failing process. The archive
+reader checks each location against the reviewed expression in that test.
+This distinguishes two assertions that print the same IR on failure. A
+different representation can also fail comparison while the Rust predicate
+itself passes; that case has no panic location.
 
 Review the generated `observations/coverage.tsv` against the checked-in
 inventory whenever either compiler or its tests change. A change to the
@@ -511,6 +538,12 @@ inventory fails the check until reviewed. [`counterparts.tsv`](counterparts.tsv)
 links individual Rust test names to named cases in `compiler/tests/`.
 The reference run verifies the Rust identities; `suites` checks each linked
 case against actual discovery and execution with the seed and each compiler.
+The private compiler catalogue places one `Test.test` or `Test.property`
+declaration with a literal name at the start of each case's own line.
+Verification matches the name and declaration kind at the seed's exact line
+and column and requires every such declaration to have run once. A Rust
+property with a named counterpart must map to a `Test.property`. Both
+declaration kinds appear as named tests in the public event protocol.
 `seed-reports/` retains the original stdout and stderr per test source.
 `seed.json` indexes those reports by source with a checksum and process
 status. All roots must have the same package and test scope. Duplicate,
@@ -546,6 +579,23 @@ builder. Both processes have the same property seed.
 The runner checks the ordered image requests, counts of each closure lookup,
 and the digest of each linked image. Missing images, fallback to a different
 implementation, changed test names and silent skips fail the comparison.
+The allocation-control tests request the original image, a distinct image
+with one mechanism disabled, and the original image again. The verifier
+checks the order, identical sources and the exact restored image. Separate
+Fai query tests exercise invalidation when the compiler settings change.
+Other direct tests cover captured interface methods, array callback order,
+wide constructor tags, full-width fields, borrowed text and binary search.
+Rust's scalar replacement control disables both aggregate splitting and
+register Result returns. The corresponding Fai mode is `no-scalar-replacement`.
+Two allocation assertions also run with `no-static`. The default image
+materializes a literal tuple in read-only data, saving one allocation on the
+selected branch. An array of two permanent records instead needs two fresh
+records during an update. The tests check the values and final release before
+asserting the original allocation counts. The report retains the exact
+default failures, checks the literal alignment, immortal header and tagged
+fields, and requires both original assertions to pass with dynamic data.
+The test names and source bytes remain
+identical across these runs.
 The [test inventory](retained-cases.txt) is separate from the internal query,
 instruction and allocation reports. The installed language-server assertions
 use the same editor requests as the ordinary in-process tests, transported over

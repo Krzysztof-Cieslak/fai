@@ -6,6 +6,7 @@ import tempfile
 
 import bootstrap_cases as cases
 import bootstrap_cli_cases as clients
+import bootstrap_differences as differences
 import bootstrap_measure as measure
 import bootstrap_receipts as receipts
 import bootstrap_retained as retained
@@ -44,6 +45,7 @@ def inputs_for(root, report, part, oracle):
         sources["fixtures"] = rebuild.inventory(root / "bootstrap/fixtures/intrinsics")
         sources["targetTests"] = compiler.file_digest(root / "compiler/tests/NativeTargetTests.fai")
         sources["compiler"] = compiler.source_id(root)
+        sources["assertionSources"] = rebuild.digest(differences.assertion_sources(root))
         sources["inventory"] = compiler.file_digest(root / "bootstrap/test-coverage.tsv")
         sources["retained"] = compiler.file_digest(root / "bootstrap/retained-cases.txt")
         sources["sample"] = compiler.file_digest(root / "samples/algorithms/Levenshtein.fai")
@@ -89,7 +91,7 @@ def execute(part, root, out, folder, seed, inputs, binaries, baseline, oracle):
         verified = verify.suites(root, seed, inputs, binaries, target)
         expected = verify.seed_cases(read(target / "seed.json"))
         groups = cases.counterparts(root / "bootstrap/counterparts.tsv")
-        cases.verify_counterparts(groups, expected)
+        cases.verify_counterparts(groups, expected, properties=verified["declarations"]["properties"])
         return {**verified, "counterparts": len(groups)}
     if part == "cases":
         tools = measure.workspace_tools(inputs, compiler_two)

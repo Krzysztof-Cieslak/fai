@@ -28,6 +28,9 @@
   fixture annotations, solved local types, edit histories, native answers
   and storage assertions tied to their original test identities. Recheck
   the recorded assertions and installed-client logs in archived evidence.
+  Match a failed replay to its final measured reply and the exact predicate
+  in the Rust test source. Report compiler libraries separately from selected
+  integration targets and reject duplicate tests across inventories.
 - Bound the Rust seed's memory during compiler testing by selecting each
   named suite separately within the same frozen project and verifying
   every reported case against the complete Fai runs.
@@ -49,6 +52,29 @@
 - Exercise the Fai compiler's exported functions with the original Rust
   integration tests, including generated inputs, buffer sharing and exact
   allocation checks. Run editor scenarios against a relocated `fai lsp`.
+  Compare a returned partial application with a local stack callback and
+  check their allocation counts with stack placement disabled. Verify
+  borrowing and transfer separately on the same matched cell. Check
+  that changing an allocation control selects a different image and
+  restoring it selects the original image again. Verify the alignment,
+  header and fields of permanent pairs used in allocation comparisons.
+- The private compiler now reports every unreachable match arm together
+  with missing alternatives, even across nested matches and body errors.
+- Keep computed local data at one type in the private compiler so later
+  uses establish the record layout of earlier projections. Generalized
+  function values and unsaturated calls retain their row offsets.
+- Run the compiler's generative Rust tests with repeatable inputs and
+  compare their observations with independent Fai checks for syntax, type
+  inference, ownership and native execution. Verify every compiler test
+  against its source location and require generated counterparts for
+  properties involving private compiler state.
+- Reuse the selected input cell in a list merge, forward full-width
+  integer boxes through destructuring and optional payloads, and share
+  a single wrapper for repeated stored results in the private compiler.
+  Closed dictionaries and partial applications can use permanent data.
+- Specialize calls through local aliases of a captured interface choice
+  in the private compiler. Evaluate its condition once at the binding
+  and keep escaping instances available to other callers.
 - Reduce applied scalar compositions in the Fai-written compiler. Carry
   wrapping integer sums in loops and skip repeated pure floating-point
   transitions when every changing component is bitwise unchanged.

@@ -62,9 +62,14 @@ let release state id =
   else
     { state with owners = Dict.insert id (number - 1) state.owners }
 
-let reset state id =
+reset : Context -> Owned.Block -> State -> Int -> State
+let reset ctx block state id =
   let key = Owned.Recycled id
-  match Dict.get id state.cells with
+  let width =
+    match Dict.get id state.cells with
+    | Some size -> Some size
+    | None -> Reset.inheritedWidth ctx.fn.blocks block id
+  match width with
   | None -> failure state "reset without a projected data cell"
   | Some size ->
     if Dict.member key state.tokens || count state id <> 1 then
@@ -248,7 +253,7 @@ let execute ctx source state step =
   match step with
   | Owned.Dup id -> duplicate ctx state id
   | Owned.Drop id -> release state id
-  | Owned.Reset id -> reset state id
+  | Owned.Reset id -> reset ctx source state id
   | Owned.Eval binding token ->
     let cursor id = Set.member id ctx.fn.cursors
     let validCursor =

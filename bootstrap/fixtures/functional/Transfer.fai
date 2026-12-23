@@ -4,12 +4,12 @@ let swap cell =
   match cell with
   | Cells.Pair left right -> Cells.create right left
 
-let repeat n cell =
-  if n <= 0 then cell else repeat (n - 1) (swap cell)
+let repeat n cell = if n <= 0 then cell else repeat (n - 1) (swap cell)
 
 public main : Runtime -> Unit / { Console }
 let main rt =
   let start = Cells.create 33 42
   let last = repeat 100001 start
+  let _ = rt.console.writeLine (Int.toString (Cells.incrementLeft last))
   let _ = rt.console.writeLine (Int.toString (Cells.left last))
   rt.console.writeLine (Int.toString (Cells.left start))
