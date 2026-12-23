@@ -227,12 +227,7 @@ pub fn install(registry: &Registry, version: &str) -> Result<InstalledCompiler> 
     let archive = client.download(&release, &target.compiler)?;
     let staging =
         tempfile::Builder::new().prefix(".fai-install-").tempdir_in(&registry.directory)?;
-    archive::extract(
-        archive.path(),
-        staging.path(),
-        cfg!(windows),
-        &target.compiler.executable_sha256,
-    )?;
+    archive::extract_compiler(archive.path(), staging.path(), target)?;
     let staged =
         Utf8Path::from_path(staging.path()).ok_or_else(|| invalid("staging path must be UTF-8"))?;
     let mut compiler = probe(&staged.join("bin").join(executable()))?;
@@ -417,6 +412,11 @@ pub fn upgrade_installer(registry: &Registry) -> Result<String> {
     }
     let client = Client::new()?;
     let release = client.release("stable")?;
+    // A prerelease launcher can read older archives. Replacing it with an
+    // older stable launcher would remove support for its installed compilers.
+    if validate_version(&release.version)? < validate_version(env!("CARGO_PKG_VERSION"))? {
+        return Ok(env!("CARGO_PKG_VERSION").to_owned());
+    }
     let target = release
         .targets
         .get(&host())

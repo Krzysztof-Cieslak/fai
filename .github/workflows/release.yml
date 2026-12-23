@@ -108,6 +108,8 @@ jobs:
           shared-key: release-${{ matrix.target }}
       - name: Installer and native runtime tests
         run: cargo test --locked -p fai-toolchain -p fai-installer -p fai-runtime --lib --tests
+      - name: Verify the published bootstrap compiler
+        run: python scripts/compiler.py fetch-producer
       - name: Build and package release executables
         env:
           RELEASE_TARGET: ${{ matrix.target }}
@@ -121,23 +123,41 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 30
-      - name: Relocated compiler, JIT, contracts, AOT, and daemon
-        env:
-          RELEASE_TARGET: ${{ matrix.target }}
-        shell: python
-        run: |
-          import os, subprocess, sys
-          from pathlib import Path
-          compiler = Path("target") / os.environ["RELEASE_TARGET"] / "release" / "fai"
-          launcher = compiler.with_name("fai-installer")
-          subprocess.run([sys.executable, "scripts/tests/smoke_compiler.py", "--fai", str(compiler), "--launcher", str(launcher)], check=True)
-      - name: Install and qualify the exact packaged bytes
+      - name: Install, relocate and qualify the exact packaged bytes
         env:
           RELEASE_TARGET: ${{ matrix.target }}
         shell: python
         run: |
           import os, subprocess, sys
           subprocess.run([sys.executable, "scripts/tests/release_smoke.py", "--directory", "dist", "--target", os.environ["RELEASE_TARGET"], "--previous-stable"], check=True)
+
+  qualify:
+    name: Verify all native self-builds without publication
+    if: ${{ inputs.build_only && !inputs.qualification_target }}
+    needs: [validate, build]
+    runs-on: ubuntu-22.04
+    env:
+      RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist/inputs
+      - run: python scripts/release.py assemble --version "$RELEASE_VERSION" --input dist/inputs --output dist/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-matrix
+          path: |
+            dist/release/release.json
+            dist/release/SHA256SUMS
+          if-no-files-found: error
 
   publish:
     name: Publish complete immutable release

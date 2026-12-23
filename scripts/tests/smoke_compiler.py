@@ -13,6 +13,19 @@ import tempfile
 import time
 
 
+def relocate(binary, destination):
+    """Copy the distribution as a unit, excluding build and package caches."""
+    binary = Path(binary).resolve(strict=True)
+    directory = binary.parent.parent
+    if binary.parent.name == "bin" and (directory / "candidate.json").is_file():
+        for name in ("bin", "libexec", "sdk"):
+            shutil.copytree(directory / name, destination / name)
+        shutil.copy2(directory / "candidate.json", destination / "candidate.json")
+        return destination / "bin" / binary.name
+    destination.mkdir()
+    return Path(shutil.copy2(binary, destination / binary.name))
+
+
 def daemon_pid(status):
     match = re.search(r"pid (\d+)", status)
     assert match is not None, f"Expected a running daemon, got: {status}"
@@ -48,9 +61,9 @@ def main():
     # macOS's default temporary path leaves too little room for a Unix socket.
     base = Path("/tmp/opencode") if Path("/tmp/opencode").is_dir() else "/tmp" if sys.platform == "darwin" else None
     with tempfile.TemporaryDirectory(prefix="fai-portable-", dir=base) as temporary:
-        root = Path(temporary)
-        relocated = root / binary.name
-        shutil.copy2(binary, relocated)
+        root = Path(temporary) / "project"
+        root.mkdir()
+        relocated = relocate(binary, Path(temporary) / "relocated compiler")
         (root / "Main.fai").write_text('module Main\nexample: 40 + 2 = 42\npublic main : Runtime -> Unit / { Console }\nlet main r = r.console.writeLine "portable"\n')
         environment = {**os.environ, "CARGO_HOME": str(root / "empty-cargo"),
                        "RUSTUP_HOME": str(root / "empty-rustup"),
@@ -150,6 +163,9 @@ def main():
         finally:
             invoke(relocated, "daemon", "stop")
             remove_relocated_compiler(relocated)
+            if "selfHosted" in original:
+                for worker in (relocated.parent.parent / "libexec").iterdir():
+                    remove_relocated_compiler(worker)
     print("Relocated compiler: identity, warm daemon, contracts, JIT and AOT passed")
 
 

@@ -15,8 +15,8 @@ Prepare on a feature branch:
 
 ```sh
 git fetch origin
-git switch -c prepare-v0.2.0 origin/main
-python3 scripts/release.py prepare 0.2.0
+git switch -c prepare-v0.3.0-alpha origin/main
+python3 scripts/release.py prepare 0.3.0-alpha
 ```
 
 `prepare` also accepts `major`, `minor`, or `patch` from a stable workspace version.
@@ -36,7 +36,7 @@ releases still require all Unreleased entries to be promoted.
 Review and commit the edits, then validate:
 
 ```sh
-python3 scripts/release.py validate --version 0.2.0
+python3 scripts/release.py validate --version 0.3.0-alpha
 ```
 
 Validation requires a clean checkout, matching Cargo versions and lock records,
@@ -45,12 +45,23 @@ Publish the preparation PR and require all protected checks before merging.
 Prerelease compiler compatibility follows the package requirement rules: source
 packages exercised by full CI must explicitly accept the candidate prerelease.
 
-## Dispatch and monitor
+To qualify a prepared commit without publishing, dispatch a **build-only**
+run from a branch that contains the self-hosted release workflow:
+
+```sh
+gh workflow run release.yml --ref BRANCH -f version=0.3.0-alpha -f source_ref=COMMIT -F build_only=true
+```
+
+This checks all six installations and compares their compiler semantics in
+`verified-matrix`. It creates no tag or release. Fai 0.2.0 stays stable;
+stable 0.3.0 is reserved for completion of the tooling migration to Fai.
+
+## Dispatch and monitor publication
 
 Use a clean checkout of the exact merged release commit:
 
 ```sh
-python3 scripts/release.py dispatch --version 0.2.0 --source-ref COMMIT
+python3 scripts/release.py dispatch --version 0.3.0-alpha --source-ref COMMIT
 gh run watch RUN_ID --exit-status
 ```
 
@@ -62,7 +73,7 @@ that request ID before dispatching again.
 The equivalent direct operation is:
 
 ```sh
-gh workflow run release.yml --ref main -f version=0.2.0 -f source_ref=COMMIT
+gh workflow run release.yml --ref main -f version=0.3.0-alpha -f source_ref=COMMIT
 ```
 
 The Actions UI accepts the same `version` and `source_ref` inputs. The latter
@@ -94,7 +105,7 @@ To diagnose a candidate on one native host before merging, dispatch the workflow
 from that branch with `build_only=true` and an optional `qualification_target`:
 
 ```sh
-gh workflow run release.yml --ref BRANCH -f version=0.0.1 -f source_ref=COMMIT -F build_only=true -f qualification_target=aarch64-pc-windows-msvc
+gh workflow run release.yml --ref BRANCH -f version=0.3.0-alpha -f source_ref=COMMIT -F build_only=true -f qualification_target=aarch64-pc-windows-msvc
 ```
 
 Build-only runs retain artifacts and execute native qualification; tag creation,
@@ -110,9 +121,14 @@ for x64, and Windows 11 for ARM64. Changing a baseline is a documented support
 policy change.
 
 The reusable CI workflow forces full verification on the selected commit. Native
-jobs also test runtime and installer code, build optimized compiler/launcher
-executables with the pinned Rust toolchain, and qualify the archives through a
-local GitHub-shaped download server. Qualification covers checksums, installation,
+jobs also test runtime and installer code. The pinned Rust toolchain builds
+the client, launcher, low-level adapter and runtime SDK. Each host verifies
+its published 0.2.0 executable against `bootstrap/producer.json` before it
+builds generation one. Generation one compiles generation two, which builds
+generation three. Release packaging requires identical instructions, objects,
+typed and owned IR, and executable bytes for the last two builds. Each host
+installs the resulting archive through a local GitHub-shaped download server.
+Qualification covers checksums, installation,
 selection, missing pins without downloads, contracts, JIT, AOT, daemon, LSP,
 upgrade behavior, and corrupt-transfer recovery. Published previous stable
 compilers are exercised alongside the candidate when available; first releases
@@ -123,15 +139,19 @@ failed qualification. Publishing still requires every qualification job to pass.
 For local native packaging:
 
 ```sh
+python3 scripts/compiler.py fetch-producer
 python3 scripts/release.py pack --target x86_64-unknown-linux-gnu --output dist
-python3 scripts/tests/release_smoke.py --directory dist --target x86_64-unknown-linux-gnu
+python3 scripts/tests/release_smoke.py --directory dist --target x86_64-unknown-linux-gnu --previous-stable
 ```
 
-Public archives differ from the assertion-enabled `scripts/compiler.py`
-development bundles. They contain exactly `bin/fai` (or `bin/fai.exe`),
-`metadata.json`, and `LICENSE`, with normalized archive metadata. The runtime
-archive is built with the same target and locked dependencies as the compiler.
-Windows release binaries and their embedded runtime use the static MSVC CRT.
+Launcher archives contain exactly `bin/fai` (or `bin/fai.exe`), `metadata.json`
+and `LICENSE`. Compiler archives also contain `candidate.json`, the self-built
+`libexec/fai-compiler`, `libexec/fai-clif-adapter` and `sdk/`. Windows programs
+use the `.exe` suffix and the static MSVC CRT. `sdk/manifest.json` binds the
+runtime archive, native libraries, ABI and standard sources by checksum. The
+installer checks the exact member set and every component before activation.
+Releases from 0.3.0-alpha require at least that installer. The new launcher
+also accepts historical single-file compiler archives.
 Any signing must precede hashing and qualification of the final binaries.
 
 The publishing job assembles all target reports and checks that they identify
@@ -163,7 +183,7 @@ Prereleases are opt-in. Stable Latest promotion is serialized and compares SemVe
 so publishing an older maintenance line does not replace a newer stable release.
 
 ```sh
-python3 scripts/release.py verify --version 0.2.0
+python3 scripts/release.py verify --version 0.3.0-alpha
 ```
 
 Verification checks source identity, asset completeness and digests, release
