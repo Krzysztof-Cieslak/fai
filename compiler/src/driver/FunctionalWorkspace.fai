@@ -84,11 +84,15 @@ let failed name result run =
   | FunctionalBackend.Failed why -> diagnose name (Syntax.span 0 0) "FAI7001" why run
   | _ -> diagnose name (Syntax.span 0 0) "FAI7001" "missing compiler result" run
 
-// A diagnostic reply needs the same checked files and query trace as
-// inspection. Its callers never consult the merged binder tables. Keep
-// those tables in the individual file memos until a detailed request.
-collect : Bool -> Run -> String -> Run
-let collect detailed run path =
+// Keep solved binder tables in the file memos until inspection. Tests
+// also need discarded-check warnings, which depend on reachability.
+type Detail =
+  | Messages
+  | Tests
+  | All
+
+collect : Detail -> Run -> String -> Run
+let collect detail run path =
   let (next, result) = demand (FunctionalBackend.Frontend (FunctionalQueries.Check path)) run
   match result with
   | FunctionalBackend.Semantic (FunctionalQueries.Reported report) ->
@@ -98,20 +102,24 @@ let collect detailed run path =
       diagnostics = List.append issues output.diagnostics,
       warnings = List.append (List.map (located path) report.warnings) output.warnings
     }
-    if detailed then
-      let pending = Dict.map (fun _ sites -> List.map (located path) sites) report.discarded
+    let checked =
+      if detail = Messages || Dict.isEmpty report.discarded then
+        messages
+      else
+        let pending = Dict.map (fun _ sites -> List.map (located path) sites) report.discarded
+        { messages with discarded = Dict.union pending output.discarded }
+    if detail = All then
       { next with
-        output = { messages with
-          discarded = Dict.union pending output.discarded,
+        output = { checked with
           locals = Dict.union report.locals output.locals,
           signatures = Dict.union report.signatures output.signatures
         }
       }
     else
-      { next with output = messages }
+      { next with output = checked }
   | _ -> failed path result next
 
-let check run path = collect true run path
+let check run path = collect All run path
 
 store : String -> Machine.Batch -> Run -> Run
 let store name batch run =
@@ -408,7 +416,11 @@ let finish ready =
 
 internal diagnostics : List String -> List String -> FunctionalBackend.Database -> Run
 let diagnostics paths validation db =
-  finish (List.foldl (collect false) (begin paths db) (List.sort validation))
+  finish (List.foldl (collect Messages) (begin paths db) (List.sort validation))
+
+internal checkTests : List String -> List String -> FunctionalBackend.Database -> Run
+let checkTests paths validation db =
+  finish (List.foldl (collect Tests) (begin paths db) (List.sort validation))
 
 internal selected : ScalarWorkspace.Mode -> List String -> List String -> Option (List String) -> FunctionalBackend.Database -> Run
 let selected mode paths validation libraries db =

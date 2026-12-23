@@ -63,6 +63,28 @@ let bareAssertion _ =
     "[\"file\",[21,33]]"
   ])
 
+let cachedSites _ =
+  let key = FunctionalBackend.Frontend (FunctionalQueries.TestLocations "file")
+  let site prefix body db =
+    let source = Bytes.fromString (prefix ++ "module M\nlet check = " ++ body)
+    Query.get key (FunctionalBackend.put "file" source db)
+  let spans answer =
+    match answer.result with
+    | Ok (FunctionalBackend.Semantic (FunctionalQueries.Sites sites)) -> Dict.values sites
+    | _ -> ["missing sites"]
+  let start = FunctionalBackend.members ["file"] (FunctionalBackend.empty 2048)
+  let (loaded, first) = site "" "Expect.equal" start
+  let (again, same) = Query.get key loaded
+  let (changed, moved) = site "// π\n" "Expect.equal" again
+  let (_, fresh) = site "// π\n" "Expect.equal" start
+  let (removed, gone) = site "" "42" changed
+  let (_, restored) = site "" "Expect.equal" removed
+  Expect.isTrue "cache the current expression spans and remove obsolete sites" (spans first = [
+    "[\"file\",[21,33]]"
+  ] && same.result = first.result && same.trace.runs = [] && same.trace.edges = 0 && spans moved = [
+    "[\"file\",[27,39]]"
+  ] && moved.result = fresh.result && spans gone = [] && restored.result = first.result)
+
 let rejected args =
   Expect.isTrue "expected invalid arguments" (Result.isErr (ContractProtocol.parse ContractProtocol.defaults args))
 
@@ -154,6 +176,7 @@ let tests = Test.describe "native contract execution" [
   Test.test "a contract edit preserves other inferred definitions" changed,
   Test.test "assertion spans cover only the resolved reference" assertionRange,
   Test.test "a standalone assertion value has a source key" bareAssertion,
+  Test.test "worker locations survive a warm read, movement, removal and repair" cachedSites,
   Test.test "separate generated identities" generatedNames,
   Test.test "refuse a missing projection offset before synthesizing the driver" unavailable,
   Test.test "preserve marker text and application output" framed,

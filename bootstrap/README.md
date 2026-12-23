@@ -5,6 +5,26 @@ Run the following commands from the repository root on Linux x86-64 with
 Python 3.11.4+, Git, the pinned Rust toolchain, Cargo dependencies and `cc`.
 The private `compiler` package uses the standard library only.
 
+## Running one compiler test
+
+For day-to-day edits, point `kit` at an extracted [private compiler](#native-client-qualification).
+Use the same installation and working directory across edits:
+
+```sh
+"$kit/bin/fai" --no-local --frozen -C compiler check --no-examples tests
+"$kit/bin/fai" --no-local --frozen -C compiler test --seed 42 --count 128 \
+  --match "addition uses the two raw parameters" tests/ScalarCodeTests.fai
+```
+
+Drop `--match` and its argument to run the whole file. The first request
+loads the package. The daemon retains its dependency graph; each selected
+case starts a fresh process and receives the current test arguments.
+Large suites share the [verified machine code](PROTOCOL.md#repeated-named-cases).
+These commands use the installed compiler to compile the edited sources as
+the program under test. Rebuilding the installation is a separate operation.
+
+## Reference and rebuild commands
+
 ```sh
 python3 scripts/bootstrap.py seed
 python3 scripts/bootstrap.py check

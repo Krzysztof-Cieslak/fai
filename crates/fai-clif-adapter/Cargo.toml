@@ -18,9 +18,10 @@ cranelift-jit.workspace = true
 cranelift-module.workspace = true
 cranelift-object.workspace = true
 fai-runtime = { workspace = true, features = ["native-libraries"] }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 rayon.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 target-lexicon.workspace = true
 tempfile.workspace = true

@@ -16,6 +16,13 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Prepare a large named suite once in the Fai-written compiler. Each case
+  runs in a fresh process with separate arguments, deadlines and cleanup.
+  After an edit, the private native adapter reuses validated units and
+  checks their links against the new program.
+- Preserve the private compiler's dependency index when an edit adds a
+  previously unseen query that reads only inputs or earlier results. New
+  dependencies that change evaluation order still use cycle detection.
 - Check the private compiler's product release classes and comparison
   loads against the generated fields. Verify first-class worker exports,
   cross-module names and cache invalidation after edits and repairs.
@@ -25,6 +32,8 @@
 - In the private compiler, answer workspace checks and document requests
   from cached per-file reports. Detailed types stay available for later
   queries without merging them across the project on each check.
+  Test requests also reuse each file's assertion locations and retain
+  reachability-dependent warnings without merging unused types.
 - Replay generated unification, record sharing, row offsets and literal
   decoding on the private compiler. Check the solved types independently
   and keep malformed-input termination separate from exact decoded values.
@@ -36,6 +45,10 @@
   Locate each failed assertion in the original source, including test helpers.
   Check an opaque constructor from both the declaring file and its client
   before and after a rejected client edit.
+  Distinguish effects on partial and saturated calls, check error types in
+  both operand positions, and verify that a stable calling convention
+  preserves the caller's ownership analysis. Check both eligible and
+  ineligible reuse across union alternatives of different sizes.
 - Account for the final block in the private compiler's ownership analysis
   even when it has no instructions. Check the depth, work, field and
   allocation limits independently at their boundaries.

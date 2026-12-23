@@ -8,24 +8,63 @@ use std::sync::mpsc;
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncOrDataId, Module, default_libcall_names};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
+use crate::cache::{self, Cache, Unit};
 use crate::ir::{Batch, Data, Fault, Result, Ty, VERSION};
-use crate::{cache::Cache, emit, runtime, validate};
+use crate::{emit, runtime, validate};
 
+mod image;
 #[cfg(test)]
 mod measurements;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
+struct Request<T = Batch> {
     version: u32,
-    units: Vec<Batch>,
+    units: Vec<T>,
     entry: String,
     builder: String,
     concurrent: bool,
     #[serde(default)]
     libraries: Vec<String>,
     arguments: Vec<String>,
+}
+
+// The exact JSON slice includes the target, settings, declarations, data,
+// and every block. A hit avoids constructing the block graph in this child.
+// The outer request (including arguments and libraries) is always fresh.
+fn decode<'a>(bytes: &'a [u8], cache: Option<&Cache>) -> Result<(Request, Vec<Unit<'a>>)> {
+    let Some(cache) = cache else {
+        return Ok((serde_json::from_slice(bytes).map_err(Fault::new)?, vec![]));
+    };
+    let raw: Request<&serde_json::value::RawValue> =
+        serde_json::from_slice(bytes).map_err(Fault::new)?;
+    let identity = if raw.units.len() >= 128 { cache::identity() } else { None };
+    let mut sources = Vec::new();
+    let mut units = Vec::with_capacity(raw.units.len());
+    for value in raw.units {
+        let source = value.get().as_bytes();
+        if let Some(id) = identity {
+            let mut unit = Unit::new(id, source);
+            units.push(unit.decode(cache)?);
+            sources.push(unit);
+        } else {
+            units.push(serde_json::from_slice(source).map_err(Fault::new)?);
+        }
+    }
+    Ok((
+        Request {
+            version: raw.version,
+            units,
+            entry: raw.entry,
+            builder: raw.builder,
+            concurrent: raw.concurrent,
+            libraries: raw.libraries,
+            arguments: raw.arguments,
+        },
+        sources,
+    ))
 }
 
 fn closure(batch: &Batch, data: &Data, arity: u64) -> Result<()> {
@@ -45,6 +84,7 @@ fn closure(batch: &Batch, data: &Data, arity: u64) -> Result<()> {
 
 fn validate_request<'a>(
     request: &'a Request,
+    units: &[Unit<'_>],
     functions: &runtime::Addresses,
     data: &runtime::Addresses,
 ) -> Result<BTreeSet<&'a str>> {
@@ -56,8 +96,12 @@ fn validate_request<'a>(
     let mut values = BTreeSet::new();
     let mut external = BTreeSet::new();
     let mut imports = BTreeMap::new();
-    for batch in &request.units {
-        let names = validate::check_mode(batch, false)?;
+    for (ordinal, batch) in request.units.iter().enumerate() {
+        let names = if units.get(ordinal).is_some_and(|unit| unit.restored) {
+            validate::restored(batch)?
+        } else {
+            validate::check_mode(batch, false)?
+        };
         if batch.settings.opt_level != request.units[0].settings.opt_level {
             return Err(Fault::new("inconsistent JIT settings"));
         }
@@ -136,11 +180,11 @@ pub(crate) enum Execution {
 }
 
 fn builder(
-    request: &Request,
+    opt_level: &str,
     functions: runtime::Addresses,
     data: runtime::Addresses,
 ) -> Result<JITBuilder> {
-    let isa = emit::isa(target_lexicon::HOST, false, &request.units[0].settings.opt_level)?;
+    let isa = emit::isa(target_lexicon::HOST, false, opt_level)?;
     let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
     for (name, pointer) in functions.into_iter().chain(data) {
         builder.symbol(name, pointer);
@@ -149,17 +193,31 @@ fn builder(
 }
 
 fn link(
-    request: &Request,
+    request: &mut Request,
     builder: JITBuilder,
-    storage: Option<&Path>,
+    units: &[Unit<'_>],
+    mut cache: Option<(&Path, Cache)>,
+    ticket: Option<&image::Ticket>,
 ) -> Result<(JITModule, i64, i64)> {
     let mut module = JITModule::new(builder);
-    let mut cache = storage.map(Cache::open);
-    emit::jit(&mut module, &request.units, cache.as_mut())?;
+    let mut recorder = image::Recorder::default();
+    emit::jit(
+        &mut module,
+        &request.units,
+        units,
+        cache.as_mut().map(|(_, c)| c),
+        ticket.map(|_| &mut recorder as &mut dyn emit::Recorder),
+    )?;
     module.finalize_definitions().map_err(Fault::new)?;
     let entry = address(&module, &request.entry)?;
     let runtime = address(&module, &request.builder)?;
-    if let (Some(cache), Some(path)) = (cache, storage) {
+    if let Some(ticket) = ticket {
+        ticket.publish(&module, recorder, request);
+    }
+    if let Some((path, mut cache)) = cache {
+        for (unit, batch) in units.iter().zip(&mut request.units) {
+            unit.remember(&mut cache, batch);
+        }
         // A cache is optional, including when the private directory is full.
         let _ = cache.publish(path);
     }
@@ -187,10 +245,10 @@ impl TestImage {
     }
 
     fn validated(bytes: &[u8]) -> Result<Self> {
-        let request: Request = serde_json::from_slice(bytes).map_err(Fault::new)?;
+        let mut request: Request = serde_json::from_slice(bytes).map_err(Fault::new)?;
         let functions = runtime::functions();
         let data = runtime::data();
-        let external = validate_request(&request, &functions, &data)?;
+        let external = validate_request(&request, &[], &functions, &data)?;
         if !external.is_empty() || !request.libraries.is_empty() || !request.arguments.is_empty() {
             return Err(Fault::new("retained test images require ordinary runtime imports only"));
         }
@@ -207,8 +265,8 @@ impl TestImage {
                 }
             }
         }
-        let builder = builder(&request, functions, data)?;
-        let (module, entry, runtime) = link(&request, builder, None)?;
+        let builder = builder(&request.units[0].settings.opt_level, functions, data)?;
+        let (module, entry, runtime) = link(&mut request, builder, &[], None, None)?;
         Ok(Self { module, symbols, entry, runtime, concurrent: request.concurrent })
     }
 
@@ -237,11 +295,62 @@ impl TestImage {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Invocation {
+    version: u32,
+    image: String,
+    arguments: Vec<String>,
+}
+
+/// Each leaf supplies fresh arguments and the digest of the immutable suite
+/// file. Only a previously checked, self-contained link may answer by digest.
+pub(crate) fn shared(bytes: &[u8], execution: Execution, storage: &Path) -> Result<i32> {
+    let job: Invocation = serde_json::from_slice(bytes).map_err(Fault::new)?;
+    if !matches!(execution, Execution::Cancellable { .. })
+        || job.version != VERSION
+        || job.image.len() != 64
+        || !job.image.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(Fault::new("invalid shared test invocation"));
+    }
+    let ticket = image::Ticket::new(&job.image, storage);
+    if let Some(saved) = &ticket
+        && let Some((_module, entry, runtime)) = saved.load()
+    {
+        return execute(&job.arguments, true, execution, entry, runtime);
+    }
+    let source = crate::read(&storage.with_file_name("jit-suite.json"))?;
+    if format!("{:x}", Sha256::digest(&source)) != job.image {
+        return Err(Fault::new("changed test image"));
+    }
+    prepare(&source, execution, Some(storage), Some(job.arguments), ticket)
+}
+
 pub(crate) fn run(bytes: &[u8], execution: Execution, storage: Option<&Path>) -> Result<i32> {
-    let request: Request = serde_json::from_slice(bytes).map_err(Fault::new)?;
+    let discovery = storage
+        .filter(|_| matches!(execution, Execution::NoForeign) && bytes.len() < 1 << 20)
+        .map(|path| path.with_file_name("jit-discovery.bin"));
+    prepare(bytes, execution, discovery.as_deref().or(storage), None, None)
+}
+
+fn prepare(
+    bytes: &[u8],
+    execution: Execution,
+    storage: Option<&Path>,
+    arguments: Option<Vec<String>>,
+    ticket: Option<image::Ticket>,
+) -> Result<i32> {
+    let cache = storage.map(|path| (path, Cache::open(path)));
+    let (mut request, units) = decode(bytes, cache.as_ref().map(|(_, c)| c))?;
     let functions = runtime::functions();
     let data = runtime::data();
-    let external = validate_request(&request, &functions, &data)?;
+    let external = validate_request(&request, &units, &functions, &data)?;
+    if arguments.is_some() && (!request.libraries.is_empty() || !request.arguments.is_empty()) {
+        return Err(Fault::new(
+            "shared tests require a self-contained image with no saved arguments",
+        ));
+    }
     #[cfg(test)]
     if let Execution::Measure { symbol, .. } = &execution {
         if !external.is_empty() || !request.libraries.is_empty() || request.concurrent {
@@ -258,7 +367,7 @@ pub(crate) fn run(bytes: &[u8], execution: Execution, storage: Option<&Path>) ->
     } else {
         fai_runtime::native_libraries::load(&request.libraries).map_err(Fault::new)?
     };
-    let mut builder = builder(&request, functions, data)?;
+    let mut builder = builder(&request.units[0].settings.opt_level, functions, data)?;
     for name in external {
         let pointer = if matches!(execution, Execution::NoForeign) {
             fai_runtime::discovery_foreign_address()
@@ -270,18 +379,34 @@ pub(crate) fn run(bytes: &[u8], execution: Execution, storage: Option<&Path>) ->
         };
         builder.symbol(name, pointer);
     }
-    let (_image, entry, runtime) = link(&request, builder, storage)?;
+    let (_image, entry, runtime) = link(&mut request, builder, &units, cache, ticket.as_ref())?;
     #[cfg(test)]
     if let Execution::Measure { symbol, input, output } = execution {
         let function = address(&_image, &symbol)?;
         output.send(measurements::observe(function, input)).map_err(Fault::new)?;
         return Ok(0);
     }
-    fai_runtime::with_program_args(&request.arguments, || {
+    execute(
+        arguments.as_deref().unwrap_or(&request.arguments),
+        request.concurrent,
+        execution,
+        entry,
+        runtime,
+    )
+}
+
+fn execute(
+    arguments: &[String],
+    concurrent: bool,
+    execution: Execution,
+    entry: i64,
+    runtime: i64,
+) -> Result<i32> {
+    fai_runtime::with_program_args(arguments, || {
         if let Execution::Cancellable { ready, cancellation } = execution {
             ready.send(()).map_err(|_| Fault::new("JIT supervisor unavailable"))?;
             Ok(fai_runtime::run_entry_cancellable(entry, runtime, cancellation))
-        } else if request.concurrent {
+        } else if concurrent {
             Ok(fai_runtime::run_entry_concurrent(entry, runtime))
         } else {
             Ok(fai_runtime::run_entry(entry, runtime))

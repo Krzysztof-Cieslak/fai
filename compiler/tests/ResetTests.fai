@@ -152,16 +152,19 @@ let branch _ =
     resets def = [1] && List.length branches = 1 && List.concatMap consume (allSteps def) = [2]
   check source inspect
 
-let widths fields =
+let recycledWidths def =
   let width step =
     match step with
     | Owned.Eval { op = Anf.Make _ args | _ } (Some (Owned.Recycled _)) -> [List.length args]
     | _ -> []
-  check fields (fun def -> List.concatMap width (allSteps def) = [1, 1])
+  List.sort (List.concatMap width (allSteps def))
+
+let widths fields = check fields (fun def -> recycledWidths def = [1, 1])
 
 let mixed _ =
-  let text = "type T = | A Int | B Int Int\nlet f t = match t with | A x -> B x x | B x _ -> A x"
-  blocked text
+  let text =
+    "type T = | A Int | B Int Int\nlet f t = match t with | A x -> A (x + 1) | B x y -> B y x"
+  check text (fun def -> recycledWidths def = [1, 2])
 
 let mergeText =
   "f : List Int -> List Int -> List Int\nlet f xs ys =\n  match xs with\n  | [] -> ys\n  | x :: xt ->\n    match ys with\n    | [] -> xs\n    | y :: yt -> if x <= y then x :: f xt ys else y :: f xs yt"
@@ -223,6 +226,8 @@ let tests = Test.describe "select reusable storage" [
   Test.test "equally wide alternatives both reuse the source" (fun _ ->
     widths "type T = | A Int | B Int\nlet f t = match t with | A x -> B x | B x -> A x"),
   Test.test "different alternatives are checked at each projection" mixed,
+  Test.test "switching arities leaves both drops intact" (fun _ ->
+    blocked "type T = | A Int | B Int Int\nlet f t = match t with | A x -> B x x | B x _ -> A x"),
   Test.test "a live parent blocks recycling its child" (fun _ ->
     blocked (outer "(Pair y x, parent)")),
   Test.test "a retained alias of the parent also blocks reuse" (fun _ ->

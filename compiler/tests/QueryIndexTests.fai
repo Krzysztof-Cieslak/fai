@@ -128,10 +128,81 @@ let largeSwitch _ =
   let (first, _) = Query.get root (Query.set 2 7 (initial 0))
   let (switched, same) = Query.get root (Query.set 0 2 first)
   let (_, next) = Query.get root (Query.remove 2 switched)
-  Expect.isTrue "resumed validation preserves equal values and restores reverse subscriptions" (same.result = Ok 10021 && same.trace.runs = [
+  Expect.isTrue "an equal new leaf keeps the chain warm and its subscription live" (same.result = Ok 10021 && same.trace.edges <= 4 && same.trace.runs = [
     Choose,
     Leaf 2
   ] && next.result = Ok 10013 && List.length next.trace.runs = 10004)
+
+// One edit introduces two new reads. They can share a priority when
+// independent. Asking for another new value, or for the reader itself,
+// must resume with the original demand stack.
+project : Int -> Query.Step Int Int Int Int
+let project key =
+  match key with
+  | 0 -> Query.Input 0 (fun n -> Query.Done (Option.withDefault 3 n))
+  | 1 ->
+    Query.Demand 0 (fun x ->
+      Query.Input 1 (fun mode ->
+        if mode = None then
+          Query.Done (x + x)
+        else
+          Query.Demand 2 (fun a -> Query.Demand 3 (fun b -> Query.Done (a + b)))))
+  | 2 ->
+    Query.Input 2 (fun input ->
+      match input with
+      | Some n -> Query.Demand n Query.Done
+      | None -> Query.Demand 0 Query.Done)
+  | 3 -> Query.Input 3 (fun n -> Query.Done (Option.withDefault 3 n))
+  | 4 -> Query.Demand 3 (fun x -> Query.Done (x + 4))
+  | _ -> Query.Demand 1 (fun x -> Query.Done (x + 1))
+
+let projection capacity = Query.indexed capacity project (fun a b -> a = b)
+
+let independentSlots _ =
+  let (db, _) = Query.get 5 (projection 0)
+  let (ready, same) = Query.get 5 (Query.set 1 1 db)
+  let (updated, after) = Query.get 5 (Query.set 3 9 (Query.set 0 8 ready))
+  let (_, repeated) = Query.get 5 updated
+  let (_, old) = Query.get 5 db
+  Expect.isTrue "only a changed projection wakes the existing reader" (same.result = Ok 7 && same.trace.runs = [
+    1,
+    2,
+    3
+  ] && same.trace.edges <= 8 && after.result = Ok 18 && List.length after.trace.runs = 5 && repeated.result = after.result && repeated.trace.edges = 0 && old.result = Ok 7)
+
+let nestedSlot _ =
+  let (db, _) = Query.get 5 (projection 0)
+  let (changed, result) = Query.get 5 (Query.set 2 4 (Query.set 1 1 db))
+  let (_, fresh) = Query.get 5 (Query.set 2 4 (Query.set 1 1 (projection 0)))
+  let (_, again) = Query.get 5 (Query.set 3 10 changed)
+  Expect.isTrue "a second fresh demand resumes both computations once" (result.result = Ok 11 && result.result = fresh.result && result.trace.runs = [
+    1,
+    2,
+    4,
+    3,
+    5
+  ] && again.result = Ok 25)
+
+let delayedSlot _ =
+  let (db, _) = Query.get 5 (projection 0)
+  let (both, _) = Query.get 4 db
+  let edited = Query.set 3 8 (Query.set 2 4 (Query.set 1 1 both))
+  let (changed, result) = Query.get 5 edited
+  let (_, next) = Query.get 5 (Query.set 3 10 changed)
+  Expect.isTrue "a later dependency sees the pending change before returning" (result.result = Ok 21 && next.result = Ok 25)
+
+let cycleInSlot child _ =
+  let (db, _) = Query.get 1 (projection 0)
+  let (broken, error) = Query.get 1 (Query.set 2 child (Query.set 1 1 db))
+  let (fixed, repaired) = Query.get 1 (Query.remove 2 broken)
+  let (_, changed) = Query.get 1 (Query.set 0 11 fixed)
+  Expect.isTrue "a new read cannot hide a cycle or poison repair" (error.result = Err child && repaired.result = Ok 6 && changed.result = Ok 14)
+
+let capacity _ =
+  let (db, _) = Query.get 5 (projection 3)
+  let (warm, result) = Query.get 5 (Query.set 1 1 db)
+  let (_, edited) = Query.get 5 (Query.set 0 11 warm)
+  Expect.isTrue "an insertion at capacity uses normal eviction and verification" (Query.retained warm = 3 && result.trace.evictions > 0 && result.result = Ok 7 && edited.result = Ok 15)
 
 let retired _ =
   let (warm, _) = Query.get Choose (initial 0)
@@ -205,7 +276,13 @@ let tests = Test.describe "indexed query revisions" [
   Test.test "reorder with other pending updates" simultaneous,
   Test.test "reuse order after leaving a gap" gap,
   Test.test "switch to an old reader and back" backEdge,
-  Test.test "detach a ten thousand query chain across pauses" largeSwitch,
+  Test.test "an equal new leaf avoids traversing ten thousand readers" largeSwitch,
+  Test.test "insert two independent projections before a reader" independentSlots,
+  Test.test "a second unseen dependency resumes in demand order" nestedSlot,
+  Test.test "a later dependency verifies pending updates" delayedSlot,
+  Test.test "a new dependency which calls the reader forms a cycle" (cycleInSlot 1),
+  Test.test "a new dependency which calls itself forms a cycle" (cycleInSlot 2),
+  Test.test "an insertion respects a full cache" capacity,
   Test.test "a replaced dependency no longer wakes the old reader" retired,
   Test.property "dynamic dependency order preserves each requested result" (Test.list Test.int) history,
   Test.test "introduce and repair a cycle" cycle,

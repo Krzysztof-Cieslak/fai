@@ -32,6 +32,18 @@ let shifted _ =
     Expect.isTrue b.issue.message (List.isEmpty checked.output.warnings && a.issue.code = "FAI6011" && a.path = "M" && a.issue.span = Syntax.span 38 47 && b.issue.span = Syntax.span 44 53 && b.issue.message = "this test check is discarded; return it or combine it with Expect.all/andThen" && not (List.member compiled moved.trace.runs) && moved.output = (build text base).output && List.isEmpty repaired.output.warnings && restored.output = first.output)
   | _ -> Expect.fail "expected a single reached check warning"
 
+let preparation _ =
+  let files = [path, "M"]
+  let input = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source)) base
+  let brief = FunctionalWorkspace.checkTests files files input
+  let full = run ScalarWorkspace.Check source base
+  let warm = run ScalarWorkspace.Check source brief.db
+  let output = brief.output
+  Expect.isTrue "keep deferred warnings without merging binder tables" (brief.trace = full.trace && not (Dict.isEmpty output.discarded) && output = { full.output with
+    locals = Dict.empty,
+    signatures = Dict.empty
+  } && warm.output = full.output && List.isEmpty warm.trace.runs && warm.trace.edges = 0)
+
 let shadow _ =
   let text = "let body _ =\n  let x = Test.pass\n  let x = Test.pass\n  x"
   match (build text base).output.warnings with
@@ -58,6 +70,7 @@ let reachable _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "discarded checks" [
+  Test.test "test preparation preserves deferred warnings and detailed queries" preparation,
   Test.test "check once, move the use, repair and restore" shifted,
   Test.test "a wildcard discards every check" wild,
   Test.test "shadowing leaves the previous check unused" shadow,

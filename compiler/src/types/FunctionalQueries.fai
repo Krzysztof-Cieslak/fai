@@ -29,6 +29,7 @@ internal type Key =
   | Harness Global.Name
   | Check String
   | Preview String String Key
+  | TestLocations String
 
 internal type Report = {
   discarded : Dict Global.Name (List Syntax.Issue),
@@ -65,6 +66,7 @@ internal type Value =
   | Metadata (Option SuiteMetadata.Tree)
   | GeneratorTable ArbitraryGraph.Overrides
   | Reported Report
+  | Sites (Dict String String)
 
 internal type Step = Query.Step ScalarQueries.Input Key ScalarQueries.Setting Value
 
@@ -1164,6 +1166,11 @@ let evaluate key =
         Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Tokens path))) (fun tokens ->
           Query.Demand (Scope path) (documentQueries path detailed bytes parsed tokens))))
   | File path -> readFile path false
+  | TestLocations path ->
+    Query.Demand (File path) (fun result ->
+      match result with
+      | Collected file -> Query.Done (Sites (TestSite.collect path file Dict.empty))
+      | _ -> Query.Done Absent)
   | Preview path _ (File file) -> if file = path then readFile path true else Query.Done Absent
   | Preview path root request -> preview path root (evaluate request)
   | Module scope -> Query.Demand Index (resolve scope)

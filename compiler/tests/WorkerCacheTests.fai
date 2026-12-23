@@ -76,13 +76,78 @@ let request _ =
     "old"
   ] = Ok first && first <> second && not (String.contains second "old" || String.contains second "/lib/λ") && String.contains second "\"arguments\":[\"a\\\"b\",\"π\"]")
 
-tests : Test.Suite Test.Context { }
+let tools directory control libraries = {
+  adapter = "adapter",
+  control = control,
+  libraries = libraries,
+  sdk = "kit",
+  target = NativeTarget.LinuxX64,
+  work = directory
+}
+
+let sharedRequest _ =
+  let worker = tools "work" "default" []
+  let key = SourceDriver.digest (Bytes.fromString "test image")
+  let policy = JitWorker.Supervised 20000 1000 500
+  let request args =
+    JitWorker.invocation worker policy "work/jit-2.json" (JitWorker.Shared key) args
+  let (first, _, _) = request ["first"]
+  let (second, timeout, options) = request ["second", "λ\""]
+  Expect.isTrue "each invocation supplies its own arguments and all three deadlines" (String.contains first "\"arguments\":[\"first\"]" && second = "{\"version\":1,\"image\":\"" ++ key ++ "\",\"arguments\":[\"second\",\"λ\\\"\"]}" && timeout = 26500 && options = [
+    "--jit-bounded",
+    "work/jit-2.json",
+    "20000",
+    "1000",
+    "500",
+    "--shared-image",
+    "--session-cache"
+  ])
+
+let exampleImage count = { concurrent = true, count = count, units = "[{}]" }
+
+let stage ctx =
+  let fs = ctx.runtime.fs
+  match Path.toString ctx.tempRoot with
+  | Err why -> Expect.fail (Path.errorToString why)
+  | Ok directory ->
+    let worker = tools directory "default" []
+    let first = exampleImage 128
+    let second = { first with units = "[{},{}]" }
+    let contents program = Bytes.fromString (MachineJson.request program [] [])
+    let expected program = JitWorker.Shared (SourceDriver.digest (contents program))
+    let a = JitWorker.share fs worker first
+    let b = JitWorker.share fs worker second
+    match Path.fromString (directory ++ "/jit-suite.json") with
+    | Err why -> Expect.fail (Path.errorToString why)
+    | Ok path ->
+      let staged = fs.readBytes path 4096
+      let closed = JitWorker.release fs worker
+      let removed = fs.readBytes path 4096
+      Expect.isTrue "replace the old input, then release the final one" (a = expected first && b = expected second && a <> b && staged = Ok (contents second) && closed = Ok () && Result.isErr removed)
+
+let inlineImage count control libraries ctx =
+  match Path.toString ctx.tempRoot with
+  | Err why -> Expect.fail (Path.errorToString why)
+  | Ok directory ->
+    let input = exampleImage count
+    let worker = tools directory control libraries
+    let image = JitWorker.share ctx.runtime.fs worker input
+    Expect.isTrue "the complete image travels with the invocation" (image = JitWorker.Inline input)
+
+tests : Test.Suite Test.Context { FileSystem }
 let tests = Test.describe "private test worker cache" [
   Test.test "a source edit and revert agree with fresh worker images" body,
   Test.test "unchanged revisions and comments do not re-encode" cutoff,
   Test.test "worker unit identities include the native target" targets,
   Test.test "a checked error invalidates the old unit until repair" repair,
   Test.test "ready images never retain another case's arguments or libraries" request,
+  Test.test "a shared worker takes new arguments and deadlines" sharedRequest,
+  Test.test "one immutable test input is staged and removed" stage,
+  Test.test "a small suite keeps its ordinary input" (fun ctx -> inlineImage 127 "default" [] ctx),
+  Test.test "a native library always travels with the original image" (fun ctx ->
+    inlineImage 128 "default" ["library"] ctx),
+  Test.test "the cache control bypasses shared test inputs" (fun ctx ->
+    inlineImage 128 "no-jit-cache" [] ctx),
   Test.test "small images avoid cache I/O" (fun _ ->
     Expect.isTrue "31 definitions" (not (cached "default" 31 (JitWorker.Pure 1000)))),
   Test.test "large discovery images can share stencils" (fun _ ->
