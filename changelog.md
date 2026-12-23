@@ -16,6 +16,18 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Build and try edits to the private Fai compiler with a trusted
+  prebuilt kit. The development command runs a sample or the native
+  ownership suite without Cargo and leaves the installed compiler intact.
+- Recycle the original record when a private array map converts boxed
+  Float fields to raw slots. Preserve aliases, dispose of the old boxes
+  once and reject invalid record widths before emission.
+- Check the effects of optimized Fai code in execution order, including
+  strict operands, fold direction and callback stages. Observe file
+  lifetimes across partial applications, maps, stored results and tasks.
+- Move same-type array elements through indirect map callbacks in the
+  private compiler. Evaluate the callback before its input, preserve
+  snapshots and release a replaced element before the next callback.
 - Run the compiler's named Fai suites in a single private compiler
   invocation in Linux CI, checking every result against its source and
   declared location. Separate qualification retains the seed replay.
@@ -24,6 +36,9 @@
   Use local tuple bindings so the bootstrap compiler can execute the same
   optimization controls and generated ownership laws.
   Check native and worker code after edits, repeated reads and restoration.
+  An optional Linux check disables individual optimizations and verifies
+  that the corresponding Fai allocation assertions detect the extra work.
+  Include permanent cells, selected methods, decimal appends and text views.
 - Check the private Fai compiler's reference counts for repeated call
   arguments and branch joins. Generate call graphs, closure uses and
   branching reconstructions to check borrowing, escape and storage reuse.
@@ -33,6 +48,8 @@
   retention, copy-on-share behavior and last-use resource cleanup in
   Linux CI. Check short and long runs of fixed-size list, array, tree,
   text, header and binary workloads with the same private compiler.
+  Measure the cost of sharing each list link and rebuilding ordered
+  dictionaries and sets, including rotations and incompatible cell sizes.
 - Prepare a large named suite once in the Fai-written compiler. Each case
   runs in a fresh process with separate arguments, deadlines and cleanup.
   After an edit, the private native adapter reuses validated units and

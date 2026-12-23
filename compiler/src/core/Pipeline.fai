@@ -5,6 +5,7 @@ module Pipeline
 internal type Callback =
   | Literal Int FreeVariables.Lambda
   | Named Int Global.Name
+  | Indirect Int
 
 internal type Stage =
   | Map Callback
@@ -43,7 +44,7 @@ internal type Context = {
 internal site : Callback -> Int
 let site callback =
   match callback with
-  | Literal i _ | Named i _ -> i
+  | Literal i _ | Named i _ | Indirect i -> i
 
 let stageCallback stage =
   match stage with
@@ -59,7 +60,7 @@ let callbacks loop =
 let capture known f =
   match f with
   | Literal _ lambda -> Set.union known (Set.fromList lambda.captures)
-  | Named _ _ -> known
+  | Named _ _ | Indirect _ -> known
 
 internal captures : Loop -> List Int
 let captures loop = Set.toList (List.foldl capture Set.empty (callbacks loop))
@@ -229,6 +230,7 @@ let requests options typed =
 
 let total ctx f =
   match f with
+  | Indirect _ -> false
   | Literal _ lambda -> tree ctx.typed true 64 [lambda.body]
   | Named _ { binding = "length", scope = "String" } -> true
   | Named _ name ->
@@ -308,7 +310,10 @@ let consume ctx scope consumer source =
 let builder ctx site name f source =
   let result = element ctx site
   let kind = DataOp.element result
-  let (input, stages) = chain ctx "Array" source 8 [stage name f]
+  let (input, stages) =
+    match f with
+    | Indirect _ -> (material ctx true source, [Map f])
+    | _ -> chain ctx "Array" source 8 [stage name f]
   let ordinary = Collect kind
   let consumer =
     match (input, stages) with
@@ -317,6 +322,18 @@ let builder ctx site name f source =
       if ctx.options.mapReuse && element ctx source = result then Replace kind rep else ordinary
     | _ -> ordinary
   Some { consumer = consumer, source = input, stages = stages }
+
+// A same-type map only needs a callable value to transfer the input
+// slots. Keep the source materialized and evaluate the callback once
+// before it. Its application still uses the ordinary first-class ABI.
+let indirectMap ctx site name callback source =
+  match (typeAt ctx source, typeAt ctx site) with
+  | (Poly.Apply "Array" [input], Poly.Apply "Array" [result]) ->
+    if name = "map" && input = result then
+      builder ctx site name (Indirect callback) source
+    else
+      None
+  | _ -> None
 
 let parameter body site =
   match node body site with
@@ -447,7 +464,7 @@ let identify ctx site =
       if name = "map" || name = "filter" then
         match resolve ctx 1 callback with
         | Some f -> builder ctx site name f source
-        | None -> None
+        | None -> indirectMap ctx site name callback source
       else
         search ctx "Array" name callback source
     | Some (scope, "foldl", [callback, initial, source]) -> fold ctx scope callback initial source
@@ -490,6 +507,7 @@ let unroll ctx loop budget =
           match callback with
           | Named _ _ -> true
           | Literal _ fn -> tree ctx.typed false 16 [fn.body]
+          | Indirect _ -> false
         if count <= 8 && cost <= budget && List.all small steps && Anf.resourceFree (element ctx source) then
           Some (items, cost)
         else

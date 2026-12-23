@@ -199,8 +199,65 @@ let absentProjection _ =
     OwnershipVerify.function def.calls entry = Err "reset without a projected data cell"
   check mergeText unproved
 
+// Compare the verified owner schedule, emitted object and cached worker
+// unit on both sides of a local edit. A top-level type can stay the same
+// while a constructor's storage requirement changes.
+let inspect text db =
+  let id = Global.name "M" "f"
+  let put = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] put
+  let (owned, facts) = FunctionalWorkspace.demand (FunctionalBackend.OwnershipOf id) run
+  let key = FunctionalBackend.WorkerUnit NativeTarget.LinuxX64 id
+  let (final, unit) = FunctionalWorkspace.demand key owned
+  match (facts, unit, Dict.get "M.f" final.output.objects) with
+  | (FunctionalBackend.Function def, FunctionalBackend.Encoded bytes, Some batch) ->
+    if OwnershipVerify.check def = Ok () && MachineJson.jitUnit NativeTarget.LinuxX64 batch = bytes then
+      (final, Some (def, bytes))
+    else
+      (final, None)
+  | _ -> (final, None)
+
+let history before after test =
+  let empty = FunctionalBackend.empty 4096
+  let (cold, left) = inspect before empty
+  let (warm, unchanged) = inspect before cold.db
+  let (edit, right) = inspect after warm.db
+  let (fresh, clean) = inspect after empty
+  let (back, restored) = inspect before edit.db
+  match (left, right) with
+  | (Some (old, a), Some (new, b)) -> Expect.all [
+    Expect.isTrue "the edited path changes the verified operation" (test old new && a <> b),
+    Expect.isTrue "an unchanged read leaves every query warm" (warm.trace.runs = [] && warm.trace.edges = 0 && unchanged = left),
+    Expect.isTrue "the edited ownership graph and native code agree with a clean build" (edit.output = fresh.output && right = clean),
+    Expect.isTrue "the earlier graph and worker code are recoverable" (cold.output = back.output && left = restored)
+  ]
+  | _ -> Expect.fail ("missing ownership or worker unit for " ++ before ++ " or " ++ after)
+
+let widthEdit _ =
+  let source more extra =
+    "type Cell = | Cell Int Int Int" ++ more ++ "\ntype Wrap = | Wrap (List Int) Cell\nlet f input =\n  match input with\n  | Cell a b c" ++ extra ++ " -> Wrap [a] (Cell b a c" ++ extra ++ ")"
+  history (source "" "") (source " Int" " d") (fun a b ->
+    recycledWidths a = [3] && recycledWidths b = [4])
+
+let mixedEdit _ =
+  let source delta =
+    "let f n s =\n  if n <= 0 then s\n  else if n = 1 then \"x\" ++ f 0 (s ++ \"" ++ delta ++ "\")\n  else f (n - 1) (s ++ \"y\")"
+  let mixed def =
+    let recur b =
+      match b.exit with
+      | Anf.Recur _ -> true
+      | _ -> false
+    let nested step =
+      match step with
+      | Owned.Eval { op = Anf.Direct id _ | _ } _ -> id = def.id
+      | _ -> false
+    List.any recur def.entry.blocks && List.any nested (allSteps def)
+  history (source "a") (source "b") (fun a b -> mixed a && mixed b)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "select reusable storage" [
+  Test.test "a constructor width edit updates the reused cell past a short prefix" widthEdit,
+  Test.test "mixed tail and ordinary recursion recheck the edited String transfer" mixedEdit,
   Test.test "each list merge branch reuses the input it advances" merge,
   Test.test "a release on a branch needs a dominating field read" absentProjection,
   Test.test "a size mismatch keeps the original drop" (fun _ -> same [

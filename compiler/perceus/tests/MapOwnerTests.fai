@@ -1,0 +1,152 @@
+module MapOwnerTests
+
+let generate size seed =
+  let (value, next) = Test.floatAll.gen size seed
+  (Float.toBits value, next)
+
+let words = { gen = generate, show = Int.toString, shrink = Test.int.shrink }
+
+// The expected list is independent of the input array's lifetime. Build
+// each expected word with a shift rather than repeating the map arithmetic.
+let correct offset xs result =
+  match xs with
+  | [] -> offset = Array.length result
+  | x :: tail ->
+    let expected = Int.or (Int.shiftLeft x 1) 1
+    Array.get offset result = Some expected && correct (offset + 1) tail result
+
+let wrapping (values, shared) =
+  let xs = Array.fromList values
+  if shared then
+    let ys = Cells.transform xs
+    Expect.all [
+      Expect.isTrue "the mapped array wraps full-width arithmetic" (correct 0 values ys),
+      Expect.isTrue "a retained input keeps every original bit" (Array.toList xs = values)
+    ]
+  else
+    Expect.isTrue "the only input reference moves to the map" (correct 0 values (Cells.transform xs))
+
+let equalBits i bits values =
+  match bits with
+  | [] -> i = Array.length values
+  | expected :: rest ->
+    match Array.get i values with
+    | Some observed -> expected = Float.toBits observed && equalBits (i + 1) rest values
+    | None -> false
+
+let floats (bits, shared) =
+  let original = Array.fromList (List.map Float.fromBits bits)
+  if shared then
+    let updated = Cells.named (Cells.same original)
+    Expect.isTrue "the shared and mapped arrays agree bit for bit" (equalBits 0 bits original && equalBits 0 bits updated)
+  else
+    Expect.isTrue "generic callbacks preserve every Float payload" (equalBits 0 bits (Cells.same (Cells.named original)))
+
+let applications i values named literal =
+  match values with
+  | [] -> i = Array.length named && i = Array.length literal
+  | x :: more ->
+    match (Array.get i named, Array.get i literal) with
+    | (Some first, Some add) ->
+      first i = x && add i = x + i && applications (i + 1) more named literal
+    | _ -> false
+
+let partials values =
+  let source = Array.fromList values
+  let named = Cells.namedPartial source
+  let literal = Cells.literalPartial source
+  Expect.isTrue "each resulting function has one saved and one remaining argument" (applications 0 values named literal)
+
+let snapshots values =
+  let xs = Array.fromList values
+  if List.isEmpty values then
+    Expect.isTrue "nothing to retain" (Array.isEmpty xs)
+  else
+    let first = Cells.saveElement xs
+    let next = Cells.transform xs
+    Expect.isTrue "an independently saved first element survives slot replacement" (Array.toList first = List.take 1 values && correct 0 values next)
+
+let count = RuntimeStats.count
+
+let cost objects bytes stats = Expect.all [
+  count "fresh objects" objects stats.allocations,
+  count "fresh bytes" bytes stats.allocatedBytes,
+  count "no array fork" 0 stats.arrayCopies,
+  count "no retained large buffer" 0 stats.retainedMappedBytes
+]
+
+let vector name answer objects bytes ctx =
+  RuntimeStats.measure ctx name 10 answer (cost objects bytes)
+
+// One 40-byte buffer, one 40-byte record and four generic 32-byte Float
+// boxes. The first update releases the boxes and reuses the same record.
+let boxed _ stats = cost 6 (40 + 40 + 4 * 32) stats
+
+let shared stats = Expect.all [
+  count "an aliased array is copied once" 1 stats.arrayCopies,
+  count "the retained four boxes stay with the old record" 8 stats.peakLiveObjects,
+  count "two arrays, two records and four old boxes" (4 * 40 + 4 * 32) stats.allocatedBytes
+]
+
+let mixed stats = Expect.all [
+  count "no array fork" 0 stats.arrayCopies,
+  Expect.isTrue "the replacement needs no fresh two-field record" (stats.allocatedBytes <= 160 && stats.peakLiveBytes <= 128)
+]
+
+let retained stats = Expect.all [
+  count "one fork before the first callback" 1 stats.arrayCopies,
+  count "two independent array buffers" 2 stats.allocations,
+  count "both payloads are live" (2 * (32 + 8 * 512)) stats.peakLiveBytes
+]
+
+let identityCost stats = Expect.all [
+  count "two generic calls keep the same source buffer" 0 stats.arrayCopies,
+  Expect.isTrue "at most one temporary box per generic read" (stats.allocations <= 7 && stats.peakLiveBytes <= 56 + 32)
+]
+
+let partialCost stats = Expect.all [
+  cost 3 (40 + 40 + 48) stats,
+  count "one saved argument" 1 stats.partialAllocations,
+  count "no extra environment" 0 stats.closureAllocations
+]
+
+let edges = [0, 1, -1, -9223372036854775808, 9223372036854775807, 4611686018427387904]
+
+let special = [0, 0x8000000000000000, 0x7ff0000000000000, 0xfff8123456789abc, 0x7ff0000000000001]
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "ownership of mapped array slots" [
+  Test.property "full-width mapped integers wrap without mutating a shared source" (Test.tuple2 (Test.list words) Test.bool) wrapping,
+  Test.property "generic Float maps preserve arbitrary bit patterns and aliases" (Test.tuple2 (Test.list words) Test.bool) floats,
+  Test.property "a map of a binary function retains the correct first argument" (Test.list words) partials,
+  Test.property "a separately saved element survives a consuming map" (Test.list words) snapshots,
+  Test.test "the minimum integer maps to one in a private array" (fun _ -> wrapping (edges, false)),
+  Test.test "the maximum integer survives in a shared array" (fun _ -> wrapping (edges, true)),
+  Test.test "generic identity preserves negative zero and signaling NaN bits" (fun _ ->
+    floats (special, false)),
+  Test.test "a copied generic Float buffer preserves the original NaNs" (fun _ ->
+    floats (special, true)),
+  Test.test "both full-width inputs release their integer boxes on replacement" (fun ctx ->
+    RuntimeStats.measure ctx "mappedWide" 10 42 (cost 3 (48 + 64))),
+  Test.test "the native generic path retains negative zero and NaN payloads" (fun ctx ->
+    RuntimeStats.measure ctx "floatIdentity" 37 42 identityCost),
+  Test.test "a named partial escapes the map with its saved value" (fun ctx ->
+    RuntimeStats.measure ctx "namedPartial" 42 42 partialCost),
+  Test.test "a literal partial escapes the map with its remaining argument" (fun ctx ->
+    RuntimeStats.measure ctx "literalPartial" 35 42 partialCost),
+  Test.test "a named Float update reuses a private raw record" (vector "rawVector" 71 2 80),
+  Test.test "a callback parameter maps a unique array in its original buffer" (fun ctx ->
+    RuntimeStats.measure ctx "indirect" 512 131328 (cost 1 (32 + 512 * 8))),
+  Test.test "a callback parameter gets one local copy when the input survives" (fun ctx ->
+    RuntimeStats.measure ctx "retainedMap" 512 262144 retained),
+  Test.test "a private generic record changes layout without allocating a new cell" (vector "genericVector" 71 6 208),
+  Test.test "the first rewrite of a boxed record has the same cost as a thousand" (RuntimeStats.bounded "repeatedVector" 1 1000 (fun n ->
+    34 + 13 * n) boxed),
+  Test.test "a separately shared record forces one fresh record and no array copy" (vector "sharedElement" 129 4 160),
+  Test.test "a retained array still sees all four boxed fields after the map" (fun ctx ->
+    RuntimeStats.measure ctx "sharedBoxed" 10 129 shared),
+  Test.test "a partially boxed record preserves NaN bits and flips only the zero sign" (fun ctx ->
+    RuntimeStats.measure ctx "mixedVector" 37 42 mixed),
+  Test.test "all eight aliased slots release one Float box exactly once" (vector "eightFields" 83 3 (40 + 72 + 32)),
+  Test.test "a callback can still inspect its old value after constructing an update" (vector "insideAlias" 71 2 80)
+]

@@ -29,6 +29,91 @@ exercise the machine code and check allocation, storage and resource lifetimes
 with one private compiler. Both paths work without Cargo, the Rust comparison
 binaries or a series of compiler rebuilds.
 
+## Trying the edited compiler
+
+Use an extracted, trusted private kit for your host, Python 3.11.4+ and
+the native linker. With the kit already available, these commands run
+without a Rust toolchain or a Rust source checkout. From the repository root:
+
+```sh
+kit=/absolute/path/to/private-kit
+
+# Check an implementation edit with the existing compiler and its warm daemon.
+"$kit/bin/fai" --no-local --frozen -C compiler test --deny-focused \
+  --match "addition uses the two raw parameters" tests/ScalarCodeTests.fai
+
+# Build the edited compiler and use it on a real source file.
+python3 -B scripts/bootstrap_dev.py --kit "$kit" -- run samples/Hello.fai
+
+# Build and test the allocation workloads with the edited compiler.
+python3 -B scripts/bootstrap_dev.py --kit "$kit" --perceus
+```
+
+The first command compiles the test and the Fai modules it exercises.
+The other two use the installed compiler to build `fai-boot` from the
+working copy. The script gives it a temporary copy of the kit's client,
+adapter and SDK, verifies the new installation, runs the requested command
+and removes the temporary files. Arguments after `--` go to the rebuilt
+client. The build log goes to stderr so JSON from the requested command
+remains readable on stdout. Build failures stop before the trial runs.
+
+The installed compiler can reuse its warm database and cached objects.
+Use `--no-daemon` before `--` for a fresh producer process too. The trial
+itself always runs without a daemon and never changes the installed kit.
+The standard library, runtime, adapter and client come from that kit;
+refresh the kit separately when editing those components. See
+[retiring the Rust compiler](../docs/BOOTSTRAPPING.md#retiring-the-rust-compiler)
+for the remaining build dependencies.
+
+## Choosing an optimization test
+
+Start with [OptimizationControlTests](../compiler/tests/OptimizationControlTests.fai).
+There is a named case for each of the 21 settings in
+[FunctionalOptimize.Options](../compiler/src/core/FunctionalOptimize.fai).
+Each checks which setting the driver changed, a specific transformation,
+the emitted object and worker code, an unchanged warm read, a source edit,
+a fresh compile, restoration and the original snapshot. For deeper behavior,
+run the suites below, using the same command pattern as above.
+
+| Question | Fai suites in [`compiler/tests`](../compiler/tests/) | Executable checks in [`compiler/perceus/tests`](../compiler/perceus/tests/) |
+|---|---|---|
+| Which arguments are borrowed, transferred or duplicated? | `ReferenceCountTests`, `ForwardingLawTests`, `BorrowSlotTests`, `BorrowScanTests`, `TreeScanTests` | `LifetimeTests`, `FixedSpaceTests` |
+| Which dead cell supplies a constructor or a call? | `ReuseLawTests`, `ResetTests`, `ReusePathTests`, `DriverCacheTests`, `OwnershipEditTests` | `RebuildTests`, `PerceusTests` |
+| Can a captured environment live on the stack? | `EscapeTests`, `ForwardingLawTests`, `NativeCallbackTests`, `CompositionTests` | `LifetimeTests`, `MapOwnerTests`, `PerceusTests` |
+| Can a map move its elements? Can stages interleave? | `SlotTransferTests`, `ProductStoreTests`, `PipelineTests`, `ModuleFusionTests`, `IterationTests` | `MapOwnerTests`, `OrderTests`, `LifetimeTests` |
+| Can a loop omit a bounds, ownership or layout check? | `IndexProofTests`, `ArrayBoundsTests`, `BufferLoopTests`, `ArrayLayoutTests`, `NativeArrayTests` | `FixedSpaceTests`, `BufferSpaceTests` |
+| How do arguments, results and fields travel? | `SpreadTests`, `StateLayoutTests`, `SumLayoutTests`, `OwnedReturnTests`, `ConstructorLayoutTests`, `IntegerBoxTests` | `MapOwnerTests`, `RebuildTests`, `PerceusTests` |
+| Can a value or call disappear without losing an effect? | `ConstantTests`, `InlineTests`, `DictionaryChoiceTests`, `DemandedResultTests`, `LocalCellTests`, `NativeLiteralTests` | `OrderTests`, `LifetimeTests` |
+| Can recursion become a constant-stack loop? | `ScalarRecursionTests`, `TailCellTests`, `MutualLoopsTests`, `ScalarLoopTests` | `FixedSpaceTests`, `RebuildTests`, `OrderTests` |
+| Do string, byte and array buffers grow or copy as expected? | `NativeTextTests`, `DecimalSlotTests`, `SliceTests`, `NativeCellTests` | `TextSpaceTests`, `PerceusTests`, `BufferSpaceTests` |
+| Does an edit invalidate exactly the affected code? | `EditGuardTests`, `FunctionalBackendTests`, `WorkerOwnershipTests`, `FingerprintTests`, `QueryIndexTests` | Repeat a selected test after editing its implementation |
+
+The compiler tests exercise the implementation directly. For example,
+`ReuseLawTests` predicts the backward storage search by popping a stack
+for each width, and `ForwardingLawTests` predicts the backward borrowing
+and escape analyses by following call arguments forward. Deliberately
+invalid ownership schedules must fail before reaching native emission.
+The executable tests check actual answers and lifetimes, including cases
+where two implementations could agree on an incorrect result.
+
+To confirm that a particular allocation assertion detects the loss of
+an optimization, use an instrumented Linux x86-64 kit built from the
+current `compiler/src`:
+
+```sh
+python3 -B scripts/bootstrap_costs.py --kit "$kit" --control no-reuse
+```
+
+The command first runs the complete native package with the default build.
+It then builds identical workload sources with the given optimization
+disabled, and runs the same Fai assertion against that executable. The
+answer and final release checks must still succeed. The selected test
+must fail specifically on a higher allocation count. A compiler error,
+crash, timeout or another failing assertion about the answer fails the
+command. Omit `--control` to run all the allocation controls. Borrow masks,
+ordinary bounds checks and shadow checks have direct instruction tests:
+each can change the emitted program without changing its allocation count.
+
 ## Reference and rebuild commands
 
 ```sh
@@ -394,6 +479,13 @@ identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
   [uninstrumented benchmarks](../docs/BENCHMARK.md) for speed comparisons.
 
 ## Compiler self-build
+
+This is a **reproducibility check**. With the source, SDK and build settings
+fixed, the Rust-built Fai compiler produces generation 2 and generation 2
+produces generation 3. We ask whether the two outputs are identical, down
+to their machine code. Both copies can share a bug. Use the
+[Fai tests](#running-one-compiler-test) for ordinary correctness and
+optimization work, and this check for candidate qualification.
 
 Run on a native Linux x86-64 system with GNU `cc`/`ld`, `ldd`, `strace`
 and Bubblewrap with user namespaces enabled. The full Git history must

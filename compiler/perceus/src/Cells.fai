@@ -8,6 +8,9 @@ public type Pair =
 public make : Int -> Int -> Pair
 let make a b = Pair a b
 
+internal permanent : Unit -> Pair
+let permanent _ = Pair 20 22
+
 // A direct caller receives the cursor and one owned state separately.
 public state : Int -> List Int -> (Int * List Int)
 let state n xs = (n + 1, n :: xs)
@@ -28,3 +31,41 @@ let plus x y = x + y
 
 public partial : Int -> (Int -> Int)
 let partial n = plus n
+
+// The caller knows the field types. This definition must store them
+// through the generic boundary, including every boxed Float.
+internal quad : 'a -> 'b -> 'c -> 'd -> Array { w : 'a, x : 'b, y : 'c, z : 'd }
+let quad w x y z = [| { w = w, x = x, y = y, z = z } |]
+
+internal mixed : 'a -> Float -> Array { x : 'a, y : Float }
+let mixed x y = [| { x = x, y = y } |]
+
+internal repeated : 'a -> Array ('a * 'a * 'a * 'a * 'a * 'a * 'a * 'a)
+let repeated x = [| (x, x, x, x, x, x, x, x) |]
+
+// Retain the element in its original representation, even when it could
+// be split into Float registers by a concrete reader.
+internal saveElement : Array 'a -> Array 'a
+let saveElement xs = [| Array.unsafeGet 0 xs |]
+
+internal same : Array 'a -> Array 'a
+let same xs = Array.map identity xs
+
+let local value = value
+
+internal named : Array 'a -> Array 'a
+let named xs = Array.map local xs
+
+internal transform : Array Int -> Array Int
+let transform xs = Array.map (fun x -> x * 2 + 1) xs
+
+internal applyEach : (Int -> Int) -> Array Int -> Array Int
+let applyEach f xs = Array.map f xs
+
+let first x _ = x
+
+internal namedPartial : Array Int -> Array (Int -> Int)
+let namedPartial xs = Array.map first xs
+
+internal literalPartial : Array Int -> Array (Int -> Int)
+let literalPartial xs = Array.map (fun x y -> x + y) xs

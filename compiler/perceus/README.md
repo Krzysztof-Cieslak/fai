@@ -27,6 +27,11 @@ Each test observes the existence of a file inside its own temporary
 directory. The file belongs to an `Io.Temporary` whose last reference
 removes it. Checks before and after a call, overwrite, branch or channel
 transfer independently detect a premature release and a retained owner.
+In a private map, the second callback can see that the first payload
+has already been released. With a retained input the same payload must
+remain live. [OrderTests](tests/OrderTests.fai) records the order of
+effects through a FIFO channel, including construction of a callback
+before its source and execution of strict producers before a fold.
 
 The [cost tests](tests/PerceusTests.fai) start a fresh [workload](measure/Main.fai)
 for each input. Allocation accounting starts after argument decoding and
@@ -34,6 +39,12 @@ stops before printing the answer. The same workload must compute the right
 value **and** meet its storage bound. For example, mapping 50 elements
 returns 1,325 and allocates 50 cells including the input. Keeping the
 original for a second sum returns 2,600 and allocates 100 cells.
+[RebuildTests](tests/RebuildTests.fai) also checks that a descending
+insertion order needs exactly one fresh `Dict` or `Set` node per entry.
+[MapOwnerTests](tests/MapOwnerTests.fai) exercises arbitrary 64-bit words
+and Float bit patterns, independently shared elements, in-place layout
+changes and partial applications. [TextSpaceTests](tests/TextSpaceTests.fai)
+checks growth, decimal appends, split views and multibyte slice boundaries.
 
 [FixedSpaceTests](tests/FixedSpaceTests.fai) uses short and long runs of the
 same loop. It checks a closed-form answer and accounts for the initial state
@@ -58,3 +69,7 @@ Linux CI runs the Fai assertions using the compiler and adapter it already
 built. The normal [compiler tests](../tests/) exercise optimization decisions
 and ownership graphs in memory, so edits to those tests need no workload
 build.
+
+The [allocation controls](../../bootstrap/README.md#choosing-an-optimization-test)
+are optional. They verify that the named assertions fail for the intended
+reason when rebuilding the same sources with an optimization disabled.

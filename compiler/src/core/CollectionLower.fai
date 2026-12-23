@@ -299,7 +299,11 @@ let closures read pending reversed builder =
     closures read rest (value :: reversed) next
 
 let captured ctx names builder =
-  if ctx.options.callbacks then
+  let indirect =
+    match ctx.loop.stages with
+    | [Pipeline.Map (Pipeline.Indirect _)] -> true
+    | _ -> false
+  if ctx.options.callbacks && not indirect then
     let keys = List.append ctx.hooks.hidden (Pipeline.captures ctx.loop)
     (keys, List.map (fun id -> Dict.getOr (-1) id names) keys, builder)
   else

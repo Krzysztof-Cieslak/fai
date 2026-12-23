@@ -1,0 +1,92 @@
+module ProductStoreTests
+
+let array = Global.name "M" "write"
+
+let owner width proof =
+  let components = List.range 0 width
+  let inputs = Anf.Word :: Anf.Raw :: List.map (fun _ -> Anf.Real) components
+  let args = List.range 0 (List.length inputs)
+  let shape = { inputs = inputs, output = Anf.Word }
+  let code = Anf.Native (DataOp.StoreProduct width proof) args
+  let (result, body) = Anf.add 0 Anf.Word code (Anf.begin inputs)
+  match Anf.function (-1) shape [] args (Anf.finish (Anf.Return result) body) with
+  | Err why -> Err why
+  | Ok fn ->
+    let def = {
+      entry = fn,
+      generated = Dict.empty,
+      id = array,
+      lambdas = Dict.empty,
+      scan = None,
+      targets = Dict.empty
+    }
+    let flags = FunctionalOptimize.enabled
+    let signature = CallFacts.signature flags def (List.map (fun _ -> false) args)
+    Ownership.insert flags (Dict.singleton array signature) def
+
+let reject width =
+  match owner width DataOp.Proven with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    let message = "invalid argument or result representation"
+    Expect.isTrue "only layouts that can be split into Float registers are accepted" (OwnershipVerify.check def = Err message && NativeBatch.emit def = Err message)
+
+let action op =
+  match op with
+  | Machine.Call sig _ -> [sig.name]
+  | Machine.Store _ _ 32 -> ["slot"]
+  | _ -> []
+
+let calls block = List.concatMap action block.ops
+
+let writes block =
+  let offset op =
+    match op with
+    | Machine.Store _ _ n -> [n]
+    | _ -> []
+  List.concatMap offset block.ops
+
+let hierarchy width proof fault =
+  match owner width proof with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    match NativeBatch.emit def with
+    | Err why -> Expect.fail why
+    | Ok { functions = entry :: _ | _ } ->
+      let actions = List.map calls entry.blocks
+      let stores = List.map (fun i -> 8 + 8 * i) (List.range 0 width)
+      let private = ["slot", "fai_drop_reuse", "fai_reuse_scalar", "slot"]
+      let shared = ["fai_make_data_scalar", "fai_array_set"]
+      let regular = List.map writes entry.blocks
+      let all = ScalarCodeTests.calls entry
+      Expect.all [
+        Expect.isTrue "an already raw record needs only field stores" (List.member stores regular),
+        Expect.isTrue "a private array moves its old owner through reset and reinstalls one record" (List.member private actions),
+        Expect.isTrue "the shared-array path never consumes the old record" (List.member shared actions),
+        Expect.isTrue "only the selected index guard can fail" (List.member "fai_array_index_panic" all = (fault = 1) && List.member "fai_bce_unsound_panic" all = (fault = 2))
+      ]
+    | _ -> Expect.fail "missing direct entry"
+
+let emitted _ =
+  let source =
+    "type Point = { x : Float, y : Float }\nf : Array Point -> Array Point\nlet f xs = Array.map (fun p -> { p with x = p.x + 1.0 }) xs"
+  let run = PipelineTests.range FunctionalOptimize.enabled source
+  let loops = Dict.filter (fun name _ -> String.contains name "$loop$") run.output.objects
+  match Dict.values loops with
+  | [{ functions = entry :: _ | _ }] ->
+    let code = ScalarCodeTests.calls entry
+    Expect.isTrue "the generated worker can accept boxed records from a generic caller" (List.member "fai_drop_reuse" code && List.member "fai_reuse_scalar" code && List.member "fai_array_set" code)
+  | _ -> Expect.fail "expected one generated mapping loop"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "storing mapped Float products" [
+  Test.test "one field can replace a boxed value after a checked read" (fun _ ->
+    hierarchy 1 DataOp.Checked 1),
+  Test.test "a proven four-field write retains the shared fallback" (fun _ ->
+    hierarchy 4 DataOp.Proven 0),
+  Test.test "the full eight-bit bitmap can be installed under a shadow check" (fun _ ->
+    hierarchy 8 DataOp.Shadow 2),
+  Test.test "a record map reaches the same replacement paths" emitted,
+  Test.test "an empty product has no boxed owner to consume" (fun _ -> reject 0),
+  Test.test "nine raw fields cannot use the compact product path" (fun _ -> reject 9)
+]

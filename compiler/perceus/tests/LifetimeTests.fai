@@ -125,15 +125,125 @@ let closed rt path temp =
   let drained = c.recv channel
   Expect.all [gone, Expect.isTrue "the closed channel retained no message" (drained = None)]
 
+readPath : FileSystem -> Io.Temporary -> Unit -> Result Path FileSystem.Error / { FileSystem }
+let readPath fs resource _ = fs.temporaryPath resource
+
+saved : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let saved rt path temp =
+  let read = readPath rt.fs temp
+  let before = exists rt.fs path true
+  let value = read ()
+  let after = exists rt.fs path false
+  Expect.all [before, Expect.isTrue "the saved prefix still owns the file" (value = Ok path), after]
+
+package : Io.Temporary -> Result (Int * Io.Temporary) String
+let package temp = Ok (42, temp)
+
+tagOnly : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let tagOnly rt path temp =
+  let result = package temp
+  let before = exists rt.fs path true
+  let ok = Result.isOk result
+  let after = exists rt.fs path false
+  Expect.all [before, Expect.isTrue "the payload was never extracted" ok, after]
+
+type Cell =
+  | Holding Io.Temporary
+  | Vacant
+
+// The second invocation observes the first element's last use. Keeping
+// the source array for another read must also keep that element alive.
+replace : Runtime -> Path -> Bool -> Channel Test.Check -> Cell -> Cell / { Concurrency, FileSystem }
+let replace rt path shared results item =
+  let check =
+    match item with
+    | Holding owner ->
+      let read = rt.fs.temporaryPath owner
+      Expect.isTrue "the first element is still readable" (read = Ok path)
+    | Vacant -> exists rt.fs path shared
+  let _ = rt.concurrency.send results check
+  Vacant
+
+mapped : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let mapped shared rt path temp =
+  let c = rt.concurrency
+  let observations = c.channel 4
+  let input = [| Holding temp, Vacant |]
+  let step = replace rt path shared observations
+  let checked =
+    if shared then
+      let updates = Array.map step input
+      let original =
+        match Array.unsafeGet 0 input with
+        | Holding owner -> rt.fs.temporaryPath owner = Ok path
+        | Vacant -> false
+      original && updates = [| Vacant, Vacant |]
+    else
+      Array.map step input = [| Vacant, Vacant |]
+  let _ = c.close observations
+  let results = Async.collect c observations
+  let after = exists rt.fs path false
+  Expect.all [
+    Expect.isTrue "the original alias and replacements have their expected values" checked,
+    Expect.isTrue "each element ran exactly once" (List.length results = 2),
+    Expect.all results,
+    after
+  ]
+
+receive : Runtime -> Path -> Channel Io.Temporary -> Unit -> Test.Check / { Concurrency, FileSystem }
+let receive rt path channel _ =
+  match rt.concurrency.recv channel with
+  | Some owner -> lastUse rt path owner
+  | None -> Expect.fail "no message for the receiving task"
+
+join : Concurrency -> (Unit -> 'a / 'e) -> Nursery -> 'a / { Concurrency | 'e }
+let join c work scope = c.await (c.spawn scope work)
+
+transferred : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let transferred rt path temp =
+  let c = rt.concurrency
+  let messages = c.channel 1
+  let _ = c.send messages temp
+  let _ = c.close messages
+  let before = exists rt.fs path true
+  let observed = c.scope (join c (receive rt path messages))
+  let after = exists rt.fs path false
+  Expect.all [before, observed, after]
+
+removeItem : Concurrency -> Channel 'a -> Bool / { Concurrency }
+let removeItem c channel =
+  match c.recv channel with
+  | Some _ -> true
+  | None -> false
+
+sharedMessage : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let sharedMessage rt path temp =
+  let c = rt.concurrency
+  let messages = c.channel 2
+  let _ = c.send messages temp
+  let _ = c.send messages temp
+  let _ = c.close messages
+  let first = removeItem c messages
+  let kept = exists rt.fs path true
+  let second = c.scope (join c (receive rt path messages))
+  let gone = exists rt.fs path false
+  Expect.all [Expect.isTrue "the first message was present" first, kept, second, gone]
+
 tests : Test.Suite Test.Context { Concurrency, FileSystem }
 let tests = Test.describe "last use of native resources" [
   Test.test "a final argument is released before the next effect" (withOwner lastUse),
   Test.test "a returned closure holds its resource across calls" (withOwner captured),
+  Test.test "a saved partial application releases its prefix on the final call" (withOwner saved),
+  Test.test "a tag-only observation holds the complete resource-bearing Result" (withOwner tagOnly),
   Test.test "a duplicated field survives the first consumption only" (withOwner aliased),
   Test.test "the selected reader retains its argument" (withOwner (discard true)),
   Test.test "the non-reading branch releases the unused argument on entry" (withOwner (discard false)),
   Test.test "overwriting the final repeated element closes the file" (withOwner overwrite),
   Test.test "a shared array keeps its file after a copying update" (withOwner snapshot),
+  Test.test "a private mapped slot releases its old payload before the next callback" (withOwner (mapped false)),
+  Test.test "a retained array keeps the payload alive through every callback" (withOwner (mapped true)),
   Test.test "a buffered message owns the file until receipt" (withOwner send),
+  Test.test "a child task consuming the last message removes its file" (withOwner transferred),
+  Test.test "the last of two published aliases is released in the receiving task" (withOwner sharedMessage),
   Test.test "a send after close discards its sole owner immediately" (withOwner closed)
 ]
