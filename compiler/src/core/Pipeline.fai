@@ -13,6 +13,8 @@ internal type Stage =
 internal type Source =
   | Buffer Int DataOp.Element
   | Spine Int
+  | Chunks Int
+  | MappedChunks Int Int Callback
   | Range Bool Int Int
   | Indices Int
   | Copies Int Int
@@ -63,6 +65,7 @@ let captures loop = Set.toList (List.foldl capture Set.empty (callbacks loop))
 
 let node body id = Dict.get (FunctionalOptimize.bare body id) body.nodes
 
+internal application : FunctionInfo.Typed -> Int -> Option (String * String * List Int)
 let application typed id =
   match node typed.body id with
   | Some (Functional.Application callee args) ->
@@ -74,6 +77,39 @@ let application typed id =
         if sig.arity = List.length args then Some (name.scope, name.binding, args) else None
       | _ -> None
   | _ -> None
+
+// Repeating a computed operand can force a global, trap, or produce a
+// distinct list. Only previously bound inputs and literal counts may be
+// shared by the take and drop. Each call must be the standard definition.
+let sameCount body n m =
+  match (node body n, node body m) with
+  | (Some (Functional.Local a), Some (Functional.Local b)) -> a = b
+  | (Some (Functional.Constant (Functional.Number a)), Some (Functional.Constant (Functional.Number b))) ->
+    a = b
+  | _ -> false
+
+let prefix typed taken n xs =
+  match application typed taken with
+  | Some ("List", "take", [m, ys]) ->
+    match (node typed.body xs, node typed.body ys) with
+    | (Some (Functional.Local a), Some (Functional.Local b)) ->
+      if a = b && sameCount typed.body n m then Some [m, ys] else None
+    | _ -> None
+  | _ -> None
+
+internal reversedPrefix : Context -> Int -> Option (List Int)
+let reversedPrefix ctx site =
+  let typed = ctx.typed
+  if not (ctx.options.collections && ctx.options.fusion) || Library.reserved typed.body.id.scope then
+    None
+  else
+    match application typed site with
+    | Some ("List", "append", [first, last]) ->
+      match (application typed first, application typed last) with
+      | (Some ("List", "reverse", [taken]), Some ("List", "drop", [n, xs])) ->
+        prefix typed taken n xs
+      | _ -> None
+    | _ -> None
 
 // Reordering two stages is legal only if the inner one cannot observe
 // another call, fail, or diverge. Keep arbitrary calls, partial division,
@@ -202,10 +238,7 @@ let builder ctx site name f source =
     match (input, stages) with
     | (Buffer _ _, [Map _]) ->
       let rep = Anf.representation ctx.options.spread result
-      if ctx.options.mapReuse && rep <> Anf.Word && element ctx source = result then
-        Replace kind rep
-      else
-        ordinary
+      if ctx.options.mapReuse && element ctx source = result then Replace kind rep else ordinary
     | _ -> ordinary
   Some { consumer = consumer, source = input, stages = stages }
 
@@ -262,6 +295,47 @@ let pure ctx arity id =
   | Some (_, effect, _) -> effect = Poly.pure
   | None -> false
 
+let chunks ctx source =
+  if not ctx.options.fusion then
+    None
+  else
+    match application ctx.typed source with
+    | Some ("List", "concat", [lists]) -> Some (Chunks lists)
+    | Some ("List", "concatMap", [callback, input]) ->
+      Option.map (MappedChunks source input) (resolve ctx 1 callback)
+    | _ -> None
+
+// On a materialized list there is no intermediate spine to remove. Avoid
+// cloning a partial or unknown callback into a separate traversal. A small
+// complete literal can still inline its strict left-to-right fold, and a
+// larger ordered literal can use the separate bounded expansion.
+let listFold ctx consumer callback source =
+  let (input, stages) = chain ctx "List" source 8 []
+  let loop = Some { consumer = consumer, source = input, stages = stages }
+  match (input, stages) with
+  | (Spine site, []) ->
+    let direct =
+      match node ctx.typed.body site with
+      | Some (Functional.ListValue items) ->
+        List.length items <= 8 && Anf.resourceFree (element ctx site)
+      | _ -> false
+    if direct || total ctx callback then loop else None
+  | _ -> loop
+
+let fold ctx scope callback initial source =
+  let grouped = if scope = "List" then chunks ctx source else None
+  if scope = "Array" || (scope = "List" && (Option.isSome grouped || pure ctx 2 callback)) then
+    match resolve ctx 2 callback with
+    | Some f ->
+      let consumer = Fold f initial
+      match grouped with
+      | Some lists -> Some { consumer = consumer, source = lists, stages = [] }
+      | None ->
+        if scope = "List" then listFold ctx consumer f source else consume ctx scope consumer source
+    | None -> None
+  else
+    None
+
 let search ctx scope name callback source =
   if name = "member" then
     consume ctx scope (Member callback) source
@@ -300,13 +374,7 @@ let identify ctx site =
         | None -> None
       else
         search ctx "Array" name callback source
-    | Some (scope, "foldl", [callback, initial, source]) ->
-      if scope = "Array" || (scope = "List" && pure ctx 2 callback) then
-        match resolve ctx 2 callback with
-        | Some f -> consume ctx scope (Fold f initial) source
-        | None -> None
-      else
-        None
+    | Some (scope, "foldl", [callback, initial, source]) -> fold ctx scope callback initial source
     | Some (scope, "sum", [source]) ->
       if scope = "Array" || scope = "List" then consume ctx scope Sum source else None
     | Some ("List", "map", [callback, source]) -> mapList ctx site callback source

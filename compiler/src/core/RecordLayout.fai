@@ -74,7 +74,8 @@ let select typed evidence site owner value name builder =
   | Some fields ->
     match FieldRow.offset name fields with
     | None -> Anf.error "unknown field in a closed record" builder
-    | Some offset -> Anf.project site value offset (List.length fields) builder
+    | Some offset ->
+      Anf.typedField false (Dict.get site typed.types) site value offset (List.length fields) builder
   | None ->
     match Option.andThen Poly.fields (Dict.get owner typed.types) with
     | None -> Anf.error "missing record layout" builder

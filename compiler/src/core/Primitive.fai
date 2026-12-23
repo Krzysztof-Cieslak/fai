@@ -61,6 +61,14 @@ let concat = {
   symbol = "fai_string_concat"
 }
 
+internal reversePrefix : Spec
+let reversePrefix = {
+  borrowed = [false, false],
+  inputs = [int, Poly.list a],
+  output = Poly.list a,
+  symbol = "fai_list_reverse_prefix"
+}
+
 internal lookup : String -> Option Spec
 let lookup name =
   match name with

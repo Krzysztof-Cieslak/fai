@@ -63,8 +63,22 @@ let branch _ =
 let earlier _ =
   let text =
     "f : { a : String, b : String } -> String\nlet f p =\n  if p.a = \"\" then p.b else\n    let {a,b} = p\n    a ++ b"
-  ScalarCodeTests.inspect text (fun fn ->
-    count "fai_take_fields" fn = 1 && count "fai_data_field" fn = 2)
+  let counts options =
+    let db = FunctionalBackend.configure options (DataTests.source text)
+    let (_, reply) = Query.get (FunctionalBackend.Object (Global.name "M" "f")) db
+    match reply.result with
+    | Ok (FunctionalBackend.Native { functions = fn :: _ | _ }) -> [
+      count "fai_take_fields" fn,
+      count "fai_data_field" fn,
+      count "fai_data_peek" fn
+    ]
+    | _ -> []
+  let enabled = FunctionalOptimize.enabled
+  Expect.isTrue "only the condition can borrow; the return and transfer need owners" (counts enabled = [
+    1,
+    1,
+    1
+  ] && counts { enabled with borrow = false } = [1, 2, 0])
 
 let returned _ =
   let text =
@@ -103,7 +117,7 @@ let tests = Test.describe "field transfers" [
   Test.test "a singleton record transfers its only field" (fun _ ->
     transfer "f : { text : String } -> String\nlet f p = p.text" 1),
   Test.test "two disjoint branches can both consume a product" branch,
-  Test.test "a condition read retains ordinary ownership" earlier,
+  Test.test "a condition read borrows before the separate transfer" earlier,
   Test.test "the branch returning the parent keeps its contents" returned,
   Test.test "a reversed pair consumes its own cell without another token" swapped,
   Test.test "generic projections retain descriptor checks" unknown,

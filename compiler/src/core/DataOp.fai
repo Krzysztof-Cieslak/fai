@@ -25,6 +25,8 @@ internal type Code =
   | ByteAt Bounds
   | Get Element Bounds
   | SetAt Element Bounds
+  | TakeSlot Element Bounds
+  | PutSlot Element Bounds
   | Push Element
   | PushImmediate Bounds
   | PushReserved Element Bounds
@@ -59,9 +61,12 @@ let borrowed op =
   match op with
   | Length | ByteLength | TextLength -> [true]
   | StoreProduct width _ -> List.map (fun _ -> false) (List.range 0 (width + 2))
-  | ByteAt _ | Get _ _ | ImmediateCompare _ | Structural _ _ | RawOrder -> [true, true]
+  | ByteAt _ | Get _ _ | TakeSlot _ _ | ImmediateCompare _ | Structural _ _ | RawOrder -> [
+    true,
+    true
+  ]
   | Slice -> [false, false, true]
-  | SetAt _ _ | Substring | AppendInt -> [false, false, false]
+  | SetAt _ _ | PutSlot _ _ | Substring | AppendInt -> [false, false, false]
   | Take | Drop | Push _ | PushImmediate _ | PushReserved _ _ | Repeat -> [false, false]
   | Bits "complement" -> [false]
   | Bits _ -> [false, false]

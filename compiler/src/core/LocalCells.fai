@@ -1,0 +1,150 @@
+module LocalCells
+
+// Keep the original acquisition of each field, the duplicate at each
+// projection and the reverse-order release of the group. Only the private
+// parent cell disappears. In particular, an intervening effect cannot move
+// a native handle's finalizer to an earlier point.
+type Shape = { tag : Int, width : Int }
+
+type Uses = {
+  blocked : Set Int,
+  converted : Set Int,
+  incoming : Dict Int (List Int),
+  made : Dict Int Shape,
+  observed : Dict Int Int,
+  sent : Set Int
+}
+
+let empty = {
+  blocked = Set.empty,
+  converted = Set.empty,
+  incoming = Dict.empty,
+  made = Dict.empty,
+  observed = Dict.empty,
+  sent = Set.empty
+}
+
+let exclude state ids = { state with
+  blocked = List.foldl (fun seen id -> Set.insert id seen) state.blocked ids
+}
+
+let converted repr known binding =
+  match binding.op with
+  | Anf.Encode _ -> Set.insert binding.id known
+  | Anf.Box id ->
+    match Dict.get id repr with
+    | Some (Anf.Spread _) -> Set.insert binding.id known
+    | _ -> known
+  | Anf.Decode id -> Set.insert id known
+  | _ -> known
+
+observe : Dict Int Anf.Rep -> Uses -> Anf.Binding -> Uses
+let observe repr state binding =
+  match binding.op with
+  | Anf.Make tag fields ->
+    let next = exclude state fields
+    let width = List.length fields
+    let word id = Dict.get id repr = Some Anf.Word && not (Set.member id state.converted)
+    if width <= 0 || width > 8 || not (List.all word fields) then
+      next
+    else
+      { next with made = Dict.insert binding.id { tag = tag, width = width } next.made }
+  | Anf.Field base index width ->
+    if index < 0 || index >= width || Dict.getOr width base state.observed <> width || Set.member binding.id state.converted then
+      exclude state [base]
+    else
+      { state with observed = Dict.insert base width state.observed }
+  | Anf.Tag _ _ -> state
+  | _ -> exclude state (Anf.inputs binding.op)
+
+// Every predecessor of a single-argument join must deliver the same
+// shape. A shared producer or another use of the joined value prevents
+// the rewrite. The continuation remains one block.
+inspect : Dict Int Anf.Rep -> Uses -> Anf.Block -> Uses
+let inspect repr state block =
+  let current = List.foldl (observe repr) state block.bindings
+  match block.exit with
+  | Anf.Jump target [source] ->
+    let previous = Dict.getOr [] target current.incoming
+    let checked = if Set.member source current.sent then exclude current [source] else current
+    { checked with
+      incoming = Dict.insert target (source :: previous) checked.incoming,
+      sent = Set.insert source checked.sent
+    }
+  | _ -> exclude current (Anf.operands block.exit)
+
+eligible : Uses -> Int -> Shape -> Bool
+let eligible uses id shape =
+  not (Set.member id uses.blocked) && Dict.getOr shape.width id uses.observed = shape.width
+
+let local uses id shape =
+  Dict.member id uses.observed && not (Set.member id uses.sent) && eligible uses id shape
+
+join : Uses -> Dict Int Shape -> Anf.Block -> Dict Int Shape
+let join uses known block =
+  match (block.label.params, Dict.get block.label.id uses.incoming) with
+  | ([id], Some (first :: rest)) ->
+    match Dict.get first uses.made with
+    | None -> known
+    | Some shape ->
+      let sources = first :: rest
+      let valid key = Dict.get key uses.made = Some shape && eligible uses key shape
+      if local uses id shape && List.all valid sources then
+        List.foldl (fun acc key -> Dict.insert key shape acc) known (id :: sources)
+      else
+        known
+  | _ -> known
+
+rewrite : Dict Int Shape -> Anf.Binding -> Anf.Binding
+let rewrite known binding =
+  match binding.op with
+  | Anf.Make _ fields ->
+    if Dict.member binding.id known then { binding with op = Anf.Pack fields } else binding
+  | Anf.Field base index _ ->
+    if Dict.member base known then { binding with op = Anf.Part base index } else binding
+  | Anf.Tag base layout ->
+    match Dict.get base known with
+    | None -> binding
+    | Some shape ->
+      let ordinal =
+        match layout with
+        | TagLayout.Bit _ -> 0
+        | _ -> shape.tag
+      { binding with op = Anf.Tag base (TagLayout.Constant ordinal) }
+  | _ -> binding
+
+let makes binding =
+  match binding.op with
+  | Anf.Make _ _ -> true
+  | _ -> false
+
+internal optimize : Anf.Function -> Anf.Function
+let optimize fn =
+  if not (List.any (fun block -> List.any makes block.bindings) fn.blocks) then
+    fn
+  else
+    let cost n block = n + List.length block.bindings + 1
+    if List.foldl cost 0 fn.blocks > 512 then
+      fn
+    else
+      let boundary known block = List.foldl (converted fn.repr) known block.bindings
+      let initial = { empty with converted = List.foldl boundary Set.empty fn.blocks }
+      let uses = List.foldl (inspect fn.repr) initial fn.blocks
+      let candidates = Dict.filter (local uses) uses.made
+      let known = List.foldl (join uses) candidates fn.blocks
+      if Dict.isEmpty known then
+        fn
+      else
+        let rewriteBlock block = { block with bindings = List.map (rewrite known) block.bindings }
+        let replace id shape repr = Dict.insert id (Anf.Fields shape.width) repr
+        let retain acc binding =
+          match binding.op with
+          | Anf.Part _ _ -> Dict.remove binding.id acc
+          | _ -> acc
+        let blocks = List.map rewriteBlock fn.blocks
+        let remaining acc b = List.foldl retain acc b.bindings
+        { fn with
+          blocks = blocks,
+          projections = List.foldl remaining fn.projections blocks,
+          repr = Dict.foldl replace fn.repr known
+        }

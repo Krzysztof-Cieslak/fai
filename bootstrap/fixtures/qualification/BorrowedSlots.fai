@@ -1,0 +1,54 @@
+module BorrowedSlots
+
+type Key 'a =
+  | Key 'a
+
+type Slot 'a =
+  | Full (Key 'a) String
+
+probe : 'a -> Int -> Array (Slot 'a) -> Int
+let probe needle index items =
+  let Full (Key stored) label = Array.unsafeGet index items
+  if stored = needle then String.length label + Array.length items else 0
+
+let change key items =
+  let Full (Key before) label = Array.unsafeGet 0 items
+  let revised = Array.unsafeSet 0 (Full (Key key) "new") items
+  (before, label, revised)
+
+let reader items =
+  let Full (Key stored) label = Array.unsafeGet 0 items
+  fun needle -> if stored = needle then label else "missing"
+
+let same needle pair =
+  let (stored, _) = pair
+  (stored = needle, pair)
+
+let dynamic n = [| Full (Key n) ("old" ++ Int.toString (n % 10)) |]
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let print n = rt.console.writeLine (Int.toString n)
+  let smallest = -9223372036854775808
+  let largest = 9223372036854775807
+  let first = dynamic largest
+  let _ = print (probe largest 0 first)
+  let _ = print (probe smallest 0 first)
+  let (prior, label, changed) = change smallest (dynamic largest)
+  let _ = print prior
+  let _ = rt.console.writeLine label
+  let _ = print (probe smallest 0 changed)
+  let read = reader (dynamic smallest)
+  let _ = rt.console.writeLine (read smallest)
+  let _ = rt.console.writeLine (read largest)
+  let (left, right) =
+    Async.parallel2 rt.concurrency (fun _ -> probe largest 0 first) (fun _ -> probe largest 0 first)
+  let _ = print (left + right)
+  let _ = print (probe largest 0 first)
+  let floats = [| Full (Key (-0.0)) "zero" |]
+  let _ = print (probe (-0.0) 0 floats)
+  let _ = print (probe 0.0 0 floats)
+  let (ok, pair) = same (-0.0) (-0.0, "raw")
+  let (x, text) = pair
+  let _ = print (if ok then Float.toBits x else 1)
+  rt.console.writeLine text

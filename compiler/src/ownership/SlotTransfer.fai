@@ -1,0 +1,120 @@
+module SlotTransfer
+
+// The mapping loop has one private buffer in its accumulator slot.
+// No instruction can read, publish or transfer that buffer between
+// moving out the current element and restoring the very same slot.
+type Stage =
+  | Ready
+  | Taken DataOp.Element DataOp.Bounds
+  | Filled Int
+  | Invalid
+
+type Loop = { array : Int, index : Int }
+
+let moves op =
+  match op with
+  | Anf.Native (DataOp.TakeSlot _ _) _ | Anf.Native (DataOp.PutSlot _ _) _ -> true
+  | _ -> false
+
+let involved step =
+  match step with
+  | Owned.Eval binding _ -> moves binding.op
+  | _ -> false
+
+// The parent must transfer a separate owner into the generated entry.
+// This includes callbacks that also capture the original array: their
+// access is to the old value, which forces a copy at Unique.
+moving : Anf.Function -> Bool
+let moving fn = List.any (fun b -> List.any (fun item -> moves item.op) b.bindings) fn.blocks
+
+let uses array block =
+  let count args = List.length (List.filter (fun id -> id = array) args)
+  let step total b = total + count (Anf.inputs b.op)
+  List.foldl step (count (Anf.operands block.exit)) block.bindings
+
+let source name bindings =
+  let unique b =
+    match b.op with
+    | Anf.Native DataOp.Unique [_] -> [b.id]
+    | _ -> []
+  let supplied b =
+    match b.op with
+    | Anf.Direct callee (_ :: _ :: _ :: array :: _) -> if callee = name then [array] else []
+    | _ -> []
+  match List.concatMap supplied bindings with
+  | [array] -> if List.member array (List.concatMap unique bindings) then Some array else None
+  | _ -> None
+
+internal validSources : Anf.Definition -> Bool
+let validSources def =
+  let check name fn valid =
+    if not valid || not (moving fn) then
+      valid
+    else
+      let all = List.concatMap (fun b -> b.bindings) def.entry.blocks
+      match source name all with
+      | Some array -> List.sum (List.map (uses array) def.entry.blocks) = 1
+      | None -> false
+  Dict.foldl check true def.generated
+
+let held loop stage id =
+  match stage with
+  | Filled result -> id = result || id = loop.array
+  | _ -> id = loop.array
+
+let advance loop stage step =
+  match step with
+  | Owned.Eval { op = Anf.Native (DataOp.TakeSlot elem mode) [array, index] | _ } None ->
+    if stage = Ready && array = loop.array && index = loop.index then Taken elem mode else Invalid
+  | Owned.Eval { id, op = Anf.Native (DataOp.PutSlot elem mode) [array, index, value] | _ } None ->
+    if stage = Taken elem mode && array = loop.array && index = loop.index && value <> array then
+      Filled id
+    else
+      Invalid
+  | Owned.Eval binding _ ->
+    if involved step || List.any (held loop stage) (Anf.inputs binding.op) then Invalid else stage
+  | Owned.Dup id | Owned.Drop id | Owned.Reset id -> if held loop stage id then Invalid else stage
+
+type Check = { entries : Dict Int Stage, restored : Bool, valid : Bool }
+
+let route stage entries label =
+  let previous = Dict.getOr stage label entries
+  Dict.insert label (if previous = stage then stage else Invalid) entries
+
+let restored loop stage args =
+  match (stage, args) with
+  | (Filled result, _ :: _ :: _ :: next :: _) ->
+    next = result && List.filter (held loop stage) args = [result]
+  | _ -> false
+
+block : Loop -> Check -> Owned.Block -> Check
+let block loop check item =
+  let before = Dict.getOr Invalid item.label.id check.entries
+  let after = List.foldl (advance loop) before item.steps
+  let valid =
+    match item.exit with
+    | Anf.Return id -> after = Ready && id = loop.array
+    | Anf.Trap -> true
+    | Anf.Recur args -> restored loop after args
+    | Anf.Link _ _ -> false
+    | _ -> not (List.any (held loop after) (Anf.operands item.exit))
+  {
+    entries = List.foldl (route after) check.entries (Anf.targets item.exit),
+    restored = check.restored || (match item.exit with
+    | Anf.Recur _ -> valid
+    | _ -> false),
+    valid = check.valid && valid && after <> Invalid
+  }
+
+internal valid : Owned.Function -> Bool
+let valid fn =
+  if not (List.any (fun b -> List.any involved b.steps) fn.blocks) then
+    true
+  else
+    match fn.original.arguments with
+    | index :: _ :: _ :: array :: _ ->
+      let initial = { entries = Dict.singleton 0 Ready, restored = false, valid = true }
+      let state = List.foldl (block { array = array, index = index }) initial fn.blocks
+      let ordered = not (List.member Invalid (Dict.values state.entries))
+      ordered && state.valid && state.restored && not (Set.member array fn.loans) && fn.original.id < 0 && List.isEmpty fn.original.captures
+    | _ -> false

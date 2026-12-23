@@ -131,9 +131,12 @@ def shapes(row):
     for obj in row["objects"]:
         batch_file = Path(obj["object"]).with_name("batch.json")
         batch = json.loads(batch_file.read_bytes())
+        entry = batch["functions"][0]
         result[obj["name"]] = {
             "hash": compiler.file_digest(batch_file),
-            "entry": batch["functions"][0]["signature"],
+            "entry": entry["signature"],
+            "selfCalls": sum(op["call"][0] == entry["signature"]["name"]
+                             for block in entry["blocks"] for op in block["ops"] if "call" in op),
             "imports": [entry["name"] for entry in batch["imports"]],
             "blocks": sum(len(fn["blocks"]) for fn in batch["functions"]),
         }

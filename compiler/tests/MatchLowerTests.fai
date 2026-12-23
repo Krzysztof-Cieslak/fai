@@ -110,6 +110,33 @@ let family width ordinal =
   let large = { count = width, name = Global.name "M" "B", tag = ordinal }
   TagLayout.classify [other, large]
 
+let variant tag count = { count = count, name = Global.name "M" (Int.toString tag), tag = tag }
+
+let conflicting _ =
+  let a = TagLayout.domain [variant 0 0, variant 1 1]
+  let b = TagLayout.domain [variant 0 1, variant 1 0]
+  let result = TagLayout.union a b
+  Expect.isTrue "no shared unique ordinal" (result.immediate = TagLayout.Several && result.boxed = TagLayout.Several && TagLayout.layout result = TagLayout.Mixed)
+
+let mixed _ =
+  let boxed = TagLayout.domain [variant 0 1, variant 1 1]
+  let sometimes = TagLayout.domain [variant 0 0, variant 1 1]
+  let combined = TagLayout.union boxed sometimes
+  Expect.isTrue "a single possible immediate excludes unconditional loads" (TagLayout.layout boxed = TagLayout.Compact && TagLayout.layout combined = TagLayout.Mixed && combined.immediate = TagLayout.Single 0)
+
+let oneBox _ =
+  let family = [variant 0 0, variant 1 9, variant 2 0]
+  let source =
+    "type T = | First | Node Int | Last\nlet f value = match value with | First -> 4 | Node _ -> 5 | Last -> 6"
+  let choose op =
+    match op with
+    | Machine.Select _ _ _ -> true
+    | _ -> false
+  let emitted fn =
+    let ops = ScalarCodeTests.operations fn
+    TagLayout.classify family = TagLayout.OneBox 1 && List.any bit ops && List.any choose ops && not (List.any header ops || List.member "fai_data_tag" (ScalarCodeTests.calls fn))
+  ScalarCodeTests.inspect source emitted
+
 let edit _ =
   let source field pattern =
     "module M\ntype T = | A " ++ field ++ " | B Int\nlet f x = match x with | A " ++ pattern ++ " -> true | B _ -> false"
@@ -126,6 +153,9 @@ let edit _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "lowering match tests and continuations" [
+  Test.test "two immediate alternatives keep the unique boxed ordinal" oneBox,
+  Test.test "conflicting observations lose both unique tags" conflicting,
+  Test.test "a mixed observation clears the always-boxed fact" mixed,
   Test.test "list emptiness uses the immediate bit" (fun _ ->
     immediate "let f xs = match xs with | [] -> true | _ :: _ -> false" Machine.Different),
   Test.test "a boxed first case tests the clear bit" (fun _ ->

@@ -1,0 +1,51 @@
+module Iterations
+
+type Point = { x : Float, y : Float }
+
+advance : Point -> Point
+let advance p = { x = p.y, y = p.x + 1.0 }
+
+let step xs = Array.map advance xs
+
+let run i n xs = if i >= n then xs else run (i + 1) n (step xs)
+
+let increment n = n + 1
+
+let count n xs i = if i >= n then xs else count n (Array.map increment xs) (i + 1)
+
+let halve x = x * 0.5
+
+let decay i n xs = if i >= n then xs else decay (i + 1) n (Array.map halve xs)
+
+let report n =
+  let _ = stdConsole.writeLine (Int.toString n)
+  n + 10
+
+let ordered i n xs = if i >= n then xs else ordered (i + 1) n (Array.map report xs)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let print n = rt.console.writeLine (Int.toString n)
+  let real f = rt.console.writeLine (Float.toString f)
+  let first = { x = 1.0, y = 3.0 }
+  let original = [| first, { x = 4.0, y = 5.0 }, first |]
+  let result = run (-1) 2 original
+  let _ = real (Array.unsafeGet 0 result).x
+  let _ = real (Array.unsafeGet 1 result).y
+  let _ = real (Array.unsafeGet 2 result).y
+  let _ = real (Array.unsafeGet 0 original).x
+  let _ = real first.y
+  let _ = real (Array.unsafeGet 1 (run 8 7 result)).y
+  let _ = print (Array.length (run 0 7 [||]))
+  let singleton = run 0 20001 [| first |]
+  let _ = real (Array.unsafeGet 0 singleton).x
+  let boundaries =
+    count 9223372036854775807 [| 9223372036854775807, -9223372036854775808 |] 9223372036854775805
+  let _ = print (Array.unsafeGet 0 boundaries)
+  let _ = print (Array.unsafeGet 1 boundaries)
+  let raw = decay 0 3 [| 2.0, -0.0, 4.0, 8.0, 12.0 |]
+  let _ = real (Array.unsafeGet 0 raw)
+  let _ = print (Float.toBits (Array.unsafeGet 1 raw))
+  let _ = real (Array.unsafeGet 4 raw)
+  let _ = print (Array.sum (count 10000 [| 2, 5, 8 |] 0))
+  print (Array.sum (ordered 0 2 [| 4, 9 |]))

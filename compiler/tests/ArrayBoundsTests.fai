@@ -137,8 +137,48 @@ let wrappingEdit _ =
   let same a b = facts "at" a = facts "at" b && a.output = b.output
   Expect.isTrue "a wrapping call must lose the nonnegative entry proof again after a revert" (checks original "at" = Some true && checks changed "at" = Some false && same changed clean && same restored original)
 
+let minimum _ =
+  let (argument, b) = Anf.add 0 Anf.Raw (Anf.Literal (-9223372036854775808)) (Anf.begin [])
+  let shape = { inputs = [], output = Anf.Raw }
+  match Anf.function (-1) shape [] [] (Anf.finish (Anf.Return argument) b) with
+  | Ok entry ->
+    let evidence = IndexProof.prepare entry
+    let edges = RangeRelation.arguments evidence [argument] [RangeRelation.Param 0] Bounds.empty
+    Expect.isTrue "the minimum integer cannot be negated into a valid signature edge" (Dict.isEmpty edges)
+  | Err message -> Expect.fail message
+
+let externalExit _ =
+  let other =
+    "module Other\npublic choose : Array Int -> (Int * Array Int)\nlet choose xs = (0, [| 42 |])"
+  let text = "module M\nlet choose xs = Other.choose xs"
+  let source = FunctionalBackend.put "Other" (Bytes.fromString other) base
+  let db =
+    FunctionalBackend.put "M" (Bytes.fromString text) (FunctionalBackend.members [
+      "M",
+      "Other",
+      arrays,
+      ints
+    ] source)
+  let (_, result) = Query.get (FunctionalBackend.Lower (Global.name "M" "choose")) db
+  match result.result with
+  | Ok (FunctionalBackend.Body def) ->
+    let fn = def.entry
+    let points = IndexProof.points (IndexProof.prepare fn) IndexProof.none fn
+    let call item =
+      match item.site with
+      | IndexProof.Call id _ -> id = Global.name "Other" "choose"
+      | _ -> false
+    let exit item =
+      match item.site with
+      | IndexProof.Return _ -> true
+      | _ -> false
+    Expect.isTrue "qualified identity distinguishes a returning call from a loop" (fn.shape.output = Anf.IntState && List.any call points && List.length (List.filter exit points) = 1)
+  | _ -> Expect.fail "missing split call"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "private entry and result bounds" [
+  Test.test "the minimum integer argument supplies no small offset" minimum,
+  Test.test "a split call with the same name in another file has a real return" externalExit,
   Test.test "a wrapping caller edit and revert match fresh facts and objects" wrappingEdit,
   Test.test "dominating external zero and an ascending loop" (fun _ -> verify dot "dot" false),
   Test.test "preserve masked buckets across recursive probes" (fun _ -> verify probe "probe" false),

@@ -79,6 +79,8 @@ let native value =
   | DataOp.ByteAt policy -> tag "byte" [bounds policy]
   | DataOp.Get ty policy -> tag "get" [element ty, bounds policy]
   | DataOp.SetAt ty policy -> tag "set" [element ty, bounds policy]
+  | DataOp.TakeSlot ty policy -> tag "takeSlot" [element ty, bounds policy]
+  | DataOp.PutSlot ty policy -> tag "putSlot" [element ty, bounds policy]
   | DataOp.Push ty -> tag "push" [element ty]
   | DataOp.PushImmediate proof -> tag "pushImmediate" [bounds proof]
   | DataOp.PushReserved ty proof -> tag "pushReserved" [element ty, bounds proof]
@@ -105,6 +107,7 @@ let discriminator layout =
   | TagLayout.General -> tag "general" []
   | TagLayout.Constant ordinal -> tag "constant" [number ordinal]
   | TagLayout.Bit ordinal -> tag "bit" [number ordinal]
+  | TagLayout.OneBox ordinal -> tag "oneBox" [number ordinal]
   | TagLayout.Immediate -> tag "immediate" []
   | TagLayout.Compact -> tag "compact" []
   | TagLayout.Mixed -> tag "mixed" []
@@ -228,8 +231,11 @@ let function fn = object [
   ("parameters", ids fn.original.arguments),
   ("captures", ids fn.original.captures),
   ("counts", table number count fn.original.counts),
+  ("projections", table number bool fn.original.projections),
+  ("peeks", table number number fn.peeks),
   ("loans", ids (Set.toList fn.loans)),
   ("cursors", ids (Set.toList fn.cursors)),
+  ("tree", JsonText.option number fn.tree),
   ("closures", table number placement fn.closures),
   ("blocks", array (List.map block fn.blocks))
 ]

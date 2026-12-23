@@ -18,9 +18,21 @@ let failure state text =
 
 let count state id = Dict.getOr 0 id state.owners
 
+// An entry loan belongs to the caller for the entire call. A borrowed
+// field or array element also needs the actual parent still to be alive,
+// including after every other operand of its current operation transfers.
+alive : Context -> State -> Int -> Bool
+let alive ctx state owner =
+  not (Dict.member owner ctx.fn.peeks) && (Set.member owner ctx.fn.loans || count state owner > 0)
+
 available : Context -> State -> Int -> Bool
 let available ctx state id =
-  Set.member id state.defined && (not (Owned.owned ctx.ownership id) || count state id > 0)
+  if not (Set.member id state.defined) then
+    false
+  else
+    match Dict.get id ctx.fn.peeks with
+    | Some owner -> alive ctx state owner
+    | None -> not (Owned.owned ctx.ownership id) || count state id > 0
 
 define : Context -> State -> Int -> State
 let define ctx state id =
@@ -33,7 +45,9 @@ let define ctx state id =
 
 duplicate : Context -> State -> Int -> State
 let duplicate ctx state id =
-  if not (Owned.tracked ctx.ownership id && available ctx state id) then
+  if Dict.member id ctx.fn.peeks then
+    failure state "a borrowed slot cannot be duplicated"
+  else if not (Owned.tracked ctx.ownership id && available ctx state id) then
     failure state "duplication of an unavailable value"
   else
     { state with owners = Dict.insert id (1 + count state id) state.owners }
@@ -75,6 +89,8 @@ let transfer ctx state use =
   | (id, mode) ->
     if not (available ctx state id) then
       failure state "read after release or before definition"
+    else if mode = CallFacts.Consume && Dict.member id ctx.fn.peeks then
+      failure state "a borrowed slot cannot be transferred"
     else if mode = CallFacts.Consume && Owned.tracked ctx.ownership id then
       release state id
     else
@@ -121,7 +137,7 @@ let validCall ctx binding =
   | Anf.First id -> Dict.get id table = Some Anf.IntState && result = Some Anf.Raw
   | Anf.Pack ids ->
     let n = List.length ids
-    n >= 2 && n <= 7 && result = Some (Anf.Fields n) && List.all word ids
+    n >= 1 && n <= 8 && result = Some (Anf.Fields n) && List.all word ids
   | Anf.Part id index ->
     match Dict.get id table with
     | Some (Anf.Fields n) -> index >= 0 && index < n && word binding.id
@@ -145,6 +161,10 @@ let validCall ctx binding =
   | Anf.Tag id layout ->
     match Dict.get id table with
     | Some Anf.Word -> result = Some Anf.Raw
+    | Some (Anf.Fields _) ->
+      match layout with
+      | TagLayout.Constant _ -> result = Some Anf.Raw
+      | _ -> false
     | Some Anf.Niche | Some Anf.PointerOption | Some Anf.Outcome | Some (Anf.Split _ _) ->
       result = Some Anf.Raw && layout = TagLayout.General
     | _ -> false
@@ -188,6 +208,18 @@ let validCall ctx binding =
   | Anf.Unbox id -> word id && not (Anf.tracked table binding.id)
   | _ -> List.all (fun id -> Dict.get id table = Some Anf.Word) (Anf.inputs binding.op)
 
+validPeek : Context -> State -> Anf.Binding -> Bool
+let validPeek ctx state binding =
+  let fn = ctx.fn
+  match Dict.get binding.id fn.peeks with
+  | None -> true
+  | Some owner ->
+    let derives base = Dict.getOr base base fn.peeks = owner && alive ctx state owner
+    match binding.op with
+    | Anf.Native (DataOp.Get DataOp.Uniform _) [base, _] -> derives base
+    | Anf.Field base _ _ -> Dict.member binding.id fn.original.projections && derives base
+    | _ -> false
+
 execute : Context -> State -> Owned.Step -> State
 let execute ctx state step =
   match step with
@@ -198,10 +230,16 @@ let execute ctx state step =
     let cursor id = Set.member id ctx.fn.cursors
     let validCursor =
       match binding.op with
-      | Anf.Field base 1 2 -> cursor base
+      | Anf.Field base index width ->
+        if Option.isSome ctx.fn.tree then
+          cursor base && Dict.member binding.id ctx.fn.original.projections
+        else
+          cursor base && index = 1 && width = 2
       | _ -> false
     if cursor binding.id && not validCursor then
       failure state "borrowed cursor is not a tail of its owner"
+    else if not (validPeek ctx state binding) then
+      failure state "borrowed slot lacks a live uniform source"
     else if not (validCall ctx binding) then
       failure state "invalid argument or result representation"
     else
@@ -368,6 +406,20 @@ let validCounts fn =
     valid && slot && shape
   Dict.foldl verify true fn.original.counts
 
+validPeeks : Owned.Function -> Set Int -> Bool
+let validPeeks fn external =
+  let word id = Dict.get id fn.original.repr = Some Anf.Word
+  let valid slot root ok =
+    ok && word slot && word root && not (Set.member slot external || Dict.member root fn.peeks)
+  let gathered known step =
+    match step with
+    | Owned.Eval binding _ ->
+      if Dict.member binding.id fn.peeks then Set.insert binding.id known else known
+    | _ -> known
+  let block known b = List.foldl gathered known b.steps
+  let incoming b = List.any (fun id -> Dict.member id fn.peeks) b.label.params
+  Dict.isEmpty fn.peeks || (Set.isEmpty fn.cursors && Dict.foldl valid true fn.peeks && not (List.any incoming fn.blocks) && Set.size (List.foldl block Set.empty fn.blocks) = Dict.size fn.peeks)
+
 let validLoans fn =
   let add known entry =
     match entry with
@@ -379,9 +431,17 @@ let validLoans fn =
   let matched = Set.intersection cursors (Set.fromList fn.original.arguments)
   let word id = Dict.get id fn.original.repr = Some Anf.Word
   let single = Set.size matched = 1 && Set.isEmpty (Set.difference matched external)
+  let proved =
+    match fn.tree with
+    | Some root -> Set.member root matched
+    | None -> true
   let valid =
     Set.isEmpty cursors || (single && List.isEmpty fn.original.captures && List.all word (Set.toList cursors))
-  valid && Set.union cursors external = fn.loans
+  let expected =
+    // The same members can be inserted in different orders when following
+    // the original declarations and when gathering derived loans.
+    Set.union (Set.fromList (Dict.keys fn.peeks)) (Set.union cursors external)
+  proved && valid && validPeeks fn external && Set.size expected = Set.size fn.loans && Set.isEmpty (Set.difference expected fn.loans)
 
 internal function : CallFacts.Table -> Owned.Function -> Result Unit String
 let function calls fn =
@@ -413,6 +473,8 @@ let function calls fn =
       Err "invalid parameter ownership class"
     else if not (validLoans fn) then
       Err "invalid cursor or parameter loans"
+    else if not (SlotTransfer.valid fn) then
+      Err "array map did not preserve its private element slot"
     else
       match List.foldl (block ctx) None fn.blocks with
       | None -> Ok ()

@@ -1,0 +1,145 @@
+module BorrowSlotTests
+
+let eval id op = Owned.Eval { id = id, op = op, origin = id } None
+
+let field id base = eval id (Anf.Field base 0 1)
+
+let load = eval 2 (Anf.Native (DataOp.Get DataOp.Uniform DataOp.Checked) [0, 1])
+
+let first = eval 1 (Anf.Literal 0)
+
+let result = eval 5 (Anf.Immediate 1)
+
+let fixture plain steps exit =
+  let signature = { inputs = [Anf.Word], output = Anf.Word }
+  let label = { id = 0, params = [0] }
+  let binding step =
+    match step with
+    | Owned.Eval item _ -> [item]
+    | _ -> []
+  let body = { bindings = List.concatMap binding steps, exit = exit, label = label }
+  let types = List.map (fun n -> (n, if n = 1 || n = 4 then Anf.Raw else Anf.Word)) (List.range 0 7)
+  let fn = {
+    arguments = [0],
+    blocks = [body],
+    captures = [],
+    counts = Dict.empty,
+    id = -1,
+    projections = Dict.singleton 3 plain,
+    repr = Dict.fromList types,
+    shape = signature
+  }
+  let block = {
+    exit = exit,
+    freeNo = None,
+    freeYes = None,
+    inherited = Set.empty,
+    label = label,
+    no = [],
+    steps = steps,
+    storage = None,
+    yes = []
+  }
+  {
+    blocks = [block],
+    closures = Dict.empty,
+    cursors = Set.empty,
+    loans = Set.empty,
+    original = fn,
+    peeks = Dict.empty,
+    signature = { borrowed = [false], reuse = None, shape = signature },
+    tree = None
+  }
+
+let check fn = OwnershipVerify.function Dict.empty fn
+
+let select original expected =
+  let changed = BorrowSlots.optimize Dict.empty original
+  Expect.isTrue "exact owner and verified release schedule" (check original = Ok () && Dict.toList changed.peeks = expected && check changed = Ok () && (not (List.isEmpty expected) || changed = original))
+
+let dropped plain = fixture plain [field 3 0, Owned.Drop 0, Owned.Drop 3, result] (Anf.Return 5)
+
+let read = eval 4 (Anf.Native DataOp.TextLength [3])
+
+let through _ =
+  let code = [first, load, field 3 2, Owned.Drop 2, read, Owned.Drop 3, Owned.Drop 0, result]
+  select (fixture false code (Anf.Return 5)) [(2, 0), (3, 0)]
+
+let forged code exit peeks =
+  let original = fixture false code exit
+  let invalid = { original with loans = Set.fromList (Dict.keys peeks), peeks = peeks }
+  check invalid
+
+let after _ =
+  let code = [first, load, Owned.Drop 0, field 3 2, Owned.Drop 3, result]
+  Expect.isTrue "array release must end the loan" (forged code (Anf.Return 5) (Dict.singleton 2 0) = Err "read after release or before definition")
+
+let nested _ =
+  let code = [first, load, field 3 2, Owned.Drop 0, read, result]
+  let broken = forged code (Anf.Return 5) (Dict.fromList [(2, 0), (3, 0)])
+  Expect.isTrue "the field also needs its array" (broken = Err "read after release or before definition")
+
+let escape _ =
+  let code = [first, load, eval 5 (Anf.Make 0 [2]), Owned.Drop 0]
+  Expect.isTrue "a loan cannot be stored" (forged code (Anf.Return 5) (Dict.singleton 2 0) = Err "a borrowed slot cannot be transferred")
+
+let malformed _ =
+  let code = [first, load, field 3 2, read, Owned.Drop 0, result]
+  let broken = forged code (Anf.Return 5) (Dict.fromList [(2, 0), (3, 2)])
+  Expect.isTrue "an intermediate slot does not own the field" (broken = Err "invalid cursor or parameter loans")
+
+let unverified _ =
+  let code = [field 3 0, read, Owned.Drop 0, result]
+  let fn = fixture true code (Anf.Return 5)
+  let invalid = { fn with
+    loans = Set.singleton 3,
+    original = { fn.original with projections = Dict.empty },
+    peeks = Dict.singleton 3 0
+  }
+  Expect.isTrue "the descriptor might contain raw bits" (check invalid = Err "borrowed slot lacks a live uniform source")
+
+let evaluated source count =
+  let options = { FunctionalOptimize.enabled with inline = false }
+  let input = FunctionalBackend.configure options (DataTests.source source)
+  let (_, response) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) input
+  match response.result with
+  | Ok (FunctionalBackend.Function def) ->
+    Expect.isTrue source (OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def) && Dict.size def.entry.peeks = count)
+  | _ -> Expect.fail source
+
+let late _ =
+  let original = fixture true [field 3 0, Owned.Drop 0, read, Owned.Drop 3, result] (Anf.Return 5)
+  select original []
+
+let unknown _ =
+  let original = fixture true [field 3 0, Owned.Drop 0, Owned.Drop 3, result] (Anf.Return 5)
+  let unknown = { original with original = { original.original with projections = Dict.empty } }
+  select unknown []
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "array and field borrowing" [
+  Test.test "a resource-free field can finish with its owner" (fun _ -> select (dropped true) [
+    (3, 0)
+  ]),
+  Test.test "a function field keeps its release position" (fun _ -> select (dropped false) []),
+  Test.test "a late read keeps a resource-free field owned" late,
+  Test.test "an unknown field class cannot supply a loan" unknown,
+  Test.test "a borrowed field follows its slot to the array" through,
+  Test.test "reject a read after releasing the array" after,
+  Test.test "reject storing a borrowed slot" escape,
+  Test.test "reject a nested read after releasing the array" nested,
+  Test.test "reject a forged intermediate owner" malformed,
+  Test.test "reject a field loan without uniform layout evidence" unverified,
+  Test.test "a generic structural field might contain raw bits" (fun _ ->
+    evaluated "let f key pair = match pair with | (stored, _) -> (stored = key, pair)" 0),
+  Test.test "a concrete field can be inspected before returning its parent" (fun _ ->
+    evaluated "f : String -> (String * Int) -> (Bool * (String * Int))\nlet f key pair = match pair with | (stored, _) -> (stored = key, pair)" 1),
+  Test.test "a generic constructor uniformly stores its type parameter" (fun _ ->
+    evaluated "type Cell 'a = | Cell 'a\nlet f key x = match x with | Cell stored -> (stored = key, x)" 1),
+  Test.test "a scalar conversion retains an owned boundary" (fun _ ->
+    evaluated "f : (Float * Int) -> (Int * (Float * Int))\nlet f p = match p with | (x, _) -> (if x > 0.0 then 1 else 0, p)" 0),
+  Test.test "a captured field can outlive its parent" (fun _ ->
+    evaluated "type Cell = | Cell String\nlet f c = match c with | Cell x -> (fun n -> x = n, c)" 0),
+  Test.test "a method using a callback does not acquire a borrowed closure" (fun _ ->
+    evaluated "type Box = | Box (Int -> Int)\nlet f b = match b with | Box apply -> (apply 1, b)" 0)
+]

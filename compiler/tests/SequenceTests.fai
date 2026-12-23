@@ -1,0 +1,199 @@
+module SequenceTests
+
+let path = Library.key "List"
+
+let folds =
+  "public foldl : ('a -> 'b -> 'a / 'e) -> 'a -> List 'b -> 'a / 'e\nlet foldl f n xs = match xs with | [] -> n | x :: rest -> foldl f (f n x) rest\npublic foldr : ('b -> 'a -> 'a / 'e) -> 'a -> List 'b -> 'a / 'e\nlet foldr f n xs = match xs with | [] -> n | x :: rest -> f x (foldr f n rest)\n"
+
+let prefixes =
+  "public append : List 'a -> List 'a -> List 'a\nlet append xs ys = match xs with | [] -> ys | x :: rest -> x :: append rest ys\npublic take : Int -> List 'a -> List 'a\nlet take n xs = xs\npublic reverse : List 'a -> List 'a\nlet reverse xs = xs\npublic drop : Int -> List 'a -> List 'a\nlet drop n xs = xs\n"
+
+let chunks =
+  "public concat : List (List 'a) -> List 'a\nlet concat xss = match xss with | [] -> [] | xs :: rest -> append xs (concat rest)\npublic concatMap : ('a -> List 'b / 'e) -> List 'a -> List 'b / 'e\nlet concatMap f xs = match xs with | [] -> [] | x :: rest -> append (f x) (concatMap f rest)\n"
+
+let initial =
+  let source = "module List\n" ++ folds ++ prefixes ++ chunks
+  FunctionalBackend.put path (Bytes.fromString source) (FunctionalBackend.empty 4096)
+
+let name = Global.name "M" "f"
+
+let compile text db =
+  let input = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M", path] input
+
+let inspect run predicate =
+  let (_, reply) = Query.get (FunctionalBackend.Lower name) run.db
+  match reply.result with
+  | Ok (FunctionalBackend.Body def) ->
+    let ops = List.map (fun b -> b.op) (List.concatMap (fun b -> b.bindings) def.entry.blocks)
+    let errors = List.map (fun d -> d.issue.message) run.output.diagnostics
+    Expect.isTrue (String.join "; " errors) (List.isEmpty errors && Dict.member "M.f" run.output.objects && predicate def ops)
+  | _ -> Expect.fail "missing lowered consumer"
+
+let reference scope member op =
+  match op with
+  | Anf.Direct target _ | Anf.GlobalValue target -> target = Global.name scope member
+  | _ -> false
+
+let cons op =
+  match op with
+  | Anf.Make 1 [_, _] -> true
+  | _ -> false
+
+let prefix count source =
+  "let f n xs ys = List.append (List.reverse (List.take n xs)) (List.drop " ++ count ++ " " ++ source ++ ")"
+
+let reversed op =
+  match op with
+  | Anf.Intrinsic (FunctionInfo.Builtin spec) [_, _] ->
+    spec.symbol = "fai_list_reverse_prefix" && spec.borrowed = [false, false]
+  | _ -> false
+
+let reversal source expected =
+  let verify def ops =
+    let remains name = List.any (reference "List" name) ops
+    let residual = List.all remains ["append", "take", "drop", "reverse"]
+    List.any reversed ops = expected && residual <> expected && Dict.isEmpty def.generated
+  inspect (compile source initial) verify
+
+let divided _ =
+  let text = "let f n = List.foldl (fun a b -> a / b) n [1,2]"
+  let division op =
+    match op with
+    | Anf.Arithmetic "/" _ _ -> true
+    | _ -> false
+  inspect (compile text initial) (fun def ops ->
+    List.length (List.filter division ops) = 2 && not (List.any cons ops) && Dict.isEmpty def.generated)
+
+let retained source = inspect (compile source initial) (fun _ ops -> List.any cons ops)
+
+let numbers n = String.join ", " (List.map Int.toString (List.range 1 (n + 1)))
+
+let bound n =
+  let text = "let f action initial = List.foldr action initial [" ++ numbers n ++ "]"
+  inspect (compile text initial) (fun _ ops ->
+    List.any cons ops = (n > 16) && List.any (reference "List" "foldr") ops = (n > 16))
+
+let producer n =
+  let items = List.map (fun i -> "(x + " ++ Int.toString (i + n) ++ ", y)") (List.range 0 8)
+  "let items p = match p with | (x,y) -> [" ++ String.join ", " items ++ "]\nlet f k seed x y = List.foldl k seed (items (x+1,y+1))"
+
+let applied op =
+  match op with
+  | Anf.Apply _ [_, _] -> true
+  | _ -> false
+
+let complete _ =
+  inspect (compile (producer 0) initial) (fun _ ops ->
+    List.length (List.filter applied ops) = 8 && not (List.any (reference "M" "items") ops || List.any cons ops))
+
+let wrapper _ =
+  let text =
+    "let items x = [x,x+1,x+2,x+3,x+4,x+5,x+6,x+7]\nlet bump acc n = acc / n\nlet count x = List.foldl bump 100 (items x)\nlet f n = count n"
+  let run = compile text initial
+  let (_, reply) = Query.get (FunctionalBackend.Lower (Global.name "M" "count")) run.db
+  match reply.result with
+  | Ok (FunctionalBackend.Body count) ->
+    inspect run (fun _ ops ->
+      List.any (reference "M" "count") ops && not (List.member (Global.name "M" "items") (CallFacts.calls count)))
+  | _ -> Expect.fail "missing literal consumer"
+
+let edited _ =
+  let base = compile (producer 0) initial
+  let revision = compile (producer 1) base.db
+  let clean = compile (producer 1) initial
+  let revert = compile (producer 0) revision.db
+  let changed = List.member (FunctionalBackend.Object name) revision.trace.runs
+  Expect.isTrue "the producer's copied expressions are tracked" (changed && revision.output = clean.output && revert.output = base.output && List.isEmpty base.output.diagnostics)
+
+let rejected _ =
+  let source n = "let items x = [" ++ numbers n ++ "]\nlet f k n = List.foldl k 0 (items (n+1))"
+  let base = compile (source 17) initial
+  let revision = compile (source 18) base.db
+  let clean = compile (source 18) initial
+  let observed key = List.member key revision.trace.runs
+  Expect.isTrue "ineligible list sources have a stable summary" (List.isEmpty base.output.diagnostics && revision.output = clean.output && observed (FunctionalBackend.LiteralProducer (Global.name "M" "items")) && not (observed (FunctionalBackend.Lower name)))
+
+let external _ =
+  let user = "module M\nlet f op n = List.foldl op 100 (Other.items n)"
+  let base = FunctionalBackend.put "M" (Bytes.fromString user) initial
+  let run items db =
+    let source = "module Other\npublic items : Int -> List Int\nlet items n = " ++ items
+    let loaded = FunctionalBackend.put "Other" (Bytes.fromString source) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M", "Other", path] loaded
+  let first = run "[n,n+1]" base
+  let next = run "[n,n+2]" first.db
+  inspect next (fun _ ops ->
+    List.any (reference "Other" "items") ops && not (List.member (FunctionalBackend.Lower name) next.trace.runs) && next.output = (run "[n,n+2]" base).output)
+
+let resource _ =
+  let source =
+    "let items cb n =\n  let _ = cb ()\n  [" ++ numbers 16 ++ "]\nlet f k cb x = List.foldl k 100 (items cb x)"
+  inspect (compile source initial) (fun _ ops ->
+    List.any (reference "M" "items") ops && List.any (reference "List" "foldl") ops)
+
+let fold = "List.foldl (fun a b -> a + b) 0 "
+
+let grouped text =
+  let isChunk fn =
+    let again block =
+      match block.exit with
+      | Anf.Recur _ -> true
+      | _ -> false
+    let allocates block = List.any (fun b -> cons b.op) block.bindings
+    List.length (List.filter again fn.blocks) = 2 && not (List.any allocates fn.blocks)
+  inspect (compile text initial) (fun def ops ->
+    not (List.any (reference "List" "concat") ops) && Dict.size def.generated = 1 && List.all isChunk (Dict.values def.generated))
+
+let staged _ =
+  let text = "let f xs = " ++ fold ++ "(List.concatMap (fun x -> [x, x+1]) xs)"
+  let producer fn =
+    let link block =
+      match block.exit with
+      | Anf.Link _ _ -> true
+      | _ -> false
+    List.any link fn.blocks
+  let check def ops =
+    let loops = Dict.values def.generated
+    List.length loops = 2 && List.length (List.filter producer loops) = 1 && not (List.any (reference "List" "concatMap") ops)
+  inspect (compile text initial) check
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "ordered folds and list fusion" [
+  Test.test "identical prefix operands use one ownership-aware reversal" (fun _ ->
+    reversal (prefix "n" "xs") true),
+  Test.test "a different list keeps both original operations" (fun _ ->
+    reversal (prefix "n" "ys") false),
+  Test.test "a computed count cannot replace a repeated binding" (fun _ ->
+    reversal (prefix "(n + 1)" "xs") false),
+  Test.test "identical literal lengths can be combined" (fun _ ->
+    reversal "let f xs = List.append (List.reverse (List.take 3 xs)) (List.drop 3 xs)" true),
+  Test.test "equal-looking initializer reads are distinct evaluations" (fun _ ->
+    reversal "let limit = 1 / 0\nlet f xs = List.append (List.reverse (List.take limit xs)) (List.drop limit xs)" false),
+  Test.test "a possibly trapping fold can consume a complete literal" divided,
+  Test.test "a shared literal keeps its list spine" (fun _ ->
+    retained "let f op =\n  let xs = [1,2]\n  (List.foldl op 0 xs, xs)"),
+  Test.test "a dynamic list tail prevents unrolling" (fun _ ->
+    retained "let f op xs = List.foldl op 0 (1 :: xs)"),
+  Test.test "closure elements keep their original lifetimes" (fun _ ->
+    retained "let f n = List.foldl (fun a op -> a + op ()) 0 [fun _ -> n, fun _ -> n+1]"),
+  Test.test "sixteen elements fit the ordered expansion" (fun _ -> bound 16),
+  Test.test "a seventeenth element keeps the list" (fun _ -> bound 17),
+  Test.test "a bounded tuple producer supplies eight strict items" complete,
+  Test.test "an outer caller retains the producer-aware helper" wrapper,
+  Test.test "a literal source edit agrees with a clean run and revert" edited,
+  Test.test "an ineligible producer edit cuts off before its consumer" rejected,
+  Test.test "a cross-file producer stays behind its signature" external,
+  Test.test "a callback argument keeps the producer call lifetime" resource,
+  Test.test "a direct concatenation has two cursors and no flat list" (fun _ ->
+    grouped ("let f chunks = " ++ fold ++ "(List.concat chunks)")),
+  Test.test "a single-use concatenation binding retains its source position" (fun _ ->
+    grouped ("let f chunks =\n  let flat = List.concat chunks\n  " ++ fold ++ "flat")),
+  Test.test "a shared flattened value retains its construction" (fun _ ->
+    inspect (compile ("let f chunks =\n  let flat = List.concat chunks\n  (" ++ fold ++ "flat, flat)") initial) (fun _ ops ->
+      List.any (reference "List" "concat") ops)),
+  Test.test "a local concat cannot trigger the standard rewrite" (fun _ ->
+    inspect (compile ("let concat n xs = if n = 0 then [] else concat (n-1) xs\nlet f xs = " ++ fold ++ "(concat 1 xs)") initial) (fun _ ops ->
+      List.any (reference "M" "concat") ops)),
+  Test.test "concatMap materializes every chunk before consuming" staged
+]

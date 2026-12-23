@@ -28,7 +28,9 @@ internal type Function = {
   cursors : Set Int,
   loans : Set Int,
   original : Anf.Function,
-  signature : CallFacts.Signature
+  peeks : Dict Int Int,
+  signature : CallFacts.Signature,
+  tree : Option Int
 }
 
 internal type Definition = {

@@ -1,0 +1,132 @@
+module DemandedResultTests
+
+let options = FunctionalOptimize.enabled
+
+let id = Global.name "M" "f"
+
+let helper = Global.name "M" "step"
+
+let producer term = "let step n = if n <= 0 then Some (n, " ++ term ++ ") else step (n - 1)\n"
+
+let matched call =
+  "let f n = match " ++ call ++ " with | None -> 0 | Some (left, right) -> left + right"
+
+let simple = matched "step n"
+
+let run source setting db =
+  let moduleText = Bytes.fromString ("module M\n" ++ source)
+  let initial = FunctionalBackend.configure setting (FunctionalBackend.put "M" moduleText db)
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] initial
+
+let checked source setting = run source setting (FunctionalBackend.empty 2048)
+
+let select binding =
+  match binding.op with
+  | Anf.Direct target _ -> ["call " ++ Global.text target]
+  | Anf.Arithmetic op _ _ | Anf.Compare op _ _ -> [op]
+  | Anf.Make _ _ -> ["cell"]
+  | Anf.Tag _ _ -> ["tag"]
+  | Anf.Tagged _ _ -> ["some"]
+  | Anf.Field _ _ _ -> ["field"]
+  | Anf.Pack _ -> ["owners"]
+  | Anf.Part _ _ -> ["part"]
+  | Anf.Apply _ _ -> ["apply"]
+  | _ -> []
+
+let inspect source opts test =
+  let result = checked source opts
+  let (_, answer) = Query.get (FunctionalBackend.Lower id) result.db
+  match answer.result with
+  | Ok (FunctionalBackend.Body def) ->
+    let ops = List.concatMap select (List.concatMap (fun b -> b.bindings) def.entry.blocks)
+    Expect.isTrue (source ++ ": " ++ String.join ", " ops) (List.isEmpty result.output.diagnostics && Dict.member "M.f" result.output.objects && test ops)
+  | _ -> Expect.fail ("missing result for " ++ source)
+
+let count name ops = List.length (List.filter (fun op -> op = name) ops)
+
+let unboxed ops = not (List.any (fun op -> List.member op ["cell", "some", "owners", "part"]) ops)
+
+let peeled source =
+  inspect source options (fun ops ->
+    count "<=" ops = 1 && count "call M.step" ops = 1 && unboxed ops && count "+" ops = 1)
+
+let shared source =
+  inspect source options (fun ops -> count "<=" ops = 0 && count "call M.step" ops = 1)
+
+let inactive source =
+  inspect source { options with spread = false } (fun ops -> count "cell" ops = 1)
+
+let retained source =
+  inspect source options (fun ops -> count "owners" ops = 1 && count "part" ops = 1)
+
+let localPair item = "let f a =\n  let p = (" ++ item ++ ",3)\n  let (x,y) = p\n  x + y"
+
+let localOption =
+  "let f yes =\n  let value = if yes then Some (1,2) else None\n  match value with | Some (x,y) -> x + y | None -> 0"
+
+let edit before after lowered =
+  let first = checked before options
+  let revision = run after options first.db
+  let fresh = checked after options
+  let restored = run before options revision.db
+  let executed key = List.member key revision.trace.runs
+  Expect.isTrue after (List.isEmpty first.output.diagnostics && List.isEmpty revision.output.diagnostics && first.output = restored.output && revision.output = fresh.output && executed (FunctionalBackend.OptionalProducer helper) && executed (FunctionalBackend.Lower id) = lowered && (Dict.get "M.f" first.output.objects <> Dict.get "M.f" revision.output.objects) = lowered)
+
+let limit n = producer (String.join " + " (List.map (fun _ -> "n") (List.range 0 n))) ++ simple
+
+let control _ =
+  let source = producer "42" ++ simple
+  let original = checked source options
+  let off = run source { options with constructors = false } original.db
+  let restored = run source options off.db
+  Expect.isTrue "constructor control changed only lowered code" (List.isEmpty off.output.diagnostics && off.output.signatures = original.output.signatures && off.output.objects <> original.output.objects && restored.output = original.output && not (List.member (FunctionalBackend.Frontend (FunctionalQueries.Infer [
+    id
+  ])) off.trace.runs))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "deconstructed optional tuples" [
+  Test.test "the local tuple uses scalar binders directly" (fun _ ->
+    inspect (localPair "a + 1") options (fun ops ->
+      unboxed ops && count "field" ops = 0 && count "+" ops = 2)),
+  Test.test "both local alternatives avoid construction and tag tests" (fun _ ->
+    inspect localOption options (fun ops ->
+      unboxed ops && count "tag" ops = 0 && count "+" ops = 1)),
+  Test.test "an ignored field still performs its ordered division" (fun _ ->
+    inspect "let f n =\n  let pair = (1 / n, 3)\n  let (_, x) = pair\n  x" options (fun ops ->
+      unboxed ops && count "/" ops = 1)),
+  Test.test "a returned pair remains a data value" (fun _ -> inactive "let f n = (n+1,3)"),
+  Test.test "generic fields retain both owners" (fun _ ->
+    retained "let f x =\n  let pair = (x,x)\n  let (first,_) = pair\n  first"),
+  Test.test "a stored callback retains the enclosing lifetime" (fun _ ->
+    retained "type Stored = | Stored (Int -> Int)\nlet f callback =\n  let value = Stored callback\n  match value with | Stored op -> op 1"),
+  Test.test "a shared tuple cannot turn into independent strict binders" (fun _ ->
+    inactive "let f n =\n  let p = (n+1,3)\n  let (x,y) = p\n  if n = y then p else p"),
+  Test.test "one producer layer retains exactly one recursive call" (fun _ ->
+    peeled (producer "42" ++ simple)),
+  Test.test "an adjacent result binding has the same demand" (fun _ ->
+    peeled (producer "42" ++ "let f n =\n  let opt = step n\n  match opt with | Some (a,b) -> a+b | None -> 0")),
+  Test.test "the match body has a single continuation for all paths" (fun _ ->
+    inspect "let f test g n = match (if n > 0 then Some (n, n) else if test then Some (n, 1) else None) with | Some (x, y) -> g x y | None -> 0" options (fun ops ->
+      unboxed ops && count "apply" ops = 1)),
+  Test.test "an escaping result remains a call" (fun _ ->
+    shared (producer "42" ++ "let f n =\n  let result = step n\n  result")),
+  Test.test "an effectful recursive producer keeps its boundary" (fun _ ->
+    shared ("foreign \"probe\" probe : Int -> Int / { Clock }\n" ++ producer "probe n" ++ simple)),
+  Test.test "a generic producer has one shared body" (fun _ ->
+    shared ("let step n v = if n <= 0 then Some (v, 42) else step (n-1) v\n" ++ matched "step n 3")),
+  Test.test "an ordinary tuple call retains its bounds boundary" (fun _ ->
+    shared "let step n = if n <= 0 then (n,42) else step (n-1)\nlet f n =\n  let (x,y) = step n\n  x+y"),
+  Test.test "a refutable field keeps the original fallback arms" (fun _ ->
+    shared (producer "42" ++ "let f n = match step n with | Some (a,42) -> a | _ -> 0")),
+  Test.test "an outer as-pattern can still return the original value" (fun _ ->
+    shared (producer "42" ++ "let f n = match step n with | Some (a,b) as p -> p | None -> None")),
+  Test.test "a four-field payload can bypass the temporary cell" (fun _ ->
+    peeled "let step n = if n <= 0 then Some (n,n,n,n) else step (n-1)\nlet f n = match step n with | None -> 0 | Some (_,x,_,y) -> x + y"),
+  Test.test "five fields keep the existing entry" (fun _ ->
+    shared "let step n = if n <= 0 then Some (n,n,n,n,n) else step (n-1)\nlet f n = match step n with | None -> 0 | Some (_,x,_,_,y) -> x + y"),
+  Test.test "edits to an expanded branch reach its consumer" (fun _ ->
+    edit (producer "42" ++ simple) (producer "43" ++ simple) true),
+  Test.test "edits to oversized helpers stop at their summary" (fun _ ->
+    edit (limit 40) (limit 41) false),
+  Test.test "a control change reuses the type result" control
+]

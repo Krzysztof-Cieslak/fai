@@ -1,0 +1,186 @@
+module RepeatedMap
+
+// One ownership-aware array traversal calls a scalar worker for the
+// complete interval of iterations. Adjacent Float states can travel
+// together when both fit in the private return convention.
+internal type Transition = Anf.Label -> Int -> Anf.Builder -> Int * Anf.Builder
+
+type Index = { array : Int, begin : Int, end : Int, length : Int, position : Int }
+
+type Context = {
+  cursor : Global.Name,
+  element : DataOp.Element,
+  pair : Global.Name,
+  proof : DataOp.Bounds,
+  rep : Anf.Rep,
+  single : Global.Name,
+  site : Int,
+  width : Int
+}
+
+let finish shape parameters builder = Anf.function (-1) shape [] parameters builder
+
+let select ctx op x y builder =
+  let (flag, a) = Anf.add ctx.site Anf.Word (Anf.Compare op x y) builder
+  let (yes, b) = Anf.reserve [] a
+  let (no, c) = Anf.reserve [] b
+  (yes, no, Anf.branch flag yes no c)
+
+let advance ctx current builder =
+  let (one, a) = Anf.add ctx.site Anf.Raw (Anf.Literal 1) builder
+  Anf.add ctx.site Anf.Raw (Anf.Arithmetic "+" current one) a
+
+let fields ctx value width index reversed builder =
+  if index = width then
+    (List.reverse reversed, builder)
+  else
+    let (part, a) = Anf.project ctx.site value index width builder
+    fields ctx value width (index + 1) (part :: reversed) a
+
+let parts ctx value builder =
+  match ctx.rep with
+  | Anf.Spread width -> fields ctx value width 0 [] builder
+  | _ -> ([value], builder)
+
+let pairLayout ctx = Anf.Spread (ctx.width * 2)
+
+let result ctx items builder =
+  match items with
+  | [x] -> Anf.finish (Anf.Return x) builder
+  | [x, y] ->
+    let (left, a) = parts ctx x builder
+    let (right, b) = parts ctx y a
+    let (pair, c) = Anf.product ctx.site (pairLayout ctx) (List.append left right) b
+    Anf.finish (Anf.Return pair) c
+  | _ -> Anf.fail "invalid scalar worker width" builder
+
+worker : Context -> Transition -> Bool -> Result Anf.Function String
+let worker ctx transition paired =
+  let inputs = if paired then [ctx.rep, ctx.rep] else [ctx.rep]
+  let shape = {
+    inputs = Anf.Raw :: Anf.Raw :: inputs,
+    output = if paired then pairLayout ctx else ctx.rep
+  }
+  let start = Anf.begin shape.inputs
+  let args = start.current.params
+  match args with
+  | i :: n :: items ->
+    let (failed, a) = Anf.reserve [] start
+    let (stop, more, b) = select ctx ">=" i n a
+    let done = result ctx items (Anf.enter stop b)
+    let (next, c) = advance ctx i (Anf.enter more done)
+    let step state item =
+      let (values, before) = state
+      let (value, after) = transition failed item before
+      (value :: values, after)
+    let (updated, d) = List.foldl step ([], c) items
+    let e = Anf.finish (Anf.Recur (next :: n :: List.reverse updated)) d
+    finish shape args (Anf.finish Anf.Trap (Anf.enter failed e))
+  | _ -> Err "missing iteration bounds"
+
+let read ctx array index builder =
+  let get = DataOp.Get ctx.element ctx.proof
+  let (value, a) = NativeRule.emit ctx.site get [array, index] builder
+  Anf.coerce ctx.site ctx.rep value a
+
+let write ctx array index values builder =
+  let action =
+    match ctx.rep with
+    | Anf.Spread width -> DataOp.StoreProduct width ctx.proof
+    | _ -> DataOp.SetAt ctx.element ctx.proof
+  NativeRule.emit ctx.site action (array :: index :: values) builder
+
+let resume cursor next buffer builder =
+  Anf.finish (Anf.Recur [next, cursor.length, cursor.begin, buffer, cursor.end]) builder
+
+one : Context -> Index -> Int -> Int -> Anf.Builder -> Anf.Builder
+let one ctx cursor next item builder =
+  let call = Anf.Direct ctx.single [cursor.begin, cursor.end, item]
+  let (value, a) = Anf.add ctx.site ctx.rep call builder
+  let (values, b) = parts ctx value a
+  let (buffer, c) = write ctx cursor.array cursor.position values b
+  resume cursor next buffer c
+
+two : Context -> Index -> Int -> Int -> Anf.Builder -> Anf.Builder
+let two ctx cursor next item builder =
+  let (second, a) = read ctx cursor.array next builder
+  let call = Anf.Direct ctx.pair [cursor.begin, cursor.end, item, second]
+  let (pair, b) = Anf.add ctx.site (pairLayout ctx) call a
+  let (values, c) = fields ctx pair (2 * ctx.width) 0 [] b
+  let (left, d) = write ctx cursor.array cursor.position (List.take ctx.width values) c
+  let (right, e) = write ctx left next (List.drop ctx.width values) d
+  let (after, f) = advance ctx next e
+  resume cursor after right f
+
+let shape = { inputs = [Anf.Raw, Anf.Raw, Anf.Raw, Anf.Word, Anf.Raw], output = Anf.Word }
+
+let cursor ctx =
+  let start = Anf.begin shape.inputs
+  let args = start.current.params
+  match args with
+  | [position, length, begin, array, end] ->
+    let state = { array = array, begin = begin, end = end, length = length, position = position }
+    let (stop, more, a) = select ctx ">=" position length start
+    let b = Anf.finish (Anf.Return array) (Anf.enter stop a)
+    let (item, c) = read ctx array position (Anf.enter more b)
+    let (next, d) = advance ctx position c
+    let completed =
+      if ctx.width = 0 then
+        one ctx state next item d
+      else
+        let (both, last, e) = select ctx "<" next length d
+        let f = one ctx state next item (Anf.enter last e)
+        two ctx state next item (Anf.enter both f)
+    finish shape args completed
+  | _ -> Err "incomplete mapped array cursor"
+
+entry : Context -> MapIterations.Loop -> Anf.Shape -> Result Anf.Function String
+let entry ctx loop layout =
+  let start = Anf.begin layout.inputs
+  let args = start.current.params
+  let slot position = Option.withDefault (-1) (List.head (List.drop position args))
+  let i = slot loop.counter
+  let n = slot loop.limit
+  let xs = slot loop.array
+  let (stop, more, a) = select ctx ">=" i n start
+  let b = Anf.finish (Anf.Return xs) (Anf.enter stop a)
+  let (zero, c) = Anf.add ctx.site Anf.Raw (Anf.Literal 0) (Anf.enter more b)
+  let (length, d) = NativeRule.emit ctx.site DataOp.Length [xs] c
+  let (array, e) = NativeRule.emit ctx.site DataOp.Unique [xs] d
+  let call = Anf.Direct ctx.cursor [zero, length, i, array, n]
+  let (result, f) = Anf.add ctx.site Anf.Word call e
+  finish layout args (Anf.finish (Anf.Return result) f)
+
+let pairWidth layout =
+  match layout with
+  | Anf.Real -> 1
+  | Anf.Spread width -> if width <= 4 then width else 0
+  | _ -> 0
+
+let generate ctx transition =
+  let add name next prior =
+    match prior with
+    | Err why -> Err why
+    | Ok entries -> Result.map (fun fn -> Dict.insert name fn entries) next
+  let base = add ctx.cursor (cursor ctx) (Ok Dict.empty)
+  let single = add ctx.single (worker ctx transition false) base
+  if ctx.width > 0 then add ctx.pair (worker ctx transition true) single else single
+
+internal lower : FunctionalOptimize.Options -> FunctionInfo.Typed -> MapIterations.Loop -> Transition -> Result (Anf.Function * Dict Global.Name Anf.Function) String
+let lower options typed loop transition =
+  let body = typed.body
+  let rep = Anf.representation options.spread loop.element
+  let layout = Anf.shapeFor typed.layouts options typed.signature
+  let ctx = {
+    cursor = Global.loop body.id 0,
+    element = DataOp.element loop.element,
+    pair = Global.loop body.id 2,
+    proof = DataOp.checked options.bounds options.shadow,
+    rep = rep,
+    single = Global.loop body.id 1,
+    site = body.root,
+    width = pairWidth rep
+  }
+  match entry ctx loop layout with
+  | Err why -> Err why
+  | Ok fn -> Result.map (fun generated -> (fn, generated)) (generate ctx transition)

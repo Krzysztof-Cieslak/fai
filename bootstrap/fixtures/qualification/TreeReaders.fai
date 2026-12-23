@@ -1,0 +1,54 @@
+module TreeReaders
+
+type Tree =
+  | End
+  | Node Tree Int Int Tree
+
+let find key tree =
+  match tree with
+  | End -> None
+  | Node left k v right ->
+    if key < k then find key left else if key > k then find key right else Some v
+
+let subtree key tree =
+  match tree with
+  | End -> End
+  | Node left k _ right ->
+    if key = k then tree else if key < k then subtree key left else subtree key right
+
+let grow n tree = if n = 0 then tree else grow (n - 1) (Node End n (n * 2) tree)
+
+type Token =
+  | Before
+  | Item Int
+  | After
+
+let classify item =
+  match item with
+  | Before -> 10
+  | Item n -> n
+  | After -> 30
+
+let read key tree = Option.withDefault (-1) (find key tree)
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let print n = rt.console.writeLine (Int.toString n)
+  let largest = 9223372036854775807
+  let smallest = -9223372036854775808
+  let small = Node (Node End 2 largest End) 4 42 (Node End 9 smallest End)
+  let _ = print (read 2 small)
+  let _ = print (read 4 small)
+  let _ = print (read 9 small)
+  let _ = print (read 5 small)
+  let _ = print (read 1 End)
+  let long = grow 100000 End
+  let (early, late) =
+    Async.parallel2 rt.concurrency (fun _ -> read 1 long) (fun _ -> read 100000 long)
+  let _ = print early
+  let _ = print late
+  let _ = print (read 100001 long)
+  let _ = print (read 99999 (subtree 99990 (grow 100000 End)))
+  let _ = print (classify Before)
+  let _ = print (classify (Item 20))
+  print (classify After)

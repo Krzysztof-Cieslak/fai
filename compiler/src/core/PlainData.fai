@@ -3,7 +3,12 @@ module PlainData
 // Separating a tag from a payload can release the payload at an earlier
 // observation. A hidden alternative may still own a file, socket or closure.
 // Check every alternative and keep values with uncertain lifetimes intact.
-type Walk = { active : Set String, catalog : Option Algebra.Catalog, remaining : Int }
+type Walk = {
+  active : Set String,
+  catalog : Option Algebra.Catalog,
+  remaining : Int,
+  visible : Bool
+}
 
 let ordinary name = List.member name ["Int", "Float", "Bool", "Char", "String", "Bytes", "Unit"]
 
@@ -67,7 +72,7 @@ let union state name =
       match Dict.get name table.definitions with
       | Some ({ arity = 0, form = Algebra.Union cases | _ } as declaration) ->
         let cost = List.length cases
-        if cost = 0 || cost > state.remaining || not (inspectable declaration) then
+        if cost = 0 || cost > state.remaining || (state.visible && declaration.hidden) || not (inspectable declaration) then
           None
         else
           let entered = { state with
@@ -112,7 +117,12 @@ let uniform ty =
 internal eligible : Option Algebra.Catalog -> Poly.Ty -> Bool
 let eligible catalog ty =
   let plain field =
-    Option.isSome (visit { active = Set.empty, catalog = catalog, remaining = 256 } field)
+    Option.isSome (visit {
+      active = Set.empty,
+      catalog = catalog,
+      remaining = 256,
+      visible = false
+    } field)
   match ty with
   | Poly.Apply "Prelude.Result" [ok, error] ->
     let raw = Poly.atom "Float"
@@ -160,6 +170,19 @@ let prove table signature known =
       | _ -> known.plain
     { boxed = pointers, plain = plain }
 
+// A scan can delay the final release of the entire input. Check every
+// constructor reachable from the input, including alternatives outside a
+// recursive cycle. A hidden placeholder may represent a native resource.
+let traversable table facts ty =
+  match ty with
+  | Poly.Apply name [] ->
+    if Dict.member name table.definitions then
+      let start = { active = Set.empty, catalog = Some table, remaining = 256, visible = true }
+      if Option.isSome (union start name) then Set.insert ty facts else facts
+    else
+      facts
+  | _ -> facts
+
 internal annotate : Algebra.Catalog -> FunctionInfo.Typed -> FunctionInfo.Typed
 let annotate table typed =
   let collect _ target known =
@@ -168,9 +191,15 @@ let annotate table typed =
     | _ -> known
   let initial = prove table typed.signature FunctionInfo.unknownLayouts
   let facts = Dict.foldl collect initial typed.targets
-  let parameters =
+  let (parameters, plain) =
     match Poly.split typed.signature.arity typed.signature.scheme with
-    | Some (args, _, _) -> List.foldl (pointer table) facts.boxed args
-    | _ -> facts.boxed
+    | Some (args, effect, _) ->
+      let plain =
+        if effect = Poly.pure && List.member typed.body.id typed.body.globals then
+          List.foldl (traversable table) facts.plain args
+        else
+          facts.plain
+      (List.foldl (pointer table) facts.boxed args, plain)
+    | _ -> (facts.boxed, facts.plain)
   let pointers = Dict.foldl (fun _ ty names -> boxed table names ty) parameters typed.types
-  { typed with layouts = { facts with boxed = pointers } }
+  { typed with layouts = { boxed = pointers, plain = plain } }

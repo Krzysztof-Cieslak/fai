@@ -1,0 +1,230 @@
+module ScalarVariants
+
+// Specialize a private recursive function when its leading integer
+// controls a bounded family of calls. Bind the remaining arguments in
+// the normal calling convention, preserving their strict evaluation.
+type Key = Global.Name * Int
+
+internal type Family = {
+  caller : FunctionInfo.Typed,
+  leaves : FunctionalOptimize.Helpers,
+  members : FunctionalOptimize.Helpers
+}
+
+let binding pattern =
+  match pattern with
+  | Functional.Pattern _ (Functional.Bind slot) -> Some slot
+  | _ -> None
+
+let node body site = Dict.get (FunctionalOptimize.bare body site) body.nodes
+
+let literal body id =
+  match node body id with
+  | Some (Functional.Constant (Functional.Number n)) -> Some n
+  | _ -> None
+
+let descending body slot id =
+  let same site = node body site = Some (Functional.Local slot)
+  match node body id with
+  | Some (Functional.Binary "-" x step) -> same x && Option.withDefault 0 (literal body step) > 0
+  | _ -> same id
+
+let signature sig =
+  if sig.visibility <> Ast.Private || sig.arity < 2 || sig.arity > 4 then
+    false
+  else
+    match Poly.split sig.arity sig.scheme with
+    | Some (args, effect, result) ->
+      effect = Poly.pure && result = Poly.int && List.all (fun arg -> arg = Poly.int) args
+    | _ -> false
+
+let supported body slot op =
+  match op with
+  | Functional.Local _ | Functional.Alias _ | Functional.Constant (Functional.Number _) | Functional.Constant (Functional.Boolean _) | Functional.Branch _ _ _ ->
+    true
+  | Functional.Reference id -> id = body.id
+  | Functional.Sequence statements _ ->
+    List.all (fun arm -> Option.isSome (binding arm.pattern)) statements
+  | Functional.Binary operator _ _ -> List.member operator [
+    "+",
+    "-",
+    "*",
+    "=",
+    "<>",
+    "<",
+    ">",
+    "<=",
+    ">="
+  ]
+  | Functional.Application head (first :: rest) ->
+    FunctionalOptimize.direct body head = Some body.id && List.length rest + 1 = List.length body.parameters && descending body slot first
+  | _ -> false
+
+internal eligible : FunctionInfo.Typed -> Bool
+let eligible typed =
+  let body = typed.body
+  let self op =
+    match op with
+    | Functional.Application _ _ -> true
+    | _ -> false
+  if not (signature typed.signature) || Dict.size body.nodes > 64 || not (List.member body.id body.globals) then
+    false
+  else
+    match Option.andThen binding (List.head body.parameters) with
+    | None -> false
+    | Some slot ->
+      let ops = Dict.values body.nodes
+      let calls = List.length (List.filter self ops)
+      calls > 0 && calls <= 4 && List.all (supported body slot) ops
+
+let number value = Functional.Constant (Functional.Number value)
+
+let flag value = Functional.Constant (Functional.Boolean value)
+
+let arithmetic op a b original =
+  match op with
+  | "+" -> number (a + b)
+  | "-" -> number (a - b)
+  | "*" -> number (a * b)
+  | "=" -> flag (a = b)
+  | "<>" -> flag (a <> b)
+  | "<" -> flag (a < b)
+  | ">" -> flag (a > b)
+  | "<=" -> flag (a <= b)
+  | ">=" -> flag (a >= b)
+  | _ -> original
+
+// The arena is in postorder. A chosen branch remains an alias to its
+// original expression, including any call within the chosen branch.
+let simplify slot level body op =
+  match op with
+  | Functional.Local id -> if id = slot then number level else op
+  | Functional.Binary operator a b ->
+    match (literal body a, literal body b) with
+    | (Some x, Some y) -> arithmetic operator x y op
+    | _ -> op
+  | Functional.Branch condition yes no ->
+    match node body condition with
+    | Some (Functional.Constant (Functional.Boolean selected)) ->
+      Functional.Alias (if selected then yes else no)
+    | _ -> op
+  | _ -> op
+
+specialize : FunctionInfo.Typed -> Global.Name -> Int -> Option FunctionInfo.Typed
+let specialize typed target level =
+  let body = typed.body
+  let sig = typed.signature
+  match (body.parameters, Poly.split sig.arity sig.scheme) with
+  | (Functional.Pattern _ (Functional.Bind slot) :: params, Some (_ :: args, effect, result)) ->
+    let fold id op acc = { acc with nodes = Dict.insert id (simplify slot level acc op) acc.nodes }
+    let rewritten = Dict.foldl fold body body.nodes
+    Some { typed with
+      body = { rewritten with id = target, parameters = params },
+      signature = { sig with arity = sig.arity - 1, scheme = Poly.function args effect result }
+    }
+  | _ -> None
+
+call : FunctionInfo.Typed -> Functional.Op -> Option Key
+let call typed op =
+  match op with
+  | Functional.Application head (first :: rest) ->
+    match (FunctionalOptimize.direct typed.body head, literal typed.body first) with
+    | (Some name, Some n) ->
+      if n < 0 || n > 8 || name.scope <> typed.body.id.scope || name = typed.body.id then
+        None
+      else
+        match Dict.get name typed.targets with
+        | Some (FunctionInfo.Function sig) ->
+          if signature sig && sig.arity = List.length rest + 1 then Some (name, n) else None
+        | _ -> None
+    | _ -> None
+  | _ -> None
+
+let gather typed pending found =
+  match pending with
+  | [] -> List.reverse found
+  | site :: rest ->
+    match Dict.get site typed.body.nodes with
+    | Some op ->
+      let next =
+        match call typed op with
+        | Some key -> key :: found
+        | None -> found
+      gather typed (List.append (Functional.children op) rest) next
+    | None -> gather typed rest found
+
+internal requests : FunctionalOptimize.Options -> FunctionInfo.Typed -> List Global.Name
+let requests options typed =
+  let local id target =
+    match target with
+    | FunctionInfo.Function sig ->
+      id.scope = typed.body.id.scope && id <> typed.body.id && signature sig
+    | _ -> false
+  if options.loops && options.inline && options.aggregateHelpers && not (Library.reserved typed.body.id.scope) && not (Dict.isEmpty (Dict.filter local typed.targets)) then
+    let names =
+      List.map (fun pair ->
+        match pair with
+        | (name, _) -> name) (gather typed [typed.body.root] [])
+    List.take 8 (Set.toList (Set.fromList names))
+  else
+    []
+
+type Table = Dict Key FunctionInfo.Typed
+
+collect : Global.Name -> FunctionalOptimize.Helpers -> List Key -> Table -> Table
+let collect owner templates pending table =
+  if Dict.size table >= 8 then
+    table
+  else
+    match pending with
+    | [] -> table
+    | ((name, n) as key) :: rest ->
+      if Dict.member key table then
+        collect owner templates rest table
+      else
+        // Source expression IDs are nonnegative. These private indices
+        // cannot collide with a sequence loop from the same caller.
+        let target = Global.loop owner (-1 - Dict.size table)
+        match Option.andThen (fun fn -> specialize fn target n) (Dict.get name templates) with
+        | None -> collect owner templates rest table
+        | Some fn ->
+          let next = gather fn [fn.body.root] []
+          collect owner templates (List.append next rest) (Dict.insert key fn table)
+
+rewrite : Table -> FunctionInfo.Typed -> FunctionInfo.Typed
+let rewrite table typed =
+  let change site op result =
+    match (op, Option.andThen (fun key -> Dict.get key table) (call typed op)) with
+    | (Functional.Application head (_ :: args), Some fn) ->
+      let name = fn.body.id
+      let nodes = Dict.insert head (Functional.Reference name) result.body.nodes
+      let call = Functional.Application head args
+      { result with
+        body = { result.body with nodes = Dict.insert site call nodes },
+        targets = Dict.insert name (FunctionInfo.Function fn.signature) result.targets,
+        types = Dict.insert head fn.signature.scheme result.types
+      }
+    | _ -> result
+  Dict.foldl change typed typed.body.nodes
+
+let leaf body pending =
+  match pending with
+  | [] -> true
+  | id :: rest ->
+    match Dict.get id body.nodes with
+    | Some (Functional.Application _ _) -> false
+    | Some op -> leaf body (List.append (Functional.children op) rest)
+    | None -> false
+
+internal prepare : FunctionInfo.Typed -> FunctionalOptimize.Helpers -> Family
+let prepare typed templates =
+  let initial = { caller = typed, leaves = Dict.empty, members = Dict.empty }
+  if Dict.isEmpty templates then
+    initial
+  else
+    let body = typed.body
+    let known = collect body.id templates (gather typed [body.root] []) Dict.empty
+    let member _ fn entries = Dict.insert fn.body.id (rewrite known fn) entries
+    let members = Dict.foldl member Dict.empty known
+    let leaves = Dict.filter (fun _ fn -> leaf fn.body [fn.body.root]) members
+    { caller = rewrite known typed, leaves = leaves, members = members }

@@ -1,0 +1,48 @@
+module ChunkFold
+
+// Keep evaluation of a let-bound chunk source at the original binding.
+// When the flattened spine has just one use, as the last argument to a
+// fold, move only the pure concatenation to the consuming expression.
+let count _ op uses =
+  match op with
+  | Functional.Local slot -> Dict.insert slot (1 + Dict.getOr 0 slot uses) uses
+  | _ -> uses
+
+let node body id = Dict.get (FunctionalOptimize.bare body id) body.nodes
+
+exposeOne : FunctionInfo.Typed -> Dict Int Int -> Int -> Functional.Op -> FunctionInfo.Typed -> FunctionInfo.Typed
+let exposeOne typed uses site op result =
+  match op with
+  | Functional.Sequence statements tail ->
+    match (List.reverse statements, Pipeline.application typed tail) with
+    | (({ body = init, pattern = Functional.Pattern _ (Functional.Bind slot) } as arm) :: earlier, Some ("List", "foldl", [_, _, source])) ->
+      let body = result.body
+      let read = FunctionalOptimize.bare body source
+      if Dict.get slot uses <> Some 1 || Dict.get read body.nodes <> Some (Functional.Local slot) then
+        result
+      else
+        match (Pipeline.application typed init, node body init) with
+        | (Some ("List", "concat", [chunks]), Some (Functional.Application head _)) ->
+          let ty = Dict.getOr Poly.unit chunks result.types
+          let held = { arm with body = chunks }
+          let sequence = Functional.Sequence (List.reverse (held :: earlier)) tail
+          let saved = Dict.insert init (Functional.Local slot) body.nodes
+          let moved = Dict.insert read (Functional.Application head [init]) saved
+          { result with
+            body = { body with nodes = Dict.insert site sequence moved },
+            locals = Dict.insert slot ty result.locals,
+            types = Dict.insert init ty result.types
+          }
+        | _ -> result
+    | _ -> result
+  | _ -> result
+
+internal expose : FunctionalOptimize.Options -> FunctionInfo.Typed -> FunctionInfo.Typed
+let expose options typed =
+  let body = typed.body
+  let target name = Dict.member (Global.name "List" name) typed.targets
+  if options.collections && options.loops && options.fusion && target "concat" && target "foldl" && Dict.size body.nodes <= 1024 && not (Library.reserved body.id.scope) then
+    let uses = Dict.foldl count Dict.empty body.nodes
+    Dict.foldl (exposeOne typed uses) typed body.nodes
+  else
+    typed

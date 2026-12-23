@@ -1,0 +1,156 @@
+module BorrowSlots
+
+// Prove each loan against the original release schedule. A projection
+// through another loan depends on the outermost owner, even when the
+// intermediate value has had its last use. Only the resulting redundant
+// releases are removed, never an owner's release.
+type Loan = { owner : Int, plain : Bool, slot : Int }
+
+type Context = { calls : CallFacts.Table, fn : Owned.Function }
+
+let transfer loan pair =
+  match pair with
+  | (id, CallFacts.Consume) -> id = loan.owner || id = loan.slot
+  | _ -> false
+
+let safe calls loan op =
+  match op with
+  | Anf.Unbox id -> id <> loan.slot
+  | _ -> not (List.any (transfer loan) (CallFacts.inputs calls op))
+
+// A child without resource finalizers can finish in the same group of
+// drops as its owner. No operation may intervene or inspect the child.
+let cleanup slot steps =
+  match steps with
+  | Owned.Drop id :: rest -> slot = id || cleanup slot rest
+  | _ -> false
+
+let edge loan drops =
+  match drops with
+  | [] -> true
+  | first :: rest ->
+    if first = loan.slot then
+      true
+    else if first = loan.owner then loan.plain && List.member loan.slot rest else edge loan rest
+
+inspect : Context -> Loan -> Owned.Block -> List Owned.Step -> Bool
+let inspect ctx loan block steps =
+  match steps with
+  | [] ->
+    let args = Anf.operands block.exit
+    not (List.member loan.slot args || List.member loan.owner args) && edge loan block.yes && edge loan block.no
+  | first :: rest ->
+    match first with
+    | Owned.Drop id ->
+      if id = loan.slot then
+        true
+      else if id = loan.owner then
+        loan.plain && cleanup loan.slot rest
+      else
+        inspect ctx loan block rest
+    | Owned.Reset id -> id <> loan.slot && id <> loan.owner && inspect ctx loan block rest
+    | Owned.Dup id -> id <> loan.slot && inspect ctx loan block rest
+    | Owned.Eval binding _ -> safe ctx.calls loan binding.op && inspect ctx loan block rest
+
+let inherited ctx loan block =
+  if Set.member loan.slot block.inherited then
+    let retained = Set.member loan.owner ctx.fn.loans || Set.member loan.owner block.inherited
+    retained && inspect ctx loan block block.steps
+  else
+    true
+
+let candidate projections op id =
+  match op with
+  | Anf.Native (DataOp.Get DataOp.Uniform _) [base, _] -> Some (base, false)
+  | Anf.Field base _ _ -> Option.map (fun plain -> (base, plain)) (Dict.get id projections)
+  | _ -> None
+
+type Selection = { budget : Int, peeks : Dict Int Int }
+
+select : Context -> Owned.Block -> Selection -> Anf.Binding -> List Owned.Step -> Selection
+let select ctx block state binding rest =
+  match candidate ctx.fn.original.projections binding.op binding.id with
+  | None -> state
+  | Some (base, plain) ->
+    let owner = Dict.getOr base base state.peeks
+    let loan = { owner = owner, plain = plain, slot = binding.id }
+    let next = { state with budget = state.budget - 1 }
+    if inspect ctx loan block rest && List.all (inherited ctx loan) ctx.fn.blocks then
+      { next with peeks = Dict.insert binding.id owner state.peeks }
+    else
+      next
+
+let scan ctx block state pending =
+  if state.budget <= 0 then
+    state
+  else
+    match pending with
+    | [] -> state
+    | Owned.Eval binding None :: rest -> scan ctx block (select ctx block state binding rest) rest
+    | _ :: rest -> scan ctx block state rest
+
+let cost total block = total + List.length block.steps + 1
+
+// A discarded projection is removable only at an immediate release. A
+// release of its parent in between can run other finalizers, unless the
+// parent is itself a proved loan and that release will disappear.
+let discard peeks resets reversed removed pending =
+  match pending with
+  | [] -> (List.reverse reversed, removed)
+  | (Owned.Eval { id, op = Anf.Field base _ _ | _ } None as first) :: rest ->
+    let proceed = (first :: reversed)
+    if Set.member base resets then
+      discard peeks resets proceed removed rest
+    else
+      let tail =
+        match rest with
+        | Owned.Drop owner :: more -> if owner = base && Dict.member owner peeks then more else rest
+        | _ -> rest
+      match tail with
+      | Owned.Drop slot :: more ->
+        if slot = id then
+          discard peeks resets reversed (Set.insert id removed) more
+        else
+          discard peeks resets proceed removed rest
+      | _ -> discard peeks resets proceed removed rest
+  | first :: rest -> discard peeks resets (first :: reversed) removed rest
+
+let reset keys step =
+  match step with
+  | Owned.Reset id -> Set.insert id keys
+  | _ -> keys
+
+let rewrite peeks state block =
+  let (reversed, removed) = state
+  let resets = List.foldl reset Set.empty block.steps
+  let (steps, dead) = discard peeks resets [] removed block.steps
+  let owned id = not (Dict.member id peeks)
+  let keep step =
+    match step with
+    | Owned.Drop id -> owned id
+    | _ -> true
+  let next = { block with
+    no = List.filter owned block.no,
+    steps = List.filter keep steps,
+    yes = List.filter owned block.yes
+  }
+  (next :: reversed, dead)
+
+internal optimize : CallFacts.Table -> Owned.Function -> Owned.Function
+let optimize calls fn =
+  if not (Set.isEmpty fn.cursors) || List.foldl cost 0 fn.blocks > 1024 then
+    fn
+  else
+    let ctx = { calls = calls, fn = fn }
+    let visit state block = scan ctx block state block.steps
+    let result = List.foldl visit { budget = 64, peeks = Dict.empty } fn.blocks
+    if Dict.isEmpty result.peeks && Dict.isEmpty fn.original.projections then
+      fn
+    else
+      let (blocks, removed) = List.foldl (rewrite result.peeks) ([], Set.empty) fn.blocks
+      let peeks = Set.foldl Dict.remove result.peeks removed
+      { fn with
+        blocks = List.reverse blocks,
+        loans = Set.union fn.loans (Set.fromList (Dict.keys peeks)),
+        peeks = peeks
+      }

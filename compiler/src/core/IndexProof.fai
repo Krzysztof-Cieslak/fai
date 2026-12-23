@@ -67,7 +67,7 @@ let summarize reps e binding =
   | Anf.Native DataOp.Unique [array] -> { e with roots = Dict.insert id (root e array) e.roots }
   | Anf.Native (DataOp.TagInteger _) [from] -> remember e id (index e from)
   | Anf.Native DataOp.ByteLength [buffer] -> remember e id (Bounds.ByteLength buffer)
-  | Anf.Native (DataOp.SetAt _ _) [xs, _, _] | Anf.Native (DataOp.StoreProduct _ _) (xs :: _) -> { e with
+  | Anf.Native (DataOp.SetAt _ _) [xs, _, _] | Anf.Native (DataOp.PutSlot _ _) [xs, _, _] | Anf.Native (DataOp.StoreProduct _ _) (xs :: _) -> { e with
     active = true,
     roots = Dict.insert id (root e xs) e.roots
   }

@@ -51,6 +51,7 @@ let function index captures args blocks =
     captures = captures,
     counts = Dict.empty,
     id = index,
+    projections = Dict.empty,
     repr = Dict.fromList (List.map (fun id -> (id, Anf.Word)) (List.append captures args)),
     shape = shape
   }
@@ -67,7 +68,9 @@ let function index captures args blocks =
     cursors = Set.empty,
     loans = Set.fromList captures,
     original = frame,
-    signature = { borrowed = List.map (fun _ -> false) args, reuse = None, shape = shape }
+    peeks = Dict.empty,
+    signature = { borrowed = List.map (fun _ -> false) args, reuse = None, shape = shape },
+    tree = None
   }
 
 internal definition : String -> List Int -> List Owned.Block -> Owned.Definition

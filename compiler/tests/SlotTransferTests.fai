@@ -1,0 +1,212 @@
+module SlotTransferTests
+
+let owner = Global.name "M" "f"
+
+let options = FunctionalOptimize.enabled
+
+let mapped = "let f xs = Array.map (fun x -> x + 1) xs"
+
+let compiled source config =
+  let run = PipelineTests.range config source
+  let (db, answer) = Query.get (FunctionalBackend.Lower owner) run.db
+  match answer.result with
+  | Ok (FunctionalBackend.Body def) ->
+    match Dict.keys def.generated with
+    | [name] ->
+      let (_, emitted) = Query.get (FunctionalBackend.OwnershipOf name) db
+      match emitted.result with
+      | Ok (FunctionalBackend.Function loop) ->
+        if List.isEmpty run.output.diagnostics && OwnershipVerify.check loop = Ok () && Dict.member (Global.text name) run.output.objects then
+          Some (def.entry, loop)
+        else
+          None
+      | _ -> None
+    | _ -> None
+  | _ -> None
+
+let operators fn = List.map (fun b -> b.op) (List.concatMap (fun block -> block.bindings) fn.blocks)
+
+let at op =
+  match op with
+  | Anf.Native (DataOp.TakeSlot elem guard) [array, i] -> [(true, elem, guard, array, i)]
+  | Anf.Native (DataOp.PutSlot elem guard) [array, i, _] -> [(false, elem, guard, array, i)]
+  | _ -> []
+
+let moved source elem guard config =
+  match compiled source config with
+  | Some (caller, loop) ->
+    let unique op =
+      match op with
+      | Anf.Native DataOp.Unique [_] -> true
+      | _ -> false
+    let privateBuffers = List.filter unique (operators caller)
+    let transfers = List.concatMap at (operators loop.entry.original)
+    Expect.isTrue source (List.length privateBuffers = 1 && SlotTransfer.valid loop.entry && transfers = [
+      (true, elem, guard, 3, 0),
+      (false, elem, guard, 3, 0)
+    ])
+  | _ -> Expect.fail source
+
+let ordinary source config =
+  match compiled source config with
+  | Some (caller, loop) ->
+    let alloc op =
+      match op with
+      | Anf.Native DataOp.Reserve _ -> true
+      | _ -> false
+    Expect.isTrue source (List.any alloc (operators caller) && List.isEmpty (List.concatMap at (operators loop.entry.original)))
+  | _ -> Expect.fail source
+
+let change alter =
+  match compiled mapped options with
+  | Some (_, loop) ->
+    let fn = loop.entry
+    let replace block = { block with steps = List.concatMap alter block.steps }
+    let broken = { fn with blocks = List.map replace fn.blocks }
+    Expect.isTrue "a malformed transfer reached the backend" (fn.blocks <> broken.blocks && OwnershipVerify.function loop.calls broken = Err "array map did not preserve its private element slot")
+  | None -> Expect.fail "missing loop"
+
+let lose step =
+  match step with
+  | Owned.Eval { op = Anf.Native (DataOp.PutSlot _ _) _ | _ } _ -> []
+  | _ -> [step]
+
+let expose step =
+  match step with
+  | Owned.Eval { op = Anf.Native (DataOp.TakeSlot _ _) [array, _] | _ } _ -> [
+    step,
+    Owned.Dup array,
+    Owned.Drop array
+  ]
+  | _ -> [step]
+
+let wrongIndex step =
+  match step with
+  | Owned.Eval ({ op = Anf.Native (DataOp.PutSlot _ _ as code) [array, _, item] | _ } as binding) token -> [
+    Owned.Eval { binding with op = Anf.Native code [array, 1, item] } token
+  ]
+  | _ -> [step]
+
+let wrongType step =
+  match step with
+  | Owned.Eval ({ op = Anf.Native (DataOp.PutSlot _ proof) args | _ } as binding) token -> [
+    Owned.Eval { binding with op = Anf.Native (DataOp.PutSlot DataOp.FloatSlot proof) args } token
+  ]
+  | _ -> [step]
+
+let origin _ =
+  let run = PipelineTests.range options mapped
+  let (_, answer) = Query.get (FunctionalBackend.Lower owner) run.db
+  let remove binding =
+    match binding.op with
+    | Anf.Native DataOp.Unique _ -> { binding with op = Anf.Immediate 1 }
+    | _ -> binding
+  let rewrite b = { b with bindings = List.map remove b.bindings }
+  match answer.result with
+  | Ok (FunctionalBackend.Body def) ->
+    let broken = { def with entry = { def.entry with blocks = List.map rewrite def.entry.blocks } }
+    Expect.isTrue "only the unique copy may enter the loop" (SlotTransfer.validSources def && not (SlotTransfer.validSources broken))
+  | _ -> Expect.fail "missing owner"
+
+let named _ =
+  let text = "let step x = x + 1\nlet f xs = Array.map step xs"
+  match compiled text options with
+  | Some (_, loop) ->
+    let ops = operators loop.entry.original
+    let add op =
+      match op with
+      | Anf.Arithmetic "+" _ _ -> true
+      | _ -> false
+    Expect.isTrue text (List.length (List.filter add ops) = 2 && not (List.member (Global.name "M" "step") (Dict.keys loop.calls)))
+  | _ -> Expect.fail text
+
+let external _ =
+  let path = Library.key "Array"
+  let decl =
+    "module Array\npublic map : ('a -> 'b / 'e) -> Array 'a -> Array 'b / 'e\nlet map f xs = [| f (Prim.arrayGet xs 0) |]"
+  let initial =
+    FunctionalBackend.put path (Bytes.fromString decl) (DataTests.source "let f xs = Array.map Other.step xs")
+  let run value db =
+    let text = "module Other\npublic step : Int -> Int\nlet step x = " ++ value ++ " / x"
+    let after = FunctionalBackend.put "Other" (Bytes.fromString text) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M", "Other", path] after
+  let first = run "10" initial
+  let later = run "20" first.db
+  let clean = run "20" initial
+  let generated key =
+    match key with
+    | FunctionalBackend.Object name -> Option.isSome (Global.owner name)
+    | _ -> false
+  Expect.isTrue "only the selected helper object changes" (List.isEmpty first.output.diagnostics && List.isEmpty later.output.diagnostics && first.output.objects <> later.output.objects && List.any generated first.trace.runs && later.output = clean.output && not (List.any generated later.trace.runs || List.member (FunctionalBackend.Lower owner) later.trace.runs))
+
+let range _ =
+  match compiled "let f n = Array.range 0 n" options with
+  | Some (caller, loop) ->
+    let reserved op =
+      match op with
+      | Anf.Native DataOp.Reserve _ -> true
+      | _ -> false
+    let invokes op =
+      match op with
+      | Anf.Apply _ _ | Anf.Direct _ _ | Anf.Closure _ _ -> true
+      | _ -> false
+    Expect.isTrue "a standalone range owns its buffer and uses no callback" (List.any reserved (operators caller) && not (List.any invokes (operators loop.entry.original)))
+  | _ -> Expect.fail "missing range producer"
+
+let floatFold _ =
+  let path = Library.key "Array"
+  let lib =
+    "module Array\npublic foldl : ('a -> 'b -> 'a / 'e) -> 'a -> Array 'b -> 'a / 'e\nlet foldl f n xs = f n (Prim.arrayGet xs 0)\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i xs = Prim.arrayGet xs i"
+  let program = "let f xs = Array.foldl (fun acc i -> acc + Array.unsafeGet i [| 1.0 |]) 0.0 xs"
+  let db = FunctionalBackend.put path (Bytes.fromString lib) (DataTests.source program)
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["M", path] db
+  let (_, answer) = Query.get (FunctionalBackend.Lower owner) run.db
+  let read op =
+    match op with
+    | Anf.Native (DataOp.Get DataOp.FloatSlot DataOp.Checked) _ -> true
+    | _ -> false
+  match answer.result with
+  | Ok (FunctionalBackend.Body def) ->
+    match Dict.values def.generated with
+    | [loop] ->
+      Expect.isTrue program (List.isEmpty run.output.diagnostics && loop.shape.output = Anf.Real && List.take 1 (List.drop 3 loop.shape.inputs) = [
+        Anf.Real
+      ] && List.any read (operators loop))
+    | _ -> Expect.fail "missing fold"
+  | _ -> Expect.fail program
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "private array mapping" [
+  Test.test "an integer moves into the callback and back into the same slot" (fun _ ->
+    moved mapped DataOp.Integer DataOp.Proven options),
+  Test.test "raw Float slots do not cross the uniform boundary" (fun _ ->
+    moved "let f xs = Array.map (fun x -> x + 1.0) xs" DataOp.FloatSlot DataOp.Proven options),
+  Test.test "a generic identity retains the self-tagged buffer" (fun _ ->
+    moved "let f xs = Array.map (fun x -> x) xs" DataOp.Dynamic DataOp.Proven options),
+  Test.test "the record element keeps its unique ownership opportunity" (fun _ ->
+    moved "type Cell = { n : Int, text : String }\nf : Array Cell -> Array Cell\nlet f xs = Array.map (fun x -> { x with n = x.n + 1 }) xs" DataOp.Uniform DataOp.Proven options),
+  Test.test "the callback can read its captured source alias" (fun _ ->
+    moved "let f xs = Array.map (fun x -> x + Array.unsafeGet 0 xs) xs" DataOp.Integer DataOp.Proven options),
+  Test.test "branching callbacks must restore on the joined path" (fun _ ->
+    moved "let f xs = Array.map (fun x -> if x = 0 then 1 else x) xs" DataOp.Integer DataOp.Proven options),
+  Test.test "shadow execution checks private slot bounds and ownership" (fun _ -> moved mapped DataOp.Integer DataOp.Shadow { options with
+    shadow = true
+  }),
+  Test.test "the normal bounds control retains checks" (fun _ -> moved mapped DataOp.Integer DataOp.Checked { options with
+    bounds = false
+  }),
+  Test.test "a different output type uses a separate array" (fun _ ->
+    ordinary "let f xs = Array.map (fun x -> x = 0) xs" options),
+  Test.test "the map reuse control keeps a fresh allocation" (fun _ -> ordinary mapped { options with
+    mapReuse = false
+  }),
+  Test.test "a missing restore cannot reach a loop edge" (fun _ -> change lose),
+  Test.test "a callback cannot acquire a reference to the open slot" (fun _ -> change expose),
+  Test.test "a different restoration index is rejected" (fun _ -> change wrongIndex),
+  Test.test "a different restoration layout is rejected" (fun _ -> change wrongType),
+  Test.test "a moving loop requires a separate input owner" origin,
+  Test.test "a named step folds into the generated loop" named,
+  Test.test "editing a cross-file step preserves the ordered loop" external,
+  Test.test "a materialized range has no element callback" range,
+  Test.test "a checked callback retains a raw Float accumulator" floatFold
+]

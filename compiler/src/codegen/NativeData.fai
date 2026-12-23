@@ -114,6 +114,12 @@ let encodeInteger value builder =
     (first join, Flow.enter join (Flow.jump join [boxed] g))
   | _ -> (-1, d)
 
+internal peek : DataOp.Bounds -> Bool -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let peek bounds borrowed array index builder =
+  let a = checked bounds false borrowed array index builder
+  let (base, b) = address array index a
+  load base 32 b
+
 let get elem bounds borrowed array index builder =
   let a = checked bounds false borrowed array index builder
   match elem with
@@ -157,6 +163,41 @@ let permitted append array index builder =
     let (capacity, h) = Flow.emit Machine.I64 (Machine.Imm Machine.Ushr space 3) f
     let (room, i) = test Machine.UnsignedLess index capacity h
     Flow.emit Machine.I8 (Machine.Bin Machine.BitAnd unique room) i
+
+// The owned map entry receives a private buffer. Move a slot out before
+// invoking the callback and restore exactly that slot before advancing.
+// The placeholder is safe to drop even if the callback aborts. A generic
+// Float buffer still needs the runtime's representation conversion.
+let privateSlot proof array index builder =
+  let ready = checked proof false false array index builder
+  if proof = DataOp.Shadow then
+    let (valid, a) = permitted false array index ready
+    guard valid "fai_bce_unsound_panic" a
+  else
+    ready
+
+let takeSlot elem proof array index builder =
+  let ready = privateSlot proof array index builder
+  if elem = DataOp.Dynamic then
+    let (slot, a) = tag index ready
+    NativeOps.call "fai_array_take" [array, slot] a
+  else
+    let (base, a) = address array index ready
+    let ty = if elem = DataOp.FloatSlot then Machine.F64 else Machine.I64
+    let (value, b) = Flow.emit ty (Machine.Load ty base 32) a
+    let (unit, c) = NativeOps.constant 1 b
+    let cleared = NativeOps.store unit base 32 c
+    if elem = DataOp.Integer then readInteger true value cleared else (value, cleared)
+
+let putSlot elem proof array index value builder =
+  let ready = privateSlot proof array index builder
+  if elem = DataOp.Dynamic then
+    let (slot, a) = tag index ready
+    NativeOps.call "fai_array_put" [array, slot, value] a
+  else
+    let (base, a) = address array index ready
+    let (item, b) = if elem = DataOp.Integer then encodeInteger value a else (value, a)
+    (array, NativeOps.store item base 32 b)
 
 let write append elem array index value builder =
   let (base, a) = address array index builder
@@ -289,6 +330,8 @@ let operation borrowed op args builder =
     storeProduct width proof array index fields builder
   | (DataOp.ByteAt proof, [buffer, i]) -> byteAt proof borrowed buffer i builder
   | (DataOp.Get elem proof, [array, i]) -> get elem proof borrowed array i builder
+  | (DataOp.TakeSlot elem proof, [array, i]) -> takeSlot elem proof array i builder
+  | (DataOp.PutSlot elem proof, [array, i, item]) -> putSlot elem proof array i item builder
   | (DataOp.SetAt elem proof, [array, i, item]) ->
     modify false elem array i item (checked proof false false array i builder)
   | (DataOp.Push elem, [array, item]) ->

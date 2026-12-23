@@ -112,6 +112,7 @@ let array _ =
     captures = [],
     counts = Dict.empty,
     id = -1,
+    projections = Dict.empty,
     repr = Dict.fromList [(0, Anf.Word), (1, Anf.Raw), (2, Anf.Word)],
     shape = shape
   }

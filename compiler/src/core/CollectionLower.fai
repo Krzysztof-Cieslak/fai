@@ -70,7 +70,7 @@ let replace ctx elem layout array cursor item builder =
     let (group, a) = Anf.coerce ctx.site layout item builder
     let (fields, b) = components ctx.site group width 0 [] a
     NativeRule.emit ctx.site (DataOp.StoreProduct width policy) (array :: cursor :: fields) b
-  | _ -> NativeRule.emit ctx.site (DataOp.SetAt elem policy) [array, cursor, item] builder
+  | _ -> NativeRule.emit ctx.site (DataOp.PutSlot elem policy) [array, cursor, item] builder
 
 let components site group width i reversed builder =
   if i = width then
@@ -148,11 +148,25 @@ let stages body next item pending builder =
 let test body builder =
   let site = body.context.site
   match body.context.loop.source with
-  | Pipeline.Spine _ ->
+  | Pipeline.Spine _ | Pipeline.Chunks _ | Pipeline.MappedChunks _ _ _ ->
     let (tag, a) = Anf.add site Anf.Raw (Anf.Tag body.cursor (TagLayout.Bit 0)) builder
     let (zero, b) = literal site 0 a
     Anf.add site Anf.Word (Anf.Compare "=" tag zero) b
   | _ -> Anf.add site Anf.Word (Anf.Compare "<" body.cursor body.limit) builder
+
+// A chunk loop owns the remaining outer list and the current inner
+// list. Empty chunks advance the outer list without invoking the consumer.
+let nextChunk body builder =
+  let site = body.context.site
+  let (tag, a) = Anf.add site Anf.Raw (Anf.Tag body.source (TagLayout.Bit 0)) builder
+  let (zero, b) = literal site 0 a
+  let (more, c) = Anf.add site Anf.Word (Anf.Compare "=" tag zero) b
+  let (yes, d) = Anf.reserve [] c
+  let (no, e) = Anf.reserve [] d
+  let f = Anf.finish (Anf.Return body.acc) (Anf.enter no (Anf.branch more yes no e))
+  let (chunk, g) = Anf.project site body.source 0 2 (Anf.enter yes f)
+  let (rest, h) = Anf.project site body.source 1 2 g
+  Anf.finish (Anf.Recur (chunk :: body.limit :: rest :: body.acc :: body.extras)) h
 
 // Searches carry no result while walking the input. Construct the
 // default only on exhaustion, with the result's own Option layout.
@@ -169,13 +183,15 @@ let exhausted body builder =
       else
         Anf.add ctx.site Anf.Word (Anf.Immediate 1) builder
     | _ -> (body.acc, builder)
-  Anf.finish (Anf.Return value) next
+  match ctx.loop.source with
+  | Pipeline.Chunks _ | Pipeline.MappedChunks _ _ _ -> nextChunk body next
+  | _ -> Anf.finish (Anf.Return value) next
 
 let input body builder =
   let ctx = body.context
   let i = body.cursor
   match ctx.loop.source with
-  | Pipeline.Spine _ ->
+  | Pipeline.Spine _ | Pipeline.Chunks _ | Pipeline.MappedChunks _ _ _ ->
     let (head, a) = Anf.project ctx.site i 0 2 builder
     let (tail, b) = Anf.project ctx.site i 1 2 a
     (head, tail, b)
@@ -183,11 +199,12 @@ let input body builder =
     let (item, a) =
       match source with
       | Pipeline.Buffer _ elem ->
-        let values =
-          match ctx.loop.consumer with
-          | Pipeline.Replace _ _ -> body.acc
-          | _ -> body.source
-        NativeRule.emit ctx.site (DataOp.Get elem (proof ctx)) [values, i] builder
+        let get buffer = NativeRule.emit ctx.site (DataOp.Get elem (proof ctx)) [buffer, i] builder
+        match ctx.loop.consumer with
+        | Pipeline.Replace _ (Anf.Spread _) -> get body.acc
+        | Pipeline.Replace _ _ ->
+          NativeRule.emit ctx.site (DataOp.TakeSlot elem (proof ctx)) [body.acc, i] builder
+        | _ -> get body.source
       | Pipeline.Range true _ _ -> plus ctx.site body.source i builder
       | Pipeline.Copies _ _ -> (body.source, builder)
       | _ -> (i, builder)
@@ -232,8 +249,8 @@ let counted ctx zero count source builder =
     | _ -> NativeRule.emit ctx.site DataOp.CheckCapacity [count] builder
   ({ cursor = zero, limit = limit, source = source }, next)
 
-prepare : Context -> Int -> Build -> Input * Build
-let prepare ctx zero builder =
+prepare : Global.Name -> Dict Int Int -> Context -> Int -> Build -> Input * Build
+let prepare owner names ctx zero builder =
   let read = ctx.hooks.read
   match ctx.loop.source with
   | Pipeline.Range array low high ->
@@ -254,6 +271,21 @@ let prepare ctx zero builder =
   | Pipeline.Spine id ->
     let (xs, a) = read id builder
     ({ cursor = xs, limit = zero, source = zero }, a)
+  | Pipeline.Chunks _ | Pipeline.MappedChunks _ _ _ ->
+    let (chunks, a) =
+      match ctx.loop.source with
+      | Pipeline.Chunks id -> read id builder
+      | Pipeline.MappedChunks site source callback ->
+        // Materialize every producer result before the first fold call.
+        let inner = {
+          consumer = Pipeline.BuildList,
+          source = Pipeline.Spine source,
+          stages = [Pipeline.Map callback]
+        }
+        lower owner site ctx.options Anf.Word ctx.hooks names inner builder
+      | _ -> Anf.error "missing list chunks" builder
+    let (nil, b) = Anf.add ctx.site Anf.Word (Anf.Immediate 1) a
+    ({ cursor = nil, limit = zero, source = chunks }, b)
   | Pipeline.Buffer id _ ->
     let (xs, a) = read id builder
     let (n, b) = NativeRule.emit ctx.site DataOp.Length [xs] a
@@ -306,7 +338,7 @@ let lower owner site options output hooks names loop builder =
     match loop.consumer with
     | Pipeline.Fold _ initial -> hooks.read initial a
     | _ -> (zero, a)
-  let (values, c) = prepare ctx zero b
+  let (values, c) = prepare owner names ctx zero b
   let (source, acc, d) = start ctx zero seed values c
   let (state, e) =
     match loop.consumer with

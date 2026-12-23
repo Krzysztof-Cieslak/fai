@@ -1,0 +1,126 @@
+module OrderedFold
+
+// A callback, seed and every element initializer are evaluated in source
+// order. Only the fold calls themselves run backwards for foldr.
+internal type Source =
+  | Items (List Int)
+  | Producer FunctionInfo.Typed (List Int)
+
+internal type Recipe = {
+  backwards : Bool,
+  callback : Int,
+  cost : Int,
+  initial : Int,
+  source : Source
+}
+
+let node body id = Dict.get (FunctionalOptimize.bare body id) body.nodes
+
+let literal body site =
+  match node body site with
+  | Some (Functional.ListValue items) ->
+    let n = List.length items
+    if 1 <= n && n <= 16 then Some n else None
+  | Some (Functional.Sequence _ last) -> literal body last
+  | Some (Functional.Match _ [arm]) -> literal body arm.body
+  | _ -> None
+
+let supported op =
+  match op with
+  | Functional.Lambda _ _ | Functional.External _ _ -> false
+  | _ -> true
+
+// Keep the eligibility observation small and independent of every caller.
+// Recursive components are excluded separately by the source graph.
+internal eligible : FunctionInfo.Typed -> Bool
+let eligible typed =
+  let body = typed.body
+  let sig = typed.signature
+  let allowed =
+    sig.arity > 0 && Dict.size body.nodes <= 128 && not (List.member body.id body.globals) && List.isEmpty (OffsetEvidence.keys sig.scheme)
+  allowed && Option.isSome (literal body body.root) && List.all supported (Dict.values body.nodes)
+
+let material typed site =
+  match Dict.get site typed.types with
+  | Some (Poly.Apply "List" [ty]) -> Anf.resourceFree ty
+  | _ -> false
+
+let safe typed site =
+  Option.withDefault false (Option.map Anf.resourceFree (Dict.get site typed.types))
+
+let producer typed source =
+  match node typed.body source with
+  | Some (Functional.Application head args) ->
+    match FunctionalOptimize.direct typed.body head with
+    | Some name ->
+      let owner = typed.body.id
+      if name.scope = owner.scope && name <> owner && List.all (safe typed) args then
+        Some (name, args)
+      else
+        None
+    | None -> None
+  | _ -> None
+
+let request typed id _ requested =
+  match Pipeline.application typed id with
+  | Some ("List", "foldl", [_, _, source]) | Some ("List", "foldr", [_, _, source]) ->
+    if not (material typed source) then
+      requested
+    else
+      match producer typed source with
+      | Some (name, _) -> Set.insert name requested
+      | None -> requested
+  | _ -> requested
+
+internal requests : FunctionalOptimize.Options -> FunctionInfo.Typed -> List Global.Name
+let requests options typed =
+  let has name = Dict.member (Global.name "List" name) typed.targets
+  if options.collections && options.fusion && options.callbacks && options.inline && not (Library.reserved typed.body.id.scope) && (has "foldl" || has "foldr") then
+    List.take 16 (Set.toList (Dict.foldl (request typed) Set.empty typed.body.nodes))
+  else
+    []
+
+let source typed producers id =
+  match node typed.body id with
+  | Some (Functional.ListValue items) ->
+    let n = List.length items
+    if n <= 16 then Some (Items items, n * 5) else None
+  | _ ->
+    match producer typed id with
+    | Some (name, args) ->
+      match Dict.get name producers with
+      | Some fn ->
+        if List.length args <> fn.signature.arity then
+          None
+        else
+          let cost =
+            Dict.size fn.body.nodes + 5 * Option.withDefault 16 (literal fn.body fn.body.root)
+          Some (Producer fn args, cost)
+      | _ -> None
+    | None -> None
+
+internal identify : Pipeline.Context -> FunctionalOptimize.Helpers -> Int -> Int -> Option Recipe
+let identify ctx producers site budget =
+  let typed = ctx.typed
+  if not (ctx.options.collections && ctx.options.fusion && ctx.options.callbacks) || Library.reserved typed.body.id.scope then
+    None
+  else
+    match Pipeline.application typed site with
+    | Some ("List", name, [callback, seed, input]) ->
+      if (name = "foldl" || name = "foldr") && material typed input then
+        match source typed producers input with
+        | Some (source, cost) ->
+          if cost > budget then
+            None
+          else
+            Some {
+              backwards = name = "foldr",
+              callback = callback,
+              cost = cost,
+              initial = seed,
+              source = source
+            }
+        | None -> None
+      else
+        None
+    | _ -> None

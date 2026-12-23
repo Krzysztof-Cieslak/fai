@@ -116,7 +116,7 @@ let operation ctx state binding reuse =
     | Anf.Niche | Anf.PointerOption -> one (NativeOps.optionTag (rep base) (reg base) builder)
     | _ -> one (NativeOps.discriminant layout (reg base) builder)
   | Anf.Field base index _ ->
-    if Set.member binding.id ctx.fn.cursors then
+    if Set.member binding.id ctx.fn.loans then
       let (slot, a) = NativeOps.constant (2 * index + 1) builder
       one (NativeOps.call "fai_data_peek" [reg base, slot] a)
     else
@@ -167,8 +167,15 @@ let operation ctx state binding reuse =
   | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_string_concat" | _ }) [a, b] ->
     one (NativeText.append ctx.texts a b (reg a) (reg b) builder)
   | Anf.Intrinsic builtin args -> one (NativeOps.intrinsic builtin (List.map reg args) builder)
+  | Anf.Native (DataOp.Get DataOp.Uniform bounds as code) [array, index] ->
+    let borrowed = Set.member array ctx.fn.loans && not (Dict.member array ctx.fn.peeks)
+    if Dict.member binding.id ctx.fn.peeks then
+      one (NativeData.peek bounds borrowed (reg array) (reg index) builder)
+    else
+      one (NativeData.operation borrowed code [reg array, reg index] builder)
   | Anf.Native code args ->
-    let borrowed = Set.member (first args) ctx.fn.loans
+    let source = first args
+    let borrowed = Set.member source ctx.fn.loans && not (Dict.member source ctx.fn.peeks)
     one (NativeData.operation borrowed code (List.map reg args) builder)
   | Anf.External spec args -> one (NativeForeign.call spec (List.map reg args) builder)
 
@@ -236,7 +243,7 @@ let step ctx state action =
   | Owned.Eval { id, op = Anf.Native (DataOp.Get DataOp.Dynamic proof) [array, i] | _ } None ->
     let (raw, next) = representation state array
     let reg = slot state.registers
-    let borrowed = Set.member array ctx.fn.loans
+    let borrowed = Set.member array ctx.fn.loans && not (Dict.member array ctx.fn.peeks)
     computed next id (NativeData.genericRead raw proof borrowed (reg array) (reg i) next.builder)
   | Owned.Eval { id, op = Anf.Native (DataOp.SetAt DataOp.Dynamic proof) [array, i, item] | _ } None ->
     let (raw, next) = representation state array

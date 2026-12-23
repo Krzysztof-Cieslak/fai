@@ -1,0 +1,154 @@
+module IterationTests
+
+let options = FunctionalOptimize.enabled
+
+let name = Global.name "M" "loop"
+
+let repeat body =
+  "let step x = " ++ body ++ "\nlet loop i n xs = if i >= n then xs else loop (i+1) n (Array.map step xs)"
+
+let vector =
+  "type V = { x : Float, y : Float }\nstep : V -> V\nlet step v = { x = v.x * 0.5, y = v.y + 1.0 }\n"
+
+let tail = "let loop i n xs = if i >= n then xs else loop (i + 1) n (Array.map step xs)"
+
+let wrapped =
+  "let update xs = Array.map step xs\nlet loop i n xs = if i >= n then xs else loop (i+1) n (update xs)"
+
+let again block =
+  match block.exit with
+  | Anf.Recur _ -> true
+  | _ -> false
+
+let lowered result =
+  let (_, answer) = Query.get (FunctionalBackend.Lower name) result.db
+  match answer.result with
+  | Ok (FunctionalBackend.Body def) -> Some def
+  | _ -> None
+
+let verify run test =
+  let errors = List.map (fun d -> d.issue.message) run.output.diagnostics
+  match lowered run with
+  | Some def ->
+    Expect.isTrue (String.join "; " errors) (List.isEmpty errors && Dict.member "M.loop" run.output.objects && test def)
+  | _ -> Expect.fail ("missing iteration loop " ++ String.join "; " errors)
+
+let ordinary text opts =
+  verify (PipelineTests.range opts text) (fun def ->
+    List.any again def.entry.blocks && Dict.size def.generated <= 1)
+
+let independent input pair def =
+  let iteration fn =
+    List.any again fn.blocks && fn.shape = { inputs = [Anf.Raw, Anf.Raw, input], output = input }
+  let both fn =
+    List.any again fn.blocks && fn.shape = {
+      inputs = [Anf.Raw, Anf.Raw, input, input],
+      output = pair
+    }
+  let generated = Dict.values def.generated
+  let paired = pair <> Anf.Word
+  not (List.any again def.entry.blocks) && List.any iteration generated && List.any both generated = paired && List.length generated = (if paired then
+    3
+  else
+    2)
+
+let raw source = verify (PipelineTests.range options source) (independent Anf.Raw Anf.Word)
+
+let spread source =
+  verify (PipelineTests.range options source) (independent (Anf.Spread 2) (Anf.Spread 4))
+
+let paired _ =
+  let run = PipelineTests.range options (vector ++ tail)
+  let id = Global.loop name 2
+  let (_, owned) = Query.get (FunctionalBackend.OwnershipOf id) run.db
+  match (owned.result, Dict.get (Global.text id) run.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some batch) ->
+    let matches fn = fn.signature = NativeLayout.direct id def.entry.signature
+    let shape = def.entry.signature.shape
+    Expect.isTrue "two distinct states cross the same native entry" (shape.inputs = [
+      Anf.Raw,
+      Anf.Raw,
+      Anf.Spread 2,
+      Anf.Spread 2
+    ] && shape.output = Anf.Spread 4 && List.any matches batch.functions && OwnershipVerify.check def = Ok ())
+  | _ -> Expect.fail "missing pair worker or generated object"
+
+let revise text files db =
+  let loaded = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects files loaded
+
+let edit _ =
+  let original = repeat "x + 1"
+  let changed = repeat "100 / x"
+  let first = PipelineTests.range options original
+  let paths = ["M", Library.key "Array"]
+  let next = revise changed paths first.db
+  let fresh = PipelineTests.range options changed
+  let revert = revise original paths next.db
+  if next.output <> fresh.output || first.output <> revert.output || not (List.member (FunctionalBackend.Lower name) next.trace.runs) then
+    Expect.fail "the callback dependency did not follow an edit and revert"
+  else
+    verify next (fun def -> List.any again def.entry.blocks)
+
+let external _ =
+  let source = "let loop i n xs = if i >= n then xs else loop (i+1) n (Array.map A.step xs)"
+  let other k = Bytes.fromString ("module A\npublic step : Float -> Float\nlet step x = x * " ++ k)
+  let base = (PipelineTests.range options (repeat "x + 1")).db
+  let paths = ["M", "A", Library.key "Array"]
+  let change k db = revise source paths (FunctionalBackend.put "A" (other k) db)
+  let first = change "0.5" base
+  let edited = change "2.0" first.db
+  verify edited (fun def ->
+    List.any again def.entry.blocks && not (List.member (FunctionalBackend.Lower name) edited.trace.runs) && edited.output = (change "2.0" base).output)
+
+let constant _ =
+  let input k =
+    "let delta = " ++ k ++ "\ntype V = { x : Float, y : Float }\nstep : V -> V\nlet step v = { v with x = v.x + delta }\n" ++ wrapped
+  let base = PipelineTests.range options (input "0.5")
+  let change = revise (input "0.25") ["M", Library.key "Array"] base.db
+  let fresh = PipelineTests.range options (input "0.25")
+  let worker run = Dict.get "M.loop$loop$2" run.output.objects
+  verify change (fun def ->
+    independent (Anf.Spread 2) (Anf.Spread 4) def && worker base <> worker change && change.output = fresh.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "independent array iterations" [
+  Test.test "Float iterations run per element with an odd tail" (fun _ ->
+    verify (PipelineTests.range options (repeat "x * 0.5")) (independent Anf.Real (Anf.Spread 2))),
+  Test.test "the counter can follow the array" (fun _ ->
+    raw "let step x = x + 1\nlet loop n xs i = if i >= n then xs else loop n (Array.map step xs) (i+1)"),
+  Test.test "a tuple of two Floats occupies two registers" (fun _ ->
+    spread ("step : Float * Float -> Float * Float\nlet step (x,y) = (y, x+1.0)\n" ++ tail)),
+  Test.test "a named map wrapper keeps its own source boundary" (fun _ ->
+    spread (vector ++ wrapped)),
+  Test.test "the cursor and paired worker agree on scalar lanes" paired,
+  Test.test "a step that may wrap cannot interchange" (fun _ ->
+    ordinary "let step x = x + 1\nlet loop i n xs = if i >= n then xs else loop (i+2) n (Array.map step xs)" options),
+  Test.test "the bound cannot change" (fun _ ->
+    ordinary "let step x = x + 1\nlet loop i n xs = if i >= n then xs else loop (i+1) (n-1) (Array.map step xs)" options),
+  Test.test "an iteration-dependent callback retains order" (fun _ ->
+    ordinary "let step i x = x + i\nlet loop i n xs = if i >= n then xs else loop (i+1) n (Array.map (step i) xs)" options),
+  Test.test "a captured loop index retains order" (fun _ ->
+    ordinary "let loop i n xs = if i >= n then xs else loop (i+1) n (Array.map (fun x -> x + i) xs)" options),
+  Test.test "effectful callbacks retain iteration order" (fun _ ->
+    ordinary ("foreign \"probe\" probe : Int -> Int / { Clock }\n" ++ repeat "probe x") options),
+  Test.test "an integer division can trap" (fun _ -> ordinary (repeat "100 / x") options),
+  Test.test "nonnumeric values keep their destruction order" (fun _ ->
+    ordinary (repeat "x ++ \"a\"") options),
+  Test.test "generic identity is not a closed scalar transition" (fun _ ->
+    ordinary (repeat "x") options),
+  Test.test "a Float induction variable may stop progressing" (fun _ ->
+    ordinary ("let step x = x + 1\nloop : Float -> Float -> Array Int -> Array Int\n" ++ tail) options),
+  Test.test "disabling fusion retains iteration order" (fun _ -> ordinary (repeat "x + 1") { options with
+    fusion = false
+  }),
+  Test.test "disabling callbacks keeps the uniform boundary" (fun _ -> ordinary (repeat "x + 1") { options with
+    callbacks = false
+  }),
+  Test.test "disabling map reuse keeps fresh output buffers" (fun _ -> ordinary (vector ++ tail) { options with
+    mapReuse = false
+  }),
+  Test.test "a callback edit can remove and restore a worker" edit,
+  Test.test "cross-file edits stop at the callback signature" external,
+  Test.test "a changed constant reaches both the wrapper and its worker" constant
+]

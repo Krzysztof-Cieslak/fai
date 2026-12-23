@@ -318,6 +318,12 @@ let discriminant layout value builder =
   | TagLayout.General -> tag value builder
   | TagLayout.Constant ordinal -> constant ordinal builder
   | TagLayout.Bit _ -> Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd value 1) builder
+  | TagLayout.OneBox tag ->
+    let (bit, a) = Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd value 1) builder
+    let (small, b) = Flow.emit Machine.I8 (Machine.Imm Machine.Different bit 0) a
+    let (ordinal, c) = immediateTag value b
+    let (boxed, d) = constant tag c
+    Flow.emit Machine.I64 (Machine.Select small ordinal boxed) d
   | TagLayout.Immediate -> immediateTag value builder
   | TagLayout.Compact -> compactTag value builder
   | TagLayout.Mixed ->

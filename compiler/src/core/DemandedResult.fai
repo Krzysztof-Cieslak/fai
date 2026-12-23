@@ -1,0 +1,238 @@
+module DemandedResult
+
+// Keep a short-lived optional tuple in its components. Both constructor
+// paths feed the original match continuations; a residual call supplies an
+// ordinary Option which must still be inspected. Only one layer of a
+// recursive producer may be exposed at any use.
+internal type ResultPath =
+  | Present (List Int)
+  | Absent
+  | Other Int
+  | If Int ResultPath ResultPath
+  | Bind (List Functional.Arm) ResultPath
+
+internal type Choice = {
+  absent : Int,
+  fields : List Functional.Pattern,
+  present : Functional.Arm,
+  slots : List (Int * Anf.Rep)
+}
+
+internal type Recipe = {
+  choice : Choice,
+  cost : Int,
+  path : ResultPath,
+  producer : Option (FunctionInfo.Typed * List Int)
+}
+
+let node body site = Dict.get (FunctionalOptimize.bare body site) body.nodes
+
+let flat item =
+  match item with
+  | Functional.Pattern _ Functional.Any | Functional.Pattern _ (Functional.Bind _) -> true
+  | _ -> false
+
+let tuple ty =
+  match ty with
+  | Poly.Apply "*" fields ->
+    List.length fields >= 2 && List.length fields <= 4 && Anf.resourceFree ty
+  | _ -> false
+
+let payload ty =
+  match ty with
+  | Poly.Apply "Prelude.Option" [value] -> tuple value
+  | _ -> false
+
+let supported owner op =
+  match op with
+  | Functional.Lambda _ _ | Functional.External _ _ | Functional.WriteLine _ -> false
+  | Functional.Reference id ->
+    id = owner || id = Global.name "Prelude" "Some" || id = Global.name "Prelude" "None"
+  | _ -> true
+
+let path body site =
+  match node body site with
+  | Some (Functional.Reference { binding = "None", scope = "Prelude" }) -> Absent
+  | Some (Functional.Application head [arg]) ->
+    match (FunctionalOptimize.direct body head, node body arg) with
+    | (Some { binding = "Some", scope = "Prelude" }, Some (Functional.Tuple items)) -> Present items
+    | _ -> Other site
+  | Some (Functional.Branch test yes no) -> If test (path body yes) (path body no)
+  | Some (Functional.Sequence bindings result) -> Bind bindings (path body result)
+  | _ -> Other site
+
+// A terminal call may choose either continuation. Avoid creating
+// unreachable continuations or expanding a body consisting only of calls.
+let summary value =
+  match value with
+  | Present _ -> (true, false, true)
+  | Absent -> (false, true, true)
+  | Other _ -> (true, true, false)
+  | Bind _ next -> summary next
+  | If _ a b ->
+    let (left, right, literal) = summary a
+    let (some, none, known) = summary b
+    (left || some, right || none, literal || known)
+
+internal eligible : FunctionInfo.Typed -> Bool
+let eligible typed =
+  let sig = typed.signature
+  let body = typed.body
+  if sig.arity = 0 || Dict.size body.nodes > 64 || not (List.member body.id body.globals) then
+    false
+  else
+    match Poly.split sig.arity sig.scheme with
+    | Some (inputs, effect, output) ->
+      effect = Poly.pure && payload output && List.all Anf.resourceFree inputs && List.all (supported body.id) (Dict.values body.nodes) && summary (path body body.root) = (true, true, true)
+    | _ -> false
+
+let slot pair =
+  match pair with
+  | (Functional.Pattern _ (Functional.Bind id), ty) -> [(id, Anf.rep ty)]
+  | _ -> []
+
+let arms types present absent =
+  match (present.pattern, absent.pattern) with
+  | (Functional.Pattern _ (Functional.Case { binding = "Some", scope = "Prelude" } [Functional.Pattern _ (Functional.TuplePattern fields)]), Functional.Pattern _ (Functional.Case { binding = "None", scope = "Prelude" } [])) ->
+    if List.length fields = List.length types && List.all flat fields then
+      Some {
+        absent = absent.body,
+        fields = fields,
+        present = present,
+        slots = List.concatMap slot (List.zip fields types)
+      }
+    else
+      None
+  | _ -> None
+
+let choice typed input branches =
+  match (Dict.get input typed.types, branches) with
+  | (Some (Poly.Apply "Prelude.Option" [Poly.Apply "*" fields] as ty), [first, last]) ->
+    if not (payload ty) then
+      None
+    else
+      match arms fields first last with
+      | Some info -> Some info
+      | None -> arms fields last first
+  | _ -> None
+
+let call typed input =
+  let body = typed.body
+  match node body input with
+  | Some (Functional.Application head args) ->
+    match FunctionalOptimize.direct body head with
+    | Some id -> if id.scope = body.id.scope && id <> body.id then Some (id, args) else None
+    | None -> None
+  | _ -> None
+
+let request typed _ op found =
+  match op with
+  | Functional.Match input branches ->
+    match choice typed input branches with
+    | None -> found
+    | Some _ ->
+      match call typed input with
+      | Some (id, _) -> Set.insert id found
+      | None -> found
+  | _ -> found
+
+let enabled opts typed =
+  opts.constructors && opts.niche && opts.aggregateHelpers && Dict.size typed.body.nodes <= 512 && Dict.member (Global.name "Prelude" "Some") typed.targets && not (Library.reserved (Global.file typed.body.id.scope))
+
+internal requests : FunctionalOptimize.Options -> FunctionInfo.Typed -> List Global.Name
+let requests opts typed =
+  if opts.inline && enabled opts typed then
+    List.take 8 (Set.toList (Dict.foldl (request typed) Set.empty typed.body.nodes))
+  else
+    []
+
+internal identify : FunctionalOptimize.Options -> FunctionInfo.Typed -> FunctionalOptimize.Helpers -> Int -> List Functional.Arm -> Int -> Option Recipe
+let identify opts typed producers input branches budget =
+  if not (enabled opts typed) then
+    None
+  else
+    match choice typed input branches with
+    | None -> None
+    | Some choice ->
+      match call typed input with
+      | Some (name, args) ->
+        match Dict.get name producers with
+        | None -> None
+        | Some fn ->
+          let cost = Dict.size fn.body.nodes
+          if cost <= budget && fn.signature.arity = List.length args && eligible fn then
+            Some {
+              choice = choice,
+              cost = cost,
+              path = path fn.body fn.body.root,
+              producer = Some (fn, args)
+            }
+          else
+            None
+      | None ->
+        let paths = path typed.body input
+        if summary paths = (true, true, true) then
+          Some { choice = choice, cost = 0, path = paths, producer = None }
+        else
+          None
+
+let count _ op uses =
+  match op with
+  | Functional.Local slot -> Dict.insert slot (1 + Dict.getOr 0 slot uses) uses
+  | _ -> uses
+
+let reads body uses slot index =
+  Dict.get slot uses = Some 1 && node body index = Some (Functional.Local slot)
+
+// Replace only adjacent single-use bindings. All right-hand sides
+// retain their original position, including ignored fields that may trap.
+let pairs typed uses pending reversed =
+  match pending with
+  | [] -> List.reverse reversed
+  | ({ body = value, pattern = Functional.Pattern _ (Functional.Bind slot) } as first) :: ({ body = read, pattern = Functional.Pattern _ (Functional.TuplePattern fields) } as next) :: rest ->
+    match (node typed.body value, Dict.get value typed.types) with
+    | (Some (Functional.Tuple items), Some ty) ->
+      if List.length fields = List.length items && tuple ty && List.all flat fields && reads typed.body uses slot read then
+        let add acc pair =
+          let (pattern, item) = pair
+          { body = item, pattern = pattern } :: acc
+        pairs typed uses rest (List.foldl add reversed (List.zip fields items))
+      else
+        pairs typed uses (next :: rest) (first :: reversed)
+    | _ -> pairs typed uses (next :: rest) (first :: reversed)
+  | first :: rest -> pairs typed uses rest (first :: reversed)
+
+let exposeOne typed uses site op nodes =
+  match op with
+  | Functional.Sequence bindings last ->
+    let entries = pairs typed uses bindings []
+    let rebuilt = Dict.insert site (Functional.Sequence entries last) nodes
+    match (List.reverse entries, node typed.body last) with
+    | ({ body = init, pattern = Functional.Pattern _ (Functional.Bind slot) } :: earlier, Some (Functional.Match read branches)) ->
+      if reads typed.body uses slot read && Option.isSome (choice typed read branches) && Dict.get init typed.types = Dict.get read typed.types then
+        let direct = Functional.Match init branches
+        let nested = Dict.insert (FunctionalOptimize.bare typed.body last) direct nodes
+        let tail =
+          if List.isEmpty earlier then
+            Functional.Alias last
+          else
+            Functional.Sequence (List.reverse earlier) last
+        Dict.insert site tail nested
+      else
+        rebuilt
+    | _ -> rebuilt
+  | _ -> nodes
+
+internal expose : FunctionalOptimize.Options -> FunctionInfo.Typed -> FunctionInfo.Typed
+let expose opts typed =
+  let body = typed.body
+  let candidate op =
+    match op with
+    | Functional.Tuple _ -> true
+    | _ -> false
+  if opts.constructors && opts.aggregateHelpers && Dict.size body.nodes <= 512 && (enabled opts typed || List.any candidate (Dict.values body.nodes)) then
+    let uses = Dict.foldl count Dict.empty body.nodes
+    let nodes = Dict.foldl (exposeOne typed uses) body.nodes body.nodes
+    { typed with body = { body with nodes = nodes } }
+  else
+    typed
