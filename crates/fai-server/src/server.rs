@@ -15,7 +15,7 @@
 use std::io::{Read, Write};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -825,12 +825,7 @@ fn supervise(conn: &mut Conn, bundle_path: &Path, program_args: &[String]) -> st
     let timeout = run_timeout();
     let cpu_secs = timeout.as_secs().max(1);
 
-    let exe = std::env::current_exe()?;
-    let mut command = fai_driver::candidate::worker_command(bundle_path).unwrap_or_else(|| {
-        let mut command = Command::new(exe);
-        command.arg("__run-worker").arg(bundle_path).arg("--").args(program_args);
-        command
-    });
+    let mut command = fai_driver::candidate::worker_command(bundle_path, program_args)?;
     let mut child = command
         .env("FAI_RUN_CPU_SECS", cpu_secs.to_string())
         .stdin(Stdio::piped())

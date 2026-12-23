@@ -373,17 +373,30 @@ pub fn image(
     Ok(temp.into_temp_path())
 }
 
-/// Start an isolated JIT worker from the active installation, if selected.
-#[must_use]
-pub fn worker_command(path: &Path) -> Option<Command> {
-    let mut command = Command::new(&super::current()?.adapter);
+/// The Fai JIT image contains the application's arguments. Only historical
+/// bundles supply them on the command line to a separate entry in the host.
+pub fn worker_command(path: &Path, _program_args: &[String]) -> std::io::Result<Command> {
+    #[cfg(feature = "rust-reference")]
+    if !super::active() {
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg("__run-worker").arg(path).arg("--").args(_program_args);
+        return Ok(command);
+    }
+    let kit = super::current().ok_or_else(|| std::io::Error::other("no active Fai compiler"))?;
+    let mut command = Command::new(&kit.adapter);
     command.arg("--jit").arg(path);
-    Some(command)
+    Ok(command)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "rust-reference"))]
+    #[test]
+    fn a_missing_installation_cannot_launch_a_different_worker() {
+        assert!(worker_command(Path::new("image"), &[]).is_err());
+    }
 
     #[test]
     fn module_names_hide_private_package_keys() {

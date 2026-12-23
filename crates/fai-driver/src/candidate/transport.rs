@@ -36,7 +36,7 @@ impl Connection {
     }
 
     pub(super) fn index(&self) -> Result<&super::index::Cache, String> {
-        self.0.as_ref().map(|c| &c.index).ok_or_else(|| "candidate analysis is disabled".into())
+        self.0.as_ref().map(|c| &c.index).ok_or_else(|| "no compiler workspace".into())
     }
 }
 
@@ -531,7 +531,8 @@ pub(crate) fn detach(
         let id = map.add(file.path(session.db()).clone().into(), file.text(session.db()).clone());
         keys.insert(key, id);
     }
-    let held = connection.worker()?.lock().map_err(|_| "candidate workspace interrupted")?.take();
+    let held =
+        connection.worker()?.lock().map_err(|_| "compiler workspace was interrupted")?.take();
     let mut worker = match held {
         Some(worker) => worker,
         None => Worker::spawn(kit, session).map_err(|e| e.to_string())?,

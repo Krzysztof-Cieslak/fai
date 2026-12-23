@@ -15,6 +15,7 @@ pub fn set_cache_dir(dir: Option<PathBuf>) {
         *guard = dir;
     }
 }
+
 /// The cache root: an explicit override, else `$FAI_CACHE_DIR`, else the platform
 /// user cache dir + `fai`, else `None` (caching disabled).
 pub(crate) fn cache_dir() -> Option<PathBuf> {
