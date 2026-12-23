@@ -16,6 +16,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import compiler
 import compiler_tests
+import qualify_compiler
 import release
 import self_hosted
 
@@ -86,6 +87,22 @@ class ProducerTests(unittest.TestCase):
 
 
 class NativeTests(unittest.TestCase):
+    def test_isolated_verification_keeps_the_selected_adapter_across_cargo_builds(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        adapter = root / "adapter"
+        adapter.write_bytes(b"selected")
+
+        def check_frozen(target, revision, seed, graph, tools):
+            adapter.write_bytes(b"rebuilt")
+            self.assertEqual(tools["fai-clif-adapter"].read_bytes(), b"selected")
+
+        inputs = ("revision", root / "seed", [], {"fai-clif-adapter": adapter})
+        with patch.object(qualify_compiler, "OUT", root), \
+                patch.object(qualify_compiler, "prepare", return_value=inputs), \
+                patch.object(qualify_compiler, "isolated_build", side_effect=check_frozen) as build:
+            qualify_compiler.isolated()
+        build.assert_called_once()
+
     def test_all_fai_diagnostic_codes_are_in_the_embedded_catalogue(self):
         text = (compiler.ROOT / "docs/ERROR_CODES.md").read_text(encoding="utf-8")
         headings = re.findall(r"^### (FAI[0-9]{4}) — ", text, re.M)
