@@ -653,6 +653,20 @@ fn status_pid(daemon: &Daemon) -> Option<u32> {
     digits.parse().ok()
 }
 
+#[cfg(unix)]
+#[test]
+fn long_runtime_directory_keeps_the_same_daemon() {
+    let mut daemon = Daemon::new("long-path", &[("Main.fai", "module Main\nlet answer = 42\n")]);
+    let width = daemon.runtime_dir.as_os_str().len();
+    daemon.runtime_dir.push("x".repeat(59 - width));
+    assert_eq!(daemon.runtime_dir.as_os_str().len(), 60);
+    let started = daemon.run(&["daemon", "start"], &[]);
+    assert!(started.status.success(), "{started:?}");
+    let pid = status_pid(&daemon).expect("long socket directory");
+    assert!(daemon.run(&["check", "--no-examples"], &[]).status.success());
+    assert_eq!(status_pid(&daemon), Some(pid));
+}
+
 /// Parses "peak concurrency: N" from `daemon status` output.
 fn status_peak_concurrency(daemon: &Daemon) -> Option<u64> {
     let text = stdout(&daemon.run(&["daemon", "status"], &[]));
