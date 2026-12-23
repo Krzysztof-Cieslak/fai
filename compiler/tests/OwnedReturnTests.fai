@@ -109,8 +109,38 @@ let malformed _ =
   let (_, wrong) = Anf.project 0 0 0 3 initial
   Expect.isTrue "a register group has a fixed length" (not (List.isEmpty bad.errors) && not (List.isEmpty wrong.errors))
 
+let selected text =
+  let db = DataTests.source text
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) db
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let fn = def.entry
+    let parameters = List.concatMap (fun b -> b.label.params) (List.drop 1 fn.blocks)
+    let word id = Dict.get id fn.original.repr = Some Anf.Word
+    let split step =
+      match step with
+      | Owned.Eval { op = Anf.Decode _ | _ } _ -> true
+      | _ -> false
+    Expect.isTrue text (OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def) && List.length parameters = 1 && List.all word parameters && not (List.any (fun b ->
+      List.any split b.steps) fn.blocks))
+  | _ -> Expect.fail text
+
+let existing payload branch =
+  let input = "Result " ++ payload ++ " String"
+  let source =
+    "make : Bool -> " ++ input ++ " -> " ++ input ++ " -> Int\nlet make b x y =\n  let selected = if b then x else y\n  match selected with | Ok " ++ branch ++ " -> n | Err _ -> 0"
+  selected source
+
+let resource _ =
+  selected "make : Bool -> (Unit -> Int) -> Bool\nlet make b callback =\n  let selected = if b then Ok callback else Err \"closed\"\n  match selected with | Ok _ -> true | Err _ -> false"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "owned native results" [
+  Test.test "select a boxed Result without splitting either parameter" (fun _ ->
+    existing "Int" "n"),
+  Test.test "select a boxed Result with a product payload" (fun _ ->
+    existing "(Int * String)" "(n,_)"),
+  Test.test "a tag-only match preserves a possible resource owner" resource,
   Test.test "return a pair of independent owners" (fun _ -> layout pair (Anf.Fields 2)),
   Test.test "a matching pair parameter can still supply its own cell" (fun _ ->
     boxed "make : Bool -> String * String -> String * String\nlet make b p = if b then p else (\"a\", \"b\")"),

@@ -18,6 +18,17 @@ let empty = {
   values = Dict.empty
 }
 
+// Keep providers in declaration order. The first export supplies the
+// binding; every additional provider is a duplicate, even when it exports
+// a value with the same type. The installed SDK has one automatic module.
+internal automatic : String -> List (String * List String) -> List String
+let automatic name sources =
+  match sources with
+  | [] -> []
+  | (owner, names) :: rest ->
+    let others = automatic name rest
+    if List.member name names then owner :: others else others
+
 let descend aliases scope segment = Dict.getOr (scope ++ "." ++ segment) (scope, segment) aliases
 
 internal scope : Names -> String -> String

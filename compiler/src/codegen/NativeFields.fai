@@ -45,6 +45,29 @@ let group counts loans steps =
     | _ -> None
   | _ -> None
 
+// A compact tag observation describes the entire constructor family.
+// A particular arm still has to project its complete declared width,
+// and every projection must have uniform-slot evidence. A projected Float
+// or unverified generic product may require a representation conversion.
+internal tagged : Set Int -> Anf.Binding -> Set Int
+let tagged known binding =
+  match binding.op with
+  | Anf.Tag base TagLayout.Compact | Anf.Tag base TagLayout.Mixed -> Set.insert base known
+  | _ -> known
+
+internal select : Set Int -> Owned.Function -> List Owned.Step -> Option Group
+let select compact fn steps =
+  match steps with
+  | Owned.Eval { op = Anf.Field owner 0 width | _ } None :: _ ->
+    if Set.member owner compact && width > 0 && width <= 8 && not (Set.member owner fn.loans) then
+      let uniform id = Dict.member id fn.original.projections && not (Set.member id fn.loans)
+      match collect owner width 0 [] steps with
+      | Some selected -> if List.all uniform selected.fields then Some selected else None
+      | None -> None
+    else
+      group fn.original.counts fn.loans steps
+  | _ -> None
+
 // No call, conversion or release may occur between the loads and the
 // transfer. A shared parent first acquires its children in the runtime.
 let read owner offset registers fields builder =

@@ -1,0 +1,39 @@
+module SharedIntegers
+
+type Item =
+  | Item Int
+
+let pair x = (x + 1, x + 1)
+
+let retain item =
+  match item with
+  | Item x -> (x, x + 1, x)
+
+let conditional yes x =
+  let n = x + 1
+  if yes then (n, n) else (0, 0)
+
+let sum p =
+  match p with
+  | (a, b) -> a + b
+
+let repeat makePair n x total =
+  if n = 0 then
+    total
+  else
+    let (left, right) = makePair x
+    repeat makePair (n - 1) (x - 1) (total + (if left = right then 1 else 0))
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let print n = rt.console.writeLine (Int.toString n)
+  let max = 9223372036854775807
+  let _ = print (sum (pair max))
+  let _ = print (sum (pair 20))
+  let _ = print (sum (conditional false max))
+  let _ = print (sum (conditional true (max - 1)))
+  let (a, b, c) = retain (Item max)
+  let _ = print a
+  let _ = print b
+  let _ = print c
+  print (repeat pair 20000 max 0)

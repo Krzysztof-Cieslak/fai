@@ -95,6 +95,11 @@ let staticText results binding =
   | Anf.StringValue text -> Set.insert text results
   | _ -> results
 
+let decimal binding =
+  match binding.op with
+  | Anf.Native DataOp.ShowInt _ -> true
+  | _ -> false
+
 let wrapValue targets result id =
   match result with
   | Err why -> Err why
@@ -227,7 +232,13 @@ let build definition entry literals =
       | Err why -> Err why
   match List.foldl (wrapValue definition.targets) user (Set.toList symbols) with
   | Err why -> Err why
-  | Ok product -> Ok (batch (List.reverse product.functions) (List.reverse product.data))
+  | Ok product ->
+    let empty =
+      if definition.stack && not (Set.member "" texts) && List.any decimal code && NativeDecimal.needsEmpty product.functions then
+        [NativeLayout.text ""]
+      else
+        []
+    Ok (batch (List.reverse product.functions) (List.append (List.reverse product.data) empty))
 
 internal emit : Owned.Definition -> Result Machine.Batch String
 let emit definition =

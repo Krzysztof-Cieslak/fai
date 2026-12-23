@@ -1,0 +1,27 @@
+module BranchFields
+
+type Tree =
+  | Leaf Int
+  | Add Tree Tree
+  | Mul Tree Tree
+
+let eval tree =
+  match tree with
+  | Leaf n -> n
+  | Add left right -> eval left + eval right
+  | Mul left right -> eval left * eval right
+
+let chain n tree = if n <= 0 then tree else chain (n - 1) (Add (Leaf 1) tree)
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let print n = rt.console.writeLine (Int.toString n)
+  let original = Mul (Leaf 7) (Leaf 6)
+  let shared = Add original original
+  let _ = print (eval (chain 100000 (Leaf 0)))
+  let _ = print (eval (Mul (Leaf 9223372036854775807) (Leaf 2)))
+  let _ = print (eval shared)
+  let (left, right) = Async.parallel2 rt.concurrency (fun _ -> eval original) (fun _ -> eval shared)
+  let _ = print left
+  let _ = print right
+  print (eval original)

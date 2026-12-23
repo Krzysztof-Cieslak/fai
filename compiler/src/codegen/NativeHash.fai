@@ -1,0 +1,50 @@
+module NativeHash
+
+// Structural hash tables use the same nonnegative 62-bit scalar hash for
+// register operands and uniform data slots. A generic operand needs one
+// tag test. The result of the runtime fallback is always an immediate.
+let shifted op x n = Flow.emit Machine.I64 (Machine.Imm op x n)
+
+let mix x shift builder =
+  let (high, a) = shifted Machine.Ushr x shift builder
+  Flow.emit Machine.I64 (Machine.Bin Machine.BitXor x high) a
+
+let round x shift k builder =
+  let (y, a) = mix x shift builder
+  let (factor, b) = NativeOps.constant k a
+  Flow.emit Machine.I64 (Machine.Bin Machine.Mul y factor) b
+
+let scalar x builder =
+  let (first, a) = round x 30 0xbf58476d1ce4e5b9 builder
+  let (second, b) = round first 27 0x94d049bb133111eb a
+  let (final, c) = mix second 31 b
+  shifted Machine.BitAnd final 0x3fffffffffffffff c
+
+let immediate value builder =
+  let (x, a) = shifted Machine.Shr value 1 builder
+  scalar x a
+
+let structural value builder =
+  let (result, a) = NativeOps.call "fai_hash_borrowed" [value] builder
+  shifted Machine.Shr result 1 a
+
+let guarded value builder =
+  let (small, a) = Flow.reserve [] builder
+  let (boxed, b) = Flow.reserve [] a
+  let (join, c) = Flow.reserve [Machine.I64] b
+  let (bit, d) = shifted Machine.BitAnd value 1 c
+  let (tag, e) = Flow.emit Machine.I8 (Machine.Imm Machine.Different bit 0) d
+  let (raw, f) = immediate value (Flow.enter small (Flow.branch tag small boxed e))
+  let (other, g) = structural value (Flow.enter boxed (Flow.jump join [raw] f))
+  (Option.withDefault (-1) (List.head join.params), Flow.enter join (Flow.jump join [other] g))
+
+internal emit : DataOp.HashInput -> Int -> Flow.Builder -> NativeOps.Emission
+let emit kind value builder =
+  match kind with
+  | DataOp.RawInt -> scalar value builder
+  | DataOp.RawFloat ->
+    let (bits, a) = NativeOps.bits value builder
+    scalar bits a
+  | DataOp.Immediate -> immediate value builder
+  | DataOp.Guarded -> guarded value builder
+  | DataOp.Boxed -> structural value builder

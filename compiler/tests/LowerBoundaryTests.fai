@@ -1,0 +1,145 @@
+module LowerBoundaryTests
+
+let options = FunctionalOptimize.enabled
+
+let name = Global.name "M" "f"
+
+let initial = FunctionalBackend.empty 4096
+
+let compile source db =
+  let loaded = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] loaded
+
+let constant term = "let f x = const (x + " ++ term ++ ") (x + 2)"
+
+let change before after expected =
+  let first = compile before initial
+  let revision = compile after first.db
+  let fresh = compile after initial
+  let restored = compile before revision.db
+  let executed key = List.member key revision.trace.runs
+  Expect.isTrue after (List.isEmpty first.output.diagnostics && List.isEmpty revision.output.diagnostics && revision.output = fresh.output && restored.output = first.output && (first.output.objects <> revision.output.objects) = expected && executed (FunctionalBackend.Lower name) = expected && executed (FunctionalBackend.Object name) = expected)
+
+let foreignAlias _ =
+  let text ty = "type Native = " ++ ty ++ " / { Console }\nforeign \"native\" f : Native"
+  let before = text "Int -> Int"
+  let after = text "Float -> Float -> Float"
+  let signature source =
+    match Dict.get "M.f" (compile source initial).output.objects with
+    | Some batch -> List.filter (fun sig -> sig.name = "native") batch.imports
+    | None -> []
+  if signature before = [
+    Machine.word "native" 1
+  ] && signature after = [Machine.signature "native" [Machine.F64, Machine.F64] [Machine.F64]] then
+    change before after true
+  else
+    Expect.fail "the marshalled convention must reflect the current signature alias"
+
+let mixed _ =
+  let result =
+    compile "foreign \"typed\" f : Int -> Float -> Bool -> String -> Unit -> String / { Console }" initial
+  let args = [Machine.I64, Machine.F64, Machine.I64, Machine.I64, Machine.I64, Machine.I64]
+  match Dict.get "M.f" result.output.objects with
+  | Some batch ->
+    Expect.isTrue "expand the String pointer and length and append the output length slot" (List.member (Machine.signature "typed" args [
+      Machine.I64
+    ]) batch.imports)
+  | _ -> Expect.fail "missing foreign entry"
+
+let syntaxError source code start finish =
+  let output = (compile source initial).output
+  match output.diagnostics with
+  | [d] ->
+    Expect.isTrue source (d.issue.code = code && d.issue.span = Syntax.span start finish && Dict.isEmpty output.objects)
+  | _ -> Expect.fail source
+
+let contract subject text test =
+  let db = FunctionalBackend.configure { options with inline = false } (DataTests.source text)
+  let (_, reply) = Query.get (FunctionalBackend.Lower (Global.name "M" subject)) db
+  match reply.result with
+  | Ok (FunctionalBackend.Body def) -> Expect.isTrue text (test def)
+  | _ -> Expect.fail text
+
+let missing _ =
+  let source = "example: const true (fun r -> r.value)"
+  let db = FunctionalBackend.configure { options with inline = false } (DataTests.source source)
+  let (_, reply) = Query.get (FunctionalBackend.Lower (Global.name "M" "$example0")) db
+  match reply.result with
+  | Ok (FunctionalBackend.Rejected error) ->
+    Expect.isTrue source (error.reason.message = "missing record offset evidence" && error.reason.code = "FAI7001")
+  | _ -> Expect.fail "a projection with no concrete field offset cannot be emitted"
+
+let lambda _ =
+  let valid def =
+    match Dict.values def.lambdas with
+    | [fn] -> List.length fn.arguments = 1 && List.isEmpty fn.captures
+    | _ -> false
+  contract "$example0" "example: (fun (x,y) -> x = y) (1,1)" valid
+
+let sdk = Library.key "TextCells"
+
+let prelude = Library.key "Prelude"
+
+let standard _ =
+  let source = "module TextCells\nlet buckets = 256\nlet f x = x % buckets"
+  let loaded = FunctionalBackend.put sdk (Bytes.fromString source) initial
+  let result = FunctionalWorkspace.run ScalarWorkspace.Objects [sdk] loaded
+  let (_, reply) = Query.get (FunctionalBackend.Lower (Global.name "TextCells" "f")) result.db
+  let constant binding = binding.op = Anf.Literal 256
+  match reply.result with
+  | Ok (FunctionalBackend.Body def) ->
+    Expect.isTrue source (List.isEmpty result.output.diagnostics && List.isEmpty (CallFacts.calls def) && List.any (fun block ->
+      List.any constant block.bindings) def.entry.blocks)
+  | _ -> Expect.fail source
+
+let piping _ =
+  let primitive =
+    "module Prelude\npublic (|>) : 'a -> ('a -> 'b / 'e) -> 'b / 'e\nlet (|>) x f = f x"
+  let source owner = "module " ++ owner ++ "\nlet g y = y + 1\nlet f x = x |> g"
+  let base = FunctionalBackend.put prelude (Bytes.fromString primitive) initial
+  let inspect owner path =
+    let loaded = FunctionalBackend.put path (Bytes.fromString (source owner)) base
+    let run = FunctionalWorkspace.run ScalarWorkspace.Objects [path, prelude] loaded
+    let (_, reply) = Query.get (FunctionalBackend.Calls (Global.name owner "f")) run.db
+    match reply.result with
+    | Ok (FunctionalBackend.Definitions names) ->
+      Some (List.member (Global.name "Prelude" "|>") names)
+    | _ -> None
+  Expect.isTrue "keep standard combinators reachable in their own definitions" (inspect "TextCells" sdk = Some true && inspect "M" "M" = Some false)
+
+let header _ =
+  let path = Library.key "Headers"
+  let library =
+    "module Headers\npublic opaque type Headers = List (String * String)\npublic toList : Headers -> List (String * String)\nlet toList xs = xs"
+  let db =
+    FunctionalBackend.put path (Bytes.fromString library) (DataTests.source "let f h = Headers.toList h")
+  let source = FunctionalBackend.packages Dict.empty db
+  let result = FunctionalWorkspace.run ScalarWorkspace.Objects [path, "M"] source
+  match Dict.get "M.f" result.output.objects with
+  | Some { functions = fn :: _ | _ } ->
+    Expect.isTrue "the public forwarding operation reaches its private reader" (ScalarCodeTests.calls fn = [
+      "fai_text_pairs_to_list"
+    ])
+  | _ -> Expect.fail "missing header reader"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "lowering boundaries and recovery" [
+  Test.test "constant argument edits reach the reduced body" (fun _ ->
+    change (constant "1") (constant "3") true),
+  Test.test "a comment stops before reducing a constant application" (fun _ ->
+    change (constant "1") (constant "1" ++ "\n// comment") false),
+  Test.test "the automatic module keeps its scalar expansion" standard,
+  Test.test "only user pipelines reduce to their operations" piping,
+  Test.test "foreign alias arity changes match clean build and revert" foreignAlias,
+  Test.test "mixed marshalled fields keep the full declaration" mixed,
+  Test.test "an exhaustive property match has no lowering error" (fun _ ->
+    contract "$forall0" "forall x: (match Some x with | None -> false | Some value -> value = x)" (fun def ->
+      def.entry.shape.output = Anf.Word)),
+  Test.test "a destructured contract lambda takes one argument" lambda,
+  Test.test "a projection without evidence fails lowering" missing,
+  Test.test "a missing contract name cannot produce an object" (fun _ ->
+    syntaxError "example: missing" "FAI2001" 18 25),
+  Test.test "a malformed contract cannot produce an object" (fun _ ->
+    syntaxError "example: )" "FAI1020" 18 19),
+  Test.test "enumerate header fields without a forwarding call" header
+]

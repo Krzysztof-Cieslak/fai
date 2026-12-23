@@ -80,8 +80,31 @@ let width field =
     "type T = | End | Node T Int | Other " ++ field ++ "\nlet f tree = match tree with | End -> false | Node child _ -> f child | Other _ -> true"
   ordinary source
 
+let textElements _ =
+  let source =
+    "f : Int -> List String -> Int\nlet f acc xs = match xs with | [] -> acc | x :: tail -> f (acc + String.length x) tail"
+  let key = Library.key "String"
+  let library = "module String\npublic length : String -> Int\nlet length s = Prim.stringLength s"
+  let loaded = FunctionalBackend.put key (Bytes.fromString library) (DataTests.source source)
+  let db = FunctionalBackend.members ["M", key] loaded
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf name) db
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let fn = def.entry
+    let steps = List.concatMap (fun b -> b.steps) fn.blocks
+    let releases step =
+      match step with
+      | Owned.Drop _ -> true
+      | _ -> false
+    Expect.isTrue source (OwnershipVerify.check def = Ok () && fn.signature.borrowed = [
+      false,
+      false
+    ] && Set.isEmpty fn.cursors && List.length (List.filter releases steps) >= 2 && List.any loop fn.blocks)
+  | _ -> Expect.fail source
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "resource-free traversal" [
+  Test.test "a String list releases each node and its inspected element" textElements,
   Test.test "a scalar tree search borrows either child and returns an owned option" (fun _ ->
     lent recursive 1),
   Test.test "recursive scalar data can lend its descendants" (fun _ -> lent (chain "Float") 0),

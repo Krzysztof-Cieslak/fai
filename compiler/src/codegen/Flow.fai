@@ -12,6 +12,7 @@ type Block = { exit : Machine.Exit, label : Label, reversed : List Instruction }
 internal opaque type Builder = {
   closed : List Block,
   current : Label,
+  inner : Set Int,
   labels : Int,
   next : Int,
   reversed : List Instruction,
@@ -33,7 +34,15 @@ internal begin : List Machine.Ty -> Label * Builder
 let begin types =
   let (params, next, table) = allocate types 0 Dict.empty []
   let entry = { id = 0, params = params }
-  (entry, { closed = [], current = entry, labels = 1, next = next, reversed = [], types = table })
+  (entry, {
+    closed = [],
+    current = entry,
+    inner = Set.empty,
+    labels = 1,
+    next = next,
+    reversed = [],
+    types = table
+  })
 
 internal apply : List Machine.Ty -> Machine.Op -> Builder -> List Int * Builder
 let apply types op builder =
@@ -64,6 +73,14 @@ let edge label args = (label.id, args)
 
 internal jump : Label -> List Int -> Builder -> Builder
 let jump label args builder = close (Machine.Jump (edge label args)) builder
+
+// A nested word-copy loop has a local induction variable and preserves
+// the enclosing expression's live values, including values used only
+// after the loop. Ordinary function back-edges still carry explicit state.
+internal innerJump : Label -> List Int -> Builder -> Builder
+let innerJump label args builder = jump label args { builder with
+  inner = Set.insert label.id builder.inner
+}
 
 internal branch : Int -> Label -> Label -> Builder -> Builder
 let branch flag yes no builder = close (Machine.Branch flag (edge yes []) (edge no [])) builder
@@ -100,14 +117,24 @@ let liveOut captures exit =
   | Machine.Branch flag yes no -> flag :: List.append (edgeUses captures yes) (edgeUses captures no)
   | Machine.Trap -> []
 
-// Branches are sealed before their continuations. A loop header has no
-// implicit arguments: each back-edge supplies the complete next state.
+// Branches are sealed before their continuations.
 capture : Dict Int (List Int) -> Block -> Dict Int (List Int)
 let capture captures block =
   let values = Set.fromList (liveOut captures block.exit)
   let live = List.foldl liveBefore values block.reversed
   let inherited = List.foldl (fun acc id -> Set.remove id acc) live block.label.params
   Dict.insert block.label.id (Set.toList inherited) captures
+
+// Newly discovered live-through values flow around explicitly marked
+// inner back-edges. Acyclic code and ordinary tail loops need one pass.
+capturesFor : Builder -> Int -> Dict Int (List Int) -> Dict Int (List Int)
+let capturesFor builder remaining prior =
+  let all = List.foldl capture prior builder.closed
+  if remaining <= 0 || Set.isEmpty builder.inner then
+    all
+  else
+    let headers = Dict.filter (fun id _ -> Set.member id builder.inner) all
+    if headers = prior then all else capturesFor builder (remaining - 1) headers
 
 let local numbering id = Dict.getOr (-1) id numbering
 
@@ -177,7 +204,7 @@ let bound block =
 
 internal finish : Builder -> Result (List Machine.Block) String
 let finish builder =
-  let captures = List.foldl capture Dict.empty builder.closed
+  let captures = capturesFor builder (Set.size builder.inner) Dict.empty
   if Dict.size captures <> builder.labels || List.length builder.closed <> builder.labels || not (List.isEmpty builder.reversed) then
     Err "each block must be terminated exactly once"
   else if Dict.get 0 captures <> Some [] then

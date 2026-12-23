@@ -85,6 +85,51 @@ let constant _ =
 let wide _ =
   inspect "let f xs = Array.push 4611686018427387904 xs" (fun entry -> count checked entry > 0)
 
+let shape op =
+  match op with
+  | Machine.Address "FAI_ARRAY_DESC" -> true
+  | _ -> false
+
+let capacity literal =
+  let key = Library.key "Array"
+  let source = "module Array\nf : Int -> Array Int\nlet f n = Prim.arrayWithCapacity " ++ literal
+  let db = FunctionalBackend.put key (Bytes.fromString source) (FunctionalBackend.empty 2048)
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects [key] db
+  let limit op =
+    match op with
+    | Machine.Imm Machine.AtMost _ n -> n = NativePool.maximum
+    | _ -> false
+  let pooled op =
+    match op with
+    | Machine.Imm Machine.AtMost _ 512 -> true
+    | _ -> false
+  match Dict.get "Array.f" run.output.objects with
+  | Some { functions = f :: _ | _ } ->
+    let calls = ScalarCodeTests.calls f
+    let expected = [
+      "fai_note_alloc",
+      "fai_pool_heads",
+      "fai_alloc_array",
+      "fai_allocation_size_panic"
+    ]
+    Expect.isTrue source (count limit f = 1 && count pooled f = 1 && count shape f = 1 && count (store 0) f = 2 && count (store 8) f = 1 && count (store 16) f = 1 && count (store 24) f = 1 && List.sort calls = List.sort expected)
+  | _ -> Expect.fail "missing array allocation"
+
+let grow _ =
+  let select op =
+    match op with
+    | Machine.Select _ _ _ -> true
+    | _ -> false
+  let lowered entry =
+    let calls = ScalarCodeTests.calls entry
+    count atomic entry = 1 && count select entry = 2 && count shape entry = 1 && count (store 32) entry = 2 && count (slot Machine.I64) entry = 1 && List.member "fai_free" calls && List.member "fai_array_push" calls && not (List.member "fai_dup" calls)
+  inspect "f : Int -> Array Int -> Array Int\nlet f x xs = Array.push x xs" lowered
+
+let literal _ =
+  let source = "let f n = [| n + 1, 0, 3, 4 |]"
+  inspect source (fun entry ->
+    count shape entry = 1 && count atomic entry = 0 && not (List.member "fai_array_push" (ScalarCodeTests.calls entry)) && count (store 32) entry = 4)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native array and byte operations" [
   Test.test "a Float load reads the raw slot directly" (fun _ -> read "Float" Machine.F64),
@@ -96,6 +141,10 @@ let tests = Test.describe "native array and byte operations" [
       count frozen entry = 0)),
   Test.test "append checks ownership and spare capacity" append,
   Test.test "overwrite checks ownership and the index before storing" update,
+  Test.test "a dynamic capacity is checked before accessing the pool" (fun _ -> capacity "n"),
+  Test.test "zero capacity still initializes the complete header" (fun _ -> capacity "0"),
+  Test.test "a unique full Int array moves into the next buffer" grow,
+  Test.test "the full literal uses only its private reservation" literal,
   Test.test "byte reads zero-extend and borrow their source" bytes,
   Test.test "an unknown element needs an overflow guard" (fun _ ->
     inspect "f : Int -> Array Int -> Array Int\nlet f n xs = Array.push n xs" (fun entry ->

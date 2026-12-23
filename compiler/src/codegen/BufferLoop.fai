@@ -1,0 +1,149 @@
+module BufferLoop
+
+// A private update loop may keep the ownership fact across iterations
+// when every edge carries a descendant of the same owner. Inspect actual
+// reference-count actions: retaining an old value forces a copy.
+internal type Kind =
+  | ArrayBuffer
+  | TextBuffer
+
+internal type Proof = { kind : Kind, recheck : Bool, root : Int, updates : Set Int }
+
+type Facts = {
+  aliases : Set Int,
+  grown : Set Int,
+  kind : Kind,
+  literals : Dict Int Bytes,
+  root : Int,
+  valid : Bool
+}
+
+owner : Owned.Function -> Int -> List (Int * Kind)
+let owner fn slot =
+  match Dict.get slot fn.original.counts with
+  | Some ValueShape.Boxed | Some ValueShape.LeafArray -> [(slot, ArrayBuffer)]
+  | Some ValueShape.CheckHeader -> [(slot, TextBuffer)]
+  | _ -> []
+
+let scalar fn id =
+  match Dict.get id fn.repr with
+  | Some Anf.Raw | Some Anf.Real -> true
+  | Some Anf.Word -> Dict.get id fn.counts = Some ValueShape.Skip
+  | _ -> false
+
+derived : Facts -> Int -> Bool
+let derived facts id = Set.member id facts.aliases
+
+append : Facts -> Anf.Binding -> Int -> Int -> Facts
+let append facts binding base suffix =
+  match Dict.get suffix facts.literals with
+  | Some bytes ->
+    if facts.kind = TextBuffer && derived facts base then
+      let grew = Bytes.length bytes > 0 || Set.member base facts.grown
+      { facts with
+        aliases = Set.insert binding.id facts.aliases,
+        grown = if grew then Set.insert binding.id facts.grown else facts.grown
+      }
+    else
+      { facts with valid = false }
+  | _ -> { facts with valid = false }
+
+let numeric kind = kind = DataOp.Integer || kind = DataOp.FloatSlot
+
+inspect : Facts -> Anf.Binding -> Facts
+let inspect facts b =
+  let test ok = { facts with valid = ok }
+  let ordinary _ = test (not (List.any (derived facts) (Anf.inputs b.op)))
+  match b.op with
+  | Anf.Literal _ | Anf.Immediate _ | Anf.Negate _ | Anf.Arithmetic _ _ _ | Anf.Compare _ _ _ | Anf.Native (DataOp.Bits _) _ | Anf.Native (DataOp.UnsignedPower _ _ _) _ | Anf.Native (DataOp.ImmediateCompare _) _ | Anf.Native DataOp.ToFloat _ | Anf.Native DataOp.ToInt _ ->
+    ordinary ()
+  | Anf.StringValue _ -> test (facts.kind = TextBuffer && Dict.member b.id facts.literals)
+  | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_string_concat" | _ }) [base, suffix] ->
+    append facts b base suffix
+  | Anf.Native DataOp.Length [array] -> test (facts.kind = ArrayBuffer && derived facts array)
+  | Anf.Native (DataOp.Get kind _) [array, _] ->
+    test (facts.kind = ArrayBuffer && numeric kind && derived facts array)
+  | Anf.Native (DataOp.SetAt kind _) [array, _, _] ->
+    if facts.kind = ArrayBuffer && numeric kind && derived facts array then
+      { facts with aliases = Set.insert b.id facts.aliases, grown = Set.insert b.id facts.grown }
+    else
+      test false
+  | _ -> test false
+
+let step facts action =
+  if not facts.valid then
+    facts
+  else
+    match action with
+    | Owned.Eval binding None -> inspect facts binding
+    | Owned.Drop id | Owned.Dup id -> { facts with valid = not (derived facts id) }
+    | _ -> { facts with valid = false }
+
+scan : Facts -> Owned.Block -> Facts
+let scan previous block =
+  let after = List.foldl step previous block.steps
+  let released = List.append block.yes block.no
+  if List.any (derived after) released || Option.isSome block.storage then
+    { after with valid = false }
+  else
+    after
+
+output : Facts -> Owned.Block -> Bool
+let output facts block =
+  match block.exit with
+  | Anf.Return id -> derived facts id
+  | Anf.Recur _ -> true
+  | Anf.Branch id _ _ -> not (derived facts id)
+  | _ -> false
+
+let carried params facts args =
+  let same pair =
+    let (parameter, id) = pair
+    (parameter = facts.root) = derived facts id
+  List.length params = List.length args && List.all same (List.zip params args)
+
+let grows params facts args =
+  let updated pair =
+    let (parameter, id) = pair
+    parameter = facts.root && Set.member id facts.grown
+  List.any updated (List.zip params args)
+
+next : Owned.Block -> List (List Int)
+let next block =
+  match block.exit with
+  | Anf.Recur args -> [args]
+  | _ -> []
+
+internal analyze : Owned.Function -> Dict Int Bytes -> Option Proof
+let analyze fn texts =
+  let body = fn.original
+  let count n block = n + List.length block.steps + 1
+  if body.id >= 0 || body.shape.output <> Anf.Word || not (List.isEmpty body.captures) || Option.isSome fn.signature.reuse || List.foldl count 0 fn.blocks > 256 then
+    None
+  else
+    match List.concatMap (owner fn) body.arguments with
+    | [(root, kind)] ->
+      let allowed id = id = root || scalar body id
+      let calls = List.concatMap next fn.blocks
+      if Set.member root fn.loans || List.isEmpty calls || not (List.all allowed body.arguments) then
+        None
+      else
+        let facts =
+          List.foldl scan {
+            aliases = Set.singleton root,
+            grown = Set.empty,
+            kind = kind,
+            literals = texts,
+            root = root,
+            valid = true
+          } fn.blocks
+        if facts.valid && not (Set.isEmpty facts.grown) && List.all (output facts) fn.blocks && List.all (carried body.arguments facts) calls then
+          Some {
+            kind = kind,
+            recheck = kind = TextBuffer && List.all (grows body.arguments facts) calls,
+            root = root,
+            updates = Set.remove root facts.aliases
+          }
+        else
+          None
+    | _ -> None

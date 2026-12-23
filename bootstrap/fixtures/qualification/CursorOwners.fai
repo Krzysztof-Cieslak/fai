@@ -1,0 +1,48 @@
+module CursorOwners
+
+type Tree =
+  | End
+  | Node Int Tree
+
+let find key tree =
+  match tree with
+  | End -> End
+  | Node value rest -> if key = value then tree else find key rest
+
+let first tree =
+  match tree with
+  | End -> -1
+  | Node n _ -> n
+
+let build n tail = if n <= 0 then tail else build (n - 1) (Node n tail)
+
+let read total strings =
+  match strings with
+  | [] -> total
+  | s :: rest -> read (total + String.length s) rest
+
+let words n tail = if n <= 0 then tail else words (n - 1) (Int.toString n :: tail)
+
+let shared = Node 7 (Node 9223372036854775807 End)
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let print n = rt.console.writeLine (Int.toString n)
+  let _ = print (first (find 0 End))
+  let _ = print (first (find 9 shared))
+  let _ = print (first (find 9223372036854775807 shared))
+  let _ = print (first (find 99999 (build 100000 End)))
+  let items = build 100000 End
+  let tail = find 60000 items
+  let _ = print (first (find 80000 tail))
+  let _ = print (first tail)
+  let _ = print (first items)
+  let xs = words 1000 []
+  let _ = print (read 0 xs)
+  let _ = print (read 1 xs)
+  let (a, b) =
+    Async.parallel2 rt.concurrency (fun _ -> first (find 100000 items)) (fun _ -> read 2 xs)
+  let _ = print a
+  let _ = print b
+  let _ = print (first items)
+  print (read 0 xs)

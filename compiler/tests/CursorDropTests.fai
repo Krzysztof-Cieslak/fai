@@ -1,0 +1,67 @@
+module CursorDropTests
+
+let enabled = FunctionalOptimize.enabled
+
+let search =
+  "type T = | End | Node Int T\nlet f key t = match t with | End -> End | Node n rest -> if n = key then t else f key rest"
+
+let source =
+  "type T = | End | Node (Unit -> Int) T\nlet f t = match t with | End -> true | Node _ child -> f child"
+
+let inspect text expected =
+  let (_, answer) =
+    Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) (DataTests.source text)
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    Expect.isTrue text (OwnershipVerify.check def = Ok () && Set.toList (NativeCount.cursors def.entry) = expected)
+  | _ -> Expect.fail text
+
+let overwrite op =
+  match op with
+  | Machine.Store _ _ 0 -> true
+  | _ -> false
+
+let updates fn = List.length (List.filter overwrite (ScalarCodeTests.operations fn))
+
+let mask op =
+  match op with
+  | Machine.Imm Machine.BitAnd _ 0xffffffffff -> true
+  | _ -> false
+
+let guarded _ =
+  let bound = Machine.Const Machine.I64 (NativeLayout.immortal - 2)
+  let check fn =
+    let ops = ScalarCodeTests.operations fn
+    let guards op =
+      match op with
+      | Machine.AtomicLoad _ -> true
+      | _ -> false
+    let decrements op =
+      match op with
+      | Machine.Imm Machine.Add _ (-1) -> true
+      | _ -> false
+    let n = updates fn
+    n = 2 && List.length (List.filter guards ops) = n && List.length (List.filter mask ops) = n && List.length (List.filter (fun op ->
+      op = bound) ops) = n && List.length (List.filter decrements ops) = n && List.length (List.filter (fun name ->
+      name = "fai_drop") (ScalarCodeTests.calls fn)) = n
+  ScalarCodeTests.inspect source check
+
+let disabled _ =
+  ScalarCodeTests.configured { enabled with
+    native = false
+  } source (fun fn ->
+    updates fn = 0 && not (List.any mask (ScalarCodeTests.operations fn)) && List.member "fai_drop" (ScalarCodeTests.calls fn))
+
+let invariant = "type T = | End | Node Int T\nlet f n t = if n <= 0 then t else f (n-1) t"
+
+let borrowed =
+  "type T = | End | Node Int T\nlet f t = match t with | End -> true | Node _ child -> f child"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "owned cursor decrements" [
+  Test.test "an escaping subtree advances an owned argument" (fun _ -> inspect search [1]),
+  Test.test "a resource-bearing tree releases the old cursor on both paths" guarded,
+  Test.test "a scalar traversal lends its root and cannot change its count" (fun _ -> inspect borrowed []),
+  Test.test "a stable argument keeps its original count path" (fun _ -> inspect invariant []),
+  Test.test "the native control retains the ordinary release" disabled
+]

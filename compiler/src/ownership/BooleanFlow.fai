@@ -1,0 +1,110 @@
+module BooleanFlow
+
+// A join that immediately branches on its only parameter can hand
+// control to the same two continuations from each predecessor. Retain
+// both edge cleanup lists in their original order. Neither a computed
+// operand nor a release can cross the test.
+type Target = { flag : Int, no : Int, yes : Int }
+
+internal type Budget = { accepted : Bool, remaining : Int }
+
+// Account for the copied edges, including each conditional release.
+// A refused target must leave the budget available to later candidates.
+internal charge : Int -> Int -> Int -> Budget
+let charge available edges cost =
+  if available < 0 || edges <= 0 || cost <= 0 || edges > available / cost then
+    { accepted = false, remaining = available }
+  else
+    { accepted = true, remaining = available - edges * cost }
+
+let count values slot = Dict.insert slot (1 + Dict.getOr 0 slot values) values
+
+let binding uses b = List.foldl count uses (Anf.inputs b.op)
+
+let scan uses block =
+  List.foldl count (List.foldl binding uses block.bindings) (Anf.operands block.exit)
+
+internal uses : List Anf.Block -> Dict Int Int
+let uses blocks =
+  let operands total b = total + 1 + List.length (Anf.inputs b.op)
+  let cost total block =
+    List.foldl operands (total + 1 + List.length (Anf.operands block.exit)) block.bindings
+  if List.foldl cost 0 blocks > 8192 then Dict.empty else List.foldl scan Dict.empty blocks
+
+let immediate block =
+  match (block.label.params, block.exit, block.steps) with
+  | ([flag], Anf.Branch test _ _, []) ->
+    flag = test && block.label.id <> 0 && Option.isNone block.storage && Option.isNone block.freeYes && Option.isNone block.freeNo && List.member flag block.yes && List.member flag block.no
+  | _ -> false
+
+let leaf op =
+  match op with
+  | Anf.Immediate 1 | Anf.Immediate 3 | Anf.Compare _ _ _ | Anf.Native (DataOp.ImmediateCompare _) _ ->
+    true
+  | _ -> false
+
+incoming : Dict Int Int -> Dict Int Int -> Owned.Block -> Dict Int Int
+let incoming references counts block =
+  match block.exit with
+  | Anf.Jump target [id] ->
+    let local =
+      match List.reverse block.steps with
+      | Owned.Eval binding None :: _ ->
+        binding.id = id && leaf binding.op && Dict.get id references = Some 1
+      | _ -> false
+    let previous = Dict.getOr 0 target counts
+    let safe = local && previous >= 0 && Option.isNone block.freeYes && Option.isNone block.freeNo
+    Dict.insert target (if safe then previous + 1 else -1) counts
+  | _ -> List.foldl (fun known id -> Dict.insert id (-1) known) counts (Anf.targets block.exit)
+
+type Selection = { budget : Int, joins : Dict Int (Target * Owned.Block) }
+
+select : Dict Int Int -> Dict Int Int -> Selection -> Owned.Block -> Selection
+let select references edges state block =
+  match block.exit with
+  | Anf.Branch flag yes no ->
+    let id = block.label.id
+    let cost = 1 + List.length block.yes + List.length block.no
+    let taken = charge state.budget (Dict.getOr 0 id edges) cost
+    if taken.accepted && Dict.get flag references = Some 1 && immediate block then
+      let target = { flag = flag, no = no, yes = yes }
+      { budget = taken.remaining, joins = Dict.insert id (target, block) state.joins }
+    else
+      state
+  | _ -> state
+
+route : Selection -> Owned.Block -> Owned.Block
+let route selection block =
+  match block.exit with
+  | Anf.Jump target [id] ->
+    match Dict.get target selection.joins with
+    | Some (branch, join) ->
+      let replace slot = if slot = branch.flag then id else slot
+      { block with
+        exit = Anf.Branch id branch.yes branch.no,
+        no = List.map replace join.no,
+        yes = List.map replace join.yes
+      }
+    | _ -> block
+  | _ -> block
+
+internal optimize : Owned.Function -> Owned.Function
+let optimize fn =
+  if not (List.any immediate fn.blocks) then
+    fn
+  else
+    let references = uses fn.original.blocks
+    let edges = List.foldl (incoming references) Dict.empty fn.blocks
+    let start = { budget = 1024, joins = Dict.empty }
+    let selected = List.foldl (select references edges) start fn.blocks
+    if Dict.isEmpty selected.joins then
+      fn
+    else
+      let keep id = not (Dict.member id selected.joins)
+      let blocks = List.map (route selected) (List.filter (fun b -> keep b.label.id) fn.blocks)
+      let originals = List.filter (fun b -> keep b.label.id) fn.original.blocks
+      let update pair =
+        match pair with
+        | (a, b) -> { b with exit = a.exit }
+      let source = List.map update (List.zip blocks originals)
+      { fn with blocks = blocks, original = { fn.original with blocks = source } }

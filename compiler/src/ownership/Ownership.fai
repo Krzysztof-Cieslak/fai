@@ -50,9 +50,19 @@ let binding ctx instruction future =
     else
       future.steps
   let after = Set.remove id future.live
-  let uses = CallFacts.inputs ctx.calls instruction.op
+  let selected =
+    // The slice can take the reference that would otherwise die after it.
+    // Captures and borrowed parameters keep their loan on every path.
+    match instruction.op with
+    | Anf.Native DataOp.Slice ([_, _, source] as args) ->
+      if Owned.owned ctx source && not (Set.member source after) then
+        { instruction with op = Anf.Native DataOp.SliceOwned args }
+      else
+        instruction
+    | _ -> instruction
+  let uses = CallFacts.inputs ctx.calls selected.op
   let cost = actions ctx after uses
-  let run = Owned.Eval instruction None :: List.append cost.after released
+  let run = Owned.Eval selected None :: List.append cost.after released
   { live = cost.live, steps = List.append cost.before run }
 
 let carried live label = Dict.getOr Set.empty label live
@@ -145,7 +155,8 @@ let function options calls analysis profiles scan signature fn =
     | Some { root, tree = true | _ } -> if Set.member root cursors then Some root else None
     | _ -> None
   }
-  if options.borrow then BorrowSlots.optimize calls owned else owned
+  let result = if options.borrow then BorrowSlots.optimize calls owned else owned
+  BooleanFlow.optimize result
 
 lifted : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Int -> Anf.Function -> Owned.Function
 let lifted options calls analysis profiles _ fn =
@@ -169,6 +180,8 @@ let insertWith options calls analysis profiles definition =
         entry = entry,
         id = definition.id,
         lambdas = lambdas,
+        native = options.native,
+        stack = options.stack,
         staticData = options.staticData,
         targets = definition.targets
       }

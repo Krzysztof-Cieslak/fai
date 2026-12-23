@@ -37,8 +37,42 @@ let spellingIdentity _ =
   let first = name 0
   Expect.isTrue "symbol identity is independent of source offsets" (first = Some "alpha" && first <> name 1 && first = name 2)
 
+let parse input =
+  let bytes = Bytes.fromString input
+  let lexed = Lex.scan bytes
+  Parser.parse bytes lexed (Layout.apply bytes lexed)
+
+let printed _ =
+  let result = parse "module M\nlet use x = x"
+  let rendered = TreeReport.tree result.tree
+  Expect.isTrue "the syntax report must include the identifier spelling" (List.isEmpty result.diagnostics && List.length (String.split "[\"Var\",\"x\"]" rendered) = 3)
+
+let exports moduleName visibility =
+  let text = "module " ++ moduleName ++ "\n" ++ visibility ++ "dup : Int\nlet dup = 1"
+  match FunctionalFile.collect (parse text).tree with
+  | Ok summary ->
+    let visible _ header = header.visibility = Ast.Public
+    let ids = Dict.keys (Dict.filter visible summary.headers)
+    (moduleName, List.map (fun key -> key.binding) ids)
+  | _ -> (moduleName, [])
+
+let duplicates _ =
+  let a = exports "A" "public "
+  let b = exports "B" "public "
+  let hidden = exports "C" ""
+  let providers = ModuleSpace.automatic "dup" [a, hidden, b]
+  Expect.isTrue "preserve the first binding and record the second provider" (providers = [
+    "A",
+    "B"
+  ] && ModuleSpace.automatic "dup" [
+    b,
+    a
+  ] = ["B", "A"] && List.isEmpty (ModuleSpace.automatic "other" [a, b]))
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "resolution identities" [
+  Test.test "a symbol is printed with its source spelling" printed,
+  Test.test "a duplicate automatic export retains both providers" duplicates,
   Test.test "a global name includes its declaring file" names,
   Test.test "a local slot round trips through resolution" parameters,
   Test.test "an upper identifier begins with an ASCII capital" (fun _ -> classify "Foo" true),

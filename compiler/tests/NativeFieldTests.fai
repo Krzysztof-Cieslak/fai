@@ -99,6 +99,30 @@ let unknown _ =
   ScalarCodeTests.inspect text (fun fn ->
     count "fai_reset_fields" fn = 0 && count "fai_data_field" fn = 2)
 
+let tree _ =
+  let source =
+    "type Tree = | Leaf Int | Add Tree Tree | Mul Tree Tree\nlet f tree = match tree with | Leaf n -> n | Add a b -> f a + f b | Mul a b -> f a * f b"
+  ScalarCodeTests.inspect source (fun fn ->
+    count "fai_take_fields" fn = 2 && count "fai_data_field" fn = 1)
+
+let partial _ =
+  let source =
+    "type T = | End | A String String | B T T\nlet f v = match v with | End -> \"\" | A a _ -> a | B a b -> f a ++ f b"
+  ScalarCodeTests.inspect source (fun fn ->
+    count "fai_take_fields" fn = 1 && count "fai_data_field" fn = 1)
+
+let borrowed _ =
+  let source =
+    "type T = | End | A String String | B String String\nlet f v = match v with | End -> \"\" | A a _ -> a | B a b -> a ++ b"
+  ScalarCodeTests.inspect source (fun fn ->
+    count "fai_take_fields" fn = 0 && count "fai_data_field" fn = 3)
+
+let converted _ =
+  let source =
+    "type T = | End | A Float String | B String Float\nlet f v = match v with | End -> (0.0, \"\") | A n x -> (n, x) | B x n -> (n, x)"
+  ScalarCodeTests.inspect source (fun fn ->
+    count "fai_take_fields" fn = 0 && count "fai_reset_fields" fn = 0)
+
 let limit n permitted =
   let slots = List.map (fun _ -> ValueShape.Uniform) (List.range 0 n)
   let fields = List.map (fun i -> pick 0 i n (i + 1)) (List.range 0 n)
@@ -121,6 +145,10 @@ let tests = Test.describe "field transfers" [
   Test.test "the branch returning the parent keeps its contents" returned,
   Test.test "a reversed pair consumes its own cell without another token" swapped,
   Test.test "generic projections retain descriptor checks" unknown,
+  Test.test "each recursive tree branch transfers both dying children" tree,
+  Test.test "an incomplete arm cannot transfer the full cell" partial,
+  Test.test "a borrowed union arm keeps ordinary child projections" borrowed,
+  Test.test "a Float conversion keeps the field extraction boundary" converted,
   Test.test "a repeated field cannot be transferred twice" (fun _ -> ordinary [
     a,
     pick 0 0 2 2,

@@ -1,0 +1,34 @@
+module DecimalSlots
+
+let digits n = String.length (Int.toString n)
+
+let signed n = String.length ("λ[" ++ Int.toString n ++ "]")
+
+let loop n total = if n <= 0 then total else loop (n - 1) (total + digits n + signed n)
+
+let equal n = Int.toString n = "9223372036854775807"
+
+let length n =
+  String.length ("012345678901234567890123456789012345678901" ++ Int.toString n ++ "xy")
+
+let stored n =
+  let text = Int.toString n
+  fun _ -> text
+
+let slice n = String.substring 1 32 ("abcdefghijklmnopqrstuvwxyz0123456789" ++ Int.toString n)
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let print n = rt.console.writeLine (Int.toString n)
+  let saved = stored 4611686018427387904
+  let _ = print (loop 10000 0)
+  let _ = print (digits (-9223372036854775808))
+  let _ = print (signed (-9223372036854775808))
+  let _ = print (length (-9223372036854775808))
+  let _ = print (if equal 9223372036854775807 then 1 else 0)
+  let _ = print (if equal 14 then 1 else 0)
+  let _ = rt.console.writeLine (saved ())
+  let _ = rt.console.writeLine (slice 101)
+  let (a, b) = Async.parallel2 rt.concurrency (fun _ -> digits 0) (fun _ -> signed 42)
+  let _ = print a
+  print b

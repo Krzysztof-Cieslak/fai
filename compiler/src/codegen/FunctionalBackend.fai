@@ -117,6 +117,7 @@ let settings key input =
     Query.Done (Options { defaults with
       borrow = opts.borrow,
       callbacks = opts.callbacks,
+      native = opts.native,
       reuse = opts.reuse,
       stack = opts.stack,
       staticData = opts.staticData,

@@ -48,7 +48,7 @@ let controls _ =
   let off = { enabled with fusion = false }
   let edit = compile pure (FunctionalBackend.configure off start.db)
   let clean = compile pure (initial off)
-  Expect.isTrue (report edit ++ String.join " " (loops edit)) (List.length (loops start) = 1 && List.length (loops edit) = 3 && clean.output = edit.output && List.member "fai_array_with_capacity" (callerImports edit) && not (List.member "fai_array_with_capacity" (callerImports start)))
+  Expect.isTrue (report edit ++ String.join " " (loops edit)) (List.length (loops start) = 1 && List.length (loops edit) = 3 && clean.output = edit.output && List.member "fai_alloc_array" (callerImports edit) && not (List.member "fai_alloc_array" (callerImports start)))
 
 let callback _ =
   let specialized = compile pure (initial enabled)
@@ -127,7 +127,7 @@ let rangeEdit _ =
   let next = compile collect before.db
   let clean = compile collect (initial enabled)
   let back = compile build next.db
-  Expect.isTrue "materializing or consuming a range changes the loop and restores its original identity" (List.length (loops next) = 1 && next.output = clean.output && back.output = before.output && List.member "fai_array_with_capacity" (callerImports before) && not (List.member "fai_array_with_capacity" (callerImports next)))
+  Expect.isTrue "materializing or consuming a range changes the loop and restores its original identity" (List.length (loops next) = 1 && next.output = clean.output && back.output = before.output && List.member "fai_alloc_array" (callerImports before) && not (List.member "fai_alloc_array" (callerImports next)))
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "generated collection loops" [

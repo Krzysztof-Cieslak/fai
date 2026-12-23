@@ -57,6 +57,7 @@ let standard = List.append modules [
   item "networking" "Headers" "3ced5f4e1437380f92d897e4c52feb259a5fea462ee14dbb5b1550f218da9bf1",
   item "io" "Stream" "d854895bfff368032b5cdb95b8edcc30d4417be29e22d30a22a33a16eb653090",
   item "primitives" "TextPairs" "8bffb0dea96de9400a2a84fa773d6ff013d71b88507bd14cb3dc96b9a9ad3f8e",
+  item "primitives" "RegexEngine" "e2825ecc681f8ba055c3c5c3ea503958677f3a5a2133eb18491a806cd531870d",
   item "testing" "Test" "159f6e753983ce588549fe4194a0f272bd6db2a2b61b1fb1d1302e65b8d87558",
   item "testing" "Expect" "67dfd8fe51e3f6489eeab0660721ffbc5d8f6f7a7b3018f439d07f0ba5b09633"
 ]
@@ -73,7 +74,6 @@ let complete = List.append standard [
   item "io" "Directory" "e6584dadb004a983284bc6fcbbfc33e90a2483e93d6a07d8c0de6958844c0ec6",
   item "io" "File" "fdd9a282f717c157fe14a0ed3319faf25eac4d23d99bdd0e1bba0f051693af37",
   item "networking" "Http" "650d90dfa8e001a146a1c04688f0346261cf776e23e3a68e22a86c5e4321b07e",
-  item "primitives" "RegexEngine" "e2825ecc681f8ba055c3c5c3ea503958677f3a5a2133eb18491a806cd531870d",
   item "database" "SqliteHost" "21f5e5f8a9716739b01de16d9408ea9c00e145fc90e78e957a1aa3fcf90dbf18",
   item "io" "Temp" "e72c266c4081d3f62dc25153a998b45aa8483188c55dac40eec049e006b1f44d",
   item "io" "TerminalHost" "d55f2817f43a5e2223701037661b10708e599e770cd962d95144229dac9bb16b",

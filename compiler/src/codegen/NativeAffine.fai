@@ -1,0 +1,163 @@
+module NativeAffine
+
+// In wrapping Int arithmetic, x - fixed = i is equivalent to
+// x = fixed + i. The other subtraction direction uses fixed - i.
+// Prove the same step on every edge before maintaining either limit.
+internal type Predicate = {
+  counter : Int,
+  difference : Int,
+  fixed : Int,
+  operand : Int,
+  step : Int,
+  sum : Bool,
+  test : Int
+}
+
+type Index = { definitions : Dict Int Anf.Operator, literals : Dict Int Int, uses : Dict Int Int }
+
+let uses counts id = Dict.insert id (1 + Dict.getOr 0 id counts) counts
+
+let index facts b = { facts with
+  definitions = Dict.insert b.id b.op facts.definitions,
+  uses = List.foldl uses facts.uses (Anf.inputs b.op)
+}
+
+let offset facts parameter id fuel =
+  if id = parameter then
+    Some 0
+  else if fuel = 0 then
+    None
+  else
+    match Dict.get id facts.definitions with
+    | Some (Anf.Arithmetic op left right) ->
+      match Dict.get right facts.literals with
+      | Some amount ->
+        if op = "+" || op = "-" then
+          let delta = if op = "+" then amount else 0 - amount
+          Option.map (fun base -> base + delta) (offset facts parameter left (fuel - 1))
+        else
+          None
+      | _ -> None
+    | _ -> None
+
+let step facts calls pair result =
+  let (position, parameter) = pair
+  let amount args =
+    Option.andThen (fun arg -> offset facts parameter arg 8) (List.head (List.drop position args))
+  match calls with
+  | [] -> result
+  | first :: rest ->
+    match amount first with
+    | Some n ->
+      if List.all (fun edge -> amount edge = Some n) rest then
+        Dict.insert parameter n result
+      else
+        result
+    | _ -> result
+
+predicate : Index -> Dict Int Int -> Int -> Int -> Int -> Option Predicate
+let predicate facts steps test difference counter =
+  if Dict.get difference facts.uses <> Some 1 then
+    None
+  else
+    match (Dict.get difference facts.definitions, Dict.get counter steps) with
+    | (Some (Anf.Arithmetic "-" x y), Some stride) ->
+      let known fixed operand sum = Some {
+        counter = counter,
+        difference = difference,
+        fixed = fixed,
+        operand = operand,
+        step = if sum then stride else 0 - stride,
+        sum = sum,
+        test = test
+      }
+      if stride = 0 then
+        None
+      else if Dict.get y steps = Some 0 then
+        known y x true
+      else if Dict.get x steps = Some 0 then known x y false else None
+    | _ -> None
+
+let inspect facts steps candidate =
+  match candidate.op with
+  | Anf.Compare "=" a b | Anf.Compare "<>" a b ->
+    match predicate facts steps candidate.id a b with
+    | Some result -> [result]
+    | None ->
+      match predicate facts steps candidate.id b a with
+      | Some result -> [result]
+      | None -> []
+  | _ -> []
+
+let edge block =
+  match block.exit with
+  | Anf.Recur args -> [args]
+  | _ -> []
+
+let ordinary block =
+  match block.exit with
+  | Anf.Link _ _ | Anf.Jump _ _ -> false
+  | _ -> true
+
+internal analyze : Anf.Function -> NativeScalar.Facts -> List Anf.Binding -> List Predicate
+let analyze fn scalars all =
+  let calls = List.concatMap edge fn.blocks
+  let arity = List.length fn.arguments
+  let raw id = Dict.get id fn.repr = Some Anf.Raw
+  let candidate b =
+    match b.op with
+    | Anf.Compare "=" a _ | Anf.Compare "<>" a _ -> raw a
+    | _ -> false
+  if List.isEmpty calls || arity > 32 || List.length all + List.length fn.blocks > 512 || not (List.any candidate all && List.all ordinary fn.blocks && List.all (fun args ->
+    List.length args = arity) calls) then
+    []
+  else
+    let initial = {
+      definitions = Dict.empty,
+      literals = scalars.literals,
+      uses = List.foldl uses Dict.empty (List.concatMap (fun b -> Anf.operands b.exit) fn.blocks)
+    }
+    let facts = List.foldl index initial all
+    let numbered = List.zip (List.range 0 arity) fn.arguments
+    let integral pair =
+      match pair with
+      | (_, p) -> raw p
+    let steps = List.foldr (step facts calls) Dict.empty (List.filter integral numbered)
+    List.take 4 (List.concatMap (inspect facts steps) (List.filter candidate all))
+
+internal type Limits = {
+  adjustments : List (Int * Int),
+  differences : Dict Int Int,
+  tests : Dict Int (Int * Int)
+}
+
+internal limits : List Predicate -> List Int -> Limits
+let limits predicates registers =
+  let install pair index =
+    let (p, limit) = pair
+    {
+      adjustments = (limit, p.step) :: index.adjustments,
+      differences = Dict.insert p.difference p.operand index.differences,
+      tests = Dict.insert p.test (p.difference, limit) index.tests
+    }
+  let empty = { adjustments = [], differences = Dict.empty, tests = Dict.empty }
+  List.foldr install empty (List.zip predicates registers)
+
+internal start : List Predicate -> (Int -> Int) -> List Int -> Flow.Builder -> List Int * Flow.Builder
+let start predicates read args builder =
+  let emit p state =
+    let (values, before) = state
+    let op = if p.sum then Machine.Add else Machine.Sub
+    let (limit, next) =
+      Flow.emit Machine.I64 (Machine.Bin op (read p.fixed) (read p.counter)) before
+    (limit :: values, next)
+  List.foldr emit (args, builder) predicates
+
+internal advance : Limits -> List Int -> Flow.Builder -> List Int * Flow.Builder
+let advance limits args builder =
+  let emit pair state =
+    let (limit, step) = pair
+    let (values, before) = state
+    let (new, next) = Flow.emit Machine.I64 (Machine.Imm Machine.Add limit step) before
+    (new :: values, next)
+  List.foldr emit (args, builder) limits.adjustments

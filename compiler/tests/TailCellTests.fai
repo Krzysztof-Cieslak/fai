@@ -78,8 +78,83 @@ let changed _ =
   let restored = run body warm.db
   Expect.isTrue "a newly possible trap withdraws the link" (List.isEmpty warm.output.diagnostics && warm.output = clean.output && warm.output.objects <> original.output.objects && original.output = restored.output)
 
+// Compare each carried value and ownership event. Expression origins are
+// deliberately independent of the source's spelling and whitespace.
+let eval id op = Owned.Eval { id = id, op = op, origin = 0 } None
+
+let recycle id args =
+  Owned.Eval { id = id, op = Anf.Make 1 args, origin = 0 } (Some (Owned.Recycled 0))
+
+let normalized step =
+  match step with
+  | Owned.Eval b token -> Owned.Eval { b with origin = 0 } token
+  | _ -> step
+
+let guard owner op yes no block =
+  match List.map normalized block.steps with
+  | [Owned.Eval tag None, Owned.Eval zero None, Owned.Eval test None] ->
+    tag.op = Anf.Tag owner (TagLayout.Bit 0) && zero.op = Anf.Literal 0 && test.op = Anf.Compare op tag.id zero.id && block.exit = Anf.Branch test.id yes no
+  | _ -> false
+
+let exact text owner result expected exit =
+  match table text with
+  | Err e -> Expect.fail e
+  | Ok def ->
+    let blocks = def.entry.blocks
+    let valid =
+      match blocks with
+      | [start, empty, second, cons, impossible] ->
+        guard owner "<>" empty.label.id second.label.id start && List.member owner start.yes && empty.exit = Anf.Return result && guard owner "=" cons.label.id impossible.label.id second && List.member owner second.no && impossible.exit = Anf.Trap && List.map normalized cons.steps = expected && cons.exit = exit
+      | _ -> false
+    Expect.isTrue text (valid && OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def))
+
+let inc _ =
+  let source = "let f xs = match xs with | [] -> [] | x :: r -> (x + 1) :: f r"
+  exact source 0 4 [
+    eval 8 (Anf.Field 0 0 2),
+    eval 9 (Anf.Field 0 1 2),
+    Owned.Reset 0,
+    eval 10 (Anf.Unbox 8),
+    Owned.Drop 8,
+    eval 11 (Anf.Literal 1),
+    eval 12 (Anf.Arithmetic "+" 10 11),
+    eval 13 (Anf.Immediate 1),
+    eval 14 (Anf.Box 12),
+    recycle 15 [14, 13]
+  ] (Anf.Link [{ cell = 15, index = 1 }] [9])
+
+let nested _ =
+  let source = "let f xs = match xs with | [] -> [] | x :: r -> x :: x :: f r"
+  exact source 0 4 [
+    eval 8 (Anf.Field 0 0 2),
+    eval 9 (Anf.Field 0 1 2),
+    Owned.Reset 0,
+    eval 10 (Anf.Immediate 1),
+    Owned.Dup 8,
+    recycle 11 [8, 10],
+    eval 12 (Anf.Immediate 1),
+    eval 13 (Anf.Make 1 [8, 12])
+  ] (Anf.Link [{ cell = 13, index = 1 }, { cell = 11, index = 1 }] [9])
+
+let offset _ =
+  let source =
+    "f : Int -> List ({ n : Int | 'r }) -> Int\nlet f acc rs = match rs with | [] -> acc | r :: rest -> f (acc + r.n) rest"
+  exact source 2 1 [
+    eval 9 (Anf.Field 2 0 2),
+    eval 10 (Anf.Field 2 1 2),
+    Owned.Drop 2,
+    eval 11 (Anf.FieldAt 9 0),
+    Owned.Drop 9,
+    eval 12 (Anf.Unbox 11),
+    Owned.Drop 11,
+    eval 13 (Anf.Arithmetic "+" 1 12)
+  ] (Anf.Recur [0, 13, 10])
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "recursive construction" [
+  Test.test "a list map resets before arithmetic and links the rebuilt cell" inc,
+  Test.test "two cells share the head and link outermost first" nested,
+  Test.test "a direct list fold carries one raw field offset unchanged" offset,
   Test.test "a non-final field can supply the next destination" (fun _ -> inspect (snoc "Snoc (f rest) (x + 1)") [
     [0]
   ]),

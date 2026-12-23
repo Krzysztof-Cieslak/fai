@@ -220,8 +220,31 @@ let validPeek ctx state binding =
     | Anf.Field base _ _ -> Dict.member binding.id fn.original.projections && derives base
     | _ -> false
 
-execute : Context -> State -> Owned.Step -> State
-let execute ctx state step =
+// The field load only belongs to the successful edge of the low-bit
+// comparison on the same inherited Result. A second predecessor would
+// allow the load to see the immediate alternative.
+guardedPayload : List Owned.Block -> Int -> Int -> Bool
+let guardedPayload blocks dest owner =
+  let reaches b = List.member dest (Anf.targets b.exit)
+  match List.filter reaches blocks with
+  | [{ exit = Anf.Branch flag yes no, steps | _ }] ->
+    match List.reverse steps with
+    | Owned.Eval test None :: Owned.Eval zero None :: Owned.Eval bit None :: _ ->
+      dest <> 0 && yes = dest && no <> dest && test.id = flag && test.op = Anf.Compare "=" zero.id bit.id && zero.op = Anf.Literal 0 && bit.op = Anf.Native DataOp.PayloadBit [
+        owner
+      ]
+    | _ -> false
+  | _ -> false
+
+payloadRead : List Owned.Block -> Owned.Block -> Anf.Operator -> Bool
+let payloadRead blocks source op =
+  match op with
+  | Anf.Native DataOp.PayloadInt [owner] ->
+    Set.member owner source.inherited && guardedPayload blocks source.label.id owner
+  | _ -> true
+
+execute : Context -> Owned.Block -> State -> Owned.Step -> State
+let execute ctx source state step =
   match step with
   | Owned.Dup id -> duplicate ctx state id
   | Owned.Drop id -> release state id
@@ -242,6 +265,8 @@ let execute ctx state step =
       failure state "borrowed slot lacks a live uniform source"
     else if not (validCall ctx binding) then
       failure state "invalid argument or result representation"
+    else if not (payloadRead ctx.fn.blocks source binding.op) then
+      failure state "nested payload read lacks a dominating boxed alternative"
     else
       let table = ctx.ownership.calls
       let prepared = useToken table state binding.op token
@@ -369,7 +394,7 @@ let block ctx previous source =
     }
     let incoming = List.append source.label.params (Set.toList source.inherited)
     let start = List.foldl (define ctx) initial incoming
-    let result = List.foldl (execute ctx) start source.steps
+    let result = List.foldl (execute ctx source) start source.steps
     let moved =
       access ctx result (Owned.outgoing ctx.fn.cursors ctx.fn.signature.borrowed source.exit)
     let next = discard moved source.freeYes

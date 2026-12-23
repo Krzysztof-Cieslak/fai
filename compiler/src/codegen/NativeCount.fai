@@ -1,8 +1,8 @@
 module NativeCount
 
-// Publication is permanent. Only a header with exactly one local owner
-// can be modified here. Shared increments and final decrements keep the
-// runtime's atomic operations and ordering.
+// Publication is permanent. Only local counts can be modified here.
+// Shared increments and final decrements keep the runtime's atomic
+// operations and ordering.
 let imm kind x n = Flow.emit Machine.I64 (Machine.Imm kind x n)
 
 let skip value mask done builder =
@@ -21,6 +21,42 @@ let guarded immediate immortal action value builder =
     else
       object
   Flow.enter done (Flow.jump done [] (action value counted))
+
+// A caller may retain a list or tree while a loop takes successive
+// descendants. In this case each consumed cursor still has another owner.
+// The unsigned interval 2..IMMORTAL excludes zero, the final owner and
+// both state flags. Subtract from the complete word to preserve metadata.
+internal dropCursor : Int -> Flow.Builder -> Flow.Builder
+let dropCursor value builder =
+  let (done, a) = Flow.reserve [] builder
+  let (fast, b) = Flow.reserve [] a
+  let (slow, c) = Flow.reserve [] b
+  let (header, d) = Flow.emit Machine.I64 (Machine.AtomicLoad value) (skip value 1 done c)
+  let (state, e) = imm Machine.BitAnd header 0xffffffffff d
+  let (offset, f) = imm Machine.Add state (-2) e
+  let (limit, g) = NativeOps.constant (NativeLayout.immortal - 2) f
+  let (local, h) = Flow.emit Machine.I8 (Machine.Bin Machine.UnsignedLess offset limit) g
+  let (next, i) = imm Machine.Add header (-1) (Flow.enter fast (Flow.branch local fast slow h))
+  let j = Flow.jump done [] (NativeOps.store next value 0 i)
+  let released = NativeOps.drop value (Flow.enter slow j)
+  Flow.enter done (Flow.jump done [] released)
+
+// Only expand the decrement for changing tagged loop parameters. All
+// other drops keep the shorter paths used by ordinary function bodies.
+internal cursors : Owned.Function -> Set Int
+let cursors fn =
+  let changing state pair =
+    let (arg, replacement) = pair
+    if arg <> replacement && Dict.get arg fn.original.counts = Some ValueShape.CheckTag && not (Set.member arg fn.loans) then
+      Set.insert arg state
+    else
+      state
+  let observe state block =
+    match block.exit with
+    | Anf.Recur args | Anf.Link _ args ->
+      List.foldl changing state (List.zip fn.original.arguments args)
+    | _ -> state
+  if List.length fn.blocks > 16 then Set.empty else List.foldl observe Set.empty fn.blocks
 
 // Child releases run in the same reverse order as the runtime. The
 // complete initial header check includes the field count and zero bitmap.

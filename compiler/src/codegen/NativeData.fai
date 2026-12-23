@@ -151,9 +151,13 @@ let fallback append elem array index value builder =
     let (tagged, b) = tag index a
     NativeOps.call "fai_array_set" [array, tagged, item] b
 
-let permitted append array index builder =
+internal localOwner : Int -> Flow.Builder -> NativeOps.Emission
+let localOwner array builder =
   let (count, a) = Flow.emit Machine.I64 (Machine.AtomicLoad array) builder
-  let (unique, c) = Flow.emit Machine.I8 (Machine.Imm Machine.Equal count 1) a
+  Flow.emit Machine.I8 (Machine.Imm Machine.Equal count 1) a
+
+let permitted append array index builder =
+  let (unique, c) = localOwner array builder
   if not append then
     (unique, c)
   else
@@ -223,6 +227,11 @@ let write append elem array index value builder =
 
 // The ownership pass supplies one owner of the array and one of any
 // boxed element. Only a sole local reference can take the direct store.
+internal overwrite : DataOp.Element -> DataOp.Bounds -> Int -> Int -> Int -> Flow.Builder -> NativeOps.Emission
+let overwrite elem proof array index value builder =
+  let ready = checked proof false false array index builder
+  (array, write false elem array index value ready)
+
 let modify append elem array index value builder =
   if elem = DataOp.Dynamic then
     fallback append elem array index value builder
@@ -235,6 +244,31 @@ let modify append elem array index value builder =
     let (copy, f) =
       fallback append elem array index value (Flow.enter slow (Flow.jump join [array] e))
     (first join, Flow.enter join (Flow.jump join [copy] f))
+
+// An Int slot is already a complete uniform word, even on its full-width
+// path. Move the previous words unchanged when the unique buffer is full;
+// shared buffers keep the runtime's element acquisitions and copy count.
+let appendInteger array item builder =
+  let (owned, a) = Flow.reserve [] builder
+  let (shared, b) = Flow.reserve [] a
+  let (grow, c) = Flow.reserve [] b
+  let (writeTo, d) = Flow.reserve [Machine.I64] c
+  let (done, e) = Flow.reserve [Machine.I64] d
+  let (unique, f) = localOwner array e
+  let g = Flow.enter owned (Flow.branch unique owned shared f)
+  let (length, h) = load array 24 g
+  let (size, i) = load array 16 h
+  let (slots, j) = Flow.emit Machine.I64 (Machine.Imm Machine.Add size (-32)) i
+  let (capacity, k) = Flow.emit Machine.I64 (Machine.Imm Machine.Ushr slots 3) j
+  let (spare, l) = test Machine.UnsignedLess length capacity k
+  let m = Flow.close (Machine.Branch spare (Flow.edge writeTo [array]) (Flow.edge grow [])) l
+  let (new, n) = NativePool.grow array length (Flow.enter grow m)
+  let o = Flow.enter writeTo (Flow.jump writeTo [new] n)
+  let result = first writeTo
+  let p = write true DataOp.Uniform result length item o
+  let (copy, q) =
+    NativeOps.call "fai_array_push" [array, item] (Flow.enter shared (Flow.jump done [result] p))
+  (first done, Flow.enter done (Flow.jump done [copy] q))
 
 // A successful index check also proves the descriptor has been set by at
 // least one push. On the raw path the incoming generic Float is an owned
@@ -301,8 +335,20 @@ let bitwise name =
 internal operation : Bool -> DataOp.Code -> List Int -> Flow.Builder -> NativeOps.Emission
 let operation borrowed op args builder =
   match (op, args) with
+  | (DataOp.PayloadBit, [owner]) ->
+    Flow.emit Machine.I64 (Machine.Imm Machine.BitAnd owner 1) builder
+  | (DataOp.PayloadInt, [owner]) ->
+    let (field, next) = load owner 8 builder
+    readInteger false field next
   | (DataOp.Structural op how, [x, y]) -> NativeCompare.emit op how x y builder
   | (DataOp.RawOrder, [x, y]) -> NativeCompare.emit "compare" ValueShape.Words x y builder
+  | (DataOp.Hash kind, [value]) -> NativeHash.emit kind value builder
+  | (DataOp.FindBytes utf8, _) ->
+    NativeOps.call (if utf8 then "fai_bytes_find_utf8_raw" else "fai_bytes_find_raw") args builder
+  | (DataOp.SpanBytes, _) -> NativeOps.call "fai_bytes_span_raw" args builder
+  | (DataOp.TextByte, [value, index]) -> NativeText.byteAt value index builder
+  | (DataOp.TextEnd, _) -> NativeOps.call "fai_string_byte_end_raw" args builder
+  | (DataOp.TextClass, _) -> NativeOps.call "fai_string_bytes_all_raw" args builder
   | (DataOp.Length, [buffer]) | (DataOp.ByteLength, [buffer]) -> length borrowed buffer builder
   | (DataOp.TextLength, [text]) ->
     let (count, a) = NativeOps.call "fai_string_length_borrowed" [text] builder
@@ -334,13 +380,15 @@ let operation borrowed op args builder =
   | (DataOp.PutSlot elem proof, [array, i, item]) -> putSlot elem proof array i item builder
   | (DataOp.SetAt elem proof, [array, i, item]) ->
     modify false elem array i item (checked proof false false array i builder)
+  | (DataOp.Push DataOp.Integer, [array, value]) ->
+    let (item, a) = encodeInteger value builder
+    appendInteger array item a
   | (DataOp.Push elem, [array, item]) ->
     let (index, a) = load array 24 builder
     modify true elem array index item a
   | (DataOp.PushImmediate proof, [array, raw]) ->
     let (value, a) = tagInteger proof raw builder
-    let (index, b) = load array 24 a
-    modify true DataOp.Uniform array index value b
+    appendInteger array value a
   | (DataOp.PushReserved elem proof, [array, value]) ->
     let (index, a) = load array 24 builder
     let ready =
@@ -350,9 +398,7 @@ let operation borrowed op args builder =
       else
         a
     (array, write true elem array index value ready)
-  | (DataOp.Reserve, [size]) ->
-    let (count, a) = NativeOps.box Anf.Raw size builder
-    NativeOps.call "fai_array_with_capacity" [count] a
+  | (DataOp.Reserve, [size]) -> NativePool.reserve size builder
   | (DataOp.Repeat, [size, item]) ->
     let (count, a) = NativeOps.box Anf.Raw size builder
     NativeOps.call "fai_array_repeat" [count, item] a
@@ -371,4 +417,5 @@ let operation borrowed op args builder =
   | (DataOp.Take, _) -> NativeOps.call "fai_string_take_raw" args builder
   | (DataOp.Drop, _) -> NativeOps.call "fai_string_drop_raw" args builder
   | (DataOp.Slice, _) -> NativeOps.call "fai_bytes_slice_raw_borrowed" args builder
+  | (DataOp.SliceOwned, _) -> NativeOps.call "fai_bytes_slice_raw" args builder
   | _ -> (-1, builder)

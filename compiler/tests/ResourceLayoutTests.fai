@@ -1,0 +1,96 @@
+module ResourceLayoutTests
+
+// The same placeholder constructor can name either an audited data value
+// or an external resource. Use the declaring module's identity in the walk.
+let modules = [
+  ("Io", "public opaque type Reader = | ReaderCell Int"),
+  ("Net", "public opaque type Connection = | ConnectionCell Int"),
+  ("Concurrency", "public opaque type Channel 'a = | ChannelCell Int"),
+  ("TextPairs", "internal opaque type Table = | Storage Int"),
+  ("Headers", "public opaque type Headers = TextPairs.Table"),
+  ("Url", "public opaque type Url = | PathReference String Bool String (Option String) | MkUrl { host : Option String, port : Option Int, path : String }"),
+  ("LocalDateTime", "public opaque type LocalDateTime = | MkLocalDateTime Int Int")
+]
+
+let insert db item =
+  let (owner, body) = item
+  let bytes = Bytes.fromString ("module " ++ owner ++ "\n" ++ body)
+  FunctionalBackend.put (Library.key owner) bytes db
+
+let key item =
+  let (owner, _) = item
+  Library.key owner
+
+let prepare text =
+  let db = FunctionalBackend.packages Dict.empty (DataTests.source text)
+  let files = "M" :: List.map key modules
+  FunctionalWorkspace.run ScalarWorkspace.Objects files (List.foldl insert db modules)
+
+let inspect text expected =
+  let result = prepare text
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "make")) result.db
+  match (reply.result, Dict.get "M.make" result.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some { functions = entry :: bridge :: _ | _ }) ->
+    let width = NativeLayout.widthOf expected
+    let returns = List.map (fun _ -> Machine.I64) (List.range 0 width)
+    Expect.isTrue text (List.isEmpty result.output.diagnostics && OwnershipVerify.check def = Ok () && def.entry.signature.shape.output = expected && entry.signature.returns = returns && bridge.signature.returns = [
+      Machine.I64
+    ] && bridge.signature.params = [Machine.I64, Machine.I64])
+  | _ ->
+    Expect.fail (text ++ String.join "; " (List.map (fun d ->
+      d.issue.message) result.output.diagnostics))
+
+let boxed text = inspect text Anf.Word
+
+let result ty = "make : " ++ ty ++ " -> Result " ++ ty ++ " String\nlet make x = Ok x"
+
+let hidden other =
+  "public opaque type T = | Value Int | Hidden " ++ other ++ "\nmake : Int -> Result T String\nlet make x = Ok (Value x)"
+
+let overflow prefix suffix =
+  let n = "18446744073709551617"
+  let bad = prefix ++ n ++ suffix
+  let ok = prefix ++ "18446744073709551615" ++ suffix
+  let run text db =
+    let next = FunctionalBackend.put "M" (Bytes.fromString text) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] next
+  let initial = FunctionalBackend.empty 2048
+  let valid = run ok initial
+  let broken = run bad valid.db
+  let repaired = run ok broken.db
+  let start = String.length prefix
+  match broken.output.diagnostics with
+  | [d] ->
+    Expect.isTrue bad (d.issue.code = "FAI1005" && d.issue.span = Syntax.span start (start + 20) && Dict.isEmpty broken.output.objects && broken.output = (run bad initial).output && Dict.member "M.invalid" valid.output.objects && repaired.output = valid.output)
+  | _ -> Expect.fail bad
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native resource boundaries" [
+  Test.test "a connection placeholder is opaque to the layout walk" (fun _ ->
+    boxed (result "Net.Connection")),
+  Test.test "an application Option cannot conceal a reader" (fun _ ->
+    boxed "type Option 'a = | Stored 'a Io.Reader\nlet make r = (\"file\", Stored 1 r)"),
+  Test.test "an unused alternative can still own a reader" (fun _ -> boxed (hidden "Io.Reader")),
+  Test.test "an opaque union can store a record of callbacks" (fun _ ->
+    boxed ("public opaque type T = | T { run : Unit -> Unit }\n" ++ result "T")),
+  Test.test "opaque URL and header fields travel as single words" (fun _ ->
+    inspect "make : Url.Url -> Headers.Headers -> Result (Url.Url * Headers.Headers * String) String\nlet make u h = Ok (u,h,\"ok\")" (Anf.Split 3 0)),
+  Test.test "a record containing an optional reader stays boxed" (fun _ ->
+    boxed ("type R = { owner : Option Io.Reader, y : String }\n" ++ result "R")),
+  Test.test "an optional reader prevents a two-owner return" (fun _ ->
+    boxed "make : Io.Reader -> String * Option Io.Reader\nlet make r = (\"file\", Some r)"),
+  Test.test "a callback can own a resource" (fun _ -> boxed (result "(Int -> Int)")),
+  Test.test "a generic Result payload stays boxed" (fun _ -> boxed (result "'a")),
+  Test.test "an opaque application union retains its nominal payload" (fun _ ->
+    inspect "public opaque type Handle = | Storage Int\nmake : Int -> Result Handle String\nlet make n = Ok (Storage n)" Anf.Outcome),
+  Test.test "calendar data can transfer its ordinary payload" (fun _ ->
+    inspect (result "LocalDateTime.LocalDateTime") Anf.Outcome),
+  Test.test "a channel in a product prevents splitting" (fun _ ->
+    boxed "make : Concurrency.Channel Int -> Result (Concurrency.Channel Int * String) String\nlet make channel = Ok (channel, \"label\")"),
+  Test.test "lists of readers keep the entire Result boxed" (fun _ ->
+    boxed (result "(List Io.Reader)")),
+  Test.test "an overflowing expression suppresses a previously emitted object" (fun _ ->
+    overflow "module M\nlet invalid = " ""),
+  Test.test "an overflowing pattern suppresses a previously emitted object" (fun _ ->
+    overflow "module M\nlet invalid n = match n with | " " -> 1 | _ -> 2")
+]

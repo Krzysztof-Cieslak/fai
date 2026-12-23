@@ -39,6 +39,8 @@ internal type Definition = {
   entry : Function,
   id : Global.Name,
   lambdas : Dict Int Function,
+  native : Bool,
+  stack : Bool,
   staticData : Bool,
   targets : FunctionInfo.Environment
 }

@@ -1,0 +1,143 @@
+module IntegerBoxes
+
+// A full-width Int can cross several uniform boundaries. Share its first
+// boxed word, leaving arithmetic on the raw value. Ownership insertion
+// then acquires one reference per consuming use, including on the same call.
+type State = {
+  aliases : Dict Int Int,
+  bindings : List Anf.Binding,
+  fields : Set Int,
+  shared : Bool,
+  sources : Dict Int Int,
+  values : Dict Anf.Operator Int
+}
+
+let empty = {
+  aliases = Dict.empty,
+  bindings = [],
+  fields = Set.empty,
+  shared = false,
+  sources = Dict.empty,
+  values = Dict.empty
+}
+
+// Do not change capture storage or the lifetime of row-offset evidence.
+let size cost binding =
+  match binding.op with
+  | Anf.Closure _ _ | Anf.FieldAt _ _ | Anf.UpdateAt _ _ _ -> 257
+  | op -> cost + 1 + List.length (Anf.inputs op)
+
+let boxed binding =
+  match binding.op with
+  | Anf.Box _ -> true
+  | _ -> false
+
+let rename aliases id = Dict.getOr id id aliases
+
+let operands aliases op =
+  let one = rename aliases
+  let many = List.map one
+  match op with
+  | Anf.Box id -> Anf.Box (one id)
+  | Anf.Unbox id -> Anf.Unbox (one id)
+  | Anf.Encode id -> Anf.Encode (one id)
+  | Anf.Decode id -> Anf.Decode (one id)
+  | Anf.First id -> Anf.First (one id)
+  | Anf.Payload id -> Anf.Payload (one id)
+  | Anf.OptionCast id -> Anf.OptionCast (one id)
+  | Anf.Part id index -> Anf.Part (one id) index
+  | Anf.Unpack id tag -> Anf.Unpack (one id) tag
+  | Anf.Component id index -> Anf.Component (one id) index
+  | Anf.Tag id layout -> Anf.Tag (one id) layout
+  | Anf.Field id index width -> Anf.Field (one id) index width
+  | Anf.Negate id -> Anf.Negate (one id)
+  | Anf.Arithmetic symbol x y -> Anf.Arithmetic symbol (one x) (one y)
+  | Anf.Compare symbol x y -> Anf.Compare symbol (one x) (one y)
+  | Anf.Tagged tag id -> Anf.Tagged tag (one id)
+  | Anf.Pair cursor owner -> Anf.Pair (one cursor) (one owner)
+  | Anf.Pack args -> Anf.Pack (many args)
+  | Anf.Bundle args -> Anf.Bundle (many args)
+  | Anf.Make tag args -> Anf.Make tag (many args)
+  | Anf.Update base index field -> Anf.Update (one base) index (one field)
+  | Anf.Direct name args -> Anf.Direct name (many args)
+  | Anf.Apply head args -> Anf.Apply (one head) (many args)
+  | Anf.Intrinsic code args -> Anf.Intrinsic code (many args)
+  | Anf.Native code args -> Anf.Native code (many args)
+  | Anf.External call args -> Anf.External call (many args)
+  | Anf.Literal _ | Anf.Immediate _ | Anf.StringValue _ | Anf.EmptyOption | Anf.GlobalValue _ -> op
+  | Anf.Closure _ _ | Anf.FieldAt _ _ | Anf.UpdateAt _ _ _ -> op
+
+let keep state binding = { state with bindings = binding :: state.bindings }
+
+let alias state id previous shared = { state with
+  aliases = Dict.insert id previous state.aliases,
+  shared = state.shared || shared
+}
+
+let common state binding shared =
+  match Dict.get binding.op state.values with
+  | Some prior -> alias state binding.id prior shared
+  | None -> keep { state with values = Dict.insert binding.op binding.id state.values } binding
+
+let total op =
+  match op with
+  | Anf.Literal _ -> true
+  | Anf.Arithmetic symbol _ _ -> List.member symbol ["+", "-", "*"]
+  | Anf.Native (DataOp.Bits name) _ -> List.member name ["and", "or", "xor"]
+  | _ -> false
+
+visit : Dict Int Anf.Rep -> State -> Anf.Binding -> State
+let visit repr state original =
+  let raw id = Dict.get id repr = Some Anf.Raw
+  let binding =
+    if Dict.isEmpty state.aliases then
+      original
+    else
+      { original with op = operands state.aliases original.op }
+  let id = binding.id
+  match binding.op with
+  | Anf.Field _ _ _ -> keep { state with fields = Set.insert id state.fields } binding
+  | Anf.Unbox source ->
+    if raw id && Set.member source state.fields then
+      keep { state with sources = Dict.insert id source state.sources } binding
+    else
+      keep state binding
+  | Anf.Box input ->
+    if not (raw input) then
+      keep state binding
+    else
+      match Dict.get input state.sources with
+      | Some field -> alias state id field true
+      | None -> common state binding true
+  | op -> if raw id && total op then common state binding false else keep state binding
+
+let finish sources state binding =
+  let (live, items) = state
+  if Dict.member binding.id sources && not (Set.member binding.id live) then
+    (live, items)
+  else
+    let uses = List.foldl (fun known id -> Set.insert id known) live (Anf.inputs binding.op)
+    (uses, binding :: items)
+
+internal optimize : Anf.Function -> Anf.Function
+let optimize fn =
+  match fn.blocks with
+  | [{ exit = Anf.Return result | _ } as block] ->
+    if not (List.isEmpty fn.captures) || not (List.any boxed block.bindings) || List.foldl size 0 block.bindings > 256 then
+      fn
+    else
+      let state = List.foldl (visit fn.repr) empty block.bindings
+      if not state.shared then
+        fn
+      else
+        let output = rename state.aliases result
+        let (_, bindings) =
+          List.foldl (finish state.sources) (Set.singleton output, []) state.bindings
+        let used =
+          List.foldl (fun ids b -> Set.insert b.id ids) (Set.fromList fn.arguments) bindings
+        let repr = Dict.filter (fun id _ -> Set.member id used) fn.repr
+        { fn with
+          blocks = [{ block with bindings = bindings, exit = Anf.Return output }],
+          repr = repr
+        }
+  | _ -> fn

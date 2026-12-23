@@ -80,6 +80,8 @@ let definition label params blocks = {
   entry = function (-1) [] params blocks,
   id = name label,
   lambdas = Dict.empty,
+  native = true,
+  stack = false,
   staticData = false,
   targets = Dict.empty
 }

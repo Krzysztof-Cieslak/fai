@@ -1,0 +1,77 @@
+module AffineTests
+
+let name = Global.name "M" "scan"
+
+let scan choice =
+  "let scan fixed distance xs = match xs with | [] -> true | x :: rest -> " ++ choice
+
+let tail = "scan fixed (distance + 1) rest"
+
+let left = "if x - fixed = distance then false else "
+
+let right = "if fixed - x = distance then false else "
+
+let directions text expected =
+  let result = DataTests.compile text
+  let (_, answer) = Query.get (FunctionalBackend.Lower name) result.db
+  match (answer.result, Dict.get "M.scan" result.output.objects) with
+  | (Ok (FunctionalBackend.Body def), Some { functions = entry :: _ | _ }) ->
+    let fn = def.entry
+    let bindings = List.concatMap (fun b -> b.bindings) fn.blocks
+    let found = NativeAffine.analyze fn (NativeScalar.inspect fn bindings) bindings
+    let observed = List.map (fun fact -> (fact.sum, fact.step)) found
+    let initial =
+      match entry.blocks with
+      | first :: _ -> List.length first.ops
+      | _ -> -1
+    Expect.isTrue text (List.isEmpty result.output.diagnostics && observed = expected && initial >= List.length expected)
+  | _ -> Expect.fail ("missing native loop: " ++ text)
+
+let decreasing _ = directions (scan (right ++ "scan fixed (distance - 3) rest")) [(false, 3)]
+
+let shared _ = directions "let scan fixed distance xs =\n  match xs with\n  | [] -> true\n  | x :: rest ->\n    let diff = x - fixed\n    if diff = distance then false else if diff < 0 then false else scan fixed (distance+1) rest" []
+
+let cap _ = directions (scan (left ++ right ++ left ++ right ++ left ++ tail)) [
+  (true, 1),
+  (false, -1),
+  (true, 1),
+  (false, -1)
+]
+
+let word _ =
+  let second = "scan fixed (distance + 9223372036854775808) rest"
+  directions (scan (left ++ right ++ second)) [
+    (true, -9223372036854775808),
+    (false, -9223372036854775808)
+  ]
+
+let changed _ =
+  let original = scan (left ++ tail)
+  let source = scan (left ++ "scan (fixed+1) (distance+1) rest")
+  let first = DataTests.compile original
+  let revise text db =
+    let bytes = Bytes.fromString ("module M\n" ++ text)
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] (FunctionalBackend.put "M" bytes db)
+  let after = revise source first.db
+  let back = revise original after.db
+  Expect.isTrue "an invariant change updates the machine loop" (List.isEmpty first.output.diagnostics && List.isEmpty after.output.diagnostics && first.output = back.output && after.output = (DataTests.compile source).output && first.output.objects <> after.output.objects)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "affine equality in raw integer loops" [
+  Test.test "detect both subtraction directions" (fun _ -> directions (scan (left ++ right ++ tail)) [
+    (true, 1),
+    (false, -1)
+  ]),
+  Test.test "a changing fixed operand stays in the loop" (fun _ -> directions (scan (left ++ "scan (fixed+1) (distance+1) rest")) []),
+  Test.test "all incoming counter steps must agree" (fun _ -> directions (scan (left ++ "if x < 0 then " ++ tail ++ " else scan fixed (distance+2) rest")) []),
+  Test.test "a shared difference keeps its original computation" shared,
+  Test.test "a zero stride does not need an auxiliary counter" (fun _ -> directions (scan (left ++ "scan fixed distance rest")) []),
+  Test.test "a reversed comparison retains the varying operand" (fun _ -> directions (scan ("if distance = x - fixed then false else " ++ tail)) [
+    (true, 1)
+  ]),
+  Test.test "ordered comparisons cannot use wrapping rearrangement" (fun _ -> directions (scan ("if x - fixed < distance then false else " ++ tail)) []),
+  Test.test "a decreasing counter advances the opposite limit" decreasing,
+  Test.test "a minimum signed step is its own wrapping inverse" word,
+  Test.test "at most four auxiliary counters are carried" cap,
+  Test.test "edits that invalidate the fixed operand match fresh runs" changed
+]

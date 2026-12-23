@@ -1,0 +1,51 @@
+module SliceOwners
+
+let split i text =
+  let bytes = Bytes.fromString text
+  let left = Bytes.slice 0 i bytes
+  let right = Bytes.slice i 9223372036854775807 bytes
+  Bytes.concat right left
+
+let reader text =
+  let bytes = Bytes.fromString text
+  fun finish -> Bytes.slice 0 finish bytes
+
+let choose yes bytes = if yes then Bytes.slice 1 3 bytes else bytes
+
+let piece text start finish =
+  match RegexEngine.slice text start finish with
+  | Ok s -> s
+  | Err _ -> "error"
+
+let measure text n total =
+  if n = 0 then
+    total
+  else
+    let width =
+      match RegexEngine.slice text 1 3 with
+      | Ok s -> String.length s
+      | Err _ -> -100
+    measure text (n - 1) (total + width)
+
+let text bytes = Option.withDefault "bad UTF-8" (Bytes.toString bytes)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let print = rt.console.writeLine
+  let _ = print (text (split 2 "abλ"))
+  let _ = print (text (split (-9223372036854775808) "abc"))
+  let get = reader "abc"
+  let _ = print (text (get 1))
+  let _ = print (text (get 9223372036854775807))
+  let bytes = Bytes.fromString "abcd"
+  let _ = print (text (choose true bytes))
+  let _ = print (text (choose false bytes))
+  let src = "aλb"
+  let _ = print (piece src 1 3)
+  let _ = print (piece src 1 2)
+  let _ = print (piece src (-9223372036854775808) 9223372036854775807)
+  let _ = print (piece src 0 1 ++ piece src 3 4)
+  let partial = RegexEngine.slice src 1
+  let _ = print (Result.withDefault "bad" (partial 3))
+  let _ = print (Result.withDefault "invalid" (partial 4))
+  print (Int.toString (measure src 10000 0))
