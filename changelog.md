@@ -10,10 +10,15 @@
   0.2.x. Check that the README command matches the sample's dependency.
 
 ### Fixed
+- Include `as` pattern aliases in the Rust compiler's local type
+  observations, preserving their shared type with the matched value.
 - Isolate TCP, UDP and regex tests that allocate Fai values so parallel
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Stream the private compiler's editor index one document at a time so
+  projects larger than a single 128 MiB reply remain queryable. Validate
+  every source key and the final count before replacing the current index.
 - Generate opaque HTTP headers through the SDK's ordered text-pair generator
   in the private compiler. Preserve local overrides and report unsupported
   contract expressions before selecting a generator.
@@ -39,6 +44,9 @@
 - Compare complete public check responses for ordinary resolver and inference
   fixtures in both compilers. Retain the original file groups and ordered
   replies for independent verification.
+- Check the compiler's own signatures and local environments as structural
+  types. Verify each reviewed difference in local generalization by applying
+  one substitution across the entire observation.
 - Shorten repeated test preparation in the private compiler by compiling
   verified functions in parallel and sharing a bounded Cranelift cache across
   isolated named-test workers. Rebind saved machine code in large images
@@ -58,7 +66,8 @@
   integration targets and reject duplicate tests across inventories.
 - Bound the Rust seed's memory during compiler testing by selecting each
   named suite separately within the same frozen project and verifying
-  every reported case against the complete Fai runs.
+  every reported case against the complete Fai runs. Run the seed checks
+  alongside one self-built compiler at a time.
 - Compare diagnostic, test and build latency for matching edits to the
   Fai and Rust compiler implementations, verifying failures and repairs.
 - Reuse unpacked pairs in the Fai compiler's tail loops. Carry separate
@@ -130,6 +139,8 @@
   effect rows now display consistently with the Rust client.
   The same source revision can request isolated Linux measurements
   and native comparisons on all six hosts.
+  Native comparisons keep verified copies of the host executables so a
+  concurrent Cargo command cannot change the adapter used for a self-build.
 - Number inferred type variables in canonical record field order. Reordering
   independent fields or projections keeps the same inferred signature and
   avoids invalidating callers that only read that signature.

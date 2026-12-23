@@ -537,7 +537,11 @@ let applyProject host tools state keys loaded =
     | ProjectInput.Describe ->
       let detailed =
         List.foldl (fun set name -> Set.insert (Library.key name) set) loaded.paths req.arguments
-      let (next, reply) = ProjectReply.describe paths detailed req.known compiled
+      let (next, reply) =
+        if req.events then
+          ProjectReply.stream host.console.writeLine paths detailed req.known compiled
+        else
+          ProjectReply.describe paths detailed req.known compiled
       complete next reply
     | ProjectInput.Search ->
       let query = Option.withDefault "" (List.head req.arguments)

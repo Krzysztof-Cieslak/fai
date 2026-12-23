@@ -290,6 +290,14 @@ in disjoint inventories. The [comparison guide](../bootstrap/README.md#comparing
 describes which checks exercise the implementation directly and how to replay
 the evidence.
 
+Compare the compiler's own types structurally across implementations.
+Require identical exported schemes after renaming and preserve variable
+sharing across every named local in each definition. Review the recorded
+[specializations](../bootstrap/type-specializations.tsv) of private schemes
+and local environments. Each substitution must reproduce the complete Rust
+observation, including row tails. Keep this comparison separate from the
+byte-for-byte check of successive self-builds.
+
 ### Acceptance criteria
 
 | Property | Evidence |

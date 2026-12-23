@@ -75,6 +75,11 @@ python3 -B scripts/bootstrap_portable.py
 
 The command verifies the seed sources for this host and builds three compiler
 generations. The two self-builds use fresh output and cache directories.
+Each run copies the selected host tools into its own `host-tools` directory
+and checks the copies against their original digests. A concurrent Cargo
+test can replace its adapter with another feature selection. The native
+run keeps using its selected copy and verifies the producer, adapter and
+linker identities again before recording each generation.
 It compares the reachable sets, canonical typed and owned IR, instructions,
 calling conventions, target object bytes, and linked executable bytes. The
 Linux isolation run below separately inventories every process and link input.
@@ -151,7 +156,11 @@ The frozen compiler project contains the complete library, both executable
 entries and all compiler test modules. Both clients check the test directory
 in its package role and execute a named document edit test. They compare
 the complete symbol results, including inferred variables shared between
-record fields and function results. Both clients build the
+record fields and function results. The private client receives one document
+per frame. The workspace check verifies initial delivery, retention by digest,
+source movement and a change to a callee's type that also updates an unchanged
+consumer. The index becomes visible only after the full source set arrives.
+Both clients build the
 `fai-boot` executable through its manifest.
 Each resulting compiler checks its own sources against the relocated SDK.
 The checks must agree on signatures, local types and query work. The package
@@ -368,6 +377,12 @@ accepts `--directory PATH` pointing to an extracted evidence archive.
 | `cases` | Run the selected Rust compiler tests, replay their inputs and supported assertions against generation 2, and compare the resulting coverage inventory |
 | `clients` | Run the original CLI, native and language-server integration tests against a relocated installation using generation 3 |
 
+`suites` runs the seed's per-file checks alongside one complete Fai run at
+a time. The three generations and the ordinary discovery control each have
+their own output directory. They read the same frozen sources, checked again
+after the workers exit. The verifier compares the saved reports only after
+both the seed and the self-builds finish. Timing measurements run separately.
+
 `controls` relinks the same native objects with a release runtime for
 timing. An assertion-enabled runtime reports Fai allocations, copies,
 peak live storage, retained backing and peak RSS in a separate process.
@@ -454,9 +469,48 @@ uses a separate daemon across replacements, additions and removals. Both
 commands have the SDK loaded, including for programs originally tested in
 a bare database. Their exit codes and complete diagnostic JSON must match.
 `diagnostics.jsonl` records every input digest and both replies in order.
+The verifier independently derives line and scalar-column coordinates from
+the primary, secondary and suggested-edit byte ranges. A label in a standard
+module must match that module's authenticated SDK source.
 Generated programs retain their original property checks separately. These
 additional observations do not change the test counts or replace checks
 in the original source environment.
+
+### Comparing the compiler's own types
+
+The Rust oracle's `bindings` command and the Fai compiler's `inspect`
+request independently check the frozen compiler library. Each supplies
+structural types for every definition and named local, including the
+whole-value binder in an `as` pattern. The verifier preserves declaring
+module names, nominal types, row tails, argument order and the distinction
+between effects and values. It aligns repeated binder names in their
+original order. The top-level type and local environment are separate Rust
+queries, so each has its own variable numbering. All the locals in a
+definition share **one** renaming.
+
+Every `public` and `internal` signature must match exactly after renaming.
+The Fai compiler also generalizes certain private local functions, aliases and
+partial applications. For example, `ArrayBounds.exclude` applies a local
+function to an entry frame and passes it to a fold over additional frames.
+Fai infers two independent record tails; Rust requires the same tail in both
+positions. A substitution that identifies the two recovers the Rust signature.
+
+[`type-specializations.tsv`](type-specializations.tsv) lists every nonidentical
+private signature and local environment, with a digest of each complete type
+vector. `record` marks a variable filled with a record (including residual
+fields), `concrete` another type constructor, and `sharing` variables mapped
+to the same reference variable. These categories can overlap. The verifier
+must reconstruct the Rust vector exactly by applying one substitution to
+the Fai vector. It cannot remap a variable independently at a second local,
+invent a missing field or change a nominal type. This checks specialization
+in one direction; the two schemes can accept different programs.
+
+`cases` retains both type inventories and the substitutions in
+`observations/types/`. Review a change to the generated TSV against those
+files. A new difference, a changed recorded type vector or a missing
+definition blocks qualification.
+
+### Other recorded inputs
 
 For tests that directly require private intrinsics, a separately compiled
 [fixture driver](fixtures/intrinsics/) contains the reviewed programs as

@@ -1,5 +1,7 @@
 //! Golden-ish type tests: inferred types and expected diagnostics per rule.
 
+use std::collections::BTreeMap;
+
 use fai_db::{Db, Diag, FaiDatabase, SourceFile};
 use indoc::indoc;
 
@@ -32,6 +34,13 @@ fn db_with_std(files: &[(&str, &str)]) -> (FaiDatabase, Vec<SourceFile>) {
 fn type_of(db: &dyn Db, file: SourceFile, name: &str) -> String {
     let ty = render_scheme(&def_type(db, file, fai_syntax::Symbol::intern(name)));
     fai_test_cases::checked_value(db, file, "scheme", name, ty)
+}
+
+fn local_environment(db: &dyn Db, file: SourceFile, name: &str) -> BTreeMap<String, String> {
+    let locals = crate::def_local_types(db, file, fai_syntax::Symbol::intern(name));
+    let names = crate::VarNames::new();
+    let types = locals.into_iter().map(|(label, ty)| (label, crate::render(&ty, &names))).collect();
+    fai_test_cases::checked_value(db, file, "locals", name, types)
 }
 
 /// All check diagnostics for a file, as codes.
@@ -1317,12 +1326,21 @@ fn record_match_nested_records_and_constructors_are_exhaustive() {
 
 #[test]
 fn record_match_or_and_as_patterns_are_exhaustive() {
-    assert_record_match_clean(indoc! {"
+    let src = indoc! {"
         module M
         let f r =
           match r with
           | { flag = (true | false) } as value -> value.flag
-    "});
+    "};
+    let (db, files) = db_with(&[("M.fai", src)]);
+    assert_eq!(check_diags(&db, files[0]), Vec::new());
+    assert_eq!(
+        local_environment(&db, files[0], "f"),
+        BTreeMap::from([
+            ("r".into(), "{ flag : Bool }".into()),
+            ("value".into(), "{ flag : Bool }".into()),
+        ])
+    );
 }
 
 #[test]
@@ -2493,6 +2511,15 @@ fn as_pattern_aliases_the_scrutinee_type() {
     let (db, f) = db_with_std(&[("M.fai", src)]);
     assert!(check_codes(&db, f[0]).is_empty(), "got {:?}", check_codes(&db, f[0]));
     assert_eq!(type_of(&db, f[0], "f"), "List 'a -> List 'a");
+    assert_eq!(
+        local_environment(&db, f[0], "f"),
+        BTreeMap::from([
+            ("xs".into(), "List 'a".into()),
+            ("x".into(), "'a".into()),
+            ("rest".into(), "List 'a".into()),
+            ("whole".into(), "List 'a".into()),
+        ])
+    );
 }
 
 #[test]

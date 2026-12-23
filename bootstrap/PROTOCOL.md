@@ -215,7 +215,7 @@ is the last field, with no trailing delimiter.
 | `library` | absolute dynamic library path for execution |
 | `argument` | one program/test argument, type search pattern or requested standard module |
 | `known` | a previously received document digest, for `describe` |
-| `events` | no fields; requests live progress from `tests` |
+| `events` | no fields; requests live progress from `tests` or individual document updates from `describe` |
 
 Keys are 64 lowercase hexadecimal digits. A package uses `L` for a
 library, `T` for tests or `E` followed by an executable key. Legacy directory
@@ -237,7 +237,15 @@ worker. The host consumes each executable or image, retaining only the last
 active set of native objects. On a broken transport it discards the process
 and sends the next request as a complete set of reads.
 
-`describe` returns `[sourceKey, digest, document]` triples. `document`
+`describe` returns `[sourceKey, digest, document]` triples. Without `events`
+these form a `documents` array. With `events` each line contains a single
+triple under `progress`, followed by a final response with `documentCount`
+and the ordinary revision and diagnostic fields. The installed client uses
+this form for analysis and speculative renames. Each frame observes the
+128 MiB limit. The client accepts one update per source, including every
+standard source, and verifies the final count and complete set of keys
+before publishing the index. Failure or interruption discards the prefix.
+`document`
 is null only if the caller supplied its exact digest. The digest covers
 the complete document, including the key, source ranges and observed
 callee types. The `foreign` flag on a definition distinguishes a native

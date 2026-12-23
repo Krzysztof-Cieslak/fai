@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -143,6 +144,49 @@ class SeedSuites(unittest.TestCase):
         (self.project / "tests/First.fai").write_text('module First\n  Test.test "different" case\n')
         with self.assertRaisesRegex(ValueError, "test name differs"):
             verify.suite_declarations(self.project, record)
+
+
+class SuiteExecution(unittest.TestCase):
+    binaries = {"three": "third", "two": "second", "one": "first"}
+
+    def test_independent_seed_and_one_whole_compiler_at_a_time(self):
+        entered, release = Event(), Event()
+        observed = []
+
+        def seed(binary, project, folder):
+            self.assertEqual((binary, project, folder), ("pinned", "sources", "outputs"))
+            entered.set()
+            self.assertTrue(release.wait(timeout=10))
+            return {"reference"}
+
+        def run(*args):
+            self.assertTrue(entered.wait(timeout=10))
+            observed.append(args)
+            release.set()
+
+        with patch("bootstrap_verify.run_seed_suites", side_effect=seed):
+            result = verify.run_suites("pinned", "sources", "outputs", self.binaries, run)
+        self.assertEqual(result, {"reference"})
+        self.assertEqual(observed, [("one", "first"), ("two", "second"), ("three", "third"),
+                                    ("listing", "second", "full-discovery", ("--list",))])
+
+    def test_seed_failure_survives_a_successful_candidate(self):
+        with patch("bootstrap_verify.run_seed_suites", side_effect=ValueError("seed error")):
+            with self.assertRaisesRegex(ValueError, "seed error"):
+                verify.run_suites("pinned", "sources", "outputs", self.binaries, lambda *args: None)
+
+    def test_candidate_failure_survives_a_successful_seed(self):
+        def run(*args):
+            raise ValueError("candidate error")
+        with patch("bootstrap_verify.run_seed_suites", return_value={"reference"}):
+            with self.assertRaisesRegex(ValueError, "candidate error"):
+                verify.run_suites("pinned", "sources", "outputs", self.binaries, run)
+
+    def test_incomplete_generation_set_does_not_launch_the_seed(self):
+        with patch("bootstrap_verify.run_seed_suites") as seed:
+            with self.assertRaisesRegex(ValueError, "three compiler generations"):
+                verify.run_suites("pinned", "sources", "outputs", {"one": "first"}, self.fail)
+            seed.assert_not_called()
 
 
 class DiscoveryTests(unittest.TestCase):

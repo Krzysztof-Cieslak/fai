@@ -52,6 +52,15 @@ let legacy _ =
   | Err message -> Expect.fail message
   | Ok request -> Expect.isTrue "unpackaged suites" (Set.member file request.tests)
 
+let documents _ =
+  let records = List.append source ["events", "known", other, "argument", "Prelude"]
+  match ProjectInput.parse (frame "describe" "" records) with
+  | Err message -> Expect.fail message
+  | Ok request ->
+    Expect.isTrue "retained digests and detailed modules survive streaming" (request.events && request.known = Set.singleton other && request.arguments = [
+      "Prelude"
+    ])
+
 let exported _ =
   let raw =
     "module Lib\nlet helper n = if n <= 0 then 42 else helper (n - 1)\nlet unrelated n = n + 2\npublic answer : Int -> Int\nlet answer n = helper n"
@@ -153,7 +162,10 @@ let tests = Test.describe "workspace requests" [
     rejected "describe" (List.append source ["argument", "Local"])),
   Test.test "a check cannot suppress any documents" (fun _ ->
     rejected "check" (List.append source ["known", owner])),
-  Test.test "only a test request may emit live events" (fun _ -> rejected "check" ["events"]),
+  Test.test "a check cannot emit live events" (fun _ -> rejected "check" ["events"]),
+  Test.test "request a document stream with retained inputs" documents,
+  Test.test "choose the document stream once" (fun _ ->
+    rejected "describe" (List.append source ["events", "events"])),
   Test.test "choose the test event stream once" (fun _ ->
     rejected "tests" (List.append source ["events", "events"])),
   Test.test "reject two search patterns" (fun _ ->

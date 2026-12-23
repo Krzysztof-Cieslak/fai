@@ -136,9 +136,10 @@ fn main() -> Result<()> {
         Some("kernel") => native::export(),
         Some("verify-rc") => native::verify(),
         Some("verify-blocks") => ownership::check(),
-        Some("semantics") => semantics::observe(),
+        Some("semantics") => semantics::observe(false),
+        Some("bindings") => semantics::observe(true),
         _ => Err(
-            "expected syntax, semantics, inventory, baseline, kernel, verify-rc or verify-blocks"
+            "expected syntax, semantics, bindings, inventory, baseline, kernel, verify-rc or verify-blocks"
                 .into(),
         ),
     }

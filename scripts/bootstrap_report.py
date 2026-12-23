@@ -136,6 +136,13 @@ def render(report, generations, checks):
     if verified:
         print("\nVerified causes of differing results: " +
               ", ".join(f"`{key}`: {n}" for key, n in sorted(verified.items())) + ".")
+    bindings = cases["types"]
+    print(f"\nOn the compiler's own source, {bindings['exactSignatures']:,} of "
+          f"{bindings['definitions']:,} signatures matched after variable renaming, including "
+          f"all {bindings['exported']:,} exported signatures. The comparison covered {bindings['binders']:,} "
+          f"named binders. {bindings['exactBodies']:,} complete local environments matched. "
+          "For each remaining signature or environment, applying one substitution to the more general "
+          "Fai types reproduced the complete Rust result. `type-specializations.tsv` records each difference.")
     diagnostics = cases["diagnostics"]["results"]
     print(f"\nThe two public check commands agreed on {diagnostics['programs']:,} distinct file groups "
           f"from those tests ({diagnostics['accepted']:,} accepted, {diagnostics['rejected']:,} rejected). "

@@ -9,8 +9,7 @@ use fai_ide::repr::Location;
 use fai_ide::{RenameError, RenameTarget};
 use fai_span::SourceId;
 
-use super::super::{Analysis, Document, Range, Request, Update};
-use crate::candidate::transport::with_overlays;
+use super::super::{Analysis, Document, Range, Request, describe};
 
 fn renamed(key: &str, old: &str, new: &str) -> String {
     if key == old {
@@ -55,16 +54,18 @@ impl Analysis<'_> {
         let files = self.session.user_files();
         let mut job = Request::new("describe", &files);
         job.known = self.index.files.values().map(|doc| doc.digest.as_str()).collect();
-        let mut result = with_overlays(self.session, job, edits).ok()?;
+        let (result, docs) = describe(self.session, job, edits).ok()?;
         let valid = result.data["ok"].as_bool()?;
-        let docs: Vec<Update> = serde_json::from_value(result.data["documents"].take()).ok()?;
         let mut changed = BTreeMap::new();
         for update in docs {
-            if update.0.starts_with('\0') {
+            let file = result.file(&update.0).ok()?;
+            let id = self.source(file);
+            let doc = update.resolve(self.index.files.get(&id)).ok()?;
+            let text = edits.get(&id).unwrap_or_else(|| file.text(self.session.db()));
+            doc.check_ranges(text).ok()?;
+            if file.is_std(self.session.db()) {
                 continue;
             }
-            let id = self.source(result.file(&update.0).ok()?);
-            let doc = update.resolve(self.index.files.get(&id)).ok()?;
             if changed.insert(id, doc).is_some() {
                 return None;
             }
@@ -178,6 +179,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::candidate::index::Update;
 
     fn document(first: &str, use_key: &str, reversed: bool) -> Arc<Document> {
         let definition = |key: &str, start: usize, references: serde_json::Value| {

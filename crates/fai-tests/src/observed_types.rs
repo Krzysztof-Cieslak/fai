@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use fai_db::Db;
+use fai_db::{Db, SourceFile};
 use fai_span::SourceId;
 use fai_syntax::Symbol;
 use fai_types::{EffEnd, EffectRow, RowEnd, Ty};
@@ -75,18 +75,22 @@ fn tree(db: &dyn Db, ty: &Ty) -> Value {
     }
 }
 
-pub(super) fn definitions(outcome: &fai_tests::CheckOutcome) -> BTreeMap<String, Value> {
-    let db = &outcome.db;
-    let file = outcome.file;
+/// Observe one definition without losing the identities of its types or
+/// renumbering variables independently in each local binding.
+#[must_use]
+pub fn binding(db: &dyn Db, file: SourceFile, name: Symbol) -> Value {
+    let signature = fai_types::def_type(db, file, name);
+    let locals = fai_types::def_local_types(db, file, name);
+    let solved: Vec<_> = locals.iter().map(|(label, ty)| (label, tree(db, ty))).collect();
+    json!({"value": tree(db, &signature.ty), "locals": solved})
+}
+
+/// Structural observations for all the bindings of a checked source fixture.
+#[must_use]
+pub fn definitions(outcome: &crate::CheckOutcome) -> BTreeMap<String, Value> {
     outcome
         .types
         .keys()
-        .map(|name| {
-            let symbol = Symbol::intern(name);
-            let signature = fai_types::def_type(db, file, symbol);
-            let locals = fai_types::def_local_types(db, file, symbol);
-            let solved: Vec<_> = locals.iter().map(|(label, ty)| (label, tree(db, ty))).collect();
-            (name.clone(), json!({"value": tree(db, &signature.ty), "locals": solved}))
-        })
+        .map(|name| (name.clone(), binding(&outcome.db, outcome.file, Symbol::intern(name))))
         .collect()
 }

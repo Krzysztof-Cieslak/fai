@@ -80,10 +80,41 @@ def invoke(tool, project, env):
     return answer
 
 
-def verified(programs, events):
+def sources(sdk):
+    """Resolve standard file labels from trusted SDK members, never from a diagnostic path."""
+    root = sdk / "std"
+    return {"<std>/" + file.relative_to(root).as_posix(): rebuild.regular(file).read_bytes().decode()
+            for file in root.rglob("*.fai")}
+
+
+def validate_sources(standard, fingerprints):
+    for key, text in standard.items():
+        check(key in fingerprints and hashlib.sha256(text.encode()).hexdigest() == fingerprints[key],
+              "diagnostic source differs from the verified SDK")
+
+
+def location(span, files, standard, used):
+    name = span["file"]
+    if name in files:
+        raw = files[name].encode()
+    else:
+        check(name in standard, f"diagnostic names an unknown source: {name!r}")
+        used.add(name)
+        raw = standard[name].encode()
+    start, end = span["byteStart"], span["byteEnd"]
+    check(type(start) is int and type(end) is int and 0 <= start <= end <= len(raw),
+          "diagnostic byte range is outside the source")
+    for offset, field in ((start, "start"), (end, "end")):
+        prefix = raw[:offset].decode()
+        actual = {"line": prefix.count("\n") + 1, "column": len(prefix.rpartition("\n")[2]) + 1}
+        check(rebuild.canonical(span[field]) == rebuild.canonical(actual),
+              f"diagnostic {field} disagrees with the UTF-8 byte offset")
+
+
+def verified(programs, events, standard):
     """Check whole JSON values, including diagnostic order, labels, help and suggestions."""
     check(len(events) == len(programs), "incomplete diagnostic comparison")
-    codes = Counter()
+    codes, locations, used = Counter(), Counter(), set()
     rejected = 0
     for key, event in zip(programs, events, strict=True):
         check(event["input"] == key, "diagnostic programs reordered or repeated")
@@ -92,13 +123,21 @@ def verified(programs, events):
         check(rebuild.canonical(event["rust"]) == rebuild.canonical(event["fai"]),
               f"public diagnostics differ: {key} {programs[key]['tests']}")
         rejected += event["rust"]["status"]
-        codes.update(d["code"] for d in event["rust"]["reply"]["diagnostics"])
+        for issue in event["rust"]["reply"]["diagnostics"]:
+            codes[issue["code"]] += 1
+            location(issue["primary"], programs[key]["files"], standard, used)
+            locations["primary"] += 1
+            for field in ("secondary", "suggestions"):
+                for item in issue[field]:
+                    location(item["span"], programs[key]["files"], standard, used)
+                    locations[field] += 1
     check(0 < rejected < len(events), "expected both accepted and rejected diagnostic programs")
     return {"programs": len(events), "accepted": len(events) - rejected, "rejected": rejected,
-            "codes": dict(codes), "sources": rebuild.digest(programs), "events": rebuild.digest(events)}
+            "codes": dict(codes), "locations": dict(locations), "standard": sorted(used),
+            "sources": rebuild.digest(programs), "events": rebuild.digest(events)}
 
 
-def compare(clients, project, programs, path):
+def compare(clients, project, programs, path, standard):
     project.mkdir()
     clients.daemons.update((tool, project) for tool in clients.tools)
     previous = {}
@@ -117,7 +156,7 @@ def compare(clients, project, programs, path):
         check(clients.status(project) == pids, "a compiler restarted during diagnostic edits")
     finally:
         clients.stop()
-    return verified(programs, read_events(path))
+    return verified(programs, read_events(path), standard)
 
 
 def read_events(path):
@@ -157,5 +196,6 @@ def qualify(inputs, producer, target):
         check(builds[1]["toolBuildId"] == compiler.file_digest(cli.parent.parent / "candidate.json"),
               "different installed client")
         clients = compatibility.Clients(reference, cli, env, target)
-        counts = compare(clients, folder / "project", programs, target / "diagnostics.jsonl")
-    return {**record, "results": counts}
+        standard = sources(inputs.sdk)
+        counts = compare(clients, folder / "project", programs, target / "diagnostics.jsonl", standard)
+    return {**record, "results": counts, "standard": {k: standard[k] for k in counts["standard"]}}

@@ -792,6 +792,22 @@ def discovery_control(execution, listing):
             "metadata": rebuild.digest(observed)}
 
 
+def run_suites(seed, project, folder, binaries, run):
+    """Share only the frozen sources. Keep one complete Fai suite resident alongside the seed."""
+    check(set(binaries) == {"one", "two", "three"}, "expected three compiler generations")
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        print("Running compiler tests with the pinned seed", flush=True)
+        reference = worker.submit(run_seed_suites, seed, project, folder)
+        for key in ("one", "two", "three"):
+            if reference.done():
+                reference.result()
+            print(f"Running the complete suite with compiler {key}", flush=True)
+            run(key, binaries[key])
+        print("Comparing the complete compiler suite with ordinary discovery", flush=True)
+        run("listing", binaries["two"], "full-discovery", ("--list",))
+        return reference.result()
+
+
 def suites(root, seed, inputs, binaries, folder):
     folder.mkdir()
     project = folder / "compiler"
@@ -804,38 +820,34 @@ def suites(root, seed, inputs, binaries, folder):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(rebuild.regular(file), target)
     files = rebuild.inventory(project)
-    print("Running compiler tests with the pinned seed", flush=True)
-    cases = run_seed_suites(seed, project, folder)
-    seed_report = json.loads((folder / "seed.json").read_bytes())
-    declarations = suite_declarations(project, seed_report)
     roots = sorted((project / "tests").rglob("*.fai"))
-    check({name for name, _, _ in cases} == {p.stem for p in roots},
-          "compiler test suites missing from seed discovery")
     sources = [*services.compiler_files(folder), *roots]
+
     def run(key, exe, mode="default", options=()):
         args = [exe, "program", "test", mode, inputs.adapter, folder / key, inputs.sdk,
-                 "--deny-focused", "--timeout-ms", "120000", "--discovery-ms", "300000",
-                 "--seed", "42", "--trials", "128",
-                "--size", "100", *options, *sources]
+                "--deny-focused", "--timeout-ms", "120000", "--discovery-ms", "300000",
+                "--seed", "42", "--trials", "128", "--size", "100", *options, *sources]
         result = subprocess.run(args, capture_output=True, timeout=7200)
         (folder / f"{key}.json").write_bytes(result.stdout)
         (folder / f"{key}.stderr").write_bytes(result.stderr)
         check(result.returncode == 0 and not result.stderr,
               f"{key}: exit {result.returncode}, worker output: {result.stderr[:300]!r}")
-        return json.loads(result.stdout)
 
+    cases = run_suites(seed, project, folder, binaries, run)
+    seed_report = json.loads((folder / "seed.json").read_bytes())
+    declarations = suite_declarations(project, seed_report)
+    check({name for name, _, _ in cases} == {p.stem for p in roots},
+          "compiler test suites missing from seed discovery")
     names = {}
-    for key, exe in binaries.items():
-        print(f"Running {len(cases)} compiler tests with compiler {key}", flush=True)
-        report = run(key, exe)
+    for key in ("one", "two", "three"):
+        report = json.loads((folder / f"{key}.json").read_bytes())
         candidate_cases(report, cases)
         suite_order(seed_report, report)
         names[key] = {"results": rebuild.digest(report["results"]),
                       "units": rebuild.digest(report["discoveryUnits"]),
                       "semantics": rebuild.digest(services.semantic(report["compilation"]))}
         check(names[key] == names["one"], f"{key}: test or semantic observations differ")
-    print("Comparing the complete compiler suite with ordinary discovery", flush=True)
-    listing = run("listing", binaries["two"], "full-discovery", ("--list",))
+    listing = json.loads((folder / "listing.json").read_bytes())
     control = discovery_control(json.loads((folder / "two.json").read_bytes()), listing)
     check(files == rebuild.inventory(project), "compiler tests altered their sources")
     return {"inputs": files, "count": len(cases), "identities": rebuild.digest(sorted(cases)),

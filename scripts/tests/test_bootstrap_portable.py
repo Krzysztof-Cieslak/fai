@@ -7,9 +7,12 @@ import io
 import json
 import os
 from pathlib import Path
+import queue
+import shutil
 import sys
 import tempfile
 import tomllib
+from types import SimpleNamespace
 import unittest
 import zipfile
 from unittest.mock import patch
@@ -20,6 +23,61 @@ import bootstrap_editor as editor
 import bootstrap_native as native
 import bootstrap_portable as portable
 import bootstrap_rebuild as rebuild
+import bootstrap_workspace as workspace
+
+
+class DocumentStream(unittest.TestCase):
+    def setUp(self):
+        self.provider = {"schemaVersion": 1, "progress": ["provider", "a" * 64, None]}
+        self.user = {"schemaVersion": 1, "progress": ["user", "b" * 64, {"path": "user"}]}
+        self.footer = {"schemaVersion": 1, "ok": True, "documentCount": 2}
+
+    def read(self, *frames):
+        return workspace.document_stream(iter(frames).__next__, {"provider", "user"})
+
+    def test_preserve_the_original_order_and_a_retained_document(self):
+        result = self.read(self.user, self.provider, self.footer)
+        self.assertEqual(result["documents"], [self.user["progress"], self.provider["progress"]])
+
+    def test_one_frame_cannot_represent_two_sources(self):
+        with self.assertRaisesRegex(ValueError, "update"):
+            self.read(self.user, self.user, self.footer)
+
+    def test_an_omitted_document_fails_even_if_the_footer_count_matches(self):
+        with self.assertRaisesRegex(ValueError, "footer"):
+            self.read(self.user, {**self.footer, "documentCount": 1})
+
+    def test_a_legacy_response_cannot_complete_a_stream(self):
+        with self.assertRaisesRegex(ValueError, "footer"):
+            self.read(self.user, self.provider, {**self.footer, "documents": []})
+
+    def test_a_document_must_belong_to_the_request(self):
+        self.user["progress"][0] = "extra"
+        with self.assertRaisesRegex(ValueError, "update"):
+            self.read(self.user, self.provider, self.footer)
+
+    def test_an_incorrect_count_rejects_the_whole_revision(self):
+        with self.assertRaisesRegex(ValueError, "footer"):
+            self.read(self.user, self.provider, {**self.footer, "documentCount": 3})
+
+    def test_a_progress_frame_cannot_double_as_a_footer(self):
+        with self.assertRaisesRegex(ValueError, "update"):
+            self.read({**self.user, **self.footer}, self.provider, self.footer)
+
+    def test_a_boolean_is_not_a_document_count(self):
+        with self.assertRaisesRegex(ValueError, "footer"):
+            workspace.document_stream(lambda: {"documentCount": False}, set())
+
+    def test_the_reader_stops_at_an_oversized_frame(self):
+        worker = workspace.Workspace.__new__(workspace.Workspace)
+        worker.process = SimpleNamespace(stdout=io.BytesIO(b"abc\nlong\nok\n"))
+        worker.replies = queue.Queue()
+        with patch.object(workspace, "RESPONSE_LIMIT", 4):
+            worker.receive()
+        self.assertEqual(worker.replies.get_nowait(), b"abc\n")
+        self.assertEqual(worker.replies.get_nowait(), b"long\n")
+        self.assertIsNone(worker.replies.get_nowait())
+        self.assertEqual(worker.process.stdout.read(), b"ok\n")
 
 
 class QueryMeasurements(unittest.TestCase):
@@ -132,6 +190,97 @@ class NativeObjects(unittest.TestCase):
     def test_no_implicit_architecture_fallback(self):
         with self.assertRaisesRegex(ValueError, "unsupported"):
             portable.object_bytes("riscv64-unknown-linux-gnu", bytes(64))
+
+
+class NativeInputs(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.adapter = self.root / ("fai-clif-adapter" + portable.SUFFIX)
+        self.adapter.write_bytes(b"native adapter")
+        self.tools = {"fai-clif-adapter": self.adapter}
+
+    def test_a_second_cargo_selection_cannot_replace_the_selected_tools(self):
+        self.adapter.chmod(0o755)
+        tools = portable.freeze_tools(self.root / "frozen", self.tools)
+        # Cargo can relink the same path with another selection of features.
+        self.adapter.write_bytes(b"adapter with test features")
+        self.assertEqual(tools["fai-clif-adapter"].read_bytes(), b"native adapter")
+        if os.name != "nt":
+            self.assertTrue(os.access(tools["fai-clif-adapter"], os.X_OK))
+
+    def test_a_change_while_copying_fails_before_a_build(self):
+        copy = shutil.copy2
+
+        def replace(path, output):
+            copy(path, output)
+            path.write_bytes(b"new feature set")
+
+        with patch.object(portable.shutil, "copy2", side_effect=replace):
+            with self.assertRaisesRegex(ValueError, "changed during tool selection"):
+                portable.freeze_tools(self.root / "frozen", self.tools)
+
+    def test_a_bad_copy_cannot_replace_the_original(self):
+        def broken(path, output):
+            output.write_bytes(b"partial")
+
+        with patch.object(portable.shutil, "copy2", side_effect=broken):
+            with self.assertRaisesRegex(ValueError, "changed during tool selection"):
+                portable.freeze_tools(self.root / "frozen", self.tools)
+
+    def generation(self, change):
+        files = self.root / "source"
+        files.mkdir()
+        (files / "Main.fai").write_text("module Main\n")
+        first, linker = self.root / "producer", self.root / "cc"
+        first.write_bytes(b"compiler")
+        linker.write_bytes(b"linker")
+        second = self.root / "two"
+        program = second / "work/0" / ("program" + portable.SUFFIX)
+
+        def command(args, **kwargs):
+            if args[0] == program:
+                return SimpleNamespace(stdout=b'{"schemaVersion":1,"compiler":"fai-boot"}')
+            self.assertEqual(args[0], first)
+            program.parent.mkdir(parents=True)
+            program.write_bytes(b"built compiler")
+            if change:
+                change(first, linker)
+            result = dict(program=str(program), locals={}, signatures={}, work={})
+            return SimpleNamespace(stdout=json.dumps(result).encode(), stderr=b"")
+
+        # Keep the actual argument construction, file digests and publication.
+        # Only native execution and interpretation of the synthetic work are stubbed.
+        with (patch.object(portable.shutil, "which", return_value=str(linker)),
+              patch.object(portable, "command", side_effect=command),
+              patch.object(portable.subprocess, "run"),
+              patch.object(portable.rebuild, "snapshot", return_value={}),
+              patch.object(portable, "compare_inputs", return_value={})):
+            return portable.generation(first, self.tools, self.root / "kit", {"nativeFlags": []},
+                                       "x86_64-unknown-linux-gnu", self.root, files, "two")
+
+    def test_recorded_tool_digests_reconstruct_the_original_cache_identity(self):
+        _, report = self.generation(None)
+        tools, identity = native.tool_identity(self.root / "producer", self.adapter, self.root / "kit")
+        self.assertEqual(report["producer"], tools["compiler"])
+        self.assertEqual(report["adapter"], tools["adapter"])
+        self.assertIn(identity, report["args"])
+
+    def test_changed_adapter_cannot_be_recorded_under_an_earlier_cache_identity(self):
+        with self.assertRaisesRegex(ValueError, "producer or adapter changed"):
+            self.generation(lambda *_: self.adapter.write_bytes(b"replacement adapter"))
+        self.assertFalse((self.root / "two/generation.json").exists())
+
+    def test_the_producer_must_be_stable_through_snapshotting(self):
+        with self.assertRaisesRegex(ValueError, "producer or adapter changed"):
+            self.generation(lambda producer, _: producer.write_bytes(b"replacement producer"))
+        self.assertFalse((self.root / "two/generation.json").exists())
+
+    def test_linker_replacement_invalidates_a_generation(self):
+        with self.assertRaisesRegex(ValueError, "linker changed"):
+            self.generation(lambda _, linker: linker.write_bytes(b"replacement linker"))
+        self.assertFalse((self.root / "two/generation.json").exists())
 
 
 class Reproduction(unittest.TestCase):
