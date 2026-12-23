@@ -26,6 +26,36 @@ let options tools args =
 
 internal type Output = { stderr : String, stdout : String }
 
+internal type Image =
+  | Inline MachineJson.Program
+  | Shared String
+
+let suiteFile tools = Path.fromString (tools.work ++ "/jit-suite.json")
+
+// The work directory belongs to one serial stream of worker launches.
+// Keep the immutable input available if the next child loses its cache.
+internal share : FileSystem -> Tools -> MachineJson.Program -> Image / { FileSystem }
+let share fs tools program =
+  if program.count < 128 || tools.control = "no-jit-cache" || not (List.isEmpty tools.libraries) then
+    Inline program
+  else
+    match suiteFile tools with
+    | Err _ -> Inline program
+    | Ok path ->
+      let bytes = Bytes.fromString (MachineJson.request program [] [])
+      if Bytes.length bytes > 67108864 then
+        Inline program
+      else
+        match fs.writeBytes path bytes with
+        | Ok _ -> Shared (SourceDriver.digest bytes)
+        | Err _ -> Inline program
+
+internal release : FileSystem -> Tools -> Result Unit String / { FileSystem }
+let release fs tools =
+  match suiteFile tools with
+  | Err why -> Err (Path.errorToString why)
+  | Ok path -> Result.mapError FileSystem.errorToString (fs.removeFile path)
+
 internal type Policy =
   | Ordinary Int
   | Pure Int
@@ -72,24 +102,38 @@ let execute fs host tools ordinal objects arguments =
   let outcome =
     match MachineJson.prepare tools.target objects with
     | Err reason -> Err reason
-    | Ok program -> bounded fs host tools ordinal (Ordinary 120000) program arguments
+    | Ok program -> bounded fs host tools ordinal (Ordinary 120000) (Inline program) arguments
   match outcome with
   | Ok (Completed streams) -> Ok streams
   | Ok (Crashed streams) -> Err (tools.adapter ++ " failed: " ++ streams.stderr ++ streams.stdout)
   | Ok _ -> Err "process deadline exceeded"
   | Err reason -> Err reason
 
-internal bounded : FileSystem -> ProcessHost.Process -> Tools -> Int -> Policy -> MachineJson.Program -> List String -> Result Completion String / { FileSystem, ProcessHost.Process }
+internal invocation : Tools -> Policy -> String -> Image -> List String -> String * Int * List String
+let invocation tools policy name image arguments =
+  match image with
+  | Inline program ->
+    let (timeout, args) = workerArguments tools.control program.count policy name
+    (MachineJson.request program tools.libraries arguments, timeout, args)
+  | Shared digest ->
+    let (timeout, args) = request policy name
+    let text = JsonText.object [
+      ("version", "1"),
+      ("image", JsonText.string digest),
+      ("arguments", JsonText.array (List.map JsonText.string arguments))
+    ]
+    (text, timeout, List.append args ["--shared-image", "--session-cache"])
+
+internal bounded : FileSystem -> ProcessHost.Process -> Tools -> Int -> Policy -> Image -> List String -> Result Completion String / { FileSystem, ProcessHost.Process }
 let bounded fs host tools ordinal policy program arguments =
   let name = tools.work ++ "/jit-" ++ Int.toString ordinal ++ ".json"
   match Path.fromString name with
   | Err reason -> Err (Path.errorToString reason)
   | Ok file ->
-    let text = MachineJson.request program tools.libraries arguments
+    let (text, timeout, args) = invocation tools policy name program arguments
     match fs.writeFile file text with
     | Err error -> Err (FileSystem.errorToString error)
     | Ok _ ->
-      let (timeout, args) = workerArguments tools.control program.count policy name
       let result = Tool.observed host timeout tools.adapter args
       let cleanup = fs.removeFile file
       match (result, cleanup) with

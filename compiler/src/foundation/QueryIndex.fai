@@ -81,10 +81,23 @@ let remember key links index =
     // surviving dependency, including one beyond the last gap.
     let order = Dict.insert key index.nextPriority index.order
     { index with
-      nextPriority = index.nextPriority + 1,
+      nextPriority = index.nextPriority + 2,
       order = order,
       readers = List.foldl (subscribe key) index.readers links
     }
+
+// A new read can introduce a leaf or a projection of an earlier result.
+// Give it the slot immediately before its reader. Independent siblings
+// may share a priority: every actual dependency must be strictly earlier.
+internal before : 'q -> 'q -> Index 'i 'q -> Option (Index 'i 'q)
+let before reader child index =
+  match Dict.get reader index.order with
+  | Some rank ->
+    if contains child index || rank - 1 >= rank then
+      None
+    else
+      Some { index with order = Dict.insert child (rank - 1) index.order }
+  | None -> None
 
 internal replace : 'q -> List (Link 'i 'q) -> List (Link 'i 'q) -> Index 'i 'q -> Index 'i 'q
 let replace key before after index =

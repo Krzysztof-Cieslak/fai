@@ -130,12 +130,24 @@ let incompatible _ =
   Expect.isTrue "distinct nullary constructors" (Unify.unify integer boolean state = Err Unify.Mismatch)
 
 let recover _ =
+  let (error, a) = Unify.atom "{error}" Unify.empty
+  let (integer, b) = Unify.atom "Int" a
+  let (variable, c) = Unify.fresh 1 b
+  let unconstrained =
+    match Unify.unify variable error c with
+    | Ok next ->
+      let (id, cell, _) = Unify.resolve variable next
+      id = variable && cell = Unify.Free 1
+    | Err _ -> false
   let run = DataTests.check "let f = (missing + 1, if missing then true else false)"
   let codes = List.map (fun d -> d.issue.code) run.output.diagnostics
-  Expect.isTrue (String.join ", " codes) (codes = [
-    "FAI2001",
-    "FAI2001"
-  ] && Dict.isEmpty run.output.signatures)
+  if not (Result.isOk (Unify.unify error integer c) && Result.isOk (Unify.unify integer error c) && unconstrained) then
+    Expect.fail "an error type must accept either operand without solving a free variable"
+  else
+    Expect.isTrue (String.join ", " codes) (codes = [
+      "FAI2001",
+      "FAI2001"
+    ] && Dict.isEmpty run.output.signatures)
 
 let counters _ =
   let (id, base) = Unify.fresh 1 Unify.empty

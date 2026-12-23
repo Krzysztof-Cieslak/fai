@@ -11,9 +11,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::OnceLock;
 
 use cranelift_codegen::incremental_cache::CacheKvStore;
 use sha2::{Digest, Sha256};
+
+use crate::ir::{Batch, Fault, Result};
 
 const MAGIC: &[u8] = b"FAIJIT02";
 const MAX_FILE: usize = 32 << 20;
@@ -22,6 +25,65 @@ const MAX_KEYS: usize = 65_536;
 const CHECKSUM: usize = 32;
 const PREFIX: usize = 32 + 4;
 type Key = [u8; 32];
+
+/// A matching declaration can still need the original body if a relocation
+/// changes or machine code was evicted partway through a link.
+pub(crate) struct Unit<'a> {
+    pub(crate) key: Key,
+    pub(crate) restored: bool,
+    source: &'a [u8],
+}
+
+impl<'a> Unit<'a> {
+    pub(crate) fn new(adapter: Key, source: &'a [u8]) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(b"fai-verified-unit-v1\0");
+        digest.update(adapter);
+        digest.update(source);
+        Self { key: digest.finalize().into(), restored: false, source }
+    }
+
+    pub(crate) fn original(&self) -> Result<Batch> {
+        serde_json::from_slice(self.source).map_err(Fault::new)
+    }
+
+    pub(crate) fn decode(&mut self, cache: &Cache) -> Result<Batch> {
+        if let Some(bytes) = cache.native(&self.key)
+            && let Ok(batch) = serde_json::from_slice::<Batch>(bytes)
+            && batch.functions.iter().all(|f| f.blocks.is_empty() && f.slots.is_empty())
+        {
+            self.restored = true;
+            Ok(batch)
+        } else {
+            self.original()
+        }
+    }
+
+    /// Publish just the declarations and data of the verified unit. Native
+    /// functions have their own entries with module-specific linkage keys.
+    pub(crate) fn remember(&self, cache: &mut Cache, batch: &mut Batch) {
+        if !self.restored {
+            for f in &mut batch.functions {
+                f.blocks.clear();
+                f.slots.clear();
+            }
+            if let Ok(bytes) = serde_json::to_vec(batch) {
+                cache.save_native(self.key, bytes);
+            }
+        }
+    }
+}
+
+/// Use the stencil cache alone if the worker cannot identify its executable.
+pub(crate) fn identity() -> Option<Key> {
+    static EXECUTABLE: OnceLock<Option<Key>> = OnceLock::new();
+    *EXECUTABLE.get_or_init(|| {
+        let mut file = fs::File::open(std::env::current_exe().ok()?).ok()?;
+        let mut digest = Sha256::new();
+        std::io::copy(&mut file, &mut digest).ok()?;
+        Some(digest.finalize().into())
+    })
+}
 
 #[derive(Default)]
 pub(crate) struct Cache {
@@ -149,6 +211,60 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source(literal: i64) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "version":1, "target":target_lexicon::HOST.to_string(),
+            "settings":{"optLevel":"speed","pic":false},
+            "imports":[], "dataImports":[], "data":[],
+            "functions":[{"signature":{"name":"answer","params":[],"returns":["i64"]},
+                "export":true,"slots":[8],"blocks":[{"params":[],
+                    "ops":[{"const":["i64",literal]}],"exit":{"return":[0]}}]}]
+        }))
+        .unwrap()
+    }
+
+    fn registered(bytes: &[u8]) -> Cache {
+        let mut cache = Cache::default();
+        let mut key = Unit::new([7; 32], bytes);
+        let mut full = key.decode(&cache).unwrap();
+        assert!(!key.restored);
+        crate::validate::check_mode(&full, false).unwrap();
+        key.remember(&mut cache, &mut full);
+        Cache::decode(&cache.encode()).unwrap()
+    }
+
+    #[test]
+    fn warm_declarations_skip_the_graph_but_keep_the_input_for_a_code_miss() {
+        let bytes = source(42);
+        let cache = registered(&bytes);
+        let mut key = Unit::new([7; 32], &bytes);
+        let saved = key.decode(&cache).unwrap();
+        assert!(key.restored);
+        assert_eq!(crate::validate::restored(&saved).unwrap(), ["answer"]);
+        assert!(saved.functions[0].slots.is_empty() && saved.functions[0].blocks.is_empty());
+        let complete = key.original().unwrap();
+        assert_eq!(complete.functions[0].slots, [8]);
+        assert_eq!(complete.functions[0].blocks.len(), 1);
+    }
+
+    #[test]
+    fn a_different_worker_cannot_reuse_block_verification() {
+        let bytes = source(42);
+        let mut key = Unit::new([8; 32], &bytes);
+        let full = key.decode(&registered(&bytes)).unwrap();
+        assert!(!key.restored);
+        assert_eq!(full.functions[0].blocks.len(), 1);
+    }
+
+    #[test]
+    fn an_instruction_edit_with_identical_declarations_needs_verification() {
+        let bytes = source(43);
+        let mut key = Unit::new([7; 32], &bytes);
+        let full = key.decode(&registered(&source(42))).unwrap();
+        assert!(!key.restored);
+        assert_eq!(full.functions[0].blocks.len(), 1);
+    }
 
     fn sample() -> Cache {
         let mut cache = Cache::default();

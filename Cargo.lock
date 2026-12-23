@@ -876,6 +876,7 @@ dependencies = [
  "cranelift-object",
  "fai-runtime",
  "object",
+ "postcard",
  "rayon",
  "serde",
  "serde_json",

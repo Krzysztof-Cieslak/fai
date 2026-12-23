@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use wait_timeout::ChildExt;
 
 fn unit(cell: &str, arity: u64) -> Value {
@@ -137,6 +138,236 @@ fn measured_imports(number: i64, field: i64) -> Value {
                                             "exit":{"return":[0]}}]
     }));
     request
+}
+
+fn stage_suite(dir: &std::path::Path, image: &Value) -> Value {
+    let bytes = serde_json::to_vec(image).unwrap();
+    fs::write(dir.join("jit-suite.json"), &bytes).unwrap();
+    json!({"version":1,"image":format!("{:x}", Sha256::digest(bytes)),"arguments":[]})
+}
+
+fn shared(dir: &std::path::Path, job: &Value) -> std::process::Output {
+    worker_in(
+        dir,
+        job,
+        "--jit-bounded",
+        &["20000", "20000", "0", "--shared-image", "--session-cache"],
+    )
+}
+
+#[track_caller]
+fn run_shared(dir: &std::path::Path, job: &Value, expected: &[u8]) {
+    let result = shared(dir, job);
+    assert!(result.status.success() && result.stderr.is_empty(), "{result:?}");
+    assert_eq!(result.stdout, expected);
+    assert!(dir.join("jit-image.bin").is_file());
+}
+
+#[track_caller]
+fn reject_shared(dir: &std::path::Path, job: &Value, message: &str) {
+    let result = shared(dir, job);
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(result.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert!(error["error"]["message"].as_str().unwrap().contains(message), "{error}");
+}
+
+#[test]
+fn shared_image_rebinds_private_code_imports_and_data_in_a_fresh_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let job = stage_suite(root, &measured_imports(40, 2));
+    run_shared(root, &job, b"42\n");
+    // A genuine image hit needs neither the input nor the individual functions.
+    fs::remove_file(root.join("jit-suite.json")).unwrap();
+    fs::remove_file(root.join("jit-functions.bin")).unwrap();
+    run_shared(root, &job, b"42\n");
+    assert!(!root.join("jit-functions.bin").exists());
+}
+
+#[test]
+fn shared_image_uses_the_current_argument_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut request = image();
+    let unit = &mut request["units"][0];
+    unit["imports"] = json!([
+        {"name":"fai_env_args","params":["i64"],"returns":["i64"]},
+        {"name":"fai_data_field","params":["i64","i64"],"returns":["i64"]},
+        {"name":"fai_drop","params":["i64"],"returns":[]},
+        {"name":"fai_console_write_line","params":["i64"],"returns":["i64"]}
+    ]);
+    unit["functions"][0]["blocks"][0] = json!({
+        "params":["i64","i64"],
+        "ops":[{"const":["i64",1]},{"call":["fai_env_args",[2]]},{"const":["i64",0]},
+               {"call":["fai_data_field",[3,4]]},{"call":["fai_drop",[3]]},
+               {"call":["fai_console_write_line",[5]]}],
+        "exit":{"return":[6]}
+    });
+    let mut job = stage_suite(root, &request);
+    job["arguments"] = json!(["the first case"]);
+    run_shared(root, &job, b"the first case\n");
+    let original = fs::read(root.join("jit-image.bin")).unwrap();
+    fs::remove_file(root.join("jit-suite.json")).unwrap();
+    job["arguments"] = json!(["λ: another\ncase"]);
+    run_shared(root, &job, "λ: another\ncase\n".as_bytes());
+    assert_eq!(original, fs::read(root.join("jit-image.bin")).unwrap());
+}
+
+#[test]
+fn replacing_a_shared_suite_and_restoring_it_uses_the_right_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let first = stage_suite(root, &measured_imports(40, 2));
+    run_shared(root, &first, b"42\n");
+    let second = stage_suite(root, &measured_imports(40, 3));
+    run_shared(root, &second, b"43\n");
+    let restored = stage_suite(root, &measured_imports(40, 2));
+    assert_eq!(restored, first);
+    run_shared(root, &restored, b"42\n");
+}
+
+#[test]
+fn a_different_suite_cannot_replace_a_missing_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let job = stage_suite(root, &arithmetic("fai_int_add", 2));
+    stage_suite(root, &arithmetic("fai_int_add", 3));
+    reject_shared(root, &job, "changed test image");
+    assert!(!root.join("jit-image.bin").exists());
+}
+
+#[test]
+fn a_rejected_body_preserves_the_last_verified_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut image = measured_imports(40, 2);
+    run_shared(root, &stage_suite(root, &image), b"42\n");
+    let before = fs::read(root.join("jit-image.bin")).unwrap();
+    image["units"][0]["functions"][0]["blocks"][0]["exit"] = json!({"return":[99]});
+    reject_shared(root, &stage_suite(root, &image), "undefined value");
+    assert_eq!(fs::read(root.join("jit-image.bin")).unwrap(), before);
+}
+
+#[test]
+fn cached_units_still_check_the_new_links_between_declarations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut image = measured_imports(40, 2);
+    run_shared(root, &stage_suite(root, &image), b"42\n");
+    let unit = &mut image["units"][127]["functions"][1];
+    unit["signature"]["params"] = json!(["i64"]);
+    unit["blocks"][0]["params"] = json!(["i64"]);
+    reject_shared(root, &stage_suite(root, &image), "incompatible JIT import signature");
+}
+
+#[test]
+fn a_different_import_linkage_can_reload_the_original_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut image = measured_imports(40, 2);
+    run_shared(root, &stage_suite(root, &image), b"42\n");
+    // The caller's instructions are identical. Its callee and data are now
+    // final at the point where the caller is emitted, changing the code key.
+    image["units"].as_array_mut().unwrap().rotate_right(1);
+    run_shared(root, &stage_suite(root, &image), b"42\n");
+}
+
+#[test]
+fn an_invalid_invocation_digest_cannot_use_a_warm_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut job = stage_suite(root, &image());
+    run_shared(root, &job, b"");
+    job["image"] = json!("G".repeat(64));
+    reject_shared(root, &job, "invalid shared test invocation");
+}
+
+#[test]
+fn a_changed_entry_must_revalidate_its_arity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut program = many_units();
+    run_shared(root, &stage_suite(root, &program), b"");
+    program["entry"] = json!("runtime");
+    program["builder"] = json!("entry");
+    reject_shared(root, &stage_suite(root, &program), "invalid JIT entry closure");
+}
+
+#[test]
+fn a_damaged_link_image_is_rebuilt_from_the_verified_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let job = stage_suite(root, &measured_imports(40, 2));
+    run_shared(root, &job, b"42\n");
+    let file = root.join("jit-image.bin");
+    let original = fs::read(&file).unwrap();
+    let mut broken = original.clone();
+    broken[32] ^= 1;
+    fs::write(&file, broken).unwrap();
+    run_shared(root, &job, b"42\n");
+    assert_eq!(fs::read(file).unwrap(), original);
+}
+
+#[test]
+fn a_truncated_link_image_rebuilds_without_reusing_an_old_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let job = stage_suite(root, &arithmetic("fai_int_sub", 3));
+    run_shared(root, &job, b"5\n");
+    fs::write(root.join("jit-image.bin"), b"short").unwrap();
+    run_shared(root, &job, b"5\n");
+    fs::remove_file(root.join("jit-suite.json")).unwrap();
+    run_shared(root, &job, b"5\n");
+}
+
+#[test]
+fn a_saved_argument_vector_cannot_enter_a_shared_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = image();
+    request["arguments"] = json!(["earlier"]);
+    reject_shared(dir.path(), &stage_suite(dir.path(), &request), "no saved arguments");
+}
+
+#[test]
+fn shared_invocations_require_the_explicit_cache_option() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = stage_suite(dir.path(), &image());
+    let result =
+        worker_in(dir.path(), &job, "--jit-bounded", &["20000", "20000", "0", "--shared-image"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("requires a private cache"));
+}
+
+#[test]
+fn shared_invocations_reject_saved_external_libraries_before_loading_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = image();
+    request["libraries"] = json!([dir.path().join("missing")]);
+    reject_shared(dir.path(), &stage_suite(dir.path(), &request), "self-contained image");
+}
+
+#[test]
+fn shared_workers_observe_the_current_deadline_even_on_a_cache_hit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut request = image();
+    request["units"][0]["imports"] =
+        json!([{"name":"fai_sleep","params":["i64"],"returns":["i64"]}]);
+    request["units"][0]["functions"][0]["blocks"] = json!([{
+        "params":["i64","i64"],"ops":[{"const":["i64",1001]},{"call":["fai_sleep",[2]]}],
+        "exit":{"return":[3]}
+    }]);
+    let job = stage_suite(root, &request);
+    run_shared(root, &job, b"");
+    fs::remove_file(root.join("jit-suite.json")).unwrap();
+    let result = worker_in(
+        root,
+        &job,
+        "--jit-bounded",
+        &["20000", "15", "10000", "--shared-image", "--session-cache"],
+    );
+    assert_eq!(result.status.code(), Some(124), "{result:?}");
 }
 
 #[test]

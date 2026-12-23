@@ -122,23 +122,28 @@ The compiler can append `--session-cache` to a worker request for a JSON
 image inside its fresh private work directory. After validating the entire
 image and checking the requested library policy, the worker may reuse
 Cranelift's serialized compilation results from `jit-functions.bin` beside
-the image. Cranelift keys include the function stencil, target and ISA
+the image. A discovery request smaller than 1 MiB uses `jit-discovery.bin`
+so that listing a small manifest doesn't read the execution cache.
+Cranelift keys include the function stencil, target and ISA
 settings. Each process binds the current call and data references, links
 the module, and starts an independent runtime. The cache holds no program
 state, test output, argument list or resolved library addresses.
 
 For images with at least 128 units, the same bounded file can also hold
-verified machine code with relocations relative to its unit. The key
-covers the worker executable, the complete validated unit including
-target and settings, the resolved colocation of imported symbols, and
-the function's index. Function and data references use separate ordinals
+the verified declarations and data for each unit. Its key covers the
+worker executable and the exact bytes of the complete unit, including
+the target, settings and every instruction. Each new link checks the
+declarations, closure layouts, exports and import compatibility again.
+Only a matching unit may reuse block verification. Its machine code key
+also covers the resolved colocation of imported symbols and the function's
+index. Function and data references use separate ordinals
 in the unit's sorted symbol tables. An offset within a function refers to
 the current function. Each worker resolves all of them anew. An unsupported
 relocation, invalid patch range, missing symbol or inability to read the
 worker executable leaves the Cranelift stencil path available.
 
-Every worker validates the entire image and its imports before reuse.
-On a machine-code miss, it builds and verifies Cranelift IR and compiles
+On a machine-code miss, the worker reads the original instructions even
+when the declarations matched. It builds and verifies Cranelift IR and compiles
 independent functions in bounded parallel groups. Both paths register
 code and relocations in declaration order.
 Only a successfully linked image can publish the cache, by temporary file
@@ -148,6 +153,36 @@ checksum detects corruption and supplies no authorization to execute native
 code. The cache is limited to 32 MiB and 65,536 entries, with a 2 MiB item
 limit. Crossing a total limit starts a new generation. Disabling caching or
 losing the file leaves compilation and validation available.
+
+### Repeated named cases
+
+For a named execution with at least 128 units and no shared libraries, the
+compiler can write one `jit-suite.json` in its private directory. This is
+the ordinary JIT image with empty `arguments` and `libraries`. Each case
+then uses the small request below. Both input files have a 64 MiB limit.
+
+```text
+--jit-bounded CASE.json PREPARE_MS EXECUTE_MS CLEANUP_MS --shared-image --session-cache
+```
+
+`CASE.json` contains `version: 1`, `image` (the lowercase SHA-256 of the
+complete `jit-suite.json` bytes) and `arguments` (the current list of strings).
+The compiler replaces the suite file when it changes runners and removes it
+at the end of selection. The workers run serially in this directory.
+
+On a miss, a worker checks the file digest, rejects saved arguments and
+external libraries, validates the image and links it. After successful
+linking it may retain one `jit-image.bin` of at most 16 MiB. The key binds
+the worker executable and the suite digest. This file contains declarations,
+code and data bytes before relocation, and symbolic references in declaration
+order. Its checksum covers the key, metadata and bytes. Each hit creates a
+fresh module and resolves the current runtime addresses. Unsupported
+relocations or a missing, stale or damaged cache leave the original input
+available. The preparation deadline covers both paths. Executing a case
+still starts a fresh runtime with its own arguments and cancellation channel.
+`no-jit-cache` bypasses all three caches.
+
+### Ordinary execution
 
 `fai-clif-adapter --jit IMAGE.json` executes one trusted image in a new
 process. Its JSON object has the following fields:

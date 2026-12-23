@@ -10,17 +10,8 @@ use sha2::{Digest, Sha256};
 
 use super::Symbols;
 use crate::cache::{Cache, MAX_ENTRY};
-use crate::ir::Batch;
 
 type Key = [u8; 32];
-
-/// If the worker cannot identify itself, keep the Cranelift stencil path.
-pub(super) fn identity() -> Option<Key> {
-    let mut file = std::fs::File::open(std::env::current_exe().ok()?).ok()?;
-    let mut digest = Sha256::new();
-    std::io::copy(&mut file, &mut digest).ok()?;
-    Some(digest.finalize().into())
-}
 
 pub(super) struct BatchKeys {
     base: Key,
@@ -29,17 +20,12 @@ pub(super) struct BatchKeys {
 }
 
 impl BatchKeys {
-    pub(super) fn new(
-        module: &impl Module,
-        identity: Key,
-        symbols: &Symbols<'_>,
-        batch: &Batch,
-    ) -> Option<Arc<Self>> {
+    pub(super) fn new(module: &impl Module, unit: Key, symbols: &Symbols<'_>) -> Arc<Self> {
         // Include declarations from preceding units insofar as they affect
         // code generation: a resolved import may now be a colocated symbol.
         let mut hash = Sha256::new();
-        hash.update(b"fai-worker-code-v1\0");
-        hash.update(identity);
+        hash.update(b"fai-worker-code-v2\0");
+        hash.update(unit);
         let declarations = module.declarations();
         let functions: Vec<_> = symbols.functions.values().copied().collect();
         let data: Vec<_> = symbols.data.values().copied().collect();
@@ -49,8 +35,7 @@ impl BatchKeys {
         for id in &data {
             hash.update([u8::from(declarations.get_data_decl(*id).linkage.is_final())]);
         }
-        hash.update(serde_json::to_vec(batch).ok()?);
-        Some(Arc::new(Self { base: hash.finalize().into(), functions, data }))
+        Arc::new(Self { base: hash.finalize().into(), functions, data })
     }
 
     pub(super) fn at(self: &Arc<Self>, index: usize) -> Slot {
@@ -99,7 +84,7 @@ pub(super) struct Code {
 
 // Unsupported relocation forms retain the ordinary stencil path. Check
 // the complete patch range on both sides of the cache boundary.
-fn fits(kind: Reloc, offset: u32, length: usize) -> bool {
+pub(crate) fn fits(kind: Reloc, offset: u32, length: usize) -> bool {
     let width = match kind {
         Reloc::Abs8 => 8,
         Reloc::X86PCRel4 | Reloc::X86CallPCRel4 if cfg!(target_arch = "x86_64") => 4,
@@ -173,6 +158,7 @@ impl Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::Batch;
     use cranelift_jit::{JITBuilder, JITModule};
     use cranelift_module::default_libcall_names;
     use serde_json::json;
@@ -281,8 +267,10 @@ mod tests {
                             "ops":[{"const":["i64",n]}],"exit":{"return":[0]}}]}]
         }))
         .unwrap();
-        let symbols = super::super::declarations(&mut module, &batch, true).unwrap();
-        BatchKeys::new(&module, [identity; 32], &symbols, &batch).unwrap().at(0).key
+        let symbols = super::super::declarations(&mut module, &batch, true, &mut None).unwrap();
+        let raw = serde_json::to_vec(&batch).unwrap();
+        let unit = crate::cache::Unit::new([identity; 32], &raw);
+        BatchKeys::new(&module, unit.key, &symbols).at(0).key
     }
 
     #[test]

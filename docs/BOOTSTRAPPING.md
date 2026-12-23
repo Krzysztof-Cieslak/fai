@@ -123,6 +123,15 @@ behavior as a reference. Review the replacement against the risks documented in
 5. Bounded eviction, immutable snapshots, concurrent reads, cancellation on
    edits and retry without publishing a stale revision. Measure dependency
    visits, table copies, snapshot retention and memory over thousands of edits.
+
+   The reverse index leaves room before each reader for new dependencies
+   discovered during an edit. A first read of a constructor can depend on
+   the already checked catalogue and register before its reader. Every edge
+   still points to a strictly earlier priority. If the new query needs a
+   later result, a second missing dependency or the reader itself, transfer
+   both suspended computations to the ordinary demand stack. A full cache
+   keeps the ordinary eviction path.
+
 6. Persistent artifact identity and safe publication. Include emit-ready IR,
    consumed callee facts, target, compiler/adapter/runtime identities, settings
    and instrumentation. Test cold-process hits, stale entries and eviction.

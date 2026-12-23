@@ -514,6 +514,8 @@ let applyProject host tools state keys loaded =
     let compiled =
       if req.action = ProjectInput.Check || req.action = ProjectInput.Describe then
         FunctionalWorkspace.diagnostics paths validate loaded.db
+      else if req.action = ProjectInput.Tests then
+        FunctionalWorkspace.checkTests paths validate loaded.db
       else
         FunctionalWorkspace.selected mode paths validate (Some req.selected) loaded.db
     let worker = workerTools tools

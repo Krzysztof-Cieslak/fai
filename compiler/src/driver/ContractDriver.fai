@@ -45,9 +45,10 @@ type ResultRow = {
 
 type State = {
   discovery : List (String * Int),
-  prepared : Option (Global.Name * MachineJson.Program),
+  prepared : Option (Global.Name * JitWorker.Image),
   results : List ResultRow,
-  run : FunctionalWorkspace.Run
+  run : FunctionalWorkspace.Run,
+  shared : Bool
 }
 
 let moduleName scope = Option.withDefault scope (List.head (List.reverse (String.split "$" scope)))
@@ -179,7 +180,7 @@ let cancelled streams =
         []
     Interrupted Timeout "test exceeded its deadline" (out ++ streams.stderr) issues
 
-worker : Settings -> JitWorker.Policy -> String -> String -> String -> MachineJson.Program -> Result WorkerResult String / { FileSystem, ProcessHost.Process }
+worker : Settings -> JitWorker.Policy -> String -> String -> String -> JitWorker.Image -> Result WorkerResult String / { FileSystem, ProcessHost.Process }
 let worker settings policy id directory publicId objects =
   let host = settings.host
   let options = settings.options
@@ -234,7 +235,7 @@ let publicId settings item =
       JsonText.array (List.map JsonText.string (ContractProtocol.path item.leaf.id))
     ]
 
-isolated : Settings -> Item -> MachineJson.Program -> Result WorkerResult String / { FileSystem, ProcessHost.Process }
+isolated : Settings -> Item -> JitWorker.Image -> Result WorkerResult String / { FileSystem, ProcessHost.Process }
 let isolated settings item objects =
   let fs = settings.host.fs
   let options = settings.options
@@ -277,7 +278,7 @@ let discover settings site state =
     | Ok objects ->
       let next = { next with discovery = (Global.text site.id, objects.count) :: next.discovery }
       let policy = JitWorker.Pure (ContractProtocol.discoveryTimeout settings.options)
-      match worker settings policy "" "" "" objects with
+      match worker settings policy "" "" "" (JitWorker.Inline objects) with
       | Err why -> ([], error (single site) "FAI6008" why next)
       | Ok (Interrupted kind message _ _) ->
         ([], stopped (single site) "FAI6008" kind message "" [] next)
@@ -306,22 +307,34 @@ let issueText issue =
 // The selection owns exactly one source revision. Consecutive leaves of
 // the same suite share its immutable execution image. Their arguments,
 // temporary directories, native processes and results remain independent.
-let prepare target path id state =
+let prepare settings path id named state =
   match state.prepared with
   | Some (previous, program) ->
-    if id = previous then (state, Ok program) else compile target path id state
-  | None -> compile target path id state
+    if id = previous then (state, Ok program) else compile settings path id named state
+  | None -> compile settings path id named state
 
-let compile target path id state =
-  let (run, result) = FunctionalWorkspace.test target path id state.run
-  let saved = Result.toOption (Result.map (fun program -> (id, program)) result)
-  ({ state with prepared = saved, run = run }, result)
+compile : Settings -> String -> Global.Name -> Bool -> State -> State * Result JitWorker.Image Global.Problem / { FileSystem }
+let compile settings path id named state =
+  let (run, result) = FunctionalWorkspace.test settings.tools.target path id state.run
+  match result with
+  | Err why -> ({ state with prepared = None, run = run }, Err why)
+  | Ok program ->
+    let image =
+      if named then
+        JitWorker.share settings.host.fs settings.tools program
+      else
+        JitWorker.Inline program
+    let shared =
+      match image with
+      | JitWorker.Shared _ -> true
+      | _ -> state.shared
+    ({ state with prepared = Some (id, image), run = run, shared = shared }, Ok image)
 
 let runItem settings item state =
   let named = item.site.kind = "case"
   let runner = if named then Global.Execute else Global.Contract
   let id = Global.runner runner item.site.id
-  let (next, result) = prepare settings.tools.target item.site.path id state
+  let (next, result) = prepare settings item.site.path id named state
   match result with
   | Err why -> failed item why next
   | Ok objects ->
@@ -415,11 +428,11 @@ let locations pending cache run =
   match pending with
   | [] -> (run, JsonText.object (Dict.toList cache))
   | path :: rest ->
-    let (next, answer) =
-      FunctionalWorkspace.demand (FunctionalBackend.Frontend (FunctionalQueries.File path)) run
+    let key = FunctionalBackend.Frontend (FunctionalQueries.TestLocations path)
+    let (next, answer) = FunctionalWorkspace.demand key run
     match answer with
-    | FunctionalBackend.Semantic (FunctionalQueries.Collected file) ->
-      locations rest (TestSite.collect path file cache) next
+    | FunctionalBackend.Semantic (FunctionalQueries.Sites sites) ->
+      locations rest (Dict.union sites cache) next
     | _ -> locations rest cache next
 
 streaming : Settings -> Bool
@@ -523,7 +536,13 @@ let selected send host tools ordinal options tests paths checked =
   let (sites, prepared) = sources tests paths [] initial
   if not (List.isEmpty checked.output.diagnostics) then
     let _ = header send config sites true "{}"
-    report config false 0 "{}" { discovery = [], prepared = None, results = [], run = prepared }
+    report config false 0 "{}" {
+      discovery = [],
+      prepared = None,
+      results = [],
+      run = prepared,
+      shared = false
+    }
   else
     let (ready, positions) =
       match tests with
@@ -534,7 +553,8 @@ let selected send host tools ordinal options tests paths checked =
       discovery = [],
       prepared = None,
       results = [],
-      run = ready
+      run = ready,
+      shared = false
     }
     let focus =
       List.any (fun item -> item.leaf.focused && not item.leaf.skipped && chosen config item) items
@@ -551,4 +571,7 @@ let selected send host tools ordinal options tests paths checked =
         List.foldl (select send config focus) discovered (List.append inline named)
       else
         discovered
-    report config focus count positions state
+    let closed = if state.shared then JitWorker.release host.fs tools else Ok ()
+    match closed with
+    | Ok _ -> report config focus count positions state
+    | Err reason -> (state.run.db, SourceDriver.failure reason)

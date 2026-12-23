@@ -290,6 +290,16 @@ pub(crate) fn check(batch: &Batch) -> Result<Vec<&str>> {
 }
 
 pub(crate) fn check_mode(batch: &Batch, pic: bool) -> Result<Vec<&str>> {
+    validate(batch, pic, false)
+}
+
+/// Block verification belongs to one exact unit. Exports, imports, data
+/// and the host still have to be checked for each new link.
+pub(crate) fn restored(batch: &Batch) -> Result<Vec<&str>> {
+    validate(batch, false, true)
+}
+
+fn validate(batch: &Batch, pic: bool, verified: bool) -> Result<Vec<&str>> {
     if batch.version != VERSION || !native_target(&batch.target) {
         return Err(Fault::new("unsupported adapter version or target"));
     }
@@ -321,8 +331,10 @@ pub(crate) fn check_mode(batch: &Batch, pic: bool) -> Result<Vec<&str>> {
             }
         }
     }
-    for f in &batch.functions {
-        function(f, &symbols).map_err(|e| e.at(&f.signature.name))?;
+    if !verified {
+        for f in &batch.functions {
+            function(f, &symbols).map_err(|e| e.at(&f.signature.name))?;
+        }
     }
     Ok(batch
         .functions

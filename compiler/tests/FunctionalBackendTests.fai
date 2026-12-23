@@ -159,7 +159,9 @@ let editWork count body =
   let cold = compile (helper "n + 1" base)
   let new = compile (helper body cold.db)
   let clean = compile (helper body base)
-  (new.output = clean.output, emitted new, List.length new.trace.runs, new.trace.edges)
+  let recomputed = List.member (FunctionalBackend.OwnershipOf (Global.name "M" "f")) new.trace.runs
+  let valid = new.output = clean.output && recomputed = List.member "M.f" (emitted new)
+  (valid, emitted new, List.length new.trace.runs, new.trace.edges)
 
 let scales body expected =
   let small = editWork 5 body

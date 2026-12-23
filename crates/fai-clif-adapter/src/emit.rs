@@ -1,6 +1,6 @@
 //! Construct Cranelift functions from validated block-local SSA for object and JIT modules.
 
-mod rebind;
+pub(crate) mod rebind;
 
 use std::collections::BTreeMap;
 
@@ -16,13 +16,14 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{isa, verify_function};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{
-    DataDescription, DataId, FuncId, Linkage, Module, ModuleReloc, default_libcall_names,
+    DataDescription, DataId, FuncId, FuncOrDataId, Linkage, Module, ModuleReloc,
+    default_libcall_names,
 };
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use rayon::prelude::*;
 use target_lexicon::{DeploymentTarget, OperatingSystem, Triple};
 
-use crate::cache::Cache;
+use crate::cache::{Cache, Unit};
 use crate::ir::{Batch, Binary, Exit, Fault, Function, Op, Result, Ty};
 
 #[derive(Default)]
@@ -295,12 +296,18 @@ pub(crate) fn isa(target: Triple, pic: bool, opt_level: &str) -> Result<isa::Own
     isa::lookup(target).map_err(Fault::new)?.finish(settings::Flags::new(flags)).map_err(Fault::new)
 }
 
+/// Record the unrelocated contents of each definition in installation order.
+pub(crate) trait Recorder {
+    fn record(&mut self, id: FuncOrDataId, align: u64, bytes: &[u8], links: &[ModuleReloc]);
+}
+
 /// Private symbols are local to a native object. Give them independent identities
 /// when multiple units share one in-memory module.
 fn declarations<'a>(
     module: &mut impl Module,
     batch: &'a Batch,
     anonymous: bool,
+    recorder: &mut Option<&mut dyn Recorder>,
 ) -> Result<Symbols<'a>> {
     let mut symbols = Symbols::default();
     let externs = batch.imports.iter().map(|s| (s, Linkage::Import));
@@ -341,7 +348,13 @@ fn declarations<'a>(
                 desc.write_data_addr(*offset, reference, 0);
             }
         }
-        module.define_data(symbols.data[data.name.as_str()], &desc).map_err(Fault::new)?;
+        let id = symbols.data[data.name.as_str()];
+        module.define_data(id, &desc).map_err(Fault::new)?;
+        if let Some(writer) = recorder {
+            let links =
+                desc.all_relocs(cranelift_codegen::binemit::Reloc::Abs8).collect::<Vec<_>>();
+            writer.record(FuncOrDataId::Data(id), data.align, &data.bytes, &links);
+        }
     }
     Ok(symbols)
 }
@@ -363,6 +376,7 @@ fn compile_group(
     module: &mut impl Module,
     pending: &mut Vec<Pending<'_>>,
     mut cache: Option<&mut Cache>,
+    recorder: &mut Option<&mut dyn Recorder>,
 ) -> Result<()> {
     let isa = module.isa();
     let compile = |job: &mut Pending<'_>| {
@@ -385,9 +399,7 @@ fn compile_group(
         pending.par_iter_mut().map(compile).collect()
     };
     for (job, result) in pending.drain(..).zip(results) {
-        if let (Some(saved), Some(addition)) = (cache.as_deref_mut(), result?) {
-            saved.add(addition);
-        }
+        let addition = result?;
         let links;
         let (bytes, alignment, relocations) = match &job.input {
             Translation::Rebind(code) => (&code.bytes[..], code.alignment, &code.relocations),
@@ -402,8 +414,15 @@ fn compile_group(
                     .map(|r| ModuleReloc::from_mach_reloc(r, &context.func, job.id))
                     .collect::<Vec<_>>();
                 let alignment = u64::from(code.buffer.alignment);
-                if let (Some(cache), Some(slot)) = (cache.as_deref_mut(), slot) {
-                    let _ = slot.save(cache, job.id, code.code_buffer(), alignment, &links);
+                if let Some(cache) = cache.as_deref_mut() {
+                    let saved = slot.as_ref().and_then(|slot| {
+                        slot.save(cache, job.id, code.code_buffer(), alignment, &links)
+                    });
+                    if saved.is_none()
+                        && let Some(addition) = addition
+                    {
+                        cache.add(addition);
+                    }
                 }
                 (code.code_buffer(), alignment, &links)
             }
@@ -411,6 +430,9 @@ fn compile_group(
         module
             .define_function_bytes(job.id, alignment, bytes, relocations)
             .map_err(|e| Fault::new(e).at(job.name))?;
+        if let Some(writer) = recorder {
+            writer.record(FuncOrDataId::Func(job.id), alignment, bytes, relocations);
+        }
     }
     Ok(())
 }
@@ -421,14 +443,17 @@ fn compile_group(
 pub(crate) fn jit(
     module: &mut impl Module,
     batches: &[Batch],
+    units: &[Unit<'_>],
     mut cache: Option<&mut Cache>,
+    mut recorder: Option<&mut dyn Recorder>,
 ) -> Result<()> {
     let mut pending = Vec::new();
     let mut work = 0;
-    let identity = cache.as_ref().filter(|_| batches.len() >= 128).and_then(|_| rebind::identity());
-    for batch in batches {
-        let symbols = declarations(module, batch, true)?;
-        let keys = identity.and_then(|id| rebind::BatchKeys::new(module, id, &symbols, batch));
+    for (ordinal, batch) in batches.iter().enumerate() {
+        let symbols = declarations(module, batch, true, &mut recorder)?;
+        let unit = units.get(ordinal);
+        let keys = unit.map(|u| rebind::BatchKeys::new(module, u.key, &symbols));
+        let mut original = None;
         for (index, f) in batch.functions.iter().enumerate() {
             let name = f.signature.name.as_str();
             let id = symbols.functions[name];
@@ -437,18 +462,29 @@ pub(crate) fn jit(
             let input = if let Some(code) = hit {
                 Translation::Rebind(code)
             } else {
+                let f = if let Some(source) = unit.filter(|unit| unit.restored) {
+                    if original.is_none() {
+                        original = Some(source.original()?);
+                    }
+                    original
+                        .as_ref()
+                        .and_then(|batch| batch.functions.get(index))
+                        .ok_or_else(|| Fault::new("missing original JIT function").at(name))?
+                } else {
+                    f
+                };
+                work += f.blocks.iter().map(|b| 1 + b.params.len() + b.ops.len()).sum::<usize>();
                 let ctx = function(module, &symbols, f, false, None).map_err(|e| e.at(name))?;
                 Translation::Compile(Box::new(ctx), slot)
             };
             pending.push(Pending { id, name, input });
-            work += f.blocks.iter().map(|b| 1 + b.params.len() + b.ops.len()).sum::<usize>();
             if pending.len() >= 128 || work >= 32_768 {
-                compile_group(module, &mut pending, cache.as_deref_mut())?;
+                compile_group(module, &mut pending, cache.as_deref_mut(), &mut recorder)?;
                 work = 0;
             }
         }
     }
-    compile_group(module, &mut pending, cache)
+    compile_group(module, &mut pending, cache, &mut recorder)
 }
 
 pub(crate) fn object(batch: &Batch, inspection: Option<&mut Vec<String>>) -> Result<Vec<u8>> {
@@ -473,7 +509,7 @@ fn object_for(
     let mut module = ObjectModule::new(
         ObjectBuilder::new(isa, "fai", default_libcall_names()).map_err(Fault::new)?,
     );
-    let symbols = declarations(&mut module, batch, false)?;
+    let symbols = declarations(&mut module, batch, false, &mut None)?;
     for f in &batch.functions {
         let name = f.signature.name.as_str();
         let mut context =

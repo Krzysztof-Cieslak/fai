@@ -292,9 +292,9 @@
   },
   {
     "module": "FunctionalQueries",
-    "fault": "Track a private parameter rename through an exported interface",
-    "before": "| Interface caller id -> lookup caller id",
-    "after": "| Interface caller id -> Query.Demand (Body id) (fun _ -> lookup caller id)",
+    "fault": "Make caller inference depend on private names in the provider's source module",
+    "before": "| Target known -> dependencies caller group issues blocked rest (Dict.insert id known env)",
+    "after": "| Target known -> Query.Demand (Module id.scope) (fun _ -> dependencies caller group issues blocked rest (Dict.insert id known env))",
     "tests": {
       "OwnershipEditTests": [
         "a forwarding parameter rename preserves the caller's object"

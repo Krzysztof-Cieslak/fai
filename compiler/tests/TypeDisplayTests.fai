@@ -27,6 +27,14 @@ let withTail _ =
   let row = Poly.effect (Set.singleton "Console") (Some effect)
   render "() -> () / { Console | 'e }" (Poly.arrow Poly.unit row Poly.unit)
 
+let curried _ =
+  let ty = Poly.function [Poly.int, Poly.int] Poly.console Poly.unit
+  let expected = Poly.arrow Poly.int Poly.pure (Poly.arrow Poly.int Poly.console Poly.unit)
+  if ty = expected then
+    render "Int -> Int -> () / { Console }" ty
+  else
+    Expect.fail "partial application must be pure and saturation must use Console"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "canonical printing of solved types" [
   Test.test "parenthesize a callback before a type application" mapShape,
@@ -42,11 +50,7 @@ let tests = Test.describe "canonical printing of solved types" [
   Test.test "a lone effect variable is the row" (fun _ ->
     render "'a -> 'b / 'e" (Poly.arrow a effect b)),
   Test.test "keep the tail after concrete effects" withTail,
-  Test.test "the final arrow performs the effect" (fun _ ->
-    render "Int -> Int -> () / { Console }" (Poly.function [
-      Poly.int,
-      Poly.int
-    ] Poly.console Poly.unit)),
+  Test.test "the final arrow performs the effect" curried,
   Test.test "recognize Int" (fun _ -> builtin "Int" 0),
   Test.test "recognize Float" (fun _ -> builtin "Float" 0),
   Test.test "recognize Bool" (fun _ -> builtin "Bool" 0),

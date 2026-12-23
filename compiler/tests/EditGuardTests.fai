@@ -71,8 +71,13 @@ let change n before after user =
   let b = compile (load after a.db)
   let c = compile (load after db)
   let d = compile (load before b.db)
+  let ownership key =
+    match key with
+    | FunctionalBackend.OwnershipOf id -> [Global.text id]
+    | _ -> []
+  let work run = List.sort (List.concatMap ownership run.trace.runs)
   let valid =
-    List.isEmpty a.output.diagnostics && List.isEmpty b.output.diagnostics && a.output = d.output && b.output = c.output
+    List.isEmpty a.output.diagnostics && List.isEmpty b.output.diagnostics && a.output = d.output && b.output = c.output && work b = objects b.trace.runs && work d = objects d.trace.runs
   (valid, inferred b.trace.runs, objects b.trace.runs)
 
 let scale before after user types code =
