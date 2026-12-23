@@ -746,7 +746,7 @@ class VariantTests(unittest.TestCase):
 class BackendTests(unittest.TestCase):
     def setUp(self):
         self.block = {"label": 0, "params": [0], "inherited": [], "exit": ["return", 1],
-                      "storage": None, "free": [None, None],
+                      "storage": [], "free": [[], []],
                       "steps": [["eval", 2, 41, ["field", 0, 1], [0], None],
                                 ["reset", 0], ["eval", 1, 42, ["make", 1], [2], 0]]}
         self.entry = {"id": -1, "signature": {"arguments": ["word"], "borrowed": [False],
@@ -788,12 +788,12 @@ class BackendTests(unittest.TestCase):
 
     def split(self):
         self.block["steps"].pop()
-        self.block.update(exit=["branch", 2, 1, 2], yes=[], no=[], free=[None, 0])
+        self.block.update(exit=["branch", 2, 1, 2], yes=[], no=[], free=[[], [0]])
         keep = {"label": 1, "params": [], "inherited": [2], "exit": ["return", 1],
-                "storage": [0, 1], "free": [None, None],
+                "storage": [[0, 1]], "free": [[], []],
                 "steps": [["eval", 1, 42, ["make", 1], [2], 0]]}
         skip = {"label": 2, "params": [], "inherited": [2], "exit": ["return", 2],
-                "storage": None, "free": [None, None], "steps": []}
+                "storage": [], "free": [[], []], "steps": []}
         self.entry["blocks"].extend([keep, skip])
         return keep
 
@@ -806,21 +806,60 @@ class BackendTests(unittest.TestCase):
 
     def test_missing_token_on_one_branch(self):
         self.split()
-        self.block["free"] = [None, None]
+        self.block["free"] = [[], []]
         with self.assertRaisesRegex(ValueError, "unbalanced token"):
             ownership.project(self.entry, {})
 
     def test_a_new_token_cannot_appear_at_a_join(self):
         keep = self.split()
-        keep["storage"][0] = 8
+        keep["storage"][0][0] = 8
         with self.assertRaisesRegex(ValueError, "unbalanced token"):
             ownership.project(self.entry, {})
 
     def test_a_token_cannot_be_retyped_between_blocks(self):
         keep = self.split()
-        keep["storage"][1] = 2
+        keep["storage"][0][1] = 2
         with self.assertRaisesRegex(ValueError, "mismatched width"):
             ownership.project(self.entry, {})
+
+    def two_tokens(self):
+        keep = self.split()
+        self.entry["signature"]["reuse"] = 1
+        self.block["storage"] = [["incoming", 1]]
+        keep["storage"].append(["incoming", 1])
+        keep["free"][0] = ["incoming"]
+        self.block["free"][1].append("incoming")
+        return keep
+
+    def test_two_storage_slots_transfer_in_successor_order(self):
+        self.two_tokens()
+        result = ownership.project(self.entry, {})
+        self.assertEqual(result["blocks"][0]["paths"], [
+            {"transfers": [ownership.RESET, ownership.INCOMING, 2], "drops": []},
+            {"transfers": [2], "drops": [ownership.RESET, ownership.INCOMING]}])
+        self.assertEqual(result["blocks"][1]["params"], [ownership.RESET, ownership.INCOMING, 2])
+
+    def test_extra_storage_slot_must_be_consumed_on_every_edge(self):
+        self.two_tokens()
+        self.block["free"][1].pop()
+        with self.assertRaisesRegex(ValueError, "unbalanced token"):
+            ownership.project(self.entry, {})
+
+    def test_two_identical_token_arguments_are_not_one_owner(self):
+        keep = self.two_tokens()
+        keep["storage"].append(["incoming", 1])
+        with self.assertRaisesRegex(ValueError, "duplicate storage"):
+            ownership.project(self.entry, {})
+
+    def test_cleanup_cannot_free_the_same_storage_twice(self):
+        self.two_tokens()
+        self.block["free"][1].append("incoming")
+        with self.assertRaisesRegex(ValueError, "free of an unavailable"):
+            ownership.project(self.entry, {})
+
+    def test_a_fourth_storage_register_is_outside_the_budget(self):
+        with self.assertRaisesRegex(ValueError, "slot count"):
+            ownership.storage({"storage": [[i, 4] for i in range(4)]})
 
     def scan(self):
         self.entry["signature"]["borrowed"] = [True]

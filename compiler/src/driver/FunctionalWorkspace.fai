@@ -255,15 +255,32 @@ let missingTest message = Err (Global.problem "FAI6002" message)
 
 // Test sources have already been checked as a group. Demand the encoded
 // form directly so independent suites share the same per-definition work.
-let workerUnits target pending units run =
+let workerUnits target keep pending units run =
   match pending with
   | [] -> (run, units)
   | id :: rest ->
     let (next, result) = demand (FunctionalBackend.WorkerUnit target id) run
     match result with
     | FunctionalBackend.Encoded value ->
-      workerUnits target rest (Dict.insert (Global.text id) value units) (warn id next)
+      let included = if keep id then Dict.insert (Global.text id) value units else units
+      workerUnits target keep rest included (warn id next)
     | _ -> (failed (Global.text id) result next, Dict.empty)
+
+// Validate the ordinary test bodies even when the discovery process only
+// needs their metadata. Discarded-check warnings and failed lowering are
+// observable during listing, including when no case is selected.
+let checkedUnits target path id names run =
+  let all _ = true
+  match Global.subject id with
+  | Some (Global.Discover, original) ->
+    if List.member original names then
+      workerUnits target all names Dict.empty run
+    else
+      let (checked, bodies) = dependenciesOf path original None run
+      let needed = Set.fromList names
+      let combined = Set.toList (Set.union needed (Set.fromList bodies))
+      workerUnits target (fun item -> Set.member item needed) combined Dict.empty checked
+  | _ -> workerUnits target all names Dict.empty run
 
 let testLaunch target path id run =
   let builder = Global.name "Prelude" "defaultRuntime"
@@ -271,7 +288,7 @@ let testLaunch target path id run =
   match launch with
   | FunctionalBackend.Native batch ->
     let (ready, names) = dependenciesOf path id (Some builder) next
-    let (done, units) = workerUnits target names Dict.empty ready
+    let (done, units) = checkedUnits target path id names ready
     let output = done.output
     let extra =
       List.filter (fun d ->

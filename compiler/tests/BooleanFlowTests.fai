@@ -31,13 +31,13 @@ let synthetic steps =
   let flag = 11
   let join = {
     exit = Anf.Branch flag 2 3,
-    freeNo = None,
-    freeYes = None,
+    freeNo = [],
+    freeYes = [],
     inherited = Set.singleton 1,
     label = { id = 1, params = [flag] },
     no = [flag],
     steps = steps,
-    storage = None,
+    storage = [],
     yes = [flag]
   }
   let binding = { id = 10, op = Anf.Compare "=" 0 0, origin = 12 }

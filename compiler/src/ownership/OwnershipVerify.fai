@@ -273,26 +273,20 @@ let execute ctx source state step =
       let after = access ctx prepared (CallFacts.inputs table binding.op)
       define ctx (projected after binding.op) binding.id
 
-let tokens storage =
-  match storage with
-  | None -> Dict.empty
-  | Some (key, size) -> Dict.singleton key size
+let discardOne state key =
+  if Dict.member key state.tokens then
+    { state with tokens = Dict.remove key state.tokens }
+  else
+    failure state "free of an unavailable reuse token"
 
-let discard state token =
-  match token with
-  | None -> state
-  | Some key ->
-    if Dict.member key state.tokens then
-      { state with tokens = Dict.remove key state.tokens }
-    else
-      failure state "free of an unavailable reuse token"
+let discard state keys = List.foldl discardOne state keys
 
-finish : Context -> State -> Set Int -> Option (Owned.Token * Int) -> Option String
+finish : Context -> State -> Set Int -> List (Owned.Token * Int) -> Option String
 let finish ctx state inherited storage =
   let expected = List.filter (Owned.owned ctx.ownership) (Set.toList inherited)
   if Option.isSome state.error then
     state.error
-  else if state.tokens <> tokens storage then
+  else if Dict.size state.tokens <> List.length storage || not (List.all (matchesToken state.tokens) storage) then
     Some "unconsumed reuse token"
   else if not (List.all (available ctx state) (Set.toList inherited)) then
     Some "missing successor value"
@@ -300,6 +294,10 @@ let finish ctx state inherited storage =
     Some "ownership imbalance at block exit"
   else
     None
+
+let matchesToken tokens pair =
+  let (key, width) = pair
+  Dict.get key tokens = Some width
 
 edge : Context -> State -> Int -> List Int -> List Int -> Option String
 let edge ctx state dest args drops =
@@ -380,17 +378,21 @@ let block ctx previous source =
     match source.exit with
     | Anf.Branch _ _ _ -> true
     | _ -> false
+  let saved = Dict.fromList source.storage
   if Option.isSome previous then
     previous
-  else if not two && Option.isSome source.freeNo then
+  else if not two && not (List.isEmpty source.freeNo) then
     Some "unexpected second token cleanup"
+  else if List.length source.storage > Owned.storageLimit || Dict.size saved <> List.length source.storage || List.any (fun n ->
+    n <= 0) (Dict.values saved) then
+    Some "invalid incoming reuse tokens"
   else
     let initial = {
       cells = Dict.empty,
       defined = Set.empty,
       error = None,
       owners = Dict.empty,
-      tokens = tokens source.storage
+      tokens = saved
     }
     let incoming = List.append source.label.params (Set.toList source.inherited)
     let start = List.foldl (define ctx) initial incoming
@@ -406,20 +408,17 @@ let block ctx previous source =
       if not (links ctx source.steps holes args) then
         Some "invalid recursive construction destination"
       else if loop ctx args then
-        finish ctx next Set.empty None
+        finish ctx next Set.empty []
       else
         Some "invalid loop argument transfer"
     | Anf.Recur args ->
-      if loop ctx args then
-        finish ctx next Set.empty None
-      else
-        Some "invalid loop argument transfer"
+      if loop ctx args then finish ctx next Set.empty [] else Some "invalid loop argument transfer"
     | Anf.Return id ->
       if Dict.get id ctx.fn.original.repr = Some ctx.fn.signature.shape.output then
-        finish ctx next Set.empty None
+        finish ctx next Set.empty []
       else
         Some "invalid return representation"
-    | Anf.Trap -> finish ctx next Set.empty None
+    | Anf.Trap -> finish ctx next Set.empty []
 
 let validCounts fn =
   let verify id kind valid =
@@ -487,8 +486,7 @@ let function calls fn =
   | first :: _ ->
     if first.label.id <> 0 || not (Set.isEmpty first.inherited) then
       Err "entry requires unavailable values"
-    else if first.storage <> Option.map (fun width ->
-      (Owned.Incoming, width)) fn.signature.reuse then
+    else if first.storage <> Owned.incoming fn.signature.reuse then
       Err "entry storage does not match reuse signature"
     else if Dict.size table <> List.length fn.blocks then
       Err "duplicate control-flow label"

@@ -57,7 +57,7 @@ let release _ =
   match load owned code with
   | Some def ->
     let text = OwnershipSnapshot.definition def
-    let released block = Option.isSome block.freeNo || Option.isSome block.freeYes
+    let released block = not (List.isEmpty block.freeNo && List.isEmpty block.freeYes)
     let shape block =
       let ids =
         List.concatMap (fun step ->
@@ -66,7 +66,7 @@ let release _ =
           | _ -> []) block.steps
       match ids with
       | [id] ->
-        String.contains text ("[\"reset\"," ++ Int.toString id ++ "]") && String.contains text ("\"free\":[null," ++ Int.toString id ++ "]")
+        String.contains text ("[\"reset\"," ++ Int.toString id ++ "]") && String.contains text ("\"free\":[[],[" ++ Int.toString id ++ "]]")
       | _ -> false
     Expect.isTrue "release identifies the same token as its reset" (List.any (fun b ->
       released b && shape b) def.entry.blocks)

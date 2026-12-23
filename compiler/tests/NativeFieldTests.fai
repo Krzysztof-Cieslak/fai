@@ -94,6 +94,40 @@ let swapped _ =
       "fai_reuse_compact2"
     ])
 
+let repeated result =
+  "f : Int -> String * String -> String\nlet f n pair =\n  let (a, b) = pair\n  if n <= 0 then a ++ b else " ++ result
+
+let loopCell expected text options =
+  let inspect fn =
+    let calls = ScalarCodeTests.calls fn
+    let times name = List.length (List.filter (fun used -> used = name) calls)
+    let storage = [
+      times "fai_reset_fields",
+      times "fai_reuse_compact2",
+      times "fai_free_reuse",
+      times "fai_take_fields",
+      times "fai_make_compact2"
+    ]
+    storage = expected
+  ScalarCodeTests.configured options text inspect
+
+let rotating = repeated "f (n - 1) (b, a)"
+
+let carried source = loopCell [1, 1, 1, 0, 0] source FunctionalOptimize.enabled
+
+let rechecked _ =
+  let original = "module M\n" ++ rotating
+  let unchanged = "module M\n" ++ repeated "f (n - 1) pair"
+  let run source db =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.put "M" (Bytes.fromString source) db)
+  let start = FunctionalBackend.empty 2048
+  let a = run original start
+  let b = run unchanged a.db
+  let c = run original b.db
+  Expect.isTrue "a retained pair cannot supply the next cell" (List.isEmpty a.output.diagnostics && List.isEmpty b.output.diagnostics && a.output.objects <> b.output.objects && b.output = (run unchanged start).output && c.output = a.output)
+
 let unknown _ =
   let text = "let f (x, y) = (y, x)"
   ScalarCodeTests.inspect text (fun fn ->
@@ -144,6 +178,35 @@ let tests = Test.describe "field transfers" [
   Test.test "a condition read borrows before the separate transfer" earlier,
   Test.test "the branch returning the parent keeps its contents" returned,
   Test.test "a reversed pair consumes its own cell without another token" swapped,
+  Test.test "a loop reuses its unpacked pair and frees storage at termination" (fun _ ->
+    carried rotating),
+  Test.test "an aliased pair expression can reconstruct the loop input" (fun _ ->
+    carried (repeated "f (n - 1) ((b, a))")),
+  Test.test "a new loop argument can retain the same child twice" (fun _ ->
+    carried (repeated "f (n - 1) (a, a)")),
+  Test.test "the two loop edges consume the same reset independently" (fun _ ->
+    loopCell [
+      1,
+      2,
+      1,
+      0,
+      0
+    ] (repeated "if n = 1 then f 0 (a, b) else f (n - 2) (b, a)") FunctionalOptimize.enabled),
+  Test.test "disabling reuse allocates a new pair on the loop edge" (fun _ -> loopCell [
+    0,
+    0,
+    0,
+    1,
+    1
+  ] rotating { FunctionalOptimize.enabled with reuse = false }),
+  Test.test "the boxed control still reuses an unpacked pair" (fun _ -> loopCell [
+    1,
+    1,
+    1,
+    0,
+    0
+  ] rotating { FunctionalOptimize.enabled with spread = false }),
+  Test.test "editing a loop to retain its input invalidates reuse" rechecked,
   Test.test "generic projections retain descriptor checks" unknown,
   Test.test "each recursive tree branch transfers both dying children" tree,
   Test.test "an incomplete arm cannot transfer the full cell" partial,

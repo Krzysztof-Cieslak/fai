@@ -751,6 +751,11 @@ fai-tests::incremental::line_count_incremental_matches_clean	DatabaseTests	line 
 fai-tests::parse_queries::body_edit_cuts_off_at_the_item_tree	DatabaseTests	body edits stop at the item tree
 fai-tests::parse_queries::comment_edit_cuts_off_at_the_item_tree	DatabaseTests	comment edits stop at the item tree
 fai-tests::parse_queries::trailing_token_diagnostics_match_clean_after_edits	RevisionReportTests	inspect parser recovery and repair
+fai-tests::perceus_space::repeated_chunk_folds_keep_constant_storage	SequenceTests	a direct concatenation has two cursors and no flat list
+fai-tests::perceus_space::repeated_chunk_folds_keep_constant_storage	SequenceTests	repeated folds share all seven cells of the nested list literal
+fai-tests::perceus_space::repeated_unique_field_transfers_keep_constant_storage	NativeFieldTests	a loop reuses its unpacked pair and frees storage at termination
+fai-tests::perceus_space::repeated_unique_field_transfers_keep_constant_storage	NativeFieldTests	disabling reuse allocates a new pair on the loop edge
+fai-tests::perceus_space::repeated_unique_field_transfers_keep_constant_storage	NativeFieldTests	editing a loop to retain its input invalidates reuse
 fai-tests::perf_guards::borrow_signature_change_ripples_only_to_forwarding_caller	FunctionalBackendTests	rebuild only direct consumers of a changed convention
 fai-tests::perf_guards::borrow_signature_firewall_is_independent_of_workspace_size	FunctionalBackendTests	keep a stable calling convention local as the workspace grows
 fai-tests::perf_guards::bounded_object_cache_evicts_then_recomputes	EditGuardTests	an evicted native object has the same bytes on demand
@@ -781,8 +786,14 @@ fai-tests::perf_guards::warm_reverify_with_no_edit_is_free	RevisionReportTests	r
 fai-tests::primitive_forwarding::adding_argument_work_invalidates_the_forwarder	WrapperEditTests	a remote reader retains Float layout and loses eligibility after an index edit
 fai-tests::resolve_queries::module_interface_stable_across_private_body_edit	EditGuardTests	the public name set is stable across a private body edit
 fai-tests::resolve_queries::public_signature_edit_changes_interface	EditGuardTests	signature type changes leave the public name set stable
+fai-tests::reuse::dict_insert_recycles_balance_rotations	ReusePathTests	five-field rotations reuse the root and both projected nodes
+fai-tests::reuse::dict_insert_recycles_balance_rotations	ReusePathTests	a non-constructing edge releases each unused cell
+fai-tests::reuse::set_insert_recycles_balance_rotations	ReusePathTests	four-field rotations reuse the root and both projected nodes
+fai-tests::reuse::set_insert_recycles_balance_rotations	ReusePathTests	disabling incoming storage keeps ordinary local recycling
 fai-tests::reuse::record_update_shared_copies_once	RecordUpdateTests	a shared literal record keeps its old value when permanent data is disabled
 fai-tests::reuse::record_update_shared_copies_once	RecordUpdateTests	a dynamic shared record acquires one extra owner before updating
+fai-tests::reuse::reuse_skips_a_differently_sized_prefix_constructor	ResetTests	a list prefix cannot consume the three-field constructor's storage
+fai-tests::reuse::reuse_skips_a_differently_sized_prefix_constructor	ResetTests	a later matching construction receives the token
 fai-tests::type_queries::private_body_edit_does_not_recheck_dependent_inference	EditGuardTests	a local helper edit stays within its module
 fai-tests::type_queries::private_body_edit_keeps_interface_value_stable	EditGuardTests	the public name set is stable across a private body edit
 fai-tests::type_queries::public_signature_edit_invalidates_dependent_inference	EditGuardTests	only callers of a changed signature are inferred again

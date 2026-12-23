@@ -121,9 +121,10 @@ let insert calls sizes steps =
     let (result, _) = List.foldr (require calls sizes) (empty, []) steps
     List.map (assign result) steps
 
-// Carry at most one additional token across a control-flow edge. This is
-// storage with no live children: the reset stays at the original drop, even
-// when the branch predicate calls a function or the branch returns early.
+// Route one storage slot at a time. The first is reserved for a result,
+// recursive link or loop argument. A branching builder can then match
+// additional projected cells to unfilled constructions of the same width.
+// Resets stay at the original drops; no live children travel with storage.
 type Storage = Option (Owned.Token * Int)
 
 type Needs = Dict Int (Set Int)
@@ -131,30 +132,36 @@ type Needs = Dict Int (Set Int)
 let final exit id =
   match exit with
   | Anf.Return result -> id = result
+  | Anf.Recur args ->
+    // A reconstructed argument consumes storage before the loop back-edge.
+    // Only the new owner crosses it; a terminating path frees the token.
+    List.member id args
   | Anf.Link holes _ -> List.any (fun field -> field.cell = id) holes
   | _ -> false
 
-let sink calls exit step =
+let sink calls nested exit step =
   match step with
   | Owned.Eval binding None ->
-    if final exit binding.id then Owned.tokenSize calls binding.op else None
+    match nested with
+    | None -> if final exit binding.id then Owned.tokenSize calls binding.op else None
+    | Some _ -> if Owned.tokenSize calls binding.op = nested then nested else None
   | _ -> None
 
-let needed calls block known =
+let needed calls nested block known =
   let successor widths label = Set.union widths (Dict.getOr Set.empty label known)
   let later = List.foldl successor Set.empty (Anf.targets block.exit)
   let add widths step =
-    match sink calls block.exit step with
+    match sink calls nested block.exit step with
     | Some width -> Set.insert width widths
     | None -> widths
   Dict.insert block.label.id (List.foldl add later block.steps) known
 
 type Path = { reversed : List Owned.Step, storage : Storage }
 
-let place calls exit state step =
+let place calls nested exit state step =
   match (state.storage, step) with
   | (Some (token, width), Owned.Eval binding None) ->
-    if sink calls exit step = Some width then
+    if sink calls nested exit step = Some width then
       { reversed = Owned.Eval binding (Some token) :: state.reversed, storage = None }
     else
       { state with reversed = step :: state.reversed }
@@ -177,7 +184,7 @@ let supply demand sizes state step =
 type Routing = {
   entries : Dict Int Storage,
   pending : Dict Int Int,
-  reversed : List (Owned.Block * Storage)
+  reversed : List (Owned.Block * Storage * Storage)
 }
 
 let count counts target = Dict.insert target (Dict.getOr 0 target counts + 1) counts
@@ -205,14 +212,20 @@ let incoming state needs id =
       if Set.member width (Dict.getOr Set.empty id needs) then available else None
     | _ -> None
 
-forward : CallFacts.Table -> Dict Int (Dict Int Int) -> Needs -> Routing -> Owned.Block -> Routing
-let forward calls candidates needs state block =
+let include value rest =
+  match value with
+  | None -> rest
+  | Some item -> item :: rest
+
+forward : CallFacts.Table -> Dict Int (Dict Int Int) -> Option Int -> Needs -> Routing -> Owned.Block -> Routing
+let forward calls candidates nested needs state block =
   let id = block.label.id
   let start = incoming state needs id
   let targets = Anf.targets block.exit
   let path =
     match start with
-    | Some _ -> List.foldl (place calls block.exit) { reversed = [], storage = start } block.steps
+    | Some _ ->
+      List.foldl (place calls nested block.exit) { reversed = [], storage = start } block.steps
     | None ->
       if List.isEmpty targets || Set.isEmpty (Dict.getOr Set.empty id needs) then
         { reversed = List.reverse block.steps, storage = None }
@@ -220,12 +233,15 @@ let forward calls candidates needs state block =
         let sizes = Dict.getOr Dict.empty id candidates
         let demand = Dict.getOr Set.empty id needs
         List.foldl (supply demand sizes) { reversed = [], storage = None } block.steps
-  let revised = { block with steps = List.reverse path.reversed, storage = start }
+  let revised = { block with
+    steps = List.reverse path.reversed,
+    storage = include start block.storage
+  }
   let next = List.foldl (arrive path.storage) state targets
-  { next with reversed = (revised, path.storage) :: state.reversed }
+  { next with reversed = (revised, start, path.storage) :: state.reversed }
 
 let complete starts item result =
-  let (block, remaining) = item
+  let (block, _, remaining) = item
   let discard target =
     if Dict.getOr None target starts = remaining then None else Option.map first remaining
   let (yes, no) =
@@ -233,15 +249,14 @@ let complete starts item result =
     | Anf.Branch _ left right -> (discard left, discard right)
     | Anf.Jump dest _ -> (discard dest, None)
     | _ -> (Option.map first remaining, None)
-  { block with freeNo = no, freeYes = yes } :: result
+  { block with freeNo = include no block.freeNo, freeYes = include yes block.freeYes } :: result
 
 let first pair =
   let (key, _) = pair
   key
 
-internal route : CallFacts.Table -> Dict Int (Dict Int Int) -> Option Int -> List Owned.Block -> List Owned.Block
-let route calls candidates width blocks =
-  let needs = List.foldr (needed calls) Dict.empty blocks
+let routeSlot calls candidates width nested blocks =
+  let needs = List.foldr (needed calls nested) Dict.empty blocks
   if Option.isNone width && Set.isEmpty (Dict.getOr Set.empty 0 needs) then
     blocks
   else
@@ -251,9 +266,21 @@ let route calls candidates width blocks =
       pending = List.foldl inputs Dict.empty blocks,
       reversed = []
     }
-    let result = List.foldl (forward calls candidates needs) start blocks
+    let result = List.foldl (forward calls candidates nested needs) start blocks
     let saved acc item =
-      let (block, _) = item
-      Dict.insert block.label.id block.storage acc
+      let (block, entry, _) = item
+      Dict.insert block.label.id entry acc
     let starts = List.foldl saved Dict.empty result.reversed
     List.foldl (fun acc item -> complete starts item acc) [] result.reversed
+
+internal route : CallFacts.Table -> Dict Int (Dict Int Int) -> Option Int -> List Owned.Block -> List Owned.Block
+let route calls candidates width blocks =
+  let primary = routeSlot calls candidates width None blocks
+  if Option.isNone width || Dict.isEmpty candidates || List.length blocks < 2 then
+    primary
+  else
+    // An earlier pass has already marked its drops and constructions, so
+    // neither can be assigned again. Each join keeps only a slot received
+    // with the same identity and width from every predecessor.
+    let another current _ = routeSlot calls candidates None width current
+    List.foldl another primary (List.range 1 Owned.storageLimit)

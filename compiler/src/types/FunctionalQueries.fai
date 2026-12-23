@@ -24,6 +24,7 @@ internal type Key =
   | Typed Global.Name
   | Represented Global.Name
   | Subject Global.Name
+  | Discovery Global.Name
   | Generators String
   | Harness Global.Name
   | Check String
@@ -60,6 +61,7 @@ internal type Value =
   | Target FunctionInfo.Target
   | Inferred FunctionInfo.Inferred
   | Checked FunctionInfo.Typed
+  | Metadata (Option SuiteMetadata.Tree)
   | GeneratorTable ArbitraryGraph.Overrides
   | Reported Report
 
@@ -838,13 +840,18 @@ let generators result =
     overrides (Dict.keys (Dict.filter value file.headers)) Dict.empty
   | _ -> Query.Done result
 
-let synthesize id original sig entries table =
+let synthesize id original sig entries metadata table =
   match table with
   | Defined catalog ->
-    match ContractHarness.create catalog entries id original sig with
+    match ContractHarness.create catalog entries id original sig metadata with
     | Ok file -> Query.Done (Collected file)
     | Err reason -> Query.Done (Problem { id = original, origin = -1, reason = reason })
   | _ -> Query.Done table
+
+let projected result =
+  match result with
+  | Checked typed -> Query.Done (Metadata (SuiteMetadata.select typed))
+  | _ -> Query.Done (Metadata None)
 
 let harness id original result =
   match result with
@@ -852,10 +859,15 @@ let harness id original result =
     if sig.arity > 0 && Global.contract original then
       Query.Demand (Generators original.scope) (fun answer ->
         match answer with
-        | GeneratorTable entries -> Query.Demand Catalog (synthesize id original sig entries)
+        | GeneratorTable entries -> Query.Demand Catalog (synthesize id original sig entries None)
         | _ -> Query.Done answer)
+    else if Global.subject id = Some (Global.Discover, original) then
+      Query.Demand (Discovery original) (fun result ->
+        match result with
+        | Metadata tree -> Query.Demand Catalog (synthesize id original sig Dict.empty tree)
+        | _ -> Query.Done result)
     else
-      Query.Demand Catalog (synthesize id original sig Dict.empty)
+      Query.Demand Catalog (synthesize id original sig Dict.empty None)
   | _ -> Query.Done result
 
 internal evaluate : Key -> Step
@@ -889,6 +901,12 @@ let evaluate key =
     | None -> Query.Demand (Module id.scope) (project key id)
     | Some root -> Query.Demand (Harness root) (project key id)
   | Subject id -> Query.Demand (Typed id) subject
+  | Discovery id ->
+    Query.Demand Index (fun index ->
+      if provider "Test" index then
+        Query.Demand (Typed id) projected
+      else
+        Query.Done (Metadata None))
   | Generators scope -> Query.Demand (Module scope) generators
   | Harness id ->
     match Global.subject id with

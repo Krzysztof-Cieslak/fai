@@ -27,7 +27,7 @@ let compile options name source =
       None
   | _ -> None
 
-let released block = Option.isSome block.freeYes || Option.isSome block.freeNo
+let released block = not (List.isEmpty block.freeYes && List.isEmpty block.freeNo)
 
 let recycled step =
   match step with
@@ -45,7 +45,7 @@ let kept _ =
   | Some def ->
     let blocks = def.entry.blocks
     let branch block = List.any resets block.steps && released block
-    let build block = Option.isSome block.storage && List.any recycled block.steps
+    let build block = not (List.isEmpty block.storage) && List.any recycled block.steps
     Expect.isTrue "reset before the choice, then reuse or free on the selected edge" (List.length (List.filter branch blocks) = 1 && List.length (List.filter build blocks) = 1)
 
 let control _ =
@@ -53,7 +53,7 @@ let control _ =
   | None -> Expect.fail "unable to compile filter"
   | Some def ->
     let ordinary block =
-      not (released block || Option.isSome block.storage || List.any resets block.steps)
+      List.isEmpty block.storage && not (released block || List.any resets block.steps)
     Expect.isTrue "no raw storage with recycling disabled" (List.all ordinary def.entry.blocks)
 
 let broken transform =
@@ -64,20 +64,20 @@ let broken transform =
     let fn = { def.entry with blocks = blocks }
     Expect.isTrue "corrupt ownership path reached code generation" (blocks <> def.entry.blocks && Result.isErr (OwnershipVerify.function def.calls fn))
 
-let dropped _ = broken (fun b -> { b with freeNo = None, freeYes = None })
+let dropped _ = broken (fun b -> { b with freeNo = [], freeYes = [] })
 
 let width _ =
   let change block =
     match block.storage with
-    | Some (key, n) -> { block with storage = Some (key, n + 1) }
+    | (key, n) :: more -> { block with storage = (key, n + 1) :: more }
     | _ -> block
   broken change
 
 let extra _ =
   let change block =
     match block.freeNo with
-    | Some key -> { block with freeYes = Some key }
-    | None -> block
+    | key :: _ -> { block with freeYes = [key] }
+    | [] -> block
   broken change
 
 let beforeCall name def =
@@ -138,6 +138,66 @@ let alternatives _ =
     Expect.isTrue "distinct branch resets need a token parameter at their shared destination" (List.length sources = 2 && List.length receivers = 1)
   | None -> Expect.fail "a branch-local token escaped before the join"
 
+// The caller supplies the new root. A single rotation consumes one other
+// node, and a double rotation consumes two. Neither child is needed on
+// every path, and the two tests of n follow their respective projections.
+let rotation extra =
+  let field = if extra then " Int" else ""
+  let slot = if extra then " 0" else ""
+  let ignored = if extra then " _" else ""
+  let node left key right = "Node 1 " ++ left ++ " " ++ key ++ slot ++ " " ++ right
+  let inner l k r = "(" ++ node l k r ++ ")"
+  "type T = | Tip | Node Int T Int" ++ field ++ " T\nlet rotate n t =\n  match t with\n  | Tip -> " ++ node "t" "n" "Tip" ++ "\n  | Node _ left k" ++ ignored ++ " right ->\n    if n = 0 then " ++ node "left" "k" (inner "right" "n" "Tip") ++ "\n    else\n      match right with\n      | Tip -> Tip\n      | Node _ a v" ++ ignored ++ " b ->\n        if n = 1 then " ++ node (inner "left" "k" "a") "v" (inner "b" "n" "Tip") ++ " else Tip"
+
+let rotate extra =
+  let source = rotation extra
+  match compile settings "rotate" source with
+  | None -> Expect.fail source
+  | Some def ->
+    let kinds step =
+      match step with
+      | Owned.Eval { op = Anf.Make _ _ | _ } token -> [token]
+      | _ -> []
+    let steps = List.concatMap (fun b -> b.steps) def.entry.blocks
+    let tokens = List.concatMap kinds steps
+    let supplied = List.filter (fun t -> t = Some Owned.Incoming) tokens
+    let width = if extra then 5 else 4
+    Expect.isTrue source (def.entry.signature.reuse = Some width && List.length supplied = 3 && List.length tokens = 6 && List.all Option.isSome tokens && List.length (List.filter resets steps) = 2)
+
+let corrupt change =
+  match compile settings "rotate" (rotation false) with
+  | None -> Expect.fail "missing branch builder"
+  | Some def ->
+    let original = def.entry.blocks
+    let edit block = if List.length block.storage >= 2 then change block else block
+    let fn = { def.entry with blocks = List.map edit original }
+    Expect.isTrue "a second cell was lost, duplicated or assigned to another slot" (fn.blocks <> original && Result.isErr (OwnershipVerify.function def.calls fn))
+
+let duplicate block =
+  match block.storage with
+  | cell :: _ :: rest -> { block with storage = cell :: cell :: rest }
+  | _ -> block
+
+let miscount block =
+  match block.storage with
+  | a :: (key, width) :: rest -> { block with storage = a :: (key, width + 1) :: rest }
+  | _ -> block
+
+let leak block =
+  if List.length block.freeYes >= 2 then
+    { block with freeYes = List.tail block.freeYes }
+  else if List.length block.freeNo >= 2 then
+    { block with freeNo = List.tail block.freeNo }
+  else
+    block
+
+let noCaller _ =
+  match compile { settings with tokens = false } "rotate" (rotation true) with
+  | Some def ->
+    Expect.isTrue "an ordinary local reconstruction needs only one slot" (def.entry.signature.reuse = None && List.all (fun b ->
+      List.length b.storage <= 1) def.entry.blocks)
+  | None -> Expect.fail "missing control"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "reuse across control-flow edges" [
   Test.test "alternative pattern resets meet in one constructor" alternatives,
@@ -149,5 +209,11 @@ let tests = Test.describe "reuse across control-flow edges" [
   Test.test "deleting a root releases the unclaimed token" deletion,
   Test.test "reset precedes recursion and survives a later call" forward,
   Test.test "a branching builder can accept a caller's cell" received,
+  Test.test "four-field rotations reuse the root and both projected nodes" (fun _ -> rotate false),
+  Test.test "five-field rotations reuse the root and both projected nodes" (fun _ -> rotate true),
+  Test.test "a second incoming slot cannot duplicate the first" (fun _ -> corrupt duplicate),
+  Test.test "an additional slot cannot change size between blocks" (fun _ -> corrupt miscount),
+  Test.test "a non-constructing edge releases each unused cell" (fun _ -> corrupt leak),
+  Test.test "disabling incoming storage keeps ordinary local recycling" noCaller,
   Test.test "disable a branching builder's extra argument" separate
 ]

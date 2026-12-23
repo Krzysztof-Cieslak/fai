@@ -31,13 +31,13 @@ let fixture plain steps exit =
   }
   let block = {
     exit = exit,
-    freeNo = None,
-    freeYes = None,
+    freeNo = [],
+    freeYes = [],
     inherited = Set.empty,
     label = label,
     no = [],
     steps = steps,
-    storage = None,
+    storage = [],
     yes = []
   }
   {

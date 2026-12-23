@@ -58,6 +58,44 @@ class SpaceTests(unittest.TestCase):
             space.project(self.case, self.data)
 
 
+class ChunkControlTests(unittest.TestCase):
+    def setUp(self):
+        self.cells = {"peak_objects": 7, "peak_bytes": 168, "allocations": 7, "array_copies": 0}
+        self.inputs = [{"name": "chunks", "kind": "liveSpace", "expected": [n, n * 10, self.cells]}
+                       for n in (8, 4096)]
+        self.control = {"observations": [{"evidence": {"answer": deepcopy(c["expected"])}} for c in self.inputs]}
+        self.default = deepcopy(self.control)
+        self.default["queryAssertions"] = False
+        for case in self.default["observations"]:
+            case["evidence"]["answer"][2] = dict.fromkeys(self.cells, 0)
+
+    def verify(self):
+        space.chunk_control(self.inputs, self.default, self.control)
+
+    def test_seven_nonempty_cells_become_permanent(self):
+        self.verify()
+
+    def test_a_fresh_allocation_in_the_long_run_fails(self):
+        self.default["observations"][1]["evidence"]["answer"][2]["allocations"] = 1
+        with self.assertRaisesRegex(observations.Difference, "permanent chunks"):
+            self.verify()
+
+    def test_cannot_substitute_a_different_output_for_a_zero_peak(self):
+        self.default["observations"][0]["evidence"]["answer"][1] = 0
+        with self.assertRaisesRegex(observations.Difference, "chunk fold output"):
+            self.verify()
+
+    def test_the_control_requires_the_reference_allocation_pattern(self):
+        self.control["observations"][1]["evidence"]["answer"][2]["peak_objects"] = 8
+        with self.assertRaisesRegex(observations.Difference, "dynamic chunks"):
+            self.verify()
+
+    def test_a_control_cannot_report_the_default_case_as_passing(self):
+        self.default["queryAssertions"] = True
+        with self.assertRaisesRegex(ValueError, "default chunk"):
+            self.verify()
+
+
 class ImageTests(unittest.TestCase):
     def setUp(self):
         self.name = "M.step"

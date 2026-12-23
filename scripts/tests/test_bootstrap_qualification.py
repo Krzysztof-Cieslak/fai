@@ -191,6 +191,23 @@ class CostTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "integer/state"):
             measure.activated(self.baseline, self.control, "no-spread")
 
+    def rotations(self, supplied, cost):
+        def entry(arity):
+            return {"entry": {"params": ["i64"] * (arity + int(supplied))}}
+        return {"native": {"Dict.balance": entry(4), "Set.balance": entry(3)},
+                "signatures": "t", "locals": "l", "counters": {"allocations": cost}}
+
+    def test_both_tree_shapes_recycle_the_rotated_children(self):
+        verify.controls("TreeRotations", self.rotations(True, 3148), self.rotations(False, 9706))
+
+    def test_receiving_a_token_without_recycling_the_children_fails(self):
+        with self.assertRaisesRegex(ValueError, "projected nodes"):
+            verify.controls("TreeRotations", self.rotations(True, 5654), self.rotations(False, 9706))
+
+    def test_tree_storage_must_cross_the_actual_call_boundary(self):
+        with self.assertRaisesRegex(ValueError, "caller-provided"):
+            verify.controls("TreeRotations", self.rotations(False, 3148), self.rotations(False, 9706))
+
     def test_count_loop_survives_materializing_its_input(self):
         enabled = {"native": {"Ranges.count$loop$10": {}, "Ranges.length$loop$12": {}},
                    "counters": {"allocations": 400061}, "signatures": "t", "locals": "l"}

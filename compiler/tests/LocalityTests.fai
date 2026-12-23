@@ -28,13 +28,13 @@ let project id owner index = op id (Anf.Field owner index 2)
 internal block : Int -> List Int -> List Int -> List Owned.Step -> Anf.Exit -> Owned.Block
 let block label params inherited steps exit = {
   exit = exit,
-  freeNo = None,
-  freeYes = None,
+  freeNo = [],
+  freeYes = [],
   inherited = Set.fromList inherited,
   label = { id = label, params = params },
   no = [],
   steps = steps,
-  storage = None,
+  storage = [],
   yes = []
 }
 

@@ -104,13 +104,13 @@ let block reuse parents ctx source acc =
   let steps = Reset.insert ctx.calls sizes all
   let owned = {
     exit = source.exit,
-    freeNo = None,
-    freeYes = None,
+    freeNo = [],
+    freeYes = [],
     inherited = inherited,
     label = source.label,
     no = no,
     steps = steps,
-    storage = None,
+    storage = [],
     yes = yes
   }
   {

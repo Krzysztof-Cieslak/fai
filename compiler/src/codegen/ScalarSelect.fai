@@ -34,7 +34,7 @@ arm : Context -> Int -> Option Owned.Block
 let arm ctx id =
   match Dict.get id ctx.blocks with
   | Some block ->
-    if id <> 0 && Dict.get id ctx.counts = Some 1 && List.isEmpty block.label.params && Option.isNone block.storage && Option.isNone block.freeYes && Option.isNone block.freeNo && List.isEmpty block.yes && List.isEmpty block.no && List.length block.steps <= 12 then
+    if id <> 0 && Dict.get id ctx.counts = Some 1 && List.isEmpty block.label.params && List.isEmpty block.storage && List.isEmpty block.freeYes && List.isEmpty block.freeNo && List.isEmpty block.yes && List.isEmpty block.no && List.length block.steps <= 12 then
       Some block
     else
       None

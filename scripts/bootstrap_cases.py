@@ -43,7 +43,9 @@ CONTROLS = {
     "no-static": {
         "fai-codegen": ("reuse_tests::record_update_copies_when_shared",
                         "tests::record_update_copies_a_shared_record"),
-        "fai-tests::reuse": ("record_update_shared_copies_once",),
+        "fai-tests::reuse": ("record_update_shared_copies_once",
+                             "reuse_skips_a_differently_sized_prefix_constructor"),
+        "fai-tests::perceus_space": ("repeated_chunk_folds_keep_constant_storage",),
     },
     "no-tokens": {
         "fai-codegen": ("tests::concurrent_three_field_construction_uses_four_arguments",
@@ -661,7 +663,9 @@ def control_results(mode, subset, results):
                    "originalAssertions" if binary == "fai-codegen" else "queryAssertions")
             check(sample[key] is True and key in ordinary and sample["status"] == "observed"
                   and not sample.get("controls"), f"{test}: missing successful {mode} assertion")
-            if mode == "no-static":
+            if mode == "no-static" and binary == "fai-tests::perceus_space":
+                space.chunk_control(inputs, ordinary, sample)
+            elif mode == "no-static":
                 field = "execution" if key == "originalAssertions" else "answer"
                 def allocations(record):
                     rows = [entry["evidence"][field] for entry in record["observations"]]

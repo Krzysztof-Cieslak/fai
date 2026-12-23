@@ -1,5 +1,7 @@
 //! Construct Cranelift functions from validated block-local SSA for object and JIT modules.
 
+mod rebind;
+
 use std::collections::BTreeMap;
 
 use cranelift_codegen::Context;
@@ -347,7 +349,12 @@ fn declarations<'a>(
 struct Pending<'a> {
     id: FuncId,
     name: &'a str,
-    context: Context,
+    input: Translation,
+}
+
+enum Translation {
+    Compile(Box<Context>, Option<rebind::Slot>),
+    Rebind(rebind::Code),
 }
 
 // Register machine code in declaration order so a scheduling decision
@@ -359,15 +366,16 @@ fn compile_group(
 ) -> Result<()> {
     let isa = module.isa();
     let compile = |job: &mut Pending<'_>| {
+        let Translation::Compile(context, _) = &mut job.input else { return Ok(None) };
         let mut control = ControlPlane::default();
         if let Some(saved) = cache.as_deref() {
             let mut entry = saved.lookup();
-            job.context
+            context
                 .compile_with_cache(isa, &mut entry, &mut control)
                 .map_err(|e| Fault::new(e.inner).at(job.name))?;
             Ok(entry.addition)
         } else {
-            job.context.compile(isa, &mut control).map_err(|e| Fault::new(e.inner).at(job.name))?;
+            context.compile(isa, &mut control).map_err(|e| Fault::new(e.inner).at(job.name))?;
             Ok(None)
         }
     };
@@ -380,30 +388,36 @@ fn compile_group(
         if let (Some(saved), Some(addition)) = (cache.as_deref_mut(), result?) {
             saved.add(addition);
         }
-        let code = job.context.compiled_code().ok_or_else(|| {
-            Fault::new("missing machine code after successful compilation").at(job.name)
-        })?;
-        let relocations: Vec<_> = code
-            .buffer
-            .relocs()
-            .iter()
-            .map(|r| ModuleReloc::from_mach_reloc(r, &job.context.func, job.id))
-            .collect();
+        let links;
+        let (bytes, alignment, relocations) = match &job.input {
+            Translation::Rebind(code) => (&code.bytes[..], code.alignment, &code.relocations),
+            Translation::Compile(context, slot) => {
+                let code = context.compiled_code().ok_or_else(|| {
+                    Fault::new("missing machine code after successful compilation").at(job.name)
+                })?;
+                links = code
+                    .buffer
+                    .relocs()
+                    .iter()
+                    .map(|r| ModuleReloc::from_mach_reloc(r, &context.func, job.id))
+                    .collect::<Vec<_>>();
+                let alignment = u64::from(code.buffer.alignment);
+                if let (Some(cache), Some(slot)) = (cache.as_deref_mut(), slot) {
+                    let _ = slot.save(cache, job.id, code.code_buffer(), alignment, &links);
+                }
+                (code.code_buffer(), alignment, &links)
+            }
+        };
         module
-            .define_function_bytes(
-                job.id,
-                u64::from(code.buffer.alignment),
-                code.code_buffer(),
-                &relocations,
-            )
+            .define_function_bytes(job.id, alignment, bytes, relocations)
             .map_err(|e| Fault::new(e).at(job.name))?;
     }
     Ok(())
 }
 
-/// Verify each function before distributing its instruction selection and
-/// register allocation across workers. Bound retained compiler contexts by
-/// both function count and input size, including for a large named suite.
+/// Validate the entire image before entering this path. A miss needs
+/// Cranelift construction and verification before register allocation.
+/// Bound retained compiler contexts by function count and input size.
 pub(crate) fn jit(
     module: &mut impl Module,
     batches: &[Batch],
@@ -411,12 +425,22 @@ pub(crate) fn jit(
 ) -> Result<()> {
     let mut pending = Vec::new();
     let mut work = 0;
+    let identity = cache.as_ref().filter(|_| batches.len() >= 128).and_then(|_| rebind::identity());
     for batch in batches {
         let symbols = declarations(module, batch, true)?;
-        for f in &batch.functions {
+        let keys = identity.and_then(|id| rebind::BatchKeys::new(module, id, &symbols, batch));
+        for (index, f) in batch.functions.iter().enumerate() {
             let name = f.signature.name.as_str();
-            let context = function(module, &symbols, f, false, None).map_err(|e| e.at(name))?;
-            pending.push(Pending { id: symbols.functions[name], name, context });
+            let id = symbols.functions[name];
+            let slot = keys.as_ref().map(|keys| keys.at(index));
+            let hit = slot.as_ref().and_then(|slot| slot.load(cache.as_ref()?, id));
+            let input = if let Some(code) = hit {
+                Translation::Rebind(code)
+            } else {
+                let ctx = function(module, &symbols, f, false, None).map_err(|e| e.at(name))?;
+                Translation::Compile(Box::new(ctx), slot)
+            };
+            pending.push(Pending { id, name, input });
             work += f.blocks.iter().map(|b| 1 + b.params.len() + b.ops.len()).sum::<usize>();
             if pending.len() >= 128 || work >= 32_768 {
                 compile_group(module, &mut pending, cache.as_deref_mut())?;

@@ -55,6 +55,23 @@ def project(case, data):
     return [n, result, data["peakBytes"], data["peakBacking"], [data["slabs"], data["mapped"], data["system"]]]
 
 
+def chunk_control(inputs, ordinary, sample):
+    """The reference guard requires a nonzero peak for the seven input cons cells."""
+    same("chunk fold cases", [("chunks", 8), ("chunks", 4096)],
+         [(case["name"], case["expected"][0]) for case in inputs])
+    check(ordinary["queryAssertions"] is False, "unexpected default chunk assertion outcome")
+    for case, default, control in zip(inputs, ordinary["observations"], sample["observations"], strict=True):
+        check(case["kind"] == "liveSpace", "expected a live storage measurement")
+        measured = default["evidence"]["answer"]
+        dynamic = control["evidence"]["answer"]
+        same("chunk fold output", case["expected"][:2], measured[:2])
+        same("permanent chunks", {"peak_objects": 0, "peak_bytes": 0, "allocations": 0, "array_copies": 0},
+             measured[2])
+        same("dynamic chunks", case["expected"], dynamic)
+        same("input cons cells", {"peak_objects": 7, "peak_bytes": 168, "allocations": 7, "array_copies": 0},
+             dynamic[2])
+
+
 def symbol(name):
     return "ff_" + hashlib.sha256(name.encode()).hexdigest() + "_closure"
 

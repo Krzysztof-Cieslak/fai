@@ -83,7 +83,7 @@ scan : Facts -> Owned.Block -> Facts
 let scan previous block =
   let after = List.foldl step previous block.steps
   let released = List.append block.yes block.no
-  if List.any (derived after) released || Option.isSome block.storage then
+  if List.any (derived after) released || not (List.isEmpty block.storage) then
     { after with valid = false }
   else
     after

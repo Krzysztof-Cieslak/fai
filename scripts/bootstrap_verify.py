@@ -1,5 +1,6 @@
 """Independent execution and negative controls for compiler generations."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -7,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 
 import bootstrap_data as data
 import bootstrap_measure as measure
@@ -38,6 +40,7 @@ def scalar_answers():
 
 
 CASES = {
+    "TreeRotations": ("393984\n393984\n393984\n", "no-tokens"),
     "CursorOwners": ("-1\n-1\n9223372036854775807\n99999\n80000\n60000\n1\n2893\n2894\n"
                      "100000\n2895\n1\n2893\n", "no-native"),
     "PairStorage": ("100000\nfirst\nsecond\n136\nx1!!-9223372036854775807\n"
@@ -166,7 +169,16 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "CursorOwners":
+    if name == "TreeRotations":
+        for key, width in (("Dict.balance", 5), ("Set.balance", 4)):
+            check(len(enabled["native"][key]["entry"]["params"]) == width
+                  and len(disabled["native"][key]["entry"]["params"]) == width - 1,
+                  f"{key}: missing caller-provided storage")
+        # Six 512-entry builds, then a shared insertion on each. Allow
+        # the copied paths and the launcher a fixed budget of 128 cells.
+        check(3072 <= enabled["counters"]["allocations"] <= 3200 and savings > 3000,
+              "rotations did not recycle the projected nodes and the caller's storage")
+    elif name == "CursorOwners":
         for member in ("find", "read"):
             key = f"CursorOwners.{member}"
             on, off = enabled["native"][key], disabled["native"][key]
@@ -563,6 +575,26 @@ def mutations(seed, inputs, binaries, baseline, folder):
 
 def seed_cases(reference):
     """Validate package-scoped seed IDs before comparing file-list compiler roots."""
+    if reference.get("kind") == "seed-suites":
+        reports = reference["reports"]
+        check(reference["schemaVersion"] == 1 and reports, "missing per-source seed reports")
+        expected, owners = set(), set()
+        for path, item in reports.items():
+            row = item["report"]
+            summary = row["summary"]
+            check(row["schemaVersion"] == 2 and not row.get("focused", True)
+                  and summary["named"] == summary["passed"] == summary["total"] == row["total"] == row["passed"]
+                  and all(summary[field] == 0 for field in ("errored", "skipped", "listed", "failed", "crashed",
+                                                          "timedOut", "notRun", "blocked", "filteredOut"))
+                  and all(all(event[k] == v for k, v in row["config"].items()) for event in row["events"]),
+                  f"{path}: incomplete seed suite")
+            cases = seed_cases(row)
+            check({f"tests/{module}.fai" for module, _, _ in cases} == {path},
+                  f"{path}: test report from another source")
+            owners.update(event["suite"].split(":")[1] for event in row["events"])
+            expected.update(cases)
+        check(len(owners) == 1, "seed reports disagree about their package and role")
+        return expected
     check(reference["schemaVersion"] == 2 and reference["ok"] and not reference["diagnostics"]
           and reference["config"] == {"seed": 42, "trials": 128, "maxSize": 100},
           "seed failed the compiler tests or used different generation settings")
@@ -590,6 +622,73 @@ def seed_cases(reference):
     return expected
 
 
+def seed_sources(project):
+    tests = project / "tests"
+    roots = sorted(p.relative_to(project).as_posix() for p in tests.rglob("*.fai"))
+    check(roots and all(re.fullmatch(r"tests/[A-Z][A-Za-z0-9_]*\.fai", p) for p in roots),
+          "expected one compiler suite per named test file")
+    return roots
+
+
+def check_seed_reports(project, folder, record):
+    """Require exactly one unmodified, successful seed invocation per test source."""
+    roots = seed_sources(project)
+    check(sorted(record["reports"]) == roots, "missing or extra seed test roots")
+    outputs = {Path(source).with_suffix(suffix).name for source in roots for suffix in (".json", ".stderr")}
+    check({p.name for p in (folder / "seed-reports").iterdir()} == outputs, "incomplete seed output directory")
+    expected = seed_cases(record)
+    for source in roots:
+        path = folder / "seed-reports" / Path(source).with_suffix(".json").name
+        entry = record["reports"][source]
+        check(entry["exit"] == 0 and not rebuild.regular(path.with_suffix(".stderr")).read_bytes()
+              and compiler.file_digest(rebuild.regular(path)) == entry["sha256"]
+              and json.loads(path.read_bytes()) == entry["report"], f"altered seed report for {source}")
+    return expected
+
+
+def run_seed_suites(seed, project, folder):
+    """Bound the number of independent lowered programs retained by the seed.
+
+    Every invocation has the same frozen project and full test source scope.
+    Only the selected test file changes. Focus is forbidden and the generator
+    settings are explicit, so no test can change another file's selection.
+    """
+    dest = folder / "seed-reports"
+    dest.mkdir()
+    roots = seed_sources(project)
+    args = [seed, "--no-daemon", "--no-local", "--frozen", "--message-format=json",
+            "-C", project, "test", "--deny-focused", "--seed", "42", "--count", "128",
+            "--max-size", "100"]
+    deadline = time.monotonic() + 12_600
+
+    def execute(source):
+        path = dest / Path(source).with_suffix(".json").name
+        left = deadline - time.monotonic()
+        check(left > 0, "compiler seed suite deadline exceeded")
+        try:
+            result = subprocess.run([*args, source], capture_output=True, timeout=min(left, 1800))
+        except subprocess.TimeoutExpired as error:
+            path.write_bytes(error.stdout or b"")
+            path.with_suffix(".stderr").write_bytes(error.stderr or b"")
+            raise
+        path.write_bytes(result.stdout)
+        path.with_suffix(".stderr").write_bytes(result.stderr)
+        check(result.returncode == 0 and not result.stderr,
+              f"{source}: seed failed with exit {result.returncode}: {result.stderr[:400]!r}; see {path}")
+        return {"sha256": compiler.file_digest(path), "exit": result.returncode,
+                "report": json.loads(result.stdout)}
+
+    reports = {}
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        for source, result in zip(roots, workers.map(execute, roots), strict=True):
+            reports[source] = result
+            if len(reports) % 10 == 0 or len(reports) == len(roots):
+                print(f"Seed suites: {len(reports)}/{len(roots)} files", flush=True)
+    record = {"schemaVersion": 1, "kind": "seed-suites", "reports": reports}
+    rebuild.write(folder / "seed.json", record)
+    return check_seed_reports(project, folder, record)
+
+
 def candidate_cases(report, expected):
     services.worker(report)
     compiled = report["compilation"]
@@ -608,6 +707,48 @@ def candidate_cases(report, expected):
           f"compiler case identities differ: {sorted(actual ^ expected)[:4]}")
 
 
+def suite_order(seed, report):
+    """Verify path components and ordinals independently of the encoded test ID."""
+    expected = []
+    for source, item in sorted(seed["reports"].items()):
+        for event in item["report"]["events"]:
+            expected.append((source, event["ordinal"], event["path"]))
+    actual = []
+    for row in report["results"]:
+        path = Path(row["path"])
+        actual.append((f"{path.parent.name}/{path.name}", row["ordinal"], row["names"]))
+    check(not report["focused"] and report["filtered"] == 0 and actual == expected,
+          "seed and self-build disagree about compiler suite order or selection")
+
+
+def discovery_control(execution, listing):
+    """Compare the ordinary manifest worker against the projected one for every compiler suite."""
+    services.worker(listing)
+    check(listing["ok"] and not listing["focused"] and listing["filtered"] == 0
+          and all(row["status"] == "listed" and not row["stdout"] for row in listing["results"]),
+          "ordinary discovery failed or ran a compiler test")
+    check(listing["compilation"]["work"]["evictions"] == 0
+          and 0 < listing["compilation"]["retained"] <= 196_608, "ordinary discovery evicted compiler queries")
+    for key in ("seed", "trials", "maxSize"):
+        check(listing[key] == execution[key], f"different discovery {key}")
+    check(services.semantic(execution["compilation"]) == services.semantic(listing["compilation"])
+          and execution["compilation"]["warnings"] == listing["compilation"]["warnings"],
+          "different compiler checks or warnings during discovery")
+    def metadata(report):
+        return [[row[k] for k in ("subject", "suite", "path", "span", "symbol", "source", "ordinal",
+                                 "kind", "identity", "id", "names", "name")] for row in report["results"]]
+    observed = metadata(execution)
+    check(observed == metadata(listing), "projected discovery changed a compiler test or its location")
+    regular, projected = listing["discoveryUnits"], execution["discoveryUnits"]
+    check(regular.keys() == projected.keys() == {row["subject"] for row in execution["results"]}
+          and all(type(regular[k]) is int and type(projected[k]) is int
+                  and 0 < projected[k] <= regular[k] for k in regular)
+          and regular != projected, "missing discovery units or no smaller worker image")
+    return {"suites": len(regular), "smaller": sum(projected[k] < regular[k] for k in regular),
+            "full": sum(regular.values()), "projected": sum(projected.values()),
+            "metadata": rebuild.digest(observed)}
+
+
 def suites(root, seed, inputs, binaries, folder):
     folder.mkdir()
     project = folder / "compiler"
@@ -621,37 +762,38 @@ def suites(root, seed, inputs, binaries, folder):
             shutil.copyfile(rebuild.regular(file), target)
     files = rebuild.inventory(project)
     print("Running compiler tests with the pinned seed", flush=True)
-    args = [seed, "--no-daemon", "--no-local", "--frozen", "--message-format=json",
-            "-C", project, "test", "--deny-focused", "--seed", "42", "--count", "128",
-            "--max-size", "100"]
-    seed_result = subprocess.run(args, capture_output=True, timeout=12_600)
-    (folder / "seed.json").write_bytes(seed_result.stdout)
-    (folder / "seed.stderr").write_bytes(seed_result.stderr)
-    check(seed_result.returncode == 0 and not seed_result.stderr,
-          f"compiler tests failed with the seed: {seed_result.stderr[:400]!r}; see {folder / 'seed.json'}")
-    cases = seed_cases(json.loads(seed_result.stdout))
+    cases = run_seed_suites(seed, project, folder)
+    seed_report = json.loads((folder / "seed.json").read_bytes())
     roots = sorted((project / "tests").rglob("*.fai"))
     check({name for name, _, _ in cases} == {p.stem for p in roots},
           "compiler test suites missing from seed discovery")
     sources = [*services.compiler_files(folder), *roots]
-    names = {}
-    for key, exe in binaries.items():
-        print(f"Running {len(cases)} compiler tests with compiler {key}", flush=True)
-        args = [exe, "program", "test", "default", inputs.adapter, folder / key, inputs.sdk,
-                "--deny-focused", "--timeout-ms", "120000", "--discovery-ms", "300000",
-                "--seed", "42", "--trials", "128",
-                "--size", "100", *sources]
+    def run(key, exe, mode="default", options=()):
+        args = [exe, "program", "test", mode, inputs.adapter, folder / key, inputs.sdk,
+                 "--deny-focused", "--timeout-ms", "120000", "--discovery-ms", "300000",
+                 "--seed", "42", "--trials", "128",
+                "--size", "100", *options, *sources]
         result = subprocess.run(args, capture_output=True, timeout=7200)
         (folder / f"{key}.json").write_bytes(result.stdout)
         (folder / f"{key}.stderr").write_bytes(result.stderr)
         check(result.returncode == 0 and not result.stderr,
               f"{key}: exit {result.returncode}, worker output: {result.stderr[:300]!r}")
-        report = json.loads(result.stdout)
+        return json.loads(result.stdout)
+
+    names = {}
+    for key, exe in binaries.items():
+        print(f"Running {len(cases)} compiler tests with compiler {key}", flush=True)
+        report = run(key, exe)
         candidate_cases(report, cases)
+        suite_order(seed_report, report)
         names[key] = {"results": rebuild.digest(report["results"]),
+                      "units": rebuild.digest(report["discoveryUnits"]),
                       "semantics": rebuild.digest(services.semantic(report["compilation"]))}
         check(names[key] == names["one"], f"{key}: test or semantic observations differ")
+    print("Comparing the complete compiler suite with ordinary discovery", flush=True)
+    listing = run("listing", binaries["two"], "full-discovery", ("--list",))
+    control = discovery_control(json.loads((folder / "two.json").read_bytes()), listing)
     check(files == rebuild.inventory(project), "compiler tests altered their sources")
     return {"inputs": files, "count": len(cases), "identities": rebuild.digest(sorted(cases)),
             "seedReport": compiler.file_digest(folder / "seed.json"),
-            "candidates": names}
+            "candidates": names, "discovery": control}

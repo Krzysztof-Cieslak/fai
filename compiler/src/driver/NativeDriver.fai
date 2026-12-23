@@ -73,6 +73,7 @@ let control language mode =
     "no-tokens",
     "no-static",
     "no-jit-cache",
+    "full-discovery",
     "no-stack"
   ]
 

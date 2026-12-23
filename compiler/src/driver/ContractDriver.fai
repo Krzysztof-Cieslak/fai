@@ -44,6 +44,7 @@ type ResultRow = {
 }
 
 type State = {
+  discovery : List (String * Int),
   prepared : Option (Global.Name * MachineJson.Program),
   results : List ResultRow,
   run : FunctionalWorkspace.Run
@@ -266,12 +267,15 @@ let discover settings site state =
   if not site.signed then
     ([], error (single site) "FAI6007" "tests needs an explicit signature" state)
   else
-    let id = Global.runner Global.Discover site.id
+    let runner =
+      if settings.tools.control = "full-discovery" then Global.FullDiscovery else Global.Discover
+    let id = Global.runner runner site.id
     let (run, image) = FunctionalWorkspace.test settings.tools.target site.path id state.run
     let next = { state with run = run }
     match image with
     | Err why -> ([], failed (single site) why next)
     | Ok objects ->
+      let next = { next with discovery = (Global.text site.id, objects.count) :: next.discovery }
       let policy = JitWorker.Pure (ContractProtocol.discoveryTimeout settings.options)
       match worker settings policy "" "" "" objects with
       | Err why -> ([], error (single site) "FAI6008" why next)
@@ -481,7 +485,7 @@ let report settings focused count sites state =
     List.isEmpty run.output.diagnostics && not (List.any (fun r -> r.status = "failed") results)
   let trace = run.trace
   let final = { run with trace = { trace with runs = List.reverse trace.runs } }
-  let reply = JsonText.object [
+  let fields = [
     ("schemaVersion", "1"),
     ("ok", JsonText.boolean success),
     ("focused", JsonText.boolean focused),
@@ -496,6 +500,15 @@ let report settings focused count sites state =
       FunctionalReport.render final [] None ScalarReport.empty),
     ("results", JsonText.array (List.map (row settings) results))
   ]
+  let unitCounts pair =
+    let (name, count) = pair
+    (name, Int.toString count)
+  let reply =
+    if compact then
+      JsonText.object fields
+    else
+      let counts = JsonText.object (List.map unitCounts (List.reverse state.discovery))
+      JsonText.object (("discoveryUnits", counts) :: fields)
   (final.db, reply)
 
 internal run : Host -> JitWorker.Tools -> Int -> ContractProtocol.Options -> List String -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String / { FileSystem, ProcessHost.Process }
@@ -510,14 +523,19 @@ let selected send host tools ordinal options tests paths checked =
   let (sites, prepared) = sources tests paths [] initial
   if not (List.isEmpty checked.output.diagnostics) then
     let _ = header send config sites true "{}"
-    report config false 0 "{}" { prepared = None, results = [], run = prepared }
+    report config false 0 "{}" { discovery = [], prepared = None, results = [], run = prepared }
   else
     let (ready, positions) =
       match tests with
       | Some project -> locations (Dict.keys project.owners) Dict.empty prepared
       | None -> (prepared, "{}")
     let _ = header send config sites false positions
-    let (items, discovered) = gather config sites [] { prepared = None, results = [], run = ready }
+    let (items, discovered) = gather config sites [] {
+      discovery = [],
+      prepared = None,
+      results = [],
+      run = ready
+    }
     let focus =
       List.any (fun item -> item.leaf.focused && not item.leaf.skipped && chosen config item) items
     let count =
