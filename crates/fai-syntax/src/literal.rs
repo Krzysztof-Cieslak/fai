@@ -91,7 +91,11 @@ pub fn decode_int_literal(raw: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    fn decode_int_literal(raw: &str) -> Option<i64> {
+        let value = super::decode_int_literal(raw);
+        fai_test_cases::literal(raw, "integer", value);
+        value
+    }
 
     #[test]
     fn full_width_decimal_is_a_bit_pattern() {
@@ -160,6 +164,7 @@ mod tests {
         let literal = "18446744073709551617";
         let source = format!("{prefix}{literal}");
         let result = crate::lex(fai_span::SourceId::new(7), &source);
+        fai_test_cases::program("syntax", &source, "lex", ());
         assert_eq!(result.diagnostics.len(), 1);
         let error = &result.diagnostics[0];
         assert_eq!(error.code, crate::INVALID_NUMBER);
@@ -172,6 +177,7 @@ mod tests {
     fn overflow_recovery_preserves_later_tokens_and_reports_each_error() {
         let source = "18446744073709551616 0x10000000000000000 let valid = 1";
         let result = crate::lex(fai_span::SourceId::new(0), source);
+        fai_test_cases::program("syntax", source, "lex", ());
         assert_eq!(result.diagnostics.len(), 2);
         assert!(result.tokens.iter().any(|token| token.kind == crate::TokenKind::Let));
         assert_eq!(result.tokens[result.tokens.len() - 2].kind, crate::TokenKind::Int);

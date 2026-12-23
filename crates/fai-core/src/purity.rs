@@ -288,7 +288,9 @@ mod tests {
         let mut db = fai_db::FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), source.into());
-        application_pure_total(&db, db.source_file(id).unwrap(), Symbol::intern(name), arity)
+        let total =
+            application_pure_total(&db, db.source_file(id).unwrap(), Symbol::intern(name), arity);
+        fai_test_cases::value("application", source, name, (arity, total)).1
     }
 
     #[test]

@@ -19,31 +19,26 @@ fn db1(src: &str) -> (FaiDatabase, SourceFile) {
 
 fn ty(src: &str, name: &str) -> String {
     let (db, file) = db1(src);
-    render_scheme(&def_type(&db, file, fai_syntax::Symbol::intern(name)))
+    let ty = render_scheme(&def_type(&db, file, fai_syntax::Symbol::intern(name)));
+    fai_test_cases::checked_value(&db, file, "scheme", name, ty)
 }
 
 /// The inferred capability atoms (interface names, sorted) of `name`'s body.
 fn effect_atoms(src: &str, name: &str) -> Vec<String> {
     let (db, file) = db1(src);
     let eff = def_effect(&db, file, fai_syntax::Symbol::intern(name));
-    eff.labels.iter().map(|i| i.name.as_str().to_owned()).collect()
+    let labels = eff.labels.iter().map(|i| i.name.as_str().to_owned()).collect();
+    fai_test_cases::checked_value(&db, file, "effects", name, labels)
 }
 
 fn codes(src: &str) -> Vec<String> {
     let (db, file) = db1(src);
     let source = file.source(&db);
-    let mut out = Vec::new();
-    for d in fai_resolve::resolve::accumulated::<Diag>(&db, file) {
-        if d.0.primary.source() == source {
-            out.push(d.0.code.as_str().to_owned());
-        }
-    }
-    for d in check_file::accumulated::<Diag>(&db, file) {
-        if d.0.primary.source() == source {
-            out.push(d.0.code.as_str().to_owned());
-        }
-    }
-    out
+    let errors = fai_resolve::resolve::accumulated::<Diag>(&db, file)
+        .into_iter()
+        .chain(check_file::accumulated::<Diag>(&db, file))
+        .filter(|d| d.0.primary.source() == source);
+    fai_test_cases::code_values(&db, file, "check", errors.map(|d| &d.0))
 }
 
 fn clean(src: &str) {
@@ -66,6 +61,7 @@ fn span_text(src: &str, code: &str) -> String {
         .find(|d| d.0.primary.source() == source && d.0.code.as_str() == code)
         .unwrap_or_else(|| panic!("no {code} diagnostic; got {:?}", codes(src)));
     let range = diag.0.primary.range();
+    fai_test_cases::checked(&db, file, "span", code, (range.start().raw(), range.end().raw()));
     full[range.start().raw() as usize..range.end().raw() as usize].to_owned()
 }
 
@@ -385,14 +381,37 @@ fn mixed_effect_branches_do_not_unify() {
     // unify strictly. So two closures with *different* concrete effects in the
     // branches of an `if` are a mismatch rather than silently laundered to one of
     // them. A lambda whose body performs both is the way to combine them.
-    let src = indoc! {"
-        interface Console = writeLine : String -> Unit / { Console }
-        interface Clock = now : Unit -> Int / { Clock }
-        public pick : Bool -> Console -> Clock -> (Unit -> Unit)
+    let src = indoc! {r#"
+        let pick b =
+          if b then (fun _ -> stdConsole.writeLine "x") else (fun _ -> const () (stdClock.now ()))
+    "#};
+    let errors = codes(src);
+    assert!(!errors.is_empty() && errors.iter().all(|code| code == "FAI3001"), "{errors:?}");
+    assert_eq!(span_text(src, "FAI3001"), "(fun _ -> const () (stdClock.now ()))");
+}
+
+#[test]
+fn matching_effect_branches_share_their_latent_row() {
+    let src = indoc! {r#"
+        let pick b =
+          if b then (fun _ -> stdConsole.writeLine "x") else (fun _ -> stdConsole.writeLine "y")
+    "#};
+    assert!(codes(src).is_empty());
+    assert_eq!(ty(src, "pick"), "Bool -> 'a -> () / { Console }");
+}
+
+#[test]
+fn malformed_local_let_is_not_a_branch_type_assertion() {
+    let src = indoc! {r#"
         let pick b c k =
-          if b then fun u -> c.writeLine \"x\" else fun u -> let t = k.now () in ()
-    "};
-    assert!(codes(src).contains(&"FAI3001".to_owned()));
+          if b then fun u -> c.writeLine "x" else fun u -> let t = k.now () in ()
+    "#};
+    let (db, file) = db1(src);
+    let parsed = fai_syntax::parse_module(file.source(&db), file.text(&db));
+    let invalid = parsed.diagnostics.iter().find(|d| d.code.as_str() == "FAI1020").unwrap();
+    let span = invalid.primary.range();
+    assert_eq!(&file.text(&db)[span.start().to_usize()..span.end().to_usize()], "let");
+    fai_test_cases::program("syntax", file.text(&db), "parse", ());
 }
 
 #[test]

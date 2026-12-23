@@ -124,11 +124,16 @@ mod tests {
         use fai_syntax::Symbol;
         let mut db = FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
-        let id = db.add_source("M.fai".into(), "module M\ntype Tree = | Leaf Int | Add Tree Tree | Mul Tree Tree\nlet eval tree = match tree with | Leaf n -> n | Add a b -> eval a + eval b | Mul a b -> eval a * eval b\n".into());
+        let source = "module M\ntype Tree = | Leaf Int | Add Tree Tree | Mul Tree Tree\nlet eval tree = match tree with | Leaf n -> n | Add a b -> eval a + eval b | Mul a b -> eval a * eval b\n";
+        let id = db.add_source("M.fai".into(), source.into());
         let lowered = fai_rc::rc(&db, db.source_file(id).unwrap(), Symbol::intern("eval"));
         let fields = collect(&lowered.entry().body);
-        assert!(fields.iter().any(|(_, field)| *field == 0), "{fields:?}");
-        assert!(fields.iter().any(|(_, field)| *field == 1), "{fields:?}");
+        let mut positions: Vec<_> = fields.iter().map(|(_, field)| *field).collect();
+        positions.sort_unstable();
+        positions.dedup();
+        let observed = fai_test_cases::value("dyingFields", source, "eval", positions);
+        assert!(observed.contains(&0), "{fields:?}");
+        assert!(observed.contains(&1), "{fields:?}");
     }
 
     fn root() -> LocalId {

@@ -154,10 +154,14 @@ mod tests {
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), source.into());
         let lowered = fai_rc::rc(&db, db.source_file(id).unwrap(), Symbol::intern("loop"));
-        let K::Join { params, body } = &lowered.entry().body.kind else { return false };
-        let mut types = FxHashMap::default();
-        crate::emit::collect_local_types(&lowered.entry().body, &mut types);
-        plan(params, body, &types).is_some()
+        let selected = if let K::Join { params, body } = &lowered.entry().body.kind {
+            let mut types = FxHashMap::default();
+            crate::emit::collect_local_types(&lowered.entry().body, &mut types);
+            plan(params, body, &types).is_some()
+        } else {
+            false
+        };
+        fai_test_cases::value("arrayLoop", source, "loop", selected)
     }
 
     #[test]

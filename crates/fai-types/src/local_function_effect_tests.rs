@@ -16,6 +16,8 @@ fn equivalent(shorthand: &str, explicit: &str) {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let short = crate::def_type(&db, file, fai_syntax::Symbol::intern("shorthand"));
     let long = crate::def_type(&db, file, fai_syntax::Symbol::intern("explicit"));
+    fai_test_cases::checked(&db, file, "scheme", "shorthand", crate::render_scheme(&short));
+    fai_test_cases::checked(&db, file, "scheme", "explicit", crate::render_scheme(&long));
     assert_eq!(short, long);
     assert_eq!(
         crate::def_effect(&db, file, fai_syntax::Symbol::intern("shorthand")),
@@ -73,6 +75,7 @@ fn eager_local_value_still_incurs_its_effect() {
     let id = db.add_source("M.fai".into(), source);
     let file = db.source_file(id).unwrap();
     let scheme = crate::def_type(&db, file, fai_syntax::Symbol::intern("run"));
+    fai_test_cases::checked(&db, file, "scheme", "run", crate::render_scheme(&scheme));
     assert_eq!(crate::render_scheme(&scheme), "Console -> () / { Console }");
 }
 
@@ -86,6 +89,7 @@ fn pure_signature_cannot_hide_a_returned_local_functions_effect() {
     let diagnostics = crate::check_file::accumulated::<Diag>(&db, file);
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     let diagnostic = &diagnostics[0].0;
+    fai_test_cases::diagnostics(&db, file, std::slice::from_ref(diagnostic));
     assert_eq!(diagnostic.code, crate::SIGNATURE_MISMATCH);
     assert_eq!(diagnostic.primary.range().start().raw() as usize, source.find("let make").unwrap());
     assert_eq!(diagnostic.primary.range().end().raw() as usize, source.len());
@@ -105,6 +109,7 @@ fn local_body_types_preserve_the_effect_and_update_incrementally() {
     let name = fai_syntax::Symbol::intern("make");
     let before = crate::def_local_types(&db, file, name);
     let log = before.iter().find(|(name, _)| name == "log").unwrap();
+    fai_test_cases::checked(&db, file, "local", "make", ("log", crate::render_canonical(&log.1)));
     assert_eq!(crate::render_canonical(&log.1), "String -> () / { Console }");
     let changed = source.replace("let log s = write c s", "let log s = ()");
     db.add_source("M.fai".into(), changed.clone());
@@ -127,6 +132,7 @@ fn declared_forwarded_effect_survives_local_type_collection() {
     let name = fai_syntax::Symbol::intern("run");
     let locals = crate::def_local_types(&db, file, name);
     let (_, action) = locals.iter().find(|(name, _)| name == "action").unwrap();
+    fai_test_cases::checked(&db, file, "local", "run", ("action", crate::render_canonical(action)));
     assert_eq!(crate::render_canonical(action), "'a -> 'b / 'e");
 }
 

@@ -10,11 +10,13 @@ fn errors(source: &str, library: Option<(&str, SourceOrigin)>) -> Vec<String> {
     }
     let id = db.add_source("Main.fai".into(), source.into());
     let file = db.source_file(id).unwrap();
-    fai_resolve::resolve::accumulated::<Diag>(&db, file)
+    let errors = fai_resolve::resolve::accumulated::<Diag>(&db, file)
         .into_iter()
-        .chain(crate::check_file::accumulated::<Diag>(&db, file))
-        .map(|d| d.0.code.as_str().to_owned())
-        .collect()
+        .chain(crate::check_file::accumulated::<Diag>(&db, file));
+    if matches!(library, Some((_, SourceOrigin::StandardLibrary))) {
+        return errors.map(|d| d.0.code.as_str().to_owned()).collect();
+    }
+    fai_test_cases::code_values(&db, file, "check", errors.map(|d| &d.0))
 }
 
 #[test]

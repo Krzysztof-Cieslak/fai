@@ -202,7 +202,7 @@ fn raw_local_types(source: &str, fn_name: &str) -> Vec<(String, fai_types::Ty)> 
 }
 
 /// A parsed expectation annotation.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 enum Expect {
     Type { name: String, rendered: String },
     Local { func: String, var: String, rendered: String },
@@ -210,6 +210,11 @@ enum Expect {
     Warn(String),
     Count { severity: Severity, n: usize },
     Clean,
+}
+
+/// Export the same assertions used by [`run_annotated`] to a differential runner.
+pub fn fixture_expectations(source: &str) -> impl serde::Serialize {
+    parse_annotations(source)
 }
 
 fn parse_annotations(source: &str) -> Vec<Expect> {

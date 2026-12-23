@@ -241,8 +241,12 @@ mod tests {
         let lowered = fai_rc::rc_emit(&db, db.source_file(id).unwrap(), Symbol::intern("loop"));
         let mut types = FxHashMap::default();
         crate::emit::collect_local_types(&lowered.entry().body, &mut types);
-        let K::Join { params, body } = &lowered.entry().body.kind else { return false };
-        plan(params, body, &types).is_some()
+        let selected = match &lowered.entry().body.kind {
+            K::Join { params, body } => plan(params, body, &types).is_some(),
+            _ => false,
+        };
+        fai_test_cases::program("fixedPoint", source, "loop", selected);
+        selected
     }
 
     #[test]
@@ -344,5 +348,6 @@ mod tests {
             "{}\n{types:?}",
             fai_core::pretty_def(&lowered)
         );
+        fai_test_cases::program("fixedPoint", source, "simulate", true);
     }
 }

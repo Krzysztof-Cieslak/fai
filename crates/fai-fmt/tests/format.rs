@@ -11,7 +11,9 @@ use proptest::test_runner::FileFailurePersistence;
 
 fn fmt(src: &str) -> String {
     let parsed = parse_module(SourceId::new(0), src);
-    fai_fmt::format(&parsed.module, &parsed.comments, src)
+    let text = fai_fmt::format(&parsed.module, &parsed.comments, src);
+    fai_test_cases::program("format", src, "", &text);
+    text
 }
 
 #[test]

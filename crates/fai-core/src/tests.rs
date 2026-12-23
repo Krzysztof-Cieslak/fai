@@ -16,63 +16,108 @@ fn db_with(src: &str) -> (FaiDatabase, SourceFile) {
 
 fn lower(src: &str, name: &str) -> String {
     let (db, file) = db_with(src);
-    pretty_def(&core(&db, file, Symbol::intern(name)))
+    let def = core(&db, file, Symbol::intern(name));
+    if fai_test_cases::enabled() {
+        if fai_syntax::parse(&db, file).has_errors {
+            let errors = fai_syntax::parse::accumulated::<Diag>(&db, file);
+            fai_test_cases::rejection(&db, file, name, errors.iter().map(|d| &d.0));
+        } else {
+            let wire = crate::wire::def_to_wire(
+                &def,
+                &|id| {
+                    let source = db.source_file(id.file).expect("registered module");
+                    fai_resolve::module_name(&db, source).unwrap().0.as_str().to_owned()
+                },
+                def.entry().params.len(),
+                (*crate::abi_of(&db, def.def)).clone(),
+                Vec::new(),
+                Default::default(),
+                Default::default(),
+            );
+            fai_test_cases::program("expression", src, name, wire.fns);
+        }
+    }
+    pretty_def(&def)
+}
+
+/// The same-file dependencies left by optimization, including any inside
+/// lifted functions. Self-calls may subsequently become native back-edges.
+pub(crate) fn record_references(src: &str, name: &str, def: &crate::ir::LoweredDef) {
+    if fai_test_cases::enabled() {
+        let mut references: Vec<_> = def
+            .referenced_globals()
+            .into_iter()
+            .filter(|id| id.file == def.def.file && id.name.as_str() != name)
+            .map(|id| id.name.as_str())
+            .collect();
+        references.sort_unstable();
+        references.dedup();
+        fai_test_cases::program("references", src, name, references);
+    }
 }
 
 fn codes(src: &str, name: &str) -> Vec<String> {
     let (db, file) = db_with(src);
-    core::accumulated::<Diag>(&db, file, Symbol::intern(name))
+    let result = core::accumulated::<Diag>(&db, file, Symbol::intern(name))
         .into_iter()
         .map(|d| d.0.code.as_str().to_owned())
-        .collect()
+        .collect();
+    fai_test_cases::value("lowerDiagnostics", src, name, result)
 }
 
-fn contract_lowering(source: &str) -> crate::LoweredBody {
+fn contract_lowering(source: &str) -> (bool, Vec<(usize, usize)>) {
     let (db, file) = db_with(source);
     let parsed = fai_syntax::parse(&db, file);
     let contract = parsed.module.contract(0).unwrap();
-    let (params, body) = match &contract.kind {
-        fai_syntax::ast::ItemKind::Example { body } => (&[][..], *body),
-        fai_syntax::ast::ItemKind::Forall { binders, body } => (binders.as_slice(), *body),
+    let (name, params, body) = match &contract.kind {
+        fai_syntax::ast::ItemKind::Example { body } => ("$example0", &[][..], *body),
+        fai_syntax::ast::ItemKind::Forall { binders, body } => {
+            ("$forall0", binders.as_slice(), *body)
+        }
         _ => unreachable!(),
     };
     let types = fai_types::contract_body_types(&db, file, 0);
-    crate::lower_params_body(&db, file, params, body, &types)
+    let lowered = crate::lower_params_body(&db, file, params, body, &types);
+    let shapes = if lowered.has_errors {
+        Vec::new()
+    } else {
+        lowered.lifted.iter().map(|f| (f.params.len(), f.captures.len())).collect()
+    };
+    fai_test_cases::value("contractLower", source, name, (lowered.has_errors, shapes))
 }
 
 #[test]
 fn a_contract_match_fallthrough_is_not_a_lowering_failure() {
-    let lowered = contract_lowering(
+    let (has_errors, _) = contract_lowering(
         "module M\nforall x: (match Some x with\n| None -> false\n| Some value -> value = x)\n",
     );
-    assert!(!lowered.has_errors);
+    assert!(!has_errors);
 }
 
 #[test]
 fn parameter_pattern_binds_tuple_fields_in_a_contract_lambda() {
-    let lowered = contract_lowering("module M\nexample: (fun (x, y) -> x = y) (1, 1)\n");
-    assert!(!lowered.has_errors);
-    assert_eq!(lowered.lifted.len(), 1);
-    assert_eq!(lowered.lifted[0].params.len(), 1);
-    assert!(lowered.lifted[0].captures.is_empty());
+    let (has_errors, lifted) =
+        contract_lowering("module M\nexample: (fun (x, y) -> x = y) (1, 1)\n");
+    assert!(!has_errors);
+    assert_eq!(lifted, [(1, 0)]);
 }
 
 #[test]
 fn an_open_projection_without_offset_evidence_records_a_lowering_failure() {
-    let lowered = contract_lowering("module M\nexample: const true (fun r -> r.value)\n");
-    assert!(lowered.has_errors);
+    let (has_errors, _) = contract_lowering("module M\nexample: const true (fun r -> r.value)\n");
+    assert!(has_errors);
 }
 
 #[test]
 fn unresolved_contract_names_record_a_lowering_failure() {
-    let lowered = contract_lowering("module M\nexample: missing\n");
-    assert!(lowered.has_errors);
+    let (has_errors, _) = contract_lowering("module M\nexample: missing\n");
+    assert!(has_errors);
 }
 
 #[test]
 fn malformed_contract_expressions_record_a_lowering_failure() {
-    let lowered = contract_lowering("module M\nexample: )\n");
-    assert!(lowered.has_errors);
+    let (has_errors, _) = contract_lowering("module M\nexample: )\n");
+    assert!(has_errors);
 }
 
 #[test]
@@ -92,6 +137,7 @@ fn a_match_observes_its_root_tag_once() {
     let source = "module M\ntype T = | A Int | B Int | C Int\nlet kind value = match value with | A _ -> 1 | B _ -> 2 | C _ -> 3\n";
     let lowered = lower(source, "kind");
     assert_eq!(lowered.matches("(tag ").count(), 1, "{lowered}");
+    fai_test_cases::program("tags", source, "kind", 1);
 }
 
 #[test]
@@ -99,6 +145,7 @@ fn nested_matches_keep_separate_tag_observations() {
     let source = "module M\ntype T = | A Int | B Int\nlet kind left right = match left with | A _ -> (match right with | A _ -> 1 | B _ -> 2) | B _ -> 3\n";
     let lowered = lower(source, "kind");
     assert_eq!(lowered.matches("(tag ").count(), 2, "{lowered}");
+    fai_test_cases::program("tags", source, "kind", 2);
 }
 
 #[test]
@@ -170,13 +217,15 @@ fn a_multi_test_arm_still_observes_its_root_tag_once() {
     let source = "module M\ntype T = | A Int | B Int\nlet select x = match x with | A 0 -> 10 | B 1 -> 20 | _ -> 0\n";
     let ir = lower(source, "select");
     assert_eq!(ir.matches("(tag ").count(), 1, "{ir}");
+    fai_test_cases::program("tags", source, "select", 1);
 }
 
 #[test]
 fn list_tag_calculations_keep_their_short_live_ranges() {
-    let lowered =
-        lower("module M\nlet empty xs = match xs with | [] -> true | _ :: _ -> false\n", "empty");
+    let source = "module M\nlet empty xs = match xs with | [] -> true | _ :: _ -> false\n";
+    let lowered = lower(source, "empty");
     assert_eq!(lowered.matches("(tag ").count(), 2, "{lowered}");
+    fai_test_cases::program("tags", source, "empty", 2);
 }
 
 #[test]
@@ -235,6 +284,13 @@ fn foreign_entries_retain_their_declared_argument_and_result_types() {
     let lowered = core(&db, file, fai_syntax::Symbol::intern("typed"));
     let body = &lowered.entry().body;
     let crate::ir::ExprKind::Foreign { args, .. } = &body.kind else { panic!("foreign entry") };
+    fai_test_cases::checked(
+        &db,
+        file,
+        "foreignTypes",
+        "typed",
+        (args.iter().map(|arg| arg.ty.to_string()).collect::<Vec<_>>(), body.ty.to_string()),
+    );
     assert_eq!(
         args.iter().map(|arg| arg.ty.clone()).collect::<Vec<_>>(),
         vec![
@@ -255,12 +311,14 @@ fn foreign_signature_alias_edits_match_clean_arity_and_lowering() {
     let after = "module M\ntype Native = Float -> Float -> Float / { Console }\nforeign \"native\" value : Native\n";
     let (mut db, file) = db_with(before);
     let name = Symbol::intern("value");
-    assert_eq!(crate::abi::source_param_count(&db, file, name), 1);
+    let arity = crate::abi::source_param_count(&db, file, name);
+    assert_eq!(fai_test_cases::value("foreignArity", before, "value", arity), 1);
     let _ = core(&db, file, name);
     let _ = crate::abi::abi(&db, file, name);
     db.add_source("M.fai".into(), after.into());
     let (clean, clean_file) = db_with(after);
-    assert_eq!(crate::abi::source_param_count(&db, file, name), 2);
+    let arity = crate::abi::source_param_count(&db, file, name);
+    assert_eq!(fai_test_cases::value("foreignArity", after, "value", arity), 2);
     assert_eq!(core(&db, file, name), core(&clean, clean_file, name));
     assert_eq!(crate::abi::abi(&db, file, name), crate::abi::abi(&clean, clean_file, name));
 }
@@ -393,6 +451,7 @@ fn local_function_closure_has_the_binders_full_arrow_type() {
     let lowered = core(&db, file, Symbol::intern("make"));
     let K::Let { local, value, body } = &lowered.fns[0].body.kind else { panic!("local binding") };
     let K::MakeClosure { func, .. } = value.kind else { panic!("local function") };
+    fai_test_cases::checked(&db, file, "localClosure", "make", ("sum", value.ty.to_string(), true));
     assert_eq!(value.ty, Ty::arrow(Ty::int(), Ty::arrow(Ty::int(), Ty::int())));
     assert_eq!(lowered.fns[func.index()].body.ty, Ty::int());
     assert!(matches!(&body.kind, K::MakeClosure { captures, .. } if captures == &[*local]));
@@ -412,6 +471,13 @@ fn local_function_closure_keeps_the_effect_on_its_last_arrow() {
     let lowered = core(&db, file, Symbol::intern("make"));
     let K::Let { value, body, .. } = &lowered.fns[0].body.kind else { panic!("local binding") };
     assert_eq!(value.ty, body.ty);
+    fai_test_cases::checked(
+        &db,
+        file,
+        "localClosure",
+        "make",
+        ("print", value.ty.to_string(), false),
+    );
     let Ty::Arrow(_, tail, first) = &value.ty else { panic!("first argument") };
     let Ty::Arrow(_, result, second) = tail.as_ref() else { panic!("second argument") };
     assert!(first.is_pure());
@@ -764,6 +830,7 @@ fn assert_lowering_invariants(src: &str, name: &str) {
         })
         .unwrap();
     assert_eq!(lowered.entry().params.len(), params, "{name}: entry arity");
+    fai_test_cases::program("resolvedCalls", src, name, params);
 
     for def in lowered.referenced_globals() {
         let target = db.source_file(def.file).expect("global's file is registered");
@@ -838,7 +905,12 @@ mod inline {
     /// The recognizer's verdict on `name` in `src`.
     fn wrapper(src: &str, name: &str) -> Option<PrimWrapper> {
         let (db, file) = db_with(src);
-        prim_wrapper(&db, file, Symbol::intern(name))
+        let rule = prim_wrapper(&db, file, Symbol::intern(name));
+        if fai_test_cases::enabled() {
+            let operands = rule.as_ref().map(|r| (format!("{:?}", r.op), &r.slots));
+            fai_test_cases::program("wrapper", src, name, operands);
+        }
+        rule
     }
 
     /// `name`'s Core after intrinsic inlining, rendered compactly.
@@ -901,6 +973,7 @@ mod inline {
     fn public_header_enumeration_reaches_the_underlying_primitive() {
         let src = "module M\nlet read headers = Headers.toList headers\n";
         assert_eq!(inlined(src, "read"), "fn0(%0) = (textPairsToList %0)\n");
+        fai_test_cases::program("intrinsic", src, "read", "fai_text_pairs_to_list");
     }
 
     #[test]
@@ -961,12 +1034,14 @@ mod inline {
         let src = "module M\n\nlet f x = Int.toString x\n";
         assert_eq!(raw(src, "f"), "fn0(%0) = (app @toString %0)\n");
         assert_eq!(inlined(src, "f"), "fn0(%0) = (intToString %0)\n");
+        fai_test_cases::program("primitive", src, "f", "showInt");
     }
 
     #[test]
     fn inlines_into_nested_argument() {
         let src = "module M\n\nlet f x = Int.toString (x + 1)\n";
         assert_eq!(inlined(src, "f"), "fn0(%0) = (intToString (+ %0 1))\n");
+        fai_test_cases::program("sequence", src, "f", ["+", "showInt"]);
     }
 
     #[test]
@@ -974,6 +1049,7 @@ mod inline {
         // `myAdd`'s parameters take locals %0/%1, so `f`'s `x` is %2.
         let src = "module M\n\nlet myAdd a b = a + b\n\nlet f x = myAdd x 1\n";
         assert_eq!(inlined(src, "f"), "fn0(%2) = (+ %2 1)\n");
+        fai_test_cases::program("reduced", src, "f", ["+"]);
     }
 
     #[test]
@@ -984,12 +1060,14 @@ mod inline {
         // the wrapper.
         let src = "module M\n\nlet f a b = compare a b\n";
         assert_eq!(inlined(src, "f"), "fn0(%0, %1) = (compare %0 %1)\n");
+        fai_test_cases::program("primitive", src, "f", "structural");
     }
 
     #[test]
     fn inlines_permuted_local_operands_without_owned_aliases() {
         let src = "module M\n\nlet f x xs = Array.push x xs\n";
         assert_eq!(inlined(src, "f"), "fn0(%0, %1) = (arrayPush %1 %0)\n");
+        fai_test_cases::program("permuted", src, "f", ("push", [1, 0]));
     }
 
     #[test]
@@ -1000,6 +1078,7 @@ mod inline {
         let second = result.find("(app @reverse %1)").unwrap();
         assert!(first < second, "{result}");
         assert!(result.contains("(arrayPush %3 %2)"), "{result}");
+        fai_test_cases::program("sequence", src, "f", ["+", "Array.reverse", "push"]);
     }
 
     #[test]
@@ -1008,12 +1087,14 @@ mod inline {
             "module M\nlet item = 7\nlet values = [| 1 |]\nlet f u = Array.push item values\n";
         let result = inlined(src, "f");
         assert!(result.find("= @item").unwrap() < result.find("= @values").unwrap(), "{result}");
+        fai_test_cases::program("forcingOrder", src, "f", ["M.item", "M.values", "push"]);
     }
 
     #[test]
     fn borrowed_array_get_keeps_its_original_local() {
         let src = "module M\nlet f i xs = Array.unsafeGet i xs\n";
         assert_eq!(inlined(src, "f"), "fn0(%0, %1) = (arrayGet %1 %0)\n");
+        fai_test_cases::program("permuted", src, "f", ("get", [1, 0]));
     }
 
     #[test]
@@ -1022,12 +1103,14 @@ mod inline {
         // `Global` reference (and stays compiled for first-class use).
         let src = "module M\n\nlet f = Int.toString\n";
         assert_eq!(inlined(src, "f"), raw(src, "f"));
+        fai_test_cases::program("functionValue", src, "f", ("Int", "toString", 0));
     }
 
     #[test]
     fn does_not_inline_partial_application() {
         let src = "module M\n\nlet myAdd a b = a + b\n\nlet f = myAdd 1\n";
         assert_eq!(inlined(src, "f"), raw(src, "f"));
+        fai_test_cases::program("functionValue", src, "f", ("M", "myAdd", 1));
     }
 
     #[test]
@@ -1035,6 +1118,7 @@ mod inline {
         // `g`'s parameter takes local %0, so `f`'s `x` is %1.
         let src = "module M\n\nlet g x = x + 1\n\nlet f x = g x\n";
         assert_eq!(inlined(src, "f"), "fn0(%1) = (app @g %1)\n");
+        fai_test_cases::program("nonWrapper", src, "f", "M.g");
     }
 
     #[test]
@@ -1045,6 +1129,7 @@ mod inline {
         let out = inlined(src, "f");
         assert!(out.contains("(intToString %"), "expected inlined prim in the lambda:\n{out}");
         assert!(!out.contains("@toString"), "wrapper call should be gone:\n{out}");
+        fai_test_cases::program("primitive", src, "f", "showInt");
     }
 
     #[test]
@@ -1068,6 +1153,7 @@ mod inline {
             })
         );
         assert_eq!(inlined(src, "caller"), "fn0(%0) = (foreign-m \"fai_x\" %0)\n");
+        fai_test_cases::program("foreign", src, "caller", "fai_x");
     }
 }
 
@@ -1082,7 +1168,9 @@ mod helper_inline {
     /// `name`'s Core after general helper inlining, rendered compactly.
     fn folded(src: &str, name: &str) -> String {
         let (db, file) = db_with(src);
-        pretty_def(&helper_inlined(&db, file, Symbol::intern(name)))
+        let def = helper_inlined(&db, file, Symbol::intern(name));
+        super::record_references(src, name, &def);
+        pretty_def(&def)
     }
 
     /// `name`'s Core after only intrinsic (prim) inlining, rendered compactly.
@@ -1094,7 +1182,8 @@ mod helper_inline {
     /// The inliner's eligibility verdict for `name` (its arity when inlinable).
     fn summary(src: &str, name: &str) -> Option<usize> {
         let (db, file) = db_with(src);
-        inline_summary(&db, file, Symbol::intern(name))
+        let summary = inline_summary(&db, file, Symbol::intern(name));
+        fai_test_cases::value("helper", src, name, summary)
     }
 
     // Eligibility (`inline_summary`).
@@ -1219,7 +1308,9 @@ mod helper_inline {
         let (db, _m) = db_with("module M\n");
         let file = fai_resolve::module_file(&db, fai_resolve::ModuleName(Symbol::intern(module)))
             .expect("the standard library module is embedded");
-        inline_summary(&db, file, Symbol::intern(name))
+        let summary = inline_summary(&db, file, Symbol::intern(name));
+        fai_test_cases::embedded(&db, file, "helper", name, summary);
+        summary
     }
 
     #[test]
@@ -1279,6 +1370,7 @@ mod simplify {
         assert!(!got.contains("@transform"), "the CAF is inlined away: {got}");
         assert!(!got.contains("@>>"), "the compositions are reduced: {got}");
         assert!(!got.contains("closure/heap"), "no heap closure remains: {got}");
+        fai_test_cases::program("reduced", FOLD_PIPELINE, "run", ["+", "*", "+", "+"]);
     }
 
     #[test]
@@ -1292,12 +1384,14 @@ mod simplify {
         assert!(!got.contains("closure/heap") && !got.contains("(app stack"), "no closure: {got}");
         // The element body is the composed arithmetic `((x + 1) * 2) + 3`.
         assert!(got.contains("(+ ") && got.contains("(* "), "arithmetic body: {got}");
+        fai_test_cases::program("reduced", FOLD_PIPELINE, "run", ["+", "*", "+", "+"]);
     }
 
     #[test]
     fn identity_application_reduces_to_its_argument() {
         let src = "module M\n\nlet f x = identity x\n";
         assert_eq!(simp(src, "f"), "fn0(%0) = %0\n");
+        fai_test_cases::program("reduced", src, "f", Vec::<String>::new());
     }
 
     #[test]
@@ -1307,6 +1401,7 @@ mod simplify {
         let got = simp(src, "f");
         assert_eq!(got, "fn0(%1) = (app @g %1)\n");
         assert!(!got.contains("@|>"), "the pipe operator is reduced away: {got}");
+        fai_test_cases::program("reduced", src, "f", ["+"]);
     }
 
     #[test]
@@ -1350,6 +1445,7 @@ mod simplify {
         let got = simp(src, "f");
         assert_eq!(got, "fn0(%0) = (let %2 = %0; (+ %2 1))\n");
         assert!(!got.contains("closure"), "the applied lambda is beta-reduced: {got}");
+        fai_test_cases::program("reduced", src, "f", ["+"]);
     }
 
     #[test]
@@ -1361,6 +1457,7 @@ mod simplify {
         assert!(!got.contains("closure"), "the capturing lambda is beta-reduced: {got}");
         // The body adds the argument (bound fresh) to the captured `k` (%0).
         assert!(got.contains("(+ ") && got.contains("%0"), "captured k is used: {got}");
+        fai_test_cases::program("reduced", src, "f", ["+"]);
     }
 
     #[test]
@@ -1371,6 +1468,7 @@ mod simplify {
         let got = simp(src, "f");
         assert_eq!(got, "fn0(%2) = (app @shift 3 %2)\n");
         assert!(!got.contains("@add3"), "the CAF is inlined: {got}");
+        fai_test_cases::program("reduced", src, "f", ["+"]);
     }
 
     #[test]
@@ -1394,6 +1492,7 @@ mod simplify {
             let f getf x = (getf 0 >> double) x\n";
         let got = simp(src, "f");
         assert!(got.contains("@>>"), "an impure-operand composition is not reduced: {got}");
+        fai_test_cases::program("ordinaryCall", src, "f", "Prelude.>>");
     }
 
     #[test]
@@ -1435,6 +1534,7 @@ mod simplify {
             let run k = lt k 2\n";
         let got = simp(src, "run");
         assert!(got.contains("@lt"), "an error-bodied CAF is not inlined: {got}");
+        fai_test_cases::program("ordinaryCall", src, "run", "M.lt");
     }
 
     #[test]
@@ -1451,6 +1551,7 @@ mod simplify {
             let run k = (shift { x = k, y = 0 }).x\n";
         let got = simp(src, "run");
         assert!(got.contains("(app (app @shift"), "evidence application is preserved: {got}");
+        fai_test_cases::program("recordOffset", src, "run", ("M.shift", 0));
     }
 
     #[test]

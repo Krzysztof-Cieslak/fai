@@ -621,9 +621,11 @@ def suites(root, seed, inputs, binaries, folder):
     args = [seed, "--no-daemon", "--no-local", "--frozen", "--message-format=json",
             "-C", project, "test", "--deny-focused", "--seed", "42", "--count", "128",
             "--max-size", "100"]
-    seed_result = subprocess.run(args, capture_output=True, timeout=3600)
+    seed_result = subprocess.run(args, capture_output=True, timeout=12_600)
     (folder / "seed.json").write_bytes(seed_result.stdout)
-    check(seed_result.returncode == 0, f"compiler tests failed with the seed: {seed_result.stderr[:400]!r}")
+    (folder / "seed.stderr").write_bytes(seed_result.stderr)
+    check(seed_result.returncode == 0 and not seed_result.stderr,
+          f"compiler tests failed with the seed: {seed_result.stderr[:400]!r}; see {folder / 'seed.json'}")
     cases = seed_cases(json.loads(seed_result.stdout))
     roots = sorted((project / "tests").rglob("*.fai"))
     check({name for name, _, _ in cases} == {p.stem for p in roots},
@@ -633,11 +635,14 @@ def suites(root, seed, inputs, binaries, folder):
     for key, exe in binaries.items():
         print(f"Running {len(cases)} compiler tests with compiler {key}", flush=True)
         args = [exe, "program", "test", "default", inputs.adapter, folder / key, inputs.sdk,
-                "--deny-focused", "--timeout-ms", "120000", "--seed", "42", "--trials", "128",
+                "--deny-focused", "--timeout-ms", "120000", "--discovery-ms", "300000",
+                "--seed", "42", "--trials", "128",
                 "--size", "100", *sources]
-        result = subprocess.run(args, check=True, capture_output=True, timeout=5400)
+        result = subprocess.run(args, capture_output=True, timeout=7200)
         (folder / f"{key}.json").write_bytes(result.stdout)
-        check(not result.stderr, f"{key}: unexpected worker output: {result.stderr[:300]!r}")
+        (folder / f"{key}.stderr").write_bytes(result.stderr)
+        check(result.returncode == 0 and not result.stderr,
+              f"{key}: exit {result.returncode}, worker output: {result.stderr[:300]!r}")
         report = json.loads(result.stdout)
         candidate_cases(report, cases)
         names[key] = {"results": rebuild.digest(report["results"]),

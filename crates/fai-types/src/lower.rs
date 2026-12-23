@@ -1410,15 +1410,22 @@ mod tests {
         let parsed = fai_syntax::parse(&db, file);
         // The first signature item in the module.
         let module = &parsed.module;
-        let ty = module
+        let (name, ty) = module
             .items
             .iter()
             .find_map(|it| match &it.kind {
-                ItemKind::Signature { ty, .. } => Some(*ty),
+                ItemKind::Signature { name, ty, .. } => Some((*name, *ty)),
                 _ => None,
             })
             .expect("a signature");
         let scheme = lower_signature(&db, file, module, ty);
+        fai_test_cases::checked(
+            &db,
+            file,
+            "scheme",
+            name.as_str(),
+            crate::ty::render_scheme(&scheme),
+        );
         drop(parsed);
         (db, scheme)
     }

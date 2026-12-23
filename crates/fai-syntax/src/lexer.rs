@@ -500,6 +500,7 @@ mod tests {
     use crate::token::{Token, TokenKind};
 
     fn lexed(src: &str) -> Lexed {
+        fai_test_cases::program("syntax", src, "lex", ());
         lex(SourceId::new(0), src)
     }
 

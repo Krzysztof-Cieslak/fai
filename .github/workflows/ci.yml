@@ -199,6 +199,8 @@ jobs:
         run: python scripts/ci.py validate-packages
       - name: Exercise the private compiler and its reference measurements
         if: needs.changes.outputs.compiler == 'true'
+        env:
+          FAI_TEST_DISCOVERY_TIMEOUT_MS: 300000
         run: |
           # Cargo's dependency cache can restore SDK directories without their
           # manifests. Keep the entire private run out of that cache in both directions.

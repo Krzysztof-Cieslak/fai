@@ -245,7 +245,12 @@ mod tests {
         let mut db = fai_db::FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), source.into());
-        fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("run"))
+        let result = fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("run"));
+        let calls = crate::pretty_def(&result.body).contains("@concat");
+        let allocates =
+            result.loops.iter().any(|item| crate::pretty_def(&item.lowered).contains("(data 1"));
+        fai_test_cases::program("chunkFold", source, "run", (calls, result.loops.len(), allocates));
+        result
     }
 
     #[test]

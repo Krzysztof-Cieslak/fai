@@ -176,15 +176,19 @@ mod tests {
         source_plan(source).is_some()
     }
 
-    fn source_plan(source: &str) -> Option<Plan> {
+    fn source_plan(source: &str) -> Option<bool> {
         let mut db = FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), source.into());
         let lowered = fai_rc::rc(&db, db.source_file(id).unwrap(), Symbol::intern("loop"));
-        let K::Join { params, body } = &lowered.entry().body.kind else { return None };
-        let mut types = FxHashMap::default();
-        crate::emit::collect_local_types(&lowered.entry().body, &mut types);
-        plan(params, body, &types)
+        let recheck = if let K::Join { params, body } = &lowered.entry().body.kind {
+            let mut types = FxHashMap::default();
+            crate::emit::collect_local_types(&lowered.entry().body, &mut types);
+            plan(params, body, &types).map(|selected| selected.recheck)
+        } else {
+            None
+        };
+        fai_test_cases::value("stringLoop", source, "loop", recheck)
     }
 
     #[test]
@@ -224,16 +228,16 @@ mod tests {
 
     #[test]
     fn nonempty_transitions_can_recheck_startup_ownership() {
-        let plan = source_plan(
+        let recheck = source_plan(
             "module M\nlet loop n text = if n <= 0 then text else loop (n - 1) (text ++ \"a\")\n",
         )
         .unwrap();
-        assert!(plan.recheck);
+        assert!(recheck);
     }
 
     #[test]
     fn unchanged_transitions_keep_the_single_initial_guard() {
-        let plan = source_plan("module M\nlet loop n text = if n <= 0 then text else if n % 2 = 0 then loop (n - 1) text else loop (n - 1) (text ++ \"a\")\n").unwrap();
-        assert!(!plan.recheck);
+        let recheck = source_plan("module M\nlet loop n text = if n <= 0 then text else if n % 2 = 0 then loop (n - 1) text else loop (n - 1) (text ++ \"a\")\n").unwrap();
+        assert!(!recheck);
     }
 }

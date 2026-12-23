@@ -166,6 +166,29 @@ pub fn program(kind: &str, source: &str, name: &str, expected: impl Serialize) {
     save(kind, &[("M.fai", source)], "sdk", "M.fai", name, expected);
 }
 
+/// Replay the original object reader against a test-only native batch.
+/// Its input is a target triple, with no source file or library privileges.
+#[track_caller]
+#[must_use]
+pub fn object(target: &str, name: &str, bytes: Vec<u8>) -> Vec<u8> {
+    if !enabled() {
+        return bytes;
+    }
+    save("query:nativeObject", &[("target", target)], "object", "target", name, &bytes);
+    answer(target, "nativeObject", name, bytes)
+}
+
+/// A native test can be a user program or an in-memory intrinsic fixture.
+/// The latter only matches a reviewed literal in the separate test driver.
+#[track_caller]
+pub fn native_case(kind: &str, source: &str, name: &str, fixture: bool, expected: impl Serialize) {
+    if fixture {
+        save(kind, &[("M.fai", source)], "fixture", "M.fai", name, expected);
+    } else {
+        program(kind, source, name, expected);
+    }
+}
+
 fn replies<T: DeserializeOwned>(variable: &str) -> Option<T> {
     let path = PathBuf::from(std::env::var_os(variable)?);
     assert!(
@@ -223,6 +246,72 @@ pub fn value<T: Serialize + DeserializeOwned>(
     }
     program(&format!("query:{kind}"), source, name, &actual);
     answer(source, kind, name, actual)
+}
+
+/// A test of a property printed by the Rust compiler. The other compiler
+/// answers the predicate from its own IR. It never needs to generate Rust
+/// pretty-printer output, and every requested predicate has its own receipt.
+pub struct Printed<'a> {
+    source: &'a str,
+    name: &'a str,
+    kind: &'static str,
+    text: String,
+}
+
+impl<'a> Printed<'a> {
+    /// Bind the printed definition and the source program that produced it.
+    #[must_use]
+    pub fn new(kind: &'static str, source: &'a str, name: &'a str, text: String) -> Self {
+        Self { source, name, kind, text }
+    }
+
+    /// Has the Rust rendering exposed this property?
+    #[must_use]
+    #[track_caller]
+    pub fn contains(&self, needle: &str) -> bool {
+        let (requested, found) = value(
+            self.kind,
+            self.source,
+            self.name,
+            (needle.to_owned(), self.text.contains(needle)),
+        );
+        assert_eq!(requested, needle);
+        found
+    }
+
+    /// Count the non-overlapping occurrences used by a cardinality assertion.
+    #[must_use]
+    #[track_caller]
+    pub fn occurrences(&self, needle: &str) -> usize {
+        let (requested, count) = value(
+            &format!("{}Count", self.kind),
+            self.source,
+            self.name,
+            (needle.to_owned(), self.text.matches(needle).count()),
+        );
+        assert_eq!(requested, needle);
+        count
+    }
+
+    /// Preserve the ordering of the first occurrences, including a missing needle.
+    #[must_use]
+    #[track_caller]
+    pub fn precedes(&self, left: &str, right: &str) -> bool {
+        let (a, b, before) = value(
+            &format!("{}Order", self.kind),
+            self.source,
+            self.name,
+            (left.to_owned(), right.to_owned(), self.text.find(left) < self.text.find(right)),
+        );
+        assert_eq!((a.as_str(), b.as_str()), (left, right));
+        before
+    }
+}
+
+impl std::fmt::Display for Printed<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 /// Observe a typed helper with its complete user source group.
@@ -292,8 +381,8 @@ pub type Execution = (i32, String, i64, i64, i64);
 /// differential replay the original test also checks the alternative backend's
 /// allocation measurements, including deltas between related programs.
 #[track_caller]
-pub fn execution(source: &str, actual: Execution) -> Execution {
-    program("execute", source, "main", &actual);
+pub fn execution(source: &str, fixture: bool, actual: Execution) -> Execution {
+    native_case("execute", source, "main", fixture, &actual);
     type Runs = BTreeMap<String, BTreeMap<String, Execution>>;
     static ANSWERS: OnceLock<Option<Runs>> = OnceLock::new();
     let Some(answers) = ANSWERS.get_or_init(|| replies("FAI_BOOTSTRAP_REPLAY")) else {
@@ -304,7 +393,7 @@ pub fn execution(source: &str, actual: Execution) -> Execution {
     let observed = &answers[name][source];
     assert_eq!((observed.0, &observed.1), (actual.0, &actual.1), "native execution differs");
     assert!(observed.2 >= 0 && observed.3 >= 0 && observed.4 >= 0);
-    program("replayedExecution", source, "main", observed);
+    native_case("replayedExecution", source, "main", fixture, observed);
     observed.clone()
 }
 
@@ -326,6 +415,7 @@ struct Inspection {
 pub fn instructions(
     source: &str,
     name: &str,
+    fixture: bool,
     shadow: bool,
     concurrent: bool,
     ordinary: Vec<String>,
@@ -341,13 +431,24 @@ pub fn instructions(
     assert_eq!(name, observed.name);
     assert_eq!((shadow, concurrent), (observed.shadow, observed.concurrent));
     assert!(!observed.ir.is_empty() && observed.ir.iter().all(|body| !body.is_empty()));
-    program("replayedIr", source, name, &observed.ir);
+    native_case("replayedIr", source, name, fixture, &observed.ir);
     observed.ir.clone()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn printed_predicates_use_the_rendered_text_when_run_directly() {
+        let text = Printed::new("cellAccess", "module M\nlet f = 1\n", "f", "λλλ".into());
+        assert!(text.contains("λλ"));
+        assert!(!text.contains("λx"));
+        assert_eq!(text.occurrences("λλ"), 1);
+        assert!(text.precedes("λx", "λ"));
+        assert!(!text.precedes("λ", "λλ"));
+        assert_eq!(text.to_string(), "λλλ");
+    }
 
     #[test]
     fn preserves_the_source_and_the_observed_bytes() {

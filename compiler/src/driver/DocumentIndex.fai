@@ -84,6 +84,9 @@ let signatureNames tree names item =
     Dict.insert item.span.start (TypeSyntax.spellings tree id) names
   | _ -> names
 
+internal spellings : Ast.Module -> Dict Int (Dict Int String)
+let spellings tree = Array.foldl (signatureNames tree) Dict.empty tree.items
+
 // Read examples from syntax, including those excluded from compilation in
 // authenticated standard modules. Every nested scope has its own subject.
 let contractBinder tree id =
@@ -123,7 +126,7 @@ let context bytes tree lexed detailed interfaces kinds =
     interfaces = interfaces,
     kinds = kinds,
     puns = if detailed then Array.foldl (puns tree) Set.empty tree.patterns else Set.empty,
-    signatures = Array.foldl (signatureNames tree) Dict.empty tree.items,
+    signatures = spellings tree,
     tokens = lexed.tokens
   }
   { initial with docs = List.foldl (comment initial) Dict.empty lexed.comments }

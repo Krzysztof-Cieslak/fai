@@ -8,11 +8,12 @@ fn diagnostics(body: &str) -> (String, Vec<fai_diagnostics::Diagnostic>) {
     crate::std_lib::load_std(&mut db);
     let id = db.add_source("M.fai".into(), source.clone());
     let file = db.source_file(id).unwrap();
-    let diagnostics = crate::check_file::accumulated::<Diag>(&db, file)
+    let diagnostics: Vec<_> = crate::check_file::accumulated::<Diag>(&db, file)
         .into_iter()
         .filter(|d| d.0.primary.source() == id)
         .map(|d| d.0.clone())
         .collect();
+    fai_test_cases::diagnostics(&db, file, &diagnostics);
     (source, diagnostics)
 }
 

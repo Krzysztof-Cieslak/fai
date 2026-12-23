@@ -19,7 +19,8 @@ pub mod native_peer;
 pub mod ocaml;
 
 pub use checker::{
-    CheckOutcome, check_named, check_source, local_type, local_types, run_annotated, sym, type_of,
+    CheckOutcome, check_named, check_source, fixture_expectations, local_type, local_types,
+    run_annotated, sym, type_of,
 };
 
 use std::fmt::Debug;

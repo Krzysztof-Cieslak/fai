@@ -11,11 +11,12 @@ fn diagnostics(extra: &str) -> (String, Vec<Diagnostic>) {
     crate::std_lib::load_std(&mut db);
     let id = db.add_source("Main.fai".into(), source.clone());
     let file = db.source_file(id).unwrap();
-    let errors = crate::check_file::accumulated::<Diag>(&db, file)
+    let errors: Vec<_> = crate::check_file::accumulated::<Diag>(&db, file)
         .into_iter()
         .filter(|d| d.0.primary.source() == id)
         .map(|d| d.0.clone())
         .collect();
+    fai_test_cases::diagnostics(&db, file, &errors);
     (source, errors)
 }
 
@@ -79,5 +80,11 @@ fn a_cross_module_helper_cannot_hide_its_declared_effect() {
     db.add_source("Library.fai".into(), format!("module Library\n{NOISY}"));
     let id = db.add_source("Main.fai".into(), "module Main\nexample: Library.noisy 1 = 1\n".into());
     let errors = crate::check_file::accumulated::<Diag>(&db, db.source_file(id).unwrap());
+    fai_test_cases::codes(
+        &db,
+        db.source_file(id).unwrap(),
+        "types",
+        errors.iter().map(|error| &error.0),
+    );
     assert!(errors.iter().any(|d| d.0.code.as_str() == "FAI6004"), "{errors:?}");
 }

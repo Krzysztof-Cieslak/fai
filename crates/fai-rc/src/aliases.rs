@@ -277,7 +277,7 @@ mod tests {
     fn generic_aliases_preserve_the_number_of_owned_results() {
         let source = "module M\npublic pair : 'a -> ('a * 'a)\nlet pair value =\n  let alias = value\n  (value, alias)\n";
         crate::tests::check_program(source, "pair").unwrap();
-        let body = crate::tests::rc_checked(source, "pair");
-        assert_eq!(body.matches("dup ").count(), 1, "{body}");
+        let body = crate::tests::observed_rc(source, "pair");
+        assert_eq!(body.occurrences("dup "), 1, "{body}");
     }
 }

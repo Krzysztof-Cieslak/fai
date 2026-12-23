@@ -145,6 +145,7 @@ mod tests {
     use crate::parse_module;
 
     fn attach(src: &str) -> CommentMap {
+        fai_test_cases::program("syntax", src, "comments", ());
         let parsed = parse_module(SourceId::new(0), src);
         let line_index = LineIndex::new(src);
         attach_comments(&parsed.module, &parsed.comments, &line_index)

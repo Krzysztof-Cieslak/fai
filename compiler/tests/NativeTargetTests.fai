@@ -47,7 +47,8 @@ let coffAddressing _ =
   let elf = MachineJson.encodeFor NativeTarget.LinuxArm64 batch
   Expect.isTrue "only ARM64 COFF needs absolute symbol addressing" (String.contains arm "\"pic\":false" && String.contains x64 "\"pic\":true" && String.contains elf "\"pic\":true")
 
-let coffSymbols _ =
+internal coffRequest : Machine.Batch
+let coffRequest =
   let sig = Machine.word "local" 0
   let local = Machine.function sig [] [
     { exit = Machine.Return [0], ops = [Machine.Const Machine.I64 7], params = [] }
@@ -72,7 +73,10 @@ let coffSymbols _ =
   let entry = Machine.function (Machine.word "entry" 0) [] [
     { exit = Machine.Return [6], ops = ops, params = [] }
   ]
-  let batch = NativeBatch.batch [{ local with export = false }, entry] [item]
+  NativeBatch.batch [{ local with export = false }, entry] [item]
+
+let coffSymbols _ =
+  let batch = coffRequest
   let encoded = MachineJson.encodeFor NativeTarget.WindowsArm64 batch
   let references =
     "{\"address\":\"cell\"},{\"address\":\"external\"},{\"address\":\"local\"},{\"call\":[\"local\",[]]}"

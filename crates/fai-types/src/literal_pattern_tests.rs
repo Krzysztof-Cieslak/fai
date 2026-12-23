@@ -10,9 +10,26 @@ fn compare_patterns(first: &str, second: &str, redundant: bool) {
     let mut db = fai_db::FaiDatabase::new();
     crate::std_lib::load_std(&mut db);
     let id = db.add_source("M.fai".into(), source.clone());
-    let errors = crate::check_file::accumulated::<Diag>(&db, db.source_file(id).unwrap());
+    let file = db.source_file(id).unwrap();
+    let errors = crate::check_file::accumulated::<Diag>(&db, file);
     let error = errors.iter().find(|error| error.0.code == crate::UNREACHABLE_ARM);
     assert_eq!(error.is_some(), redundant, "{errors:?}");
+    let location = error.map(|error| {
+        let span = error.0.primary.range();
+        (span.start().raw(), span.end().raw(), &error.0.message)
+    });
+    if fai_test_cases::enabled() {
+        let syntax = fai_syntax::parse::accumulated::<Diag>(&db, file);
+        let mut other: Vec<_> = syntax
+            .into_iter()
+            .chain(errors.iter().copied())
+            .filter(|d| d.0.code != crate::UNREACHABLE_ARM && d.0.primary.source() == id)
+            .map(|d| (d.0.code.as_str(), d.0.primary.start().raw(), d.0.primary.end().raw()))
+            .collect();
+        other.sort_unstable();
+        other.dedup();
+        fai_test_cases::program("redundancy", &source, "", (location, other));
+    }
     if let Some(error) = error {
         let span = error.0.primary.range();
         assert_eq!(

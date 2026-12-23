@@ -7,7 +7,7 @@
 
 use indoc::indoc;
 
-use crate::tests::{check_program, rc_checked};
+use crate::tests::{check_program, observed_rc, rc_checked};
 
 #[test]
 fn spread_entry_components_survive_an_update() {
@@ -61,6 +61,7 @@ fn reuses(src: &str, name: &str) {
     sound(src, name);
     let out = rc_checked(src, name);
     assert!(out.contains("data@%"), "expected reuse for `{name}`:\n{out}");
+    fai_test_cases::program("reuse", src, name, true);
 }
 
 /// Asserts `name` is sound and emits no reuse token (inspector or fresh build).
@@ -70,6 +71,7 @@ fn no_reuse(src: &str, name: &str) {
     let out = rc_checked(src, name);
     assert!(!out.contains("data@%"), "unexpected reuse for `{name}`:\n{out}");
     assert!(!out.contains("reset %"), "unexpected reset for `{name}`:\n{out}");
+    fai_test_cases::program("reuse", src, name, false);
 }
 
 #[test]
@@ -114,14 +116,14 @@ fn byte_slices_lend_only_the_buffer_and_consume_the_bounds() {
     let source = "module M\nlet prefix start endPos bytes = Bytes.slice start endPos bytes\n";
     sound(source, "prefix");
     assert_eq!(crate::tests::borrow_sig(source, "prefix"), vec![false, false, true]);
-    assert!(!rc_checked(source, "prefix").contains("bytesSliceOwned"));
+    assert!(!observed_rc(source, "prefix").contains("bytesSliceOwned"));
 }
 
 #[test]
 fn a_byte_slice_transfers_a_fresh_source_at_its_last_use() {
     let source = "module M\nlet slice lo hi text = Bytes.slice lo hi (Bytes.fromString text)\n";
     sound(source, "slice");
-    let out = rc_checked(source, "slice");
+    let out = observed_rc(source, "slice");
     assert!(out.contains("bytesSliceOwned"), "{out}");
 }
 
@@ -136,17 +138,17 @@ fn only_the_last_byte_slice_of_a_local_consumes_it() {
           (left, right)
     "};
     sound(source, "split");
-    let out = rc_checked(source, "split");
-    assert_eq!(out.matches("bytesSlice").count(), 2, "{out}");
-    assert_eq!(out.matches("bytesSliceOwned").count(), 1, "{out}");
-    assert!(out.find("bytesSlice") < out.find("bytesSliceOwned"), "{out}");
+    let out = observed_rc(source, "split");
+    assert_eq!(out.occurrences("bytesSlice"), 2, "{out}");
+    assert_eq!(out.occurrences("bytesSliceOwned"), 1, "{out}");
+    assert!(out.precedes("bytesSlice", "bytesSliceOwned"), "{out}");
 }
 
 #[test]
 fn a_byte_slice_keeps_a_captured_source_for_later_calls() {
     let source = "module M\nlet read text =\n  let bytes = Bytes.fromString text\n  fun n -> Bytes.slice 0 n bytes\n";
     sound(source, "read");
-    let out = rc_checked(source, "read");
+    let out = observed_rc(source, "read");
     assert!(out.contains("bytesSlice") && !out.contains("bytesSliceOwned"), "{out}");
 }
 
@@ -154,7 +156,7 @@ fn a_byte_slice_keeps_a_captured_source_for_later_calls() {
 fn a_byte_slice_can_take_the_buffer_on_just_one_branch() {
     let source = "module M\nlet pick yes bytes = if yes then Bytes.slice 1 3 bytes else bytes\n";
     sound(source, "pick");
-    let out = rc_checked(source, "pick");
+    let out = observed_rc(source, "pick");
     assert!(out.contains("bytesSliceOwned"), "{out}");
 }
 
@@ -199,7 +201,7 @@ fn repeated_checked_text_slices_do_not_duplicate_the_source() {
         "module M\nlet cut text = (RegexEngine.slice text 0 1, RegexEngine.slice text 1 2)\n";
     sound(source, "cut");
     assert_eq!(crate::tests::borrow_sig(source, "cut"), vec![true]);
-    let output = rc_checked(source, "cut");
+    let output = observed_rc(source, "cut");
     assert!(!output.contains("(dup %0)"), "{output}");
 }
 
@@ -214,7 +216,7 @@ fn partially_applied_checked_text_slices_retain_the_source() {
 fn matched_native_results_bind_tag_and_payload_without_a_cell() {
     let source = "module M\nlet inspect text start finish = match RegexEngine.slice text start finish with | Ok piece -> String.length piece | Err _ -> -1\n";
     sound(source, "inspect");
-    let output = rc_checked(source, "inspect");
+    let output = observed_rc(source, "inspect");
     assert!(output.contains("letmany"), "{output}");
     assert!(output.contains("regexSlice"), "{output}");
 }
@@ -225,6 +227,7 @@ fn updates_in_place(src: &str, name: &str) {
     sound(src, name);
     let out = rc_checked(src, name);
     assert!(out.contains("recordUpdate"), "expected in-place update for `{name}`:\n{out}");
+    fai_test_cases::program("update", src, name, true);
 }
 
 #[test]
@@ -5438,6 +5441,7 @@ fn trmc_spine(src: &str, name: &str) {
     assert!(out.contains("holefill"), "expected a hole fill for `{name}`:\n{out}");
     assert!(out.contains("holeclose"), "expected a hole close for `{name}`:\n{out}");
     assert!(out.contains("(recur"), "expected a back-edge for `{name}`:\n{out}");
+    fai_test_cases::program("loop", src, name, "link");
 }
 
 /// Asserts `name` is sound and was flattened into a plain (hole-free) loop.
@@ -5448,6 +5452,7 @@ fn trmc_plain(src: &str, name: &str) {
     assert!(out.contains("(join "), "expected a loop for `{name}`:\n{out}");
     assert!(out.contains("(recur"), "expected a back-edge for `{name}`:\n{out}");
     assert!(!out.contains("holestart"), "unexpected hole for `{name}`:\n{out}");
+    fai_test_cases::program("loop", src, name, "recur");
 }
 
 /// Asserts `name` is sound and was left as ordinary recursion (no loop).
@@ -5457,6 +5462,7 @@ fn no_trmc(src: &str, name: &str) {
     let out = rc_checked(src, name);
     assert!(!out.contains("(join "), "unexpected loop for `{name}`:\n{out}");
     assert!(!out.contains("(recur"), "unexpected back-edge for `{name}`:\n{out}");
+    fai_test_cases::program("loop", src, name, "ordinary");
 }
 
 #[test]
@@ -6338,6 +6344,7 @@ fn reset_precedes_a_let_bound_recursion() {
     assert!(out.contains("data@%"), "the matched cell is recycled in place:\n{out}");
     assert!(!out.contains("app @bal"), "the smart constructor is inlined:\n{out}");
     assert!(!out.contains("free-reuse %"), "every branch now builds, so none frees:\n{out}");
+    fai_test_cases::program("recursiveStorage", src, "insert", (false, Some("bal")));
 }
 
 /// The free-reuse path: a "recurse, then rebuild" function whose **delete** branch
@@ -6374,6 +6381,7 @@ fn free_reuse_on_a_branch_that_builds_nothing() {
     assert!(reset < rec, "reset must precede the recursion:\n{out}");
     assert!(out.contains("data@%"), "the rebuild branches recycle the token:\n{out}");
     assert!(out.contains("free-reuse %"), "the delete branch frees the token:\n{out}");
+    fai_test_cases::program("recursiveStorage", src, "remove", (true, None::<&str>));
 }
 
 // ===========================================================================
@@ -6727,6 +6735,12 @@ fn qsort_threads_hi_below_len_coinductively() {
     // needs the partition pivot result fact and qsort's own length preservation,
     // assumed to be proved.
     let edges = entry_edges(QUICKSORT, "qsort");
+    fai_test_cases::program(
+        "entryBounds",
+        QUICKSORT,
+        "qsort",
+        [(PTerm::Param(1), PTerm::LenParam(2), 0)],
+    );
     assert!(
         edges.contains(&(PTerm::Param(1), PTerm::LenParam(2), 0)),
         "qsort entry should carry hi <= len(a), got {edges:?}"
@@ -6738,6 +6752,12 @@ fn partition_result_pivot_is_below_hi() {
     // The returned pivot (result component 0) is in `[0, hi)`: `ResultVal(0) <=
     // Param(0) - 1` and `ResultVal(0) >= 0`.
     let edges = result_edges(QUICKSORT, "partition");
+    fai_test_cases::program(
+        "resultBounds",
+        QUICKSORT,
+        "partition",
+        [(RTerm::ResultVal(0), RTerm::Param(0), -1), (RTerm::Zero, RTerm::ResultVal(0), 0)],
+    );
     assert!(
         edges.contains(&(RTerm::ResultVal(0), RTerm::Param(0), -1)),
         "partition result should carry pivot < hi, got {edges:?}"
@@ -6753,10 +6773,20 @@ fn partition_result_preserves_array_length() {
     // The returned array (result component 1) has the same length as the array
     // parameter (3) — the coinductive length-preservation equality.
     let edges = result_edges(QUICKSORT, "partition");
+    fai_test_cases::program(
+        "resultBounds",
+        QUICKSORT,
+        "partition",
+        [
+            (RTerm::ResultLen(1), RTerm::LenParam(3), 0),
+            (RTerm::LenParam(3), RTerm::ResultLen(1), 0),
+        ],
+    );
     assert!(
         edges.contains(&(RTerm::ResultLen(1), RTerm::LenParam(3), 0)),
         "partition result should carry len(result.1) == len(a), got {edges:?}"
     );
+    assert!(edges.contains(&(RTerm::LenParam(3), RTerm::ResultLen(1), 0)), "{edges:?}");
 }
 
 #[test]
@@ -6764,6 +6794,12 @@ fn gen_result_len_at_least_n() {
     // `gen n = Array.init n …` has `len(result) >= n` (Param(0) <= ResultLen),
     // threaded from `Array.init`'s inferred length lower bound.
     let edges = result_edges(QUICKSORT, "gen");
+    fai_test_cases::program(
+        "resultBounds",
+        QUICKSORT,
+        "gen",
+        [(RTerm::Param(0), RTerm::ResultLen(WHOLE), 0)],
+    );
     assert!(
         edges.contains(&(RTerm::Param(0), RTerm::ResultLen(WHOLE), 0)),
         "gen result should carry len >= n, got {edges:?}"
@@ -6775,6 +6811,12 @@ fn checksum_entry_has_n_below_len() {
     // `checksum` is called with `n` and the sorted array of length `len(gen n) >= n`,
     // so `n <= len(a)` (Param(2) <= LenParam(3)) and `i >= 0` hold on entry.
     let edges = entry_edges(QUICKSORT, "checksum");
+    fai_test_cases::program(
+        "entryBounds",
+        QUICKSORT,
+        "checksum",
+        [(PTerm::Param(2), PTerm::LenParam(3), 0), (PTerm::Zero, PTerm::Param(0), 0)],
+    );
     assert!(
         edges.contains(&(PTerm::Param(2), PTerm::LenParam(3), 0)),
         "checksum entry should carry n <= len(a), got {edges:?}"
@@ -6800,6 +6842,8 @@ public run : Int -> Int
 let run n = count 0 n
 "#;
     let edges = entry_edges(src, "count");
+    fai_test_cases::program("entryBounds", src, "count", [(PTerm::Zero, PTerm::Param(0), 0)]);
+    fai_test_cases::program("unbounded", src, "count", (PTerm::Param(0), PTerm::Zero));
     assert!(edges.contains(&(PTerm::Zero, PTerm::Param(0), 0)), "i >= 0 holds, got {edges:?}");
     assert!(
         !edges.iter().any(|&(a, b, _)| a == PTerm::Param(0) && b == PTerm::Zero),

@@ -14,18 +14,17 @@ fn workspace(source: &str) -> (FaiDatabase, SourceFile) {
 }
 
 fn effects(db: &FaiDatabase, file: SourceFile, name: &str) -> Vec<String> {
-    crate::def_effect(db, file, Symbol::intern(name))
+    let labels = crate::def_effect(db, file, Symbol::intern(name))
         .labels
         .iter()
         .map(|label| label.name.as_str().to_owned())
-        .collect()
+        .collect();
+    fai_test_cases::checked_value(db, file, "effects", name, labels)
 }
 
 fn codes(db: &FaiDatabase, file: SourceFile) -> Vec<String> {
-    crate::check_file::accumulated::<Diag>(db, file)
-        .into_iter()
-        .map(|diagnostic| diagnostic.0.code.as_str().to_owned())
-        .collect()
+    let errors = crate::check_file::accumulated::<Diag>(db, file);
+    fai_test_cases::code_values(db, file, "types", errors.iter().map(|d| &d.0))
 }
 
 #[test]
@@ -53,6 +52,7 @@ fn exported_values_cannot_have_unwritten_forcing_effects() {
     let error =
         diagnostics.iter().find(|diagnostic| diagnostic.0.code.as_str() == "FAI5001").unwrap();
     assert!(error.0.message.contains("exported value `answer` must initialize purely"));
+    fai_test_cases::diagnostics(&db, file, std::slice::from_ref(&error.0));
 }
 
 #[test]

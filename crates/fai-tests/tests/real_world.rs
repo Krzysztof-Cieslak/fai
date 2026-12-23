@@ -107,6 +107,7 @@ fn real_world_programs_run_under_the_jit() {
 
         assert_eq!(outcome.exit_code, 0, "{name}: JIT run should succeed");
         assert_eq!(out, expected, "{name}: JIT output should match the AOT output");
+        fai_test_cases::program("jit", file.text(&db), &name, (outcome.exit_code, out));
     }
 }
 
@@ -129,5 +130,6 @@ fn real_world_programs_build_and_run_correctly() {
         let (stdout, exit) = build_and_run(&name, &src);
         assert_eq!(stdout, expected, "{name}: output mismatch");
         assert_eq!(exit, Some(0), "{name}: should exit cleanly with no leaks");
+        fai_test_cases::program("aot", &src, &name, (exit, stdout));
     }
 }

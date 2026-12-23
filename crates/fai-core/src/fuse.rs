@@ -2485,12 +2485,14 @@ mod tests {
     use crate::{fuse_def, pretty_def};
 
     /// The pretty-printed fused body of `name` in a module `src` (std loaded).
-    fn fused(src: &str, name: &str) -> String {
+    fn fused<'a>(src: &'a str, name: &'a str) -> fai_test_cases::Printed<'a> {
         let mut db = FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), src.to_owned());
         let file = db.source_file(id).expect("source registered");
-        pretty_def(&fuse_def(&db, file, Symbol::intern(name)).body)
+        let result = fuse_def(&db, file, Symbol::intern(name));
+        fai_test_cases::program("fusion", src, name, result.loops.len());
+        fai_test_cases::Printed::new("callerAccess", src, name, pretty_def(&result.body))
     }
 
     #[test]
@@ -2526,6 +2528,8 @@ mod tests {
         let id = db.add_source("M.fai".into(), "module M\nlet build n = Array.range 0 n\n".into());
         let lowered = fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("build"));
         let body = pretty_def(&lowered.loops[0].lowered);
+        let source = db.source_file(id).unwrap().text(&db);
+        let body = fai_test_cases::Printed::new("loopAccess", source, "build", body);
         assert!(body.contains("arrayPushReserved"), "{body}");
     }
 
@@ -2547,6 +2551,8 @@ mod tests {
         let result = fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("total"));
         assert_eq!(result.loops.len(), 1);
         let body = pretty_def(&result.loops[0].lowered);
+        let source = db.source_file(id).unwrap().text(&db);
+        let body = fai_test_cases::Printed::new("loopAccess", source, "total", body);
         assert!(body.contains("stringLength"), "{body}");
         assert!(!body.contains("@length"), "{body}");
     }
@@ -2631,8 +2637,16 @@ mod tests {
         let id = db.add_source("M.fai".into(), "module M\nlet run n = Array.range 0 n\n".into());
         let result = fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("run"));
         assert_eq!(result.loops.len(), 1);
-        assert!(pretty_def(&result.body).contains("arrayWithCapacity"));
-        let body = pretty_def(&result.loops[0].lowered);
+        let source = db.source_file(id).unwrap().text(&db);
+        let caller =
+            fai_test_cases::Printed::new("callerAccess", source, "run", pretty_def(&result.body));
+        assert!(caller.contains("arrayWithCapacity"));
+        let body = fai_test_cases::Printed::new(
+            "loopAccess",
+            source,
+            "run",
+            pretty_def(&result.loops[0].lowered),
+        );
         assert!(!body.contains("closure") && !body.contains("@init"), "{body}");
     }
 
@@ -2648,6 +2662,9 @@ mod tests {
         assert_eq!(result.loops.len(), 1);
         let caller = pretty_def(&result.body);
         let body = pretty_def(&result.loops[0].lowered);
+        let source = db.source_file(id).unwrap().text(&db);
+        let caller = fai_test_cases::Printed::new("callerAccess", source, "run", caller);
+        let body = fai_test_cases::Printed::new("loopAccess", source, "run", body);
         assert!(caller.contains("arrayUnique"), "{caller}");
         assert!(!caller.contains("arrayWithCapacity"), "{caller}");
         assert!(body.contains("arrayTake") && body.contains("arrayPut"), "{body}");
@@ -2671,6 +2688,8 @@ mod tests {
         );
         let result = fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("run"));
         let body = pretty_def(&result.loops[0].lowered);
+        let source = db.source_file(id).unwrap().text(&db);
+        let body = fai_test_cases::Printed::new("loopAccess", source, "run", body);
         assert!(!body.contains("@step"), "{body}");
         assert!(body.contains("(+ "), "{body}");
     }
@@ -2685,7 +2704,11 @@ mod tests {
         let loop_ = &result.loops[0];
         assert_eq!(loop_.abi.ret, crate::Repr::ScalarFloat);
         assert!(loop_.abi.params.contains(&crate::Repr::ScalarFloat));
-        assert!(pretty_def(&loop_.lowered).contains("arrayGet"));
+        let source = db.source_file(id).unwrap().text(&db);
+        fai_test_cases::program("floatAccumulator", source, "run", &loop_.abi.ret);
+        let body =
+            fai_test_cases::Printed::new("loopAccess", source, "run", pretty_def(&loop_.lowered));
+        assert!(body.contains("arrayGet"));
     }
 
     #[test]
@@ -2701,11 +2724,13 @@ mod tests {
         let before = fuse_def(&db, file, name);
         assert_eq!(before.loops.len(), 1);
         assert!(pretty_def(&before.loops[0].lowered).contains("@step"));
+        fai_test_cases::checked(&db, file, "loopAccess", "run", ("@step", true));
         db.enable_event_log();
         db.add_source("Helper.fai".into(), helper.replace("10 / x", "20 / x"));
         assert_eq!(before, fuse_def(&db, file, name));
         let events = db.take_events();
         assert!(!events.iter().any(|e| e.contains("fuse_def")), "{events:?}");
+        fai_test_cases::checked(&db, file, "loopAccess", "run", ("@step", true));
     }
 
     #[test]

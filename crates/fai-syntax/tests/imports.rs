@@ -1,5 +1,10 @@
 use fai_span::SourceId;
-use fai_syntax::{ast::Visibility, build_item_tree, parse_module};
+use fai_syntax::{ast::Visibility, build_item_tree};
+
+fn parse_module(id: SourceId, source: &str) -> fai_syntax::Parsed {
+    fai_test_cases::program("syntax", source, "import", ());
+    fai_syntax::parse_module(id, source)
+}
 
 #[test]
 fn parses_aliased_and_public_module_imports() {

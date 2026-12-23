@@ -853,7 +853,7 @@ let run b x y =
   let selected = if b then x else y
   match selected with | Ok n -> n | Err _ -> 0
 "#;
-        let ir = crate::tests::rc_checked(source, "run");
+        let ir = crate::tests::observed_rc(source, "run");
         assert!(!ir.contains("letmany"), "{ir}");
         crate::tests::check_program(source, "run").unwrap();
     }
@@ -866,7 +866,7 @@ let run b reader =
   let selected = if b then Ok reader else Err "closed"
   match selected with | Ok _ -> true | Err _ -> false
 "#;
-        let ir = crate::tests::rc_checked(source, "run");
+        let ir = crate::tests::observed_rc(source, "run");
         assert!(!ir.contains("letmany"), "{ir}");
         crate::tests::check_program(source, "run").unwrap();
     }

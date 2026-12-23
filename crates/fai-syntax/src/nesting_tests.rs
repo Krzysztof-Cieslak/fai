@@ -26,11 +26,19 @@ fn input(case: &str, depth: usize) -> String {
         "type-application" => format!("value : {}Int", "T ".repeat(depth)),
         _ => panic!("unknown nesting case"),
     };
-    format!("module Main\n// é🌍\n{body}\nlet recovered = 1\n")
+    let text = format!("module Main\n// é🌍\n{body}\nlet recovered = 1\n");
+    if std::env::var_os("FAI_NESTING_CASE").is_none() {
+        fai_test_cases::program("syntax", &text, case, ());
+    }
+    text
 }
 
 #[track_caller]
 fn rejects(case: &str) {
+    if fai_test_cases::enabled() {
+        // Associate the worker's exact generated input with the named parent test.
+        drop(input(case, 10_000));
+    }
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "nesting_tests::nesting_worker", "--nocapture"])
         .env("FAI_NESTING_CASE", case)

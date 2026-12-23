@@ -1,0 +1,56 @@
+module IntrinsicSources
+
+// These are the literal bodies of the Rust compiler tests which need
+// standard-library origin. The comparison checks both the original and the
+// test module spellings against the live Rust inputs before using a result.
+let integer literal =
+  ("main", "\n\npublic main : Runtime -> Unit / { Console }\nlet main rt = rt.console.writeLine (Int.toString (Prim.hash " ++ literal ++ "))\n")
+
+let floating literal =
+  ("main", "\n\nhashAny : 'a -> Int\nlet hashAny x = Prim.hash x\n\npublic main : Runtime -> Unit / { Console }\nlet main rt =\n  let same = Prim.hash " ++ literal ++ " = hashAny " ++ literal ++ "\n  rt.console.writeLine (if same then \"ok\" else \"BAD\")\n")
+
+let hashName ty = ("h", "\n\nh : " ++ ty ++ " -> Int\nlet h k = Prim.hash k\n")
+
+let host body =
+  ("main", "\nforeign \"fai_int_add\" hostAdd : Int -> Int -> Int / { Clock }\npublic main : Runtime -> Unit / { Console, Clock }\nlet main runtime =\n  let value = if false then " ++ body ++ "\n  runtime.console.writeLine (Int.toString value)\n")
+
+let integers = List.map integer [
+  "0",
+  "1",
+  "(-1)",
+  "4611686018427387903",
+  "(-4611686018427387904)",
+  "4611686018427387904"
+]
+
+let floats = List.map floating ["1.5", "0.0", "(-273.15)"]
+
+let genericHash = "\npublic hash : 'a -> Int\nlet hash value = Prim.hash value\n"
+
+let execution = [
+  host "0 else hostAdd 4611686018427387904 1",
+  host "0 else hostAdd (0 - 4611686018427387904) (0 - 2)",
+  host "hostAdd 1 2 else 4611686018427387905",
+  ("main", "\nlet id x = x\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let x = Float.fromBits 0x7ff800000000007b\n  r.console.writeLine (if Prim.hash (id x) = Prim.hash x then \"yes\" else \"no\")\n"),
+  ("main", "\npublic main : Runtime -> Unit / { Console }\nlet main r =\n  let same = List.all (fun x -> Option.withDefault 0 (Some x) = x) [0, 1, 9223372036854775807]\n  r.console.writeLine (if same then \"ok\" else \"failed\")\n"),
+  ("main", "\n\npublic main : Runtime -> Unit / { Console }\nlet main rt =\n  let same = Prim.hash (Some \"foo\") = Prim.hash (identity (Some \"foo\"))\n  rt.console.writeLine (if same then \"ok\" else \"BAD\")\n"),
+  ("main", genericHash ++ "public main : Runtime -> Unit / { Console }\nlet main r =\n  let values = [0, -1, 9223372036854775807, -9223372036854775808]\n  let hashes = List.map hash values\n  let expected = List.map (fun value -> Prim.hash value) values\n  let boxed = hash (7, \"value\") = Prim.hash (7, \"value\")\n  let nested = hash (Some (Some 7)) = Prim.hash (Some (Some 7))\n  r.console.writeLine (if hashes = expected && boxed && nested then \"yes\" else \"no\")\n")
+]
+
+let instructions = [
+  hashName "Int",
+  hashName "Float",
+  hashName "String",
+  ("hash", genericHash),
+  ("scan", "\npublic scan : Bytes -> Bytes -> Int -> Int -> Int\nlet scan b pattern first last = Prim.bytesFind b pattern first last\n"),
+  ("scan", "\npublic scan : Bytes -> String -> Int -> Int -> Int\nlet scan b pattern first last = Prim.bytesFindUtf8 b pattern first last\n"),
+  ("scan", "\npublic scan : Bytes -> Int -> Int -> (Int * Int * Int * Int) -> Int\nlet scan b first last mask = Prim.bytesSpan b first last mask\n"),
+  ("read", "\npublic read : String -> Int -> Int\nlet read text i = Prim.stringByteAt text i\n"),
+  ("scan", "\npublic scan : String -> Int -> Int -> Int\nlet scan s start byte = Prim.stringByteEnd s start byte\n"),
+  ("accepts", "\npublic accepts : String -> Int -> Bool\nlet accepts text high = Prim.stringBytesAll text 0x8000000000000000 0x7fffffffffffffff 0 high\n"),
+  ("n", "\n\nn : Int -> Array Int\nlet n c = Prim.arrayWithCapacity c\n"),
+  ("e", "\n\ne : Unit -> Array Int\nlet e u = Prim.arrayWithCapacity 0\n")
+]
+
+internal examples : List (String * String)
+let examples = List.concat [integers, floats, execution, instructions]

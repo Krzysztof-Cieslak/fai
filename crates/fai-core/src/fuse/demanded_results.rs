@@ -188,22 +188,23 @@ mod tests {
     use super::*;
     use fai_db::FaiDatabase;
 
-    fn lowered(source: &str) -> (Arc<LoweredDef>, LoweredDef) {
+    fn lowered(source: &str) -> (Arc<LoweredDef>, LoweredDef, fai_test_cases::Printed<'_>) {
         let mut db = FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), source.into());
         let file = db.source_file(id).unwrap();
         let before = crate::helper_inlined(&db, file, Symbol::intern("run"));
         let after = crate::fuse_def(&db, file, Symbol::intern("run")).body.clone();
-        (before, after)
+        let printed =
+            fai_test_cases::Printed::new("resultAccess", source, "run", crate::pretty_def(&after));
+        (before, after, printed)
     }
 
     #[test]
     fn immediate_destructuring_exposes_one_recursive_return_layer() {
-        let (before, after) = lowered(
+        let (before, after, body) = lowered(
             "module M\nlet step n = if n <= 0 then Some (n, 42) else step (n - 1)\nlet run n = match step n with | None -> 0 | Some (left, right) -> left + right\n",
         );
-        let body = crate::pretty_def(&after);
         assert!(body.contains("<=") && body.contains("@step"), "{body}");
         assert!(!body.contains("(data "), "local result cells should disappear: {body}");
         assert!(node_count(&after.entry().body) <= node_count(&before.entry().body) + 256 + 256);
@@ -211,18 +212,22 @@ mod tests {
 
     #[test]
     fn escaping_results_keep_their_existing_call_boundary() {
-        let (before, after) = lowered(
-            "module M\nlet step n = if n <= 0 then Some (n, 42) else step (n - 1)\nlet run n =\n  let result = step n\n  result\n",
+        let source = "module M\nlet step n = if n <= 0 then Some (n, 42) else step (n - 1)\nlet run n =\n  let result = step n\n  result\n";
+        let (before, after, _) = lowered(source);
+        let unchanged = fai_test_cases::value(
+            "retainedResult",
+            source,
+            "run",
+            crate::pretty_def(&before) == crate::pretty_def(&after),
         );
-        assert_eq!(crate::pretty_def(&before), crate::pretty_def(&after));
+        assert!(unchanged, "{}\n{}", crate::pretty_def(&before), crate::pretty_def(&after));
     }
 
     #[test]
     fn effectful_recursive_helpers_keep_their_call_boundary() {
-        let (_, after) = lowered(
+        let (_, _, body) = lowered(
             "module M\nlet step n =\n  let _ = stdConsole.writeLine \"step\"\n  if n <= 0 then Some (n, 42) else step (n - 1)\nlet run n = match step n with | None -> 0 | Some (left, right) -> left + right\n",
         );
-        let body = crate::pretty_def(&after);
         assert!(
             body.contains("@step") && !body.contains("<=") && !body.contains("\"step\""),
             "{body}"
@@ -231,19 +236,17 @@ mod tests {
 
     #[test]
     fn generic_recursive_helpers_keep_one_shared_body() {
-        let (_, after) = lowered(
+        let (_, _, body) = lowered(
             "module M\nlet step n value = if n <= 0 then Some (value, 42) else step (n - 1) value\nlet run n = match step n 3 with | None -> 0 | Some (left, right) -> left + right\n",
         );
-        let body = crate::pretty_def(&after);
         assert!(body.contains("@step") && !body.contains("<="), "{body}");
     }
 
     #[test]
     fn ordinary_tuple_results_keep_their_existing_bounds_boundary() {
-        let (_, after) = lowered(
+        let (_, _, body) = lowered(
             "module M\nlet step n = if n <= 0 then (n, 42) else step (n - 1)\nlet run n =\n  let (left, right) = step n\n  left + right\n",
         );
-        let body = crate::pretty_def(&after);
         assert!(body.contains("@step") && !body.contains("<="), "{body}");
     }
 }

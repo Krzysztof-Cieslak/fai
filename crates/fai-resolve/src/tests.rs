@@ -40,11 +40,26 @@ fn db_with_std_fixtures(files: &[(&str, &str)]) -> (FaiDatabase, Vec<SourceFile>
 
 /// Collects the resolution diagnostics emitted for `file`.
 fn resolve_diags(db: &dyn Db, file: SourceFile) -> Vec<fai_diagnostics::Diagnostic> {
-    resolve::accumulated::<Diag>(db, file).into_iter().map(|d| d.0.clone()).collect()
+    let errors: Vec<_> =
+        resolve::accumulated::<Diag>(db, file).into_iter().map(|d| d.0.clone()).collect();
+    fai_test_cases::codes(db, file, "resolve", &errors);
+    errors
 }
 
 fn codes(diags: &[fai_diagnostics::Diagnostic]) -> Vec<&str> {
     diags.iter().map(|d| d.code.as_str()).collect()
+}
+
+fn components(db: &dyn Db, file: SourceFile, groups: &crate::ModuleSccs) {
+    let members: Vec<Vec<_>> =
+        groups.sccs.iter().map(|s| s.members.iter().map(|m| m.name.as_str()).collect()).collect();
+    fai_test_cases::checked(db, file, "groups", "", members);
+}
+
+fn recursion(db: &dyn Db, file: SourceFile, members: impl Iterator<Item = DefId>) {
+    let mut names: Vec<_> = members.map(|id| id.name.as_str()).collect();
+    names.sort_unstable();
+    fai_test_cases::checked(db, file, "recursive", "", names);
 }
 
 #[test]
@@ -129,6 +144,7 @@ fn pairs_signature_with_binding() {
     assert_eq!(d.name.as_str(), "f");
     assert_eq!(d.visibility, Visibility::Public);
     assert!(d.signature.is_some());
+    fai_test_cases::checked(&db, files[0], "header", "f", ("public", true));
 }
 
 #[test]
@@ -145,6 +161,7 @@ fn private_binding_without_signature_is_ok() {
     assert_eq!(defs.defs.len(), 1);
     assert_eq!(defs.defs[0].visibility, Visibility::Private);
     assert!(defs.defs[0].signature.is_none());
+    fai_test_cases::checked(&db, files[0], "header", "x", ("private", false));
     assert!(resolve_diags(&db, files[0]).is_empty());
 }
 
@@ -162,6 +179,7 @@ fn orphan_signature_is_an_error() {
     let diags = module_defs::accumulated::<Diag>(&db, files[0]);
     let cs: Vec<&str> = diags.iter().map(|d| d.0.code.as_str()).collect();
     assert!(cs.contains(&"FAI2005"), "expected orphan-signature, got {cs:?}");
+    fai_test_cases::codes(&db, files[0], "resolve", diags.iter().map(|d| &d.0));
 }
 
 #[test]
@@ -180,6 +198,7 @@ fn module_interface_excludes_private() {
     let iface = module_interface(&db, files[0]);
     assert_eq!(iface.exports.len(), 1);
     assert_eq!(iface.exports[0].name.as_str(), "f");
+    fai_test_cases::checked(&db, files[0], "exports", "", ["f"]);
 }
 
 #[test]
@@ -317,6 +336,7 @@ fn duplicate_definition_errors() {
     let diags = module_defs::accumulated::<Diag>(&db, files[0]);
     let cs: Vec<&str> = diags.iter().map(|d| d.0.code.as_str()).collect();
     assert!(cs.contains(&"FAI2004"), "got {cs:?}");
+    fai_test_cases::codes(&db, files[0], "resolve", diags.iter().map(|d| &d.0));
 }
 
 #[test]
@@ -331,6 +351,7 @@ fn mutually_recursive_sigless_defs_share_one_scc() {
         "#},
     )]);
     let sccs = module_sccs(&db, files[0]);
+    components(&db, files[0], &sccs);
     // One SCC containing both isEven and isOdd.
     let big = sccs.sccs.iter().find(|s| s.members.len() == 2);
     assert!(big.is_some(), "expected a 2-member SCC, got {:?}", sccs.sccs);
@@ -349,6 +370,7 @@ fn signatured_def_is_singleton_scc() {
         "#},
     )]);
     let sccs = module_sccs(&db, files[0]);
+    components(&db, files[0], &sccs);
     // f has a signature => its own singleton; g is sig-less singleton too.
     assert!(sccs.sccs.iter().all(|s| s.members.len() == 1), "got {:?}", sccs.sccs);
 }
@@ -370,6 +392,7 @@ fn recursive_defs_finds_signatured_self_recursion() {
         "#},
     )]);
     let rec = recursive_defs(&db, files[0]);
+    recursion(&db, files[0], rec.iter().copied());
     let src = files[0].source(&db);
     assert!(rec.contains(&DefId::new(src, Symbol::intern("fac"))), "fac is self-recursive");
     assert!(!rec.contains(&DefId::new(src, Symbol::intern("helper"))), "helper is not recursive");
@@ -390,6 +413,7 @@ fn recursive_defs_finds_mutual_recursion() {
         "#},
     )]);
     let rec = recursive_defs(&db, files[0]);
+    recursion(&db, files[0], rec.iter().copied());
     let src = files[0].source(&db);
     assert!(rec.contains(&DefId::new(src, Symbol::intern("isEven"))));
     assert!(rec.contains(&DefId::new(src, Symbol::intern("isOdd"))));
@@ -415,6 +439,7 @@ fn recursive_defs_excludes_a_helper_chain() {
         "#},
     )]);
     let rec = recursive_defs(&db, files[0]);
+    recursion(&db, files[0], rec.iter().copied());
     assert!(rec.is_empty(), "an acyclic chain has no recursive defs, got {rec:?}");
 }
 
@@ -529,6 +554,7 @@ fn contracts_retain_dependencies_also_used_by_value_bodies() {
     let resolved = crate::resolve(&db, files[0]);
     let names: Vec<_> = resolved.contract_deps.iter().map(|def| def.name.as_str()).collect();
     assert_eq!(names, ["helper"]);
+    fai_test_cases::checked(&db, files[0], "contracts", "", names);
 }
 
 #[test]
@@ -538,6 +564,7 @@ fn nested_contract_dependencies_are_qualified_and_deduplicated() {
     let resolved = crate::resolve(&db, files[0]);
     let names: Vec<_> = resolved.contract_deps.iter().map(|def| def.name.as_str()).collect();
     assert_eq!(names, ["Inner.helper"]);
+    fai_test_cases::checked(&db, files[0], "contracts", "", names);
 }
 
 #[test]
@@ -587,6 +614,7 @@ fn resolves_to_local_over_def() {
     // The `g` in `f`'s body is the parameter (Local), not the top-level def.
     let has_local = resolved.by_expr.values().any(|r| matches!(r, Res::Local(_)));
     assert!(has_local, "expected a local resolution");
+    fai_test_cases::checked(&db, files[0], "parameter", "f", 0);
 }
 
 // ── Privacy-leak check (FAI2015) ─────────────────────────────────────────────
@@ -1225,6 +1253,7 @@ fn internal_marker_on_a_binding_with_a_signature_errors() {
     let diags = module_defs::accumulated::<Diag>(&db, files[0]);
     let cs: Vec<&str> = diags.iter().map(|d| d.0.code.as_str()).collect();
     assert!(cs.contains(&"FAI2009"), "expected FAI2009, got {cs:?}");
+    fai_test_cases::codes(&db, files[0], "resolve", diags.iter().map(|d| &d.0));
 }
 
 #[test]
@@ -1239,4 +1268,5 @@ fn internal_foreign_is_rejected() {
     let diags = module_defs::accumulated::<Diag>(&db, files[0]);
     let cs: Vec<&str> = diags.iter().map(|d| d.0.code.as_str()).collect();
     assert!(cs.contains(&"FAI2019"), "expected FAI2019 for internal foreign, got {cs:?}");
+    fai_test_cases::codes(&db, files[0], "resolve", diags.iter().map(|d| &d.0));
 }

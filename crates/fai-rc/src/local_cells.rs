@@ -193,13 +193,23 @@ pub(crate) fn rewrite(db: &dyn Db, mut e: CExpr, next: &mut usize) -> (CExpr, cr
 mod tests {
     use super::*;
 
+    fn inspect(source: &str) -> fai_test_cases::Printed<'_> {
+        let text = crate::tests::rc_checked(source, "run");
+        fai_test_cases::Printed::new("cellAccess", source, "run", text)
+    }
+
     #[test]
     fn scalar_replacement_control_retains_private_cells() {
         let source = "module M\nlet run x y observe =\n  let pair = (x, y)\n  let ignored = observe ()\n  match pair with | (_, last) -> last\n";
         let (mut db, file) = crate::tests::db_with(source);
         db.set_allocation_control(fai_db::AllocationControl::NoScalarReplacement);
         let lowered = crate::rc(&db, file, fai_syntax::Symbol::intern("run"));
-        let text = fai_core::pretty_def(&lowered);
+        let text = fai_test_cases::Printed::new(
+            "boxedControl",
+            source,
+            "run",
+            fai_core::pretty_def(&lowered),
+        );
         assert!(text.contains("(data "), "{text}");
     }
 
@@ -207,7 +217,7 @@ mod tests {
     fn generic_private_tuple_loses_its_cell_without_losing_field_owners() {
         let source = "module M\nlet run x y observe =\n  let pair = (x, y)\n  let first = match pair with | (first, _) -> first\n  let ignored = observe first\n  match pair with | (_, last) -> last\n";
         crate::tests::check_program(source, "run").unwrap();
-        let body = crate::tests::rc_checked(source, "run");
+        let body = inspect(source);
         assert!(!body.contains("(data "), "private tuple should be scalar-replaced:\n{body}");
         assert!(
             body.contains("dup ") && body.contains("drop "),
@@ -219,21 +229,21 @@ mod tests {
     fn escaping_generic_tuple_keeps_its_cell() {
         let source = "module M\nlet run x y = (x, y)\n";
         crate::tests::check_program(source, "run").unwrap();
-        assert!(crate::tests::rc_checked(source, "run").contains("(data "));
+        assert!(inspect(source).contains("(data "));
     }
 
     #[test]
     fn captured_generic_tuple_keeps_its_cell() {
         let source = "module M\nlet run x y =\n  let pair = (x, y)\n  fun _ -> pair\n";
         crate::tests::check_program(source, "run").unwrap();
-        assert!(crate::tests::rc_checked(source, "run").contains("(data "));
+        assert!(inspect(source).contains("(data "));
     }
 
     #[test]
     fn shared_fields_keep_their_preconstruction_acquisitions() {
         let source = "module M\nlet run x y observe =\n  let pair = (x, y)\n  let ignored = observe x\n  match pair with | (_, last) -> last\n";
         crate::tests::check_program(source, "run").unwrap();
-        let body = crate::tests::rc_checked(source, "run");
+        let body = inspect(source);
         assert!(!body.contains("(data "), "{body}");
         assert!(body.contains("dup "), "the original shared-field acquisition remains:\n{body}");
     }
@@ -242,7 +252,7 @@ mod tests {
     fn each_branch_keeps_a_balanced_field_lifetime() {
         let source = "module M\nlet run yes x y observe =\n  let pair = (x, y)\n  if yes then\n    let first = match pair with | (first, _) -> first\n    let ignored = observe first\n    match pair with | (_, last) -> last\n  else\n    match pair with | (_, last) -> last\n";
         crate::tests::check_program(source, "run").unwrap();
-        let body = crate::tests::rc_checked(source, "run");
+        let body = inspect(source);
         assert!(!body.contains("(data "), "{body}");
     }
 
@@ -250,11 +260,11 @@ mod tests {
     fn branch_selected_generic_fields_share_one_continuation() {
         let source = "module M\nlet run yes x y observe =\n  let pair = if yes then (x, y) else (y, x)\n  let first = match pair with | (first, _) -> first\n  let ignored = observe first\n  match pair with | (_, last) -> last\n";
         crate::tests::check_program(source, "run").unwrap();
-        let body = crate::tests::rc_checked(source, "run");
+        let body = inspect(source);
         assert!(body.contains("letmany"), "branch results should merge as components:\n{body}");
         assert!(!body.contains("(data "), "{body}");
         assert_eq!(
-            body.matches("(app %").count(),
+            body.occurrences("(app %"),
             1,
             "the callback continuation is not duplicated:\n{body}"
         );
@@ -264,7 +274,7 @@ mod tests {
     fn distinct_constructor_tags_keep_their_original_representation() {
         let source = "module M\ntype Choice 'a = | A 'a | B 'a\nlet run yes value =\n  let choice = if yes then A value else B value\n  match choice with | A x -> x | B x -> x\n";
         crate::tests::check_program(source, "run").unwrap();
-        let body = crate::tests::rc_checked(source, "run");
+        let body = inspect(source);
         assert!(
             body.contains("(data "),
             "distinct tags keep their ordinary representation:\n{body}"
@@ -275,7 +285,7 @@ mod tests {
     fn native_resource_field_owners_are_never_reset_for_reuse() {
         let source = "module M\nrun : Channel Int -> (Unit -> Unit) -> List Int\nlet run channel observe =\n  let pair = (channel, 1)\n  let ignored = observe ()\n  let answer = match pair with | (_, answer) -> answer\n  [answer]\n";
         crate::tests::check_program(source, "run").unwrap();
-        let body = crate::tests::rc_checked(source, "run");
+        let body = inspect(source);
         assert!(
             !body.contains("reset "),
             "a former resource field keeps its ordinary release:\n{body}"
@@ -286,7 +296,7 @@ mod tests {
     fn wider_private_tuples_keep_their_bounded_fallback() {
         let source = "module M\nlet run x observe =\n  let values = (x, x, x, x, x, x, x, x, x)\n  let ignored = observe ()\n  match values with | (first, _, _, _, _, _, _, _, _) -> first\n";
         crate::tests::check_program(source, "run").unwrap();
-        let body = crate::tests::rc_checked(source, "run");
+        let body = inspect(source);
         assert!(body.contains("(data "), "wide cells retain the ordinary path:\n{body}");
     }
 
@@ -294,7 +304,7 @@ mod tests {
     fn niche_field_conversions_keep_their_explicit_container() {
         let source = "module M\nrun : Option Int -> (Unit -> Unit) -> Option Int\nlet run value observe =\n  let pair = (value, 1)\n  let ignored = observe ()\n  match pair with | (result, _) -> result\n";
         crate::tests::check_program(source, "run").unwrap();
-        let body = crate::tests::rc_checked(source, "run");
+        let body = inspect(source);
         assert!(body.contains("(data "), "niche boundaries retain conversion ownership:\n{body}");
     }
 

@@ -68,7 +68,7 @@ def compiler_files(root):
     return files
 
 
-def audit(tools, oracle, files, expected):
+def audit(tools, oracle, files, expected, *, observe=None):
     projection = run_json([tools.candidate, "program", "audit", "default", tools.sdk, *files])
     groups = projection.get("definitions", {})
     check(projection.get("schemaVersion") == 1 and groups,
@@ -77,6 +77,8 @@ def audit(tools, oracle, files, expected):
     check(set(groups) - set(generated) == expected
           and all(name.rsplit("$loop$", 1)[0] in expected for name in generated),
           "ownership coverage differs from checked definitions and generated loops")
+    if observe is not None:
+        observe(groups)
     count = sum(len(fn["blocks"]) for group in groups.values() for fn in group)
     answer = run_json([oracle, "verify-blocks"], input=json.dumps(projection).encode())
     check(answer == {"schemaVersion": 1, "blocks": count} and count > 0,

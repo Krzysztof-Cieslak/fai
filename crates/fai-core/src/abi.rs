@@ -240,7 +240,8 @@ mod tests {
         let mut db = fai_db::FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), source.into());
-        abi(&db, db.source_file(id).unwrap(), Symbol::intern("make"))
+        let result = abi(&db, db.source_file(id).unwrap(), Symbol::intern("make"));
+        Arc::new(fai_test_cases::value("abi", source, "make", (*result).clone()))
     }
 
     #[test]

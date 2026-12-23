@@ -179,7 +179,7 @@ mod tests {
     use fai_db::{Db, FaiDatabase};
     use fai_syntax::Symbol;
 
-    fn predicates(source: &str) -> Vec<Predicate> {
+    fn predicates(source: &str) -> Vec<bool> {
         let mut db = FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), source.into());
@@ -187,8 +187,12 @@ mod tests {
         let diagnostics = fai_types::check_file::accumulated::<fai_db::Diag>(&db, file);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         let lowered = fai_rc::rc(&db, file, Symbol::intern("scan"));
-        let K::Join { params, body } = &lowered.entry().body.kind else { return Vec::new() };
-        plan(params, body)
+        let mut directions: Vec<_> = match &lowered.entry().body.kind {
+            K::Join { params, body } => plan(params, body).into_iter().map(|p| p.sum).collect(),
+            _ => Vec::new(),
+        };
+        directions.sort_unstable();
+        fai_test_cases::value("affine", source, "scan", directions)
     }
 
     #[test]
@@ -197,8 +201,8 @@ mod tests {
             "module M\nlet scan fixed distance xs = match xs with | [] -> true | x :: rest -> if x - fixed = distance then false else if fixed - x = distance then false else scan fixed (distance + 1) rest\n",
         );
         assert_eq!(found.len(), 2);
-        assert!(found.iter().any(|predicate| predicate.sum));
-        assert!(found.iter().any(|predicate| !predicate.sum));
+        assert!(found.contains(&true));
+        assert!(found.contains(&false));
     }
 
     #[test]

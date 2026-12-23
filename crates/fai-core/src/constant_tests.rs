@@ -15,7 +15,9 @@ fn database(source: &str) -> (FaiDatabase, fai_db::SourceFile) {
 
 fn reduced(source: &str) -> String {
     let (db, file) = database(source);
-    pretty_def(&simplified(&db, file, Symbol::intern("run")))
+    let def = simplified(&db, file, Symbol::intern("run"));
+    crate::tests::record_references(source, "run", &def);
+    pretty_def(&def)
 }
 
 #[test]
