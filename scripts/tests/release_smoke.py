@@ -171,6 +171,22 @@ def qualify(directory, target, fetch_previous=False):
             before = daemon_pid(invoke("daemon", "status"))
             invoke("check", "--no-examples")
             assert daemon_pid(invoke("daemon", "status")) == before
+            if "-" in version:
+                # Keep the exact project pin active. Omitting the compatibility
+                # constraint admits this compiler; an authored wildcard excludes it.
+                file = project / "fai.toml"
+                used = f'fai-version = "{version}"\n'
+                file.write_text(text.replace(used, ""), encoding="utf-8")
+                invoke("check", "--no-examples")
+                locked = (project / "fai.lock").read_bytes()
+                file.write_text(text.replace(used, 'fai-version = "*"\n'), encoding="utf-8")
+                rejected = json.loads(invoke("check", "--locked", "--message-format=json", success=False))
+                [issue] = rejected["diagnostics"]
+                assert issue["code"] == "FAI0809" and issue["primary"]["file"] == "fai.toml", issue
+                assert (project / "fai.lock").read_bytes() == locked
+                file.write_text(text, encoding="utf-8")
+                invoke("check", "--no-examples")
+                assert daemon_pid(invoke("daemon", "status")) == before
             invoke("test")
             assert invoke("run") == "release works\n"
             invoke("build", "--out", str(root / "program"))

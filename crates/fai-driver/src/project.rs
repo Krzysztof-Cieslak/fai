@@ -436,6 +436,10 @@ pub(crate) fn prepare_request(
                     state.inspect_root(&mut loader, &root, &member)?;
                     String::new()
                 } else {
+                    // The root has no alternative versions for the solver to
+                    // choose. Report its authored requirement before consulting
+                    // a lock or attempting to restore any dependency.
+                    loader.require_compiler(&document, metadata)?;
                     state.resolve_root(&mut loader, &root, &member)?
                 }
             } else {
@@ -683,6 +687,25 @@ impl Loader<'_> {
         Ok(members.into_iter().collect())
     }
 
+    fn require_compiler(
+        &self,
+        document: &ManifestDocument,
+        metadata: &fai_package::Package,
+    ) -> Result<(), DriverError> {
+        if metadata.compiler_requirement(&self.compiler).matches(&self.compiler) {
+            return Ok(());
+        }
+        Err(self.error(
+            document,
+            "package.fai-version",
+            fai_package::COMPILER_MISMATCH,
+            format!(
+                "package {} requires Fai {}; selected compiler is {}",
+                metadata.name, metadata.fai_version, self.compiler
+            ),
+        ))
+    }
+
     fn load_package(
         &mut self,
         directory: &Utf8Path,
@@ -700,17 +723,7 @@ impl Loader<'_> {
                 "a dependency must declare a versioned [package]",
             ));
         };
-        if !metadata.compiler_requirement(&self.compiler).matches(&self.compiler) {
-            return Err(self.error(
-                &document,
-                "package.fai-version",
-                fai_package::COMPILER_MISMATCH,
-                format!(
-                    "package {} requires Fai {}; selected compiler is {}",
-                    metadata.name, metadata.fai_version, self.compiler
-                ),
-            ));
-        }
+        self.require_compiler(&document, metadata)?;
         let active = document.manifest().configuration(&self.target).map_err(|error| {
             self.error(
                 &document,
