@@ -65,6 +65,44 @@ SUITES.update(dict.fromkeys(("forcing_effects", "exported_reachability", "interf
                              "literal_patterns"), "typeEdits"))
 SUITES.update(source_origin="sourceEdits", syntax_nesting="parseEdits")
 KINDS = frozenset(SUITES.values())
+ESCAPE = "crates/fai-rc/src/escape/tests.rs"
+ESCAPE_EDIT = "escape::tests::arity_profile_changes_update_callers_and_match_clean_analysis"
+FACTORY_EDIT = "simplify::choices::tests::an_ineligible_factory_body_edit_cuts_off_before_its_caller"
+DISPATCH_EDIT = "simplify::choices::tests::cross_file_factory_bodies_remain_firewalled"
+TOTALITY_EDIT = "fuse::tests::element_totality_edits_cut_off_or_update_fusion_as_needed"
+COMPOSITION_EDIT = "tests::simplify::caf_body_edit_resimplifies_caller_but_not_recognition"
+REMOTE_EDIT = "constant_tests::cross_file_constant_edits_preserve_the_body_firewall"
+CORE_EDITS = {
+    REMOTE_EDIT: ("constant_tests", "M.run", [False]),
+    "constant_tests::unrelated_constant_edits_cut_off_before_caller_reduction": ("constant_tests", "M.run", [False]),
+    "constant_tests::ineligible_initializer_edits_cut_off_before_caller_reduction": ("constant_tests", "M.run", [False]),
+    FACTORY_EDIT: ("choices", "M.run", [False]),
+    DISPATCH_EDIT: ("choices", "M.run", [False]),
+    TOTALITY_EDIT: ("fuse", "M.run", [False, True]),
+    "fuse::tests::switching_range_kind_matches_clean_fusion": ("fuse", "M.run", [True]),
+    COMPOSITION_EDIT: ("tests", "M.run", [True]),
+    "tests::simplify::const_argument_edit_matches_clean_reduction": ("tests", "M.f", [True]),
+    "tests::simplify::const_comment_edit_cuts_off_before_helper_inlining": ("tests", "M.f", [False]),
+}
+
+
+def library_edit(name, entry):
+    if entry["kind"] != "backendEdits":
+        return False
+    test = entry["test"]
+    if name == "fai-rc":
+        return test == ESCAPE_EDIT and entry["origin"] == ESCAPE
+    if name == "fai-core" and test in CORE_EDITS:
+        return entry["origin"] == f"crates/fai-core/src/{CORE_EDITS[test][0]}.rs"
+    return False
+
+
+def inspected_definition(case):
+    if case["origin"] == ESCAPE:
+        return "Caller.make"
+    if case["test"] in CORE_EDITS:
+        return CORE_EDITS[case["test"]][1]
+    return None
 
 
 def selected(binary, available):
@@ -133,7 +171,7 @@ def collect(row, case, group, paths):
             "bindings": sorted(row["bindings"]), "definitions": {}}
 
 
-def observe(session, process, case, group, paths, request):
+def observe(session, process, case, group, paths, request, events=None):
     action = "inspect-bare" if case["library"] == "bare" else "inspect"
     reply = request(process, "inspect-revision", [case["library"], *paths])
     result = collect(reply, case, group, paths)
@@ -148,6 +186,13 @@ def observe(session, process, case, group, paths, request):
             same("complete binding group", result["bindings"], sorted(row["bindings"]))
             check(row["work"]["evictions"] == 0, "evicted backend queries")
             proof = observations.verify_native(name, row, session.tools, session.oracle, session.folder)
+            if inspected_definition(case):
+                if events is not None:
+                    events.extend(row["work"]["events"])
+                if name == inspected_definition(case):
+                    proof["definition"] = row["definition"]
+                    for symbol, child in proof["generated"].items():
+                        child["definition"] = row["generated"][symbol]["definition"]
             result["definitions"][name] = {"reply": rebuild.digest(view(row)), **proof}
             work += row["work"]["executions"]
         if case["origin"] == "crates/fai-tests/tests/locality.rs":
@@ -221,7 +266,64 @@ def validate(case, evidence):
             for generated in definition["generated"].values():
                 check_object(generated)
             objects += 1 + len(definition["generated"])
+    if case["origin"] == ESCAPE:
+        check(case["test"] == ESCAPE_EDIT and case["kind"] == "backendEdits" and len(rows) == 3,
+              "unexpected escape history")
+        definitions = []
+        for record in evidence["answer"]:
+            item = record["warm"]["definitions"]["Caller.make"]
+            same("caller ownership bytes", item["owned"], rebuild.digest(item["definition"]))
+            definitions.append(item["definition"])
+        same("comment preserves the caller", definitions[0], definitions[1])
+        same("callback storage", ["stack", "stack", "heap"],
+             [only_closure(fn) for fn in definitions])
+        same("dependent ownership query", [True, False, True],
+             [{"ownership": "Caller.make"} in r["events"] for r in evidence["work"]])
+    if case["test"] in CORE_EDITS:
+        check_core_edits(case, evidence)
     return {case["kind"]: len(rows), "editedObjects": objects}
+
+
+def check_core_edits(case, evidence):
+    test = case["test"]
+    _, name, changes = CORE_EDITS[test]
+    check(library_edit("fai-core", case) and len(evidence["answer"]) == len(changes) + 1,
+          "invalid Core revision sequence")
+    versions, operations = [], []
+    for row in evidence["answer"]:
+        caller = row["warm"]["definitions"][name]
+        definitions = {name: caller, **caller["generated"]}
+        check(name not in caller["generated"], "recursive alias in generated definitions")
+        for symbol, proof in definitions.items():
+            same("edited function identity", symbol, ".".join(proof["definition"]["id"]))
+            same("edited ownership bytes", proof["owned"], rebuild.digest(proof["definition"]))
+        versions.append({key: proof["owned"] for key, proof in definitions.items()})
+        operations.append([s[3] for proof in definitions.values() for b in proof["definition"]["entry"]["blocks"]
+                           for s in b["steps"] if s[0] == "eval"])
+    same("caller and generated loop changes", changes, [a != b for a, b in zip(versions, versions[1:])])
+    same("caller lowering after edits", changes,
+         [{"lower": name} in step["events"] for step in evidence["work"][1:]])
+    if test == TOTALITY_EDIT:
+        same("partial callback keeps the map", [False, False, True],
+             [["call", ["List", "map"]] in ops for ops in operations])
+    if test == COMPOSITION_EDIT:
+        check(["literal", 5] in operations[1] and ["literal", 3] in operations[0],
+              "edited partial argument did not reach the caller")
+    if test == REMOTE_EDIT:
+        check(all(["call", ["A", "value"]] in ops for ops in operations),
+              "cross-module constant lost its forcing boundary")
+    if test == DISPATCH_EDIT:
+        check(all(["call", ["Factory", "make"]] in ops and ["apply"] in ops and
+                  any(op[0] == "field" for op in ops) for ops in operations),
+              "cross-module factory lost dynamic dispatch")
+
+
+def only_closure(definition):
+    [(local, storage)] = definition["entry"]["closures"]
+    [binding] = [s for block in definition["entry"]["blocks"] for s in block["steps"]
+                 if s[0] == "eval" and s[1] == local]
+    check(binding[3][0] == "closure" and binding[4], "missing captured callback")
+    return storage
 
 
 def replay(session, case, request):
@@ -237,7 +339,8 @@ def replay(session, case, request):
 
         for i, group in enumerate(revisions(case)):
             paths = write(root, files, group)
-            current, count, revision = observe(session, warm, case, group, paths, request)
+            events = []
+            current, count, revision = observe(session, warm, case, group, paths, request, events)
             repeated, cached, again = observe(session, warm, case, group, paths, request)
             same("no edit between repeated reads", revision, again)
             same("repeated revision", current, repeated)
@@ -246,6 +349,8 @@ def replay(session, case, request):
             rows.append({"files": group, "warm": current, "clean": reference})
             work.append({"revision": revision, "warmWork": count, "cached": rebuild.digest(repeated),
                          "cachedWork": cached, "cleanWork": cold})
+            if inspected_definition(case):
+                work[-1]["events"] = events
     evidence = {"answer": rows, "work": work}
     try:
         return validate(case, evidence), evidence

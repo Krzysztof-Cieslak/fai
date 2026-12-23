@@ -5,9 +5,54 @@
 //! clean check and the expected inferred type. Plus general invariants:
 //! inference is deterministic and never panics on arbitrary (parseable) input.
 
-use fai_tests::{check_source, local_type};
+use std::collections::BTreeMap;
+
+use fai_diagnostics::Severity;
 use indoc::formatdoc;
 use proptest::prelude::*;
+
+// The properties consume the inferred schemes and diagnostic codes. Keep
+// severity and the complete primary range as well, including repeated codes.
+struct Checked {
+    types: BTreeMap<String, String>,
+    diagnostics: Vec<(String, bool, u32, u32)>,
+}
+
+impl Checked {
+    fn has_errors(&self) -> bool {
+        self.diagnostics.iter().any(|d| d.1)
+    }
+
+    fn codes(&self) -> Vec<String> {
+        self.diagnostics.iter().map(|d| d.0.clone()).collect()
+    }
+}
+
+fn check_source(source: &str) -> Checked {
+    let outcome = fai_tests::check_source(source);
+    let diagnostics: Vec<_> = outcome
+        .diagnostics
+        .iter()
+        .map(|d| {
+            (
+                d.code.as_str().to_owned(),
+                d.severity == Severity::Error,
+                d.primary.start().raw(),
+                d.primary.end().raw(),
+            )
+        })
+        .collect();
+    let (types, diagnostics) =
+        fai_test_cases::value("generatedCheck", source, "", (outcome.types, diagnostics));
+    Checked { types, diagnostics }
+}
+
+fn local_type(source: &str, function: &str, name: &str) -> String {
+    let actual = fai_tests::local_type(source, function, name);
+    let (local, ty) = fai_test_cases::value("local", source, function, (name.to_owned(), actual));
+    assert_eq!(local, name);
+    ty
+}
 
 /// Whether `name` is a reserved keyword (so it cannot be a binding name).
 ///

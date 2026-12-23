@@ -1,5 +1,7 @@
 //! Diagnostic locality reports preserve ownership IR and survive worker transport.
 
+extern crate fai_driver as rust_driver;
+
 use fai_db::{Db, FaiDatabase};
 use fai_rc::{analyze_locality, analyze_program_locality};
 use fai_syntax::Symbol;
@@ -29,9 +31,9 @@ fn worker_roundtrip_preserves_diagnostic_sites() {
     let mut db = FaiDatabase::new();
     fai_types::std_lib::load_std(&mut db);
     let id = db.add_source("M.fai".into(), SOURCE.into());
-    let bundle = fai_driver::build_run_bundle(&db, db.source_file(id).unwrap()).bundle.unwrap();
+    let bundle = rust_driver::build_run_bundle(&db, db.source_file(id).unwrap()).bundle.unwrap();
     let rebuilt = fai_core::wire::from_wire(&bundle);
-    let copy = fai_driver::bundle_from_slice(&serde_json::to_vec(&bundle).unwrap()).unwrap();
+    let copy = rust_driver::bundle_from_slice(&serde_json::to_vec(&bundle).unwrap()).unwrap();
     let transported = fai_core::wire::from_wire(&copy);
     let before: Vec<_> = rebuilt.defs.iter().map(analyze_locality).collect();
     let after: Vec<_> = transported.defs.iter().map(analyze_locality).collect();
@@ -54,8 +56,9 @@ fn helper_summary_edits_match_clean_whole_program_analysis() {
             &[("Helper.fai", &changed), ("Main.fai", MAIN)],
         ],
         |db, files| {
-            let bundle =
-                fai_driver::build_run_bundle(db, db.source_file(files[1]).unwrap()).bundle.unwrap();
+            let bundle = rust_driver::build_run_bundle(db, db.source_file(files[1]).unwrap())
+                .bundle
+                .unwrap();
             let before = serde_json::to_vec(&bundle).unwrap();
             let rebuilt = fai_core::wire::from_wire(&bundle);
             let report = analyze_program_locality(&rebuilt.defs);

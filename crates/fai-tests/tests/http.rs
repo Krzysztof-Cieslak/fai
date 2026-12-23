@@ -11,6 +11,11 @@ use std::sync::Mutex;
 use fai_db::Db;
 use indoc::indoc;
 
+#[path = "support/certificate.rs"]
+mod certificate;
+#[path = "support/loopback.rs"]
+mod loopback;
+
 /// Serializes these tests: the console-capture sink, the live-object counter, and
 /// the scheduler are process-global. (Under nextest each test is its own process,
 /// so the lock is uncontended.)
@@ -49,7 +54,7 @@ fn read_raw_request(connection: &mut std::net::TcpStream) {
 #[track_caller]
 fn rejects_raw_response(response: &'static [u8]) {
     use std::io::Write;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback::listener(1);
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (mut connection, _) = listener.accept().unwrap();
@@ -96,7 +101,7 @@ fn raw_truncated_chunk_trailers_are_rejected() {
 #[test]
 fn pooled_chunked_response_retains_surplus_after_its_trailers() {
     use std::io::Write;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback::listener(1);
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (mut connection, _) = listener.accept().unwrap();
@@ -132,7 +137,7 @@ let main runtime = runtime.console.writeLine (Http.withClient runtime (two runti
 fn pooled_bodyless_response(method: &str, first_head: &'static [u8]) {
     use std::io::Write;
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback::listener(1);
     let port = listener.local_addr().unwrap().port();
     let peer = std::thread::spawn(move || {
         let mut connection = redirect_connection(&listener);
@@ -207,7 +212,7 @@ fn request_with_body(connection: &mut std::net::TcpStream) -> String {
 fn counted_pool_attempts(method: Option<&str>, broken_response: &'static [u8]) -> (usize, String) {
     use std::io::Write;
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback::listener(1);
     let port = listener.local_addr().unwrap().port();
     let (stop, stopped) = std::sync::mpsc::channel();
     let peer = std::thread::spawn(move || {
@@ -311,7 +316,7 @@ fn server_bodyless_response(method: &str, status: i32, keeps_length: bool) {
     use fai_db::Setter;
     use std::io::Read;
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback::listener(1);
     let port = listener.local_addr().unwrap().port();
     let peer = std::thread::spawn(move || {
         let mut connection = redirect_connection(&listener);
@@ -379,7 +384,7 @@ fn server_expectation(expectation: &str, accepted: bool) {
     use fai_db::Setter;
     use std::io::{Read, Write};
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback::listener(1);
     let port = listener.local_addr().unwrap().port();
     let head = format!(
         "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nExpect: {expectation}\r\n\r\n"
@@ -481,9 +486,9 @@ fn relative_redirect(reference: &str, target: &'static str, cross_origin: bool) 
     use std::io::Write;
 
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let first = loopback::listener(1);
     let port = first.local_addr().unwrap().port();
-    let second = cross_origin.then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let second = cross_origin.then(|| loopback::listener(2));
     let next_port = second.as_ref().map_or(port, |listener| listener.local_addr().unwrap().port());
     let reference = reference.replace("{port}", &next_port.to_string());
     let peer = std::thread::spawn(move || {
@@ -625,10 +630,9 @@ fn https_client_and_server_round_trip() {
     // `getWith`'s extra-roots option. This drives the whole stack — the rustls
     // handshake pumped over `Net` by the Fai `tlsTransport`, then encrypted request
     // and response framing — end to end, then cancels the server.
-    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])
-        .expect("generate self-signed cert");
-    let cert_pem = cert.cert.pem().replace('\n', "\\n");
-    let key_pem = cert.key_pair.serialize_pem().replace('\n', "\\n");
+    let (cert, key) = certificate::pair("127.0.0.1");
+    let cert_pem = cert.replace('\n', "\\n");
+    let key_pem = key.replace('\n', "\\n");
 
     let src = format!(
         r#"
@@ -672,9 +676,9 @@ fn https_client_and_server_round_trip() {
 
 #[track_caller]
 fn https_large_echo(chunked: bool) {
-    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
-    let cert_pem = cert.cert.pem().replace('\n', "\\n");
-    let key_pem = cert.key_pair.serialize_pem().replace('\n', "\\n");
+    let (cert, key) = certificate::pair("127.0.0.1");
+    let cert_pem = cert.replace('\n', "\\n");
+    let key_pem = key.replace('\n', "\\n");
     let headers = if chunked {
         "Headers.add \"Transfer-Encoding\" \"chunked\" Headers.empty"
     } else {

@@ -112,12 +112,14 @@ mod tests {
         let mut db = FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), format!("module M\n{source}"));
-        let lowered = fai_rc::rc(&db, db.source_file(id).unwrap(), Symbol::intern("copy"));
+        let file = db.source_file(id).unwrap();
+        let lowered = fai_rc::rc(&db, file, Symbol::intern("copy"));
         let K::Join { params, body } = &lowered.entry().body.kind else {
             panic!("expected a tail loop")
         };
         let fixed = invariant(params, body);
-        params.iter().map(|param| fixed.contains(param)).collect()
+        let actual = params.iter().map(|param| fixed.contains(param)).collect();
+        fai_test_cases::checked_value(&db, file, "loopLayout", "copy", actual)
     }
 
     #[test]

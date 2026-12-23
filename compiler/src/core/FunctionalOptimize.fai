@@ -115,6 +115,28 @@ let fixed typed op =
 let constant typed =
   constantType typed.signature && Dict.size typed.body.nodes <= 32 && List.all (fixed typed) (Dict.values typed.body.nodes)
 
+// A literal choice between two parameters has the same inline body as
+// returning the selected parameter directly. Keep the parameter sites and
+// use the first expression slot for the result. Arguments are still evaluated
+// at the call, and the separately compiled definition keeps its source tree.
+forwarding : FunctionInfo.Typed -> FunctionInfo.Typed
+let forwarding typed =
+  let body = typed.body
+  let read site = Dict.get (bare body site) body.nodes
+  match read body.root with
+  | Some (Functional.Branch condition yes no) ->
+    match (read condition, read yes, read no, Dict.get body.root typed.types) with
+    | (Some (Functional.Constant (Functional.Boolean take)), Some (Functional.Local a), Some (Functional.Local b), Some result) ->
+      let site = bare body condition
+      let nodes = Dict.singleton site (Functional.Local (if take then a else b))
+      let parameters = Dict.filter (fun key _ -> not (Dict.member key body.nodes)) typed.types
+      { typed with
+        body = { body with nodes = nodes, root = site },
+        types = Dict.insert site result parameters
+      }
+    | _ -> typed
+  | _ -> typed
+
 // The eligibility query returns only the small bodies that can be used.
 // A rejected body can change without invalidating a candidate caller.
 internal eligible : FunctionInfo.Typed -> Option FunctionInfo.Typed
@@ -130,7 +152,7 @@ let eligible typed =
     let size = Dict.size typed.body.nodes
     let small = size <= 16 || (size <= 64 && aggregate typed.signature)
     if small && List.all simple (Dict.values typed.body.nodes) && List.all callable (Dict.values typed.targets) && List.isEmpty (OffsetEvidence.keys typed.signature.scheme) then
-      Some typed
+      Some (forwarding typed)
     else
       None
 

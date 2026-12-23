@@ -449,6 +449,18 @@ class ServiceEvidenceTests(unittest.TestCase):
                              "primary": {"byteStart": 12, "byteEnd": 20}}],
         }
 
+    def test_compiler_fixture_build_has_its_own_timeout(self):
+        with patch("bootstrap_native.subprocess.check_output", side_effect=TimeoutError) as command:
+            with self.assertRaises(TimeoutError):
+                bootstrap_services.build(lambda *_: ["compiler"], Path("driver"), ["entry.fai"], timeout=900)
+        command.assert_called_once_with(["compiler", "--", "entry.fai"], timeout=900)
+
+    def test_ordinary_build_retains_its_timeout(self):
+        with patch("bootstrap_native.subprocess.check_output", side_effect=TimeoutError) as command:
+            with self.assertRaises(TimeoutError):
+                bootstrap_services.build(lambda *_: ["compiler"], Path("example"), ["main.fai"])
+        command.assert_called_once_with(["compiler", "--", "main.fai"], timeout=150)
+
     def test_counterexample_matches_unmodified(self):
         self.assertEqual(bootstrap_services.contract_comparison("Tree", self.reference, self.result),
                          [self.case])

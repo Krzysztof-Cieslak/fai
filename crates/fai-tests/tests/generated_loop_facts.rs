@@ -1,5 +1,10 @@
 //! Inferred loop bounds survive every native transport and emission path.
 
+extern crate fai_driver as rust_driver;
+
+#[path = "support/worker.rs"]
+mod worker;
+
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -68,9 +73,9 @@ fn assert_facts(db: &FaiDatabase, file: SourceFile, defs: &[WireDef]) {
 #[test]
 fn run_workers_receive_generated_entry_and_result_facts() {
     let (db, file) = source(SOURCE);
-    let result = fai_driver::build_run_bundle(&db, file);
+    let result = rust_driver::build_run_bundle(&db, file);
     let bundle = result.bundle.unwrap_or_else(|| panic!("{:?}", result.diagnostics));
-    let rebuilt = fai_driver::bundle_from_slice(&serde_json::to_vec(&bundle).unwrap()).unwrap();
+    let rebuilt = rust_driver::bundle_from_slice(&serde_json::to_vec(&bundle).unwrap()).unwrap();
     assert_facts(&db, file, &rebuilt.defs);
 }
 
@@ -81,7 +86,7 @@ fn contract_workers_receive_generated_entry_and_result_facts() {
     assert!(!plan.blocked, "{:?}", plan.pre_diagnostics);
     assert_facts(&db, file, &plan.bundle.defs);
     let _guard = RUN_LOCK.lock().unwrap();
-    assert_eq!(fai_driver::jit_test_bundle(&plan.bundle, 0, &mut Vec::new()), 0);
+    assert_eq!(rust_driver::jit_test_bundle(&plan.bundle, 0, &mut Vec::new()), 0);
 }
 
 #[test]
@@ -92,7 +97,7 @@ fn generated_loop_fact_edits_match_clean_bundles() {
         &[&[("Main.fai", SOURCE)], &[("Main.fai", &edited)], &[("Main.fai", &comment)]],
         |db, ids| {
             serde_json::to_value(
-                fai_driver::build_run_bundle(db, db.source_file(ids[0]).unwrap()).bundle.unwrap(),
+                rust_driver::build_run_bundle(db, db.source_file(ids[0]).unwrap()).bundle.unwrap(),
             )
             .unwrap()
         },
@@ -138,13 +143,12 @@ fn native_generated_bounds_do_not_validate_a_different_array() {
 
 #[test]
 fn worker_generated_bounds_do_not_validate_a_different_array() {
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "invalid_generated_worker_child", "--nocapture"])
+    let output = worker::command("invalid_generated_worker_child")
         .env("FAI_INVALID_GENERATED_WORKER", "1")
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("array index out of bounds"));
+    assert!(worker::stderr(&output.stderr).contains("array index out of bounds"));
 }
 
 #[test]

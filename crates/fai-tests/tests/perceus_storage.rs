@@ -281,7 +281,31 @@ fn bounded_size_churn_does_not_accumulate_storage() {
     bounded("churnLoop", |n| n * (n + 1) / 2);
 }
 
-fn concurrent(iterations: usize) -> i64 {
+// Keep the native allocator control. The isolated image comparison also
+// crosses a compiled ownership boundary before handing storage to a thread.
+fn with_array_factory(check: impl Fn(Option<rt::Value>)) {
+    check(None);
+    if std::env::var_os("FAI_RETAINED_TEST").is_some() {
+        let mut db = FaiDatabase::new();
+        fai_types::std_lib::load_std(&mut db);
+        let source = "module Transfer\npublic create : Int -> Int -> Array Int\nlet create n value = Array.repeat n value\npublic main : Runtime -> Unit\nlet main _ = ()\n";
+        let id = db.add_source("Transfer.fai".into(), source.into());
+        let mut program = fai_driver::jit_compile(&db, db.source_file(id).unwrap()).unwrap();
+        let function = program.function(Symbol::intern("create")).unwrap();
+        // The owning program outlives every scoped call to this static closure.
+        check(Some(function));
+    }
+}
+
+fn array(factory: Option<rt::Value>, length: i64, item: i64) -> rt::Value {
+    let args = [rt::make_int(length), rt::make_int(item)];
+    match factory {
+        None => rt::fai_array_repeat(args[0], args[1]),
+        Some(function) => rt::apply(rt::fai_dup(function), &args),
+    }
+}
+
+fn concurrent(iterations: usize, factory: Option<rt::Value>) -> i64 {
     const WORKERS: usize = 4;
     let start = Barrier::new(WORKERS);
     rt::reset_allocations();
@@ -291,7 +315,7 @@ fn concurrent(iterations: usize) -> i64 {
             scope.spawn(move || {
                 start.wait();
                 for _ in 0..iterations {
-                    let buffer = rt::fai_array_repeat(rt::make_int(4096), rt::make_int(1));
+                    let buffer = array(factory, 4096, 1);
                     rt::fai_drop(buffer);
                 }
             });
@@ -307,14 +331,16 @@ fn concurrent(iterations: usize) -> i64 {
 #[test]
 fn fixed_concurrency_keeps_mapping_retention_bounded() {
     let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    concurrent(12);
-    concurrent(12_000);
+    with_array_factory(|factory| {
+        concurrent(12, factory);
+        concurrent(12_000, factory);
+    });
 }
 
-fn transfer(length: i64) -> storage::Storage {
+fn transfer(length: i64, factory: Option<rt::Value>) -> storage::Storage {
     assert_eq!(storage::current(), storage::Storage::default());
     let value = std::thread::spawn(move || {
-        let value = rt::fai_array_repeat(rt::make_int(length), rt::make_int(7));
+        let value = array(factory, length, 7);
         rt::fai_mark_shared(value)
     })
     .join()
@@ -330,17 +356,21 @@ fn transfer(length: i64) -> storage::Storage {
 #[test]
 fn a_transferred_cell_retains_its_slab_until_the_receiver_releases_it() {
     let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let retained = transfer(32);
-    assert_eq!(retained.slab_bytes, 64 * 1024);
-    assert_eq!(retained.mapped_bytes, 0);
+    with_array_factory(|factory| {
+        let retained = transfer(32, factory);
+        assert_eq!(retained.slab_bytes, 64 * 1024);
+        assert_eq!(retained.mapped_bytes, 0);
+    });
 }
 
 #[test]
 fn a_transferred_large_array_retains_only_its_mapping() {
     let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let retained = transfer(4096);
-    assert_eq!(retained.slab_bytes, 0);
-    assert_eq!(retained.mapped_bytes, 4096 * 8 + 64);
+    with_array_factory(|factory| {
+        let retained = transfer(4096, factory);
+        assert_eq!(retained.slab_bytes, 0);
+        assert_eq!(retained.mapped_bytes, 4096 * 8 + 64);
+    });
 }
 
 const RETAINED_HEADERS: &str = r#"

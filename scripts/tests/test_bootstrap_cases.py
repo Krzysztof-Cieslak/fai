@@ -213,6 +213,36 @@ class CaptureTests(unittest.TestCase):
 
 
 class PropertyTests(unittest.TestCase):
+    def test_the_dedicated_inference_binary_has_property_names_without_a_prefix(self):
+        case = program("generatedCheck", "", [{"answer": "Bool"}, []])
+        row = cases.properties({cases.TYPE_PROPERTIES: {"boolean": [case]}})
+        self.assertEqual(row["tests"], {"fai-tests::properties::boolean": {"requests": 1, "sources": 1}})
+
+    def test_same_warning_twice_is_distinct_from_one_diagnostic(self):
+        warning = ["FAI4002", False, 15, 24]
+        with self.assertRaisesRegex(obs.Difference, "diagnostic codes"):
+            obs.generated_check([{}, [warning] * 2], [{}, [warning]])
+
+    def test_generated_error_must_keep_its_source_coordinates(self):
+        with self.assertRaisesRegex(obs.Difference, "diagnostic codes"):
+            obs.generated_check([{}, [["FAI4001", True, 2, 4]]], [{}, [["FAI4001", True, 2, 5]]])
+
+    def test_rejected_match_uses_only_the_diagnostic_declaration(self):
+        row = {"ok": False, "module": "P", "bindings": {}, "headers": {"P.f": ["public", True]},
+               "diagnostics": [{"path": "M.fai", "span": [15, 16], "message": "missing", "code": "FAI4001"}],
+               "warnings": [], "rejectedSignatures": {"P.f": "T -> Int"}}
+        source = program("generatedCheck", "", None)
+        self.assertEqual(obs.query_answer(source, row, "M.fai"), [{"f": "T -> Int"}, [["FAI4001", True, 15, 16]]])
+        row["bindings"]["P.f"] = {"type": "T -> Int"}
+        with self.assertRaisesRegex(ValueError, "unverified signature"):
+            obs.query_answer(source, row, "M.fai")
+
+    def test_determinism_requires_both_checker_invocations(self):
+        item = {"kind": "generatedCheck", "query": True, "expected": [{"answer": "Bool"}, []]}
+        result = {"queryAssertions": True, "observations": [{"evidence": {"answer": item["expected"]}}] * 256}
+        with self.assertRaisesRegex(obs.Difference, "complete generated trials"):
+            cases.check_generated("inference_is_deterministic", [item] * 256, result)
+
     def test_a_named_unit_case_cannot_replace_a_generated_law(self):
         groups = {"fai-types::prop_tests::symmetric": {("TypeLawTests", "symmetric")}}
         names = {("TypeLawTests", "9:symmetric", "symmetric")}
@@ -275,6 +305,268 @@ class PropertyTests(unittest.TestCase):
         self.assertEqual(obs.owner_predicate("ownerOp", ["@cons"], definition), ["@cons", True])
         entry["blocks"][0]["steps"][0][3][1][0] = "Other"
         self.assertEqual(obs.owner_predicate("ownerOp", ["@cons"], definition), ["@cons", False])
+
+
+class ReductionTests(unittest.TestCase):
+    def setUp(self):
+        self.steps = [["eval", 2, 0, ["part", 0], [1], None], ["eval", 3, 0, ["apply"], [2, 0], None]]
+        self.fn = {"id": ["M", "run"], "entry": {"blocks": [{"steps": self.steps}]}}
+
+    def test_an_unboxed_dictionary_can_still_project_its_method(self):
+        case = program("choiceAccess", "run", ["(field ", False])
+        self.assertEqual(obs.reduced_access(case, self.fn), ["(field ", True])
+
+    def test_an_unrelated_projection_does_not_prove_dynamic_dispatch(self):
+        self.steps[1][4] = [1, 0]
+        with self.assertRaisesRegex(ValueError, "unrelated to receiver"):
+            obs.reduced_access(program("choiceAccess", "run", ["(field ", True]), self.fn)
+
+    def test_another_module_cannot_supply_the_shadowing_operator(self):
+        self.steps[1][3] = ["call", ["Prelude", ">>"]]
+        case = program("choiceAccess", "run", ["@>>", True])
+        self.assertEqual(obs.reduced_access(case, self.fn), ["@>>", False])
+
+    def test_a_retained_function_must_belong_to_the_original_module(self):
+        self.steps[1][3] = ["call", ["M", "transform"]]
+        case = program("retainedCallee", "run", ["A", "transform", True])
+        self.assertEqual(obs.reduced_access(case, self.fn), ["A", "transform", False])
+
+    def test_false_flags_are_never_used_as_predicate_results(self):
+        self.steps.extend([["eval", 4, 0, ["closure", 2], [0], None],
+                           ["eval", 5, 0, ["make", 0], [4], None]])
+        self.assertEqual(obs.reduced_access(program("choiceAccess", "run", ["closure", False]), self.fn),
+                         ["closure", True])
+        self.assertEqual(obs.reduced_access(program("choiceAccess", "run", ["(data ", False]), self.fn),
+                         ["(data ", True])
+
+
+class ClosurePlacementTests(unittest.TestCase):
+    def setUp(self):
+        self.steps = [["eval", 1, 0, ["global", ["M", "add"]], [], None],
+                      ["eval", 2, 0, ["apply"], [1, 0], None],
+                      ["eval", 3, 0, ["closure", 5], [0], None]]
+        self.entry = {"blocks": [{"steps": self.steps}], "closures": [[2, "heap"], [3, "stack"]]}
+
+    def query(self, marker, kind="closureAccess"):
+        return obs.closure_access(program(kind, "make", [marker, None]), self.entry)[1]
+
+    def test_a_partial_application_is_distinct_from_a_lambda(self):
+        self.assertTrue(self.query("(app @add"))
+        self.assertFalse(self.query("closure/heap"))
+
+    def test_a_lambda_is_counted_at_its_actual_placement(self):
+        self.assertEqual(self.query("closure/stack", "closureAccessCount"), 1)
+        self.assertFalse(self.query("app stack"))
+
+    def test_a_different_global_does_not_satisfy_a_partial_target_predicate(self):
+        self.steps[0][3][1][1] = "other"
+        with self.assertRaisesRegex(obs.Difference, "partial application target"):
+            self.query("(app @add")
+
+    def test_a_missing_placement_cannot_prove_a_negative_predicate(self):
+        self.entry["closures"].clear()
+        with self.assertRaisesRegex(ValueError, "missing or duplicate"):
+            self.query("app stack")
+
+    def test_capture_free_data_cannot_claim_a_stack_closure(self):
+        self.steps[2][4].clear()
+        with self.assertRaisesRegex(ValueError, "capturing closure"):
+            self.query("closure/stack")
+
+    def test_the_whole_escape_profile_keeps_the_application_arity(self):
+        row = {"definition": {"entry": {"parameters": [0, 1, 2]}}, "escape": [2, "inspected", "retained"]}
+        self.assertEqual(obs.storage_answer("escapeArity", row), [2, -1, -2])
+
+    def test_a_boolean_escape_mask_cannot_stand_in_for_an_arity(self):
+        row = {"definition": {"entry": {"parameters": [0]}}, "escape": [True]}
+        with self.assertRaisesRegex(ValueError, "invalid escape profile"):
+            obs.storage_answer("escapeArity", row)
+
+
+class InlinedLambdaTests(unittest.TestCase):
+    def setUp(self):
+        self.case = {"test": "escape::tests::saturated_inline_lambda_still_stack_allocates"}
+        signature = {"reuse": None, "arguments": ["int"], "borrowed": [False], "result": "int"}
+        self.add = ["eval", 2, 0, ["arithmetic", "+"], [0, 1], None]
+        steps = [["eval", 1, 0, ["literal", 1], [], None], self.add]
+        entry = {"parameters": [0], "closures": [], "signature": signature,
+                 "blocks": [{"steps": steps, "exit": ["return", 2]}]}
+        self.definition = {"id": ["M", "make"], "entry": entry}
+        name = "ff_" + hashlib.sha256(b"M.make").hexdigest() + "_i_i"
+        function = {"signature": {"name": name, "params": ["i64"], "returns": ["i64"]}, "export": True}
+        self.batch = {"target": "x86_64-unknown-linux-gnu", "functions": [function]}
+
+    def verify(self):
+        normal = {"definition": self.definition, "owned": rebuild.digest(self.definition), "typed": "1" * 64,
+                  "instructions": self.batch, "batch": rebuild.digest(self.batch)}
+        proof = {"storage": {"definition": {"id": ["M", "make"]}}, "inlined": normal,
+                 "typed": "1" * 64, "answer": ["closure/stack", True]}
+        return obs.placement_after_inlining(self.case, proof)
+
+    def test_the_eliminated_lambda_keeps_the_original_arithmetic(self):
+        self.assertEqual(self.verify(), "arithmetic")
+
+    def test_the_wrong_operation_is_not_an_equivalent_inlining(self):
+        self.add[3][1] = "-"
+        with self.assertRaisesRegex(obs.Difference, "inlined lambda"):
+            self.verify()
+
+    def test_an_unapplied_lambda_cannot_disappear(self):
+        self.case["test"] = "escape::tests::under_applied_inline_lambda_stays_heap_allocated"
+        with self.assertRaisesRegex(ValueError, "lost an escaping closure"):
+            self.verify()
+
+
+class LoopQueryTests(unittest.TestCase):
+    def setUp(self):
+        self.body = {"steps": [["eval", 3, 0, ["apply"], [0, 2], None],
+                               ["eval", 4, 0, ["native", ["set", "dynamic", "checked"]], [1, 2, 3], None]],
+                     "exit": ["recur", [0, 4, 3]]}
+        self.entry = {"parameters": [0, 1, 2], "counts": [[0, "header"]], "blocks": [self.body]}
+        self.row = {"definition": {"entry": self.entry},
+                    "loopFacts": {"layout": [True, True, False], "callback": [0, 1]}}
+
+    def test_a_slot_update_preserves_the_source_layout(self):
+        self.assertEqual(obs.loop_analysis("loopLayout", self.row), [True, True, False])
+
+    def test_growth_cannot_keep_the_same_layout_proof(self):
+        self.body["steps"][1][3][1][0] = "push"
+        with self.assertRaisesRegex(obs.Difference, "layout on every edge"):
+            obs.loop_analysis("loopLayout", self.row)
+
+    def test_one_replacement_path_invalidates_a_layout_fact(self):
+        self.entry["blocks"].append({"steps": [], "exit": ["recur", [0, 2, 1]]})
+        with self.assertRaisesRegex(obs.Difference, "layout on every edge"):
+            obs.loop_analysis("loopLayout", self.row)
+
+    def test_an_invariant_callback_has_one_arity(self):
+        self.assertEqual(obs.loop_analysis("callbackArity", self.row), 1)
+
+    def test_a_mixed_arity_parameter_cannot_be_precomputed(self):
+        self.body["steps"].append(["eval", 5, 0, ["apply"], [0, 1, 2], None])
+        with self.assertRaisesRegex(obs.Difference, "invariant callback"):
+            obs.loop_analysis("callbackArity", self.row)
+
+    def test_a_callback_swapped_at_one_site_is_not_invariant(self):
+        self.entry["blocks"].append({"steps": [], "exit": ["recur", [1, 0, 2]]})
+        with self.assertRaisesRegex(obs.Difference, "invariant callback"):
+            obs.loop_analysis("callbackArity", self.row)
+
+    def test_non_recursive_calls_have_no_loop_entry(self):
+        self.body["exit"] = ["return", 3]
+        self.row["loopFacts"]["callback"] = None
+        self.assertIsNone(obs.loop_analysis("callbackArity", self.row))
+
+
+class StorageReplayTests(unittest.TestCase):
+    def setUp(self):
+        self.case = {**program("invariantLoan", "loop", [True, False, False]), "query": True}
+        self.shape = {"arguments": ["int", "float", "word"], "borrowed": [False, False, True],
+                      "result": "float", "reuse": None}
+        self.body = {"label": 0, "steps": [], "exit": ["recur", [8, 9, 2]]}
+        self.entry = {"parameters": [0, 1, 2], "blocks": [self.body], "signature": self.shape}
+        signature = {"name": "ff_" + hashlib.sha256(b"M.loop").hexdigest() + "_ifb_f",
+                     "params": ["i64", "f64", "i64"], "returns": ["f64"]}
+        self.row = {"definition": {"id": ["M", "loop"], "entry": self.entry},
+                    "batch": {"target": "x86_64-unknown-linux-gnu",
+                              "functions": [{"signature": signature, "export": True}]}}
+        self.proof = {"storage": self.row, "owned": rebuild.digest(self.row["definition"]),
+                      "batch": rebuild.digest(self.row["batch"]), "answer": [True, False, False]}
+
+    def test_borrowed_array_reaches_the_back_edge_with_no_count_operations(self):
+        obs.verify_storage(self.case, self.proof)
+
+    def test_another_owner_cannot_replace_a_loop_invariant(self):
+        self.body["exit"][1][2] = 4
+        self.proof["owned"] = rebuild.digest(self.row["definition"])
+        with self.assertRaisesRegex(ValueError, "invariant array owner"):
+            obs.verify_storage(self.case, self.proof)
+
+    def test_a_live_drop_must_change_the_reported_fact(self):
+        self.body["steps"].append(["drop", 2])
+        self.proof["owned"] = rebuild.digest(self.row["definition"])
+        with self.assertRaisesRegex(obs.Difference, "storage answer"):
+            obs.verify_storage(self.case, self.proof)
+
+    def test_a_changed_borrow_mask_must_match_the_recorded_digest(self):
+        self.shape["borrowed"][2] = False
+        with self.assertRaisesRegex(obs.Difference, "storage ownership"):
+            obs.verify_storage(self.case, self.proof)
+
+    def test_different_native_parameters_cannot_supply_the_observation(self):
+        self.row["batch"]["functions"][0]["signature"]["params"].pop()
+        self.proof["batch"] = rebuild.digest(self.row["batch"])
+        with self.assertRaisesRegex(obs.Difference, "native parameters"):
+            obs.verify_storage(self.case, self.proof)
+
+    def test_ownership_assertions_require_each_ordered_request(self):
+        test = "update_has_one_hash_and_one_probe_load_per_step"
+        group = {test: [{"kind": k, "query": True} for k in ("hashProbe", "hashUpdate")]}
+        with self.assertRaisesRegex(obs.Difference, "ownership queries"):
+            cases.check_ownership_requests("fai-tests::hash_update", group)
+
+    def test_an_unobserved_ownership_test_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "missing ownership assertion"):
+            cases.check_ownership_requests("fai-tests::result_callbacks", {})
+
+    def test_the_complete_builder_must_bound_the_whole_result(self):
+        self.row["resultBounds"] = [[{"Param": 0}, {"ResultLen": 0}, 0]]
+        self.assertFalse(obs.storage_answer("builderLength", self.row))
+        self.row["resultBounds"] = [[{"Param": 0}, {"ResultLen": 4294967295}, 0]]
+        self.assertTrue(obs.storage_answer("builderLength", self.row))
+
+    def test_slicing_requires_ownership_of_all_three_arguments(self):
+        intrinsic = ["primitive", "fai_bytes_slice", [], [], [True, False, False]]
+        self.body["steps"] = [["eval", 5, 0, ["intrinsic", intrinsic], [0, 1, 2], None]]
+        self.assertFalse(obs.storage_answer("consumingSlice", self.row))
+        intrinsic[-1][0] = False
+        self.assertTrue(obs.storage_answer("consumingSlice", self.row))
+
+    def test_a_callback_may_only_use_the_frame_during_its_lifetime(self):
+        self.entry["closures"] = [[3, "stack"]]
+        self.body["steps"] = [["eval", 3, 0, ["closure", 0], [2], None],
+                              ["eval", 4, 0, ["call", ["ResultCallbacks", "invoke"]], [3, 1], None]]
+        self.assertTrue(obs.storage_answer("stackCallback", self.row)[1])
+        self.body["steps"].reverse()
+        self.assertFalse(obs.storage_answer("stackCallback", self.row)[1])
+        self.body["steps"].reverse()
+        self.entry["closures"] = [[3, "heap"]]
+        self.assertFalse(obs.storage_answer("stackCallback", self.row)[1])
+
+
+class HashQueryTests(unittest.TestCase):
+    def setUp(self):
+        self.call = ["eval", 7, 0, ["apply"], [1, 2], None]
+        self.start = {"label": 0, "steps": [], "exit": ["branch", 3, 1, 2]}
+        self.left = {"label": 1, "steps": [self.call], "exit": ["jump", 3, []]}
+        self.right = {"label": 2, "steps": [self.call], "exit": ["jump", 3, []]}
+        self.done = {"label": 3, "steps": [], "exit": ["return", 7]}
+        self.entry = {"parameters": [0, 1], "blocks": [self.start, self.left, self.right, self.done],
+                      "signature": {}}
+
+    def test_exclusive_branches_invoke_the_updater_once(self):
+        self.assertEqual(obs.callback_count(self.entry, 1), 1)
+
+    def test_a_second_call_on_one_path_is_observable(self):
+        self.left["steps"].append(self.call)
+        self.assertEqual(obs.callback_count(self.entry, 1), 2)
+
+    def test_an_internal_cycle_cannot_hide_an_extra_call(self):
+        self.done["exit"] = ["jump", 1, []]
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            obs.callback_count(self.entry, 1)
+
+    def test_a_duplicate_label_cannot_replace_a_counted_block(self):
+        self.entry["blocks"].append(self.left)
+        with self.assertRaisesRegex(ValueError, "duplicate update block"):
+            obs.callback_count(self.entry, 1)
+
+    def test_the_probe_reports_both_loads_and_fallback_calls(self):
+        self.call[4][0] = 0
+        self.start["steps"] = [["eval", 4, 0, ["native", ["get"]], [3, 1], None],
+                               ["eval", 5, 0, ["call", ["HashDict", "insert"]], [4], None]]
+        row = {"definition": {"entry": self.entry}}
+        self.assertEqual(obs.storage_answer("hashProbe", row), [0, 1, True, False, 0])
 
 
 class WorkerIdentityTests(unittest.TestCase):

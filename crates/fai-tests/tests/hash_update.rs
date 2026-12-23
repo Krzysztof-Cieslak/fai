@@ -221,12 +221,35 @@ fn update_has_one_hash_and_one_probe_load_per_step() {
     let probe = fai_core::core_inlined(&db, file, Symbol::intern("updateIndex"));
     let root_ir = fai_core::pretty_def(&root);
     let probe_ir = fai_core::pretty_def(&probe);
-    assert_eq!(root_ir.matches("(hash ").count(), 1, "{root_ir}");
-    assert_eq!(probe_ir.matches("(hash ").count(), 0, "{probe_ir}");
-    assert_eq!(probe_ir.matches("(arrayGet ").count(), 1, "{probe_ir}");
-    assert!(!probe_ir.contains("@insert") && !probe_ir.contains("@getOr"));
-    assert_eq!(callback_calls(&root.entry().body, root.entry().params[1]), 1);
-    assert_eq!(callback_calls(&probe.entry().body, probe.entry().params[1]), 0);
+    let (root_hashes, root_calls) = fai_test_cases::embedded_value(
+        &db,
+        file,
+        "hashUpdate",
+        "updateOr",
+        (
+            root_ir.matches("(hash ").count(),
+            callback_calls(&root.entry().body, root.entry().params[1]),
+        ),
+    );
+    let (hashes, reads, inserts, defaults, calls) = fai_test_cases::embedded_value(
+        &db,
+        file,
+        "hashProbe",
+        "updateIndex",
+        (
+            probe_ir.matches("(hash ").count(),
+            probe_ir.matches("(arrayGet ").count(),
+            probe_ir.contains("@insert"),
+            probe_ir.contains("@getOr"),
+            callback_calls(&probe.entry().body, probe.entry().params[1]),
+        ),
+    );
+    assert_eq!(root_hashes, 1, "{root_ir}");
+    assert_eq!(hashes, 0, "{probe_ir}");
+    assert_eq!(reads, 1, "{probe_ir}");
+    assert!(!inserts && !defaults);
+    assert_eq!(root_calls, 1);
+    assert_eq!(calls, 0);
 }
 
 #[track_caller]
@@ -264,8 +287,10 @@ fn updater_requires_a_pure_arrow() {
     let mut db = FaiDatabase::new();
     fai_types::std_lib::load_std(&mut db);
     let id = db.add_source("M.fai".into(), "module M\neffect : Int -> Int / { Console }\nlet effect n =\n  let _ = stdConsole.writeLine \"called\"\n  n + 1\nlet invalid = HashDict.updateOr 0 effect 1 HashDict.empty\n".into());
-    let diagnostics = fai_tests::check_source_diagnostics(&db, db.source_file(id).unwrap());
-    assert!(diagnostics.iter().any(|d| d.code.as_str() == "FAI3001"), "{diagnostics:?}");
+    let file = db.source_file(id).unwrap();
+    let diagnostics = fai_tests::check_source_diagnostics(&db, file);
+    let codes = fai_test_cases::code_values(&db, file, "check", diagnostics.iter());
+    assert!(codes.iter().any(|code| code == "FAI3001"), "{diagnostics:?}");
 }
 
 #[test]

@@ -2,6 +2,7 @@
 //! Linked by the test harness and compiler dev dependencies only. An ordinary
 //! test run does no file I/O here.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -304,11 +305,28 @@ pub fn revisions(
     )
 }
 
+/// Compare one definition across the same revisions on each compiler. The
+/// Fai observations include the generated loops that belong to that caller.
+#[track_caller]
+pub fn definition_edits(groups: &[&[(&str, &str)]], name: &str, changes: &[bool]) {
+    let Some(rows) = revisions(groups, true) else { return };
+    assert_eq!(changes.len() + 1, rows.len());
+    let mut bodies = Vec::new();
+    for (warm, clean) in &rows {
+        assert_eq!(warm, clean, "incremental result for {name} differs from a clean build");
+        let entry = &warm["definitions"][name];
+        let body = entry["owned"].as_str().expect("missing caller ownership");
+        let loops = entry["generated"].as_object().expect("missing generated definitions");
+        bodies.push((body, loops));
+    }
+    assert_eq!(bodies.windows(2).map(|pair| pair[0] != pair[1]).collect::<Vec<_>>(), changes);
+}
+
 /// A test of a property printed by the Rust compiler. The other compiler
 /// answers the predicate from its own IR. It never needs to generate Rust
 /// pretty-printer output, and every requested predicate has its own receipt.
 pub struct Printed<'a> {
-    source: &'a str,
+    source: Cow<'a, str>,
     name: &'a str,
     kind: &'static str,
     text: String,
@@ -317,8 +335,13 @@ pub struct Printed<'a> {
 impl<'a> Printed<'a> {
     /// Bind the printed definition and the source program that produced it.
     #[must_use]
-    pub fn new(kind: &'static str, source: &'a str, name: &'a str, text: String) -> Self {
-        Self { source, name, kind, text }
+    pub fn new(
+        kind: &'static str,
+        source: impl Into<Cow<'a, str>>,
+        name: &'a str,
+        text: String,
+    ) -> Self {
+        Self { source: source.into(), name, kind, text }
     }
 
     /// Has the Rust rendering exposed this property?
@@ -327,7 +350,7 @@ impl<'a> Printed<'a> {
     pub fn contains(&self, needle: &str) -> bool {
         let (requested, found) = value(
             self.kind,
-            self.source,
+            &self.source,
             self.name,
             (needle.to_owned(), self.text.contains(needle)),
         );
@@ -341,7 +364,7 @@ impl<'a> Printed<'a> {
     pub fn occurrences(&self, needle: &str) -> usize {
         let (requested, count) = value(
             &format!("{}Count", self.kind),
-            self.source,
+            &self.source,
             self.name,
             (needle.to_owned(), self.text.matches(needle).count()),
         );
@@ -355,7 +378,7 @@ impl<'a> Printed<'a> {
     pub fn precedes(&self, left: &str, right: &str) -> bool {
         let (a, b, before) = value(
             &format!("{}Order", self.kind),
-            self.source,
+            &self.source,
             self.name,
             (left.to_owned(), right.to_owned(), self.text.find(left) < self.text.find(right)),
         );
@@ -464,6 +487,24 @@ pub fn embedded(db: &dyn Db, file: SourceFile, kind: &str, name: &str, expected:
         let path = file.path(db).as_str();
         save(kind, &[(path, file.text(db).as_str())], "embedded", path, name, expected);
     }
+}
+
+/// Supply the inspected value to a library assertion while retaining the
+/// authenticated module source and subject in both observation streams.
+#[track_caller]
+#[must_use]
+pub fn embedded_value<T: Serialize + DeserializeOwned>(
+    db: &dyn Db,
+    file: SourceFile,
+    kind: &str,
+    name: &str,
+    actual: T,
+) -> T {
+    if !enabled() {
+        return actual;
+    }
+    embedded(db, file, &format!("query:{kind}"), name, &actual);
+    answer(file.text(db), kind, name, actual)
 }
 
 /// Exercise a decoder's exact lexeme in pattern position, including signed

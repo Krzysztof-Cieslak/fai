@@ -118,6 +118,21 @@ let strict _ =
     Expect.isTrue "both arguments must execute before selecting the first" (signs = ["+", "/"])
   | _ -> Expect.fail source
 
+let forwarding _ =
+  let source rhs =
+    "choose : Int -> Int -> Int\nlet choose a b = " ++ rhs ++ "\nlet f x y = choose x y"
+  let run rhs db = load (source rhs) db
+  let (a, before) = run "a" base
+  let (b, same) = run "if (false) then b else (a)" a
+  let (c, changed) = run "if true then b else a" b
+  let (_, clean) = run "b" base
+  let (_, restored) = run "a" c
+  let ran reply = List.member (FunctionalBackend.Lower target) reply.trace.runs
+  match (same.result, changed.result) with
+  | (Ok (FunctionalBackend.Body left), Ok (FunctionalBackend.Body right)) ->
+    Expect.isTrue "only a different selected parameter reaches the caller" (not (ran same) && ran changed && ran restored && List.isEmpty (ops left) && List.isEmpty (ops right) && left <> right && same.result = before.result && changed.result = clean.result && restored.result = before.result)
+  | _ -> Expect.fail "missing forwarder"
+
 let directAlias bindings =
   let source = "let add x = x + 1\nlet f n =\n  " ++ bindings ++ "\n  k n"
   let (_, control) = load source (FunctionalBackend.configure { options with inline = false } base)
@@ -184,6 +199,13 @@ let tests = Test.describe "helper calls and operand order" [
     "+"
   ]),
   Test.test "const still evaluates the discarded operand" strict,
+  Test.test "an equivalent constant choice leaves the caller cached" forwarding,
+  Test.test "a forwarding choice still evaluates the other argument" (fun _ -> reduced "let pick x y = if true then x else y\nlet f x = pick x (1 / x)" [
+    "/"
+  ]),
+  Test.test "a possibly trapping condition cannot be dropped" (fun _ -> reduced "let pick x = if 1 / x = 0 then x else x\nlet f x = pick x" [
+    "/"
+  ]),
   Test.test "recognize a binary arithmetic wrapper" (fun _ ->
     primitive "let f a b = a + b" (Some { operation = NativeRule.Arithmetic "+", slots = [0, 1] })),
   Test.test "a wrapper records the exact source permutation" (fun _ ->

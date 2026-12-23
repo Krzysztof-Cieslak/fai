@@ -162,6 +162,21 @@ let offset n op =
   | Machine.Load Machine.I64 _ value -> n = value
   | _ -> false
 
+let head _ =
+  let text =
+    "f : 'a -> List 'a -> 'a\nlet f fallback xs = match xs with | [] -> fallback | x :: _ -> x"
+  let acquires block =
+    match (block.params, block.ops, block.exit) with
+    | ([Machine.I64], [Machine.Load Machine.I64 0 8, Machine.Call sig [1]], Machine.Return [2]) ->
+      sig.name = "fai_dup"
+    | _ -> false
+  let load op =
+    match op with
+    | Machine.Load _ _ _ -> true
+    | _ -> false
+  ScalarCodeTests.inspect text (fun fn ->
+    List.any acquires fn.blocks && List.length (List.filter load (ScalarCodeTests.operations fn)) = 1 && count "fai_data_field" fn = 0 && count "fai_box_float" fn = 0)
+
 let tail _ =
   let text =
     "f : List String -> List String\nlet f xs = match xs with | [] -> [] | x :: rest -> rest"
@@ -263,6 +278,7 @@ let tests = Test.describe "field transfers" [
   Test.test "an incomplete arm cannot transfer the full cell" partial,
   Test.test "a borrowed union arm keeps ordinary child projections" borrowed,
   Test.test "a Float conversion keeps the field extraction boundary" converted,
+  Test.test "a generic cons head is the uniform slot at offset eight" head,
   Test.test "an escaping list tail acquires its own reference at offset sixteen" tail,
   Test.test "a row getter selects the header and checks the full scalar bit index" dynamic,
   Test.test "a binary union can load the final uniform slot of eight" (fun _ -> binary 8),

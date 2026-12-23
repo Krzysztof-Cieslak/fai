@@ -19,6 +19,7 @@ internal type Key =
   | Eligible Global.Name
   | Wrapper Global.Name
   | Helpers Global.Name
+  | ElementTotal Global.Name
   | Factory Global.Name
   | LiteralProducer Global.Name
   | OptionalProducer Global.Name
@@ -53,6 +54,7 @@ internal type Value =
   | Helper (Option FunctionInfo.Typed)
   | Forward (Option NativeRule.Wrapper)
   | HelpersOf FunctionalOptimize.Helpers
+  | Total Bool
   | Body Anf.Definition
   | Components (Dict Global.Name (List Global.Name))
   | Loans ScalarBorrow.Signatures
@@ -241,13 +243,29 @@ let lowered controls helpers source factories =
 let lowerWith controls helpers typed factories literals =
   templates ScalarTemplate (ScalarVariants.requests controls typed) Dict.empty (emitBody controls helpers typed factories literals)
 
+elementFacts : List Global.Name -> Set Global.Name -> (Set Global.Name -> Step) -> Step
+let elementFacts remaining known finish =
+  match remaining with
+  | [] -> finish known
+  | id :: rest ->
+    Query.Demand (ElementTotal id) (fun answer ->
+      match answer with
+      | Total true -> elementFacts rest (Set.insert id known) finish
+      | _ -> elementFacts rest known finish)
+
+let elementTotal result =
+  match semantic result with
+  | FunctionalQueries.Checked typed -> Query.Done (Total (Pipeline.totalFunction typed))
+  | _ -> Query.Done (Total false)
+
 let emitBody controls helpers typed factories literals scalar =
   let family = ScalarVariants.prepare typed scalar
-  let emit known =
-    match FunctionalLower.family controls helpers factories literals known family with
+  let emit totals known =
+    match FunctionalLower.family controls helpers factories literals known totals family with
     | Ok definition -> Query.Done (Body definition)
     | Err why -> rejected typed.body.id why
-  wrappers (NativeRule.requests controls family.caller) Dict.empty emit
+  let finish totals = wrappers (NativeRule.requests controls family.caller) Dict.empty (emit totals)
+  elementFacts (Set.toList (Pipeline.requests controls family.caller)) Set.empty finish
 
 wrappers : List Global.Name -> NativeRule.Wrappers -> (NativeRule.Wrappers -> Step) -> Step
 let wrappers pending known emit =
@@ -744,6 +762,7 @@ let evaluate key =
   | SourceComponent id -> Query.Demand SourceGroups (component id)
   | CallGroups members -> edges members Dict.empty
   | Eligible id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) eligible
+  | ElementTotal id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) elementTotal
   | Wrapper id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) wrapper
   | Helpers id ->
     Query.Demand (Frontend (FunctionalQueries.Represented id)) (fun result ->

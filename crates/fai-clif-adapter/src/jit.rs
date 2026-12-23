@@ -222,7 +222,12 @@ impl TestImage {
 
     /// Run a complete fixture through the validated launcher and builder.
     pub fn run(self) -> i32 {
-        fai_runtime::with_program_args(&[], || {
+        self.run_with_args(&[])
+    }
+
+    /// Invoke a test harness with its own generator and case arguments.
+    pub fn run_with_args(self, arguments: &[String]) -> i32 {
+        fai_runtime::with_program_args(arguments, || {
             if self.concurrent {
                 fai_runtime::run_entry_concurrent(self.entry, self.runtime)
             } else {

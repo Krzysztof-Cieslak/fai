@@ -208,10 +208,10 @@ def execute(program, args=(), *, timeout=60):
                            "peakRssKiB": rss[0], "executionNs": elapsed}
 
 
-def build(tools, directory, files, mode="default", extra=()):
+def build(tools, directory, files, mode="default", extra=(), *, timeout=150):
     start = time.perf_counter_ns()
     command = tools("build", mode, directory)
-    row = scalar.validated(run_json([*command, *extra, "--", *files]))
+    row = scalar.validated(run_json([*command, *extra, "--", *files], timeout=timeout))
     elapsed = time.perf_counter_ns() - start
     check(row["ok"] and row["program"] and not any(o["hit"] for o in row["objects"]),
           f"{directory.name}: expected isolated build, got {row['diagnostics'][:4]}")

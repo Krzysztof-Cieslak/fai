@@ -8,6 +8,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+#[path = "support/loopback.rs"]
+mod loopback;
+
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn read_request(stream: &mut std::net::TcpStream) -> String {
@@ -47,7 +50,7 @@ fn check(
     expected_output: &str,
 ) {
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback::listener(1);
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let done = Arc::new(AtomicBool::new(false));

@@ -103,6 +103,18 @@ fn full_width_payload_outlives_the_retained_root() {
     assert_eq!((rt::live_count(), rt::live_bytes()), baseline);
 }
 
+// The Rust worker receives an annotated tree. An instruction-only worker
+// must independently check the corresponding cursor operations on its wire.
+pub(crate) trait SearchEvidence {
+    fn assert_search(&self, json: &str);
+}
+
+impl SearchEvidence for fai_core::wire::WireBundle {
+    fn assert_search(&self, json: &str) {
+        assert!(json.contains("\"resource_free\":true"));
+    }
+}
+
 #[test]
 fn resource_free_search_metadata_survives_worker_transport() {
     let _guard = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -111,7 +123,7 @@ fn resource_free_search_metadata_survives_worker_transport() {
     let id = db.add_source("Main.fai".into(), SOURCE.into());
     let bundle = fai_driver::build_run_bundle(&db, db.source_file(id).unwrap()).bundle.unwrap();
     let json = serde_json::to_string(&bundle).unwrap();
-    assert!(json.contains("\"resource_free\":true"));
+    bundle.assert_search(&json);
     let bundle = fai_driver::bundle_from_slice(json.as_bytes()).unwrap();
     rt::capture_start();
     assert_eq!(fai_driver::jit_run_bundle(&bundle), 0);

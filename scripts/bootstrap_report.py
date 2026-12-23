@@ -8,6 +8,7 @@ from pathlib import Path
 import bootstrap_cases as compiler_cases
 import bootstrap_measure as measure
 from bootstrap_native import check
+import bootstrap_perceus as perceus
 import bootstrap_qualification as qualification
 import bootstrap_rebuild as rebuild
 import bootstrap_receipts as receipts
@@ -52,10 +53,12 @@ def mib(value):
 
 def grouped_results(suites):
     """Report complete phase libraries separately from selected integration tests."""
-    groups = {"Compiler libraries": Counter(), "Integration tests": Counter()}
+    groups = {"Compiler libraries": Counter(), "Driver selections": Counter(), "Integration tests": Counter()}
     check(set(suites) == compiler_cases.targets(), "incomplete compiler test selection")
     for name, counts in suites.items():
         key = "Compiler libraries" if name in compiler_cases.LIBRARIES else "Integration tests"
+        if name == compiler_cases.cache.DRIVER:
+            key = "Driver selections"
         groups[key].update(counts)
     return groups
 
@@ -65,6 +68,32 @@ def test_counts(name, counts):
               ("observed", "partial", "counterpart", "different", "unavailable", "worker", "unmapped")]
     check(sum(values) == sum(counts.values()), f"{name}: unknown test classification")
     print(f"| {name} | {sum(values):,} | " + " | ".join(f"{x:,}" for x in values) + " |")
+
+
+def ownership_coverage(cases):
+    """Keep executable comparisons distinct from names and reviewed exclusions."""
+    inventory = cases["perceus"]
+    totals = Counter(inventory["totals"])
+    check(sum(totals.values()) == inventory["cases"], "inconsistent integration totals")
+    print("\n### Ownership tests\n")
+    print("These rows refer to tests counted above. Each row uses the original Rust assertions. "
+          "A control changes only the compiler's treatment of permanent data.\n")
+    print("| Target | Rust tests | Default passes | Pass with `no-static` |")
+    print("|---|---:|---:|---:|")
+    for name in perceus.CORE:
+        row = Counter(inventory["targets"][name])
+        passed = row["observed"] + row["image"]
+        changed = row["different"] + row["image-difference"]
+        check(passed + changed == sum(row.values()), "missing direct ownership assertions")
+        print(f"| `{name}` | {sum(row.values())} | {passed} | {changed} |")
+    print(f"\nLibtest listed {inventory['cases']:,} integration cases in {len(inventory['targets'])} targets. "
+          f"The audit records {totals['excluded']} named exclusions, {totals['worker']} worker entries and "
+          f"{totals['private']} additional private assertions with executed Fai counterparts. "
+          "See `perceus/coverage.tsv` for each name, execution path and exclusion reason.")
+    direct = cases["retained"]
+    print(f"\nThe image comparison checked {direct['contracts']:,} inline contract invocations. "
+          f"{len(direct['rssKiB'])} native process tests also recorded current and peak RSS "
+          "before and after work. RSS and allocator counts have separate accounting domains.")
 
 
 def render(report, generations, checks):
@@ -148,18 +177,32 @@ def render(report, generations, checks):
           f"from those tests ({diagnostics['accepted']:,} accepted, {diagnostics['rejected']:,} rejected). "
           "Both used ordinary user files and their full standard library. These observations do not "
           "add Rust test identities.")
+    objects = cases["readers"]
+    print(f"\n{objects['passed']:,} of {objects['count']:,} original symbol predicates passed on the "
+          "complete emitted objects. "
+          f"{objects['controls']:,} differing predicates passed with `no-tokens`. "
+          "The report keeps all default differences, the exact failing assertions and the "
+          "alternative calling and ownership conventions.")
     direct = cases["retained"]
     print(f"\nThe retained-image runner passed {direct['passed']:,} of {direct['count']:,} "
-          f"additional Rust integration tests, including {direct['properties']:,} property tests. "
+          f"additional Rust assertions, including {direct['properties']:,} property tests. "
           f"The {len(direct['differences'])} allocation differences passed with `no-static`. "
           f"These tests used {direct['exports']:,} exports across {direct['programs']:,} source/control groups. "
-          "The original tests supplied arguments and checked returned values, ownership "
-          "and allocation behavior in the same process as each linked program.")
+          "The original tests supplied arguments and checked returned values, ownership, "
+           "storage, serialized worker instructions and linked executables.")
+    driver = cases["driver"]
+    ordinary, disabled, longer = driver["allocations"]
+    print(f"\nThe driver controls checked {driver['profile']['objects']} cache entries with a different build "
+          "identity. Two driver counterparts differ from Rust: a first-class comparison executes, and "
+          "a permanent base record keeps the caller key stable. With `no-static` the original reuse edit "
+          f"changes that key. A recursive builder allocated {ordinary} cells for 64 updates and {longer} "
+          f"for 16,384; `no-tokens` required {disabled} for 64 updates.")
     clients = checks["clients"]
     check(clients["manifest"]["compiler"] == second["output"]["executable"],
           "integration tests ran against a different compiler")
     print(f"\nThe installed self-build passed {clients['count']:,} Rust CLI, editor and executable "
           f"tests across {len(clients['binaries'])} integration binaries.")
+    ownership_coverage(cases)
     print("\n### Identical-source compiler controls\n")
     controls = checks["controls"]
     host = controls["host"]

@@ -8,12 +8,24 @@ fn indexing_loop_borrows_its_invariant_owner() {
     let mut db = FaiDatabase::new();
     fai_types::std_lib::load_std(&mut db);
     let id = db.add_source("M.fai".into(), "module M\npublic total : Int -> Float -> Array Float -> Float\nlet total i acc xs = if i >= Array.length xs then acc else total (i + 1) (acc + Array.unsafeGet i xs) xs\n".into());
-    let result = fai_rc::rc(&db, db.source_file(id).unwrap(), Symbol::intern("total"));
+    let file = db.source_file(id).unwrap();
+    let result = fai_rc::rc(&db, file, Symbol::intern("total"));
     let owner = result.entry().params[2].index();
     let text = fai_core::pretty_def(&result);
-    assert!(result.entry_param_borrowed(2), "{text}");
-    assert!(!text.contains(&format!("dup %{owner}")), "{text}");
-    assert!(!text.contains(&format!("drop %{owner}")), "{text}");
+    let (borrowed, duplicated, dropped) = fai_test_cases::checked_value(
+        &db,
+        file,
+        "invariantLoan",
+        "total",
+        (
+            result.entry_param_borrowed(2),
+            text.contains(&format!("dup %{owner}")),
+            text.contains(&format!("drop %{owner}")),
+        ),
+    );
+    assert!(borrowed, "{text}");
+    assert!(!duplicated, "{text}");
+    assert!(!dropped, "{text}");
 }
 
 #[test]

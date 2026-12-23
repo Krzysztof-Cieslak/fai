@@ -49,6 +49,119 @@ class InvocationTests(unittest.TestCase):
         self.row["exit"] = 0
         self.assertEqual(self.requests()[1], {self.key: {"M.main"}})
 
+    def test_a_driver_test_must_fetch_the_named_closure(self):
+        self.name = self.row["test"] = "build_tests::jit_compile_applies_a_named_function"
+        self.row["lookups"] = {"main": 1}
+        with self.assertRaisesRegex(Difference, "requested public closure"):
+            self.requests()
+
+    def test_a_jit_program_cannot_replace_a_linked_driver_test(self):
+        self.name = self.row["test"] = "build_tests::division_by_zero_aborts_at_runtime"
+        with self.assertRaisesRegex(ValueError, "wrong driver"):
+            self.requests()
+
+    def test_duplicate_dependency_identities_are_a_failed_worker_inspection(self):
+        self.name = self.row["test"] = retained.PACKAGES
+        self.data["transport"] = "worker"
+        del self.row["lookups"]
+        self.row["dependencyModules"] = [2, 1]
+        with self.assertRaisesRegex(Difference, "distinct dependency"):
+            self.requests()
+
+    def test_a_linked_test_uses_the_executable_digest(self):
+        del self.row["lookups"]
+        self.row["built"] = True
+        self.data["transport"] = "native"
+        requests, names = self.requests()
+        [key] = requests
+        self.assertEqual(names[key], {"M.main"})
+        replay = {**self.row, "image": "a" * 64}
+        images = {key: {"image": "b" * 64, "native": {"program": "a" * 64}}}
+        retained.paired({self.name: [self.row]}, {self.name: [replay]}, images)
+        replay["image"] = images[key]["image"]
+        with self.assertRaisesRegex(Difference, "applied closures"):
+            retained.paired({self.name: [self.row]}, {self.name: [replay]}, images)
+
+    def test_a_native_result_must_have_a_real_artifact(self):
+        self.data["transport"] = "native"
+        self.row["built"] = False
+        del self.row["lookups"]
+        with self.assertRaisesRegex(ValueError, "unsuccessful native build"):
+            self.requests()
+
+    def test_a_closure_lookup_does_not_prove_a_serialized_worker_ran(self):
+        self.data["transport"] = "worker"
+        with self.assertRaisesRegex(ValueError, "closure lookup"):
+            self.requests()
+
+    def test_a_worker_must_exit_successfully(self):
+        self.data["transport"] = "worker"
+        self.row["exit"] = 70
+        del self.row["lookups"]
+        with self.assertRaisesRegex(ValueError, "entry invocation"):
+            self.requests()
+
+    def serialized(self, test):
+        self.name = test
+        self.data["transport"] = "worker"
+        del self.row["lookups"]
+        self.row.update(test=test, exit=0)
+        self.row["entries"] = [
+            {"id": {"module": n.split(".")[0], "name": n.split(".")[1]}, "entry_borrowed": list(v)}
+            for n, v in retained.MASKS[test].items()
+        ]
+
+    def test_a_worker_must_check_every_named_entry(self):
+        self.serialized("byte_spans::byte_span_borrowing_survives_worker_serialization")
+        self.assertEqual(next(iter(self.requests()[1].values())), {"M.main", "Bytes.testAll", "Bytes.testSpan"})
+        self.row["entries"].pop()
+        with self.assertRaisesRegex(Difference, "worker borrow signatures"):
+            self.requests()
+
+    def test_a_scalar_cannot_be_reported_as_an_extra_loan(self):
+        self.serialized("text_slicing::slice_borrowing_survives_worker_serialization")
+        self.row["entries"][0]["entry_borrowed"][2] = True
+        with self.assertRaisesRegex(Difference, "worker borrow signatures"):
+            self.requests()
+
+    def test_inspection_of_the_mutual_wrapper_does_not_claim_execution(self):
+        self.serialized(retained.MEMBER)
+        with self.assertRaisesRegex(ValueError, "inspection-only"):
+            self.requests()
+
+    def test_the_wire_fault_cannot_be_replaced_by_an_ordinary_jit_trap(self):
+        self.name = "bytes_faults::full_width_negative_byte_index_survives_worker_transport"
+        self.row.update(test=self.name, fault=True)
+        del self.row["lookups"]
+        with self.assertRaisesRegex(ValueError, "fault worker"):
+            self.requests()
+
+    def test_an_intended_trap_requires_the_worker_receipt(self):
+        self.name = "array_repeat::full_width_repeat_count_checks_the_allocation_limit"
+        self.row.update(test=self.name, lookups={"factory": 1})
+        with self.assertRaisesRegex(ValueError, "fault worker"):
+            self.requests()
+
+    def test_a_program_cannot_switch_execution_modes_after_compilation(self):
+        self.data["transport"] = "native"
+        self.row.update(built=True)
+        del self.row["lookups"]
+        key = rebuild.digest(self.data)
+        with self.assertRaisesRegex(ValueError, "execution path"):
+            retained.paired({self.name: [self.row]}, {self.name: [self.replay]}, {key: {"image": "1" * 64}})
+
+    def test_a_single_header_window_cannot_replace_the_two_sizes(self):
+        self.name = "perceus_storage::retained_mapped_headers_release_all_mappings"
+        self.row.update(test=self.name, lookups={"headerStorage": 1})
+        with self.assertRaisesRegex(Difference, "short and long"):
+            self.requests()
+
+    def test_runtime_only_allocation_cannot_replace_the_compiled_factory(self):
+        self.name = "perceus_storage::fixed_concurrency_keeps_mapping_retention_bounded"
+        self.row.update(test=self.name, scope="Transfer")
+        with self.assertRaisesRegex(Difference, "compiled array factory"):
+            self.requests()
+
     def test_no_case_passes_without_an_invocation(self):
         with self.assertRaisesRegex(ValueError, "missing test invocation"):
             retained.receipts(self.name, self.log().replace(retained.MARKER, b""))
@@ -147,13 +260,80 @@ class InvocationTests(unittest.TestCase):
             with patch.dict(retained.os.environ, {"FAI_RETAINED_IMAGES": "/stale", "PROPTEST_CASES": "1"}), \
                     patch.object(retained.subprocess, "run") as command:
                 command.return_value.stdout = self.log()
+                command.return_value.stderr = b"negative peer control\n"
                 command.return_value.returncode = 0
                 retained.invoke("/binary", self.name, output / "reference.log")
                 args = command.call_args
+                self.assertEqual((output / "reference.stderr").read_bytes(), b"negative peer control\n")
+                self.assertEqual((output / "reference.log").read_bytes(), self.log())
                 self.assertEqual(args.args[0], ["/binary", "--exact", self.name, "--test-threads=1", "--show-output"])
                 self.assertEqual(args.kwargs["env"]["PROPTEST_RNG_SEED"], "42")
                 self.assertNotIn("PROPTEST_CASES", args.kwargs["env"])
                 self.assertNotIn("FAI_RETAINED_IMAGES", args.kwargs["env"])
+
+    def test_stable_ports_are_confined_to_an_unshared_network(self):
+        env = {}
+        command = retained.loopback(["/test", "--exact", "http::example"], "/images", env)
+        self.assertIn("--unshare-all", command)
+        self.assertIn("--disable-userns", command)
+        self.assertNotIn("--share-net", command)
+        self.assertEqual(env["FAI_RETAINED_IMAGES"], "/images")
+        self.assertEqual(command[-3:], ["/tests/suite", "--exact", "http::example"])
+
+    def test_repeated_trust_and_server_fields_use_one_disposable_identity(self):
+        cert = "-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n"
+        key = "-----BEGIN PRIVATE KEY-----\nYg==\n-----END PRIVATE KEY-----\n"
+        self.data["files"]["M.fai"] = json.dumps([cert, key, cert])
+        self.assertEqual(json.loads(retained.loopback_pair([self.row])), [cert, key])
+        self.data["files"]["M.fai"] += json.dumps(cert.replace("YQ", "Yw"))
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            retained.loopback_pair([self.row])
+
+
+class WorkerBorrowTests(unittest.TestCase):
+    def setUp(self):
+        self.shape = {"reuse": None, "arguments": ["int", "word"], "result": "option", "borrowed": [False, True]}
+        self.entry = {"parameters": [0, 1], "signature": self.shape, "tree": 1, "cursors": [1, 7, 9],
+                      "loans": [1, 7, 9], "blocks": [{"exit": ["recur", [0, 7]]}, {"exit": ["recur", [0, 9]]}]}
+        self.definition = {"id": ["Main", "find"], "entry": self.entry}
+        self.name = "Main.find"
+        self.signature = {"name": space.symbol(self.name).removesuffix("closure") + "ib_n",
+                          "params": ["i64", "i64"], "returns": ["i64"]}
+        self.ops = [{"call": ["fai_data_peek", [1, i]]} for i in (0, 3)]
+        self.unit = {"target": "x86_64-unknown-linux-gnu",
+                     "functions": [{"signature": self.signature, "export": True, "blocks": [{"ops": self.ops}]}]}
+
+    def verify(self):
+        facts = {"definition": self.definition, "owned": rebuild.digest(self.definition)}
+        retained.check_worker_entry(self.name, self.unit, facts, [False, True], tree=True)
+
+    def test_serialized_search_borrows_both_descendants(self):
+        self.verify()
+
+    def test_ownership_cannot_be_inferred_from_the_function_name_alone(self):
+        self.entry["loans"].pop()
+        with self.assertRaisesRegex(ValueError, "borrow both descendants"):
+            self.verify()
+
+    def test_runtime_argument_slots_do_not_identify_their_loans(self):
+        self.signature["name"] = self.signature["name"].replace("_ib_n", "_iv_n")
+        with self.assertRaisesRegex(ValueError, "lost a loan"):
+            self.verify()
+
+    def test_missing_descendant_read_is_rejected(self):
+        self.ops.pop()
+        with self.assertRaisesRegex(ValueError, "borrow both descendants"):
+            self.verify()
+
+    def test_two_back_edges_cannot_cover_the_same_child(self):
+        self.entry["blocks"][1]["exit"][1][1] = 7
+        with self.assertRaisesRegex(ValueError, "borrow both descendants"):
+            self.verify()
+
+    def test_the_ownership_snapshot_must_belong_to_that_worker(self):
+        with self.assertRaisesRegex(Difference, "serialized ownership"):
+            retained.check_worker_entry(self.name, self.unit, {"definition": self.definition, "owned": "0" * 64},
+                                        [False, True], tree=True)
 
 
 class ControlTests(unittest.TestCase):
@@ -199,7 +379,7 @@ class ControlTests(unittest.TestCase):
 class AllocationTests(unittest.TestCase):
     def setUp(self):
         self.name = "shared_int_boxes::an_untaken_branch_does_not_allocate_its_integer_box"
-        self.row = {"test": self.name, "lookups": {"choose": 1}}
+        self.row = {"test": self.name, "input": {}, "lookups": {"choose": 1}}
         self.raw = (f"test {self.name} ... FAILED\nthread '{self.name}' panicked at shared_int_boxes.rs:\n".encode()
                     + b"assertion `left == right` failed: only the selected tuple is constructed\n"
                     + b"  left: 0\n right: 1\n" + retained.MARKER + rebuild.canonical(self.row)
@@ -228,6 +408,24 @@ class AllocationTests(unittest.TestCase):
     def test_a_panic_does_not_excuse_a_missing_closure_receipt(self):
         with self.assertRaisesRegex(ValueError, "missing test invocation"):
             retained.receipts(self.name, self.raw.replace(retained.MARKER, b""), difference=True)
+
+    def site(self, source):
+        path = "crates/fai-tests/bootstrap/../tests/shared_int_boxes.rs"
+        raw = self.raw.replace(b"shared_int_boxes.rs:", f"{path}:2:5:".encode())
+        return retained.allocation_site(self.name, raw, {"shared_int_boxes": source})
+
+    def test_correct_failing_allocation_site(self):
+        source = ('fn an_untaken_branch_does_not_allocate_its_integer_box() {\n'
+                  '    assert_eq!(allocations, 1, "only the selected tuple is constructed");\n}\n')
+        self.assertEqual(self.site(source)["line"], 2)
+
+    def test_wrong_allocation_owner(self):
+        with self.assertRaisesRegex(Difference, "allocation assertion owner"):
+            self.site('fn other() {\n    assert_eq!(allocations, 1, "only the selected tuple is constructed");')
+
+    def test_wrong_allocation_expression(self):
+        with self.assertRaisesRegex(Difference, "allocation predicate"):
+            self.site('fn an_untaken_branch_does_not_allocate_its_integer_box() {\n    assert_eq!(value, 1);')
 
 
 class LiteralStorageTests(unittest.TestCase):
@@ -273,6 +471,40 @@ class LiteralStorageTests(unittest.TestCase):
         self.literal["bytes"][8] = 3
         with self.assertRaisesRegex(Difference, "permanent pair"):
             self.compare()
+
+
+class LinkedImageTests(unittest.TestCase):
+    def setUp(self):
+        self.batches = {"$launcher": {"functions": ["start"]}, "M.main": {"functions": ["entry"]}}
+        hashes = [hashlib.sha256(intrinsics.encode(batch)).hexdigest() for batch in self.batches.values()]
+        self.native = {"batches": "c" * 64, "program": "d" * 64, "objects": {h: "e" * 64 for h in hashes}}
+
+    def test_every_object_request_has_a_linked_digest(self):
+        retained.verify_link(self.native, self.batches)
+
+    def test_an_unlinked_batch_cannot_witness_an_execution(self):
+        with self.assertRaisesRegex(ValueError, "missing native link"):
+            retained.verify_link({"batches": "c" * 64}, self.batches)
+
+    def test_a_different_entry_cannot_use_the_same_object_receipt(self):
+        self.batches["M.main"]["functions"] = ["other"]
+        with self.assertRaisesRegex(Difference, "linked object requests"):
+            retained.verify_link(self.native, self.batches)
+
+    def test_an_unaccounted_object_is_rejected(self):
+        self.native["objects"]["9" * 64] = "f" * 64
+        with self.assertRaisesRegex(Difference, "linked object requests"):
+            retained.verify_link(self.native, self.batches)
+
+    def test_the_executable_digest_cannot_be_a_filename(self):
+        self.native["program"] = "program"
+        with self.assertRaisesRegex(ValueError, "invalid native executable"):
+            retained.verify_link(self.native, self.batches)
+
+    def test_each_object_must_have_a_valid_digest(self):
+        self.native["objects"][next(iter(self.native["objects"]))] = ""
+        with self.assertRaisesRegex(ValueError, "object digest"):
+            retained.verify_link(self.native, self.batches)
 
 
 class ImageTests(unittest.TestCase):

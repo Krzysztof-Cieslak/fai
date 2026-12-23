@@ -14,6 +14,10 @@ import compiler
 
 CLIENT = "/kit/bin/fai"
 MARKER = b"FAI_BOOTSTRAP_TEST_CLIENT: completed"
+NATIVE = {
+    "concurrency": ("aot_built_concurrent_program_runs", "aot_concurrent_program_runs_on_a_single_worker"),
+    "net": ("aot_built_tcp_echo_runs",),
+}
 
 
 def suites(root):
@@ -23,7 +27,7 @@ def suites(root):
         check('env!("CARGO_BIN_EXE_fai")' in path.read_text(encoding="utf-8"),
               f"{path}: verify how this test invokes the compiler")
         targets[f"fai-cli::{path.stem}"] = path
-    for name in ("cli", "native"):
+    for name in ("cli", "native", *NATIVE):
         targets[f"fai-tests::{name}"] = root / f"crates/fai-tests/tests/{name}.rs"
     for path in sorted((root / "crates/fai-lsp/tests").glob("*.rs")):
         targets[f"fai-lsp::{path.stem}"] = path
@@ -146,6 +150,10 @@ def run(root, kit, profile, directory, manifest):
           and identity["sourceId"] == manifest["sources"] == rebuild.digest(
               [source, rebuild.inventory(root / "compiler/src")]), "incorrect installed compiler")
     tests = {name: cases.list_tests(path) for name, path in binaries.items()}
+    for module, selected in NATIVE.items():
+        group = f"fai-tests::{module}"
+        check(set(selected) <= set(tests[group]), f"missing native {module} client cases")
+        tests[group] = list(selected)
     inventory = sorted(f"{name}::{test}" for name, entries in tests.items() for test in entries)
     check(len(set(inventory)) == len(inventory), "duplicate client test identity")
     (directory / "clients.txt").write_text("\n".join(inventory) + "\n", encoding="utf-8")

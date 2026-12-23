@@ -1,13 +1,18 @@
 //! Persistent server connections, ordered requests, and response lifetime.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use fai_db::Db;
 
 static SERIAL: Mutex<()> = Mutex::new(());
+
+#[path = "support/certificate.rs"]
+mod certificate;
+#[path = "support/loopback.rs"]
+mod loopback;
 
 const HANDLER: &str = r#"
 handle : Runtime -> Http.Request {} -> Result (Http.Response {}) String
@@ -61,7 +66,7 @@ fn server_config(
     peer: impl FnOnce(&mut BufReader<TcpStream>) + Send + 'static,
 ) {
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let coordinator = TcpListener::bind("127.0.0.1:0").unwrap();
+    let coordinator = loopback::listener(1);
     coordinator.set_nonblocking(true).unwrap();
     let port = coordinator.local_addr().unwrap().port();
     let client = std::thread::spawn(move || {
@@ -366,7 +371,7 @@ fn long_pipeline_repeatedly_releases_bounded_output_capacity() {
 }
 
 fn buffered_response_before_blocked_handler(aot: bool) {
-    let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gate = loopback::listener(2);
     gate.set_nonblocking(true).unwrap();
     let port = gate.local_addr().unwrap().port();
     let handler = format!(
@@ -714,9 +719,10 @@ fn native_server_reuses_connections_and_preserves_pipelined_bodies() {
 
 #[test]
 fn tls_server_reuses_one_session_for_multiple_requests() {
-    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let (cert, key) = certificate::pair("localhost");
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(certificate.cert.der().clone()).unwrap();
+    roots.add(CertificateDer::from_pem_slice(cert.as_bytes()).unwrap()).unwrap();
     let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -728,7 +734,7 @@ fn tls_server_reuses_one_session_for_multiple_requests() {
         HANDLER,
         "  let app = handle r",
         false,
-        Some((certificate.cert.pem(), certificate.key_pair.serialize_pem())),
+        Some((cert, key)),
         false,
         move |socket| {
             let session = rustls::ClientConnection::new(
@@ -751,7 +757,7 @@ fn tls_server_reuses_one_session_for_multiple_requests() {
 
 #[test]
 fn accept_failure_cancels_an_idle_connection_before_joining() {
-    let trigger = TcpListener::bind("127.0.0.1:0").unwrap();
+    let trigger = loopback::listener(3);
     trigger.set_nonblocking(true).unwrap();
     let port = trigger.local_addr().unwrap().port();
     let (stop, stopped) = std::sync::mpsc::channel();

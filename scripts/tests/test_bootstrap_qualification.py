@@ -64,10 +64,12 @@ class CoverageReportTests(unittest.TestCase):
         suites = {name: {} for name in cases.targets()}
         suites["fai-types"] = {"observed": 4, "counterpart": 3}
         suites["fai-core"] = {"observed": 1, "different": 2}
+        suites["fai-driver"] = {"counterpart": 2}
         suites["fai-fmt::format"] = {"partial": 1}
         suites["fai-tests::reuse"] = {"observed": 3, "different": 1}
         self.assertEqual(report.grouped_results(suites), {
             "Compiler libraries": {"observed": 5, "counterpart": 3, "different": 2},
+            "Driver selections": {"counterpart": 2},
             "Integration tests": {"observed": 3, "partial": 1, "different": 1},
         })
 

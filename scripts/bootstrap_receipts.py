@@ -8,6 +8,9 @@ import bootstrap_cases as cases
 import bootstrap_cli_cases as clients
 import bootstrap_diagnostics as diagnostics
 import bootstrap_differences as differences
+import bootstrap_driver as driver
+import bootstrap_perceus as perceus
+import bootstrap_readers as readers
 from bootstrap_native import check
 from bootstrap_observations import same
 import bootstrap_rebuild as rebuild
@@ -95,7 +98,7 @@ def comparisons(directory, summary, inputs, expected_cases, *, properties=None):
     sources = failures["sources"]
     check(rebuild.digest(sources) == inputs["assertionSources"], "Rust assertion sources changed")
     same("Rust failure sites", differences.failure_sites(directory, results, sources), failures["sites"])
-    separate = {"compiler", "reference", "retained", "diagnostics", "types"}
+    separate = {"compiler", "reference", "retained", "diagnostics", "types", "readers", "perceus", "driver"}
     same("compiler case observations", observed, {k: v for k, v in summary.items() if k not in separate})
     programs = diagnostics.selection(corpus)
     events = diagnostics.read_events(directory / "diagnostics.jsonl")
@@ -110,6 +113,8 @@ def comparisons(directory, summary, inputs, expected_cases, *, properties=None):
         check(re.fullmatch(r"fai-[a-z]+(?:::[a-z_]+)?", name), "unexpected Rust binary name")
         folder = reference / name.replace("::", "-")
         outcomes(folder, dict.fromkeys(group, True))
+        if name == cases.cache.DRIVER:
+            cases.cache.driver_receipt(folder, group)
         same("Rust test observations", group, cases.read_cases(folder, name, group))
         queries(directory, name, group, results[name])
     for instructions in (False, True):
@@ -123,7 +128,7 @@ def comparisons(directory, summary, inputs, expected_cases, *, properties=None):
                 native(folder, group, control[name], instructions=mode == "no-tokens")
             else:
                 queries(folder, name, group, control[name])
-    return set(rows)
+    return {name: state for name, (state, _) in rows.items()}
 
 
 def installed(directory, summary, inputs):
@@ -153,10 +158,36 @@ def installed(directory, summary, inputs):
     return names
 
 
-def independent_tests(compiler_tests, image_tests, client_tests):
+def object_readers(directory, summary, inputs):
+    """Reopen the source, ordered object requests, libtest outcomes and delivered ELF bytes."""
+    binary = readers.BINARY
+    names = summary["names"]
+    check(names and names == sorted(set(names)), "invalid object reader inventory")
+    reference = directory / "reference"
+    outcomes(reference, dict.fromkeys(names, True))
+    group = cases.read_cases(reference, binary, names)
+    results = read(directory / "results.json")
+    control = directory / "no-tokens"
+    disabled = read(control / "results.json")
+    check(set(results) == set(disabled) == {binary}, "unexpected object test binary")
+    queries(directory, binary, group, results[binary])
+    queries(control, binary, {test: group[test] for test in readers.TOKENS}, disabled[binary])
+    checked = readers.review(group, results[binary], disabled[binary])
+    failures = read(directory / "failures.json")
+    same("object assertion sources", inputs["readerSources"], rebuild.digest(failures["sources"]))
+    text = rebuild.regular(directory / (binary + "-assertions") / "stdout").read_text(encoding="utf-8")
+    sites = readers.failure_sites(text, failures["sources"])
+    same("object failure sites", failures["sites"], sites)
+    same("object reader observations", {**checked, "names": names, "failures": rebuild.digest(sites)},
+         {k: v for k, v in summary.items() if k not in {"compiler", "executable"}})
+    return ["fai-tests::" + name for name in names]
+
+
+def independent_tests(compiler_tests, image_tests, client_tests, reader_tests=()):
     """One Rust identity can contribute several facts but belongs to only one inventory."""
     all_names = set(compiler_tests)
-    for label, names in (("retained image", image_tests), ("installed client", client_tests)):
+    for label, names in (("retained image", image_tests), ("installed client", client_tests),
+                         ("object reader", reader_tests)):
         for name in names:
             check(name not in all_names, f"duplicate {label} test: {name}")
             all_names.add(name)
@@ -189,12 +220,15 @@ def suites(directory, summary):
 
 
 def verify_all(directory, report, summaries):
-    """Bind the three inventories to the verified builds and to each other."""
+    """Bind the inventories to the verified builds and to each other."""
     indices = {part: read(directory / f"{part}.json") for part in ("cases", "suites", "clients")}
     folders = {part: directory / index["directory"] / "observations" for part, index in indices.items()}
     expected = suites(folders["suites"], summaries["suites"])
     check(indices["suites"]["inputs"]["counterparts"] == indices["cases"]["inputs"]["counterparts"],
           "different compiler test mappings")
+    check(indices["suites"]["inputs"]["perceusLinks"] == indices["cases"]["inputs"]["perceusLinks"]
+          and indices["clients"]["inputs"]["inventory"] == indices["cases"]["inputs"]["clientCases"],
+          "different ownership or client test inventories")
     generations = report["generations"]
     check(summaries["cases"]["compiler"] == generations["two"]["executable"]
           and summaries["cases"]["retained"]["compiler"] == generations["two"]["executable"]
@@ -211,12 +245,27 @@ def verify_all(directory, report, summaries):
     diagnostics.identity(summaries["cases"]["diagnostics"], sdk["compiler"], report["sources"],
                          generations["two"]["executable"], report["adapter"], report["sdk"])
     diagnostics.validate_sources(summaries["cases"]["diagnostics"]["standard"], retained.standard(sdk))
-    checked = retained.verify(folders["cases"] / "retained", retained.standard(sdk),
-                              indices["cases"]["inputs"]["retained"])
+    inputs = indices["cases"]["inputs"]
+    driver_checks = driver.verify(folders["cases"] / "driver", inputs["driverSources"])
+    same("driver cache and comparison controls", summaries["cases"]["driver"], driver_checks)
+    check(all(compiler_tests["fai-driver::" + name] == "counterpart" for name in driver_checks["differences"]),
+          "driver differences cannot be counted as matching Rust assertions")
+    checked = retained.verify(folders["cases"] / "retained", retained.standard(sdk), inputs["retained"],
+                              inputs["packages"], inputs["allocationSources"])
     same("retained integration assertions", summaries["cases"]["retained"], checked)
+    objects = summaries["cases"]["readers"]
+    same("object test executable", checked["executable"], objects["executable"])
+    same("object compiler", checked["compiler"], objects["compiler"])
+    reader_tests = object_readers(folders["cases"] / "readers", objects, indices["cases"]["inputs"])
     same("retained differences", sorted(retained.STATIC), checked["differences"])
-    cases.verify_counterparts({name: {("NativeLiteralTests", data[-1])}
-                               for name, data in retained.STATIC.items()}, expected)
     client_tests = installed(folders["clients"], summaries["clients"], indices["clients"]["inputs"])
     image_tests = (folders["cases"] / "retained/cases.txt").read_text(encoding="utf-8").splitlines()
-    independent_tests(compiler_tests, image_tests, client_tests)
+    independent_tests(compiler_tests, image_tests, client_tests, reader_tests)
+    folder = folders["cases"] / "perceus"
+    verified = perceus.verify(folder, indices["cases"]["inputs"], compiler_tests,
+                              sorted(n.split("::", 1)[1] for n in image_tests), objects["names"],
+                              client_tests, checked["executable"])
+    same("ownership comparison inventory", summaries["cases"]["perceus"], verified)
+    links = cases.counterparts(folder / perceus.LINKS)
+    same("ownership correspondence count", summaries["suites"]["perceusLinks"], len(links))
+    cases.verify_counterparts(links, expected, properties=summaries["suites"]["declarations"]["properties"])

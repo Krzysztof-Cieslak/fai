@@ -20,6 +20,7 @@ CASES = {
     "tests::concurrent_array_set_guards_the_index_and_local_owner_before_storing": "float-store",
     "tests::concurrent_three_field_construction_uses_four_arguments": "reuse-three",
     "tests::concurrent_four_field_construction_respects_the_argument_register_budget": "reuse-four",
+    "tests::generic_list_head_needs_no_scalar_descriptor": "uniform-head",
     "tests::generic_local_drops_test_the_immediate_tag_before_calling_runtime": "tag-and-header",
     "tests::scalar_tree_search_updates_only_the_retained_root_count": "borrowed-root",
     "tests::single_buffer_loops_keep_layout_predicates_local": "one-descriptor",
@@ -42,6 +43,7 @@ SITES = {
     "float-store": (CODEGEN, 'assert_eq!(ir.matches("store.i64").count(), 1,'),
     "reuse-three": (CODEGEN, 'assert!(ir.contains("= (i64, i64, i64, i64) -> i64"),'),
     "reuse-four": (CODEGEN, 'assert!(ir.contains("= (i64, i64, i64, i64, i64) -> i64"),'),
+    "uniform-head": (CODEGEN, 'assert!(!ir.lines().any(|line| line.contains("load") && line.contains("+8")),'),
     "tag-and-header": (CODEGEN, 'assert_eq!(ir.matches("band_imm").count(), 2,'),
     "borrowed-root": (CODEGEN, 'assert_eq!(ir.lines().filter(|line| line.trim_start().starts_with("store")).count(), 1,'),
     "one-descriptor": (CODEGEN, 'assert_eq!(reads, 2,'),
@@ -274,6 +276,29 @@ def guarded_drops(blocks):
              operations([blocks[release[0]]], "call"))
 
 
+def uniform_head(entry, blocks):
+    """Distinguish the first compact cons slot from an extended descriptor at the same offset."""
+    same("owned fallback and borrowed list", [False, True], entry["signature"]["borrowed"])
+    fallback, owner = entry["parameters"]
+    same("sole list loan", [owner], entry["loans"])
+    reads = [(b, s) for b in entry["blocks"] for s in b["steps"] if s[0] == "eval" and s[3][0] == "field"]
+    [(block, field)] = reads
+    same("cons head", [["field", 0, 2], [owner], None], field[3:])
+    same("uniform acquired result", [[field[1], False]], entry["projections"])
+    same("returned list element", ["return", field[1]], block["exit"])
+    check(any(b["exit"] == ["return", fallback] for b in entry["blocks"]), "missing empty-list fallback")
+    same("one compact slot load", [["i64", 0, 8]], operations(blocks, "load"))
+    [(index, loaded)] = [(i, b) for i, b in enumerate(blocks) if operations([b], "load")]
+    same("acquire the loaded word", {"params": ["i64"], "ops": [
+        {"load": ["i64", 0, 8]}, {"call": ["fai_dup", [1]]}], "exit": {"return": [2]}}, loaded)
+    same("head and fallback ownership", ["fai_drop", "fai_dup"], sorted(op[0] for op in operations(blocks, "call")))
+    [guard] = [b for b in blocks if isinstance(b["exit"], dict) and "branch" in b["exit"]
+               and any(dest == index for dest, _ in b["exit"]["branch"][1:])]
+    same("nonempty list guard", [{"imm": ["and", 0, 1]}, {"const": ["i64", 0]}, {"imm": ["eq", 1, 0]}],
+         guard["ops"])
+    same("the boxed arm forwards the guarded list", [3, [index, [0]]], guard["exit"]["branch"][:2])
+
+
 def alternative(label, definition, batch, case):
     entry = definition["entry"]
     shape = entry["signature"]
@@ -295,6 +320,8 @@ def alternative(label, definition, batch, case):
         same("token, header and fields", [[f"fai_reuse_compact{width}", [width, width + 1, *range(width)]]], calls)
         same("token parameter", [*range(1, width + 1), 0], blocks[0]["exit"]["jump"][1])
         check(not operations(blocks, "stackStore"), "unexpected field spill")
+    elif label == "uniform-head":
+        uniform_head(entry, blocks)
     elif label == "tag-and-header":
         guarded_drops(blocks)
     elif label == "borrowed-root":

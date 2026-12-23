@@ -292,6 +292,14 @@ in disjoint inventories. The [comparison guide](../bootstrap/README.md#comparing
 describes which checks exercise the implementation directly and how to replay
 the evidence.
 
+Check [ownership coverage](../bootstrap/README.md#perceus-coverage) against
+libtest discovery, including generated tests and child processes. Retain
+original allocation and object-reader differences alongside their controls.
+Check the [published Rust release](../bootstrap/RELEASE_COMPARISON.md) as a
+separate producer and account for changes since the pinned seed. When a
+reference answer contradicts a language rule, record the disagreement and
+require an independent answer from the Fai implementation.
+
 Compare the compiler's own types structurally across implementations.
 Require identical exported schemes after renaming and preserve variable
 sharing across every named local in each definition. Review the recorded

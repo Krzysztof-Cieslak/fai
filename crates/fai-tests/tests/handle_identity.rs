@@ -3,6 +3,9 @@
 use fai_db::Db;
 use std::sync::Mutex;
 
+#[path = "support/storage.rs"]
+mod storage;
+
 static SERIAL: Mutex<()> = Mutex::new(());
 
 #[track_caller]
@@ -83,7 +86,7 @@ fn tls_sessions_use_resource_identity() {
 
 #[test]
 fn file_readers_and_writers_keep_their_identity() {
-    let path = std::env::temp_dir().join(format!("fai-handle-identity-{}", std::process::id()));
+    let (_directory, path) = storage::file();
     std::fs::write(&path, "data").unwrap();
     let path_text = path.to_string_lossy();
     check(

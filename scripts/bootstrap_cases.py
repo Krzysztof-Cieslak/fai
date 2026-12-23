@@ -13,6 +13,7 @@ import tempfile
 
 from bootstrap_native import check
 import bootstrap_bridges as bridges
+import bootstrap_cache as cache
 import bootstrap_corpus
 import bootstrap_differences as differences
 import bootstrap_history as history
@@ -31,13 +32,29 @@ import compiler
 
 LIBRARIES = ("fai-db", "fai-syntax", "fai-fmt", "fai-resolve", "fai-types", "fai-core", "fai-rc",
              "fai-codegen", "fai-contracts")
+OWNERSHIP_QUERIES = {
+    "borrowed_result_inputs": {"the_array_controls_lend_one_parameter_and_consume_the_other": ["borrow", "borrow"]},
+    "hash_update": {"update_has_one_hash_and_one_probe_load_per_step": ["hashUpdate", "hashProbe"],
+                    "updater_requires_a_pure_arrow": ["check"]},
+    "http_headers": {"selective_reads_borrow_headers_and_bulk_enumeration_can_consume_them": ["borrow", "borrow"]},
+    "ordered_arrays": {"complete_builder_retains_its_result_length_fact": ["builderLength"],
+                       "filtering_builder_does_not_claim_the_input_length": ["builderLength"]},
+    "permuted_operands": {"indexing_loop_borrows_its_invariant_owner": ["invariantLoan"]},
+    "result_callbacks": {"a_consumed_callback_stays_on_the_stack_before_a_recursive_step": ["stackCallback"],
+                         "a_partial_in_the_stopping_branch_stays_on_the_stack": ["stackCallback"]},
+    "string_indices": {"first_class_byte_slice_keeps_the_callers_transferred_owner": ["borrow", "consumingSlice"],
+                       "byte_slicing_borrows_the_buffer_through_a_forwarding_module": ["borrow"]},
+}
 SUITES = {"fai-syntax": ("imports",), "fai-fmt": ("format",),
           "fai-tests": ("local_inference", "real_world_locals", "cross_module", "fixtures",
-                        "real_world", *history.SUITES, "perf_guards", "perceus_space", "perceus_storage")}
+                        "real_world", *history.SUITES, "perf_guards", "perceus_space", "perceus_storage",
+                        "persistent_cache", "properties", *sorted(OWNERSHIP_QUERIES.keys() - history.SUITES.keys()))}
 SYNTAX = {"syntax", "format"}
-INTERNAL = {"fai-db", "fai-fmt", "fai-contracts", "fai-tests::perf_guards"}
+INTERNAL = {"fai-db", "fai-fmt", "fai-contracts", "fai-tests::perf_guards", cache.DRIVER}
 TESTS = ("--skip", "proptest", "--skip", "prop_test")
-PROPERTY_GROUPS = frozenset(LIBRARIES) | {"fai-syntax::imports", "fai-fmt::format", "fai-tests::reuse"}
+TYPE_PROPERTIES = "fai-tests::properties"
+PROPERTY_GROUPS = frozenset(LIBRARIES) | {"fai-syntax::imports", "fai-fmt::format", "fai-tests::reuse",
+                                        TYPE_PROPERTIES}
 PROPERTY_SEED = 42
 # These helpers supply the source for a more specific assertion in the Rust
 # caller. Passing an arity or an ABI comparison alone cannot establish it.
@@ -69,13 +86,13 @@ CONTROLS = {
 
 def targets():
     """Select every compiler phase library and the individual integration targets."""
-    return set(LIBRARIES) | {f"{pkg}::{name}" for pkg, names in SUITES.items() for name in names}
+    return {*LIBRARIES, cache.DRIVER} | {f"{pkg}::{name}" for pkg, names in SUITES.items() for name in names}
 
 
 def binaries(root, profile):
     args = ["cargo", "test", "--locked", "--no-run", "--profile", profile, "--lib",
             "--message-format=json-render-diagnostics"]
-    for package in sorted(set(LIBRARIES) | SUITES.keys()):
+    for package in sorted({*LIBRARIES, cache.DRIVER} | SUITES.keys()):
         args.extend(["-p", package])
     for tests in SUITES.values():
         for name in tests:
@@ -88,7 +105,7 @@ def binaries(root, profile):
             continue
         target = item["target"]
         package = Path(target["src_path"]).relative_to(root / "crates").parts[0]
-        if target["kind"] == ["lib"] and package in LIBRARIES:
+        if target["kind"] == ["lib"] and (package in LIBRARIES or package == cache.DRIVER):
             name = package
         elif target["kind"] == ["test"] and target["name"] in SUITES.get(package, ()):
             name = package + "::" + target["name"]
@@ -117,7 +134,8 @@ def run_tests(root, name, binary, folder, names, replay=None, *, mode="execution
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PROPTEST_", "FAI_BOOTSTRAP_"))}
     env.update(FAI_BOOTSTRAP_CASES=str(folder.resolve()), INSTA_UPDATE="no",
                PROPTEST_RNG_SEED=str(PROPERTY_SEED), PROPTEST_DISABLE_FAILURE_PERSISTENCE="1")
-    selective = (name in PROPERTY_GROUPS or name.removeprefix("fai-tests::") in history.EXTRA
+    selective = (name in PROPERTY_GROUPS or name in {"fai-tests::retained_images", cache.DRIVER}
+                 or name.removeprefix("fai-tests::") in history.EXTRA.keys() | OWNERSHIP_QUERIES.keys()
                  or name == "fai-tests::perceus_storage")
     options = ["--exact", *names] if selective else list(TESTS)
     if replay is not None:
@@ -126,8 +144,18 @@ def run_tests(root, name, binary, folder, names, replay=None, *, mode="execution
         env["RUST_BACKTRACE"] = "0"
         options = ["--exact", *names]
     crate = name.partition("::")[0]
-    result = subprocess.run([binary, "--format=pretty", "--test-threads=1", *options],
-                            cwd=root / "crates" / crate, env=env, capture_output=True, timeout=3600)
+    with ExitStack() as stack:
+        if name in {cache.BINARY, cache.DRIVER}:
+            env["TMPDIR"] = stack.enter_context(tempfile.TemporaryDirectory(dir=folder.resolve()))
+        if name == cache.DRIVER:
+            work = Path(env["TMPDIR"])
+            env.update(FAI_CACHE_PROFILE_CASE=str(work), FAI_CACHE_DIR=str(work / "cache"))
+            available = list_tests(binary, properties=True)
+            same("selected driver tests", cache.driver_cases(available), names)
+        result = subprocess.run([binary, "--format=pretty", "--test-threads=1", *options],
+                                cwd=root / "crates" / crate, env=env, capture_output=True, timeout=3600)
+        if name == cache.DRIVER and result.returncode == 0:
+            cache.capture_driver(folder, work, available)
     (folder / "stdout").write_bytes(result.stdout)
     (folder / "stderr").write_bytes(result.stderr)
     if replay is None:
@@ -151,21 +179,26 @@ def read_cases(folder, name, names, *, receipts=False):
                   f"{name}: unexpected observation origin {origin!r}")
             if entry["kind"].startswith("query:"):
                 entry["kind"] = entry["kind"].removeprefix("query:")
-                check(entry["kind"] in observations.QUERIES | history.KINDS | space.KINDS | origins.KINDS.keys(),
+                check(entry["kind"] in observations.QUERIES | history.KINDS | space.KINDS | cache.KINDS | origins.KINDS.keys(),
                       "unsupported query replay")
                 entry["query"] = True
             replay = {"replayedIr", "replayedExecution", "replayedQuery"} if receipts else set()
             check(entry["kind"] in observations.FRONT | observations.BACK | observations.EXECUTE
-                  | SYNTAX | history.KINDS | space.KINDS | origins.KINDS.keys() | replay | {"nativeObject"},
+                  | SYNTAX | history.KINDS | space.KINDS | cache.KINDS | origins.KINDS.keys() | replay | {"nativeObject"},
                   f"{name}: unrecognized assertion {entry['kind']}")
             if entry["kind"] in history.KINDS:
-                check(entry.get("query") and name.startswith("fai-tests::")
-                      and history.SUITES.get(name.partition("::")[2]) == entry["kind"],
+                integration = (name.startswith("fai-tests::")
+                               and history.SUITES.get(name.partition("::")[2]) == entry["kind"])
+                check(entry.get("query") and (integration or history.library_edit(name, entry)),
                       "wrong incremental test binary or query")
                 history.revisions(entry)
             if entry["kind"] in space.KINDS:
                 expected = "perceus_space" if entry["kind"] == "liveSpace" else "perceus_storage"
                 check(entry.get("query") and name == "fai-tests::" + expected, "wrong space test binary")
+            if entry["kind"] in cache.KINDS:
+                check(name == cache.BINARY and test in cache.STEPS and entry.get("query"), "wrong cold cache test")
+            if entry["kind"] == "generatedCheck":
+                check(name == TYPE_PROPERTIES and entry.get("query"), "wrong generated type-checking test")
             paths = [p for p, _ in entry["files"]]
             check(paths and len(set(paths)) == len(paths) and entry["focus"] in paths,
                   f"invalid file group for {name} {test}")
@@ -176,6 +209,10 @@ def read_cases(folder, name, names, *, receipts=False):
                 origins.identify(entry)
             if entry["library"] == "object" or entry["kind"] == "nativeObject":
                 check(name == "fai-codegen" and intrinsics.coff_case(entry), "unknown native object request")
+            if entry["kind"] == "emittedObject":
+                check(name == "fai-tests::retained_images" and entry.get("query") and entry["library"] == "sdk"
+                      and entry["origin"] == "crates/fai-tests/bootstrap/retained_images.rs",
+                      "unknown object reader")
             if entry["library"] == "fixture":
                 check(name == "fai-codegen" and entry["kind"] in {"execute", "instructions"} | replay,
                       "an intrinsic fixture must come from a native assertion")
@@ -185,11 +222,26 @@ def read_cases(folder, name, names, *, receipts=False):
 
 
 def selected(name, binary):
-    available = list_tests(binary, properties=name in PROPERTY_GROUPS)
+    available = list_tests(binary, properties=name in PROPERTY_GROUPS or name == cache.DRIVER)
+    if name == cache.DRIVER:
+        return cache.driver_cases(available)
     if name == "fai-tests::perceus_storage":
         check(set(space.STORAGE) <= set(available), "missing storage assertion")
         return sorted(space.STORAGE)
+    target = name.removeprefix("fai-tests::")
+    if target in OWNERSHIP_QUERIES:
+        extra = set(OWNERSHIP_QUERIES[target])
+        edits = set(history.EXTRA.get(target, ()))
+        check(extra.isdisjoint(edits) and extra | edits <= set(available), "missing or duplicated ownership test")
+        return sorted(extra | edits)
     return history.selected(name, available)
+
+
+def check_ownership_requests(name, group):
+    target = name.removeprefix("fai-tests::")
+    for test, kinds in OWNERSHIP_QUERIES.get(target, {}).items():
+        check(test in group, f"{name}::{test}: missing ownership assertion")
+        same(f"{name}::{test}: ownership queries", kinds, [c["kind"] for c in group[test] if c.get("query")])
 
 
 def capture(root, programs, dest):
@@ -200,9 +252,10 @@ def capture(root, programs, dest):
         folder = dest / name.replace("::", "-")
         run_tests(root, name, binary, folder, names)
         cases = read_cases(folder, name, names)
-        if name.removeprefix("fai-tests::") in history.EXTRA:
-            check(all(any(c["kind"] in history.KINDS for c in items) for items in cases.values()),
-                  f"{name}: missing edit observations")
+        target = name.removeprefix("fai-tests::")
+        for test in history.EXTRA.get(target, ()):
+            check(any(c["kind"] in history.KINDS for c in cases[test]), f"{name}::{test}: missing edit observations")
+        check_ownership_requests(name, cases)
         print(f"{name}: {len(names)} Rust tests passed; {sum(map(bool, cases.values()))} exported inputs",
               flush=True)
         corpus[name] = cases
@@ -391,7 +444,7 @@ class Session:
         shadow = ((kind == "instructions" and case["expected"][1])
                   or (kind == "bounds" and case["expected"][1] == "shadow"))
         mode = "shadow-bounds" if shadow else "default"
-        if kind in {"expression", "ownershipGraph", "forcingOrder", "nonWrapper"}:
+        if kind in {"expression", "ownershipGraph", "forcingOrder", "nonWrapper"} | observations.PLACEMENTS:
             # Rust's core() observation precedes optional helper expansion.
             # Keep its calls intact while still testing alias propagation.
             mode = "no-inline"
@@ -402,7 +455,7 @@ class Session:
             mode = "no-spread"
         inspect = kind == "instructions"
         key = rebuild.digest([case["files"], case["focus"], subject, case["library"], mode, inspect])
-        if self.last is not None and self.last[0] == key:
+        if kind != "generatedCheck" and self.last is not None and self.last[0] == key:
             return self.last[1:]
         if case["library"] == "embedded":
             name = embedded_module(self.tools.sdk, case)
@@ -482,7 +535,29 @@ class Session:
         if kind == "rejection":
             counts = observations.frontend(case, row, paths[0])
             return counts, {"diagnostics": [[d["code"], *d["span"]] for d in row["diagnostics"]]}
+        if kind == "emittedObject":
+            # The adapter's final output must be the inspected definition itself.
+            # A generated loop would have overwritten the temporary file.
+            check(not info["generated"] and not row["generated"], "multiple object reader outputs")
+            obj = rebuild.regular(self.folder / "batch.o").read_bytes()
+            same("inspected native object", info["object"], hashlib.sha256(obj).hexdigest())
+            mode, _ = case["expected"]
+            return {kind: 1}, {**info, "answer": [mode, list(obj)],
+                               "reader": {key: row[key] for key in ("typed", "definition", "batch")}}
         info = differences.retain(case, row, info)
+        if observations.storage_query(case):
+            storage = {key: row[key] for key in ("definition", "batch", "resultBounds")}
+            if kind in observations.LOOP_ANALYSES:
+                storage["loopFacts"] = row["loopFacts"]
+            if kind == "escapeArity":
+                storage["escape"] = row["escape"]
+            info = {**info, "storage": storage}
+            if kind in observations.PLACEMENTS:
+                subject = ".".join(row["definition"]["id"])
+                ordinary = request(self.process("default"), "inspect", [subject, *paths])
+                check(ordinary["ok"] and not ordinary["diagnostics"], "missing ordinary closure body")
+                proof = observations.verify_native(subject, ordinary, self.tools, self.oracle, self.folder)
+                info["inlined"] = {**proof, "definition": ordinary["definition"], "instructions": ordinary["batch"]}
         if kind == "valueBridge":
             evidence = {**info, "bridge": {key: row[key] for key in ("typed", "definition", "batch")}}
             return bridges.verify(case, evidence), evidence
@@ -765,8 +840,19 @@ def run(root, tools, oracle, programs, corpus, directory, *, control=None):
         for binary, group in sorted(corpus.items()):
             by_test = {}
             for test, cases in sorted(group.items()):
+                if binary == cache.BINARY:
+                    by_test[test] = cache.replay(tools, active.folder, cases)
+                    continue
+                if binary == TYPE_PROPERTIES and test == "inference_is_deterministic":
+                    # Alternate between independent databases for the two
+                    # invocations on each generated source.
+                    other = Path(tmp) / "independent"
+                    other.mkdir()
+                    second = Session(stack, tools, oracle, other)
+                else:
+                    second = active
                 recorded, executions = [], {}
-                for case in cases:
+                for i, case in enumerate(cases):
                     entry = {"kind": case["kind"], "input": rebuild.digest(case)}
                     recorded.append(entry)
                     if case["library"] == "synthetic":
@@ -776,7 +862,7 @@ def run(root, tools, oracle, programs, corpus, directory, *, control=None):
                         if case["kind"] in SYNTAX:
                             counts, detail = syntax_result(case, syntax)
                         else:
-                            counts, detail = active.observe(case)
+                            counts, detail = (second if i % 2 else active).observe(case)
                     except Difference as delta:
                         entry["difference"] = vars(delta)
                         continue
@@ -844,16 +930,27 @@ def inventory(corpus, results, *, check_controls=True):
                     expected_controls[binary, test].add(mode)
     for name, group in sorted(corpus.items()):
         same(name, sorted(group), sorted(results[name]))
+        check_ownership_requests(name, group)
         for test, cases in sorted(group.items()):
             identity = f"{name}::{test}"
             check(identity not in rows, f"duplicate case identity {identity}")
             result = results[name][test]
             recorded = result["observations"]
+            if name == cache.BINARY:
+                cache.validate(test, cases, recorded)
+            if name == TYPE_PROPERTIES:
+                check_generated(test, cases, result)
             same(identity, [rebuild.digest(case) for case in cases], [item["input"] for item in recorded])
             types = []
             for index, (case, item) in enumerate(zip(cases, recorded, strict=True)):
                 kind = case["kind"]
                 same("observation kind", kind, item["kind"])
+                if observations.storage_query(case):
+                    observations.verify_storage(case, item["evidence"])
+                if kind in observations.PLACEMENTS:
+                    history.check_object(item["evidence"]["inlined"])
+                    after = observations.placement_after_inlining(case, item["evidence"])
+                    types.append("after-inline:" + after)
                 if kind == "format":
                     check(case.get("query") is True and result.get("queryAssertions") is True,
                           "missing formatter assertion replay")
@@ -974,7 +1071,7 @@ def counts(results):
                 outcome = "passed" if entry["queryAssertions"] else "different"
                 queries[outcome] += 1
                 kinds = {item["kind"] for item in entry["observations"]}
-                if kinds & history.KINDS:
+                if kinds & (history.KINDS | cache.KINDS):
                     family = "incremental"
                 elif kinds & space.KINDS:
                     family = "storage"
@@ -1020,7 +1117,7 @@ def verify_counterparts(groups, identities, *, properties=None):
     for rust, tests in groups.items():
         for pair in tests:
             check(counts[pair] == 1, f"{rust}: missing or ambiguous Fai counterpart {pair}")
-            if properties is not None and ("proptest" in rust or "prop_test" in rust):
+            if properties is not None and is_property(rust):
                 check(pair in generated, f"{rust}: expected a generated Fai property at {pair}")
 
 
@@ -1094,12 +1191,39 @@ def summarize(corpus, results, groups):
     return rows, summary
 
 
+def is_property(name):
+    return name.startswith(TYPE_PROPERTIES + "::") or "proptest" in name or "prop_test" in name
+
+
+def check_generated(test, inputs, result):
+    """Count generated trials separately from repeated checks or truncated matches."""
+    check(result.get("queryAssertions") is True, "generated property did not pass its original assertion")
+    local = test == "local_binding_of_int_expr_infers_int"
+    for source, item in zip(inputs, result["observations"], strict=True):
+        check(source["kind"] == ("local" if local else "generatedCheck") and source.get("query")
+              and "difference" not in item, "incomplete generated type observation")
+        answer, actual = source["expected"], item["evidence"]["answer"]
+        if local:
+            same("generated local", answer, actual)
+        else:
+            observations.generated_check(answer, actual)
+    if test == "inference_is_deterministic":
+        same("independently repeated sources", inputs[::2], inputs[1::2])
+        same("independent checker reports", result["observations"][::2], result["observations"][1::2])
+        trials = len(inputs) // 2
+    elif test == "union_match_exhaustiveness_tracks_constructor_count":
+        trials = sum(not row["expected"][1] for row in inputs)
+    else:
+        trials = len(inputs)
+    same("complete generated trials", 256, trials)
+
+
 def properties(corpus):
     """One property can issue many reads. Count tests, source groups and requests separately."""
     tests = {}
     for group, entries in corpus.items():
         for test, inputs in entries.items():
-            if "proptest" not in test and "prop_test" not in test:
+            if not is_property(group + "::" + test):
                 continue
             check(group in PROPERTY_GROUPS, f"unexpected property target: {group}")
             sources = {rebuild.digest([item["library"], item["files"], item["focus"]]) for item in inputs}

@@ -216,6 +216,10 @@ run `python3 -B scripts/bootstrap_portable.py --verify-reports DIRECTORY` at
 the recorded commit. The workflow has read-only repository permissions. It
 does not install a default compiler, create release tags or publish a release.
 
+The [Fai 0.2.0 comparison](RELEASE_COMPARISON.md) covers changes since the
+pinned Rust seed. It authenticates the published compiler, checks a separate
+chain of self-builds, and describes the cases with independent expected results.
+
 ## Reference observations
 
 The Rust reference comes from the working checkout and records its own build
@@ -501,6 +505,60 @@ Generated arithmetic programs run through the JIT and native linker before
 the Rust evaluator receives the Fai outputs. For tests of private solver
 objects, named Fai properties independently check unification, reification,
 variable sharing, row offsets and match coverage.
+The dedicated `properties` binary exercises generated Int, Float and Boolean
+expressions, closed records, constructor counts and Boolean record truth tables.
+The two checks of each determinism input use independent Fai databases. The
+comparison retains every generated diagnostic's code, severity and byte range.
+An invalid definition may still have a written signature. Inspection reports
+that declaration separately; the rejected definition has no executable binding.
+
+Closure placement is checked at the same stage as the original Rust predicate:
+before helper inlining, with the captured lambda or partial application still
+present. The runner also inspects ordinary optimized code. `after-inline:same`
+means the predicate still holds there; `after-inline:arithmetic` records a
+saturated lambda that became a raw addition. The escape edit test observes
+the caller's storage decision and query executions across a comment and a
+change to the helper's retention of its argument. The layout and callback
+checks verify each loop edge against the ownership graph. Dictionary predicates
+follow physical field reads and split components to their indirect calls.
+
+One Rust instruction predicate rejects every load at offset eight in a
+generic list head. The compiled Fai entry uses exactly that offset for the
+first field after a compact header. The comparison retains the failure and
+checks the nonempty branch, the single word load, the acquisition of the
+loaded value and its return. A second load through a descriptor would fail
+this check.
+
+All cases in the Rust driver's `build_tests` and `cache::tests` modules have
+their own selection. Nine original execution assertions take Fai-built
+executables, public closures or serialized workers. The remainder run on the
+Rust driver with named Fai counterparts. The cache worker also runs with its
+input directory explicitly set. The checker verifies its incompatible entry
+and executes the resulting program. For Fai, a control changes the supplied
+build identity, places the same marker at the other identity's object key and
+checks every miss and subsequent hit.
+
+Two driver counterparts have different outcomes. Fai accepts a first-class
+`(<)` and runs the original example, printing `lt`. The Rust build rejects
+that form. Also, a recursive record builder can return a permanent record at
+its base case, so replacing that record with a remote constant leaves the
+Fai caller's entry unchanged. With `no-static`, the literal is constructed
+dynamically and the same edit changes the caller's reuse convention. A
+variable field also exercises that transition with normal settings.
+The [driver checks](../scripts/bootstrap_driver.py) retain the caller objects,
+verify the exact symbol on both sides of the edit, and compare clean builds.
+They check a retained alias and compare allocation counts and peak live and
+backing storage over 64 and 16,384 updates. A separate `no-tokens` invocation
+of the same 64-update program must allocate 63 additional records.
+
+Ten Core edit tests also submit their exact revisions to the Fai compiler.
+Each comparison checks the caller, generated loops and lowering events against
+fresh results. For example, `List.sum (List.map Helper.step xs)` can fuse
+when `step` has a bounded, total scalar body. Only the Boolean result of the
+proof crosses the module boundary. Changing `x + 1` to `x + 2` keeps the
+caller and its loop cached. Changing the callback to `1 / x` reinstates
+`List.map`, preserving strict trap order. Linked and JIT comparisons check
+both sequence types and a partial callback with fusion enabled and disabled.
 
 The `cases` check also compares the public `check --no-examples` command
 on distinct ordinary source groups from `fai-types`, `fai-resolve` and the
@@ -744,6 +802,72 @@ The [test inventory](retained-cases.txt) is separate from the internal query,
 instruction and allocation reports. The installed language-server assertions
 use the same editor requests as the ordinary in-process tests, transported over
 the relocated client's `fai lsp` stdio endpoint. Each session must exit cleanly.
+
+### Perceus coverage
+
+The Linux comparison lists both `retained_images` and `integration_inventory`
+with libtest. Together they must include every integration module under
+`crates/fai-tests/tests`, each in exactly one binary. This includes cases
+expanded by Rust macros and property tests. The original `fai-core`, `fai-rc`
+and `fai-codegen` library tests are counted in the separate compiler inventory.
+Driver tests imported by the image harness retain their `fai-driver` names
+and are excluded from the integration subtotal. Three package-import tests
+use the same pair of identically named dependency modules in the linker,
+closure lookup and worker. Each worker initializer and the two distinct
+call sites are checked against the owning packages.
+The runtime is shared with the reference; its internal allocator, scheduler
+and reference-counting tests stay on the shared implementation.
+
+`observations/perceus/coverage.tsv` records the evidence for every integration
+name. The four suites `owned_maps`, `perceus_space`, `perceus_storage` and
+`reuse` require direct comparisons on every test. Original allocation assertions
+remain visible even when a controlled build explains the difference. The
+runner also checks closure capture, mutual recursion, arrays, strings, field
+ownership, resources, task transfer, HTTP lifetime, SQL cursor aliases and
+repeated binary-tree, map and sort workloads. Current and peak RSS are read by
+the original parent process before and after work. These figures include the
+host allocator and executable, separately from runtime allocation counters.
+
+- **Linked executables and workers.** Each input records its transport. The
+  executable comes from the candidate's ordered PIC batches and SDK. The
+  original test copies and runs the exact linked bytes. A worker receives
+  serialized non-PIC instructions. Borrow-mask tests decode the entry symbol
+  and compare it with the ownership graph. Array-release and tree-cursor checks
+  inspect the actual worker instructions. A test that expects a runtime trap
+  must supply its child process receipt. Each child has a checked set of
+  distinct parent inputs.
+- **Inline contracts.** The isolated [fixture compiler](fixtures/memory/)
+  selects contracts per authenticated library module, preserving their
+  lexical scope. The ordinary compiler still filters them out of programs.
+  A separate launcher must call the expected harness for every selected
+  file, ordinal and kind. Rust supplies each original seed, count and size.
+  Each invocation checks the returned status and live object and byte deltas.
+  The full corpus also accounts for files containing no contracts.
+- **Private fixtures.** The [approved suffixes](fixtures/memory/extensions.tsv)
+  identify exact additions to authenticated SDK bytes. The fixture compiler
+  has those additions compiled in. No ordinary disk path can act as an SDK
+  source. Loopback tests use a fresh network namespace to keep ports stable;
+  paired TLS programs use the same throwaway certificate generated by the test.
+- **Object readers.** The original assertions inspect complete ELF objects.
+  A token-taking constructor also runs with `no-tokens`. The comparison keeps
+  the failing source expressions and independently checks the direct entry,
+  uniform wrapper, descriptors, field offsets, argument ownership and calls.
+  Four embedded byte-class readers check the actual scalar and vector tables.
+- **Cold caches.** Every build starts a fresh process. The comparison checks
+  the cache contents and the bytes of the forwarding caller. The reference's
+  literal and its named alias fold to identical code in Fai. An additional
+  edit in each direction changes the callee's token convention, requiring
+  the caller to be regenerated and to agree with an independent build.
+
+The [additional counterparts](perceus-counterparts.tsv) identify private Rust
+assertions, differing object predicates and allocation controls. Private
+assertions run first on Rust; the Fai suites exercise their corresponding
+invariants. [Reviewed exclusions](perceus-review.tsv) pin the count and digest
+of the sorted remaining test names within each target, with the reason for
+each exclusion. Adding or renaming a test requires a new classification.
+The inventory is a partition of the integration tests; it includes some
+checks outside memory management. Its totals cannot be added to the other
+test inventories.
 
 ## Optimization coverage
 

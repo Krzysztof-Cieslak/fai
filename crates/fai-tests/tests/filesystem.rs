@@ -2,6 +2,9 @@
 
 use fai_db::Db;
 
+#[path = "support/storage.rs"]
+mod storage;
+
 // Scheduler task output shares the runtime's process-wide capture sink.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -32,8 +35,7 @@ fn native_name_error(directory: &std::path::Path) -> i32 {
 
 fn run_case_probed(body: &str, probe: bool) -> String {
     let _guard = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("data");
+    let (dir, path) = storage::file();
     let native_error = if probe { native_name_error(dir.path()) } else { 0 };
     let source = format!(
         r#"module FileChecks

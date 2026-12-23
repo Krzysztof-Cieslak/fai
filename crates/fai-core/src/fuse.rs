@@ -2747,7 +2747,8 @@ mod tests {
         assert!(!pretty_def(&before.body).contains("@map"));
 
         db.enable_event_log();
-        db.add_source("Helper.fai".into(), helper.replace("x + 1", "x + 2"));
+        let total = helper.replace("x + 1", "x + 2");
+        db.add_source("Helper.fai".into(), total.clone());
         assert_eq!(before, fuse_def(&db, file, name));
         let events = db.take_events();
         assert!(!events.iter().any(|e| e.contains("fuse_def")), "{events:?}");
@@ -2758,9 +2759,18 @@ mod tests {
         assert!(pretty_def(&after.body).contains("@map"));
         let mut clean = FaiDatabase::new();
         fai_types::std_lib::load_std(&mut clean);
-        clean.add_source("Helper.fai".into(), partial);
+        clean.add_source("Helper.fai".into(), partial.clone());
         let id = clean.add_source("M.fai".into(), main.into());
         assert_eq!(after, fuse_def(&clean, clean.source_file(id).unwrap(), name));
+        fai_test_cases::definition_edits(
+            &[
+                &[("M.fai", main), ("Helper.fai", helper)],
+                &[("M.fai", main), ("Helper.fai", &total)],
+                &[("M.fai", main), ("Helper.fai", &partial)],
+            ],
+            "M.run",
+            &[false, true],
+        );
     }
 
     #[test]
@@ -2778,8 +2788,13 @@ mod tests {
         assert_ne!(before, after);
         let mut clean = FaiDatabase::new();
         fai_types::std_lib::load_std(&mut clean);
-        let id = clean.add_source("M.fai".into(), list);
+        let id = clean.add_source("M.fai".into(), list.clone());
         assert_eq!(after, fuse_def(&clean, clean.source_file(id).unwrap(), name));
+        fai_test_cases::definition_edits(
+            &[&[("M.fai", array)], &[("M.fai", &list)]],
+            "M.run",
+            &[true],
+        );
     }
 
     #[test]

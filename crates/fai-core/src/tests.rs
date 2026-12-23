@@ -1423,6 +1423,11 @@ mod simplify {
         let after = pretty_def(&simplified(&db, file, name));
         assert_ne!(before, after);
         assert_eq!(after, simp(&edited, "f"));
+        fai_test_cases::definition_edits(
+            &[&[("M.fai", source)], &[("M.fai", &edited)]],
+            "M.f",
+            &[true],
+        );
     }
 
     #[test]
@@ -1432,10 +1437,16 @@ mod simplify {
         let name = Symbol::intern("f");
         let before = helper_inlined(&db, file, name);
         db.enable_event_log();
-        db.add_source("M.fai".into(), format!("{source}// comment\n"));
+        let edited = format!("{source}// comment\n");
+        db.add_source("M.fai".into(), edited.clone());
         assert_eq!(before, helper_inlined(&db, file, name));
         let events = db.take_events();
         assert!(!events.iter().any(|e| e.contains("helper_inlined")), "{events:?}");
+        fai_test_cases::definition_edits(
+            &[&[("M.fai", source)], &[("M.fai", &edited)]],
+            "M.f",
+            &[false],
+        );
     }
 
     #[test]
@@ -1572,7 +1583,15 @@ mod simplify {
         let bid = db.add_source("B.fai".into(), b.to_owned());
         let bfile = db.source_file(bid).unwrap();
         let got = pretty_def(&simplified(&db, bfile, Symbol::intern("run")));
-        assert!(got.contains("@transform"), "a cross-module CAF is not inlined: {got}");
+        let (module, name, retained) = fai_test_cases::checked_value(
+            &db,
+            bfile,
+            "retainedCallee",
+            "run",
+            ("A".to_owned(), "transform".to_owned(), got.contains("@transform")),
+        );
+        assert_eq!((module.as_str(), name.as_str()), ("A", "transform"));
+        assert!(retained, "a cross-module CAF is not inlined: {got}");
     }
 
     #[test]
@@ -1585,7 +1604,9 @@ mod simplify {
             let inc z = z + 1\n\n\
             let double y = y * 2\n\n\
             let f x = (inc >> double) x\n";
-        assert!(simp(src, "f").contains("@>>"), "a shadowed `>>` is not the recognized combinator");
+        let got = simp(src, "f");
+        let text = fai_test_cases::Printed::new("choiceAccess", src, "f", got);
+        assert!(text.contains("@>>"), "a shadowed `>>` is not the recognized combinator");
     }
 
     #[test]
@@ -1623,6 +1644,11 @@ mod simplify {
         assert!(
             !events.iter().any(|e| e.contains("combinator_defs")),
             "recognition (combinator_defs) is firewalled from a body edit: {events:?}",
+        );
+        fai_test_cases::definition_edits(
+            &[&[("M.fai", &module(3))], &[("M.fai", &module(5))]],
+            "M.run",
+            &[true],
         );
     }
 }

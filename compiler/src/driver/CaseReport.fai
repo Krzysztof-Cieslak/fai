@@ -66,6 +66,20 @@ let buffer fn =
   ]
   JsonText.option encode (BufferLoop.analyze fn texts)
 
+// Report the decisions before machine-level profitability filters. A
+// single layout-invariant parameter may still use a local descriptor test.
+loopFacts : Anf.Function -> String
+let loopFacts fn =
+  let layout = ArrayLayout.analyze fn
+  let fixed id = JsonText.boolean (Set.member id layout.invariant)
+  JsonText.object [
+    ("layout", JsonText.array (List.map fixed fn.arguments)),
+    ("callback", JsonText.option (fun value -> CoreSnapshot.ids [
+      value.parameter,
+      value.arity
+    ]) (NativeCallback.invariant fn))
+  ]
+
 code : NativeTarget.Target -> Global.Name -> FunctionalWorkspace.Run -> FunctionalWorkspace.Run * Result Fields FunctionalBackend.Value
 let code target id run =
   let (checked, owner) = FunctionalWorkspace.demand (FunctionalBackend.OwnershipOf id) run
@@ -84,6 +98,7 @@ let code target id run =
           ("audit", OwnershipReport.definition def),
           ("affine", affine def.entry.original),
           ("buffer", buffer def.entry),
+          ("loopFacts", loopFacts def.entry.original),
           ("batchDigest", hash encoded),
           ("workerDigest", hash unit),
           ("batch", encoded)
@@ -278,11 +293,20 @@ let summary extended kinds path base =
         (prepared, [])
       else
         List.foldl recovered (prepared, []) groups
+    let declared id item acc =
+      // A failed definition can still have a written type. Keep that
+      // declaration separate from callable bindings, even on a warm read.
+      let (names, ty) = item
+      if Dict.member id ready.output.signatures then
+        acc
+      else
+        (Global.text id, JsonText.string (TypeDisplay.render kinds names ty)) :: acc
     let details = [
       ("module", JsonText.string file.name),
       ("headers", JsonText.object (List.map header (Dict.toList file.headers))),
       ("recursive", names (recursive edges)),
       ("contracts", names uses),
+      ("rejectedSignatures", JsonText.object (Dict.foldl declared [] spelling)),
       ("rejectedEffects", JsonText.object rejected),
       ("groups", JsonText.array (List.map names groups)),
       ("kinds", JsonText.object entries)

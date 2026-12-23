@@ -8,7 +8,10 @@ import bootstrap_cases as cases
 import bootstrap_cli_cases as clients
 import bootstrap_diagnostics as diagnostics
 import bootstrap_differences as differences
+import bootstrap_driver as driver
 import bootstrap_measure as measure
+import bootstrap_perceus as perceus
+import bootstrap_readers as readers
 import bootstrap_receipts as receipts
 import bootstrap_retained as retained
 import bootstrap_types as types
@@ -38,6 +41,7 @@ def inputs_for(root, report, part, oracle):
     if part in {"cases", "suites"}:
         scripts.append("bootstrap_cases")
         sources["counterparts"] = compiler.file_digest(root / "bootstrap/counterparts.tsv")
+        sources["perceusLinks"] = compiler.file_digest(root / "bootstrap" / perceus.LINKS)
     if part in {"cases", "suites", "clients"}:
         scripts.append("bootstrap_receipts")
     if part == "cases":
@@ -45,16 +49,26 @@ def inputs_for(root, report, part, oracle):
                          "bootstrap_corpus", "bootstrap_space", "bootstrap_origins", "bootstrap_retained",
                          "bootstrap_differences", "bootstrap_diagnostics", "bootstrap_compatibility",
                          "bootstrap_portable", "bootstrap_types", "bootstrap_bridges", "bootstrap_tail",
-                         "bootstrap_rejections"])
+                         "bootstrap_rejections", "bootstrap_memory", "bootstrap_readers", "bootstrap_contract_images",
+                         "bootstrap_cache", "bootstrap_driver", "bootstrap_perceus"])
+        sources["driverSources"] = rebuild.digest(driver.sources(root))
+        sources["perceusReview"] = compiler.file_digest(root / "bootstrap" / perceus.REVIEW)
+        sources["integrationSources"] = rebuild.digest(perceus.sources(root))
+        sources["clientCases"] = compiler.file_digest(root / "bootstrap/client-cases.txt")
         sources["fixtures"] = rebuild.inventory(root / "bootstrap/fixtures/intrinsics")
+        sources["libraryFixtures"] = rebuild.inventory(root / "bootstrap/fixtures/memory")
         sources["targetTests"] = compiler.file_digest(root / "compiler/tests/NativeTargetTests.fai")
         sources["rejectedTests"] = compiler.file_digest(root / "compiler/tests/RejectedLoweringTests.fai")
         sources["compiler"] = compiler.source_id(root)
         sources["assertionSources"] = rebuild.digest(differences.assertion_sources(root))
+        sources["allocationSources"] = rebuild.digest(retained.allocation_sources(root))
+        sources["readerSources"] = rebuild.digest(readers.sources(root))
         sources["inventory"] = compiler.file_digest(root / "bootstrap/test-coverage.tsv")
         sources["specializations"] = compiler.file_digest(root / "bootstrap/type-specializations.tsv")
         sources["retained"] = compiler.file_digest(root / "bootstrap/retained-cases.txt")
-        sources["sample"] = compiler.file_digest(root / "samples/algorithms/Levenshtein.fai")
+        sources["samples"] = rebuild.inventory(root / "samples")
+        sources["packages"] = {name: rebuild.inventory(root / "packages" / name / "src")
+                               for name in ("sql", "sqlite", "uuid")}
     if part == "clients":
         scripts.extend(["bootstrap_cases", "bootstrap_cli_cases", "bootstrap_portable"])
         sources["compiler"] = compiler.source_id(root)
@@ -98,16 +112,29 @@ def execute(part, root, out, folder, seed, inputs, binaries, baseline, oracle):
         expected = verify.seed_cases(read(target / "seed.json"))
         groups = cases.counterparts(root / "bootstrap/counterparts.tsv")
         cases.verify_counterparts(groups, expected, properties=verified["declarations"]["properties"])
-        return {**verified, "counterparts": len(groups)}
+        links = cases.counterparts(root / "bootstrap" / perceus.LINKS)
+        cases.verify_counterparts(links, expected, properties=verified["declarations"]["properties"])
+        return {**verified, "counterparts": len(groups), "perceusLinks": len(links)}
     if part == "cases":
         tools = measure.workspace_tools(inputs, compiler_two)
         profile = inputs.metadata["compiler"]["profile"]
         verified = cases.qualify(root, tools, oracle, target, profile)
+        boundaries = driver.qualify(root, tools, target / "driver")
         bindings = types.qualify(root, inputs, tools, oracle, target / "types")
-        binary = retained.executable(root, profile)
-        images = retained.run(root, tools, oracle, binary, target / "retained", retained.selected(binary))
+        tests = retained.executables(root, profile)
+        binary = tests["retained_images"]
+        names = retained.selected(binary)
+        rows = {name: state for name, state, _ in (line.split("\t") for line in
+                                                  perceus.lines(target / "coverage.tsv")[1:])}
+        inspected = readers.selected(cases.list_tests(binary, properties=True), names)
+        catalog = perceus.run(root, target / "perceus", tests, rows, names, inspected)
+        objects = readers.run(root, tools, oracle, binary, target / "readers", names)
+        images = retained.run(root, tools, oracle, binary, target / "retained", names)
+        check(objects["executable"] == images["executable"] == catalog["executables"]["retained_images"],
+              "retained test executable changed")
         public = diagnostics.qualify(inputs, compiler_two, target)
-        return {**verified, "retained": images, "diagnostics": public, "types": bindings}
+        return {**verified, "retained": images, "readers": objects, "perceus": catalog, "driver": boundaries,
+                "diagnostics": public, "types": bindings}
     if part == "clients":
         return clients.qualify(root, inputs, binaries["three"], target)
     if part == "ownership":

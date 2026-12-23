@@ -36,6 +36,37 @@ let native _ =
   let (_, hot) = inspect first
   Expect.isTrue "native work includes the final object query" (String.contains cold "{\"object\":\"B.run\"}" && String.contains hot "\"objects\":0" && String.contains hot "\"batchDigest\":" && String.contains hot "\"workerDigest\":" && String.contains hot "\"events\":[]")
 
+let rejected _ =
+  let declaration =
+    "module A\npublic type T = | A | B\npublic f : T -> Int\nlet f x = match x with | A -> 1"
+  let inspect = CaseReport.inspect NativeTarget.LinuxX64 [] ["a"] "A.f"
+  let (failed, first) = inspect (put "a" declaration base)
+  let (warm, same) = inspect failed
+  let (fixed, after) = inspect (put "a" (declaration ++ " | B -> 2") warm)
+  let (_, again) = inspect (put "a" declaration fixed)
+  let invalid text =
+    String.contains text "\"rejectedSignatures\":{\"A.f\":\"T -> Int\"}" && String.contains text "\"bindings\":{}" && String.contains text "\"code\":\"FAI4001\"" && not (String.contains text "\"batch\":")
+  Expect.isTrue first (List.all invalid [
+    first,
+    same,
+    again
+  ] && String.contains same "\"executions\":0" && String.contains after "\"rejectedSignatures\":{}" && String.contains after "\"batch\":")
+
+let invariant _ =
+  let inspect text db =
+    CaseReport.inspect NativeTarget.LinuxX64 [] ["M"] "M.loop" (put "M" ("module M\n" ++ text) db)
+  let same = "let loop f n x = if n <= 0 then x else loop f (n - 1) (f x)"
+  let swap = "let loop f g n x = if n <= 0 then x else loop g f (n - 1) (f x)"
+  let (cold, first) = inspect same base
+  let (changed, second) = inspect swap cold
+  let (_, restored) = inspect same changed
+  let (_, clean) = inspect swap base
+  let fixed row =
+    String.contains row "\"loopFacts\":{\"layout\":[true,false,false],\"callback\":[0,1]}"
+  let moved row =
+    String.contains row "\"loopFacts\":{\"layout\":[false,false,false,false],\"callback\":null}"
+  Expect.isTrue "only an invariant callback can supply the loop entry" (fixed first && fixed restored && moved second && moved clean)
+
 let locality _ =
   let body value =
     "module A\npublic wrap : String -> String * String\nlet wrap x = (" ++ value ++ ",x)\n"
@@ -55,5 +86,7 @@ let tests = Test.describe "inspected revisions" [
   Test.test "inspect parser recovery and repair" malformed,
   Test.test "drop the last source before reactivating its client" absent,
   Test.test "record work through final emission" native,
+  Test.test "report parameter layout and callback arity after a loop edit" invariant,
+  Test.test "rejected signatures remain diagnostic-only across repair and revert" rejected,
   Test.test "compare local and whole-program ownership reports after a helper edit" locality
 ]

@@ -17,6 +17,12 @@ path = "bootstrap/retained_images.rs"
 test = false
 required-features = ["bootstrap-images"]
 
+[[test]]
+name = "integration_inventory"
+path = "bootstrap/integration_inventory.rs"
+test = false
+required-features = ["bootstrap-images"]
+
 # The library target carries the reusable incremental-verifier harness; the
 # golden/e2e tests live under `tests/`.
 [dependencies]

@@ -30,6 +30,27 @@ fai-core::tests::overflowing_integer_lowering_keeps_an_error_placeholder	Rejecte
 fai-core::tests::overflowing_integer_lowering_keeps_an_error_placeholder	ResourceLayoutTests	an overflowing expression suppresses a previously emitted object
 fai-core::tests::overflowing_integer_pattern_keeps_an_error_placeholder	RejectedLoweringTests	a bad integer pattern cannot become a wildcard
 fai-core::tests::overflowing_integer_pattern_keeps_an_error_placeholder	ResourceLayoutTests	an overflowing pattern suppresses a previously emitted object
+fai-driver::build_tests::comment_edit_recompiles_no_objects	DriverBuildTests	a moved helper leaves both object queries cached
+fai-driver::build_tests::editing_a_definition_recompiles_its_object	DriverBuildTests	editing the selected definition emits its new body once
+fai-driver::build_tests::editing_one_module_reuses_cached_objects_for_the_others	DriverBuildTests	a helper change leaves the calling module cached
+fai-driver::build_tests::invalid_custom_runtime_is_rejected_during_build	ProgramEntryTests	label a custom runtime in the entry file
+fai-driver::build_tests::jit_compile_without_main_is_an_error	DriverBuildTests	the image request rejects a module without main
+fai-driver::build_tests::missing_main_is_an_error	ProgramEntryTests	report a missing main without a fabricated source site
+fai-driver::build_tests::object_code_is_deterministic	FingerprintTests	fresh databases agree across a Unicode position shift
+fai-driver::build_tests::reachability_includes_used_definitions_and_excludes_unused	DriverBuildTests	only the recursive helper used by the entry is linked
+fai-driver::build_tests::type_error_blocks_the_build	DriverBuildTests	a type error suppresses every artifact until repair
+fai-driver::build_tests::unsupported_construct_blocks_the_build	DriverBuildTests	a first-class comparison accepts only the declared operands
+fai-driver::cache::tests::changed_reuse_metadata_matches_clean_key_and_object	DriverCacheTests	constant records and a remote initializer both leave the caller unchanged
+fai-driver::cache::tests::changed_reuse_metadata_matches_clean_key_and_object	DriverCacheTests	replacing a fresh leaf with a remote initializer invalidates the caller
+fai-driver::cache::tests::changed_reuse_metadata_matches_clean_key_and_object	DriverCacheTests	adding a variable leaf invalidates the cached caller
+fai-driver::cache::tests::changed_reuse_metadata_matches_clean_key_and_object	DriverCacheTests	a scalar recursive builder forwards storage until its fresh leaf
+fai-driver::cache::tests::codegen_instrumentation_partitions_cached_objects	DriverCacheTests	code generator counters partition the same request
+fai-driver::cache::tests::incompatible_profile_cache_does_not_poison_array_allocations	DriverCacheTests	an array allocation cannot hit an incompatible profile
+fai-driver::cache::tests::opposite_profile_worker	DriverCacheTests	an array allocation cannot hit an incompatible profile
+fai-driver::cache::tests::runtime_instrumentation_partitions_cached_objects	DriverCacheTests	runtime counters partition the same request
+fai-driver::cache::tests::same_version_source_changes_partition_cached_objects	DriverCacheTests	a same-version implementation edit changes the object key
+fai-driver::cache::tests::synthetic_calls_use_the_generated_arity_and_abi	DriverCacheTests	generated calls use the loop's own parameters and result
+fai-driver::cache::tests::unchanged_reuse_metadata_preserves_the_callers_key	DriverCacheTests	a new field value preserves the builder convention and the caller key
 fai-rc::cases::trmc_inc_exact_shape	TailCellTests	a list map resets before arithmetic and links the rebuilt cell
 fai-rc::cases::trmc_nested_two_deep_exact_shape	TailCellTests	two cells share the head and link outermost first
 fai-rc::cases::trmc_rowpoly_plain_exact_shape	TailCellTests	a direct list fold carries one raw field offset unchanged
@@ -185,6 +206,7 @@ fai-codegen::tests::short_literal_append_has_an_inline_store_and_one_slow_call	N
 fai-codegen::tests::uniform_int_leaf_combines_its_boundary_guard	NativeCallbackTests	the uniform subtraction leaf combines its operand checks
 fai-codegen::tests::unknown_function_value_has_guarded_saturated_fast_path	NativeCallbackTests	the guard requires permanence kind and arity
 fai-codegen::tests::unknown_function_value_has_guarded_saturated_fast_path	NativeCallbackTests	a raw-result application can enter the uniform function directly
+fai-codegen::tests::generic_list_head_needs_no_scalar_descriptor	NativeFieldTests	a generic cons head is the uniform slot at offset eight
 fai-codegen::tests::generic_local_drops_test_the_immediate_tag_before_calling_runtime	ValueShapeTests	both generic release alternatives check the tag first
 fai-codegen::tests::generic_array_self_tag_is_hoisted_across_accesses	ArrayLayoutTests	two generic reads share one self-tag and cold Float conversions
 fai-codegen::tests::layout_preserving_array_loops_load_descriptors_once	ArrayLayoutTests	both layouts are read before the copy loop
@@ -363,6 +385,8 @@ fai-core::tests::simplify::const_comment_edit_cuts_off_before_helper_inlining	Lo
 fai-core::tests::simplify::simplify_is_skipped_in_the_standard_library	LowerBoundaryTests	only user pipelines reduce to their operations
 fai-core::tests::unresolved_contract_names_record_a_lowering_failure	LowerBoundaryTests	a missing contract name cannot produce an object
 fai-core::fuse::tests::a_counted_array_builder_uses_its_private_reservation	PipelineTests	a counted builder uses only its private reservation
+fai-core::fuse::tests::element_totality_edits_cut_off_or_update_fusion_as_needed	ModuleFusionTests	a different total body only rebuilds its own object
+fai-core::fuse::tests::element_totality_edits_cut_off_or_update_fusion_as_needed	ModuleFusionTests	losing and restoring totality matches fresh compiled loops
 fai-core::fuse::tests::element_totality_edits_cut_off_or_update_fusion_as_needed	PipelineTests	lose and restore a totality proof
 fai-core::fuse::tests::generated_loops_inline_saturated_intrinsic_callbacks	SearchLowerTests	a materialized text map folds in one loop
 fai-core::fuse::tests::ordered_callback_body_edits_keep_the_callers_loop	SlotTransferTests	editing a cross-file step preserves the ordered loop
@@ -456,6 +480,7 @@ fai-core::fuse::staged_concat::tests::shadowed_concat_is_not_a_standard_flatteni
 fai-core::fuse::staged_concat::tests::sharing_the_flattened_value_keeps_its_construction	SequenceTests	a shared flattened value retains its construction
 fai-core::simplify::choices::tests::a_discarded_global_can_still_trap	DictionaryChoiceTests	a discarded trapping initializer is still forced
 fai-core::simplify::choices::tests::an_ineligible_factory_body_edit_cuts_off_before_its_caller	DictionaryChoiceTests	an ineligible factory edit cuts off at the summary
+fai-core::simplify::choices::tests::an_ineligible_factory_body_edit_cuts_off_before_its_caller	DictionaryChoiceTests	a forwarding helper retains the cutoff with inlining enabled
 fai-core::simplify::choices::tests::an_unused_function_valued_initializer_keeps_its_effect	DictionaryChoiceTests	a discarded function initializer still performs its effect
 fai-core::simplify::choices::tests::cross_file_factory_bodies_remain_firewalled	DictionaryChoiceTests	a provider edit keeps its consumer
 fai-core::simplify::choices::tests::escaping_choice_stays_materialized	DictionaryChoiceTests	a choice returned with a method result remains materialized
@@ -788,6 +813,18 @@ fai-tests::perf_guards::reuse_signature_firewall_is_independent_of_workspace_siz
 fai-tests::perf_guards::warm_reverify_with_no_edit_is_free	RevisionReportTests	report a complete source group and reuse its cached answers
 fai-tests::perf_guards::warm_reverify_with_no_edit_is_free	RevisionReportTests	record work through final emission
 fai-tests::primitive_forwarding::adding_argument_work_invalidates_the_forwarder	WrapperEditTests	a remote reader retains Float layout and loses eligibility after an index edit
+fai-tests::properties::comparison_of_ints_is_bool	GeneratedTypeTests	comparison of integer expressions infers Bool
+fai-tests::properties::correct_signature_keeps_it_clean	GeneratedTypeTests	a correct integer signature is accepted
+fai-tests::properties::inference_is_deterministic	GeneratedTypeTests	reverting an error reproduces the clean inferred types
+fai-tests::properties::local_binding_of_int_expr_infers_int	GeneratedTypeTests	local integer bindings and their uses agree
+fai-tests::properties::never_panics_on_arbitrary_bindings	GeneratedTypeTests	generated binding names keep the type of their initializer
+fai-tests::properties::no_leading_pipe_union_checks_like_the_canonical_form	GeneratedTypeTests	omitting the initial pipe preserves a multi-constructor union
+fai-tests::properties::record_field_access_infers_sorted_closed_record	GeneratedTypeTests	closed record fields sort by name and project as Int
+fai-tests::properties::record_match_coverage_agrees_with_a_boolean_truth_table	GeneratedTypeTests	record patterns agree with the Boolean truth table
+fai-tests::properties::union_match_exhaustiveness_tracks_constructor_count	GeneratedTypeTests	removing the final constructor uncovers a case
+fai-tests::properties::well_typed_bool_expressions_infer_bool	GeneratedTypeTests	Boolean expressions infer Bool
+fai-tests::properties::well_typed_float_expressions_infer_float	GeneratedTypeTests	binary64 arithmetic infers Float
+fai-tests::properties::well_typed_int_expressions_infer_int	GeneratedTypeTests	integer expressions infer Int
 fai-tests::resolve_queries::module_interface_stable_across_private_body_edit	EditGuardTests	the public name set is stable across a private body edit
 fai-tests::resolve_queries::public_signature_edit_changes_interface	EditGuardTests	signature type changes leave the public name set stable
 fai-tests::reuse::dict_insert_recycles_balance_rotations	ReusePathTests	five-field rotations reuse the root and both projected nodes

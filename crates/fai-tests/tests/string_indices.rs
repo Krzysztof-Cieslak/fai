@@ -52,8 +52,11 @@ fn first_class_byte_slice_keeps_the_callers_transferred_owner() {
         .unwrap();
     let name = Symbol::intern("slice");
     let entry = fai_rc::rc(&db, file, name);
-    assert_eq!(entry.entry_borrowed, [false, false, false]);
-    assert!(fai_core::pretty_def(&entry).contains("bytesSliceOwned"));
+    let mask =
+        fai_test_cases::embedded_value(&db, file, "borrow", "slice", entry.entry_borrowed.clone());
+    assert_eq!(mask, [false, false, false]);
+    let owned = fai_core::pretty_def(&entry).contains("bytesSliceOwned");
+    assert!(fai_test_cases::embedded_value(&db, file, "consumingSlice", "slice", owned));
 }
 
 #[test]
@@ -70,7 +73,11 @@ fn byte_slicing_borrows_the_buffer_through_a_forwarding_module() {
     );
     let file = db.source_file(id).unwrap();
     let name = Symbol::intern("forward");
-    assert_eq!(fai_rc::borrow_signature(&db, file, name).0, [true, false, false]);
+    let actual = fai_rc::borrow_signature(&db, file, name).0;
+    assert_eq!(
+        fai_test_cases::checked_value(&db, file, "borrow", "forward", actual),
+        [true, false, false]
+    );
 }
 
 const EXTRACT: &str =

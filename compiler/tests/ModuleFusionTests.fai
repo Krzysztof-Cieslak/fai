@@ -1,0 +1,188 @@
+module ModuleFusionTests
+
+let lists =
+  "module List\npublic map : ('a -> 'b / 'e) -> List 'a -> List 'b / 'e\nlet map f xs = match xs with | [] -> [] | x :: rest -> f x :: map f rest\npublic sum : List Int -> Int\nlet sum xs = match xs with | [] -> 0 | x :: rest -> x + sum rest\npublic filter : ('a -> Bool) -> List 'a -> List 'a\nlet filter f xs = xs\npublic foldl : ('s -> 'a -> 's) -> 's -> List 'a -> 's\nlet foldl f seed xs = seed"
+
+let arrays =
+  "module Array\npublic map : ('a -> 'b / 'e) -> Array 'a -> Array 'b / 'e\nlet map f xs = [| f (Prim.arrayGet xs 0) |]\npublic init : Int -> (Int -> 'a) -> Array 'a\nlet init n f = [| f n |]\npublic sum : Array Int -> Int\nlet sum xs = Prim.arrayGet xs 0"
+
+let put name source db = FunctionalBackend.put name (Bytes.fromString source) db
+
+let initial =
+  put (Library.key "List") lists (put (Library.key "Array") arrays (FunctionalBackend.empty 8192))
+
+let target = Global.name "M" "run"
+
+let step = Global.name "Helper" "step"
+
+let proof = FunctionalBackend.ElementTotal step
+
+let map = Global.name "List" "map"
+
+let enabled = FunctionalOptimize.enabled
+
+let program = "List.sum (List.map Helper.step xs)"
+
+let helper body = "public step : Int -> Int\nlet step x = " ++ body
+
+let compile options code call db =
+  let provider = put "Helper" ("module Helper\n" ++ code) db
+  let caller = put "M" ("module M\nlet run xs = " ++ call) provider
+  FunctionalWorkspace.run ScalarWorkspace.Objects [
+    "M",
+    "Helper",
+    Library.key "List",
+    Library.key "Array"
+  ] (FunctionalBackend.configure options caller)
+
+let compileMap body db = compile enabled (helper body) program db
+
+calls : Anf.Function -> List Global.Name
+let calls fn =
+  let call binding =
+    match binding.op with
+    | Anf.Direct name _ -> [name]
+    | _ -> []
+  List.concatMap (fun block -> List.concatMap call block.bindings) fn.blocks
+
+let lowered run =
+  let (_, answer) = Query.get (FunctionalBackend.Lower target) run.db
+  match answer.result with
+  | Ok (FunctionalBackend.Body def) ->
+    let loops = Dict.values def.generated
+    Some (calls def.entry, List.length loops, List.concatMap calls loops)
+  | _ -> None
+
+let reason run = String.join ", " (List.map (fun row -> row.issue.message) run.output.diagnostics)
+
+let contains run name =
+  match lowered run with
+  | Some (entries, _, _) -> List.member name entries
+  | _ -> false
+
+let direct run =
+  match lowered run with
+  | Some (entries, 1, [callee]) -> callee = step && not (List.member map entries)
+  | _ -> false
+
+let valid run = List.isEmpty run.output.diagnostics && run.trace.evictions = 0
+
+let onlyCaller run = Dict.filter (fun name _ -> String.take 2 name = "M.") run.output.objects
+
+let cached run =
+  let changed key =
+    match key with
+    | FunctionalBackend.Lower id | FunctionalBackend.OwnershipOf id | FunctionalBackend.Object id ->
+      id.scope = "M"
+    | _ -> false
+  not (List.any changed run.trace.runs)
+
+let stable left right fused =
+  let first = compileMap left initial
+  let changed = compileMap right first.db
+  let clean = compileMap right initial
+  Expect.isTrue (reason changed) (List.all valid [
+    first,
+    changed,
+    clean
+  ] && direct first = fused && direct changed = fused && contains changed map <> fused && List.member proof changed.trace.runs && cached changed && onlyCaller first = onlyCaller changed && first.output.objects <> changed.output.objects && changed.output = clean.output)
+
+let changed _ =
+  let before = compileMap "x + 1" initial
+  let divided = compileMap "1 / x" before.db
+  let clean = compileMap "1 / x" initial
+  let restored = compileMap "x + 1" divided.db
+  let reran run = List.member (FunctionalBackend.Lower target) run.trace.runs
+  Expect.isTrue (reason divided) (List.all valid [
+    before,
+    divided,
+    clean,
+    restored
+  ] && direct before && contains divided map && reran divided && reran restored && divided.output = clean.output && onlyCaller before <> onlyCaller divided && restored.output = before.output)
+
+let moved _ =
+  let first = compileMap "x + 1" initial
+  let edit = compile enabled ("// λ\n" ++ helper "x + 1") program first.db
+  Expect.isTrue (reason edit) (direct first && valid edit && first.output = edit.output && cached edit && not (List.member proof edit.trace.runs))
+
+let stage provider body =
+  let result = compile enabled provider body initial
+  Expect.isTrue (body ++ reason result) (valid result && direct result && List.member proof result.trace.runs)
+
+let barrier provider =
+  let run = compile enabled provider program initial
+  Expect.isTrue (provider ++ reason run) (valid run && contains run map && not (direct run))
+
+let ordered _ =
+  let load body = compile enabled (helper body) "Array.map Helper.step xs"
+  let first = load "x + 1" initial
+  let changed = load "1 / x" first.db
+  let fresh = load "1 / x" initial
+  Expect.isTrue (reason changed) (direct first && direct changed && valid changed && not (List.member proof first.trace.runs) && cached changed && changed.output = fresh.output)
+
+let wrapper _ =
+  let source = "public step : Int -> Int -> Int\nlet step a b = a + b"
+  let run = compile enabled source "List.foldl Helper.step 0 xs" initial
+  let (_, answer) = Query.get (FunctionalBackend.Lower target) run.db
+  let addition binding =
+    match binding.op with
+    | Anf.Arithmetic "+" _ _ -> true
+    | _ -> false
+  match answer.result with
+  | Ok (FunctionalBackend.Body body) ->
+    match Dict.values body.generated with
+    | [loop] ->
+      Expect.isTrue "the arithmetic wrapper still reduces inside the fold" (valid run && List.member proof run.trace.runs && List.isEmpty (calls loop) && List.any (fun b ->
+        List.any addition b.bindings) loop.blocks)
+    | _ -> Expect.fail "expected one fold loop"
+  | _ -> Expect.fail (reason run)
+
+let oversized _ =
+  let body = String.join " + " (List.map (fun _ -> "x") (List.range 0 35))
+  barrier (helper body)
+
+let disabled _ =
+  let opts = { enabled with fusion = false }
+  let run = compile opts (helper "x + 1") program initial
+  Expect.isTrue (reason run) (valid run && contains run map && not (List.member proof run.trace.runs))
+
+let divisor n =
+  let d = Int.and n 7
+  let text = "x % " ++ Int.toString d
+  let run = compileMap text initial
+  Expect.isTrue text (valid run && direct run = (d <> 0) && contains run map = (d = 0))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "cross-module pipeline dependencies" [
+  Test.test "the loop calls a total external map directly" (fun _ ->
+    stage (helper "x + 1") program),
+  Test.test "a different total body only rebuilds its own object" (fun _ ->
+    stable "x + 1" "x + 2" true),
+  Test.test "a different partial body preserves the caller barrier" (fun _ ->
+    stable "1 / x" "2 / x" false),
+  Test.test "losing and restoring totality matches fresh compiled loops" changed,
+  Test.test "a comment keeps the callback proof and the caller cached" moved,
+  Test.test "an array consumer uses the remote proof" (fun _ ->
+    stage (helper "x * 3") "Array.sum (Array.map Helper.step xs)"),
+  Test.test "an init callback keeps its own function entry" (fun _ ->
+    stage (helper "x - 1") "Array.sum (Array.init xs Helper.step)"),
+  Test.test "a predicate can filter directly into a sum" (fun _ ->
+    stage "public step : Int -> Bool\nlet step x = x < 4" "List.sum (List.filter Helper.step xs)"),
+  Test.test "a scalar fold has the same callback dependency" (fun _ ->
+    stage "public step : Int -> Int -> Int\nlet step a b = a + b + 1" "List.foldl Helper.step 0 xs"),
+  Test.test "a recognized wrapper still reduces after fusion" wrapper,
+  Test.test "a recursive callback is not proven total" (fun _ ->
+    barrier (helper "if x <= 0 then x else step (x - 1)")),
+  Test.test "a nested partial call keeps the source materialized" (fun _ ->
+    barrier ("let divide n = 1 / n\n" ++ helper "divide x")),
+  Test.test "an initializer returning a function keeps its forcing boundary" (fun _ ->
+    barrier "public step : Int -> Int\nlet step = fun n -> n + 1"),
+  Test.test "an effectful foreign callback cannot be reordered" (fun _ ->
+    barrier "foreign \"emit\" emit : Int -> Int / { Console }\npublic step : Int -> Int / { Console }\nlet step x = emit x"),
+  Test.test "a polymorphic callback keeps its uniform boundary" (fun _ ->
+    barrier "public step : 'a -> 'a\nlet step x = x"),
+  Test.test "an oversized callback keeps the original stages" oversized,
+  Test.test "an ordered array map ignores cross-stage proof changes" ordered,
+  Test.test "disabling fusion removes the dependency" disabled,
+  Test.property "the divisor must be a nonzero constant" Test.int divisor
+]

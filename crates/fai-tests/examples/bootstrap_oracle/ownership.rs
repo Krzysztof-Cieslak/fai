@@ -102,9 +102,28 @@ fn verify(block: &Block) -> Result<()> {
     if block.params.iter().collect::<BTreeSet<_>>().len() != block.params.len() {
         return Err("duplicate incoming owner".into());
     }
-    if block.steps.len() > 512 {
+    // Each action creates up to two nested expressions. A large shared
+    // continuation needs more stack for reconstruction, checking and drop.
+    // Keep it as one block so the reference sees every use of each owner.
+    let cleanup = block.paths.iter().map(|path| path.drops.len()).max().unwrap_or(0);
+    let depth = block.steps.len().saturating_add(cleanup);
+    if depth > 1024 {
         return Err("block exceeds the reference interpreter depth limit".into());
     }
+    if depth > 512 {
+        let result = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn_scoped(scope, || interpret(block).map_err(|error| error.to_string()))
+                .map(|worker| worker.join())
+        })?;
+        result.map_err(|_| "ownership interpreter panicked")??;
+        return Ok(());
+    }
+    interpret(block)
+}
+
+fn interpret(block: &Block) -> Result<()> {
     let tail = match block.paths.as_slice() {
         [single] => exit(single),
         [left, right] => expr(K::If {
@@ -167,4 +186,49 @@ pub(super) fn check() -> Result<()> {
     }
     println!("{}", json!({"schemaVersion": 1, "blocks": blocks}));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn long_block() -> Block {
+        Block {
+            id: 0,
+            params: vec![0],
+            steps: (0..512).flat_map(|_| [Step::Dup(0), Step::Drop(0)]).collect(),
+            paths: vec![Tail { drops: Vec::new(), transfers: vec![0] }],
+        }
+    }
+
+    #[test]
+    fn the_original_owner_survives_a_long_continuation() {
+        verify(&long_block()).unwrap();
+    }
+
+    #[test]
+    fn an_unbalanced_last_use_is_still_rejected() {
+        let mut block = long_block();
+        block.steps.pop();
+        assert_eq!(
+            verify(&block).unwrap_err().to_string(),
+            "fn0: local %0 left with 1 refs at exit"
+        );
+    }
+
+    #[test]
+    fn a_raw_result_and_its_drop_fit_at_the_maximum_depth() {
+        let mut block = long_block();
+        block.steps = (1..=1024)
+            .map(|result| Step::Eval { result, raw: true, operands: vec![(0, true)], reuse: None })
+            .collect();
+        verify(&block).unwrap();
+    }
+
+    #[test]
+    fn edge_cleanup_contributes_to_the_depth_bound() {
+        let mut block = long_block();
+        block.paths[0].drops.push(0);
+        assert!(verify(&block).unwrap_err().to_string().contains("depth limit"));
+    }
 }

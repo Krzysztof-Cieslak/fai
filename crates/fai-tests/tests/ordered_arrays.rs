@@ -264,13 +264,15 @@ fn complete_builder_retains_its_result_length_fact() {
         "M.fai".into(),
         "module M\nlet build n = Array.init n (fun i -> 10 / (i + 1))\n".into(),
     );
-    let result = fai_rc::result_facts(&db, db.source_file(id).unwrap(), Symbol::intern("build"));
+    let file = db.source_file(id).unwrap();
+    let result = fai_rc::result_facts(&db, file, Symbol::intern("build"));
+    let promised = result.edges.contains(&(
+        fai_core::RTerm::Param(0),
+        fai_core::RTerm::ResultLen(fai_core::WHOLE),
+        0,
+    ));
     assert!(
-        result.edges.contains(&(
-            fai_core::RTerm::Param(0),
-            fai_core::RTerm::ResultLen(fai_core::WHOLE),
-            0
-        )),
+        fai_test_cases::checked_value(&db, file, "builderLength", "build", promised),
         "{result:?}"
     );
 }
@@ -283,13 +285,15 @@ fn filtering_builder_does_not_claim_the_input_length() {
         "M.fai".into(),
         "module M\nlet build n = Array.filter (fun i -> false) (Array.range 0 n)\n".into(),
     );
-    let result = fai_rc::result_facts(&db, db.source_file(id).unwrap(), Symbol::intern("build"));
+    let file = db.source_file(id).unwrap();
+    let result = fai_rc::result_facts(&db, file, Symbol::intern("build"));
+    let promised = result.edges.contains(&(
+        fai_core::RTerm::Param(0),
+        fai_core::RTerm::ResultLen(fai_core::WHOLE),
+        0,
+    ));
     assert!(
-        !result.edges.contains(&(
-            fai_core::RTerm::Param(0),
-            fai_core::RTerm::ResultLen(fai_core::WHOLE),
-            0
-        )),
+        !fai_test_cases::checked_value(&db, file, "builderLength", "build", promised),
         "{result:?}"
     );
 }

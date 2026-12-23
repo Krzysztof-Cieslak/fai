@@ -211,6 +211,10 @@ fn selective_reads_borrow_headers_and_bulk_enumeration_can_consume_them() {
         "module Readers\nlet find h = Headers.get \"x\" h\nlet all h = Headers.toList h\n".into(),
     );
     let file = db.source_file(id).unwrap();
-    assert_eq!(fai_rc::borrow_signature(&db, file, fai_syntax::Symbol::intern("find")).0, [true]);
-    assert_eq!(fai_rc::borrow_signature(&db, file, fai_syntax::Symbol::intern("all")).0, [false]);
+    let signature = |name| {
+        let actual = fai_rc::borrow_signature(&db, file, fai_syntax::Symbol::intern(name)).0;
+        fai_test_cases::checked_value(&db, file, "borrow", name, actual)
+    };
+    assert_eq!(signature("find"), [true]);
+    assert_eq!(signature("all"), [false]);
 }

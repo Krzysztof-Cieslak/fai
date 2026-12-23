@@ -43,6 +43,94 @@ def recorded(case):
     return result
 
 
+class CoreChanges(unittest.TestCase):
+    def setUp(self):
+        self.case = {**recording(), "origin": "crates/fai-core/src/fuse.rs", "test": history.TOTALITY_EDIT}
+        self.rows = []
+        self.work = []
+        for index in range(3):
+            step = ["call", ["List", "map"]] if index == 2 else ["call", ["M", "run$loop$1"]]
+            body = {"id": ["M", "run"], "entry": {"blocks": [{"steps": [["eval", 2, 0, step, [], None]]}]}}
+            item = {"definition": body, "owned": rebuild.digest(body), "generated": {}}
+            self.rows.append({"warm": {"definitions": {"M.run": item}}})
+            self.work.append({"events": [{"lower": "M.run"}] if index != 1 else []})
+
+    def verify(self):
+        history.check_core_edits(self.case, {"answer": self.rows, "work": self.work})
+
+    def test_only_losing_totality_reintroduces_the_ordinary_map(self):
+        self.verify()
+
+    def test_a_constant_implementation_change_does_not_relower_the_caller(self):
+        self.work[1]["events"].append({"lower": "M.run"})
+        with self.assertRaisesRegex(obs.Difference, "caller lowering"):
+            self.verify()
+
+    def test_a_stale_loop_cannot_pass_just_because_the_callee_changed(self):
+        self.rows[2] = deepcopy(self.rows[1])
+        with self.assertRaisesRegex(obs.Difference, "caller and generated loop"):
+            self.verify()
+
+    def test_a_change_to_an_unrelated_operation_is_not_the_map_barrier(self):
+        item = self.rows[2]["warm"]["definitions"]["M.run"]
+        item["definition"]["entry"]["blocks"][0]["steps"][0][3][1][1] = "other"
+        item["owned"] = rebuild.digest(item["definition"])
+        with self.assertRaisesRegex(obs.Difference, "partial callback"):
+            self.verify()
+
+    def test_a_second_name_cannot_supply_the_missing_body(self):
+        item = self.rows[2]["warm"]["definitions"]["M.run"]
+        item["definition"]["id"][1] = "other"
+        with self.assertRaisesRegex(obs.Difference, "edited function identity"):
+            self.verify()
+
+    def test_edit_kind_is_bound_to_the_declaring_module(self):
+        self.case["origin"] = "crates/fai-core/src/choices.rs"
+        with self.assertRaisesRegex(ValueError, "invalid Core revision"):
+            self.verify()
+
+
+class EscapeHistory(unittest.TestCase):
+    def setUp(self):
+        self.case = {**recording(), "origin": history.ESCAPE, "test": history.ESCAPE_EDIT}
+        self.case["expected"][1] = [["a", "module M\nlet f = 3\n"]]
+        self.proof = recorded(self.case)
+        for i, row in enumerate(self.proof["answer"]):
+            body = {"closures": [[4, "heap" if i == 2 else "stack"]],
+                    "blocks": [{"steps": [["eval", 4, 0, ["closure", 3], [1], None]]}]}
+            definition = {"entry": body}
+            warm = row["warm"]
+            item = warm["definitions"].pop("M.f")
+            item.update(definition=definition, owned=rebuild.digest(definition))
+            warm["definitions"]["Caller.make"] = item
+            warm["bindings"] = ["Caller.make"]
+            row["clean"] = deepcopy(warm)
+            self.proof["work"][i].update(cached=rebuild.digest(warm),
+                                         events=[] if i == 1 else [{"ownership": "Caller.make"}])
+
+    def test_only_a_retention_change_recomputes_the_placement(self):
+        self.assertEqual(history.validate(self.case, self.proof)["backendEdits"], 3)
+
+    def test_recomputing_identical_code_after_a_comment_fails(self):
+        self.proof["work"][1]["events"].append({"ownership": "Caller.make"})
+        with self.assertRaisesRegex(obs.Difference, "dependent ownership query"):
+            history.validate(self.case, self.proof)
+
+    def test_a_changed_result_needs_a_new_caller_query(self):
+        self.proof["work"][2]["events"] = [{"ownership": "Helper.apply"}]
+        with self.assertRaisesRegex(obs.Difference, "dependent ownership query"):
+            history.validate(self.case, self.proof)
+
+    def test_agreement_with_a_clean_but_incorrect_placement_is_insufficient(self):
+        row = self.proof["answer"][2]
+        row["warm"] = self.proof["answer"][0]["warm"]
+        row["warm"] = {**row["warm"], "documents": row["clean"]["documents"]}
+        row["clean"] = deepcopy(row["warm"])
+        self.proof["work"][2]["cached"] = rebuild.digest(row["warm"])
+        with self.assertRaisesRegex(obs.Difference, "callback storage"):
+            history.validate(self.case, self.proof)
+
+
 class RevisionTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

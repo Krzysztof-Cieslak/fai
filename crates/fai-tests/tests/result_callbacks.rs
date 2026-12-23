@@ -17,13 +17,25 @@ fn program() -> (FaiDatabase, SourceFile) {
 #[track_caller]
 fn retains_temporary(name: &str, marker: &str) {
     let (db, file) = program();
-    let name = Symbol::intern(name);
-    let lowered = fai_rc::rc_emit(&db, file, name);
+    let lowered = fai_rc::rc_emit(&db, file, Symbol::intern(name));
     let body = fai_core::pretty_def(&lowered);
-    assert!(body.contains(marker), "{body}");
+    let (observed, on_stack, tagged, spread) = fai_test_cases::checked_value(
+        &db,
+        file,
+        "stackCallback",
+        name,
+        (
+            marker.to_owned(),
+            body.contains(marker),
+            fai_core::abi_of(&db, lowered.def).tagged_result().is_some(),
+            body.contains("letmany") && body.contains("spread"),
+        ),
+    );
+    assert_eq!(observed, marker);
+    assert!(on_stack, "{body}");
     if cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
-        assert!(fai_core::abi_of(&db, lowered.def).tagged_result().is_some(), "{body}");
-        assert!(body.contains("letmany") && body.contains("spread"), "{body}");
+        assert!(tagged, "{body}");
+        assert!(spread, "{body}");
     }
 }
 

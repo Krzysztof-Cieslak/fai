@@ -1,10 +1,15 @@
 //! Scoped HTTP response lifetime and connection reuse over real loopback sockets.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::Mutex;
 
 use fai_db::Db;
+
+#[path = "support/certificate.rs"]
+mod certificate;
+#[path = "support/loopback.rs"]
+mod loopback;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -51,7 +56,7 @@ fn run_source(source: String) -> String {
 #[test]
 fn completed_scoped_body_returns_connection_to_pool() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback::listener(1);
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
@@ -76,7 +81,7 @@ let session r client =
 #[test]
 fn unread_scoped_body_closes_before_next_request() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback::listener(1);
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (mut first, _) = listener.accept().unwrap();
@@ -103,7 +108,7 @@ let session r client =
 #[test]
 fn escaped_scoped_body_cannot_read_after_callback() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback::listener(1);
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
@@ -127,7 +132,7 @@ let session r client =
 #[test]
 fn cancellation_closes_an_unfinished_scoped_body() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback::listener(1);
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
@@ -160,9 +165,9 @@ let session r client = r.concurrency.scope (inScope r client)
 #[test]
 fn pool_trusts_its_configured_extra_roots() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
-    let pem = cert.cert.pem().replace('\n', "\\n");
-    let key = cert.key_pair.serialize_pem().replace('\n', "\\n");
+    let (cert, key) = certificate::pair("127.0.0.1");
+    let pem = cert.replace('\n', "\\n");
+    let key = key.replace('\n', "\\n");
     let output = run_source(format!(
         r#"module Scoped
 let handler request = Ok (Http.textResponse 200 "secure")
@@ -194,7 +199,7 @@ let main r =
 #[test]
 fn cancelling_a_child_body_read_does_not_block_parent_cleanup() {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback::listener(1);
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();

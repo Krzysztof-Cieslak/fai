@@ -11,12 +11,21 @@ use fai_tests::{algorithms, footprint::Rss, memory_workloads, native_peer, ocaml
 
 #[track_caller]
 fn exchange(command: Command, expected: ExpectedAnswer) {
+    let measured = cfg!(feature = "bootstrap-images")
+        && std::env::var_os("FAI_RETAINED_TEST").is_some()
+        && std::path::Path::new(command.get_program()).ends_with("fai");
     let mut worker = Worker::start(command, "prepare").unwrap();
     let before = Rss::observe(worker.id()).unwrap();
     expected.verify_line("footprint result", &worker.request("run").unwrap()).unwrap();
     let after = Rss::observe(worker.id()).unwrap();
     assert!(after.peak_kib >= before.current_kib);
     worker.finish().unwrap();
+    if measured {
+        eprintln!(
+            "FAI_RETAINED_RSS:[{},{},{},{}]",
+            before.current_kib, before.peak_kib, after.current_kib, after.peak_kib
+        );
+    }
 }
 
 #[track_caller]

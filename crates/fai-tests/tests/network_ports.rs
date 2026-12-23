@@ -3,6 +3,9 @@
 use fai_db::Db;
 use std::sync::Mutex;
 
+#[path = "support/loopback.rs"]
+mod loopback;
+
 static SERIAL: Mutex<()> = Mutex::new(());
 
 #[track_caller]
@@ -34,7 +37,7 @@ fn invalid_udp_bind_rejects_a_boxed_port() {
 
 #[test]
 fn invalid_connect_never_reaches_the_wrapped_port() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = loopback::listener(1);
     let port = i64::from(listener.local_addr().unwrap().port()) + 65536;
     check(&format!("invalid (r.net.connect \"127.0.0.1\" {port})"));
     listener.set_nonblocking(true).unwrap();
@@ -43,7 +46,7 @@ fn invalid_connect_never_reaches_the_wrapped_port() {
 
 #[test]
 fn invalid_udp_send_releases_payload_without_sending() {
-    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let receiver = std::net::UdpSocket::bind(("127.0.0.1", loopback::port(1))).unwrap();
     let port = i64::from(receiver.local_addr().unwrap().port()) + 65536;
     check(&format!(
         "match r.net.udpBind 0 with\n| Err e -> false\n| Ok socket -> invalid (r.net.udpSend socket \"127.0.0.1\" {port} (Bytes.fromString \"not sent\"))"
