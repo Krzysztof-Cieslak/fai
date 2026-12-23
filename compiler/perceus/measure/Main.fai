@@ -1,0 +1,233 @@
+module Main
+
+// The runtime reports one allocation window to stderr. Parse arguments
+// before opening it, and format the scalar answer after closing it.
+foreign "fai_benchmark_begin" begin : Int -> Int / { Console }
+
+foreign "fai_benchmark_end" finish : Int -> Int / { Console }
+
+let measure work n =
+  let _ = begin 0
+  let result = work n
+  let _ = finish result
+  result
+
+let makeList n tail = if n <= 0 then tail else makeList (n - 1) (n :: tail)
+
+let sumList total xs =
+  match xs with
+  | [] -> total
+  | x :: more -> sumList (total + x) more
+
+let bump xs =
+  match xs with
+  | [] -> []
+  | x :: rest -> (x + 1) :: bump rest
+
+let even xs =
+  match xs with
+  | [] -> []
+  | x :: rest -> if x % 2 = 0 then x :: even rest else even rest
+
+let mapList n = sumList 0 (bump (makeList n []))
+
+let sharedList n =
+  let xs = makeList n []
+  let changed = bump xs
+  sumList 0 changed + sumList 0 xs
+
+let filterList n = sumList 0 (even (makeList n []))
+
+let sharedFilter n =
+  let xs = makeList n []
+  let kept = even xs
+  sumList 0 kept + sumList 0 xs
+
+let rotate n pair =
+  match pair with
+  | Cells.Pair a b -> if n <= 0 then a else rotate (n - 1) (Cells.make (a + b) b)
+
+let forwarded n = rotate n (Cells.make n 2)
+
+let nextState n =
+  let (next, xs) = Cells.state n []
+  next + sumList 0 xs
+
+let lookup n =
+  match Cells.lookup n with
+  | None -> 42
+  | Some result -> result
+
+let checked n =
+  match Cells.checked n with
+  | Ok (x, y) -> x + y
+  | Err code -> code
+
+let duplicate n =
+  let x = 4611686018427387903 + n
+  Cells.difference (x, x)
+
+let collect f n acc = if n <= 0 then acc else collect f (n - 1) (acc + f n)
+
+let confined n = collect (fun i -> n + i) 3 0
+
+let escaping n = collect (Cells.callback n) 3 0
+
+let partial n = collect (Cells.partial n) 3 0
+
+let carried n f = if n <= 0 then f 1 else carried (n - 1) (fun i -> n + i)
+
+let carriedClosure n = carried n identity
+
+type Cell = { x : Int, y : Int }
+
+advance : Int -> Cell -> Cell
+let advance n cell = if n <= 0 then cell else advance (n - 1) { cell with x = cell.x + cell.y }
+
+let updated n = (advance n { x = n, y = 2 }).x
+
+let retained n =
+  let initial = { x = n, y = 2 }
+  let result = advance n initial
+  result.x + initial.x
+
+let sumArray total i xs =
+  if i >= Array.length xs then total else sumArray (total + Array.unsafeGet i xs) (i + 1) xs
+
+let doubled xs = Array.map (fun x -> x * 2) xs
+
+let mapArray n =
+  let xs = Array.range 0 n
+  sumArray 0 0 (doubled xs)
+
+let sharedArray n =
+  let xs = Array.range 0 n
+  let ys = doubled xs
+  sumArray 0 0 ys + sumArray 0 0 xs
+
+let capturedArray n =
+  let xs = Array.range 0 n
+  let ys = Array.map (fun x -> x + 1 + Array.unsafeGet 0 xs) xs
+  sumArray 0 0 ys
+
+let cells n = Array.init n (fun i -> { x = i, y = i + 1 })
+
+step : Array Cell -> Array Cell
+let step xs = Array.map (fun item -> { item with x = item.x + item.y }) xs
+
+sumCells : Int -> Int -> Array Cell -> Int
+let sumCells total i xs =
+  if i >= Array.length xs then total else sumCells (total + (Array.unsafeGet i xs).x) (i + 1) xs
+
+let mapCells n = sumCells 0 0 (step (cells n))
+
+let sharedCells n =
+  let xs = cells n
+  let ys = step xs
+  sumCells 0 0 ys + sumCells 0 0 xs
+
+let repeatedCell n =
+  let xs = Array.repeat n { x = n, y = 1 }
+  sumCells 0 0 (step xs)
+
+let fused n = Array.sum (Array.map (fun x -> x * 2) (Array.range 0 n))
+
+let fusedList n = List.sum (List.map (fun x -> x * 2) (List.range 0 n))
+
+let held n =
+  let xs = Array.map (fun x -> x * 2) (Array.range 0 n)
+  Array.sum xs + Array.length xs
+
+let move n pair =
+  let (x, y) = pair
+  if n <= 0 then pair else move (n - 1) (x + 1.0, y + 2.0)
+
+let spread n =
+  let (x, y) = move n (0.0, 0.0)
+  Float.toInt (x + y)
+
+let realArray n =
+  let xs = Array.init n (fun i -> Int.toFloat i)
+  let ys = Array.map (fun x -> x + 1.0) xs
+  Float.toInt (Array.foldl (fun sum x -> sum + x) 0.0 ys)
+
+let append n text = if n <= 0 then text else append (n - 1) (text ++ "x")
+
+let uniqueText n = String.length (append n "")
+
+let sharedText n =
+  let before = append n ""
+  let after = append n before
+  String.length after + String.length before
+
+let slice n =
+  let text = append 256 ""
+  let part = String.substring 17 n text
+  String.length part + String.length text
+
+let intoBytes n =
+  let text = append n ""
+  Bytes.length (Bytes.fromString text)
+
+let retainedText n =
+  let text = append n ""
+  let bytes = Bytes.fromString text
+  Bytes.length bytes + String.length text
+
+let large n sum =
+  if n <= 0 then
+    sum
+  else
+    let values = Array.repeat 4096 n
+    large (n - 1) (sum + Array.unsafeGet 4095 values)
+
+let temporary n = large n 0
+
+let select key =
+  match key with
+  | "scalar" -> Some (fun x -> x + 1)
+  | "mapList" -> Some mapList
+  | "sharedList" -> Some sharedList
+  | "filterList" -> Some filterList
+  | "sharedFilter" -> Some sharedFilter
+  | "forwarded" -> Some forwarded
+  | "nextState" -> Some nextState
+  | "lookup" -> Some lookup
+  | "checked" -> Some checked
+  | "duplicate" -> Some duplicate
+  | "confined" -> Some confined
+  | "escaping" -> Some escaping
+  | "partial" -> Some partial
+  | "carried" -> Some carriedClosure
+  | "updated" -> Some updated
+  | "retained" -> Some retained
+  | "mapArray" -> Some mapArray
+  | "sharedArray" -> Some sharedArray
+  | "capturedArray" -> Some capturedArray
+  | "mapCells" -> Some mapCells
+  | "sharedCells" -> Some sharedCells
+  | "repeatedCell" -> Some repeatedCell
+  | "fused" -> Some fused
+  | "fusedList" -> Some fusedList
+  | "held" -> Some held
+  | "spread" -> Some spread
+  | "realArray" -> Some realArray
+  | "uniqueText" -> Some uniqueText
+  | "sharedText" -> Some sharedText
+  | "slice" -> Some slice
+  | "intoBytes" -> Some intoBytes
+  | "retainedText" -> Some retainedText
+  | "temporary" -> Some temporary
+  | _ ->
+    match FixedSpace.select key with
+    | Some work -> Some work
+    | None -> BufferSpace.select key
+
+public main : Runtime -> Unit / { Console, Env }
+let main rt =
+  match rt.env.args () with
+  | [key, text] ->
+    match (select key, Int.fromString text) with
+    | (Some work, Some n) -> rt.console.writeLine (Int.toString (measure work n))
+    | _ -> rt.console.writeLine "invalid workload"
+  | _ -> rt.console.writeLine "expected a workload and size"

@@ -1,0 +1,210 @@
+module ReuseLawTests
+
+// Between a run of releases and a run of constructions, storage is a
+// separate stack for each width. Popping those stacks in construction
+// order gives an independent prediction of the backward reset search.
+let width n = 1 + Int.and n 15
+
+let indexed xs = List.zip (List.range 0 (List.length xs)) xs
+
+let eval id op token = Owned.Eval { id = id, op = op, origin = id } token
+
+let project id size = eval (100 + id) (Anf.Field id 0 size) None
+
+let construct id size token = eval (200 + id) (Anf.Make 0 (List.range 400 (400 + size))) token
+
+let stack sample =
+  let (deaths, allocations) = sample
+  let drops = indexed (List.map width (List.take 24 deaths))
+  let builds = indexed (List.map width (List.take 24 allocations))
+  let release source =
+    let (id, size) = source
+    [project id size, Owned.Drop id]
+  let fresh allocation =
+    let (id, size) = allocation
+    construct id size None
+  let input = List.append (List.concatMap release drops) (List.map fresh builds)
+  let sizes = Reset.candidates Dict.empty Set.empty Set.empty input
+  let actual = Reset.insert Dict.empty sizes input
+  let push stacks source =
+    let (id, size) = source
+    Dict.insert size (id :: Dict.getOr [] size stacks) stacks
+  let pop state allocation =
+    let (stacks, used, steps) = state
+    let (id, size) = allocation
+    match Dict.getOr [] size stacks with
+    | [] -> (stacks, used, fresh (id, size) :: steps)
+    | source :: rest ->
+      let reuse = construct id size (Some (Owned.Recycled source))
+      (Dict.insert size rest stacks, Set.insert source used, reuse :: steps)
+  let initial = List.foldl push Dict.empty drops
+  let (_, claimed, reversed) = List.foldl pop (initial, Set.empty, []) builds
+  let reclaim source =
+    let (id, size) = source
+    [project id size, if Set.member id claimed then Owned.Reset id else Owned.Drop id]
+  let expected = List.append (List.concatMap reclaim drops) (List.reverse reversed)
+  Expect.isTrue "each construction reuses the nearest unclaimed cell of the same width" (actual = expected)
+
+// Source 0 is the innermost projected cell. Every edge in this chain
+// is a separate potential reason to keep its parent alive.
+let chain count survivor kind =
+  let ids = List.range 0 count
+  let links = Dict.fromList (List.map (fun i -> (i, i + 1)) ids)
+  let held = Set.singleton survivor
+  let loans = if kind = 0 then held else Set.empty
+  let live = if kind = 1 then held else Set.empty
+  let later = if kind = 2 then [Owned.Drop survivor] else []
+  let steps = project 0 2 :: Owned.Drop 0 :: later
+  let candidates = Reset.candidates links loans live steps
+  let blocked = survivor <= count || count >= 32
+  let expected = if blocked then Dict.empty else Dict.singleton 0 2
+  Expect.isTrue "the first surviving ancestor keeps its descendant shared" (candidates = expected)
+
+let ancestry sample =
+  let (depth, position, kind) = sample
+  chain (Int.and depth 31) (1 + Int.and position 31) (Int.and kind 3 % 3)
+
+let builder = Global.name "Cells" "make"
+
+let subject = Global.name "Cells" "choose"
+
+let child width = {
+  borrowed = [false],
+  reuse = Some width,
+  shape = { inputs = [Anf.Word], output = Anf.Word }
+}
+
+let parent loan = {
+  borrowed = [true, loan],
+  reuse = None,
+  shape = { inputs = Anf.words 2, output = Anf.Word }
+}
+
+// Both branches have the projected field. Each may return it unchanged,
+// build a cell of either width or forward the field to a token-taking call.
+let arm value size choice label state =
+  let start = Anf.enter label state
+  if choice = 0 then
+    Anf.finish (Anf.Return value) start
+  else
+    let count = if choice = 1 then size else size + 1
+    let op =
+      if choice = 3 then
+        Anf.Direct builder [value]
+      else
+        Anf.Make 0 (List.map (fun _ -> value) (List.range 0 count))
+    let (result, done) = Anf.add 1 Anf.Word op start
+    Anf.finish (Anf.Return result) done
+
+let choose size loan accepts yes no =
+  let signature = parent loan
+  let (value, a) = Anf.project 0 1 0 size (Anf.begin signature.shape.inputs)
+  let (left, b) = Anf.reserve [] a
+  let (right, c) = Anf.reserve [] b
+  let first = arm value size yes left (Anf.branch 0 left right c)
+  let done = arm value size no right first
+  match Anf.function (-1) signature.shape [] [0, 1] done with
+  | Err why -> Err why
+  | Ok fn ->
+    let def = {
+      entry = fn,
+      generated = Dict.empty,
+      id = subject,
+      lambdas = Dict.empty,
+      scan = None,
+      targets = Dict.empty
+    }
+    let other = child (if accepts then size else size + 1)
+    let calls = Dict.fromList [(subject, signature), (builder, other)]
+    Ownership.insert FunctionalOptimize.enabled calls def
+
+let token = Owned.Recycled 1
+
+let attached step =
+  match step with
+  | Owned.Eval binding (Some key) -> [(binding.op, key)]
+  | _ -> []
+
+let paths sample =
+  let (n, loan, accepts, branches) = sample
+  let size = width n
+  let (a, b) = branches
+  let yes = Int.and a 3
+  let no = Int.and b 3
+  let uses choice = not loan && (choice = 1 || (choice = 3 && accepts))
+  let reset = uses yes || uses no
+  let cleanup choice = if reset && not (uses choice) then [token] else []
+  let path choice block =
+    let targets = List.concatMap attached block.steps
+    let consumes =
+      match targets with
+      | [(Anf.Direct name _, key)] -> key = token && choice = 3 && name = builder
+      | [(Anf.Make _ args, key)] -> key = token && choice = 1 && List.length args = size
+      | _ -> false
+    if uses choice then
+      consumes && block.storage = [(token, size)]
+    else
+      List.isEmpty targets && List.isEmpty block.storage
+  match choose size loan accepts yes no with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    match (OwnershipVerify.check def, def.entry.blocks) with
+    | (Err why, _) -> Expect.fail why
+    | (Ok (), [start, left, right]) ->
+      let death = if loan then [] else [if reset then Owned.Reset 1 else Owned.Drop 1]
+      let read = Owned.Eval { id = 2, op = Anf.Field 1 0 size, origin = 0 } None
+      let released = start.freeYes = cleanup yes && start.freeNo = cleanup no
+      Expect.isTrue "the projection ends at the branch and each path consumes or frees exactly one token" (start.steps = read :: death && released && path yes left && path no right)
+    | _ -> Expect.fail "expected two alternatives"
+
+let reject change reason =
+  match choose 2 false true 3 2 with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    let edited = change def
+    if def = edited || Result.isErr (NativeBatch.emit def) then
+      Expect.fail "expected a real edit of an emittable branch"
+    else
+      Expect.isTrue reason (OwnershipVerify.check edited = Err reason && NativeBatch.emit edited = Err reason)
+
+let entry change def =
+  match def.entry.blocks with
+  | first :: rest -> { def with entry = { def.entry with blocks = change first :: rest } }
+  | [] -> def
+
+let switch def = entry (fun b -> { b with freeNo = [], freeYes = b.freeNo }) def
+
+let repeated def = entry (fun b -> { b with freeNo = [token, token] }) def
+
+let lost def = entry (fun b -> { b with freeNo = [] }) def
+
+let signature def = { def with calls = Dict.insert builder (child 3) def.calls }
+
+let ordinary def = { def with calls = Dict.insert builder { child 2 with reuse = None } def.calls }
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "reuse token conservation" [
+  Test.property "a width-indexed stack predicts all local reset and reuse pairs" (Test.tuple2 (Test.list Test.int) (Test.list Test.int)) stack,
+  Test.property "a loan or a live ancestor excludes a projected candidate" (Test.tuple3 Test.int Test.int Test.int) ancestry,
+  Test.property "both edges independently route local and forwarded storage" (Test.tuple4 Test.int Test.bool Test.bool (Test.tuple2 Test.int Test.int)) paths,
+  Test.test "equal widths compete in reverse death order" (fun _ -> stack ([2, 2, 2], [2, 2])),
+  Test.test "unmatched widths leave both drops intact" (fun _ -> stack ([0, 1], [2, 3])),
+  Test.test "an unrelated owner permits reuse at the last proven depth" (fun _ -> chain 31 33 1),
+  Test.test "an unproven ancestor outside the search bound prevents reuse" (fun _ -> chain 32 33 1),
+  Test.test "a borrowed root cannot supply its storage to either builder" (fun _ ->
+    paths (1, true, true, (1, 3))),
+  Test.test "the non-building edge frees the storage promised to its sibling" (fun _ ->
+    paths (7, false, true, (0, 3))),
+  Test.test "an incompatible call cannot consume the local construction's storage" (fun _ ->
+    paths (0, false, false, (3, 1))),
+  Test.test "moving the free to the other edge invalidates the selected call" (fun _ ->
+    reject switch "unconsumed reuse token"),
+  Test.test "the same storage cannot be freed twice" (fun _ ->
+    reject repeated "free of an unavailable reuse token"),
+  Test.test "forgetting the incompatible edge leaks a token" (fun _ ->
+    reject lost "unconsumed reuse token"),
+  Test.test "the callee cannot change width after a forwarding decision" (fun _ ->
+    reject signature "incompatible reuse token"),
+  Test.test "an ordinary entry cannot receive a forwarded token" (fun _ ->
+    reject ordinary "reuse token was not acquired or has an invalid consumer")
+]

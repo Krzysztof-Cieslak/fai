@@ -1,0 +1,212 @@
+module BufferSpace
+
+let fork n original total =
+  if n <= 0 then
+    total
+  else
+    let changed = Array.unsafeSet 0 n original
+    let seen = Array.unsafeGet 0 changed + Array.unsafeGet 0 original
+    fork (n - 1) original (total + seen)
+
+let shared n = fork n (Array.repeat 32 1) 0
+
+let boolLoop n total =
+  if n <= 0 then
+    total
+  else
+    let xs = Array.repeat 4096 (n % 2 = 0)
+    boolLoop (n - 1) (total + (if Array.unsafeGet 4095 xs then 1 else 2))
+
+let booleans n = boolLoop n 0
+
+let fillLoop n total =
+  if n <= 0 then
+    total
+  else
+    let words = Array.init 64 (fun i -> Int.toString ((i + n) % 10))
+    fillLoop (n - 1) (total + String.length (Array.unsafeGet 63 words))
+
+let filled n = fillLoop n 0
+
+let append n text = if n <= 0 then text else append (n - 1) (text ++ "ab")
+
+let buildLoop n empty total =
+  if n <= 0 then
+    total
+  else
+    let start = if empty then "" else Int.toString (n % 10)
+    let text = append 8 start
+    buildLoop (n - 1) empty (total + String.length text)
+
+let strings n = buildLoop n false 0
+
+let emptyStart n = buildLoop n true 0
+
+// Keep construction scratch smaller than the text whose lifetime matters.
+// Every requested block here is a multiple of 64 bytes.
+let text size =
+  let block = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  String.joinArray "" (Array.repeat (size / 64) block)
+
+let appendBytes n piece buffer =
+  if n <= 0 then buffer else appendBytes (n - 1) piece (Bytes.concat buffer piece)
+
+let growLoop n piece total =
+  if n <= 0 then
+    total
+  else
+    let buffer = appendBytes 32 piece Bytes.empty
+    growLoop (n - 1) piece (total + Bytes.length buffer)
+
+let growing n = growLoop n (Bytes.fromString (text 1024)) 0
+
+let sliceLoop n source total =
+  if n <= 0 then
+    total
+  else
+    let view = Bytes.slice (-9223372036854775808) 9223372036854775807 source
+    sliceLoop (n - 1) source (total + Bytes.length view)
+
+let slices n = sliceLoop n (Bytes.fromString (text 32768)) 0
+
+let convertLoop n source =
+  if n <= 0 then
+    String.length source
+  else
+    match Bytes.toString (Bytes.fromString source) with
+    | Some restored -> convertLoop (n - 1) restored
+    | None -> -1
+
+let conversions n = convertLoop n (text 32768)
+
+let joinLoop n pieces total =
+  if n <= 0 then
+    total
+  else
+    let buffer = Bytes.concatMany pieces
+    joinLoop (n - 1) pieces (total + Bytes.length buffer)
+
+let joins n =
+  let part = Bytes.fromString (text 8192)
+  joinLoop n [part, part, part, part] 0
+
+let lengths n values total =
+  if n <= 0 then
+    total
+  else
+    let count = List.sum (List.map String.length values)
+    lengths (n - 1) values (total + count)
+
+let intrinsic n = lengths n [Int.toString 123, "λ"] 0
+
+let indexLoop n source total =
+  if n <= 0 then
+    total
+  else
+    let prefix = String.take 9223372036854775807 source
+    indexLoop (n - 1) source (total + String.length prefix)
+
+let wideIndices n = indexLoop n (Int.toString 123) 0
+
+let viewLoop n source total =
+  if n <= 0 then
+    total
+  else
+    let view = String.take 64 source
+    viewLoop (n - 1) source (total + String.length view)
+
+let views n = viewLoop n (text 128) 0
+
+result : Int -> Int -> Option (Int * Int)
+let result n x = if n <= 0 then Some (x, n) else result (n - 1) x
+
+let resultLoop n total =
+  if n <= 0 then
+    total
+  else
+    let value =
+      match result 0 n with
+      | Some (a, b) -> a + b
+      | None -> -1
+    resultLoop (n - 1) (total + value)
+
+let results n = resultLoop n 0
+
+let flatten n parts total =
+  if n <= 0 then
+    total
+  else
+    let flat = List.concat parts
+    flatten (n - 1) parts (total + List.sum flat + List.length flat)
+
+let concat n = flatten n [List.range 0 16, [], List.range 16 32] 0
+
+type Sides =
+  | Left String String
+  | Right String String
+
+let alternate n pair =
+  match pair with
+  | Left x y -> if n <= 0 then String.length x + String.length y else alternate (n - 1) (Right y x)
+  | Right x y ->
+    if n <= 0 then 10 * String.length x + String.length y else alternate (n - 1) (Left y x)
+
+let transfers n = alternate n (Left (Int.toString 123) (Int.toString 4))
+
+let churnLoop n total =
+  if n <= 0 then
+    total
+  else
+    let size = if n % 3 = 0 then 8 else if n % 3 = 1 then 128 else 4096
+    let xs = Array.repeat size n
+    churnLoop (n - 1) (total + Array.unsafeGet (size - 1) xs)
+
+let churn n = churnLoop n 0
+
+// Four live header sets rotate through different slots. Each owns a
+// distinct value, with a marker unique to its most recent replacement.
+let headerLoop n prefix slots =
+  if n <= 0 then
+    slots
+  else
+    let value = prefix ++ Int.toString (n % 10)
+    let current = Headers.fromList [("Cookie", value), ("X", "end")]
+    headerLoop (n - 1) prefix (Array.unsafeSet (n % 4) current slots)
+
+let headers size n =
+  let prefix = String.take (size - 1) (text size)
+  let slots = headerLoop n prefix (Array.repeat 4 Headers.empty)
+  let read total header =
+    match Headers.get "cookie" header with
+    | None -> -1
+    | Some value ->
+      let marker = Option.withDefault (-1) (Int.fromString (String.drop (size - 1) value))
+      total + String.length value + marker
+  Array.foldl read 0 slots
+
+let smallHeaders n = headers 8192 n
+
+let largeHeaders n = headers 32768 n
+
+internal select : String -> Option (Int -> Int)
+let select name =
+  match name with
+  | "shared" -> Some shared
+  | "booleans" -> Some booleans
+  | "filled" -> Some filled
+  | "strings" -> Some strings
+  | "emptyStart" -> Some emptyStart
+  | "growing" -> Some growing
+  | "slices" -> Some slices
+  | "conversions" -> Some conversions
+  | "joins" -> Some joins
+  | "intrinsic" -> Some intrinsic
+  | "wideIndices" -> Some wideIndices
+  | "views" -> Some views
+  | "results" -> Some results
+  | "concat" -> Some concat
+  | "transfers" -> Some transfers
+  | "churn" -> Some churn
+  | "smallHeaders" -> Some smallHeaders
+  | "largeHeaders" -> Some largeHeaders
+  | _ -> None

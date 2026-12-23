@@ -117,7 +117,7 @@ class CiBuildConfigurationTests(unittest.TestCase):
         before, checks = step.split("python scripts/bootstrap.py check", 1)
         self.assertIn("\n          rm -rf -- target/bootstrap\n", before)
         self.assertIn("trap 'rm -rf -- target/bootstrap' EXIT", before)
-        self.assertIn("python scripts/bootstrap.py sdk", checks)
+        self.assertIn("--test-with-candidate --fai", checks.splitlines()[0])
         self.assertIn("python scripts/bootstrap_ci.py", checks)
 
     def test_required_workflow_and_compiler_misses_use_shared_cache_action(self):

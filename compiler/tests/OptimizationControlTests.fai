@@ -1,0 +1,299 @@
+module OptimizationControlTests
+
+// Use the actual private driver settings. For each source, observe the
+// optimization itself and every generated loop, including the serialized
+// worker code returned by the warm query database.
+let subject = Global.name "M" "f"
+
+let target = NativeTarget.LinuxX64
+
+let enabled = FunctionalOptimize.enabled
+
+type Evidence = {
+  batch : Machine.Batch,
+  code : Machine.Function,
+  lowered : Anf.Definition,
+  owned : Owned.Function,
+  units : List String
+}
+
+let unit state id =
+  let (run, units) = state
+  let key = FunctionalBackend.WorkerUnit target id
+  let (next, answer) = FunctionalWorkspace.demand key run
+  let (loaded, owners) = FunctionalWorkspace.demand (FunctionalBackend.OwnershipOf id) next
+  match (answer, owners, Dict.get (Global.text id) run.output.objects) with
+  | (FunctionalBackend.Encoded text, FunctionalBackend.Function def, Some batch) ->
+    if OwnershipVerify.check def = Ok () && MachineJson.jitUnit target batch = text then
+      (loaded, text :: units)
+    else
+      (loaded, units)
+  | _ -> (loaded, units)
+
+let build settings source db =
+  let paths = if String.contains source "Array." then ["M", Library.key "Array"] else ["M"]
+  let options = FunctionalBackend.configure settings db
+  let input = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source)) options
+  let compiled = FunctionalWorkspace.run ScalarWorkspace.Objects paths input
+  let (lower, body) = FunctionalWorkspace.demand (FunctionalBackend.Lower subject) compiled
+  let (run, owners) = FunctionalWorkspace.demand (FunctionalBackend.OwnershipOf subject) lower
+  match (body, owners, Dict.get "M.f" run.output.objects) with
+  | (FunctionalBackend.Body def, FunctionalBackend.Function fn, Some ({ functions = code :: _ | _ } as batch)) ->
+    let names = subject :: Dict.keys def.generated
+    let (finished, units) = List.foldl unit (run, []) names
+    let evidence = { batch = batch, code = code, lowered = def, owned = fn.entry, units = units }
+    if List.length names = List.length units && List.isEmpty finished.output.diagnostics then
+      (finished, Ok evidence)
+    else
+      (finished, Err "missing or inconsistent ownership and worker code")
+  | _ ->
+    let messages = List.map (fun d -> d.issue.message) run.output.diagnostics
+    (run, Err ("missing native entry: " ++ String.join "; " messages))
+
+let unchanged run = run.trace.runs = [] && run.trace.edges = 0
+
+let inferred key =
+  match key with
+  | FunctionalBackend.Frontend (FunctionalQueries.Infer _) -> true
+  | _ -> false
+
+let settings name = NativeDriver.optimizations NativeDriver.Program name
+
+let isolated mode expected =
+  let request = NativeDriver.parse NativeDriver.Program ["snapshot", mode, "sdk", "M.fai"]
+  let command = NativeDriver.Snapshot target mode "sdk" ["M.fai"]
+  request = Ok command && settings "default" = enabled && settings mode = expected
+
+// Exercise a setting change, a body edit under that setting, a repair
+// and the previously retained snapshot. Only the edit can need inference.
+history : String -> FunctionalOptimize.Options -> String -> (Evidence -> Evidence -> Bool) -> Test.Check
+let history mode requested template distinguishes =
+  let text n = String.join n (String.split "$" template)
+  let source = text "1"
+  let edit = text "2"
+  let options = settings mode
+  let empty = PipelineTests.initial enabled
+  let (first, initial) = build enabled source empty
+  let (warm, stable) = build enabled source first.db
+  let (control, changed) = build options source warm.db
+  let (fresh, clean) = build options source empty
+  let (again, repeated) = build options source control.db
+  let (revision, edited) = build options edit again.db
+  let (rebuilt, updated) = build options edit empty
+  let (back, repaired) = build options source revision.db
+  let (restored, normal) = build enabled source back.db
+  let (old, snapshot) = build enabled source first.db
+  match (initial, changed, edited) with
+  | (Err why, _, _) | (_, Err why, _) | (_, _, Err why) -> Expect.fail (mode ++ ": " ++ why)
+  | (Ok on, Ok off, Ok _) ->
+    let configured run = not (List.any inferred run.trace.runs)
+    Expect.all [
+      Expect.isTrue "the command selects exactly the requested control" (isolated mode requested),
+      Expect.isTrue "the expected optimization changed" (distinguishes on off),
+      Expect.isTrue "the emitted worker program changed" (on.units <> off.units),
+      Expect.isTrue "source types are independent of optimization controls" (first.output.signatures = control.output.signatures && configured control && configured restored),
+      Expect.isTrue "unchanged queries execute no work" (unchanged warm && unchanged again && stable = initial && changed = repeated),
+      Expect.isTrue "the control agrees with a fresh compilation" (control.output = fresh.output && changed = clean),
+      Expect.isTrue "a body edit under the control reaches the native code" (control.output.objects <> revision.output.objects && revision.output = rebuilt.output && edited = updated),
+      Expect.isTrue "reverting the edit recovers the controlled program" (back.output = control.output && repaired = changed),
+      Expect.isTrue "restoring defaults recovers every object and worker unit" (restored.output = first.output && normal = initial),
+      Expect.isTrue "the original snapshot remains a warm read" (unchanged old && snapshot = initial && old.output = first.output)
+    ]
+
+let calls code = ScalarCodeTests.calls code.code
+
+let imports name code = List.member name (calls code)
+
+let operations fn = List.map (fun b -> b.op) (List.concatMap (fun b -> b.bindings) fn.blocks)
+
+let count predicate code = List.length (List.filter predicate (operations code.lowered.entry))
+
+let shape code = code.owned.signature.shape.output
+
+let layout rep on off = shape on = rep && shape off = Anf.Word
+
+let loops code = Dict.size code.lowered.generated
+
+let lowered name code = List.member (Global.name "M" name) (CallFacts.calls code.lowered)
+
+let reduced name on off = not (lowered name on) && lowered name off
+
+let aggregate _ =
+  let vector =
+    "type P = { x : Float, y : Float }\nstep : P -> P -> P\nlet step a b = { x = a.x * b.x + a.y * b.y, y = a.x * b.y - a.y * b.x }\nlet f a = step a { x = $.0, y = 0.5 }"
+  history "no-aggregate-helpers" { enabled with
+    aggregateHelpers = false
+  } vector (fun on off -> reduced "step" on off && shape on = Anf.Spread 2 && shape off = shape on)
+
+let borrow _ =
+  let source = "f : List Int -> Int\nlet f xs = match xs with | [] -> 0 | x :: _ -> x + $"
+  history "no-borrow" { enabled with
+    borrow = false
+  } source (fun on off ->
+    on.owned.signature.borrowed = [true] && off.owned.signature.borrowed = [false])
+
+let boundsSource = "let f i xs = Array.unsafeGet i xs + Array.unsafeGet i xs + $"
+
+let guards code =
+  List.length (List.filter (fun name -> name = "fai_array_index_panic") (calls code))
+
+let bounds _ =
+  history "no-bounds" { enabled with
+    bounds = false
+  } boundsSource (fun on off -> guards on = 1 && guards off = 2)
+
+let shadow _ =
+  let marked = imports "fai_bce_unsound_panic"
+  history "shadow-bounds" { enabled with
+    shadow = true
+  } boundsSource (fun on off -> guards on = 1 && guards off = 1 && not (marked on) && marked off)
+
+let callbacks _ =
+  let source =
+    "f : (Int -> Int) -> Int -> Int -> Int\nlet f g n x = if n <= 0 then x else f g (n - $) (g x)"
+  history "no-callbacks" { enabled with
+    callbacks = false
+  } source (fun on off ->
+    imports "indirect" on && not (imports "indirect" off) && imports "fai_apply_one" on && imports "fai_apply_one" off)
+
+let pipeline = "let f n = Array.sum (Array.map (fun x -> x + $) (Array.range 0 n))"
+
+let collections _ =
+  let targets code = List.sort (List.map Global.text (CallFacts.calls code.lowered))
+  history "no-collections" { enabled with
+    collections = false
+  } pipeline (fun on off ->
+    loops on = 1 && loops off = 0 && targets off = ["Array.map", "Array.range", "Array.sum"])
+
+let fusion _ =
+  history "no-fusion" { enabled with
+    fusion = false
+  } pipeline (fun on off ->
+    loops on = 1 && loops off = 3 && not (imports "fai_alloc_array" on) && imports "fai_alloc_array" off)
+
+let constructors _ =
+  let boxed op =
+    match op with
+    | Anf.Box _ -> true
+    | _ -> false
+  history "no-constructors" { enabled with
+    constructors = false
+  } "let f x = (x + $, x + $)" (fun on off -> count boxed on = 1 && count boxed off = 2)
+
+let dictionaries _ =
+  let source =
+    "interface Score = score : Int -> Int\nlet f n =\n  let d = { Score with score x = x + $ }\n  d.score n"
+  let dispatch op =
+    match op with
+    | Anf.Apply _ _ -> true
+    | _ -> false
+  history "no-dictionaries" { enabled with
+    dictionaries = false
+  } source (fun on off -> count dispatch on = 0 && count dispatch off = 1)
+
+let inline _ =
+  let source = "let helper x = x + $\nlet f x = helper (x - 1)"
+  history "no-inline" { enabled with inline = false } source (reduced "helper")
+
+let intState _ =
+  let source = "f : Int -> Int * List Int\nlet f n = (n + $, [n])"
+  history "no-int-state" { enabled with intState = false } source (layout Anf.IntState)
+
+let spine = "let f xs = match xs with | [] -> [] | x :: rest -> (x + $) :: f rest"
+
+let recursive _ =
+  let linked block =
+    match block.exit with
+    | Anf.Link _ _ -> true
+    | _ -> false
+  history "no-loops" { enabled with
+    loops = false
+  } spine (fun on off ->
+    List.any linked on.owned.blocks && not (List.any linked off.owned.blocks) && reduced "f" on off)
+
+let reuse _ =
+  let reset step =
+    match step with
+    | Owned.Reset _ -> true
+    | _ -> false
+  let reclaimed code = List.any (fun b -> List.any reset b.steps) code.owned.blocks
+  history "no-reuse" { enabled with
+    reuse = false
+  } spine (fun on off -> reclaimed on && not (reclaimed off))
+
+let mapReuse _ =
+  let source = "let f xs = Array.map (fun x -> x + $) xs"
+  let unique op =
+    match op with
+    | Anf.Native DataOp.Unique _ -> true
+    | _ -> false
+  history "no-map-reuse" { enabled with
+    mapReuse = false
+  } source (fun on off ->
+    loops on = 1 && loops off = 1 && count unique on = 1 && count unique off = 0)
+
+let native _ =
+  let source = "let f n acc = if n <= 0 then acc else f (n - $) (true :: acc)"
+  history "no-native" { enabled with
+    native = false
+  } source (fun on off ->
+    imports "fai_pool_heads" on && not (imports "fai_pool_heads" off) && imports "fai_make_compact2" off)
+
+let niche _ =
+  history "no-options" { enabled with niche = false } "let f n = Some (n + $)" (layout Anf.Niche)
+
+let results _ =
+  let source = "f : Int -> Result (Int * Int) String\nlet f n = Ok (n, n + $)"
+  history "no-results" { enabled with results = false } source (layout (Anf.Split 2 0))
+
+let spread _ =
+  history "no-spread" { enabled with
+    spread = false
+  } "let f x = (x + $.0, x)" (layout (Anf.Spread 2))
+
+let stack _ =
+  let source = "let f a =\n  let add b = a + b\n  add $"
+  history "no-stack" { enabled with
+    stack = false
+  } source (fun on off ->
+    Dict.values on.owned.closures = [
+      ClosureUse.Stack
+    ] && Dict.values off.owned.closures = [ClosureUse.Heap])
+
+let static _ =
+  let literals code = List.filter (fun item -> String.take 4 item.name = "lit_") code.batch.data
+  history "no-static" { enabled with
+    staticData = false
+  } "let f x = (true, $)" (fun on off ->
+    List.length (literals on) = 1 && List.isEmpty (literals off))
+
+let tokens _ =
+  history "no-tokens" { enabled with
+    tokens = false
+  } "let f x = (x, x + $)" (fun on off ->
+    on.owned.signature.reuse = Some 2 && off.owned.signature.reuse = None)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "incremental optimization controls" [
+  Test.test "a large Float helper inlines without changing its result registers" aggregate,
+  Test.test "an inspect-only list argument can remain with its caller" borrow,
+  Test.test "only the second read may use an established array bound" bounds,
+  Test.test "a callback loop retains its ordinary fallback beside the guarded entry" callbacks,
+  Test.test "turning off collection lowering retains the three library calls" collections,
+  Test.test "repeated Int fields share their uniform representation" constructors,
+  Test.test "a known method avoids indirect application" dictionaries,
+  Test.test "cross-stage fusion removes both intermediate buffers" fusion,
+  Test.test "a direct helper expands at its call" inline,
+  Test.test "an Int cursor and owned list have a separate return control" intState,
+  Test.test "a recursive map links its output spine instead of calling itself" recursive,
+  Test.test "a same-type array map can consume a private buffer" mapReuse,
+  Test.test "the native pool path keeps the loop's allocation local" native,
+  Test.test "an immediate Option payload needs no wrapper" niche,
+  Test.test "a pair payload can return with a separate Result tag" results,
+  Test.test "each consumed list cell can supply the next output cell" reuse,
+  Test.test "a shadow proof adds a check only at the proven access" shadow,
+  Test.test "a Float pair returns in registers" spread,
+  Test.test "a capturing closure confined to one call fits in the frame" stack,
+  Test.test "a closed product can occupy permanent storage" static,
+  Test.test "a building helper can receive one matching reuse token" tokens
+]

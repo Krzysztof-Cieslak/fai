@@ -1,0 +1,194 @@
+module PerceusTests
+
+// Compact two-slot cells occupy a header and two words. Counters include
+// the construction of the original input, even when its storage is reused.
+let cell = 24
+
+let array n = 32 + 8 * n
+
+let count = RuntimeStats.count
+
+let totals objects bytes copies stats = Expect.all [
+  count "fresh allocations" objects stats.allocations,
+  count "bytes allocated" bytes stats.allocatedBytes,
+  count "array copies" copies stats.arrayCopies,
+  count "peak live objects" objects stats.peakLiveObjects,
+  count "peak live bytes" bytes stats.peakLiveBytes,
+  count "retained mappings" 0 stats.retainedMappedBytes,
+  count "retained system storage" 0 stats.retainedSystemBytes
+]
+
+let cells n = totals n (cell * n) 0
+
+let listMap n ctx =
+  let sum = n * (n + 1) / 2
+  RuntimeStats.measure ctx "mapList" n (sum + n) (cells n)
+
+let sharedList n ctx =
+  let sum = n * (n + 1) / 2
+  RuntimeStats.measure ctx "sharedList" n (2 * sum + n) (cells (2 * n))
+
+let filterList shared n ctx =
+  let kept = n / 2
+  let filtered = kept * (kept + 1)
+  if shared then
+    RuntimeStats.measure ctx "sharedFilter" n (filtered + n * (n + 1) / 2) (cells (n + kept))
+  else
+    RuntimeStats.measure ctx "filterList" n filtered (cells n)
+
+let mapArray shared n ctx =
+  let initial = n * (n - 1) / 2
+  if shared then
+    RuntimeStats.measure ctx "sharedArray" n (3 * initial) (totals 2 (2 * array n) 1)
+  else
+    RuntimeStats.measure ctx "mapArray" n (2 * initial) (totals 1 (array n) 0)
+
+let mapRecords shared n ctx =
+  let bytes = array n + n * cell
+  let next = n * n
+  if shared then
+    let initial = n * (n - 1) / 2
+    RuntimeStats.measure ctx "sharedCells" n (next + initial) (totals (2 * n + 2) (2 * bytes) 1)
+  else
+    RuntimeStats.measure ctx "mapCells" n next (totals (n + 1) bytes 0)
+
+let repeated n ctx =
+  // Repeating one owner aliases the element, even in a private array.
+  // The first n-1 updates copy, and the last may consume the original.
+  let records = if n = 0 then 1 else n
+  RuntimeStats.measure ctx "repeatedCell" n (n * (n + 1)) (totals (records + 1) (array n + records * cell) 0)
+
+let fixed name multiplier objects =
+  RuntimeStats.bounded name 4 65536 (fun n -> multiplier * n) (fun _ -> cells objects)
+
+let mappings =
+  let bytes = array 4096
+  let observed n row = Expect.all [
+    count "one allocation per iteration" n row.allocations,
+    count "bytes allocated" (n * bytes) row.allocatedBytes,
+    count "one live buffer" 1 row.peakLiveObjects,
+    count "one live payload" bytes row.peakLiveBytes,
+    count "no live mapping after the final release" 0 row.retainedMappedBytes,
+    count "no retained system storage" 0 row.retainedSystemBytes,
+    count "no accumulated slabs" row.baselineBackingBytes row.retainedSlabBytes
+  ]
+  let mapped n w = Expect.all [
+    observed n w,
+    Expect.isTrue "peak backing includes the mapped allocation" (w.peakBackingBytes - w.baselineBackingBytes >= bytes)
+  ]
+  RuntimeStats.bounded "temporary" 12 12000 (fun n -> n * (n + 1) / 2) mapped
+
+let callbacks closures partials bytes stats = Expect.all [
+  totals (closures + partials) bytes 0 stats,
+  count "heap closures" closures stats.closureAllocations,
+  count "heap partial applications" partials stats.partialAllocations
+]
+
+let carried n ctx =
+  let check stats = Expect.all [
+    count "one captured closure per step" n stats.closureAllocations,
+    count "no unrelated allocations" n stats.allocations,
+    count "the previous callback dies before the next allocation" 1 stats.peakLiveObjects,
+    count "one environment and one captured word" 56 stats.peakLiveBytes,
+    count "no partial application" 0 stats.partialAllocations
+  ]
+  RuntimeStats.measure ctx "carried" n 2 check
+
+let text n shared ctx =
+  let check stats = Expect.all [
+    count "whole-prefix copies, including the initial literal" (if shared then
+      2
+    else
+      1) stats.stringCopies,
+    count "one old and one growing buffer, plus any retained alias" (if shared then
+      3
+    else
+      2) stats.peakLiveObjects,
+    Expect.isTrue "growth is geometric" (stats.allocations <= 14 && stats.allocatedBytes <= 6 * n)
+  ]
+  if shared then
+    RuntimeStats.measure ctx "sharedText" n (3 * n) check
+  else
+    RuntimeStats.measure ctx "uniqueText" n n check
+
+let slice n views ctx =
+  RuntimeStats.measure ctx "slice" n (256 + n) (fun stats ->
+    count "substring views" views stats.stringViews)
+
+let retag shared ctx =
+  let n = 4096
+  let extra = if shared then 1 else 0
+  let compare source converted = Expect.all [
+    count "extra buffers" extra (converted.allocations - source.allocations),
+    count "bytes copied into a new allocation" (extra * (32 + n)) (converted.allocatedBytes - source.allocatedBytes)
+  ]
+  RuntimeStats.measure ctx "uniqueText" n n (fun before ->
+    RuntimeStats.measure ctx (if shared then
+      "retainedText"
+    else
+      "intoBytes") n (n * (1 + extra)) (compare before))
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "native Perceus costs" [
+  Test.test "the harness itself allocates nothing in the measured interval" (fun ctx ->
+    RuntimeStats.measure ctx "scalar" 41 42 (cells 0)),
+  Test.test "the empty list has no cell to reset" (listMap 0),
+  Test.test "a single cons cell is reused" (listMap 1),
+  Test.test "mapping fifty unique cells returns 1325 without a second spine" (listMap 50),
+  Test.test "retaining fifty cells returns 2600 and costs fifty more cells" (sharedList 50),
+  Test.test "an unselected singleton releases its unused token" (filterList false 1),
+  Test.test "filter reuses the selected cells and frees every rejected one" (filterList false 4097),
+  Test.test "a shared filter copies exactly the selected cells" (filterList true 4097),
+  Test.test "an imported constructor recycles the caller's storage across a long loop" (fixed "forwarded" 3 1),
+  Test.test "a unique record updates in place at constant live and backing size" (fixed "updated" 3 1),
+  Test.test "a retained snapshot forces just the first update to copy" (fixed "retained" 4 2),
+  Test.test "a direct cursor and list return allocates only the cons cell" (fun ctx ->
+    RuntimeStats.measure ctx "nextState" 20 41 (cells 1)),
+  Test.test "a direct absent option uses the shared sentinel" (fun ctx ->
+    RuntimeStats.measure ctx "lookup" 0 42 (cells 0)),
+  Test.test "a direct present option carries the immediate value" (fun ctx ->
+    RuntimeStats.measure ctx "lookup" 36 37 (cells 0)),
+  Test.test "an error result returns its tag and payload without a cell" (fun ctx ->
+    RuntimeStats.measure ctx "checked" 0 42 (cells 0)),
+  Test.test "an immediately matched pair needs neither a Result nor a tuple cell" (fun ctx ->
+    RuntimeStats.measure ctx "checked" 100 201 (cells 0)),
+  Test.test "both copies of the maximum immediate fit in the pair" (fun ctx ->
+    RuntimeStats.measure ctx "duplicate" 0 0 (cells 1)),
+  Test.test "the next integer shares exactly one full-width box between fields" (fun ctx ->
+    RuntimeStats.measure ctx "duplicate" 1 0 (totals 2 (cell + 32) 0)),
+  Test.test "a confined capturing callback needs no heap cell" (fun ctx ->
+    RuntimeStats.measure ctx "confined" 12 42 (callbacks 0 0 0)),
+  Test.test "a returned callback retains one environment until the last call" (fun ctx ->
+    RuntimeStats.measure ctx "escaping" 12 42 (callbacks 1 0 56)),
+  Test.test "an escaping partial application saves its argument once" (fun ctx ->
+    RuntimeStats.measure ctx "partial" 12 42 (callbacks 0 1 48)),
+  Test.test "the first loop back-edge cannot carry a stack closure" (carried 1),
+  Test.test "replacing a carried closure keeps one live environment" (carried 65536),
+  Test.test "an empty array has just the original buffer" (mapArray false 0),
+  Test.test "a unique array map transfers its input buffer" (mapArray false 512),
+  Test.test "a live array alias forces one buffer copy" (mapArray true 512),
+  Test.test "a callback reading the original first element sees every old value" (fun ctx ->
+    RuntimeStats.measure ctx "capturedArray" 50 1275 (totals 2 (2 * array 50) 1)),
+  Test.test "a unique map moves each record out of its slot before updating" (mapRecords false 512),
+  Test.test "a shared map preserves the original array and every record" (mapRecords true 512),
+  Test.test "a zero-length repeat still evaluates the record initializer" (repeated 0),
+  Test.test "one repeated record is uniquely owned" (repeated 1),
+  Test.test "a private buffer can contain a shared record" (repeated 512),
+  Test.test "a fused array sum visits no materialized buffer" (fun ctx ->
+    RuntimeStats.measure ctx "fused" 1000 999000 (cells 0)),
+  Test.test "a fused list sum builds no intermediate spine" (fun ctx ->
+    RuntimeStats.measure ctx "fusedList" 1000 999000 (cells 0)),
+  Test.test "an escaping producer materializes one array for both readers" (fun ctx ->
+    RuntimeStats.measure ctx "held" 1000 1000000 (totals 1 (array 1000) 0)),
+  Test.test "a loop carries and returns both Float components in registers" (fun ctx ->
+    RuntimeStats.measure ctx "spread" 100000 300000 (cells 0)),
+  Test.test "a Float array map and fold allocate no per-element boxes" (fun ctx ->
+    RuntimeStats.measure ctx "realArray" 4096 8390656 (totals 1 (array 4096) 0)),
+  Test.test "repeated large allocations release their mapping each iteration" mappings,
+  Test.test "a unique text builder only copies the first literal" (text 4096 false),
+  Test.test "a live text prefix requires one additional fork" (text 4096 true),
+  Test.test "a substring under one quarter of its owner copies" (slice 63 0),
+  Test.test "a substring at one quarter of its owner borrows" (slice 64 1),
+  Test.test "a unique String transfers its storage into Bytes" (retag false),
+  Test.test "a shared String keeps its storage and copies Bytes once" (retag true)
+]

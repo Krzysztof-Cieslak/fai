@@ -1,0 +1,112 @@
+module BufferSpaceTests
+
+let count = RuntimeStats.count
+
+let triangle n = n * (n + 1) / 2
+
+let size n = 32768 * n
+
+let repeated name answer inspect = RuntimeStats.bounded name 12 12000 answer inspect
+
+let oneBuffer n stats = Expect.all [
+  count "one allocation per step" n stats.allocations,
+  count "one live array" 1 stats.peakLiveObjects,
+  count "one array of 4096 words" (32 + 4096 * 8) stats.peakLiveBytes,
+  count "no defensive copies" 0 stats.arrayCopies
+]
+
+let shared n stats = Expect.all [
+  count "one copy per update" n stats.arrayCopies,
+  count "one original plus each copy" (n + 1) stats.allocations,
+  count "old contents survive in exactly one snapshot" 2 stats.peakLiveObjects,
+  count "two buffers of 32 slots" (2 * (32 + 32 * 8)) stats.peakLiveBytes
+]
+
+let filled n stats = Expect.all [
+  count "one reservation and 64 decimal Strings per step" (n * 65) stats.allocations,
+  count "one initialized array and its elements" 65 stats.peakLiveObjects,
+  count "boxed builder bytes" (32 + 64 * 8 + 64 * 40) stats.peakLiveBytes,
+  count "the reserved buffer stays private" 0 stats.arrayCopies
+]
+
+let append empty n stats = Expect.all [
+  count "forks from the first nonempty literal" (if empty then n else 0) stats.stringCopies,
+  count "one live prefix and its replacement" 2 stats.peakLiveObjects,
+  Expect.isTrue "the loop grows the short String in place" (stats.allocations <= 3 * n && stats.peakLiveBytes <= 128)
+]
+
+let grow n stats = Expect.all [
+  Expect.isTrue "growth is geometric" (stats.allocations <= 2 + 6 * n),
+  Expect.isTrue "the live set contains a complete binary result" (stats.peakLiveBytes >= 32768),
+  Expect.isTrue "at most one source, one old buffer and one new buffer" (stats.peakLiveObjects <= 3 && stats.peakLiveBytes < 65536)
+]
+
+let original _ stats = Expect.all [
+  count "the block array and the assembled text" 2 stats.allocations,
+  count "no replacement payload" (32 + 512 * 8 + 32 + 32768) stats.allocatedBytes,
+  count "no substring cell" 0 stats.stringViews
+]
+
+let joined n stats = Expect.all [
+  count "one output mapping per join and six setup objects" (n + 6) stats.allocations,
+  count "one shared chunk, four links and one joined result" 6 stats.peakLiveObjects,
+  count "one live mapping, including its shared source" (32 + 8192 + 4 * 24 + 32 + 32768) stats.peakLiveBytes
+]
+
+let views n stats = Expect.all [
+  count "one view per step" n stats.stringViews,
+  count "no copied fragments" 0 stats.stringCopies,
+  count "one retained base and one view" 2 stats.peakLiveObjects
+]
+
+let volume amount _ stats = count "total fresh objects" amount stats.allocations
+
+let concat n stats = Expect.all [
+  count "only the sixteen shared prefix cells need copies" (35 + 16 * n) stats.allocations,
+  count "the last chunk transfers intact" 51 stats.peakLiveObjects,
+  count "link storage" (51 * 24) stats.peakLiveBytes
+]
+
+let churn n stats = Expect.all [
+  oneBuffer n stats,
+  count "equal runs of three allocation classes" (n / 3 * (3 * 32 + 8 * (8 + 128 + 4096))) stats.allocatedBytes
+]
+
+let headers name bytes =
+  let check n stats = Expect.all [
+    count "each new value keeps the shared prefix intact" n stats.stringCopies,
+    Expect.isTrue "only a fixed window of fields stays live" (stats.peakLiveBytes >= 4 * bytes && stats.peakLiveBytes < 10 * bytes + 4096)
+  ]
+  RuntimeStats.bounded name 12 1200 (fun _ -> 4 * bytes + 10) check
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "allocator backing after repeated operations" [
+  Test.test "a shared update never retains the preceding copy" (repeated "shared" (fun n ->
+    triangle n + n) shared),
+  Test.test "a reference-free array releases its entire mapping" (repeated "booleans" (fun n ->
+    3 * n / 2) oneBuffer),
+  Test.test "a reserved builder releases its initialized boxed prefix" (repeated "filled" identity filled),
+  Test.test "a nonempty unique text prefix grows without a fork" (repeated "strings" (fun n ->
+    17 * n) (append false)),
+  Test.test "empty text startup copies once before private appends" (repeated "emptyStart" (fun n ->
+    16 * n) (append true)),
+  Test.test "growing a byte buffer releases its prior mapping" (repeated "growing" size grow),
+  Test.test "full-range byte slices borrow the original mapping" (repeated "slices" size original),
+  Test.test "byte and UTF-8 conversions transfer one large buffer back and forth" (repeated "conversions" (fun _ ->
+    32768) original),
+  Test.test "a join materializes one result from four aliased chunks" (repeated "joins" size joined),
+  Test.test "a fused intrinsic counts Unicode scalars without temporary lists" (repeated "intrinsic" (fun n ->
+    4 * n) (volume 2)),
+  Test.test "a full-width String index does not leave boxed indices" (repeated "wideIndices" (fun n ->
+    3 * n) (volume 1)),
+  Test.test "ASCII views expire independently of their live base" (repeated "views" (fun n ->
+    64 * n) views),
+  Test.test "a demanded recursive pair returns without storage" (repeated "results" triangle (volume 0)),
+  Test.test "flat concatenation shares only its final chunk" (repeated "concat" (fun n ->
+    528 * n) concat),
+  Test.test "alternative constructors transfer both field owners" (RuntimeStats.bounded "transfers" 11 12000 (fun n ->
+    if n % 2 = 0 then 4 else 13) (volume 3)),
+  Test.test "alternating slab, system and mapped sizes keeps one live buffer" (repeated "churn" triangle churn),
+  Test.test "four retained header values bound system storage" (headers "smallHeaders" 8192),
+  Test.test "four retained header values release all large mappings" (headers "largeHeaders" 32768)
+]

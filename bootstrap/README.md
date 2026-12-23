@@ -23,6 +23,12 @@ Large suites share the [verified machine code](PROTOCOL.md#repeated-named-cases)
 These commands use the installed compiler to compile the edited sources as
 the program under test. Rebuilding the installation is a separate operation.
 
+For ownership changes, start with `tests/ReferenceCountTests.fai` for
+generated call and branch checks. The [native Perceus tests](../compiler/perceus/README.md)
+exercise the machine code and check allocation, storage and resource lifetimes
+with one private compiler. Both paths work without Cargo, the Rust comparison
+binaries or a series of compiler rebuilds.
+
 ## Reference and rebuild commands
 
 ```sh
@@ -53,14 +59,21 @@ The executable is probed again and its provenance and checksum recorded under
 demonstrate compatibility with the compiler sources. Keep the old revision
 available in Git.
 
-`check` formats in check-only mode, checks and tests the private package with
-its frozen graph, then builds `target/bootstrap/stage1/fai-boot`. The Rust
-compiler retains an independent lowered program for each selected suite.
-To bound that storage, the harness runs at most two test files concurrently,
-each in a fresh process against the complete, unmodified package. Each
-invocation forbids focus and uses seed 42, 128 trials and size 100. It runs that
-binary in a fresh directory and verifies success and error responses. `main`
-returns `Unit`; process success alone cannot establish request success.
+`check` verifies formatting and types, builds a private executable, tests
+the frozen package and publishes `target/bootstrap/stage1/fai-boot` on
+success. It probes both success and error responses in a fresh directory.
+`main` returns `Unit`; process success alone cannot establish request success.
+
+Linux CI uses `check --test-with-candidate`. This exports the SDK and runs
+the named suites with the just-built Fai compiler through a temporary
+private installation. One package request prepares the code, and each
+case runs in a fresh worker. The runner checks every source declaration,
+location, package identity and result. It forbids focus and uses seed 42,
+128 trials and size 100. The default `check` retains a separate replay
+through the compiler that built the executable. When that compiler is
+the Rust seed, it retains an independent lowered program for each selected
+suite. The harness bounds that storage by running at most two test files
+concurrently, each in a fresh process against the complete package.
 `--fai /absolute/path/to/fai` checks compatibility with another compiler, as
 in CI. This bypasses seed selection. The executable currently supports
 `identify`, `syntax FILE...` and `format FILE`. The latter reports JSON with

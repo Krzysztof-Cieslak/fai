@@ -145,6 +145,66 @@ class SeedSuites(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "test name differs"):
             verify.suite_declarations(self.project, record)
 
+    def whole(self):
+        row = self.report("tests/First.fai")
+        row["events"].extend(self.report("tests/Second.fai")["events"])
+        row.update(total=2, passed=2)
+        row["summary"].update(total=2, named=2, passed=2)
+        return row
+
+    def test_private_compiler_receives_the_complete_frozen_package_once(self):
+        reply = subprocess.CompletedProcess([], 0, json.dumps(self.whole()).encode(), b"")
+        with patch("bootstrap_verify.subprocess.run", return_value=reply) as run:
+            observed = verify.run_private_suites("private", self.project)
+        self.assertEqual(len(observed), 2)
+        run.assert_called_once_with(
+            ["private", "--no-daemon", "--no-local", "--frozen", "--message-format=json",
+             "-C", self.project, "test", "--deny-focused", "--seed", "42",
+             "--count", "128", "--max-size", "100", "tests"],
+            capture_output=True, timeout=7200, env=None)
+
+    def test_passing_private_report_cannot_omit_a_file(self):
+        with self.assertRaisesRegex(ValueError, "test roots"):
+            verify.private_cases(self.project, self.report("tests/First.fai"))
+
+    def test_passing_private_report_cannot_omit_a_declaration(self):
+        with (self.project / "tests/First.fai").open("a") as source:
+            source.write('  Test.test "third" body\n')
+        with self.assertRaisesRegex(ValueError, "unexecuted"):
+            verify.private_cases(self.project, self.whole())
+
+    def test_private_compiler_must_locate_the_test_call(self):
+        report = self.whole()
+        report["events"][1]["location"]["column"] += 1
+        with self.assertRaisesRegex(ValueError, "test site"):
+            verify.private_cases(self.project, report)
+
+    def test_private_compiler_cannot_reduce_property_trials(self):
+        report = self.whole()
+        report["events"][0]["trials"] = 1
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            verify.private_cases(self.project, report)
+
+    def test_private_compiler_cannot_report_only_a_focused_selection(self):
+        report = self.whole()
+        report["focused"] = True
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            verify.private_cases(self.project, report)
+
+    def test_private_compiler_cannot_return_success_after_a_worker_error(self):
+        report = self.whole()
+        report["events"][0]["status"] = "errored"
+        reply = subprocess.CompletedProcess([], 0, json.dumps(report).encode(), b"")
+        with patch("bootstrap_verify.subprocess.run", return_value=reply):
+            with self.assertRaisesRegex(ValueError, "errored"):
+                verify.run_private_suites("private", self.project)
+
+    def test_passing_private_report_cannot_mask_process_failure(self):
+        reply = subprocess.CompletedProcess([], 1, json.dumps(self.whole()).encode(), b"")
+        with patch("bootstrap_verify.subprocess.run", return_value=reply):
+            with self.assertRaisesRegex(ValueError, "exit 1"):
+                verify.run_private_suites("private", self.project)
+
 
 class SuiteExecution(unittest.TestCase):
     binaries = {"three": "third", "two": "second", "one": "first"}

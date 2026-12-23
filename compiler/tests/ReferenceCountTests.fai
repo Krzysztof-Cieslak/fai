@@ -1,0 +1,216 @@
+module ReferenceCountTests
+
+// Generate calls directly in ANF so repeated operands cannot be folded
+// away. The callee's parameter contract is the input to each experiment.
+let subject = Global.name "Counts" "caller"
+
+let sink = Global.name "Counts" "sink"
+
+let signature loans = {
+  borrowed = loans,
+  reuse = None,
+  shape = { inputs = Anf.words (List.length loans), output = Anf.Word }
+}
+
+let insert loans calls builder =
+  let entry = signature loans
+  let args = List.range 0 (List.length loans)
+  match Anf.function (-1) entry.shape [] args builder with
+  | Err why -> Err why
+  | Ok fn ->
+    let def = {
+      entry = fn,
+      generated = Dict.empty,
+      id = subject,
+      lambdas = Dict.empty,
+      scan = None,
+      targets = Dict.empty
+    }
+    Ownership.insert FunctionalOptimize.enabled (Dict.insert subject entry calls) def
+
+let call loan keep mask =
+  let args = List.map (fun _ -> 0) mask
+  let invoke = Anf.Direct sink args
+  let (result, builder) = Anf.add 0 Anf.Word invoke (Anf.begin [Anf.Word])
+  let exit = Anf.Return (if keep then 0 else result)
+  let calls = Dict.singleton sink (signature mask)
+  insert [loan] calls (Anf.finish exit builder)
+
+// One reference per consuming argument, plus one for the whole call
+// if any argument reads. A later return and a read can share that owner.
+// A loan supplies the read, but can never pay for a transfer.
+let schedule loan keep mask =
+  let reads = List.member true mask
+  let consumed = List.length (List.filter not mask)
+  let reserved = keep || reads
+  let unused = not (loan || reserved) && consumed = 0
+  let copies = consumed - (if loan || reserved || unused then 0 else 1)
+  let before =
+    if unused then [Owned.Drop 0] else List.map (fun _ -> Owned.Dup 0) (List.range 0 copies)
+  let after =
+    if keep then
+      if loan then [Owned.Drop 1, Owned.Dup 0] else [Owned.Drop 1]
+    else if reads && not loan then [Owned.Drop 0] else []
+  let args = List.map (fun _ -> 0) mask
+  let invoke = Owned.Eval { id = 1, op = Anf.Direct sink args, origin = 0 } None
+  List.append before (invoke :: after)
+
+let render step =
+  match step with
+  | Owned.Dup id -> "dup " ++ Int.toString id
+  | Owned.Drop id -> "drop " ++ Int.toString id
+  | Owned.Reset id -> "reset " ++ Int.toString id
+  | Owned.Eval _ _ -> "call"
+
+let describe steps = String.join ", " (List.map render steps)
+
+let alias sample =
+  let (loan, keep, bits) = sample
+  let mask = List.take 16 bits
+  match call loan keep mask with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    match (OwnershipVerify.check def, def.entry.blocks) with
+    | (Ok (), [block]) -> Expect.equal describe (schedule loan keep mask) block.steps
+    | (Err why, _) -> Expect.fail why
+    | _ -> Expect.fail "a single call needs one block"
+
+// The two jumps independently select the source of each join argument.
+// A reference used after the join must also survive both incoming edges.
+let branch yes no keep =
+  let start = Anf.begin (Anf.words 3)
+  let (left, a) = Anf.reserve [] start
+  let (right, b) = Anf.reserve [] a
+  let (join, c) = Anf.reserve (Anf.words (List.length yes)) b
+  let arms = Anf.branch 0 left right c
+  let first = Anf.jump join yes (Anf.enter left arms)
+  let second = Anf.jump join no (Anf.enter right first)
+  let fields = List.append join.params keep
+  let (pair, last) = Anf.add 1 Anf.Word (Anf.Make 0 fields) (Anf.enter join second)
+  insert [true, false, false] Dict.empty (Anf.finish (Anf.Return pair) last)
+
+let edge sample =
+  let (p, q, rest, retain) = sample
+  let selections = p :: q :: List.take 6 rest
+  let slot value = if value then 1 else 2
+  let yes = List.map (fun n -> slot (Int.and n 1 = 0)) selections
+  let no = List.map (fun n -> slot (Int.and n 2 = 0)) selections
+  let keep = if retain then [1] else []
+  let uses args id = List.length (List.filter (fun arg -> arg = id) (List.append args keep))
+  let available id = uses yes id > 0 || uses no id > 0
+  let release args = List.filter (fun id -> available id && uses args id = 0) [1, 2]
+  let copies args id = List.map (fun _ -> Owned.Dup id) (List.range 1 (uses args id))
+  let jump args block =
+    let expected = List.append (copies args 1) (copies args 2)
+    // Acquisitions for distinct owners commute. Operand order does not.
+    List.sort block.steps = expected && block.exit = Anf.Jump 3 args
+  match branch yes no keep with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    match (OwnershipVerify.check def, def.entry.blocks) with
+    | (Ok (), [start, a, b, join]) ->
+      let dead = List.map Owned.Drop (List.filter (fun id -> not (available id)) [1, 2])
+      let cleanup = start.steps = dead && start.yes = release yes && start.no = release no
+      Expect.isTrue "pay only for the selected edge and preserve every inherited owner" (cleanup && jump yes a && jump no b && Set.toList join.inherited = keep)
+    | (Err why, _) -> Expect.fail why
+    | _ -> Expect.fail "missing diamond or join"
+
+let reject loan keep mask change reason =
+  match call loan keep mask with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    let broken = change def.entry
+    let changed = { def with entry = broken }
+    if not (Result.isOk (NativeBatch.emit def)) || broken = def.entry then
+      Expect.fail "expected a valid input and a distinct mutation"
+    else
+      Expect.isTrue reason (OwnershipVerify.function def.calls broken = Err reason && NativeBatch.emit changed = Err reason)
+
+let replaceSteps change fn = { fn with
+  blocks = List.map (fun b -> { b with steps = change b.steps }) fn.blocks
+}
+
+let noDup = replaceSteps (List.filter (fun step -> step <> Owned.Dup 0))
+
+let noDrop = replaceSteps (List.filter (fun step -> step <> Owned.Drop 0))
+
+let wrongSlot fn =
+  let substitute step = if step = Owned.Drop 0 then Owned.Drop 2 else step
+  let change b = { b with
+    label = { b.label with params = [2] },
+    steps = List.map substitute b.steps
+  }
+  { fn with
+    blocks = List.map change fn.blocks,
+    original = { fn.original with repr = Dict.insert 2 Anf.Word fn.original.repr }
+  }
+
+let wrongAbi fn =
+  let shape = { fn.signature.shape with inputs = [Anf.Real] }
+  { fn with signature = { fn.signature with shape = shape } }
+
+let forged fn =
+  let shape = { fn.signature.shape with inputs = [Anf.Raw] }
+  { fn with
+    original = { fn.original with shape = shape },
+    signature = { fn.signature with shape = shape }
+  }
+
+let capture fn =
+  let original = { fn.original with
+    arguments = [],
+    captures = [0],
+    repr = Dict.insert 0 Anf.Real fn.original.repr,
+    shape = (signature []).shape
+  }
+  { fn with original = original, signature = signature [] }
+
+let phantom fn = { fn with blocks = List.map (fun b -> { b with no = [0] }) fn.blocks }
+
+let loop swap =
+  let args = if swap then [1, 0] else [0, 0]
+  let body = Anf.finish (Anf.Recur args) (Anf.begin (Anf.words 2))
+  match insert [true, false] Dict.empty body with
+  | Err why -> Expect.fail why
+  | Ok def ->
+    match def.entry.blocks with
+    | [block] ->
+      if swap then
+        Expect.isTrue "the next iteration cannot borrow from a released parameter" (OwnershipVerify.check def = Err "invalid loop argument transfer")
+      else
+        Expect.isTrue "the old state dies and the invariant loan supplies a fresh owner" (block.steps = [
+          Owned.Drop 1,
+          Owned.Dup 0
+        ] && OwnershipVerify.check def = Ok ())
+    | _ -> Expect.fail "expected one loop body"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "reference counts at calls and joins" [
+  Test.property "repeated operands acquire the minimum owners in call order" (Test.tuple3 Test.bool Test.bool (Test.list Test.bool)) alias,
+  Test.property "each branch supplies exactly the owners consumed at the join" (Test.tuple4 Test.int Test.int (Test.list Test.int) Test.bool) edge,
+  Test.test "a loan can be consumed twice and returned only with three acquisitions" (fun _ ->
+    alias (true, true, [false, false])),
+  Test.test "one reference protects every read while the other two transfer" (fun _ ->
+    alias (false, false, [true, false, false, true])),
+  Test.test "an unused owner dies before a nullary call" (fun _ -> alias (false, false, [])),
+  Test.test "an earlier loan must survive the final transfer" (fun _ ->
+    reject false false [true, false] noDup "loan expired during call"),
+  Test.test "an earlier transfer cannot spend the later loan" (fun _ ->
+    reject false false [false, true] noDup "read after release or before definition"),
+  Test.test "a borrowed argument cannot pay for a transfer" (fun _ ->
+    reject true false [false] noDup "release without an owner"),
+  Test.test "a protected argument still needs its final release" (fun _ ->
+    reject false false [true, false] noDrop "ownership imbalance at block exit"),
+  Test.test "a balanced drop cannot invent a different entry owner" (fun _ ->
+    reject false false [] wrongSlot "entry parameters do not match the calling convention"),
+  Test.test "a caller cannot send a scalar to an owned word parameter" (fun _ ->
+    reject false false [false] wrongAbi "entry parameters do not match the calling convention"),
+  Test.test "two matching signatures still require the right register representation" (fun _ ->
+    reject false false [false] forged "entry parameters do not match the calling convention"),
+  Test.test "a closure environment contains only uniform owners" (fun _ ->
+    reject true false [] capture "entry parameters do not match the calling convention"),
+  Test.test "a return has no conditional drop list" (fun _ ->
+    reject false false [false] phantom "unexpected conditional release"),
+  Test.test "an invariant loan can fill a separate owned loop slot" (fun _ -> loop false),
+  Test.test "an owned loop slot cannot replace an invariant loan" (fun _ -> loop true)
+]

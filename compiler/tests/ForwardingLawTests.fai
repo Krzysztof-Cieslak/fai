@@ -1,0 +1,135 @@
+module ForwardingLawTests
+
+// Number three parameters in each of three functions. The last three
+// slots belong to an imported function. A pair of numbers is a call
+// argument edge, so parallel edges and cycles are ordinary test inputs.
+let local = List.range 0 9
+
+let names = List.range 0 3
+
+let name i = Global.name (if i = 3 then "Library" else "Local") ("fn" ++ Int.toString i)
+
+let param slot = (name (slot / 3), slot % 3)
+
+let limit n size = Int.and n 65535 % size
+
+let graph edges =
+  let add successors edge =
+    let (from, to) = edge
+    let root = limit from 9
+    Dict.insert root (limit to 12 :: Dict.getOr [] root successors) successors
+  List.foldl add Dict.empty (List.take 24 edges)
+
+// The oracle follows each argument forward from its original call site.
+// The compiler propagates requirements backwards over the entire group.
+let visit graph pending seen =
+  match pending with
+  | [] -> Set.toList seen
+  | id :: rest ->
+    if Set.member id seen then
+      visit graph rest seen
+    else
+      let more = Dict.getOr [] id graph
+      visit graph (List.append more rest) (Set.insert id seen)
+
+let targets edges slot = List.map param (Dict.getOr [] slot edges)
+
+let three i = List.range (3 * i) (3 * i + 3)
+
+let readings values = Set.fromList (List.map (fun i -> limit i 9) (List.take 4 values))
+
+let expected lookup = Dict.fromList (List.map (fun i -> (name i, List.map lookup (three i))) names)
+
+let borrow sample =
+  let (edges, direct, moved, known) = sample
+  let calls = graph edges
+  let read = readings direct
+  let transfer = readings moved
+  let consumed = Set.union read transfer
+  let takes slot = if slot < 9 then Set.member slot consumed else not known || slot = 10
+  let loan slot = not (List.any takes (visit calls [slot] Set.empty))
+  let requirement slot =
+    if Set.member slot read then
+      ScalarBorrow.Observed
+    else
+      ScalarBorrow.Forward (targets calls slot)
+  let summary i = { id = name i, requirements = List.map requirement (three i) }
+  let inputs = List.map summary names
+  let imported = if known then Dict.singleton (name 3) [true, false, true] else Dict.empty
+  let seeds = Set.fromList (List.map param (Set.toList transfer))
+  let solve order = Dict.toList (ScalarBorrow.solveWith seeds order imported)
+  let oracle = Dict.toList (expected loan)
+  Expect.isTrue "borrowing is possible exactly when no reachable callee consumes the slot" (solve inputs = oracle && solve (List.reverse inputs) = oracle)
+
+let arities pairs =
+  // Zero means that the callee retains the argument. Each positive
+  // number is a count of arguments supplied in one application.
+  let add table application =
+    let (source, count) = application
+    let slot = limit source 9
+    let n = limit count 5
+    Dict.insert slot (n :: Dict.getOr [] slot table) table
+  List.foldl add Dict.empty (List.take 16 pairs)
+
+let observe counts =
+  match List.sort counts with
+  | [] -> Escape.Inspected
+  | 0 :: _ -> Escape.Retained
+  | n :: _ -> Escape.Applied n
+
+let escape sample =
+  let (edges, applications, arity, known) = sample
+  let calls = graph edges
+  let uses = arities applications
+  let counts slot =
+    if slot < 9 then
+      Dict.getOr [] slot uses
+    else if not known || slot = 10 then [0] else if slot = 9 then [2] else []
+  let reached slot = List.concatMap counts (visit calls [slot] Set.empty)
+  let state slot = { direct = observe (counts slot), forward = targets calls slot }
+  let summary i = { id = name i, parameters = List.map state (three i) }
+  let inputs = List.map summary names
+  let imported =
+    if known then
+      Dict.singleton (name 3) [Escape.Applied 2, Escape.Retained, Escape.Inspected]
+    else
+      Dict.empty
+  let solved = Escape.solve inputs imported
+  let oracle = expected (fun slot -> observe (reached slot))
+  let needed = 1 + limit arity 5
+  let confined slot =
+    let read = { direct = Escape.Inspected, forward = [param slot] }
+    let safe = List.all (fun n -> n >= needed) (reached slot)
+    Escape.confined solved (needed, read) = safe
+  Expect.all [
+    Expect.isTrue "the least saturated reachable application determines escape" (Dict.toList solved = Dict.toList oracle),
+    Expect.isTrue "reordering the definitions preserves all profiles" (Dict.toList (Escape.solve (List.reverse inputs) imported) = Dict.toList oracle),
+    Expect.isTrue "a partial call or a retained alias can outlive the caller's frame" (List.all confined local)
+  ]
+
+let edges = Test.list (Test.tuple2 Test.int Test.int)
+
+let cycle = [(0, 4), (4, 8), (8, 0), (1, 4), (1, 4), (5, 5)]
+
+let imported = List.append [(8, 9), (8, 11)] cycle
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "ownership through call graphs" [
+  Test.property "forward reachability identifies every borrowing parameter" (Test.tuple4 edges (Test.list Test.int) (Test.list Test.int) Test.bool) borrow,
+  Test.property "reachable use sites determine closure escape and partial saturation" (Test.tuple4 edges edges Test.int Test.bool) escape,
+  Test.test "a cycle with no consumer borrows throughout" (fun _ -> borrow (cycle, [], [], true)),
+  Test.test "a single transfer requires owners even through a cycle" (fun _ ->
+    borrow (cycle, [], [8], true)),
+  Test.test "read-only imported slots leave their callers borrowed" (fun _ ->
+    borrow (imported, [], [], true)),
+  Test.test "a missing imported signature requires an owner" (fun _ ->
+    borrow (imported, [], [], false)),
+  Test.test "a narrower application on one branch prevents stack placement" (fun _ ->
+    escape (cycle, [(0, 3), (4, 1)], 1, true)),
+  Test.test "an exact imported application permits stack placement" (fun _ ->
+    escape (imported, [], 1, true)),
+  Test.test "an unclassified import may retain the closure" (fun _ ->
+    escape (imported, [], 1, false)),
+  Test.test "retention dominates any number of saturated uses" (fun _ ->
+    escape (cycle, [(4, 0), (4, 3), (8, 2)], 0, true))
+]

@@ -12,6 +12,14 @@ let native _ =
     ] && sources = ["Entry.fai", "Other.fai"] && tools.native.identity = "id" && tools.cc = "cc")
   | _ -> Expect.fail "missing build request"
 
+let unavailable language mode =
+  let request = NativeDriver.parse language ["audit", mode, "M.fai"]
+  Expect.isTrue "this subset does not enable that optimization" (request = Err "invalid ownership audit")
+
+let combined _ =
+  let expected = { FunctionalOptimize.enabled with results = false, spread = false }
+  Expect.isTrue "the aggregate control leaves other settings unchanged" (NativeDriver.optimizations NativeDriver.Program "no-scalar-replacement" = expected)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "compiler commands" [
   Test.test "identify the compiler" (fun _ ->
@@ -64,6 +72,11 @@ let tests = Test.describe "compiler commands" [
       "sdk",
       "Main.fai"
     ]))),
+  Test.test "combined scalar replacement changes only the two result settings" combined,
+  Test.test "the data subset cannot disable a program-only integer return" (fun _ ->
+    unavailable NativeDriver.Data "no-int-state"),
+  Test.test "the functional subset cannot disable program-only aggregate helpers" (fun _ ->
+    unavailable NativeDriver.Functional "no-aggregate-helpers"),
   Test.test "reject profiling an unknown control" (fun _ ->
     Expect.isTrue "control" (Result.isErr (CompilerCommand.parse [
       "program",
