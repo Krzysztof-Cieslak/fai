@@ -195,7 +195,7 @@ def validate_sdk(directory, identity, target, profile):
     build = data["compiler"]
     require(data["schemaVersion"] == 1 and data["runtimeAbiVersion"] == 1
             and build["target"] == target and build["profile"] == profile
-            and data["allocationCounters"] is True, "incompatible runtime SDK")
+            and data["allocationCounters"] is (profile != "release"), "incompatible runtime SDK")
     files = contents(directory)
     require(files == data["files"], "SDK file checksums differ")
     archive = "fai_runtime.lib" if target.endswith("-windows-msvc") else "libfai_runtime.a"

@@ -1,13 +1,27 @@
 {
   "schemaVersion": 1,
+  "selfHosted": true,
   "files": [
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
     "scripts/compiler-inputs.json",
-    "scripts/compiler.py"
+    "scripts/compiler.py",
+    "scripts/self_hosted.py",
+    "scripts/bootstrap.py",
+    "scripts/bootstrap_portable.py",
+    "scripts/bootstrap_rebuild.py",
+    "scripts/bootstrap_native.py",
+    "bootstrap/producer.json",
+    "docs/ERROR_CODES.md"
   ],
-  "trees": ["crates", "std", ".cargo"],
+  "trees": [
+    "crates/fai-span", "crates/fai-diagnostics", "crates/fai-db",
+    "crates/fai-package", "crates/fai-package-store", "crates/fai-toolchain",
+    "crates/fai-cli", "crates/fai-driver", "crates/fai-server", "crates/fai-lsp",
+    "crates/fai-ide", "crates/fai-clif-adapter", "crates/fai-runtime",
+    "std", ".cargo"
+  ],
   "ignoredDirectories": ["target", "node_modules", "__pycache__", ".git"],
   "ignoredSuffixes": [".pyc", ".snap.new", ".rs.bk"]
 }
