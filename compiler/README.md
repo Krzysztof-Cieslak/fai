@@ -141,6 +141,21 @@ compression and an iterative occurs check. Generalization names all the
 types within a binding together. Readback checks expansion bounds before a
 large inferred type reaches a renderer. `PatternMatrix` specializes the
 current column, including alternatives, for coverage and usefulness.
+An incomplete match lists absent outer constructors in declaration order.
+When all outer constructors occur, the diagnostic suggests covering the
+remaining nested patterns or adding a catch-all. An incomplete parameter
+instead suggests binding the argument and matching it in the body.
+Operand errors use the types known at the failed equation, before defaulting
+unresolved numbers to `Int`. The reported context distinguishes function
+application, record operations, operators, collection elements and branches.
+An invalid numeric operand leaves a fresh numeric constraint for the other
+operand. A failed function shape is rendered with fresh parameter variables
+in a separate solver state.
+Interface diagnostics retain the written qualifier and the whole method
+assignment separately from the initializer's own range. Missing methods
+are listed in declaration order. The order stays in the declaration used
+for reporting; inference and native dispatch share the same canonical
+method dictionary when those declarations are rearranged.
 
 `FunctionalLower` sequences field and argument evaluation, lifts lambdas,
 separates saturated direct calls from partial and indirect applications,
@@ -270,6 +285,10 @@ Console entry for those comparisons.
 
 `program` uses the full default runtime and a verified selection of standard
 sources. A file has one top-level module and can contain nested modules.
+Bare values, constructors and operators resolve to local binders first,
+then the current module's declarations, the nearest enclosing declarations
+and finally the automatic Prelude. Declarations can appear after their uses.
+An explicit module path still selects the named provider.
 `compiler/src/Main.fai` is the compiler's own entry; the other `src` files
 are its library. The file-list commands below take local source groups.
 The [workspace service](#workspace-service) also accepts package graphs and
@@ -485,9 +504,16 @@ cancellation on expiry and up to five seconds of cleanup by default. The
 client forwards the public command's discovery, test and cleanup settings.
 Pure discovery never loads a project's native libraries.
 `example` and `forall` use `Test.checkExample` and `Test.checkForall`.
+The compiler first checks whether it can lower the original contract. An
+unsupported expression produces `FAI6002` before generator selection. The
+lowering query keeps the detailed reason for compiler inspection.
 Generator construction resolves Prelude types by identity, honors
 module-local overrides, ranks finite cases and splits recursive fuel across
-fields and collection elements. It supports built-in tuples of two through
+fields and collection elements. In the installed client, `Headers` uses
+the authenticated `TextPairs.arbitrary` generator after checking for a user
+override. Only the synthesized driver can use that internal binding across the SDK boundary.
+It generates, shrinks and displays ordered pairs of strings, including when
+the table occurs inside a collection. Tuple combinators support two through
 four elements. Expansion is bounded to 128 applied types, 64 alternatives
 per union, 32 fields per alternative or record, and 1,024 graph entries
 and edges. Unsupported generators, uninhabited types and ambiguous overrides

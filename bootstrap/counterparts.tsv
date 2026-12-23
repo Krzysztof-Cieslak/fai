@@ -860,3 +860,105 @@ fai-types::ty::tests::open_effect_with_atoms_renders_tail	TypeDisplayTests	keep 
 fai-types::ty::tests::pure_arrow_renders_bare	TypeDisplayTests	a pure arrow needs no suffix
 fai-types::ty::tests::renders_arrow_and_app	TypeDisplayTests	parenthesize a callback before a type application
 fai-types::ty::tests::renders_tuple	TypeDisplayTests	print tuple components in order
+fai-codegen::emit::wire_projection_proptests::round_trip_preserves_codegen_classification	OwnershipLawTests	worker encodings retain the physical classes and comparison instructions
+fai-core::bounds::tests::proptests::guarded_wrapping_add_never_proves_an_invalid_index	BoundsLawTests	offset propagation contains wrapping arithmetic
+fai-core::bounds::tests::proptests::guarded_wrapping_sub_never_proves_an_invalid_index	BoundsLawTests	offset propagation contains wrapping arithmetic
+fai-core::bounds::tests::proptests::guarded_wrapping_sub_never_proves_an_invalid_index	BoundsLawTests	difference comparisons keep the actual operands
+fai-core::proptests::decimal_literals_round_trip	LiteralLawTests	signed words and unsigned magnitudes agree
+fai-core::proptests::hex_literals_round_trip	LiteralLawTests	hex literals preserve every bit and accept either case
+fai-core::proptests::octal_and_binary_round_trip	LiteralLawTests	octal literals preserve every bit
+fai-core::proptests::octal_and_binary_round_trip	LiteralLawTests	binary literals preserve every bit
+fai-core::proptests::string_decoding_never_panics	LiteralLawTests	arbitrary literal spellings return text or a decoding error
+fai-core::proptests::string_literals_round_trip	LiteralLawTests	quoted strings preserve UTF-8 runs and short escapes
+fai-core::proptests::string_literals_round_trip	LiteralLawTests	Unicode escapes reconstruct the original text
+fai-core::proptests::underscores_are_ignored	LiteralLawTests	interspersed separators leave the word unchanged
+fai-fmt::format::canonical_proptests::generated_program_is_canonical	FormatLawTests	simple arithmetic uses the canonical spelling
+fai-fmt::format::comment_proptests::list_comments_preserve_syntax_and_contents	FormatLawTests	list comments survive without consuming separators
+fai-fmt::format::format_proptests::format_never_panics	FormatLawTests	arbitrary Unicode input has a total formatting decision
+fai-fmt::format::format_proptests::idempotent_on_generated_bindings	FormatLawTests	generated bindings parse and format idempotently
+fai-fmt::format::structure_proptests::fmt_preserves_structure	FormatLawTests	nested expressions retain their span-free trees
+fai-fmt::format::structure_proptests::operator_chains_round_trip	FormatLawTests	unparenthesized operator chains retain their grouping
+fai-fmt::format::structure_proptests::record_literals_round_trip	FormatLawTests	record labels keep the corresponding values
+fai-fmt::format::structure_proptests::union_and_match_round_trip	FormatLawTests	union constructors and matching arms retain their order
+fai-rc::locality::program::tests::proptests::transitive_helper_summaries_preserve_publication	OwnershipLawTests	transitive call summaries preserve publication
+fai-rc::locality::tests::proptests::publication_matches_independent_graph_reachability	OwnershipLawTests	publication agrees with independent graph reachability
+fai-syntax::layout::proptests::all_ranges_are_well_formed	SyntaxLawTests	lexical and layout ranges stay on UTF-8 boundaries
+fai-syntax::layout::proptests::blocks_are_balanced	SyntaxLawTests	layout opens and closes balance at every prefix
+fai-syntax::layout::proptests::ends_with_a_single_eof	SyntaxLawTests	exactly one EOF follows the final byte
+fai-syntax::layout::proptests::opens_equal_closes	SyntaxLawTests	layout opens and closes balance at every prefix
+fai-syntax::layout::proptests::significant_tokens_are_preserved	SyntaxLawTests	layout preserves all significant tokens in order
+fai-syntax::layout::proptests::streaming_positions_match_the_line_index	SyntaxLawTests	token positions agree with lines and scalar columns
+fai-syntax::layout::proptests::virtual_tokens_are_zero_width	SyntaxLawTests	every virtual token is zero width
+fai-syntax::lexer::proptests::comment_ranges_are_well_formed	SyntaxLawTests	lexical and layout ranges stay on UTF-8 boundaries
+fai-syntax::lexer::proptests::decimal_floats_round_trip	LiteralLawTests	printed finite decimals recover their original bits
+fai-syntax::lexer::proptests::decimal_integers_round_trip	LiteralLawTests	signed words and unsigned magnitudes agree
+fai-syntax::lexer::proptests::diagnostic_spans_are_well_formed	SyntaxLawTests	lexical and layout ranges stay on UTF-8 boundaries
+fai-syntax::lexer::proptests::identifiers_round_trip	SyntaxLawTests	identifier suffixes survive tokenization
+fai-syntax::lexer::proptests::keywords_lex_as_keywords	SyntaxLawTests	a keyword is reserved only as an entire word
+fai-syntax::lexer::proptests::lexing_is_total	SyntaxLawTests	lexical and layout ranges stay on UTF-8 boundaries
+fai-syntax::lexer::proptests::operators_lex_to_their_kind	SyntaxLawTests	operator glyphs form one token of the expected kind
+fai-syntax::lexer::proptests::simple_strings_round_trip	LiteralLawTests	quoted strings preserve UTF-8 runs and short escapes
+fai-syntax::lexer::proptests::token_ranges_are_well_formed	SyntaxLawTests	lexical and layout ranges stay on UTF-8 boundaries
+fai-syntax::literal::tests::proptests::every_u64_bit_pattern_decodes_in_every_radix	LiteralLawTests	signed words and unsigned magnitudes agree
+fai-syntax::literal::tests::proptests::every_u64_bit_pattern_decodes_in_every_radix	LiteralLawTests	hex literals preserve every bit and accept either case
+fai-syntax::literal::tests::proptests::every_u64_bit_pattern_decodes_in_every_radix	LiteralLawTests	octal literals preserve every bit
+fai-syntax::literal::tests::proptests::every_u64_bit_pattern_decodes_in_every_radix	LiteralLawTests	binary literals preserve every bit
+fai-syntax::nesting_tests::proptests::mixed_nesting_recovers_at_the_next_declaration	SyntaxLawTests	deep mixed nesting preserves the next declaration
+fai-syntax::parser::proptests::node_spans_are_well_formed	SyntaxLawTests	all parser arenas stay within the input
+fai-syntax::parser::proptests::parsing_is_total	SyntaxLawTests	all parser arenas stay within the input
+fai-syntax::parser::proptests::simple_binding_parses_clean	FormatLawTests	generated bindings parse and format idempotently
+fai-syntax::parser::proptests::trailing_tokens_after_generated_expressions_are_never_silent	FormatLawTests	trailing declarations on one line are diagnosed
+fai-syntax::parser::proptests::valid_programs_parse_without_errors	FormatLawTests	nested expressions retain their span-free trees
+fai-syntax::parser::proptests::valid_record_literal_parses_clean	FormatLawTests	record labels keep the corresponding values
+fai-syntax::parser::proptests::valid_union_and_match_parses_clean	FormatLawTests	union constructors and matching arms retain their order
+fai-types::evidence::proptests::requirements_are_complete_deduped_and_ordered	TypeLawTests	row evidence is complete unique and in first-use order
+fai-types::prop_tests::fresh_var_unifies_with_anything	TypeLawTests	a fresh variable can take every generated type
+fai-types::prop_tests::record_reification_preserves_sharing_under_field_permutation	TypeLawTests	field permutations preserve variable sharing
+fai-types::prop_tests::reify_is_stable	TypeLawTests	instantiate and reify is idempotent
+fai-types::prop_tests::render_is_stable	TypeLawTests	rendering survives canonical renumbering
+fai-types::prop_tests::unify_is_reflexive	TypeLawTests	each type unifies with itself and an equal copy
+fai-types::prop_tests::unify_is_symmetric	TypeLawTests	success is symmetric in independent solver states
+fai-types::prop_tests::unify_makes_sides_equal	TypeLawTests	a unifier makes both sides identical under one renaming
+fai-types::tests::choice_proptests::coverage_matches_a_finite_product	TypeLawTests	coverage and redundant arm offsets agree with a finite product
+fai-core::tests::an_open_projection_without_offset_evidence_records_a_lowering_failure	ContractTests	refuse a missing projection offset before synthesizing the driver
+fai-types::edge_tests::applying_a_non_function_errors	RecoveryTests	an invalid application reports the demanded function shape
+fai-types::edge_tests::boolean_operand_must_be_bool	RecoveryTests	report a number used as a Boolean before defaulting
+fai-types::edge_tests::cons_unifies_element_and_list	RecoveryTests	a cons tail must be a list of the head type
+fai-types::edge_tests::heterogeneous_list_errors	RecoveryTests	a list element mismatch names the previously established type first
+fai-types::edge_tests::if_branches_must_match	RecoveryTests	an if mismatch displays the unresolved integer
+fai-types::edge_tests::if_condition_must_be_bool	RecoveryTests	the condition is checked independently of the branches
+fai-types::edge_tests::occurs_check_span_points_at_self_application	RecoveryTests	self-application locates the infinite function type
+fai-types::edge_tests::self_application_occurs_check	RecoveryTests	self-application locates the infinite function type
+fai-types::edge_tests::type_mismatch_span_points_at_the_expression	RecoveryTests	numeric evidence and Unicode positions follow an edit and revert
+fai-types::tests::bool_match_missing_a_case_is_non_exhaustive	RecoveryTests	a Boolean under an as-pattern keeps its missing alternative
+fai-types::tests::nested_pattern_non_exhaustive	RecoveryTests	a missing inner field does not name a covered constructor
+fai-types::tests::non_exhaustive_list_match	RecoveryTests	a missing list tail case uses cons notation
+fai-types::tests::non_exhaustive_union_is_an_error	RecoveryTests	missing arms follow declaration order
+fai-types::tests::parameter_pattern_rejects_uncovered_alternatives	RecoveryTests	a refutable parameter suggests a match
+fai-types::instance_scope_tests::cross_file_private_interface_is_rejected	InterfaceTests	a private interface error names the written path
+fai-types::tests::unknown_method_access_is_an_error	InterfaceTests	a method projection names its resolved interface
+fai-types::tests::instance_of_a_non_interface_is_an_error	InterfaceTests	bad method bodies remain visible on a non-interface instance
+fai-types::tests::instance_missing_a_method_is_an_error	InterfaceTests	missing methods follow declaration order after a warm edit
+fai-resolve::tests::a_missing_alternative_binding_has_a_located_error	DeclarationTests	missing names in an alternative carry repair guidance
+fai-resolve::tests::a_nested_alternative_cannot_supply_a_different_name	DeclarationTests	nested alternatives identify the inconsistent branch
+fai-resolve::tests::cross_file_opaque_constructor_pattern_is_an_error	PatternRecoveryTests	a hidden constructor leaves an uncovered scrutinee
+fai-resolve::tests::duplicate_module_name_errors_on_each_file	ModuleCollisionTests	both bare module headers name their peer
+fai-resolve::tests::internal_foreign_is_rejected	DeclarationTests	an internal foreign declaration still needs an effect
+fai-resolve::tests::internal_marker_on_a_binding_with_a_signature_errors	DeclarationTests	a repeated visibility marker points to the binding
+fai-resolve::tests::nested_module_shadows_a_cross_file_module	ModuleCollisionTests	a nested module wins over a cross-file module with the same member
+fai-resolve::tests::orphan_signature_is_an_error	DeclarationTests	an orphan signature identifies its missing binding
+fai-tests::cross_module::duplicate_module_name_errors_on_each_file	ModuleCollisionTests	both workspace headers name their peer
+fai-tests::cross_module::duplicate_module_name_errors_on_each_file	ModuleCollisionTests	header movements, renames and reversions refresh dependent labels
+fai-tests::fixtures::error_fixtures_report_expected_diagnostics	DeclarationTests	an exported native declaration names the forbidden marker
+fai-tests::fixtures::error_fixtures_report_expected_diagnostics	DeclarationTests	a missing capability identifies the source name
+fai-tests::fixtures::error_fixtures_report_expected_diagnostics	DeclarationTests	the unsupported native argument keeps its complete applied type
+fai-types::edge_tests::deep_subsumption_rejects_an_under_demanding_handler	EffectRowTests	a contravariant effect error retains both nested arrows
+fai-types::edge_tests::deep_subsumption_still_rejects_effectful_where_pure_required	EffectRowTests	callback effect errors retain the argument and required arrow
+fai-types::tests::adt_parameter_used_as_both_type_and_effect_is_an_error	TypeKindsTests	a parameter conflict identifies the second union variable
+fai-types::tests::closed_record_pattern_missing_a_field_is_an_error	PatternRecoveryTests	a rejected closed record leaves a record witness
+fai-types::tests::cross_file_opaque_record_construction_is_an_error	PatternRecoveryTests	building an opaque record differs from reading a field
+fai-types::tests::effect_row_for_a_type_parameter_is_a_kind_error	TypeKindsTests	an effect passed as a type points to the complete row
+fai-types::tests::parameter_used_as_both_type_and_effect_is_an_error	TypeKindsTests	a parameter conflict preserves the written interface variable
+fai-types::tests::record_match_wrong_shape_recovers_without_claiming_coverage	PatternRecoveryTests	known and unknown fields have separate shape constraints
+fai-types::tests::task_handle_is_opaque	PatternRecoveryTests	an opaque Task can be named without making its constructor a local pattern
+fai-types::tests::type_for_an_effect_parameter_is_a_kind_error	TypeKindsTests	an ordinary argument in an effect position points to the argument

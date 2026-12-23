@@ -51,8 +51,77 @@ let edits _ =
     "FAI5001"
   ] && fresh.output = b.output && repair.output = a.output)
 
+let issues text expected =
+  let source = Bytes.fromString ("module M\n" ++ text)
+  let errors = (DataTests.check text).output.diagnostics
+  let describe d = (d.issue.code, Syntax.spelling source d.issue.span, d.issue.message)
+  Expect.isTrue (String.join "; " (List.map (fun d ->
+    d.issue.message) errors)) (List.sort (List.map describe errors) = List.sort expected)
+
+let service = "interface Service = run : Int -> Int\n"
+
+let extra _ = issues (service ++ "let value = { Service with run x = x, extra = true }") [
+  ("FAI3014", "extra = true", "interface `Service` has no method `extra`")
+]
+
+let nested _ = issues ("module Inner =\n  " ++ service ++ "let value = { Inner.Service with extra x = x }") [
+  ("FAI3014", "extra x = x", "interface `Inner.Service` has no method `extra`"),
+  ("FAI3015", "{ Inner.Service with extra x = x }", "instance of `Inner.Service` is missing method(s): `run`")
+]
+
+let wrong _ = issues (service ++ "let value = { Service with run = true }") [
+  ("FAI3001", "run = true", "type mismatch in an interface method: `Bool` vs `Int -> Int`")
+]
+
+let invalid _ = issues "type Other = Int\nlet value = { Other with run x = 1 + true }" [
+  ("FAI3016", "{ Other with run x = 1 + true }", "`Other` is not an interface"),
+  ("FAI3001", "1 + true", "type mismatch in an arithmetic operand: `Bool` vs `'a`")
+]
+
+let privateInterface _ =
+  let local = "module Main\nlet value = { Library.Service with run x = x }"
+  let file = Bytes.fromString local
+  let db =
+    FunctionalBackend.put "A" (Bytes.fromString ("module Library\n" ++ service)) (FunctionalBackend.empty 2048)
+  let run =
+    FunctionalWorkspace.run ScalarWorkspace.Check ["A", "B"] (FunctionalBackend.put "B" file db)
+  match run.output.diagnostics with
+  | [{ issue, path }] ->
+    Expect.isTrue issue.message (path = "B" && issue.code = "FAI2003" && issue.message = "interface `Library.Service` is not visible from this module" && Syntax.spelling file issue.span = "{ Library.Service with run x = x }")
+  | _ -> Expect.fail "a private interface belongs to its declaring file"
+
+let missingOrder _ =
+  let prefix = "interface Pair =\n"
+  let suffix = "let value = { Pair with }"
+  let left = "  z : Unit -> Int\n"
+  let right = "  a : Unit -> Int\n"
+  let first = prefix ++ left ++ right ++ suffix
+  let second = prefix ++ right ++ left ++ suffix
+  let initial = DataTests.check first
+  let update text db =
+    let bytes = Bytes.fromString ("module M\n" ++ text)
+    FunctionalWorkspace.run ScalarWorkspace.Check ["M"] (FunctionalBackend.put "M" bytes db)
+  let changed = update second initial.db
+  let restored = update first changed.db
+  let messages run = List.map (fun d -> d.issue.message) run.output.diagnostics
+  let member = FunctionalBackend.Frontend (FunctionalQueries.Infer [Global.name "M" "value"])
+  Expect.isTrue "declaration order affects the message without changing method layout" (messages initial = [
+    "instance of `Pair` is missing method(s): `z`, `a`"
+  ] && messages changed = [
+    "instance of `Pair` is missing method(s): `a`, `z`"
+  ] && changed.output = (DataTests.check second).output && not (List.member member changed.trace.runs) && restored.output = initial.output)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "capability typing and dispatch" [
+  Test.test "a method projection names its resolved interface" (fun _ -> issues (service ++ "f : Service -> Int\nlet f s = s.missing ()") [
+    ("FAI3014", "s.missing", "interface `Service` has no method `missing`")
+  ]),
+  Test.test "the location of an extra method includes its label" extra,
+  Test.test "a nested instance preserves the written qualifier" nested,
+  Test.test "an initializer mismatch covers the complete method" wrong,
+  Test.test "bad method bodies remain visible on a non-interface instance" invalid,
+  Test.test "a private interface error names the written path" privateInterface,
+  Test.test "missing methods follow declaration order after a warm edit" missingOrder,
   Test.test "forward the dictionary's effect" (fun _ ->
     DataTests.typed (logger ++ "f : Logger 'e -> String -> Unit / 'e\nlet f logger value = logger.log value") "M.Logger 'e -> String -> Unit / 'e"),
   Test.test "combine multiple methods sharing one row" (fun _ ->

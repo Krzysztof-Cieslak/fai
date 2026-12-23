@@ -117,22 +117,51 @@ let scope path value =
     | None -> Query.Done Absent
   | _ -> Query.Done Absent
 
+// The directory depends on position-independent names. Only conflicting
+// files read each other's current header locations, without asking for
+// their resolved bodies or introducing a cycle between file queries.
+duplicate : (List Syntax.Issue -> Step) -> Syntax.Issue -> List String -> Step
+let duplicate finish issue peers =
+  match peers with
+  | [] -> finish [{ issue with related = List.reverse issue.related }]
+  | path :: rest ->
+    let attach header = { issue with
+      related = (Some path, header, "also declared here") :: issue.related
+    }
+    Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path))) (fun value ->
+      match unwrap value with
+      | ScalarQueries.SyntaxValue (SyntaxQueries.Parsed parsed) ->
+        duplicate finish (attach parsed.tree.header) rest
+      | _ -> Query.Done Absent)
+
+let collision finish name header peers =
+  let reason =
+    Global.problem "FAI2007" ("module `" ++ name ++ "` is declared in more than one file")
+  let issue = Global.issue header reason
+  let help = "top-level module names must be unique within the source's package and target scope"
+  duplicate finish { issue with help = Some help } peers
+
+let collected file =
+  match file with
+  | Ok file -> Query.Done (Collected file)
+  | Err issues -> Query.Done (Invalid issues)
+
 let collect path standard selected result =
   match unwrap result with
   | ScalarQueries.SyntaxValue (SyntaxQueries.Parsed parsed) ->
     if List.isEmpty parsed.diagnostics then
       let prelude = standard = HostPrelude true
-      let file =
-        match selected with
-        | Scoped view ->
-          if List.isEmpty view.errors then
-            FunctionalFile.scoped true prelude path view.root view.names parsed.tree
-          else
-            Err (PackageScope.diagnostics parsed.tree view)
-        | _ -> FunctionalFile.collectAt prelude path parsed.tree
-      match file with
-      | Ok file -> Query.Done (Collected file)
-      | Err issues -> Query.Done (Invalid issues)
+      match selected with
+      | Scoped view ->
+        if not (List.isEmpty view.duplicates) then
+          let name = Option.withDefault "" parsed.tree.name
+          collision (fun issues ->
+            Query.Done (Invalid issues)) name parsed.tree.header view.duplicates
+        else if List.isEmpty view.errors then
+          collected (FunctionalFile.scoped true prelude path view.root view.names parsed.tree)
+        else
+          Query.Done (Invalid (PackageScope.diagnostics parsed.tree view))
+      | _ -> collected (FunctionalFile.collectAt prelude path parsed.tree)
     else
       Query.Done (Invalid parsed.diagnostics)
   | _ -> Query.Done Absent
@@ -231,15 +260,13 @@ normalize : Global.Name -> Functional.Header -> Poly.Ty -> Value -> Step
 let normalize id header ty result =
   match result with
   | Defined table ->
-    match Algebra.signature table id header.visibility ty with
+    let reach = if Option.isSome header.native then Ast.Private else header.visibility
+    match Algebra.signature table id reach ty with
     | Ok scheme ->
       let checked = { header with signature = Some scheme }
       match header.native with
       | None -> Query.Done (Declared checked)
-      | Some native ->
-        match NativeSignature.validate native scheme with
-        | Ok arity -> Query.Done (Declared { checked with arity = arity })
-        | Err reason -> Query.Done (Problem { id = id, origin = -1, reason = reason })
+      | Some _ -> Query.Done (Declared { checked with arity = NativeSignature.arity scheme })
     | Err reason ->
       let issue = { id = id, origin = -2, reason = reason }
       // If the sole restriction is on exporting the type, its declaring
@@ -306,7 +333,7 @@ function : String -> Global.Name -> Value -> Step
 let function caller id result =
   match result with
   | Declared decl ->
-    if not (Global.sameFile caller id.scope) && decl.visibility = Ast.Private then
+    if not (Global.sameFile caller id.scope) && (decl.visibility = Ast.Private || Option.isSome decl.native) then
       privateName id
     else if decl.visibility = Ast.Internal && not (Library.sameOrigin caller id.scope) then
       restricted "" id
@@ -459,7 +486,10 @@ let dependencies caller group issues targets env =
     let observer =
       match synthesized group with
       | Some (Global.Contract, _) ->
-        if id.scope = "Test" || Global.upper id.binding then id.scope else caller
+        if id.scope = "Test" || Global.upper id.binding || id = ArbitraryGraph.textPairs then
+          id.scope
+        else
+          caller
       | Some _ -> if id.scope = "Test" then "Test" else caller
       | _ -> caller
     Query.Demand (Interface observer id) (fun result ->
@@ -581,18 +611,74 @@ let qualifiedIssue sites origin issue =
     | "FAI2020" -> { issue with help = Some ("use the public API of `" ++ head ++ "` instead") }
     | _ -> issue
 
-located : Functional.Module -> TypeKinds.Table -> Functional.Problem -> Syntax.Issue
-let located file kinds problem =
+// Keep method order in the declaration, outside the canonical interface
+// dictionary used by inference. Reordering a declaration changes this
+// diagnostic without changing the type or layout inferred for the body.
+instanceIssue : Algebra.Definitions -> String -> String -> String -> List (String * Int) -> Syntax.Issue -> Syntax.Issue
+let instanceIssue definitions scope written resolved entries issue =
+  let text msg = { issue with message = msg }
+  match issue.code with
+  | "FAI2003" | "FAI2020" -> text ("interface `" ++ written ++ "` is not visible from this module")
+  | "FAI3016" -> text ("`" ++ written ++ "` is not an interface")
+  | "FAI3017" ->
+    text ("`" ++ written ++ "` is a sealed built-in interface and cannot be instantiated")
+  | "FAI3015" ->
+    let local = Global.text (Global.qualified scope resolved)
+    let key = if Dict.member local definitions then local else "Prelude." ++ resolved
+    match Dict.get key definitions with
+    | Some { form = Algebra.Methods methods | _ } ->
+      let names = Set.fromList (RecordLayout.names entries)
+      let missing = List.filter (fun label -> not (Set.member label names)) methods.names
+      if List.isEmpty missing then
+        issue
+      else
+        text ("instance of `" ++ written ++ "` is missing method(s): `" ++ String.join "`, `" missing ++ "`")
+    | _ -> issue
+  | _ -> issue
+
+writtenIssue : Functional.Module -> Algebra.Catalog -> Functional.Problem -> Functional.Locations -> Syntax.Issue -> Syntax.Issue
+let writtenIssue file catalog problem sites issue =
+  let origin = problem.origin
+  match Dict.get origin sites.qualified with
+  | None -> issue
+  | Some written ->
+    if origin < -2 then
+      let method = Global.qualified "" written
+      if issue.code = "FAI3014" then
+        { issue with
+          message = "interface `" ++ method.scope ++ "` has no method `" ++ method.binding ++ "`"
+        }
+      else
+        issue
+    else
+      match Option.andThen (fun body ->
+        Dict.get origin body.nodes) (Dict.get problem.id file.bodies) with
+      | Some (Functional.Instance name entries) ->
+        instanceIssue catalog.definitions problem.id.scope written name entries issue
+      | _ -> qualifiedIssue sites origin issue
+
+located : Functional.Module -> Algebra.Catalog -> Functional.Problem -> Syntax.Issue
+let located file catalog problem =
   let issue = Functional.locate file problem
+  match problem.reason.detail with
+  | Global.MissingFamily name ->
+    match PatternMatrix.witnesses catalog.definitions name with
+    | [] -> issue
+    | names -> { issue with help = Some ("add arms for: " ++ String.join ", " names) }
+  | _ -> bindingIssue file catalog problem issue
+
+bindingIssue : Functional.Module -> Algebra.Catalog -> Functional.Problem -> Syntax.Issue -> Syntax.Issue
+let bindingIssue file catalog problem issue =
   if issue.code <> "FAI3004" then
     match Dict.get problem.id file.locations with
     | None -> issue
-    | Some sites -> qualifiedIssue sites problem.origin issue
+    | Some sites -> writtenIssue file catalog problem sites issue
   else
     match (Dict.get problem.id file.headers, Dict.get problem.id file.locations) with
     | (Some { signature = Some scheme | _ }, Some sites) ->
       let name = Global.member problem.id
-      let written = TypeDisplay.render kinds Dict.empty (TypeKinds.contextual kinds scheme)
+      let written =
+        TypeDisplay.render catalog.kinds Dict.empty (TypeKinds.contextual catalog.kinds scheme)
       { issue with
         message = "the body of `" ++ name ++ "` does not match its declared type `" ++ written ++ "`",
         related = [(None, sites.signature, "declared here")]
@@ -608,7 +694,7 @@ let groups file catalog pending report =
 // Normalization stops at the first inaccessible type. On a failed export,
 // also diagnose the other written occurrences in the same file, including
 // a capability named both as a parameter type and as an effect.
-narrower : Functional.Module -> Ast.Visibility -> ((String * Int) * Ast.Node String) -> List Syntax.Issue
+narrower : Functional.Module -> Ast.Visibility -> TypeSyntax.Use -> List Syntax.Issue
 let narrower file visibility use =
   let ((key, _), site) = use
   match Dict.get key file.definitions with
@@ -623,7 +709,7 @@ let narrower file visibility use =
 // Normalization stops at the first inaccessible type. Recover every
 // written occurrence from the current source, including distinct aliases
 // for the same declaration. An effect label has its own diagnostic.
-hiddenTypeUse : Algebra.Definitions -> String -> ((String * Int) * Ast.Node String) -> List Syntax.Issue
+hiddenTypeUse : Algebra.Definitions -> String -> TypeSyntax.Use -> List Syntax.Issue
 let hiddenTypeUse table scope use =
   let ((key, count), site) = use
   match Dict.get key table with
@@ -634,17 +720,46 @@ let hiddenTypeUse table scope use =
       []
   | _ -> []
 
+let writtenTypes file id =
+  match Dict.get id file.typeSites with
+  | Some sites -> sites.uses
+  | None -> []
+
+// Kind solving uses parameter numbers. Resolve those numbers against this
+// revision's spelling and distinguish applications of the same constructor.
+kindIssues : Functional.Module -> Functional.Problem -> Syntax.Issue -> List Syntax.Issue
+let kindIssues file problem issue =
+  let id = problem.id
+  let detailed =
+    match (problem.reason.detail, Dict.get id file.typeSites) with
+    | (Global.MixedParameters positions, Some sites) ->
+      let owner =
+        match Dict.get (Global.text id) file.definitions with
+        | Some { form = Algebra.Methods _ | _ } -> "interface"
+        | _ -> "type"
+      let report index =
+        match List.head (List.drop index sites.parameters) with
+        | None -> []
+        | Some name ->
+          let message =
+            owner ++ " parameter `" ++ name ++ "` of `" ++ id.binding ++ "` is used as both a type and an effect"
+          [{ issue with message = message, span = sites.span }]
+      List.concatMap report positions
+    | (Global.ArgumentKinds table, Some sites) -> TypeSyntax.kindErrors table sites
+    | _ -> []
+  if List.isEmpty detailed then [issue] else detailed
+
 let groupIssues file catalog problem =
-  let issue = located file catalog.kinds problem
+  let issue = located file catalog problem
   if issue.code = "FAI2015" && problem.origin = -2 then
     match (Dict.get problem.id file.headers, Dict.get problem.id file.typeSites) with
-    | (Some header, Some sites) -> issue :: List.concatMap (narrower file header.visibility) sites
+    | (Some header, Some sites) ->
+      issue :: List.concatMap (narrower file header.visibility) sites.uses
     | _ -> [issue]
   else if issue.code = "FAI2020" && problem.origin = -2 then
-    let sites = Dict.getOr [] problem.id file.typeSites
+    let sites = writtenTypes file problem.id
     issue :: List.concatMap (hiddenTypeUse catalog.definitions problem.id.scope) sites
-  else
-    [issue]
+  else if issue.code = "FAI3020" then kindIssues file problem issue else [issue]
 
 // Visibility is a property of the written surface, independent of kind
 // inference. A malformed enclosing application must not hide a private atom.
@@ -653,7 +768,7 @@ let exposedNames file _ declaration issues =
   if declaration.hidden || declaration.visibility = Ast.Private then
     issues
   else
-    let sites = Dict.getOr [] declaration.id file.typeSites
+    let sites = writtenTypes file declaration.id
     List.append (List.concatMap (narrower file declaration.visibility) sites) issues
 
 let uniqueErrors remaining seen reversed =
@@ -723,8 +838,8 @@ let checkTypes file result =
     }
   | InvalidCatalog problems ->
     let own = List.filter (fun problem -> Global.sameFile problem.id.scope file.name) problems
-    let errors =
-      Dict.foldl (exposedNames file) (List.map (Functional.locate file) own) file.definitions
+    let diagnose problem = kindIssues file problem (Functional.locate file problem)
+    let errors = Dict.foldl (exposedNames file) (List.concatMap diagnose own) file.definitions
     failed (uniqueErrors errors Set.empty [])
   | _ -> Query.Done Absent
 
@@ -746,20 +861,21 @@ let represented result =
         | _ -> Query.Done value)
   | _ -> Query.Done result
 
-unique : Functional.Module -> Value -> Step
-let unique file result =
+unique : String -> Functional.Module -> Value -> Step
+let unique path file result =
   match unwrap result with
   | ScalarQueries.Modules modules ->
     match Dict.get file.name modules with
     | Some [_] -> Query.Demand Catalog (checkTypes file)
-    | _ -> failed [
-      Global.issue file.header (Global.problem "FAI2007" ("duplicate module `" ++ file.name ++ "`"))
-    ]
+    | Some peers ->
+      collision failed file.name file.header (List.sort (List.filter (fun other ->
+        other <> path) peers))
+    | None -> Query.Done Absent
   | _ -> Query.Done Absent
 
-let check result =
+let check path result =
   match result with
-  | Collected file -> Query.Demand Index (unique file)
+  | Collected file -> Query.Demand Index (unique path file)
   | Invalid issues -> failed issues
   | _ -> Query.Done Absent
 
@@ -938,7 +1054,7 @@ let evaluate key =
   | Infer ids -> group ids { calls = Set.empty, issues = [], members = [] }
   | Typed id -> Query.Demand (Component id) (typed id)
   | Represented id -> Query.Demand (Typed id) represented
-  | Check path -> Query.Demand (File path) check
+  | Check path -> Query.Demand (File path) (check path)
 
 internal empty : Int -> Database
 let empty capacity = Query.indexed capacity evaluate (fun a b -> a = b)

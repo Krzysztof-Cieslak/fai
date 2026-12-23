@@ -388,26 +388,36 @@ let external member native scheme =
   let id = member.body.id
   match Poly.split arity scheme with
   | None -> failed [Functional.error id (-1) "FAI5003" "invalid foreign function type"] Unify.empty
-  | Some (inputs, _, output) ->
-    let slots = List.range 0 arity
-    let parameters = List.map (fun i -> Functional.Pattern i (Functional.Bind i)) slots
-    let nodes = Dict.singleton arity (Functional.External native slots)
-    let body = { member.body with nodes = nodes, parameters = parameters, root = arity }
-    let result = {
-      body = body,
-      layouts = FunctionInfo.unknownLayouts,
-      locals = Dict.empty,
-      selections = Dict.empty,
-      signature = { arity = arity, forcing = Poly.pure, scheme = scheme, visibility = Ast.Private },
-      targets = Dict.empty,
-      types = Dict.insert arity output (Dict.fromList (List.zip slots inputs))
-    }
-    {
-      definitions = Dict.singleton id result,
-      errors = [],
-      rejectedEffects = Dict.empty,
-      work = Unify.work Unify.empty
-    }
+  | Some (inputs, effect, output) ->
+    let problems =
+      NativeSignature.problems (Global.member id) member.header.visibility native inputs effect output
+    if List.isEmpty problems then
+      let slots = List.range 0 arity
+      let parameters = List.map (fun i -> Functional.Pattern i (Functional.Bind i)) slots
+      let nodes = Dict.singleton arity (Functional.External native slots)
+      let body = { member.body with nodes = nodes, parameters = parameters, root = arity }
+      let result = {
+        body = body,
+        layouts = FunctionInfo.unknownLayouts,
+        locals = Dict.empty,
+        selections = Dict.empty,
+        signature = {
+          arity = arity,
+          forcing = Poly.pure,
+          scheme = scheme,
+          visibility = Ast.Private
+        },
+        targets = Dict.empty,
+        types = Dict.insert arity output (Dict.fromList (List.zip slots inputs))
+      }
+      {
+        definitions = Dict.singleton id result,
+        errors = [],
+        rejectedEffects = Dict.empty,
+        work = Unify.work Unify.empty
+      }
+    else
+      failed (List.map (fun why -> { id = id, origin = -1, reason = why }) problems) Unify.empty
 
 internal group : Algebra.Surface -> List Functional.Member -> FunctionInfo.Environment -> FunctionInfo.Inferred
 let group surface members targets =

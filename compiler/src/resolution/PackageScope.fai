@@ -7,6 +7,7 @@ internal type Owner = { dependencies : Dict String String, package : String, rol
 internal type Environment = Dict String Owner
 
 internal type Scope = {
+  duplicates : List String,
   errors : List (Int * Global.Problem),
   names : ModuleSpace.Names,
   root : String
@@ -17,6 +18,7 @@ internal type Directory = { files : Dict String Scope, index : Dict String (List
 type Header = {
   conflicts : Set String,
   imports : List ItemTree.Import,
+  name : String,
   nested : Set String,
   owner : Owner,
   root : String
@@ -78,6 +80,7 @@ let register owners path tree acc =
   let header = {
     conflicts = conflicts tree,
     imports = tree.imports,
+    name = name,
     nested = List.foldl (submodules "") Set.empty tree.items,
     owner = owner,
     root = root
@@ -191,12 +194,46 @@ let bindings table _ header =
 exports : String -> Bindings -> Dict (String * String) String -> Dict (String * String) String
 let exports _ entry all = Dict.union entry.exported all
 
+// Conflicts are directional. Test and executable sources see their own
+// library, but a library cannot see its consumers. An embedded module
+// never depends on the presence of a same-named disk source.
+duplicates : Table -> String -> Header -> List String
+let duplicates table path header =
+  let owner = header.owner
+  let name = header.name
+  if name = "" || Library.trusted name path then
+    []
+  else
+    let local = Dict.getOr [] header.root table.index
+    let visible =
+      if owner.package = "" || owner.role = "L" then
+        local
+      else
+        List.append (Dict.getOr [] (library owner.package name) table.index) local
+    let standard = Library.key name
+    let all =
+      if owner.package <> "" && Dict.member standard table.headers && Library.trusted name standard then
+        standard :: visible
+      else
+        visible
+    List.sort (List.filter (fun other -> path <> other) all)
+
+let lookup root paths =
+  match paths with
+  | _ :: _ :: _ ->
+    let key = Library.key root
+    if List.member key paths && Library.trusted root key then [key] else paths
+  | _ -> paths
+
 scope : Table -> Dict (String * String) String -> String -> Bindings -> Scope
 let scope table exported path bindings =
-  let root =
-    Option.withDefault "" (Option.map (fun item -> item.root) (Dict.get path table.headers))
+  let (root, peers) =
+    match Dict.get path table.headers with
+    | Some item -> (item.root, duplicates table path item)
+    | None -> ("", [])
   let empty = ModuleSpace.empty
   {
+    duplicates = peers,
     errors = List.reverse bindings.errors,
     names = { empty with modules = bindings.modules, publicAliases = exported },
     root = root
@@ -208,7 +245,7 @@ let directory owners trees =
   let table = Dict.foldl (register owners) empty trees
   let selections = Dict.map (bindings table) table.headers
   let exported = Dict.foldl exports Dict.empty selections
-  { files = Dict.map (scope table exported) selections, index = table.index }
+  { files = Dict.map (scope table exported) selections, index = Dict.map lookup table.index }
 
 importSpan : Ast.Import -> String -> Syntax.Span
 let importSpan entry code =

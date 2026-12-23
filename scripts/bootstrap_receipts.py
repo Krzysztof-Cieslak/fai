@@ -6,6 +6,7 @@ import re
 
 import bootstrap_cases as cases
 import bootstrap_cli_cases as clients
+import bootstrap_diagnostics as diagnostics
 import bootstrap_differences as differences
 from bootstrap_native import check
 from bootstrap_observations import same
@@ -94,7 +95,10 @@ def comparisons(directory, summary, inputs, expected_cases, *, properties=None):
     check(rebuild.digest(sources) == inputs["assertionSources"], "Rust assertion sources changed")
     same("Rust failure sites", differences.failure_sites(directory, results, sources), failures["sites"])
     same("compiler case observations", observed,
-          {k: v for k, v in summary.items() if k not in {"compiler", "reference", "retained"}})
+          {k: v for k, v in summary.items() if k not in {"compiler", "reference", "retained", "diagnostics"}})
+    programs = diagnostics.selection(corpus)
+    events = diagnostics.read_events(directory / "diagnostics.jsonl")
+    same("public diagnostic comparisons", summary["diagnostics"]["results"], diagnostics.verified(programs, events))
     check(summary["reference"].keys() == corpus.keys(), "incomplete Rust binary selection")
     cases.compare_inventory(directory / "coverage.tsv", rows)
     check(compiler.file_digest(directory / "coverage.tsv") == inputs["inventory"], "coverage differs")
@@ -196,7 +200,10 @@ def verify_all(directory, report, summaries):
                                  properties=summaries["suites"]["declarations"]["properties"])
     manifest = directory.parent.parent.parent / "sdk" / report["sdk"] / "manifest.json"
     check(compiler.file_digest(rebuild.regular(manifest)) == report["sdk"], "retained image SDK changed")
-    checked = retained.verify(folders["cases"] / "retained", retained.standard(read(manifest)),
+    sdk = read(manifest)
+    diagnostics.identity(summaries["cases"]["diagnostics"], sdk["compiler"], report["sources"],
+                         generations["two"]["executable"], report["adapter"], report["sdk"])
+    checked = retained.verify(folders["cases"] / "retained", retained.standard(sdk),
                               indices["cases"]["inputs"]["retained"])
     same("retained integration assertions", summaries["cases"]["retained"], checked)
     same("retained differences", sorted(retained.STATIC), checked["differences"])

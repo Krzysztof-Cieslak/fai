@@ -53,7 +53,12 @@ let problem ctx origin code reason state =
   | Unify.Infinite -> error ctx origin "FAI3002" "a type variable occurs inside its own type" state
   | Unify.Hidden name ->
     let shown = TypeDisplay.show (Poly.atom name)
-    error ctx origin "FAI3018" ("the type `" ++ shown ++ "` is opaque; its fields are not accessible from this file") state
+    let action =
+      if code = "FAI3004" then
+        "its values cannot be built by record construction from this file"
+      else
+        "its fields are not accessible from this file"
+    error ctx origin "FAI3018" ("the type `" ++ shown ++ "` is opaque; " ++ action) state
   | Unify.Limit -> error ctx origin "FAI7001" "inferred type exceeds the expansion limit" state
   | Unify.Mismatch ->
     let why =
@@ -113,16 +118,45 @@ let mismatch ctx site context left right state =
     error ctx site "FAI3001" text state
   | _ -> problem ctx site "FAI3001" Unify.Mismatch state
 
-internal apply : Context -> Int -> Bool -> Poly.Id -> Poly.Id -> State -> Poly.Id * State
-let apply ctx site saturating callee argument state =
+internal failure : Context -> Int -> String -> Poly.Id -> Poly.Id -> Unify.Problem -> State -> State
+let failure ctx site context left right why state =
+  match why with
+  | Unify.Mismatch -> mismatch ctx site context left right state
+  | Unify.Infinite -> error ctx site "FAI3002" ("infinite type while checking " ++ context) state
+  | _ -> problem ctx site "FAI3001" why state
+
+internal relate : Context -> Int -> String -> Poly.Id -> Poly.Id -> State -> State
+let relate ctx site context left right state =
+  match Unify.unify left right state.solver with
+  | Ok solver -> { state with solver = solver }
+  | Err why -> failure ctx site context left right why state
+
+// Keep the existing representative on the left of the solver equation.
+// The diagnostic reports the failing operand before the constraint it met.
+internal operand : Context -> Int -> String -> Poly.Id -> Poly.Id -> State -> State
+let operand ctx site context expected actual state =
+  match Unify.unify expected actual state.solver with
+  | Ok solver -> { state with solver = solver }
+  | Err why -> failure ctx site context actual expected why state
+
+internal apply : Context -> Int -> List Int -> Poly.Id -> Poly.Id -> State -> Poly.Id * State
+let apply ctx site rest callee argument state =
+  let saturating = List.isEmpty rest
   let (output, first) = fresh ctx state
   let (effect, second) = if saturating then fresh ctx first else atom "!" first
   let (arrow, third) = node "->" [argument, effect, output] second
   let checked =
     match Unify.unify callee arrow third.solver with
     | Ok solver -> { third with solver = solver }
-    | Err Unify.Mismatch -> mismatch ctx site "function application" callee arrow third
-    | Err reason -> problem ctx site "FAI3001" reason third
+    | Err Unify.Mismatch ->
+      // A non-function fails the application shape before any individual
+      // argument constrains a parameter. Render that shape in a scratch solver.
+      let (shape, temporary) = entry ctx.level (1 + List.length rest) third.solver
+      let described = mismatch ctx site "function application" callee shape.call { third with
+        solver = temporary
+      }
+      { third with errors = described.errors }
+    | Err reason -> failure ctx site "function application" callee arrow reason third
   (output, if saturating then perform site effect checked else checked)
 
 internal reference : Context -> Int -> Global.Name -> State -> Poly.Id * State

@@ -136,6 +136,11 @@ def render(report, generations, checks):
     if verified:
         print("\nVerified causes of differing results: " +
               ", ".join(f"`{key}`: {n}" for key, n in sorted(verified.items())) + ".")
+    diagnostics = cases["diagnostics"]["results"]
+    print(f"\nThe two public check commands agreed on {diagnostics['programs']:,} distinct file groups "
+          f"from those tests ({diagnostics['accepted']:,} accepted, {diagnostics['rejected']:,} rejected). "
+          "Both used ordinary user files and their full standard library. These observations do not "
+          "add Rust test identities.")
     direct = cases["retained"]
     print(f"\nThe retained-image runner passed {direct['passed']:,} of {direct['count']:,} "
           f"additional Rust integration tests, including {direct['properties']:,} property tests. "

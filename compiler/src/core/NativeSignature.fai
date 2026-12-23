@@ -11,6 +11,9 @@ let count ty n =
   | Poly.Apply "->" [_, _, result] -> count result (n + 1)
   | _ -> n
 
+internal arity : Poly.Ty -> Int
+let arity scheme = count scheme 0
+
 let portable ty =
   match ty with
   | Poly.Apply name [] -> List.member name ["Int", "Float", "Bool", "String", "Unit"]
@@ -21,17 +24,42 @@ let capability effect =
   | Poly.Apply name _ -> EffectRow.isRow name && name <> "!"
   | _ -> false
 
-internal validate : Target -> Poly.Ty -> Result Int Global.Problem
-let validate target scheme =
-  let n = count scheme 0
-  match Poly.split n scheme with
-  | Some (inputs, effect, result) ->
-    if n = 0 || not (capability effect) then
-      Err (Global.problem "FAI5002" "a foreign declaration must name its capability")
-    else if not target.trusted && not (List.all portable (result :: inputs)) then
-      Err (Global.problem "FAI5003" "unsupported value type at a native boundary")
-    else if target.symbol = "" || String.contains target.symbol "\0" then
-      Err (Global.problem "FAI7001" "invalid native symbol")
+// Check the source marker and the expanded calling convention together.
+// Neither can suppress the other, and only the first unsupported position
+// in application order is reported.
+internal problems : String -> Ast.Visibility -> Target -> List Poly.Ty -> Poly.Ty -> Poly.Ty -> List Global.Problem
+let problems name visibility target inputs effect result =
+  let prefix = "the foreign declaration `" ++ name ++ "` "
+  let access =
+    if visibility = Ast.Private then
+      []
     else
-      Ok n
-  | None -> Err (Global.problem "FAI5003" "a foreign declaration needs one saturating arrow")
+      let marker = if visibility = Ast.Internal then "internal" else "public"
+      let issue = Global.problem "FAI2019" (prefix ++ "cannot be `" ++ marker ++ "`")
+      [
+        { issue with
+          help = Some "expose a foreign function through a capability interface, not directly"
+        }
+      ]
+  let checked =
+    if capability effect then
+      access
+    else
+      Global.problem "FAI5002" (prefix ++ "must name a capability in its effect row, e.g. `/ { Console }`") :: access
+  let unsupported =
+    if target.trusted then
+      None
+    else
+      match List.find (fun ty -> not (portable ty)) inputs with
+      | Some ty -> Some ty
+      | None -> if portable result then None else Some result
+  match unsupported with
+  | Some ty ->
+    let message =
+      prefix ++ "uses the type `" ++ TypeDisplay.show ty ++ "`, which cannot cross the FFI boundary (use `Int`, `Float`, `Bool`, or `String`)"
+    Global.problem "FAI5003" message :: checked
+  | None ->
+    if target.symbol = "" || String.contains target.symbol "\0" then
+      Global.problem "FAI7001" "invalid native symbol" :: checked
+    else
+      checked

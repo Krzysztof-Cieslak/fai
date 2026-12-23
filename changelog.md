@@ -14,6 +14,31 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Generate opaque HTTP headers through the SDK's ordered text-pair generator
+  in the private compiler. Preserve local overrides and report unsupported
+  contract expressions before selecting a generator.
+- Report operand types before numeric defaulting in the private compiler.
+  Locate incompatible arguments, collection elements and record operations,
+  and preserve the function equality error on either operand.
+- Retain the written interface and method assignment ranges in private
+  compiler diagnostics. List missing methods in declaration order and
+  check method bodies even after an invalid instance name.
+- Check visibility, required capabilities and native argument types independently
+  for private compiler foreign declarations. Report the first unsupported type in
+  call order, and include repair guidance for inconsistent or-pattern bindings.
+- Report each conflicting module header in the current package and target
+  scope. A user file with a standard module's name no longer hides that
+  module from the private compiler's other standard sources.
+- Identify conflicting type and effect parameters by name and point to
+  each incorrect argument in the private compiler. Moving an annotation
+  refreshes its locations without solving its kinds again.
+- Keep record shape errors independent of subpattern literals in the private
+  compiler. A rejected constructor or record pattern leaves the match open.
+  Distinguish opaque construction from field access, and show both callback
+  types when their effects are incompatible.
+- Compare complete public check responses for ordinary resolver and inference
+  fixtures in both compilers. Retain the original file groups and ordered
+  replies for independent verification.
 - Shorten repeated test preparation in the private compiler by compiling
   verified functions in parallel and sharing a bounded Cranelift cache across
   isolated named-test workers. Rebind saved machine code in large images
@@ -60,6 +85,10 @@
   header and fields of permanent pairs used in allocation comparisons.
 - The private compiler now reports every unreachable match arm together
   with missing alternatives, even across nested matches and body errors.
+  Its diagnostics name missing constructors in declaration order and
+  suggest a `match` for a refutable parameter.
+- Fix the private compiler's lookup of values, constructors and operators
+  declared in a nested module when an enclosing module uses the same name.
 - Keep computed local data at one type in the private compiler so later
   uses establish the record layout of earlier projections. Generalized
   function values and unsaturated calls retain their row offsets.

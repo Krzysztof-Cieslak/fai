@@ -97,6 +97,17 @@ let generatedNames _ =
   let helper = Global.generator entry 5
   Expect.isTrue "generated IDs retain their owner" (Global.subject entry = Some (Global.Contract, subject) && Global.harness helper = Some entry && Global.harness (Global.loop helper 4) = Some entry && Global.harness subject = None)
 
+let unavailable _ =
+  let subject = Global.name "M" "$example0"
+  let entry = Global.runner Global.Contract subject
+  let checked = DataTests.check "example: const true (fun r -> r.value)"
+  let (after, result) = FunctionalWorkspace.test NativeTarget.LinuxX64 "M" entry checked
+  let (_, original) = FunctionalWorkspace.demand (FunctionalBackend.Lower subject) after
+  match (result, original) with
+  | (Err failure, FunctionalBackend.Rejected detail) ->
+    Expect.isTrue failure.message (failure.code = "FAI6002" && failure.message = "uses a construct the native backend does not support yet" && detail.reason.message = "missing record offset evidence" && not (List.member (FunctionalBackend.Frontend (FunctionalQueries.Harness entry)) after.trace.runs))
+  | _ -> Expect.fail "expected a contract refusal with the original lowering error"
+
 let skipMarker _ =
   let encoded = "sites:4:skip010:4:skip3:why0:4:case013:1:x1:x3:why3:A:1"
   match ContractProtocol.manifest encoded with
@@ -144,6 +155,7 @@ let tests = Test.describe "native contract execution" [
   Test.test "assertion spans cover only the resolved reference" assertionRange,
   Test.test "a standalone assertion value has a source key" bareAssertion,
   Test.test "separate generated identities" generatedNames,
+  Test.test "refuse a missing projection offset before synthesizing the driver" unavailable,
   Test.test "preserve marker text and application output" framed,
   Test.test "reject a truncated result" (fun _ ->
     Expect.isTrue "truncated" (Result.isErr (ContractProtocol.unpack "pass\nFAI-TEST:5"))),

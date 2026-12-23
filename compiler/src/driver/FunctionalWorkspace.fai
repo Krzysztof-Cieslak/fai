@@ -320,14 +320,29 @@ let checkGenerated target path id pending run =
     | FunctionalBackend.Semantic (FunctionalQueries.Problem problem) -> (next, Err problem.reason)
     | _ -> (next, missingTest ("missing type for " ++ Global.text name))
 
-internal test : NativeTarget.Target -> String -> Global.Name -> Run -> Run * Result MachineJson.Program Global.Problem
-let test target path id run =
+let harness target path id run =
   let (next, answer) = demand (FunctionalBackend.Frontend (FunctionalQueries.Harness id)) run
   match answer with
   | FunctionalBackend.Semantic (FunctionalQueries.Collected file) ->
     checkGenerated target path id (Dict.keys file.headers) next
   | FunctionalBackend.Semantic (FunctionalQueries.Problem problem) -> (next, Err problem.reason)
   | _ -> (next, missingTest "missing test entry")
+
+internal test : NativeTarget.Target -> String -> Global.Name -> Run -> Run * Result MachineJson.Program Global.Problem
+let test target path id run =
+  // Refuse an unlowerable contract before selecting its generators. The
+  // underlying query retains the precise lowering reason for inspection.
+  match Global.subject id with
+  | Some (Global.Contract, original) ->
+    let (next, lowered) = demand (FunctionalBackend.Lower original) run
+    match lowered with
+    | FunctionalBackend.Rejected problem ->
+      if problem.id = original && problem.reason.code = "FAI7001" then
+        (next, missingTest "uses a construct the native backend does not support yet")
+      else
+        (next, Err problem.reason)
+    | _ -> harness target path id next
+  | _ -> harness target path id run
 
 // Library builds start at the exported definitions of the selected files.
 // A private helper and a generated loop enter the cache through reachability.

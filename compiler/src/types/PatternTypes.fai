@@ -73,6 +73,39 @@ let components ctx patterns reversed state =
     let (ty, next) = Constraints.fresh ctx state
     components ctx rest (ty :: reversed) (check ctx first ty next)
 
+let recordFields ctx entries fields state =
+  match entries with
+  | [] -> (fields, state)
+  | (label, _) :: rest ->
+    let (ty, next) = Constraints.fresh ctx state
+    recordFields ctx rest (Dict.insert label ty fields) next
+
+recordPattern : Context -> Int -> Poly.Id -> List (String * Functional.Pattern) -> Bool -> State -> State
+let recordPattern ctx site expected entries open state =
+  let (types, next) = recordFields ctx entries Dict.empty state
+  let (tail, more) =
+    if open then
+      let (fresh, db) = Constraints.fresh ctx next
+      (Some fresh, db)
+    else
+      (None, next)
+  let (record, solver) = Unify.record { fields = types, tail = tail } more.solver
+  let shape =
+    match Unify.unify expected record solver with
+    | Ok solved -> { more with solver = solved }
+    | Err Unify.Mismatch ->
+      let partial = Unify.recoverFields expected types solver
+      Constraints.mismatch ctx site "a record pattern" expected record { more with
+        solver = partial
+      }
+    | Err reason -> Constraints.problem ctx site "FAI3001" reason more
+  let inspect acc entry =
+    let (name, pattern) = entry
+    match Dict.get name types with
+    | Some ty -> check ctx pattern ty acc
+    | None -> acc
+  List.foldl inspect shape entries
+
 internal check : Context -> Functional.Pattern -> Poly.Id -> State -> State
 let check ctx pattern expected before =
   let state = { before with terms = Dict.insert (Functional.site pattern) expected before.terms }
@@ -90,26 +123,7 @@ let check ctx pattern expected before =
       let (types, next) = components ctx children [] state
       let (tuple, last) = Constraints.node "*" types next
       Constraints.same ctx site expected tuple last
-    | Functional.RecordPattern entries open ->
-      let (types, next) = components ctx (List.map Functional.fieldValue entries) [] state
-      let names =
-        List.map (fun pair ->
-          match pair with
-          | (name, _) -> name) entries
-      let (tail, more) =
-        if open then
-          let (fresh, db) = Constraints.fresh ctx next
-          (Some fresh, db)
-        else
-          (None, next)
-      let row = { fields = Dict.fromList (List.zip names types), tail = tail }
-      let (record, solver) = Unify.record row more.solver
-      match Unify.unify expected record solver with
-      | Ok solved -> { more with solver = solved }
-      | Err Unify.Mismatch -> Constraints.mismatch ctx site "a record pattern" expected record { more with
-        solver = solver
-      }
-      | Err reason -> Constraints.problem ctx site "FAI3001" reason more
+    | Functional.RecordPattern entries open -> recordPattern ctx site expected entries open state
     | Functional.Case name args ->
       match Dict.get name ctx.targets with
       | Some (FunctionInfo.Variant ctor) ->
@@ -123,24 +137,52 @@ let check ctx pattern expected before =
       | _ ->
         recover ctx args (Constraints.error ctx site "FAI2012" ("unknown constructor `" ++ Global.text name ++ "`") state)
 
-cover : Context -> Int -> List Functional.Pattern -> String -> State -> State
-let cover ctx site patterns message state =
+// With no usable row the patterns cannot tell us the constructor family.
+// Keep the inferred type key; the diagnostic reads the current declaration
+// without making other inference groups depend on constructor spellings.
+let missingFamily site state =
+  match Dict.get site state.terms with
+  | None -> Global.Plain
+  | Some ty ->
+    let (_, cell, _) = Unify.resolve ty state.solver
+    match cell with
+    | Unify.Node name _ -> Global.MissingFamily name
+    | _ -> Global.Plain
+
+incomplete : Context -> Int -> List Functional.Pattern -> Bool -> State -> State
+let incomplete ctx site patterns parameter state =
+  let (message, hint) =
+    if parameter then
+      ("this parameter pattern does not cover every case", "bind a variable and handle the alternatives with `match`")
+    else
+      ("this match does not cover every case", PatternMatrix.hint ctx.constructors patterns)
+  let reason = Global.problem "FAI4001" message
+  let detail =
+    if not parameter && List.isEmpty patterns then missingFamily site state else Global.Plain
+  let issue = {
+    id = ctx.body.id,
+    origin = site,
+    reason = { reason with detail = detail, help = Some hint }
+  }
+  { state with errors = issue :: state.errors }
+
+cover : Context -> Int -> List Functional.Pattern -> Bool -> State -> State
+let cover ctx site patterns parameter state =
   let (status, redundant) = PatternMatrix.check ctx.constructors patterns
   let report current id = Constraints.error ctx id "FAI4002" "this match arm is unreachable" current
   let next = List.foldl report state redundant
   match status with
   | PatternMatrix.Complete -> next
-  | PatternMatrix.Incomplete -> Constraints.error ctx site "FAI4001" message next
+  | PatternMatrix.Incomplete -> incomplete ctx site patterns parameter next
   | PatternMatrix.TooLarge ->
     Constraints.error ctx site "FAI7001" "pattern analysis budget exhausted" next
 
 internal coverage : Context -> Int -> List Functional.Pattern -> List Functional.Problem -> State -> State
 let coverage ctx site patterns problems state =
-  let message = "this match does not cover every case"
   if List.isEmpty problems then
-    cover ctx site patterns message state
+    cover ctx site patterns false state
   else
-    // A missing constructor or an incompatible closed row cannot cover
+    // A missing constructor or an incompatible record shape cannot cover
     // the value. Check the remaining rows without reporting redundancy
     // from a partially recovered pattern.
     let valid pat =
@@ -149,18 +191,14 @@ let coverage ctx site patterns problems state =
           false
         else
           match pat with
-          | Functional.Pattern _ (Functional.RecordPattern _ false) ->
-            problem.reason.code = "FAI3001"
-          | Functional.Pattern _ (Functional.Case _ _) -> problem.reason.code = "FAI2012"
+          | Functional.Pattern _ (Functional.RecordPattern _ _) -> problem.reason.code = "FAI3001"
+          | Functional.Pattern _ (Functional.Case name _) -> not (Dict.member name ctx.constructors)
           | _ -> false
       not (List.any invalid problems)
     let remaining = List.filter valid patterns
     if List.length remaining < List.length patterns then
       let (status, _) = PatternMatrix.check ctx.constructors remaining
-      if status = PatternMatrix.Incomplete then
-        Constraints.error ctx site "FAI4001" message state
-      else
-        state
+      if status = PatternMatrix.Incomplete then incomplete ctx site remaining false state else state
     else
       state
 
@@ -169,9 +207,7 @@ let parameter ctx pattern ty state =
   let bound = check ctx pattern ty { state with errors = [] }
   let next = { bound with errors = List.append bound.errors state.errors }
   if List.isEmpty bound.errors then
-    cover ctx (Functional.site pattern) [
-      pattern
-    ] "this parameter pattern does not cover every case" next
+    cover ctx (Functional.site pattern) [pattern] true next
   else
     next
 

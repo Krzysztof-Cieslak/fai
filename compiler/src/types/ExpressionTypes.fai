@@ -4,36 +4,69 @@ internal type Context = Constraints.Context
 
 internal type State = Constraints.State
 
+// Subsumption collects inequalities across all arguments before solving
+// shared effect variables. On failure recover the offending whole argument
+// from the existing term types. No user expression is inferred a second time.
+effectMismatch : State -> Poly.Id -> List Int -> Option Unify.Pair
+let effectMismatch state callee arguments =
+  match arguments with
+  | [] -> None
+  | first :: rest ->
+    let (_, head, solver) = Unify.resolve callee state.solver
+    match (head, Dict.get first state.terms) with
+    | (Unify.Node "->" [parameter, _, result], Some actual) ->
+      match Subsumption.collect actual parameter [] solver with
+      | Ok (constraints, next) ->
+        match Subsumption.application result constraints next with
+        | Err Unify.Mismatch -> Some (actual, parameter)
+        | _ -> effectMismatch state result rest
+      | Err _ -> effectMismatch state result rest
+    | _ -> None
+
+let applicationError ctx site reason state =
+  let source =
+    match (reason, Dict.get site ctx.body.nodes) with
+    | (Unify.Mismatch, Some (Functional.Application head arguments)) ->
+      match Dict.get head state.terms with
+      | Some callee -> effectMismatch state callee arguments
+      | None -> None
+    | _ -> None
+  match source with
+  | Some (actual, expected) ->
+    Constraints.mismatch ctx site "function application" actual expected state
+  | None -> Constraints.problem ctx site "FAI3001" reason state
+
 applications : Context -> Int -> Poly.Id -> List Int -> Subsumption.Demands -> State -> Poly.Id * State
 let applications ctx site callee args demands state =
   match args with
   | [] ->
     match Subsumption.application callee demands state.solver with
     | Ok solver -> (callee, { state with solver = solver })
-    | Err reason -> (callee, Constraints.problem ctx site "FAI3001" reason state)
+    | Err reason -> (callee, applicationError ctx site reason state)
   | first :: rest ->
     let (argument, a) = infer ctx first state
     let (_, cell, solver) = Unify.resolve callee a.solver
     match cell with
     | Unify.Node "->" [parameter, effect, result] ->
       match Subsumption.collect argument parameter demands solver with
-      | Err problem -> (result, Constraints.problem ctx site "FAI3001" problem a)
+      | Err problem ->
+        let failed =
+          Constraints.failure ctx site "function application" argument parameter problem a
+        applications ctx site result rest demands failed
       | Ok (more, next) ->
         let used = Constraints.perform site effect { a with solver = next }
         applications ctx site result rest more used
     | _ ->
-      let (result, b) = Constraints.apply ctx site (List.isEmpty rest) callee argument { a with
-        solver = solver
-      }
+      let (result, b) = Constraints.apply ctx site rest callee argument { a with solver = solver }
       applications ctx site result rest demands b
 
-elements : Context -> Poly.Id -> List Int -> State -> State
-let elements ctx element items state =
+elements : Context -> String -> Poly.Id -> List Int -> State -> State
+let elements ctx context element items state =
   match items with
   | [] -> state
   | first :: rest ->
     let (ty, next) = infer ctx first state
-    elements ctx element rest (Constraints.same ctx first ty element next)
+    elements ctx context element rest (Constraints.operand ctx first context ty element next)
 
 // A suite is a description whose leaves run separately. Join their
 // execution effects while the context type still unifies exactly.
@@ -64,7 +97,7 @@ let listElements ctx site items state =
     | Unify.Node "Test.Suite" [context, row] ->
       let (effect, b) = Constraints.fresh ctx next
       suiteItems ctx site context effect rest [(row, effect)] b
-    | _ -> (ty, elements ctx ty rest next)
+    | _ -> (ty, elements ctx "a list element" ty rest next)
 
 partial : Context -> Int -> Int -> Bool
 let partial ctx head count =
@@ -119,12 +152,7 @@ let arms ctx input output cases problems state =
     let bound = PatternTypes.check ctx first.pattern input { state with errors = [] }
     let checked = { bound with errors = List.append bound.errors state.errors }
     let (ty, next) = infer ctx first.body checked
-    let merged =
-      match Unify.unify ty output next.solver with
-      | Ok solver -> { next with solver = solver }
-      | Err Unify.Mismatch ->
-        Constraints.mismatch ctx first.body "the arms of a `match`" output ty next
-      | Err reason -> Constraints.problem ctx first.body "FAI3001" reason next
+    let merged = Constraints.operand ctx first.body "the arms of a `match`" ty output next
     arms ctx input output rest (List.append bound.errors problems) merged
 
 tuple : Context -> List Int -> List Poly.Id -> State -> Poly.Id * State
@@ -160,6 +188,43 @@ let numeric ctx site ty state =
   | Ok solver -> { state with solver = solver }
   | Err reason -> Constraints.problem ctx site "FAI3001" reason state
 
+// An invalid operand cannot determine the operation's type. Check the
+// remaining operand against an independent numeric variable on that path.
+let number ctx site context ty state =
+  match Unify.number ty state.solver with
+  | Ok solver -> (ty, { state with solver = solver })
+  | Err why ->
+    let (expected, next) = Constraints.fresh ctx state
+    let failed = Constraints.failure ctx site context ty expected why next
+    (expected, numeric ctx site expected failed)
+
+let fixed ctx site context kind a b state =
+  let (expected, next) = Constraints.atom kind state
+  let left = Constraints.relate ctx site context a expected next
+  (expected, Constraints.relate ctx site context b expected left)
+
+let arrow ty solver =
+  match Unify.resolve ty solver with
+  | (_, Unify.Node "->" _, _) -> true
+  | _ -> false
+
+let comparison ctx site symbol a b state =
+  let checked =
+    match Unify.unify a b state.solver with
+    | Ok solver -> { state with
+      comparisons = (site, a) :: state.comparisons,
+      solver = Unify.comparison a solver
+    }
+    | Err why ->
+      let equality = symbol = "=" || symbol = "<>"
+      if equality && (arrow a state.solver || arrow b state.solver) then
+        let failed = Constraints.failure ctx site "the operands of `=`" a b why state
+        Constraints.error ctx site "FAI3006" "equality is not defined on function types" failed
+      else
+        let context = if equality then "an equality operand" else "a comparison operand"
+        Constraints.failure ctx site context b a why state
+  Constraints.atom "Bool" checked
+
 lambda : Context -> Int -> List Functional.Pattern -> Int -> State -> Poly.Id * State
 let lambda ctx site parameters body state =
   let (entry, solver) = Constraints.entry ctx.level (List.length parameters) state.solver
@@ -176,27 +241,20 @@ let binary ctx site symbol left right state =
   let (a, first) = infer ctx left state
   let (b, next) = infer ctx right first
   match symbol with
-  | "++" ->
-    let checked = Constraints.expect ctx site "String" a next
-    (a, Constraints.expect ctx site "String" b checked)
+  | "++" -> fixed ctx site "an operator application" "String" a b next
   | "::" ->
     let (list, created) = Constraints.node "List" [a] next
-    (list, Constraints.same ctx site list b created)
-  | "&&" | "||" ->
-    let checked = Constraints.expect ctx site "Bool" a next
-    (a, Constraints.expect ctx site "Bool" b checked)
+    (list, Constraints.operand ctx site "a `::` tail" list b created)
+  | "&&" | "||" -> fixed ctx site "a boolean operand" "Bool" a b next
   | "+" | "-" | "*" | "/" | "%" ->
-    let checked = numeric ctx site a next
-    (a, Constraints.same ctx site a b checked)
-  | _ ->
-    let checked = Constraints.same ctx site a b next
-    Constraints.atom "Bool" { checked with
-      comparisons = (site, a) :: checked.comparisons,
-      solver = Unify.comparison a checked.solver
-    }
+    let (ty, checked) = number ctx site "an arithmetic operand" a next
+    (ty, Constraints.operand ctx site "an arithmetic operand" ty b checked)
+  | _ -> comparison ctx site symbol a b next
 
 let methodTypes ctx info =
   if Global.sameFile ctx.body.id.scope info.id.scope then info.local else info.exported
+
+let unknownMethod name label = "interface `" ++ name ++ "` has no method `" ++ label ++ "`"
 
 let specialize params ty = Poly.substitute (List.map Poly.Shared params) ty
 
@@ -216,12 +274,12 @@ let projection ctx site source label state =
       let offsets = Dict.insert site (index, Dict.size members) first.selections
       Constraints.instance ctx site (specialize args scheme) { first with selections = offsets }
     | _ ->
-      Constraints.fresh ctx (Constraints.error ctx site "FAI3014" ("unknown method `" ++ label ++ "`") first)
+      Constraints.fresh ctx (Constraints.error ctx site "FAI3014" (unknownMethod (Global.member info.id) label) first)
   | None ->
     let (field, second) = Constraints.fresh ctx first
     let (tail, third) = Constraints.fresh ctx second
     let (shape, last) = record (Dict.singleton label field) (Some tail) third
-    (field, Constraints.same ctx site source shape last)
+    (field, Constraints.relate ctx site "a record field access" source shape last)
 
 let parameters ctx n reversed state =
   if n <= 0 then
@@ -241,16 +299,21 @@ let methodError ctx name label site actual solver why state =
 let implementation ctx name methods params pending pair =
   let (state, demands) = pending
   match pair with
-  | (label, site) ->
-    let (actual, a) = infer ctx site state
+  | (label, value) ->
+    let site = Functional.methodSite value
+    let (actual, a) = infer ctx value state
     match Dict.get label methods with
-    | None -> (Constraints.error ctx site "FAI3014" ("unknown method `" ++ label ++ "`") a, demands)
+    | None -> (Constraints.error ctx site "FAI3014" (unknownMethod name label) a, demands)
     | Some scheme ->
       match Unify.rigid (specialize params scheme) a.solver with
       | Err problem -> (Constraints.problem ctx site "FAI3001" problem a, demands)
       | Ok (required, solver) ->
         match Subsumption.collect actual required [] solver with
-        | Err problem -> (Constraints.problem ctx site "FAI3001" problem a, demands)
+        | Err problem ->
+          let failed = Constraints.failure ctx site "an interface method" actual required problem { a with
+            solver = solver
+          }
+          ({ a with errors = failed.errors }, demands)
         | Ok (more, checked) ->
           match Subsumption.finish more checked with
           | Err why -> (methodError ctx name label site actual checked why a, demands)
@@ -264,15 +327,21 @@ let instance ctx site name entries state =
       local
     else
       "Prelude." ++ name
-  let reject code why = Constraints.fresh ctx (Constraints.error ctx site code why state)
+  let reject code why =
+    let body before pair =
+      let (_, after) = infer ctx (Functional.fieldValue pair) before
+      after
+    let failed = Constraints.error ctx site code why state
+    Constraints.fresh ctx (List.foldl body failed entries)
+  let hidden code = reject code ("interface `" ++ name ++ "` is not visible from this module")
   match Dict.get key ctx.interfaces with
-  | None -> reject "FAI3016" ("expected an interface `" ++ name ++ "`")
+  | None -> reject "FAI3016" ("`" ++ name ++ "` is not an interface")
   | Some info ->
     let methods = methodTypes ctx info
     if not (Global.sameFile info.id.scope ctx.body.id.scope) && info.visibility = Ast.Private then
-      reject "FAI2003" ("private interface `" ++ name ++ "`")
+      hidden "FAI2003"
     else if info.visibility = Ast.Internal && not (Library.sameOrigin info.id.scope ctx.body.id.scope) then
-      reject "FAI2020" ("internal interface `" ++ name ++ "` belongs to a different origin")
+      hidden "FAI2020"
     else
       let allowed =
         if List.member key ["Prelude.Num", "Prelude.Eq", "Prelude.Ord"] then
@@ -303,21 +372,6 @@ let instance ctx site name entries state =
           Option.withDefault site (Option.map Functional.fieldValue (List.head entries))
         Constraints.node key params (Constraints.problem ctx position "FAI5001" problem complete)
 
-// Render both branch types against the common solver, without publishing
-// the temporary variable names or numeric defaults used for the diagnostic.
-branches : Context -> Int -> Poly.Id -> Poly.Id -> State -> State
-let branches ctx site left right state =
-  match Unify.unify left right state.solver with
-  | Ok solver -> { state with solver = solver }
-  | Err Unify.Mismatch ->
-    match Unify.generalize (-1) [left, right] state.solver with
-    | Ok ([a, b], _) ->
-      let why =
-        "type mismatch in the branches of an `if`: `" ++ TypeDisplay.show a ++ "` vs `" ++ TypeDisplay.show b ++ "`"
-      Constraints.error ctx site "FAI3001" why state
-    | _ -> Constraints.problem ctx site "FAI3001" Unify.Mismatch state
-  | Err reason -> Constraints.problem ctx site "FAI3001" reason state
-
 expression : Context -> Int -> Functional.Op -> State -> Poly.Id * State
 let expression ctx site op state =
   match op with
@@ -338,14 +392,14 @@ let expression ctx site op state =
     Constraints.instance ctx site scheme next
   | Functional.Unary _ inner ->
     let (ty, next) = infer ctx inner state
-    (ty, numeric ctx site ty next)
+    number ctx site "a negation" ty next
   | Functional.Binary symbol a b -> binary ctx site symbol a b state
   | Functional.ListValue items ->
     let (ty, next) = listElements ctx site items state
     Constraints.node "List" [ty] next
   | Functional.ArrayValue items ->
     let (ty, first) = Constraints.fresh ctx state
-    Constraints.node "Array" [ty] (elements ctx ty items first)
+    Constraints.node "Array" [ty] (elements ctx "an array element" ty items first)
   | Functional.Tuple ids -> tuple ctx ids [] state
   | Functional.Record entries ->
     let (members, next) = fields ctx entries Dict.empty state
@@ -362,7 +416,7 @@ let expression ctx site op state =
     let (previous, c) = oldFields ctx (Dict.keys members) Dict.empty b
     let (tail, d) = Constraints.fresh ctx c
     let (shape, e) = record previous (Some tail) d
-    let checked = Constraints.same ctx site source shape e
+    let checked = Constraints.relate ctx site "a record update" source shape e
     record members (Some tail) checked
   | Functional.Lambda parameters body -> lambda ctx site parameters body state
   | Functional.Application callee args ->
@@ -370,10 +424,11 @@ let expression ctx site op state =
     applications ctx site ty args [] first
   | Functional.Branch test yes no ->
     let (condition, first) = infer ctx test state
-    let checked = Constraints.expect ctx test "Bool" condition first
+    let (expected, next) = Constraints.atom "Bool" first
+    let checked = Constraints.relate ctx test "an `if` condition" condition expected next
     let (left, second) = infer ctx yes checked
     let (right, third) = infer ctx no second
-    (left, branches ctx no left right third)
+    (left, Constraints.relate ctx no "the branches of an `if`" left right third)
   | Functional.Sequence bindings tail -> sequence ctx bindings tail state
   | Functional.Match scrutinee cases ->
     let (input, first) = infer ctx scrutinee state

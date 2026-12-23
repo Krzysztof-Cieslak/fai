@@ -175,8 +175,37 @@ let localEffect _ =
     ])
   | _ -> Expect.fail "missing callback type"
 
+let diagnostic definitions expression actual required =
+  let source =
+    "module M\npublic interface Console = writeLine : String -> Unit / { Console }\n" ++ definitions ++ "\nlet useIt = " ++ expression
+  let db = FunctionalBackend.put "M" (Bytes.fromString source) (FunctionalBackend.empty 2048)
+  let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+  match result.output.diagnostics with
+  | [{ issue | _ }] ->
+    let text = "type mismatch in function application: `" ++ actual ++ "` vs `" ++ required ++ "`"
+    Expect.isTrue issue.message (issue.code = "FAI3001" && issue.message = text && Syntax.spelling (Bytes.fromString source) issue.span = expression && Dict.isEmpty result.output.objects)
+  | _ -> Expect.fail expression
+
+let callbackMismatch _ =
+  let declarations =
+    "needsPure : (Int -> Unit) -> Unit\nlet needsPure f = ()\nforeign \"write\" write : Int -> Unit / { Console }"
+  diagnostic declarations "needsPure (fun n -> write n)" "Int -> () / { Console }" "Int -> ()"
+
+let handlerMismatch _ =
+  let declarations =
+    "runHandler : ((Int -> Unit / { Console }) -> Unit) -> Unit\nlet runHandler h = ()\npureHandler : (Int -> Unit) -> Unit\nlet pureHandler cb = ()"
+  diagnostic declarations "runHandler pureHandler" "(Int -> ()) -> ()" "(Int -> () / { Console }) -> ()"
+
+let secondMismatch _ =
+  let declarations =
+    "run : (Bool -> Unit) -> (Int -> Unit) -> Unit\nlet run f g = ()\nforeign \"write\" write : Int -> Unit / { Console }"
+  diagnostic declarations "run (fun _ -> ()) write" "Int -> () / { Console }" "Int -> ()"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "effect rows" [
+  Test.test "callback effect errors retain the argument and required arrow" callbackMismatch,
+  Test.test "a contravariant effect error retains both nested arrows" handlerMismatch,
+  Test.test "a delayed effect mismatch identifies the second argument" secondMismatch,
   Test.test "a local result generalizes independently of a pure callback" (fun _ ->
     localApply "" "(Int -> 'a) -> 'a"),
   Test.test "a local callback retains the caller's concrete effect" (fun _ ->

@@ -136,8 +136,8 @@ let lambda ctx outer span parameters body build =
     let (index, next) = expression ctx locals body first
     Functional.node span (Functional.Lambda patterns index) next
 
-methods : Context -> Names -> List Ast.Method -> List (String * Int) -> Build -> List (String * Int) * Build
-let methods ctx names pending reversed builder =
+methods : Context -> Names -> String -> List Ast.Method -> List (String * Int) -> Build -> List (String * Int) * Build
+let methods ctx names owner pending reversed builder =
   match pending with
   | [] -> (List.reverse reversed, builder)
   | first :: rest ->
@@ -146,7 +146,8 @@ let methods ctx names pending reversed builder =
         expression ctx names first.body builder
       else
         lambda ctx names first.span first.params first.body builder
-    methods ctx names rest ((first.name, id) :: reversed) next
+    let located = Functional.methodLocation id owner first.name first.span next
+    methods ctx names owner rest ((first.name, id) :: reversed) located
 
 bindings : Context -> Names -> Syntax.Span -> List Ast.Statement -> Ast.ExprId -> List Functional.Arm -> Build -> Int * Build
 let bindings ctx names span statements tail reversed build =
@@ -233,8 +234,10 @@ let expression ctx names id build =
     let (items, next) = fields ctx names span entries Set.empty [] build
     Functional.node span (Functional.Record items) next
   | Ast.Instance name entries ->
-    let (items, next) = methods ctx names entries [] build
-    Functional.node span (Functional.Instance (ModuleSpace.typeReference ctx.space name) items) next
+    let (items, next) = methods ctx names name entries [] build
+    let (id, done) =
+      Functional.node span (Functional.Instance (ModuleSpace.typeReference ctx.space name) items) next
+    (id, Functional.qualified id name done)
   | Ast.Update base entries ->
     let (original, start) = expression ctx names base build
     let (items, next) = fields ctx names span entries Set.empty [] start

@@ -122,10 +122,10 @@ let locate file problem =
         | _ -> primary
     | None -> Dict.getOr file.header problem.id file.typeSpans
   let reason = problem.reason
-  match reason.typeUse with
-  | None -> Global.issue span reason
-  | Some (_, name, arity) ->
-    match Option.andThen (typeSite (name, arity)) (Dict.get problem.id file.typeSites) with
+  match reason.detail with
+  | Global.TypeUse _ name arity ->
+    let find sites = typeSite (name, arity) sites.uses
+    match Option.andThen find (Dict.get problem.id file.typeSites) with
     | None -> Global.issue span reason
     | Some site ->
       let quoted = "`" ++ site.kind ++ "`"
@@ -134,6 +134,7 @@ let locate file problem =
         help = Option.map display reason.help,
         message = display reason.message
       }
+  | _ -> Global.issue span reason
 
 internal type Context = {
   names : Set String,
@@ -175,6 +176,19 @@ let qualified site name state = { state with qualified = Dict.insert site name s
 
 internal related : Int -> Syntax.Span -> Builder -> Builder
 let related site span state = { state with related = Dict.insert site span state.related }
+
+// A method initializer is an ordinary expression with its own source
+// range. Reserve a distinct diagnostic site for the enclosing assignment.
+// Nonnegative sites belong to nodes, -1 to the binding and -2 to its signature.
+internal methodSite : Int -> Int
+let methodSite value = -3 - value
+
+internal methodLocation : Int -> String -> String -> Syntax.Span -> Builder -> Builder
+let methodLocation value owner label span state =
+  let site = methodSite value
+  qualified site (owner ++ "." ++ label) { state with
+    positions = Dict.insert site span state.positions
+  }
 
 internal issue : Syntax.Span -> String -> String -> Builder -> Builder
 let issue span code message state =
@@ -226,13 +240,16 @@ internal resolve : Context -> String -> Global.Name
 let resolve ctx name =
   if String.contains name "." then
     Global.qualified ctx.scope (ModuleSpace.qualified ctx.space name)
-  else if Dict.member name ctx.space.values then
-    Global.name (Dict.getOr ctx.scope name ctx.space.values) name
   else if Set.member name ctx.names then
     Global.name ctx.scope name
   else
-    let owner = Option.withDefault ctx.scope (List.head (ModuleSpace.automatic name automatic))
-    Global.name owner name
+    // Only enclosing modules contribute to the inherited value table.
+    // A declaration anywhere in the current module shadows that table.
+    match Dict.get name ctx.space.values with
+    | Some owner -> Global.name owner name
+    | None ->
+      let owner = Option.withDefault ctx.scope (List.head (ModuleSpace.automatic name automatic))
+      Global.name owner name
 
 internal site : Pattern -> Int
 let site pattern =

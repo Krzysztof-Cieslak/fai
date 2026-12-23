@@ -4,6 +4,86 @@ let logger = "interface Logger 'e =\n  write : String -> Unit / 'e\n"
 
 let rejected source = DataTests.rejected (logger ++ source) "FAI3020"
 
+let details text expected =
+  let bytes = Bytes.fromString ("module M\n" ++ text)
+  let output = (DataTests.compile text).output
+  let report d = (d.issue.code, Syntax.spelling bytes d.issue.span, d.issue.message)
+  Expect.isTrue text (List.map report output.diagnostics = expected && Dict.isEmpty output.objects)
+
+let typeExpected = "expected a type argument, found an effect row"
+
+let effectExpected = "expected an effect row for an effect parameter"
+
+let wrongSlot _ =
+  let item = "interface Box 'a = get : Unit -> 'a\n"
+  details (item ++ "bad : Box { Console } -> Unit\nlet bad b = ()") [
+    ("FAI3020", "{ Console }", typeExpected)
+  ]
+
+let wrongEffect _ = details (logger ++ "bad : Logger Int -> Unit\nlet bad l = ()") [
+  ("FAI3020", "Int", effectExpected)
+]
+
+let later _ =
+  let text = logger ++ "bad : Logger {} -> Logger (List Int) -> Unit\nlet bad x y = ()"
+  details text [("FAI3020", "(List Int)", effectExpected)]
+
+let separate _ =
+  let text =
+    "type Step 'a 'e = | Step (Unit -> 'a / 'e)\n// λ\nbad : Step { Clock } Bool -> Unit\nlet bad x = ()"
+  details text [("FAI3020", "{ Clock }", typeExpected), ("FAI3020", "Bool", effectExpected)]
+
+let conflict _ =
+  let text = "public interface Weird 'alpha =\n  run : 'alpha -> Unit / 'alpha"
+  details text [
+    ("FAI3019", text, "interface parameter `'alpha` of `Weird` is used as both a type and an effect")
+  ]
+
+let conflictType _ =
+  let text = "public type Bad 'a 'e =\n  | Bad 'a 'e (Unit -> Unit / 'e)"
+  details text [
+    ("FAI3019", text, "type parameter `'e` of `Bad` is used as both a type and an effect")
+  ]
+
+let multiple _ =
+  let text = "type Bad 'x 'y = | Bad 'y (Unit -> 'x / 'y) (Unit -> Int / 'x)"
+  let problem name =
+    ("FAI3019", text, "type parameter `" ++ name ++ "` of `Bad` is used as both a type and an effect")
+  details text [problem "'x", problem "'y"]
+
+let rename _ =
+  let run variable db =
+    let text =
+      "module K\ninterface Writer " ++ variable ++ " = run : " ++ variable ++ " -> Unit / " ++ variable
+    FunctionalWorkspace.run ScalarWorkspace.Check [
+      "K"
+    ] (FunctionalBackend.put "K" (Bytes.fromString text) db)
+  let initial = FunctionalBackend.empty 1024
+  let before = run "'a" initial
+  let moved = run "'renamed" before.db
+  let restored = run "'a" moved.db
+  let solve = FunctionalBackend.Frontend FunctionalQueries.Kinds
+  match moved.output.diagnostics with
+  | [d] ->
+    Expect.isTrue d.issue.message (String.contains d.issue.message "`'renamed`" && moved.output = (run "'renamed" initial).output && restored.output = before.output && not (List.member solve moved.trace.runs))
+  | _ -> Expect.fail "one mixed-kind parameter"
+
+let move _ =
+  let text = logger ++ "bad : Logger Int -> Unit\nlet bad x = ()"
+  let moved = "// λ\n" ++ text
+  let original = DataTests.check text
+  let run src db =
+    let next = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ src)) db
+    FunctionalWorkspace.run ScalarWorkspace.Check ["M"] next
+  let edit = run moved original.db
+  let fixed = run (logger ++ "bad : Logger {} -> Unit\nlet bad x = ()") edit.db
+  let restored = run text fixed.db
+  let semantic = FunctionalBackend.Frontend (FunctionalQueries.Header (Global.name "M" "bad"))
+  match (original.output.diagnostics, edit.output.diagnostics) with
+  | ([a], [b]) ->
+    Expect.isTrue b.issue.message (a.issue.span.start + 6 = b.issue.span.start && b.issue.span.finish - b.issue.span.start = 3 && edit.output = (DataTests.check moved).output && not (List.member semantic edit.trace.runs) && List.isEmpty fixed.output.diagnostics && restored.output = original.output)
+  | _ -> Expect.fail "one wrong argument in each revision"
+
 let recursive = "type A 'e = | A (B 'e)\ntype B 'e = | Again (A 'e) | Stop (Unit -> Int / 'e)\n"
 
 let check text =
@@ -85,6 +165,15 @@ let forwarded _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "effect arguments in declarations" [
+  Test.test "an effect passed as a type points to the complete row" wrongSlot,
+  Test.test "an ordinary argument in an effect position points to the argument" wrongEffect,
+  Test.test "a correct earlier application cannot hide a later malformed argument" later,
+  Test.test "two opposing kind mistakes in one application stay separate" separate,
+  Test.test "a parameter conflict preserves the written interface variable" conflict,
+  Test.test "a parameter conflict identifies the second union variable" conflictType,
+  Test.test "every conflicting parameter is reported in declaration order" multiple,
+  Test.test "renaming a conflicting variable changes only the reported spelling" rename,
+  Test.test "kind errors move with the argument without rechecking its signature" move,
   Test.test "monomorphic imports do not expand transitively" imports,
   Test.test "an ordinary imported alias edit preserves kind classification" projected,
   Test.test "imported effect roles survive aliasing, edits and recovery" forwarded,

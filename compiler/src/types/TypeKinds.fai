@@ -95,11 +95,14 @@ let solve definitions table =
   let next = Dict.foldl extend table definitions
   if size next = size table then next else solve definitions next
 
-let validate info =
-  if info.conflict || not (Set.isEmpty (Set.intersection info.effects info.values)) then
-    Err (Global.problem "FAI3019" "a parameter cannot be both a type and an effect")
+let validate table info =
+  let mixed = Set.intersection info.effects info.values
+  if info.conflict || not (Set.isEmpty mixed) then
+    let issue = Global.problem "FAI3019" "a parameter cannot be both a type and an effect"
+    Err { issue with detail = Global.MixedParameters (Set.toList mixed) }
   else if info.invalid then
-    Err (Global.problem "FAI3020" "expected a different kind of type argument")
+    let issue = Global.problem "FAI3020" "expected a different kind of type argument"
+    Err { issue with detail = Global.ArgumentKinds table }
   else
     Ok ()
 
@@ -107,7 +110,7 @@ let verify table _ declaration result =
   match result with
   | Err issue -> Err issue
   | Ok _ ->
-    match validate (analyze table declaration) with
+    match validate table (analyze table declaration) with
     | Err issue -> Err (declaration.id, issue)
     | Ok _ -> result
 
@@ -117,4 +120,4 @@ let build definitions =
   Dict.foldl (verify table) (Ok table) definitions
 
 internal check : Table -> Poly.Ty -> Result Unit Global.Problem
-let check table ty = validate (uses table ty)
+let check table ty = validate table (uses table ty)
