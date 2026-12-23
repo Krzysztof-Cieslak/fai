@@ -37,6 +37,12 @@ class ClassificationTests(unittest.TestCase):
     def test_embedded_std_changes_are_compiler_changes(self):
         self.assertTrue(ci.classify(["std/core/Prelude.fai"], catalog(), catalog())["compiler"])
 
+    def test_embedded_error_catalogue_is_a_compiler_input(self):
+        self.assertTrue(ci.classify(["docs/ERROR_CODES.md"], catalog(), catalog())["compiler"])
+
+    def test_self_hosted_compiler_edits_run_all_checks(self):
+        self.assertTrue(ci.classify(["compiler/src/Main.fai"], catalog(), catalog())["compiler"])
+
     def test_workflow_changes_run_full_checks(self):
         self.assertTrue(ci.classify([".github/workflows/ci.yml"], catalog(), catalog())["compiler"])
 

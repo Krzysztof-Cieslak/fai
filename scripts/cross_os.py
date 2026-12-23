@@ -57,7 +57,11 @@ def target_kind(target):
 
 def plan(metadata, expression):
     selected_packages, selected_binaries, excluded = selectors(expression)
-    members = set(metadata["workspace_members"])
+    # Explicitly naming a historical package would bypass Cargo's default
+    # members and pull the Rust compiler into a platform test build.
+    members = set(metadata["workspace_default_members"])
+    if not members or not members <= set(metadata["workspace_members"]):
+        raise SelectionError("invalid native workspace membership")
     packages = [package for package in metadata["packages"] if package["id"] in members]
     names = {package["name"] for package in packages}
     if selected_packages - names:
@@ -136,7 +140,7 @@ def verify(root=ROOT):
     def listed(arguments):
         return json.loads(subprocess.check_output(
             [*command("list", arguments), "--message-format", "json"], cwd=root, text=True))
-    result = compare(listed(["--workspace"]), listed(selection))
+    result = compare(listed([]), listed(selection))
     print(json.dumps({"crossOsCoverage": "unchanged", **result}, sort_keys=True))
     return result
 

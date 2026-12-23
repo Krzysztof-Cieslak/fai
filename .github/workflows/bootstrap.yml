@@ -2,8 +2,6 @@ name: Compiler qualification
 
 on:
   workflow_dispatch:
-  push:
-    branches: [bootstrap/self-build-qualification, bootstrap/production-compatibility]
 
 permissions:
   contents: read
@@ -13,6 +11,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  BOOTSTRAP_REVISION: ${{ github.sha }}
   CARGO_BUILD_JOBS: 2
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_CI_DEBUG: 0
@@ -22,8 +21,7 @@ env:
 
 jobs:
   self-build:
-    name: Reproduce and measure the compiler on Linux x86-64
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'Fai-Qualification=isolated')
+    name: Reproduce the compiler in isolated Linux x86-64 builds
     runs-on: ubuntu-22.04
     timeout-minutes: 350
     steps:
@@ -52,17 +50,13 @@ jobs:
           /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --new-session --cap-drop ALL \
             --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 /usr/bin/true
           strace --version
-      - name: Verify the pinned toolchain
-        run: |
-          rustc --version
+      - name: Verify the published bootstrap compiler
+        run: python -B scripts/compiler.py fetch-producer
       - name: Verify the harness
         run: python -B -m unittest discover -s scripts/tests -p 'test_bootstrap*.py'
-      - name: Verify the seed and compare isolated rebuilds
-        run: python -B scripts/bootstrap.py self-build
-      - name: Check execution, edits, ownership, optimization and Rust compiler cases
-        run: python -B scripts/bootstrap.py qualify --no-build
-      - name: Summarize verified observations
-        run: python -B scripts/bootstrap_report.py >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare isolated rebuilds and check compiler edits
+        run: python -Bu scripts/qualify_compiler.py isolated | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
       - name: Retain raw artifacts and failed comparisons
         id: evidence
         if: always() && !cancelled()

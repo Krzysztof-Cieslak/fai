@@ -12,8 +12,8 @@ set -eu
 profile=${1:-dev}
 
 count() {
-  cargo nextest list --workspace --locked \
-    --cargo-profile "$profile" --profile "$1" --message-format json 2>/dev/null \
+  cargo nextest list --locked \
+    --cargo-profile "$profile" --profile "$1" --message-format json \
   | python3 -c 'import sys, json
 d = json.load(sys.stdin)
 print(sum(

@@ -105,9 +105,12 @@ jobs:
       - name: Rust format
         if: needs.changes.outputs.compiler == 'true'
         run: cargo fmt --all -- --check
+      - name: Check native dependencies including test dependencies
+        if: needs.changes.outputs.compiler == 'true'
+        run: python scripts/compiler.py check-graph
       - name: Clippy
         if: needs.changes.outputs.compiler == 'true'
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Report built Rust artifacts
         if: needs.changes.outputs.compiler == 'true'
         run: python scripts/ci_rust.py cache --stage built
@@ -165,7 +168,10 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: nextest
-      - name: Build Rust tests
+      - name: Verify the published bootstrap compiler
+        if: needs.changes.outputs.compiler == 'true'
+        run: python scripts/compiler.py fetch-producer
+      - name: Build native tests and compile Fai with itself
         if: needs.changes.outputs.compiler == 'true'
         run: python scripts/compiler.py build-tests --test-profile unit
       - name: Report built Rust artifacts
@@ -173,10 +179,10 @@ jobs:
         run: python scripts/ci_rust.py cache --stage built
       - name: Rust unit and integration tests
         if: needs.changes.outputs.compiler == 'true'
-        run: cargo nextest run --workspace --locked --cargo-profile ci --profile unit
+        run: cargo nextest run --locked --cargo-profile ci --profile unit
       - name: Doctests
         if: needs.changes.outputs.compiler == 'true'
-        run: cargo test --workspace --locked --profile ci --doc
+        run: cargo test --locked --profile ci --doc
       - name: Optimized task migration regression
         if: needs.changes.outputs.compiler == 'true'
         run: cargo test --locked --release -p fai-runtime --lib migrated_task_reads_the_resuming_threads_context
@@ -197,26 +203,12 @@ jobs:
       - name: Validate locked package workspace
         if: needs.changes.outputs.mode == 'compiler' || needs.changes.outputs.mode == 'packages'
         run: python scripts/ci.py validate-packages
-      - name: Exercise the private compiler and its reference measurements
+      - name: Exercise the installed Fai compiler, ownership and standard library
         if: needs.changes.outputs.compiler == 'true'
+        timeout-minutes: 90
         env:
           FAI_TEST_DISCOVERY_TIMEOUT_MS: 300000
-        run: |
-          # Cargo's dependency cache can restore SDK directories without their
-          # manifests. Keep the entire private run out of that cache in both directions.
-          rm -rf -- target/bootstrap
-          trap 'rm -rf -- target/bootstrap' EXIT
-          python scripts/bootstrap.py check --test-with-candidate --fai '${{ steps.compiler.outputs.binary }}'
-          python scripts/bootstrap.py queries --fai '${{ steps.compiler.outputs.binary }}'
-          python scripts/bootstrap.py inventory
-          python scripts/bootstrap.py baseline
-          python scripts/bootstrap.py syntax --candidate target/bootstrap/stage1/fai-boot
-          python scripts/bootstrap.py native --candidate target/bootstrap/stage1/fai-boot
-          python scripts/bootstrap.py scalar --candidate target/bootstrap/stage1/fai-boot --fai '${{ steps.compiler.outputs.binary }}'
-          python scripts/bootstrap.py functional --candidate target/bootstrap/stage1/fai-boot --fai '${{ steps.compiler.outputs.binary }}'
-          python scripts/bootstrap.py data --candidate target/bootstrap/stage1/fai-boot --fai '${{ steps.compiler.outputs.binary }}'
-          python scripts/bootstrap.py services --candidate target/bootstrap/stage1/fai-boot --fai '${{ steps.compiler.outputs.binary }}'
-          python scripts/bootstrap_ci.py '${{ steps.compiler.outputs.binary }}'
+        run: python scripts/compiler_tests.py --controls
       - name: Native package checks
         if: needs.changes.outputs.package_checks != '[]'
         run: |
@@ -338,7 +330,10 @@ jobs:
         if: needs.changes.outputs.compiler == 'true'
         with:
           tool: nextest
-      - name: Build Rust platform tests
+      - name: Verify the published bootstrap compiler
+        if: needs.changes.outputs.compiler == 'true'
+        run: python scripts/compiler.py fetch-producer
+      - name: Build native platform tests and compile Fai with itself
         if: needs.changes.outputs.compiler == 'true'
         run: python scripts/compiler.py build-tests --test-profile cross-os
       - name: Report built Rust artifacts
@@ -361,6 +356,12 @@ jobs:
       - name: Validate locked package workspace
         if: needs.changes.outputs.mode == 'compiler' || needs.changes.outputs.mode == 'packages'
         run: python scripts/ci.py validate-packages
+      - name: Exercise the installed Fai compiler, ownership and standard library
+        if: needs.changes.outputs.compiler == 'true'
+        timeout-minutes: 90
+        env:
+          FAI_TEST_DISCOVERY_TIMEOUT_MS: 300000
+        run: python scripts/compiler_tests.py
       - name: Native package checks (macOS)
         if: runner.os != 'Windows' && needs.changes.outputs.package_checks != '[]'
         run: |
@@ -487,7 +488,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
-      - run: cargo nextest run --workspace --locked --cargo-profile ci --profile proptest
+      - run: cargo nextest run --locked --cargo-profile ci --profile proptest
       - name: Test summary
         if: always()
         run: python scripts/junit-summary.py target/nextest/proptest/junit.xml

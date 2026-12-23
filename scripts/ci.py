@@ -56,6 +56,9 @@ def catalog_at(root, revision):
 
 def documentation(path):
     path = path.lower()
+    if path == "docs/error_codes.md":
+        # The native diagnostic reader embeds the language error catalogue.
+        return False
     return (path in {"agents.md", "readme", "readme.md", "readme.txt", "llms.txt", "llm.txt", "license",
                      "license.md", "license.txt", "code_of_conduct.md", "contributing.md", "security.md", "changelog.md"}
             or (path.startswith("docs/") and path.endswith((".md", ".txt"))))
@@ -204,9 +207,9 @@ def summary(text):
 
 
 def lane_summary(title, mode, compiler_checks, names, checks=None, vscode=False, tooling=()):
-    rust = "enabled" if compiler_checks else "skipped"
+    status = "enabled" if compiler_checks else "skipped"
     return (f"### {title}: {mode}\n"
-            f"Rust compiler checks: **{rust}**\n\n"
+            f"Fai compiler and native host checks: **{status}**\n\n"
             f"VS Code checks: **{'enabled' if vscode else 'skipped'}**\n\n"
             f"Python tooling: {', '.join(tooling) or '(none)'}\n\n"
             f"Affected packages: {', '.join(names) or '(none)'}\n"
