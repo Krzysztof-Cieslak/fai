@@ -112,7 +112,9 @@ let mismatch ctx site context left right state =
   match Unify.describe [left, right] state.solver with
   | [a, b] ->
     let display ty =
-      let unknown = Dict.fromList (List.map (fun id -> (id, "_")) (Poly.effects [ty]))
+      // Effect arguments on a data type have no arrow to identify them.
+      let effects = Unify.effectVariables ty state.solver
+      let unknown = Dict.fromList (List.map (fun id -> (id, "_")) effects)
       TypeDisplay.render Dict.empty unknown ty
     let text = "type mismatch in " ++ context ++ ": `" ++ display a ++ "` vs `" ++ display b ++ "`"
     error ctx site "FAI3001" text state
@@ -127,17 +129,17 @@ let failure ctx site context left right why state =
 
 internal relate : Context -> Int -> String -> Poly.Id -> Poly.Id -> State -> State
 let relate ctx site context left right state =
-  match Unify.unify left right state.solver with
+  match Unify.progress left right state.solver with
   | Ok solver -> { state with solver = solver }
-  | Err why -> failure ctx site context left right why state
+  | Err (why, solved) -> failure ctx site context left right why { state with solver = solved }
 
 // Keep the existing representative on the left of the solver equation.
 // The diagnostic reports the failing operand before the constraint it met.
 internal operand : Context -> Int -> String -> Poly.Id -> Poly.Id -> State -> State
 let operand ctx site context expected actual state =
-  match Unify.unify expected actual state.solver with
+  match Unify.progress expected actual state.solver with
   | Ok solver -> { state with solver = solver }
-  | Err why -> failure ctx site context actual expected why state
+  | Err (why, solved) -> failure ctx site context actual expected why { state with solver = solved }
 
 internal apply : Context -> Int -> List Int -> Poly.Id -> Poly.Id -> State -> Poly.Id * State
 let apply ctx site rest callee argument state =

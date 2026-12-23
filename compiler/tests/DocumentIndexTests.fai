@@ -48,6 +48,67 @@ let repaired _ =
   let (_, _, restored) = index true docs next
   Expect.isTrue broken (String.contains broken "\"definitions\":[]" && not (String.contains broken "A.inc") && cold = broken && valid = restored)
 
+let callbacks =
+  "foreign \"tick\" tick : Unit -> Unit / { Clock }\nboth : (Unit -> Unit / 'e) -> (Unit -> Unit / 'e) -> Unit / 'e\nlet both a b = const (a ()) (b ())\nlet bad k = both k "
+
+let badCallback = callbacks ++ "(fun x -> const (k x) (tick ()))"
+
+let partialType _ =
+  let (db, _, failed) = fresh badCallback
+  let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] db
+  let name = Global.name "A" "bad"
+  let displayed = "\"type\":\"(() -> () / 'e) -> () / 'e\""
+  let issues = List.map (fun d -> d.issue.code) result.output.diagnostics
+  Expect.isTrue failed (String.contains failed displayed && issues = [
+    "FAI3001"
+  ] && not (Dict.member name result.output.signatures) && Dict.isEmpty result.output.objects)
+
+let partialEdit _ =
+  let fixed = callbacks ++ "tick"
+  let (a, _, initial) = fresh badCallback
+  let (b, _, corrected) = index true fixed a
+  let (_, _, clean) = fresh fixed
+  let (_, _, reverted) = index true badCallback b
+  Expect.isTrue "repair replaces a provisional type and reverting restores it" (initial = reverted && corrected = clean && String.contains initial "\"type\":\"(() -> () / 'e) -> () / 'e\"" && String.contains corrected "\"type\":\"(() -> () / { Clock | 'e }) -> () / { Clock | 'e }\"")
+
+let failedProduct _ =
+  let bad = "let f x = if true then (x, x) else (true, 'λ')"
+  let good = "let f x = if true then (x, x) else ('λ', 'λ')"
+  let (db, _, before) = fresh bad
+  let rejected = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] db
+  let (edit, _, after) = index true good rejected.db
+  let repaired = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] edit
+  let (_, _, cold) = fresh good
+  let (_, _, restored) = index true bad repaired.db
+  Expect.isTrue before (String.contains before "\"type\":\"Bool -> Bool * Bool\"" && before = restored && List.length rejected.output.diagnostics = 1 && not (Dict.member (Global.name "A" "f") rejected.output.signatures) && Dict.isEmpty rejected.output.objects && after = cold && String.contains after "\"type\":\"Char -> Char * Char\"" && Dict.member "A.f" repaired.output.objects)
+
+let argumentEdit _ =
+  let header = "consume : Bool * Char * String -> Unit\nlet consume _ = ()\nlet f x y = consume "
+  let bad = header ++ "(x,x,y)"
+  let good = header ++ "(true,x,y)"
+  let (db, _, failed) = fresh bad
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] db
+  let (fixed, _, repaired) = index true good run.db
+  let (_, _, cold) = fresh good
+  let (_, _, restored) = index true bad fixed
+  Expect.isTrue failed (failed = restored && repaired = cold && String.contains failed "\"type\":\"Bool -> String -> ()\"" && String.contains repaired "\"type\":\"Char -> String -> ()\"" && not (Dict.member (Global.name "A" "f") run.output.signatures) && Dict.isEmpty run.output.objects)
+
+let occurs _ =
+  let text = "let f a b = if true then (a, b, b) else (b, [a], a)"
+  let (db, _, body) = fresh text
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] db
+  Expect.isTrue body (String.contains body "\"type\":\"'a -> 'a -> 'a * 'a * 'a\"" && List.map (fun d ->
+    d.issue.code) run.output.diagnostics = ["FAI3002"] && Dict.isEmpty run.output.objects)
+
+let rejectedBound _ =
+  let header =
+    "foreign \"tick\" tick : Unit -> Unit / { Clock }\ncallWith : ((Unit -> Unit / 'e) -> Unit / 'e) -> (Unit -> Unit / 'e) -> Unit / 'e\nlet callWith use task = use task\ninvoke : (Unit -> Unit / 'e) -> Unit / 'e\nlet invoke k = k ()\n"
+  let body =
+    "let f k = callWith (fun run -> const (run ()) (invoke (fun x -> const (k x) (tick ())))) tick"
+  let (db, _, document) = fresh (header ++ body)
+  let result = FunctionalWorkspace.run ScalarWorkspace.Check ["a"] db
+  Expect.isTrue document (List.length result.output.diagnostics = 1 && String.contains document "\"type\":\"(() -> () / { Clock | 'e }) -> () / { Clock | 'e }\"")
+
 let origins _ =
   let env key = Dict.singleton "a" { dependencies = Dict.empty, package = key, role = "L" }
   let input = FunctionalBackend.packages (env "one") (FunctionalBackend.empty 1024)
@@ -174,6 +235,12 @@ let nestedCapability _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "editor document queries" [
+  Test.test "a rejected tuple argument still determines the later input" argumentEdit,
+  Test.test "a rejected product equation has a provisional type until repair" failedProduct,
+  Test.test "an infinite equation retains the preceding variable alias only" occurs,
+  Test.test "a rejected callback has a display type but cannot supply a signature or code" partialType,
+  Test.test "repair and restore a provisional type in the same document" partialEdit,
+  Test.test "a later argument cannot close the failed callback's forwarded effect" rejectedBound,
   Test.test "refresh byte coordinates without re-inferring" revision,
   Test.test "full and compact indexes keep separate dependencies" detail,
   Test.test "nested declarations and constructor references" nested,

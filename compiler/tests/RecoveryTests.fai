@@ -252,6 +252,26 @@ let mismatch term fragment role actual required =
     Expect.isTrue issue.message (issue.code = "FAI3001" && issue.message = expected && Syntax.spelling (source text) issue.span = fragment)
   | _ -> Expect.fail term
 
+let product body fragment context actual expected =
+  mismatch ("fun x y -> " ++ body) fragment context actual expected
+
+let branch left right actual expected =
+  product ("if true then " ++ left ++ " else " ++ right) right "the branches of an `if`" actual expected
+
+let rowConflict _ =
+  let text = "let f x = if true then { p = x, q = false } else { p = [x], missing = x }"
+  match (DataTests.check text).output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue issue.message (issue.code = "FAI3002" && issue.message = "infinite type while checking the branches of an `if`" && Syntax.spelling (source text) issue.span = "{ p = [x], missing = x }")
+  | _ -> Expect.fail text
+
+let followingUse _ =
+  let text = "let f x =\n  let _ = if true then (x, x) else (true, 'λ')\n  x + 1"
+  exact text [
+    ("FAI3001", Syntax.span 54 66, "type mismatch in the branches of an `if`: `Bool * Bool` vs `Bool * Char`"),
+    ("FAI3001", Syntax.span 69 74, "type mismatch in an arithmetic operand: `Bool` vs `'a`")
+  ]
+
 let operands _ =
   let text = "let value = true + \"not a number\""
   match (DataTests.check text).output.diagnostics with
@@ -272,6 +292,35 @@ let applyType _ =
   | [{ issue | _ }] ->
     Expect.isTrue issue.message (issue.message = "type mismatch in function application: `Bool` vs `String`" && Syntax.spelling (source text) issue.span = "f true")
   | _ -> Expect.fail text
+
+let argument required term actual =
+  let call = "consume " ++ term
+  let text = "consume : " ++ required ++ " -> Unit\nlet consume _ = ()\nlet f x y = " ++ call
+  let message = "type mismatch in function application: `" ++ actual ++ "` vs `" ++ required ++ "`"
+  match (DataTests.check text).output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue issue.message (issue.code = "FAI3001" && issue.message = message && Syntax.spelling (source text) issue.span = call)
+  | _ -> Expect.fail text
+
+let triple = "Bool * Char * String"
+
+let table = "{ p : Bool, q : Char, r : String }"
+
+let argumentCycle _ =
+  let text =
+    "consume : 'a * 'a * Bool -> Unit\nlet consume _ = ()\nlet f x = consume (x,[x],\"wrong\")"
+  match (DataTests.check text).output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue issue.message (issue.code = "FAI3002" && issue.message = "infinite type while checking function application" && Syntax.spelling (source text) issue.span = "consume (x,[x],\"wrong\")")
+  | _ -> Expect.fail text
+
+let rejectedIdentity _ =
+  let sourceText =
+    "consume : (Bool -> Char) -> Unit\nlet consume _ = ()\nlet f x = consume (fun v -> v)"
+  match (DataTests.check sourceText).output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue issue.message (issue.code = "FAI3001" && issue.message = "type mismatch in function application: `Bool -> Bool` vs `Bool -> Char`" && Syntax.spelling (source sourceText) issue.span = "consume (fun v -> v)")
+  | _ -> Expect.fail sourceText
 
 let compareFunction _ =
   let text = "let f = 1 = (fun x -> x)"
@@ -332,6 +381,32 @@ let tests = Test.describe "independent declaration and body errors" [
     mismatch "if 3 then true else true" "3" "an `if` condition" "'a" "Bool"),
   Test.test "an if mismatch displays the unresolved integer" (fun _ ->
     mismatch "if true then 1 else false" "false" "the branches of an `if`" "'a" "Bool"),
+  Test.test "a tuple equation retains an earlier solution of the repeated variable" (fun _ ->
+    branch "(x, x)" "(true, 'λ')" "Bool * Bool" "Bool * Char"),
+  Test.test "a tuple equation stops at the first inconsistent component" (fun _ ->
+    branch "(x, x, y)" "(true, 'λ', ())" "Bool * Bool * 'a" "Bool * Char * ()"),
+  Test.test "a nested equation preserves a shared unresolved type" (fun _ ->
+    branch "(x, 'λ')" "(y, [| x |])" "'a * Char" "'a * Array 'a"),
+  Test.test "record equations follow the left literal in ascending order" (fun _ ->
+    branch "{ p = x, q = x }" "{ q = 'λ', p = true }" "{ p : Bool, q : Bool }" "{ p : Bool, q : Char }"),
+  Test.test "record equations can start with the lexically last label" (fun _ ->
+    branch "{ q = x, p = x }" "{ p = true, q = 'λ' }" "{ p : Char, q : Char }" "{ p : Bool, q : Char }"),
+  Test.test "a common field equation precedes a closed row mismatch" (fun _ ->
+    branch "{ p = x, q = false }" "{ p = \"🔥\", missing = x }" "{ p : String, q : Bool }" "{ missing : String, p : String }"),
+  Test.test "a recursive field equation precedes unmatched labels" rowConflict,
+  Test.test "a solved equation is available to later diagnostics" followingUse,
+  Test.test "a match equation uses the earlier arm as the starting point" (fun _ ->
+    product "match true with | true -> (x,x) | false -> (true,'λ')" "(true,'λ')" "the arms of a `match`" "Bool * Bool" "Bool * Char"),
+  Test.test "a list element equation retains the earlier tuple component" (fun _ ->
+    product "[(x,x), (true,'λ')]" "(true,'λ')" "a list element" "Bool * Bool" "Bool * Char"),
+  Test.test "an array element equation retains the earlier tuple component" (fun _ ->
+    product "[| (x,x), (true,'λ') |]" "(true,'λ')" "an array element" "Bool * Bool" "Bool * Char"),
+  Test.test "a comparison equation presents the failing operand first" (fun _ ->
+    product "(x,x) < (true,'λ')" "(x,x) < (true,'λ')" "a comparison operand" "Bool * Char" "Bool * Bool"),
+  Test.test "an equality equation retains an earlier component solution" (fun _ ->
+    product "(x,x) = (true,'λ')" "(x,x) = (true,'λ')" "an equality operand" "Bool * Char" "Bool * Bool"),
+  Test.test "a cons tail equation checks the actual list first" (fun _ ->
+    product "(x,x) :: [(true,'λ')]" "(x,x) :: [(true,'λ')]" "a `::` tail" "List (Bool * Char)" "List (Bool * Bool)"),
   Test.test "ordering operands display the numeric constraint" (fun _ ->
     mismatch "3 < true" "3 < true" "a comparison operand" "Bool" "'a"),
   Test.test "equality operands display the required Boolean" (fun _ ->
@@ -346,6 +421,32 @@ let tests = Test.describe "independent declaration and body errors" [
   Test.test "an invalid application reports the demanded function shape" (fun _ ->
     mismatch "3 true" "3 true" "function application" "'a" "'a -> 'b / _"),
   Test.test "a known function reports the argument and expected parameter" applyType,
+  Test.test "a tuple argument solves independent components after a conflict" (fun _ ->
+    argument triple "(x,x,y)" "Bool * Bool * String"),
+  Test.test "a tuple argument continues after an incompatible constant" (fun _ ->
+    argument triple "(x,true,y)" "Bool * Bool * String"),
+  Test.test "a record argument stops after its first conflicting field" (fun _ ->
+    argument table "{ p = x, q = x, r = y }" "{ p : Bool, q : Bool, r : 'a }"),
+  Test.test "a record argument follows written order before reporting a conflict" (fun _ ->
+    argument table "{ q = x, p = x, r = y }" "{ p : Char, q : Char, r : 'a }"),
+  Test.test "a record argument relates common fields before a missing field" (fun _ ->
+    argument table "{ p = x, r = y }" "{ p : Bool, r : String }"),
+  Test.test "a callback argument checks the input before its shared result" rejectedIdentity,
+  Test.test "a tuple argument continues into a record after an earlier conflict" (fun _ ->
+    argument "(Bool * Char) * { p : String }" "((x,x), { p = y })" "(Bool * Bool) * { p : String }"),
+  Test.test "a record argument stops after an inconsistent nested product" (fun _ ->
+    argument "{ p : Bool * Char, q : String }" "{ p = (x,x), q = y }" "{ p : Bool * Bool, q : 'a }"),
+  Test.test "a tuple argument continues after a failed record" (fun _ ->
+    argument "{ p : Bool, q : Char } * String" "({ p = x, q = x }, y)" "{ p : Bool, q : Bool } * String"),
+  Test.test "an invariant array argument ends at the first inconsistent component" (fun _ ->
+    argument "Array (Bool * Char * String)" "[| (x,x,y) |]" "Array (Bool * Bool * 'a)"),
+  Test.test "a covariant list argument continues to its final tuple component" (fun _ ->
+    argument "List (Bool * Char * String)" "[(x,x,y)]" "List (Bool * Bool * String)"),
+  Test.test "an argument cycle takes precedence over a later type mismatch" argumentCycle,
+  Test.test "an argument mismatch takes precedence over a later cycle" (fun _ ->
+    argument "Bool * 'a * 'a" "(\"wrong\",x,[x])" "String * 'a * List 'a"),
+  Test.test "a list argument traverses an enclosed callback" (fun _ ->
+    argument "List (Bool -> Char)" "[(fun v -> v)]" "List (Bool -> Bool)"),
   Test.test "self-application locates the infinite function type" infinite,
   Test.test "numeric evidence and Unicode positions follow an edit and revert" operandEdit,
   Test.test "a match in a property names the missing option" (fun _ ->

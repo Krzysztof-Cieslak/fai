@@ -331,6 +331,7 @@ def catalog():
 def required():
     return {
         "check-cold", "check", "query-absent", "query-moved", "diagnostic", "check-repaired",
+        "callback-diagnostic", "callback-provisional", "callback-repaired", "callback-reverted",
         "outline-standard", "outline-path", "api-path", "type-module-position",
         "nested-without-root", "malformed-search", "caps-nested", "caps-order", "caps-reordered",
         "caps-through-standard", "caps-standard-callees", "caps-after-detail",
@@ -348,7 +349,8 @@ def required():
         "pure-stream-check", "pure-stream-test",
         "example-failure", "skip-examples", "resolve", "package-check", "package-identity",
         "package-tests", "package-run", "package-build", "invalid-lock", "lock-repaired",
-        "package-all-warnings", "package-warning-unlinked", "package-warning-linked",
+        "package-all-warnings", "package-warning-unlinked", "package-warning-forwarded",
+        "package-warning-linked", "package-warning-restored", "package-warning-escaped",
         "package-warning-removed",
         "native-run", "native-build", "editor-utf-8", "editor-utf-16", "recovery",
         "libraries-check", "libraries-jit", "libraries-aot", "standard-docs", "standard-signature",
@@ -358,7 +360,8 @@ def required():
         "sample-inner-refs", "sample-row-offsets", "sample-symbols", "sample-tests",
         "sample-foreign-outline",
         "store-symbols", "store-operators", "store-references", "store-jit", "store-aot", "store-tests",
-        "catalog-resolve", *("catalog-" + name for name in catalog()[1]),
+        "catalog-resolve", "catalog-fold-effects", "catalog-producer-effects",
+        *("catalog-" + name for name in catalog()[1]),
         *("catalog-member-" + name for name in projects()),
         *("query-" + query[0] for query in QUERIES),
         *("error-" + name for name in ERRORS),
@@ -530,6 +533,30 @@ def capability_queries(clients, project):
     ], "standard capability dependencies depend on the previous editor request")
 
 
+def callback_edits(clients, project):
+    """Read types surviving a failed application without accepting the definition."""
+    file = project / "Bad.fai"
+    header = ('module Bad\nforeign "tick" tick : Unit -> Unit / { Clock }\n'
+              "both : (Unit -> Unit / 'e) -> (Unit -> Unit / 'e) -> Unit / 'e\n"
+              "let both a b = const (a ()) (b ())\nlet use k = both k ")
+    broken = header + "(fun x -> const (k x) (tick ()))\n"
+    write(file, broken)
+    report = clients.pair("callback-diagnostic", project, "check", "--no-examples", status=1)
+    [error] = report["diagnostics"]
+    check(error["code"] == "FAI3001" and error["primary"]["file"] == file.name,
+          "a provisional callback type hid a diagnostic")
+    original = clients.pair("callback-provisional", project, "query", "type", "Bad.use")
+    check(original["type"]["display"] == "(() -> () / 'e) -> () / 'e",
+          "lost the forwarded effect on a rejected application")
+    write(file, header + "tick\n")
+    repaired = clients.pair("callback-repaired", project, "query", "type", "Bad.use")
+    check(repaired["type"]["display"] == "(() -> () / { Clock | 'e }) -> () / { Clock | 'e }",
+          "the repaired application retained a provisional type")
+    write(file, broken)
+    reverted = clients.pair("callback-reverted", project, "query", "type", "Bad.use")
+    equal("reverted callback type", original, reverted)
+
+
 def commands(clients, project):
     source = project / "Arithmetic.fai"
     write(source, ARITHMETIC)
@@ -584,6 +611,7 @@ def commands(clients, project):
         check([d["code"] for d in response["diagnostics"]] == codes,
               f"unexpected cross-file {key} diagnostics")
     peer.unlink()
+    callback_edits(clients, project)
     broken.unlink()
     clients.pair("check-repaired", project, "check", "--no-examples")
     check(clients.status(project) == pids, "daemon restarted after an invalid edit")
@@ -951,21 +979,37 @@ def packages(clients, base):
     clients.pair("package-build", project, "build", "--bin", "app", "--out", out, frozen=True)
     check(process([out], project, clients.env).stdout == b"42\n", "package executable failed")
     dormant = project / "src/Dormant.fai"
-    write(dormant, "module Dormant\nlet compare x y = x - y\n"
-          "public show : Int -> String\nlet show n = Int.toString n\n")
+    definition = ("module Dormant\nlet compare x y = x - y\n"
+                  "public show : Int -> String\nlet show n = Int.toString ")
+    write(dormant, definition + "n\n")
     warnings = clients.pair("package-all-warnings", project, "check", "--no-examples", frozen=True)
     [warning] = warnings["diagnostics"]
     check(warning["code"] == "FAI2010" and warning["severity"] == "warning",
           "missing prelude shadow warning from the checked library")
     main = project / "src/Main.fai"
     original = main.read_bytes()
-    for action, call, expected in (("unlinked", "Int.toString", []),
-                                   ("linked", "Dormant.show", [warning]),
-                                   ("removed", "Int.toString", [])):
+    # A direct call through a primitive forwarder drops the source-level
+    # helper. A computed operand or an escaping function keeps its file live.
+    escaped = "(if Answer.answer = 42 then Dormant.show else Int.toString)"
+    for action, call, operand, expected, answer in (
+        ("unlinked", "Int.toString", "n", [], b"42\n"),
+        ("forwarded", "Dormant.show", "n", [], b"42\n"),
+        ("linked", "Dormant.show", "(n + 1)", [warning], b"43\n"),
+        ("restored", "Dormant.show", "n", [], b"42\n"),
+        ("escaped", escaped, "n", [warning], b"42\n"),
+        ("removed", "Int.toString", "n", [], b"42\n"),
+    ):
+        write(dormant, definition + operand + "\n")
         write(main, original.decode().replace("Int.toString", call))
-        result = clients.pair("package-warning-" + action, project, "build", "src/Main.fai",
-                              "--out", out, frozen=True)
-        check(result["diagnostics"] == expected, f"incorrect {action} executable warnings")
+        builds = []
+        for tool in clients.tools:
+            out.unlink(missing_ok=True)
+            result = clients.invoke(tool, project, ["build", "src/Main.fai", "--out", out], frozen=True)
+            check(process([out], project, clients.env).stdout == answer, f"incorrect {action} output")
+            builds.append(result)
+        clients.record("package-warning-" + action, builds)
+        check(all(result["diagnostics"] == expected for result in builds),
+              f"incorrect {action} executable warnings")
     dormant.unlink()
     invalid = project / "src/Bad.fai"
     for label, (body, code) in PACKAGE_ERRORS.items():
@@ -998,6 +1042,20 @@ def catalog_inputs():
     return {name: compiler.file_digest(rebuild.regular(compiler.ROOT / name)) for name in selected if name}
 
 
+def catalog_effects(clients, project):
+    """Both helpers pass their tests with pure streams. Check their inferred use-site types too."""
+    fold = clients.pair("catalog-fold-effects", project, "query", "type", "CompressionStreamSpec.collect",
+                        "--package", "compression", direct=True, frozen=True)
+    display = fold["type"]["display"]
+    check(fold["target"]["path"] == "CompressionStreamSpec.collect"
+          and display.startswith("Reader 'a 'e -> ") and display.endswith(" / 'e"),
+          "a pure fold callback closed the reader's effect")
+    producer = clients.pair("catalog-producer-effects", project, "query", "type", "GzipSpec.producer",
+                            "--package", "web", direct=True, frozen=True)
+    check(producer["target"]["path"] == "GzipSpec.producer" and producer["type"]["display"] == "'a -> Check",
+          "constructing a response incurred its deferred writer's effects")
+
+
 def package_catalog(clients, base):
     """Create one offline native graph per real workspace member, then freeze it."""
     members, libraries = catalog()
@@ -1028,6 +1086,7 @@ def package_catalog(clients, base):
         compare("catalog-" + name, name, source)
     for name in sorted(projects()):
         compare("catalog-member-" + name, name)
+    catalog_effects(clients, project)
     check(compiler.file_digest(lock) == locks[0], "frozen library checks modified the workspace lock")
     check(inputs == {name: compiler.file_digest(rebuild.regular(base / name)) for name in inputs},
           "a frozen library check changed its inputs")

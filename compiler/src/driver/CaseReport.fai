@@ -114,7 +114,15 @@ let helper answer =
     if typed.signature.arity > 0 then Int.toString typed.signature.arity else "null"
   | _ -> "null"
 
-let wrapper rule = JsonText.array [JsonText.string rule.operation, CoreSnapshot.ids rule.slots]
+let wrapper rule =
+  let operation =
+    match rule.operation with
+    | NativeRule.Arithmetic symbol -> symbol
+    | NativeRule.ArrayRead -> "arrayGet"
+    | NativeRule.ArrayWrite -> "arraySet"
+    | NativeRule.ArrayAppend -> "arrayPush"
+    | NativeRule.Fixed id _ -> Global.text id
+  JsonText.array [JsonText.string operation, CoreSnapshot.ids rule.slots]
 
 let retention use =
   match use with

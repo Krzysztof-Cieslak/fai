@@ -192,8 +192,113 @@ let arrayWriter push =
     Expect.isTrue "the updated buffer, index and Float value retain their source bindings" (List.isEmpty run.output.diagnostics && List.any ordered (ops def.entry) && not (uses def))
   | _ -> Expect.fail "missing remote array update"
 
+let conversion body =
+  "module Op\nlet compare x y = x - y\npublic combine : Int -> String\nlet combine n = " ++ body
+
+let printer _ =
+  let direct = conversion "Int.toString n"
+  let changed = conversion "Int.toString (n + 1)"
+  let main =
+    "module Use\npublic main : Runtime -> Unit / { Console }\nlet main rt = rt.console.writeLine (Op.combine 42)"
+  let compile source db =
+    FunctionalWorkspace.run (ScalarWorkspace.Executable "Use") [
+      "Use",
+      "Op"
+    ] (put "Op" source (put "Use" main db))
+  let first = compile direct base
+  let edit = compile changed first.db
+  let repair = compile direct edit.db
+  let warnings run = List.map (fun item -> (item.path, item.issue.code)) run.output.warnings
+  let linked run = Dict.member "Op.combine" run.output.objects
+  Expect.isTrue "a computed argument restores the call and its file's warning" (List.isEmpty first.output.diagnostics && Dict.member "$launcher" first.output.objects && not (linked first) && warnings first = [] && linked edit && warnings edit = [
+    ("Op", "FAI2010")
+  ] && edit.output = (compile changed base).output && repair.output = first.output)
+
+let unary _ =
+  let source = conversion "Int.toString n"
+  let client = user "Op.combine x"
+  let on = build source client base
+  let off =
+    build source client (FunctionalBackend.configure { FunctionalOptimize.enabled with
+      inline = false
+    } base)
+  match (lower on, lower off) with
+  | (Some inlined, Some original) ->
+    Expect.isTrue "a saturated call converts the original raw integer directly" (not (uses inlined) && uses original && ops inlined.entry = [
+      Anf.Native DataOp.ShowInt [0]
+    ])
+  | _ -> Expect.fail "missing direct conversion"
+
+let firstClass _ =
+  let client = user "Op.combine"
+  let before = build (conversion "Int.toString n") client base
+  let after = build (conversion "Int.toString (n + 1)") client before.db
+  match lower after with
+  | Some def ->
+    Expect.isTrue "a first-class conversion retains its wrapper and signature dependency" (uses def && not (List.member (FunctionalBackend.Lower caller) after.trace.runs))
+  | None -> Expect.fail "missing first-class conversion"
+
+let imported library declarations signature params body expected =
+  let path = Library.key library
+  let sdk = put path ("module " ++ library ++ "\n" ++ declarations) (FunctionalBackend.empty 4096)
+  let source =
+    "module Op\npublic combine : " ++ signature ++ "\nlet combine " ++ params ++ " = " ++ body
+  let client = "module Use\nlet invoke " ++ params ++ " = Op.combine " ++ params
+  let run =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "Use",
+      "Op",
+      path
+    ] (put "Op" source (put "Use" client sdk))
+  match lower run with
+  | Some def ->
+    Expect.isTrue body (List.isEmpty run.output.diagnostics && not (uses def) && List.member expected (ops def.entry))
+  | None -> Expect.fail body
+
+let textLength _ =
+  imported "String" "public length : String -> Int\nlet length s = Prim.stringLength s" "String -> Int" "s" "String.length s" (Anf.Native DataOp.TextLength [
+    0
+  ])
+
+let rawFloat _ =
+  imported "Float" "public toBits : Float -> Int\nlet toBits x = Prim.floatToBits x" "Float -> Int" "x" "Float.toBits x" (Anf.Native DataOp.ToBits [
+    0
+  ])
+
+let byteAt _ =
+  imported "Bytes" "public unsafeGet : Int -> Bytes -> Int\nlet unsafeGet i b = Prim.bytesGet b i" "Bytes -> Int -> Int" "b i" "Bytes.unsafeGet i b" (Anf.Native (DataOp.ByteAt DataOp.Checked) [
+    0,
+    1
+  ])
+
+let substring _ =
+  imported "String" "public substring : Int -> Int -> String -> String\nlet substring i n s = Prim.substring i n s" "String -> Int -> Int -> String" "s n i" "String.substring i n s" (Anf.Native DataOp.Substring [
+    2,
+    1,
+    0
+  ])
+
+let partial _ =
+  let path = Library.key "String"
+  let sdk =
+    put path "module String\npublic take : Int -> String -> String\nlet take n s = Prim.take n s" (FunctionalBackend.empty 4096)
+  let source = "module Op\npublic combine : Int -> String -> String\nlet combine n = String.take n"
+  let client = user "Op.combine x"
+  let db = put "Op" source (put "Use" client sdk)
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["Use", "Op", path] db
+  let (_, result) = Query.get (FunctionalBackend.Wrapper callee) run.db
+  Expect.isTrue "a saved count cannot stand in for a saturated primitive" (List.isEmpty run.output.diagnostics && result.result = Ok (FunctionalBackend.Forward None))
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "primitive wrapper dependencies" [
+  Test.test "a forwarded text length preserves the borrowing operation" textLength,
+  Test.test "a Float bit conversion keeps its scalar boundary" rawFloat,
+  Test.test "a byte reader composes the caller and primitive permutations" byteAt,
+  Test.test "a substring wrapper reorders all three evaluated arguments" substring,
+  Test.test "an imported partial primitive keeps its call boundary" partial,
+  Test.test "a forwarding conversion disappears until it computes an operand" printer,
+  Test.test "an imported integer conversion keeps its raw argument" unary,
+  Test.test "an escaping conversion needs no cross-file wrapper query" firstClass,
   Test.test "a remote reader retains Float layout and loses eligibility after an index edit" arrayReader,
   Test.test "a remote writer reorders three already evaluated operands" (fun _ ->
     arrayWriter false),

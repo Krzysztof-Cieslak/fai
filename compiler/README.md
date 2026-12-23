@@ -148,6 +148,18 @@ instead suggests binding the argument and matching it in the body.
 Operand errors use the types known at the failed equation, before defaulting
 unresolved numbers to `Int`. The reported context distinguishes function
 application, record operations, operators, collection elements and branches.
+Structural unification keeps the solutions of completed components for
+diagnostics. Tuple fields are checked left to right. A record literal contributes
+its common fields in written order before a missing-label error, while field
+layout and display keep their canonical order. A failed occurs check never
+installs a recursive binding. A definition without a signature may have a
+provisional editor type after an expression error. Callers and native emission still
+require a successfully checked definition.
+When comparing a function argument, the solver remembers the first error
+while checking independent tuple components and both sides of an arrow.
+Record comparison stops at its first failing field. These rules also apply
+inside nested products. A callback input reverses the effect inequality
+while preserving the written order of the argument's fields.
 An invalid numeric operand leaves a fresh numeric constraint for the other
 operand. A failed function shape is rendered with fresh parameter variables
 in a separate solver state.
@@ -163,8 +175,10 @@ eliminates directly matched constructors, and expands small nonrecursive
 helpers within a file. The copy budget is shared across nested helpers.
 For an eligible cross-file call the `Wrapper` query returns only a
 primitive operation and the permutation of its parameters. This lets
-arithmetic and array operations use the caller's concrete types, including
-inside a generated fold. Arguments are evaluated before applying the
+arithmetic, scalar conversions, text, byte and array operations use the
+caller's concrete types, including inside a generated fold. An eligible
+forwarder to an SDK operation uses its original argument and result layout.
+Arguments are evaluated before applying the
 permutation. Repeated, missing or computed operands disqualify a wrapper.
 Changing a body that remains ineligible leaves callers warm.
 `Anf` records native integer and uniform representations. The
@@ -191,6 +205,14 @@ control flow when all rewritten calls return directly and the bodies have
 no frame-local addresses. Other calls retain normal native frames. The
 launcher uses the runtime's entry shim, including leak checks and optional
 RSS reporting.
+
+Direct entries and their imports share the target's register convention.
+ARM64 uses Cranelift's default convention for up to eight integer words
+or eight floating-point components. `Tail` reserves two integer registers
+there. On x86-64, `Tail` supplies the extra registers above the default
+budget of two results (one on Windows). Indirect calls retain the ordinary
+uniform interface. The adapter checks wide JIT imports against their
+definitions in the same image.
 
 An indirect call can use a permanent closure's code address when its
 descriptor and arity match. A bounded loop can carry that address as an
@@ -326,9 +348,13 @@ labels the actual runtime declaration, including the standard default.
 ### Types and representations
 
 Effect argument positions propagate through recursive type declarations
-and aliases. During application the solver collects shared effect demands,
-honors variance in callbacks, and keeps a bound open when a later argument
-can still contribute. Instances check their complete method sets and
+and aliases. During application the solver collects shared effect demands
+and honors variance in callbacks. A bound stays open if a supplied argument
+forwards it or if a parameter of a returned function can still contribute,
+including functions inside products. For example, a pure fold callback can
+consume a reader with an arbitrary effect. When forwarding an open callback
+into a row with a fixed prefix, the prefix accounts for its own capabilities.
+Only additional effects enter the tail. Instances check their complete method sets and
 effect bounds. Source declarations retain opaque names outside the provider;
 physical signatures use the expanded representations.
 
@@ -549,6 +575,10 @@ public opaque alias stays abstract. Effect labels use the same display names
 as their interfaces. Distinct interfaces that display alike retain separate
 entries. Direct string concatenation retains the `Prelude.++` token range
 in this index without adding a call to the native dependency graph.
+If an unannotated, independently inferred binding fails at a function
+application, the index can display the parameter, result and effect types
+that were resolved. Provisional types are confined to the document.
+They cannot satisfy another definition's type check or reach code generation.
 Compact and detailed documents both carry distinct global references in
 first-use order. The capability query follows these edges transitively,
 including through standard modules, and retains nested interface names.

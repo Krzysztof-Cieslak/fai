@@ -18,6 +18,43 @@ let related actual expected =
     | Err _ -> false
     | Ok (right, b) -> Result.isOk (Subsumption.check left right b)
 
+let variance _ =
+  let (unit, a) = Unify.atom "Unit" Unify.empty
+  let (silent, b) = Unify.atom "!" a
+  let (tick, c) = Unify.atom "!Clock" b
+  let (left, d) = Unify.arrow unit tick unit c
+  let (right, e) = Unify.arrow unit silent unit d
+  let (actual, f) = Unify.arrow left silent left e
+  let (expected, state) = Unify.arrow right silent right f
+  match Subsumption.collect actual expected [] state with
+  | Ok (demands, next) ->
+    let order = [(silent, tick), (tick, silent), (silent, silent)]
+    Expect.isTrue "the same pair in the result still needs its covariant check" (demands = order && Subsumption.finish demands next = Err Unify.Mismatch)
+  | Err _ -> Expect.fail "the two callback structures agree"
+
+let repeatedProduct n value state =
+  if n <= 0 then
+    (value, state)
+  else
+    let (pair, next) = Unify.node "*" [value, value] state
+    repeatedProduct (n - 1) pair next
+
+let sharedProduct _ =
+  let (unit, a) = Unify.atom "Unit" Unify.empty
+  let (silent, b) = Unify.atom "!" a
+  let (tick, c) = Unify.atom "!Clock" b
+  let (left, d) = Unify.arrow unit silent unit c
+  let (right, e) = Unify.arrow unit tick unit d
+  let (actual, f) = repeatedProduct 1024 left e
+  let (expected, before) = repeatedProduct 1024 right f
+  match Subsumption.collect actual expected [] before with
+  | Ok (demands, after) ->
+    let visits = (Unify.work after).resolved - (Unify.work before).resolved
+    Expect.isTrue "each shared product needs at most two visits" (visits <= 4102 && demands = [
+      (silent, tick)
+    ])
+  | Err _ -> Expect.fail "a pure callback can be widened"
+
 let shared _ =
   let parameter = Poly.Parameter 0
   let actual = product [action clock, action Poly.console]
@@ -191,6 +228,11 @@ let callbackMismatch _ =
     "needsPure : (Int -> Unit) -> Unit\nlet needsPure f = ()\nforeign \"write\" write : Int -> Unit / { Console }"
   diagnostic declarations "needsPure (fun n -> write n)" "Int -> () / { Console }" "Int -> ()"
 
+let ignoredParameter _ =
+  let declarations =
+    "needsPure : (Int -> Unit) -> Unit\nlet needsPure f = ()\nforeign \"write\" write : Int -> Unit / { Console }"
+  diagnostic declarations "needsPure (fun n -> write 42)" "Int -> () / { Console }" "Int -> ()"
+
 let handlerMismatch _ =
   let declarations =
     "runHandler : ((Int -> Unit / { Console }) -> Unit) -> Unit\nlet runHandler h = ()\npureHandler : (Int -> Unit) -> Unit\nlet pureHandler cb = ()"
@@ -201,9 +243,190 @@ let secondMismatch _ =
     "run : (Bool -> Unit) -> (Int -> Unit) -> Unit\nlet run f g = ()\nforeign \"write\" write : Int -> Unit / { Console }"
   diagnostic declarations "run (fun _ -> ()) write" "Int -> () / { Console }" "Int -> ()"
 
+let bothActions =
+  "both : (Unit -> Unit / 'e) -> (Unit -> Unit / 'e) -> Unit / 'e\nlet both first second =\n  let _ = first ()\n  second ()\n"
+
+let tick = "foreign \"clockTick\" tick : Unit -> Unit / { Clock }\n"
+
+let ticket =
+  "type Ticket 'e = | Wait (Unit -> Unit / 'e)\nperform : Ticket 'e -> (Unit -> Unit / 'e) -> Unit / 'e\nlet perform ticket callback =\n  match ticket with\n  | Wait action ->\n    let _ = action ()\n    callback ()\n"
+
+let collect = ticket ++ "let collect ticket = perform ticket (fun _ -> ())\n"
+
+let keep =
+  bothActions ++ tick ++ "keep : (Unit -> Unit / 'e) -> ((Unit -> Unit / 'e) -> Unit / 'e) * Int\nlet keep k = (both k, 1)\n"
+
+let saved =
+  bothActions ++ tick ++ "keep : (Unit -> Unit / 'e) -> { call : (Unit -> Unit / 'e) -> Unit / 'e }\nlet keep k = { call = both k }\n"
+
+let producer = "type Response 'e = | Output ((Unit -> Unit / { Clock }) -> Unit / { Clock | 'e })\n"
+
+let additional = producer ++ "foreign \"output\" output : Unit -> Unit / { Console }\n"
+
+let writeAndPrint = "let f x = Output (fun write -> const (write ()) (output ()))"
+
+let resume =
+  bothActions ++ tick ++ "let f k =\n  let part = both k\n  let _ = part (fun _ -> ())\n  part tick"
+
+let extended =
+  bothActions ++ tick ++ "foreign \"output\" output : Unit -> Unit / { Console }\nlet f k =\n  let part = both k\n  let _ = part tick\n  part output"
+
+let handler =
+  "type Pending 'e = | End | Pull (Unit -> Unit / 'e)\ntype Action 'e = | Finish (Pending 'e) ((Unit -> Unit / { Clock }) -> Unit / { Clock | 'e })\ntype Handler 'e = Pending 'e -> Action 'e / 'e\npass : Handler 'e -> Handler 'e\nlet pass handler ctx = handler ctx\nempty : Unit -> Pending 'e\nlet empty _ = End\n"
+
+let delayed =
+  "let f x =\n  let handler current = Finish current (fun write -> write ())\n  match pass handler (empty ()) with\n  | Finish _ _ -> true"
+
+let readerEdit _ =
+  let input = "let f value = collect value"
+  let original = collect ++ input
+  let replacement = ticket ++ tick ++ "let collect ticket = perform ticket tick\n" ++ input
+  let run text db =
+    let changed = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+    FunctionalWorkspace.run ScalarWorkspace.Check ["M"] changed
+  let first = DataTests.check original
+  let changed = run replacement first.db
+  let clean = DataTests.check replacement
+  let restored = run original changed.db
+  let result output =
+    Option.map (fun sig -> Poly.show sig.scheme) (Dict.get (Global.name "M" "f") output.signatures)
+  Expect.isTrue "the callback adds only its own effect to the caller's row" (List.isEmpty first.output.diagnostics && List.isEmpty changed.output.diagnostics && result first.output = Some "M.Ticket 'e -> Unit / 'e" && result changed.output = Some "M.Ticket { Clock | 'e } -> Unit / { Clock | 'e }" && changed.output = clean.output && restored.output = first.output)
+
+let mismatchAt source expression code message =
+  let file = Bytes.fromString ("module M\n" ++ source)
+  match (DataTests.check source).output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue issue.message (issue.code = code && Syntax.spelling file issue.span = expression && issue.message = message)
+  | _ -> Expect.fail expression
+
+let sharedMismatch expression actual expected =
+  let text = bothActions ++ tick ++ "let f k = " ++ expression
+  let message = "type mismatch in function application: `" ++ actual ++ "` vs `" ++ expected ++ "`"
+  mismatchAt text expression "FAI3001" message
+
+let deferredMismatch _ =
+  let source =
+    handler ++ "let f k =\n  let h item = Finish item (fun write -> k ())\n  match pass h (Pull k) with\n  | Finish _ _ -> true"
+  mismatchAt source "pass h (Pull k)" "FAI3001" "type mismatch in function application: `Pending { Clock | _ }` vs `Pending _`"
+
+let extraEffect _ =
+  let body = "let f fn =\n  let apply = fun g -> g 5\n  apply fn"
+  let source = "f : (Int -> Int) -> Int / { Clock }\n" ++ body
+  mismatchAt source body "FAI5001" "the declared effect of `f` is `{ Clock }`, but its body uses `{ | _ }`"
+
+let pairMismatch _ =
+  let header =
+    "applyPair : ((Unit -> Unit / 'e) * (Unit -> Unit / 'e)) -> Unit / 'e\nlet applyPair pair =\n  let (a, b) = pair\n  both a b\n"
+  let expression = "applyPair (k, (fun x -> const (k x) (tick ())))"
+  let message =
+    "type mismatch in function application: `(() -> () / _) * (() -> () / { Clock | _ })` vs `(() -> () / _) * (() -> () / _)`"
+  mismatchAt (bothActions ++ tick ++ header ++ "let f k = " ++ expression) expression "FAI3001" message
+
+let fieldsMismatch fields bound =
+  let header =
+    "applyFields : { first : Unit -> Unit / 'e, second : Unit -> Unit / 'e } -> Unit / 'e\nlet applyFields row = both row.first row.second\n"
+  let expression = "applyFields " ++ fields
+  let actual = "{ first : () -> () / _, second : () -> () / { Clock | _ } }"
+  let required = "{ first : () -> () / " ++ bound ++ ", second : () -> () / " ++ bound ++ " }"
+  let message = "type mismatch in function application: `" ++ actual ++ "` vs `" ++ required ++ "`"
+  mismatchAt (bothActions ++ tick ++ header ++ "let f k = " ++ expression) expression "FAI3001" message
+
+let duo =
+  bothActions ++ tick ++ "type Duo 'a 'b = | Duo (Unit -> Unit / 'a) (Unit -> Unit / 'b)\npaired : Duo 'e 'e -> Unit / 'e\nlet paired item =\n  match item with\n  | Duo a b -> both a b\n"
+
+let duoMismatch values actual expected =
+  let expression = "paired (Duo " ++ values ++ ")"
+  let message =
+    "type mismatch in function application: `Duo " ++ actual ++ "` vs `Duo " ++ expected ++ "`"
+  mismatchAt (duo ++ "let f k = " ++ expression) expression "FAI3001" message
+
+let twoFailures _ =
+  let header =
+    "callWith : ((Unit -> Unit / 'e) -> Unit / 'e) -> (Unit -> Unit / 'e) -> Unit / 'e\nlet callWith fn work = fn work\ninvoke : (Unit -> Unit / 'e) -> Unit / 'e\nlet invoke k = k ()\n"
+  let operation = "(fun x -> const (k x) (tick ()))"
+  let call = "callWith (fun run -> const (run ()) (invoke " ++ operation ++ ")) " ++ operation
+  let source = tick ++ header ++ "let f k = " ++ call
+  let bytes = Bytes.fromString ("module M\n" ++ source)
+  let row d = (d.issue.code, Syntax.spelling bytes d.issue.span, d.issue.message)
+  let errors = List.map row (DataTests.check source).output.diagnostics
+  Expect.isTrue "both arguments conflict with the same forwarded bound" (errors = [
+    ("FAI3001", call, "type mismatch in function application: `(() -> () / _) -> () / { Clock | _ }` vs `(() -> () / _) -> () / _`"),
+    ("FAI3001", call, "type mismatch in function application: `() -> () / { Clock | _ }` vs `() -> () / _`")
+  ])
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "effect rows" [
+  Test.test "a shared callback pair contributes once per variance" variance,
+  Test.test "shared product traversal collects a single callback bound in linear work" sharedProduct,
+  Test.test "constructor effect arguments contribute in declaration order" (fun _ ->
+    duoMismatch "k (fun x -> const (k x) (tick ()))" "_ { Clock | _ }" "_ _"),
+  Test.test "a constructor retains the concrete prefix of its first effect argument" (fun _ ->
+    duoMismatch "(fun x -> const (k x) (tick ())) k" "{ Clock | _ } _" "{ Clock | _ } { Clock | _ }"),
+  Test.test "a rejected callback retains successful constraints for later diagnostics" twoFailures,
+  Test.test "a tuple effect mismatch retains the resolved value types" pairMismatch,
+  Test.test "a callback record reports the shared bound of the first field" (fun _ ->
+    fieldsMismatch "{ first = k, second = (fun x -> const (k x) (tick ())) }" "_"),
+  Test.test "a reordered callback record reports the first supplied bound in label order" (fun _ ->
+    fieldsMismatch "{ second = (fun x -> const (k x) (tick ())), first = k }" "{ Clock | _ }"),
+  Test.test "a concrete callback grows the row of a later forwarded lambda" (fun _ ->
+    DataTests.typed (bothActions ++ tick ++ "let f k = both tick (fun x -> k x)") "(Unit -> Unit / { Clock | 'e }) -> Unit / { Clock | 'e }"),
+  Test.test "an earlier forwarded lambda follows a concrete later callback" (fun _ ->
+    DataTests.typed (bothActions ++ tick ++ "let f k = both (fun x -> k x) tick") "(Unit -> Unit / { Clock | 'e }) -> Unit / { Clock | 'e }"),
+  Test.test "a fixed capability supplied twice stays outside the residual" (fun _ ->
+    DataTests.typed (producer ++ tick ++ "let f x = Output (fun write -> const (write ()) (tick ()))") "'a -> M.Response {}"),
+  Test.test "a shared tail cannot gain a prefix on only its second occurrence" (fun _ ->
+    sharedMismatch "both (fun x -> k x) (fun x -> const (k x) (tick ()))" "() -> () / { Clock | _ }" "() -> () / _"),
+  Test.test "a shared tail cannot lose the prefix of its first occurrence" (fun _ ->
+    sharedMismatch "both (fun x -> const (k x) (tick ())) k" "() -> () / _" "() -> () / { Clock | _ }"),
+  Test.test "a deferred handler reports both sides of an inconsistent open row" deferredMismatch,
+  Test.test "an open residual does not discharge an unused concrete effect" extraEffect,
+  Test.test "a pure callback preserves the other argument's latent effect" (fun _ ->
+    DataTests.typed (ticket ++ "let f ticket = perform ticket (fun _ -> ())") "M.Ticket 'e -> Unit / 'e"),
+  Test.test "a concrete callback extends a caller supplied effect" (fun _ ->
+    DataTests.typed (ticket ++ tick ++ "let f ticket = perform ticket tick") "M.Ticket { Clock | 'e } -> Unit / { Clock | 'e }"),
+  Test.test "a later effectful ticket is accepted by a forwarding helper" (fun _ ->
+    DataTests.typed (collect ++ tick ++ "let f x = collect (Wait tick)") "'a -> Unit / { Clock }"),
+  Test.test "the forwarded ticket effect cannot be hidden by a pure declaration" (fun _ ->
+    DataTests.rejected (collect ++ tick ++ "f : Unit -> Unit\nlet f x = collect (Wait tick)") "FAI5001"),
+  Test.test "a projection can supply an effect to the callback bound" (fun _ ->
+    DataTests.typed (ticket ++ "let f r = perform r.ticket (fun _ -> ())") "{ ticket : M.Ticket 'e | 'a } -> Unit / 'e"),
+  Test.test "a supplied function contributes an open effect after a pure argument" (fun _ ->
+    DataTests.typed (bothActions ++ "let f g = both (fun _ -> ()) g") "(Unit -> Unit / 'e) -> Unit / 'e"),
+  Test.test "a local forwarding helper admits an effectful callback" (fun _ ->
+    DataTests.typed (bothActions ++ tick ++ "let f x =\n  let use g = both g (fun _ -> ())\n  use tick") "'a -> Unit / { Clock }"),
+  Test.test "a partial call keeps the effect of its saved first argument" (fun _ ->
+    DataTests.typed (bothActions ++ "let f k =\n  let part = both k\n  part (fun _ -> ())") "(Unit -> Unit / 'e) -> Unit / 'e"),
+  Test.test "a later call through the same local can add a capability" (fun _ ->
+    DataTests.typed resume "(Unit -> Unit / { Clock | 'e }) -> Unit / { Clock | 'e }"),
+  Test.test "two concrete calls extend an open bound without closing it" (fun _ ->
+    DataTests.typed extended "(Unit -> Unit / { Clock, Console | 'e }) -> Unit / { Clock, Console | 'e }"),
+  Test.test "a local prefix with no caller effect closes after all uses" (fun _ ->
+    DataTests.typed (bothActions ++ tick ++ "let f x =\n  let part = both (fun _ -> ())\n  let _ = part (fun _ -> ())\n  part tick") "'a -> Unit / { Clock }"),
+  Test.test "a stored function can forward a retained argument bound" (fun _ ->
+    DataTests.typed (bothActions ++ "let f k =\n  let part = both k\n  { use = fun x -> part (fun _ -> ()) }") "(Unit -> Unit / 'e) -> { use : 'a -> Unit / 'e }"),
+  Test.test "a pending callback inside a tuple keeps its input effect" (fun _ ->
+    DataTests.typed (keep ++ "let f x =\n  let (g, _) = keep (fun _ -> ())\n  g tick") "'a -> Unit / { Clock }"),
+  Test.test "a pending callback inside a record keeps its input effect" (fun _ ->
+    DataTests.typed (saved ++ "let f x = (keep (fun _ -> ())).call tick") "'a -> Unit / { Clock }"),
+  Test.test "a concrete application with no forwarded input closes its residual" (fun _ ->
+    DataTests.typed (ticket ++ "let f x = perform (Wait (fun _ -> ())) (fun _ -> ())") "'a -> Unit"),
+  Test.test "a writer's fixed effects stay outside the producer tail" (fun _ ->
+    DataTests.typed (producer ++ "let f x = Output (fun write -> write ())") "'a -> M.Response {}"),
+  Test.test "an additional operation remains in the producer tail" (fun _ ->
+    DataTests.typed (additional ++ writeAndPrint) "'a -> M.Response { Console }"),
+  Test.test "a producer cannot hide an operation beyond its writer's capabilities" (fun _ ->
+    DataTests.rejected (additional ++ "f : Unit -> Response {}\n" ++ writeAndPrint) "FAI3004"),
+  Test.test "a local writer forwards the same fixed prefix" (fun _ ->
+    DataTests.typed (producer ++ "let f x =\n  let call write = write ()\n  Output call") "'a -> M.Response {}"),
+  Test.test "building a delayed response never executes its writer" (fun _ ->
+    DataTests.typed (handler ++ delayed) "'a -> Bool"),
+  Test.test "a deferred handler keeps the incoming context effect" (fun _ ->
+    DataTests.typed (handler ++ "let f ctx =\n  let h current = Finish current (fun write -> write ())\n  match pass h ctx with\n  | Finish _ _ -> true") "M.Pending 'e -> Bool / 'e"),
+  Test.test "a pure declaration admits a handler that only stores its writer" (fun _ ->
+    DataTests.typed (handler ++ "f : Unit -> Bool\n" ++ delayed) "Unit -> Bool"),
+  Test.test "a forwarded caller effect changes and recovers across edits" readerEdit,
   Test.test "callback effect errors retain the argument and required arrow" callbackMismatch,
+  Test.test "the expected callback supplies the type of an unused parameter on failure" ignoredParameter,
   Test.test "a contravariant effect error retains both nested arrows" handlerMismatch,
   Test.test "a delayed effect mismatch identifies the second argument" secondMismatch,
   Test.test "a local result generalizes independently of a pure callback" (fun _ ->

@@ -12,6 +12,8 @@ import tempfile
 import time
 
 import bootstrap_data as data
+import bootstrap_effects as effects
+import bootstrap_equations as equations
 import bootstrap_functional as functional
 import bootstrap_native as native
 from bootstrap_native import check, run_json
@@ -94,7 +96,7 @@ QUALIFIED = (
     "Prelude.Concurrency", "Prelude.Net", "Prelude.Tls", "Prelude.Option", "Prelude.Result",
     "Dict.Dict", "Set.Set", "HashDict.HashDict", "HashSet.HashSet", "Path.Path",
     "Secrets.Number", "Secrets.Point", "Secrets.Package", "Secrets.Box", "Choices.Step",
-    "Effects.Reporter",
+    "Effects.Reporter", "Forwarding.Reader", "Forwarding.Response",
 )
 
 
@@ -150,7 +152,7 @@ def compare_types(reference, observed):
 
 
 TYPE_INPUTS = ("Rows", "OpaqueCalls", "Secrets", "CollectionIndex", "Boundaries", "Outcomes",
-               "Choices", "Foreign", "Effects", "Tasks")
+               "Choices", "Foreign", "Effects", "Forwarding", "Tasks")
 
 
 def semantics(tools, oracle, sources, source_id):
@@ -171,6 +173,7 @@ PROGRAMS = {
     "Choices": ("receiver\nfactory\nargument\nmethod\n42\nreceiver\nfactory\nargument\nmethod\n40\n"
                 "method\n42\n", ["no-dictionaries"]),
     "Effects": ("arguments\n3\n", []),
+    "Forwarding": ("read\nstep\nstep\ndone\nprepared\ndelivered\n", ["no-inline"]),
     "Foreign": ("42\n2.5\ntrue\n42 λ\n2\n", []),
     "Tasks": ("42\n43\n40\n", []),
     "Boundaries": ("9223372036854775807\n9223372036854775807\n-1\n9223372036854775807\n42\n7\n"
@@ -629,11 +632,13 @@ def run(root, out, candidate, adapter, sdk, metadata, linker, binary, oracle):
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         directory = Path(tmp)
         negative = diagnostics(tools, binary, directory / "diagnostics")
+        callbacks = effects.run(tools, binary, root, directory / "callbacks")
+        branches = equations.run(tools, binary, directory / "equations")
         tests = contracts(tools, binary, sources, directory / "tests")
         revisions = edits(tools, directory / "edits")
         cases = {name: program(tools, binary, root, directory / name, name) for name in PROGRAMS}
         controls(cases)
         rebuilt = self_compile(tools, oracle, root, directory / "self")
     return {"schemaVersion": 1, "tools": identity, "identity": digest, "reference": reference,
-            "linker": linker, "semantics": types, "negative": negative, "tests": tests,
-            "edits": revisions, "cases": cases, "compiler": rebuilt}
+            "linker": linker, "semantics": types, "negative": negative, "callbacks": callbacks, "tests": tests,
+            "equations": branches, "edits": revisions, "cases": cases, "compiler": rebuilt}

@@ -114,6 +114,12 @@ let elementOf ty =
   | Poly.Apply "Array" [element] -> DataOp.element element
   | _ -> DataOp.Dynamic
 
+// These operations have the same slot representations at every call site.
+let fixed name args =
+  match (name.scope, name.binding, args) with
+  | ("Bytes", "unsafeGet", [index, bytes]) -> Some (DataOp.ByteAt DataOp.Checked, [bytes, index])
+  | _ -> Option.map (fun code -> (code, args)) (scalar name.scope name.binding)
+
 // Only a saturated call to a resolved library function is eligible. The
 // standard module names are reserved and the loader authenticates their
 // sources. Evaluate every argument before reordering any register.
@@ -125,8 +131,7 @@ let select name result args =
   | ("Array", "unsafeSet", [index, item, array]) ->
     Some (DataOp.SetAt (elementOf result) DataOp.Checked, [array, index, item])
   | ("Array", "push", [item, array]) -> Some (DataOp.Push (elementOf result), [array, item])
-  | ("Bytes", "unsafeGet", [index, bytes]) -> Some (DataOp.ByteAt DataOp.Checked, [bytes, index])
-  | _ -> Option.map (fun code -> (code, args)) (scalar name.scope name.binding)
+  | _ -> fixed name args
 
 // The authenticated SDK fixes the argument order and representation
 // of these forwarding definitions. Retain the primitive's exact loans.
@@ -142,7 +147,14 @@ let forwarding name =
 
 // A forwarding wrapper must account for every source parameter exactly
 // once. Retain the permutation, never a reordered list of expressions.
-internal type Wrapper = { operation : String, slots : List Int }
+internal type Operation =
+  | Arithmetic String
+  | ArrayRead
+  | ArrayWrite
+  | ArrayAppend
+  | Fixed Global.Name DataOp.Code
+
+internal type Wrapper = { operation : Operation, slots : List Int }
 
 internal type Wrappers = Dict Global.Name Wrapper
 
@@ -155,15 +167,35 @@ let array ty =
   | Poly.Apply "Array" [_] -> true
   | _ -> false
 
+// Only request a cross-file summary for signatures that can expose a
+// primitive. The resolved callee and the bijection below decide eligibility.
+let scalarCandidate inputs output =
+  match inputs with
+  | [input] ->
+    if numeric input then
+      numeric output || (input = Poly.int && (output = Poly.atom "String" || array output))
+    else
+      output = Poly.int && (input = Poly.atom "Bytes" || input = Poly.atom "String" || array input)
+  | [a, b] ->
+    let other = if a = Poly.int then b else a
+    let arithmetic = numeric output && a = output && b = output
+    let take = output = Poly.atom "String" && other = output
+    let byte = output = Poly.int && other = Poly.atom "Bytes"
+    arithmetic || ((a = Poly.int || b = Poly.int) && (array output || take || byte))
+  | [a, b, c] ->
+    let slice value start end = value = output && start = Poly.int && end = Poly.int
+    let buffer = output = Poly.atom "Bytes" || output = Poly.atom "String"
+    buffer && (slice a b c || slice b a c || slice c a b)
+  | _ -> false
+
 candidate : Int -> FunctionInfo.Signature -> Bool
 let candidate count sig =
-  if sig.arity <> count || count < 2 || count > 3 then
+  if sig.arity <> count || count < 1 || count > 3 then
     false
   else
     match Poly.split count sig.scheme with
     | Some (inputs, effect, output) ->
-      let arithmetic = count = 2 && numeric output && inputs = [output, output]
-      effect = Poly.pure && (arithmetic || List.any array inputs)
+      effect = Poly.pure && (scalarCandidate inputs output || (count > 1 && List.any array inputs))
     | _ -> false
 
 demand : FunctionInfo.Typed -> Int -> Global.Name -> Set Global.Name -> Set Global.Name
@@ -223,15 +255,23 @@ let positions body params operands acc =
 let operation body node =
   match node with
   | Functional.Binary op x y ->
-    if List.member op ["+", "-", "*", "/", "%"] then Some (op, [x, y]) else None
+    if List.member op ["+", "-", "*", "/", "%"] then Some (Arithmetic op, [x, y]) else None
   | Functional.Application head args ->
     match (FunctionalOptimize.direct body head, args) with
     | (Some { binding = "unsafeGet", scope = "Array" }, [index, array]) ->
-      Some ("arrayGet", [array, index])
+      Some (ArrayRead, [array, index])
     | (Some { binding = "unsafeSet", scope = "Array" }, [index, item, array]) ->
-      Some ("arraySet", [array, index, item])
+      Some (ArrayWrite, [array, index, item])
     | (Some { binding = "push", scope = "Array" }, [item, array]) ->
-      Some ("arrayPush", [array, item])
+      Some (ArrayAppend, [array, item])
+    | (Some id, _) ->
+      match fixed id args with
+      | Some (code, ordered) ->
+        if List.length ordered = List.length (shape code).inputs then
+          Some (Fixed id code, ordered)
+        else
+          None
+      | None -> None
     | _ -> None
   | _ -> None
 
@@ -255,10 +295,11 @@ let forward rule ty site inputs builder =
   let arg index = Option.withDefault (-1) (List.head (List.drop index inputs))
   let args = List.map arg rule.slots
   match (rule.operation, args) with
-  | ("arrayGet", _) -> emit site (DataOp.Get (DataOp.element ty) DataOp.Checked) args builder
-  | ("arraySet", _) -> emit site (DataOp.SetAt (elementOf ty) DataOp.Checked) args builder
-  | ("arrayPush", _) -> emit site (DataOp.Push (elementOf ty)) args builder
-  | (symbol, [a, b]) ->
+  | (ArrayRead, _) -> emit site (DataOp.Get (DataOp.element ty) DataOp.Checked) args builder
+  | (ArrayWrite, _) -> emit site (DataOp.SetAt (elementOf ty) DataOp.Checked) args builder
+  | (ArrayAppend, _) -> emit site (DataOp.Push (elementOf ty)) args builder
+  | (Fixed _ code, _) -> emit site code args builder
+  | (Arithmetic symbol, [a, b]) ->
     let result = Anf.rep ty
     let (left, first) = Anf.coerce site result a builder
     let (right, ready) = Anf.coerce site result b first

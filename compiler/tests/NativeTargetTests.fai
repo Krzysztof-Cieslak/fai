@@ -40,6 +40,20 @@ let privateAbi _ =
   let other = MachineJson.encodeFor NativeTarget.WindowsArm64 batch
   Expect.isTrue "import and definition convention" (List.length (String.split "\"tail\":true" windows) = 3 && List.length (String.split "\"tail\":true" other) = 1)
 
+let wideAbi target ty width privateConvention =
+  let results = List.map (fun _ -> ty) (List.range 0 width)
+  let imported = Machine.signature "produce" [] results
+  let defined = Machine.signature "forward" [] results
+  let body = {
+    exit = Machine.Return (List.range 0 width),
+    ops = [Machine.Call imported []],
+    params = []
+  }
+  let batch = Machine.batch [imported] [Machine.function defined [] [body]]
+  let request = MachineJson.encodeFor target batch
+  let count = List.length (String.split "\"tail\":true" request) - 1
+  Expect.isTrue request (count = (if privateConvention then 2 else 0))
+
 let coffAddressing _ =
   let batch = Machine.batch [] [Machine.function (Machine.word "address" 0) [] []]
   let arm = MachineJson.encodeFor NativeTarget.WindowsArm64 batch
@@ -108,6 +122,20 @@ let tests = Test.describe "native targets" [
     ]))),
   Test.test "include the triple in object identities" identityDiffers,
   Test.test "select the private pair ABI on Windows x64" privateAbi,
+  Test.test "Linux ARM64 returns seven words in the ordinary registers" (fun _ ->
+    wideAbi NativeTarget.LinuxArm64 Machine.I64 7 false),
+  Test.test "Apple ARM64 returns eight words in the ordinary registers" (fun _ ->
+    wideAbi NativeTarget.MacArm64 Machine.I64 8 false),
+  Test.test "Windows ARM64 returns eight words in the ordinary registers" (fun _ ->
+    wideAbi NativeTarget.WindowsArm64 Machine.I64 8 false),
+  Test.test "ARM64 uses the ordinary vector result registers" (fun _ ->
+    wideAbi NativeTarget.LinuxArm64 Machine.F64 8 false),
+  Test.test "Linux x64 still needs the private eight-word convention" (fun _ ->
+    wideAbi NativeTarget.LinuxX64 Machine.I64 8 true),
+  Test.test "Apple x64 keeps the private wide vector convention" (fun _ ->
+    wideAbi NativeTarget.MacX64 Machine.F64 3 true),
+  Test.test "Windows x64 uses the private eight-word convention" (fun _ ->
+    wideAbi NativeTarget.WindowsX64 Machine.I64 8 true),
   Test.test "choose the relocation model by architecture and object format" coffAddressing,
   Test.test "serialize imported and local ARM64 COFF symbol references" coffSymbols,
   Test.test "ARM64 ELF" (fun _ -> target NativeTarget.LinuxArm64 NativeTarget.LinuxX64 [

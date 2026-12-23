@@ -1,0 +1,31 @@
+module Forwarding
+
+type Reader 'e =
+  | Next (Unit -> Unit / 'e)
+
+consume : Reader 'e -> (Unit -> Unit / 'e) -> Unit / 'e
+let consume reader callback =
+  match reader with
+  | Next action ->
+    let _ = action ()
+    callback ()
+
+let drain reader = consume reader (fun _ -> ())
+
+type Response 'e =
+  | Send ((String -> Unit / { Console }) -> Unit / { Console | 'e })
+
+prepare : Unit -> Response { }
+let prepare _ = Send (fun write -> write "delivered")
+
+public main : Runtime -> Unit / { Console }
+let main runtime =
+  let emit = runtime.console.writeLine
+  let _ = drain (Next (fun _ -> emit "read"))
+  let finish = consume (Next (fun _ -> emit "step"))
+  let _ = finish (fun _ -> ())
+  let _ = finish (fun _ -> emit "done")
+  let response = prepare ()
+  let _ = emit "prepared"
+  match response with
+  | Send send -> send emit

@@ -73,12 +73,16 @@ Terminators are `{"return":[values...]}`, `{"jump":edge}`,
 `{"branch":[condition,yesEdge,noEdge]}` (an `i8` condition), or `"trap"`.
 Pointers are `i64`. Stack slot sizes are positive byte counts, with eight-byte
 alignment and at most 1 MiB in total. Signatures use `i8`, `i16`, `i32`, `i64` and
-`f64` with at most 256 arguments and two results by default (one on Windows
-x86-64). A signature
-with `tail: true` uses Cranelift's private `Tail` convention for up to eight
-`f64` results or a group of up to eight `i64` results exceeding the default
-integer result budget. Imports use the
-same convention as their definitions. Version 1 supports `speed` and `none` optimization and
+`f64` with at most 256 arguments. Ordinary indirect calls return at most
+two values (one on Windows x86-64). For direct calls, ARM64 uses the default
+convention for up to eight `i64` or eight `f64` results. On x86-64 the
+compiler sets `tail: true` for groups wider than two results (one on Windows),
+up to eight of either type. This selects Cranelift's private `Tail` convention.
+On ARM64 `Tail` reserves `x0` and `x1`, so the adapter rejects a seventh
+integer result under that convention. Imports and definitions must agree.
+The JIT requires a definition in the same image for a `Tail` entry or
+one returning more than two values.
+Version 1 supports `speed` and `none` optimization and
 64-byte minimum function alignment. Object requests require `pic: true`
 except for Windows ARM64, which requires `pic: false`. ARM64 COFF uses
 loader-relocated `ADDR64` slots for local and imported symbol addresses.

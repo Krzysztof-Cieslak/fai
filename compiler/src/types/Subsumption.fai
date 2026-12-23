@@ -1,91 +1,118 @@
 module Subsumption
 
-// During application, collect all effect comparisons before assigning any
-// shared parameter. In particular the first argument of composition cannot
-// fix the row before the second argument contributes its effects.
+// Compare structural types first. The resulting inequalities describe the
+// direction in which each callback, including a nested one, can be widened.
 internal type Demands = List Unify.Pair
 
 internal type ResultState = Result (Demands * Unify.State) Unify.Problem
 
-let strict a b rest seen effects solver =
-  match Unify.unify a b solver with
-  | Ok next -> walk rest seen effects next
-  | Err reason -> Err reason
+// Keep the type comparison in source order, including under a contravariant
+// parameter. Only the direction of the effect inequality changes.
+type Step =
+  | Relate Bool Poly.Id Poly.Id
+  | Equal Poly.Id Poly.Id
+  | Effect Bool Poly.Id Poly.Id
+  | Fields Bool (List Unify.Pair) Bool (Option Unify.Problem)
+
+type Progress = Option Unify.Problem * Demands * Unify.State
+
+let earlier previous issue = if Option.isSome previous then previous else issue
+
+let strict a b rest seen effects issue solver =
+  match Unify.progress a b solver with
+  | Ok next -> walk rest seen effects issue next
+  | Err (why, next) -> walk rest seen effects (earlier issue (Some why)) next
+
+let prepend stack item = item :: stack
 
 // Ordinary data parameters are invariant. Only the positions inferred
 // to carry effect rows participate in directional effect comparisons.
-let arguments roles index args rest seen effects solver =
+let arguments positive roles index args collected rest =
   match args with
-  | [] -> walk rest seen effects solver
+  | [] -> List.foldl prepend rest collected
   | (x, y) :: tail ->
-    if Set.member index roles then
-      arguments roles (index + 1) tail rest seen ((x, y) :: effects) solver
-    else
-      match Unify.unify x y solver with
-      | Ok next -> arguments roles (index + 1) tail rest seen effects next
-      | Err reason -> Err reason
+    let step = if Set.member index roles then Effect positive x y else Equal x y
+    arguments positive roles (index + 1) tail (step :: collected) rest
 
-walk : List Unify.Pair -> Set Unify.Pair -> Demands -> Unify.State -> ResultState
-let walk pending seen effects state =
+// A tuple can constrain later components even after an earlier mismatch.
+// A record stops at its first failing field. Save the enclosing failure
+// while checking each row so that these rules compose for nested products.
+walk : List Step -> Set (Bool * Poly.Id * Poly.Id) -> Demands -> Option Unify.Problem -> Unify.State -> Progress
+let walk pending seen effects issue state =
   match pending with
-  | [] -> Ok (effects, state)
-  | (actual, expected) :: rest ->
+  | [] -> (issue, effects, state)
+  | Effect positive x y :: rest ->
+    let pair = if positive then (x, y) else (y, x)
+    walk rest seen (pair :: effects) issue state
+  | Equal x y :: rest -> strict x y rest seen effects issue state
+  | Fields positive fields missing outer :: rest ->
+    match (issue, fields) with
+    | (None, (x, y) :: tail) ->
+      walk (Relate positive x y :: Fields positive tail missing outer :: rest) seen effects None state
+    | _ ->
+      let problem = if missing && Option.isNone issue then Some Unify.Mismatch else issue
+      walk rest seen effects (earlier outer problem) state
+  | Relate positive actual expected :: rest ->
     let (x, left, a) = Unify.resolve actual state
     let (y, right, b) = Unify.resolve expected a
-    if x = y || Set.member (x, y) seen then
-      walk rest seen effects b
+    let key = (positive, x, y)
+    if x = y || Set.member key seen then
+      walk rest seen effects issue b
     else
-      let visited = Set.insert (x, y) seen
+      let visited = Set.insert key seen
       match (left, right) with
       | (Unify.Node "->" [p, incurred, result], Unify.Node "->" [q, allowed, required]) ->
-        walk ((q, p) :: (result, required) :: rest) visited ((incurred, allowed) :: effects) b
+        let next = Effect positive incurred allowed :: rest
+        let more = Relate (not positive) p q :: Relate positive result required :: next
+        walk more visited effects issue b
       | (Unify.Node name xs, Unify.Node other ys) ->
         if name = other && (name = "*" || name = "List") && List.length xs = List.length ys then
-          walk (List.append (List.zip xs ys) rest) visited effects b
+          let add pair pending =
+            let (left, right) = pair
+            Relate positive left right :: pending
+          walk (List.foldr add rest (List.zip xs ys)) visited effects issue b
         else if FieldRow.record name && FieldRow.record other then
-          match Unify.matchRows name xs other ys rest b with
-          | Ok (more, next) -> walk more visited effects next
-          | Err reason -> Err reason
+          match Unify.matchRows x name xs other ys [] b with
+          | Ok (pairs, missing, next) ->
+            walk (Fields positive pairs missing issue :: rest) visited effects None next
+          | Err reason -> walk rest visited effects (earlier issue (Some reason)) b
         else if name = other && not (List.isEmpty xs) && List.length xs = List.length ys then
           let roles = Unify.effectParameters name b
           if Set.isEmpty roles then
-            strict x y rest visited effects b
+            strict x y rest visited effects issue b
           else
-            arguments roles 0 (List.zip xs ys) rest visited effects b
+            let more = arguments positive roles 0 (List.zip xs ys) [] rest
+            walk more visited effects issue b
         else
-          strict x y rest visited effects b
-      | _ -> strict x y rest visited effects b
+          strict x y rest visited effects issue b
+      | _ -> strict x y rest visited effects issue b
+
+let compareTypes actual expected state = walk [Relate true actual expected] Set.empty [] None state
 
 internal collect : Poly.Id -> Poly.Id -> Demands -> Unify.State -> ResultState
-let collect actual expected demands state = walk [(actual, expected)] Set.empty demands state
+let collect actual expected demands state =
+  match compareTypes actual expected state with
+  | (None, reversed, next) -> Ok (List.foldl prepend demands reversed, next)
+  | (Some why, _, _) -> Err why
 
 type Bounds = Dict Poly.Id (List Poly.Id)
 
-let satisfy openInputs key row state =
+let satisfy key row state =
   match Unify.effects row state with
   | Err issue -> Err issue
   | Ok (lower, next) ->
-    let pending = Set.member key openInputs
-    if lower.tail = None && Set.isEmpty lower.labels && (pending || Unify.quantified key next) then
+    if lower.tail = None && Set.isEmpty lower.labels && Unify.quantified key next then
       Ok next
-    else if lower.tail = None && pending then
-      let (_, cell, a) = Unify.resolve key next
-      match cell with
-      | Unify.Free level ->
-        let (tail, b) = Unify.fresh level a
-        let (openRow, c) = Unify.effectNode lower.labels (Some tail) b
-        Unify.unify key openRow c
-      | _ -> Unify.unify key row a
     else
       Unify.unify key row next
 
-let resolve openInputs key contributions result =
+let resolve key contributions result =
   match result with
   | Err reason -> Err reason
   | Ok state ->
     match Unify.unionEffects Set.empty contributions state with
     | Err reason -> Err reason
-    | Ok (row, next) -> satisfy openInputs key row next
+    | Ok (row, next) -> satisfy key row next
 
 let close lower upper bounds solver =
   if not (Set.isEmpty (Set.difference lower.labels upper.labels)) then
@@ -124,15 +151,10 @@ let relate lower upper bounds solver =
         let (value, b) = Unify.effectNode missing lower.tail a
         Ok (Dict.insert id (value :: Dict.getOr [] id bounds) bounds, b)
 
-solve : Option Poly.Id -> Demands -> Bounds -> Unify.State -> Result Unify.State Unify.Problem
-let solve residual demands bounds solver =
+solve : Demands -> Bounds -> Unify.State -> Result Unify.State Unify.Problem
+let solve demands bounds solver =
   match demands with
-  | [] ->
-    let (openInputs, next) =
-      match residual with
-      | Some id -> if Dict.isEmpty bounds then (Set.empty, solver) else Unify.futureInputs id solver
-      | None -> (Set.empty, solver)
-    Dict.foldl (resolve openInputs) (Ok next) bounds
+  | [] -> Dict.foldl resolve (Ok solver) bounds
   | (lower, upper) :: rest ->
     match Unify.effects lower solver with
     | Err problem -> Err problem
@@ -142,7 +164,7 @@ let solve residual demands bounds solver =
       | Ok (allowed, second) ->
         match relate used allowed bounds second with
         | Err problem -> Err problem
-        | Ok (more, next) -> solve residual rest more next
+        | Ok (more, next) -> solve rest more next
 
 // A callback parameter and its result can require opposite inequalities
 // between the same two open rows. Resolve that equality before collecting
@@ -169,20 +191,88 @@ let equalities pending seen state =
         else
           equalities rest (Set.insert (key left, key right) seen) b
 
-let complete result demands state =
+internal finish : Demands -> Unify.State -> Result Unify.State Unify.Problem
+let finish demands state =
   match demands with
   | [] -> Ok state
-  | [_] -> solve result demands Dict.empty state
+  | [_] -> solve demands Dict.empty state
   | _ ->
     match equalities demands Set.empty state with
     | Err why -> Err why
-    | Ok next -> solve result demands Dict.empty next
+    | Ok next -> solve demands Dict.empty next
 
-internal application : Poly.Id -> Demands -> Unify.State -> Result Unify.State Unify.Problem
-let application result demands state = complete (Some result) demands state
+// During a call concrete contributions grow the shared row, leaving room
+// for subsequent arguments. An open effect forwards the complete row. Its
+// fixed prefix must be accounted for before binding the remaining tail.
+internal type Call = { bounds : List Poly.Id, start : Int, supplied : List Poly.Id }
 
-internal finish : Demands -> Unify.State -> Result Unify.State Unify.Problem
-let finish demands state = complete None demands state
+contribute : Unify.Effects -> Unify.Effects -> Unify.State -> Result Unify.State Unify.Problem
+let contribute used allowed state =
+  if Option.isSome used.tail then
+    Unify.forward used allowed state
+  else
+    let missing = Set.difference used.labels allowed.labels
+    if Set.isEmpty missing then
+      Ok state
+    else
+      match allowed.tail with
+      | None -> Err Unify.Mismatch
+      | Some id ->
+        let (_, cell, next) = Unify.resolve id state
+        match cell with
+        | Unify.Free level ->
+          let (tail, a) = Unify.fresh level next
+          let (extended, b) = Unify.effectNode missing (Some tail) a
+          Unify.unify id extended b
+        | _ -> Err Unify.Mismatch
+
+recordBound : Call -> Unify.Effects -> Unify.State -> Call
+let recordBound call allowed state =
+  match allowed.tail with
+  | None -> call
+  | Some id ->
+    if id < Poly.Id call.start || Unify.quantified id state then
+      { call with supplied = id :: call.supplied }
+    else
+      { call with bounds = id :: call.bounds }
+
+// Keep all the earlier constraints for diagnostics and editor types.
+// A rejected argument can still supply an effect shared by a later one.
+internal type Supply = Result (Call * Unify.State) (Unify.Problem * Call * Unify.State)
+
+argument : Call -> Demands -> Unify.State -> Supply
+let argument call demands solver =
+  match demands with
+  | [] -> Ok (call, solver)
+  | (lower, upper) :: rest ->
+    match Unify.effects lower solver with
+    | Err why -> Err (why, call, solver)
+    | Ok (used, a) ->
+      match Unify.effects upper a with
+      | Err why -> Err (why, call, solver)
+      | Ok (allowed, b) ->
+        match contribute used allowed b with
+        | Err why -> Err (why, call, solver)
+        | Ok next -> argument (recordBound call allowed next) rest next
+
+internal supply : Call -> Poly.Id -> Poly.Id -> Unify.State -> Supply
+let supply call actual expected state =
+  let more = { call with supplied = actual :: call.supplied }
+  let (issue, reversed, solver) = compareTypes actual expected state
+  match argument more (List.reverse reversed) solver with
+  | Ok (updated, next) ->
+    match issue with
+    | None -> Ok (updated, next)
+    | Some why -> Err (why, updated, next)
+  | Err (why, updated, next) -> Err (Option.withDefault why issue, updated, next)
+
+internal application : Call -> Poly.Id -> Unify.State -> Result Unify.State Unify.Problem
+let application call result state =
+  if List.isEmpty call.bounds then
+    Ok state
+  else
+    let (kept, next) = Unify.applicationInputs call.supplied result state
+    Unify.closeBounds kept call.bounds next
 
 internal check : Poly.Id -> Poly.Id -> Unify.State -> Result Unify.State Unify.Problem
 let check actual expected state =

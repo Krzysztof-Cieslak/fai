@@ -177,8 +177,19 @@ workspace offline for that host. They must produce identical locks covering
 every member. With those pins frozen, both clients check each publishable
 library's source directory independently, then every complete member,
 including private examples, executable scopes and test sources. All diagnostics,
-including warnings, must agree. The comparison retains the native lock and
+including warnings, must agree. Two package queries also check the inferred
+effects of `CompressionStreamSpec.collect` and `GzipSpec.producer`. A pure
+callback must keep a reader's effect open, and creating a response must
+leave the write effects on the deferred function.
+The comparison retains the native lock and
 source checksums. Test bodies and integration programs have separate runners.
+
+In the package build comparison, a module shadows a prelude name and exports
+an integer formatter. A whole-package check reports the warning. An executable
+only reports it when the file remains linked: passing the formatter as a
+function or changing the argument to `n + 1` keeps it live. Forwarding `n`
+directly lets the primitive replace the call. The comparison builds and runs
+both versions across edits and reversion.
 
 The **Private compiler compatibility** workflow reads the release host
 catalog. While the workflow is outside the default branch, push a reviewed
@@ -301,6 +312,22 @@ identity. Outputs go under `target/bootstrap/reports/` and can be regenerated.
   `CapturedDispatch` fixture captures a different integer on each iteration.
   It checks both the allocation delta and the order of the receiver effect,
   intervening statement and argument effects.
+  `Forwarding` exercises a shared callback bound and a deferred response
+  through JIT and two native builds, one with inlining disabled. The
+  [callback generator](../scripts/bootstrap_effects.py) tests 2,391 distinct
+  definitions in a changing workspace. For each revision the Rust compiler
+  checks the same source afresh. Compare inferred signatures on accepted
+  definitions and ordered diagnostic codes, byte ranges and messages on
+  rejected ones. An unchanged request must execute no queries, and restoring
+  the first revision must reproduce its bindings and diagnostics.
+  A second [comparison](../scripts/bootstrap_equations.py) constructs every
+  ordered pair of 48 branch expressions over three shared parameters. An
+  independent substitution algorithm checks 400 principal types, 1,768
+  incompatible types and 136 occurs-check failures. It checks every argument
+  and result together, including repeated variables. The Rust and Fai checks
+  must agree on each accepted signature and every diagnostic's message, code
+  and exact UTF-8 range. Rejected definitions must stay out of the checked
+  binding table.
   `services.json` records the inputs, controls, executable
   identity, timings, allocation counters and query events. See the
   [compiler guide](../compiler/README.md#compiler-services) for the private

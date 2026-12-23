@@ -43,9 +43,17 @@ internal type Typed = {
   types : Dict Int Poly.Ty
 }
 
+// A document can retain solved types from a rejected body. This view
+// has no callable signature, targets, representation or lowering input.
+internal type Display = { locals : Dict Int Poly.Ty, scheme : Poly.Ty, types : Dict Int Poly.Ty }
+
+internal display : Typed -> Display
+let display typed = { locals = typed.locals, scheme = typed.signature.scheme, types = typed.types }
+
 internal type Inferred = {
   definitions : Dict Global.Name Typed,
   errors : List Functional.Problem,
+  provisional : Dict Global.Name Display,
   rejectedEffects : Dict Global.Name (Set String),
   work : Unify.Work
 }

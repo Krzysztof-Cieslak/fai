@@ -385,6 +385,49 @@ fn imports_must_match_their_definition_in_another_unit() {
     reject(&program, "incompatible JIT import signature");
 }
 
+fn wide_signature() -> Value {
+    json!({"name":"digits","params":[],"returns":vec!["i64"; 8],"tail":cfg!(target_arch = "x86_64")})
+}
+
+#[test]
+fn a_wide_direct_call_needs_a_definition_in_the_image() {
+    let mut program = image();
+    program["units"][0]["imports"] = json!([wide_signature()]);
+    reject(&program, "missing JIT definition for wide or private call");
+}
+
+#[test]
+fn a_cross_unit_call_preserves_all_eight_integer_results_in_order() {
+    let mut program = image();
+    let constants: Vec<_> = (1..=8).map(|n| json!({"const":["i64",n]})).collect();
+    let producer = json!({
+        "signature":wide_signature(), "slots":[], "export":true,
+        "blocks":[{"params":[],"ops":constants,"exit":{"return":[0,1,2,3,4,5,6,7]}}]
+    });
+    program["units"][1]["functions"].as_array_mut().unwrap().push(producer);
+    program["units"][0]["imports"] = json!([wide_signature()]);
+    // The two uniform arguments are followed by results 2..9. Shift in
+    // each digit so that even a permutation changes the expected word.
+    let mut ops = vec![json!({"call":["digits",[]]})];
+    let mut prefix = 2;
+    let mut next = 10;
+    for digit in 3..10 {
+        ops.push(json!({"imm":["shl",prefix,4]}));
+        ops.push(json!({"bin":["or",next,digit]}));
+        prefix = next + 1;
+        next += 2;
+    }
+    ops.push(json!({"imm":["eq",prefix,0x1234_5678]}));
+    program["units"][0]["functions"][0]["blocks"] = json!([
+        {"params":["i64","i64"],"ops":ops,"exit":{"branch":[next,[1,[]],[2,[]]]}},
+        {"params":[],"ops":[{"const":["i64",1]}],"exit":{"return":[0]}},
+        {"params":[],"ops":[],"exit":"trap"}
+    ]);
+    let result = invoke(&program);
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stdout.is_empty() && result.stderr.is_empty());
+}
+
 #[test]
 fn duplicate_export_is_rejected() {
     let mut program = image();
