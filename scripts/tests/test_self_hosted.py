@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import sys
 import tempfile
@@ -308,3 +309,73 @@ class StandardCases(unittest.TestCase):
         self.report["results"][0]["path"] = "<std>/Library.fai"
         with self.assertRaisesRegex(ValueError, "invalid"):
             compiler_tests.check_standard(self.report, self.sites)
+
+
+class ReleaseAssemblyTests(unittest.TestCase):
+    """Native binaries differ by host. All hosts must agree on the Fai program."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.source = self.root / "inputs"
+        self.source.mkdir()
+        self.version = "0.3.0-alpha"
+        self.commit = "c" * 40
+        self.enterContext(patch.object(release, "git", return_value=self.commit))
+        self.enterContext(patch.object(self_hosted, "sources", return_value="a" * 64))
+        for path in ("scripts/release-targets.json", "bootstrap/producer.json"):
+            (self.root / path).parent.mkdir()
+            shutil.copyfile(compiler.ROOT / path, self.root / path)
+        shutil.copytree(compiler.ROOT / "scripts/install", self.root / "scripts/install")
+        for host in release.config(self.root)["targets"]:
+            target = host["target"]
+            digest = hashlib.sha256(target.encode()).hexdigest()
+            pin = self_hosted.pinned(self.root, target)
+            observations = dict.fromkeys(("signatures", "locals", "reachable", "typed", "owned", "representations"),
+                                         "b" * 64)
+            report = {
+                "version": self.version, "commit": self.commit, "target": target, "dirty": False,
+                "minimumSystem": host["minimumSystem"],
+                "buildInfo": {"version": self.version, "profile": "release", "target": target,
+                              "debugAssertions": False, "sourceId": "a" * 64,
+                              "toolBuildId": digest, "backendBuildId": digest,
+                              "selfHosted": {"compilerSha256": digest, "adapterSha256": digest, "sdkSha256": digest}},
+                "selfBuild": {"producer": pin["compiler"]["executableSha256"], "first": "d" * 64,
+                              "second": digest, "third": digest, "snapshot": digest, "objects": 5,
+                              "objectDigest": digest, "semantics": {**observations, "definitions": 4, "blocks": 16}},
+            }
+            for kind, prefix in (("compiler", "fai"), ("installer", "fai-installer")):
+                extension = "zip" if "windows" in target else "tar.gz"
+                path = self.source / f"{prefix}-{self.version}-{target}.{extension}"
+                path.write_bytes((kind + target).encode())
+                report[kind] = {"name": path.name, "size": path.stat().st_size, "sha256": release.sha(path),
+                                "executableSha256": digest}
+            (self.source / f"target-{target}.json").write_text(json.dumps(report))
+
+    def assemble(self):
+        return release.assemble(self.version, self.source, self.root / "out", self.root)
+
+    def test_allow_native_objects_to_differ_across_all_six_hosts(self):
+        manifest = self.assemble()
+        self.assertEqual(manifest["tag"], "v0.3.0-alpha")
+        self.assertEqual(len({item["buildInfo"]["selfHosted"]["compilerSha256"]
+                              for item in manifest["targets"].values()}), 6)
+        self.assertEqual(manifest["minimumInstaller"], "0.3.0-alpha")
+
+    def test_ownership_disagreement_blocks_assembly_despite_exact_native_rebuilds(self):
+        path = self.source / f"target-{HOST}.json"
+        report = json.loads(path.read_bytes())
+        report["selfBuild"]["semantics"]["owned"] = "e" * 64
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(release.ReleaseError, "disagree"):
+            self.assemble()
+        self.assertFalse((self.root / "out/release.json").exists())
+
+    def test_a_consistently_stale_source_digest_still_fails(self):
+        with patch.object(self_hosted, "sources", return_value="f" * 64), \
+                self.assertRaisesRegex(release.ReleaseError, "selected compiler sources"):
+            self.assemble()
+
+    def test_incomplete_matrix_cannot_be_published(self):
+        (self.source / "target-x86_64-apple-darwin.json").unlink()
+        with self.assertRaisesRegex(release.ReleaseError, "incomplete release matrix"):
+            self.assemble()
