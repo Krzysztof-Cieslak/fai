@@ -56,6 +56,9 @@
 
 ### Fixed
 
+- Shorten Unix daemon socket names when a prerelease version and the
+  temporary directory would exceed the platform path limit. The endpoint
+  still distinguishes workspaces and compiler builds.
 - Reject recursive equations that require infinite types (`FAI3002`), such
   as `let bad x = [bad x]`. Give recursive functions a consistent argument
   and result type, and declare any capability effects reached through peers.

@@ -790,7 +790,10 @@ with `Content-Length` framing.
 - **Unix path:** `<runtime-dir>/fai/<workspace-hash>-<compiler-version>-<build-prefix>.sock`.
   The runtime directory is selected from `FAI_RUNTIME_DIR`, `XDG_RUNTIME_DIR`,
   `TMPDIR`, then `/tmp`. Workspace and whole-tool build prefixes are 16 hexadecimal
-  characters. Different compiler builds use separate endpoints.
+  characters. If the full path would exceed 103 bytes, the filename uses
+  a 32-hex-digit digest of the same workspace, version and build components
+  followed by `.sock`. Keep the runtime directory short enough to fit
+  that name. Different compiler builds use separate endpoints.
 - **Windows name:** `fai-<workspace-hash>-<compiler-version>-<build-prefix>.sock`
   in the local named-pipe namespace.
 - **Permissions:** Unix socket files are set to `0600`. The transport is local;

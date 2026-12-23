@@ -57,15 +57,27 @@ pub fn workspace_id(root: &Utf8Path) -> String {
 pub fn socket_path(root: &Utf8Path) -> Option<PathBuf> {
     #[cfg(unix)]
     {
-        Some(runtime_dir().join(format!(
-            "{}.sock",
-            endpoint_stem(&workspace_id(root), fai_driver::running_tool_id())
-        )))
+        let stem = endpoint_stem(&workspace_id(root), fai_driver::running_tool_id());
+        Some(socket_file(&runtime_dir(), &stem))
     }
     #[cfg(not(unix))]
     {
         let _ = root;
         None
+    }
+}
+
+/// macOS has 104 bytes including the terminating NUL. Its normal temporary
+/// directory can leave too little room for a prerelease version. Preserve
+/// the selected directory and all three identity inputs in the short name.
+#[cfg(unix)]
+fn socket_file(directory: &std::path::Path, stem: &str) -> PathBuf {
+    let path = directory.join(format!("{stem}.sock"));
+    if path.as_os_str().len() < 104 {
+        path
+    } else {
+        let digest = blake3::hash(stem.as_bytes()).to_hex();
+        directory.join(format!("{}.sock", &digest[..32]))
     }
 }
 
@@ -173,6 +185,30 @@ mod tests {
             endpoint_stem("workspace", &"a".repeat(64)),
             endpoint_stem("workspace", &"b".repeat(64))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_path_preserves_the_readable_name_at_the_byte_limit() {
+        let stem = "0123456789abcdef-0.3.0-alpha-fedcba9876543210";
+        let parent = PathBuf::from(format!("/{}", "d".repeat(51)));
+        let full = parent.join(format!("{stem}.sock"));
+        assert_eq!(full.as_os_str().len(), 103);
+        assert_eq!(socket_file(&parent, stem), full);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_multibyte_directory_can_require_a_shorter_socket_name() {
+        let stem = "0123456789abcdef-0.3.0-alpha-fedcba9876543210";
+        let parent = PathBuf::from(format!("/{}λ", "d".repeat(50)));
+        assert_eq!(parent.join(format!("{stem}.sock")).as_os_str().len(), 104);
+        let short = socket_file(&parent, stem);
+        assert_eq!(short.parent(), Some(parent.as_path()));
+        assert!(short.as_os_str().len() < 104);
+        assert_ne!(short, socket_file(&parent, &stem.replace("alpha", "alpha.1")));
+        assert_ne!(short, socket_file(&parent, &stem.replace("fedc", "ffdc")));
+        assert_ne!(short, socket_file(&parent, &stem.replace("0123", "0183")));
     }
 
     #[test]
