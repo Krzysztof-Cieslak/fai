@@ -31,17 +31,17 @@ dependencies.
 
 ## 1. Overview & philosophy
 
-The `fai` binary is a single executable that operates in three roles:
+The native `bin/fai` client in a compiler installation operates in three roles:
 
 - **Client** — short-lived CLI invocations (`fai check`, `fai query refs`, …).
-- **Daemon** — a long-lived per-workspace server holding the incremental
-  (salsa) query database hot in memory. Auto-spawned on demand.
+- **Daemon** — an automatically started per-workspace server retaining a
+  Fai compiler process and its incremental query database.
 - **LSP server** — `fai lsp`, a standard Language Server over stdio for editors.
 
 Design priorities, in order: **fast feedback for AI agents**, **machine-readable
 output**, **determinism**, and a **read-only introspection surface** that agents
 can drive without risk. The CLI and the LSP share one code-intelligence engine
-(`fai-ide`), so their answers never diverge.
+through the same Fai workspace and `fai-ide` response types.
 
 Key properties:
 
@@ -107,11 +107,14 @@ each entry has the alias `name`, original module `target`, and original source `
 
 `fai build-info` prints JSON without opening a workspace: `schemaVersion`,
 `version`, `sourceId`, `toolBuildId`, `backendBuildId`, `target`, `profile`,
-`debugAssertions`, `rustcVersion`, and `nativeLibraries`. The whole-tool identity
-includes CLI, formatter, IDE and daemon sources; the native object cache retains
-its separate backend identity. Native dependency archives needed beyond system
-libraries are embedded and extracted alongside the runtime when linking, so a
-copied compiler needs the platform linker/SDK but not its original Cargo home.
+`debugAssertions`, `rustcVersion`, and `nativeLibraries`. Self-hosted releases
+also include `selfHosted: { compilerSha256, adapterSha256, sdkSha256 }`.
+`rustcVersion` identifies the native host toolchain. `sourceId` covers the
+Fai sources and the native inputs. `toolBuildId` and `backendBuildId` are
+the SHA-256 of the complete installation manifest for these builds. The
+client verifies both executables under `libexec/` and the entire `sdk/`
+before accepting a command. Copy the complete installation when relocating it.
+AOT builds require the platform linker and SDK.
 
 At a package directory, `check` and `test` select that package's targets. At a
 workspace directory they select its members; `--package` narrows the selection.

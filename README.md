@@ -1,7 +1,7 @@
 # Fai
 
 A small, strict, pure, statically typed functional language in the ML / F# / Elm
-family, with a native compiler written in Rust.
+family, with a [native compiler written in Fai](compiler/).
 
 Fai is designed for **fast, reliable development by humans and AI agents**. Its
 type system, explicit effects, and built-in contracts make code easier to reason
@@ -21,6 +21,13 @@ straightforward to generate, quick to iterate on, and practical to run.
 > when upgrading.
 
 ## Install
+
+The stable channel uses **0.2.0**, the final Rust compiler. **0.3.0-alpha**
+uses the self-hosted compiler for language and code generation work. The
+command-line host, package manager, daemon and language server still use Rust.
+See [building from source](docs/DEVELOPMENT.md#building-the-self-hosted-compiler)
+to try the checkout, or [installation](docs/INSTALLATION.md) for exact releases.
+The commands below follow the stable channel.
 
 Linux and macOS:
 
@@ -185,11 +192,12 @@ code-intelligence engine for types, definitions, references, and other queries.
 
 ### Incremental native compilation and automatic memory management
 
-The compiler uses a demand-driven [Salsa](https://github.com/salsa-rs/salsa) query
-engine, with definition-level incremental work, parallel compilation, and an
-on-disk object cache. A per-workspace daemon retains the warm database across
+The compiler's [query engine](compiler/src/foundation/Query.fai) tracks dependencies by definition.
+A per-workspace daemon keeps the Fai process and its database warm across
 commands. Stable exported signatures help keep implementation edits local, and
-comment-only edits can reuse semantic results.
+comment-only edits can reuse semantic results. The compiler submits batches of
+low-level instructions to a native adapter for parallel compilation and caches
+objects on disk.
 
 Native code comes from [Cranelift](https://cranelift.dev/): ahead-of-time for
 standalone executables, and just-in-time for `run` and `test` without a link step.
@@ -207,9 +215,9 @@ Performance is a core design goal: fast edit→check and edit→test loops, effi
 native execution, and economical memory use. We measure these across arithmetic,
 collections, strings, records, and higher-order functions.
 
-Our [benchmark suite](docs/BENCHMARK.md) compares native, ahead-of-time Fai programs
-with Rust and OCaml. Warm execution, whole-process time, and memory footprint are
-measured separately, with explicit workload definitions and correctness checks.
+The [benchmark guide](docs/BENCHMARK.md) covers compiler edits, allocation
+controls and the historical comparisons of native programs with Rust and
+OCaml. Measurements from older releases apply to the compiler that produced them.
 
 The [performance reports](docs/PERFORMANCE_REPORTS.md) retain per-workload results,
 source revisions, compiler configurations, hardware, and raw evidence so the
@@ -270,7 +278,7 @@ thin client for the `fai lsp` language server plus syntax highlighting.
 - [`docs/CLI.md`](docs/CLI.md) — the command-line and daemon reference.
 - [`docs/ERROR_CODES.md`](docs/ERROR_CODES.md) — the catalog of `FAInnnn` diagnostics.
 - [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md) — a feasibility study on bootstrapping the compiler in Fai.
-- [`docs/BOOTSTRAPPING.md`](docs/BOOTSTRAPPING.md) — implementation order and evidence required for a self-hosted incremental, optimizing compiler.
+- [`docs/BOOTSTRAPPING.md`](docs/BOOTSTRAPPING.md) — bootstrapping, independent tests and self-build verification.
 
 ## Contributing
 

@@ -23,6 +23,16 @@ Use `fai toolchain install VERSION` and `fai toolchain pin VERSION` for an exact
 project compiler, and `fai toolchain which` to explain selection. Missing compilers
 are installed explicitly; ordinary compilation never downloads a toolchain.
 
+Fai 0.2.0 is the final Rust compiler and remains stable. The self-hosted
+`0.3.0-alpha` compiler uses the existing native host tools. To admit that
+exact prerelease alongside 0.2.x, write `fai-version = "^0.2.0 || 0.3.0-alpha"`.
+An explicit `*` excludes prereleases; an omitted `fai-version` lets a local
+project use the selected compiler. Published dependencies retain their own
+requirements. Use the in-tree `packages/` workspace for alpha package work.
+In the alpha, local functions, aliases and known partial applications can
+generalize over record rows. See `samples/LocalRows.fai` for an example with
+two different record layouts. A computed local data value still has one type.
+
 For Fai 0.2.x use `web` 0.2.0 and the other maintained source packages at
 0.1.1. Those 0.1.1 releases also support Fai 0.1.x. Add one with, for example,
 `fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json
@@ -2834,11 +2844,13 @@ writing locks, and current source overlays remain authoritative during restorati
 
 `fai build-info` prints JSON describing the compiler's source digest, complete
 tool build identity, backend identity, target, profile and bundled native
-libraries. Different builds of the same version use distinct workspace daemons.
-For source-package work in the compiler repository, `python3 scripts/compiler.py
-ensure` selects a cached optimized compiler without rebuilding Rust on cache hits;
-see `docs/DEVELOPMENT.md`. A copied compiler supports JIT and AOT without its
-original Cargo directories; AOT still requires the system linker/SDK.
+libraries. `selfHosted` identifies the Fai executable, adapter and SDK by SHA-256.
+Different builds of the same version use distinct workspace daemons. Keep
+`bin/`, `libexec/`, `candidate.json` and `sdk/` together when moving an installation.
+For source-package work, `python3 scripts/compiler.py ensure --profile ci`
+selects a cached compiler; a first local build needs `python3 scripts/compiler.py
+fetch-producer` and the native build tools. See `docs/DEVELOPMENT.md`.
+Running the installation needs no Cargo directories; AOT needs the system linker/SDK.
 After activating that compiler on PATH, use `fai check`, `fai test`, and `fai fmt`
 directly. For repository packages, use `-C packages --package json`,
 `--package web`, or a package-local test file; omit `--no-daemon` for warm feedback. Python

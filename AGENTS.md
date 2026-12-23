@@ -1,17 +1,22 @@
 # Fai — Agent & Contributor Guide
 
-> **Status:** Implemented through **reuse & in-place update** (M6). The compiler front end —
-> lexer, layout, parser/AST, the incremental `parse`/`item_tree` queries, and the
-> canonical formatter (M1) — plus name resolution, the module graph, and
-> Hindley–Milner inference for the functional core (M2) are built. `fai check`
-> type-checks, and the `fai query` code-intelligence commands work. The native
-> backend (M3) is built: a typed Core IR (`fai-core`), reference counting
-> (`fai-rc`), Cranelift code generation with both AOT and JIT (`fai-codegen`), and
-> the runtime (`fai-runtime`) — so `fai build` produces a native executable and
-> `fai run` executes it. The daemon layer (M3.5) is built: a per-workspace
+> **Compiler:** `0.3.0-alpha` uses the self-hosted implementation in `compiler/src/`.
+> Work on the Fai implementation and its named tests. Fai 0.2.0 is the final Rust
+> compiler, retained as the stable release and the immutable bootstrap producer.
+> Rust language-phase crate names in historical implementation notes below refer
+> to that implementation. Do not rebuild it in CI or change it to match Fai.
+> Read `docs/BOOTSTRAPPING.md` and `docs/DEVELOPMENT.md` before compiler work.
+> The native host retains the command line, package loader, daemon and editor
+> transport until these tools migrate to Fai. The runtime and Cranelift adapter
+> remain native. Stable 0.3.0 is reserved for the tooling migration.
+>
+> The Fai compiler owns parsing, formatting, name resolution, types, incremental
+> queries, optimization, reference counting, instruction selection and test
+> synthesis. `fai build` produces a native executable and `fai run` executes
+> through a JIT worker. A per-workspace
 > `fai-server` holds the warm query database and serves a thin CLI client over
 > MessagePack JSON-RPC, backed by an on-disk content-addressed object cache;
-> `--no-daemon` runs in-process. Read commands are served **concurrently** on
+> `--no-daemon` opens a fresh workspace. Read commands are served **concurrently** on
 > cloned database snapshots (the lock is held only to sync inputs and clone a
 > snapshot, not to run the command), and an input change **cancels** in-flight
 > reads, which retry on the new revision. The data layer (M4) is built:
@@ -289,7 +294,7 @@ supported feature includes its incremental behavior, optimization and evidence.
 ## 1. What is Fai
 
 Fai is a small, **strict, pure, statically typed functional language** in the
-ML / F# / Elm family, with a native, ahead-of-time compiler written in Rust.
+ML / F# / Elm family, with a native, ahead-of-time compiler written in Fai.
 
 It deliberately has **no object orientation and no .NET/runtime host**: no
 classes, no inheritance, no namespaces. The single OO-flavored feature is the
@@ -368,7 +373,9 @@ table **and** the decision log in `docs/MEMORY.md`).
 | Determinism | Clock / random / env / IO are reachable only via capabilities |
 | Data-cell headers | Common constructors, records, and tuples use an **8-byte combined RC/metadata header**: up to 15 fields, constructor tags 0..2047, and an eight-bit scalar-slot bitmap. Wider shapes retain the descriptor-based header. Values remain uniform 64-bit boxed/immediate words. Metadata occupies the high 24 header bits; count/state occupies the low 40, with overflow checked before exceeding 2^37 ordinary references. Metadata reads sharing the count word are atomic. Generic field access, structural operations, reuse, and row updates support both layouts; a header-size-changing update copies. |
 | Standard library | Real compiled `.fai` modules under **`std/`**, embedded at build time. One **auto-imported** module, `Prelude`, owns the core types `Option`/`Result` (with their constructors), re-exports the opaque `Dict`/`Set`/`HashDict`/`HashSet` type names, and provides the free functions `identity`/`const`/`not`/`compare`; all other operations are **qualified** under per-type modules (`List.map`, `Array.map`, `Option.withDefault`, `Int.toString`, …). `Prelude`/`List`/`Array`/`Option`/`Result`/`Dict`/`Set`/`HashDict`/`HashSet`/`String`/`Bytes`/`Int`/`Float`/`Char`/`Concurrency`/`Net`/`Async`/`Stream`/`Io`/`Headers`/`Url`/`Http`/`Tls` — plus the date & time modules `Instant`/`Duration`/`LocalDate`/`LocalTime`/`LocalDateTime`/`Offset`/`OffsetDateTime`/`Period`/`DayOfWeek`/`Month`/`DateTimeFormat` — are reserved module names. **`Bytes`** is a built-in `Con` (global like `String`/`Array`, no import): an immutable contiguous **binary byte buffer**, distinct from the UTF-8 `String`, whose elements are read/written as `Int`s (0–255). It shares the inline `String` buffer representation at runtime but carries a distinct kind (so a binary buffer never compares equal to a `String`); its `Bytes` module offers `fromList`/`toList`, `fromString`/`toString` (the latter `Option String`, guarded by a UTF-8 check), `length`/`get`/`unsafeGet`, `concat`, and `slice`, built on the `Prim.bytes*` intrinsics. It is the payload type for the network capability. **Concurrency** is a capability (in the default `Runtime`): `scope`/`spawn`/`await` for structured tasks (a `scope` opens a `Nursery` and joins every task spawned into it) and bounded `Channel`s (`channel`/`send`/`recv`/`close`); `scope`/`spawn` are effect-polymorphic, forwarding the spawned body's own effect. The opaque `Task`/`Channel`/`Nursery` handle types live in the `Concurrency` module and are re-exported by `Prelude`. **`Async`** is an ordinary library module (not a capability) of high-level combinators over those primitives — `parallel`/`parallel2`/`parallel3` (fan a set of thunks out and join their results), `mapConcurrent`/`iterConcurrent` (a concurrent `List.map`/iteration), and the channel helpers `collect`/`sendAll`/`produceList`/`pipe` — each taking the `Concurrency` capability and opening its own structured scope, so the common patterns are one call rather than a hand-written nursery with manual `spawn`/`await`. It is direct-style (a unit of deferred work is an ordinary thunk `Unit -> 'a`, and a blocking step parks transparently), so it needs no monadic `Async` value or block syntax. **`Net`** is a capability (also in the default `Runtime`): TCP `listen`/`localPort`/`accept`/`connect`/`send`/`recv`/`close` and connectionless UDP `udpBind`/`udpLocalPort`/`udpSend`/`udpRecv`/`udpClose` (each datagram addressed by host/port; `udpRecv` reports the sender) over an async I/O reactor (`mio`, readiness-driven epoll/kqueue/IOCP), with `Bytes` payloads and `Result _ String` results; the opaque `Listener`/`Connection`/`UdpSocket` handle types live in the `Net` module and are re-exported by `Prelude`. Each operation runs on its task and parks on the reactor while it would block (hostname resolution for `connect` runs on the blocking pool), so a server multiplexes many connections onto the worker pool. A program that uses `Net` runs on the scheduler exactly as a concurrent one does (the execution gate triggers on `Concurrency` **or** `Net`). The few Rust **intrinsics** are prelude-private, reached only as `Prim.*` from inside `std/` (`FAI2014` elsewhere) and re-exported under clean names; a **saturated call to such a re-export is inlined to its primitive** (the intrinsic inliner), so the wrapper adds no indirection at a use site. **Two associative-container families:** the ordered `Dict`/`Set` (weight-balanced BSTs, O(log n), sorted iteration/range use) and the unordered `HashDict`/`HashSet` (flat open-addressing hash tables over `Array`, O(1) average, unspecified-but-deterministic iteration), all **`opaque`** types declared in their own modules with their node constructors hidden and re-exported by `Prelude` via transparent aliases. The hash containers build on a structural-hash primitive (`Prim.hash`, the peer of `Prim.compare`) that agrees with structural equality; they keep value semantics like `Array` (copy-on-share, in-place update when uniquely owned). The collection and `Option`/`Result` lookups offer **fused get-or-default accessors** (`Dict.getOr`/`getOrElse`, `Dict.member`, `HashDict.getOr`/`getOrElse`/`member`, `Option.getOrElse`, `Result.withDefault`/`getOrElse`/`toOption`) that return the contained value (or a default) directly, never materializing the intermediate `Option`. **`std/io/Stream.fai`** is a lazy, pull-based, effect-carrying sequence `Stream 'a 'e` (an opaque effect-carrying ADT — see Inference): pure transformers (`map`/`filter`/`take`/`drop`/`flatMap`/`zip`/`scan`/`enumerate`/…) compose, a construction kit (`empty`/`cons`/`defer`/`failed`/`unfold`) and producers (`fromList`/`range`/`iterate`/…) build streams, and terminal consumers (`fold`/`toList`/`forEach`/`find`/…) return `Result _ String` (`Err` on a mid-stream `Fail`). Progressive **file/stdio I/O** layers on it: `FileSystem` grows chunked handle ops (`openRead`/`openWrite`/`openAppend` → the opaque `Reader`/`Writer` handle types in the dependency-free **`Io`** module, re-exported by `Prelude`; `readChunk`/`writeChunk`, an empty `Bytes` is EOF; `closeReader`/`closeWriter`), and `Console` grows `write`/`writeError`/`readLine` (stdin) — each blocking call parks on the blocking pool inside a task and runs inline otherwise (the `readFile` dispatch), so streaming I/O is transparently async with no awaitable type. Lazy sources (`fileLines`/`ofReader`/`fileBytes`/`stdinLines`, `decodeUtf8Lines` buffering UTF-8 across chunks) and sinks (`toWriter`/`toFile`/`appendToFile`/`toFileText`/`writeLinesToFile`/`toStdout`/`toStdoutLines`/`toStderr`) bridge streams and I/O; a handle closes when its stream is dropped (reference counting). A `KIND_FILE` runtime cell owns the `BufReader`/`BufWriter` like the `Net` handles. A **NodaTime-style date & time library** lives under **`std/datetime/`** (each type its own module, the names re-exported by `Prelude`): the **opaque, validated value types** `Instant` and `Duration` (a UTC timeline point and a fixed elapsed length, each nanosecond-precision and stored as a whole-day count plus a nanosecond-of-day, so the range is vast), `LocalDate` (an epoch-day count, with the civil↔days calendar conversion), `LocalTime` (a nanosecond-of-day), `LocalDateTime`, `Offset` (whole seconds from UTC, ±18h), `OffsetDateTime` (a local date-time plus an offset, compared by instant), and the calendar-aware `Period` (independent year…nanosecond components, applied with `addToDate`/`addToDateTime`), plus the `DayOfWeek`/`Month` enums (constructors reached qualified). Each type renders and reads ISO-8601 (`toString`/`parse`), and **`DateTimeFormat`** adds a custom pattern mini-language (`yyyy`/`MM`/`MMMM`/`dd`/`HH`/`hh`/`mm`/`ss`/`fff`/`tt`/`EEEE`, quoted literals). It is pure but for `Instant.now`/`OffsetDateTime.now`, which take the `Clock` capability — extended with `localOffset : Unit -> Int / { Clock }` (the system UTC offset in seconds, backed by the `fai_clock_local_offset` runtime primitive) so local wall-clock time is available. Full IANA time zones / `ZonedDateTime` (with daylight-saving rules) are deferred; the library is offset-based. The concurrency surface is rounded out with a **scheduler timer** and **task cancellation**: `Clock` gains `sleep` (parks a task on the reactor timer, or sleeps the thread when run inline), `Concurrency` gains `cancel` (cooperative, sticky cancellation that propagates down the task tree — a cancelled task's next blocking call returns a cancellation `Err` so it unwinds), and `Async` gains `timeout`/`race` built on them. A **`Tls`** capability (in the default `Runtime`) wraps a sans-I/O **rustls** engine (the `ring` provider): `client`/`clientWithRoots`/`server` start a session and `feedIncoming`/`takeOutgoing`/`readPlaintext`/`writePlaintext`/`state` step it over in-memory buffers, so Fai drives the handshake and shuttles ciphertext over the existing `Net` transport (the opaque `TlsSession` handle lives in the `Tls` module, re-exported by `Prelude`). On these, **`std/networking/Http.fai`** is a pure-Fai HTTP/1.1 client and server (over `Net`, with HTTPS over `Tls`): a `Request`/`Response` carry a parsed **`Url`** (opaque, `std/networking/Url.fai`: scheme/userinfo/host/port/path/query/fragment, parse/resolve/`toString`, percent-encoding), case-insensitive **`Headers`** (opaque, `std/networking/Headers.fai`, order- and duplicate-preserving), and a streaming `Stream Bytes` body; framing is written against an abstract `Transport` (recv/send/close), with a **`plainTransport`** over a TCP `Connection` and a **`tlsTransport`** that drives the TLS handshake and shuttles ciphertext over the same `Connection`. The client (`get`/`getWith`/`post`/`postForm`/`request`/`requestWith`/`requestOnce`, connection-per-request) picks plain-vs-TLS by the URL scheme at runtime, so its surface is uniformly `/ { Net, Tls }` (`plainTransport` over-declares the `Tls` effect it never performs so the two transports unify in the scheme branch); `getWith`/`requestWith` take extra trusted roots (a private CA or a self-signed server). It **follows redirects** automatically (up to a hop limit): a 301/302/303 becomes a `GET`, a 307/308 is followed only for a bodyless method (the consumed body cannot be replayed), a relative `Location` is resolved against the request URL, and `Authorization` is dropped on a cross-origin hop (along with the hop-specific `Host`/`Content-Length`/`Transfer-Encoding`); each redirect response is dropped (closing its connection) before re-requesting, and `requestOnce` is the single-shot, no-follow escape hatch. **Authorization and form helpers** round out the request side — `basicAuth`/`bearer` build an `Authorization` header value (over a `base64Encode`), `formBody`/`postForm` build an `application/x-www-form-urlencoded` body, and `field`/`filePart`/`multipartBody`/`postMultipart` build a `multipart/form-data` body (each `Part` carrying an optional filename and content type, framed with a `randomBoundary`). The server (`serve`/`serveListener` for HTTP, `serveTls`/`serveListenerTls` presenting a PEM cert+key for HTTPS) runs a task per connection with graceful shutdown via cancellation. A **received** body is a **lazy `Stream Bytes`** decoded on demand per its framing — **chunked** transfer-encoding, `Content-Length`, or read-to-EOF — so a client streams a large response without buffering it whole (the body owns the connection, which closes when the body is dropped); a server request body is read in full so the transport is free for the response. A **sent** body is framed with `Content-Length` (the stream is drained first) by default, or streamed **chunked** without buffering when its headers select `Transfer-Encoding: chunked` (`chunkedResponse`, or the header on a request) — driven a piece at a time by `Stream.uncons`, which unions the body's own effect with the transport's `{ Net, Tls }` (a `fold`/`forEach` consumer cannot, as it ties the element action and the stream to one effect). A **connection-pooling client** layers on the same machinery: `withClient` opens a structured scope holding a pool actor (a task that owns the idle keep-alive connections, reached over one command channel) and hands the callback an opaque `Client`; `getOn`/`requestOn`/`postOn` reuse an idle connection to the request's origin (scheme/host/port) when one is available and open a fresh one otherwise (a pooled request is sent keep-alive rather than `Connection: close`), and a pooled response body returns its connection to the pool when fully read — closing it instead on an early drop or a read error. A reused connection that fails before any response byte is retried once on a fresh connection, and every connection is closed when the scope exits. HTTP/2 and a cross-`withClient` shared pool are noted as follow-up work. |
-| Compilation model | **Demand-driven (salsa) query engine**; per-workspace **daemon** holds the DB hot, thin CLI client; **content-addressed on-disk cache**; **JIT** for `run`/`test`, **AOT** for `build`; incremental at definition/SCC granularity |
+| Compilation model | **Demand-driven Fai query engine**; per-workspace **daemon** retains the compiler database; **content-addressed on-disk cache**; **JIT** for `run`/`test`, **AOT** for `build`; incremental at definition/SCC granularity |
+| Compiler distribution | Start from the verified 0.2.0 binary per host. Install the second generation and require a matching third generation for releases. Preserve `bin/`, `libexec/`, `candidate.json` and `sdk/` together. Native Cargo builds use only the default members and exclude `rust-reference`. |
+| Prereleases | An absent `fai-version` permits a selected prerelease. Authored constraints, including `*`, follow SemVer prerelease rules. The repository packages explicitly admit `0.3.0-alpha`; published tags keep their original constraints. |
 | Tooling | `fai build/run/check/fmt/test/lsp` + read-only `fai query …` (code intelligence); per-workspace daemon (MessagePack JSON-RPC); global `--message-format=json`; stable error codes `FAInnnn`. Full reference: **`docs/CLI.md`** |
 | Dependency resolution | One selected source per logical package in each root/platform graph. Root normal and development constraints resolve together; consumed dependencies contribute only normal edges. Conservative solving first retains pins; targeted updates prioritize requested keys, and full updates prefer root dependencies before transitive keys. Providers supply immutable metadata and explicit branch bindings; retrieval failures never become silent version fallback. |
 | Package storage | Versioned lock records validate graph-local references, aliases, reachability and normal cycles. `fai-package-store` uses installed Git for exact raw source snapshots, canonical tree checksums and immutable observed release mappings. Metadata publication is journaled and compare-and-replace; recovery retains conflicting user edits. |
@@ -1097,11 +1104,14 @@ address to TCP connection and TLS server-name construction, including pooled req
 
 ## 5. Repository layout
 
-A single Cargo workspace. Each crate owns one compiler phase or tool.
+The Fai compiler package and the native Cargo workspace share a repository.
+The Rust compiler phase crates remain available for historical comparison.
 
 ```
 fai/
 ├── AGENTS.md            # this file
+├── compiler/            # self-hosted compiler: src/, tests/, bench/ and native perceus/ tests
+├── bootstrap/           # producer manifest, fixtures and comparative evidence
 ├── samples/             # language by example (canonical, tested .fai tour)
 ├── std/                 # standard library: real .fai modules (grouped into subfolders), embedded at build time
 │   ├── core/            # auto-imported core: Prelude, Option, Result
@@ -1150,9 +1160,9 @@ fai/
 │   └── fai-lsp/         # language server (reuses fai-ide)           (M8)
 ```
 
-Each phase crate (`fai-syntax`, `fai-resolve`, `fai-types`, `fai-core`,
-`fai-rc`, `fai-codegen`) defines its phase as **salsa query groups** plugged into
-`fai-db`; see §9.
+The native client in `fai-cli` selects the verified installation. `fai-driver`
+owns the bridge to Fai, `fai-db` retains source inputs, `fai-ide` shares result
+types, and `fai-clif-adapter` translates low-level instructions to machine code.
 
 `Http.withClientWith` fixes additional trusted PEM roots for one pool's lifetime.
 `Http.withResponseOn` consumes a single response in a callback: completion permits
@@ -1615,23 +1625,19 @@ failure remains committed. Cleanup errors have a separate field.
 
 ```
 source (.fai)
-  → lex                 (fai-syntax)   tokens + spans
-  → parse               (fai-syntax)   AST, with error recovery
-  → resolve             (fai-resolve)  modules, names, public/private, recursion SCCs
-  → infer / typecheck   (fai-types)    HM + rows + lacks; require public sigs;
-                                       exhaustiveness; insert dictionaries & field-offset evidence
-  → desugar             (fai-core)     typed Core IR
-  → check contracts     (fai-contracts) examples/properties (at `fai test`)
-  → reference counting  (fai-rc)       insert dup/drop; reuse analysis (Perceus)
-  → codegen             (fai-codegen)  Core IR → Cranelift IR → object files
-  → link                (fai-driver)   object files + fai-runtime → native executable
+  → syntax              compiler/src/syntax       tokens, layout and AST with recovery
+  → resolve             compiler/src/resolution   names, scopes and visibility
+  → infer / typecheck   compiler/src/types        HM, rows, effects, coverage
+  → desugar / optimize  compiler/src/core         typed IR and rewrites
+  → check contracts     compiler/src/contracts    examples, properties, named tests
+  → reference counting  compiler/src/ownership    ownership, borrowing and reuse
+  → code generation     compiler/src/codegen      layouts, ABI and instructions
+  → JIT or objects      fai-clif-adapter           verified Cranelift batches
+  → link                compiler/src/driver       objects + runtime SDK → executable
 ```
 
-`fai check` stops after typecheck. `fai fmt` needs only lex+parse. `fai test`
-runs through contract checking. `fai build`/`run` run the whole pipeline.
-
-This pipeline is **not** a batch of passes pushing data forward: each phase is a
-set of **memoized salsa queries** that pull on demand (§9). `fai run`/`fai test`
+`fai check --no-examples` stops after typecheck. `fai fmt` needs only lex+parse.
+Memoized Fai queries pull on demand (§9). `fai run`/`fai test`
 take the **JIT** path (no link); `fai build` takes the **AOT** path.
 
 ## 7. Building, running, testing
@@ -1639,11 +1645,15 @@ take the **JIT** path (no link); `fai build` takes the **AOT** path.
 **The compiler (this repo):**
 
 ```sh
-cargo build                 # build all crates
-cargo test                  # unit + golden/snapshot + e2e tests
-cargo run -p fai-cli -- <args>
-cargo clippy --all-targets --all-features -- -D warnings
-cargo fmt --all
+python3 scripts/compiler.py fetch-producer   # once on a cold machine
+python3 scripts/compiler.py check-graph
+export FAI_BUILD_PROFILE=ci
+export FAI_BOOTSTRAP_TEST_CLIENT="$(python3 scripts/compiler.py ensure --profile ci)"
+export PATH="$(dirname "$FAI_BOOTSTRAP_TEST_CLIENT"):$PATH"
+fai --no-local --frozen -C compiler test tests/CompilerCommandTests.fai
+python3 scripts/compiler_tests.py             # full Fai checks; Linux x64 also supports --controls
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --all -- --check
 ```
 
 **Fai programs (the CLI we are building) — summary; full reference in `docs/CLI.md`:**
@@ -1747,8 +1757,8 @@ bundle through `scripts/compiler.py` (see `docs/DEVELOPMENT.md`). Its exact key
 includes all declared tool sources, embedded std, dependencies, profile and host
 compatibility, but excludes `packages/`. `fai build-info` exposes source, whole-tool
 and backend identities. Daemon protocol 7 and endpoint names distinguish different
-whole-tool builds of the same version. Native import libraries are embedded and
-extracted when linking, making compiler bundles independent of Cargo build paths.
+whole-tool builds of the same version. The SDK includes all native import libraries
+needed beyond the platform toolchain. A bare Cargo client requires a complete kit.
 
 - **Edition / toolchain:** Rust **edition 2024**, toolchain pinned (currently
   `1.96.0`) via `rust-toolchain.toml`; canonical Rust formatting pinned via
@@ -1808,11 +1818,10 @@ extracted when linking, making compiler bundles independent of Cargo build paths
   changes, commit them, open the pull request, monitor CI, and merge once all four
   required checks pass on the exact current head. No separate user prompt is
   needed to open or merge the PR. Resolve failures and preserve branch protection.
-- **Exception for the Fai-written compiler:** keep [stack #995](https://github.com/Krzysztof-Cieslak/fai/stack/995)
-  open as a separate line of development. Retain the existing merged base. Publish
-  subsequent PRs to that stack and monitor CI, but do not merge or enable auto-merge.
-  Landing requires the complete qualification evidence in `docs/BOOTSTRAPPING.md`
-  and explicit approval from the repository owner.
+- **Compiler release policy:** the owner approved landing the qualified
+  [compiler stack](https://github.com/Krzysztof-Cieslak/fai/stack/995)
+  and preparing 0.3.0-alpha. Preparing and qualifying a release does not
+  authorize publication. Keep the stable channel on Fai 0.2.0.
 
 ### Dependent changes: native GitHub PR stacks
 
@@ -1860,8 +1869,9 @@ the architecture is demand-driven from the front-end milestones. When in doubt,
 measure (`cargo bench`, golden timing tests, and the tracked `edit→diagnostic` /
 `edit→test` latency benchmarks).
 
-**Query spine (salsa).** Every phase is a set of **memoized queries** (pure
-`input → output`) in `fai-db`; the engine re-runs only what transitively changed.
+**Query engine.** `compiler/src/foundation/Query.fai` memoizes pure queries.
+The native host uses Salsa for input snapshots. The Fai engine re-runs only
+what transitively changed.
 Two properties carry the wins:
 
 - **Early cutoff / firewalling** — if a re-run query yields the same result, its
@@ -2097,15 +2107,15 @@ it was dropped).
 
 | To change… | Edit… |
 |---|---|
-| Tokens / literals | `fai-syntax` lexer (note the `'a'` char vs `'a` type-var rule, §below) |
-| Grammar / AST | `fai-syntax` parser + AST; update `fai-fmt`; add parser snapshot tests |
-| Name resolution / visibility | `fai-resolve` |
-| Types, rows, inference, dictionaries | `fai-types` |
-| Desugaring / IR shape | `fai-core` |
-| Reference counting / reuse | `fai-rc` |
-| Native codegen | `fai-codegen` (Cranelift) |
+| Tokens / literals | `compiler/src/syntax` (note the `'a'` char vs `'a` type-var rule, §below) |
+| Grammar / AST | `compiler/src/syntax` and `compiler/src/format`; add parser and formatting tests |
+| Name resolution / visibility | `compiler/src/resolution` |
+| Types, rows, inference, dictionaries | `compiler/src/types` |
+| Desugaring / IR shape | `compiler/src/core` |
+| Reference counting / reuse | `compiler/src/ownership` and `compiler/perceus` |
+| Native codegen | `compiler/src/codegen`; `fai-clif-adapter` for low-level Cranelift operations |
 | Runtime values / builtins / capabilities | `fai-runtime` |
-| Contracts / generators | `fai-contracts` |
+| Contracts / generators | `compiler/src/contracts` |
 | A new diagnostic | `fai-diagnostics` (allocate a code, document it) |
 | CLI subcommands / flags | `fai-cli` + `fai-driver` |
 
@@ -2408,13 +2418,13 @@ Concurrent operations cannot consume the notification in that interval. Network
 and reactor tests have bounded CI timeouts so a stalled wait fails promptly.
 
 Rust CI tests use the optimized Cargo `ci` profile while retaining debug
-assertions, overflow checks, runtime counters and leak guards. Nextest's existing
-test filters are unchanged. The test compilation packages its `ci` compiler for
-subsequent native package checks and relocation fixtures, without a second
-compiler build. Package-only jobs restore that exact profile; `package-dev`
+assertions, overflow checks, runtime counters and leak guards. The native
+test build assembles the self-hosted `ci` installation for client tests,
+Fai compiler tests, package checks and relocation fixtures. Package-only
+jobs restore that exact profile; `package-dev`
 remains a distinct, explicitly selectable local-development bundle.
 macOS/Windows derive narrower Cargo build targets from the same `cross-os`
-nextest policy and Cargo metadata. Linux still builds the whole workspace and
+nextest policy and Cargo metadata. Linux builds the native default members and
 checks that full and narrowed selectors yield identical cross-platform test
 identities; unknown selector forms and missing targets fail closed.
 The separate release-mode task-migration regression
@@ -2501,7 +2511,7 @@ A change is done when:
    `cargo test` workspace suite locally as a finalization gate — it is too slow
    (the AOT/native, algorithms, daemon, and LSP e2e suites alone take many
    minutes).** Locally, run only the **affected** crates and integration targets
-   (e.g. `cargo test -p fai-core`, `cargo test -p fai-tests --test reuse`) plus any
+   (e.g. `cargo test -p fai-installer`, `fai test -C compiler tests/ReferenceCountTests.fai`) plus any
    suite a change plausibly touches; the **full suite is CI's job** (the
    `.github/workflows/` gates run it). Prefer fast, targeted feedback over a local
    full run.
