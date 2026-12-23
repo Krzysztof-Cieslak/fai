@@ -1,0 +1,98 @@
+module LocalityChecks
+
+// This diagnostic fixture interprets only ownership operations. It never
+// emits or executes a supplied graph. Return the reconstructed blocks with
+// the report so the caller can verify the translation before using a fact.
+let number text = Option.withDefault (-2) (Int.fromString text)
+
+let ids text = if text = "-" then [] else List.map number (String.split "," text)
+
+let parse read pending reversed =
+  match pending with
+  | [] -> Some (List.reverse reversed)
+  | item :: rest ->
+    match read item with
+    | Some value -> parse read rest (value :: reversed)
+    | None -> None
+
+let step text =
+  let op slot value = Some (LocalityTests.op (number slot) value)
+  match String.split " " text with
+  | ["dup", slot] -> Some (Owned.Dup (number slot))
+  | ["drop", slot] -> Some (Owned.Drop (number slot))
+  | ["reset", slot] -> Some (Owned.Reset (number slot))
+  | ["immediate", slot, bits] -> op slot (Anf.Immediate (number bits))
+  | ["make", slot, tag, fields, storage] ->
+    let id = number slot
+    let token = if storage = "-" then None else Some (Owned.Recycled (number storage))
+    let binding = { id = id, op = Anf.Make (number tag) (ids fields), origin = id }
+    Some (Owned.Eval binding token)
+  | ["tagged", slot, tag, arg] -> op slot (Anf.Tagged (number tag) (number arg))
+  | ["tag", slot, owner] -> op slot (Anf.Tag (number owner) TagLayout.General)
+  | ["field", slot, owner, index, width] ->
+    op slot (Anf.Field (number owner) (number index) (number width))
+  | ["closure", slot, target, captures] -> op slot (Anf.Closure (number target) (ids captures))
+  | ["call", slot, target, args] -> op slot (Anf.Direct (LocalityTests.name target) (ids args))
+  | ["apply", slot, callee, args] -> op slot (Anf.Apply (number callee) (ids args))
+  | ["pack", slot, fields] -> op slot (Anf.Pack (ids fields))
+  | ["part", slot, owner, index] -> op slot (Anf.Part (number owner) (number index))
+  | ["publish", slot, arg] ->
+    let external = { inputs = [Poly.unit], output = Poly.unit, symbol = "fai_send" }
+    op slot (Anf.External external [number arg])
+  | ["hash", slot, arg] -> op slot (Anf.Native (DataOp.Hash DataOp.Guarded) [number arg])
+  | ["push", slot, array, arg] ->
+    op slot (Anf.Native (DataOp.Push DataOp.Dynamic) [number array, number arg])
+  | _ -> None
+
+let ending text =
+  match String.split " " text with
+  | ["return", slot] -> Some (Anf.Return (number slot))
+  | ["jump", label, args] -> Some (Anf.Jump (number label) (ids args))
+  | ["branch", condition, yes, no] -> Some (Anf.Branch (number condition) (number yes) (number no))
+  | ["recur", args] -> Some (Anf.Recur (ids args))
+  | ["trap"] -> Some Anf.Trap
+  | _ -> None
+
+let block text =
+  match String.split "|" text with
+  | header :: finish :: items ->
+    match (String.split " " header, ending finish, parse step items []) with
+    | ([label, params, outer], Some exit, Some steps) ->
+      Some (LocalityTests.block (number label) (ids params) (ids outer) steps exit)
+    | _ -> None
+  | _ -> None
+
+let function text =
+  match String.split ";" text with
+  | header :: entries ->
+    match (String.split " " header, parse block entries []) with
+    | ([index, captures, args, scalars], Some blocks) ->
+      let fn = LocalityTests.function (number index) (ids captures) (ids args) blocks
+      let real table slot = Dict.insert slot Anf.Real table
+      let repr = List.foldl real fn.original.repr (ids scalars)
+      Some { fn with original = { fn.original with repr = repr } }
+    | _ -> None
+  | _ -> None
+
+let definition text =
+  match String.split "#" text with
+  | name :: inputs ->
+    match parse function inputs [] with
+    | Some (entry :: rest) ->
+      let def = LocalityTests.definition name entry.original.arguments entry.blocks
+      let lambdas = Dict.fromList (List.map (fun fn -> (fn.original.id, fn)) rest)
+      Some { def with entry = entry, lambdas = lambdas }
+    | _ -> None
+  | _ -> None
+
+internal inspect : List String -> String
+let inspect frame =
+  match parse definition frame [] with
+  | Some definitions ->
+    let snapshot = List.map OwnershipSnapshot.definition definitions
+    let reports = LocalitySnapshot.render definitions
+    if snapshot = List.map OwnershipSnapshot.definition definitions then
+      JsonText.object (("definitions", JsonText.array snapshot) :: reports)
+    else
+      SourceDriver.failure "locality changed its input"
+  | None -> SourceDriver.failure "malformed locality input"

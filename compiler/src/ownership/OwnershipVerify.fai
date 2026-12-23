@@ -173,6 +173,8 @@ let validCall ctx binding =
     | Some Anf.Niche | Some Anf.PointerOption | Some Anf.Outcome | Some (Anf.Split _ _) ->
       result = Some Anf.Raw && layout = TagLayout.General
     | _ -> false
+  | Anf.Field base _ _ ->
+    word base && (word binding.id || (result = Some Anf.Real && not (Dict.member binding.id ctx.fn.original.projections)))
   | Anf.FieldAt base index ->
     reps table [base, index, binding.id] = [Some Anf.Word, Some Anf.Raw, Some Anf.Word]
   | Anf.UpdateAt base index value ->
@@ -204,7 +206,8 @@ let validCall ctx binding =
     | Some (Anf.Spread n) -> index >= 0 && index < n && Dict.get binding.id table = Some Anf.Real
     | _ -> false
   | Anf.Make _ ids ->
-    List.all (fun id -> Dict.get id table = Some Anf.Word || Dict.get id table = Some Anf.Real) ids
+    word binding.id && List.all (fun id ->
+      word id || Dict.get id table = Some Anf.Real) ids && List.all word (List.drop 64 ids)
   | Anf.Compare _ left right -> Dict.get left table = Dict.get right table && not (special left)
   | Anf.Arithmetic _ left right ->
     (result = Some Anf.Raw || result = Some Anf.Real) && reps table [left, right] = [result, result]
@@ -354,8 +357,8 @@ let destination types cells checked step =
         match binding.op with
         | Anf.Make tag fields ->
           let word id = Dict.get id types = Some Anf.Word
-          let empty id = Set.member id state.empty
-          if index < 0 || tag < 0 || tag > 2047 || List.length fields > 15 || not (word binding.id && List.all word fields) then
+          let empty id = word id && Set.member id state.empty
+          if index < 0 || tag < 0 || tag > 2047 || List.length fields > 15 || not (word binding.id) then
             None
           else if Option.withDefault false (Option.map empty (List.head (List.drop index fields))) then
             Some { state with pending = Dict.remove binding.id state.pending }

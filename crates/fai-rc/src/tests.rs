@@ -123,11 +123,12 @@ pub(crate) fn pure_total(src: &str, name: &str) -> bool {
 pub(crate) fn mutual_member_groups(src: &str) -> Vec<Vec<String>> {
     let (db, file) = db_with(src);
     assert_well_typed(&db, file).unwrap_or_else(|e| panic!("{e}\n{src}"));
-    crate::mutual_groups(&db, file)
+    let groups = crate::mutual_groups(&db, file)
         .groups
         .iter()
         .map(|g| g.members.iter().map(|m| m.name.as_str().to_owned()).collect())
-        .collect()
+        .collect();
+    fai_test_cases::value("mutualGroups", src, "", groups)
 }
 
 /// For the group containing `member` in `src`, whether the combined function is
@@ -150,7 +151,7 @@ pub(crate) fn mutual_combined(src: &str, member: &str) -> (bool, bool, bool) {
         let signature = crate::borrow_signature(&db, file, m.name);
         check_sound(&db, &crate::rc_lowered(&db, &w, &signature)).is_ok()
     });
-    (sound, flattened, wrappers_sound)
+    fai_test_cases::value("combinedLoop", src, member, (sound, flattened, wrappers_sound))
 }
 
 #[test]
@@ -323,6 +324,10 @@ fn check_uniform_loop_slots(src: &str) {
     assert!(matches!(rc.entry().body.kind, K::Join { .. }), "{}", pretty_def(&rc));
     check_words(&rc.entry().body, slots);
     assert!(rc.data_shapes[0].iter().all(|(l, _)| !slots.contains(l)));
+    // The alternate backend gives each member its own block parameters.
+    // Transfer the member set to check every incoming edge and wrapper.
+    let names: Vec<_> = group.members.iter().map(|id| id.name.as_str()).collect();
+    fai_test_cases::program("loopTransfers", src, "", names);
 }
 
 #[test]

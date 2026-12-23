@@ -5,6 +5,7 @@ import hashlib
 import re
 
 import bootstrap_expression as expression
+import bootstrap_mutual as mutual
 import bootstrap_ownership as ownership
 from bootstrap_native import check
 from bootstrap_observations import same
@@ -29,6 +30,7 @@ CASES = {
     "tests::reused_binding_is_duplicated_once": "raw-sum",
     "cases::trmc_nested_two_deep_exact_shape": "inner-list-reuse",
     "cases::lenpres_map_does_not_preserve": "mapped-length",
+    mutual.LAMBDA: "reduced-lambda",
 }
 
 
@@ -49,6 +51,7 @@ SITES = {
     "one-descriptor": (CODEGEN, 'assert_eq!(reads, 2,'),
     "borrowed-slot": ("crates/fai-rc/src/borrow_slots.rs", 'assert!(out.contains("(field 1"),'),
     "mapped-length": ("crates/fai-rc/src/cases.rs", "assert_eq!(lenpres_sig("),
+    "reduced-lambda": ("crates/fai-rc/src/cases.rs", 'assert!(groups.is_empty(), "a member with a lambda is not flattened:'),
     "reuse_tests::record_update_copies_when_shared": ("crates/fai-codegen/src/reuse_tests.rs",
                                                        "assert_eq!(s - u, 1,"),
     "tests::record_update_copies_a_shared_record": (CODEGEN, "assert_eq!(allocs_s - allocs_u, 1,"),
@@ -405,6 +408,9 @@ def reviewed(corpus, results):
                     check(CASES[test] == "mapped-length", "unreviewed map control")
                     map_control(corpus[binary][test], result, result["controls"]["no-map-reuse"])
                     counts["mapped-length"] += 1
+                elif "no-inline" in result.get("controls", {}):
+                    mutual.control(corpus[binary][test], result, result["controls"]["no-inline"])
+                    counts["reduced-lambda"] += 1
                 else:
                     counts[verify(corpus[binary][test], result)] += 1
     return dict(counts)

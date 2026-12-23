@@ -109,6 +109,12 @@ def group(op, args, result, types):
     elif op[0] == "native" and op[1][0] in {"payloadBit", "payloadInt"}:
         check(result == "int" and [types[i] for i in args] == ["result"],
               "nested result inspection needs a scalar payload carrier")
+    elif op[0] == "field":
+        check(result in ("word", "float") and [types[i] for i in args] == ["word"],
+              "field requires a boxed parent and a valid result")
+    elif op[0] == "make":
+        check(result == "word" and all(types[i] == "word" or (index < 64 and types[i] == "float")
+                                       for index, i in enumerate(args)), "invalid constructor slots")
     elif op[0] == "pack":
         check(1 <= len(args) <= 8 and result == ["fields", len(args)] and all(types[i] == "word" for i in args),
               "owned fields must be uniform slots")
@@ -263,7 +269,8 @@ def destinations(block, types):
             index = slots[reg]
             check(op[0] == "make" and 0 <= op[1] <= 2047 and len(inputs) <= 15
                   and type(index) is int and 0 <= index < len(inputs)
-                  and all(types[i] == "word" for i in [reg, *inputs]) and inputs[index] in empty,
+                  and types[reg] == types[inputs[index]] == "word" and inputs[index] in empty
+                  and all(types[i] in ("word", "float") for i in inputs),
                   "invalid recursive field or layout")
             ready.add(reg)
     check(ready == slots.keys(), "recursive cell was not constructed in this block")

@@ -190,7 +190,8 @@ mod tests {
         let mut db = fai_db::FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let file = db.add_source("M.fai".into(), source.into());
-        shape(&db, &Ty::Adt(AdtRef::new(file, Symbol::intern("T"))))
+        let layout = shape(&db, &Ty::Adt(AdtRef::new(file, Symbol::intern("T"))));
+        fai_test_cases::value("constructorShape", source, "T", layout)
     }
 
     #[test]
@@ -246,8 +247,21 @@ mod tests {
     #[test]
     fn generic_structural_fields_can_arrive_as_raw_floats() {
         let fields = vec![Ty::Var(fai_types::TyVarId(0)); 9];
+        let mut ty = fields
+            .iter()
+            .map(|field| {
+                let Ty::Var(id) = field else { panic!("expected a type variable") };
+                format!("var:{}", id.0)
+            })
+            .collect::<Vec<_>>();
+        ty.push(format!("tuple:{}", fields.len()));
         assert_eq!(
-            structural_shape(fields.iter()),
+            fai_test_cases::classification(
+                "structuralShape",
+                &ty,
+                fields.len(),
+                structural_shape(fields.iter())
+            ),
             Some(DataShape {
                 max_tag: 0,
                 max_fields: 9,
@@ -310,7 +324,8 @@ mod tests {
         let mut db = fai_db::FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let file = db.add_source("M.fai".into(), source.into());
-        super::is_resource_free(&db, &Ty::Adt(AdtRef::new(file, Symbol::intern("T"))))
+        let plain = super::is_resource_free(&db, &Ty::Adt(AdtRef::new(file, Symbol::intern("T"))));
+        fai_test_cases::value("resourceFree", source, "T", plain)
     }
 
     #[test]

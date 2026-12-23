@@ -46,15 +46,18 @@ let immediate site n builder = Anf.add site Anf.Word (Anf.Immediate (2 * n + 1))
 
 let boxed site args builder = Anf.adapt site (Anf.words (List.length args)) args builder
 
-let make site tag args builder =
+let cell site tag mask args builder =
   if List.isEmpty args then
     immediate site tag builder
   else
-    let (fields, next) = boxed site args builder
+    let (fields, next) = Anf.adapt site (Anf.slots mask (List.length args)) args builder
     Anf.add site Anf.Word (Anf.Make tag fields) next
 
-variant : Context -> Int -> Algebra.Alternative -> List Int -> Build -> Int * Build
-let variant ctx site head args builder =
+let make site tag args builder = cell site tag 0 args builder
+
+variant : Context -> Int -> Algebra.Constructor -> List Int -> Build -> Int * Build
+let variant ctx site ctor args builder =
+  let head = ctor.head
   let rep = representation ctx site
   match (rep, args) with
   | (Anf.Niche, []) | (Anf.PointerOption, []) -> Anf.add site rep Anf.EmptyOption builder
@@ -64,7 +67,7 @@ let variant ctx site head args builder =
   | (Anf.Split ok error, [arg]) ->
     let (owner, next) = Anf.coerce site (Anf.payload ok error head.tag) arg builder
     Anf.add site rep (Anf.Tagged head.tag owner) next
-  | _ -> make site head.tag args builder
+  | _ -> cell site head.tag (TagLayout.scalars ctor) args builder
 
 let apply site callee args builder =
   if List.isEmpty args then
@@ -163,7 +166,7 @@ let reference ctx names site name builder =
       apply site callee offsets next
   | Some (FunctionInfo.Variant ctor) ->
     if ctor.head.count = 0 then
-      variant ctx site ctor.head [] builder
+      variant ctx site ctor [] builder
     else
       Anf.add site Anf.Word (Anf.GlobalValue name) builder
   | Some (FunctionInfo.Primitive _) -> Anf.add site Anf.Word (Anf.GlobalValue name) builder
@@ -224,7 +227,7 @@ let inlineBody ctx helper args builder =
 direct : Context -> EnvMap -> Int -> Int -> Global.Name -> FunctionInfo.Target -> List Int -> Build -> Int * Build
 let direct ctx names site reference name target args builder =
   match target with
-  | FunctionInfo.Variant ctor -> variant ctx site ctor.head args builder
+  | FunctionInfo.Variant ctor -> variant ctx site ctor args builder
   | FunctionInfo.Primitive (FunctionInfo.Builtin spec as op) ->
     let code =
       if ctx.options.native then
@@ -1193,8 +1196,8 @@ let construct layer state =
   let (holes, builder) = state
   let (empty, a) = immediate layer.site 0 builder
   let fields = List.append layer.before (empty :: layer.after)
-  let (cell, b) = make layer.site layer.tag fields a
-  ({ cell = cell, index = List.length layer.before } :: holes, b)
+  let (owner, b) = cell layer.site layer.tag layer.mask fields a
+  ({ cell = owner, index = List.length layer.before } :: holes, b)
 
 linked : Context -> EnvMap -> Int -> TailCells.Route -> Build -> Build
 let linked ctx names site path builder =

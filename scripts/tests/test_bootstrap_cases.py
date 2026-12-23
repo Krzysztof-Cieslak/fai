@@ -1601,6 +1601,33 @@ class BackendTests(unittest.TestCase):
     def test_nested_destinations_are_ordered(self):
         self.assertEqual(ownership.destinations(*self.linked()), [3, 2])
 
+    def test_a_scalar_sibling_can_share_a_recursive_cell(self):
+        block, types = self.linked()
+        types[4] = "float"
+        block["steps"][1][4][0] = 4
+        self.assertEqual(ownership.destinations(block, types), [3, 2])
+
+    def test_a_recursive_pointer_cannot_replace_raw_bits(self):
+        block, types = self.linked()
+        types[1] = "float"
+        with self.assertRaisesRegex(ValueError, "recursive field"):
+            ownership.destinations(block, types)
+
+    def test_a_raw_float_is_allowed_only_in_the_first_sixty_four_slots(self):
+        types = {0: "float", 1: "word"}
+        ownership.group(["make", 0], [0] * 64 + [1], "word", types)
+        with self.assertRaisesRegex(ValueError, "constructor slots"):
+            ownership.group(["make", 0], [0] * 65, "word", types)
+
+    def test_a_record_cannot_store_a_raw_integer_as_an_owner(self):
+        with self.assertRaisesRegex(ValueError, "constructor slots"):
+            ownership.group(["make", 0], [0], "word", {0: "int"})
+
+    def test_a_raw_result_still_borrows_a_boxed_parent(self):
+        ownership.group(["field", 0, 1], [0], "float", {0: "word"})
+        with self.assertRaisesRegex(ValueError, "boxed parent"):
+            ownership.group(["field", 0, 1], [0], "float", {0: "float"})
+
     def test_cannot_link_through_an_owned_field(self):
         block, types = self.linked()
         block["exit"][1][0][1] = 1

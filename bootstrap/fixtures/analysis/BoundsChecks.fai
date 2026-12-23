@@ -1,0 +1,115 @@
+module BoundsChecks
+
+// Build a path of actual ANF blocks. Each assumption has a success edge
+// and a trap on the opposite edge. IndexProof reads the same comparisons,
+// arithmetic and array operations as it does before code generation.
+type State = {
+  blocks : List Anf.Block,
+  inputs : Dict Int Anf.Rep,
+  label : Int,
+  pending : List Anf.Binding,
+  valid : Bool
+}
+
+let empty = { blocks = [], inputs = Dict.empty, label = 0, pending = [], valid = true }
+
+let number text = Option.withDefault (-1) (Int.fromString text)
+
+let bind state slot rep op =
+  let input types key = if Dict.member key types then types else Dict.insert key Anf.Raw types
+  let types = List.foldl input state.inputs (Anf.inputs op)
+  let id = number slot
+  { state with
+    inputs = Dict.insert id rep types,
+    pending = { id = id, op = op, origin = id } :: state.pending
+  }
+
+let block state exit = {
+  bindings = List.reverse state.pending,
+  exit = exit,
+  label = { id = state.label, params = [] }
+}
+
+let branch state flag taken =
+  let next = state.label + 1
+  let yes = if taken then next else -1
+  let no = if taken then -1 else next
+  let step = block state (Anf.Branch flag yes no)
+  { state with blocks = step :: state.blocks, label = next, pending = [] }
+
+let read state text =
+  let raw slot = bind state slot Anf.Raw
+  let word slot = bind state slot Anf.Word
+  match String.split " " text with
+  | ["literal", id, n] -> raw id (Anf.Literal (number n))
+  | ["length", id, xs] -> raw id (Anf.Native DataOp.Length [number xs])
+  | ["repeat", id, n, x] -> word id (Anf.Native DataOp.Repeat [number n, number x])
+  | ["get", id, xs, i] ->
+    raw id (Anf.Native (DataOp.Get DataOp.Integer DataOp.Checked) [number xs, number i])
+  | ["set", id, xs, i, x] ->
+    word id (Anf.Native (DataOp.SetAt DataOp.Integer DataOp.Checked) [
+      number xs,
+      number i,
+      number x
+    ])
+  | ["and", id, x, y] -> raw id (Anf.Native (DataOp.Bits "and") [number x, number y])
+  | ["arithmetic", id, op, x, y] -> raw id (Anf.Arithmetic op (number x) (number y))
+  | ["compare", id, op, x, y] -> word id (Anf.Compare op (number x) (number y))
+  | ["guard", flag, "true"] -> branch state (number flag) true
+  | ["guard", flag, "false"] -> branch state (number flag) false
+  | _ -> { state with valid = false }
+
+let observe state =
+  let stop = block state (Anf.Return 0)
+  let trap = block { empty with label = -1 } Anf.Trap
+  let blocks = List.append (List.reverse (stop :: state.blocks)) [trap]
+  let convert b =
+    let step binding = Owned.Eval binding None
+    LocalityTests.block b.label.id [] [] (List.map step b.bindings) b.exit
+  let source = LocalityTests.definition "facts" [] (List.map convert blocks)
+  let fn = { source.entry.original with blocks = blocks, repr = state.inputs }
+  let actual = { source with entry = { source.entry with original = fn } }
+  (fn, OwnershipSnapshot.definition actual)
+
+let answer evidence facts question =
+  let term slot = IndexProof.index evidence (number slot)
+  let bool = JsonText.boolean
+  let measure key =
+    let value = term key
+    CoreSnapshot.ids [Bounds.minimum facts value, Bounds.maximum facts value]
+  let pair a b respond =
+    let left = term a
+    let right = term b
+    let bound = Bounds.bound facts left right
+    [
+      ("answer", respond left right bound),
+      ("limits", JsonText.array [measure a, measure b]),
+      ("bound", JsonText.option Int.toString bound)
+    ]
+  match String.split " " question with
+  | ["bound", a, b] -> pair a b (fun _ _ value -> JsonText.option Int.toString value)
+  | ["entails", a, b, offset] ->
+    pair a b (fun _ _ value ->
+      bool (Option.withDefault false (Option.map (fun n -> n <= number offset) value)))
+  | ["index", key, length] ->
+    pair key length (fun index size _ -> bool (Bounds.valid facts index size))
+  | ["tagged", key] -> [("answer", bool (Bounds.tagged facts (term key))), ("limits", measure key)]
+  | ["nonnegative", key] -> [
+    ("answer", bool (Bounds.nonnegative facts (term key))),
+    ("limits", measure key)
+  ]
+  | _ -> []
+
+internal inspect : String -> String -> String
+let inspect question body =
+  let state = if body = "-" then empty else List.foldl read empty (String.split ";" body)
+  let (fn, graph) = observe state
+  let evidence = IndexProof.prepare fn
+  match IndexProof.points evidence IndexProof.none fn with
+  | [{ facts, site = IndexProof.Return _ }] ->
+    let result = answer evidence facts question
+    if state.valid && not (List.isEmpty result) then
+      JsonText.object (("graph", graph) :: ("question", JsonText.string question) :: result)
+    else
+      SourceDriver.failure "invalid bounds fixture"
+  | _ -> SourceDriver.failure "missing bounds observation point"

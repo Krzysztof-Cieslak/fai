@@ -46,6 +46,12 @@ let limits _ =
   let types n = Poly.Apply "*" (List.map (fun _ -> Poly.bool) (List.range 0 n))
   Expect.isTrue "every field spends comparison work" (Option.isSome (ValueShape.comparable 8 (types 8)) && Option.isNone (ValueShape.comparable 8 (types 9)))
 
+let genericFields _ =
+  let fields = List.map (fun _ -> erased) (List.range 0 9)
+  let ty = Poly.Apply "*" fields
+  let dynamic = List.map (fun _ -> ValueShape.Dynamic) fields
+  Expect.isTrue "no slot can be assumed uniform, including the ninth" (ValueShape.release 9 ty = Some dynamic && not (ValueShape.transferable (ValueShape.Fixed dynamic)) && ValueShape.comparable 9 ty = None)
+
 let mixed _ =
   let ty = record [("c", text), ("b", Poly.int), ("a", Poly.bool)]
   release ty (Some [ValueShape.Immediate, ValueShape.Integer, ValueShape.Uniform])
@@ -164,6 +170,7 @@ let tests = Test.describe "physical slot classification" [
   Test.test "a direct Float needs descriptor-aware comparison" (fun _ ->
     comparable (pair floating Poly.int) None),
   Test.test "a type variable can hide a raw Float" (fun _ -> comparable (pair text erased) None),
+  Test.test "nine generic structural fields all require layout evidence" genericFields,
   Test.test "an erased application field can hide a raw Float" (fun _ ->
     comparable (pair (Poly.atom "M.Opaque") Poly.bool) None),
   Test.test "an inner object is compared through its own descriptor" (fun _ ->

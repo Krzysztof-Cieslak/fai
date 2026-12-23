@@ -2,7 +2,7 @@ module TailCells
 
 // A constructor path is linear: exactly one field leads to the recursive
 // call at each level. Keep its source-order prefixes and suffixes separate.
-internal type Layer = { after : List Int, before : List Int, site : Int, tag : Int }
+internal type Layer = { after : List Int, before : List Int, mask : Int, site : Int, tag : Int }
 
 internal type Route = { args : List Int, layers : List Layer }
 
@@ -31,17 +31,17 @@ let divide marked fields prefix =
     else
       divide marked rest (field :: prefix)
 
-// Compact uniform cells have one header word. Other layouts require a
-// different field address and keep their ordinary call boundary.
-layer : Context -> Int -> Int -> List Int -> List Layer -> Option Route
-let layer ctx site tag fields reversed =
+// The recursive field is a word. Its siblings may include raw scalars,
+// including a ninth scalar that requires the extended data header.
+layer : Context -> Int -> Int -> Int -> List Int -> List Layer -> Option Route
+let layer ctx site tag mask fields reversed =
   if tag < 0 || tag > 2047 || List.length fields > 15 || List.length reversed >= 16 then
     None
   else
     match divide ctx.marked fields [] with
     | Some (before, child, after) ->
       if Totality.movable ctx.helpers ctx.typed after then
-        let item = { after = after, before = before, site = site, tag = tag }
+        let item = { after = after, before = before, mask = mask, site = site, tag = tag }
         route ctx child (item :: reversed)
       else
         None
@@ -52,7 +52,7 @@ let route ctx id reversed =
   let body = ctx.typed.body
   let site = FunctionalOptimize.bare body id
   match Dict.get site body.nodes with
-  | Some (Functional.Binary "::" x xs) -> layer ctx site 1 [x, xs] reversed
+  | Some (Functional.Binary "::" x xs) -> layer ctx site 1 0 [x, xs] reversed
   | Some (Functional.Application head args) ->
     match FunctionalOptimize.direct body head with
     | None -> None
@@ -67,7 +67,7 @@ let route ctx id reversed =
         match Dict.get target ctx.typed.targets with
         | Some (FunctionInfo.Variant ctor) ->
           if ctor.head.count = List.length args then
-            layer ctx site ctor.head.tag args reversed
+            layer ctx site ctor.head.tag (TagLayout.scalars ctor) args reversed
           else
             None
         | _ -> None

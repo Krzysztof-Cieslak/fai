@@ -90,6 +90,7 @@ let report item =
     ("result", value summary.result)
   ]
 
+internal render : List Owned.Definition -> List (String * String)
 let render defs =
   let ordinary = List.concatMap Locality.local defs
   let program = Locality.program defs

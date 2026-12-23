@@ -2,7 +2,20 @@
 
 use proptest::prelude::*;
 
-use crate::{decode_int, decode_string};
+fn decode_int(raw: &str) -> Option<i64> {
+    fai_test_cases::literal_query("integerLiteral", raw, crate::decode_int(raw))
+}
+
+fn decode_string(raw: &str) -> Vec<u8> {
+    fai_test_cases::literal_query("stringLiteral", raw, crate::decode_string(raw))
+}
+
+fn completed(raw: &str) -> bool {
+    // The malformed-input law only observes termination. The two literal
+    // readers can legitimately produce different recovery values.
+    let _ = crate::decode_string(raw);
+    fai_test_cases::literal_query("literalTermination", raw, true)
+}
 
 /// Escapes `s` into a Fai string lexeme that [`decode_string`] must invert.
 fn escape(s: &str) -> String {
@@ -56,7 +69,8 @@ proptest! {
     fn string_decoding_never_panics(raw in ".*") {
         // Even malformed lexemes (no surrounding quotes, dangling escapes) must
         // not panic.
-        let _ = decode_string(&raw);
-        let _ = decode_string(&format!("\"{raw}"));
+        prop_assert!(completed(&raw));
+        let quoted = format!("\"{raw}");
+        prop_assert!(completed(&quoted));
     }
 }

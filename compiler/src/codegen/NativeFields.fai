@@ -132,6 +132,25 @@ let dynamic owner index builder =
   let (held, i) = NativeOps.call "fai_dup" [word] h
   (parameter done, Flow.enter done (Flow.jump done [held] i))
 
+// A pattern can see Float through either a concrete declaration or an
+// instantiated type parameter. The latter owns a uniform box. Read it
+// while its parent is live and let the parent's eventual drop release it.
+internal floating : Int -> Int -> Flow.Builder -> NativeOps.Emission
+let floating owner index builder =
+  let (slot, start) = NativeOps.constant index builder
+  let (word, scalars, a) = readLayout owner slot start
+  if index >= 64 then
+    NativeOps.unbox Anf.Real word a
+  else
+    let (selected, b) = bits Machine.BitAnd scalars (Int.shiftLeft 1 index) a
+    let (set, c) = Flow.emit Machine.I8 (Machine.Imm Machine.Different selected 0) b
+    let (raw, d) = Flow.reserve [] c
+    let (boxed, e) = Flow.reserve [] d
+    let (join, f) = Flow.reserve [Machine.F64] e
+    let (value, g) = NativeOps.float word (Flow.enter raw (Flow.branch set raw boxed f))
+    let (other, h) = NativeOps.unbox Anf.Real word (Flow.enter boxed (Flow.jump join [value] g))
+    (parameter join, Flow.enter join (Flow.jump join [other] h))
+
 internal select : Set Int -> Owned.Function -> List Owned.Step -> Option Group
 let select compact fn steps =
   match steps with

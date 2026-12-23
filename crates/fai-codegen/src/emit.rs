@@ -9796,6 +9796,9 @@ fn may_use_scalar_slot(ty: &Ty) -> bool {
 }
 
 #[cfg(test)]
+mod classifier_observations;
+
+#[cfg(test)]
 mod classifier_tests {
     //! Unit tests for [`fixed_shape_drop`] — which static types the inlined-drop
     //! classifier recognizes as fixed-shape data cells, and how it classifies and
@@ -9806,9 +9809,8 @@ mod classifier_tests {
     use fai_syntax::Symbol;
     use fai_types::{Con, RecordRow, RowEnd, RowVarId, Ty};
 
-    use super::{
-        AggField, DropPlan, FieldDrop, drop_class, fixed_shape_drop, inline_aggregate_fields,
-    };
+    use super::classifier_observations::{drop_class, fixed_shape_drop, inline_aggregate_fields};
+    use super::{AggField, DropPlan, FieldDrop};
 
     use FieldDrop::{Boxed, Immediate};
 

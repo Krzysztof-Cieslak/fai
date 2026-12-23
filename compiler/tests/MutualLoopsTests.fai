@@ -42,6 +42,15 @@ let stack _ =
   | Some batch -> Expect.isTrue "frame-dependent code" (calls batch)
   | _ -> Expect.fail "missing native functions"
 
+let reduced _ =
+  let text =
+    "module M\nlet even n = if n <= 0 then (fun x -> x) 0 else odd (n - 1)\nlet odd n = if n <= 0 then 1 else even (n - 1)"
+  let options = FunctionalOptimize.enabled
+  match (compile text options, compile text { options with inline = false }) with
+  | (Some loop, Some control) ->
+    Expect.isTrue "only a surviving closure blocks the transfer" (not (calls loop) && calls control && List.length loop.functions = 2 && List.length control.functions = 3)
+  | _ -> Expect.fail "missing lambda branch"
+
 let pair _ =
   let text =
     "module M\nlet even n xs = if n = 0 then (n, xs) else odd (n - 1) xs\nlet odd n xs = if n = 0 then (n + 1, 1 :: xs) else even (n - 1) xs"
@@ -190,5 +199,6 @@ let tests = Test.describe "mutual native loops" [
   Test.test "pair and immediate members keep distinct layouts" textCycle,
   Test.test "three members can carry different argument widths" widths,
   Test.test "retain non-tail calls" retained,
-  Test.test "keep ordinary frames for captured closures" stack
+  Test.test "keep ordinary frames for captured closures" stack,
+  Test.test "a saturated identity lambda leaves no closure in the loop" reduced
 ]

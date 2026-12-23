@@ -152,7 +152,7 @@ mod tests {
     }
 
     fn reqs(ty: Ty) -> Vec<(u32, String)> {
-        evidence_requirements(&Scheme::mono(ty))
+        crate::type_observations::requirements(&Scheme::mono(ty))
             .into_iter()
             .map(|r| (r.row_var.0, r.label.as_str().to_owned()))
             .collect()
@@ -204,7 +204,7 @@ mod proptests {
     use proptest::prelude::*;
 
     use super::tests::open_record;
-    use super::{Scheme, Ty, evidence_requirements};
+    use super::{Scheme, Ty};
 
     const LABELS: &[&str] = &["a", "b", "c", "d"];
 
@@ -231,7 +231,7 @@ mod proptests {
                     ty,
                 );
             }
-            let result = evidence_requirements(&Scheme::mono(ty));
+            let result = crate::type_observations::requirements(&Scheme::mono(ty));
 
             // No duplicate (row variable, label) pairs.
             let mut seen = std::collections::HashSet::new();

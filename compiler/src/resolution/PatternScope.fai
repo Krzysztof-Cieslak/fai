@@ -30,6 +30,7 @@ let constructor ctx site name scope =
   let next = if String.contains name "." then Functional.qualified site name build else build
   (id, { scope with build = next })
 
+internal signed : String -> Option Int
 let signed raw =
   if String.take 1 raw = "-" then
     Option.map (fun n -> 0 - n) (LexNumber.integer (String.drop 1 raw))

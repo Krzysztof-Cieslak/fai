@@ -147,8 +147,64 @@ let limit items count =
   | _ -> Expect.fail "missing conservative report"
 
 let depth _ =
-  let more i = data i [i - 1]
-  limit (fresh 0 :: List.append (List.map more (List.range 1 130)) [Owned.Dup 129]) 131
+  // The whole-program analysis allows 256 origins, so its depth limit
+  // can be tested independently of the 128-origin local analysis.
+  let chain n =
+    let more i = data i [i - 1]
+    let steps = fresh 0 :: List.append (List.map more (List.range 1 n)) [Owned.Dup (n - 1)]
+    Locality.program [straight "chain" [] steps (n - 1)]
+  match ((chain 128).reports, (chain 129).reports) with
+  | ([before], [after]) ->
+    Expect.isTrue "only the deeper chain exhausts the depth budget" (not before.summary.limited && reasons before = [
+      Provenance.Local
+    ] && after.summary.limited && List.length after.sites = 130 && List.all (fun site ->
+      site.reason = Provenance.Limit) after.sites)
+  | _ -> Expect.fail "missing depth reports"
+
+// The block, initial immediate and one allocation cost four steps.
+// Repeated references consume work without adding roots or fields.
+let fullBlock extra =
+  let uses = List.concatMap (fun _ -> [Owned.Dup 0, Owned.Drop 0]) (List.range 0 4094)
+  fresh 0 :: List.append uses extra
+
+let work _ =
+  let run extra = Locality.local (straight "work" [] (fullBlock extra) 0)
+  match (run [], run [op 1 (Anf.Immediate 1)]) with
+  | ([before], [after]) ->
+    Expect.isTrue "one extra step withdraws the proof and preserves the sites" (before.work = 8192 && not before.summary.limited && after.work = 8193 && after.summary.limited && List.length before.sites = 8189 && List.length after.sites = 8189 && List.all (fun site ->
+      site.reason = Provenance.Limit) after.sites)
+  | _ -> Expect.fail "missing work reports"
+
+let emptyBlock _ =
+  let start = entry [] (fullBlock []) (Anf.Jump 1 [0])
+  let tail = block 1 [1] [] [] (Anf.Return 1)
+  match Locality.local (definition "empty" [] [start, tail]) with
+  | [report] ->
+    Expect.isTrue "entering the final block exhausts the work budget" (report.work = 8193 && report.summary.limited && List.length report.sites = 8189 && List.all (fun site ->
+      site.reason = Provenance.Limit) report.sites)
+  | _ -> Expect.fail "missing empty block report"
+
+let origins _ =
+  let run n = Locality.local (straight "roots" [] (List.map fresh (List.range 0 n)) 999)
+  match (run 128, run 129) with
+  | ([before], [after]) ->
+    Expect.isTrue "only the last origin exceeds the local limit" (not before.summary.limited && List.length before.sites = 128 && List.all (fun site ->
+      site.reason = Provenance.Local) before.sites && after.summary.limited && List.length after.sites = 129 && List.all (fun site ->
+      site.reason = Provenance.Limit) after.sites)
+  | _ -> Expect.fail "missing origin reports"
+
+let width _ =
+  let run n =
+    Locality.local (straight "width" [] [
+      data 0 (List.map (fun _ -> 999) (List.range 0 n)),
+      Owned.Dup 0
+    ] 0)
+  match (run 128, run 129) with
+  | ([before], [after]) ->
+    Expect.isTrue "one root can exceed the field bound" (not before.summary.limited && reasons before = [
+      Provenance.Local
+    ] && after.summary.limited && reasons after = [Provenance.Limit])
+  | _ -> Expect.fail "missing field reports"
 
 let inputs _ =
   let source = "type Row = | Row String Int\nlet f p = match p with | Row x y -> Row x (y + 1)"
@@ -161,6 +217,21 @@ let inputs _ =
     let reset item = item.action = Locality.Reset
     Expect.isTrue "site collection leaves the verified definition intact" (first = second && List.any reset (List.concatMap (fun report ->
       report.sites) first) && before = OwnershipSnapshot.definition def && OwnershipVerify.check def = Ok ())
+  | _ -> Expect.fail source
+
+let lifted _ =
+  let source = "let f x = (x, fun y -> (x, y), x)"
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf (name "f")) (DataTests.source source)
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    // The token is part of the entry signature. Its lifted function
+    // has a separate environment and no incoming reuse slot.
+    let before = OwnershipSnapshot.definition def
+    let first = Locality.local def
+    let expected =
+      List.map (fun fn -> (def.id, fn.original.id)) (def.entry :: Dict.values def.lambdas)
+    let keys = List.map (fun report -> report.key) first
+    Expect.isTrue "the reuse entry and its lifted body both survive observation" (List.length expected = 2 && keys = expected && def.entry.signature.reuse = Some 3 && first = Locality.local def && OwnershipSnapshot.definition def = before && OwnershipVerify.check def = Ok ())
   | _ -> Expect.fail source
 
 tests : Test.Suite Test.Context { }
@@ -271,9 +342,12 @@ let tests = Test.describe "logical allocation lifetimes" [
     Owned.Dup 0
   ] [Provenance.Call]),
   Test.test "deep construction preserves all sites at the depth limit" depth,
+  Test.test "the work limit is independent of graph size" work,
+  Test.test "an empty final block still consumes work" emptyBlock,
+  Test.test "a single origin can exceed the field limit" width,
   Test.test "wide inputs preserve sites at the work limit" (fun _ ->
     limit [data 0 (List.range 0 8200), Owned.Dup 0] 2),
-  Test.test "many independent roots exhaust the origin bound" (fun _ ->
-    limit (List.map fresh (List.range 0 129)) 129),
-  Test.test "collecting sites preserves the owned definition" inputs
+  Test.test "many independent roots exhaust the origin bound" origins,
+  Test.test "collecting sites preserves the owned definition" inputs,
+  Test.test "the reuse entry and its lifted function each get one report" lifted
 ]

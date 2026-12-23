@@ -142,7 +142,9 @@ let operation ctx state binding reuse =
     | Anf.Niche | Anf.PointerOption -> one (NativeOps.optionTag (rep base) (reg base) builder)
     | _ -> one (NativeOps.discriminant layout (reg base) builder)
   | Anf.Field base index width ->
-    if Set.member binding.id ctx.fn.loans then
+    if rep binding.id = Anf.Real then
+      one (NativeFields.floating (reg base) index builder)
+    else if Set.member binding.id ctx.fn.loans then
       let (slot, a) = NativeOps.constant (2 * index + 1) builder
       one (NativeOps.call "fai_data_peek" [reg base, slot] a)
     else if NativeFields.direct ctx.binary ctx.fn.original base width binding.id then
@@ -429,12 +431,24 @@ let returned ctx values builder =
   else
     Flow.close (Machine.Return values) builder
 
-link : Dict Int (List Int) -> (Int * Flow.Builder) -> Anf.Hole -> Int * Flow.Builder
-let link registers state field =
+// Linked cells already satisfy the compact tag and width bounds. Only
+// scalar bits above the eighth slot can still require a longer header.
+let extended repr cells step =
+  match step with
+  | Owned.Eval { id, op = Anf.Make _ fields | _ } _ ->
+    if List.length fields > 8 && Int.shiftRightLogical (NativeLayout.bitmap repr fields) 8 <> 0 then
+      Set.insert id cells
+    else
+      cells
+  | _ -> cells
+
+link : Set Int -> Dict Int (List Int) -> (Int * Flow.Builder) -> Anf.Hole -> Int * Flow.Builder
+let link wide registers state field =
   let (hole, builder) = state
   let cell = slot registers field.cell
   let a = NativeOps.store cell hole 0 builder
-  let (offset, b) = NativeOps.constant (8 + 8 * field.index) a
+  let header = if Set.member field.cell wide then 32 else 8
+  let (offset, b) = NativeOps.constant (header + 8 * field.index) a
   Flow.emit Machine.I64 (Machine.Bin Machine.Add cell offset) b
 
 exit : Context -> State -> Owned.Block -> Flow.Builder
@@ -447,7 +461,8 @@ let exit ctx state block =
     Flow.jump (label ctx.labels dest) (supply ctx state dest (arguments args)) state.builder
   | Anf.Branch condition yes no -> branch ctx state block condition yes no
   | Anf.Link holes args ->
-    let (next, built) = List.foldl (link state.registers) (ctx.hole, state.builder) holes
+    let wide = List.foldl (extended ctx.fn.original.repr) Set.empty block.steps
+    let (next, built) = List.foldl (link wide state.registers) (ctx.hole, state.builder) holes
     Flow.jump ctx.header (next :: arguments args) built
   | Anf.Recur args -> again ctx (arguments args) state.builder
   | Anf.Trap -> Flow.close Machine.Trap state.builder

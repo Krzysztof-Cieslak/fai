@@ -50,7 +50,7 @@ let observe repr state binding =
     else
       { next with made = Dict.insert binding.id { tag = tag, width = width } next.made }
   | Anf.Field base index width ->
-    if index < 0 || index >= width || Dict.getOr width base state.observed <> width || Set.member binding.id state.converted then
+    if index < 0 || index >= width || Dict.getOr width base state.observed <> width || Set.member binding.id state.converted || Dict.get binding.id repr <> Some Anf.Word then
       exclude state [base]
     else
       { state with observed = Dict.insert base width state.observed }

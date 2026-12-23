@@ -6,8 +6,9 @@
 
 use proptest::prelude::*;
 
-use crate::infer::{InferCtx, SolveTy, UnifyResult};
-use crate::ty::{Con, Scheme, Ty, TyVarId, render_scheme};
+use crate::infer::{InferCtx, SolveTy};
+use crate::ty::{Con, Scheme, Ty, TyVarId};
+use crate::type_observations as observations;
 
 /// Generates an arbitrary (closed-ish) `Ty`. Variables are drawn from a small
 /// pool so collisions — and thus interesting unifications — actually happen.
@@ -70,7 +71,7 @@ proptest! {
     fn unify_is_reflexive(ty in ty_strategy()) {
         let mut cx = ctx_with_vars(4);
         let s = to_solve(&ty);
-        prop_assert_eq!(cx.unify(&s, &s), UnifyResult::Ok);
+        prop_assert!(observations::equation(&ty, "same", &mut cx, &s, &s).is_some());
     }
 
     // Unification is symmetric in success/failure: unify(a, b) succeeds iff
@@ -81,10 +82,12 @@ proptest! {
         let sb = to_solve(&b);
 
         let mut cx1 = ctx_with_vars(4);
-        let forward = cx1.unify(&sa, &sb) == UnifyResult::Ok;
+        let pair = Ty::Tuple(vec![a.clone(), b.clone()]);
+        let forward = observations::equation(&pair, "pair", &mut cx1, &sa, &sb).is_some();
 
         let mut cx2 = ctx_with_vars(4);
-        let backward = cx2.unify(&sb, &sa) == UnifyResult::Ok;
+        let reversed = Ty::Tuple(vec![b.clone(), a.clone()]);
+        let backward = observations::equation(&reversed, "pair", &mut cx2, &sb, &sa).is_some();
 
         prop_assert_eq!(forward, backward, "a = {:?}, b = {:?}", a, b);
     }
@@ -95,7 +98,9 @@ proptest! {
         let mut cx = ctx_with_vars(4);
         let sa = to_solve(&a);
         let sb = to_solve(&b);
-        if cx.unify(&sa, &sb) == UnifyResult::Ok {
+        let pair = Ty::Tuple(vec![a, b]);
+        if let Some((left, right)) = observations::equation(&pair, "pair", &mut cx, &sa, &sb) {
+            prop_assert_eq!(left, right);
             prop_assert_eq!(cx.reify(&sa), cx.reify(&sb));
         }
     }
@@ -105,8 +110,8 @@ proptest! {
     #[test]
     fn render_is_stable(ty in ty_strategy()) {
         let scheme = Scheme::new(vec![TyVarId(0), TyVarId(1), TyVarId(2), TyVarId(3)], ty);
-        let a = render_scheme(&scheme);
-        let b = render_scheme(&scheme);
+        let a = observations::rendered(&scheme);
+        let b = observations::rendered(&scheme);
         prop_assert_eq!(&a, &b);
         prop_assert!(!a.is_empty());
     }
@@ -117,7 +122,10 @@ proptest! {
     fn reify_is_stable(ty in ty_strategy()) {
         let cx = ctx_with_vars(4);
         let s = to_solve(&ty);
-        prop_assert_eq!(cx.reify(&s), cx.reify(&s));
+        let first = cx.reify(&s);
+        let second = cx.reify(&s);
+        prop_assert_eq!(observations::reified(&ty, &first), observations::reified(&ty, &second));
+        prop_assert_eq!(first, second);
     }
 
     #[test]
@@ -129,10 +137,13 @@ proptest! {
             let label = fai_syntax::Symbol::intern(&format!("item{index}"));
             (order, (label, SolveTy::Var(TyVarId(id))))
         }).collect();
-        let scheme = |fields| crate::infer::generalize(&cx, &SolveTy::Record(crate::infer::ctx::SolveRow {
-            fields,
-            tail: crate::infer::ctx::RowTail::Closed,
-        }));
+        let scheme = |fields: Vec<_>| {
+            let result = crate::infer::generalize(&cx, &SolveTy::Record(crate::infer::ctx::SolveRow {
+                fields: fields.clone(),
+                tail: crate::infer::ctx::RowTail::Closed,
+            }));
+            (observations::record(&fields, &result), result)
+        };
         let initial = scheme(fields.iter().map(|(_, pair)| pair.clone()).collect());
         fields.sort_by_key(|(order, _)| *order);
         let permuted = scheme(fields.into_iter().map(|(_, pair)| pair).collect());
@@ -145,7 +156,11 @@ proptest! {
         let mut cx = ctx_with_vars(4);
         let v = cx.fresh();
         let s = to_solve(&ty);
-        prop_assert_eq!(cx.unify(&v, &s), UnifyResult::Ok);
+        let answer = observations::equation(&ty, "fresh", &mut cx, &v, &s);
+        prop_assert!(answer.is_some(), "fresh variable was rejected");
+        if let Some((left, right)) = answer {
+            prop_assert_eq!(left, right);
+        }
         prop_assert_eq!(cx.reify(&v), cx.reify(&s));
     }
 }

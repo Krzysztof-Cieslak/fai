@@ -20,19 +20,23 @@ let worker run name =
 let single _ =
   let id = Global.name "M" "f"
   let result = DataTests.compile "let f n = n + 1"
-  match worker result id with
-  | Some unit ->
-    Expect.isTrue unit (String.contains unit (NativeLayout.closureName id) && List.isEmpty result.output.diagnostics)
-  | None -> Expect.fail "missing single-file worker entry"
+  match (worker result id, Dict.get "M.f" result.output.objects) with
+  | (Some unit, Some { data = [cell], functions = [entry, bridge] | _ }) ->
+    let exported = "\"name\":" ++ JsonText.string cell.name ++ ",\"export\":true"
+    Expect.isTrue unit (List.isEmpty result.output.diagnostics && entry.export && not bridge.export && cell.export && not cell.writable && cell.name = NativeLayout.closureName id && cell.relocations = [
+      (8, "FAI_CLOSURE_DESC"),
+      (24, bridge.signature.name)
+    ] && String.contains unit exported && String.contains unit entry.signature.name && String.contains unit bridge.signature.name)
+  | _ -> Expect.fail "missing single-file worker entry"
 
 let cross _ =
   let a = Global.name "A" "read"
   let b = Global.name "B" "read"
   let result =
     paired "public read : String -> String\nlet read s = s ++ \"!\"" "let read x = A.read x"
-  match (worker result a, worker result b, Dict.get "A.read" result.output.objects) with
-  | (Some producer, Some caller, Some { functions = first :: _ | _ }) ->
-    Expect.isTrue "the same binding name has distinct global entries" (List.isEmpty result.output.diagnostics && producer <> caller && String.contains producer (NativeLayout.closureName a) && String.contains caller (NativeLayout.closureName b) && String.contains caller first.signature.name)
+  match (worker result a, worker result b, Dict.get "A.read" result.output.objects, Dict.get "B.read" result.output.objects) with
+  | (Some producer, Some caller, Some { functions = first :: _ | _ }, Some { functions = second :: _, imports | _ }) ->
+    Expect.isTrue "the same binding name has distinct global entries" (List.isEmpty result.output.diagnostics && producer <> caller && NativeLayout.closureName a <> NativeLayout.closureName b && first.signature.name <> second.signature.name && List.member first.signature imports && String.contains producer (NativeLayout.closureName a) && String.contains caller (NativeLayout.closureName b) && String.contains caller first.signature.name)
   | _ -> Expect.fail "missing cross-file worker units"
 
 let code =

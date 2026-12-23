@@ -144,6 +144,8 @@ def render(report, generations, checks):
     families = cases["queryFamilies"]
     for label, values in (
             ("Typed queries and IR predicates", families["queries"]),
+            ("Solver operations, row evidence and literal decoding", families["solver"]),
+            ("Bounds, ownership graphs and field classification", families["analysis"]),
             ("Warm and clean revisions", families["incremental"]),
             ("Live and retained storage", families["storage"]),
             ("Driver allocation, copy and view counters", families["counters"]),
@@ -152,6 +154,14 @@ def render(report, generations, checks):
         print(f"| {label} | {values.get('passed', 0):,} | {values.get('different', 0):,} | "
               f"{sum(values.values()):,} |")
     observations = cases["observations"]
+    print(f"\nThe solver comparison checked {observations['typeEquation']:,} equations, "
+          f"{observations['recordScheme']:,} record generalizations and {observations['rowOffsets']:,} "
+          f"ordered offset lists. The literal comparison checked {observations['integerLiteral']:,} integers, "
+          f"{observations['stringLiteral']:,} escaped strings and {observations['literalTermination']:,} "
+          "decoder responses for arbitrary input.")
+    print(f"\nThe analysis driver checked {observations['boundsProof']:,} bounds queries, "
+          f"{observations['localAcquisitions']:,} local and {observations['programAcquisitions']:,} "
+          "whole-program acquisition sequences. These are requests, including generated trials.")
     revisions = sum(n for key, n in observations.items() if key.endswith("Edits"))
     print(f"\nVerified {revisions:,} complete revisions and {observations['editedObjects']:,} "
           "native objects, counting each generated function's object separately. Repeated "

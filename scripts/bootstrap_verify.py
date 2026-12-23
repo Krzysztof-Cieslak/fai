@@ -94,6 +94,8 @@ CASES = {
     "CheckedIndices": ("5\n-4\n-3\n-1\n5\n-1\n42\n-1\n9\n-2\n3\n", "shadow-bounds"),
     "Construction": ("10000100000\n250500\n125250\n14999950000\n1\n2\n3\n6\n"
                      "3\n13\n2\n12\n1\n11\n42\n", "no-reuse"),
+    "VariantFields": ("item1:10002.0\nitem1:2.0\n-9223372036854775808:9221120237041090626\n"
+                      "9221120237041090626:-9223372036854775808\nequal\ndistinct\n3000\n", "no-reuse"),
     "OwnedReturns": ("9223372036854775807\n-9223372036854775808:-9223372036854775808\n"
                      "same\n42:17:17!\nerror:17\n17:17\n17:17\n42\n171717\n"
                      "last\nvalue\n42:value:last\n2100000\n", "no-results"),
@@ -396,6 +398,12 @@ def controls(name, enabled, disabled):
         for member in ("build", "bump", "expand", "earlier"):
             fn = enabled["native"][f"Construction.{member}"]
             check(fn["entry"]["name"] not in fn["imports"], f"{member}: recursive call remained")
+    elif name == "VariantFields":
+        fast = enabled["native"]["VariantFields.bump"]["imports"]
+        slow = disabled["native"]["VariantFields.bump"]["imports"]
+        check("fai_reuse_scalar" in fast and "fai_make_data_scalar" in slow and
+              {"fai_box_float", "fai_reuse_scalar"}.isdisjoint(slow) and "fai_box_float" not in fast
+              and savings >= 9999, "a shared initial sample must copy once and reuse subsequent cells")
     elif name == "OwnedReturns":
         check(savings >= 199_900, "missing result and payload allocation savings")
         for member, width in (("words", 8), ("choose", 4), ("both", 3), ("pair", 2)):

@@ -1,0 +1,57 @@
+module VariantFields
+
+type Sample =
+  | Sample Float String
+
+type Mixed 'a =
+  | Pair 'a Float
+
+type Chain =
+  | End
+  | Short Float Chain
+  | Long Float Float Float Float Float Float Float Float Float Chain
+
+let make x label = Sample x label
+
+let bump n value =
+  if n <= 0 then
+    value
+  else
+    match value with
+    | Sample x label -> bump (n - 1) (Sample (x + 1.0) label)
+
+let describe value =
+  match value with
+  | Sample x label -> label ++ ":" ++ Float.toString x
+
+let fields pair =
+  match pair with
+  | Pair a b -> Int.toString (Float.toBits a) ++ ":" ++ Int.toString (Float.toBits b)
+
+let build n x =
+  if n = 0 then
+    End
+  else if n % 2 = 0 then Short x (build (n - 1) x) else Long x x x x x x x x x (build (n - 1) x)
+
+let count total nodes =
+  match nodes with
+  | End -> total
+  | Short x rest -> count (total + Float.toInt x) rest
+  | Long a _ _ _ _ _ _ _ b rest -> count (total + Float.toInt (a + b)) rest
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let say text = rt.console.writeLine text
+  let saved = make 2.0 ("item" ++ Int.toString (String.length "λ"))
+  let moved = bump 10000 saved
+  let _ = say (describe moved)
+  let _ = say (describe saved)
+  let nan = Float.fromBits 0x7ff8000000000042
+  let pair = Array.unsafeGet 0 [| Pair |]
+  let _ = say (fields (pair (-0.0) nan))
+  let partial = Array.unsafeGet 0 [| Pair nan |]
+  let _ = say (fields (partial (-0.0)))
+  let _ = say (if pair (-0.0) nan = Pair (-0.0) nan then "equal" else "unequal")
+  let _ = say (if pair 0.0 nan <> Pair (-0.0) nan then "distinct" else "same")
+  let tree = build 1000 2.0
+  say (Int.toString (count 0 tree))

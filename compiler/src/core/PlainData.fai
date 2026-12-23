@@ -174,12 +174,16 @@ let prove table signature known =
 // A scan can delay the final release of the entire input. Check every
 // constructor reachable from the input, including alternatives outside a
 // recursive cycle. A hidden placeholder may represent a native resource.
+internal traversableUnion : Algebra.Catalog -> String -> Bool
+let traversableUnion table name =
+  let start = { active = Set.empty, catalog = Some table, remaining = 256, visible = true }
+  Option.isSome (union start name)
+
 let traversable table facts ty =
   match ty with
   | Poly.Apply name [] ->
     if Dict.member name table.definitions then
-      let start = { active = Set.empty, catalog = Some table, remaining = 256, visible = true }
-      if Option.isSome (union start name) then Set.insert ty facts else facts
+      if traversableUnion table name then Set.insert ty facts else facts
     else
       facts
   | _ -> facts

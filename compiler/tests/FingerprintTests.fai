@@ -8,7 +8,7 @@ let key target tools batch = ObjectStore.key tools (MachineJson.encodeFor target
 
 let fingerprint batch = key NativeTarget.LinuxX64 "tools" batch
 
-let request options scope text db =
+let observed options scope text db =
   let input = Bytes.fromString ("module " ++ scope ++ "\n" ++ text)
   let loaded = FunctionalBackend.put scope input (FunctionalBackend.configure options db)
   let run = FunctionalWorkspace.run ScalarWorkspace.Objects [scope] loaded
@@ -17,17 +17,22 @@ let request options scope text db =
       Option.map fingerprint (Dict.get (scope ++ ".f") run.output.objects)
     else
       None
-  (run.db, result)
+  (run.db, result, run.trace.runs)
+
+let request options scope text db =
+  let (next, key, _) = observed options scope text db
+  (next, key)
 
 let empty _ = FunctionalBackend.empty 4096
 
 let change before after different =
-  let run = request settings "M"
-  let (db, first) = run before (empty ())
-  let (next, edit) = run after db
-  let (_, clean) = run after (empty ())
-  let (_, restored) = run before next
-  Expect.isTrue after (Option.isSome first && Option.isSome edit && (first <> edit) = different && edit = clean && restored = first)
+  let run = observed settings "M"
+  let (db, first, _) = run before (empty ())
+  let (next, edit, changed) = run after db
+  let (_, clean, _) = run after (empty ())
+  let (_, restored, back) = run before next
+  let object = FunctionalBackend.Object (Global.name "M" "f")
+  Expect.isTrue after (Option.isSome first && Option.isSome edit && (first <> edit) = different && edit = clean && restored = first && List.member object changed = different && List.member object back = different)
 
 let variants bodies =
   let result body =
