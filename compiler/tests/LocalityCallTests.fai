@@ -1,0 +1,253 @@
+module LocalityCallTests
+
+let op = LocalityTests.op
+
+let data = LocalityTests.data
+
+let fresh = LocalityTests.fresh
+
+let call = LocalityTests.call
+
+let project = LocalityTests.project
+
+let publish = LocalityTests.publish
+
+let straight = LocalityTests.straight
+
+let subject steps = straight "subject" [100] steps 999
+
+let maker = straight "make" [100] [fresh 0] 0
+
+let forward = straight "forward" [100] [] 100
+
+let sender = straight "send" [100] [publish 100] 999
+
+let check defs expected =
+  let result = Locality.program defs
+  match result.reports with
+  | first :: _ ->
+    Expect.isTrue "acquisitions in the caller" (result.converged && LocalityTests.reasons first = expected)
+  | [] -> Expect.fail "missing locality reports"
+
+let caller helpers steps expected = check (subject steps :: helpers) expected
+
+let unchanged _ =
+  let defs = [subject [call 0 "make" [999], Owned.Dup 0], maker]
+  let before = List.map OwnershipSnapshot.definition defs
+  let first = Locality.program defs
+  let second = Locality.program defs
+  Expect.isTrue "diagnostic work leaves all executable code alone" (first = second && first.converged && first.rounds >= 2 && List.map OwnershipSnapshot.definition defs = before)
+
+let direct _ =
+  let input = subject [call 0 "make" [999], Owned.Dup 0]
+  let result = Locality.program [input, maker]
+  match (result.reports, Locality.local input) with
+  | ([program, _], [local]) ->
+    Expect.isTrue "only the inferred callee contract proves freshness" (LocalityTests.reasons program = [
+      Provenance.Local
+    ] && LocalityTests.reasons local = [Provenance.Call])
+  | _ -> Expect.fail "missing constructor summary"
+
+let invalid _ =
+  let exposed = straight "make" [100] [fresh 0, publish 0] 0
+  caller [exposed] [call 0 "make" [999], Owned.Dup 0] [Provenance.Published]
+
+let input _ =
+  let inspect = straight "inspect" [100] [Owned.Dup 100] 100
+  let root = subject [fresh 0, call 1 "inspect" [0]]
+  match (Locality.program [root, inspect]).reports with
+  | [_, item] ->
+    Expect.isTrue "a callee can always receive a shared root" (LocalityTests.reasons item = [
+      Provenance.Input
+    ])
+  | _ -> Expect.fail "missing callee observation"
+
+let read _ =
+  let inspect = straight "read" [100] [op 0 (Anf.Compare "=" 100 100)] 0
+  caller [inspect] [fresh 0, call 1 "read" [0], publish 1, Owned.Dup 0] [Provenance.Local]
+
+let child _ =
+  let get = straight "get" [100] [project 0 100 0] 0
+  caller [
+    get
+  ] [
+    fresh 0,
+    fresh 1,
+    data 2 [0, 1],
+    call 3 "get" [2],
+    publish 3,
+    Owned.Dup 0,
+    Owned.Dup 1
+  ] [Provenance.Published, Provenance.Local]
+
+let nested _ =
+  let get = straight "get" [100] [project 0 100 0, project 1 0 1] 1
+  caller [
+    get
+  ] [
+    fresh 0,
+    fresh 1,
+    data 2 [0, 1],
+    data 3 [2, 1],
+    call 4 "get" [3],
+    publish 4,
+    Owned.Dup 0,
+    Owned.Dup 1
+  ] [Provenance.Local, Provenance.Published]
+
+let returned _ =
+  let wrap = straight "wrap" [100] [data 0 [100]] 0
+  caller [wrap] [fresh 0, call 1 "wrap" [0], publish 1, Owned.Dup 0] [Provenance.Published]
+
+let closure forwarded =
+  let root = [fresh 0, op 1 (Anf.Closure 5 [0])]
+  let (before, slot) = if forwarded then (List.append root [call 2 "forward" [1]], 2) else (root, 1)
+  let actions = List.append before [
+    op 3 (Anf.Apply slot [999]),
+    Owned.Dup 3,
+    publish 3,
+    Owned.Dup 0
+  ]
+  let original = subject actions
+  let lifted = LocalityTests.function 5 [
+    100
+  ] [101] [LocalityTests.entry [100, 101] [] (Anf.Return 100)]
+  let caller = { original with lambdas = Dict.singleton 5 lifted }
+  check [caller, forward] [Provenance.Local, Provenance.Published]
+
+let recursive _ =
+  let loop = straight "loop" [100] [call 0 "loop" [100]] 0
+  caller [loop] [fresh 0, call 1 "loop" [0], Owned.Dup 0] [Provenance.Call]
+
+let terminal _ =
+  let start = LocalityTests.entry [100] [] (Anf.Branch 100 1 2)
+  let exposed = LocalityTests.block 1 [] [100] [publish 100] Anf.Trap
+  let other = LocalityTests.block 2 [] [999] [] (Anf.Return 999)
+  let action = LocalityTests.definition "action" [100] [start, exposed, other]
+  caller [action] [fresh 0, call 1 "action" [0], Owned.Dup 0] [Provenance.Call]
+
+let returning _ =
+  let start = LocalityTests.entry [100] [] (Anf.Branch 100 1 2)
+  let stop = LocalityTests.block 1 [] [100] [data 0 [100]] (Anf.Return 0)
+  let next = LocalityTests.block 2 [] [100] [call 1 "tree" [100], data 2 [1]] (Anf.Return 2)
+  let tree = LocalityTests.definition "tree" [100] [start, stop, next]
+  let report = Locality.program [tree]
+  match report.reports with
+  | [fn] ->
+    Expect.isTrue "recursive result depth stabilizes" (report.converged && not fn.summary.limited && Dict.size fn.summary.fields <= 6)
+  | _ -> Expect.fail "no recursive summary"
+
+let abstracted _ =
+  let make =
+    straight "make" [100] [fresh 0, data 1 [0], data 2 [1], data 3 [2], data 4 [3], data 5 [4, 0]] 5
+  caller [
+    make
+  ] [
+    call 0 "make" [999],
+    project 1 0 0,
+    project 2 0 1,
+    publish 1,
+    Owned.Dup 2
+  ] [Provenance.Published]
+
+let wide _ =
+  let rows = List.map fresh (List.range 0 257)
+  let caller = subject (List.append rows [data 500 (List.range 0 257), Owned.Dup 500])
+  match (Locality.program [caller]).reports with
+  | [report] ->
+    Expect.isTrue "wide graphs lose their root guarantees" (report.summary.limited && LocalityTests.reasons report = [
+      Provenance.Limit
+    ])
+  | _ -> Expect.fail "no width summary"
+
+let cap _ =
+  let forward i =
+    let owner = "f" ++ Int.toString i
+    let target = "f" ++ Int.toString (i + 1)
+    straight owner [100] [call 0 target [100], Owned.Dup 0] 0
+  let last = straight "f16" [100] [fresh 0] 0
+  let result = Locality.program (List.append (List.map forward (List.range 0 16)) [last])
+  match result.reports with
+  | first :: _ ->
+    Expect.isTrue "the round bound never assumes missing information" (not result.converged && result.rounds = 12 && LocalityTests.reasons first = [
+      Provenance.Call
+    ])
+  | _ -> Expect.fail "no summaries at the round limit"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "publication across calls" [
+  Test.test "a helper can return a new unpublished root" direct,
+  Test.test "an identity result shares the argument's origin" (fun _ -> caller [
+    forward
+  ] [fresh 0, call 1 "forward" [0], publish 1, Owned.Dup 0] [Provenance.Published]),
+  Test.test "a reader helper does not publish its arguments" read,
+  Test.test "a publishing helper invalidates a caller root" (fun _ -> caller [
+    sender
+  ] [fresh 0, call 1 "send" [0], Owned.Dup 0] [Provenance.Call]),
+  Test.test "a published return cannot be fresh" invalid,
+  Test.test "a returned container still reaches the input" returned,
+  Test.test "each invocation of a constructor starts a separate lifetime" (fun _ -> caller [
+    maker
+  ] [call 0 "make" [999], call 1 "make" [999], publish 0, Owned.Dup 1] [Provenance.Local]),
+  Test.test "a helper returning one field identifies the correct child" child,
+  Test.test "a helper can expose a nested input field" nested,
+  Test.test "publishing one child leaves its sibling and parent local" (fun _ -> caller [] [
+    fresh 0,
+    fresh 1,
+    data 2 [0, 1],
+    project 3 2 0,
+    publish 3,
+    Owned.Dup 1,
+    Owned.Dup 2
+  ] [Provenance.Local, Provenance.Local]),
+  Test.test "known local callers do not specialize incoming roots" input,
+  Test.test "an unknown callback can publish its actual" (fun _ -> caller [] [
+    fresh 0,
+    op 1 (Anf.Apply 100 [0]),
+    Owned.Dup 0
+  ] [Provenance.Call]),
+  Test.test "a known closure returns the captured origin" (fun _ -> closure false),
+  Test.test "a scalar projection cannot establish child ownership" (fun _ -> caller [] [
+    fresh 0,
+    data 1 [0],
+    op 2 (Anf.Component 1 0),
+    Owned.Dup 2
+  ] [Provenance.Representation]),
+  Test.test "recursion begins with conservative publication" recursive,
+  Test.test "a nonreturning branch still publishes" terminal,
+  Test.test "reports preserve every input definition" unchanged,
+  Test.test "two aliases supplied to one call have the same identity" (fun _ -> caller [
+    straight "both" [100, 101] [publish 101] 100
+  ] [fresh 0, call 1 "both" [0, 0], Owned.Dup 0] [Provenance.Call]),
+  Test.test "an opaque call prevents reuse of a previous field shape" (fun _ -> caller [] [
+    fresh 0,
+    data 1 [0],
+    call 2 "missing" [1],
+    project 3 1 0,
+    Owned.Dup 3
+  ] [Provenance.Projection]),
+  Test.test "an unsaturated known call can retain an actual" (fun _ -> caller [
+    straight "two" [100, 101] [] 100
+  ] [fresh 0, call 1 "two" [0], Owned.Dup 0] [Provenance.Call]),
+  Test.test "a nullary initializer applies its result summary" (fun _ -> caller [
+    straight "value" [] [fresh 0] 0
+  ] [call 0 "value" [], Owned.Dup 0] [Provenance.Local]),
+  Test.test "repeated inputs lose their first-iteration origin" (fun _ -> check [
+    LocalityTests.loop
+  ] [Provenance.Loop, Provenance.Local]),
+  Test.test "a reset ends only the parent lifetime" (fun _ -> caller [] [
+    fresh 0,
+    data 1 [0],
+    Owned.Reset 1,
+    Owned.Dup 0
+  ] [Provenance.Local]),
+  Test.test "large results respect the root limit" wide,
+  Test.test "a missing callee cannot prove freshness" (fun _ -> caller [] [
+    call 0 "missing" [999],
+    Owned.Dup 0
+  ] [Provenance.Call]),
+  Test.test "recursive return shapes stabilize within the work bound" returning,
+  Test.test "abstracted fields retain aliases to exposed siblings" abstracted,
+  Test.test "a forwarded function preserves both entry and capture" (fun _ -> closure true),
+  Test.test "the propagation limit leaves an explicit conservative result" cap
+]

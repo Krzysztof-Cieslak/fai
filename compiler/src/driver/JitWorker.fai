@@ -47,6 +47,18 @@ let request policy name =
     let args = List.map Int.toString [prepare, execute, cleanup]
     (prepare + execute + cleanup + 5000, "--jit-bounded" :: name :: args)
 
+// A named suite has separate discovery and execution workers. They may
+// share validated machine-code stencils inside this private work directory.
+// Small or one-shot images avoid opening the cache.
+internal workerArguments : String -> Int -> Policy -> String -> Int * List String
+let workerArguments control size policy name =
+  let (timeout, args) = request policy name
+  let shared =
+    match policy with
+    | Ordinary _ -> false
+    | Pure _ | Supervised _ _ _ -> size >= 32 && control <> "no-jit-cache"
+  (timeout, if shared then List.append args ["--session-cache"] else args)
+
 let completed policy exit stdout stderr =
   let streams = { stderr = stderr, stdout = stdout }
   match (policy, exit) with
@@ -57,23 +69,27 @@ let completed policy exit stdout stderr =
 
 internal execute : FileSystem -> ProcessHost.Process -> Tools -> Int -> Dict String Machine.Batch -> List String -> Result Output String / { FileSystem, ProcessHost.Process }
 let execute fs host tools ordinal objects arguments =
-  match bounded fs host tools ordinal (Ordinary 120000) objects arguments with
+  let outcome =
+    match MachineJson.prepare tools.target objects with
+    | Err reason -> Err reason
+    | Ok program -> bounded fs host tools ordinal (Ordinary 120000) program arguments
+  match outcome with
   | Ok (Completed streams) -> Ok streams
   | Ok (Crashed streams) -> Err (tools.adapter ++ " failed: " ++ streams.stderr ++ streams.stdout)
   | Ok _ -> Err "process deadline exceeded"
   | Err reason -> Err reason
 
-internal bounded : FileSystem -> ProcessHost.Process -> Tools -> Int -> Policy -> Dict String Machine.Batch -> List String -> Result Completion String / { FileSystem, ProcessHost.Process }
-let bounded fs host tools ordinal policy objects arguments =
+internal bounded : FileSystem -> ProcessHost.Process -> Tools -> Int -> Policy -> MachineJson.Program -> List String -> Result Completion String / { FileSystem, ProcessHost.Process }
+let bounded fs host tools ordinal policy program arguments =
   let name = tools.work ++ "/jit-" ++ Int.toString ordinal ++ ".json"
-  match (Path.fromString name, MachineJson.image tools.target objects tools.libraries arguments) with
-  | (Err reason, _) -> Err (Path.errorToString reason)
-  | (_, Err message) -> Err message
-  | (Ok file, Ok text) ->
+  match Path.fromString name with
+  | Err reason -> Err (Path.errorToString reason)
+  | Ok file ->
+    let text = MachineJson.request program tools.libraries arguments
     match fs.writeFile file text with
     | Err error -> Err (FileSystem.errorToString error)
     | Ok _ ->
-      let (timeout, args) = request policy name
+      let (timeout, args) = workerArguments tools.control program.count policy name
       let result = Tool.observed host timeout tools.adapter args
       let cleanup = fs.removeFile file
       match (result, cleanup) with

@@ -71,6 +71,50 @@ let cross _ =
   let same name = Dict.get name before.output.objects = Dict.get name edit.output.objects
   Expect.isTrue "only the caller supplies a different offset" (List.isEmpty edit.output.diagnostics && edit.output = fresh.output && same "H.read" && not (same "M.f"))
 
+let callbacks =
+  "let by callback xs = match xs with | [] -> [] | x :: rest -> callback x :: by callback rest\nlet get r = r.x\nlet forward fn xs = fn xs\n"
+
+let use prefix =
+  callbacks ++ "let f n =\n  " ++ prefix ++ "\n  (read [{ a = 80, x = n }], read [{ x = n, z = 99 }])"
+
+let argumentOffsets prefix =
+  let source = use prefix
+  let db = DataTests.source source
+  let (_, answer) = Query.get (FunctionalBackend.Lower (Global.name "M" "f")) db
+  match answer.result with
+  | Ok (FunctionalBackend.Body def) ->
+    let bindings = List.concatMap (fun b -> b.bindings) def.entry.blocks
+    let inputs binding =
+      match binding.op with
+      | Anf.Apply _ [reg] -> [reg]
+      | _ -> []
+    let applied = List.concatMap inputs bindings
+    let offset binding =
+      match binding.op with
+      | Anf.Box reg | Anf.Native (DataOp.TagInteger _) [reg] ->
+        if List.member binding.id applied then [reg] else []
+      | _ -> []
+    let supplied = List.concatMap offset bindings
+    let literal binding =
+      match binding.op with
+      | Anf.Literal n -> if List.member binding.id supplied then [n] else []
+      | _ -> []
+    Expect.isTrue source (List.concatMap literal bindings = [1, 0])
+  | _ -> Expect.fail source
+
+let editCallback _ =
+  let before = use "let read = by (fun arg -> arg.x)"
+  let after = String.join "y = 80" (String.split "a = 80" before)
+  let change source db =
+    let updated = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source)) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] updated
+  let start = DataTests.compile before
+  let updated = change after start.db
+  let restored = change before updated.db
+  let emitted name =
+    List.member (FunctionalBackend.Object (Global.name "M" name)) updated.trace.runs
+  Expect.isTrue "an extra field affects only the caller's offset" (List.isEmpty start.output.diagnostics && List.isEmpty updated.output.diagnostics && updated.output = (DataTests.compile after).output && restored.output = start.output && emitted "f" && not (emitted "by"))
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "record evidence" [
   Test.test "closed record and scalar arrows need no offsets" (fun _ ->
@@ -111,6 +155,17 @@ let tests = Test.describe "record evidence" [
   Test.test "recursive rows retain offset slots" (fun _ ->
     builds "let f i r = if i = 0 then r else f (i - 1) { r with x = r.x + 1 }"),
   Test.test "moving a field reuses a polymorphic callee" cross,
+  Test.test "a saved callback receives a separate offset at each use" (fun _ ->
+    argumentOffsets "let read = by (fun x -> x.x)"),
+  Test.test "a saved global projection retains its deferred argument" (fun _ ->
+    argumentOffsets "let read = by get"),
+  Test.test "a saved local alias retains its deferred argument" (fun _ ->
+    argumentOffsets "let project x = x.x\n  let copy = project\n  let read = by copy"),
+  Test.test "a local alias can carry a complete prefix" (fun _ ->
+    argumentOffsets "let original = by (fun x -> x.x)\n  let read = original"),
+  Test.test "nested prefix holders distribute inherited evidence" (fun _ ->
+    argumentOffsets "let original = by (fun x -> x.x)\n  let read = forward original"),
+  Test.test "a record-layout edit refreshes a saved callback" editCallback,
   Test.test "late evidence for a generalized lambda" (fun _ ->
     builds "let f n =\n  let get r = r.x\n  get { a = true, x = n } + get { x = n, z = false }"),
   Test.test "late evidence for a stored partial application" (fun _ ->

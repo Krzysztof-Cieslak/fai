@@ -70,6 +70,7 @@ CASES = {
                      "same\n42:17:17!\nerror:17\n17:17\n17:17\n42\n171717\n"
                      "last\nvalue\n42:value:last\n2100000\n", "no-results"),
     "Ranges": ("lo\nhi\n1\n2\n3\n6\n0\n4\n1\n50000\n", "no-fusion"),
+    "RowCallbacks": ("42\n42\n42\n42\n42\n84\nonce\n82\n", "no-inline"),
     "State": ("9223372036854775807:9223372036854775807\n"
               "-9223372036854775808:-9223372036854775808\n5:five\nshared\n"
               "9223372036854775807:owned\n1000000\n", "no-spread"),
@@ -85,15 +86,21 @@ ARITHMETIC = (b"module Arithmetic\nlet add x y = x + y\n"
               b"let main rt = rt.console.writeLine (Int.toString (add 40 2))\n")
 
 
-def rust_error(seed, file):
+def rust_errors(seed, file):
     args = [seed, "--no-daemon", "--no-local", "--offline", "--message-format=json",
             "check", "--no-examples", file]
     result = subprocess.run(args, capture_output=True, timeout=120)
     check(result.returncode == 1, "seed accepted the negative control")
-    [error] = json.loads(result.stdout)["diagnostics"]
-    check(error["severity"] == "error", "expected a seed error")
-    return {"code": error["code"], "message": error["message"],
-            "span": [error["primary"]["byteStart"], error["primary"]["byteEnd"]]}
+    errors = json.loads(result.stdout)["diagnostics"]
+    check(errors and all(error["severity"] == "error" for error in errors), "expected seed errors")
+    return [{"code": error["code"], "message": error["message"],
+             "span": [error["primary"]["byteStart"], error["primary"]["byteEnd"]]}
+            for error in errors]
+
+
+def rust_error(seed, file):
+    [error] = rust_errors(seed, file)
+    return error
 
 
 def diagnostic(tools, file):
@@ -232,6 +239,11 @@ def controls(name, enabled, disabled):
         check(on["name"].endswith("_p") and on["returns"] == ["i64", "i64"]
               and off["returns"] == ["i64"] and savings >= 999_900,
               "missing register transfer or state allocation savings")
+    elif name == "RowCallbacks":
+        for result in (enabled, disabled):
+            check("RowCallbacks.key" in result["native"]
+                  and len(result["native"]["RowCallbacks.key"]["entry"]["params"]) == 2,
+                  "the named callback must receive its offset and record independently")
     else:
         loops = data.generated(enabled["native"])
         materialized = {"List.range", "List.filter", "List.map"}
@@ -256,6 +268,18 @@ def programs(root, seed, inputs, binaries, folder):
         path = fixtures / f"{name}.fai"
         seed_run(seed, path, expected)
         result["programs"][name] = {"source": compiler.file_digest(path), "answer": expected}
+    # The seed specializes a local row at the first call. In the private
+    # compiler the same saved callback can receive two different layouts.
+    alternate = folder / "RowCallbacks.fai"
+    original = (fixtures / alternate.name).read_bytes()
+    before = b"{ a = -9, key = 22 }"
+    check(original.count(before) == 1, "missing second callback layout")
+    alternate.write_bytes(original.replace(before, b"{ key = 22, z = -9 }"))
+    rejection = rust_errors(seed, alternate)
+    positions = [list(match.span(1)) for match in re.finditer(rb"\(([a-z]+ right)\)", alternate.read_bytes())]
+    check(len(positions) == 7 and all(d["code"] == "FAI3001" for d in rejection)
+          and [d["span"] for d in rejection] == positions, "seed local row behavior changed")
+    result["localRowExtension"] = {"source": compiler.file_digest(alternate), "seed": rejection}
     for generation, binary in binaries.items():
         print(f"Checking native programs with compiler {generation}", flush=True)
         tools = measure.workspace_tools(inputs, binary)
@@ -278,6 +302,17 @@ def programs(root, seed, inputs, binaries, folder):
                 controls(name, row, control)
                 row["control"] = {mode: control}
             cases[name] = row
+        expected = CASES["RowCallbacks"][0]
+        prefix = folder / f"{generation}-independent-rows"
+        row = native(tools, prefix, alternate, expected)
+        jit = tools.worker("run", prefix.with_suffix(".jit"), [alternate])
+        check(jit["ok"] and jit["stdout"] == expected and not jit["stderr"],
+              f"{generation}: saved callback used the wrong field or repeated an initializer")
+        if generation != "one":
+            previous = result["generations"]["one"]["independentRows"]
+            check(row["objects"] == previous["objects"] and row["executable"] == previous["executable"],
+                  "different code for the same row-polymorphic calls")
+        cases["independentRows"] = row
         result["generations"][generation] = cases
     return result
 

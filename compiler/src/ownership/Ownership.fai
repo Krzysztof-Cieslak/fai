@@ -76,17 +76,22 @@ let exit ctx known ending =
     let cost = actions ctx later (Owned.outgoing ctx.cursors ctx.signature.borrowed ending)
     ({ live = cost.live, steps = List.append cost.before cost.after }, [], [])
 
-type Backwards = { blocks : List Owned.Block, inherited : Liveness }
+type Backwards = {
+  blocks : List Owned.Block,
+  candidates : Dict Int (Dict Int Int),
+  inherited : Liveness
+}
 
-block : Bool -> Owned.Context -> Anf.Block -> Backwards -> Backwards
-let block reuse ctx source acc =
+block : Bool -> Dict Int Int -> Owned.Context -> Anf.Block -> Backwards -> Backwards
+let block reuse parents ctx source acc =
   let (ending, yes, no) = exit ctx acc.inherited source.exit
   let start = List.foldr (binding ctx) ending source.bindings
   let params = Set.fromList source.label.params
   let inherited = Set.difference start.live params
   let unused = List.map Owned.Drop (discard ctx params start.live)
   let all = List.append unused start.steps
-  let steps = if reuse then Reset.insert ctx.calls all else all
+  let sizes = if reuse then Reset.candidates parents ctx.loans ending.live all else Dict.empty
+  let steps = Reset.insert ctx.calls sizes all
   let owned = {
     exit = source.exit,
     freeNo = None,
@@ -98,7 +103,14 @@ let block reuse ctx source acc =
     storage = None,
     yes = yes
   }
-  { blocks = owned :: acc.blocks, inherited = Dict.insert source.label.id inherited acc.inherited }
+  {
+    blocks = owned :: acc.blocks,
+    candidates = if Dict.isEmpty sizes then
+      acc.candidates
+    else
+      Dict.insert source.label.id sizes acc.candidates,
+    inherited = Dict.insert source.label.id inherited acc.inherited
+  }
 
 let loan acc pair =
   match pair with
@@ -115,11 +127,12 @@ let function options calls analysis profiles scan signature fn =
     | None -> Set.empty
   let loans = Set.union parameters cursors
   let ctx = { calls = calls, cursors = cursors, fn = fn, loans = loans, signature = signature }
-  let empty = { blocks = [], inherited = Dict.empty }
-  let result = List.foldr (block options.reuse ctx) empty fn.blocks
+  let empty = { blocks = [], candidates = Dict.empty, inherited = Dict.empty }
+  let parents = if options.reuse then Reset.parents fn else Dict.empty
+  let result = List.foldr (block options.reuse parents ctx) empty fn.blocks
   {
     blocks = if options.reuse then
-      Reset.route calls signature.reuse result.blocks
+      Reset.route calls result.candidates signature.reuse result.blocks
     else
       result.blocks,
     closures = ClosureUse.classify options.stack analysis profiles fn,

@@ -1,0 +1,187 @@
+module ResetTests
+
+let eval id op = Owned.Eval { id = id, op = op, origin = id } None
+
+let build id width = eval id (Anf.Make 0 (List.range 40 (40 + width)))
+
+let field owner id width = eval id (Anf.Field owner 0 width)
+
+let read = field 0 1 3
+
+let call = eval 4 (Anf.Direct (Global.name "M" "descend") [1])
+
+let withToken id width source =
+  Owned.Eval {
+    id = id,
+    op = Anf.Make 0 (List.range 40 (40 + width)),
+    origin = id
+  } (Some (Owned.Recycled source))
+
+let assign steps =
+  let sizes = Reset.candidates Dict.empty Set.empty Set.empty steps
+  Reset.insert Dict.empty sizes steps
+
+let same steps =
+  Expect.isTrue "an ineligible target must leave the drop intact" (assign steps = steps)
+
+let later _ =
+  let result = assign [read, Owned.Drop 0, build 2 2, build 3 3]
+  Expect.isTrue "skip one incompatible cell" (result = [
+    read,
+    Owned.Reset 0,
+    build 2 2,
+    withToken 3 3 0
+  ])
+
+let recursive _ =
+  let result = assign [read, Owned.Drop 0, call, build 5 3]
+  Expect.isTrue "reclaim the dying parent before recursion" (result = [
+    read,
+    Owned.Reset 0,
+    call,
+    withToken 5 3 0
+  ])
+
+let boundary count =
+  let padding = List.map (fun i -> eval (10 + i) (Anf.Literal i)) (List.range 0 count)
+  List.append [read, Owned.Drop 0] (List.append padding [build 300 3])
+
+let chain _ =
+  let steps = [read, Owned.Drop 0, field 5 6 3, Owned.Drop 5, build 7 3, build 8 3]
+  let result = assign steps
+  Expect.isTrue "the nearest available owner wins and the other reaches a distinct target" (result = [
+    read,
+    Owned.Reset 0,
+    field 5 6 3,
+    Owned.Reset 5,
+    withToken 7 3 5,
+    withToken 8 3 0
+  ])
+
+let allSteps def = List.concatMap (fun b -> b.steps) def.entry.blocks
+
+let resets def =
+  let token step =
+    match step with
+    | Owned.Reset source -> [source]
+    | _ -> []
+  List.concatMap token (allSteps def)
+
+let check source predicate =
+  let options = { FunctionalOptimize.enabled with inline = false, results = false, tokens = false }
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    Expect.isTrue source (OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def) && predicate def)
+  | _ -> Expect.fail source
+
+let outer tail =
+  "type Inner = | Pair String String\ntype Outer = | Outer Inner\nlet f parent =\n  match parent with\n  | Outer (Pair x y) -> " ++ tail
+
+let blocked source = check source (fun def -> List.isEmpty (resets def))
+
+let dead _ =
+  check (outer "Pair y x") (fun def ->
+    match resets def with
+    | [id] -> id <> 0 && Dict.get id (Reset.parents def.entry.original) = Some 0
+    | _ -> false)
+
+let future _ =
+  let text = outer "\n    let flipped = Pair y x\n    (flipped, fun () -> parent)"
+  check text (fun def -> List.isEmpty (resets def) && Dict.size def.lambdas = 1)
+
+let aliased _ =
+  let text =
+    "type V = | Pair String String\nlet f original =\n  let alias = original\n  match alias with\n  | Pair x y -> (Pair y x, original)"
+  blocked text
+
+let ancestor _ =
+  let steps = [field 1 2 2, Owned.Drop 1, build 3 2]
+  let links = Dict.fromList [(1, 7), (7, 8)]
+  let result = Reset.candidates links Set.empty (Set.singleton 8) steps
+  Expect.isTrue "a retained grandparent keeps the projected cell shared" (Dict.isEmpty result)
+
+let array _ =
+  let root = Anf.Native (DataOp.Get DataOp.Uniform DataOp.Proven) [0, 1]
+  let inspect = { id = 2, op = root, origin = 0 }
+  let shape = { inputs = [Anf.Word, Anf.Raw], output = Anf.Word }
+  let fn = {
+    arguments = [0, 1],
+    blocks = [{ bindings = [inspect], exit = Anf.Return 2, label = { id = 0, params = [0, 1] } }],
+    captures = [],
+    counts = Dict.empty,
+    id = -1,
+    repr = Dict.fromList [(0, Anf.Word), (1, Anf.Raw), (2, Anf.Word)],
+    shape = shape
+  }
+  let links = Reset.parents fn
+  let steps = [field 2 3 2, Owned.Drop 2, build 4 2]
+  let loan = Reset.candidates links (Set.singleton 0) Set.empty steps
+  let transferred = Reset.candidates links Set.empty Set.empty steps
+  Expect.isTrue "the array may still own its element" (Dict.isEmpty loan && transferred = Dict.singleton 2 2)
+
+let branch _ =
+  let source =
+    "type T = | A Int Int | B Int Int Int\nlet f flag t = match t with | A x y -> if flag then A y x else B x y x | B _ _ _ -> t"
+  let inspect def =
+    let branches =
+      List.filter (fun block -> block.freeNo = Some (Owned.Recycled 1)) def.entry.blocks
+    let consume step =
+      match step with
+      | Owned.Eval { op = Anf.Make _ fields | _ } (Some (Owned.Recycled 1)) -> [List.length fields]
+      | _ -> []
+    resets def = [1] && List.length branches = 1 && List.concatMap consume (allSteps def) = [2]
+  check source inspect
+
+let widths fields =
+  let width step =
+    match step with
+    | Owned.Eval { op = Anf.Make _ args | _ } (Some (Owned.Recycled _)) -> [List.length args]
+    | _ -> []
+  check fields (fun def -> List.concatMap width (allSteps def) = [1, 1])
+
+let mixed _ =
+  let text = "type T = | A Int | B Int Int\nlet f t = match t with | A x -> B x x | B x _ -> A x"
+  blocked text
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "select reusable storage" [
+  Test.test "a size mismatch keeps the original drop" (fun _ -> same [
+    read,
+    Owned.Drop 0,
+    build 2 2
+  ]),
+  Test.test "a later matching construction receives the token" later,
+  Test.test "a skipped construction cannot extend storage across a call" (fun _ -> same [
+    read,
+    Owned.Drop 0,
+    build 2 2,
+    call,
+    build 5 3
+  ]),
+  Test.test "a call before the first construction keeps early reset" recursive,
+  Test.test "the incompatible branch frees its incoming token" branch,
+  Test.test "the last in-budget target receives the token" (fun _ ->
+    Expect.isTrue "budget boundary" (List.member (withToken 300 3 0) (assign (boundary 255)))),
+  Test.test "exhausted local search keeps the drop" (fun _ -> same (boundary 256)),
+  Test.test "two nearby drops have distinct consumers" chain,
+  Test.test "equally wide alternatives both reuse the source" (fun _ ->
+    widths "type T = | A Int | B Int\nlet f t = match t with | A x -> B x | B x -> A x"),
+  Test.test "different alternatives are checked at each projection" mixed,
+  Test.test "a live parent blocks recycling its child" (fun _ ->
+    blocked (outer "(Pair y x, parent)")),
+  Test.test "a retained alias of the parent also blocks reuse" (fun _ ->
+    blocked (outer "\n    let alias = parent\n    (Pair y x, alias)")),
+  Test.test "a dead parent leaves the projected cell eligible" dead,
+  Test.test "a later closure retains the parent" future,
+  Test.test "an alias and its original share one last use" aliased,
+  Test.test "a surviving ancestor retains intermediate fields" ancestor,
+  Test.test "a borrowed array retains its child" array,
+  Test.test "a contradictory width cannot justify a reset" (fun _ -> same [
+    read,
+    field 0 2 2,
+    Owned.Drop 0,
+    build 3 2
+  ])
+]

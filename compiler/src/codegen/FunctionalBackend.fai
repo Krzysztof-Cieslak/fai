@@ -36,6 +36,7 @@ internal type Key =
   | Emitted Global.Name
   | Combined (List Global.Name)
   | Object Global.Name
+  | WorkerUnit NativeTarget.Target Global.Name
   | Launcher Global.Name
   | ProgramLauncher Global.Name Global.Name Bool
   | Reachable Global.Name
@@ -58,6 +59,7 @@ internal type Value =
   | Abi CallFacts.Signature
   | Function Owned.Definition
   | Native Machine.Batch
+  | Encoded String
   | Batches (Dict Global.Name Machine.Batch)
   | InvalidEntry ProgramEntry.Error
   | Rejected Functional.Problem
@@ -656,6 +658,11 @@ let evaluate key =
   | Emitted id -> Query.Demand (OwnershipOf id) object
   | Combined members -> combine members Dict.empty
   | Object id -> Query.Demand (Component id) (fun group -> Query.Demand Lowering (choose id group))
+  | WorkerUnit target id ->
+    Query.Demand (Object id) (fun result ->
+      match result with
+      | Native batch -> Query.Done (Encoded (MachineJson.jitUnit target batch))
+      | _ -> Query.Done result)
   | Launcher id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) (launcher id)
   | ProgramLauncher main runtime automatic ->
     entry main (fun start ->

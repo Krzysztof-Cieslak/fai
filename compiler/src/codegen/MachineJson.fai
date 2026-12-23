@@ -148,27 +148,52 @@ let encode batch = encodeFor NativeTarget.LinuxX64 batch
 let expose entry builder cell =
   if cell.name = entry || cell.name = builder then { cell with export = true } else cell
 
-let jitUnit target entry builder name batch =
-  if name = "$launcher" then
-    encodeWith target false { batch with data = List.map (expose entry builder) batch.data }
-  else
-    encodeWith target false batch
+// Keep immutable unit encodings separate from per-execution arguments.
+// Every worker image uses non-PIC instructions, including on Unix.
+internal type Program = { concurrent : Bool, count : Int, units : String }
 
-internal image : NativeTarget.Target -> Dict String Machine.Batch -> List String -> List String -> Result String String
-let image target units libraries arguments =
+let entry = "program_entry_cell"
+
+let builder = "program_builder_cell"
+
+internal jitUnit : NativeTarget.Target -> Machine.Batch -> String
+let jitUnit target batch = encodeWith target false batch
+
+internal assemble : NativeTarget.Target -> Machine.Batch -> Dict String String -> Program
+let assemble target launch units =
+  let startup = { launch with data = List.map (expose entry builder) launch.data }
+  let batches = Dict.insert "$launcher" (jitUnit target startup) units
+  {
+    concurrent = List.any (fun sig -> sig.name = "fai_run_main_concurrent") launch.imports,
+    count = Dict.size batches,
+    units = array (Dict.values batches)
+  }
+
+internal prepare : NativeTarget.Target -> Dict String Machine.Batch -> Result Program String
+let prepare target units =
   match Dict.get "$launcher" units with
   | None -> Err "missing program launcher"
   | Some launch ->
-    let entry = "program_entry_cell"
-    let builder = "program_builder_cell"
-    let concurrent = List.any (fun sig -> sig.name = "fai_run_main_concurrent") launch.imports
-    let batches = Dict.map (jitUnit target entry builder) units
-    Ok (JsonText.object [
-      ("version", "1"),
-      ("entry", string entry),
-      ("builder", string builder),
-      ("concurrent", JsonText.boolean concurrent),
-      ("libraries", array (List.map string libraries)),
-      ("arguments", array (List.map string arguments)),
-      ("units", array (Dict.values batches))
-    ])
+    let bodies = Dict.map (fun _ batch -> jitUnit target batch) (Dict.remove "$launcher" units)
+    Ok (assemble target launch bodies)
+
+internal request : Program -> List String -> List String -> String
+let request program libraries arguments = String.join "" [
+  "{\"version\":1,\"entry\":",
+  string entry,
+  ",\"builder\":",
+  string builder,
+  ",\"concurrent\":",
+  JsonText.boolean program.concurrent,
+  ",\"libraries\":",
+  array (List.map string libraries),
+  ",\"arguments\":",
+  array (List.map string arguments),
+  ",\"units\":",
+  program.units,
+  "}"
+]
+
+internal image : NativeTarget.Target -> Dict String Machine.Batch -> List String -> List String -> Result String String
+let image target units libraries arguments =
+  Result.map (fun program -> request program libraries arguments) (prepare target units)

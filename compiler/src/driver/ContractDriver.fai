@@ -43,7 +43,11 @@ type ResultRow = {
   termination : Option Termination
 }
 
-type State = { results : List ResultRow, run : FunctionalWorkspace.Run }
+type State = {
+  prepared : Option (Global.Name * MachineJson.Program),
+  results : List ResultRow,
+  run : FunctionalWorkspace.Run
+}
 
 let moduleName scope = Option.withDefault scope (List.head (List.reverse (String.split "$" scope)))
 
@@ -174,7 +178,7 @@ let cancelled streams =
         []
     Interrupted Timeout "test exceeded its deadline" (out ++ streams.stderr) issues
 
-worker : Settings -> JitWorker.Policy -> String -> String -> String -> Dict String Machine.Batch -> Result WorkerResult String / { FileSystem, ProcessHost.Process }
+worker : Settings -> JitWorker.Policy -> String -> String -> String -> MachineJson.Program -> Result WorkerResult String / { FileSystem, ProcessHost.Process }
 let worker settings policy id directory publicId objects =
   let host = settings.host
   let options = settings.options
@@ -229,7 +233,7 @@ let publicId settings item =
       JsonText.array (List.map JsonText.string (ContractProtocol.path item.leaf.id))
     ]
 
-isolated : Settings -> Item -> Dict String Machine.Batch -> Result WorkerResult String / { FileSystem, ProcessHost.Process }
+isolated : Settings -> Item -> MachineJson.Program -> Result WorkerResult String / { FileSystem, ProcessHost.Process }
 let isolated settings item objects =
   let fs = settings.host.fs
   let options = settings.options
@@ -263,7 +267,7 @@ let discover settings site state =
     ([], error (single site) "FAI6007" "tests needs an explicit signature" state)
   else
     let id = Global.runner Global.Discover site.id
-    let (run, image) = FunctionalWorkspace.test site.path id state.run
+    let (run, image) = FunctionalWorkspace.test settings.tools.target site.path id state.run
     let next = { state with run = run }
     match image with
     | Err why -> ([], failed (single site) why next)
@@ -295,12 +299,25 @@ issueText : ContractProtocol.Issue -> String
 let issueText issue =
   issue.kind ++ ": " ++ issue.message ++ "\nexpected: " ++ issue.expected ++ "\nactual: " ++ issue.actual ++ "\n" ++ String.join "\n" issue.context
 
+// The selection owns exactly one source revision. Consecutive leaves of
+// the same suite share its immutable execution image. Their arguments,
+// temporary directories, native processes and results remain independent.
+let prepare target path id state =
+  match state.prepared with
+  | Some (previous, program) ->
+    if id = previous then (state, Ok program) else compile target path id state
+  | None -> compile target path id state
+
+let compile target path id state =
+  let (run, result) = FunctionalWorkspace.test target path id state.run
+  let saved = Result.toOption (Result.map (fun program -> (id, program)) result)
+  ({ state with prepared = saved, run = run }, result)
+
 let runItem settings item state =
   let named = item.site.kind = "case"
   let runner = if named then Global.Execute else Global.Contract
   let id = Global.runner runner item.site.id
-  let (run, result) = FunctionalWorkspace.test item.site.path id state.run
-  let next = { state with run = run }
+  let (next, result) = prepare settings.tools.target item.site.path id state
   match result with
   | Err why -> failed item why next
   | Ok objects ->
@@ -493,14 +510,14 @@ let selected send host tools ordinal options tests paths checked =
   let (sites, prepared) = sources tests paths [] initial
   if not (List.isEmpty checked.output.diagnostics) then
     let _ = header send config sites true "{}"
-    report config false 0 "{}" { results = [], run = prepared }
+    report config false 0 "{}" { prepared = None, results = [], run = prepared }
   else
     let (ready, positions) =
       match tests with
       | Some project -> locations (Dict.keys project.owners) Dict.empty prepared
       | None -> (prepared, "{}")
     let _ = header send config sites false positions
-    let (items, discovered) = gather config sites [] { results = [], run = ready }
+    let (items, discovered) = gather config sites [] { prepared = None, results = [], run = ready }
     let focus =
       List.any (fun item -> item.leaf.focused && not item.leaf.skipped && chosen config item) items
     let count =

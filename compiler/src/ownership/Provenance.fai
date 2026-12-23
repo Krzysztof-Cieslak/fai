@@ -1,0 +1,323 @@
+module Provenance
+
+// A local root can contain shared children. This diagnostic records only
+// whether the root has been exposed since its construction; it implies
+// neither uniqueness nor permission to use non-atomic reference counts.
+internal type Reason =
+  | Local
+  | Immediate
+  | Permanent
+  | Input
+  | GlobalValue
+  | Call
+  | Foreign
+  | Published
+  | Primitive
+  | Projection
+  | Representation
+  | Merge
+  | Loop
+  | Destination
+  | Reset
+  | Depth
+  | Limit
+
+internal type Key = Global.Name * Int
+
+internal type Origin =
+  | Fresh Int
+  | Parameter Int (List Int)
+
+internal type Fact = {
+  callable : Option Key,
+  depth : Int,
+  reachable : Set Origin,
+  reason : Option Reason,
+  roots : Set Origin
+}
+
+internal type Value =
+  | One Fact
+  | Group (List Fact)
+
+internal type Heap = {
+  budget : Int,
+  fields : Dict Origin (List Fact),
+  invalid : Dict Origin Reason,
+  limited : Bool,
+  next : Int,
+  publishes : Set Int
+}
+
+internal type Summary = {
+  arity : Int,
+  captures : Int,
+  fields : Dict Origin (List Fact),
+  limited : Bool,
+  publishes : Set Int,
+  result : Value
+}
+
+internal new : Int -> Heap
+let new budget = {
+  budget = budget,
+  fields = Dict.empty,
+  invalid = Dict.empty,
+  limited = false,
+  next = 0,
+  publishes = Set.empty
+}
+
+internal unknown : Reason -> Fact
+let unknown reason = {
+  callable = None,
+  depth = 0,
+  reachable = Set.empty,
+  reason = Some reason,
+  roots = Set.empty
+}
+
+let reach fields = List.foldl (fun values f -> Set.union values f.reachable) Set.empty fields
+
+let blocked reason reachable =
+  let value = unknown reason
+  { value with reachable = reachable }
+
+internal uncertain : Reason -> List Fact -> Fact
+let uncertain reason fields = blocked reason (reach fields)
+
+internal one : Value -> Fact
+let one value =
+  match value with
+  | One fact -> fact
+  | Group fields -> uncertain Representation fields
+
+internal map : (Fact -> Fact) -> Value -> Value
+let map transform value =
+  match value with
+  | One f -> One (transform f)
+  | Group fields -> Group (List.map transform fields)
+
+internal facts : Value -> List Fact
+let facts value =
+  match value with
+  | One f -> [f]
+  | Group fields -> fields
+
+internal merge : Fact -> Fact -> Fact
+let merge a b = {
+  callable = if a.callable = b.callable then a.callable else None,
+  depth = if a.depth >= b.depth then a.depth else b.depth,
+  reachable = Set.union a.reachable b.reachable,
+  reason = if a.reason = b.reason then a.reason else Some Merge,
+  roots = Set.union a.roots b.roots
+}
+
+internal join : Value -> Value -> Value
+let join a b =
+  match (a, b) with
+  | (One x, One y) -> One (merge x y)
+  | (Group x, Group y) ->
+    if List.length x = List.length y then
+      let combine pair =
+        let (first, second) = pair
+        merge first second
+      Group (List.map combine (List.zip x y))
+    else
+      One (uncertain Merge [one a, one b])
+  | _ -> One (uncertain Merge [one a, one b])
+
+let identify origin depth fields = {
+  callable = None,
+  depth = depth,
+  reachable = Set.insert origin (reach fields),
+  reason = None,
+  roots = Set.singleton origin
+}
+
+internal parameter : Int -> Fact
+let parameter index = identify (Parameter index []) 0 []
+
+internal fresh : Heap -> List Fact -> Heap * Fact
+let fresh heap fields =
+  let deepest n field = if field.depth > n then field.depth else n
+  let depth = 1 + List.foldl deepest 0 fields
+  if heap.limited || heap.next >= heap.budget || depth > 128 || List.length fields > heap.budget then
+    ({ heap with limited = true }, unknown Limit)
+  else
+    let root = Fresh heap.next
+    let next = { heap with fields = Dict.insert root fields heap.fields, next = heap.next + 1 }
+    (next, identify root depth fields)
+
+internal classify : Heap -> Fact -> Reason
+let classify heap fact =
+  let reason origin answer =
+    if answer <> Local then
+      answer
+    else
+      match origin with
+      | Parameter _ _ -> Input
+      | Fresh _ -> Dict.getOr Local origin heap.invalid
+  if heap.limited then
+    Limit
+  else
+    match fact.reason with
+    | Some why -> why
+    | None -> if Set.isEmpty fact.roots then Representation else Set.foldl reason Local fact.roots
+
+let expose why origin heap =
+  let invalid =
+    if Dict.member origin heap.invalid then heap.invalid else Dict.insert origin why heap.invalid
+  let published =
+    match origin with
+    | Parameter id _ -> if why = Reset then heap.publishes else Set.insert id heap.publishes
+    | Fresh _ -> heap.publishes
+  { heap with invalid = invalid, publishes = published }
+
+internal invalidate : Reason -> List Fact -> Heap -> Heap
+let invalidate why values heap = Set.foldl (expose why) heap (reach values)
+
+internal reset : Fact -> Heap -> Heap
+let reset fact heap = Set.foldl (expose Reset) heap fact.roots
+
+internal combine : Heap -> Heap -> Heap
+let combine a b = { b with
+  fields = Dict.union a.fields b.fields,
+  invalid = Dict.union a.invalid b.invalid,
+  limited = a.limited || b.limited,
+  next = if a.next >= b.next then a.next else b.next,
+  publishes = Set.union a.publishes b.publishes
+}
+
+// A constant projection of a formal parameter describes a path that a
+// caller can later resolve. Publishing a projection of an unknown owner
+// must conservatively invalidate everything that owner might retain.
+internal project : Heap -> Fact -> Int -> Fact
+let project heap base index =
+  let missing = uncertain Projection [base]
+  let field origin =
+    if Dict.member origin heap.invalid then
+      missing
+    else
+      match origin with
+      | Parameter id path ->
+        if List.length path >= 8 then
+          missing
+        else
+          let child = Parameter id (List.append path [index])
+          identify child 0 [base]
+      | Fresh _ ->
+        let fields = Dict.getOr [] origin heap.fields
+        Option.withDefault missing (List.head (List.drop index fields))
+  if index < 0 || Option.isSome base.reason then
+    missing
+  else
+    match Set.toList base.roots with
+    | [] -> missing
+    | first :: rest -> List.foldl (fun value id -> merge value (field id)) (field first) rest
+
+// Export only the roots reachable through a bounded number of projections.
+// An abstracted child retains reachability to every exposed sibling and
+// input. This preserves possible aliases even when its shape is hidden.
+let roots values = List.foldl (fun seen value -> Set.union seen value.roots) Set.empty values
+
+layers : Heap -> Int -> List Fact -> Set Origin -> Set Origin
+let layers heap remaining values included =
+  let pending = Set.difference (roots values) included
+  if remaining <= 0 || Set.isEmpty pending then
+    included
+  else
+    let children id = Dict.getOr [] id heap.fields
+    let fields = List.concatMap children (Set.toList pending)
+    layers heap (remaining - 1) fields (Set.union pending included)
+
+compact : Heap -> Set Origin -> Fact -> Fact
+let compact heap visible fact =
+  let kept value =
+    match value with
+    | Fresh _ -> Set.member value visible
+    | Parameter _ _ -> true
+  let reachable = Set.filter kept fact.reachable
+  let invalid = List.find (fun id -> Dict.member id heap.invalid) (Set.toList fact.roots)
+  match invalid with
+  | Some id -> blocked (Dict.getOr Call id heap.invalid) reachable
+  | None ->
+    if Set.isEmpty (Set.difference fact.roots visible) then
+      { fact with depth = if fact.depth > 3 then 3 else fact.depth, reachable = reachable }
+    else
+      blocked Depth reachable
+
+internal summarize : Int -> Int -> Heap -> Value -> Summary
+let summarize captures arity heap value =
+  if heap.limited then
+    {
+      arity = arity,
+      captures = captures,
+      fields = Dict.empty,
+      limited = true,
+      publishes = Set.fromList (List.range 0 (arity + captures)),
+      result = One (unknown Limit)
+    }
+  else
+    let visible = layers heap 3 (facts value) Set.empty
+    let trim = compact heap visible
+    let save id values acc =
+      if Set.member id visible then Dict.insert id (List.map trim values) acc else acc
+    {
+      arity = arity,
+      captures = captures,
+      fields = Dict.foldl save Dict.empty heap.fields,
+      limited = false,
+      publishes = heap.publishes,
+      result = map trim value
+    }
+
+let select inputs index = Option.withDefault (unknown Call) (List.head (List.drop index inputs))
+
+// Each result graph gets a new group of identities at its call site.
+// A path rooted at an input instead denotes the caller's existing object.
+type Bindings = { heap : Heap, inputs : List Fact, rename : Dict Origin Origin }
+
+resolve : Bindings -> Origin -> Fact
+let resolve context origin =
+  match origin with
+  | Parameter i path -> List.foldl (project context.heap) (select context.inputs i) path
+  | Fresh _ ->
+    match Dict.get origin context.rename with
+    | Some root -> identify root 0 []
+    | None -> unknown Depth
+
+instantiate : Bindings -> Fact -> Fact
+let instantiate context fact =
+  let expand origin values = Set.union (resolve context origin).reachable values
+  let reach = Set.foldl expand Set.empty fact.reachable
+  let item origin =
+    match origin with
+    | Parameter _ _ -> resolve context origin
+    | Fresh _ ->
+      let local = resolve context origin
+      { local with callable = fact.callable, depth = fact.depth, reachable = reach }
+  match (fact.reason, Set.toList fact.roots) with
+  | (None, first :: rest) -> List.foldl (fun acc id -> merge acc (item id)) (item first) rest
+  | _ -> { fact with reachable = reach, roots = Set.empty }
+
+internal invoke : Summary -> List Fact -> Heap -> Heap * Value
+let invoke summary inputs heap =
+  if summary.captures + summary.arity <> List.length inputs then
+    (invalidate Call inputs heap, One (uncertain Call inputs))
+  else
+    let publish i state = invalidate Call [select inputs i] state
+    let previous = Set.foldl publish heap summary.publishes
+    let end = heap.next + Dict.size summary.fields
+    if heap.limited || end > heap.budget then
+      ({ previous with limited = true }, One (unknown Limit))
+    else
+      let ids = List.map Fresh (List.range heap.next end)
+      let rename = Dict.fromList (List.zip (Dict.keys summary.fields) ids)
+      let bindings = { heap = previous, inputs = inputs, rename = rename }
+      let bind key children known =
+        match Dict.get key rename with
+        | Some id -> Dict.insert id (List.map (instantiate bindings) children) known
+        | None -> known
+      let fields = Dict.foldl bind previous.fields summary.fields
+      ({ previous with fields = fields, next = end }, map (instantiate bindings) summary.result)

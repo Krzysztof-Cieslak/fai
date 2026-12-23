@@ -1,0 +1,95 @@
+module WorkerCacheTests
+
+let cached mode n policy =
+  let (_, args) = JitWorker.workerArguments mode n policy "work/jit-0.json"
+  List.member "--session-cache" args
+
+let limits _ =
+  let policy = JitWorker.Supervised 20000 1000 500
+  let actual = JitWorker.workerArguments "default" 32 policy "cache/jit-5.json"
+  Expect.isTrue "cache selection preserves every bound" (actual = (26500, [
+    "--jit-bounded",
+    "cache/jit-5.json",
+    "20000",
+    "1000",
+    "500",
+    "--session-cache"
+  ]))
+
+let owner = Global.name "M" "f"
+
+let key target = FunctionalBackend.WorkerUnit target owner
+
+let read db = Query.get (key NativeTarget.LinuxX64) db
+
+let loaded source db = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source)) db
+
+let initial = "let f x = x + 1"
+
+let observed reply =
+  match reply.result with
+  | Ok (FunctionalBackend.Encoded unit) -> Some unit
+  | _ -> None
+
+let body _ =
+  let changed = "let f x = x + 2"
+  let (first, original) = read (DataTests.source initial)
+  let (next, edited) = read (loaded changed first)
+  let (_, clean) = read (DataTests.source changed)
+  let (_, restored) = read (loaded initial next)
+  Expect.isTrue "a changed definition gets exactly its new unit" (Option.isSome (observed original) && Option.isSome (observed edited) && edited.result <> original.result && edited.result = clean.result && restored.result = original.result && List.member (key NativeTarget.LinuxX64) edited.trace.runs)
+
+let cutoff _ =
+  let (first, original) = read (DataTests.source initial)
+  let (warm, repeated) = read first
+  let comment = "// π\n" ++ initial
+  let (_, moved) = read (loaded comment warm)
+  let (_, clean) = read (DataTests.source comment)
+  Expect.isTrue "movement preserves the machine encoding" (Option.isSome (observed original) && List.isEmpty repeated.trace.runs && not (List.member (key NativeTarget.LinuxX64) moved.trace.runs) && original.result = moved.result && moved.result = clean.result)
+
+let targets _ =
+  let (first, native) = read (DataTests.source initial)
+  let (_, foreignTarget) = Query.get (key NativeTarget.WindowsArm64) first
+  match (observed native, observed foreignTarget) with
+  | (Some a, Some b) ->
+    Expect.isTrue "only the encoding depends on the JIT target" (a <> b && String.contains a "\"pic\":false" && String.contains b "aarch64-pc-windows-msvc" && foreignTarget.trace.runs = [
+      key NativeTarget.WindowsArm64
+    ])
+  | _ -> Expect.fail "missing target-dependent unit"
+
+let repair _ =
+  let (first, original) = read (DataTests.source initial)
+  let (broken, failed) = read (loaded "let f x = x + false" first)
+  let (_, next) = read (loaded initial broken)
+  Expect.isTrue "an error cannot return the previous code" (Option.isNone (observed failed) && Option.isSome (observed next) && next.result = original.result)
+
+let request _ =
+  let launch = Machine.batch [Machine.word "fai_run_main_concurrent" 2] []
+  let target = NativeTarget.LinuxX64
+  let objects = Dict.singleton "$launcher" launch
+  let program = MachineJson.assemble target launch Dict.empty
+  let first = MachineJson.request program ["/lib/λ"] ["old"]
+  let second = MachineJson.request program [] ["a\"b", "π"]
+  Expect.isTrue "only immutable units survive across two leaf requests" (program.concurrent && program.count = 1 && MachineJson.image target objects [
+    "/lib/λ"
+  ] [
+    "old"
+  ] = Ok first && first <> second && not (String.contains second "old" || String.contains second "/lib/λ") && String.contains second "\"arguments\":[\"a\\\"b\",\"π\"]")
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "private test worker cache" [
+  Test.test "a source edit and revert agree with fresh worker images" body,
+  Test.test "unchanged revisions and comments do not re-encode" cutoff,
+  Test.test "worker unit identities include the native target" targets,
+  Test.test "a checked error invalidates the old unit until repair" repair,
+  Test.test "ready images never retain another case's arguments or libraries" request,
+  Test.test "small images avoid cache I/O" (fun _ ->
+    Expect.isTrue "31 definitions" (not (cached "default" 31 (JitWorker.Pure 1000)))),
+  Test.test "large discovery images can share stencils" (fun _ ->
+    Expect.isTrue "32 definitions" (cached "default" 32 (JitWorker.Pure 1000))),
+  Test.test "one-shot program runs avoid the suite cache" (fun _ ->
+    Expect.isTrue "no suite" (not (cached "default" 1000 (JitWorker.Ordinary 1000)))),
+  Test.test "the control does not share prior preparations" (fun _ ->
+    Expect.isTrue "no cached code requested" (not (cached "no-jit-cache" 1000 (JitWorker.Supervised 1000 1000 0)))),
+  Test.test "worker and supervisor deadlines remain separate" limits
+]

@@ -26,6 +26,7 @@ members = [
     "crates/fai-corpus",
     "crates/fai-bench-workloads",
     "crates/fai-tests",
+    "crates/fai-test-cases",
 ]
 
 [workspace.package]
@@ -177,6 +178,7 @@ fai-lsp = { path = "crates/fai-lsp" }
 fai-cli = { path = "crates/fai-cli" }
 fai-toolchain = { path = "crates/fai-toolchain" }
 fai-corpus = { path = "crates/fai-corpus" }
+fai-test-cases = { path = "crates/fai-test-cases" }
 fai-bench-workloads = { path = "crates/fai-bench-workloads" }
 
 # Lints denied workspace-wide (decision Q3: "deny in table, hard everywhere").

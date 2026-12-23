@@ -1,39 +1,105 @@
 module Reset
 
+// Local aliases already use the same register. A field read can also
+// have an indirect owner: as long as the parent lives, its child is shared.
+// Skip that child so it cannot take a later construction away from a
+// different, potentially unique owner.
+let parent links binding =
+  match binding.op with
+  | Anf.Field source _ _ | Anf.FieldAt source _ | Anf.Native (DataOp.Get _ _) [source, _] ->
+    Dict.insert binding.id source links
+  | _ -> links
+
+internal parents : Anf.Function -> Dict Int Int
+let parents fn =
+  List.foldl (fun acc block -> List.foldl parent acc block.bindings) Dict.empty fn.blocks
+
+let retained links live id fuel =
+  if fuel <= 0 then
+    true
+  else
+    match Dict.get id links with
+    | Some root -> Set.member root live || retained links live root (fuel - 1)
+    | None -> false
+
 // A successful field projection proves the parent is a data cell of
 // this arity. Only the final release of such a parent can supply storage.
 let inspect sizes step =
   match step with
   | Owned.Eval binding _ ->
     match binding.op with
-    | Anf.Field parent _ width -> Dict.insert parent width sizes
+    | Anf.Field root _ width ->
+      let known = Dict.getOr width root sizes
+      Dict.insert root (if known = width then width else 0) sizes
     | _ -> sizes
   | _ -> sizes
 
-type Demand = { needs : Dict Int (List Int), reset : Set Int, targets : Dict Int Int }
+let later links step state =
+  let (live, sizes) = state
+  match step with
+  | Owned.Drop id ->
+    let skip = Dict.member id sizes && retained links live id 32
+    (Set.insert id live, if skip then Dict.remove id sizes else sizes)
+  | Owned.Dup id | Owned.Reset id -> (Set.insert id live, sizes)
+  | Owned.Eval binding _ ->
+    (List.foldl (fun seen id -> Set.insert id seen) live (Anf.inputs binding.op), sizes)
 
-let claim width owner state =
-  match Dict.get width state.needs with
-  | Some (id :: rest) -> {
-    needs = Dict.insert width rest state.needs,
-    reset = Set.insert owner state.reset,
-    targets = Dict.insert id owner state.targets
-  }
-  | _ -> state
+internal candidates : Dict Int Int -> Set Int -> Set Int -> List Owned.Step -> Dict Int Int
+let candidates links loans live steps =
+  let widths = List.foldl inspect Dict.empty steps
+  let valid id width = width > 0 && not (Set.member id loans)
+  let sizes = Dict.filter valid widths
+  if not (List.any (fun id -> Dict.member id links) (Dict.keys sizes)) then
+    sizes
+  else
+    let (_, kept) = List.foldr (later links) (Set.union loans live, sizes) steps
+    kept
 
-let require calls sizes state step =
+type Demand = { reset : Set Int, targets : Dict Int Int }
+
+let barrier op =
+  match op with
+  | Anf.Direct _ _ | Anf.Apply _ _ | Anf.External _ _ | Anf.Intrinsic _ _ | Anf.Native _ _ -> true
+  | _ -> false
+
+// A recursive descent can precede its first reconstruction. Once a cell
+// has been passed over for size, do not keep storage across another call.
+let search calls targets width skipped fuel pending =
+  match pending with
+  | [] -> None
+  | step :: rest ->
+    if fuel <= 0 then
+      None
+    else
+      match step with
+      | Owned.Eval binding token ->
+        if skipped && barrier binding.op then
+          None
+        else
+          let need = Owned.tokenSize calls binding.op
+          if need = Some width && Option.isNone token && not (Dict.member binding.id targets) then
+            Some binding.id
+          else
+            search calls targets width (skipped || Option.isSome need) (fuel - 1) rest
+      | _ -> search calls targets width skipped (fuel - 1) rest
+
+let require calls sizes step pending =
+  let (state, following) = pending
+  let next = step :: following
   match step with
   | Owned.Drop id ->
     match Dict.get id sizes with
-    | None -> state
-    | Some width -> claim width id state
-  | Owned.Eval binding None ->
-    match Owned.tokenSize calls binding.op with
+    | None -> (state, next)
     | Some width ->
-      let targets = binding.id :: Dict.getOr [] width state.needs
-      { state with needs = Dict.insert width targets state.needs }
-    | None -> state
-  | _ -> state
+      match search calls state.targets width false 256 following with
+      | Some dest ->
+        let chosen = {
+          reset = Set.insert id state.reset,
+          targets = Dict.insert dest id state.targets
+        }
+        (chosen, next)
+      | None -> (state, next)
+  | _ -> (state, next)
 
 let assign assignments step =
   match step with
@@ -46,14 +112,13 @@ let assign assignments step =
 
 /// Pair each token with one later allocation in the same block. A call
 /// known to accept a token competes for storage like a local construction.
-internal insert : CallFacts.Table -> List Owned.Step -> List Owned.Step
-let insert calls steps =
-  let sizes = List.foldl inspect Dict.empty steps
+internal insert : CallFacts.Table -> Dict Int Int -> List Owned.Step -> List Owned.Step
+let insert calls sizes steps =
   if Dict.isEmpty sizes then
     steps
   else
-    let empty = { needs = Dict.empty, reset = Set.empty, targets = Dict.empty }
-    let result = List.foldl (require calls sizes) empty (List.reverse steps)
+    let empty = { reset = Set.empty, targets = Dict.empty }
+    let (result, _) = List.foldr (require calls sizes) (empty, []) steps
     List.map (assign result) steps
 
 // Carry at most one additional token across a control-flow edge. This is
@@ -140,8 +205,8 @@ let incoming state needs id =
       if Set.member width (Dict.getOr Set.empty id needs) then available else None
     | _ -> None
 
-forward : CallFacts.Table -> Needs -> Routing -> Owned.Block -> Routing
-let forward calls needs state block =
+forward : CallFacts.Table -> Dict Int (Dict Int Int) -> Needs -> Routing -> Owned.Block -> Routing
+let forward calls candidates needs state block =
   let id = block.label.id
   let start = incoming state needs id
   let targets = Anf.targets block.exit
@@ -152,7 +217,7 @@ let forward calls needs state block =
       if List.isEmpty targets || Set.isEmpty (Dict.getOr Set.empty id needs) then
         { reversed = List.reverse block.steps, storage = None }
       else
-        let sizes = List.foldl inspect Dict.empty block.steps
+        let sizes = Dict.getOr Dict.empty id candidates
         let demand = Dict.getOr Set.empty id needs
         List.foldl (supply demand sizes) { reversed = [], storage = None } block.steps
   let revised = { block with steps = List.reverse path.reversed, storage = start }
@@ -174,8 +239,8 @@ let first pair =
   let (key, _) = pair
   key
 
-internal route : CallFacts.Table -> Option Int -> List Owned.Block -> List Owned.Block
-let route calls width blocks =
+internal route : CallFacts.Table -> Dict Int (Dict Int Int) -> Option Int -> List Owned.Block -> List Owned.Block
+let route calls candidates width blocks =
   let needs = List.foldr (needed calls) Dict.empty blocks
   if Option.isNone width && Set.isEmpty (Dict.getOr Set.empty 0 needs) then
     blocks
@@ -186,7 +251,7 @@ let route calls width blocks =
       pending = List.foldl inputs Dict.empty blocks,
       reversed = []
     }
-    let result = List.foldl (forward calls needs) start blocks
+    let result = List.foldl (forward calls candidates needs) start blocks
     let saved acc item =
       let (block, _) = item
       Dict.insert block.label.id block.storage acc

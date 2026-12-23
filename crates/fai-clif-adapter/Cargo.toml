@@ -8,7 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-cranelift-codegen.workspace = true
+cranelift-codegen = { workspace = true, features = ["incremental-cache"] }
 cranelift-frontend.workspace = true
 cranelift-jit.workspace = true
 cranelift-module.workspace = true
@@ -17,12 +17,13 @@ fai-runtime = { workspace = true, features = ["native-libraries"] }
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 target-lexicon.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 cranelift-codegen = { workspace = true, features = ["arm64"] }
 object.workspace = true
-tempfile.workspace = true
 wait-timeout.workspace = true
 
 [lints]

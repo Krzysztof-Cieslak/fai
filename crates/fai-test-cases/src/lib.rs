@@ -1,0 +1,372 @@
+//! Export the actual programs and observations exercised by Rust tests.
+//! Only dev dependencies link this crate. An ordinary test run does no file I/O.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::panic::Location;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+use fai_db::{Db, SourceFile};
+use fai_diagnostics::Diagnostic;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+const OUTPUT: &str = "FAI_BOOTSTRAP_CASES";
+
+fn output() -> Option<&'static Mutex<std::fs::File>> {
+    static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let root = PathBuf::from(std::env::var_os(OUTPUT)?);
+        assert!(
+            root.is_absolute() && root.is_dir(),
+            "{OUTPUT} needs an existing absolute directory"
+        );
+        let path = root.join(format!("{}.jsonl", std::process::id()));
+        Some(Mutex::new(OpenOptions::new().create(true).append(true).open(path).unwrap()))
+    })
+    .as_ref()
+}
+
+/// Whether optional observations which require extra queries are requested.
+#[must_use]
+pub fn enabled() -> bool {
+    output().is_some()
+}
+
+#[derive(Serialize)]
+struct Case<'a, T> {
+    origin: &'a str,
+    test: &'a str,
+    kind: &'a str,
+    files: &'a [(&'a str, &'a str)],
+    library: &'a str,
+    focus: &'a str,
+    name: &'a str,
+    expected: T,
+}
+
+#[track_caller]
+fn save(
+    kind: &str,
+    files: &[(&str, &str)],
+    library: &str,
+    focus: &str,
+    name: &str,
+    expected: impl Serialize,
+) {
+    let Some(file) = output() else { return };
+    let thread = std::thread::current();
+    let test = thread.name().expect("the test runner must identify its case");
+    assert_ne!(test, "main", "run each test on its named thread");
+    let origin = Location::caller().file().replace('\\', "/");
+    let row = Case { origin: &origin, test, kind, files, library, focus, name, expected };
+    let mut line = serde_json::to_vec(&row).unwrap();
+    line.push(b'\n');
+    file.lock().unwrap().write_all(&line).unwrap();
+}
+
+/// Record an observation with the current user sources, including any dependencies.
+/// The other compiler loads its own authenticated standard library.
+#[track_caller]
+pub fn checked(db: &dyn Db, file: SourceFile, kind: &str, name: &str, expected: impl Serialize) {
+    if output().is_none() || file.is_std(db) {
+        return;
+    }
+    let sources = db.all_source_files();
+    let library = if sources.iter().any(|f| f.is_std(db) && f.path(db).ends_with("/Prelude.fai")) {
+        "sdk"
+    } else if sources.iter().any(|f| f.is_std(db)) {
+        "synthetic"
+    } else {
+        "bare"
+    };
+    let mut files: Vec<_> = sources
+        .into_iter()
+        .filter(|file| !file.is_std(db))
+        .map(|file| (file.path(db).as_str(), file.text(db).as_str()))
+        .collect();
+    files.sort_unstable();
+    save(kind, &files, library, file.path(db).as_str(), name, expected);
+}
+
+/// Capture a located diagnostic assertion in the file's original UTF-8 coordinates.
+#[track_caller]
+pub fn diagnostics(db: &dyn Db, file: SourceFile, errors: &[Diagnostic]) {
+    located(db, file, "diagnostics", errors);
+}
+
+/// Type-query errors, independently of resolution warnings collected by the driver.
+#[track_caller]
+pub fn type_errors(db: &dyn Db, file: SourceFile, errors: &[Diagnostic]) {
+    located(db, file, "typeErrors", errors);
+}
+
+/// Some internal tests deliberately bypass the front end. The normal driver
+/// must reject those programs, so compare its refusal separately from the
+/// compiler-specific recovery nodes asserted by the original tests.
+#[track_caller]
+pub fn rejection<'a>(
+    db: &dyn Db,
+    file: SourceFile,
+    name: &str,
+    diagnostics: impl IntoIterator<Item = &'a Diagnostic>,
+) {
+    let errors: BTreeSet<_> = diagnostics
+        .into_iter()
+        .filter(|d| {
+            d.primary.source() == file.source(db) && d.severity == fai_diagnostics::Severity::Error
+        })
+        .map(|d| (d.code.as_str(), d.primary.start().raw(), d.primary.end().raw()))
+        .collect();
+    assert!(!errors.is_empty(), "an invalid compiler fixture needs an error");
+    checked(db, file, "rejection", name, errors);
+}
+
+#[track_caller]
+fn located(db: &dyn Db, file: SourceFile, kind: &str, errors: &[Diagnostic]) {
+    if output().is_none() {
+        return;
+    }
+    let rows: Vec<_> = errors
+        .iter()
+        .filter(|d| d.primary.source() == file.source(db))
+        .map(|d| (d.code.as_str(), d.primary.start().raw(), d.primary.end().raw(), &d.message))
+        .collect();
+    checked(db, file, kind, "", rows);
+}
+
+/// Driver-visible codes in the selected file. Multiple query paths can
+/// accumulate the same diagnostic; independent occurrences keep their counts.
+#[track_caller]
+pub fn codes<'a>(
+    db: &dyn Db,
+    file: SourceFile,
+    kind: &str,
+    diagnostics: impl IntoIterator<Item = &'a Diagnostic>,
+) {
+    if !enabled() {
+        return;
+    }
+    let mut seen = BTreeSet::new();
+    let mut codes = Vec::new();
+    for d in diagnostics {
+        let key = (d.code.as_str(), d.primary.start().raw(), d.primary.end().raw(), &d.message);
+        if d.primary.source() == file.source(db) && seen.insert(key) {
+            codes.push(d.code.as_str());
+        }
+    }
+    checked(db, file, kind, "", codes);
+}
+
+/// Record a single-source observation before its Rust test fixture goes out of scope.
+#[track_caller]
+pub fn program(kind: &str, source: &str, name: &str, expected: impl Serialize) {
+    save(kind, &[("M.fai", source)], "sdk", "M.fai", name, expected);
+}
+
+fn replies<T: DeserializeOwned>(variable: &str) -> Option<T> {
+    let path = PathBuf::from(std::env::var_os(variable)?);
+    assert!(
+        path.is_absolute() && output().is_some(),
+        "replay requires a separate observation directory"
+    );
+    Some(serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    source: String,
+    name: String,
+    kind: String,
+    value: serde_json::Value,
+}
+
+type Answers = BTreeMap<String, VecDeque<Answer>>;
+
+/// The recording run always uses the actual Rust query. On replay, the test
+/// receives the corresponding Fai value in the helper's original return type.
+/// Multiple calls in one test are consumed in order, even across edits.
+#[track_caller]
+fn answer<T: Serialize + DeserializeOwned>(source: &str, kind: &str, name: &str, actual: T) -> T {
+    static ANSWERS: OnceLock<Option<Mutex<Answers>>> = OnceLock::new();
+    let Some(answers) =
+        ANSWERS.get_or_init(|| replies("FAI_BOOTSTRAP_REPLAY_QUERIES").map(Mutex::new))
+    else {
+        return actual;
+    };
+    let thread = std::thread::current();
+    let test = thread.name().expect("the test runner must identify its case");
+    let reply = answers.lock().unwrap().get_mut(test).and_then(VecDeque::pop_front);
+    let reply = reply.expect("missing compiler observation");
+    assert_eq!(source, reply.source);
+    assert_eq!(name, reply.name);
+    assert_eq!(kind, reply.kind);
+    let measured: T = serde_json::from_value(reply.value).unwrap();
+    program("replayedQuery", source, name, (kind, &measured));
+    measured
+}
+
+/// Observe a typed result produced by a single-source test helper.
+#[track_caller]
+#[must_use]
+pub fn value<T: Serialize + DeserializeOwned>(
+    kind: &str,
+    source: &str,
+    name: &str,
+    actual: T,
+) -> T {
+    if !enabled() {
+        return actual;
+    }
+    program(&format!("query:{kind}"), source, name, &actual);
+    answer(source, kind, name, actual)
+}
+
+/// Observe a typed helper with its complete user source group.
+#[track_caller]
+#[must_use]
+pub fn checked_value<T: Serialize + DeserializeOwned>(
+    db: &dyn Db,
+    file: SourceFile,
+    kind: &str,
+    name: &str,
+    actual: T,
+) -> T {
+    if !enabled() || file.is_std(db) {
+        return actual;
+    }
+    checked(db, file, &format!("query:{kind}"), name, &actual);
+    answer(file.text(db), kind, name, actual)
+}
+
+/// Return ordinary query diagnostics unchanged outside replay. Record the
+/// driver's deduplicated, file-local observations independently of what
+/// the assertion does with its list of codes.
+#[track_caller]
+#[must_use]
+pub fn code_values<'a>(
+    db: &dyn Db,
+    file: SourceFile,
+    kind: &str,
+    errors: impl Iterator<Item = &'a Diagnostic> + Clone,
+) -> Vec<String> {
+    if enabled() {
+        codes(db, file, &format!("query:{kind}"), errors.clone());
+    }
+    let actual = errors.map(|d| d.code.as_str().to_owned()).collect();
+    if !enabled() || file.is_std(db) {
+        return actual;
+    }
+    answer(file.text(db), kind, "", actual)
+}
+
+/// A test of an embedded module itself. The runner compares its bytes with
+/// the authenticated SDK and requests that module by name, without installing
+/// the recorded bytes into the compiler's database.
+#[track_caller]
+pub fn embedded(db: &dyn Db, file: SourceFile, kind: &str, name: &str, expected: impl Serialize) {
+    if enabled() {
+        assert!(file.is_std(db));
+        let path = file.path(db).as_str();
+        save(kind, &[(path, file.text(db).as_str())], "embedded", path, name, expected);
+    }
+}
+
+/// Exercise a decoder's exact lexeme in pattern position, including signed
+/// words whose minus sign would be a separate expression in a value binding.
+#[track_caller]
+pub fn literal(raw: &str, tag: &str, value: Option<impl Serialize>) {
+    if enabled() {
+        let source = format!("module M\nlet probe x = match x with | {raw} -> 1 | _ -> 0\n");
+        program("literal", &source, "probe", (tag, value));
+    }
+}
+
+/// Reference execution: exit status, stdout, total, closure and partial allocations.
+pub type Execution = (i32, String, i64, i64, i64);
+
+/// Keep the Rust JIT and its output assertion active in both passes. During
+/// differential replay the original test also checks the alternative backend's
+/// allocation measurements, including deltas between related programs.
+#[track_caller]
+pub fn execution(source: &str, actual: Execution) -> Execution {
+    program("execute", source, "main", &actual);
+    type Runs = BTreeMap<String, BTreeMap<String, Execution>>;
+    static ANSWERS: OnceLock<Option<Runs>> = OnceLock::new();
+    let Some(answers) = ANSWERS.get_or_init(|| replies("FAI_BOOTSTRAP_REPLAY")) else {
+        return actual;
+    };
+    let thread = std::thread::current();
+    let name = thread.name().expect("the test runner must identify its case");
+    let observed = &answers[name][source];
+    assert_eq!((observed.0, &observed.1), (actual.0, &actual.1), "native execution differs");
+    assert!(observed.2 >= 0 && observed.3 >= 0 && observed.4 >= 0);
+    program("replayedExecution", source, "main", observed);
+    observed.clone()
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Inspection {
+    source: String,
+    name: String,
+    shadow: bool,
+    concurrent: bool,
+    ir: Vec<String>,
+}
+
+/// Supply the unmodified Cranelift text emitted from the other compiler's
+/// instructions to the original assertion. Bind each reply to the complete
+/// source, definition and test options, including the concurrency setting.
+#[track_caller]
+#[must_use]
+pub fn instructions(
+    source: &str,
+    name: &str,
+    shadow: bool,
+    concurrent: bool,
+    ordinary: Vec<String>,
+) -> Vec<String> {
+    static ANSWERS: OnceLock<Option<BTreeMap<String, Inspection>>> = OnceLock::new();
+    let Some(answers) = ANSWERS.get_or_init(|| replies("FAI_BOOTSTRAP_REPLAY_IR")) else {
+        return ordinary;
+    };
+    let thread = std::thread::current();
+    let test = thread.name().expect("the test runner must identify its case");
+    let observed = &answers[test];
+    assert_eq!(source, observed.source);
+    assert_eq!(name, observed.name);
+    assert_eq!((shadow, concurrent), (observed.shadow, observed.concurrent));
+    assert!(!observed.ir.is_empty() && observed.ir.iter().all(|body| !body.is_empty()));
+    program("replayedIr", source, name, &observed.ir);
+    observed.ir.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_the_source_and_the_observed_bytes() {
+        let original = "module M\n// 🌍\nlet a = \"\\0\"\n";
+        let files = [("M.fai", original)];
+        let row = Case {
+            origin: "crates/fai-types/src/tests.rs",
+            test: "tests::example",
+            kind: "execution",
+            files: &files,
+            library: "sdk",
+            focus: "M.fai",
+            name: "a",
+            expected: (0, "\0\n"),
+        };
+        let encoded = serde_json::to_string(&row).unwrap();
+        assert!(!encoded.contains('\n'));
+        let decoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded["files"][0][1], original);
+        assert_eq!(decoded["expected"][1], "\0\n");
+    }
+}

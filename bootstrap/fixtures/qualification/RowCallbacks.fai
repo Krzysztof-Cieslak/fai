@@ -1,0 +1,36 @@
+module RowCallbacks
+
+let key row = row.key
+
+let through callback items = callback items
+
+let by first second items = List.map (fun item -> first item + second item) items
+
+let adjusted n callback items = List.map (fun item -> n + callback item) items
+
+once : Runtime -> Int / { Console }
+let once rt =
+  let _ = rt.console.writeLine "once"
+  20
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let print n = rt.console.writeLine (Int.toString n)
+  let left = [{ a = 99, key = 20 }]
+  let right = [{ a = -9, key = 22 }]
+  let direct = List.map (fun item -> item.key)
+  let _ = print (List.sum (direct left) + List.sum (direct right))
+  let named = List.map key
+  let _ = print (List.sum (named left) + List.sum (named right))
+  let read row = row.key
+  let alias = read
+  let projected = List.map alias
+  let _ = print (List.sum (projected left) + List.sum (projected right))
+  let copy = direct
+  let _ = print (List.sum (copy left) + List.sum (copy right))
+  let nested = through direct
+  let _ = print (List.sum (nested left) + List.sum (nested right))
+  let both = by (fun row -> row.key) (fun item -> item.key)
+  let _ = print (List.sum (both left) + List.sum (both right))
+  let shifted = adjusted (once rt) (fun item -> item.key)
+  print (List.sum (shifted left) + List.sum (shifted right))

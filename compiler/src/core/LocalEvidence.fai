@@ -4,9 +4,21 @@ module LocalEvidence
 // layouts. Capture enclosing offsets once, and bind the remaining offsets
 // at each use. A partial global application stores its already evaluated
 // prefix so a later instantiation cannot repeat an initializer.
+// A prefix operand can be an ordinary strict value, an unapplied global,
+// or another local holder. Keep the number of offsets belonging to each
+// operand: a higher-order combinator can itself have no row parameters.
+internal type Operand =
+  | Value Int
+  | Global Global.Name
+  | Local Int
+
+internal type Saved = { operand : Operand, width : Int }
+
 internal type Source =
   | Lambda
-  | Prefix Global.Name (List Int)
+  | Alias Int
+  | Prefix Global.Name Int (List Saved)
+  | TooLarge
 
 internal type Binding = {
   arguments : List OffsetEvidence.Argument,
@@ -44,6 +56,58 @@ let pending available arg =
   | Some key -> not (List.member key available)
   | None -> false
 
+type PrefixState = {
+  arguments : List OffsetEvidence.Argument,
+  fields : List Saved,
+  info : Info,
+  limited : Bool
+}
+
+let add operand args state =
+  let width = List.length args
+  // A chain of local aliases may mention the previous holder several
+  // times. Bound expansion before building an exponentially large list.
+  if width + List.length state.arguments > 256 then
+    { state with limited = true }
+  else
+    { state with
+      arguments = List.append state.arguments args,
+      fields = { operand = operand, width = width } :: state.fields
+    }
+
+operand : FunctionInfo.Typed -> List OffsetEvidence.Key -> PrefixState -> Int -> PrefixState
+let operand typed available state index =
+  let node = FunctionalOptimize.bare typed.body index
+  let actual = Dict.getOr Poly.unit node typed.types
+  let ordinary = add (Value index) [] state
+  let defer source args =
+    match args with
+    | Some values ->
+      if List.any (pending available) values then add source values state else ordinary
+    | None -> ordinary
+  match Dict.get node typed.body.nodes with
+  | Some (Functional.Lambda _ _) ->
+    let own = List.filter (fun key -> not (List.member key available)) (OffsetEvidence.keys actual)
+    if List.isEmpty own then
+      ordinary
+    else
+      let frame = { captured = available, own = own }
+      let updated = { state.info with frames = Dict.insert node frame state.info.frames }
+      add (Value index) (List.map requirement own) { state with info = updated }
+  | Some (Functional.Reference name) ->
+    match Dict.get name typed.targets with
+    | Some (FunctionInfo.Function signature) ->
+      if signature.arity > 0 then
+        defer (Global name) (OffsetEvidence.arguments signature.scheme actual)
+      else
+        ordinary
+    | _ -> ordinary
+  | Some (Functional.Local slot) ->
+    match Dict.get slot state.info.bindings with
+    | Some entry -> defer (Local slot) (instantiate entry actual)
+    | None -> ordinary
+  | _ -> ordinary
+
 partial : FunctionInfo.Typed -> List OffsetEvidence.Key -> Int -> Poly.Ty -> Int -> Info -> Info
 let partial typed available id scheme node info =
   match prefix typed node with
@@ -53,11 +117,20 @@ let partial typed available id scheme node info =
       let actual = Dict.getOr Poly.unit head typed.types
       match OffsetEvidence.arguments target.scheme actual with
       | Some args ->
-        if List.length prefix < target.arity && List.any (pending available) args then
-          let entry = { arguments = args, scheme = scheme, source = Prefix name prefix }
-          { info with bindings = Dict.insert id entry info.bindings }
-        else
+        if List.length prefix >= target.arity then
           info
+        else
+          let initial = { arguments = args, fields = [], info = info, limited = false }
+          let saved = List.foldl (operand typed available) initial prefix
+          if saved.limited then
+            let entry = { arguments = [], scheme = scheme, source = TooLarge }
+            { info with bindings = Dict.insert id entry info.bindings }
+          else if List.any (pending available) saved.arguments then
+            let source = Prefix name (List.length args) (List.reverse saved.fields)
+            let entry = { arguments = saved.arguments, scheme = scheme, source = source }
+            { saved.info with bindings = Dict.insert id entry info.bindings }
+          else
+            info
       | None -> info
     | _ -> info
   | None -> info
@@ -84,6 +157,15 @@ let binding typed available info arm =
             bindings = Dict.insert id entry info.bindings,
             frames = Dict.insert node frame info.frames
           }
+        | Some (Functional.Local parent) ->
+          match Dict.get parent info.bindings with
+          | None -> info
+          | Some before ->
+            match instantiate before scheme with
+            | None -> info
+            | Some args ->
+              let entry = { arguments = args, scheme = scheme, source = Alias parent }
+              { info with bindings = Dict.insert id entry info.bindings }
         | _ -> partial typed available id scheme node info
     | _ -> info
 

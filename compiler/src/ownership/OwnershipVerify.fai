@@ -95,6 +95,8 @@ let projected state op =
   | Anf.Field base index width ->
     if index < 0 || index >= width then
       failure state "projection outside the proven data shape"
+    else if Dict.getOr width base state.cells <> width then
+      failure state "inconsistent projection widths for one owner"
     else
       { state with cells = Dict.insert base width state.cells }
   | _ -> state

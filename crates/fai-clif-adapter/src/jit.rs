@@ -2,6 +2,7 @@
 //! entry closures in this worker process. The caller owns supervision.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::mpsc;
 
 use cranelift_jit::{JITBuilder, JITModule};
@@ -9,7 +10,7 @@ use cranelift_module::{FuncOrDataId, Module, default_libcall_names};
 use serde::Deserialize;
 
 use crate::ir::{Batch, Data, Fault, Result, Ty, VERSION};
-use crate::{emit, runtime, validate};
+use crate::{cache::Cache, emit, runtime, validate};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,7 +120,7 @@ pub(crate) enum Execution {
     Cancellable { ready: mpsc::Sender<()>, cancellation: mpsc::Receiver<()> },
 }
 
-pub(crate) fn run(bytes: &[u8], execution: Execution) -> Result<i32> {
+pub(crate) fn run(bytes: &[u8], execution: Execution, storage: Option<&Path>) -> Result<i32> {
     let request: Request = serde_json::from_slice(bytes).map_err(Fault::new)?;
     let functions = runtime::functions();
     let data = runtime::data();
@@ -148,12 +149,15 @@ pub(crate) fn run(bytes: &[u8], execution: Execution) -> Result<i32> {
         builder.symbol(name, pointer);
     }
     let mut module = JITModule::new(builder);
-    for batch in &request.units {
-        emit::define(&mut module, batch, true, None)?;
-    }
+    let mut cache = storage.map(Cache::open);
+    emit::jit(&mut module, &request.units, cache.as_mut())?;
     module.finalize_definitions().map_err(Fault::new)?;
     let entry = address(&module, &request.entry)?;
     let runtime = address(&module, &request.builder)?;
+    if let (Some(cache), Some(path)) = (cache, storage) {
+        // A cache is optional, including when the private directory is full.
+        let _ = cache.publish(path);
+    }
     fai_runtime::with_program_args(&request.arguments, || {
         if let Execution::Cancellable { ready, cancellation } = execution {
             ready.send(()).map_err(|_| Fault::new("JIT supervisor unavailable"))?;

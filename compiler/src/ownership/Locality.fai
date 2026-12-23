@@ -1,0 +1,367 @@
+module Locality
+
+// Read-only diagnostics over the verified ownership program. Site numbers
+// follow block and instruction order, independent of source positions.
+internal type Action =
+  | Acquire
+  | Release
+  | Reset
+  | Allocate
+  | Reconstruct
+  | Closure
+
+internal type Site = {
+  action : Action,
+  block : Int,
+  local : Int,
+  position : Int,
+  reason : Provenance.Reason
+}
+
+internal type Report = {
+  key : Provenance.Key,
+  sites : List Site,
+  summary : Provenance.Summary,
+  work : Int
+}
+
+internal type Program = { converged : Bool, reports : List Report, rounds : Int }
+
+type Calls = Dict Provenance.Key Provenance.Summary
+
+type Context = {
+  blocks : Dict Int Owned.Block,
+  calls : Option Calls,
+  function : Owned.Function,
+  loops : Set Int,
+  name : Global.Name
+}
+
+type State = { heap : Provenance.Heap, locals : Dict Int Provenance.Value }
+
+type Walk = {
+  incoming : Dict Int State,
+  result : Option Provenance.Value,
+  sites : List Site,
+  total : Provenance.Heap,
+  work : Int
+}
+
+read : State -> Int -> Provenance.Value
+let read state id =
+  Dict.getOr (Provenance.One (Provenance.unknown Provenance.Representation)) id state.locals
+
+let fact state id = Provenance.one (read state id)
+
+declare : Int -> Provenance.Value -> State -> State
+let declare id value state = { state with locals = Dict.insert id value state.locals }
+
+let simple heap why = (heap, Provenance.One (Provenance.unknown why))
+
+let unknown heap why fields = (heap, Provenance.One (Provenance.uncertain why fields))
+
+let barrier heap why fields = unknown (Provenance.invalidate why fields heap) why fields
+
+let external heap symbol fields =
+  let published = List.member symbol ["fai_spawn", "fai_send", "fai_mark_shared"]
+  barrier heap (if published then Provenance.Published else Provenance.Foreign) fields
+
+let reader op =
+  match op with
+  | DataOp.Structural _ _ | DataOp.RawOrder | DataOp.ImmediateCompare _ | DataOp.Length | DataOp.ByteLength | DataOp.TextLength | DataOp.ByteAt _ | DataOp.Bits _ | DataOp.UnsignedPower _ _ _ | DataOp.TagInteger _ | DataOp.CheckCapacity | DataOp.ToFloat | DataOp.ToInt | DataOp.FromBits | DataOp.ToBits | DataOp.SquareRoot ->
+    true
+  | _ -> false
+
+let primitive heap op fields =
+  match op with
+  | FunctionInfo.Not | FunctionInfo.Compare -> simple heap Provenance.Primitive
+  | FunctionInfo.Identity | FunctionInfo.Const ->
+    match fields with
+    | value :: _ -> (heap, Provenance.One value)
+    | [] -> simple heap Provenance.Representation
+  | FunctionInfo.Builtin spec ->
+    if List.member spec.symbol [
+      "fai_compare_borrowed",
+      "fai_hash_borrowed",
+      "fai_equal_borrowed",
+      "fai_string_length_borrowed",
+      "fai_bytes_length_borrowed",
+      "fai_bytes_get_borrowed",
+      "fai_bytes_is_utf8_borrowed",
+      "fai_array_length"
+    ] then
+      simple heap Provenance.Primitive
+    else if List.member spec.symbol ["fai_spawn", "fai_send", "fai_mark_shared"] then
+      external heap spec.symbol fields
+    else
+      barrier heap Provenance.Primitive fields
+  | _ -> barrier heap Provenance.Primitive fields
+
+let capture heap callee n = Provenance.project heap callee n
+
+apply : Context -> Provenance.Heap -> Provenance.Fact -> List Provenance.Fact -> Provenance.Heap * Provenance.Value
+let apply ctx heap callee inputs =
+  let target =
+    match (ctx.calls, callee.callable) with
+    | (Some known, Some key) -> Dict.get key known
+    | _ -> None
+  match target with
+  | Some summary ->
+    if summary.arity = List.length inputs then
+      let env = List.map (capture heap callee) (List.range 0 summary.captures)
+      Provenance.invoke summary (List.append env inputs) heap
+    else
+      barrier heap Provenance.Call (callee :: inputs)
+  | None -> barrier heap Provenance.Call (callee :: inputs)
+
+let named key why =
+  let value = Provenance.unknown why
+  { value with callable = Some key }
+
+closure : Context -> Provenance.Heap -> Int -> Int -> List Provenance.Fact -> Provenance.Heap * Provenance.Value
+let closure ctx heap slot index fields =
+  let key = (ctx.name, index)
+  match Dict.get slot ctx.function.closures with
+  | Some ClosureUse.Static -> (heap, Provenance.One (named key Provenance.Permanent))
+  | Some ClosureUse.Heap ->
+    let (next, owner) = Provenance.fresh heap fields
+    (next, Provenance.One { owner with callable = Some key })
+  | _ -> unknown heap Provenance.Representation fields
+
+let component heap value index =
+  match value with
+  | Provenance.Group fields ->
+    match List.head (List.drop index fields) with
+    | Some item -> (heap, Provenance.One item)
+    | None -> unknown heap Provenance.Representation fields
+  | _ -> unknown heap Provenance.Representation [Provenance.one value]
+
+let data heap fields =
+  let (next, value) = Provenance.fresh heap fields
+  (next, Provenance.One value)
+
+evaluate : Context -> State -> Anf.Binding -> Provenance.Heap * Provenance.Value
+let evaluate ctx state binding =
+  let heap = state.heap
+  let get = fact state
+  let inputs = Anf.inputs binding.op
+  let fields = List.map get inputs
+  match binding.op with
+  | Anf.Literal _ | Anf.Immediate _ -> simple heap Provenance.Immediate
+  | Anf.StringValue _ | Anf.EmptyOption -> simple heap Provenance.Permanent
+  | Anf.GlobalValue name -> (heap, Provenance.One (named (name, -1) Provenance.GlobalValue))
+  | Anf.Make _ _ -> data heap fields
+  | Anf.Closure index _ -> closure ctx heap binding.id index fields
+  | Anf.Apply callee args -> apply ctx heap (get callee) (List.map get args)
+  | Anf.Direct name _ -> apply ctx heap (named (name, -1) Provenance.GlobalValue) fields
+  | Anf.External signature _ -> external heap signature.symbol fields
+  | Anf.Intrinsic op _ -> primitive heap op fields
+  | Anf.Native code _ ->
+    if reader code then
+      simple heap Provenance.Primitive
+    else
+      barrier heap Provenance.Primitive fields
+  | Anf.Field base index _ ->
+    if Option.isSome ctx.calls then
+      (heap, Provenance.One (Provenance.project heap (get base) index))
+    else
+      unknown heap Provenance.Projection fields
+  | Anf.FieldAt _ _ -> unknown heap Provenance.Projection fields
+  | Anf.Update _ _ _ | Anf.UpdateAt _ _ _ -> barrier heap Provenance.Primitive fields
+  | Anf.Pack _ -> (heap, Provenance.Group fields)
+  | Anf.Part value index -> component heap (read state value) index
+  | Anf.Tagged _ _ | Anf.Payload _ | Anf.Encode _ | Anf.Decode _ | Anf.OptionCast _ | Anf.Pair _ _ | Anf.Unpack _ _ ->
+    unknown heap Provenance.Representation fields
+  | _ -> simple heap Provenance.Representation
+
+observe : Int -> Int -> Int -> Action -> State -> Walk -> Walk
+let observe label position id action state walk =
+  let why = Provenance.classify state.heap (fact state id)
+  let site = { action = action, block = label, local = id, position = position, reason = why }
+  { walk with sites = site :: walk.sites }
+
+let cost item =
+  match item with
+  | Owned.Eval binding _ -> 1 + List.length (Anf.inputs binding.op)
+  | _ -> 1
+
+step : Context -> Int -> Int -> State * Walk -> Owned.Step -> State * Walk
+let step ctx label position pair item =
+  let (state, walk) = pair
+  let work = walk.work + cost item
+  let heap = if work > 8192 then { state.heap with limited = true } else state.heap
+  let before = { state with heap = heap }
+  let report = { walk with work = work }
+  let site id action = observe label position id action before report
+  match item with
+  | Owned.Dup id -> (before, site id Acquire)
+  | Owned.Drop id -> (before, site id Release)
+  | Owned.Reset id -> ({ before with heap = Provenance.reset (fact before id) heap }, site id Reset)
+  | Owned.Eval binding token ->
+    let (after, value) =
+      if heap.limited then simple heap Provenance.Limit else evaluate ctx before binding
+    let next = declare binding.id value { before with heap = after }
+    let track action = observe label position binding.id action next report
+    let result =
+      match binding.op with
+      | Anf.Make _ _ -> track (if Option.isSome token then Reconstruct else Allocate)
+      | Anf.Closure _ _ -> track Closure
+      | _ -> report
+    (next, result)
+
+let steps ctx label index pair items =
+  match items with
+  | [] -> pair
+  | first :: rest -> steps ctx label (index + 1) (step ctx label index pair first) rest
+
+merged : State -> State -> State
+let merged left right =
+  let add key item table =
+    match Dict.get key table with
+    | Some old -> Dict.insert key (Provenance.join old item) table
+    | None -> Dict.insert key item table
+  {
+    heap = Provenance.combine left.heap right.heap,
+    locals = Dict.foldl add left.locals right.locals
+  }
+
+pass : Context -> State -> Int -> List Int -> Walk -> Walk
+let pass ctx state id args walk =
+  match Dict.get id ctx.blocks with
+  | None -> { walk with total = { walk.total with limited = true } }
+  | Some block ->
+    let keep slot table = Dict.insert slot (read state slot) table
+    let saved = Set.foldl keep Dict.empty block.inherited
+    let bind table pair =
+      let (param, arg) = pair
+      Dict.insert param (read state arg) table
+    let carried = List.foldl bind saved (List.zip block.label.params args)
+    let incoming = { heap = state.heap, locals = carried }
+    let next =
+      match Dict.get id walk.incoming with
+      | Some existing -> merged existing incoming
+      | None -> incoming
+    { walk with incoming = Dict.insert id next walk.incoming }
+
+record : Provenance.Value -> Walk -> Walk
+let record value walk =
+  let next =
+    match walk.result with
+    | None -> value
+    | Some previous -> Provenance.join previous value
+  { walk with result = Some next }
+
+finish : Context -> State -> Walk -> Anf.Exit -> Walk
+let finish ctx state walk ending =
+  match ending with
+  | Anf.Jump dest args -> pass ctx state dest args walk
+  | Anf.Branch _ yes no -> pass ctx state no [] (pass ctx state yes [] walk)
+  | Anf.Return id -> record (read state id) walk
+  | Anf.Trap -> walk
+  | Anf.Recur _ | Anf.Link _ _ ->
+    let why =
+      match ending with
+      | Anf.Link _ _ -> Provenance.Destination
+      | _ -> Provenance.Loop
+    let values = List.map (fact state) (Anf.operands ending)
+    { walk with total = Provenance.invalidate why values walk.total }
+
+block : Context -> Walk -> Owned.Block -> Walk
+let block ctx walk source =
+  let label = source.label.id
+  let incoming =
+    match Dict.get label walk.incoming with
+    | Some current -> current
+    | None -> { heap = { walk.total with limited = true }, locals = Dict.empty }
+  let heap = { incoming.heap with
+    limited = walk.total.limited || incoming.heap.limited,
+    next = walk.total.next
+  }
+  let start =
+    if Set.member label ctx.loops then
+      let before = List.map Provenance.one (Dict.values incoming.locals)
+      let uncertain _ f = Provenance.One (Provenance.uncertain Provenance.Loop [Provenance.one f])
+      {
+        heap = Provenance.invalidate Provenance.Loop before heap,
+        locals = Dict.map uncertain incoming.locals
+      }
+    else
+      { incoming with heap = heap }
+  let initial = { walk with incoming = Dict.remove label walk.incoming, work = walk.work + 1 }
+  let (state, after) = steps ctx label 0 (start, initial) source.steps
+  let total = Provenance.combine walk.total state.heap
+  let drops = List.append source.yes source.no
+  let dropped result id = observe label (List.length source.steps) id Release state result
+  let next = List.foldl dropped { after with total = total } drops
+  finish ctx state next source.exit
+
+headers : Set Int * Set Int -> Owned.Block -> Set Int * Set Int
+let headers pair source =
+  let (seen, loops) = pair
+  let known = Set.insert source.label.id seen
+  let backward next id = if Set.member id known then Set.insert id next else next
+  let targets =
+    match source.exit with
+    | Anf.Link _ _ | Anf.Recur _ -> [0]
+    | _ -> Anf.targets source.exit
+  (known, List.foldl backward loops targets)
+
+analyze : Option Calls -> Global.Name -> Owned.Function -> Report
+let analyze calls name fn =
+  let (_, loops) = List.foldl headers (Set.empty, Set.empty) fn.blocks
+  let ctx = {
+    blocks = Dict.fromList (List.map (fun b -> (b.label.id, b)) fn.blocks),
+    calls = calls,
+    function = fn,
+    loops = loops,
+    name = name
+  }
+  let params = List.append fn.original.captures fn.original.arguments
+  let bind pair =
+    let (index, id) = pair
+    let input = Provenance.parameter index
+    let fact = if Option.isSome calls then input else Provenance.uncertain Provenance.Input [input]
+    (id, Provenance.One fact)
+  let locals = Dict.fromList (List.map bind (List.zip (List.range 0 (List.length params)) params))
+  let heap = Provenance.new (if Option.isSome calls then 256 else 128)
+  let initial = {
+    incoming = Dict.singleton 0 { heap = heap, locals = locals },
+    result = None,
+    sites = [],
+    total = heap,
+    work = 0
+  }
+  let run = List.foldl (block ctx) initial fn.blocks
+  let output = Option.withDefault (Provenance.One (Provenance.unknown Provenance.Call)) run.result
+  let captures = List.length fn.original.captures
+  let arity = List.length fn.original.arguments
+  let summary = Provenance.summarize captures arity run.total output
+  let site s = if summary.limited then { s with reason = Provenance.Limit } else s
+  {
+    key = (name, fn.original.id),
+    sites = List.map site (List.reverse run.sites),
+    summary = summary,
+    work = run.work
+  }
+
+reports : Option Calls -> Owned.Definition -> List Report
+let reports calls definition =
+  List.map (analyze calls definition.id) (definition.entry :: Dict.values definition.lambdas)
+
+internal local : Owned.Definition -> List Report
+let local definition = reports None definition
+
+// Begin with no callee guarantees. Every round uses only the preceding
+// answers, including on recursive edges. An exhausted round budget returns
+// the last conservative answers and leaves convergence explicitly false.
+let solve definitions known rounds =
+  let current = List.concatMap (reports (Some known)) definitions
+  let next = Dict.fromList (List.map (fun r -> (r.key, r.summary)) current)
+  let stable = next = known
+  if stable || rounds >= 12 then
+    { converged = stable, reports = current, rounds = rounds }
+  else
+    solve definitions next (rounds + 1)
+
+internal program : List Owned.Definition -> Program
+let program definitions = solve definitions Dict.empty 1
