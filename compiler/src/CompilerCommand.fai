@@ -4,6 +4,7 @@ internal type Request =
   | Identify
   | Observe (List String)
   | Render String
+  | PublicApi String
   | Kernel KernelDriver.Request
   | Compile NativeDriver.Language NativeDriver.Request
 
@@ -15,6 +16,7 @@ let parse arguments =
   | ["identify"] -> Ok Identify
   | "syntax" :: first :: rest -> Ok (Observe (first :: rest))
   | ["format", path] -> Ok (Render path)
+  | ["public-api", path] -> Ok (PublicApi path)
   | "scalar" :: rest -> compile NativeDriver.Scalar rest
   | "functional" :: rest -> compile NativeDriver.Functional rest
   | "data" :: rest -> compile NativeDriver.Data rest

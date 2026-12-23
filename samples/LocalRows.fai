@@ -1,0 +1,21 @@
+module LocalRows
+
+let replaceScore value row = { row with score = value }
+
+// The same local function, alias and partial application can each use two
+// record layouts. Their fields keep the type of the particular call.
+public total : Int -> Int
+let total replacement =
+  let read row = row.score
+  let score = read
+  let update = replaceScore replacement
+  let first = { name = "Ada", score = 6 }
+  let second = { score = 7, visible = true }
+  let left = update first
+  let right = update second
+  if left.name = "Ada" && right.visible then
+    List.foldl (+) 0 [score first, score second, read left, read right]
+  else
+    0
+example: total 10 = 33
+forall n: total n = 13 + n + n

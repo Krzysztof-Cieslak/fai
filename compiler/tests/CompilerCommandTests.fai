@@ -35,6 +35,34 @@ let tests = Test.describe "compiler commands" [
   Test.test "reject surplus arguments" (fun _ ->
     Expect.isTrue "surplus" (Result.isErr (CompilerCommand.parse ["identify", "extra"]))),
   Test.test "preserve ordered linker flags and sources" native,
+  Test.test "standard tests select the requested native platform" (fun _ ->
+    match CompilerCommand.parse [
+      "program",
+      "--target",
+      "x86_64-unknown-linux-gnu",
+      "test-std",
+      "adapter",
+      "work",
+      "my sdk"
+    ] with
+    | Ok (CompilerCommand.Compile NativeDriver.Program (NativeDriver.StandardTests tools)) ->
+      Expect.isTrue "SDK only" (tools.sdk = "my sdk" && tools.target = NativeTarget.LinuxX64 && tools.libraries = [])
+    | _ -> Expect.fail "expected standard library tests"),
+  Test.test "standard tests cannot name user sources" (fun _ ->
+    Expect.isTrue "extra source" (Result.isErr (NativeDriver.parse NativeDriver.Program [
+      "test-std",
+      "adapter",
+      "work",
+      "sdk",
+      "Prelude.fai"
+    ]))),
+  Test.test "standard tests require the complete language" (fun _ ->
+    Expect.isTrue "subset" (Result.isErr (NativeDriver.parse NativeDriver.Scalar [
+      "test-std",
+      "adapter",
+      "work",
+      "sdk"
+    ]))),
   Test.test "snapshot selects the entry before its dependencies" (fun _ ->
     Expect.isTrue "snapshot" (CompilerCommand.parse [
       "program",

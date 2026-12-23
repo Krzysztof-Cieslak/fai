@@ -26,6 +26,7 @@ internal type Request =
   | Workspace Tools
   | Execute JitWorker.Tools (List String)
   | Tests JitWorker.Tools (List String)
+  | StandardTests JitWorker.Tools
 
 internal type Host = {
   clock : Clock,
@@ -108,6 +109,18 @@ let parse language args =
 
 let parseFor target language args =
   match args with
+  | ["test-std", adapter, work, sdk] ->
+    if language = Program then
+      Ok (StandardTests {
+        adapter = adapter,
+        control = "default",
+        libraries = [],
+        sdk = sdk,
+        target = target,
+        work = work
+      })
+    else
+      Err "standard library tests require a program workspace"
   | command :: mode :: adapter :: work :: sdk :: first :: rest ->
     if command = "run" || command = "test" then
       let kind = if command = "run" then Execute else Tests
@@ -461,6 +474,26 @@ let runTests host tools args state =
           ({ loaded with db = WithLibrary keys next, request = state.request + 1 }, reply)
       | _ -> (state, SourceDriver.failure "tests require a program workspace")
 
+// Only the SDK catalogue supplies trusted modules. The normal source loader
+// verifies every module before private contracts can enter the query graph.
+standardTests : Host -> JitWorker.Tools -> String / { FileSystem, ProcessHost.Process }
+let standardTests host tools =
+  let initial = FunctionalBackend.packages Dict.empty (functionalDb Program tools.control)
+  match library host.fs tools.sdk Library.complete [] initial with
+  | Err why -> SourceDriver.failure why
+  | Ok (WithLibrary keys db) ->
+    match directory host.fs tools.work with
+    | Err why -> SourceDriver.failure why
+    | Ok _ ->
+      let selected =
+        List.foldl (fun state path -> FunctionalBackend.libraryContracts path true state) db keys
+      let checked = FunctionalWorkspace.run ScalarWorkspace.Check keys selected
+      let runner = { fs = host.fs, process = host.process }
+      let options = { ContractProtocol.defaults with denyFocused = true, seed = 42, trials = 128 }
+      let (_, reply) = ContractDriver.run runner tools 0 options keys checked
+      reply
+  | _ -> SourceDriver.failure "expected a complete standard library"
+
 workerTools : Tools -> JitWorker.Tools
 let workerTools tools = {
   adapter = tools.native.adapter,
@@ -758,6 +791,7 @@ let run host language action =
   | Profile target mode sdk paths -> inspectProgram host language mode sdk paths (Timings target)
   | Audit mode paths -> inspect host language mode true paths
   | Check paths -> inspect host language "default" false paths
+  | StandardTests tools -> host.console.writeLine (standardTests host tools)
   | Execute tools paths | Tests tools paths ->
     match initial host.fs language tools.control tools.sdk with
     | Err error -> host.console.writeLine (SourceDriver.failure error)

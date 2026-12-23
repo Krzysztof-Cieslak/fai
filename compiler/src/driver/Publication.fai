@@ -1,0 +1,70 @@
+module Publication
+
+// A previous package can have different dependencies and compiler requirements.
+// Compare its declarations without resolving them against today's graph.
+internal type Surface = { complete : Bool, entries : Dict String String }
+
+let declaration bytes span =
+  let source = Bytes.slice span.start span.finish bytes
+  let tokens = (Lex.scan source).tokens
+  let texts =
+    Array.foldl (fun acc token ->
+      if token.kind = Syntax.Eof then acc else Syntax.spelling source token.span :: acc) [] tokens
+  String.join " " (List.reverse texts)
+
+items : Bytes -> Ast.Module -> String -> Dict String String -> List Ast.ItemId -> Dict String String
+let items bytes tree scope entries pending =
+  match pending with
+  | [] -> entries
+  | id :: rest ->
+    let item = Ast.item tree id
+    let next =
+      match item.kind with
+      | Ast.Nested name children -> items bytes tree (scope ++ "." ++ name) entries children
+      | Ast.TypeDecl Ast.Public true name parameters _ ->
+        Dict.insert (scope ++ "." ++ name) ("opaque " ++ name ++ " " ++ Int.toString (List.length parameters)) entries
+      | Ast.Signature Ast.Public name _ | Ast.Interface Ast.Public name _ _ | Ast.TypeDecl Ast.Public false name _ _ ->
+        Dict.insert (scope ++ "." ++ name) (declaration bytes item.span) entries
+      | _ -> entries
+    items bytes tree scope next rest
+
+reexport : String -> Surface -> Ast.Import -> Surface
+let reexport scope result entry =
+  if entry.visibility <> Ast.Public then
+    result
+  else
+    let name =
+      Option.withDefault (Option.withDefault "" (List.head (List.reverse entry.path))) entry.alias
+    {
+      complete = false,
+      entries = Dict.insert (scope ++ "." ++ name) (String.join "." entry.path) result.entries
+    }
+
+internal surface : String -> Bytes -> Surface
+let surface path bytes =
+  let empty = { complete = false, entries = Dict.empty }
+  if not (Bytes.isValidUtf8 bytes) then
+    empty
+  else
+    let lexed = Lex.scan bytes
+    let result = Parser.parse bytes lexed (Layout.apply bytes lexed)
+    if not (List.isEmpty result.diagnostics) then
+      empty
+    else
+      let tree = result.tree
+      let scope = Option.withDefault path tree.name
+      let entries = items bytes tree scope Dict.empty tree.roots
+      List.foldl (reexport scope) { complete = true, entries = entries } tree.imports
+
+internal inspect : FileSystem -> String -> String / { FileSystem }
+let inspect fs path =
+  match SourceDriver.load fs path with
+  | Err message -> SourceDriver.failure message
+  | Ok bytes ->
+    let result = surface path bytes
+    JsonText.object [
+      ("schemaVersion", "1"),
+      ("complete", JsonText.boolean result.complete),
+      ("entries", JsonText.object (Dict.toList (Dict.map (fun _ value ->
+        JsonText.string value) result.entries)))
+    ]
