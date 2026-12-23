@@ -1,0 +1,239 @@
+module OrderTests
+
+// Use a local FIFO as a trace. Reading it after the expression finishes
+// distinguishes skipped, duplicated and reordered effects.
+type Trace = { events : Channel Int, tasks : Concurrency }
+
+mark : Trace -> Int -> 'a -> 'a / { Concurrency }
+let mark trace label value =
+  let _ = trace.tasks.send trace.events label
+  value
+
+let render xs = String.join ", " (List.map Int.toString xs)
+
+observe : (Trace -> Int / { Concurrency }) -> Int -> List Int -> Test.Context -> Test.Check / { Concurrency }
+let observe run answer order ctx =
+  let c = ctx.runtime.concurrency
+  let events = c.channel 64
+  let result = run { events = events, tasks = c }
+  let _ = c.close events
+  let trace = Async.collect c events
+  Expect.all [Expect.equal Int.toString answer result, Expect.equal render order trace]
+
+let visit log n =
+  let _ = mark log n ()
+  if n <= 0 then
+    1
+  else if n % 2 = 0 then
+    visit log (n - 1)
+  else
+    let result = visit log (n - 1)
+    mark log (10 + n) (1 + result)
+
+let mixed log = visit log 4
+
+let decimal log =
+  let text =
+    mark log 1 "a" ++ Int.toString (mark log 2 (-123)) ++ mark log 3 "," ++ Int.toString (mark log 4 7) ++ "!"
+  if text = "a-123,7!" then 42 else -1
+
+let chain log =
+  let text = mark log 1 "λ" ++ mark log 2 "→" ++ mark log 3 "β" ++ mark log 4 "!"
+  if text = "λ→β!" then 42 else -1
+
+type Item =
+  | Item Int Int Int
+
+let discarded log =
+  let Item a _ b = Item (mark log 1 20) (mark log 2 100) (mark log 3 22)
+  mark log 4 (a + b)
+
+let choose log =
+  let fn x y = mark log 4 (x + y)
+  let partial = (mark log 1 fn) (mark log 2 20)
+  partial (mark log 3 22)
+
+let expand log =
+  let add x y = mark log 4 (x + y)
+  let save g = mark log 1 g
+  (save add) (mark log 2 20) (mark log 3 22)
+
+let foldLeft log =
+  let add acc x = mark log (10 + x) (10 * acc + x)
+  List.foldl (mark log 0 add) (mark log 1 0) [mark log 2 2, mark log 3 3, mark log 4 4]
+
+let foldRight log =
+  let add x acc = mark log (10 + x) (10 * acc + x)
+  List.foldr (mark log 0 add) (mark log 1 0) [mark log 2 2, mark log 3 3, mark log 4 4]
+
+let flat log =
+  let make i = mark log i [i, i + 10]
+  let add total value = mark log (20 + value) (value + total)
+  List.foldl add 0 (List.concatMap make [1, 2, 3])
+
+let array log =
+  let start i = mark log i (i + 1)
+  let change value = mark log (10 + value) (2 * value)
+  let step total x = mark log (20 + x) (total + x)
+  Array.foldl step 0 (Array.map change (Array.init 4 start))
+
+let lists log =
+  let change value = mark log value (2 * value)
+  let keep value = mark log (10 + value) (value % 4 = 0)
+  let stop value = mark log (20 + value) (value = 4)
+  if List.any stop (List.filter keep (List.map change (List.range 1 5))) then 1 else 0
+
+let shared log =
+  let make i = mark log i (i + 1)
+  let values = Array.init 3 make
+  let update x = mark log (10 + x) (Array.unsafeGet 0 values + x)
+  let changed = Array.map update values
+  if values = [| 1, 2, 3 |] && changed = [| 2, 3, 4 |] then 42 else -1
+
+let indirect empty log =
+  let step x = mark log (10 + x) (x + 1)
+  let start = if empty then [||] else [| 1, 2, 3 |]
+  let result = Array.map (mark log 1 step) (mark log 2 start)
+  Array.sum result
+
+let repeat log =
+  let values = Array.repeat (mark log 1 (-1)) (mark log 2 "kept")
+  Array.length values
+
+interface Score 'e =
+  score : Int -> Int / 'e
+
+let method log =
+  let left = { Score with score x = mark log 3 (x + 1) }
+  let right = { Score with score x = mark log 4 (x - 1) }
+  let selected = if mark log 1 true then left else right
+  selected.score (mark log 2 41)
+
+let skip log =
+  let answer = mark log 1 false && mark log 2 true || mark log 3 true || mark log 4 false
+  if answer then 42 else 0
+
+tests : Test.Suite Test.Context { Concurrency }
+let tests = Test.describe "observable evaluation order" [
+  Test.test "a computed callback runs once before its input and each array element" (observe (indirect false) 9 [
+    1,
+    2,
+    11,
+    12,
+    13
+  ]),
+  Test.test "even an empty map computes the callback before the source" (observe (indirect true) 0 [
+    1,
+    2
+  ]),
+  Test.test "tail edges preserve the pending work of ordinary recursive calls" (observe mixed 3 [
+    4,
+    3,
+    2,
+    1,
+    0,
+    11,
+    13
+  ]),
+  Test.test "a decimal append evaluates each operand exactly once from left to right" (observe decimal 42 [
+    1,
+    2,
+    3,
+    4
+  ]),
+  Test.test "reassociating concatenation preserves Unicode content and effects" (observe chain 42 [
+    1,
+    2,
+    3,
+    4
+  ]),
+  Test.test "eliminating a local constructor still evaluates its discarded field" (observe discarded 42 [
+    1,
+    2,
+    3,
+    4
+  ]),
+  Test.test "a saved partial computes its callee and prefix before the last argument" (observe choose 42 [
+    1,
+    2,
+    3,
+    4
+  ]),
+  Test.test "an applied function result runs before either argument" (observe expand 42 [
+    1,
+    2,
+    3,
+    4
+  ]),
+  Test.test "a left fold evaluates its setup and every element before reducing" (observe foldLeft 234 [
+    0,
+    1,
+    2,
+    3,
+    4,
+    12,
+    13,
+    14
+  ]),
+  Test.test "a right fold reverses only the callback order" (observe foldRight 432 [
+    0,
+    1,
+    2,
+    3,
+    4,
+    14,
+    13,
+    12
+  ]),
+  Test.test "flat map finishes every producer before folding any chunk" (observe flat 42 [
+    1,
+    2,
+    3,
+    21,
+    31,
+    22,
+    32,
+    23,
+    33
+  ]),
+  Test.test "array initialization, mapping and folding retain stage order" (observe array 20 [
+    0,
+    1,
+    2,
+    3,
+    11,
+    12,
+    13,
+    14,
+    22,
+    24,
+    26,
+    28
+  ]),
+  Test.test "short circuiting the search leaves earlier eager list effects intact" (observe lists 1 [
+    1,
+    2,
+    3,
+    4,
+    12,
+    14,
+    16,
+    18,
+    24
+  ]),
+  Test.test "a consuming map callback reads the original captured source" (observe shared 42 [
+    0,
+    1,
+    2,
+    11,
+    12,
+    13
+  ]),
+  Test.test "an empty repeat evaluates the supplied element once" (observe repeat 0 [1, 2]),
+  Test.test "dictionary selection precedes its argument and only one method runs" (observe method 42 [
+    1,
+    2,
+    3
+  ]),
+  Test.test "only reachable Boolean operands have effects" (observe skip 42 [1, 3])
+]

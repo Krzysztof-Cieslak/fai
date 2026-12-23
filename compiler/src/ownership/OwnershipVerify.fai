@@ -189,6 +189,14 @@ let validCall ctx binding =
       Some (Anf.rep ty)) spec.inputs && Dict.get binding.id table = Some (Anf.rep spec.output)
   | Anf.Native (DataOp.PushReserved DataOp.Dynamic _) _ | Anf.Native (DataOp.PushReserved _ DataOp.Checked) _ ->
     false
+  | Anf.Native (DataOp.StoreProduct width _) args ->
+    // The compact header has eight scalar bits. An empty product has
+    // no record header for the ownership check to load.
+    match args with
+    | array :: index :: fields ->
+      width >= 1 && width <= 8 && List.length fields = width && word array && Dict.get index table = Some Anf.Raw && List.all (fun id ->
+        Dict.get id table = Some Anf.Real) fields && word binding.id
+    | _ -> false
   | Anf.Native code args ->
     let sig = NativeRule.shape code
     List.length args = List.length (DataOp.borrowed code) && reps table args = List.map Some sig.inputs && Dict.get binding.id table = Some sig.output

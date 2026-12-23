@@ -272,9 +272,8 @@ def pack(root, inventory, archive):
                 shutil.copyfileobj(source, sink, length=1 << 20)
 
 
-def assemble(executable, directory, sdk, metadata, tools, inputs):
-    """A private candidate never becomes the installed default or an available release."""
-    root = directory / "bundle"
+def stage(executable, root, sdk, metadata, tools, inputs):
+    """Give a newly built compiler its own client, native dependencies and cache identity."""
     (root / "bin").mkdir(parents=True)
     (root / "libexec").mkdir()
     shutil.copy2(tools["bootstrap_client"], root / "bin" / ("fai" + SUFFIX))
@@ -284,10 +283,19 @@ def assemble(executable, directory, sdk, metadata, tools, inputs):
     manifest = {"schemaVersion": 1, "target": metadata["compiler"]["target"],
                  "hostToolBuildId": metadata["compiler"]["toolBuildId"],
                  "client": compiler.file_digest(tools["bootstrap_client"]),
-                "sources": rebuild.digest([metadata["compiler"]["sourceId"], inputs]),
-                "compiler": compiler.file_digest(executable),
-                "adapter": compiler.file_digest(tools["fai-clif-adapter"]), "sdk": sdk.name}
+                 "sources": rebuild.digest([metadata["compiler"]["sourceId"], inputs]),
+                 "compiler": compiler.file_digest(executable),
+                 "adapter": compiler.file_digest(tools["fai-clif-adapter"]),
+                 "sdk": compiler.file_digest(sdk / "manifest.json")}
     rebuild.write(root / "candidate.json", manifest)
+    return root / "bin" / ("fai" + SUFFIX), manifest
+
+
+def assemble(executable, directory, sdk, metadata, tools, inputs):
+    """A private candidate never becomes the installed default or an available release."""
+    root = directory / "bundle"
+    _, manifest = stage(executable, root, sdk, metadata, tools, inputs)
+    check(manifest["sdk"] == sdk.name, "SDK identity changed during packaging")
     inventory = rebuild.inventory(root)
     archive = directory / "candidate.zip"
     pack(root, inventory, archive)

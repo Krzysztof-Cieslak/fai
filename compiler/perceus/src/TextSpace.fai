@@ -1,0 +1,46 @@
+module TextSpace
+
+let append n acc = if n <= 0 then acc else append (n - 1) (acc ++ "ab")
+
+let unique n = String.length (append n (Int.toString 0))
+
+let digits n acc = if n <= 0 then acc else digits (n - 1) (acc ++ Int.toString n ++ ",")
+
+let decimal n = String.length (digits n "")
+
+let parts n = if n <= 0 then [] else Int.toString n :: parts (n - 1)
+
+let folded n = String.length (List.foldl (++) "" (parts n))
+
+let text n fragment = String.joinArray "" (Array.repeat n fragment)
+
+let prefix n = String.length (String.take n (text 96 "x"))
+
+let unicode n = String.length (String.take n (text 128 "é"))
+
+let suffix n = String.length (String.drop n (text 200 "x"))
+
+let nested n =
+  let base = text 200 "x"
+  let view = String.drop 25 base
+  let smaller = String.take n view
+  if smaller = text n "x" then String.length smaller + String.length view else -1
+
+let split n =
+  let input = text n "a" ++ ":" ++ text n "b"
+  match String.split ":" input with
+  | [a, b] -> if a = text n "a" && b = text n "b" then String.length a + String.length b else -1
+  | _ -> -1
+
+internal select : String -> Option (Int -> Int)
+let select name =
+  match name with
+  | "privateText" -> Some unique
+  | "decimalText" -> Some decimal
+  | "foldedText" -> Some folded
+  | "prefixText" -> Some prefix
+  | "unicodeText" -> Some unicode
+  | "suffixText" -> Some suffix
+  | "nestedText" -> Some nested
+  | "splitText" -> Some split
+  | _ -> None

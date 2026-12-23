@@ -272,6 +272,7 @@ let invoke ctx failure env callback args builder =
   else
     let nested = { ctx with failure = failure, self = false }
     match callback with
+    | Pipeline.Indirect _ -> apply id (argument env id) args builder
     | Pipeline.Literal _ lambda ->
       let (bound, next) = MatchLower.parameters (matching nested) env lambda.parameters args builder
       value nested bound lambda.body next

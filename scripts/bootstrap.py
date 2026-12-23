@@ -133,8 +133,8 @@ def check_package(binary, *, test_profile=None):
             directory = sdk(test_profile)
             metadata = validate_sdk(directory, directory.name, pin()["target"], test_profile)
             files = bootstrap_rebuild.inventory(project / "src")
-            client, _ = bootstrap_portable.assemble(candidate, Path(tmp), directory, metadata,
-                                                     rust_tools(test_profile), files)
+            client, _ = bootstrap_portable.stage(candidate, Path(tmp) / "kit", directory, metadata,
+                                                  rust_tools(test_profile), files)
             bootstrap_verify.run_perceus(client, project / "perceus", Path(tmp))
             print("Running the compiler tests with the private Fai compiler", flush=True)
             cases = bootstrap_verify.run_private_suites(client, project)

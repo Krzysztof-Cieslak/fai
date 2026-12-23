@@ -49,6 +49,17 @@ let rotate n pair =
 
 let forwarded n = rotate n (Cells.make n 2)
 
+let readConstant n =
+  let Cells.Pair left right = Cells.permanent ()
+  n + left + right
+
+interface Score =
+  score : Int -> Int
+
+let method n =
+  let selected = if n < 0 then { Score with score x = x - n } else { Score with score x = x + n }
+  selected.score 22
+
 let nextState n =
   let (next, xs) = Cells.state n []
   next + sumList 0 xs
@@ -191,6 +202,8 @@ let select key =
   | "filterList" -> Some filterList
   | "sharedFilter" -> Some sharedFilter
   | "forwarded" -> Some forwarded
+  | "constant" -> Some readConstant
+  | "method" -> Some method
   | "nextState" -> Some nextState
   | "lookup" -> Some lookup
   | "checked" -> Some checked
@@ -218,10 +231,21 @@ let select key =
   | "intoBytes" -> Some intoBytes
   | "retainedText" -> Some retainedText
   | "temporary" -> Some temporary
-  | _ ->
-    match FixedSpace.select key with
+  | _ -> further key [
+    FixedSpace.select,
+    BufferSpace.select,
+    MapOwners.select,
+    Rebuild.select,
+    TextSpace.select
+  ]
+
+let further name groups =
+  match groups with
+  | [] -> None
+  | group :: rest ->
+    match group name with
     | Some work -> Some work
-    | None -> BufferSpace.select key
+    | None -> further name rest
 
 public main : Runtime -> Unit / { Console, Env }
 let main rt =

@@ -175,8 +175,60 @@ let floatFold _ =
     | _ -> Expect.fail "missing fold"
   | _ -> Expect.fail program
 
+let dynamic = "f : (Int -> Int) -> Array Int -> Array Int\nlet f step xs = Array.map step xs"
+
+let saved =
+  "let add amount x = amount + x\nlet f amount xs =\n  let step = add amount\n  Array.map step xs"
+
+let uniform source =
+  match compiled source options with
+  | Some (caller, loop) ->
+    let invoke op =
+      match op with
+      | Anf.Apply fn [_] -> [fn]
+      | _ -> []
+    let worker = loop.entry.original
+    let passed op =
+      match op with
+      | Anf.Direct target args -> if target = loop.id then List.drop 4 args else []
+      | _ -> []
+    let extras = List.drop 4 worker.arguments
+    let input = List.concatMap passed (operators caller)
+    Expect.isTrue "one callback value crosses the loop boundary and is called once per slot" (List.length input = 1 && List.length extras = 1 && List.concatMap invoke (operators worker) = extras && SlotTransfer.valid loop.entry && List.length (List.concatMap at (operators worker)) = 2)
+  | _ -> Expect.fail ("missing map loop for " ++ source)
+
+let callbackEdit _ =
+  let same = "let f step xs = Array.map step xs"
+  let input = "f : (Int -> Int) -> Array Int -> Array Int\n" ++ same
+  let changed = "f : (Int -> Bool) -> Array Int -> Array Bool\n" ++ same
+  let run text db =
+    let source = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M", Library.key "Array"] source
+  let first = PipelineTests.range options input
+  let other = run changed first.db
+  let clean = PipelineTests.range options changed
+  let back = run input other.db
+  let moving run =
+    let (_, answer) = Query.get (FunctionalBackend.Lower owner) run.db
+    match answer.result with
+    | Ok (FunctionalBackend.Body def) ->
+      List.any (fun fn ->
+        not (List.isEmpty (List.concatMap at (operators fn)))) (Dict.values def.generated)
+    | _ -> false
+  Expect.isTrue "a result type change revokes the transfer and removes its old loop" (List.isEmpty first.output.diagnostics && List.isEmpty other.output.diagnostics && moving first && not (moving other) && clean.output = other.output && first.output = back.output)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "private array mapping" [
+  Test.test "a function parameter still moves each source element" (fun _ -> uniform dynamic),
+  Test.test "a saved partial application still moves each source element" (fun _ -> uniform saved),
+  Test.test "a generic callback uses dynamic slot conversion" (fun _ ->
+    moved "f : ('a -> 'a) -> Array 'a -> Array 'a\nlet f g xs = Array.map g xs" DataOp.Dynamic DataOp.Proven options),
+  Test.test "a saved callback can update raw Float slots" (fun _ ->
+    moved "f : (Float -> Float) -> Array Float -> Array Float\nlet f g xs = Array.map g xs" DataOp.FloatSlot DataOp.Proven options),
+  Test.test "the indirect map control still uses a separate result buffer" (fun _ -> ordinary dynamic { options with
+    mapReuse = false
+  }),
+  Test.test "changing an indirect callback's result type revokes slot reuse" callbackEdit,
   Test.test "an integer moves into the callback and back into the same slot" (fun _ ->
     moved mapped DataOp.Integer DataOp.Proven options),
   Test.test "raw Float slots do not cross the uniform boundary" (fun _ ->

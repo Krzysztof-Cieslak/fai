@@ -1,0 +1,106 @@
+module MapOwners
+
+type Vector = { w : Float, x : Float, y : Float, z : Float }
+
+advance : Vector -> Vector
+let advance v = { v with x = v.x + 1.0, y = v.y + 2.0 }
+
+let move xs = Array.map advance xs
+
+let repeated n xs = if n <= 0 then xs else repeated (n - 1) (Array.map advance xs)
+
+inspect : Array Vector -> Int
+let inspect values =
+  let v = Array.unsafeGet 0 values
+  Float.toInt (v.w + 3.0 * v.x + 5.0 * v.y + v.z)
+
+let raw n = [| { w = 1.0, x = Int.toFloat n, y = 4.0, z = 7.0 } |]
+
+let boxed n = Cells.quad 1.0 (Int.toFloat n) 4.0 7.0
+
+let named n = inspect (move (raw n))
+
+let generic n = inspect (move (boxed n))
+
+let many n = inspect (repeated n (boxed 2))
+
+let keepElement n =
+  let xs = raw n
+  let saved = Cells.saveElement xs
+  let updated = move xs
+  inspect updated + inspect saved
+
+let keepBoxed n =
+  let xs = boxed n
+  let updated = move xs
+  inspect updated + inspect xs
+
+let mixed n =
+  let bits = Int.or 0xfff8000000000000 n
+  let xs = Cells.mixed (Float.fromBits bits) (-0.0)
+  let ys = Array.map (fun p -> { p with y = -p.y }) xs
+  let result = Array.unsafeGet 0 ys
+  if Float.toBits result.x = bits && Float.toBits result.y = 0 then 42 else -1
+
+let repeatedFields n =
+  let xs = Cells.repeated (Int.toFloat n)
+  let ys = Array.map (fun (a, b, c, d, e, f, g, h) -> (h + 1.0, b, c, d, e, f, g, a + 2.0)) xs
+  let (a, b, c, d, e, f, g, h) = Array.unsafeGet 0 ys
+  Float.toInt (a + b + c + d + e + f + g + h)
+
+let checked v =
+  let updated = advance v
+  if updated.x > v.x then updated else { w = 0.0, x = -999.0, y = 0.0, z = 0.0 }
+
+let keepInside n = inspect (Array.map checked (raw n))
+
+let mapped n =
+  let x = Int.or (-9223372036854775808) n
+  let xs = [| x, Int.complement x |]
+  let ys = Cells.transform xs
+  Array.unsafeGet 0 ys - Array.unsafeGet 1 ys
+
+let floatIdentity n =
+  let bits = Int.or 0xfff8000000000000 n
+  let xs = [| Float.fromBits bits, -0.0, 0.0 |]
+  let ys = Cells.named (Cells.same xs)
+  let a = Float.toBits (Array.unsafeGet 0 ys)
+  let b = Float.toBits (Array.unsafeGet 1 ys)
+  let c = Float.toBits (Array.unsafeGet 2 ys)
+  if a = bits && b = 0x8000000000000000 && c = 0 then 42 else -1
+
+let namedPartial n =
+  let callbacks = Cells.namedPartial [| n |]
+  (Array.unsafeGet 0 callbacks) 7
+
+let literalPartial n =
+  let callbacks = Cells.literalPartial [| n |]
+  (Array.unsafeGet 0 callbacks) 7
+
+let indirect n =
+  let input = Array.range 0 n
+  Array.sum (Cells.applyEach (fun x -> x + 1) input)
+
+let retained n =
+  let input = Array.range 0 n
+  let output = Cells.applyEach (fun x -> x + 1) input
+  Array.sum output + Array.sum input
+
+internal select : String -> Option (Int -> Int)
+let select name =
+  match name with
+  | "rawVector" -> Some named
+  | "genericVector" -> Some generic
+  | "repeatedVector" -> Some many
+  | "sharedElement" -> Some keepElement
+  | "sharedBoxed" -> Some keepBoxed
+  | "mixedVector" -> Some mixed
+  | "eightFields" -> Some repeatedFields
+  | "insideAlias" -> Some keepInside
+  | "mappedWide" -> Some mapped
+  | "floatIdentity" -> Some floatIdentity
+  | "namedPartial" -> Some namedPartial
+  | "literalPartial" -> Some literalPartial
+  | "indirect" -> Some indirect
+  | "retainedMap" -> Some retained
+  | _ -> None

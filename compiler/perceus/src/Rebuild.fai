@@ -1,0 +1,189 @@
+module Rebuild
+
+let build n xs = if n <= 0 then xs else build (n - 1) (n :: xs)
+
+let twice xs =
+  match xs with
+  | [] -> []
+  | x :: rest -> (2 * x) :: twice rest
+
+let keep xs =
+  match xs with
+  | [] -> []
+  | x :: rest -> if x > 0 then x :: keep rest else keep rest
+
+let reverseOnto acc xs =
+  match xs with
+  | [] -> acc
+  | x :: rest -> reverseOnto (x :: acc) rest
+
+let reverse xs = reverseOnto [] xs
+
+let cons head tail = head :: tail
+
+let smart xs =
+  match xs with
+  | [] -> []
+  | x :: rest -> cons (x + 1) (smart rest)
+
+let stutter xs =
+  match xs with
+  | [] -> []
+  | x :: rest -> x :: x :: stutter rest
+
+let standard xs = List.map (fun x -> x + 1) xs
+
+let chained xs = twice (smart xs)
+
+// Distinguish a reversed list from the original even when the sums
+// agree. Check the extra links of a stuttering map through the length.
+let check xs =
+  match xs with
+  | [] -> 0
+  | x :: _ -> List.sum xs + List.length xs + x * 1000
+
+let unique f n = check (f (build n []))
+
+let shared f n =
+  let input = build n []
+  let changed = f input
+  check changed + List.sum input
+
+type Row = { index : Int, visible : Bool }
+
+rows : Int -> List Row
+let rows n = if n <= 0 then [] else { index = n, visible = true } :: rows (n - 1)
+
+selectVisible : List { visible : Bool | 'r } -> List { visible : Bool | 'r }
+let selectVisible input =
+  match input with
+  | [] -> []
+  | row :: rest -> if row.visible then row :: selectVisible rest else selectVisible rest
+
+sumRows : List Row -> Int
+let sumRows input =
+  match input with
+  | [] -> 0
+  | row :: rest -> row.index + sumRows rest
+
+let visible n = sumRows (selectVisible (rows n))
+
+let retainedRows n =
+  let original = rows n
+  let chosen = selectVisible original
+  sumRows chosen + sumRows original
+
+let fillDict n table = if n <= 0 then table else fillDict (n - 1) (Dict.insert n (n * 10) table)
+
+let fillSet n keys = if n <= 0 then keys else fillSet (n - 1) (Set.insert n keys)
+
+let digest table = Dict.foldl (fun key value total -> key + value + total) 0 table
+
+let dict n = digest (fillDict n Dict.empty)
+
+let set n = Set.foldl (fun key total -> key + total) 0 (fillSet n Set.empty)
+
+let map table = Dict.map (fun key value -> value + key) table
+
+let update n = digest (map (fillDict n Dict.empty))
+
+let retained n =
+  let original = fillDict n Dict.empty
+  let changed = map original
+  digest changed + digest original
+
+let remove n = digest (Dict.remove (n / 2) (fillDict n Dict.empty))
+
+let retainedRemove n =
+  let original = fillDict n Dict.empty
+  let changed = Dict.remove (n / 2) original
+  digest changed + digest original
+
+type Triple =
+  | Triple Int Int Int
+
+type Wrapped =
+  | Wrapped (List Int) Triple
+
+let rebuild again value =
+  if again then
+    rebuild false value
+  else
+    let Triple x y z = value
+    let prefix = [x]
+    Wrapped prefix (Triple y z x)
+
+let code (Triple x y z) = 100 * x + 10 * y + z
+
+let prefix n =
+  let Wrapped xs changed = rebuild false (Triple n 2 3)
+  List.sum xs + code changed
+
+let retainedPrefix n =
+  let original = Triple n 2 3
+  let Wrapped xs changed = rebuild false original
+  List.sum xs + code changed + code original
+
+// The ninth scalar bit forces an extended header. A nine-word
+// reconstruction with no scalar bits needs a smaller compact cell.
+type Floats =
+  | Floats Float Float Float Float Float Float Float Float Float
+
+type Integers =
+  | Integers Int Int Int Int Int Int Int Int Int
+
+let unbox again value =
+  if again then
+    unbox false value
+  else
+    let Floats first _ _ _ _ _ _ _ last = value
+    Integers (Float.toInt first) 2 3 4 5 6 7 8 (Float.toInt last)
+
+let resized n =
+  let input = Floats (Int.toFloat n) 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0
+  let Integers a b c d e f g h i = unbox false input
+  a + b + c + d + e + f + g + h + i
+
+let even n = if n <= 0 then true else odd (n - 1)
+
+let odd n = if n <= 0 then false else even (n - 1)
+
+let parity n = if even n then 0 else 1
+
+let one n = if n <= 0 then 0 else two (n - 1)
+
+let two n = if n <= 0 then 1 else three (n - 1)
+
+let three n = if n <= 0 then 2 else one (n - 1)
+
+internal select : String -> Option (Int -> Int)
+let select name =
+  match name with
+  | "twice" -> Some (fun n -> unique twice n)
+  | "sharedTwice" -> Some (fun n -> shared twice n)
+  | "keep" -> Some (fun n -> unique keep n)
+  | "sharedKeep" -> Some (fun n -> shared keep n)
+  | "reverse" -> Some (fun n -> unique reverse n)
+  | "sharedReverse" -> Some (fun n -> shared reverse n)
+  | "smart" -> Some (fun n -> unique smart n)
+  | "sharedSmart" -> Some (fun n -> shared smart n)
+  | "standard" -> Some (fun n -> unique standard n)
+  | "sharedStandard" -> Some (fun n -> shared standard n)
+  | "stutter" -> Some (fun n -> unique stutter n)
+  | "sharedStutter" -> Some (fun n -> shared stutter n)
+  | "chained" -> Some (fun n -> unique chained n)
+  | "sharedChained" -> Some (fun n -> shared chained n)
+  | "visible" -> Some visible
+  | "retainedRows" -> Some retainedRows
+  | "dict" -> Some dict
+  | "set" -> Some set
+  | "dictMap" -> Some update
+  | "sharedDictMap" -> Some retained
+  | "remove" -> Some remove
+  | "sharedRemove" -> Some retainedRemove
+  | "prefix" -> Some prefix
+  | "retainedPrefix" -> Some retainedPrefix
+  | "resized" -> Some resized
+  | "parity" -> Some parity
+  | "cycle" -> Some one
+  | _ -> None

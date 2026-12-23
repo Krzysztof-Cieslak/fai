@@ -301,8 +301,18 @@ let storeFields owner offset fields builder =
   | value :: rest ->
     storeFields owner (offset + 8) rest (NativeOps.store value owner offset builder)
 
+// A generic constructor can leave boxed Floats in the original cell.
+// A private array can move that owner out of the slot. Reset releases
+// its old children according to the original bitmap and returns no
+// storage when another owner still needs the record.
+let replaceProduct width base owner fields builder =
+  let (unit, a) = NativeOps.constant 1 builder
+  let (token, b) = NativeOps.call "fai_drop_reuse" [owner] (NativeOps.store unit base 32 a)
+  let (record, c) = NativeOps.dataWith (NativeLayout.fullMask width) 0 fields (Some token) b
+  NativeOps.store record base 32 c
+
 // The callback has finished, and its source projection has been released.
-// An alias of the record or the array prevents overwriting the old fields.
+// The direct stores require both a private array and an unaliased raw cell.
 let storeProduct width proof array index fields builder =
   let start = checked proof false false array index builder
   let (fast, a) = Flow.reserve [] start
@@ -318,10 +328,14 @@ let storeProduct width proof array index fields builder =
   let (matches, i) = test Machine.Equal header expected h
   let (valid, j) = Flow.emit Machine.I8 (Machine.Bin Machine.BitAnd unique matches) i
   let k = storeFields owner 8 fields (Flow.enter fast (Flow.branch valid fast slow j))
-  let (fresh, l) =
-    NativeOps.wrap (Anf.Spread width) fields (Flow.enter slow (Flow.jump join [array] k))
-  let (copy, m) = fallback false DataOp.Uniform array index fresh l
-  (first join, Flow.enter join (Flow.jump join [copy] m))
+  let (replace, l) = Flow.reserve [] (Flow.enter slow (Flow.jump join [array] k))
+  let (shared, m) = Flow.reserve [] l
+  let n = Flow.enter replace (Flow.branch unique replace shared m)
+  let changed = replaceProduct width base owner fields n
+  let copyOnWrite = Flow.enter shared (Flow.jump join [array] changed)
+  let (fresh, p) = NativeOps.wrap (Anf.Spread width) fields copyOnWrite
+  let (copy, q) = fallback false DataOp.Uniform array index fresh p
+  (first join, Flow.enter join (Flow.jump join [copy] q))
 
 let bitwise name =
   match name with

@@ -14,6 +14,26 @@ explicitly qualified.
 
 ## How to develop the compiler
 
+Use [one installed Fai compiler](../bootstrap/README.md#running-one-compiler-test)
+for ordinary changes. Run the affected named tests and properties in
+`compiler/tests`. They compile the edited implementation as part of the test.
+For an optimization, check the transformation and its safety conditions, then
+disable it on the same source, exercise a warm edit and compare with a fresh
+database. A generation comparison cannot tell us whether these answers are right.
+
+For [native ownership and space checks](../compiler/perceus/README.md), build
+the workload with the compiler being evaluated. Check its answer, fresh
+allocations, high-water marks and final release. Observe resource lifetime
+through a separate effect, including on shared and unused paths. A change to
+the emitter requires rebuilding the private compiler for these execution tests.
+
+The [development commands](../bootstrap/README.md#trying-the-edited-compiler)
+keep a known-good compiler available while editing its successor. They use
+the installed SDK for the current host. An edit to a compiler test needs
+only the test command. An edit to instruction selection can first be checked
+with an in-memory instruction test, then exercised by compiling a sample
+with the edited compiler. A broken edit leaves the installed compiler usable.
+
 Limit the **language surface** of early versions. For each supported feature,
 implement its semantics, efficient representation, relevant optimizations and
 invalidation rules together. A cold build evaluates the same queries against an
@@ -244,6 +264,19 @@ required optimization and incremental behavior for each supported construct.
 | 2 | Generation 1 | Same Fai sources, SDK and build settings |
 | 3 | Generation 2 | Same Fai sources, SDK and build settings |
 
+**Why compare 2 and 3?** Generation 1 is the Fai compiler compiled by
+the Rust compiler. Generation 2 is the first copy compiled by Fai. Can
+that copy compile its own source and produce exactly itself? Generation 3
+is the answer. A mismatch can reveal a miscompilation of the compiler or
+a nondeterministic build. For example, a mistake compiling an optimizer
+in generation 2 can cause it to emit different code for generation 3.
+
+A match establishes reproducibility for these inputs. A compiler that always
+forgets to reuse a list cell can still reproduce itself perfectly. A Fai
+test that counts the cells in a 50-element map catches that mistake.
+Run the isolated rebuild when qualifying a candidate or diagnosing a
+self-build discrepancy. It is outside the ordinary edit and test cycle.
+
 Use fresh directories and isolated caches for the two rebuilds. Record every
 executed tool and linked input. Exclude the seed, Cargo outputs, Rust reference
 tools and precompiled Fai modules. Reject missing inputs. Change a diagnostic
@@ -302,7 +335,49 @@ Record owner approval before landing the open stack. Publishing a compiler
 and changing the stable channel are separate release actions. Retain the
 previous verified compiler, SDK and release manifest for rollback.
 
-## Evidence required throughout
+### Retiring the Rust compiler
+
+The intended steady state is that the previous **Fai-built release** builds
+the next one. Pin an exact, verified producer and SDK for each host. Keep
+the compiler source buildable by that producer. When adopting new language
+features in the compiler, first ship a producer that accepts them. Retain
+the old binaries, source revisions and build instructions for recovery and
+for bringing up a new host. An empty machine still needs a first compiler.
+
+There are two separate dependencies to remove:
+
+1. **Building the Fai compiler.** A trusted private kit already supplies
+   the compiler, client, adapter, standard sources and runtime archive.
+   With the native linker installed, editing and building `compiler/src`
+   through that kit needs neither Cargo nor the Rust compiler sources.
+   CI still builds the first Fai executable with the Rust compiler; change
+   that input to a pinned Fai release after it has been qualified.
+2. **Building the tools around it.** The [private client](../crates/fai-cli/examples/bootstrap_client.rs)
+   still links the shared [driver](../crates/fai-driver/Cargo.toml).
+   Its [session](../crates/fai-driver/src/session.rs) stores source and package
+   state in `FaiDatabase` and loads the standard library through `fai-types`.
+   Its [diagnostic conversion](../crates/fai-driver/src/candidate/operations.rs)
+   uses the Rust phases' code tables. The [editor bridge](../crates/fai-driver/src/candidate/index.rs)
+   and [LSP](../crates/fai-lsp/Cargo.toml) share `fai-ide` result types.
+   Separate source storage, diagnostic definitions, protocol types and SDK
+   packaging from the old compiler phases. Then build the client, daemon,
+   editor, installer and release tools from a checkout that excludes those
+   phases, and run the public command and recovery checks on every host.
+
+Once both builds work independently and the replacement has been approved,
+the Rust language implementation can leave the active tree. Preserve its
+last release in Git and move any remaining critical assertions to Fai or
+to the native component they exercise. The [runtime](../crates/fai-runtime/Cargo.toml)
+and [Cranelift adapter](../crates/fai-clif-adapter/Cargo.toml) have independent
+jobs and no dependency on the old language implementation. Rebuilding those
+components from source still requires Rust.
+
+## Independent qualification evidence
+
+Keep this evidence alongside the routine Fai tests. Refresh it for the
+candidate under review. During development, replay an independent
+comparison when it answers a specific question about a behavior or a
+discrepancy.
 
 ### Comparing compiler design tests
 

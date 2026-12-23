@@ -1,0 +1,161 @@
+module RebuildTests
+
+let sum n = n * (n + 1) / 2
+
+let count = RuntimeStats.count
+
+let cost n bytes stats = Expect.all [
+  count "fresh cells" n stats.allocations,
+  count "allocated bytes" bytes stats.allocatedBytes,
+  count "peak live cells" n stats.peakLiveObjects,
+  count "peak live bytes" bytes stats.peakLiveBytes,
+  count "no retained mappings" 0 stats.retainedMappedBytes,
+  count "no retained system allocations" 0 stats.retainedSystemBytes
+]
+
+// The shared run keeps the complete input alive. Every original cons
+// cell therefore costs exactly one additional allocation, even when the
+// output has two links per item or passes through another transformation.
+let spine name shared n cells answer ctx =
+  let compare before after = Expect.all [
+    cost cells (24 * cells) before,
+    cost (cells + n) (24 * (cells + n)) after,
+    count "one additional link per shared element" n (after.allocations - before.allocations)
+  ]
+  RuntimeStats.measure ctx name n answer (fun one ->
+    RuntimeStats.measure ctx shared n (answer + sum n) (compare one))
+
+let scale n = spine "mapList" "sharedList" n n (sum n + n)
+
+let build name width factor ctx =
+  let run n stats = cost n (n * (8 + 8 * width)) stats
+  let linear a b = Expect.all [
+    run 512 a,
+    run 1024 b,
+    count "doubling sorted input doubles allocation" (2 * a.allocations) b.allocations
+  ]
+  RuntimeStats.measure ctx name 512 (factor * sum 512) (fun first ->
+    RuntimeStats.measure ctx name 1024 (factor * sum 1024) (linear first))
+
+let mapTree ctx =
+  let check a b = Expect.all [
+    cost 50 (48 * 50) a,
+    cost 100 (48 * 100) b,
+    count "all fifty shared nodes require new owners" 50 (b.allocations - a.allocations)
+  ]
+  RuntimeStats.measure ctx "dictMap" 50 (12 * sum 50) (fun a ->
+    RuntimeStats.measure ctx "sharedDictMap" 50 (23 * sum 50) (check a))
+
+let remove ctx =
+  let original = 11 * sum 64
+  let changed = original - 11 * 32
+  let check a b = Expect.all [
+    cost 64 (64 * 48) a,
+    Expect.isTrue "a shared removal copies only the search path" (b.allocations > a.allocations && b.allocations < a.allocations + 16)
+  ]
+  RuntimeStats.measure ctx "remove" 64 changed (fun a ->
+    RuntimeStats.measure ctx "sharedRemove" 64 (changed + original) (check a))
+
+let prefix ctx =
+  let compare a b = Expect.all [
+    cost 3 (32 + 24 + 24) a,
+    cost 4 (32 + 24 + 32 + 24) b,
+    count "only the three-field cell is reusable" 32 (b.allocatedBytes - a.allocatedBytes)
+  ]
+  RuntimeStats.measure ctx "prefix" 1 232 (fun a ->
+    RuntimeStats.measure ctx "retainedPrefix" 1 355 (compare a))
+
+let resized ctx =
+  let check stats = Expect.all [
+    count "the nine fields need fresh storage with a different header" 2 stats.allocations,
+    count "one extended input and one compact output" (104 + 80) stats.allocatedBytes,
+    count "release the incompatible storage before construction" 104 stats.peakLiveBytes
+  ]
+  RuntimeStats.measure ctx "resized" 1 45 check
+
+type Tree =
+  | Leaf Int
+  | Node Tree Tree
+
+let buildTree items =
+  match items with
+  | [] -> Leaf 0
+  | [x] -> Leaf x
+  | x :: rest ->
+    let split = 1 + Int.and x 65535 % List.length rest
+    Node (buildTree (List.take split items)) (buildTree (List.drop split items))
+
+let fold op delta tree =
+  match tree with
+  | Leaf x -> x + delta
+  | Node left right ->
+    let a = fold op delta left
+    let b = fold op delta right
+    if op = 0 then a + b else if op = 1 then a - b else a * b
+
+// Evaluate the same operations using a work list and a separate operand
+// stack. None is an instruction to combine the top two results.
+let evaluate op delta pending stack =
+  match pending with
+  | [] -> stack
+  | Some (Leaf x) :: rest -> evaluate op delta rest ((x + delta) :: stack)
+  | Some (Node left right) :: rest ->
+    evaluate op delta (Some left :: Some right :: None :: rest) stack
+  | None :: rest ->
+    match stack with
+    | b :: a :: prior ->
+      let value = if op = 1 then a - b else if op = 2 then a * b else a + b
+      evaluate op delta rest (value :: prior)
+    | _ -> []
+
+let mapped delta tree =
+  match tree with
+  | Leaf x -> Leaf (x + delta)
+  | Node left right -> Node (mapped delta left) (mapped delta right)
+
+let values seed rest = seed :: List.take 64 rest
+
+let consumed (seed, items, change, kind) =
+  let input = values seed items
+  let op = Int.and kind 65535 % 3
+  let expected = evaluate op change [Some (buildTree input)] []
+  let observed = fold op change (buildTree input)
+  Expect.isTrue "the recursive fold agrees with the operand stack" (expected = [observed])
+
+let rebuilt (seed, items, delta, shared) =
+  let input = values seed items
+  let before = List.sum input
+  let expected = before + delta * List.length input
+  let tree = buildTree input
+  if shared then
+    let result = mapped delta tree
+    Expect.isTrue "the snapshot retains every leaf after the map" (fold 0 0 result = expected && fold 0 0 tree = before)
+  else
+    Expect.equal Int.toString expected (fold 0 0 (mapped delta tree))
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "rebuilding persistent structures" [
+  Test.test "doubling each element recycles its link" (spine "twice" "sharedTwice" 50 50 4600),
+  Test.test "a filter retaining every element can reuse every link" (spine "keep" "sharedKeep" 50 50 2325),
+  Test.test "reverse reuses each transferred link and changes the first value" (spine "reverse" "sharedReverse" 50 50 51325),
+  Test.test "a small user constructor preserves reuse at the recursive call" (spine "smart" "sharedSmart" 50 50 3375),
+  Test.test "a standard map returns exactly the changed list" (spine "standard" "sharedStandard" 50 50 3375),
+  Test.test "a double constructor allocates one additional link per element" (spine "stutter" "sharedStutter" 50 100 3650),
+  Test.test "a second rebuild consumes the whole first output" (spine "chained" "sharedChained" 50 50 6700),
+  Test.test "the row offset follows a list of concrete records" (spine "visible" "retainedRows" 50 100 1275),
+  Test.test "sharing ten links costs ten new cells" (scale 10),
+  Test.test "sharing one hundred links costs one hundred new cells" (scale 100),
+  Test.test "sharing two hundred and fifty links costs two hundred and fifty new cells" (scale 250),
+  Test.test "sorted Dict insertion and rotations cost one node per key" (build "dict" 5 11),
+  Test.test "sorted Set insertion and rotations cost one node per key" (build "set" 4 1),
+  Test.test "mapping an ordered dictionary reuses its entire unique tree" mapTree,
+  Test.test "removing an interior key preserves an independently held dictionary" remove,
+  Test.test "a two-field prefix cannot consume three-field storage" prefix,
+  Test.test "matching arities with incompatible header sizes take the allocation fallback" resized,
+  Test.test "mutual parity recursion runs two hundred thousand steps without heap frames" (fun ctx ->
+    RuntimeStats.measure ctx "parity" 200001 1 (cost 0 0)),
+  Test.test "a three-member tail cycle preserves the chosen entry" (fun ctx ->
+    RuntimeStats.measure ctx "cycle" 200000 2 (cost 0 0)),
+  Test.property "folding a generated tree preserves branch order and wrapping" (Test.tuple4 Test.int (Test.list Test.int) Test.int Test.int) consumed,
+  Test.property "mapping a generated tree preserves every live snapshot" (Test.tuple4 Test.int (Test.list Test.int) Test.int Test.bool) rebuilt
+]

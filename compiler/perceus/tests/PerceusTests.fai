@@ -140,6 +140,12 @@ let tests = Test.describe "native Perceus costs" [
   Test.test "filter reuses the selected cells and frees every rejected one" (filterList false 4097),
   Test.test "a shared filter copies exactly the selected cells" (filterList true 4097),
   Test.test "an imported constructor recycles the caller's storage across a long loop" (fixed "forwarded" 3 1),
+  Test.test "a closed constructor returns its permanent cell" (fun ctx ->
+    RuntimeStats.measure ctx "constant" 10 52 (cells 0)),
+  Test.test "a selected method uses the captured amount without a dictionary" (fun ctx ->
+    RuntimeStats.measure ctx "method" 20 42 (cells 0)),
+  Test.test "the other selected method preserves the opposite arithmetic" (fun ctx ->
+    RuntimeStats.measure ctx "method" (-20) 42 (cells 0)),
   Test.test "a unique record updates in place at constant live and backing size" (fixed "updated" 3 1),
   Test.test "a retained snapshot forces just the first update to copy" (fixed "retained" 4 2),
   Test.test "a direct cursor and list return allocates only the cons cell" (fun ctx ->
