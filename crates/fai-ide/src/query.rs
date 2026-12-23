@@ -5,6 +5,12 @@
 //! Results are best-effort: partial answers are returned even when the workspace
 //! has errors.
 
+pub use crate::model::{
+    ApiExport, ApiModuleExport, ApiResult, CallEdge, CallHierarchyResult, CapsResult,
+    CompletionDocs, DefResult, DependentsResult, DocsResult, HoverResult, ListOpts, OutlineNode,
+    OutlineResult, ParamInfo, RefsResult, RenameError, RenameTarget, SearchHit, SearchResult,
+    SignatureHelp, SymbolsResult, TypeResult,
+};
 use fai_db::{Db, SourceFile};
 use fai_resolve::{CtorRef, DefId, LocalId, Res, ResolvedBodies, module_defs, resolve, type_decls};
 use fai_span::{ByteOffset, LineIndex, SourceId, Span, SpanResolver, TextRange};
@@ -15,20 +21,12 @@ use fai_syntax::ast::{
 use fai_syntax::{CommentKind, NodeId, Symbol, attach_comments};
 use fai_types::Ty;
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde::Serialize;
 
 use crate::repr::{
     CapOrigin, Capability, Contract, Doc, Location, SCHEMA_VERSION, SpanJson, SymbolKind,
     SymbolRef, TypeRepr, Visibility,
 };
 use crate::target::{module_label, resolve_target};
-
-/// Options shared by list-producing commands.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ListOpts {
-    /// Maximum number of results (`None` = unbounded).
-    pub limit: Option<usize>,
-}
 
 fn truncate<T>(mut items: Vec<T>, opts: ListOpts) -> (Vec<T>, bool) {
     if let Some(limit) = opts.limit
@@ -79,15 +77,6 @@ fn symbol_ref(
         signature,
         span: SpanJson::resolve(Span::new(file.source(db), span), resolver)?,
     })
-}
-
-/// `fai query symbols`.
-#[derive(Debug, Serialize)]
-pub struct SymbolsResult {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    pub symbols: Vec<SymbolRef>,
-    pub truncated: bool,
 }
 
 /// Lists symbols across the given user files (optionally filtered to a module).
@@ -146,16 +135,6 @@ pub fn workspace_symbols(
     SymbolsResult { schema_version: SCHEMA_VERSION, symbols, truncated }
 }
 
-/// `fai query def`.
-#[derive(Debug, Serialize)]
-pub struct DefResult {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<SymbolRef>,
-    pub definitions: Vec<Location>,
-}
-
 /// Resolves a target to its definition site(s).
 #[must_use]
 pub fn def(db: &dyn Db, target: &str, resolver: &dyn SpanResolver) -> DefResult {
@@ -168,17 +147,6 @@ pub fn def(db: &dyn Db, target: &str, resolver: &dyn SpanResolver) -> DefResult 
         .map(|s| vec![Location { span: s.span.clone(), preview: None }])
         .unwrap_or_default();
     DefResult { schema_version: SCHEMA_VERSION, target: symbol, definitions }
-}
-
-/// `fai query type`.
-#[derive(Debug, Serialize)]
-pub struct TypeResult {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<SymbolRef>,
-    #[serde(rename = "type")]
-    pub ty: TypeRepr,
 }
 
 /// The type at a target.
@@ -294,30 +262,6 @@ fn local_location(
     let span =
         SpanJson::resolve(Span::new(file.source(db), parsed.module.pat(pat).span), resolver)?;
     Some(Location { span, preview: None })
-}
-
-/// The hover answer at a byte offset: the innermost typed subexpression's type,
-/// labelled with the name it refers to when it is a reference.
-#[derive(Debug, Serialize)]
-pub struct HoverResult {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    /// The referenced name, when the subexpression is a name reference.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// The subexpression's type.
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub ty: Option<TypeRepr>,
-    /// The subexpression's span (so an editor can underline what it described).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub span: Option<SpanJson>,
-    /// The `///` doc prose of the referenced definition, when the subexpression
-    /// is a reference to one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub doc: Option<Doc>,
-    /// The contracts attached to the referenced definition.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub contracts: Vec<Contract>,
 }
 
 /// The type at a byte offset: the narrowest of the subexpression, the local
@@ -494,30 +438,6 @@ pub fn definition_at(
 // take the head's inferred function type, and split its arrow chain into
 // parameters; the active parameter is the count of arguments already before the
 // cursor.
-
-/// One parameter of a signature, as a half-open `[start, end)` slice of the
-/// signature label (so the editor can highlight it).
-#[derive(Debug, Serialize, PartialEq, Eq)]
-pub struct ParamInfo {
-    /// Start offset into the label.
-    pub start: u32,
-    /// End offset into the label.
-    pub end: u32,
-}
-
-/// The signature help at a byte offset: the callee's rendered type, its parameter
-/// spans, and which parameter the cursor is currently supplying.
-#[derive(Debug, Serialize)]
-pub struct SignatureHelp {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    /// The full signature label (`name : T1 -> T2 -> R`, or just the type).
-    pub label: String,
-    /// The parameter slices of `label`, in order.
-    pub parameters: Vec<ParamInfo>,
-    /// The 0-based index of the parameter currently being supplied.
-    pub active_parameter: u32,
-}
 
 /// The head of an application spine and the argument expressions applied to it
 /// (`f a b` → `(f, [a, b])`). Returns `None` when `expr` is not an application.
@@ -923,16 +843,6 @@ fn collect_references(
 // name (a qualified `A.inc` use yields just `inc`), the edits never disturb the
 // surrounding module path or constructor arguments.
 
-/// The renameable symbol under the cursor: the precise range to replace and the
-/// current name (the editor's rename placeholder).
-#[derive(Debug, Serialize)]
-pub struct RenameTarget {
-    /// The span of the name occurrence under the cursor.
-    pub span: SpanJson,
-    /// The current name (placeholder for the rename input).
-    pub name: String,
-}
-
 /// Whether `name` is exactly one identifier token, excluding boolean literals.
 fn is_plain_ident(name: &str) -> bool {
     let lexed = fai_syntax::lex(SourceId::new(0), name);
@@ -1019,30 +929,6 @@ pub fn rename_at(
 ) -> Option<Vec<Location>> {
     checked_rename_at(db, files, file, offset, new_name, resolver).ok()
 }
-
-/// Why a rename cannot be applied as a semantics-preserving token replacement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RenameError {
-    /// No editable identifier is selected, or it needs syntax-aware rewriting.
-    NotRenameable,
-    /// The replacement is not an identifier in the target's namespace.
-    InvalidName,
-    /// The edited workspace would capture a reference, duplicate a declaration,
-    /// or cannot be resolved well enough to establish identity preservation.
-    ResolutionChanged,
-}
-
-impl std::fmt::Display for RenameError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::NotRenameable => "select a user-defined identifier; operators, record puns, and as-pattern binders cannot be renamed by token replacement",
-            Self::InvalidName => "the new name must be a non-keyword identifier in the same value or constructor namespace",
-            Self::ResolutionChanged => "rename would change name resolution or duplicate a declaration; all affected references must keep their binding",
-        })
-    }
-}
-
-impl std::error::Error for RenameError {}
 
 /// Computes rename edits only after verifying them in an independent workspace.
 /// The live database and its unsaved input buffers are never mutated.
@@ -1197,17 +1083,6 @@ fn rename_preserves_resolution(
     true
 }
 
-/// `fai query refs`.
-#[derive(Debug, Serialize)]
-pub struct RefsResult {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<SymbolRef>,
-    pub references: Vec<Location>,
-    pub truncated: bool,
-}
-
 /// Finds all references to a target across the given files (on-demand reverse
 /// lookup over each file's cached resolution).
 #[must_use]
@@ -1250,18 +1125,6 @@ pub fn refs(
         references,
         truncated,
     }
-}
-
-/// `fai query dependents`.
-#[derive(Debug, Serialize)]
-pub struct DependentsResult {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<SymbolRef>,
-    pub dependents: Vec<SymbolRef>,
-    pub transitive: bool,
-    pub truncated: bool,
 }
 
 /// The reverse dependency graph over `files`: each definition mapped to the
@@ -1331,24 +1194,6 @@ pub fn dependents(
         transitive,
         truncated,
     }
-}
-
-/// One edge of a call hierarchy: a related definition and the sites that realize
-/// the edge (CLI.md `callers`/`callees`).
-#[derive(Debug, Serialize)]
-pub struct CallEdge {
-    pub symbol: SymbolRef,
-    pub sites: Vec<Location>,
-}
-
-/// `fai query callers` / `callees`.
-#[derive(Debug, Serialize)]
-pub struct CallHierarchyResult {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<SymbolRef>,
-    pub edges: Vec<CallEdge>,
 }
 
 fn empty_hierarchy() -> CallHierarchyResult {
@@ -1529,16 +1374,6 @@ pub fn callers(
     }
 }
 
-/// `fai query caps`.
-#[derive(Debug, Serialize)]
-pub struct CapsResult {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<SymbolRef>,
-    pub capabilities: Vec<Capability>,
-}
-
 /// Collects the capabilities a signature requests directly: a parameter that is
 /// an interface, or a record parameter's interface-typed fields. Each is
 /// `(name, interface)`.
@@ -1631,25 +1466,6 @@ pub fn caps(
         target: symbol_ref(db, t.file, t.name, resolver),
         capabilities: found.into_values().collect(),
     }
-}
-
-/// One hit of a type search.
-#[derive(Debug, Serialize)]
-pub struct SearchHit {
-    pub symbol: SymbolRef,
-    #[serde(rename = "type")]
-    pub ty: TypeRepr,
-    pub score: f64,
-}
-
-/// `fai query search`.
-#[derive(Debug, Serialize)]
-pub struct SearchResult {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    pub query: String,
-    pub results: Vec<SearchHit>,
-    pub truncated: bool,
 }
 
 /// A normalized type shape, for type-pattern matching (CLI.md `search`).
@@ -1866,21 +1682,6 @@ pub fn search(
     SearchResult { schema_version: SCHEMA_VERSION, query: pattern.to_owned(), results, truncated }
 }
 
-/// `fai query outline` / `api` node.
-#[derive(Debug, Serialize)]
-pub struct OutlineNode {
-    pub symbol: SymbolRef,
-    pub children: Vec<OutlineNode>,
-}
-
-/// `fai query outline`.
-#[derive(Debug, Serialize)]
-pub struct OutlineResult {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    pub outline: Vec<OutlineNode>,
-}
-
 /// The outline (top-level symbols) of a file or module.
 #[must_use]
 pub fn outline(
@@ -1969,38 +1770,6 @@ fn module_symbol_ref(
         signature: None,
         span: SpanJson::resolve(Span::new(file.source(db), span), resolver)?,
     })
-}
-
-/// One export in an `api` result.
-#[derive(Debug, Serialize)]
-pub struct ApiExport {
-    pub symbol: SymbolRef,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub doc: Option<Doc>,
-    pub contracts: Vec<Contract>,
-}
-
-/// `fai query api`.
-#[derive(Debug, Serialize)]
-pub struct ApiResult {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    pub module: String,
-    pub exports: Vec<ApiExport>,
-    /// Public module re-exports, retaining the original module's source location.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub modules: Vec<ApiModuleExport>,
-}
-
-/// A module alias exported through `public import`.
-#[derive(Debug, Serialize)]
-pub struct ApiModuleExport {
-    /// Name visible under the exporting module.
-    pub name: String,
-    /// Original top-level/nested module path.
-    pub target: String,
-    /// Location of the original module's file header.
-    pub span: SpanJson,
 }
 
 /// The public interface of a module.
@@ -2106,18 +1875,6 @@ fn contracts_by_subject(
     by_subject
 }
 
-/// `fai query docs`.
-#[derive(Debug, Serialize)]
-pub struct DocsResult {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<SymbolRef>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub doc: Option<Doc>,
-    pub contracts: Vec<Contract>,
-}
-
 /// Docs and attached contracts for a target.
 #[must_use]
 pub fn docs(db: &dyn Db, target: &str, resolver: &dyn SpanResolver) -> DocsResult {
@@ -2136,20 +1893,6 @@ pub fn docs(db: &dyn Db, target: &str, resolver: &dyn SpanResolver) -> DocsResul
         doc: doc_for(db, t.file, t.name),
         contracts,
     }
-}
-
-/// The `///` docs and attached contracts of the definition identified by a
-/// completion item's resolve payload (its defining file id + qualified name).
-///
-/// Keyed by the exact `(file, name)` captured when the completion item was built,
-/// so it is unambiguous (no name re-resolution) and works for nested-module
-/// members. Powers the LSP `completionItem/resolve` lazy-doc round trip.
-#[derive(Debug, Serialize)]
-pub struct CompletionDocs {
-    /// The definition's `///` doc prose, if any.
-    pub doc: Option<Doc>,
-    /// The contracts attached to the definition.
-    pub contracts: Vec<Contract>,
 }
 
 /// Docs and contracts for a completion item's `(file, name)` identity.

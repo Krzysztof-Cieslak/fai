@@ -43,7 +43,10 @@ struct Issuer {
 pub(crate) struct Installation {
     pub(crate) identity: String,
     pub(crate) sources: String,
-    pub(super) compiler: PathBuf,
+    pub(crate) compiler_digest: String,
+    pub(crate) adapter_digest: String,
+    pub(crate) sdk_digest: String,
+    pub(crate) compiler: PathBuf,
     pub(super) adapter: PathBuf,
     pub(super) sdk: PathBuf,
     pub(super) flags: Vec<String>,
@@ -139,6 +142,8 @@ fn verify_tree(root: &Path, expected: &BTreeMap<String, String>) -> Result<(), S
 
 impl Installation {
     pub(super) fn open(root: &Path) -> Result<Self, String> {
+        directory(root)?;
+        directory(&root.join("bin"))?;
         let raw = read(&root.join("candidate.json"))?;
         let manifest: Manifest = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
         if manifest.schema_version != 1
@@ -147,7 +152,7 @@ impl Installation {
             || manifest.sources.len() != 64
             || !manifest.sources.bytes().all(|c| c.is_ascii_hexdigit())
         {
-            return Err("incompatible candidate version, target or host".into());
+            return Err("incompatible compiler version, target or host".into());
         }
         let tools = root.join("libexec");
         directory(&tools)?;
@@ -185,6 +190,9 @@ impl Installation {
         Ok(Self {
             identity: format!("{:x}", Sha256::digest(&raw)),
             sources: manifest.sources,
+            compiler_digest: manifest.compiler,
+            adapter_digest: manifest.adapter,
+            sdk_digest: manifest.sdk,
             compiler,
             adapter,
             sdk,

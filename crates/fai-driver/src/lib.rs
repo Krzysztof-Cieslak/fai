@@ -5,23 +5,28 @@
 //! the workspace [`Session`], and one entry point per command. Entry points take
 //! `&dyn Db` so the warm-database daemon and the one-shot CLI share them.
 
+#[cfg(feature = "rust-reference")]
 #[allow(unsafe_code)]
 mod backend;
 #[cfg(test)]
 #[path = "../build_identity.rs"]
 mod build_identity;
-#[cfg(test)]
+#[cfg(all(test, feature = "rust-reference"))]
 mod build_tests;
+#[cfg(feature = "rust-reference")]
 mod cache;
 pub mod candidate;
 mod command;
 mod contracts;
+#[cfg(feature = "rust-reference")]
 mod entry;
-#[cfg(test)]
+#[cfg(all(test, feature = "rust-reference"))]
 mod entry_tests;
+mod host;
 mod manifest;
 mod query;
 mod session;
+mod storage;
 mod tool;
 #[cfg(test)]
 #[path = "../tool_identity.rs"]
@@ -30,8 +35,7 @@ mod tool_identity;
 use std::fmt::Write as _;
 
 use camino::Utf8PathBuf;
-pub use fai_db::Db;
-use fai_db::SourceFile;
+pub use fai_db::{Db, SourceFile};
 use fai_diagnostics::wire::{DiagnosticWire, to_wire};
 use fai_diagnostics::{
     CodeInfo, Diagnostic, DiagnosticCode, SCHEMA_VERSION, Severity, render_human,
@@ -39,32 +43,40 @@ use fai_diagnostics::{
 use fai_span::{ByteOffset, SourceId, Span, SpanResolver, TextRange};
 use serde::Serialize;
 
+#[cfg(feature = "rust-reference")]
 pub use backend::{
-    BuildOutcome, BuildOutput, CompiledProgram, RunBundleResult, RunOutcome, build_library,
-    build_native, build_native_with_deps, build_run_bundle, build_run_bundle_with_deps,
-    bundle_from_slice, compile_pool, jit_compile, jit_run_bundle, jit_run_bundle_with_args,
-    jit_run_program, object_code, reachable_defs, set_bce_shadow, set_object_cache_capacity,
-    test_bundle_from_slice,
+    CompiledProgram, RunBundleResult, RunOutcome, build_library, build_native,
+    build_native_with_deps, build_run_bundle, build_run_bundle_with_deps, bundle_from_slice,
+    compile_pool, jit_compile, jit_run_bundle, jit_run_bundle_with_args, jit_run_program,
+    object_code, reachable_defs, set_bce_shadow, set_object_cache_capacity, test_bundle_from_slice,
 };
-pub use cache::{cache_stats, reset_stats, set_cache_dir};
+#[cfg(feature = "rust-reference")]
+pub use cache::{cache_stats, reset_stats};
 pub use command::{
     CommandSpec, DirtyFile, EXIT_FAILURES, EXIT_INTERNAL, EXIT_OK, EXIT_WORKSPACE, OutputFormat,
     RenderOpts, Rendered, render_workspace_error, run_command,
 };
 pub use contracts::{
-    CandidateProgress, CandidateRun, CandidateTests, ContractEvent, ContractLocation,
-    ContractResult, ContractSource, ContractSourceOrigin, ContractStatus, TestConfig,
-    TestExecution, TestFailure, TestOptions, TestOutcome, TestOutput, TestPlan, TestSummary,
-    assemble_execution, assemble_outcome, build_example_plan, build_test_plan,
-    build_test_plan_with_options, check_examples, check_examples_in_process, configure_test_plan,
-    example_failures, execute_tests, jit_test_bundle, junit_error_report, named_suite_worker,
-    prepare_candidate_tests, render_junit, render_test_event_line, run_test_workers,
+    CandidateProgress, CandidateRun, CandidateTests, ContractEvent, ContractLocation, ContractMeta,
+    ContractSource, ContractSourceOrigin, ContractStatus, TestConfig, TestFailure, TestOptions,
+    TestOutcome, TestOutput, TestSummary, junit_error_report, prepare_candidate_tests,
+    render_test_event_line,
+};
+#[cfg(feature = "rust-reference")]
+pub use contracts::{
+    ContractResult, TestExecution, TestPlan, assemble_execution, assemble_outcome,
+    build_example_plan, build_test_plan, build_test_plan_with_options, check_examples,
+    check_examples_in_process, configure_test_plan, example_failures, execute_tests,
+    jit_test_bundle, named_suite_worker, render_junit, run_test_workers,
     run_test_workers_with_timeout, run_tests,
 };
+#[cfg(feature = "rust-reference")]
 pub use fai_core::{TestWireBundle, WireBundle};
+pub use host::{BuildOutcome, BuildOutput};
 pub use manifest::{MANIFEST_NAME, NativeDeps, read_native_manifest};
 pub use query::{QueryRequest, QueryResult, run_query};
 pub use session::{PreparedProjectUpdate, Session};
+pub use storage::set_cache_dir;
 mod packages;
 mod publish;
 mod toolchains;
@@ -83,7 +95,7 @@ pub use project::{
 
 /// Human-readable notice when personal package overrides are active.
 pub const LOCAL_CONTEXT_NOTICE: &str = "using personal package overrides (local context)\n";
-pub use tool::{BuildInfo, TOOL_BUILD_ID, build_info, running_tool_id};
+pub use tool::{BuildInfo, SelfHosted, TOOL_BUILD_ID, build_info, running_tool_id};
 
 /// A command is not implemented yet.
 pub const NOT_IMPLEMENTED: DiagnosticCode = DiagnosticCode::new("FAI0001");
@@ -288,6 +300,7 @@ pub fn error_result(error: &DriverError) -> CommandResult {
 }
 
 /// Collects the diagnostics produced while parsing `file` (front-end only).
+#[cfg(feature = "rust-reference")]
 fn file_diagnostics(db: &dyn Db, file: SourceFile) -> Vec<Diagnostic> {
     fai_syntax::parse::accumulated::<fai_db::Diag>(db, file)
         .into_iter()
@@ -301,6 +314,7 @@ fn file_diagnostics(db: &dyn Db, file: SourceFile) -> Vec<Diagnostic> {
 /// queries it calls), and workspace-level queries (e.g. duplicate-module
 /// detection) touch every file. So we filter to diagnostics whose primary span
 /// is in `file`, ensuring only the checked file's own diagnostics are reported.
+#[cfg(feature = "rust-reference")]
 pub(crate) fn semantic_diagnostics(db: &dyn Db, file: SourceFile) -> Vec<Diagnostic> {
     let source = file.source(db);
     let mut out = Vec::new();
@@ -321,6 +335,7 @@ pub(crate) fn semantic_diagnostics(db: &dyn Db, file: SourceFile) -> Vec<Diagnos
 
 /// Removes exact-duplicate diagnostics (transitive accumulation can surface the
 /// same diagnostic via more than one path).
+#[cfg(feature = "rust-reference")]
 fn dedup_diagnostics(diagnostics: &mut Vec<Diagnostic>) {
     let mut seen = std::collections::HashSet::new();
     diagnostics.retain(|d| {
@@ -347,6 +362,7 @@ pub(crate) fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
 /// are reported. A file that does not parse skips its semantic passes (so a parse
 /// error does not cascade into spurious resolution/type errors).
 #[must_use]
+#[cfg(feature = "rust-reference")]
 pub fn check(db: &dyn Db, files: &[SourceFile]) -> CommandResult {
     let files = dependency_validation_files(db, files);
     let mut diagnostics = Vec::new();
@@ -402,6 +418,7 @@ pub(crate) fn dependency_validation_files(db: &dyn Db, selected: &[SourceFile]) 
 /// `fai test` — run example/forall contracts over `files`, filtered by
 /// `match_pat` (against the subject symbol / module), with generator `config`.
 #[must_use]
+#[cfg(feature = "rust-reference")]
 pub fn test(
     db: &dyn Db,
     files: &[SourceFile],
@@ -488,6 +505,7 @@ pub struct FmtOutput {
 /// `fai fmt` — format `files`. The driver computes the canonical text; writing it
 /// to disk is the client's job.
 #[must_use]
+#[cfg(feature = "rust-reference")]
 pub fn fmt(db: &dyn Db, files: &[SourceFile]) -> FmtResult {
     let mut formatted = Vec::new();
     let mut diagnostics = Vec::new();
@@ -512,10 +530,12 @@ pub fn fmt(db: &dyn Db, files: &[SourceFile]) -> FmtResult {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "rust-reference")]
     use fai_db::FaiDatabase;
 
     use super::*;
 
+    #[cfg(feature = "rust-reference")]
     #[test]
     fn test_with_no_files_is_ok() {
         let db = FaiDatabase::new();
@@ -529,6 +549,7 @@ mod tests {
         assert!(output.ok);
     }
 
+    #[cfg(feature = "rust-reference")]
     #[test]
     fn check_with_no_files_is_ok() {
         let db = FaiDatabase::new();

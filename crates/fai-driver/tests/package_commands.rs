@@ -4,6 +4,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use fai_driver::{PackageCommand, ProjectOptions, Session, run_package_command};
 use fai_package::{Dependency, DependencyAlias, LockFile};
 
+mod support;
+
 struct Fixture {
     _temp: tempfile::TempDir,
     root: Utf8PathBuf,
@@ -164,15 +166,17 @@ fn read_only_dependency_inspection_reports_a_missing_graph() {
 
 #[test]
 fn initialization_creates_a_formatted_application_without_a_lock() {
+    support::activate();
     let fixture = Fixture::new();
     let path = fixture.root.join("new-app");
     fai_driver::init_package(&path, None, false).unwrap();
     let text = std::fs::read_to_string(path.join("src/Main.fai")).unwrap();
-    let parsed = fai_syntax::parse_module(fai_span::SourceId::new(0), &text);
-    assert!(parsed.diagnostics.is_empty());
-    assert_eq!(fai_fmt::format(&parsed.module, &parsed.comments, &text), text);
     assert!(!path.join("fai.lock").exists());
-    assert!(Session::open(path).unwrap().entry_file(Utf8Path::new("")).is_ok());
+    let session = Session::open(path).unwrap();
+    let entry = session.entry_file(Utf8Path::new("")).unwrap();
+    let result = session.format(&[entry]);
+    assert!(result.diagnostics.is_empty());
+    assert_eq!(result.files[0].formatted, text);
 }
 
 #[test]

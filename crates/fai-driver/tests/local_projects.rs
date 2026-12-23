@@ -4,8 +4,19 @@ use std::path::Path;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use fai_db::SourceRole;
-use fai_driver::{CommandSpec, DriverError, OutputFormat, RenderOpts, Session, check, run_command};
-use fai_syntax::Symbol;
+use fai_driver::{
+    CommandSpec, DriverError, OutputFormat, QueryRequest, RenderOpts, Session, run_command,
+};
+
+mod support;
+
+fn value_type(session: &Session) -> String {
+    let query = QueryRequest::Type { target: "Library.value".into() };
+    let result = fai_driver::run_query(session, &query);
+    assert!(result.ok, "{}", result.json);
+    let value: serde_json::Value = serde_json::from_str(&result.json).unwrap();
+    value["type"]["display"].as_str().unwrap().to_owned()
+}
 
 struct Project {
     _directory: tempfile::TempDir,
@@ -14,6 +25,7 @@ struct Project {
 
 impl Project {
     fn new() -> Self {
+        support::activate();
         let directory = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
         Self { _directory: directory, root }
@@ -66,9 +78,10 @@ fn sample_project_loads_path_dependencies_and_default_entry() {
     assert!(
         matches!(entry.role(session.db()), SourceRole::Executable(name) if name == "import-demo")
     );
-    let checked = check(session.db(), &session.user_files());
+    let checked = session.check(&session.user_files(), false);
     assert!(checked.ok, "{:?}", checked.diagnostics);
-    assert!(fai_driver::build_run_bundle(session.db(), entry).bundle.is_some());
+    let image = fai_driver::candidate::image(&session, entry, &[]).unwrap();
+    assert!(std::fs::metadata(&image).unwrap().len() > 0);
 }
 
 #[test]
@@ -76,7 +89,7 @@ fn workspace_selects_members_and_coalesces_shared_local_libraries() {
     let project = sample_project();
     let session = project.open("");
     assert_eq!(session.user_files().len(), 3);
-    assert!(check(session.db(), &session.user_files()).ok);
+    assert!(session.check(&session.user_files(), false).ok);
     assert!(session.entry_file(Utf8Path::new("")).is_err());
     assert!(session.entry_file(Utf8Path::new("app/src/Main.fai")).is_ok());
 }
@@ -102,7 +115,7 @@ fn package_scanning_ignores_unowned_sources() {
     project.write("app/Unrelated.fai", "this is not Fai");
     let session = project.open("app");
     assert_eq!(session.user_files().len(), 1);
-    assert!(check(session.db(), &session.user_files()).ok);
+    assert!(session.check(&session.user_files(), false).ok);
 }
 
 #[test]
@@ -112,7 +125,7 @@ fn tests_can_use_internal_library_members() {
     project.write("app/src/Library.fai", "module Library\ninternal value : Int\nlet value = 1\n");
     project.write("app/tests/Checks.fai", "module Checks\nexample: Library.value = 1\n");
     let session = project.open("app");
-    assert!(check(session.db(), &session.user_files()).ok);
+    assert!(session.check(&session.user_files(), false).ok);
 }
 
 #[test]
@@ -126,7 +139,7 @@ fn a_development_dependency_does_not_become_a_production_import() {
         "module Library\nimport helper.Helper\nlet value = Helper.value\n",
     );
     let session = project.open("app");
-    let checked = check(session.db(), &session.user_files());
+    let checked = session.check(&session.user_files(), false);
     assert!(checked.diagnostics.iter().any(|diagnostic| diagnostic.code.as_str() == "FAI2021"));
 }
 
@@ -160,7 +173,7 @@ fn checking_a_consumer_validates_dependency_code() {
     project.write("helper/src/Helper.fai", "module Helper\npublic value : Int\nlet value = true\n");
     project.write("app/src/Library.fai", "module Library\nlet value = 1\n");
     let session = project.open("app");
-    let checked = check(session.db(), &session.user_files());
+    let checked = session.check(&session.user_files(), false);
     assert!(!checked.ok);
     assert!(checked.diagnostics.iter().any(|diagnostic| diagnostic.code.as_str() == "FAI3004"));
 }
@@ -205,7 +218,7 @@ fn development_helpers_can_refer_back_to_the_root_library() {
         "module Checks\nimport helper.Helper\nexample: Helper.value = 1\n",
     );
     let session = project.open("app");
-    assert!(check(session.db(), &session.user_files()).ok);
+    assert!(session.check(&session.user_files(), false).ok);
 }
 
 #[test]
@@ -215,17 +228,11 @@ fn source_edits_reuse_package_and_file_identities() {
     project.write("app/src/Library.fai", "module Library\nlet value = 1\n");
     let mut session = project.open("app");
     let before = session.user_files()[0];
+    assert_eq!(value_type(&session), "Int");
     project.write("app/src/Library.fai", "module Library\nlet value = true\n");
     session.refresh_disk_paths(&["src/Library.fai".into()]).unwrap();
     assert_eq!(session.user_files()[0], before);
-    assert_eq!(
-        fai_types::render_scheme(&fai_types::def_type(
-            session.db(),
-            before,
-            Symbol::intern("value")
-        )),
-        "Bool"
-    );
+    assert_eq!(value_type(&session), "Bool");
 }
 
 #[test]
@@ -234,7 +241,7 @@ fn unsaved_new_sources_get_package_ownership_and_survive_rescans() {
     project.package("app", "app", "");
     project.write("app/src/Library.fai", "module Library\nlet value = New.value\n");
     let mut session = project.open("app");
-    assert!(!check(session.db(), &session.user_files()).ok);
+    assert!(!session.check(&session.user_files(), false).ok);
     session
         .set_overlay(
             Utf8Path::new("src/New.fai"),
@@ -242,9 +249,9 @@ fn unsaved_new_sources_get_package_ownership_and_survive_rescans() {
         )
         .unwrap();
     session.sync_from_disk().unwrap();
-    assert!(check(session.db(), &session.user_files()).ok);
+    assert!(session.check(&session.user_files(), false).ok);
     session.clear_overlay(Utf8Path::new("src/New.fai")).unwrap();
-    assert!(!check(session.db(), &session.user_files()).ok);
+    assert!(!session.check(&session.user_files(), false).ok);
 }
 
 #[test]
@@ -289,7 +296,7 @@ fn consumed_libraries_do_not_require_their_executable_sources() {
         "module Library\nimport lib.Values\nlet value = Values.value\n",
     );
     let session = project.open("app");
-    assert!(check(session.db(), &session.user_files()).ok);
+    assert!(session.check(&session.user_files(), false).ok);
     assert!(Session::open(project.root.join("lib")).is_err());
 }
 
@@ -303,7 +310,7 @@ fn invalid_new_manifest_keeps_the_previous_compiler_snapshot() {
     project.write("app/fai.toml", "not valid TOML");
     assert!(session.sync_from_disk().is_err());
     assert_eq!(session.user_files(), files);
-    assert!(check(session.db(), &files).ok);
+    assert!(session.check(&files, false).ok);
 }
 
 #[test]
@@ -312,10 +319,10 @@ fn unchanged_package_rescan_preserves_all_query_memoization() {
     project.package("app", "app", "");
     project.write("app/src/Library.fai", "module Library\nlet value = 1\n");
     let mut session = project.open("app");
-    assert!(check(session.db(), &session.user_files()).ok);
+    assert!(session.check(&session.user_files(), false).ok);
     session.enable_event_log();
     assert!(!session.sync_disk_changes().unwrap());
-    assert!(check(session.db(), &session.user_files()).ok);
+    assert!(session.check(&session.user_files(), false).ok);
     assert!(session.take_events().is_empty());
 }
 
@@ -338,13 +345,19 @@ fn package_tests_validate_sources_without_contracts() {
     project.package("app", "app", "");
     project.write("app/src/Library.fai", "module Library\npublic value : Int\nlet value = true\n");
     let session = project.open("app");
-    let plan = fai_driver::build_test_plan(
-        session.db(),
+    let run = fai_driver::prepare_candidate_tests(
+        &session,
         &session.user_files(),
         None,
         fai_driver::TestConfig::default(),
-    );
-    assert!(plan.blocked);
+        fai_driver::TestOptions::default(),
+    )
+    .unwrap()
+    .execute()
+    .unwrap();
+    assert!(!run.outcome.ok);
+    assert!(run.outcome.diagnostics.iter().any(|issue| issue.code.as_str() == "FAI3004"));
+    assert!(run.outcome.events.is_empty());
 }
 
 #[test]
@@ -354,7 +367,7 @@ fn two_main_entries_have_independent_executable_scopes() {
     project.write("app/commands/One.fai", "module Main\nlet value = 1\n");
     project.write("app/commands/Two.fai", "module Main\nlet value = true\n");
     let session = project.open("app");
-    assert!(check(session.db(), &session.user_files()).ok);
+    assert!(session.check(&session.user_files(), false).ok);
     assert_eq!(
         session.executable_name(session.entry_file(Utf8Path::new("")).unwrap()),
         Some("first")
@@ -409,9 +422,10 @@ mod proptests {
                 project.write("lib/src/Values.fai", text);
                 session.sync_from_disk().unwrap();
                 let clean = project.open("app");
-                let ty = |session: &Session| fai_types::render_scheme(&fai_types::def_type(session.db(), session.user_files()[0], Symbol::intern("value")));
-                prop_assert_eq!(ty(&session), ty(&clean));
-                prop_assert!(check(session.db(), &session.user_files()).ok);
+                let observed = value_type(&session);
+                prop_assert_eq!(&observed, &value_type(&clean));
+                prop_assert_eq!(observed, if boolean { "Bool" } else { "Int" });
+                prop_assert!(session.check(&session.user_files(), false).ok);
             }
         }
     }

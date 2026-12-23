@@ -129,7 +129,7 @@ fn input(db: &dyn Db, file: SourceFile, selected: bool) -> Result<Input<'_>, Str
         role,
         dependencies,
         label: file.path(db).replace(std::path::MAIN_SEPARATOR, "/"),
-        prefix: crate::backend::module_prefix(db, file),
+        prefix: crate::host::module_prefix(db, file),
     })
 }
 
@@ -210,7 +210,7 @@ fn native_args(request: &Request<'_>, frame: &mut Vec<u8>) -> Result<(), String>
             flags.extend(native.lib_dirs.iter().map(|dir| format!("/LIBPATH:{}", dir.display())));
             flags.extend(native.libs.iter().map(|lib| format!("{lib}.lib")));
         } else {
-            flags.extend(crate::backend::native_lib_flags(native));
+            flags.extend(crate::host::native_lib_flags(native));
         }
         for flag in flags {
             field(frame, "flag")?;
@@ -290,7 +290,7 @@ impl Worker {
     fn spawn(kit: &Installation, session: &Session) -> io::Result<Self> {
         let dir = tempfile::Builder::new().prefix("fai-workspace-").tempdir()?;
         let work = dir.path().join("work");
-        let cache = crate::cache::cache_dir()
+        let cache = crate::storage::cache_dir()
             .unwrap_or_else(|| dir.path().to_owned())
             .join("candidate")
             .join(&kit.identity);
@@ -301,7 +301,7 @@ impl Worker {
             .arg(&kit.identity)
             .arg(cache)
             .arg(&work)
-            .arg(crate::backend::host_linker())
+            .arg(crate::host::host_linker())
             .arg(&kit.sdk)
             .args(&kit.flags)
             .stdin(Stdio::piped())

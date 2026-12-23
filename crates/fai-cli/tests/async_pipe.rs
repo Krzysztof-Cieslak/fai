@@ -1,5 +1,7 @@
 //! A pipe releases its producer when a consumer stops early, before joining the scope.
 
+mod support;
+
 use std::process::Command;
 
 #[track_caller]
@@ -13,7 +15,7 @@ fn pipe_result(name: &str, helpers: &str, expression: &str, expected: &str, cloc
     std::fs::write(dir.join("Main.fai"), source).unwrap();
     let runtime = if cfg!(unix) { std::path::PathBuf::from("/tmp") } else { std::env::temp_dir() }
         .join(format!("fai-pipe-rt-{name}-{}", std::process::id()));
-    let output = Command::new(env!("CARGO_BIN_EXE_fai"))
+    let output = Command::new(support::client())
         .args(["run", "-C"])
         .arg(&dir)
         .arg("Main.fai")
@@ -22,7 +24,7 @@ fn pipe_result(name: &str, helpers: &str, expression: &str, expected: &str, cloc
         .env("FAI_RUN_TIMEOUT_MS", "5000")
         .output()
         .unwrap();
-    let _ = Command::new(env!("CARGO_BIN_EXE_fai"))
+    let _ = Command::new(support::client())
         .args(["daemon", "stop", "-C"])
         .arg(&dir)
         .env("FAI_RUNTIME_DIR", runtime)

@@ -120,7 +120,7 @@ impl Session {
         let mut db = FaiDatabase::new();
         // The embedded standard library is loaded first as high-durability
         // synthetic files, so their module names are reserved and rarely-changing.
-        fai_types::std_lib::load_std(&mut db);
+        fai_db::load_std(&mut db);
         let mut session = Self {
             candidate: crate::candidate::Connection::open(),
             db,
@@ -159,7 +159,7 @@ impl Session {
         let root =
             root.canonicalize_utf8().map_err(|source| DriverError::Io { path: root, source })?;
         let mut db = FaiDatabase::new();
-        fai_types::std_lib::load_std(&mut db);
+        fai_db::load_std(&mut db);
         Ok(Self {
             candidate: crate::candidate::Connection::open(),
             db,
@@ -187,7 +187,7 @@ impl Session {
             path.file_name().ok_or_else(|| DriverError::InvalidSelection(path.clone()))?,
         );
         let mut db = FaiDatabase::new();
-        fai_types::std_lib::load_std(&mut db);
+        fai_db::load_std(&mut db);
         let mut session = Self {
             candidate: crate::candidate::Connection::open(),
             db,
@@ -710,6 +710,7 @@ impl Session {
     /// unbounded). These `object_code` blobs are large and backed by the on-disk
     /// content-addressed cache, so the long-lived daemon caps them to keep its
     /// warm database's footprint bounded; the one-shot CLI leaves it unbounded.
+    #[cfg(feature = "rust-reference")]
     pub fn set_object_cache_capacity(&mut self, capacity: usize) {
         crate::backend::set_object_cache_capacity(&mut self.db, capacity);
     }
@@ -1145,11 +1146,11 @@ mod tests {
             .set_overlay(Utf8Path::new("Main.fai"), "module Main\nlet value = true\n".into())
             .unwrap();
         let file = session.user_files()[0];
-        let _ = fai_types::def_type(session.db(), file, fai_syntax::Symbol::intern("value"));
+        let key = crate::candidate::source_identity(&session, file);
         assert!(!session.sync_disk_changes().unwrap());
         session.enable_event_log();
         assert!(!session.sync_disk_changes().unwrap());
-        let _ = fai_types::def_type(session.db(), file, fai_syntax::Symbol::intern("value"));
+        assert_eq!(crate::candidate::source_identity(&session, file), key);
         let events = session.take_events();
         assert!(events.is_empty(), "{events:?}");
     }
@@ -1178,10 +1179,10 @@ mod tests {
         let paths = [Utf8PathBuf::from("Main.fai")];
         let file = session.user_files()[0];
         assert!(!session.refresh_disk_paths(&paths).unwrap());
-        let _ = fai_types::def_type(session.db(), file, fai_syntax::Symbol::intern("value"));
+        let key = crate::candidate::source_identity(&session, file);
         session.enable_event_log();
         assert!(!session.refresh_disk_paths(&paths).unwrap());
-        let _ = fai_types::def_type(session.db(), file, fai_syntax::Symbol::intern("value"));
+        assert_eq!(crate::candidate::source_identity(&session, file), key);
         let events = session.take_events();
         assert!(events.is_empty(), "{events:?}");
     }

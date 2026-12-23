@@ -13,6 +13,7 @@
 //! Each item carries a kind and a rendered type. Filtering by the typed prefix is
 //! left to the editor, so the whole context-appropriate set is returned.
 
+pub use crate::model::{CompletionData, CompletionItem, CompletionKind, CompletionResult};
 use fai_db::{Db, SourceFile};
 use fai_resolve::{
     module_defs, module_interface, module_internal_interface, prelude_exports, type_decls,
@@ -21,65 +22,9 @@ use fai_syntax::Symbol;
 use fai_syntax::ast::{ExprId, ExprKind, ItemKind, Module, PatId, PatKind};
 use fai_types::{Scheme, Ty, body_types, def_type, render_canonical, render_scheme};
 use rustc_hash::FxHashSet;
-use serde::{Deserialize, Serialize};
 
 use crate::query::enclosing_def;
 use crate::repr::SCHEMA_VERSION;
-
-/// The kind of a completion candidate.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum CompletionKind {
-    /// A function binding (its type is an arrow).
-    Function,
-    /// A non-function value binding.
-    Value,
-    /// A data constructor.
-    Constructor,
-    /// A record field.
-    Field,
-    /// A module.
-    Module,
-}
-
-/// A resolvable item's stable identity: the defining file and the definition's
-/// qualified name. A serializable mirror of `fai_resolve::DefId`, carried through
-/// the LSP `completionItem/resolve` round trip so the chosen item's `///` docs and
-/// contracts can be fetched lazily without a cursor position. `file` is the raw
-/// [`fai_span::SourceId`]; reconstruct with `db.source_file(SourceId::new(file))`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct CompletionData {
-    /// The defining file's source id (raw index).
-    pub file: u32,
-    /// The definition's fully-qualified name.
-    pub name: String,
-}
-
-/// One completion candidate.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct CompletionItem {
-    /// The text to insert.
-    pub label: String,
-    /// The candidate's kind.
-    pub kind: CompletionKind,
-    /// A rendered type (or other detail), when known.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    /// The definition's identity, when it has one (value/function/constructor
-    /// items); `None` for record fields and locals, which have no addressable
-    /// definition. Lets `completionItem/resolve` fetch docs lazily.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<CompletionData>,
-}
-
-/// `textDocument/completion` result.
-#[derive(Debug, Serialize)]
-pub struct CompletionResult {
-    #[serde(rename = "schemaVersion")]
-    pub schema_version: u32,
-    /// The candidates, deduplicated and sorted by label.
-    pub items: Vec<CompletionItem>,
-}
 
 /// The completions available at `offset` in `file`.
 #[must_use]
@@ -92,18 +37,6 @@ pub fn completions_at(db: &dyn Db, file: SourceFile, offset: u32) -> CompletionR
     items.sort_by(|a, b| a.label.cmp(&b.label).then(a.kind.cmp(&b.kind)));
     items.dedup_by(|a, b| a.label == b.label && a.kind == b.kind);
     CompletionResult { schema_version: SCHEMA_VERSION, items }
-}
-
-// `CompletionKind` needs a total order only for the dedup/sort above.
-impl PartialOrd for CompletionKind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for CompletionKind {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (*self as u8).cmp(&(*other as u8))
-    }
 }
 
 /// The member-access context just before `offset`, if any.

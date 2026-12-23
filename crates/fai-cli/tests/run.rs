@@ -1,13 +1,15 @@
 //! End-to-end tests of the `fai` binary's `run` and `build` commands, spawning
 //! the real executable (so the `fai run` worker subprocess is exercised).
 
+mod support;
+
 use std::path::PathBuf;
 use std::process::Command;
 
 use indoc::indoc;
 
 fn fai() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_fai"))
+    Command::new(support::client())
 }
 
 fn workspace(name: &str, files: &[(&str, &str)]) -> PathBuf {

@@ -5,11 +5,13 @@
 //! restores a pure type-check, and an example that *traps* fails safely (the
 //! worker is isolated, so `fai check` neither crashes nor reports it).
 
+mod support;
+
 use std::path::PathBuf;
 use std::process::Command;
 
 fn fai() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_fai"))
+    Command::new(support::client())
 }
 
 fn workspace(name: &str, files: &[(&str, &str)]) -> PathBuf {

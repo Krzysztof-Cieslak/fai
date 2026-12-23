@@ -1,5 +1,7 @@
 //! Opaque aliases use identical native representations on either side of a file boundary.
 
+mod support;
+
 use std::process::Command;
 
 #[track_caller]
@@ -24,7 +26,7 @@ fn workspace(tag: &str) -> std::path::PathBuf {
 #[track_caller]
 fn run_alias_sample(native: bool, tag: &str) {
     let dir = workspace(tag);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_fai"));
+    let mut command = Command::new(support::client());
     command.args(["--no-daemon", "-C"]).arg(&dir);
     let output = if native {
         let exe = dir.join(format!("program{}", std::env::consts::EXE_SUFFIX));
@@ -62,7 +64,7 @@ fn native_preserves_opaque_scalar_aggregate_function_and_generic_abis() {
 #[test]
 fn contracts_generate_and_consume_nominal_opaque_alias_values() {
     let dir = workspace("contracts");
-    let output = Command::new(env!("CARGO_BIN_EXE_fai"))
+    let output = Command::new(support::client())
         .args(["--no-daemon", "-C"])
         .arg(&dir)
         .args(["test", "Main.fai"])

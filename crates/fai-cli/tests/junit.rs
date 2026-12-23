@@ -1,5 +1,7 @@
 //! JUnit artifacts accompany ordinary test output in direct and daemon execution.
 
+mod support;
+
 use std::process::{Command, Output};
 
 struct Fixture(tempfile::TempDir);
@@ -12,7 +14,7 @@ impl Fixture {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fai"));
+        let mut command = Command::new(support::client());
         command.args(["test", "-C"]).arg(self.0.path());
         if !args.iter().any(|arg| arg.starts_with("--color")) {
             command.arg("--color=never");
@@ -27,7 +29,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_fai"))
+        let _ = Command::new(support::client())
             .args(["daemon", "stop", "-C"])
             .arg(self.0.path())
             .output();

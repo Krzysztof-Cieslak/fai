@@ -1,5 +1,7 @@
 //! Project discovery, standalone-file scope, library builds, and installed compilers.
 
+mod support;
+
 use std::{
     path::PathBuf,
     process::{Command, Output},
@@ -22,7 +24,7 @@ impl Fixture {
         std::fs::write(path, text).unwrap();
     }
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fai"));
+        let mut command = Command::new(support::client());
         command
             .current_dir(&self.root)
             .env("FAI_CACHE_DIR", self.root.join("cache"))
@@ -106,7 +108,7 @@ fn package_builds_emit_each_executable_in_an_isolated_output_directory() {
 fn registering_an_installed_compiler_records_its_exact_build_identity() {
     let fixture = Fixture::new();
     let registered =
-        fixture.run(&["toolchain", "register", env!("CARGO_BIN_EXE_fai"), "--message-format=json"]);
+        fixture.run(&["toolchain", "register", support::client(), "--message-format=json"]);
     assert!(registered.status.success(), "{registered:?}");
     let listed = fixture.run(&["toolchain", "list", "--message-format=json"]);
     assert!(listed.status.success());

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fai_db::SourceFile;
-use fai_ide::query::ApiExport;
+use fai_ide::ApiExport;
 use fai_ide::repr::{CapOrigin, Capability, Location, SymbolKind, SymbolRef, TypeRepr, Visibility};
 use fai_ide::{
     ApiModuleExport, ApiResult, CallEdge, CallHierarchyResult, CapsResult, DefResult,

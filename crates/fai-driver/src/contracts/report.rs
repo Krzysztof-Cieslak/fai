@@ -6,7 +6,9 @@ use fai_diagnostics::render_human;
 use fai_span::SpanResolver;
 use serde::Serialize;
 
-use super::{ContractEvent, ContractSourceOrigin, ContractStatus, TestOutcome, TestPlan};
+#[cfg(feature = "rust-reference")]
+use super::TestPlan;
+use super::{ContractEvent, ContractSourceOrigin, ContractStatus, TestOutcome};
 
 /// Disjoint contract outcomes; their sum equals `total`. Filtered contracts are
 /// outside that total, and configured property trials are not execution counts.
@@ -46,6 +48,7 @@ pub struct TestSummary {
 }
 
 impl TestSummary {
+    #[cfg(feature = "rust-reference")]
     pub(super) fn from_run(plan: &TestPlan, events: &[ContractEvent]) -> Self {
         let examples = plan.example_count();
         let mut summary = Self {
@@ -77,6 +80,7 @@ impl TestSummary {
     }
 }
 
+#[cfg(feature = "rust-reference")]
 impl TestPlan {
     fn example_count(&self) -> usize {
         self.runnable_meta

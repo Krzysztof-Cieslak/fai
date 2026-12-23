@@ -29,6 +29,29 @@ members = [
     "crates/fai-test-cases",
 ]
 
+# The development and release toolchain builds the native host, adapter and
+# runtime. The original compiler crates are available to historical comparisons
+# only. Keep this list explicit so a new reference dependency cannot enter CI
+# through workspace feature unification.
+default-members = [
+    "crates/fai-span",
+    "crates/fai-diagnostics",
+    "crates/fai-package",
+    "crates/fai-package-store",
+    "crates/fai-db",
+    "crates/fai-ide",
+    "crates/fai-clif-adapter",
+    "crates/fai-runtime",
+    "crates/fai-driver",
+    "crates/fai-server",
+    "crates/fai-lsp",
+    "crates/fai-cli",
+    "crates/fai-toolchain",
+    "crates/fai-installer",
+    "crates/fai-corpus",
+    "crates/fai-bench-workloads",
+]
+
 [workspace.package]
 version = "0.2.0"
 edition = "2024"

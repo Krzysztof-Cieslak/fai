@@ -7,7 +7,9 @@ use fai_diagnostics::{Diagnostic, Severity, render_human};
 use fai_span::SpanResolver;
 use rustc_hash::FxHashMap;
 
-use super::{ContractSourceOrigin, ContractStatus, TestOutcome, TestPlan};
+#[cfg(feature = "rust-reference")]
+use super::TestPlan;
+use super::{ContractSourceOrigin, ContractStatus, TestOutcome};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -31,6 +33,7 @@ struct Case {
 /// Renders a completed or compilation-blocked contract run as JUnit XML.
 /// Counts describe emitted cases, including any synthetic run-level error case.
 #[must_use]
+#[cfg(feature = "rust-reference")]
 pub fn render_junit(plan: &TestPlan, outcome: &TestOutcome) -> String {
     let metadata = plan.runnable_meta.iter().chain(plan.not_runnable.iter().map(|(m, _, _)| m));
     render_cases(metadata, &plan.render_spans, outcome)
@@ -295,12 +298,12 @@ fn escape(value: &str) -> String {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "rust-reference"))]
 mod tests {
     use super::*;
     use crate::contracts::{
         ResultStatus, assemble_outcome,
-        tests::{meta, plan, result},
+        reference::tests::{meta, plan, result},
     };
 
     #[test]

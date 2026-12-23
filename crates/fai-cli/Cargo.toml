@@ -11,6 +11,9 @@ license.workspace = true
 name = "fai"
 path = "src/main.rs"
 
+[features]
+rust-reference = ["fai-driver/rust-reference", "fai-server/rust-reference", "fai-lsp/rust-reference"]
+
 [dependencies]
 fai-toolchain.workspace = true
 fai-span.workspace = true

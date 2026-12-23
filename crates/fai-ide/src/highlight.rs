@@ -1,25 +1,15 @@
 //! Inlay hints and semantic tokens — the presentational code-intelligence the
 //! editor renders inline (`textDocument/inlayHint` and `…/semanticTokens`).
 
+pub use crate::model::{InlayHint, SEMANTIC_TOKEN_TYPES, SemKind, SemToken};
 use fai_db::{Db, SourceFile};
 use fai_resolve::{Res, ResolvedBodies, is_upper, module_defs, resolve};
 use fai_syntax::ast::{ExprId, ExprKind, Module, PatKind, TypeKind};
 use fai_syntax::{TokenKind, lex};
 use fai_types::{Ty, body_types, def_type, render_canonical};
 use rustc_hash::FxHashMap;
-use serde::Serialize;
 
 // --- inlay hints ------------------------------------------------------------
-
-/// An inferred-type hint to render at a byte `offset` (just after a binder),
-/// e.g. `: Int`.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct InlayHint {
-    /// Byte offset at which to show the hint (the end of the binder).
-    pub offset: u32,
-    /// The hint text, including its leading `: `.
-    pub label: String,
-}
 
 /// Type hints for the variable binders within `[start, end]`: parameters, lambda
 /// binders, local `let`s, and match binders. Fai binders carry no inline
@@ -48,74 +38,6 @@ pub fn inlay_hints(db: &dyn Db, file: SourceFile, start: u32, end: u32) -> Vec<I
 }
 
 // --- semantic tokens --------------------------------------------------------
-
-/// The semantic token classes, in legend order (the index of each name is the
-/// `tokenType` the editor receives).
-pub const SEMANTIC_TOKEN_TYPES: &[&str] = &[
-    "keyword",
-    "function",
-    "variable",
-    "type",
-    "typeParameter",
-    "enumMember",
-    "namespace",
-    "number",
-    "string",
-    "operator",
-    "comment",
-];
-
-/// The class of a semantic token.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum SemKind {
-    Keyword,
-    Function,
-    Variable,
-    Type,
-    TypeParameter,
-    EnumMember,
-    Namespace,
-    Number,
-    String,
-    Operator,
-    Comment,
-}
-
-impl SemKind {
-    fn name(self) -> &'static str {
-        match self {
-            SemKind::Keyword => "keyword",
-            SemKind::Function => "function",
-            SemKind::Variable => "variable",
-            SemKind::Type => "type",
-            SemKind::TypeParameter => "typeParameter",
-            SemKind::EnumMember => "enumMember",
-            SemKind::Namespace => "namespace",
-            SemKind::Number => "number",
-            SemKind::String => "string",
-            SemKind::Operator => "operator",
-            SemKind::Comment => "comment",
-        }
-    }
-
-    /// The token's index in [`SEMANTIC_TOKEN_TYPES`] (its LSP `tokenType`).
-    #[must_use]
-    pub fn index(self) -> u32 {
-        SEMANTIC_TOKEN_TYPES.iter().position(|&t| t == self.name()).unwrap_or(0) as u32
-    }
-}
-
-/// A classified source token: a byte range and its class.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-pub struct SemToken {
-    /// Start byte offset.
-    pub offset: u32,
-    /// Length in bytes.
-    pub length: u32,
-    /// The token's class.
-    pub kind: SemKind,
-}
 
 /// The semantic tokens of `file`, in source order: every keyword, literal,
 /// operator, comment, and identifier (classified by resolution where it is a

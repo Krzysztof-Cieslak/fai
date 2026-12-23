@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if cfg!(target_os = "linux") && flags.is_empty() {
         flags.extend(["-lpthread", "-ldl", "-lm"]);
     }
-    for (name, source) in fai_types::std_lib::STD_SOURCES {
+    for (name, source) in fai_db::STD_SOURCES {
         let path = directory.join("std").join(name);
         fs::create_dir_all(path.parent().ok_or("invalid standard-library path")?)?;
         fs::write(path, source)?;

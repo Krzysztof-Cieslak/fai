@@ -43,6 +43,23 @@ use rustc_hash::FxHashMap;
 
 pub use salsa;
 
+include!(concat!(env!("OUT_DIR"), "/std_sources.rs"));
+
+/// Registers embedded sources under their own origin. The path prefix is
+/// only a display label; matching a disk path never confers this identity.
+pub fn load_std(db: &mut FaiDatabase) -> Vec<SourceId> {
+    STD_SOURCES
+        .iter()
+        .map(|(name, source)| {
+            db.add_source_with_origin(
+                format!("{STD_PATH_PREFIX}{name}").into(),
+                (*source).to_owned(),
+                SourceOrigin::StandardLibrary,
+            )
+        })
+        .collect()
+}
+
 /// Curated re-exports downstream crates use instead of depending on `salsa`.
 pub mod prelude {
     pub use salsa::{Accumulator, Database, Durability, Setter, Update};

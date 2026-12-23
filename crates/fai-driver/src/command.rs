@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::query::{QueryRequest, run_query};
 use crate::session::Session;
-use crate::{build_native_with_deps, check, check_examples, fmt};
+use crate::{BuildOutcome, CommandResult, FmtResult, NativeDeps};
 
 /// Success: no errors.
 pub const EXIT_OK: i32 = 0;
@@ -167,6 +167,56 @@ pub fn render_workspace_error(error: &crate::DriverError, opts: RenderOpts) -> R
     Rendered { stdout, stderr: String::new(), exit: EXIT_WORKSPACE }
 }
 
+impl Session {
+    /// Check a workspace selection, optionally evaluating its closed examples.
+    pub fn check(&self, files: &[fai_db::SourceFile], examples: bool) -> CommandResult {
+        #[cfg(feature = "rust-reference")]
+        if !crate::candidate::active() {
+            let mut result = crate::check(self.db(), files);
+            if examples && result.ok {
+                let failures = crate::check_examples(self.db(), files);
+                if !failures.is_empty() {
+                    result.diagnostics.extend(failures);
+                    crate::sort_diagnostics(&mut result.diagnostics);
+                    result.ok = false;
+                }
+            }
+            return result;
+        }
+        crate::candidate::check(self, files, examples)
+    }
+
+    /// Format selected files without writing them.
+    pub fn format(&self, files: &[fai_db::SourceFile]) -> FmtResult {
+        #[cfg(feature = "rust-reference")]
+        if !crate::candidate::active() {
+            return crate::fmt(self.db(), files);
+        }
+        crate::candidate::format(self, files)
+    }
+
+    pub(crate) fn library(&self, files: &[fai_db::SourceFile]) -> CommandResult {
+        #[cfg(feature = "rust-reference")]
+        if !crate::candidate::active() {
+            return crate::build_library(self.db(), files);
+        }
+        crate::candidate::library(self, files)
+    }
+
+    fn build(
+        &self,
+        entry: fai_db::SourceFile,
+        out: &camino::Utf8Path,
+        native: &NativeDeps,
+    ) -> BuildOutcome {
+        #[cfg(feature = "rust-reference")]
+        if !crate::candidate::active() {
+            return crate::build_native_with_deps(self.db(), entry, out, native);
+        }
+        crate::candidate::build(self, entry, out, native)
+    }
+}
+
 fn run_check(
     session: &Session,
     path: Option<&camino::Utf8Path>,
@@ -177,22 +227,7 @@ fn run_check(
         Ok(files) => files,
         Err(error) => return render_workspace_error(&error, opts),
     };
-    let mut result = if crate::candidate::active() {
-        crate::candidate::check(session, &files, examples)
-    } else {
-        check(session.db(), &files)
-    };
-    // Once the selection type-checks cleanly, evaluate its closed `example`
-    // contracts and fold in any failures (located `FAI6001`). A type error skips
-    // this (the examples could not be compiled soundly anyway).
-    if examples && result.ok && !crate::candidate::active() {
-        let failures = check_examples(session.db(), &files);
-        if !failures.is_empty() {
-            result.diagnostics.extend(failures);
-            crate::sort_diagnostics(&mut result.diagnostics);
-            result.ok = false;
-        }
-    }
+    let result = session.check(&files, examples);
     let resolver = session.resolver();
     let mut r = Rendered::default();
     match opts.format {
@@ -224,11 +259,7 @@ fn run_fmt(
         Ok(files) => files,
         Err(error) => return render_workspace_error(&error, opts),
     };
-    let result = if crate::candidate::active() {
-        crate::candidate::format(session, &files)
-    } else {
-        fmt(session.db(), &files)
-    };
+    let result = session.format(&files);
     let mut r = Rendered::default();
 
     if !check_only {
@@ -284,28 +315,27 @@ fn run_build(
         Ok(entry) => entry,
         Err(error) => return render_workspace_error(&error, opts),
     };
-    let checked = if session.is_package_project() && !crate::candidate::active() {
-        check(session.db(), &[entry])
-    } else {
-        crate::CommandResult { diagnostics: Vec::new(), ok: true }
-    };
-    if !checked.ok {
-        let stdout = match opts.format {
-            OutputFormat::Human => checked.render_human(&session.resolver(), opts.color),
-            OutputFormat::Json => {
-                match serde_json::to_string_pretty(&checked.to_output(&session.resolver())) {
-                    Ok(json) => json + "\n",
-                    Err(error) => {
-                        return Rendered {
-                            stdout: String::new(),
-                            stderr: error.to_string(),
-                            exit: EXIT_INTERNAL,
-                        };
+    #[cfg(feature = "rust-reference")]
+    if session.is_package_project() && !crate::candidate::active() {
+        let checked = crate::check(session.db(), &[entry]);
+        if !checked.ok {
+            let stdout = match opts.format {
+                OutputFormat::Human => checked.render_human(&session.resolver(), opts.color),
+                OutputFormat::Json => {
+                    match serde_json::to_string_pretty(&checked.to_output(&session.resolver())) {
+                        Ok(json) => json + "\n",
+                        Err(error) => {
+                            return Rendered {
+                                stdout: String::new(),
+                                stderr: error.to_string(),
+                                exit: EXIT_INTERNAL,
+                            };
+                        }
                     }
                 }
-            }
-        };
-        return Rendered { stdout, stderr: String::new(), exit: EXIT_FAILURES };
+            };
+            return Rendered { stdout, stderr: String::new(), exit: EXIT_FAILURES };
+        }
     }
     let default_out;
     let out = if out.as_str().is_empty() {
@@ -338,11 +368,7 @@ fn run_build(
         Ok(deps) => deps,
         Err(error) => return render_workspace_error(&error, opts),
     };
-    let outcome = if crate::candidate::active() {
-        crate::candidate::build(session, entry, &artifact, &native)
-    } else {
-        build_native_with_deps(session.db(), entry, &artifact, &native)
-    };
+    let outcome = session.build(entry, &artifact, &native);
     let resolver = session.resolver();
     match opts.format {
         OutputFormat::Json => match serde_json::to_string_pretty(&outcome.to_output(&resolver)) {
@@ -408,11 +434,7 @@ fn build_project(
         .into_iter()
         .filter(|file| !matches!(file.role(session.db()), fai_db::SourceRole::Test))
         .collect();
-    let mut result = if crate::candidate::active() {
-        crate::candidate::library(session, &files)
-    } else {
-        crate::build_library(session.db(), &files)
-    };
+    let mut result = session.library(&files);
     let mut artifacts = Vec::new();
     if result.ok {
         for entry in entries {
@@ -435,11 +457,7 @@ fn build_project(
                 Ok(native) => native,
                 Err(error) => return render_workspace_error(&error, opts),
             };
-            let built = if crate::candidate::active() {
-                crate::candidate::build(session, entry, &target, &native)
-            } else {
-                build_native_with_deps(session.db(), entry, &target, &native)
-            };
+            let built = session.build(entry, &target, &native);
             result.ok &= built.ok;
             result.diagnostics.extend(built.diagnostics);
             artifacts.extend(built.artifact);

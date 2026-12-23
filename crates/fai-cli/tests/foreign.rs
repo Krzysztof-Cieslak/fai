@@ -1,5 +1,7 @@
 //! Retained and partially-applied native functions across the uniform ABI.
 
+mod support;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -142,7 +144,7 @@ fn run_case(case: &str, native: bool) {
     std::fs::write(dir.join("Main.fai"), source).unwrap();
     let mut command = if native {
         let exe = dir.join(format!("program{}", std::env::consts::EXE_SUFFIX));
-        let output = Command::new(env!("CARGO_BIN_EXE_fai"))
+        let output = Command::new(support::client())
             .args(["build", "--no-daemon", "-C"])
             .arg(&dir)
             .arg("Main.fai")
@@ -158,7 +160,7 @@ fn run_case(case: &str, native: bool) {
         );
         Command::new(exe)
     } else {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fai"));
+        let mut command = Command::new(support::client());
         command
             .args(["run", "--no-daemon", "-C"])
             .arg(&dir)

@@ -20,6 +20,11 @@ fn main() -> ExitCode {
 }
 
 fn run() -> ExitCode {
+    #[cfg(not(feature = "rust-reference"))]
+    if let Err(reason) = fai_driver::candidate::activate() {
+        eprintln!("fai: invalid compiler installation: {reason}");
+        return ExitCode::from(3);
+    }
     // Use the unlocked stream handles (each write locks briefly) rather than
     // holding the locks for the whole run: `fai lsp` hands stdio to the language
     // server, whose own writer thread must be able to lock stdout — a persistent

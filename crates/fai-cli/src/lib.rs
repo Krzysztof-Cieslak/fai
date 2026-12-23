@@ -31,6 +31,7 @@ use crate::cli::{
 /// Success: no errors.
 const EXIT_OK: i32 = 0;
 /// The operation completed but reported failures.
+#[cfg(any(test, feature = "rust-reference"))]
 const EXIT_FAILURES: i32 = 1;
 /// Usage error (bad arguments/flags).
 const EXIT_USAGE: i32 = 2;
@@ -91,12 +92,15 @@ where
             Command::BuildInfo
                 | Command::Init(_)
                 | Command::Toolchain { .. }
-                | Command::RunWorker(_)
-                | Command::TestWorker(_)
-                | Command::SuiteWorker { .. }
                 | Command::DaemonServe
                 | Command::Daemon { .. }
         );
+        #[cfg(feature = "rust-reference")]
+        let skip = skip
+            || matches!(
+                parsed.command,
+                Command::RunWorker(_) | Command::TestWorker(_) | Command::SuiteWorker { .. }
+            );
         if !skip {
             let format =
                 parsed.global.message_format.unwrap_or_else(|| default_format(&parsed.command));
@@ -219,8 +223,11 @@ fn dispatch(mut parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 }
             };
         }
+        #[cfg(feature = "rust-reference")]
         Command::RunWorker(args) => return run_worker(&args.bundle, &args.args, err),
+        #[cfg(feature = "rust-reference")]
         Command::TestWorker(args) => return run_test_worker(&args.bundle, args.start, err),
+        #[cfg(feature = "rust-reference")]
         Command::SuiteWorker { request, output } => {
             return fai_driver::named_suite_worker(request.as_std_path(), output.as_std_path());
         }
@@ -448,10 +455,11 @@ fn dispatch(mut parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         | Command::Vendor { .. }
         | Command::Update { .. }
         | Command::Deps { .. }
-        | Command::RunWorker(_)
-        | Command::TestWorker(_)
-        | Command::SuiteWorker { .. }
         | Command::DaemonServe => {
+            unreachable!("handled above")
+        }
+        #[cfg(feature = "rust-reference")]
+        Command::RunWorker(_) | Command::TestWorker(_) | Command::SuiteWorker { .. } => {
             unreachable!("handled above")
         }
     }
@@ -769,56 +777,76 @@ fn run_test_in_process(
         }
     };
     let options = fai_driver::TestOptions { list: args.list, deny_focused: args.deny_focused };
-    if fai_driver::candidate::active() {
-        let prepared = fai_driver::prepare_candidate_tests(
-            &session,
-            &files,
-            args.r#match.as_deref(),
-            config,
-            options,
+    #[cfg(feature = "rust-reference")]
+    if !fai_driver::candidate::active() {
+        return reference_tests(
+            &session, &files, args, config, options, format, color, junit, out, err,
         );
-        drop(session);
-        let mut notify = |update: fai_driver::CandidateProgress<'_>| {
-            if matches!(format, MessageFormat::Human) {
-                let text = match update {
-                    fai_driver::CandidateProgress::Header(text) => text,
-                    fai_driver::CandidateProgress::Event(event) => {
-                        fai_driver::render_test_event_line(event, color)
-                    }
-                };
-                let _ = out.write_all(text.as_bytes());
-                let _ = out.flush();
-            }
-        };
-        let run = match prepared
-            .map_err(|e| e.to_string())
-            .and_then(|tests| tests.execute_streamed(&mut notify))
-        {
-            Ok(run) => run,
-            Err(problem) => {
-                if args.junit.is_some() {
-                    *junit = Some(fai_driver::junit_error_report(&problem));
-                }
-                let _ = writeln!(err, "error: {problem}");
-                return EXIT_WORKSPACE;
-            }
-        };
-        if args.junit.is_some() {
-            *junit = Some(run.junit());
-        }
-        let rendered = run.render(RenderOpts { format: to_output_format(format), color });
-        let _ = out.write_all(rendered.stdout.as_bytes());
-        let _ = err.write_all(rendered.stderr.as_bytes());
-        return rendered.exit;
     }
-    let mut plan = fai_driver::build_test_plan_with_options(
-        session.db(),
+    let prepared = fai_driver::prepare_candidate_tests(
+        &session,
         &files,
         args.r#match.as_deref(),
         config,
         options,
     );
-    fai_driver::configure_test_plan(&mut plan, &session);
+    drop(session);
+    let mut notify = |update: fai_driver::CandidateProgress<'_>| {
+        if matches!(format, MessageFormat::Human) {
+            let text = match update {
+                fai_driver::CandidateProgress::Header(text) => text,
+                fai_driver::CandidateProgress::Event(event) => {
+                    fai_driver::render_test_event_line(event, color)
+                }
+            };
+            let _ = out.write_all(text.as_bytes());
+            let _ = out.flush();
+        }
+    };
+    let run = match prepared
+        .map_err(|e| e.to_string())
+        .and_then(|tests| tests.execute_streamed(&mut notify))
+    {
+        Ok(run) => run,
+        Err(problem) => {
+            if args.junit.is_some() {
+                *junit = Some(fai_driver::junit_error_report(&problem));
+            }
+            let _ = writeln!(err, "error: {problem}");
+            return EXIT_WORKSPACE;
+        }
+    };
+    if args.junit.is_some() {
+        *junit = Some(run.junit());
+    }
+    let rendered = run.render(RenderOpts { format: to_output_format(format), color });
+    let _ = out.write_all(rendered.stdout.as_bytes());
+    let _ = err.write_all(rendered.stderr.as_bytes());
+    rendered.exit
+}
+
+#[cfg(feature = "rust-reference")]
+#[allow(clippy::too_many_arguments)]
+fn reference_tests(
+    session: &Session,
+    files: &[fai_driver::SourceFile],
+    args: &cli::TestArgs,
+    config: fai_driver::TestConfig,
+    options: fai_driver::TestOptions,
+    format: MessageFormat,
+    color: bool,
+    junit: &mut Option<String>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut plan = fai_driver::build_test_plan_with_options(
+        session.db(),
+        files,
+        args.r#match.as_deref(),
+        config,
+        options,
+    );
+    fai_driver::configure_test_plan(&mut plan, session);
     if matches!(format, MessageFormat::Human) {
         let _ = out.write_all(plan.render_header().as_bytes());
         let _ = out.flush();
@@ -855,6 +883,7 @@ fn run_test_in_process(
 /// The worker side of `fai test`: reads a serialized test bundle and checks its
 /// contracts from `start` in this process, writing one result frame per contract
 /// to stdout (the supervisor reads them).
+#[cfg(feature = "rust-reference")]
 fn run_test_worker(bundle_path: &Utf8Path, start: usize, err: &mut dyn Write) -> i32 {
     let bytes = match std::fs::read(bundle_path) {
         Ok(bytes) => bytes,
@@ -1083,15 +1112,26 @@ fn run_in_process_worker(
             return EXIT_WORKSPACE;
         }
     };
-    if fai_driver::candidate::active() {
-        return match fai_driver::candidate::image(&session, entry, program_args) {
-            Ok(image) => spawn_worker(&image, program_args, &[], err),
-            Err(problem) => {
-                let _ = writeln!(err, "{}", problem.trim_end_matches('\n'));
-                EXIT_COMPILE_ERROR
-            }
-        };
+    #[cfg(feature = "rust-reference")]
+    if !fai_driver::candidate::active() {
+        return run_reference(&session, entry, program_args, err);
     }
+    match fai_driver::candidate::image(&session, entry, program_args) {
+        Ok(image) => spawn_worker(&image, program_args, &[], err),
+        Err(problem) => {
+            let _ = writeln!(err, "{}", problem.trim_end_matches('\n'));
+            EXIT_COMPILE_ERROR
+        }
+    }
+}
+
+#[cfg(feature = "rust-reference")]
+fn run_reference(
+    session: &Session,
+    entry: fai_driver::SourceFile,
+    program_args: &[String],
+    err: &mut dyn Write,
+) -> i32 {
     if session.is_package_project() {
         let checked = fai_driver::check(session.db(), &[entry]);
         if !checked.ok {
@@ -1161,6 +1201,7 @@ fn spawn_worker(
 }
 
 /// Serializes a run bundle to a unique temp file (JSON), returning its path.
+#[cfg(feature = "rust-reference")]
 fn write_bundle_file(bundle: &fai_driver::WireBundle) -> Result<PathBuf, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1176,6 +1217,7 @@ fn write_bundle_file(bundle: &fai_driver::WireBundle) -> Result<PathBuf, String>
 
 /// The worker side of `fai run`: reads a serialized bundle, JIT-compiles it, and
 /// runs it in this process, returning the program's exit code.
+#[cfg(feature = "rust-reference")]
 fn run_worker(bundle_path: &Utf8Path, program_args: &[String], err: &mut dyn Write) -> i32 {
     let bytes = match std::fs::read(bundle_path) {
         Ok(bytes) => bytes,
@@ -1416,7 +1458,7 @@ mod tests {
         assert_eq!(code, 0, "{err}");
         let info: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(info["schemaVersion"], 1);
-        assert_eq!(info["toolBuildId"], fai_driver::TOOL_BUILD_ID);
+        assert_eq!(info["toolBuildId"], fai_driver::running_tool_id());
         assert_eq!(info["sourceId"].as_str().unwrap().len(), 64);
         assert!(info["nativeLibraries"].is_array());
     }
@@ -1436,6 +1478,17 @@ mod tests {
     }
 
     fn workspace_with(name: &str, file: &str, contents: &str) -> String {
+        #[cfg(not(feature = "rust-reference"))]
+        {
+            static COMPILER: std::sync::Once = std::sync::Once::new();
+            COMPILER.call_once(|| {
+                let client = std::env::var_os("FAI_BOOTSTRAP_TEST_CLIENT").expect(
+                    "set FAI_BOOTSTRAP_TEST_CLIENT to the client from scripts/compiler.py ensure",
+                );
+                let root = std::path::Path::new(&client).parent().unwrap().parent().unwrap();
+                fai_driver::candidate::activate_at(root).expect("matching Fai installation");
+            });
+        }
         let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(file), contents).unwrap();

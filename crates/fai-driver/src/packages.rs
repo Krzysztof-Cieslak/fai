@@ -426,7 +426,8 @@ fn vendor_project(
             return Err(DriverError::Io { path: destination.join("fai-vendor.toml"), source });
         }
     };
-    let cache = crate::cache::cache_dir().unwrap_or_else(|| std::env::temp_dir().join("fai-cache"));
+    let cache =
+        crate::storage::cache_dir().unwrap_or_else(|| std::env::temp_dir().join("fai-cache"));
     let cache =
         Utf8PathBuf::from_path_buf(cache).map_err(|_| failure("cache path is not UTF-8"))?;
     let index = fai_package_store::VendorIndex::prepare(
@@ -570,8 +571,8 @@ fn selected_manifest(
     let directory = match &package.source {
         LockSource::Path { path } => root.join(path),
         LockSource::Git { git, subdir, rev } => {
-            let cache =
-                crate::cache::cache_dir().unwrap_or_else(|| std::env::temp_dir().join("fai-cache"));
+            let cache = crate::storage::cache_dir()
+                .unwrap_or_else(|| std::env::temp_dir().join("fai-cache"));
             let cache = Utf8PathBuf::from_path_buf(cache)
                 .map_err(|_| failure("cache path is not UTF-8"))?;
             fai_package_store::GitStore::new(cache.join("packages"), options.offline)

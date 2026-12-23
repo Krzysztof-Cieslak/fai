@@ -155,12 +155,15 @@ pub enum Command {
     /// Build and run via the JIT.
     Run(RunArgs),
     /// Internal: JIT-run an entry file in this (worker) process. Hidden.
+    #[cfg(feature = "rust-reference")]
     #[command(name = "__run-worker", hide = true)]
     RunWorker(RunWorkerArgs),
     /// Internal: check contracts from a bundle in this (worker) process. Hidden.
+    #[cfg(feature = "rust-reference")]
     #[command(name = "__test-worker", hide = true)]
     TestWorker(TestWorkerArgs),
     /// Internal: discover or execute one named test suite in isolation.
+    #[cfg(feature = "rust-reference")]
     #[command(name = "__suite-worker", hide = true)]
     SuiteWorker { request: Utf8PathBuf, output: Utf8PathBuf },
     /// Internal: run the per-workspace daemon in this process. Hidden.
@@ -304,6 +307,7 @@ pub struct BuildArgs {
 }
 
 /// Arguments for the hidden `__run-worker` subcommand.
+#[cfg(feature = "rust-reference")]
 #[derive(Debug, Args)]
 pub struct RunWorkerArgs {
     /// Path to the serialized run bundle to JIT and execute.
@@ -314,6 +318,7 @@ pub struct RunWorkerArgs {
 }
 
 /// Arguments for the hidden `__test-worker` subcommand.
+#[cfg(feature = "rust-reference")]
 #[derive(Debug, Args)]
 pub struct TestWorkerArgs {
     /// Path to the serialized test bundle to JIT and check.
