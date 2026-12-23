@@ -73,6 +73,30 @@ fn member_subdirectories_discover_the_owning_manifest() {
 }
 
 #[test]
+fn incompatible_compiler_requirement_points_to_the_manifest_before_resolution() {
+    let fixture = Fixture::new();
+    let text = "manifest-version = 1\n[package]\nname = 'demo'\nversion = '0.1.0'\n# λ\nfai-version = '^9.9.9'\n";
+    fixture.write("fai.toml", text);
+    let result = fixture.run(&["check", "--no-daemon", "--offline", "--message-format=json"]);
+    assert_eq!(result.status.code(), Some(3), "{result:?}");
+    let response: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let issue = &response["diagnostics"][0];
+    let start = text.find("'^9.9.9'").unwrap();
+    assert_eq!(issue["code"], "FAI0809");
+    assert_eq!(issue["primary"]["file"], "fai.toml");
+    assert_eq!(issue["primary"]["byteStart"], start);
+    assert_eq!(issue["primary"]["byteEnd"], start + "'^9.9.9'".len());
+    assert_eq!(
+        issue["message"],
+        format!(
+            "package demo requires Fai ^9.9.9; selected compiler is {}",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert!(!fixture.root.join("fai.lock").exists());
+}
+
+#[test]
 fn library_builds_do_not_require_an_executable_entry() {
     let fixture = Fixture::new();
     fixture.write(

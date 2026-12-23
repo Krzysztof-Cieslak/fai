@@ -56,6 +56,8 @@
 
 ### Fixed
 
+- Report an incompatible project's `fai-version` at its manifest value
+  (`FAI0809`) before dependency resolution, including on a locked build.
 - Shorten Unix daemon socket names when a prerelease version and the
   temporary directory would exceed the platform path limit. The endpoint
   still distinguishes workspaces and compiler builds.
