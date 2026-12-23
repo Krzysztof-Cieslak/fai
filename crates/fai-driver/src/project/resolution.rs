@@ -528,7 +528,7 @@ impl<'a, 'files> Provider<'a, 'files> {
             source: source.clone(),
             version: package.version.clone(),
             released,
-            compiler: package.fai_version.clone(),
+            compiler: package.compiler_requirement(&self.loader.compiler),
             platforms: package.supported_platforms.clone(),
             dependencies,
             development,

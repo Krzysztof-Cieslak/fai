@@ -40,6 +40,20 @@ pub struct Package {
     pub repository: Option<String>,
 }
 
+impl Package {
+    /// With no compiler constraint, a local project can use an explicitly
+    /// selected prerelease. An authored requirement, even `*`, retains its
+    /// own SemVer prerelease rules. Package version selection is independent.
+    #[must_use]
+    pub fn compiler_requirement(&self, selected: &PackageVersion) -> VersionRequirement {
+        if !self.explicit_fai_version && !selected.as_semver().pre.is_empty() {
+            VersionRequirement::exact(selected)
+        } else {
+            self.fai_version.clone()
+        }
+    }
+}
+
 /// Explicit workspace member patterns, relative to the workspace manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Workspace {

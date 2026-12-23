@@ -700,7 +700,7 @@ impl Loader<'_> {
                 "a dependency must declare a versioned [package]",
             ));
         };
-        if !metadata.fai_version.matches(&self.compiler) {
+        if !metadata.compiler_requirement(&self.compiler).matches(&self.compiler) {
             return Err(self.error(
                 &document,
                 "package.fai-version",

@@ -87,6 +87,31 @@ fn package_defaults_are_explicit_model_values() {
 }
 
 #[test]
+fn unspecified_compiler_accepts_the_selected_prerelease() {
+    let doc = parse(BASE);
+    let selected = PackageVersion::parse("0.3.0-alpha").unwrap();
+    let requirement = doc.manifest().package.as_ref().unwrap().compiler_requirement(&selected);
+    assert!(requirement.matches(&selected));
+    assert!(!requirement.matches(&PackageVersion::parse("0.3.0-beta").unwrap()));
+}
+
+#[test]
+fn explicit_wildcard_preserves_prerelease_exclusion() {
+    let doc = parse(&format!("{BASE}fai-version = '*'\n"));
+    let selected = PackageVersion::parse("0.3.0-alpha").unwrap();
+    let requirement = doc.manifest().package.as_ref().unwrap().compiler_requirement(&selected);
+    assert!(!requirement.matches(&selected));
+}
+
+#[test]
+fn explicit_release_range_stays_in_force_for_a_prerelease() {
+    let doc = parse(&format!("{BASE}fai-version = '^0.2.0'\n"));
+    let selected = PackageVersion::parse("0.3.0-alpha").unwrap();
+    let requirement = doc.manifest().package.as_ref().unwrap().compiler_requirement(&selected);
+    assert!(!requirement.matches(&selected));
+}
+
+#[test]
 fn virtual_workspace_is_valid() {
     let document = parse("manifest-version = 1\n[workspace]\nmembers = ['apps/*', 'packages/*']\n");
     assert!(document.manifest().package.is_none());
