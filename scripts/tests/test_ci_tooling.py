@@ -120,6 +120,11 @@ class ToolingRunnerTests(unittest.TestCase):
             ci_tooling.run(["release"], ROOT, windows=False)
         self.assertEqual(run.call_args_list[-1].args[0], ["sh", "-n", "scripts/install/install.sh"])
 
+    def test_release_checks_cover_the_self_hosted_archive_and_matrix(self):
+        with patch.object(ci_tooling.subprocess, "run") as run:
+            ci_tooling.run(["release"], ROOT, windows=False)
+        self.assertTrue(any("test_self_hosted.py" in call.args[0] for call in run.call_args_list))
+
     def test_missing_test_file_cannot_become_an_empty_successful_suite(self):
         with tempfile.TemporaryDirectory() as temporary, patch.object(ci_tooling.subprocess, "run") as run:
             with self.assertRaisesRegex(ValueError, "missing required tooling tests"):

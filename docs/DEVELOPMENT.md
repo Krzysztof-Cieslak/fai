@@ -347,6 +347,13 @@ second generation. A bare Cargo build produces only the host components.
 The old compiler crates and `rust-reference` feature are for historical
 comparisons. Avoid `--workspace` and `--all-features` in the native build.
 
+When editing `std/`, update each affected SHA-256 in
+`compiler/src/resolution/Library.fai` after formatting the source. Check
+the catalogue with `python3 -m unittest discover -s scripts/tests -p
+'test_bootstrap_library.py'`. The SDK files and this trusted inventory must
+agree before the Fai compiler can read private primitives or run library
+contracts. A new module also needs a catalogue entry.
+
 Run `python3 scripts/compiler_tests.py` with the environment above for the
 named compiler tests, native ownership suite, authenticated library contracts,
 language samples and incremental workspace checks. Linux x86-64 also supports
