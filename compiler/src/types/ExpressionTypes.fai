@@ -395,7 +395,8 @@ let expression ctx site op state =
   | Functional.Application callee args ->
     let start = Unify.size state.solver
     let (ty, first) = infer ctx callee state
-    applications ctx site ty args { bounds = [], start = start, supplied = [] } first
+    let (head, ready) = Constraints.application ctx site ty args first
+    applications ctx site head args { bounds = [], start = start, supplied = [] } ready
   | Functional.Branch test yes no ->
     let (condition, first) = infer ctx test state
     let (expected, next) = Constraints.atom "Bool" first

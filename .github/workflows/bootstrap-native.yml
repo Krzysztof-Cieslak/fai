@@ -110,7 +110,7 @@ jobs:
           shutil.rmtree("target/bootstrap")
 
   comparison:
-    name: Verify all six native reports
+    name: Verify native CI reports
     needs: native
     runs-on: ubuntu-22.04
     steps:

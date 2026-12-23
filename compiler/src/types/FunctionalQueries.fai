@@ -28,6 +28,7 @@ internal type Key =
   | Generators String
   | Harness Global.Name
   | Check String
+  | Preview String String Key
 
 internal type Report = {
   discarded : Dict Global.Name (List Syntax.Issue),
@@ -146,22 +147,22 @@ let collected file =
   | Ok file -> Query.Done (Collected file)
   | Err issues -> Query.Done (Invalid issues)
 
-let collect path standard selected result =
+let collect path editor standard selected result =
   match unwrap result with
   | ScalarQueries.SyntaxValue (SyntaxQueries.Parsed parsed) ->
-    if List.isEmpty parsed.diagnostics then
+    if editor || List.isEmpty parsed.diagnostics then
       let prelude = standard = HostPrelude true
+      let tree = if editor then FunctionalFile.preview parsed else parsed.tree
       match selected with
       | Scoped view ->
         if not (List.isEmpty view.duplicates) then
-          let name = Option.withDefault "" parsed.tree.name
-          collision (fun issues ->
-            Query.Done (Invalid issues)) name parsed.tree.header view.duplicates
+          let name = Option.withDefault "" tree.name
+          collision (fun issues -> Query.Done (Invalid issues)) name tree.header view.duplicates
         else if List.isEmpty view.errors then
-          collected (FunctionalFile.scoped true prelude path view.root view.names parsed.tree)
+          collected (FunctionalFile.scoped true prelude path view.root view.names tree)
         else
-          Query.Done (Invalid (PackageScope.diagnostics parsed.tree view))
-      | _ -> collected (FunctionalFile.collectAt prelude path parsed.tree)
+          Query.Done (Invalid (PackageScope.diagnostics tree view))
+      | _ -> collected (FunctionalFile.collectAt prelude path tree)
     else
       Query.Done (Invalid parsed.diagnostics)
   | _ -> Query.Done Absent
@@ -226,12 +227,18 @@ let catalog paths collected =
       | Declarations declarations -> catalog rest (Dict.union declarations collected)
       | _ -> Query.Done Absent)
 
+// Query equality observes the tree of a Dict. Project opaque owners in
+// key order so a rebalance of unrelated declarations cannot alter the
+// representation shared by all inference groups.
+opaqueOwner : String -> Algebra.Definition -> Dict String String -> Dict String String
+let opaqueOwner name declaration owners =
+  if declaration.hidden then Dict.insert name declaration.id.scope owners else owners
+
 let publicTypes result =
   match result with
   | Defined table ->
-    let hidden = Dict.filter (fun _ declaration -> declaration.hidden) table.definitions
     Query.Done (PublicTypes {
-      hidden = Dict.map (fun _ d -> d.id.scope) hidden,
+      hidden = Dict.foldl opaqueOwner Dict.empty table.definitions,
       interfaces = table.interfaces,
       kinds = table.kinds
     })
@@ -317,6 +324,7 @@ let restricted prefix id =
 let inferred result =
   match result with
   | Checked typed -> target (FunctionInfo.Function typed.signature)
+  | Problem _ -> Query.Done result
   | _ -> missing "FAI3001" "the referenced definition has no valid type"
 
 absent : Global.Name -> Value -> Step
@@ -460,12 +468,28 @@ let property group env result =
     Query.Done (Inferred (FunctionalInfer.group surface group physical))
   | _ -> Query.Done result
 
-let infer group env issues information =
+// Inference can use an incomplete dependency to find a second error.
+// Even a locally consistent group remains unavailable to every native
+// query until the dependency has been repaired.
+diagnosticOnly : Functional.Problem -> FunctionInfo.Inferred -> FunctionInfo.Inferred
+let diagnosticOnly problem info =
+  let views = Dict.map (fun _ typed -> FunctionInfo.display typed) info.definitions
+  let effects = Dict.map (fun _ typed -> FunctionInfo.labels typed.signature) info.definitions
+  { info with
+    blocked = Some problem,
+    definitions = Dict.empty,
+    provisional = Dict.union views info.provisional,
+    rejectedEffects = Dict.union effects info.rejectedEffects
+  }
+
+let infer group env issues blocked information =
   match information with
   | PublicTypes hidden ->
     let info = FunctionalInfer.group hidden group env
     if List.isEmpty issues then
-      Query.Done (Inferred info)
+      match blocked with
+      | None -> Query.Done (Inferred info)
+      | Some problem -> Query.Done (Inferred (diagnosticOnly problem info))
     else
       let effects = Dict.map (fun _ def -> FunctionInfo.labels def.signature) info.definitions
       Query.Done (Inferred { info with
@@ -476,13 +500,48 @@ let infer group env issues information =
       })
   | _ -> Query.Done information
 
-dependencies : String -> List Functional.Member -> List Functional.Problem -> List Global.Name -> FunctionInfo.Environment -> Step
-let dependencies caller group issues targets env =
+estimated : Global.Name -> (FunctionInfo.Target -> Step) -> FunctionInfo.Inferred -> Value -> Step
+let estimated id resume info header =
+  match header with
+  | Declared decl ->
+    let scheme =
+      match (decl.signature, Dict.get id info.provisional) with
+      | (Some declared, _) -> declared
+      | (_, Some view) -> view.scheme
+      | _ -> Poly.Parameter 0
+    let forcing =
+      if decl.arity = 0 then
+        Poly.effect (Dict.getOr Set.empty id info.rejectedEffects) None
+      else
+        Poly.pure
+    resume (FunctionInfo.Function {
+      arity = decl.arity,
+      forcing = forcing,
+      scheme = scheme,
+      visibility = decl.visibility
+    })
+  | _ -> Query.Done header
+
+// The ordinary interface query never returns a callable signature for a
+// failed inferred definition. Read the recovered type only on this error
+// path, within the defining file and outside any synthesized harness.
+estimate : Global.Name -> (FunctionInfo.Target -> Step) -> Value -> Step
+let estimate id resume component =
+  match component with
+  | Members ids ->
+    Query.Demand (Infer ids) (fun result ->
+      match result with
+      | Inferred info -> Query.Demand (Header id) (estimated id resume info)
+      | _ -> Query.Done result)
+  | _ -> Query.Done component
+
+dependencies : String -> List Functional.Member -> List Functional.Problem -> Option Functional.Problem -> List Global.Name -> FunctionInfo.Environment -> Step
+let dependencies caller group issues blocked targets env =
   match targets with
   | [] ->
     match synthesized group with
     | Some (Global.Contract, _) -> Query.Demand Catalog (property group env)
-    | _ -> Query.Demand Surface (infer group env issues)
+    | _ -> Query.Demand Surface (infer group env issues blocked)
   | id :: rest ->
     let observer =
       match synthesized group with
@@ -495,7 +554,13 @@ let dependencies caller group issues targets env =
       | _ -> caller
     Query.Demand (Interface observer id) (fun result ->
       match result with
-      | Target known -> dependencies caller group issues rest (Dict.insert id known env)
+      | Target known -> dependencies caller group issues blocked rest (Dict.insert id known env)
+      | Problem problem ->
+        if Global.sameFile caller id.scope && Option.isNone (synthesized group) then
+          Query.Demand (Component id) (estimate id (fun known ->
+            dependencies caller group issues (Some problem) rest (Dict.insert id known env)))
+        else
+          Query.Done result
       | _ -> Query.Done result)
 
 type Group = {
@@ -512,7 +577,7 @@ let group pending acc =
     | [] -> Query.Done Absent
     | first :: _ ->
       let targets = List.foldl (fun set item -> Set.remove item.body.id set) acc.calls acc.members
-      dependencies first.body.id.scope (List.reverse acc.members) acc.issues (Set.toList targets) Dict.empty
+      dependencies first.body.id.scope (List.reverse acc.members) acc.issues None (Set.toList targets) Dict.empty
   | id :: rest -> Query.Demand (Header id) (member id rest acc)
 
 let member id rest acc result =
@@ -535,7 +600,7 @@ let select id result =
     match (Dict.get id info.definitions, info.errors) with
     | (Some definition, _) -> Query.Done (Checked definition)
     | (None, problem :: _) -> Query.Done (Problem problem)
-    | _ -> Query.Done Absent
+    | _ -> Query.Done (Option.withDefault Absent (Option.map Problem info.blocked))
   | _ -> Query.Done result
 
 let typed id result =
@@ -565,8 +630,10 @@ let locals file id typed =
 
 // The checker can infer an unsigned exported binding for the editor. It
 // remains a compilation error and cannot publish any native artifact.
-unsigned : Functional.Module -> Global.Name -> Functional.Header -> Report -> Report
-let unsigned file id header report =
+type Suggestions = Dict Global.Name Poly.Ty
+
+unsigned : Functional.Module -> Suggestions -> Global.Name -> Functional.Header -> Report -> Report
+let unsigned file suggestions id header report =
   match (header.visibility, header.signature, Dict.get id file.locations) with
   | (Ast.Private, _, _) -> report
   | (_, None, Some sites) ->
@@ -575,10 +642,14 @@ let unsigned file id header report =
     let message = keyword ++ " binding `" ++ name ++ "` needs a signature"
     let problem = Global.issue sites.binding (Global.problem "FAI3003" message)
     let issue =
-      match Dict.get id report.signatures with
+      let available =
+        match Dict.get id report.signatures with
+        | Some signature -> Some signature.scheme
+        | None -> Dict.get id suggestions
+      match available with
       | None -> problem
-      | Some signature ->
-        let ty = TypeDisplay.show signature.scheme
+      | Some scheme ->
+        let ty = TypeDisplay.show scheme
         { problem with
           help = Some ("add a signature, e.g. `" ++ name ++ " : " ++ ty ++ "`"),
           signature = Some (keyword ++ " " ++ id.binding ++ " : " ++ ty)
@@ -686,11 +757,11 @@ let bindingIssue file catalog problem issue =
       }
     | _ -> issue
 
-groups : Functional.Module -> Algebra.Catalog -> List (List Global.Name) -> Report -> Step
-let groups file catalog pending report =
+groups : Functional.Module -> Algebra.Catalog -> List (List Global.Name) -> Suggestions -> Report -> Step
+let groups file catalog pending suggestions report =
   match pending with
-  | [] -> Query.Done (Reported (Dict.foldl (unsigned file) report file.headers))
-  | ids :: rest -> Query.Demand (Infer ids) (checkedGroup file catalog rest report)
+  | [] -> Query.Done (Reported (Dict.foldl (unsigned file suggestions) report file.headers))
+  | ids :: rest -> Query.Demand (Infer ids) (checkedGroup file catalog rest suggestions report)
 
 // Normalization stops at the first inaccessible type. On a failed export,
 // also diagnose the other written occurrences in the same file, including
@@ -791,8 +862,8 @@ let discarded file id typed pending =
     let warning site = Functional.locate file (Functional.error id site "FAI6011" message)
     Dict.insert id (List.map warning sites) pending
 
-checkedGroup : Functional.Module -> Algebra.Catalog -> List (List Global.Name) -> Report -> Value -> Step
-let checkedGroup file catalog rest report result =
+checkedGroup : Functional.Module -> Algebra.Catalog -> List (List Global.Name) -> Suggestions -> Report -> Value -> Step
+let checkedGroup file catalog rest suggestions report result =
   match result with
   | Inferred info ->
     let errors = List.concatMap (groupIssues file catalog) info.errors
@@ -801,7 +872,10 @@ let checkedGroup file catalog rest report result =
       | _ :: _ :: _ -> uniqueErrors errors Set.empty []
       | _ -> errors
     let signatures = Dict.map (fun _ typed -> typed.signature) info.definitions
-    groups file catalog rest { report with
+    let hints =
+      Dict.foldl (fun id view found ->
+        Dict.insert id view.scheme found) suggestions info.provisional
+    groups file catalog rest hints { report with
       discarded = Dict.foldl (discarded file) report.discarded info.definitions,
       errors = List.append distinct report.errors,
       locals = Dict.union (Dict.map (locals file) info.definitions) report.locals,
@@ -809,7 +883,7 @@ let checkedGroup file catalog rest report result =
     }
   | Problem problem ->
     let distinct = uniqueErrors (groupIssues file catalog problem) Set.empty []
-    groups file catalog rest { report with errors = List.append distinct report.errors }
+    groups file catalog rest suggestions { report with errors = List.append distinct report.errors }
   | _ -> failed [Scalar.unsupported file.header "missing inference group"]
 
 shadow : Functional.Module -> Global.Name -> Functional.Header -> List Syntax.Issue -> List Syntax.Issue
@@ -830,7 +904,7 @@ let checkTypes file result =
     let components = Set.toList (Set.fromList (Dict.values file.groups))
     let warnings =
       if Library.reserved file.name then [] else Dict.foldl (shadow file) [] file.headers
-    groups file catalog components {
+    groups file catalog components Dict.empty {
       discarded = Dict.empty,
       errors = [],
       locals = Dict.empty,
@@ -927,7 +1001,7 @@ let definitions input remaining checked =
       | Checked typed ->
         Query.Demand (DisplayType id) (fun result ->
           definitions input rest (Dict.insert id (presentation typed result) checked))
-      | Problem { reason = { code = "FAI3001" | _ } | _ } | Problem { reason = { code = "FAI3002" | _ } | _ } ->
+      | Problem _ ->
         Query.Demand (Component id) (fun component ->
           match component with
           | Members group ->
@@ -953,16 +1027,61 @@ let document path detailed bytes syntax tokens space result surface =
       match surface with
       | PublicTypes data -> (data.interfaces, data.kinds)
       | _ -> (Dict.empty, Dict.empty)
+    let tree =
+      if List.isEmpty parsed.diagnostics then parsed.tree else FunctionalFile.preview parsed
     let input = {
-      ctx = DocumentIndex.context source parsed.tree lexed detailed interfaces kinds,
+      ctx = DocumentIndex.context source tree lexed detailed interfaces kinds,
       file = file,
       lexed = lexed,
       names = names,
       path = path,
-      tree = parsed.tree
+      tree = tree
     }
     definitions input ids Dict.empty
   | _ -> Query.Done Absent
+
+// The editor can inspect intact declarations around a syntax error.
+// Only the document's projections use this alternate view of the file.
+// Checking, cross-file lookup and native queries keep the original parse.
+let previewKey path root key =
+  let local scope = if Global.sameFile root scope then Preview path root key else key
+  match key with
+  | File source | Types source | KindInputs source ->
+    if source = path then Preview path root key else key
+  | Kinds | Catalog | Surface -> Preview path root key
+  | Module scope -> local scope
+  | Header id | Written id | Body id | Component id | Typed id | DisplayType id | Interface _ id ->
+    local id.scope
+  | Infer (first :: _) -> local first.scope
+  | _ -> key
+
+preview : String -> String -> Step -> Step
+let preview path root step =
+  QueryLift.lift {
+    input = identity,
+    key = previewKey path root,
+    read = Some,
+    unwrap = identity,
+    wrap = identity
+  } step
+
+let documentQueries path detailed bytes syntax tokens space =
+  let read =
+    Query.Demand (File path) (fun file ->
+      Query.Demand Surface (document path detailed bytes syntax tokens space file))
+  match unwrap syntax with
+  | ScalarQueries.SyntaxValue (SyntaxQueries.Parsed { diagnostics = _ :: _, tree | _ }) ->
+    let scope =
+      match space with
+      | Scoped view -> view.root
+      | _ -> Option.withDefault "" tree.name
+    preview path scope read
+  | _ -> read
+
+let readFile path editor =
+  Query.Demand Standard (fun standard ->
+    Query.Demand (Scope path) (fun selected ->
+      Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path))) (collect path editor standard selected)))
 
 let subject result =
   match result with
@@ -1029,13 +1148,10 @@ let evaluate key =
     Query.Input (ScalarQueries.Source path) (fun bytes ->
       Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path))) (fun parsed ->
         Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Tokens path))) (fun tokens ->
-          Query.Demand (Scope path) (fun space ->
-            Query.Demand (File path) (fun file ->
-              Query.Demand Surface (document path detailed bytes parsed tokens space file))))))
-  | File path ->
-    Query.Demand Standard (fun standard ->
-      Query.Demand (Scope path) (fun selected ->
-        Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path))) (collect path standard selected)))
+          Query.Demand (Scope path) (documentQueries path detailed bytes parsed tokens))))
+  | File path -> readFile path false
+  | Preview path _ (File file) -> if file = path then readFile path true else Query.Done Absent
+  | Preview path root request -> preview path root (evaluate request)
   | Module scope -> Query.Demand Index (resolve scope)
   | Types path -> Query.Demand (File path) types
   | KindInputs path -> Query.Demand (Types path) kindInputs

@@ -37,6 +37,32 @@ let cold _ =
   let (b, large, second) = work 100
   Expect.isTrue "cold checking runs one inference per independent declaration" (first = [] && second = [] && a = 10 && b = 100 && small > 0 && large <= small * 10)
 
+let constructorWork n =
+  let (paths, db) = populate n
+  let start = put "Ops" "public type Op = | Add | Sub | Shift" db
+  let check name state =
+    let text = "let select flag = if flag then Ops." ++ name ++ " else Ops.Add"
+    FunctionalWorkspace.run ScalarWorkspace.Check ("Main" :: "Ops" :: paths) (put "Main" text state)
+  let first = check "Add" start
+  let edit state name =
+    let (before, work) = state
+    let after = check name before.db
+    let fresh = check name start
+    let errors = List.map (fun d -> d.issue.code) after.output.diagnostics
+    let expected = if name = "Missing" then ["FAI2001"] else []
+    let valid = after.trace.evictions = 0 && errors = expected && after.output = fresh.output
+    (after, (valid, List.length after.trace.runs, after.trace.edges) :: work)
+  let (_, costs) = List.foldl edit (first, []) ["Sub", "Missing", "Add", "Shift", "Sub"]
+  costs
+
+let constructorEdits _ =
+  let small = constructorWork 5
+  let large = constructorWork 50
+  let valid cost =
+    let (ok, runs, edges) = cost
+    ok && runs > 0 && edges > 0
+  Expect.isTrue "changing a constructor, making a typo and repairing it keeps unrelated files warm" (List.all valid small && small = large)
+
 let change n before after user =
   let (files, db) = populate n
   let load text input = put "Provider" text (put "Main" user input)
@@ -283,6 +309,7 @@ let chain n = "let f x = x + " ++ String.join " + " (List.map Int.toString (List
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "incremental work and eligibility" [
   Test.test "cold checking scales with independent files" cold,
+  Test.test "new constructor dependencies have workspace-independent checks" constructorEdits,
   Test.test "a private edit inside a nested module does not reach clients" nested,
   Test.test "three consecutive global reads preserve unrelated native code" globalRead,
   Test.test "a recursive optional producer keeps a separate cross-file body" optional,

@@ -144,6 +144,12 @@ inaccessible constructors, or-pattern bindings and native signatures.
 For duplicate modules they check primary and secondary header locations,
 including a duplicate of an embedded module. The project must check cleanly
 again after removing the invalid files, with the original daemons still running.
+One edit sequence keeps two callers of a private function in place while
+introducing a wrong branch, an independently wrong argument and an unfinished
+signature. Both installed clients must locate each error once, keep the
+caller's inferred type, update it after repair and reproduce the initial
+response after reversion. The native comparisons also exercise recursive
+branch conflicts, over-application and the effects of a rejected initializer.
 
 The generator comparisons run properties over opaque HTTP headers and
 lists of headers, then shrink a false law to one empty name/value pair.
@@ -191,17 +197,21 @@ function or changing the argument to `n + 1` keeps it live. Forwarding `n`
 directly lets the primitive replace the call. The comparison builds and runs
 both versions across edits and reversion.
 
-The **Private compiler compatibility** workflow reads the release host
-catalog. While the workflow is outside the default branch, push a reviewed
+The **Private compiler compatibility** workflow uses five native CI hosts:
+Linux and Windows on x86-64 and ARM64, plus macOS on Apple Silicon.
+The [CI selection](../scripts/bootstrap_portable.py) takes runner and deployment
+settings from the [release catalog](../scripts/release-targets.json).
+Intel macOS remains available for explicit local builds and manual compiler
+releases. While the workflow is outside the default branch, push a reviewed
 revision on `bootstrap/production-compatibility` with `Fai-Qualification=native`
-in the head commit message to request all six runs. The comparison job checks
+in the head commit message to request the native runs. The comparison job checks
 the exact source revision, assertion settings and each installed tool identity.
-The six hosts must agree on compiler signatures, local types, reachable
+All five hosts must agree on compiler signatures, local types, reachable
 definitions, typed IR, representations and ownership, down to the block count.
 Instruction encodings, object bytes and linked executables are compared between
 the two builds on each host. The summary includes the digest of each private
 archive as well as the matching native executable digest. To repeat that
-check, download the six `compiler-report-*` artifacts into one directory and
+check, download the five `compiler-report-*` artifacts into an empty directory and
 run `python3 -B scripts/bootstrap_portable.py --verify-reports DIRECTORY` at
 the recorded commit. The workflow has read-only repository permissions. It
 does not install a default compiler, create release tags or publish a release.
@@ -455,6 +465,10 @@ identity command. Each test must fail at the original assertion on the edit
 and pass again after repair. The script exercises linked binaries outside
 the timed interval, checking the requested name or a compiled arithmetic
 probe. It rejects extra object emissions and inference work on a local edit.
+The three shift constructors introduce fresh lookups in the edited function.
+To catch a loss of the workspace index, each changed diagnostic request,
+including errors and repairs, must visit at most 2,048 dependency edges.
+The five substitutions together may retain at most five extra query results.
 
 The table reports wall-clock medians for the five edits. Diagnostics time
 a request in a live Fai workspace containing the compiler, tests and benchmark;

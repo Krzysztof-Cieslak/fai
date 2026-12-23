@@ -16,6 +16,25 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Preserve intact symbols around a syntax error in the private compiler's
+  editor index. Use provisional types in missing-signature suggestions.
+  Recovery remains local to the document. Compare dependent errors and
+  inferred caller types across edits using both installed compilers.
+- Keep the private compiler's opaque type lookup stable when unrelated
+  declarations change the shape of the type dictionary. Adding a transparent
+  type no longer causes the whole workspace to repeat inference.
+- Keep checking callers of a failed inferred definition in the private
+  compiler. Report independent argument, result and effect errors without
+  repeating the original error at each use. Withhold affected definitions
+  from native compilation until the dependency is repaired. Show the whole
+  function type on over-application and retain finite callback types after
+  an occurs check fails.
+- Preserve unrelated query subscriptions in the private compiler when an
+  edit introduces a dependency or changes its evaluation order. Recheck
+  affected readers on demand, including cycle detection and recovery. The
+  development feedback comparison checks dependency visits and retained
+  results across edits, type errors and repairs. The pinned seed can run the
+  constructor-edit regression with the same assertions as the private compiler.
 - Compare 2,304 conditional expressions with both compilers and an independent
   type solver. Verify complete inferred types, occurs checks, diagnostic
   messages and byte ranges across edits.
@@ -158,7 +177,8 @@
   declared and caller-supplied effects stay visible. Interface names in
   effect rows now display consistently with the Rust client.
   The same source revision can request isolated Linux measurements
-  and native comparisons on all six hosts.
+  and native comparisons on five CI hosts. Private compiler CI skips Intel
+  macOS; explicit local builds and manual compiler releases still support it.
   Native comparisons keep verified copies of the host executables so a
   concurrent Cargo command cannot change the adapter used for a self-build.
 - Number inferred type variables in canonical record field order. Reordering

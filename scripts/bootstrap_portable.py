@@ -29,20 +29,30 @@ import release
 ROOT = compiler.ROOT
 OUT = bootstrap.OUT
 SUFFIX = ".exe" if os.name == "nt" else ""
+CI_HOSTS = frozenset({
+    "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
+})
 
 
 @cache
+def release_targets():
+    """Explicit local builds and object checks support every release target."""
+    return {item["target"]: item for item in release.config(ROOT)["targets"]}
+
+
 def targets():
-    config = release.config(ROOT)
-    hosts = {item["target"]: item for item in config["targets"]}
-    check(len(hosts) == len(config["targets"]) == 6, "expected all six native targets")
+    """Scheduling and report verification use the same native CI hosts."""
+    hosts = {key: row for key, row in release_targets().items() if key in CI_HOSTS}
+    check(hosts.keys() == CI_HOSTS, "missing native CI host in the release target catalog")
     return hosts
 
 
 def configure(expected):
     host = compiler.host()[0]
-    check(host == expected and host in targets(), f"expected native host {expected}, got {host}")
-    os.environ.update(release.release_environment(host, targets()[host]["deploymentTarget"]))
+    check(host == expected and host in release_targets(), f"expected native host {expected}, got {host}")
+    os.environ.update(release.release_environment(host, release_targets()[host]["deploymentTarget"]))
     os.environ["FAI_BUILD_PROFILE"] = "ci"
     os.environ["CARGO_INCREMENTAL"] = "0"
     os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
@@ -124,7 +134,7 @@ def build_args(producer, tools, sdk, metadata, target, folder, files):
 
 
 def object_bytes(target, data):
-    check(target in targets(), f"unsupported object target: {target}")
+    check(target in release_targets(), f"unsupported object target: {target}")
     arm = target.startswith("aarch64-")
     if target.endswith("-msvc"):
         return (len(data) >= 20 and data[:2] == (b"\x64\xaa" if arm else b"\x64\x86")
@@ -413,15 +423,19 @@ def run(target, no_build):
 
 def matrix():
     config = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())
+    jobs = list(targets().values())
     print("rust=" + config["toolchain"]["channel"])
-    print("matrix=" + json.dumps({"include": list(targets().values())}, separators=(",", ":")))
+    print("matrix=" + json.dumps({"include": jobs}, separators=(",", ":")))
 
 
 def verify_reports(folder, commit):
-    """Require all six native observations to describe the same source revision."""
+    """Require exactly the scheduled native reports from the same source revision."""
     names = targets()
     paths = {path.name: path for path in folder.glob("*.json")}
-    check(set(paths) == {f"native-{host}.json" for host in names}, "native reports are incomplete")
+    expected_paths = {f"native-{host}.json" for host in names}
+    check(set(paths) == expected_paths,
+          f"native reports are incomplete or unexpected: missing {sorted(expected_paths - paths.keys())}, "
+          f"unexpected {sorted(paths.keys() - expected_paths)}")
     seed = tomllib.loads((ROOT / "bootstrap/seed.toml").read_text())
     expected = rebuild.inventory(ROOT / "compiler/src")
     sources = compiler.source_id()
@@ -487,7 +501,7 @@ def verify_reports(folder, commit):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--target", choices=targets(), default=compiler.host()[0])
+    modes.add_argument("--target", choices=release_targets(), default=compiler.host()[0])
     modes.add_argument("--matrix", action="store_true", help="emit native workflow settings")
     modes.add_argument("--verify-reports", type=Path, help="check all native reports against this checkout")
     parser.add_argument("--no-build", action="store_true", help="require a cached seed")

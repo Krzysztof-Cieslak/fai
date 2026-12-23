@@ -219,6 +219,12 @@ ERRORS = {
     "list-element": ("let xs = [1, true]", ["FAI3001"]),
     "application-shape": ("let x = 3 true false", ["FAI3001"]),
     "self-application": ("let f x = x x", ["FAI3002"]),
+    "excessive-arguments": ("let f b = if b then 1 else 2\nlet x = f 0 false", ["FAI3001", "FAI3001"]),
+    "rejected-initializer": ("let now = if true then stdClock.now () else false\n"
+                             "use : Int -> Int\nlet use n = now + n", ["FAI3001", "FAI5001"]),
+    "mutual-branches": ("let bad n = if n = 0 then 1 else next (n - 1)\n"
+                        "let next n = if n = 0 then false else bad (n - 1)\n"
+                        "let use n = bad n", ["FAI3001", "FAI3001"]),
     "function-equality": ("let x = 1 = (fun y -> y)", ["FAI3001", "FAI3006"]),
     "orphan": ("public missing : Int", ["FAI2005"]),
     "marker": ("public f : Int -> Int\ninternal let f x = x", ["FAI2009"]),
@@ -332,6 +338,8 @@ def required():
     return {
         "check-cold", "check", "query-absent", "query-moved", "diagnostic", "check-repaired",
         "callback-diagnostic", "callback-provisional", "callback-repaired", "callback-reverted",
+        "caller-diagnostic", "caller-provisional", "caller-conflict",
+        "caller-incomplete", "caller-repaired", "caller-reverted",
         "outline-standard", "outline-path", "api-path", "type-module-position",
         "nested-without-root", "malformed-search", "caps-nested", "caps-order", "caps-reordered",
         "caps-through-standard", "caps-standard-callees", "caps-after-detail",
@@ -557,6 +565,39 @@ def callback_edits(clients, project):
     equal("reverted callback type", original, reverted)
 
 
+def caller_edits(clients, project):
+    """Track an inferred type across two callers, a second error and a repair."""
+    file = project / "Bad.fai"
+    prefix = "module Bad\n// λ\nlet choose b = if b then "
+    callers = "\nlet apply b = choose b\nlet through b = apply b\n"
+    broken = prefix + "42 else false" + callers
+
+    def check_errors(label, text, fragments):
+        write(file, text)
+        report = clients.pair(label, project, "check", "--no-examples", status=1)
+        spans = [(d["code"], d["primary"]["file"], d["primary"]["byteStart"], d["primary"]["byteEnd"])
+                 for d in report["diagnostics"]]
+        expected = [("FAI3001", file.name, text.encode().index(term), text.encode().index(term) + len(term))
+                    for term in fragments]
+        check(spans == expected, f"{label}: incorrect errors in dependent definitions: {spans}")
+
+    def caller_type(label, expected):
+        response = clients.pair(label, project, "query", "type", "Bad.through")
+        check(response["target"]["path"] == "Bad.through" and response["type"]["display"] == expected,
+              f"{label}: wrong inferred type for caller")
+        return response
+
+    check_errors("caller-diagnostic", broken, [b"false"])
+    initial = caller_type("caller-provisional", "Bool -> Int")
+    check_errors("caller-conflict", broken + "let wrong = through 0\n", [b"false", b"through 0"])
+    write(file, broken + "public unfinished x = through x\n")
+    caller_type("caller-incomplete", "Bool -> Int")
+    write(file, prefix + '"yes" else "no"' + callers)
+    caller_type("caller-repaired", "Bool -> String")
+    write(file, broken)
+    equal("reverted caller type", initial, caller_type("caller-reverted", "Bool -> Int"))
+
+
 def commands(clients, project):
     source = project / "Arithmetic.fai"
     write(source, ARITHMETIC)
@@ -612,6 +653,7 @@ def commands(clients, project):
               f"unexpected cross-file {key} diagnostics")
     peer.unlink()
     callback_edits(clients, project)
+    caller_edits(clients, project)
     broken.unlink()
     clients.pair("check-repaired", project, "check", "--no-examples")
     check(clients.status(project) == pids, "daemon restarted after an invalid edit")

@@ -141,6 +141,38 @@ let operand ctx site context expected actual state =
   | Ok solver -> { state with solver = solver }
   | Err (why, solved) -> failure ctx site context actual expected why { state with solver = solved }
 
+// A known result can rule out the whole application before any argument
+// specializes the head. An open result can still become a function.
+let tooShort callee args solver =
+  match args with
+  | [] -> (false, solver)
+  | _ :: rest ->
+    let (_, cell, next) = Unify.resolve callee solver
+    match cell with
+    | Unify.Node "->" [_, _, result] -> tooShort result rest next
+    | Unify.Node _ _ | Unify.Rigid _ -> (true, next)
+    | _ -> (false, next)
+
+// Keep the aligned parameters for subsequent argument diagnostics. The
+// result and the final effect are fresh when the last arrow was missing.
+internal application : Context -> Int -> Poly.Id -> List Int -> State -> Poly.Id * State
+let application ctx site head args state =
+  match args with
+  | _ :: _ :: _ ->
+    let (short, solver) = tooShort head args state.solver
+    if short then
+      let (shape, temporary) = entry ctx.level (List.length args) solver
+      match Unify.progress head shape.call temporary with
+      | Err (why, partial) ->
+        let failed = failure ctx site "function application" head shape.call why { state with
+          solver = partial
+        }
+        (shape.call, failed)
+      | Ok ready -> (head, { state with solver = ready })
+    else
+      (head, { state with solver = solver })
+  | _ -> (head, state)
+
 internal apply : Context -> Int -> List Int -> Poly.Id -> Poly.Id -> State -> Poly.Id * State
 let apply ctx site rest callee argument state =
   let saturating = List.isEmpty rest
@@ -158,6 +190,15 @@ let apply ctx site rest callee argument state =
         solver = temporary
       }
       { third with errors = described.errors }
+    | Err Unify.Infinite ->
+      // The callee is a function even if its input cannot contain that
+      // function. Retain the finite arrow without the cyclic equation.
+      let (input, a) = fresh ctx third
+      let (shape, b) = node "->" [input, effect, output] a
+      let failed = failure ctx site "function application" callee arrow Unify.Infinite b
+      match Unify.unify callee shape b.solver with
+      | Ok solver -> { failed with solver = solver }
+      | Err _ -> failed
     | Err reason -> failure ctx site "function application" callee arrow reason third
   (output, if saturating then perform site effect checked else checked)
 

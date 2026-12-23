@@ -242,7 +242,9 @@ and byte spans, editor overlays, [worker isolation and protocol compatibility](C
 The host surface needs binary standard I/O, process exit status control and
 [Unix sockets or Windows named pipes](../crates/fai-server/src/transport.rs).
 Include compiler sources and adapter versions in [build identities](../scripts/compiler-inputs.json)
-before sharing caches. Qualify native builds on all [six release targets](../scripts/release-targets.json).
+before sharing caches. Native compiler CI covers Linux and Windows on
+x86-64 and ARM64, plus macOS on ARM64. Manual releases qualify the full
+[release target list](../scripts/release-targets.json).
 
 ## How far could the runtime move?
 
