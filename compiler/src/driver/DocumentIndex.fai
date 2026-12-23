@@ -316,14 +316,14 @@ let dependencies nodes =
   let (_, reversed) = Dict.foldl dependency (Set.empty, []) nodes
   array (List.reverse reversed)
 
-symbol : Context -> Functional.Module -> Dict Global.Name FunctionInfo.Typed -> Global.Name -> Functional.Header -> List String -> List String
+symbol : Context -> Functional.Module -> Dict Global.Name FunctionInfo.Display -> Global.Name -> Functional.Header -> List String -> List String
 let symbol ctx file checked id header acc =
   match (Dict.get id file.locations, Dict.get id file.bodies) with
   | (Some sites, Some body) ->
     let solved = Dict.get id checked
     let scheme =
       match solved with
-      | Some typed -> Some typed.signature.scheme
+      | Some typed -> Some typed.scheme
       | None -> header.signature
     let locals = Option.withDefault Dict.empty (Option.map (fun typed -> typed.locals) solved)
     let types = Option.withDefault Dict.empty (Option.map (fun typed -> typed.types) solved)
@@ -454,7 +454,7 @@ let constructors ctx file tree scope acc id =
     List.foldl (constructor ctx file scope ty access hidden) acc cases
   | _ -> acc
 
-internal render : String -> Context -> Ast.Module -> Syntax.Lexed -> ModuleSpace.Names -> Option Functional.Module -> Dict Global.Name FunctionInfo.Typed -> String
+internal render : String -> Context -> Ast.Module -> Syntax.Lexed -> ModuleSpace.Names -> Option Functional.Module -> Dict Global.Name FunctionInfo.Display -> String
 let render path ctx tree lexed names collected checked =
   let root =
     match collected with

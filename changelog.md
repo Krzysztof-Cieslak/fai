@@ -16,6 +16,13 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Compare 2,304 conditional expressions with both compilers and an independent
+  type solver. Verify complete inferred types, occurs checks, diagnostic
+  messages and byte ranges across edits.
+- Preserve solved components of a mismatched tuple or record in the private
+  compiler's diagnostics and editor types. Check a record literal's fields in
+  written order before reporting missing labels. A failed function argument
+  can still constrain the types of later tuple components.
 - Stream the private compiler's editor index one document at a time so
   projects larger than a single 128 MiB reply remain queryable. Validate
   every source key and the final count before replacing the current index.
@@ -47,6 +54,19 @@
 - Check the compiler's own signatures and local environments as structural
   types. Verify each reviewed difference in local generalization by applying
   one substitution across the entire observation.
+- Preserve caller-supplied effects when a pure callback shares a bound with
+  another argument in the Fai compiler. Keep pending callbacks open inside
+  products and exclude a deferred writer's fixed effects from its residual row.
+- Inline saturated calls through scalar primitive wrappers across files in
+  the private Fai compiler. Executable warnings follow the files still linked
+  after inlining and refresh when the wrapper body changes.
+- Keep the types resolved before a callback mismatch available to the
+  private client's editor and symbol queries. Rejected functions remain
+  unavailable to type checking and code generation.
+- Use the ordinary ARM64 calling convention for wide direct returns in the
+  Fai compiler. This lets the compiler return a tag and seven payload words
+  on Linux, macOS and Windows. Reject unsupported result layouts before
+  passing a request to Cranelift.
 - Shorten repeated test preparation in the private compiler by compiling
   verified functions in parallel and sharing a bounded Cranelift cache across
   isolated named-test workers. Rebind saved machine code in large images

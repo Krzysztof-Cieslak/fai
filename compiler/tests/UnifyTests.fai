@@ -198,6 +198,53 @@ let sharedUnify _ =
   | Ok result -> Expect.isTrue "linear equations" ((Unify.work result).unified = 2001)
   | Err _ -> Expect.fail "equal shared types"
 
+let partialGraph _ =
+  let (a, first) = Unify.atom "Int" Unify.empty
+  let (b, second) = Unify.atom "Int" first
+  let (left, c) = dag 1000 a second
+  let (right, d) = dag 1000 b c
+  let (x, e) = Unify.fresh 1 d
+  let (y, f) = Unify.fresh 1 e
+  let (flag, g) = Unify.atom "Bool" f
+  let (lhs, h) = Unify.node "*" [left, x, x, y] g
+  let (rhs, state) = Unify.node "*" [right, flag, a, flag] h
+  match Unify.progress lhs rhs state with
+  | Err (Unify.Mismatch, solved) ->
+    Expect.isTrue "visit the shared subgraph once and retain only the completed prefix" ((Unify.work solved).unified = 2004 && Unify.describe [
+      x,
+      y
+    ] solved = [
+      Poly.bool,
+      Poly.Parameter 0
+    ] && Unify.describe [
+      x,
+      y
+    ] state = [
+      Poly.Parameter 0,
+      Poly.Parameter 1
+    ] && Unify.unify lhs rhs state = Err Unify.Mismatch)
+  | _ -> Expect.fail "expected the second use of x to fail"
+
+let partialCycle _ =
+  let (a, first) = Unify.fresh 1 Unify.empty
+  let (b, second) = Unify.fresh 1 first
+  let (cycle, c) = Unify.node "List" [a] second
+  let (lhs, d) = Unify.node "*" [a, b] c
+  let (rhs, state) = Unify.node "*" [b, cycle] d
+  match Unify.progress lhs rhs state with
+  | Err (Unify.Infinite, solved) ->
+    let variable = Poly.Parameter 0
+    Expect.isTrue "the alias survives but the recursive binding does not" (Unify.describe [
+      a,
+      b,
+      cycle
+    ] solved = [
+      variable,
+      variable,
+      Poly.list variable
+    ] && Unify.unify lhs rhs state = Err Unify.Infinite)
+  | _ -> Expect.fail "the alias creates an infinite type"
+
 let expansion _ =
   let (a, first) = Unify.atom "Int" Unify.empty
   let (head, state) = dag 1000 a first
@@ -221,6 +268,27 @@ let closedResult _ =
   let after = Unify.defaultEffects value before
   Expect.isTrue "a closed result requires no parameter walk" ((Unify.work after).resolved - (Unify.work before).resolved <= 4)
 
+let sharedPending _ =
+  let (unit, a) = Unify.atom "Unit" Unify.empty
+  let (effect, b) = Unify.fresh 1 a
+  let (callback, c) = Unify.arrow unit effect unit b
+  let (fn, d) = Unify.arrow callback effect unit c
+  let (result, before) = dag 1000 fn d
+  let (used, after) = Unify.applicationInputs [] result before
+  let visits = (Unify.work after).resolved - (Unify.work before).resolved
+  Expect.isTrue "visit each shared result once and follow the callback input" (Set.member effect used && visits < 2010)
+
+let suppliedOnly _ =
+  let (unit, a) = Unify.atom "Unit" Unify.empty
+  let (residual, b) = Unify.fresh 1 a
+  let (result, c) = Unify.arrow unit residual unit b
+  let (actual, d) = Unify.fresh 1 c
+  let (callback, e) = Unify.arrow unit actual unit d
+  let (argument, before) = dag 1000 callback e
+  let (used, after) = Unify.applicationInputs [argument, argument] result before
+  let visits = (Unify.work after).resolved - (Unify.work before).resolved
+  Expect.isTrue "only the supplied graph provides the open row" (Set.member actual used && not (Set.member residual used) && visits < 2010)
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "polymorphic solver" [
   Test.test "solve a fresh variable against a concrete type" concrete,
@@ -240,7 +308,11 @@ let tests = Test.describe "polymorphic solver" [
   Test.test "compress ten thousand links" compress,
   Test.test "visit each occurs-check descendant once" sharedOccurs,
   Test.test "unify shared graphs linearly" sharedUnify,
+  Test.test "a failed equation preserves completed bindings in a shared graph" partialGraph,
+  Test.test "a recursive equation cannot install its own cycle" partialCycle,
   Test.test "close free effects once per shared result" sharedEffects,
+  Test.test "retain pending parameter effects through shared products in linear work" sharedPending,
+  Test.test "distinguish repeated arguments from a result-only effect" suppliedOnly,
   Test.test "skip large inputs when a result has no residual effects" closedResult,
   Test.test "decline unprintably large inferred schemes" expansion
 ]

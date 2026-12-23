@@ -34,7 +34,13 @@ internal apple : Target -> Bool
 let apple target = target = MacArm64 || target = MacX64
 
 internal privateReturns : Target -> Int -> Bool
-let privateReturns target count = count > 2 || (target = WindowsX64 && count = 2)
+let privateReturns target count =
+  // ARM64's ordinary convention has eight integer result registers.
+  // Cranelift's Tail convention reserves x0 and x1 on that architecture.
+  match target with
+  | LinuxArm64 | MacArm64 | WindowsArm64 -> false
+  | WindowsX64 -> count > 1
+  | LinuxX64 | MacX64 -> count > 2
 
 let elf machine bytes =
   Bytes.length bytes >= 64 && Bytes.slice 0 6 bytes = Bytes.fromList [

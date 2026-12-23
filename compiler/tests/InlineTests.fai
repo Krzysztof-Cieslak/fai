@@ -185,9 +185,9 @@ let tests = Test.describe "helper calls and operand order" [
   ]),
   Test.test "const still evaluates the discarded operand" strict,
   Test.test "recognize a binary arithmetic wrapper" (fun _ ->
-    primitive "let f a b = a + b" (Some { operation = "+", slots = [0, 1] })),
+    primitive "let f a b = a + b" (Some { operation = NativeRule.Arithmetic "+", slots = [0, 1] })),
   Test.test "a wrapper records the exact source permutation" (fun _ ->
-    primitive "let f a b = b - a" (Some { operation = "-", slots = [1, 0] })),
+    primitive "let f a b = b - a" (Some { operation = NativeRule.Arithmetic "-", slots = [1, 0] })),
   Test.test "an ignored argument prevents primitive forwarding" (fun _ ->
     primitive "let f a b = a + a" None),
   Test.test "a single duplicated slot is no permutation" (fun _ ->

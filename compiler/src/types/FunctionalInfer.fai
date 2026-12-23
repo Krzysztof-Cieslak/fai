@@ -167,6 +167,14 @@ let promise results draft state scheme mismatch =
       state = { state with solver = solver }
     }
 
+let effectText labels open =
+  let names =
+    List.sort (List.map (fun label -> TypeDisplay.show (Poly.atom label)) (Set.toList labels))
+  if open && List.isEmpty names then
+    "{ | _ }"
+  else
+    EffectRow.format names (if open then Some "_" else None)
+
 annotation : Checked -> Draft -> Checked
 let annotation results draft =
   let state = results.state
@@ -185,11 +193,17 @@ let annotation results draft =
     let conflict =
       match Poly.split draft.header.arity scheme with
       | Some (_, written, _) ->
-        match (written, Unify.effects entry.effect solver) with
-        | (Poly.Apply name [], Ok (actual, _)) ->
-          if draft.header.arity > 0 && EffectRow.isRow name && actual.tail = None && EffectRow.labels name <> actual.labels then
-            let declared = TypeDisplay.show written
-            let used = TypeDisplay.show (Poly.effect actual.labels None)
+        // A residual variable cannot supply a missing concrete capability.
+        // Compare the atoms before signature subsumption binds that tail.
+        let (labels, open) =
+          match written with
+          | Poly.Apply name args -> (EffectRow.labels name, not (List.isEmpty args))
+          | _ -> (Set.empty, true)
+        match Unify.effects entry.effect solver with
+        | Ok (actual, _) ->
+          if draft.header.arity > 0 && (Set.size labels <> Set.size actual.labels || not (Set.isSubset labels actual.labels)) then
+            let declared = effectText labels open
+            let used = effectText actual.labels (Option.isSome actual.tail)
             Some ("the declared effect of `" ++ Global.member ctx.body.id ++ "` is `" ++ declared ++ "`, but its body uses `" ++ used ++ "`")
           else
             None
@@ -274,10 +288,7 @@ let defaultEffects state draft =
             ready
           else
             let name = Global.member draft.ctx.body.id
-            let actual =
-              EffectRow.format (List.sort (List.map (fun label ->
-                TypeDisplay.show (Poly.atom label)) (Set.toList used.labels))) (Option.map (fun _ ->
-                "_") used.tail)
+            let actual = effectText used.labels (Option.isSome used.tail)
             let message =
               "exported value `" ++ name ++ "` must initialize purely, but reading it performs `" ++ actual ++ "`"
             let issue = Functional.error draft.ctx.body.id (-1) "FAI5001" message
@@ -340,9 +351,38 @@ let attach definitions env _ typed =
 let failed errors solver = {
   definitions = Dict.empty,
   errors = List.reverse errors,
+  provisional = Dict.empty,
   rejectedEffects = Dict.empty,
   work = Unify.work solver
 }
+
+expressionIssue : Functional.Body -> Functional.Problem -> Bool
+let expressionIssue body problem =
+  problem.id = body.id && Dict.member problem.origin body.nodes && (problem.reason.code = "FAI3001" || problem.reason.code = "FAI3002")
+
+// A failed equation can still determine the enclosing function's
+// parameters, result and effects. Keep these facts for the editor alone.
+// Recovery never discharges a diagnostic or supplies a type to a caller.
+recover : GroupState -> FunctionInfo.Inferred
+let recover pending =
+  let failure = failed pending.errors pending.solver
+  match pending.drafts with
+  | [draft] ->
+    let body = draft.ctx.body
+    if Option.isSome draft.header.signature || Global.contract body.id || not (List.all (expressionIssue body) pending.errors) then
+      failure
+    else
+      let state = defaultEffects (effects pending) draft
+      if not (List.isEmpty state.errors) then
+        failure
+      else
+        let initial = { definitions = Dict.empty, errors = [], solver = state.solver }
+        let output = freeze Dict.empty initial draft
+        { failure with
+          provisional = Dict.map (fun _ typed -> FunctionInfo.display typed) output.definitions,
+          work = Unify.work output.solver
+        }
+  | _ -> failure
 
 // Keep the effect inferred before checking the promised signature. A
 // rejected definition cannot provide its declared row as evidence of use.
@@ -361,7 +401,7 @@ let implementation surface members targets =
   let initial = { drafts = [], errors = [], solver = solver }
   let pending = List.foldl (check surface targets entries) initial members
   if not (List.isEmpty pending.errors) then
-    failed pending.errors pending.solver
+    recover pending
   else
     let initialChecks = { declarations = Dict.empty, state = effects pending }
     let checked = List.foldl annotation initialChecks pending.drafts
@@ -378,6 +418,7 @@ let implementation surface members targets =
       {
         definitions = Dict.map (attach output.definitions targets) output.definitions,
         errors = List.reverse output.errors,
+        provisional = Dict.empty,
         rejectedEffects = Dict.empty,
         work = Unify.work output.solver
       }
@@ -413,6 +454,7 @@ let external member native scheme =
       {
         definitions = Dict.singleton id result,
         errors = [],
+        provisional = Dict.empty,
         rejectedEffects = Dict.empty,
         work = Unify.work Unify.empty
       }

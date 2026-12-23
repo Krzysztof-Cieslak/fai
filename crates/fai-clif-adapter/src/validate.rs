@@ -8,22 +8,38 @@ use crate::ir::{
 
 type Symbols<'a> = BTreeMap<&'a str, Option<&'a Signature>>;
 
-fn signature(params: &[Ty], returns: &[Ty], tail: bool) -> Result<()> {
+// A direct ARM64 entry can use x0..x7 or v0..v7. Cranelift's Tail
+// convention reserves x0 and x1 even in a function without a return area.
+#[derive(Clone, Copy)]
+enum Call {
+    Indirect,
+    Direct { arm64: bool, tail: bool },
+}
+
+fn signature(params: &[Ty], returns: &[Ty], call: Call) -> Result<()> {
     if params.len() > 256 {
         return Err(Fault::new("signature exceeds the supported argument limit"));
     }
     let win64 = cfg!(all(target_arch = "x86_64", target_os = "windows"));
-    if tail {
-        // Private entries return either floating components or one tag
-        // and owned words. The host ABI covers up to two integer results
-        // except on Windows x64, which needs the private convention for two.
-        let words = (if win64 { 2..=8 } else { 3..=8 }).contains(&returns.len())
+    if let Call::Direct { arm64, tail: true } = call {
+        let words = (if win64 && !arm64 { 2..=8 } else { 3..=8 }).contains(&returns.len())
             && returns.iter().all(|ty| *ty == Ty::I64);
         let floats = (1..=8).contains(&returns.len()) && returns.iter().all(|ty| *ty == Ty::F64);
         if !words && !floats {
             return Err(Fault::new(
                 "private return convention requires up to eight f64 components or a wide group of up to eight i64 words",
             ));
+        }
+        if arm64 && words && returns.len() > 6 {
+            return Err(Fault::new("ARM64 Tail has only six integer return registers"));
+        }
+    } else if matches!(call, Call::Direct { arm64: true, .. }) {
+        if returns.len() > 2
+            && (returns.len() > 8
+                || !(returns.iter().all(|ty| *ty == Ty::I64)
+                    || returns.iter().all(|ty| *ty == Ty::F64)))
+        {
+            return Err(Fault::new("wide ARM64 return requires up to eight i64 or f64 values"));
         }
     } else if returns.len() > if win64 { 1 } else { 2 } {
         return Err(Fault::new("signature exceeds the supported host register limit"));
@@ -42,7 +58,8 @@ fn declare<'a>(symbols: &mut Symbols<'a>, name: &'a str, sig: Option<&'a Signatu
         return Err(Fault::new("duplicate native symbol").at(name));
     }
     if let Some(sig) = sig {
-        signature(&sig.params, &sig.returns, sig.tail).map_err(|e| e.at(name))?;
+        let call = Call::Direct { arm64: cfg!(target_arch = "aarch64"), tail: sig.tail };
+        signature(&sig.params, &sig.returns, call).map_err(|e| e.at(name))?;
     }
     Ok(())
 }
@@ -187,7 +204,7 @@ fn operation(op: &Op, values: &mut Vec<Ty>, symbols: &Symbols<'_>, slots: &[u32]
             values.extend(&sig.returns);
         }
         Op::Indirect(pointer, params, returns, indices) => {
-            signature(params, returns, false)?;
+            signature(params, returns, Call::Indirect)?;
             expect(values, *pointer, Ty::I64)?;
             args(values, indices, params)?;
             values.extend(returns);
@@ -314,4 +331,53 @@ pub(crate) fn check_mode(batch: &Batch, pic: bool) -> Result<Vec<&str>> {
         .map(|f| f.signature.name.as_str())
         .chain(batch.data.iter().filter(|d| d.export).map(|d| d.name.as_str()))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ARM: Call = Call::Direct { arm64: true, tail: false };
+    const ARM_TAIL: Call = Call::Direct { arm64: true, tail: true };
+
+    #[test]
+    fn arm64_default_admits_eight_owned_words() {
+        signature(&[Ty::I64; 4], &[Ty::I64; 8], ARM).unwrap();
+    }
+
+    #[test]
+    fn arm64_default_admits_eight_float_components() {
+        signature(&[], &[Ty::F64; 8], ARM).unwrap();
+    }
+
+    #[test]
+    fn arm64_rejects_a_ninth_word() {
+        assert!(signature(&[], &[Ty::I64; 9], ARM).is_err());
+    }
+
+    #[test]
+    fn arm64_wide_returns_require_one_register_class() {
+        assert!(signature(&[], &[Ty::F64, Ty::I64, Ty::F64], ARM).is_err());
+    }
+
+    #[test]
+    fn arm64_tail_rejects_a_seventh_word_before_emission() {
+        let error = signature(&[], &[Ty::I64; 7], ARM_TAIL).unwrap_err();
+        assert!(error.message.contains("six integer return registers"));
+    }
+
+    #[test]
+    fn arm64_tail_keeps_six_integer_registers() {
+        signature(&[], &[Ty::I64; 6], ARM_TAIL).unwrap();
+    }
+
+    #[test]
+    fn arm64_tail_keeps_all_eight_float_registers() {
+        signature(&[], &[Ty::F64; 8], ARM_TAIL).unwrap();
+    }
+
+    #[test]
+    fn wide_direct_returns_do_not_relax_indirect_calls() {
+        assert!(signature(&[], &[Ty::I64; 3], Call::Indirect).is_err());
+    }
 }

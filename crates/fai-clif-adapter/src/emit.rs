@@ -493,6 +493,46 @@ mod tests {
 
     use super::*;
 
+    // The compiler returns a Result tag and up to seven owned words.
+    // Force both the return and a caller's use of the final register.
+    #[track_caller]
+    fn wide_results(target: &str, count: usize, expected: object::BinaryFormat) {
+        let input = json!({
+            "version":1, "target":target,
+            "settings":{"optLevel":"speed","pic":!target.ends_with("-msvc")},
+            "imports":[], "dataImports":[], "data":[],
+            "functions":[
+                {"signature":{"name":"produce","params":["i64"],"returns":vec!["i64";count]},
+                 "export":true,"slots":[],
+                 "blocks":[{"params":["i64"],"ops":[],"exit":{"return":vec![0;count]}}]},
+                {"signature":{"name":"consume","params":["i64"],"returns":["i64"]},
+                 "export":true,"slots":[],
+                 "blocks":[{"params":["i64"],"ops":[{"call":["produce",[0]]}],
+                            "exit":{"return":[count]}}]}
+            ]
+        });
+        let batch: Batch = serde_json::from_value(input).unwrap();
+        let object = object_for(target.parse().unwrap(), &batch, None).unwrap();
+        let file = object::File::parse(object.as_slice()).unwrap();
+        assert_eq!(file.architecture(), object::Architecture::Aarch64);
+        assert_eq!(file.format(), expected);
+    }
+
+    #[test]
+    fn arm64_elf_direct_call_returns_seven_words() {
+        wide_results("aarch64-unknown-linux-gnu", 7, object::BinaryFormat::Elf);
+    }
+
+    #[test]
+    fn arm64_coff_direct_call_returns_eight_words() {
+        wide_results("aarch64-pc-windows-msvc", 8, object::BinaryFormat::Coff);
+    }
+
+    #[test]
+    fn arm64_macho_direct_call_returns_eight_words() {
+        wide_results("aarch64-apple-darwin", 8, object::BinaryFormat::MachO);
+    }
+
     // Inspect the real object writer on all test hosts without permitting
     // cross-target requests at the public process boundary.
     fn addresses(target: &str, pic: bool) -> Vec<u8> {

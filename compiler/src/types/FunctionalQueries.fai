@@ -471,6 +471,7 @@ let infer group env issues information =
       Query.Done (Inferred { info with
         definitions = Dict.empty,
         errors = List.append issues info.errors,
+        provisional = Dict.empty,
         rejectedEffects = Dict.union effects info.rejectedEffects
       })
   | _ -> Query.Done information
@@ -906,15 +907,14 @@ let displayType id declaration =
     Query.Demand Catalog (externalType id visibility raw)
   | _ -> Query.Done Absent
 
-presentation : FunctionInfo.Typed -> Value -> FunctionInfo.Typed
+presentation : FunctionInfo.Typed -> Value -> FunctionInfo.Display
 let presentation typed result =
+  let view = FunctionInfo.display typed
   match result with
-  | Displayed ty ->
-    let signature = typed.signature
-    { typed with signature = { signature with scheme = ty } }
-  | _ -> typed
+  | Displayed ty -> { view with scheme = ty }
+  | _ -> view
 
-definitions : DocumentInput -> List Global.Name -> Dict Global.Name FunctionInfo.Typed -> Step
+definitions : DocumentInput -> List Global.Name -> Dict Global.Name FunctionInfo.Display -> Step
 let definitions input remaining checked =
   match remaining with
   | [] ->
@@ -927,6 +927,15 @@ let definitions input remaining checked =
       | Checked typed ->
         Query.Demand (DisplayType id) (fun result ->
           definitions input rest (Dict.insert id (presentation typed result) checked))
+      | Problem { reason = { code = "FAI3001" | _ } | _ } | Problem { reason = { code = "FAI3002" | _ } | _ } ->
+        Query.Demand (Component id) (fun component ->
+          match component with
+          | Members group ->
+            Query.Demand (Infer group) (fun result ->
+              match result with
+              | Inferred info -> definitions input rest (Dict.union info.provisional checked)
+              | _ -> definitions input rest checked)
+          | _ -> definitions input rest checked)
       | _ -> definitions input rest checked)
 
 let document path detailed bytes syntax tokens space result surface =

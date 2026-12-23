@@ -368,7 +368,9 @@ def verify_signature(name, shape, batch):
             args.extend(lanes(rep))
     same("native parameters", args, signature["params"])
     same("native result", lanes(shape["result"]), signature["returns"])
-    private = len(signature["returns"]) > (1 if batch["target"] == "x86_64-pc-windows-msvc" else 2)
+    target = batch["target"]
+    limit = 8 if target.startswith("aarch64-") else 1 if target == "x86_64-pc-windows-msvc" else 2
+    private = len(signature["returns"]) > limit
     same("private register convention", private, signature.get("tail", False))
     for entry in entries:
         if entry["signature"]["name"] == prefix + "value":

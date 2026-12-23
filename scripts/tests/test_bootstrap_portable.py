@@ -568,6 +568,73 @@ class Clients(unittest.TestCase):
         self.assertIn("catalog-member-postgres", compatibility.required())
         self.assertIn("catalog-postgres", compatibility.required())
 
+    def test_package_queries_select_the_helpers_in_their_own_scope(self):
+        calls = []
+
+        def pair(label, project, *args, **options):
+            self.assertIn(label, compatibility.required())
+            self.assertEqual(options, {"direct": True, "frozen": True})
+            calls.append(args)
+            text = "Reader 'a 'e -> Result / 'e" if args[-1] == "compression" else "'a -> Check"
+            return {"target": {"path": args[2]}, "type": {"display": text}}
+
+        compatibility.catalog_effects(SimpleNamespace(pair=pair), Path("packages"))
+        self.assertEqual(calls, [
+            ("query", "type", "CompressionStreamSpec.collect", "--package", "compression"),
+            ("query", "type", "GzipSpec.producer", "--package", "web"),
+        ])
+
+    def test_even_matching_clients_cannot_silently_close_the_reader(self):
+        def pair(*args, **kwargs):
+            return {"target": {"path": "CompressionStreamSpec.collect"}, "type": {"display": "Reader 'a {} -> Result"}}
+
+        with self.assertRaisesRegex(ValueError, "reader's effect"):
+            compatibility.catalog_effects(SimpleNamespace(pair=pair), Path("packages"))
+
+    def test_effectful_writer_cannot_be_charged_at_construction(self):
+        def pair(label, project, *args, **options):
+            text = "Reader 'a 'e -> Result / 'e" if args[-1] == "compression" else "'a -> Check / { Net }"
+            return {"target": {"path": args[2]}, "type": {"display": text}}
+
+        with self.assertRaisesRegex(ValueError, "deferred writer"):
+            compatibility.catalog_effects(SimpleNamespace(pair=pair), Path("packages"))
+
+    def callback_history(self, replacement=None):
+        observed = {}
+
+        def pair(label, project, *args, **options):
+            observed[label] = (project / "Bad.fai").read_text()
+            self.assertIn(label, compatibility.required())
+            if label == "callback-diagnostic":
+                self.assertEqual((args, options), (("check", "--no-examples"), {"status": 1}))
+                return {"diagnostics": [{"code": "FAI3001", "primary": {"file": "Bad.fai"}}]}
+            self.assertEqual(args, ("query", "type", "Bad.use"))
+            effect = "{ Clock | 'e }" if label == "callback-repaired" else "'e"
+            display = f"(() -> () / {effect}) -> () / {effect}"
+            return {"type": {"display": "{unknown}" if replacement == label else display}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            compatibility.callback_edits(SimpleNamespace(pair=pair), Path(directory))
+        return observed
+
+    def test_callback_reversion_compares_the_original_source(self):
+        seen = self.callback_history()
+        self.assertEqual(seen["callback-diagnostic"], seen["callback-provisional"])
+        self.assertEqual(seen["callback-provisional"], seen["callback-reverted"])
+        self.assertNotEqual(seen["callback-repaired"], seen["callback-reverted"])
+
+    def test_a_missing_provisional_type_is_an_error(self):
+        with self.assertRaisesRegex(ValueError, "lost the forwarded effect"):
+            self.callback_history("callback-provisional")
+
+    def test_a_repaired_callback_must_show_the_new_constraint(self):
+        with self.assertRaisesRegex(ValueError, "repaired application"):
+            self.callback_history("callback-repaired")
+
+    def test_a_reverted_callback_cannot_lose_its_original_type(self):
+        with self.assertRaisesRegex(ValueError, "reverted callback type"):
+            self.callback_history("callback-reverted")
+
     def test_catalog_rejects_another_platforms_graph(self):
         with tempfile.TemporaryDirectory() as tmp:
             lock = Path(tmp) / "fai.lock"

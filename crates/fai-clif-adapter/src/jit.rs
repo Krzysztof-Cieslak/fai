@@ -85,11 +85,14 @@ fn validate_request<'a>(
                 if *provided != sig {
                     return Err(Fault::new("incompatible JIT import signature").at(&sig.name));
                 }
+            } else if sig.tail || sig.returns.len() > 2 {
+                // Only a matching compiler unit can supply a private or
+                // wide direct entry, even with the ordinary ARM64 ABI.
+                return Err(
+                    Fault::new("missing JIT definition for wide or private call").at(&sig.name)
+                );
             } else if !functions.contains_key(sig.name.as_str()) {
-                if sig.tail
-                    || values.contains(sig.name.as_str())
-                    || data.contains_key(sig.name.as_str())
-                {
+                if values.contains(sig.name.as_str()) || data.contains_key(sig.name.as_str()) {
                     return Err(Fault::new("unresolved JIT function").at(&sig.name));
                 }
                 external.insert(sig.name.as_str());

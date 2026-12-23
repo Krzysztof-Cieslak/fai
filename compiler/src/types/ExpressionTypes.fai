@@ -4,61 +4,32 @@ internal type Context = Constraints.Context
 
 internal type State = Constraints.State
 
-// Subsumption collects inequalities across all arguments before solving
-// shared effect variables. On failure recover the offending whole argument
-// from the existing term types. No user expression is inferred a second time.
-effectMismatch : State -> Poly.Id -> List Int -> Option Unify.Pair
-let effectMismatch state callee arguments =
-  match arguments with
-  | [] -> None
-  | first :: rest ->
-    let (_, head, solver) = Unify.resolve callee state.solver
-    match (head, Dict.get first state.terms) with
-    | (Unify.Node "->" [parameter, _, result], Some actual) ->
-      match Subsumption.collect actual parameter [] solver with
-      | Ok (constraints, next) ->
-        match Subsumption.application result constraints next with
-        | Err Unify.Mismatch -> Some (actual, parameter)
-        | _ -> effectMismatch state result rest
-      | Err _ -> effectMismatch state result rest
-    | _ -> None
-
-let applicationError ctx site reason state =
-  let source =
-    match (reason, Dict.get site ctx.body.nodes) with
-    | (Unify.Mismatch, Some (Functional.Application head arguments)) ->
-      match Dict.get head state.terms with
-      | Some callee -> effectMismatch state callee arguments
-      | None -> None
-    | _ -> None
-  match source with
-  | Some (actual, expected) ->
-    Constraints.mismatch ctx site "function application" actual expected state
-  | None -> Constraints.problem ctx site "FAI3001" reason state
-
-applications : Context -> Int -> Poly.Id -> List Int -> Subsumption.Demands -> State -> Poly.Id * State
-let applications ctx site callee args demands state =
+// Resolve each argument's contribution in source order. Close fresh
+// residuals only when every supplied argument has constrained the call.
+applications : Context -> Int -> Poly.Id -> List Int -> Subsumption.Call -> State -> Poly.Id * State
+let applications ctx site callee args call state =
   match args with
   | [] ->
-    match Subsumption.application callee demands state.solver with
+    match Subsumption.application call callee state.solver with
     | Ok solver -> (callee, { state with solver = solver })
-    | Err reason -> (callee, applicationError ctx site reason state)
+    | Err reason -> (callee, Constraints.problem ctx site "FAI3001" reason state)
   | first :: rest ->
     let (argument, a) = infer ctx first state
     let (_, cell, solver) = Unify.resolve callee a.solver
     match cell with
     | Unify.Node "->" [parameter, effect, result] ->
-      match Subsumption.collect argument parameter demands solver with
-      | Err problem ->
-        let failed =
-          Constraints.failure ctx site "function application" argument parameter problem a
-        applications ctx site result rest demands failed
+      match Subsumption.supply call argument parameter solver with
+      | Err (problem, more, partial) ->
+        let failed = Constraints.failure ctx site "function application" argument parameter problem { a with
+          solver = partial
+        }
+        applications ctx site result rest more (Constraints.perform site effect failed)
       | Ok (more, next) ->
         let used = Constraints.perform site effect { a with solver = next }
         applications ctx site result rest more used
     | _ ->
       let (result, b) = Constraints.apply ctx site rest callee argument { a with solver = solver }
-      applications ctx site result rest demands b
+      applications ctx site result rest { call with supplied = argument :: call.supplied } b
 
 elements : Context -> String -> Poly.Id -> List Int -> State -> State
 let elements ctx context element items state =
@@ -66,7 +37,7 @@ let elements ctx context element items state =
   | [] -> state
   | first :: rest ->
     let (ty, next) = infer ctx first state
-    elements ctx context element rest (Constraints.operand ctx first context ty element next)
+    elements ctx context element rest (Constraints.relate ctx first context element ty next)
 
 // A suite is a description whose leaves run separately. Join their
 // execution effects while the context type still unifies exactly.
@@ -152,7 +123,7 @@ let arms ctx input output cases problems state =
     let bound = PatternTypes.check ctx first.pattern input { state with errors = [] }
     let checked = { bound with errors = List.append bound.errors state.errors }
     let (ty, next) = infer ctx first.body checked
-    let merged = Constraints.operand ctx first.body "the arms of a `match`" ty output next
+    let merged = Constraints.relate ctx first.body "the arms of a `match`" output ty next
     arms ctx input output rest (List.append bound.errors problems) merged
 
 tuple : Context -> List Int -> List Poly.Id -> State -> Poly.Id * State
@@ -210,19 +181,20 @@ let arrow ty solver =
 
 let comparison ctx site symbol a b state =
   let checked =
-    match Unify.unify a b state.solver with
+    match Unify.progress b a state.solver with
     | Ok solver -> { state with
       comparisons = (site, a) :: state.comparisons,
       solver = Unify.comparison a solver
     }
-    | Err why ->
+    | Err (why, solved) ->
+      let partial = { state with solver = solved }
       let equality = symbol = "=" || symbol = "<>"
       if equality && (arrow a state.solver || arrow b state.solver) then
-        let failed = Constraints.failure ctx site "the operands of `=`" a b why state
+        let failed = Constraints.failure ctx site "the operands of `=`" a b why partial
         Constraints.error ctx site "FAI3006" "equality is not defined on function types" failed
       else
         let context = if equality then "an equality operand" else "a comparison operand"
-        Constraints.failure ctx site context b a why state
+        Constraints.failure ctx site context b a why partial
   Constraints.atom "Bool" checked
 
 lambda : Context -> Int -> List Functional.Pattern -> Int -> State -> Poly.Id * State
@@ -244,7 +216,7 @@ let binary ctx site symbol left right state =
   | "++" -> fixed ctx site "an operator application" "String" a b next
   | "::" ->
     let (list, created) = Constraints.node "List" [a] next
-    (list, Constraints.operand ctx site "a `::` tail" list b created)
+    (list, Constraints.relate ctx site "a `::` tail" b list created)
   | "&&" | "||" -> fixed ctx site "a boolean operand" "Bool" a b next
   | "+" | "-" | "*" | "/" | "%" ->
     let (ty, checked) = number ctx site "an arithmetic operand" a next
@@ -403,7 +375,8 @@ let expression ctx site op state =
   | Functional.Tuple ids -> tuple ctx ids [] state
   | Functional.Record entries ->
     let (members, next) = fields ctx entries Dict.empty state
-    record members None next
+    let (ty, solver) = Unify.literal (RecordLayout.names entries) members next.solver
+    (ty, { next with solver = solver })
   | Functional.Instance name entries -> instance ctx site name entries state
   | Functional.External _ _ ->
     Constraints.fresh ctx (Constraints.error ctx site "FAI5003" "a foreign declaration must stand alone" state)
@@ -420,8 +393,9 @@ let expression ctx site op state =
     record members (Some tail) checked
   | Functional.Lambda parameters body -> lambda ctx site parameters body state
   | Functional.Application callee args ->
+    let start = Unify.size state.solver
     let (ty, first) = infer ctx callee state
-    applications ctx site ty args [] first
+    applications ctx site ty args { bounds = [], start = start, supplied = [] } first
   | Functional.Branch test yes no ->
     let (condition, first) = infer ctx test state
     let (expected, next) = Constraints.atom "Bool" first

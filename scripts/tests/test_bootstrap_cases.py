@@ -1,6 +1,7 @@
 """The differential runner must reject missing and weakened observations."""
 
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -21,6 +22,28 @@ def program(kind, name, expected):
     return {"origin": "crates/fai-types/src/tests.rs", "test": "tests::swap", "library": "sdk",
             "files": [["Main.fai", "module M\n// π\nlet swap x y = (y, x)\n"]],
             "focus": "Main.fai", "kind": kind, "name": name, "expected": expected}
+
+
+class WideSignatures(unittest.TestCase):
+    def verify(self, target, tail):
+        shape = {"reuse": None, "arguments": ["word"], "borrowed": [False], "result": ["result", 6, 0]}
+        signature = {"name": "ff_" + hashlib.sha256(b"Reader.take").hexdigest() + "_v_t06",
+                     "params": ["i64"], "returns": ["i64"] * 7}
+        if tail:
+            signature["tail"] = True
+        batch = {"target": target, "functions": [{"export": True, "signature": signature}]}
+        obs.verify_signature("Reader.take", shape, batch)
+
+    def test_arm64_uses_the_regular_result_registers(self):
+        self.verify("aarch64-unknown-linux-gnu", False)
+
+    def test_arm64_rejects_a_seventh_integer_under_tail(self):
+        with self.assertRaisesRegex(obs.Difference, "private register convention"):
+            self.verify("aarch64-pc-windows-msvc", True)
+
+    def test_x64_requires_the_private_seven_word_convention(self):
+        with self.assertRaisesRegex(obs.Difference, "private register convention"):
+            self.verify("x86_64-unknown-linux-gnu", False)
 
 
 class CaptureTests(unittest.TestCase):

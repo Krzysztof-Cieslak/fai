@@ -25,6 +25,7 @@ internal opaque type State = {
   invalidRow : Bool,
   kinds : TypeKinds.Table,
   lacks : Dict Poly.Id (Set String),
+  literalOrder : Dict Poly.Id (List String),
   next : Int,
   numeric : Set Poly.Id,
   observer : String,
@@ -46,6 +47,7 @@ let empty = {
   invalidRow = false,
   kinds = Dict.empty,
   lacks = Dict.empty,
+  literalOrder = Dict.empty,
   next = 0,
   numeric = Set.empty,
   observer = "",
@@ -73,6 +75,9 @@ let observe observer hidden kinds state = { state with
 
 internal effectParameters : String -> State -> Set Int
 let effectParameters name state = Dict.getOr Set.empty name state.kinds
+
+internal effectVariables : Poly.Ty -> State -> List Int
+let effectVariables ty state = Set.toList (TypeKinds.effects state.kinds ty)
 
 internal quantified : Poly.Id -> State -> Bool
 let quantified id state = Set.member id state.quantified
@@ -240,6 +245,16 @@ let record row state =
   let (name, fields) = FieldRow.encode row
   node name fields state
 
+// A literal contributes callback bounds in expression order. The physical
+// fields and the reified type always stay in canonical label order.
+internal literal : List String -> Dict String Poly.Id -> State -> Poly.Id * State
+let literal labels fields state =
+  let (id, next) = record { fields = fields, tail = None } state
+  if labels = Dict.keys fields || List.length labels <> Dict.size fields then
+    (id, next)
+  else
+    (id, { next with literalOrder = Dict.insert id labels next.literalOrder })
+
 flatten : Row -> State -> Result (Row * State) Problem
 let flatten row state =
   match row.tail with
@@ -275,11 +290,22 @@ let extend id extra tail pairs db =
     let (needed, next) = record { fields = extra, tail = None } db
     ((id, needed) :: pairs, next)
 
-// Match fields by name, then exchange residual fields through a common
-// tail. Solving these equations lowers the fresh tail to the outer level.
-rows : Row -> Row -> List Pair -> State -> Result (List Pair * State) Problem
-let rows left right rest db =
-  let pairs = Dict.foldl (common right.fields) rest left.fields
+// Field order determines which variables have a solution when a later
+// component fails. The stored field layout stays canonical.
+let sharedFields order left right rest =
+  match order with
+  | None -> Dict.foldr (common right) rest left
+  | Some labels ->
+    let field label pending =
+      match Dict.get label left with
+      | Some ty -> common right label ty pending
+      | None -> pending
+    List.foldr field rest labels
+
+// Exchange residual fields through a common tail. Solving these equations
+// lowers the fresh tail to the outer level.
+tails : Row -> Row -> List Pair -> State -> Result (List Pair * State) Problem
+let tails left right pairs db =
   let a = Dict.difference left.fields right.fields
   let b = Dict.difference right.fields left.fields
   match (left.tail, right.tail) with
@@ -298,8 +324,8 @@ let rows left right rest db =
       let (more, next) = extend x b (Some tail) pairs state
       Ok (extend y a (Some tail) more next)
 
-internal matchRows : String -> List Poly.Id -> String -> List Poly.Id -> List Pair -> State -> Result (List Pair * State) Problem
-let matchRows l xs r ys rest db =
+expandRows : String -> List Poly.Id -> String -> List Poly.Id -> State -> Result (Row * Row * State) Problem
+let expandRows l xs r ys db =
   match (FieldRow.decode l xs, FieldRow.decode r ys) with
   | (Some first, Some second) ->
     match flatten first db with
@@ -307,8 +333,22 @@ let matchRows l xs r ys rest db =
     | Ok (a, one) ->
       match flatten second one with
       | Err reason -> Err reason
-      | Ok (b, two) -> rows a b rest two
+      | Ok (b, two) -> Ok (a, b, two)
   | _ -> Err Mismatch
+
+// Both equality and directional checks visit common fields before the tails.
+// An incompatible label set ends the enclosing comparison after those fields.
+internal matchRows : Poly.Id -> String -> List Poly.Id -> String -> List Poly.Id -> List Pair -> State -> Result (List Pair * Bool * State) Problem
+let matchRows source l xs r ys rest db =
+  match expandRows l xs r ys db with
+  | Err reason -> Err reason
+  | Ok (a, b, ready) ->
+    let (later, missing, updated) =
+      match tails a b rest ready with
+      | Ok (more, after) -> (more, false, after)
+      | Err _ -> ([], true, ready)
+    let pairs = sharedFields (Dict.get source ready.literalOrder) a.fields b.fields later
+    Ok (pairs, missing, updated)
 
 internal type Effects = EffectRow.Row Poly.Id
 
@@ -367,51 +407,73 @@ let matchEffects x y rest db =
     | Err problem -> Err problem
     | Ok (b, second) -> effectPairs a b rest second
 
-// Structural equality is a worklist of equations over representatives.
-// Remembering equal node pairs prevents exponential work on shared DAGs.
-equations : List Pair -> Set Pair -> State -> Result State Problem
-let equations pending seen state =
+// A failed equation preserves the solutions of earlier equations, never
+// a partial binding of the failed pair. A row shape mismatch is reported
+// after its common fields, before any following work. The visited pairs
+// keep the traversal linear on shared type graphs.
+equations : List Pair -> Set Pair -> Bool -> State -> Result State (Problem * State)
+let equations pending seen missing state =
   match pending with
-  | [] -> if state.invalidRow then Err Mismatch else Ok state
+  | [] -> if missing || state.invalidRow then Err (Mismatch, state) else Ok state
   | (a, b) :: rest ->
     let (x, left, first) = resolve a state
     let (y, right, next) = resolve b first
     let stats = next.work
     let checked = { next with work = { stats with unified = stats.unified + 1 } }
     if x = y || Set.member (x, y) seen then
-      equations rest seen checked
+      equations rest seen missing checked
     else
       match (left, right) with
+      | (Node "->" [p, e, result], Node "->" [q, f, required]) ->
+        equations ((p, q) :: (result, required) :: (e, f) :: rest) (Set.insert (x, y) seen) missing checked
       | (Node name args, Node other fields) ->
         if FieldRow.record name || FieldRow.record other then
           if inaccessible checked name then
-            Err (Hidden name)
+            Err (Hidden name, checked)
           else if inaccessible checked other then
-            Err (Hidden other)
+            Err (Hidden other, checked)
           else
-            match matchRows name args other fields rest checked with
-            | Err reason -> Err reason
-            | Ok (more, updated) -> equations more (Set.insert (x, y) seen) updated
+            match matchRows x name args other fields rest checked with
+            | Err reason -> Err (reason, checked)
+            | Ok (pairs, absent, updated) ->
+              equations pairs (Set.insert (x, y) seen) (missing || absent) updated
         else if (EffectRow.isRow name || EffectRow.isRow other) && (name <> other || List.length args <> List.length fields) then
           match matchEffects x y rest checked with
-          | Err reason -> Err reason
-          | Ok (more, updated) -> equations more (Set.insert (x, y) seen) updated
+          | Err reason -> Err (reason, checked)
+          | Ok (more, updated) -> equations more (Set.insert (x, y) seen) missing updated
         else if name <> other || List.length args <> List.length fields then
-          Err Mismatch
+          Err (Mismatch, checked)
         else
-          equations (List.append (List.zip args fields) rest) (Set.insert (x, y) seen) checked
+          equations (List.append (List.zip args fields) rest) (Set.insert (x, y) seen) missing checked
       | (Free level, _) ->
         match bind x level y right checked with
-        | Ok updated -> equations rest seen updated
-        | Err problem -> Err problem
+        | Ok updated -> equations rest seen missing updated
+        | Err problem -> Err (problem, checked)
       | (_, Free level) ->
         match bind y level x left checked with
-        | Ok updated -> equations rest seen updated
-        | Err problem -> Err problem
-      | _ -> Err Mismatch
+        | Ok updated -> equations rest seen missing updated
+        | Err problem -> Err (problem, checked)
+      | _ -> Err (Mismatch, checked)
+
+internal progress : Poly.Id -> Poly.Id -> State -> Result State (Problem * State)
+let progress left right state = equations [(left, right)] Set.empty false state
+
+// Speculative checks consume only a complete solution.
+let complete result =
+  match result with
+  | Ok solved -> Ok solved
+  | Err (why, _) -> Err why
 
 internal unify : Poly.Id -> Poly.Id -> State -> Result State Problem
-let unify left right state = equations [(left, right)] Set.empty state
+let unify left right state = complete (progress left right state)
+
+// Compare expanded rows. The same label can occur in the prefix and in a
+// newly constrained tail, so equating the raw children would count it twice.
+internal forward : Effects -> Effects -> State -> Result State Problem
+let forward lower upper state =
+  match effectPairs lower upper [] state with
+  | Err reason -> Err reason
+  | Ok (pairs, next) -> complete (equations pairs Set.empty false next)
 
 // Even when a record pattern has the wrong labels, its known fields have
 // the scrutinee's types. The fresh variables for unknown fields stay free
@@ -426,7 +488,7 @@ let recoverFields expected fields state =
       match flatten row next with
       | Ok (actual, ready) ->
         let pairs = Dict.foldl (common fields) [] actual.fields
-        match equations pairs Set.empty ready with
+        match equations pairs Set.empty false ready with
         | Ok solved -> solved
         | Err _ -> state
       | Err _ -> state
@@ -552,16 +614,42 @@ let closeResidual parameters effect state =
         unify id pure c
     | _ -> Ok b
 
-// A remaining callback argument can still contribute to its shared effect
-// bound. The result alone does not make the bound open.
-internal futureInputs : Poly.Id -> State -> Set Poly.Id * State
-let futureInputs id state = inputs id [] state
+// An argument unified with a parameter may supply its effect without an
+// explicit inequality. Pending arguments can also supply it, even when a
+// partially applied function is returned inside a tuple or a record.
+internal applicationInputs : List Poly.Id -> Poly.Id -> State -> Set Poly.Id * State
+let applicationInputs supplied result state = inputs [result] Set.empty supplied state
 
-let inputs id pending state =
-  let (_, cell, next) = resolve id state
-  match cell with
-  | Node "->" [parameter, _, result] -> inputs result (parameter :: pending) next
-  | _ -> reachable pending Set.empty next
+internal closeBounds : Set Poly.Id -> List Poly.Id -> State -> Result State Problem
+let closeBounds keep candidates state =
+  match candidates with
+  | [] -> Ok state
+  | first :: rest ->
+    match effects first state with
+    | Err reason -> Err reason
+    | Ok ({ tail = None | _ }, next) -> closeBounds keep rest next
+    | Ok ({ tail = Some id | _ }, next) ->
+      let (_, cell, ready) = resolve id next
+      match cell with
+      | Free _ ->
+        let closed =
+          if Set.member id keep || quantified id ready then ready else write id (Node "!" []) ready
+        closeBounds keep rest closed
+      | _ -> closeBounds keep rest ready
+
+let inputs pending seen roots state =
+  match pending with
+  | [] -> reachable roots Set.empty state
+  | key :: rest ->
+    let (id, cell, next) = resolve key state
+    if Set.member id seen then
+      inputs rest seen roots next
+    else
+      match cell with
+      | Node "->" [parameter, _, result] ->
+        inputs (result :: rest) (Set.insert id seen) (parameter :: roots) next
+      | Node _ children -> inputs (List.append children rest) (Set.insert id seen) roots next
+      | _ -> inputs rest seen roots next
 
 // A producer can leave a free effect deep inside a returned data type.
 // Walk representatives before generalization so closing one tail updates

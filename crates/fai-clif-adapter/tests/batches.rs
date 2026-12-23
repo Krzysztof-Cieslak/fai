@@ -342,10 +342,10 @@ fn private_signature_rejects_a_missing_result() {
 }
 
 #[test]
-fn private_signature_returns_seven_payload_words_and_a_tag() {
+fn direct_signature_returns_seven_payload_words_and_a_tag() {
     let mut batch = sample();
     let producer = &mut batch["functions"][0];
-    producer["signature"]["tail"] = json!(true);
+    producer["signature"]["tail"] = json!(cfg!(target_arch = "x86_64"));
     producer["signature"]["returns"] = json!(vec!["i64"; 8]);
     producer["blocks"][0]["exit"] = json!({"return":[0, 1, 2, 0, 1, 2, 0, 1]});
     let caller = json!({
@@ -359,10 +359,21 @@ fn private_signature_returns_seven_payload_words_and_a_tag() {
 }
 
 #[test]
-fn wide_results_require_an_explicit_private_signature() {
+#[cfg(target_arch = "x86_64")]
+fn wide_x64_results_require_an_explicit_private_signature() {
     let mut batch = sample();
     batch["functions"][0]["signature"]["returns"] = json!(vec!["f64"; 3]);
     reject(batch, "host register limit");
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn wide_arm64_integer_results_reject_the_private_signature() {
+    let mut batch = sample();
+    let sig = &mut batch["functions"][0]["signature"];
+    sig["tail"] = json!(true);
+    sig["returns"] = json!(vec!["i64"; 7]);
+    reject(batch, "six integer return registers");
 }
 
 #[test]
