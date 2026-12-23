@@ -58,7 +58,7 @@
         "fai.server.path": {
           "type": "string",
           "default": "fai",
-          "markdownDescription": "Path to the `fai` executable used to launch the language server (`fai lsp`). Defaults to `fai` on your `PATH`. For a build from source, set this to e.g. `${workspaceFolder}/target/debug/fai`.",
+          "markdownDescription": "Path to the `fai` executable used to launch the language server (`fai lsp`). Defaults to `fai` on your `PATH`. For a source build, use the client path printed by `python3 scripts/compiler.py ensure --profile ci`.",
           "scope": "machine-overridable"
         },
         "fai.server.args": {

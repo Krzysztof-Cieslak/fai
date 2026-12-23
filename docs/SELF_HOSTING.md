@@ -1,8 +1,8 @@
 # Bootstrapping Fai: a self-hosting feasibility study
 
-**Status:** Technical proposal for [issue #41](https://github.com/Krzysztof-Cieslak/fai/issues/41).
-The shipping compiler is written in Rust. This report describes an experiment;
-the [current design decisions](MEMORY.md) still apply.
+**Status:** Historical feasibility study for [issue #41](https://github.com/Krzysztof-Cieslak/fai/issues/41).
+The study used the Rust compiler. For the self-hosted implementation in
+0.3.0-alpha, see the [current design decisions](MEMORY.md).
 
 See [Bootstrapping the Fai compiler](BOOTSTRAPPING.md) for the implementation
 sequence and qualification criteria. Incremental evaluation and optimization

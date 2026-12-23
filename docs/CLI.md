@@ -13,8 +13,8 @@ default; use `--no-examples` for type checking alone. `fai test` runs both inlin
 with shrinking.
 
 Development commands normally share a warm per-workspace daemon and an on-disk
-object cache. `--no-daemon` selects in-process command handling; program and test
-execution still use isolated workers. Read requests use database snapshots, with
+object cache. `--no-daemon` selects a one-shot session with its own compiler
+process. Programs and tests use isolated workers. Read requests use database snapshots, with
 in-flight work cancelled and retried when source changes. The daemon and worker
 support Linux, macOS, and Windows. Non-streaming daemon replies carry rendered
 stdout/stderr; test results stream as `TestEvent` frames. The command and
@@ -68,7 +68,7 @@ fai <command> [subcommand] [arguments] [flags]
 |---|---|
 | `--message-format <human\|json>` | Output format. Default: `human` for build/dev commands, `json` for `query`. |
 | `--project <dir>` / `-C <dir>` | Workspace root. Default: nearest ancestor containing a project marker, else the current directory. |
-| `--no-daemon` | Run the request in-process; do not spawn/connect to a daemon. |
+| `--no-daemon` | Open a fresh session without spawning or connecting to a daemon. |
 | `--package <name-or-path>` / `-p` | Select one member of a versioned workspace. |
 | `--no-local` | Ignore `fai.local.toml` and select the shared project context. |
 | `--locked` | Require a valid selected graph; exact source restoration is permitted. |
@@ -200,9 +200,9 @@ by the native library.
 ### Daemon, briefly
 
 Most commands connect to (or auto-spawn) a **per-workspace daemon** that keeps
-the query database warm, so repeated commands are near-instant. The daemon is an
-implementation of the same `fai` binary; `--no-daemon` forces a one-shot
-in-process run. Full protocol in §7; lifecycle commands in §6.
+the query database warm. The same `fai` client executable hosts the daemon and
+retains a Fai compiler process. `--no-daemon` uses a fresh session.
+Full protocol in §7; lifecycle commands in §6.
 
 ---
 
