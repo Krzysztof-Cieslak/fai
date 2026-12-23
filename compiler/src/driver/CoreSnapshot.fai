@@ -65,6 +65,7 @@ let shape item =
   | Functional.Bind slot -> tag "bind" [number slot]
   | Functional.As inner slot -> tag "as" [pattern inner, number slot]
   | Functional.Test literal -> tag "test" [atom literal]
+  | Functional.InvalidIntegerPattern -> tag "invalidInteger" []
   | Functional.Case name children -> tag "case" [global name, patterns children]
   | Functional.TuplePattern children -> tag "tuple" [patterns children]
   | Functional.RecordPattern entries open -> tag "record" [fields pattern entries, bool open]
@@ -76,6 +77,8 @@ let arms values =
 
 let op expression =
   match expression with
+  | Functional.Incomplete -> tag "incomplete" []
+  | Functional.InvalidInteger -> tag "invalidInteger" []
   | Functional.Constant literal -> tag "constant" [atom literal]
   | Functional.Local id -> tag "local" [number id]
   | Functional.Reference name -> tag "global" [global name]

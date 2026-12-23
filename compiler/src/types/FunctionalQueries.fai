@@ -147,22 +147,36 @@ let collected file =
   | Ok file -> Query.Done (Collected file)
   | Err issues -> Query.Done (Invalid issues)
 
+// A damaged pattern or declaration may still prevent resolution. Retry
+// with intact roots so unrelated declarations remain available locally.
+let collectView editor parsed tree resolve =
+  match resolve tree with
+  | Err _ as failed ->
+    if editor then collected (resolve (FunctionalFile.preview false parsed)) else collected failed
+  | Ok file -> Query.Done (Collected file)
+
 let collect path editor standard selected result =
   match unwrap result with
   | ScalarQueries.SyntaxValue (SyntaxQueries.Parsed parsed) ->
     if editor || List.isEmpty parsed.diagnostics then
       let prelude = standard = HostPrelude true
-      let tree = if editor then FunctionalFile.preview parsed else parsed.tree
+      let tree = if editor then FunctionalFile.preview true parsed else parsed.tree
       match selected with
       | Scoped view ->
         if not (List.isEmpty view.duplicates) then
           let name = Option.withDefault "" tree.name
           collision (fun issues -> Query.Done (Invalid issues)) name tree.header view.duplicates
         else if List.isEmpty view.errors then
-          collected (FunctionalFile.scoped true prelude path view.root view.names tree)
+          let resolve contracts =
+            collectView editor parsed tree (FunctionalFile.scoped true contracts prelude path view.root view.names)
+          if Library.trusted view.root path then
+            Query.Input (ScalarQueries.LibraryContracts path) (fun setting ->
+              resolve (setting = Some ScalarQueries.IncludeContracts))
+          else
+            resolve false
         else
           Query.Done (Invalid (PackageScope.diagnostics tree view))
-      | _ -> collected (FunctionalFile.collectAt prelude path tree)
+      | _ -> collectView editor parsed tree (FunctionalFile.collectAt prelude path)
     else
       Query.Done (Invalid parsed.diagnostics)
   | _ -> Query.Done Absent
@@ -1028,7 +1042,7 @@ let document path detailed bytes syntax tokens space result surface =
       | PublicTypes data -> (data.interfaces, data.kinds)
       | _ -> (Dict.empty, Dict.empty)
     let tree =
-      if List.isEmpty parsed.diagnostics then parsed.tree else FunctionalFile.preview parsed
+      if List.isEmpty parsed.diagnostics then parsed.tree else FunctionalFile.preview true parsed
     let input = {
       ctx = DocumentIndex.context source tree lexed detailed interfaces kinds,
       file = file,

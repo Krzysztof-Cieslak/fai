@@ -73,7 +73,8 @@ let main rt =
       let _ =
         rt.console.writeLine (JsonText.object [
           ("coff", request),
-          ("origins", JsonText.array OriginSources.observations)
+          ("origins", JsonText.array OriginSources.observations),
+          ("rejected", RejectedLoweringTests.observations ())
         ])
       let _ = List.foldl (inspect keys rt.console) db IntrinsicSources.examples
       ()

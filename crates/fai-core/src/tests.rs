@@ -18,24 +18,25 @@ fn lower(src: &str, name: &str) -> String {
     let (db, file) = db_with(src);
     let def = core(&db, file, Symbol::intern(name));
     if fai_test_cases::enabled() {
-        if fai_syntax::parse(&db, file).has_errors {
+        let invalid = fai_syntax::parse(&db, file).has_errors;
+        if invalid {
             let errors = fai_syntax::parse::accumulated::<Diag>(&db, file);
             fai_test_cases::rejection(&db, file, name, errors.iter().map(|d| &d.0));
-        } else {
-            let wire = crate::wire::def_to_wire(
-                &def,
-                &|id| {
-                    let source = db.source_file(id.file).expect("registered module");
-                    fai_resolve::module_name(&db, source).unwrap().0.as_str().to_owned()
-                },
-                def.entry().params.len(),
-                (*crate::abi_of(&db, def.def)).clone(),
-                Vec::new(),
-                Default::default(),
-                Default::default(),
-            );
-            fai_test_cases::program("expression", src, name, wire.fns);
         }
+        let wire = crate::wire::def_to_wire(
+            &def,
+            &|id| {
+                let source = db.source_file(id.file).expect("registered module");
+                fai_resolve::module_name(&db, source).unwrap().0.as_str().to_owned()
+            },
+            def.entry().params.len(),
+            (*crate::abi_of(&db, def.def)).clone(),
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+        );
+        let kind = if invalid { "invalidCore" } else { "expression" };
+        fai_test_cases::program(kind, src, name, wire.fns);
     }
     pretty_def(&def)
 }

@@ -1,8 +1,8 @@
 module ArrayBounds
 
 // Each call is interpreted in the graph that holds immediately before it.
-// Extra bodies include lifted functions and synthesized collection loops,
-// whose calls and first-class references can invalidate a private entry.
+// Lifted functions and synthesized collection loops can both invalidate
+// private entry facts through their calls and first-class references.
 type Call = { args : List Int, id : Int, name : Global.Name }
 
 type Frame = {
@@ -42,13 +42,65 @@ let frame fn =
   let (calls, values) = List.foldl scan ([], Set.empty) fn.blocks
   { calls = calls, evidence = IndexProof.prepare fn, fn = fn, values = values }
 
-internal prepare : FunctionInfo.Typed -> Anf.Definition -> Body
-let prepare typed def =
+// Generated entries have no source signature. Only raw integer registers
+// and operands of typed array instructions identify usable terms. A word
+// can also hold a list, closure or data cell; its width alone is ambiguous.
+let buffers known binding =
+  match binding.op with
+  | Anf.Native (DataOp.Length | DataOp.Get _ _ | DataOp.TakeSlot _ _) (source :: _) ->
+    Set.insert source known
+  | Anf.Native (DataOp.Reserve | DataOp.Repeat | DataOp.RepeatLeaf) _ -> Set.insert binding.id known
+  | Anf.Native (DataOp.Unique | DataOp.SetAt _ _ | DataOp.PutSlot _ _ | DataOp.StoreProduct _ _ | DataOp.Push _ | DataOp.PushImmediate _ | DataOp.PushReserved _ _) (source :: _) ->
+    Set.insert binding.id (Set.insert source known)
+  | _ -> known
+
+let loopShape fn =
+  let collect known block = List.foldl buffers known block.bindings
+  let arrays = List.foldl collect Set.empty fn.blocks
+  let position pair =
+    let (index, id) = pair
+    match Dict.get id fn.repr with
+    | Some Anf.Raw -> [RangeRelation.Param index]
+    | Some Anf.Word -> if Set.member id arrays then [RangeRelation.Size index] else []
+    | _ -> []
+  let returned block =
+    match block.exit with
+    | Anf.Return id -> [Set.member id arrays]
+    | Anf.Link _ _ -> [false]
+    | _ -> []
+  let results = List.concatMap returned fn.blocks
+  let count = List.length fn.arguments
+  if count > 12 then
+    { inputs = [], outputs = [] }
+  else
+    let inputs = List.concatMap position (List.zip (List.range 0 count) fn.arguments)
+    let outputs =
+      if fn.shape.output = Anf.Raw then
+        [RangeRelation.Value (-1)]
+      else if fn.shape.output = Anf.Word && not (List.isEmpty results) && List.all identity results then
+        [RangeRelation.Length (-1)]
+      else
+        []
+    { inputs = inputs, outputs = outputs }
+
+let addLoop name fn bodies =
+  Dict.insert name {
+    entry = frame fn,
+    extra = [],
+    initializers = Set.empty,
+    private = true,
+    shape = loopShape fn
+  } bodies
+
+// Include each synthesized function exactly once, under its own identity.
+// Its recurrence constrains its own parameters, independently of the
+// creator's signature. Capturing lambdas remain additional callers.
+internal include : FunctionInfo.Typed -> Anf.Definition -> Bodies -> Bodies
+let include typed def bodies =
   let signature = typed.signature
-  let extra = List.append (Dict.values def.lambdas) (Dict.values def.generated)
-  {
+  let source = {
     entry = frame def.entry,
-    extra = List.map frame extra,
+    extra = List.map frame (Dict.values def.lambdas),
     initializers = Dict.foldl (initial typed.body) Set.empty typed.body.nodes,
     private = signature.visibility = Ast.Private && not (List.member def.id.binding [
       "main",
@@ -57,6 +109,7 @@ let prepare typed def =
     ]),
     shape = RangeRelation.shape signature
   }
+  Dict.foldl addLoop (Dict.insert def.id source bodies) def.generated
 
 let checked binding =
   match binding.op with
@@ -90,11 +143,8 @@ let generated initializers evidence call =
 
 let after initializers table evidence known call =
   let result = (signature table call.name).result
-  let edges =
-    if Dict.isEmpty result then
-      generated initializers evidence call
-    else
-      RangeRelation.instantiate evidence call.args call.id result
+  let complete = generated initializers evidence call
+  let edges = List.append complete (RangeRelation.instantiate evidence call.args call.id result)
   if List.isEmpty edges then known else Dict.insert call.id edges known
 
 let basis inputs frame initializers table =

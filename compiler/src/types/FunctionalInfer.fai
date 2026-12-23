@@ -78,13 +78,14 @@ let check surface targets group acc member =
         // further solutions, but report the conflicting expression once.
         match Unify.progress ty entry.result inferred.solver with
         | Ok next | Err (_, next) -> { inferred with solver = next }
+    let (observed, ready) = Constraints.returned entry ty unified
     let state =
-      if Global.contract body.id then ContractCheck.check ctx entry.inputs ty unified else unified
+      if Global.contract body.id then ContractCheck.check ctx entry.inputs ty ready else ready
     let draft = {
       binders = state.binders,
       comparisons = state.comparisons,
       ctx = ctx,
-      entry = entry,
+      entry = observed,
       header = member.header,
       performed = state.performed,
       selections = state.selections,
@@ -366,7 +367,7 @@ let failed errors solver = {
 
 let expressionIssue problem =
   match problem.reason.code with
-  | "FAI2001" | "FAI3001" | "FAI3002" | "FAI4001" | "FAI4002" -> true
+  | "FAI1005" | "FAI1020" | "FAI2001" | "FAI3001" | "FAI3002" | "FAI4001" | "FAI4002" -> true
   | _ -> false
 
 // A peer's defaulted scheme can reveal another mismatch at the same

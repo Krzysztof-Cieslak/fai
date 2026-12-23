@@ -1,0 +1,85 @@
+module NativeClassTests
+
+let enabled = FunctionalOptimize.enabled
+
+let fixedSpan =
+  "let f b i j = Prim.bytesSpan b i j (0x8000000000000000, 0x7fffffffffffffff, -1, -1)"
+
+let fixedText = "let f s = Prim.stringBytesAll s 0x8000000000000000 0 0x20000000000 8"
+
+let dynamicSpan =
+  "let f b flag =\n  let mask = if flag then (1,2,3,4) else (5,6,7,8)\n  Prim.bytesSpan b 0 2 mask"
+
+let dynamicText = "let f s mask = Prim.stringBytesAll s 0 0 mask 8"
+
+let path = Library.key "TextCells"
+
+let run text options db =
+  let source = Bytes.fromString ("module TextCells\n" ++ text)
+  let ready = FunctionalBackend.put path source (FunctionalBackend.configure options db)
+  FunctionalWorkspace.run ScalarWorkspace.Objects [path] ready
+
+let entry run = Dict.get "TextCells.f" run.output.objects
+
+let table item = String.take 6 item.name = "class_"
+
+let verify text options symbol arity expected =
+  let result = run text options (FunctionalBackend.empty 2048)
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf (Global.name "TextCells" "f")) result.db
+  match (entry result, reply.result) with
+  | (Some { data = constants, functions = fn :: _ | _ }, Ok (FunctionalBackend.Function def)) ->
+    let target op =
+      match op with
+      | Machine.Call sig values ->
+        sig.name = symbol && List.length values = arity && List.length sig.params = arity
+      | _ -> false
+    let ops = ScalarCodeTests.operations fn
+    let valid =
+      match expected with
+      | Some bits ->
+        match List.filter table constants with
+        | [data] ->
+          data.bytes = NativeClasses.encode bits && not data.export && not data.writable && List.isEmpty data.relocations && List.member (Machine.Address data.name) ops
+        | _ -> false
+      | None -> not (List.any table constants)
+    Expect.isTrue (text ++ " " ++ String.join " " (ScalarCodeTests.calls fn)) (List.isEmpty result.output.diagnostics && OwnershipVerify.check def = Ok () && List.any target ops && valid)
+  | _ -> Expect.fail text
+
+let changed _ =
+  let base = FunctionalBackend.empty 2048
+  let other = "let f s = Prim.stringBytesAll s 0x8000000000000000 0 0x20000000000 9"
+  let first = run fixedText enabled base
+  let second = run other enabled first.db
+  let restored = run fixedText enabled second.db
+  Expect.isTrue "a one-bit edit changes the table and reverts cleanly" (List.isEmpty second.output.diagnostics && entry first <> entry second && second.output = (run other enabled base).output && restored.output = first.output)
+
+let agrees words =
+  let (a, b, c, d) = words
+  let mask = [| a, b, c, d |]
+  let data = NativeClasses.encode words
+  let check byte =
+    let word = Array.unsafeGet (byte / 64) mask
+    let bit = Int.and word (Int.shiftLeft 1 (byte % 64)) <> 0
+    let group = Bytes.unsafeGet (256 + 16 * (byte / 128) + byte % 16) data
+    let vector = Int.and group (Int.shiftLeft 1 ((byte / 16) % 8)) <> 0
+    let scalar = Bytes.unsafeGet byte data
+    vector = bit && scalar = (if bit then 1 else 0)
+  Expect.isTrue "every byte has one consistent scalar and vector answer" (Bytes.length data = 288 && List.all check (List.range 0 256))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "compiled byte membership" [
+  Test.test "the borrowed span uses all four full-width literal words" (fun _ ->
+    verify fixedSpan enabled "fai_bytes_span_table" 4 (Some (0x8000000000000000, 0x7fffffffffffffff, -1, -1))),
+  Test.test "a literal String class uses a two-argument reader" (fun _ ->
+    verify fixedText enabled "fai_string_bytes_all_table" 2 (Some (0x8000000000000000, 0, 0x20000000000, 8))),
+  Test.test "a selected tuple keeps the dynamic span" (fun _ ->
+    verify dynamicSpan enabled "fai_bytes_span_raw" 4 None),
+  Test.test "one unknown word keeps the dynamic String reader" (fun _ ->
+    verify dynamicText enabled "fai_string_bytes_all_raw" 5 None),
+  Test.test "disabling static storage keeps the original span operands" (fun _ ->
+    verify fixedSpan { enabled with staticData = false } "fai_bytes_span_raw" 4 None),
+  Test.test "a changed literal invalidates just its table" changed,
+  Test.test "the high bit of every word survives the signed boundary" (fun _ ->
+    agrees (0x8000000000000000, 0x8000000000000000, 0x8000000000000000, 0x8000000000000000)),
+  Test.property "scalar and vector classes agree at all 256 positions" (Test.tuple4 Test.int Test.int Test.int Test.int) agrees
+]

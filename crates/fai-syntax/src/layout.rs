@@ -776,9 +776,14 @@ mod proptests {
     use fai_span::SourceId;
     use proptest::prelude::*;
 
-    use super::{PositionCursor, layout};
+    use super::PositionCursor;
     use crate::lex;
     use crate::token::{Token, TokenKind};
+
+    fn layout(source: SourceId, text: &str, tokens: &[Token]) -> super::Layout {
+        fai_test_cases::program("syntax", text, "layout", ());
+        super::layout(source, text, tokens)
+    }
 
     fn is_virtual(kind: TokenKind) -> bool {
         matches!(kind, TokenKind::LayoutOpen | TokenKind::LayoutSep | TokenKind::LayoutClose)

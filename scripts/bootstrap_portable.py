@@ -409,6 +409,7 @@ def run(target, no_build):
         "third": b["executable"], "snapshot": b["snapshot"]["sha256"], "objects": len(b["objects"]),
         "semantics": semantics(b), "manifest": manifest, "client": info,
         "packageProducts": package_results(folder / "compatibility", observations, b),
+        "numericCallbacks": json.loads((folder / "compatibility/numeric-callbacks.json").read_bytes()),
         "catalog": rebuild.digest(json.loads((folder / "compatibility/catalog-inputs.json").read_bytes())),
         "archive": compiler.file_digest(folder / "candidate.zip"),
         "compatibility": observations, "host": metadata["compiler"], "linker": a["linker"],
@@ -475,6 +476,8 @@ def verify_reports(folder, commit):
             for field in sorted(shared):
                 check(shared[field] == observed[field], f"{host}: different compiler semantics: {field}")
         check(compatibility.required() == set(row["compatibility"]), f"{host}: incomplete client comparisons")
+        check(row.get("numericCallbacks") == compatibility.numeric_expected(),
+              f"{host}: incorrect higher-order integer results")
         work = row["workspace"]
         check(work["check"]["cold"] > work["check"]["warm"] == work["retained"]["recomputed"] == 0
               and work["initial"]["index"] == work["retained"]["index"]

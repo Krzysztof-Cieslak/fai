@@ -1304,8 +1304,12 @@ mod proptests {
     use fai_span::SourceId;
     use proptest::prelude::*;
 
-    use super::lex;
     use crate::token::TokenKind;
+
+    fn lex(source: SourceId, text: &str) -> super::Lexed {
+        fai_test_cases::program("syntax", text, "lex", ());
+        super::lex(source, text)
+    }
 
     /// Operator and punctuation lexemes paired with the single token they form.
     const OPERATORS: &[(&str, TokenKind)] = &[

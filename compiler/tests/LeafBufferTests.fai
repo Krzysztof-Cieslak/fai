@@ -1,0 +1,59 @@
+module LeafBufferTests
+
+let array = Library.key "Array"
+
+let source =
+  "module Array\npublic repeat : Int -> 'a -> Array 'a\nlet repeat n x = Prim.arrayRepeat n x\npublic length : Array 'a -> Int\nlet length xs = Prim.arrayLength xs\npublic unsafeSet : Int -> 'a -> Array 'a -> Array 'a\nlet unsafeSet i x xs = Prim.arraySet xs i x\npublic push : 'a -> Array 'a -> Array 'a\nlet push x xs = Prim.arrayPush xs x"
+
+let base = FunctionalBackend.put array (Bytes.fromString source) (FunctionalBackend.empty 4096)
+
+let run text db =
+  let program = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M", array] program
+
+let f = Global.name "M" "f"
+
+let test text expected =
+  let result = run text base
+  let (db, answer) = Query.get (FunctionalBackend.OwnershipOf f) result.db
+  let (_, wire) = Query.get (FunctionalBackend.WorkerUnit NativeTarget.LinuxX64 f) db
+  match (answer.result, wire.result, Dict.get "M.f" result.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Ok (FunctionalBackend.Encoded bytes), Some ({ functions = fn :: _ | _ } as code)) ->
+    let leaf step =
+      match step with
+      | Owned.Eval { op = Anf.Native DataOp.RepeatLeaf _ | _ } _ -> true
+      | _ -> false
+    let steps = List.concatMap (fun b -> b.steps) def.entry.blocks
+    let calls = ScalarCodeTests.calls fn
+    let worker = MachineJson.jitUnit NativeTarget.LinuxX64 code
+    Expect.isTrue (text ++ " " ++ String.join " " calls) (List.isEmpty result.output.diagnostics && OwnershipVerify.check def = Ok () && List.any leaf steps = expected && List.member "fai_free" calls = expected && List.member "fai_drop" calls && bytes = worker && String.contains worker "\"fai_free\"" = expected)
+  | _ -> Expect.fail text
+
+let pass value = "let f n =\n  let xs = Array.repeat n " ++ value ++ "\n  Array.length xs"
+
+let edited _ =
+  let first = run (pass "true") base
+  let next = run (pass "1") first.db
+  let back = run (pass "true") next.db
+  Expect.isTrue "a different element class changes the final release" (List.isEmpty first.output.diagnostics && List.isEmpty next.output.diagnostics && next.output.objects <> first.output.objects && next.output = (run (pass "1") base).output && back.output = first.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "release of repeated array buffers" [
+  Test.test "a repeated Unit array has no child references" (fun _ -> test (pass "()") true),
+  Test.test "a Char array has no child references" (fun _ -> test (pass "'λ'") true),
+  Test.test "a Float array stores all of its payload bits inline" (fun _ ->
+    test (pass "(-0.0)") true),
+  Test.test "a Bool update preserves the element class" (fun _ ->
+    test "let f n =\n  let xs = Array.repeat n false\n  let ys = Array.unsafeSet 0 true xs\n  Array.length ys" true),
+  Test.test "a shared Bool buffer keeps the ordinary final-owner guard" (fun _ ->
+    test "let f n =\n  let xs = Array.repeat n true\n  let ys = Array.unsafeSet 0 false xs\n  Array.length xs + Array.length ys" true),
+  Test.test "a full-width integer remains a child" (fun _ ->
+    test (pass "9223372036854775807") false),
+  Test.test "an immediate integer cannot classify later writes" (fun _ ->
+    test "let f n =\n  let xs = Array.repeat n 1\n  let ys = Array.unsafeSet 0 9223372036854775807 xs\n  Array.length ys" false),
+  Test.test "a repeated String keeps ordinary child release" (fun _ ->
+    test (pass "\"text\"") false),
+  Test.test "a type variable cannot prove a buffer has no children" (fun _ ->
+    test "let f n x =\n  let xs = Array.repeat n x\n  Array.length xs" false),
+  Test.test "changing the element type restores ordinary cleanup" edited
+]

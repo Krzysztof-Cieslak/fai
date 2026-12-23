@@ -1,0 +1,113 @@
+module TextTableTests
+
+let path = Library.key "TextPairs"
+
+let source =
+  "module TextPairs\npublic opaque type Table = | Storage Int\npublic fromList : List (String * String) -> Table\nlet fromList values = Prim.textPairsFromList values"
+
+let base =
+  let db = FunctionalBackend.packages Dict.empty (FunctionalBackend.empty 4096)
+  FunctionalBackend.put path (Bytes.fromString source) db
+
+let compile text options db =
+  let loaded = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+  FunctionalWorkspace.run ScalarWorkspace.Objects [
+    "M",
+    path
+  ] (FunctionalBackend.configure options loaded)
+
+let descriptor = (8, "FAI_TEXT_PAIRS_DESC")
+
+let tables batch = List.filter (fun item -> List.member descriptor item.relocations) batch.data
+
+let literal = "let f _ = TextPairs.fromList [(\"X\", \"one\"), (\"x\", \"雪\"), (\"\", \"\")]"
+
+let enabled = FunctionalOptimize.enabled
+
+let inspect text condition =
+  let run = compile text enabled base
+  match Dict.get "M.f" run.output.objects with
+  | Some ({ functions = fn :: _ | _ } as batch) ->
+    Expect.isTrue text (List.isEmpty run.output.diagnostics && condition batch (ScalarCodeTests.calls fn))
+  | _ -> Expect.fail (String.join "; " (List.map (fun d -> d.issue.message) run.output.diagnostics))
+
+let table source = NativeLayout.bytes [NativeLayout.immortal, 0, 40, source, 1]
+
+let fixed data = not data.export && not data.writable && data.align = 8
+
+let empty _ =
+  inspect "let f _ = TextPairs.fromList []" (fun batch calls ->
+    match tables batch with
+    | [value] ->
+      fixed value && value.bytes = table 1 && value.relocations = [descriptor] && List.isEmpty calls
+    | _ -> false)
+
+let cell tag tail =
+  let header = Int.or NativeLayout.immortal (NativeLayout.header tag 2 - 1)
+  NativeLayout.bytes [header, 0, tail]
+
+let follows graph name values =
+  match (Dict.get name graph, values) with
+  | (Some node, (key, value) :: rest) ->
+    match node.relocations with
+    | (8, pair) :: later ->
+      let head =
+        match Dict.get pair graph with
+        | Some fields ->
+          fixed fields && fields.bytes = cell 0 0 && fields.relocations = [
+            (8, NativeLayout.textName key),
+            (16, NativeLayout.textName value)
+          ]
+        | None -> false
+      let tail =
+        match (rest, later) with
+        | ([], []) -> node.bytes = cell 1 1
+        | (_ :: _, [(16, next)]) -> node.bytes = cell 1 0 && follows graph next rest
+        | _ -> false
+      head && tail && fixed node
+    | _ -> false
+  | _ -> false
+
+let contents _ =
+  let verify batch calls =
+    match tables batch with
+    | [{ relocations = [desc, (24, root)] | _ } as data] ->
+      let graph = Dict.fromList (List.map (fun entry -> (entry.name, entry)) batch.data)
+      desc = descriptor && fixed data && data.bytes = table 0 && List.isEmpty calls && follows graph root [
+        ("X", "one"),
+        ("x", "雪"),
+        ("", "")
+      ]
+    | _ -> false
+  inspect literal verify
+
+let dynamic text =
+  inspect text (fun batch calls ->
+    List.isEmpty (tables batch) && List.member "fai_text_pairs_from_list" calls)
+
+let edit _ =
+  let initial = compile literal enabled base
+  let disabled = { enabled with staticData = false }
+  let ordinary = compile literal disabled initial.db
+  let warm = compile literal enabled ordinary.db
+  let changed = "let f value = TextPairs.fromList [(\"X\", value)]"
+  let update = compile changed enabled warm.db
+  let restored = compile literal enabled update.db
+  let size run =
+    match Dict.get "M.f" run.output.objects with
+    | Some batch -> List.length (tables batch)
+    | None -> -1
+  Expect.isTrue "storage controls and edits replace every dependent address" (size initial = 1 && size ordinary = 0 && warm.output = initial.output && size update = 0 && update.output = (compile changed enabled base).output && restored.output = initial.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "permanent list-backed text pairs" [
+  Test.test "an empty list is the tagged source and the storage marker" empty,
+  Test.test "the table owns the ordered literal graph through relocations" contents,
+  Test.test "a dynamic tuple field keeps the table local" (fun _ ->
+    dynamic "let f value = TextPairs.fromList [(\"X\", value)]"),
+  Test.test "a merge with a dynamic list cannot pick a permanent input" (fun _ ->
+    dynamic "let f flag value = TextPairs.fromList (if flag then [(\"X\", \"one\")] else [(\"X\", value)])"),
+  Test.test "a retained input list is never replaced with a constant" (fun _ ->
+    dynamic "let f xs = (TextPairs.fromList xs, xs)"),
+  Test.test "turning off permanent storage and editing a field invalidate the image" edit
+]

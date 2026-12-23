@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 
 from bootstrap_native import check
+import bootstrap_bridges as bridges
 import bootstrap_corpus
 import bootstrap_differences as differences
 import bootstrap_history as history
@@ -20,9 +21,11 @@ import bootstrap_observations as observations
 import bootstrap_origins as origins
 from bootstrap_observations import Difference, same
 import bootstrap_rebuild as rebuild
+import bootstrap_rejections as rejections
 import bootstrap_scalar as scalar
 import bootstrap_services as services
 import bootstrap_space as space
+import bootstrap_tail as tail
 import compiler
 
 
@@ -57,6 +60,9 @@ CONTROLS = {
     },
     "no-borrow": {
         "fai-rc": ("borrow_slots::tests::releasing_the_parent_before_the_field_keeps_release_order",),
+    },
+    "no-map-reuse": {
+        "fai-rc": ("cases::lenpres_map_does_not_preserve",),
     },
 }
 
@@ -270,9 +276,12 @@ def syntax_result(case, results):
     diff, formatted, identity = results[hashlib.sha256(text.encode()).hexdigest()]
     if diff:
         raise Difference("syntax", "matching observations", diff)
+    proof = {"syntax": identity}
     if case["kind"] == "format":
+        check(case.get("query") is True and isinstance(formatted, str), "missing formatter observation")
         same("format", case["expected"], formatted)
-    return {case["kind"]: 1}, {"syntax": identity}
+        proof["answer"] = formatted
+    return {case["kind"]: 1}, proof
 
 
 def request(process, action, args):
@@ -355,6 +364,7 @@ class Session:
         self.inspections = {}
         self.fixtures = {}
         self.origins = {}
+        self.rejected = {}
         self.fixture_tools = None
         self.measurements = None
         self.control = control
@@ -423,6 +433,16 @@ class Session:
         if kind == "nativeObject":
             check(intrinsics.coff_case(case), "invalid object observation")
             return {"coffObject": 1}, self.fixture_tools["coff"]
+        if kind == "invalidCore" or (kind == "instructions" and rejections.matches(case, self.rejected)):
+            row = self.rejected[rejections.key(case)]
+            facts = {"recovery": row, "driver": self.fixture_tools}
+            if kind == "instructions":
+                ir = observations.verify_native("M." + case["name"], row, self.tools, self.oracle,
+                                                self.folder, inspect=True)
+                self.record_instructions(case, ir)
+                facts.update(ir)
+                facts["request"] = observations.instruction_bytes(row).decode()
+            return rejections.compare(case, facts), facts
         if kind in origins.KINDS:
             key = rebuild.digest(origins.identify(case)[0])
             info = origins.measure(case, self.origins[key])
@@ -459,7 +479,19 @@ class Session:
                 return counts, values
             return counts, {"execution": values}
         row, info = self.inspect(case, paths)
+        if kind == "rejection":
+            counts = observations.frontend(case, row, paths[0])
+            return counts, {"diagnostics": [[d["code"], *d["span"]] for d in row["diagnostics"]]}
         info = differences.retain(case, row, info)
+        if kind == "valueBridge":
+            evidence = {**info, "bridge": {key: row[key] for key in ("typed", "definition", "batch")}}
+            return bridges.verify(case, evidence), evidence
+        if kind == "tailGraph":
+            proof = {**info, "comparison": {key: row[key] for key in ("definition", "batch")}}
+            try:
+                return tail.compare(case, proof), proof
+            except Difference as delta:
+                return {}, {**proof, "difference": vars(delta)}
         if kind == "retainedResult":
             ident = row["module"] + "." + case["name"]
             control = request(self.process("no-inline"), "inspect", [ident, *paths])
@@ -702,6 +734,8 @@ def control_results(mode, subset, results):
                   and not sample.get("controls"), f"{test}: missing successful {mode} assertion")
             if mode == "no-static" and binary == "fai-tests::perceus_space":
                 space.chunk_control(inputs, ordinary, sample)
+            elif mode == "no-map-reuse":
+                differences.map_control(inputs, ordinary, sample)
             elif mode == "no-static":
                 field = "execution" if key == "originalAssertions" else "answer"
                 def allocations(record):
@@ -725,7 +759,7 @@ def run(root, tools, oracle, programs, corpus, directory, *, control=None):
         if any(case["kind"] in space.KINDS for group in corpus.values()
                for cases in group.values() for case in cases):
             active.measurements = space.Worker(root, tools, Path(tmp))
-        active.fixtures, active.fixture_tools, active.origins = intrinsics.prepare(
+        active.fixtures, active.fixture_tools, active.origins, active.rejected = intrinsics.prepare(
             root, tools, corpus, Path(tmp) / "intrinsics")
         syntax = syntax_cases(root, corpus, tools, oracle, Path(tmp))
         for binary, group in sorted(corpus.items()):
@@ -817,9 +851,41 @@ def inventory(corpus, results, *, check_controls=True):
             recorded = result["observations"]
             same(identity, [rebuild.digest(case) for case in cases], [item["input"] for item in recorded])
             types = []
-            for case, item in zip(cases, recorded, strict=True):
+            for index, (case, item) in enumerate(zip(cases, recorded, strict=True)):
                 kind = case["kind"]
                 same("observation kind", kind, item["kind"])
+                if kind == "format":
+                    check(case.get("query") is True and result.get("queryAssertions") is True,
+                          "missing formatter assertion replay")
+                    same("measured formatter result", case["expected"], item["evidence"]["answer"])
+                if kind == "rejection":
+                    same("rejected source location", sorted(case["expected"]), sorted(item["evidence"]["diagnostics"]))
+                if kind == "invalidCore" or "recovery" in item.get("evidence", {}):
+                    check(index > 0 and cases[index - 1]["kind"] == "rejection"
+                          and rejections.key(cases[index - 1]) == rejections.key(case),
+                          "backend recovery needs a refusal of the same source")
+                    same("rejected input observations", rejections.compare(case, item["evidence"]), item["assertions"])
+                if kind == "instructions" and index > 0 and cases[index - 1]["kind"] == "rejection":
+                    check("recovery" in item["evidence"] and result.get("instructionAssertions") is True,
+                          "missing rejected instruction replay")
+                if kind == "valueBridge":
+                    check(index > 0 and cases[index - 1] == {**case, "kind": "abi", "query": True},
+                          "a first-class bridge needs the same Rust ABI query")
+                    bridges.paired(case, recorded[index - 1], item)
+                if kind == "tailGraph":
+                    [fn] = case["expected"]
+                    check(index > 0 and cases[index - 1] == {**case, "kind": "rc", "expected": len(fn["params"])},
+                          "a list loop comparison needs the same checked reference body")
+                    facts = item["evidence"]
+                    for key in ("owned", "batch", "object", "worker", "typed", "blocks"):
+                        same("list loop " + key, recorded[index - 1]["evidence"][key], facts[key])
+                    try:
+                        counts = tail.compare(case, facts)
+                    except Difference as delta:
+                        same("recorded list loop difference", vars(delta), item.get("difference"))
+                    else:
+                        check("difference" not in item, "spurious list loop difference")
+                        same("list loop observations", counts, item["assertions"])
                 if kind in origins.KINDS:
                     facts = item["evidence"]
                     observed = origins.measure(case, facts["fixture"])

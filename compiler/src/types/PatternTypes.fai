@@ -117,6 +117,9 @@ let check ctx pattern expected before =
     | Functional.As inner name -> bind ctx site name expected (check ctx inner expected state)
     | Functional.Test literal ->
       Constraints.expect ctx site (Functional.literalType literal) expected state
+    | Functional.InvalidIntegerPattern ->
+      let failed = Constraints.error ctx site "FAI1005" "invalid integer pattern" state
+      Constraints.expect ctx site "Int" expected failed
     | Functional.Either alternatives ->
       List.foldl (fun current arm -> check ctx arm expected current) state alternatives
     | Functional.TuplePattern children ->
@@ -191,6 +194,7 @@ let coverage ctx site patterns problems state =
           false
         else
           match pat with
+          | Functional.Pattern _ Functional.InvalidIntegerPattern -> true
           | Functional.Pattern _ (Functional.RecordPattern _ _) -> problem.reason.code = "FAI3001"
           | Functional.Pattern _ (Functional.Case name _) -> not (Dict.member name ctx.constructors)
           | _ -> false

@@ -206,7 +206,8 @@ let lambda ctx site parameters body state =
   let typed = Constraints.same ctx body entry.result result first
   let (effect, second) = Constraints.effect ctx site Set.empty typed
   let last = Constraints.unify ctx site "FAI5001" entry.effect effect second
-  (entry.value, { last with performed = state.performed })
+  let (observed, next) = Constraints.returned entry result last
+  (observed.value, { next with performed = state.performed })
 
 binary : Context -> Int -> String -> Int -> Int -> State -> Poly.Id * State
 let binary ctx site symbol left right state =
@@ -347,6 +348,12 @@ let instance ctx site name entries state =
 expression : Context -> Int -> Functional.Op -> State -> Poly.Id * State
 let expression ctx site op state =
   match op with
+  | Functional.Incomplete ->
+    Constraints.atom "{error}" (Constraints.error ctx site "FAI1020" "expected an expression" state)
+  | Functional.InvalidInteger ->
+    let failed = Constraints.error ctx site "FAI1005" "invalid integer" state
+    let (ty, next) = Constraints.fresh ctx failed
+    (ty, numeric ctx site ty next)
   | Functional.Constant (Functional.Number _) ->
     let (ty, next) = Constraints.fresh ctx state
     (ty, numeric ctx site ty next)

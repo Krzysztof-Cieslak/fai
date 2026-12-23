@@ -2,6 +2,7 @@ module NativeFunction
 
 type Context = {
   affine : NativeAffine.Limits,
+  binary : Set Int,
   callback : Option (NativeCallback.Target * Int),
   cells : NativeCells.Sites,
   choices : Dict Int ScalarSelect.Choice,
@@ -16,7 +17,7 @@ type Context = {
   invariant : Dict Int Int,
   labels : Dict Int Flow.Label,
   lifted : Dict Int Int,
-  literals : Dict Int NativeLiterals.Reference,
+  literals : NativeLiterals.Objects,
   locals : Dict Int NativeCount.Local,
   permanent : Set Int,
   prefix : List Int,
@@ -140,13 +141,19 @@ let operation ctx state binding reuse =
       ([first (List.drop (Anf.owners (rep base)) (group base))], builder)
     | Anf.Niche | Anf.PointerOption -> one (NativeOps.optionTag (rep base) (reg base) builder)
     | _ -> one (NativeOps.discriminant layout (reg base) builder)
-  | Anf.Field base index _ ->
+  | Anf.Field base index width ->
     if Set.member binding.id ctx.fn.loans then
       let (slot, a) = NativeOps.constant (2 * index + 1) builder
       one (NativeOps.call "fai_data_peek" [reg base, slot] a)
+    else if NativeFields.direct ctx.binary ctx.fn.original base width binding.id then
+      one (NativeFields.acquire (reg base) index builder)
     else
       one (NativeOps.field (reg base) index builder)
-  | Anf.FieldAt base index -> one (NativeOps.call "fai_data_field" [reg base, reg index] builder)
+  | Anf.FieldAt base index ->
+    if ctx.definition.native && NativeFields.getter ctx.fn binding.id then
+      one (NativeFields.dynamic (reg base) (reg index) builder)
+    else
+      one (NativeOps.call "fai_data_field" [reg base, reg index] builder)
   | Anf.UpdateAt base index replacement ->
     let (offset, next) = NativeOps.box Anf.Raw (reg index) builder
     one (NativeOps.call "fai_record_update" [reg base, offset, reg replacement] next)
@@ -201,6 +208,16 @@ let operation ctx state binding reuse =
     nativeResult "fai_regex_slice_parts_borrowed" (List.map reg args) builder
   | Anf.Native DataOp.TextPairsParts args ->
     nativeResult "fai_text_pairs_from_ranges_parts" (List.map reg args) builder
+  | Anf.Native (DataOp.SpanBytes | DataOp.TextClass as code) args ->
+    match Dict.get binding.id ctx.literals.classes with
+    | None -> one (NativeData.operation false code (List.map reg args) builder)
+    | Some label ->
+      let (ptr, next) = NativeOps.address label builder
+      if code = DataOp.TextClass then
+        one (NativeOps.call "fai_string_bytes_all_table" [reg (first args), ptr] next)
+      else
+        let bounds = List.map reg (List.take 3 args)
+        one (NativeOps.call "fai_bytes_span_table" (List.append bounds [ptr]) next)
   | Anf.Native (DataOp.SetAt kind proof as code) [array, index, item] ->
     if Set.member binding.id ctx.unique then
       one (NativeData.overwrite kind proof (reg array) (reg index) (reg item) builder)
@@ -296,7 +313,7 @@ let step ctx state action =
     computed { next with layouts = Dict.insert id raw next.layouts } id result
   | Owned.Eval binding storage ->
     let (value, next) =
-      match Dict.get binding.id ctx.literals with
+      match Dict.get binding.id ctx.literals.slots with
       | Some (NativeLiterals.Word n) -> one (NativeOps.constant n state.builder)
       | Some (NativeLiterals.Address name) -> one (NativeOps.address name state.builder)
       | None -> operation ctx state binding (token state storage)
@@ -575,12 +592,12 @@ let emit definition fn =
       NativeLayout.uniform (NativeLayout.lifted fn.original.id)
   let frame = NativeLayout.frame fn
   let decimals = NativeDecimal.analyze definition.stack frame fn
+  let all = List.concatMap (fun block -> block.bindings) fn.original.blocks
   let literals =
     if definition.staticData then
-      NativeLiterals.collect signature.name definition.calls fn
+      NativeLiterals.collect signature.name definition.calls fn all
     else
       NativeLiterals.disabled
-  let all = List.concatMap (fun block -> block.bindings) fn.original.blocks
   let scalars = NativeScalar.inspect fn.original all
   let selection = ScalarSelect.analyze scalars fn
   let target =
@@ -625,6 +642,7 @@ let emit definition fn =
   let invariant = Dict.fromList (List.zip arrays bits)
   let context = {
     affine = NativeAffine.limits affine (List.drop (List.length fixed) carried),
+    binary = if definition.native then List.foldl NativeFields.binary Set.empty all else Set.empty,
     callback = Option.map (fun info ->
       (info, Option.withDefault (-1) (List.head header.params))) target,
     cells = cells,
@@ -640,7 +658,7 @@ let emit definition fn =
     invariant = invariant,
     labels = labels,
     lifted = List.foldl lifted Dict.empty all,
-    literals = literals.slots,
+    literals = literals,
     locals = List.foldl (NativeCount.local fn.original.repr) Dict.empty all,
     permanent = permanent,
     prefix = carried,

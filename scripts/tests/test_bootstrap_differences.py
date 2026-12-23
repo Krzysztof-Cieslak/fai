@@ -1,6 +1,7 @@
 """Reject changes that leave a Rust assertion failing for a different reason."""
 
 from copy import deepcopy
+import hashlib
 from pathlib import Path
 import sys
 import tempfile
@@ -151,6 +152,100 @@ class ComparisonTests(unittest.TestCase):
     def test_an_unrelated_case_does_not_attach_an_unchecked_witness(self):
         self.case["kind"] = "ownership"
         self.assertIs(differences.retain(self.case, self.row, self.proof), self.proof)
+
+
+class MappedLengthTests(unittest.TestCase):
+    def setUp(self):
+        def step(result, op, *args):
+            return ["eval", result, 10, op, list(args), None]
+
+        self.start = {"label": 0, "steps": [step(4, ["compare", "<"], 0, 1)], "exit": ["branch", 4, 1, 2]}
+        self.done = {"label": 2, "steps": [], "exit": ["return", 3]}
+        self.items = [step(5, ["native", ["takeSlot", "int", "proven"]], 3, 0),
+                      step(6, ["literal", 1]), step(7, ["arithmetic", "+"], 0, 6),
+                      step(8, ["arithmetic", "+"], 5, 5),
+                      step(9, ["native", ["putSlot", "int", "proven"]], 3, 0, 8)]
+        self.body = {"label": 1, "steps": self.items, "exit": ["recur", [7, 1, 2, 9]]}
+        self.loop = {"parameters": [0, 1, 2, 3], "blocks": [self.start, self.done, self.body]}
+
+    def test_slot_replacement_preserves_length(self):
+        differences.map_loop(self.loop, True)
+
+    def test_builder_reads_the_original_and_appends_to_the_destination(self):
+        self.items[0][3:5] = [["native", ["get", "int", "proven"]], [2, 0]]
+        self.items[4][3:5] = [["native", ["pushReserved", "int", "proven"]], [3, 8]]
+        differences.map_loop(self.loop, False)
+
+    def test_a_wrong_limit_cannot_justify_a_transfer(self):
+        self.start["steps"][0][4] = [0, 2]
+        with self.assertRaisesRegex(Difference, "iteration limit"):
+            differences.map_loop(self.loop, True)
+
+    def test_an_unreachable_restoration_cannot_prove_completion(self):
+        self.start["exit"][2:] = [2, 1]
+        with self.assertRaisesRegex(Difference, "completed destination"):
+            differences.map_loop(self.loop, True)
+
+    def test_the_destination_cannot_be_the_original_source(self):
+        self.done["exit"][1] = 2
+        with self.assertRaisesRegex(Difference, "completed destination"):
+            differences.map_loop(self.loop, True)
+
+    def test_the_same_slot_must_be_restored(self):
+        self.items[-1][4][1] = 7
+        with self.assertRaisesRegex(Difference, "write mapped element"):
+            differences.map_loop(self.loop, True)
+
+    def test_the_value_must_be_doubled(self):
+        self.items[3][4] = [5, 6]
+        with self.assertRaisesRegex(Difference, "double the element"):
+            differences.map_loop(self.loop, True)
+
+    def test_the_limit_must_be_invariant(self):
+        self.body["exit"][1][1] = 7
+        with self.assertRaisesRegex(Difference, "map back edge"):
+            differences.map_loop(self.loop, True)
+
+    def test_the_original_cursor_cannot_be_reused_on_the_back_edge(self):
+        self.body["exit"][1][0] = 0
+        with self.assertRaisesRegex(Difference, "map back edge"):
+            differences.map_loop(self.loop, True)
+
+    def test_the_updated_owner_must_reach_the_next_iteration(self):
+        self.body["exit"][1][3] = 3
+        with self.assertRaisesRegex(Difference, "map back edge"):
+            differences.map_loop(self.loop, True)
+
+
+class MappedEntryTests(unittest.TestCase):
+    def check(self, reuse, *, target=None, stores=None):
+        name = "M.double$loop$9"
+        symbol = "ff_" + hashlib.sha256(name.encode()).hexdigest() + ("_ii_v_v" if reuse else "_iibv_v")
+        signature = {"name": symbol, "params": ["i64"] * (3 if reuse else 4), "returns": ["i64"]}
+        caller = {"imports": [signature],
+                  "functions": [{"blocks": [{"ops": [{"call": [target or symbol, []]}]}]}]}
+        offsets = stores if stores is not None else [32, 32] if reuse else [32, 24]
+        writes = [{"store": [0, 2, offset]} for offset in offsets]
+        loop = {"functions": [{"signature": signature, "blocks": [{"ops": writes}]}]}
+        differences.map_entry(caller, loop, name, reuse)
+
+    def test_a_take_and_restore_both_address_the_element_area(self):
+        self.check(True)
+
+    def test_a_builder_advances_the_length_after_writing_the_element(self):
+        self.check(False)
+
+    def test_an_unused_import_cannot_prove_the_call(self):
+        with self.assertRaisesRegex(Difference, "map loop call"):
+            self.check(True, target="ff_different")
+
+    def test_a_slot_transfer_must_not_increment_the_length(self):
+        with self.assertRaisesRegex(Difference, "map array writes"):
+            self.check(True, stores=[32, 24])
+
+    def test_a_builder_must_extend_its_initialized_prefix(self):
+        with self.assertRaisesRegex(Difference, "map array writes"):
+            self.check(False, stores=[32])
 
 
 class UpdateTests(unittest.TestCase):

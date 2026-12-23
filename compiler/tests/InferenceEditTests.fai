@@ -33,9 +33,31 @@ let fieldOrder _ =
   let ty revision = Option.map (fun sig -> TypeDisplay.show sig.scheme) (lookup "make" revision)
   Expect.isTrue "canonical field order preserves the inferred interface" (ty first = Some "{ a : List 'a, z : List 'b }" && ty first = ty second && inferred "make" second && not (inferred "use" second) && second.output = (run (source "a = [], z = []") empty).output && inferred "use" changed && ty changed = Some "{ a : List 'a, z : Bool }" && changed.output = (run (source "a = [], z = true") empty).output && restored.output = first.output)
 
+let source row =
+  "public run : ('a -> 'b" ++ row ++ ") -> 'a -> 'b" ++ row ++ "\nlet run action input = action input"
+
+let actionTypes revision =
+  let key = FunctionalBackend.Frontend (FunctionalQueries.Typed (Global.name "M" "run"))
+  let (_, answer) = Query.get key revision.db
+  match answer.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Checked typed)) ->
+    match Dict.get typed.body.root typed.body.nodes with
+    | Some (Functional.Application action [input]) ->
+      Some (typed.signature.scheme, Dict.values typed.locals, Dict.get action typed.types, Dict.get input typed.types, Dict.get typed.body.root typed.types)
+    | _ -> None
+  | _ -> None
+
+let forwardedIdentity _ =
+  let program = run (source " / 'e") empty
+  match actionTypes program with
+  | Some (scheme, [callback, argument], Some callee, Some input, Some result) ->
+    match Poly.split 2 scheme with
+    | Some ([expected, first], Poly.Parameter id, last) ->
+      Expect.isTrue "the declared row links both arrows, binder and use" (first = argument && last = result && callback = expected && callee = callback && first = input && callback = Poly.arrow first (Poly.Parameter id) last && first <> last && List.isEmpty program.output.diagnostics)
+    | _ -> Expect.fail "missing forwarded effect"
+  | _ -> Expect.fail "missing callback or application"
+
 let forwarded _ =
-  let source row =
-    "public run : ('a -> 'b" ++ row ++ ") -> 'a -> 'b" ++ row ++ "\nlet run action input = action input"
   let first = run (source "") empty
   let edit = source " / 'e"
   let warm = run edit first.db
@@ -43,7 +65,9 @@ let forwarded _ =
   let local revision =
     let bindings = Dict.getOr [] (Global.name "M" "run") revision.output.locals
     Option.map TypeDisplay.show (Dict.get "action" (Dict.fromList bindings))
-  Expect.isTrue "the argument and result share the written effect" (local first = Some "'a -> 'b" && local warm = Some "'a -> 'b / 'e" && inferred "run" warm && warm.output = (run edit empty).output && restored.output = first.output)
+  let clean = run edit empty
+  let moved = run ("// λ\n" ++ edit) warm.db
+  Expect.isTrue "the argument and result share the written effect" (local first = Some "'a -> 'b" && local warm = Some "'a -> 'b / 'e" && inferred "run" warm && warm.output = clean.output && actionTypes first <> actionTypes warm && actionTypes warm = actionTypes clean && actionTypes moved = actionTypes warm && not (inferred "run" moved) && actionTypes restored = actionTypes first && restored.output = first.output)
 
 let promise _ =
   let source effect =
@@ -117,6 +141,7 @@ let tests = Test.describe "incremental inference" [
   Test.test "unchanged forcing effects stop at the inferred interface" forcing,
   Test.test "reordered record fields preserve the use site's type" fieldOrder,
   Test.test "a forwarded effect survives local type collection after an edit" forwarded,
+  Test.test "the local callback and its application share the declared effect" forwardedIdentity,
   Test.test "a returned callback retains its promised effects across files" promise,
   Test.test "an imported alias cycle points to the closing type reference" aliasCycle
 ]

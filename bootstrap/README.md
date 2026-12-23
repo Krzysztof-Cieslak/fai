@@ -578,6 +578,27 @@ The comparison retains several kinds of evidence:
   captured variables and exact literal bits. The ownership comparison separately
   checks field representations, parameter loans, cursor provenance, storage
   tokens and control transfers. The Rust verifier checks the projected paths.
+- First-class result tests follow the emitted wrapper from its argument loads
+  to its return. Distinct input and return words expose reordered fields,
+  repeated conversions and early releases. Both possible `Result` tags are
+  checked, including the tag a constant producer never returns.
+- Recursive list tests compare the full sequence of projections, arithmetic,
+  owner transfers and destination links on every branch, including the
+  unreachable fallthrough. The order of linked cells and the choice of cell
+  to recycle are checked separately.
+- Three Rust tests deliberately bypass ordinary rejection. The independent
+  [test driver](../compiler/tests/RejectedLoweringTests.fai) checks each
+  refusal, then compares its resolved body with a valid control differing
+  at one site. The controls supply types only in this test program.
+  An overflowing expression or pattern must retain its own error node and
+  fail lowering. The incomplete Boolean match must return seven for `true`
+  and trap on `false`. The original Rust assertion reads the emitted trap.
+- The lexer, layout and parser properties export their generated inputs for
+  comparison of complete token, tree, diagnostic and formatting observations.
+  Clean formatter cases also supply Fai output to the original golden,
+  round-trip and idempotence assertions. The record generator visits its
+  generated set in descending order during capture and replay so that Rust's
+  randomized set order cannot change the input between processes.
 - Executable comparisons retain output and measured allocation counters.
   Both ordinary bounds faults and deliberately checked bounds proofs are
   exercised. A failed proof cannot count as an expected bounds fault.
@@ -644,6 +665,8 @@ reader rechecks their digests and verifies the reason for the disagreement:
 | Row division | The offset and integer use raw registers. The zero fault and signed division remain, and the original instruction predicate passes. |
 | Parent and field lifetime | The parent is borrowed and only the escaping field is acquired. |
 | Repeated sum | Both uses read the same unboxed result. The reference graph has an additional duplication. |
+| Nested list duplication | Both versions link the outer cell first and build the same list. The Rust implementation recycles the outer cell; Fai recycles the inner one. |
+| Mapped array length | The Fai loop takes and restores one slot on every back edge. The result has the source length. `no-map-reuse` selects a fresh builder and reproduces the empty Rust preservation signature. |
 
 For a failed replay, the final observation must be the receipt of a measured
 answer. `failure-sites.json` records the Rust source files, the original test,

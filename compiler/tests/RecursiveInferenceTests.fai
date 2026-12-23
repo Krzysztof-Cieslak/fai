@@ -1,0 +1,107 @@
+module RecursiveInferenceTests
+
+let checkFailure body expression code message =
+  let text = "// λ\n" ++ body ++ "\n"
+  let bytes = Bytes.fromString ("module M\n" ++ text)
+  let run = DataTests.compile text
+  match run.output.diagnostics with
+  | [{ issue | _ }] ->
+    Expect.isTrue (body ++ ": " ++ issue.message) (issue.code = code && issue.message = message && Syntax.spelling bytes issue.span = expression && Dict.isEmpty run.output.signatures && Dict.isEmpty run.output.objects)
+  | _ -> Expect.fail body
+
+let infinite body term =
+  checkFailure body term "FAI3002" "a type variable occurs inside its own type"
+
+let conflict body term = checkFailure body term "FAI3001" "incompatible types"
+
+let site body term =
+  checkFailure body term "FAI3002" "infinite type while checking function application"
+
+let layer term number =
+  match Int.and 7 number with
+  | 0 -> "[" ++ term ++ "]"
+  | 1 -> "[| " ++ term ++ " |]"
+  | 2 -> "('λ', " ++ term ++ ")"
+  | 3 -> "{ value = " ++ term ++ " }"
+  | 4 -> "(fun _ -> " ++ term ++ ")"
+  | 5 -> "(x, " ++ term ++ ")"
+  | 6 -> "(" ++ term ++ ", true)"
+  | _ -> "{ y = x, z = " ++ term ++ " }"
+
+let nested input =
+  let (first, more) = input
+  let expression = List.foldl layer "f x" (first :: List.take 6 more)
+  infinite ("let f x = " ++ expression) expression
+
+let clock = "foreign \"time\" tick : Unit -> Int / { Clock }\n"
+
+let console = "foreign \"print\" write : String -> Unit / { Console }\n"
+
+let both _ =
+  let source =
+    clock ++ console ++ "let f b =\n  let _ = tick ()\n  if b then () else next true\nlet next b = if b then write \"ok\" else f true"
+  let result = (DataTests.check source).output
+  let signature name =
+    Option.map (fun entry ->
+      Poly.show entry.scheme) (Dict.get (Global.name "M" name) result.signatures)
+  let expected = Some "Bool -> Unit / { Clock, Console }"
+  Expect.isTrue source (List.isEmpty result.diagnostics && signature "f" = expected && signature "next" = expected)
+
+let edits _ =
+  let initial = "let make b = if b then { x = 42 } else make true"
+  let edited = "let make b = if b then { x = 43 } else make true"
+  let broken = "// λ\nlet make b = { x = make true }"
+  let read text db =
+    let changed = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db
+    FunctionalWorkspace.run ScalarWorkspace.Check ["M"] changed
+  let before = DataTests.check initial
+  let after = read edited before.db
+  let failed = read broken after.db
+  let same = read broken failed.db
+  let fixed = read initial same.db
+  let reverted = read broken fixed.db
+  let codes = List.map (fun d -> d.issue.code) failed.output.diagnostics
+  Expect.isTrue "a failed result must withdraw the inferred signature until repaired" (before.output.signatures = after.output.signatures && not (Dict.isEmpty before.output.signatures) && codes = [
+    "FAI3002"
+  ] && Dict.isEmpty failed.output.signatures && failed.output = (DataTests.check broken).output && same.trace.runs = [] && fixed.output = before.output && reverted.output = failed.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "recursive equations" [
+  Test.test "tuple recursion fails on the whole result" (fun _ ->
+    infinite "let bad x = (bad false, x)" "(bad false, x)"),
+  Test.test "a returned lambda cannot contain its own function result" (fun _ ->
+    infinite "let bad x = fun _ -> bad x" "fun _ -> bad x"),
+  Test.test "a forced value cannot be its own list element" (fun _ ->
+    infinite "let bad = [bad]" "[bad]"),
+  Test.test "a mutual recursive result closes in dependency order" (fun _ ->
+    infinite "let second y = first y\nlet first x = [second x]" "first y"),
+  Test.test "a growing recursive parameter fails at the application" (fun _ ->
+    site "let f x = f (x, x)" "f (x, x)"),
+  Test.test "the recursive argument constrains later arithmetic" (fun _ ->
+    checkFailure "let f x = f false + x" "f false + x" "FAI3001" "type mismatch in an arithmetic operand: `Bool` vs `'a`"),
+  Test.test "a recursive condition cannot return a number" (fun _ ->
+    conflict "let f x = if f x then 1 else 0" "if f x then 1 else 0"),
+  Test.test "mutual recursive results must agree" (fun _ ->
+    conflict "let first x = if second x then 1 else 0\nlet second y = first y" "first y"),
+  Test.test "a failing subexpression suppresses the secondary result error" (fun _ ->
+    site "let bad x = (bad x, x x)" "x x"),
+  Test.test "a signed recursive definition keeps its declared boundary" (fun _ ->
+    checkFailure "bad : Bool -> Int\nlet bad x = (bad false, x)" "let bad x = (bad false, x)" "FAI3004" "the body of `bad` does not match its declared type `Bool -> Int`"),
+  Test.test "self recursion retains the called capability" (fun _ ->
+    DataTests.typed (console ++ "let f b = if b then write \"ok\" else f true") "Bool -> Unit / { Console }"),
+  Test.test "a later peer supplies the earlier caller's effect" (fun _ ->
+    DataTests.typed (clock ++ "let f b = next b\nlet next b = if b then tick () else f true") "Bool -> Int / { Clock }"),
+  Test.test "self recursion forwards an open callback tail" (fun _ ->
+    DataTests.typed "let f k b = if b then k () else f k true" "(Unit -> 'a / 'e) -> Bool -> 'a / 'e"),
+  Test.test "recursive peers retain both capabilities" both,
+  Test.test "a pure caller cannot hide a recursive clock read" (fun _ ->
+    DataTests.rejected (clock ++ "let f b = if b then tick () else f true\npublic read : Bool -> Int\nlet read b = f b") "FAI5001"),
+  Test.test "a recursive partial call defers its effect" (fun _ ->
+    DataTests.typed (clock ++ "let recur b n =\n  let later = recur true\n  if b then tick () else later n\nlet f n = recur n") "Bool -> 'a -> Int / { Clock }"),
+  Test.test "the callback tail is independent of a direct effect" (fun _ ->
+    DataTests.typed (clock ++ "let f k b =\n  let _ = tick ()\n  if b then k () else f k true") "(Unit -> 'a / 'e) -> Bool -> 'a / { Clock | 'e }"),
+  Test.test "a peer called in a closure keeps its effect latent" (fun _ ->
+    DataTests.typed (clock ++ "let f b = fun n -> next b n\nlet next b n =\n  let _ = f b\n  tick ()") "'a -> 'b -> Int / { Clock }"),
+  Test.test "recursive result edits agree with fresh inference" edits,
+  Test.property "a result cannot contain its recursive call at any depth" (Test.tuple2 Test.int (Test.list Test.int)) nested
+]

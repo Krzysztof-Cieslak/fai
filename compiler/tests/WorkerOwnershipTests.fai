@@ -1,0 +1,260 @@
+module WorkerOwnershipTests
+
+let target = NativeTarget.LinuxX64
+
+let put path text db = FunctionalBackend.put path (Bytes.fromString text) db
+
+let empty = FunctionalBackend.empty 16384
+
+let paired first second =
+  let db = put "A" ("module A\n" ++ first) (put "B" ("module B\n" ++ second) empty)
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["A", "B"] db
+
+let worker run name =
+  let (_, answer) = Query.get (FunctionalBackend.WorkerUnit target name) run.db
+  match (Dict.get (Global.text name) run.output.objects, answer.result) with
+  | (Some batch, Ok (FunctionalBackend.Encoded unit)) ->
+    if unit = MachineJson.jitUnit target batch then Some unit else None
+  | _ -> None
+
+let single _ =
+  let id = Global.name "M" "f"
+  let result = DataTests.compile "let f n = n + 1"
+  match worker result id with
+  | Some unit ->
+    Expect.isTrue unit (String.contains unit (NativeLayout.closureName id) && List.isEmpty result.output.diagnostics)
+  | None -> Expect.fail "missing single-file worker entry"
+
+let cross _ =
+  let a = Global.name "A" "read"
+  let b = Global.name "B" "read"
+  let result =
+    paired "public read : String -> String\nlet read s = s ++ \"!\"" "let read x = A.read x"
+  match (worker result a, worker result b, Dict.get "A.read" result.output.objects) with
+  | (Some producer, Some caller, Some { functions = first :: _ | _ }) ->
+    Expect.isTrue "the same binding name has distinct global entries" (List.isEmpty result.output.diagnostics && producer <> caller && String.contains producer (NativeLayout.closureName a) && String.contains caller (NativeLayout.closureName b) && String.contains caller first.signature.name)
+  | _ -> Expect.fail "missing cross-file worker units"
+
+let code =
+  "type Cell = | Cell Int Int\nlet visit n cell =\n  match cell with\n  | Cell a b -> if n <= 0 then Cell b a else visit (n - 1) (Cell b a)"
+
+let locality reported =
+  let id = Global.name "M" "visit"
+  let run = DataTests.compile code
+  let inspect = LocalitySnapshot.inspect [] ["M"]
+  let (prior, first) = Query.get (FunctionalBackend.OwnershipOf id) run.db
+  let (next, before) = inspect prior
+  let (loaded, encoded) = Query.get (FunctionalBackend.WorkerUnit target id) next
+  let (done, after) = inspect loaded
+  let (checked, second) = Query.get (FunctionalBackend.OwnershipOf id) done
+  let (_, object) = Query.get (FunctionalBackend.Object id) checked
+  let summary row = List.head (String.split ",\"schemaVersion\":" row)
+  match (first.result, encoded.result, object.result) with
+  | (Ok (FunctionalBackend.Function fn), Ok (FunctionalBackend.Encoded bytes), Ok (FunctionalBackend.Native batch)) ->
+    let stable = first.result = second.result && object.trace.runs = [] && second.trace.runs = []
+    let valid = bytes = MachineJson.jitUnit target batch && OwnershipVerify.check fn = Ok ()
+    let records =
+      summary before = summary after && String.contains before "\"sites\":[[" && String.contains after "\"converged\":true"
+    Expect.isTrue before (stable && valid && (if reported then
+      records
+    else
+      Dict.get "M.visit" run.output.objects = Some batch))
+  | _ -> Expect.fail "failed to inspect the local and whole-program ownership sites"
+
+let loop =
+  "let f n =\n  let values = Array.range 0 n\n  Array.sum (Array.map (fun x -> x * 2) values) + Array.sum values"
+
+let loops run =
+  let (_, result) = Query.get (FunctionalBackend.Lower (Global.name "M" "f")) run.db
+  match result.result with
+  | Ok (FunctionalBackend.Body body) ->
+    let facts id =
+      let (_, answer) = Query.get (FunctionalBackend.BoundsOf id) run.db
+      match (answer.result, worker run id) with
+      | (Ok (FunctionalBackend.BoundsFor edges _), Some bytes) -> [(id, edges, bytes)]
+      | _ -> []
+    let names = Dict.keys body.generated
+    let observations = List.concatMap facts names
+    if List.isEmpty run.output.diagnostics && List.length observations = List.length names then
+      observations
+    else
+      []
+  | _ -> []
+
+let generated text = loops (PipelineTests.range FunctionalOptimize.enabled text)
+
+let facts source =
+  let observed = generated source
+  let entry item =
+    let (_, signature, _) = item
+    not (Dict.isEmpty signature.entry)
+  let output item =
+    let (_, signature, _) = item
+    not (Dict.isEmpty signature.result)
+  Expect.isTrue source (List.any entry observed && List.any output observed)
+
+let contract _ =
+  let source = loop ++ "\nexample: f 6 = 45"
+  let initial = PipelineTests.range FunctionalOptimize.enabled source
+  let library = [
+    ("Prelude", "public defaultRuntime : Int\nlet defaultRuntime = 42\npublic stdConsole : { write : String -> Unit }\nlet stdConsole = { write = fun _ -> () }"),
+    ("Test", "public type TestResult = | Passed | Failed String\npublic checkExample : Bool -> TestResult\nlet checkExample valid = if valid then Passed else Failed \"\""),
+    ("String", "public length : String -> Int\nlet length s = Prim.stringLength s"),
+    ("Int", "public toString : Int -> String\nlet toString n = Prim.intToString n")
+  ]
+  let add db item =
+    let (name, body) = item
+    put (Library.key name) ("module " ++ name ++ "\n" ++ body) db
+  let names = List.map Library.key (Dict.keys (Dict.fromList library))
+  let paths = "M" :: Library.key "Array" :: names
+  let ready =
+    FunctionalWorkspace.run ScalarWorkspace.Objects paths (List.foldl add initial.db library)
+  let entry = Global.runner Global.Contract (Global.name "M" "$example0")
+  let (checked, result) = FunctionalWorkspace.test target "M" entry ready
+  match result with
+  | Err problem -> Expect.fail problem.message
+  | Ok program ->
+    let actual = loops ready
+    let linked item =
+      let (id, bounds, unit) = item
+      let (_, answer) = Query.get (FunctionalBackend.BoundsOf id) checked.db
+      match answer.result with
+      | Ok (FunctionalBackend.BoundsFor after _) ->
+        after = bounds && String.contains program.units unit
+      | _ -> false
+    Expect.isTrue "the contract launcher includes the checked generated units" (List.isEmpty checked.output.diagnostics && not (List.isEmpty actual) && List.all linked actual && actual = loops initial)
+
+let shifted _ =
+  let run = PipelineTests.range FunctionalOptimize.enabled loop
+  let sources = generated loop
+  let warm db item =
+    let (id, _, _) = item
+    let (next, _) = Query.get (FunctionalBackend.BoundsOf id) db
+    next
+  let update = put "M" ("module M\n// moved λ\n" ++ loop) (List.foldl warm run.db sources)
+  let untouched item =
+    let (id, expected, _) = item
+    let (_, answer) = Query.get (FunctionalBackend.BoundsOf id) update
+    match answer.result with
+    | Ok (FunctionalBackend.BoundsFor actual _) ->
+      expected = actual && not (List.member (FunctionalBackend.BoundsOf id) answer.trace.runs)
+    | _ -> false
+  Expect.isTrue "moving the range producer preserves loop facts" (not (List.isEmpty sources) && List.all untouched sources && sources = generated ("// moved λ\n" ++ loop))
+
+let revised _ =
+  let text = String.join "Array.range 1 n" (String.split "Array.range 0 n" loop)
+  let load source db =
+    let updated = put "M" ("module M\n" ++ source) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M", Library.key "Array"] updated
+  let cold = PipelineTests.range FunctionalOptimize.enabled loop
+  let changed = load text cold.db
+  let moved = load ("// λ\n" ++ text) changed.db
+  let back = load loop moved.db
+  let clean = PipelineTests.range FunctionalOptimize.enabled text
+  let same a b = a.output = b.output && loops a = loops b
+  Expect.isTrue "range edits must agree on generated signatures and worker instructions" (not (List.isEmpty (loops changed)) && changed.output.objects <> cold.output.objects && same changed clean && same changed moved && same back cold)
+
+let lookup source =
+  let run = PipelineTests.range FunctionalOptimize.enabled source
+  let calls item =
+    let (_, _, unit) = item
+    String.contains unit "fai_array_index_panic"
+  let found = loops run
+  if List.isEmpty found then None else Some (List.any calls found)
+
+let captured values index =
+  "let f n =\n  let other = " ++ values ++ "\n  Array.map (fun i -> Array.unsafeGet " ++ index ++ " other + i) (Array.range 0 n)"
+
+let independent _ =
+  Expect.isTrue "the range cursor may outgrow a separate one-element array" (lookup (captured "[| 7 |]" "i") = Some true)
+
+let derived _ =
+  let same = lookup (captured "[| 7 |]" "0")
+  let past = lookup (captured "[| 7 |]" "1")
+  Expect.isTrue "only a proved index of the captured buffer loses its check" (same = Some false && past = Some true)
+
+let windows input =
+  let (a, b) = input
+  let count = Int.and a 7
+  let index =
+    match Int.and b 15 with
+    | 0 -> 9223372036854775807
+    | 1 -> -9223372036854775808
+    | n -> n - 4
+  let values = "[| " ++ String.join ", " (List.map Int.toString (List.range 0 count)) ++ " |]"
+  let text = captured values ("(" ++ Int.toString index ++ ")")
+  Expect.isTrue text (lookup text = Some (index < 0 || index >= count))
+
+let nested first pattern check =
+  let source = "let read n = match A.make n with | Ok (" ++ pattern ++ ") -> x | _ -> 0"
+  let run = paired first source
+  let id = Global.name "B" "read"
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf id) run.db
+  match answer.result with
+  | Ok (FunctionalBackend.Function fn) ->
+    let collect step =
+      match step with
+      | Owned.Eval { op | _ } _ -> [op]
+      | _ -> []
+    let ops = List.concatMap (fun block -> List.concatMap collect block.steps) fn.entry.blocks
+    Expect.isTrue (OwnershipSnapshot.definition fn) (OwnershipVerify.check fn = Ok () && List.isEmpty run.output.diagnostics && Option.isSome (worker run id) && check ops)
+  | _ -> Expect.fail source
+
+let token _ =
+  let bit op =
+    match op with
+    | Anf.Native DataOp.PayloadBit [owner] -> [owner]
+    | _ -> []
+  let check ops =
+    match List.concatMap bit ops with
+    | [owner] -> List.member (Anf.Native DataOp.PayloadInt [owner]) ops
+    | _ -> false
+  nested "public type Token = | End | Item Int\npublic make : Int -> Result Token String\nlet make n = if n < 0 then Err \"negative\" else Ok (Item n)" "A.Item x" check
+
+let cons _ =
+  let tagged op =
+    match op with
+    | Anf.Tag base (TagLayout.Bit 0) -> [base]
+    | _ -> []
+  let check ops =
+    List.any (fun id -> List.member (Anf.Field id 0 2) ops) (List.concatMap tagged ops)
+  nested "public make : Int -> Result (List Int) String\nlet make n = Ok [n]" "x :: _" check
+
+let three _ =
+  let source =
+    "type V3 = { x : Float, y : Float, z : Float }\nf : Int -> V3\nlet f n = if n > 0 then f (n-1) else { x = 1.0, y = 2.0, z = 3.0 }"
+  let run = DataTests.compile source
+  match Dict.get "M.f" run.output.objects with
+  | Some ({ functions = entry :: bridge :: _ | _ } as batch) ->
+    let x64 = MachineJson.jitUnit target batch
+    let arm = MachineJson.jitUnit NativeTarget.LinuxArm64 batch
+    Expect.isTrue "three Float results require the private x64 convention and a uniform bridge" (entry.signature.returns = [
+      Machine.F64,
+      Machine.F64,
+      Machine.F64
+    ] && bridge.signature.returns = [
+      Machine.I64
+    ] && String.contains x64 "\"tail\":true" && not (String.contains arm "\"tail\":true") && List.member "fai_make_data_scalar" (ScalarCodeTests.calls bridge))
+  | _ -> Expect.fail source
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "ownership across worker units" [
+  Test.test "a single module exports its uniform entry with its native body" single,
+  Test.test "cross-module calls retain distinct definition identities" cross,
+  Test.test "locality reporting leaves the owned graph and cached object unchanged" (fun _ ->
+    locality false),
+  Test.test "worker emission preserves local and whole-program diagnostic sites" (fun _ ->
+    locality true),
+  Test.test "generated bounds and result facts reach the encoded loop" (fun _ -> facts loop),
+  Test.test "a contract caller retains the generated loop facts" (fun _ ->
+    facts (loop ++ "\nexample: f 6 = 45")),
+  Test.test "an example launcher links the exact checked loop units" contract,
+  Test.test "a comment edit reuses the generated bounds query" shifted,
+  Test.test "changing and restoring the first range element matches clean workers" revised,
+  Test.test "a generated callback cannot index an unrelated array unchecked" independent,
+  Test.test "an invariant array carries its own proof into the worker" derived,
+  Test.property "worker checks cover the captured array's actual index domain" (Test.tuple2 Test.int Test.int) windows,
+  Test.test "the nested token tag and integer use one payload owner" token,
+  Test.test "the nested list test and two-slot projection use one owner" cons,
+  Test.test "a scalar factory crosses target-specific return boundaries" three
+]

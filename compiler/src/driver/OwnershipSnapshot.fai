@@ -100,6 +100,7 @@ let native value =
   | DataOp.PushReserved ty proof -> tag "pushReserved" [element ty, bounds proof]
   | DataOp.Reserve -> tag "reserve" []
   | DataOp.Repeat -> tag "repeat" []
+  | DataOp.RepeatLeaf -> tag "repeatLeaf" []
   | DataOp.CheckCapacity -> tag "capacity" []
   | DataOp.Unique -> tag "unique" []
   | DataOp.StoreProduct width policy -> tag "store" [number width, bounds policy]

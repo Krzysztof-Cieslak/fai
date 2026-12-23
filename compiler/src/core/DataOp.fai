@@ -65,6 +65,16 @@ internal type Code =
   | TextPairsParts
   | PayloadBit
   | PayloadInt
+  | RepeatLeaf
+
+// These native entries transfer an owned payload separately from its tag.
+// The layout walk and instruction selection must agree on this boundary.
+internal resultParts : String -> Option Code
+let resultParts symbol =
+  match symbol with
+  | "fai_regex_slice_borrowed" -> Some RegexSliceParts
+  | "fai_text_pairs_from_ranges" -> Some TextPairsParts
+  | _ -> None
 
 internal element : Poly.Ty -> Element
 let element ty =
@@ -91,7 +101,7 @@ let borrowed op =
   | Slice -> [false, false, true]
   | RegexSliceParts -> [true, false, false]
   | SetAt _ _ | PutSlot _ _ | Substring | AppendInt | SliceOwned -> [false, false, false]
-  | Take | Drop | Push _ | PushImmediate _ | PushReserved _ _ | Repeat | TextPairsParts -> [
+  | Take | Drop | Push _ | PushImmediate _ | PushReserved _ _ | Repeat | RepeatLeaf | TextPairsParts -> [
     false,
     false
   ]

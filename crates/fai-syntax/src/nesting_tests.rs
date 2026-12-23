@@ -130,6 +130,7 @@ mod proptests {
                 };
             }
             let text = format!("module M\n// é🌍\nlet value = {expression}\nlet recovered = 1\n");
+            fai_test_cases::program("syntax", &text, "parse", ());
             let parsed = crate::parse_module(fai_span::SourceId::new(0), &text);
             prop_assert_eq!(parsed.diagnostics.len(), usize::from(wrappers.len() > 126));
             prop_assert!(parsed.module.roots.iter().any(|id| matches!(parsed.module.items[id.index()].kind, crate::ast::ItemKind::Binding { name, .. } if name.as_str() == "recovered")), "the following declaration must survive recovery");

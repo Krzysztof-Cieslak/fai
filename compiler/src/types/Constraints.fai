@@ -256,6 +256,20 @@ let entry level arity solver =
   let (value, last) = arrow inputs effect result c
   ({ call = value, effect = effect, inputs = inputs, result = result, value = value }, last)
 
+// A missing expression never binds a surrounding variable. If it is the
+// entire body of a function, retain the hole in the provisional arrow so
+// the editor can distinguish it from an arbitrary polymorphic result.
+internal returned : Entry -> Poly.Id -> State -> Entry * State
+let returned entry result state =
+  if List.isEmpty state.errors || List.isEmpty entry.inputs then
+    (entry, state)
+  else
+    match Unify.resolve result state.solver with
+    | (_, Unify.Node "{error}" [], solver) ->
+      let (value, next) = arrow entry.inputs entry.effect result solver
+      ({ entry with value = value }, { state with solver = next })
+    | _ -> (entry, state)
+
 let performedRow item =
   match item with
   | (_, effect) -> effect

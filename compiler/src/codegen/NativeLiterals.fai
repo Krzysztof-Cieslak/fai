@@ -4,7 +4,11 @@ internal type Reference =
   | Word Int
   | Address String
 
-internal type Objects = { data : List Machine.Data, slots : Dict Int Reference }
+internal type Objects = {
+  classes : Dict Int String,
+  data : List Machine.Data,
+  slots : Dict Int Reference
+}
 
 // A token-taking construction may have to recycle a real owner. An open
 // recursive destination will be written by a later iteration. Neither
@@ -35,7 +39,7 @@ let block calls fn table item =
     | _ -> Set.empty
   List.foldl (observe calls fn writable) table item.steps
 
-let empty = { data = [], slots = Dict.empty }
+let empty = { classes = Dict.empty, data = [], slots = Dict.empty }
 
 let slot id value objects = { objects with slots = Dict.insert id value objects.slots }
 
@@ -63,12 +67,19 @@ let store prefix id value objects =
     let entry = image label words refs
     slot id (Address label) { objects with data = entry :: objects.data }
   match value with
-  | ConstantData.Raw _ | ConstantData.Absent -> objects
+  | ConstantData.Raw _ | ConstantData.Absent | ConstantData.Packed _ -> objects
   | ConstantData.Immediate n -> slot id (Word n) objects
   | ConstantData.Text text -> slot id (Address (NativeLayout.textName text)) objects
   | ConstantData.Lambda index -> slot id (Address (NativeLayout.lambdaCell index)) objects
   | ConstantData.Function name -> slot id (Address (NativeLayout.closureName name)) objects
   | ConstantData.Wide n -> save [NativeLayout.immortal, 0, 32, n] [(8, "FAI_INT_DESC")]
+  | ConstantData.TableFromList source ->
+    // The descriptor-based table holds the list followed by the tagged
+    // zero storage marker. Both it and every reachable cell are immortal.
+    let header = [40, 0, NativeLayout.immortal]
+    match fields objects.slots [source] 24 header [(8, "FAI_TEXT_PAIRS_DESC")] with
+    | Some (words, refs) -> save (List.append words [1]) refs
+    | None -> objects
   | ConstantData.Prefix name args ->
     let count = List.length args
     let header = [count, 0, 40 + 8 * count, 0, NativeLayout.immortal]
@@ -82,10 +93,12 @@ let store prefix id value objects =
     | Some (words, refs) -> save words refs
     | None -> objects
 
-internal collect : String -> CallFacts.Table -> Owned.Function -> Objects
-let collect name calls fn =
+internal collect : String -> CallFacts.Table -> Owned.Function -> List Anf.Binding -> Objects
+let collect name calls fn bindings =
   let table = List.foldl (block calls fn) Dict.empty fn.blocks
-  Dict.foldl (store ("lit_" ++ name ++ "_")) empty table
+  let classes = List.foldl (NativeClasses.collect name table) NativeClasses.empty bindings
+  let initial = { empty with classes = classes.names, data = classes.data }
+  Dict.foldl (store ("lit_" ++ name ++ "_")) initial table
 
 internal disabled : Objects
 let disabled = empty

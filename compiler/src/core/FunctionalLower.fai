@@ -751,6 +751,20 @@ let save ctx names site fields reversed builder =
       | LocalEvidence.Local slot -> (argument names slot, builder)
     save ctx names site rest (input :: reversed) next
 
+// A boxed tuple parameter already owns its first Int's original word.
+// Destructuring the local in either a binding or a match does not cross
+// a return boundary. Decode only a field that needs the raw number.
+scrutinee : Context -> EnvMap -> Functional.Pattern -> Int -> Build -> Int * Build
+let scrutinee ctx names pattern site builder =
+  match (pattern, Dict.get site ctx.typed.body.nodes) with
+  | (Functional.Pattern _ (Functional.TuplePattern _), Some (Functional.Local slot)) ->
+    let original = argument names slot
+    if Dict.get original builder.repr = Some Anf.Word && representation ctx site = Anf.IntState then
+      (original, builder)
+    else
+      value ctx names site builder
+  | _ -> value ctx names site builder
+
 initializer : Context -> EnvMap -> Functional.Arm -> Build -> Int * Build
 let initializer ctx names binding builder =
   let deferred =
@@ -763,18 +777,7 @@ let initializer ctx names binding builder =
   | Some { source = LocalEvidence.Alias parent | _ } -> (argument names parent, builder)
   | Some { source = LocalEvidence.TooLarge | _ } ->
     Anf.error "local record evidence exceeds the expansion limit" builder
-  | _ ->
-    // A tuple parameter already owns its boxed fields. Destructuring it
-    // does not cross a return boundary, so keep its first Int's original
-    // word instead of forcing it through the raw cursor representation.
-    match (binding.pattern, Dict.get binding.body ctx.typed.body.nodes) with
-    | (Functional.Pattern _ (Functional.TuplePattern _), Some (Functional.Local slot)) ->
-      let original = argument names slot
-      if Dict.get original builder.repr = Some Anf.Word && representation ctx binding.body = Anf.IntState then
-        (original, builder)
-      else
-        value ctx names binding.body builder
-    | _ -> value ctx names binding.body builder
+  | _ -> scrutinee ctx names binding.pattern binding.body builder
 
 bindings : Context -> EnvMap -> List Functional.Arm -> Build -> EnvMap * Build
 let bindings ctx locals statements builder =
@@ -808,6 +811,8 @@ let join ctx names site builder =
 expression : Context -> EnvMap -> Int -> Functional.Op -> Build -> Int * Build
 let expression ctx names site op builder =
   match op with
+  | Functional.Incomplete -> Anf.error "incomplete expression reached lowering" builder
+  | Functional.InvalidInteger -> Anf.error "invalid integer expression reached lowering" builder
   | Functional.Constant (Functional.Number n) ->
     if representation ctx site = Anf.Real then
       Anf.literal site (Functional.Floating (Float.toBits (Int.toFloat n))) builder
@@ -1066,7 +1071,10 @@ let ordinaryChoice ctx names dest input arms builder =
     let (locals, last) = MatchLower.parameters (matching ctx) names patterns args next
     into ctx locals dest result last
   | None ->
-    let (arg, next) = value ctx names input builder
+    let (arg, next) =
+      match arms with
+      | [arm] -> scrutinee ctx names arm.pattern input builder
+      | _ -> value ctx names input builder
     let (observed, ready) = MatchLower.observe ctx.typed.targets input arg arms next
     cases ctx names dest arg observed arms ready
 

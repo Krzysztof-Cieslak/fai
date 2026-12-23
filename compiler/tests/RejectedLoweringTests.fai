@@ -1,0 +1,161 @@
+module RejectedLoweringTests
+
+// The public compiler stops before lowering these programs. Exercise the
+// back end independently with a checked control differing at exactly one
+// site. Only this test module can attach the control's types to a bad body.
+type Change =
+  | Number
+  | Pattern
+  | Match
+
+let source change =
+  match change with
+  | Number -> "module M\nlet invalid = 18446744073709551617\n"
+  | Pattern -> "module M\nlet invalid n = match n with | 18446744073709551617 -> 1 | _ -> 2\n"
+  | Match -> "module M\npublic f : Bool -> Int\nlet f b = match b with | true -> 7\n"
+
+let control change =
+  match change with
+  | Number -> "module M\nlet invalid = 0\n"
+  | Pattern -> "module M\nlet invalid n = match n with | 0 -> 1 | _ -> 2\n"
+  | Match -> "module M\npublic f : Bool -> Int\nlet f b = match b with | _ -> 7\n"
+
+let subject change = if change = Match then "f" else "invalid"
+
+let program text =
+  let db = FunctionalBackend.members ["M"] (FunctionalBackend.empty 2048)
+  FunctionalBackend.put "M" (Bytes.fromString text) db
+
+let rejected change =
+  let db = program (source change)
+  let output = (FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db).output
+  let expected = if change = Match then "FAI4001" else "FAI1005"
+  List.map (fun d ->
+    d.issue.code) output.diagnostics = [
+    expected
+  ] && Dict.isEmpty output.objects && Dict.isEmpty output.signatures
+
+let original change =
+  let bytes = Bytes.fromString (source change)
+  let tokens = Lex.scan bytes
+  let parsed = Parser.parse bytes tokens (Layout.apply bytes tokens)
+  match FunctionalFile.collect parsed.tree with
+  | Ok file -> Dict.get (Global.name "M" (subject change)) file.bodies
+  | Err _ -> None
+
+let expectedPattern change pattern =
+  match (change, pattern) with
+  | (Pattern, Functional.Pattern site (Functional.Test (Functional.Number 0))) ->
+    Some (Functional.Pattern site Functional.InvalidIntegerPattern)
+  | (Match, Functional.Pattern site Functional.Any) ->
+    Some (Functional.Pattern site (Functional.Test (Functional.Boolean true)))
+  | _ -> None
+
+let expectedOp change op =
+  match (change, op) with
+  | (Number, Functional.Constant (Functional.Number 0)) -> Some Functional.InvalidInteger
+  | (_, Functional.Match input (first :: rest)) ->
+    Option.map (fun pat ->
+      Functional.Match input ({ first with
+        pattern = pat
+      } :: rest)) (expectedPattern change first.pattern)
+  | _ -> None
+
+let input change =
+  let id = Global.name "M" (subject change)
+  let key = FunctionalBackend.Frontend (FunctionalQueries.Typed id)
+  let (_, answer) = Query.get key (program (control change))
+  match (answer.result, original change) with
+  | (Ok (FunctionalBackend.Semantic (FunctionalQueries.Checked typed)), Some body) ->
+    let valid = typed.body
+    match Option.andThen (expectedOp change) (Dict.get valid.root valid.nodes) with
+    | Some op ->
+      let expected = { valid with nodes = Dict.insert valid.root op valid.nodes }
+      if body = expected then Ok { typed with body = body } else Err "different expression graph"
+    | None -> Err "unexpected control expression"
+  | _ -> Err "missing expression or checked control"
+
+let settings = FunctionalOptimize.enabled
+
+let lower typed = FunctionalLower.definition settings Dict.empty typed
+
+let andThen fn result =
+  match result with
+  | Err message -> Err message
+  | Ok value -> fn value
+
+let owned def =
+  let facts = ScalarBorrow.solve [CallFacts.summarize def] Dict.empty
+  let signature = CallFacts.signature settings def (Dict.getOr [] def.id facts)
+  Ownership.insert settings (Dict.singleton def.id signature) def
+
+let invalid change reason =
+  match input change with
+  | Err message -> Expect.fail message
+  | Ok typed ->
+    Expect.isTrue reason (rejected change && lower typed = Err (reason ++ " reached lowering"))
+
+let guard typed =
+  match andThen owned (lower typed) with
+  | Err reason -> Err reason
+  | Ok def ->
+    match (OwnershipVerify.check def, NativeBatch.emit def) with
+    | (Ok (), Ok batch) -> Ok (def, batch)
+    | _ -> Err "the fallback failed ownership or emission"
+
+let fallthrough _ =
+  match andThen guard (input Match) with
+  | Err reason -> Expect.fail reason
+  | Ok (_, batch) ->
+    match List.filter (fun fn -> fn.export) batch.functions with
+    | [entry] ->
+      let traps = List.filter (fun block -> block.exit = Machine.Trap) entry.blocks
+      let branches block =
+        match block.exit with
+        | Machine.Branch _ _ _ -> true
+        | _ -> false
+      Expect.isTrue "a failed test must reach a trap" (rejected Match && List.length traps = 1 && List.any branches entry.blocks)
+    | _ -> Expect.fail "expected one direct function"
+
+let fingerprint text = JsonText.string (SourceDriver.digest (Bytes.fromString text))
+
+let observation change =
+  let facts = [
+    ("source", fingerprint (source change)),
+    ("subject", JsonText.string (subject change)),
+    ("rejected", JsonText.boolean (rejected change))
+  ]
+  match input change with
+  | Err reason -> SourceDriver.failure reason
+  | Ok typed ->
+    let header = ("typed", CoreSnapshot.typed typed typed) :: facts
+    if change = Match then
+      match guard typed with
+      | Err reason -> SourceDriver.failure reason
+      | Ok (def, batch) ->
+        let target = NativeTarget.LinuxX64
+        let encoded = MachineJson.encodeFor target batch
+        JsonText.object (List.append header [
+          ("definition", OwnershipSnapshot.definition def),
+          ("audit", OwnershipReport.definition def),
+          ("batch", encoded),
+          ("batchDigest", fingerprint encoded),
+          ("workerDigest", fingerprint (MachineJson.jitUnit target batch)),
+          ("generated", "{}")
+        ])
+    else
+      match lower typed with
+      | Ok _ -> SourceDriver.failure "unexpected successful numeric lowering"
+      | Err why -> JsonText.object (("lowering", JsonText.string why) :: header)
+
+internal observations : Unit -> String
+let observations _ = JsonText.array (List.map observation [Number, Pattern, Match])
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "rejected inputs at the lowering boundary" [
+  Test.test "a bad integer cannot become a truncated literal" (fun _ ->
+    invalid Number "invalid integer expression"),
+  Test.test "a bad integer pattern cannot become a wildcard" (fun _ ->
+    invalid Pattern "invalid integer pattern"),
+  Test.test "a partial Boolean match has a native fallback trap" fallthrough
+]

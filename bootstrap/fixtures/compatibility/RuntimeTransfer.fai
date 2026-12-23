@@ -1,0 +1,171 @@
+module RuntimeTransfer
+
+// Exercise an unknown closure in a scheduled program. Its input and the
+// captured environment must both survive a suspension in the callback.
+public forward : ('a -> 'b / 'e) -> 'a -> 'b / 'e
+let forward action input = action input
+
+pair : ('a -> 'b -> 'c / 'e) -> 'a -> 'b -> 'c / 'e
+let pair action x y = action x y
+
+let decorate prefix middle suffix = prefix ++ middle ++ suffix
+
+let calls value =
+  let left = forward decorate value
+  let first = forward left ":a"
+  let second = forward left ":b"
+  let saved = pair decorate value ":c"
+  let reused = forward first "!" = value ++ ":a!" && forward first "." = value ++ ":a."
+  reused && forward second "?" = value ++ ":b?" && forward saved "+" = value ++ ":c+"
+
+suspended : Concurrency -> Nursery -> String -> Bool / { Concurrency }
+let suspended c scope name =
+  let ready = c.channel 1
+  let resume = c.channel 1
+  let action suffix =
+    let _ = c.send ready ()
+    match c.recv resume with
+    | Some middle -> name ++ middle ++ suffix
+    | None -> "closed"
+  let task = c.spawn scope (fun _ -> forward action "!")
+  let signal = c.recv ready
+  let _ = c.send resume "λ"
+  let answer = c.await task
+  signal = Some () && answer = name ++ "λ!"
+
+let append bytes = Bytes.concat bytes (Bytes.fromList [23])
+
+// Buffer the message before starting the receiver. A retained parent and
+// an independently retained child must each keep their original bytes.
+buffers : Concurrency -> Nursery -> Bool / { Concurrency }
+let buffers c scope =
+  let inbox = c.channel 1
+  let _ = c.send inbox (Bytes.fromList [0, 255])
+  let task = c.spawn scope (fun _ -> Option.map append (c.recv inbox))
+  let moved = c.await task
+  let held = Bytes.fromList [17, 19]
+  let _ = c.send inbox held
+  let again = c.recv inbox
+  let _ = c.send inbox (Option.withDefault Bytes.empty again)
+  let updated = Option.map append (c.recv inbox)
+  let _ = c.close inbox
+  let _ = c.send inbox (Bytes.fromList [1, 2, 3])
+  let end = c.recv inbox
+  moved = Some (Bytes.fromList [
+    0,
+    255,
+    23
+  ]) && updated = Some (Bytes.fromList [
+    17,
+    19,
+    23
+  ]) && held = Bytes.fromList [17, 19] && again = Some held && end = None
+
+let content = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+let mixed packet =
+  let (raw, retained, text, number, floating, nested) = packet
+  Bytes.toList (append raw) = [
+    0,
+    128,
+    255,
+    23
+  ] && append retained = Bytes.fromList [
+    1,
+    2,
+    23
+  ] && text = content ++ content && number = 0x7fffffffffffffff && Float.toBits floating = 0x8000000000000000 && nested = [
+    ("clé", 0x8000000000000000)
+  ]
+
+fields : Concurrency -> Nursery -> String -> Bool / { Concurrency }
+let fields c scope extra =
+  let base = content ++ content ++ extra ++ content
+  let keep = Bytes.fromList [1, 2]
+  let inbox = c.channel 1
+  let _ =
+    c.send inbox (Bytes.fromList [
+      0,
+      128,
+      255
+    ], keep, String.take 72 base, 0x7fffffffffffffff, -0.0, [("clé", 0x8000000000000000)])
+  let task =
+    c.spawn scope (fun _ ->
+      match c.recv inbox with
+      | None -> false
+      | Some packet -> mixed packet)
+  let valid = c.await task
+  let held = { source = Bytes.fromList [17, 19] }
+  let other = c.channel 1
+  let _ = c.send other held
+  let receiver =
+    c.spawn scope (fun _ ->
+      match c.recv other with
+      | Some packet -> append packet.source
+      | None -> Bytes.empty)
+  let changed = c.await receiver
+  valid && keep = Bytes.fromList [
+    1,
+    2
+  ] && base = content ++ content ++ extra ++ content && changed = Bytes.fromList [
+    17,
+    19,
+    23
+  ] && held.source = Bytes.fromList [17, 19]
+
+type Key =
+  | Code String Int Float Bytes
+
+let lookup key table n =
+  if n <= 0 then
+    true
+  else if HashDict.getOr 0 key table = 42 then lookup key table (n - 1) else false
+
+keys : Concurrency -> Nursery -> String -> Bool / { Concurrency }
+let keys c scope extra =
+  let bytes = Bytes.fromList [97, 0, 98]
+  let full = content ++ content
+  let key = Code full 0x7fffffffffffffff (-0.0) bytes
+  let table = HashDict.singleton key 42
+  let input = String.take 72 (full ++ extra ++ content)
+  let other = Code input 0x7fffffffffffffff (-0.0) (Bytes.fromString "a\u{0}b")
+  let positive = Code input 0x7fffffffffffffff 0.0 bytes
+  let worker = c.spawn scope (fun _ -> lookup key table 512)
+  let found = lookup other table 512
+  let finished = c.await worker
+  let numbers = HashSet.fromList [0x8000000000000000, -1, 0, 0x7fffffffffffffff]
+  let ordered = compare 0x8000000000000000 (-1) < 0 && compare (-1) 0x8000000000000000 > 0
+  let shared = found && finished && key = other && compare key other = 0
+  shared && not (HashDict.member positive table) && ordered && HashSet.size numbers = 4 && HashSet.member (-1) numbers
+
+let report label ok = if ok then label else "failed:" ++ label
+
+tables : Concurrency -> Nursery -> String -> Bool / { Concurrency }
+let tables c scope extra =
+  let stored = Headers.fromList [("X", "one"), ("x", "雪"), ("X", "")]
+  let dynamic = Headers.fromList [("X", extra)]
+  let task = c.spawn scope (fun _ -> Headers.getAll "x" stored)
+  let next = Headers.add "X" extra stored
+  let previous = c.await task
+  previous = [
+    "one",
+    "雪",
+    ""
+  ] && Headers.getAll "X" next = List.append previous [
+    extra
+  ] && Headers.get "X" dynamic = Some extra && Headers.getAll "X" stored = previous
+
+public main : Runtime -> Unit / { Concurrency, Console, Env }
+let main rt =
+  let c = rt.concurrency
+  let text = String.join "/" (rt.env.args ())
+  let checks =
+    c.scope (fun scope -> [
+      report "calls" (calls text),
+      report "suspension" (suspended c scope text),
+      report "buffers" (buffers c scope),
+      report "fields" (fields c scope text),
+      report "keys" (keys c scope text),
+      report "tables" (tables c scope text)
+    ])
+  rt.console.writeLine (String.join ":" checks)

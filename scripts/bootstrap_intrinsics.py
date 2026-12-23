@@ -10,6 +10,7 @@ import tempfile
 
 import bootstrap_observations as obs
 import bootstrap_origins as origins
+import bootstrap_rejections as rejections
 from bootstrap_native import check
 import bootstrap_rebuild as rebuild
 import bootstrap_services as services
@@ -147,14 +148,16 @@ def prepare(root, tools, corpus, destination):
     objects = [case for group in corpus.values() for cases in group.values() for case in cases
                if case["kind"] == "nativeObject"]
     origin_inputs = {rebuild.digest(origins.identify(case)[0])
-                     for group in corpus.values() for cases in group.values() for case in cases
-                     if case["library"] == "origin"}
-    if not requested and not objects and not origin_inputs:
-        return {}, None, {}
+                      for group in corpus.values() for cases in group.values() for case in cases
+                      if case["library"] == "origin"}
+    invalid = {rejections.key(case) for group in corpus.values() for cases in group.values()
+               for case in cases if case["kind"] == "rejection"}
+    if not requested and not objects and not origin_inputs and not invalid:
+        return {}, None, {}, {}
     check(not objects or (len(objects) == 1 and coff_case(objects[0])), "unknown object case")
     fixtures = root / "bootstrap/fixtures/intrinsics"
     sources = [fixtures / "IntrinsicChecks.fai", fixtures / "IntrinsicSources.fai", fixtures / "OriginSources.fai",
-               root / "compiler/tests/NativeTargetTests.fai",
+               root / "compiler/tests/NativeTargetTests.fai", root / "compiler/tests/RejectedLoweringTests.fai",
                *services.compiler_files(root)[1:]]
     inventory = {str(p.relative_to(root)): compiler.file_digest(p) for p in sources}
     destination.mkdir()
@@ -169,7 +172,10 @@ def prepare(root, tools, corpus, destination):
             subprocess.run([program, tools.sdk], stdout=stream, check=True, timeout=600)
             stream.seek(0)
             header = json.loads(stream.readline())
-            check(header.keys() == {"coff", "origins"}, "incomplete fixture driver reply")
+            check(header.keys() == {"coff", "origins", "rejected"}, "incomplete fixture driver reply")
+            rejected = rejections.index(header["rejected"])
+            check(invalid <= rejected.keys(), "unrecognized rejected source")
+            inputs["rejected"] = {name: rebuild.digest(row) for name, row in rejected.items()}
             origin_rows = origins.index(header["origins"])
             check(origin_inputs <= origin_rows.keys(), "unrecognized synthetic module contents")
             inputs["origins"] = sorted(origin_rows)
@@ -186,4 +192,4 @@ def prepare(root, tools, corpus, destination):
                 results[identity] = observation
     check(requested <= results.keys(), f"unknown intrinsic fixture: {requested - results.keys()}")
     inputs["sources"] = sorted(results)
-    return results, inputs, origin_rows
+    return results, inputs, origin_rows, rejected

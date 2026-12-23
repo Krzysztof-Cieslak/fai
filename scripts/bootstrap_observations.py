@@ -14,16 +14,16 @@ from bootstrap_rebuild import canonical, digest, validate_view
 
 FRONT = {"scheme", "local", "locals", "kinds", "effects", "groups", "types", "resolve",
          "diagnostics", "check", "span", "redundancy", "fixture", "visibility", "header",
-         "exports", "recursive", "contracts", "typeErrors", "rejection", "environment", "contractLower"}
+         "exports", "recursive", "contracts", "typeErrors", "rejection", "invalidCore", "environment", "contractLower"}
 BACK = {"ownership", "borrow", "reuse", "update", "loop", "lower", "rc", "instructions",
         "ownerOp", "ownerOpCount", "ownerOpOrder",
-        "expression", "resolvedCalls", "optionWire", "slotAccess", "ownershipGraph", "wholeProgram",
+        "expression", "resolvedCalls", "optionWire", "slotAccess", "ownershipGraph", "tailGraph", "wholeProgram",
         "cellAccess", "cellAccessCount", "boxedControl", "sequenceAccess", "sequenceAccessCount", "chunkFold",
         "callerAccess", "loopAccess", "floatAccumulator", "peel", "variants", "iterations", "pairedIterations",
         "constructorAccess", "resultAccess", "retainedResult", "affine", "arrayLoop", "stringLoop", "dyingFields",
         "lowerDiagnostics", "foreignArity", "foreignTypes", "localClosure", "functionValue",
         "ordinaryCall", "recordOffset", "intrinsic", "forcingOrder", "nonWrapper",
-        "abi", "fusion", "literal", "tags", "fixedPoint", "parameter", "permutation", "terms",
+        "abi", "valueBridge", "fusion", "literal", "tags", "fixedPoint", "parameter", "permutation", "terms",
         "reuseSignature", "reuseEntry", "forwards", "helper", "wrapper", "references", "reduced",
         "primitive", "permuted", "foreign", "sequence", "application", "total", "escape",
         "bounds", "storage", "entryBounds", "resultBounds", "unbounded", "lengths", "unknownEntry",
@@ -31,7 +31,7 @@ BACK = {"ownership", "borrow", "reuse", "update", "loop", "lower", "rc", "instru
 COUNTERS = {"allocations", "stringCopies", "stringViews", "arrayCopies"}
 EXECUTE = COUNTERS | {"execute", "jit", "aot", "boundsTrap"}
 QUERIES = COUNTERS | {"scheme", "effects", "check", "types", "local", "locals", "abi", "helper", "application", "total", "borrow",
-           "nativeObject",
+           "nativeObject", "format",
            "ownerOp", "ownerOpCount", "ownerOpOrder",
            "escape", "lengths", "reuseSignature", "slotAccess", "cellAccess", "cellAccessCount",
            "boxedControl", "sequenceAccess", "sequenceAccessCount", "callerAccess", "loopAccess", "variants",
@@ -765,7 +765,8 @@ def pipeline_access(row, needle, generated):
         return any(op[0] == "closure" for op in ops)
     codes = {"arrayWithCapacity": {"reserve"}, "arrayUnique": {"unique"}, "arrayTake": {"takeSlot"},
              "arrayPut": {"putSlot"}, "arrayGet": {"get"}, "arrayPush": {"push", "pushReserved", "pushImmediate"},
-             "arrayPushReserved": {"pushReserved"}, "arrayRepeat": {"repeat"}, "stringLength": {"textLength"}}
+             "arrayPushReserved": {"pushReserved"}, "arrayRepeat": {"repeat", "repeatLeaf"},
+             "stringLength": {"textLength"}}
     check(needle in codes, f"unsupported pipeline assertion: {needle!r}")
     return any(op[0] == "native" and op[1][0] in codes[needle] for op in ops)
 

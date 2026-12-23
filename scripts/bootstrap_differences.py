@@ -1,12 +1,15 @@
 """Verify the precise code and ownership choices behind differing Rust assertions."""
 
 from collections import Counter
+import hashlib
 import re
 
 import bootstrap_expression as expression
+import bootstrap_ownership as ownership
 from bootstrap_native import check
 from bootstrap_observations import same
 import bootstrap_rebuild as rebuild
+import bootstrap_tail as tail
 
 
 # The default result stays "different". These checks describe the alternative
@@ -23,6 +26,8 @@ CASES = {
     "tests::tagged_division_retains_only_its_real_fallback_return": "raw-row-offset",
     "borrow_slots::tests::releasing_the_parent_before_the_field_keeps_release_order": "borrowed-slot",
     "tests::reused_binding_is_duplicated_once": "raw-sum",
+    "cases::trmc_nested_two_deep_exact_shape": "inner-list-reuse",
+    "cases::lenpres_map_does_not_preserve": "mapped-length",
 }
 
 
@@ -41,6 +46,7 @@ SITES = {
     "borrowed-root": (CODEGEN, 'assert_eq!(ir.lines().filter(|line| line.trim_start().starts_with("store")).count(), 1,'),
     "one-descriptor": (CODEGEN, 'assert_eq!(reads, 2,'),
     "borrowed-slot": ("crates/fai-rc/src/borrow_slots.rs", 'assert!(out.contains("(field 1"),'),
+    "mapped-length": ("crates/fai-rc/src/cases.rs", "assert_eq!(lenpres_sig("),
     "reuse_tests::record_update_copies_when_shared": ("crates/fai-codegen/src/reuse_tests.rs",
                                                        "assert_eq!(s - u, 1,"),
     "tests::record_update_copies_a_shared_record": (CODEGEN, "assert_eq!(allocs_s - allocs_u, 1,"),
@@ -98,6 +104,9 @@ def failure_sites(directory, results, sources):
 
 
 def retain(case, row, proof):
+    if case["kind"] == "lengths" and CASES.get(case["test"]) == "mapped-length":
+        return {**proof, "comparison": {key: row[key] for key in
+                                       ("definition", "batch", "generated", "resultBounds")}}
     if case["test"] in CASES and case["kind"] in {"instructions", "slotAccess", "ownershipGraph"}:
         return {**proof, "comparison": {"definition": row["definition"], "batch": row["batch"]}}
     return proof
@@ -105,6 +114,107 @@ def retain(case, row, proof):
 
 def operations(blocks, name):
     return [op[name] for block in blocks for op in block["ops"] if isinstance(op, dict) and name in op]
+
+
+def map_loop(fn, reuse):
+    """Follow the cursor, source and destination through one complete iteration."""
+    cursor, stop, source, dest = fn["parameters"]
+    blocks = {b["label"]: b for b in fn["blocks"]}
+    check(len(blocks) == len(fn["blocks"]) == 3 and 0 in blocks, "unexpected map loop blocks")
+    start = blocks[0]
+    [test] = start["steps"]
+    again, done = start["exit"][2:]
+    same("map loop condition", ["branch", test[1]], start["exit"][:2])
+    check({0, again, done} == blocks.keys(), "invalid map branch targets")
+    same("map iteration limit", [["compare", "<"], [cursor, stop]], test[3:5])
+    same("completed destination", [[], ["return", dest]], [blocks[done]["steps"], blocks[done]["exit"]])
+    body = blocks[again]
+    read, one, advance, double, write = body["steps"]
+    check(all(s[0] == "eval" and s[-1] is None for s in [test, *body["steps"]]),
+          "unexpected map ownership operation")
+    load, store = ("takeSlot", "putSlot") if reuse else ("get", "pushReserved")
+    same("read current slot", [["native", [load, "int", "proven"]], [dest if reuse else source, cursor]],
+         read[3:5])
+    same("cursor step", [["literal", 1], []], one[3:5])
+    same("next cursor", [["arithmetic", "+"], [cursor, one[1]]], advance[3:5])
+    same("double the element", [["arithmetic", "+"], [read[1], read[1]]], double[3:5])
+    args = [dest, cursor, double[1]] if reuse else [dest, double[1]]
+    same("write mapped element", [["native", [store, "int", "proven"]], args], write[3:5])
+    same("map back edge", ["recur", [advance[1], stop, source, write[1]]], body["exit"])
+
+
+def map_entry(caller, loop, name, reuse):
+    """Check that the caller uses the measured loop, including its array-length stores."""
+    [entry] = loop["functions"]
+    signature = entry["signature"]
+    prefix = "ff_" + hashlib.sha256(name.encode()).hexdigest()
+    expected = prefix + ("_ii_v_v" if reuse else "_iibv_v")
+    same("map loop entry", {"name": expected, "params": ["i64"] * (3 if reuse else 4), "returns": ["i64"]},
+         signature)
+    same("map loop import", [signature], [s for s in caller["imports"] if s["name"].startswith("ff_")])
+    calls = operations(caller["functions"][0]["blocks"], "call")
+    same("map loop call", [expected], [n for n, _ in calls if n.startswith("ff_")])
+    # The element area begins at byte 32. Only the fresh builder advances
+    # the initialized length at byte 24; a slot take and restore leave it alone.
+    offsets = [offset for _, _, offset in operations(entry["blocks"], "store")]
+    same("map array writes", [32, 32] if reuse else [32, 24], offsets)
+
+
+def map_control(inputs, ordinary, control):
+    """Distinguish a length-preserving slot replacement from a fresh builder."""
+    [case] = inputs
+    check(case["expected"] == [] and case["kind"] == "lengths" and case["name"] == "double",
+          "unexpected map length reference")
+    same("map assertion outcomes", [False, True], [ordinary["queryAssertions"], control["queryAssertions"]])
+    same("map source type", ordinary["observations"][0]["evidence"]["typed"],
+         control["observations"][0]["evidence"]["typed"])
+    root = {"ResultLen": 4294967295}
+    source = {"LenParam": 0}
+    pairs = [[4294967295, 0]]
+    for result, reuse in ((ordinary, True), (control, False)):
+        [item] = result["observations"]
+        proof = item["evidence"]
+        view = proof["comparison"]
+        same("length query answer", pairs if reuse else [], proof["answer"])
+        same("source and result bounds", [[source, root, 0], [root, source, 0]] if reuse else [["Zero", root, 0]],
+             view["resultBounds"])
+        same("map length difference", {"observation": "lengths", "expected": [], "actual": pairs}
+             if reuse else None, item.get("difference"))
+        same("map caller", proof["owned"], rebuild.digest(view["definition"]))
+        same("map instructions", proof["batch"], rebuild.digest(view["batch"]))
+        same("measured map binding", ["M", case["name"]], view["definition"]["id"])
+        [name] = view["generated"]
+        same("map loop selection", [name], list(proof["generated"]))
+        loop = view["generated"][name]
+        check(name.startswith("M.double$loop$") and name == ".".join(loop["definition"]["id"]),
+              "unexpected generated map owner")
+        for key, data in (("owned", "definition"), ("batch", "batch")):
+            same("map loop " + key, proof["generated"][name][key], rebuild.digest(loop[data]))
+        entry = view["definition"]["entry"]
+        [block] = entry["blocks"]
+        zero, size, stage, call = [s for s in block["steps"] if s[0] == "eval"]
+        [xs] = entry["parameters"]
+        same("initial cursor", ["literal", 0], zero[3])
+        same("source length", [["native", ["length"]], [xs]], size[3:5])
+        same("private array", [["native", ["unique"]], [xs]] if reuse else
+             [["native", ["reserve"]], [size[1]]], stage[3:5])
+        same("map call", [["call", loop["definition"]["id"]],
+                          [zero[1], size[1], zero[1] if reuse else xs, stage[1]]], call[3:5])
+        same("returned array", ["return", call[1]], block["exit"])
+        same("map buffer owner", [name] if reuse else [], sorted(ownership.exclusive_calls(entry)))
+        map_loop(loop["definition"]["entry"], reuse)
+        map_entry(view["batch"], loop["batch"], name, reuse)
+
+
+def borrowed_root(entry, blocks):
+    root = entry["parameters"][1]
+    same("borrowed tree parameter", [False, True], entry["signature"]["borrowed"])
+    same("tree root", root, entry["tree"])
+    branches = [b["exit"][1][1] for b in entry["blocks"] if b["exit"][0] == "recur"]
+    symbols = [name for name, _ in operations(blocks, "call")]
+    check(len(set(branches)) == 2 and set(entry["cursors"]) == {root, *branches}
+          and set(entry["cursors"]) <= set(entry["loans"]) and symbols.count("fai_data_peek") == 2
+          and not operations(blocks, "store"), "tree search must borrow both descendants")
 
 
 def array_store(blocks, append):
@@ -188,13 +298,7 @@ def alternative(label, definition, batch, case):
     elif label == "tag-and-header":
         guarded_drops(blocks)
     elif label == "borrowed-root":
-        root = entry["parameters"][1]
-        same("borrowed tree parameter", [False, True], shape["borrowed"])
-        same("tree root", root, entry["tree"])
-        branches = [b["exit"][1][1] for b in entry["blocks"] if b["exit"][0] == "recur"]
-        check(len(set(branches)) == 2 and set(entry["cursors"]) == {root, *branches}
-              and set(entry["cursors"]) <= set(entry["loans"]) and symbols.count("fai_data_peek") == 2
-              and not operations(blocks, "store"), "tree search must borrow both descendants")
+        borrowed_root(entry, blocks)
     elif label == "one-descriptor":
         [site] = [i for i, b in enumerate(blocks) if "FAI_FLOAT_ARRAY_DESC" in operations([b], "address")]
         loads = [load for load in operations(blocks, "load") if load[2] == 8]
@@ -222,6 +326,12 @@ def alternative(label, definition, batch, case):
         [first, second] = [s for s in block["steps"] if s[0] == "eval" and s[3] == ["arithmetic", "+"]]
         check(dict(entry["registers"])[first[1]] == "int" and second[4] == [first[1], first[1]] and not calls,
               "expected one raw sum reused twice")
+    elif label == "inner-list-reuse":
+        original, before = tail.reference(case["expected"])
+        measured, after = tail.candidate(definition)
+        same("nested list destinations", original, measured)
+        same("Rust reuses the outer cell", [(("input", 0), 0)], tail.placements(original, before))
+        same("Fai reuses the inner cell", [(("input", 0), 1)], tail.placements(measured, after))
     else:
         raise ValueError(f"unreviewed compiler difference: {label}")
 
@@ -235,6 +345,7 @@ def verify(inputs, result):
     label = CASES[case["test"]]
     deltas = [event["difference"]["observation"] for event in result["observations"] if "difference" in event]
     expected = {"raw-row-offset": "ABI", "raw-sum": "ordered count operations",
+                "inner-list-reuse": "linked cell reuse",
                 "borrowed-slot": "projection access"}.get(label)
     same("reason for the difference", [expected] if expected else [], deltas)
     if case["kind"] == "instructions":
@@ -263,6 +374,10 @@ def reviewed(corpus, results):
                     check(result[key] is False and all("difference" not in item for item in result["observations"]),
                           "unexpected failure in a permanent-data comparison")
                     counts["permanent-data"] += 1
+                elif "no-map-reuse" in result.get("controls", {}):
+                    check(CASES[test] == "mapped-length", "unreviewed map control")
+                    map_control(corpus[binary][test], result, result["controls"]["no-map-reuse"])
+                    counts["mapped-length"] += 1
                 else:
                     counts[verify(corpus[binary][test], result)] += 1
     return dict(counts)

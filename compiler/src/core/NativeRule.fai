@@ -38,7 +38,7 @@ let shape op =
   | DataOp.CheckCapacity -> sig [i] i
   | DataOp.Unique -> sig [v] v
   | DataOp.StoreProduct width _ -> sig (v :: i :: List.map (fun _ -> f) (List.range 0 width)) v
-  | DataOp.Repeat -> sig [i, v] v
+  | DataOp.Repeat | DataOp.RepeatLeaf -> sig [i, v] v
   | DataOp.Bits "complement" -> sig [i] i
   | DataOp.Bits _ -> sig [i, i] i
   | DataOp.ToFloat | DataOp.FromBits -> sig [i] f
@@ -84,9 +84,7 @@ let primitive results typed head spec =
   | "fai_string_byte_end_borrowed" -> Some DataOp.TextEnd
   | "fai_string_bytes_all_borrowed" -> Some DataOp.TextClass
   | "fai_array_with_capacity" -> Some DataOp.Reserve
-  | "fai_regex_slice_borrowed" -> if results then Some DataOp.RegexSliceParts else None
-  | "fai_text_pairs_from_ranges" -> if results then Some DataOp.TextPairsParts else None
-  | _ -> None
+  | _ -> if results then DataOp.resultParts spec.symbol else None
 
 let scalar scope member =
   match (scope, member) with
@@ -126,6 +124,9 @@ let fixed name args =
 internal select : Global.Name -> Poly.Ty -> List Int -> Option (DataOp.Code * List Int)
 let select name result args =
   match (name.scope, name.binding, args) with
+  | ("Array", "repeat", [_, _]) ->
+    let leaf = ValueShape.count Set.empty result = ValueShape.LeafArray
+    Some (if leaf then DataOp.RepeatLeaf else DataOp.Repeat, args)
   | ("Array", "unsafeGet", [index, array]) ->
     Some (DataOp.Get (DataOp.element result) DataOp.Checked, [array, index])
   | ("Array", "unsafeSet", [index, item, array]) ->
@@ -138,6 +139,7 @@ let select name result args =
 internal forwarding : Global.Name -> Option String
 let forwarding name =
   match (name.scope, name.binding) with
+  | ("Headers", "fromList") | ("TextPairs", "fromList") -> Some "textPairsFromList"
   | ("Headers", "toList") | ("TextPairs", "toList") -> Some "textPairsToList"
   | ("Headers", "fromRanges") | ("TextPairs", "fromRanges") -> Some "textPairsFromRanges"
   | ("RegexEngine", "slice") -> Some "regexSlice"

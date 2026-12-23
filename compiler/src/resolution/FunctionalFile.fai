@@ -285,12 +285,12 @@ let collectScope prelude trusted tree scope roots parent acc =
       collectScope prelude trusted tree (scope ++ "." ++ name) ids inherited previous
     Dict.foldl nested here children.entries
 
-internal scoped : Bool -> Bool -> String -> String -> ModuleSpace.Names -> Ast.Module -> Result Functional.Module (List Syntax.Issue)
-let scoped complete prelude path scope environment tree =
+internal scoped : Bool -> Bool -> Bool -> String -> String -> ModuleSpace.Names -> Ast.Module -> Result Functional.Module (List Syntax.Issue)
+let scoped complete contracts prelude path scope environment tree =
   let written = Option.withDefault "" tree.name
   let trusted = Library.trusted written path && written = scope
   let roots =
-    if trusted then
+    if trusted && not (complete && contracts) then
       let declarationsOnly = not complete && Library.typesOnly scope
       List.filter (ordinary declarationsOnly tree) tree.roots
     else
@@ -328,7 +328,7 @@ let scoped complete prelude path scope environment tree =
 internal collectAt : Bool -> String -> Ast.Module -> Result Functional.Module (List Syntax.Issue)
 let collectAt prelude path tree =
   if List.isEmpty tree.imports then
-    scoped false prelude path (Option.withDefault "" tree.name) ModuleSpace.empty tree
+    scoped false false prelude path (Option.withDefault "" tree.name) ModuleSpace.empty tree
   else
     Err (List.map (fun entry ->
       Scalar.unsupported entry.span "external package imports require a package scope") tree.imports)
@@ -353,10 +353,26 @@ let intact tree remaining errors kept =
         intact tree rest errors (id :: kept)
     | [] -> List.foldl (fun acc root -> root :: acc) kept remaining
 
-// Do not turn an incomplete binding's surviving signature into an
-// orphan that would discard every other definition in the document.
-internal preview : Ast.Parsed -> Ast.Module
-let preview parsed =
+// Keep the parser's own binding boundaries. An unfinished declaration
+// cannot displace a complete one or introduce duplicate editor symbols.
+let unfinished tree roots names =
+  let complete = Set.fromList roots
+  let add state id =
+    let (seen, kept) = state
+    if Set.member id complete then
+      (seen, id :: kept)
+    else
+      match (Ast.item tree id).kind with
+      | Ast.Binding _ name _ _ ->
+        if Set.member name seen then state else (Set.insert name seen, id :: kept)
+      | _ -> state
+  let (all, reversed) = List.foldl add (names, []) tree.roots
+  (all, List.reverse reversed)
+
+// A signature without any surviving binding would discard the entire
+// document. Retain it only when its binding participates in this view.
+internal preview : Bool -> Ast.Parsed -> Ast.Module
+let preview includeBindings parsed =
   let tree = parsed.tree
   let errors = List.reverse (List.sort (List.map (fun d -> d.span.start) parsed.diagnostics))
   let roots = intact tree (List.reverse tree.roots) errors []
@@ -364,10 +380,16 @@ let preview parsed =
     match (Ast.item tree id).kind with
     | Ast.Binding _ name _ _ -> Set.insert name names
     | _ -> names
-  let names = List.foldl binding Set.empty roots
+  let ready = List.foldl binding Set.empty roots
+  let (names, selected) =
+    if includeBindings && List.all (fun d ->
+      d.code = "FAI1020" || d.code = "FAI1005") parsed.diagnostics then
+      unfinished tree roots ready
+    else
+      (ready, roots)
   let retained id =
     match (Ast.item tree id).kind with
     | Ast.Signature _ name _ -> Set.member name names
     | Ast.ItemError -> false
     | _ -> true
-  { tree with roots = List.filter retained roots }
+  { tree with roots = List.filter retained selected }

@@ -27,6 +27,29 @@ let compact source symbol width header =
 let ordinary source symbol slots =
   inspect source (fun entry -> List.member symbol (calls entry) && stores entry = slots)
 
+let unary _ =
+  let source = "public f : ('a -> 'b) -> 'a -> 'b\nlet f g x = g x"
+  inspect source (fun entry ->
+    match operations entry with
+    | [Machine.Call sig [0, 1]] ->
+      sig.name = "fai_apply_one" && sig.params = [
+        Machine.I64,
+        Machine.I64
+      ] && sig.returns = [Machine.I64]
+    | _ -> false)
+
+let binary _ =
+  let source = "public f : ('a -> 'b -> 'c) -> 'a -> 'b -> 'c\nlet f g x y = g x y"
+  inspect source (fun entry ->
+    match operations entry with
+    | [Machine.StackStore 1 0 0, Machine.StackStore 2 0 8, Machine.Stack 0, Machine.Const Machine.I64 2, Machine.Call sig [0, 4, 3]] ->
+      sig.name = "fai_apply_n" && sig.params = [
+        Machine.I64,
+        Machine.I64,
+        Machine.I64
+      ] && sig.returns = [Machine.I64]
+    | _ -> false)
+
 let closure code =
   let lifted symbol = String.take 7 symbol = "lambda_"
   inspect code (fun entry ->
@@ -69,8 +92,10 @@ let wrapped _ =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native calls and uniform slots" [
-  Test.test "a unary callback passes one owned word" (fun _ -> ordinary "let f g x = g x" "fai_apply_one" []),
-  Test.test "a binary callback stores its arguments in order" (fun _ -> ordinary "let f g x y = g x y" "fai_apply_n" [
+  Test.test "a unary callback passes one owned word" unary,
+  Test.test "a binary callback stores its arguments in order" binary,
+  Test.test "an inferred unary callback also avoids argument stores" (fun _ -> ordinary "let f g x = g x" "fai_apply_one" []),
+  Test.test "an inferred binary callback retains its argument slots" (fun _ -> ordinary "let f g x y = g x y" "fai_apply_n" [
     0,
     8
   ]),

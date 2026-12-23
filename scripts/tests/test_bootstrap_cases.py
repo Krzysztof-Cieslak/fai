@@ -24,6 +24,35 @@ def program(kind, name, expected):
             "focus": "Main.fai", "kind": kind, "name": name, "expected": expected}
 
 
+class FormatterReplay(unittest.TestCase):
+    def setUp(self):
+        self.text = 'module M\n\nlet value = "λ"\n'
+        self.case = {**program("format", "", self.text), "files": [["Main.fai", self.text]], "query": True}
+        self.results = {hashlib.sha256(self.text.encode()).hexdigest(): (None, self.text, "a" * 64)}
+
+    def test_formatter_returns_the_actual_measured_text(self):
+        counts, proof = cases.syntax_result(self.case, self.results)
+        self.assertEqual(counts, {"format": 1})
+        self.assertEqual(proof, {"answer": self.text, "syntax": "a" * 64})
+
+    def test_changed_output_is_not_replaced_by_the_reference(self):
+        self.case["expected"] += "\n"
+        with self.assertRaisesRegex(obs.Difference, "format"):
+            cases.syntax_result(self.case, self.results)
+
+    def test_a_rejected_source_has_no_replacement(self):
+        self.results[hashlib.sha256(self.text.encode()).hexdigest()] = (None, None, "a" * 64)
+        with self.assertRaisesRegex(ValueError, "formatter observation"):
+            cases.syntax_result(self.case, self.results)
+
+    def test_missing_formatter_receipt(self):
+        counts, proof = cases.syntax_result(self.case, self.results)
+        row = {"kind": "format", "input": rebuild.digest(self.case), "evidence": proof, "assertions": counts}
+        with self.assertRaisesRegex(ValueError, "formatter assertion"):
+            cases.inventory({"fai-fmt::format": {"golden": [self.case]}},
+                            {"fai-fmt::format": {"golden": {"observations": [row], "status": "observed"}}})
+
+
 class WideSignatures(unittest.TestCase):
     def verify(self, target, tail):
         shape = {"reuse": None, "arguments": ["word"], "borrowed": [False], "result": ["result", 6, 0]}
