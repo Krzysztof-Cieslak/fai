@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "fai-bench-workloads"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "proptest",
  "wait-timeout",
@@ -842,7 +842,7 @@ dependencies = [
 
 [[package]]
 name = "fai-cli"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "camino",
  "clap",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "fai-clif-adapter"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "fai-codegen"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -915,7 +915,7 @@ dependencies = [
 
 [[package]]
 name = "fai-contracts"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "fai-core",
  "fai-db",
@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "fai-core"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "fai-db",
  "fai-diagnostics",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "fai-corpus"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "camino",
  "fai-db",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "fai-db"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "camino",
  "fai-diagnostics",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "fai-diagnostics"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "fai-span",
  "serde",
@@ -976,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "fai-driver"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "blake3",
  "camino",
@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "fai-fmt"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "fai-span",
  "fai-syntax",
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "fai-ide"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "fai-db",
  "fai-diagnostics",
@@ -1045,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "fai-installer"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "camino",
  "clap",
@@ -1064,7 +1064,7 @@ dependencies = [
 
 [[package]]
 name = "fai-lsp"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "blake3",
  "camino",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "fai-package"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "blake3",
  "fai-diagnostics",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "fai-package-store"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "blake3",
  "camino",
@@ -1121,7 +1121,7 @@ dependencies = [
 
 [[package]]
 name = "fai-rc"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "fai-core",
  "fai-db",
@@ -1139,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "fai-resolve"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "fai-db",
  "fai-diagnostics",
@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "fai-runtime"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "corosensei",
  "crc32fast",
@@ -1191,7 +1191,7 @@ dependencies = [
 
 [[package]]
 name = "fai-server"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "blake3",
  "camino",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "fai-span"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "camino",
  "proptest",
@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "fai-syntax"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "fai-db",
  "fai-diagnostics",
@@ -1236,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "fai-test-cases"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "fai-db",
  "fai-diagnostics",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "fai-tests"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "blake3",
  "camino",
@@ -1292,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "fai-toolchain"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "camino",
  "fai-package",
@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "fai-types"
-version = "0.2.0"
+version = "0.3.0-alpha"
 dependencies = [
  "fai-db",
  "fai-diagnostics",
