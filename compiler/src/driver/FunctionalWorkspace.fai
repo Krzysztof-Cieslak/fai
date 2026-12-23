@@ -163,20 +163,25 @@ let emit validated names run =
         ready
     | _ -> failed "workspace" index next
 
-linked : Option (Set String) -> String -> Global.Name -> Option Global.Name -> Run -> Run
-let linked validated path main runtime run =
+dependenciesOf : String -> Global.Name -> Option Global.Name -> Run -> Run * List Global.Name
+let dependenciesOf path main runtime run =
   let (reached, result) = demand (FunctionalBackend.Reachable main) run
   match result with
   | FunctionalBackend.Definitions ids ->
     match runtime with
-    | None -> emit validated ids reached
+    | None -> (reached, ids)
     | Some builder ->
       let (ready, dependencies) = demand (FunctionalBackend.Reachable builder) reached
       match dependencies with
       | FunctionalBackend.Definitions extras ->
-        emit validated (Set.toList (Set.fromList (List.append ids extras))) ready
-      | _ -> failed path dependencies ready
-  | _ -> failed path result reached
+        (ready, Set.toList (Set.fromList (List.append ids extras)))
+      | _ -> (failed path dependencies ready, [])
+  | _ -> (failed path result reached, [])
+
+linked : Option (Set String) -> String -> Global.Name -> Option Global.Name -> Run -> Run
+let linked validated path main runtime run =
+  let (ready, ids) = dependenciesOf path main runtime run
+  if List.isEmpty ready.output.diagnostics then emit validated ids ready else ready
 
 let selectedRuntime custom run =
   match custom with
@@ -248,12 +253,25 @@ let executable validated path run =
 
 let missingTest message = Err (Global.problem "FAI6002" message)
 
-let testLaunch path id run =
+// Test sources have already been checked as a group. Demand the encoded
+// form directly so independent suites share the same per-definition work.
+let workerUnits target pending units run =
+  match pending with
+  | [] -> (run, units)
+  | id :: rest ->
+    let (next, result) = demand (FunctionalBackend.WorkerUnit target id) run
+    match result with
+    | FunctionalBackend.Encoded value ->
+      workerUnits target rest (Dict.insert (Global.text id) value units) (warn id next)
+    | _ -> (failed (Global.text id) result next, Dict.empty)
+
+let testLaunch target path id run =
   let builder = Global.name "Prelude" "defaultRuntime"
   let (next, launch) = demand (FunctionalBackend.ProgramLauncher id builder false) run
   match launch with
   | FunctionalBackend.Native batch ->
-    let done = linked None path id (Some builder) (store "$launcher" batch next)
+    let (ready, names) = dependenciesOf path id (Some builder) next
+    let (done, units) = workerUnits target names Dict.empty ready
     let output = done.output
     let extra =
       List.filter (fun d ->
@@ -265,32 +283,32 @@ let testLaunch path id run =
       }
     }
     match output.diagnostics with
-    | [] -> (clean, Ok output.objects)
+    | [] -> (clean, Ok (MachineJson.assemble target batch units))
     | first :: _ -> (clean, missingTest first.issue.message)
   | FunctionalBackend.Rejected problem -> (next, missingTest problem.reason.message)
   | FunctionalBackend.InvalidEntry error -> (next, missingTest (ProgramEntry.message error))
   | FunctionalBackend.Failed reason -> (next, missingTest reason)
   | _ -> (next, missingTest "missing test launcher")
 
-let checkGenerated path id pending run =
+let checkGenerated target path id pending run =
   match pending with
-  | [] -> testLaunch path id run
+  | [] -> testLaunch target path id run
   | name :: rest ->
     let (next, answer) = demand (FunctionalBackend.Frontend (FunctionalQueries.Infer [name])) run
     match answer with
     | FunctionalBackend.Semantic (FunctionalQueries.Inferred result) ->
       match result.errors with
-      | [] -> checkGenerated path id rest next
+      | [] -> checkGenerated target path id rest next
       | issue :: _ -> (next, missingTest (Global.text name ++ ": " ++ issue.reason.message))
     | FunctionalBackend.Semantic (FunctionalQueries.Problem problem) -> (next, Err problem.reason)
     | _ -> (next, missingTest ("missing type for " ++ Global.text name))
 
-internal test : String -> Global.Name -> Run -> Run * Result (Dict String Machine.Batch) Global.Problem
-let test path id run =
+internal test : NativeTarget.Target -> String -> Global.Name -> Run -> Run * Result MachineJson.Program Global.Problem
+let test target path id run =
   let (next, answer) = demand (FunctionalBackend.Frontend (FunctionalQueries.Harness id)) run
   match answer with
   | FunctionalBackend.Semantic (FunctionalQueries.Collected file) ->
-    checkGenerated path id (Dict.keys file.headers) next
+    checkGenerated target path id (Dict.keys file.headers) next
   | FunctionalBackend.Semantic (FunctionalQueries.Problem problem) -> (next, Err problem.reason)
   | _ -> (next, missingTest "missing test entry")
 

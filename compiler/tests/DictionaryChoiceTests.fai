@@ -15,7 +15,7 @@ let lower source options =
 
 let dispatch binding =
   match binding.op with
-  | Anf.Apply _ _ | Anf.Closure _ _ | Anf.Make _ _ -> true
+  | Anf.Apply _ _ | Anf.Closure _ _ | Anf.Make _ _ | Anf.Field _ _ _ -> true
   | _ -> false
 
 let specialized source =
@@ -29,8 +29,16 @@ let specialized source =
 let dynamic source =
   match lower source FunctionalOptimize.enabled with
   | Ok def ->
-    Expect.isTrue "unknown dictionary stays live" (List.any dispatch (List.concatMap (fun b ->
-      b.bindings) def.entry.blocks))
+    let ops = List.concatMap (fun b -> b.bindings) def.entry.blocks
+    let method b =
+      match b.op with
+      | Anf.Field _ _ _ -> true
+      | _ -> false
+    let indirect b =
+      match b.op with
+      | Anf.Apply _ _ -> true
+      | _ -> false
+    Expect.isTrue source (List.any method ops && List.any indirect ops)
   | Err why -> Expect.fail why
 
 let literal = "{ Score with score x = x + 1 }"
@@ -67,6 +75,75 @@ let crossFile _ =
   let fresh = run "x + 1" initial
   Expect.isTrue "foreign factory bodies stay behind the signature" (List.isEmpty base.output.diagnostics && edit.output = fresh.output && not (List.member (FunctionalBackend.Lower target) edit.trace.runs))
 
+let alias _ =
+  let source =
+    "let f n =\n  let d = { Score with score x = n + x }\n  let alias = d\n  d.score n + alias.score (n + 1)"
+  match lower source FunctionalOptimize.enabled with
+  | Ok def ->
+    let ops = List.concatMap (fun b -> b.bindings) def.entry.blocks
+    let captured binding =
+      match binding.op with
+      | Anf.Arithmetic "+" 0 _ -> true
+      | _ -> false
+    Expect.isTrue source (not (List.any dispatch ops) && Dict.isEmpty def.lambdas && List.length (List.filter captured ops) = 3)
+  | Err why -> Expect.fail why
+
+let ineligible _ =
+  let inputs =
+    FunctionalBackend.configure { FunctionalOptimize.enabled with
+      inline = false
+    } (FunctionalBackend.members ["M"] (FunctionalBackend.empty 2048))
+  let read rhs db =
+    let text =
+      "module M\n" ++ preamble ++ "keep : Score -> Score\nlet keep d = " ++ rhs ++ "\nf : Score -> Int -> Int\nlet f d x = (keep d).score x"
+    Query.get (FunctionalBackend.Lower target) (FunctionalBackend.put "M" (Bytes.fromString text) db)
+  let (base, first) = read "d" inputs
+  let (_, edited) = read "if true then d else d" base
+  let (_, fresh) = read "if true then d else d" inputs
+  let fact = FunctionalBackend.Factory (Global.name "M" "keep")
+  match first.result with
+  | Ok (FunctionalBackend.Body _) ->
+    Expect.isTrue "eligibility stays false across an implementation edit" (edited.result = first.result && edited.result = fresh.result && List.member fact edited.trace.runs && not (List.member (FunctionalBackend.Lower target) edited.trace.runs))
+  | _ -> Expect.fail "missing caller"
+
+let forced initializer =
+  let source =
+    "foreign \"print_once\" emit : String -> Unit / { Console }\nlet action = " ++ initializer ++ "\nlet f u =\n  let unused = action\n  42"
+  match lower source FunctionalOptimize.enabled with
+  | Ok def ->
+    let force binding =
+      match binding.op with
+      | Anf.Direct id [] -> id = Global.name "M" "action"
+      | _ -> false
+    let ops = List.concatMap (fun b -> b.bindings) def.entry.blocks
+    Expect.isTrue source (List.length (List.filter force ops) = 1)
+  | Err why -> Expect.fail why
+
+let capture _ =
+  let text = "f : String -> Int\nlet f resource =\n  let unused = fun x -> resource\n  1"
+  match lower text FunctionalOptimize.enabled with
+  | Ok def ->
+    let ops = List.concatMap (fun b -> b.bindings) def.entry.blocks
+    let closure binding =
+      match binding.op with
+      | Anf.Closure _ [0] -> true
+      | _ -> false
+    Expect.isTrue text (List.any closure ops && Dict.size def.lambdas = 1)
+  | Err why -> Expect.fail why
+
+let branches = "if x = 0 then { Score with score y = y + 1 } else { Score with score y = y - 1 }"
+
+let large _ =
+  let uses = List.map (fun i -> "d.score " ++ Int.toString i) (List.range 0 80)
+  dynamic ("let f x =\n  let d = " ++ branches ++ "\n  (" ++ String.join ", " uses ++ ")")
+
+let factory _ =
+  let nested =
+    "let pick x =\n  if x = 0 then { Score with score y = y }\n  else if x = 1 then { Score with score y = y + 1 }\n  else if x = 2 then { Score with score y = y + 2 }\n  else if x = 3 then { Score with score y = y + 3 }\n  else { Score with score y = y + 4 }\nlet f x = (pick x).score x"
+  match lower nested FunctionalOptimize.enabled with
+  | Ok def -> Expect.isTrue nested (List.member (Global.name "M" "pick") (CallFacts.calls def))
+  | Err why -> Expect.fail why
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "dictionary choice reduction" [
   Test.test "direct instance" (fun _ -> specialized ("let f n = " ++ literal ++ ".score n")),
@@ -78,7 +155,27 @@ let tests = Test.describe "dictionary choice reduction" [
   Test.test "unknown parameter" (fun _ ->
     dynamic "f : Score -> Int -> Int\nlet f scorer n = scorer.score n"),
   Test.test "receiver used twice" (fun _ ->
-    dynamic ("let f n =\n  let d = " ++ literal ++ "\n  d.score n + d.score n")),
+    specialized ("let f n =\n  let d = " ++ literal ++ "\n  d.score n + d.score n")),
+  Test.test "local aliases keep the same captured input at both calls" alias,
+  Test.test "an escaping alias keeps every use of its dictionary" (fun _ ->
+    dynamic ("let f n =\n  let d = " ++ literal ++ "\n  let alias = d\n  (alias, d.score n)")),
+  Test.test "a choice returned with a method result remains materialized" (fun _ ->
+    dynamic ("let f x =\n  let d = " ++ branches ++ "\n  (d, d.score x)")),
+  Test.test "ordinary function fields have no method selection" (fun _ ->
+    dynamic "let f x =\n  let d = { score = fun y -> x + y }\n  d.score x"),
+  Test.test "a generic dictionary retains uniform dispatch" (fun _ ->
+    dynamic "interface Box 'a = get : Unit -> 'a\nlet f value =\n  let d = { Box with get u = value }\n  d.get ()"),
+  Test.test "large continuations stay shared" large,
+  Test.test "five alternatives retain the shared factory" factory,
+  Test.test "an ineligible factory edit cuts off at the summary" ineligible,
+  Test.test "a discarded trapping initializer is still forced" (fun _ -> forced "1 / 0"),
+  Test.test "a discarded function initializer still performs its effect" (fun _ ->
+    forced "\n  let printed = emit \"once\"\n  fun x -> x + 1"),
+  Test.test "an unused closure still acquires its environment" capture,
+  Test.test "a computed field cannot move into repeated selections" (fun _ ->
+    dynamic "let f n =\n  let d = { Score with score = if n = 0 then (fun x -> x + 1) else (fun y -> y - 1) }\n  d.score n + d.score n"),
+  Test.test "five references do not duplicate the instance" (fun _ ->
+    dynamic ("let f n =\n  let d = " ++ literal ++ "\n  d.score n + d.score n + d.score n + d.score n + d.score n")),
   Test.test "one unknown branch" (fun _ ->
     dynamic ("f : Score -> Int -> Int\nlet f d n = (if n = 0 then d else " ++ literal ++ ").score n")),
   Test.test "one method changes the reducing caller" changed,

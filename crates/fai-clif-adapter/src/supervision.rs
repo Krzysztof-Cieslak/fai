@@ -44,7 +44,7 @@ fn watch(limits: Limits, ready: Receiver<()>, cancel: Sender<()>, done: Receiver
     true
 }
 
-pub(crate) fn run(path: &Path, args: &[OsString]) -> Result<i32> {
+pub(crate) fn run(path: &Path, args: &[OsString], cache: Option<&Path>) -> Result<i32> {
     let [prepare, execute, cleanup] = args else {
         return Err(Fault::new("expected preparation, execution and cleanup deadlines"));
     };
@@ -63,7 +63,7 @@ pub(crate) fn run(path: &Path, args: &[OsString]) -> Result<i32> {
     // A rejected image drops the ready sender. The monitor then exits
     // immediately, preserving the original validation error.
     let result = crate::read(path)
-        .and_then(|bytes| jit::run(&bytes, Execution::Cancellable { ready, cancellation }));
+        .and_then(|bytes| jit::run(&bytes, Execution::Cancellable { ready, cancellation }, cache));
     drop(finished);
     let cancelled = monitor.join().map_err(|_| Fault::new("JIT supervisor stopped"))?;
     result.map(|status| if cancelled && status == 0 { CANCELLED } else { status })

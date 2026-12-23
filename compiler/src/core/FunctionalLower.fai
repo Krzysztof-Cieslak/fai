@@ -574,12 +574,37 @@ let binary ctx names site op left right builder =
     else
       Anf.add site Anf.Word (Anf.Compare op a b) second
 
-let saved site owner width index reversed builder =
-  if index = width then
-    (List.reverse reversed, builder)
-  else
-    let (field, next) = Anf.project site owner index width builder
-    saved site owner width (index + 1) (field :: reversed) next
+// The stored prefix is immutable and has already run all its initializers.
+// At an occurrence, bind the callback's offsets before passing the saved
+// arguments to the outer function. Both may require independent offsets.
+restore : LocalEvidence.Info -> Int -> Int -> Int -> Int -> List LocalEvidence.Saved -> List Int -> List Int -> Build -> List Int * Build
+let restore info site owner width index fields offsets reversed builder =
+  match fields with
+  | [] -> (List.reverse reversed, builder)
+  | field :: rest ->
+    let (value, a) = Anf.project site owner index width builder
+    let here = List.take field.width offsets
+    let (arg, b) =
+      match field.operand with
+      | LocalEvidence.Local slot -> materialize info site slot value here a
+      | _ -> apply site value here a
+    restore info site owner width (index + 1) rest (List.drop field.width offsets) (arg :: reversed) b
+
+materialize : LocalEvidence.Info -> Int -> Int -> Int -> List Int -> Build -> Int * Build
+let materialize info site slot stored offsets builder =
+  match Dict.get slot info.bindings with
+  | None -> Anf.error "missing stored record binding" builder
+  | Some entry ->
+    match entry.source with
+    | LocalEvidence.Lambda -> apply site stored offsets builder
+    | LocalEvidence.Alias parent -> materialize info site parent stored offsets builder
+    | LocalEvidence.Prefix name count prefix ->
+      let (callee, a) = Anf.add site Anf.Word (Anf.GlobalValue name) builder
+      let (args, b) =
+        restore info site stored (List.length prefix) 0 prefix (List.drop count offsets) [] a
+      apply site callee (List.append (List.take count offsets) args) b
+    | LocalEvidence.TooLarge ->
+      Anf.error "local record evidence exceeds the expansion limit" builder
 
 local : Context -> EnvMap -> Int -> Int -> Build -> Int * Build
 let local ctx names site slot builder =
@@ -591,12 +616,19 @@ let local ctx names site slot builder =
     | None -> Anf.error "missing local record instantiation" builder
     | Some args ->
       let (offsets, a) = RecordLayout.offsets (evidence ctx names) site args [] builder
-      match entry.source with
-      | LocalEvidence.Lambda -> apply site stored offsets a
-      | LocalEvidence.Prefix name prefix ->
-        let (callee, b) = Anf.add site Anf.Word (Anf.GlobalValue name) a
-        let (fields, c) = saved site stored (List.length prefix) 0 [] b
-        apply site callee (List.append offsets fields) c
+      materialize ctx.local site slot stored offsets a
+
+save : Context -> EnvMap -> Int -> List LocalEvidence.Saved -> List Int -> Build -> Int * Build
+let save ctx names site fields reversed builder =
+  match fields with
+  | [] -> make site 0 (List.reverse reversed) builder
+  | field :: rest ->
+    let (input, next) =
+      match field.operand with
+      | LocalEvidence.Value index -> value ctx names index builder
+      | LocalEvidence.Global name -> Anf.add site Anf.Word (Anf.GlobalValue name) builder
+      | LocalEvidence.Local slot -> (argument names slot, builder)
+    save ctx names site rest (input :: reversed) next
 
 initializer : Context -> EnvMap -> Functional.Arm -> Build -> Int * Build
 let initializer ctx names binding builder =
@@ -605,9 +637,11 @@ let initializer ctx names binding builder =
     | Functional.Pattern _ (Functional.Bind slot) -> Dict.get slot ctx.local.bindings
     | _ -> None
   match deferred with
-  | Some { source = LocalEvidence.Prefix _ prefix | _ } ->
-    let (arguments, next) = values ctx names prefix [] builder
-    make binding.body 0 arguments next
+  | Some { source = LocalEvidence.Prefix _ _ fields | _ } ->
+    save ctx names binding.body fields [] builder
+  | Some { source = LocalEvidence.Alias parent | _ } -> (argument names parent, builder)
+  | Some { source = LocalEvidence.TooLarge | _ } ->
+    Anf.error "local record evidence exceeds the expansion limit" builder
   | _ -> value ctx names binding.body builder
 
 bindings : Context -> EnvMap -> List Functional.Arm -> Build -> EnvMap * Build

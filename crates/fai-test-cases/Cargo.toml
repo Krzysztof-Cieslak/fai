@@ -1,0 +1,17 @@
+[package]
+name = "fai-test-cases"
+description = "Test-only export of compiler inputs and checked observations for differential testing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+
+[dependencies]
+fai-db.workspace = true
+fai-diagnostics.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

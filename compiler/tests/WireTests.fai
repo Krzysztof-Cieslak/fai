@@ -1,0 +1,183 @@
+module WireTests
+
+// The worker consumes machine batches. The independent ownership reader
+// consumes the register, slot and edge metadata for the same definition.
+let load options source =
+  let base = FunctionalBackend.configure options (DataTests.source source)
+  let (_, result) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) base
+  match result.result with
+  | Ok (FunctionalBackend.Function def) -> Some def
+  | _ -> None
+
+let owned = { FunctionalOptimize.enabled with borrow = false }
+
+let evidence text fragments = List.all (fun piece -> String.contains text piece) fragments
+
+let serialized source parts native =
+  match load owned source with
+  | Some def ->
+    match NativeBatch.emit def with
+    | Ok batch ->
+      let body = OwnershipSnapshot.definition def
+      let request = MachineJson.encode batch
+      Expect.isTrue source (evidence body parts && evidence request native && OwnershipVerify.check def = Ok ())
+    | Err reason -> Expect.fail reason
+  | None -> Expect.fail source
+
+let shape _ =
+  let source = "let f xs = 1"
+  let loadKind ty =
+    let typed = "f : Array " ++ ty ++ " -> Int\n" ++ source
+    match load owned typed with
+    | Some def ->
+      let serialized = OwnershipSnapshot.definition def
+      let encoded = Result.map MachineJson.encode (NativeBatch.emit def)
+      Some (serialized, Result.map (ObjectStore.key "tool") encoded)
+    | None -> None
+  match (loadKind "Bool", loadKind "Int") with
+  | (Some (left, Ok a), Some (right, Ok b)) ->
+    Expect.isTrue "shape evidence changes the emitted native instructions" (a <> b && String.contains left "\"arrayLeaf\"" && String.contains right "\"boxed\"")
+  | _ -> Expect.fail "missing buffer representation"
+
+let unknown _ =
+  match load owned "f : Array Bool -> Int\nlet f xs = 1" with
+  | Some def ->
+    let original = { def.entry.original with counts = Dict.empty }
+    let revised = { def with entry = { def.entry with original = original } }
+    match (NativeBatch.emit def, NativeBatch.emit revised) with
+    | (Ok known, Ok missing) ->
+      let names batch = List.map (fun sig -> sig.name) batch.imports
+      Expect.isTrue "missing metadata must use ordinary release" (List.member "fai_free" (names known) && not (List.member "fai_free" (names missing)) && List.member "fai_drop" (names missing))
+    | _ -> Expect.fail "missing native materialization"
+  | None -> Expect.fail "missing owner"
+
+let release _ =
+  let code =
+    "let f xs = match xs with | [] -> [] | x :: rest -> if x > 0 then x :: f rest else f rest"
+  match load owned code with
+  | Some def ->
+    let text = OwnershipSnapshot.definition def
+    let released block = Option.isSome block.freeNo || Option.isSome block.freeYes
+    let shape block =
+      let ids =
+        List.concatMap (fun step ->
+          match step with
+          | Owned.Reset id -> [id]
+          | _ -> []) block.steps
+      match ids with
+      | [id] ->
+        String.contains text ("[\"reset\"," ++ Int.toString id ++ "]") && String.contains text ("\"free\":[null," ++ Int.toString id ++ "]")
+      | _ -> false
+    Expect.isTrue "release identifies the same token as its reset" (List.any (fun b ->
+      released b && shape b) def.entry.blocks)
+  | None -> Expect.fail code
+
+let borrowed _ =
+  let text = "f : String -> String -> Bool\nlet f a b = a = b"
+  match load FunctionalOptimize.enabled text with
+  | Some def ->
+    let encoded = OwnershipSnapshot.definition def
+    let projected = OwnershipReport.definition def
+    let operands = "\"operands\":[[0,true],[1,true]]"
+    Expect.isTrue text (evidence encoded [
+      "\"borrowed\":[true,true]",
+      "\"counts\":[[0,\"header\"],[1,\"header\"]]"
+    ] && String.contains projected operands)
+  | None -> Expect.fail text
+
+let image args check =
+  let launcher =
+    let cell = NativeLayout.closure false
+    let sig = NativeLayout.uniform "run"
+    let block = {
+      exit = Machine.Return [2],
+      ops = [Machine.Const Machine.I64 1],
+      params = sig.params
+    }
+    let entry = { blocks = [block], export = false, signature = sig, slots = [] }
+    NativeBatch.batch [
+      entry
+    ] [cell "program_entry_cell" "run" 1, cell "program_builder_cell" "run" 0]
+  let objects = Dict.singleton "$launcher" launcher
+  match MachineJson.image NativeTarget.LinuxX64 objects ["/opt/one.so", "/opt/λ.so"] args with
+  | Ok payload ->
+    let slots = [
+      "\"entry\":\"program_entry_cell\"",
+      "\"builder\":\"program_builder_cell\"",
+      "\"libraries\":[\"/opt/one.so\",\"/opt/λ.so\"]",
+      "\"pic\":false",
+      "\"export\":true"
+    ]
+    Expect.isTrue "worker envelope and closure relocations" (evidence payload slots && check payload)
+  | Err why -> Expect.fail why
+
+let bundle _ =
+  image [
+    "a\"b",
+    "λ",
+    "\n"
+  ] (fun body -> evidence body [
+    "\"arguments\":[\"a\\\"b\",\"λ\",\"\\u000a\"]",
+    "\"relocations\":[[8,\"FAI_CLOSURE_DESC\"],[24,\"run\"]]"
+  ])
+
+let contract _ =
+  let args = ["7", "50", "30", "4:test", "temporary", "case"]
+  image args (fun body ->
+    String.contains body "\"arguments\":[\"7\",\"50\",\"30\",\"4:test\",\"temporary\",\"case\"]")
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "worker and ownership transport" [
+  Test.test "preserve function identity and typed arithmetic" (fun _ -> serialized "let f x = x + 1" [
+    "\"id\":[\"M\",\"f\"]",
+    "\"arguments\":[\"int\"]",
+    "[\"arithmetic\",\"+\"]"
+  ] ["\"bin\":[\"add\""]),
+  Test.test "preserve the selected text and both control edges" (fun _ -> serialized "let f x = if x < 1 then \"a\" else \"b\" ++ \"c\"" [
+    "[\"branch\",",
+    "[\"text\",\"a\"]",
+    "[\"text\",\"c\"]"
+  ] ["\"branch\":[", "FAI_STRING_DESC"]),
+  Test.test "the lifted body retains the captured binder" (fun _ -> serialized "let f x = fun y -> x + y" [
+    "[\"closure\",",
+    "\"captures\":[0]",
+    "\"heap\""
+  ] ["lambda_", "fai_make_closure"]),
+  Test.test "a newline character retains its tagged scalar" (fun _ -> serialized "let f = '\\n'" [
+    "[\"immediate\",21]"
+  ] ["\"const\":[\"i64\",21]"]),
+  Test.test "preserve the boxed payload option convention" (fun _ -> serialized "f : String -> Option String\nlet f s = Some s" [
+    "\"result\":\"pointerOption\"",
+    "[\"tagged\",1]"
+  ] ["fai_niche_a_to_std"]),
+  Test.test "preserve the immediate payload option convention" (fun _ -> serialized "f : Int -> Option Int\nlet f n = Some n" [
+    "\"result\":\"option\"",
+    "[\"tagged\",1]"
+  ] ["fai_niche_b_to_std"]),
+  Test.test "a reset reaches the rebuilding instruction" (fun _ -> serialized "f : String * String -> String * String\nlet f (x,y) = (y,x)" [
+    "[\"reset\",0]",
+    "[\"make\",0],[2,1],0]"
+  ] ["fai_reset_fields", "fai_reuse_compact2"]),
+  Test.test "an unused branch frees the original token" release,
+  Test.test "the destination link records its cell field and arguments" (fun _ -> serialized "let f n = if n <= 0 then [] else n :: f (n-1)" [
+    "[\"link\",[[",
+    ",1]],["
+  ] ["\"stack\":1", "\"jump\":[1,["]),
+  Test.test "a foreign entry preserves its symbol and native argument type" (fun _ -> serialized "foreign \"host_call\" f : Int -> Int / { Console }" [
+    "[\"foreign\",\"host_call\",[[\"apply\",\"Int\",[]]]"
+  ] ["\"call\":[\"host_call\""]),
+  Test.test "worker libraries arguments and entry names are independent fields" bundle,
+  Test.test "the suite worker retains seed count size and case identity" contract,
+  Test.test "a primitive comparison preserves both loans" borrowed,
+  Test.test "shape evidence participates in the object fingerprint" shape,
+  Test.test "missing release evidence never implies a child-free value" unknown,
+  Test.test "an immediate buffer retains its child-free class" (fun _ -> serialized "f : Array Bool -> Int\nlet f xs = 1" [
+    "\"counts\":[[0,\"arrayLeaf\"]]"
+  ] ["fai_free"]),
+  Test.test "an integer array can own full-width boxes" (fun _ -> serialized "f : Array Int -> Int\nlet f xs = 1" [
+    "\"counts\":[[0,\"boxed\"]]"
+  ] ["fai_drop"]),
+  Test.test "a generic array can own arbitrary children" (fun _ -> serialized "f : Array 'a -> Int\nlet f xs = 1" [
+    "\"counts\":[[0,\"boxed\"]]"
+  ] ["fai_drop"])
+]

@@ -72,6 +72,7 @@ let control language mode =
     "no-reuse",
     "no-tokens",
     "no-static",
+    "no-jit-cache",
     "no-stack"
   ]
 

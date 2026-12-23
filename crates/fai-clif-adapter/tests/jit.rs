@@ -35,7 +35,17 @@ fn invoke(input: &Value) -> std::process::Output {
 #[track_caller]
 fn worker(input: &Value, mode: &str, options: &[&str]) -> std::process::Output {
     let root = tempfile::tempdir().unwrap();
-    let file = root.path().join("image.json");
+    worker_in(root.path(), input, mode, options)
+}
+
+#[track_caller]
+fn worker_in(
+    root: &std::path::Path,
+    input: &Value,
+    mode: &str,
+    options: &[&str],
+) -> std::process::Output {
+    let file = root.join("image.json");
     fs::write(&file, input.to_string()).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_fai-clif-adapter"))
         .arg(mode)
@@ -54,6 +64,103 @@ fn worker(input: &Value, mode: &str, options: &[&str]) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
+fn arithmetic(operation: &str, second: i64) -> Value {
+    let mut data = image();
+    let entry = &mut data["units"][0];
+    entry["imports"] = json!([
+        {"name": operation, "params": ["i64", "i64"], "returns": ["i64"]},
+        {"name":"fai_int_to_string","params":["i64"],"returns":["i64"]},
+        {"name":"fai_console_write_line","params":["i64"],"returns":["i64"]}
+    ]);
+    entry["functions"][0]["blocks"][0] = json!({
+        "params":["i64","i64"],
+        "ops":[{"const":["i64",17]}, {"const":["i64",second * 2 + 1]},
+               {"call":[operation,[2,3]]}, {"call":["fai_int_to_string",[4]]},
+               {"call":["fai_console_write_line",[5]]}],
+        "exit":{"return":[6]}
+    });
+    data
+}
+
+#[track_caller]
+fn cached(root: &std::path::Path, input: &Value, expected: &[u8]) {
+    let out = worker_in(root, input, "--jit-bounded", &["20000", "20000", "0", "--session-cache"]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(out.stdout, expected);
+    assert!(root.join("jit-functions.bin").is_file());
+}
+
+#[test]
+fn consecutive_workers_relocate_cached_calls_in_the_current_module() {
+    let dir = tempfile::tempdir().unwrap();
+    cached(dir.path(), &arithmetic("fai_int_add", 2), b"10\n");
+    let mut second = arithmetic("fai_int_sub", 2);
+    second["units"].as_array_mut().unwrap().insert(0, unit("other", 0));
+    cached(dir.path(), &second, b"6\n");
+}
+
+#[test]
+fn changing_a_literal_recompiles_its_function() {
+    let dir = tempfile::tempdir().unwrap();
+    cached(dir.path(), &arithmetic("fai_int_sub", 1), b"7\n");
+    cached(dir.path(), &arithmetic("fai_int_sub", 3), b"5\n");
+    cached(dir.path(), &arithmetic("fai_int_sub", 1), b"7\n");
+}
+
+#[test]
+fn a_torn_cache_is_replaced_after_linking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("jit-functions.bin");
+    fs::write(&path, b"partial").unwrap();
+    cached(dir.path(), &arithmetic("fai_int_add", 2), b"10\n");
+    assert!(fs::metadata(path).unwrap().len() > 40);
+}
+
+#[test]
+fn failed_validation_never_publishes_a_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = arithmetic("fai_int_add", 1);
+    request["units"][0]["functions"][0]["blocks"][0]["exit"] = json!({"return":[44]});
+    let out = worker_in(dir.path(), &request, "--jit-pure", &["--session-cache"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("undefined value"));
+    assert!(!dir.path().join("jit-functions.bin").exists());
+}
+
+#[test]
+fn cache_hits_still_require_a_compatible_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = image();
+    cached(dir.path(), &request, b"");
+    let path = dir.path().join("jit-functions.bin");
+    let before = fs::read(&path).unwrap();
+    request["units"][1]["target"] = json!("unsupported");
+    let out = worker_in(dir.path(), &request, "--jit-pure", &["--session-cache"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported adapter"));
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn pure_and_native_workers_resolve_libraries_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = image();
+    request["libraries"] = json!([dir.path().join("not-a-library")]);
+    let discovery = worker_in(dir.path(), &request, "--jit-pure", &["--session-cache"]);
+    assert!(discovery.status.success(), "{discovery:?}");
+    let out = worker_in(dir.path(), &request, "--jit", &["--session-cache"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not load native library"));
+}
+
+#[test]
+fn default_execution_writes_no_machine_code_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = worker_in(dir.path(), &image(), "--jit", &[]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!dir.path().join("jit-functions.bin").exists());
+}
+
 #[track_caller]
 fn reject(input: &Value, message: &str) {
     let out = invoke(input);
@@ -68,6 +175,24 @@ fn private_names_repeat_in_independent_units() {
     let output = invoke(&image());
     assert!(output.status.success(), "{output:?}");
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn private_symbols_and_imports_survive_multiple_compilation_groups() {
+    let mut program = image();
+    let batches = program["units"].as_array_mut().unwrap();
+    for i in 0..260 {
+        batches.push(unit(&format!("private_cell_{i}"), 0));
+    }
+    let last = batches.last_mut().unwrap();
+    last["functions"][0]["export"] = json!(true);
+    last["functions"][0]["signature"]["name"] = json!("finish");
+    last["data"][0]["relocations"][1][1] = json!("finish");
+    batches[0]["imports"] = json!([{"name":"finish","params":["i64","i64"],"returns":["i64"]}]);
+    batches[0]["functions"][0]["blocks"][0]["ops"] = json!([{"call":["finish",[0,1]]}]);
+    let output = invoke(&program);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
 }
 
 #[test]

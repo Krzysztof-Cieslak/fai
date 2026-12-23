@@ -1,5 +1,6 @@
 //! Private native adapter. Only trusted compiler processes may supply instructions.
 
+mod cache;
 mod emit;
 mod ir;
 mod jit;
@@ -108,15 +109,25 @@ fn main() -> ExitCode {
         && (flag == "--jit" || flag == "--jit-pure" || flag == "--jit-bounded")
     {
         fai_runtime::worker_limits::apply_run_limits();
+        let request = Path::new(request);
+        let (options, cache) = match options {
+            [rest @ .., option]
+                if option == "--session-cache"
+                    && request.extension().is_some_and(|e| e == "json") =>
+            {
+                (rest, Some(request.with_file_name("jit-functions.bin")))
+            }
+            _ => (options, None),
+        };
         let outcome = if flag == "--jit-bounded" {
-            supervision::run(Path::new(request), options)
+            supervision::run(request, options, cache.as_deref())
         } else if options.is_empty() {
             let policy = if flag == "--jit-pure" {
                 jit::Execution::NoForeign
             } else {
                 jit::Execution::Ordinary
             };
-            read(Path::new(request)).and_then(|bytes| jit::run(&bytes, policy))
+            read(request).and_then(|bytes| jit::run(&bytes, policy, cache.as_deref()))
         } else {
             Err(Fault::new("unexpected JIT options"))
         };

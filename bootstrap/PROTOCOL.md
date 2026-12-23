@@ -6,8 +6,8 @@ input/output pairs, each producing a separate object. Output paths must be
 distinct and disjoint from the input paths. Workers process independent
 units in parallel, each with its own symbol and validation context.
 Successful results are newline-delimited JSON
-in input order. A failed invocation returns just one error with the failing
-lowest failing zero-based batch index in its message. Discard all outputs in
+in input order. A failed invocation returns just one error with the lowest
+failing zero-based batch index in its message. Discard all outputs in
 the temporary work directory on failure. Version 1 accepts the native
 host's exact triple from the [release target list](../scripts/release-targets.json).
 The only Fai crate linked into the adapter is the
@@ -47,14 +47,22 @@ separate loop header. Every block must be reachable from the entry.
 | Operation | Payload |
 |---|---|
 | `const` | `[type, signedInteger]`; `f64` interprets the integer as raw bits |
-| `bin` | `[operation, left, right]`; `add sub mul div` for equal numeric types; integers also allow `rem and or xor shl shr ushr eq ne lt le gt ge`. Comparisons return `i8`; relational comparisons, division, remainder and `shr` are signed. |
+| `"cold"` | No results. A layout hint allowed only at the start of a non-entry block. |
+| `bin` | `[operation, left, right]`; `add sub mul div` for equal numeric types; integers also allow `rem and or xor shl shr ushr eq ne lt le gt ge ult`. Comparisons return `i8`. `ult` is unsigned; `lt le gt ge`, division, remainder and `shr` are signed. |
+| `imm` | `[operation, i64Value, signedLiteral]` for `add and or xor shl shr ushr eq ne lt le gt ge`; shifts require 0–63. |
+| `select` | `[i8Condition, i64IfTrue, i64IfFalse]` |
+| `addOverflow`, `subOverflow` | `[left, right]`; two `i64` inputs, producing an `i64` result followed by the `i8` signed overflow flag |
 | `load` | `[type, pointer, signedByteOffset]` |
+| `readonly` | `[pointer, signedByteOffset]` for a proven invariant `i64` load |
+| `loadByte` | `[pointer, signedByteOffset]`; unsigned byte extended to `i64` |
 | `atomicLoad` | Aligned `i64` pointer; reads one atomic word, including shared RC/header metadata |
 | `extendByte` | `i8` value index; zero-extend to `i64` |
 | `signedToFloat` | Signed `i64` value index; convert to `f64` |
 | `truncateSigned` | `f64` value index; saturating truncation to `i64` |
 | `squareRoot` | `f64` value index; returns `f64` |
 | `store` | `[value, pointer, signedByteOffset]` |
+| `storeInBounds` | Same payload as `store`. The producer proves the entire write is within live writable storage. |
+| `stackStore` | `[value, slotIndex, byteOffset]`; an aligned `i64` or `f64` store wholly inside the declared slot |
 | `stack` | Stack slot index, returning its `i64` address |
 | `address` | Function or data symbol name |
 | `call` | `[functionName, [arguments...]]` |
@@ -64,11 +72,12 @@ separate loop header. Every block must be reachable from the entry.
 Terminators are `{"return":[values...]}`, `{"jump":edge}`,
 `{"branch":[condition,yesEdge,noEdge]}` (an `i8` condition), or `"trap"`.
 Pointers are `i64`. Stack slot sizes are positive byte counts, with eight-byte
-alignment and at most 1 MiB in total. Signatures use `i8`, `i32`, `i64` and
+alignment and at most 1 MiB in total. Signatures use `i8`, `i16`, `i32`, `i64` and
 `f64` with at most 256 arguments and two results by default (one on Windows
 x86-64). A signature
 with `tail: true` uses Cranelift's private `Tail` convention for up to eight
-`f64` results or, on Windows x86-64, two `i64` results. Imports use the
+`f64` results or a group of up to eight `i64` results exceeding the default
+integer result budget. Imports use the
 same convention as their definitions. Version 1 supports `speed` and `none` optimization and
 64-byte minimum function alignment. Object requests require `pic: true`
 except for Windows ARM64, which requires `pic: false`. ARM64 COFF uses
@@ -90,7 +99,39 @@ nonzero with `ok: false` and `error.message`. Where applicable `error.function`,
 `error.block` and `error.operation` identify the original instruction; the
 terminator index equals the number of operations. Indices start at zero.
 
+`--inspect-ir BATCH.json OUTPUT.o` additionally returns `ir`, a list of
+Cranelift function texts in input order. Text is captured after verification,
+before legalization. The ordinary object is still emitted. A validation or
+compilation failure returns no inspection result.
+
 ## JIT worker
+
+The Fai compiler encodes each definition's worker instructions on demand.
+The memo depends on its native batch and target. An unchanged batch cuts off
+re-encoding, including after a comment edit. Within a single checked revision,
+consecutive cases using the same runner share one assembled array of units.
+Discovery and execution have distinct runner identities. Each invocation
+supplies its own arguments and libraries and runs in a fresh child process.
+The assembly cache holds one runner and expires at the end of the request.
+
+The compiler can append `--session-cache` to a worker request for a JSON
+image inside its fresh private work directory. After validating the entire
+image and checking the requested library policy, the worker may reuse
+Cranelift's serialized compilation results from `jit-functions.bin` beside
+the image. Cranelift keys include the function stencil, target and ISA
+settings. Each process binds the current call and data references, links
+the module, and starts an independent runtime. The cache holds no program
+state, test output, argument list or resolved library addresses.
+
+Each worker verifies the IR, compiles independent functions in bounded
+parallel groups, then registers code and relocations in declaration order.
+Only a successfully linked image can publish the cache, by temporary file
+and replacement. Invalid lengths, truncation and a mismatched SHA-256
+checksum discard the entire file. The directory must be trusted: this
+checksum detects corruption and supplies no authorization to execute native
+code. The cache is limited to 32 MiB and 65,536 entries, with a 2 MiB item
+limit. Crossing a total limit starts a new generation. Disabling caching or
+losing the file leaves compilation and validation available.
 
 `fai-clif-adapter --jit IMAGE.json` executes one trusted image in a new
 process. Its JSON object has the following fields:

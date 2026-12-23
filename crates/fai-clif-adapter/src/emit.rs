@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use cranelift_codegen::Context;
+use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::{
@@ -11,10 +13,14 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{isa, verify_function};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, default_libcall_names};
+use cranelift_module::{
+    DataDescription, DataId, FuncId, Linkage, Module, ModuleReloc, default_libcall_names,
+};
 use cranelift_object::{ObjectBuilder, ObjectModule};
+use rayon::prelude::*;
 use target_lexicon::{DeploymentTarget, OperatingSystem, Triple};
 
+use crate::cache::Cache;
 use crate::ir::{Batch, Binary, Exit, Fault, Function, Op, Result, Ty};
 
 #[derive(Default)]
@@ -200,7 +206,7 @@ fn function(
     f: &Function,
     absolute: bool,
     inspection: Option<&mut Vec<String>>,
-) -> Result<()> {
+) -> Result<Context> {
     let mut ctx = module.make_context();
     ctx.func.signature = direct_signature(module, &f.signature);
     let mut context = FunctionBuilderContext::new();
@@ -271,9 +277,7 @@ fn function(
     if let Some(list) = inspection {
         list.push(ctx.func.display().to_string());
     }
-    module
-        .define_function(symbols.functions[f.signature.name.as_str()], &mut ctx)
-        .map_err(Fault::new)
+    Ok(ctx)
 }
 
 fn linkage(export: bool) -> Linkage {
@@ -291,12 +295,11 @@ pub(crate) fn isa(target: Triple, pic: bool, opt_level: &str) -> Result<isa::Own
 
 /// Private symbols are local to a native object. Give them independent identities
 /// when multiple units share one in-memory module.
-pub(crate) fn define(
+fn declarations<'a>(
     module: &mut impl Module,
-    batch: &Batch,
+    batch: &'a Batch,
     anonymous: bool,
-    mut inspection: Option<&mut Vec<String>>,
-) -> Result<()> {
+) -> Result<Symbols<'a>> {
     let mut symbols = Symbols::default();
     let externs = batch.imports.iter().map(|s| (s, Linkage::Import));
     let definitions = batch.functions.iter().map(|f| (&f.signature, linkage(f.export)));
@@ -338,12 +341,90 @@ pub(crate) fn define(
         }
         module.define_data(symbols.data[data.name.as_str()], &desc).map_err(Fault::new)?;
     }
-    let absolute = !anonymous && !batch.settings.pic;
-    for f in &batch.functions {
-        function(module, &symbols, f, absolute, inspection.as_deref_mut())
-            .map_err(|e| e.at(&f.signature.name))?;
+    Ok(symbols)
+}
+
+struct Pending<'a> {
+    id: FuncId,
+    name: &'a str,
+    context: Context,
+}
+
+// Register machine code in declaration order so a scheduling decision
+// cannot change symbol resolution or which error reaches the caller.
+fn compile_group(
+    module: &mut impl Module,
+    pending: &mut Vec<Pending<'_>>,
+    mut cache: Option<&mut Cache>,
+) -> Result<()> {
+    let isa = module.isa();
+    let compile = |job: &mut Pending<'_>| {
+        let mut control = ControlPlane::default();
+        if let Some(saved) = cache.as_deref() {
+            let mut entry = saved.lookup();
+            job.context
+                .compile_with_cache(isa, &mut entry, &mut control)
+                .map_err(|e| Fault::new(e.inner).at(job.name))?;
+            Ok(entry.addition)
+        } else {
+            job.context.compile(isa, &mut control).map_err(|e| Fault::new(e.inner).at(job.name))?;
+            Ok(None)
+        }
+    };
+    let results: Vec<Result<_>> = if pending.len() < 8 {
+        pending.iter_mut().map(compile).collect()
+    } else {
+        pending.par_iter_mut().map(compile).collect()
+    };
+    for (job, result) in pending.drain(..).zip(results) {
+        if let (Some(saved), Some(addition)) = (cache.as_deref_mut(), result?) {
+            saved.add(addition);
+        }
+        let code = job.context.compiled_code().ok_or_else(|| {
+            Fault::new("missing machine code after successful compilation").at(job.name)
+        })?;
+        let relocations: Vec<_> = code
+            .buffer
+            .relocs()
+            .iter()
+            .map(|r| ModuleReloc::from_mach_reloc(r, &job.context.func, job.id))
+            .collect();
+        module
+            .define_function_bytes(
+                job.id,
+                u64::from(code.buffer.alignment),
+                code.code_buffer(),
+                &relocations,
+            )
+            .map_err(|e| Fault::new(e).at(job.name))?;
     }
     Ok(())
+}
+
+/// Verify each function before distributing its instruction selection and
+/// register allocation across workers. Bound retained compiler contexts by
+/// both function count and input size, including for a large named suite.
+pub(crate) fn jit(
+    module: &mut impl Module,
+    batches: &[Batch],
+    mut cache: Option<&mut Cache>,
+) -> Result<()> {
+    let mut pending = Vec::new();
+    let mut work = 0;
+    for batch in batches {
+        let symbols = declarations(module, batch, true)?;
+        for f in &batch.functions {
+            let name = f.signature.name.as_str();
+            let context = function(module, &symbols, f, false, None).map_err(|e| e.at(name))?;
+            pending.push(Pending { id: symbols.functions[name], name, context });
+            work += f.blocks.iter().map(|b| 1 + b.params.len() + b.ops.len()).sum::<usize>();
+            if pending.len() >= 128 || work >= 32_768 {
+                compile_group(module, &mut pending, cache.as_deref_mut())?;
+                work = 0;
+            }
+        }
+    }
+    compile_group(module, &mut pending, cache)
 }
 
 pub(crate) fn object(batch: &Batch, inspection: Option<&mut Vec<String>>) -> Result<Vec<u8>> {
@@ -353,7 +434,7 @@ pub(crate) fn object(batch: &Batch, inspection: Option<&mut Vec<String>>) -> Res
 fn object_for(
     mut target: Triple,
     batch: &Batch,
-    inspection: Option<&mut Vec<String>>,
+    mut inspection: Option<&mut Vec<String>>,
 ) -> Result<Vec<u8>> {
     // Target-lexicon reports Darwin on a Mac. Mach-O requires the macOS
     // platform number in LC_BUILD_VERSION for the native linker.
@@ -368,7 +449,16 @@ fn object_for(
     let mut module = ObjectModule::new(
         ObjectBuilder::new(isa, "fai", default_libcall_names()).map_err(Fault::new)?,
     );
-    define(&mut module, batch, false, inspection)?;
+    let symbols = declarations(&mut module, batch, false)?;
+    for f in &batch.functions {
+        let name = f.signature.name.as_str();
+        let mut context =
+            function(&mut module, &symbols, f, !batch.settings.pic, inspection.as_deref_mut())
+                .map_err(|e| e.at(name))?;
+        module
+            .define_function(symbols.functions[name], &mut context)
+            .map_err(|e| Fault::new(e).at(name))?;
+    }
     module.finish().emit().map_err(Fault::new)
 }
 

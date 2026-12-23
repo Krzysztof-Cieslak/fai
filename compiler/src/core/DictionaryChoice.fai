@@ -73,10 +73,11 @@ let expose typed =
   if Dict.isEmpty typed.selections then
     typed
   else
-    let body = typed.body
+    let body = exposeAliases typed
+    let prepared = { typed with body = body }
     let counts = Dict.foldl uses Dict.empty body.nodes
-    let nodes = Dict.foldl (exposeSequence typed counts) body.nodes body.nodes
-    { typed with body = { body with nodes = nodes } }
+    let nodes = Dict.foldl (exposeSequence prepared counts) body.nodes body.nodes
+    { prepared with body = { body with nodes = nodes } }
 
 let peers body pending names =
   match pending with
@@ -163,8 +164,8 @@ let literal typed lambdas entry =
   | Some lambda -> List.all safe lambda.captures
   | None -> false
 
-let methodBody typed label arity entries remaining =
-  if not (List.all (literal typed (FreeVariables.collect typed.body)) entries) then
+let methodBody typed lambdas label arity entries remaining =
+  if not (List.all (literal typed lambdas) entries) then
     None
   else
     match Dict.get label (Dict.fromList entries) with
@@ -180,6 +181,107 @@ let methodBody typed label arity entries remaining =
             Option.map (fun left -> (Method params body, left)) (bounded typed remaining [body])
         | _ -> None
       | _ -> None
+
+// A dictionary made exclusively of literal methods can be substituted at
+// several calls. A single escaping alias keeps the entire group materialized.
+// Never substitute a factory call or a method initializer that does work.
+type Aliases = { bindings : Dict Int Int, copies : Set Int }
+
+remember : Functional.Body -> Aliases -> Functional.Arm -> Aliases
+let remember body state arm =
+  match arm.pattern with
+  | Functional.Pattern _ (Functional.Bind slot) ->
+    let site = bare body arm.body
+    match Dict.get site body.nodes with
+    | Some (Functional.Instance _ _) -> { state with
+      bindings = Dict.insert slot site state.bindings
+    }
+    | Some (Functional.Local parent) ->
+      match Dict.get parent state.bindings with
+      | Some root -> {
+        bindings = Dict.insert slot root state.bindings,
+        copies = Set.insert site state.copies
+      }
+      | None -> state
+    | _ -> state
+  | _ -> state
+
+let collect body _ op state =
+  match op with
+  | Functional.Sequence statements _ -> List.foldl (remember body) state statements
+  | _ -> state
+
+let applications typed _ op calls =
+  match op with
+  | Functional.Application head args ->
+    match receiver typed head with
+    | Some (source, label) -> Dict.insert (bare typed.body source) (label, args) calls
+    | None -> calls
+  | _ -> calls
+
+type Checks = { accepted : Dict Int Int, blocked : Set Int }
+
+checkAlias : FunctionInfo.Typed -> Dict Int FreeVariables.Lambda -> Aliases -> Dict Int (String * List Int) -> Set Int -> Int -> Functional.Op -> Checks -> Checks
+let checkAlias typed lambdas aliases calls captured site op state =
+  match op with
+  | Functional.Local slot ->
+    match Dict.get slot aliases.bindings with
+    | None -> state
+    | Some root ->
+      let reject = { state with blocked = Set.insert root state.blocked }
+      if Set.member slot captured then
+        reject
+      else if Set.member site aliases.copies || Set.member root state.blocked then
+        state
+      else
+        let count = Dict.getOr 0 root state.accepted
+        match (Dict.get site calls, Dict.get root typed.body.nodes) with
+        | (Some (label, args), Some (Functional.Instance _ entries)) ->
+          if count >= 4 || Option.isNone (bounded typed 24 args) || Option.isNone (methodBody typed lambdas label (List.length args) entries 24) then
+            reject
+          else
+            { state with accepted = Dict.insert root (count + 1) state.accepted }
+        | _ -> reject
+  | _ -> state
+
+let substitute bindings _ op =
+  match op with
+  | Functional.Local slot ->
+    match Dict.get slot bindings with
+    | Some root -> Functional.Alias root
+    | None -> op
+  | Functional.Sequence statements result ->
+    let keep arm =
+      match arm.pattern with
+      | Functional.Pattern _ (Functional.Bind slot) -> not (Dict.member slot bindings)
+      | _ -> true
+    match List.filter keep statements with
+    | [] -> Functional.Alias result
+    | rest -> Functional.Sequence rest result
+  | _ -> op
+
+exposeAliases : FunctionInfo.Typed -> Functional.Body
+let exposeAliases typed =
+  let body = typed.body
+  if Dict.size body.nodes > 96 then
+    body
+  else
+    let initial = { bindings = Dict.empty, copies = Set.empty }
+    let aliases = Dict.foldl (collect body) initial body.nodes
+    if Dict.isEmpty aliases.bindings then
+      body
+    else
+      let lambdas = FreeVariables.collect body
+      let captured = Set.fromList (List.concatMap (fun fn -> fn.captures) (Dict.values lambdas))
+      let calls = Dict.foldl (applications typed) Dict.empty body.nodes
+      let inspectUse = checkAlias typed lambdas aliases calls captured
+      let checked = Dict.foldl inspectUse { accepted = Dict.empty, blocked = Set.empty } body.nodes
+      let safe _ root = Dict.member root checked.accepted && not (Set.member root checked.blocked)
+      let eligible = Dict.filter safe aliases.bindings
+      if Dict.isEmpty eligible then
+        body
+      else
+        { body with nodes = Dict.map (substitute eligible) body.nodes }
 
 type Goal = { arity : Int, cost : Int, label : String, table : Table }
 
@@ -208,7 +310,7 @@ let inspect goal typed seen root fuel =
     let remaining = fuel - 1
     match node body root with
     | Some (Functional.Instance _ entries) ->
-      methodBody typed goal.label goal.arity entries (remaining - goal.cost)
+      methodBody typed (FreeVariables.collect body) goal.label goal.arity entries (remaining - goal.cost)
     | Some (Functional.Reference name) -> enter goal typed seen name [] remaining
     | Some (Functional.Application head args) ->
       match FunctionalOptimize.direct body head with
@@ -237,6 +339,14 @@ let inspect goal typed seen root fuel =
         None
     | _ -> None
 
+// The node budget limits total work. Bound the number of copies of the
+// caller's argument code independently, even for very small alternatives.
+let leaves choice =
+  match choice with
+  | Method _ _ -> 1
+  | Bind _ inner | Factory _ _ inner -> leaves inner
+  | Select _ yes no -> leaves yes + leaves no
+
 internal select : Table -> FunctionInfo.Typed -> Int -> List Int -> Int -> Option Site
 let select table typed head args budget =
   match receiver typed head with
@@ -248,5 +358,6 @@ let select table typed head args budget =
     | Some remaining ->
       let goal = { arity = List.length args, cost = 24 - remaining, label = label, table = table }
       match inspect goal typed (Set.singleton typed.body.id) root limit with
-      | Some (choice, left) -> Some { choice = choice, cost = limit - left }
+      | Some (choice, left) ->
+        if leaves choice <= 4 then Some { choice = choice, cost = limit - left } else None
       | None -> None

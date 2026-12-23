@@ -1,0 +1,274 @@
+module LocalityTests
+
+// As in the ownership verifier tests, construct individual IR operations
+// directly. These traces isolate the diagnostic from inlining and do not
+// enter the native emitter.
+internal name : String -> Global.Name
+let name binding = Global.name "M" binding
+
+internal op : Int -> Anf.Operator -> Owned.Step
+let op id value = Owned.Eval { id = id, op = value, origin = id } None
+
+internal data : Int -> List Int -> Owned.Step
+let data id fields = op id (Anf.Make 0 fields)
+
+internal fresh : Int -> Owned.Step
+let fresh id = data id [999]
+
+internal call : Int -> String -> List Int -> Owned.Step
+let call id target args = op id (Anf.Direct (name target) args)
+
+internal publish : Int -> Owned.Step
+let publish id =
+  op 900 (Anf.External { inputs = [Poly.unit], output = Poly.unit, symbol = "fai_send" } [id])
+
+internal project : Int -> Int -> Int -> Owned.Step
+let project id owner index = op id (Anf.Field owner index 2)
+
+internal block : Int -> List Int -> List Int -> List Owned.Step -> Anf.Exit -> Owned.Block
+let block label params inherited steps exit = {
+  exit = exit,
+  freeNo = None,
+  freeYes = None,
+  inherited = Set.fromList inherited,
+  label = { id = label, params = params },
+  no = [],
+  steps = steps,
+  storage = None,
+  yes = []
+}
+
+internal entry : List Int -> List Owned.Step -> Anf.Exit -> Owned.Block
+let entry params steps exit = block 0 params [] (op 999 (Anf.Immediate 1) :: steps) exit
+
+internal function : Int -> List Int -> List Int -> List Owned.Block -> Owned.Function
+let function index captures args blocks =
+  let inputs = Anf.words (List.length args)
+  let shape = { inputs = inputs, output = Anf.Word }
+  let frame = {
+    arguments = args,
+    blocks = [],
+    captures = captures,
+    counts = Dict.empty,
+    id = index,
+    repr = Dict.fromList (List.map (fun id -> (id, Anf.Word)) (List.append captures args)),
+    shape = shape
+  }
+  let place acc step =
+    match step with
+    | Owned.Eval { id, op = Anf.Closure _ fields | _ } _ ->
+      let kind = if List.isEmpty fields then ClosureUse.Static else ClosureUse.Heap
+      Dict.insert id kind acc
+    | _ -> acc
+  let choices = List.foldl (fun found b -> List.foldl place found b.steps) Dict.empty blocks
+  {
+    blocks = blocks,
+    closures = choices,
+    cursors = Set.empty,
+    loans = Set.fromList captures,
+    original = frame,
+    signature = { borrowed = List.map (fun _ -> false) args, reuse = None, shape = shape }
+  }
+
+internal definition : String -> List Int -> List Owned.Block -> Owned.Definition
+let definition label params blocks = {
+  callbacks = true,
+  calls = Dict.empty,
+  entry = function (-1) [] params blocks,
+  id = name label,
+  lambdas = Dict.empty,
+  staticData = false,
+  targets = Dict.empty
+}
+
+internal straight : String -> List Int -> List Owned.Step -> Int -> Owned.Definition
+let straight label params instructions result = definition label params [
+  entry params instructions (Anf.Return result)
+]
+
+internal reasons : Locality.Report -> List Provenance.Reason
+let reasons report =
+  let acquired site = if site.action = Locality.Acquire then [site.reason] else []
+  List.concatMap acquired report.sites
+
+let inspect def expected =
+  match Locality.local def with
+  | [report] -> Expect.isTrue "locality at successive acquisitions" (reasons report = expected)
+  | _ -> Expect.fail "missing function report"
+
+let check steps expected = inspect (straight "subject" [100] steps 999) expected
+
+let alias expose =
+  let start = entry [] [fresh 0] (Anf.Jump 1 [0])
+  let actions = if expose then [publish 1, Owned.Dup 0] else [Owned.Dup 1]
+  let tail = block 1 [1] [0] actions (Anf.Return 1)
+  let why = if expose then Provenance.Published else Provenance.Local
+  inspect (definition "alias" [] [start, tail]) [why]
+
+let branches expose mixed =
+  let start = entry [100] [fresh 0] (Anf.Branch 100 1 2)
+  let left = block 1 [] [0] (if expose then [publish 0] else []) (Anf.Jump 3 [0])
+  let right =
+    if mixed then
+      block 2 [] [100] [] (Anf.Jump 3 [100])
+    else
+      block 2 [] [999] [fresh 1] (Anf.Jump 3 [1])
+  let join = block 3 [2] [] [Owned.Dup 2] (Anf.Return 2)
+  definition "choice" [100] [start, left, right, join]
+
+internal loop : Owned.Definition
+let loop =
+  let start = entry [] [fresh 0] (Anf.Jump 1 [0])
+  let next = block 1 [1] [999] [Owned.Dup 1, fresh 2, Owned.Dup 2] (Anf.Jump 1 [2])
+  definition "loop" [] [start, next]
+
+let renewed _ =
+  let rebuild = Owned.Eval { id = 2, op = Anf.Make 0 [999], origin = 2 } (Some (Owned.Recycled 0))
+  let steps = [fresh 0, Owned.Reset 0, rebuild, Owned.Dup 0, Owned.Dup 2]
+  match Locality.local (straight "reuse" [] steps 2) with
+  | [report] ->
+    Expect.isTrue "the old lifetime ends before reconstruction" (reasons report = [
+      Provenance.Reset,
+      Provenance.Local
+    ] && List.any (fun site ->
+      site.action = Locality.Reconstruct && site.reason = Provenance.Local) report.sites)
+  | _ -> Expect.fail "missing reuse report"
+
+let limit items count =
+  match Locality.local (straight "limit" [] items 999) with
+  | [report] ->
+    Expect.isTrue "bounded analysis retains every site" (report.summary.limited && List.length report.sites = count && List.all (fun site ->
+      site.reason = Provenance.Limit) report.sites)
+  | _ -> Expect.fail "missing conservative report"
+
+let depth _ =
+  let more i = data i [i - 1]
+  limit (fresh 0 :: List.append (List.map more (List.range 1 130)) [Owned.Dup 129]) 131
+
+let inputs _ =
+  let source = "type Row = | Row String Int\nlet f p = match p with | Row x y -> Row x (y + 1)"
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf (name "f")) (DataTests.source source)
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let before = OwnershipSnapshot.definition def
+    let first = Locality.local def
+    let second = Locality.local def
+    let reset item = item.action = Locality.Reset
+    Expect.isTrue "site collection leaves the verified definition intact" (first = second && List.any reset (List.concatMap (fun report ->
+      report.sites) first) && before = OwnershipSnapshot.definition def && OwnershipVerify.check def = Ok ())
+  | _ -> Expect.fail source
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "logical allocation lifetimes" [
+  Test.test "an unknown child does not publish the new root" (fun _ -> check [
+    data 0 [100],
+    Owned.Dup 0
+  ] [Provenance.Local]),
+  Test.test "a block alias preserves a fresh origin" (fun _ -> alias false),
+  Test.test "publishing an alias reaches the original" (fun _ -> alias true),
+  Test.test "publishing a parent reaches nested children" (fun _ -> check [
+    fresh 0,
+    data 1 [0],
+    data 2 [1],
+    publish 2,
+    Owned.Dup 0
+  ] [Provenance.Published]),
+  Test.test "publishing a child leaves its parent local" (fun _ -> check [
+    fresh 0,
+    data 1 [0],
+    publish 0,
+    Owned.Dup 1
+  ] [Provenance.Local]),
+  Test.test "an unknown call reaches its actual arguments" (fun _ -> check [
+    fresh 0,
+    call 1 "missing" [0],
+    Owned.Dup 0
+  ] [Provenance.Call]),
+  Test.test "an unrelated call cannot reach a fresh root" (fun _ -> check [
+    fresh 0,
+    call 1 "missing" [100],
+    Owned.Dup 0
+  ] [Provenance.Local]),
+  Test.test "an indirect call reaches the callee's environment" (fun _ -> check [
+    fresh 0,
+    op 1 (Anf.Closure 7 [0]),
+    op 2 (Anf.Apply 1 [999]),
+    Owned.Dup 0
+  ] [Provenance.Call]),
+  Test.test "publishing a closure reaches its captures" (fun _ -> check [
+    fresh 0,
+    op 1 (Anf.Closure 7 [0]),
+    publish 1,
+    Owned.Dup 0
+  ] [Provenance.Published]),
+  Test.test "publishing an unknown field reaches its possible inputs" (fun _ -> check [
+    fresh 0,
+    data 1 [0, 100],
+    project 2 1 0,
+    publish 2,
+    Owned.Dup 0
+  ] [Provenance.Published]),
+  Test.test "a reader keeps the compared root local" (fun _ -> check [
+    fresh 0,
+    op 1 (Anf.Compare "=" 0 0),
+    Owned.Dup 0
+  ] [Provenance.Local]),
+  Test.test "a scalar reader result retains no buffer" (fun _ -> check [
+    fresh 0,
+    op 1 (Anf.Native DataOp.Length [0]),
+    publish 1,
+    Owned.Dup 0
+  ] [Provenance.Local]),
+  Test.test "an updating primitive invalidates reachable owners" (fun _ -> check [
+    fresh 0,
+    op 1 (Anf.Native (DataOp.Push DataOp.Dynamic) [100, 0]),
+    Owned.Dup 0
+  ] [Provenance.Primitive]),
+  Test.test "a niche wrapper has no independent root" (fun _ -> check [
+    fresh 0,
+    op 1 (Anf.Tagged 1 0),
+    Owned.Dup 1,
+    publish 1,
+    Owned.Dup 0
+  ] [Provenance.Representation, Provenance.Published]),
+  Test.test "publication on one branch survives the join" (fun _ -> inspect (branches true false) [
+    Provenance.Published
+  ]),
+  Test.test "a join of fresh alternatives stays local" (fun _ -> inspect (branches false false) [
+    Provenance.Local
+  ]),
+  Test.test "a join with an unknown input stays conservative" (fun _ -> inspect (branches false true) [
+    Provenance.Merge
+  ]),
+  Test.test "a loop input may be from an earlier iteration" (fun _ -> inspect loop [
+    Provenance.Loop,
+    Provenance.Local
+  ]),
+  Test.test "a new allocation within a loop starts a fresh lifetime" (fun _ -> inspect (definition "tail" [
+    100
+  ] [entry [100] [fresh 0, Owned.Dup 0] (Anf.Recur [0])]) [Provenance.Local]),
+  Test.test "reconstruction starts a new lifetime" renewed,
+  Test.test "an explicit component retains its root" (fun _ -> check [
+    fresh 0,
+    op 1 (Anf.Pack [0, 100]),
+    op 2 (Anf.Part 1 0),
+    Owned.Dup 2
+  ] [Provenance.Local]),
+  Test.test "unknown component transport cannot create two proofs" (fun _ -> check [
+    op 1 (Anf.Part 100 0),
+    op 2 (Anf.Part 100 1),
+    Owned.Dup 1,
+    Owned.Dup 2
+  ] [Provenance.Representation, Provenance.Representation]),
+  Test.test "a partial application can retain the saved argument" (fun _ -> check [
+    fresh 0,
+    op 1 (Anf.Apply 100 [0]),
+    Owned.Dup 0
+  ] [Provenance.Call]),
+  Test.test "deep construction preserves all sites at the depth limit" depth,
+  Test.test "wide inputs preserve sites at the work limit" (fun _ ->
+    limit [data 0 (List.range 0 8200), Owned.Dup 0] 2),
+  Test.test "many independent roots exhaust the origin bound" (fun _ ->
+    limit (List.map fresh (List.range 0 129)) 129),
+  Test.test "collecting sites preserves the owned definition" inputs
+]
