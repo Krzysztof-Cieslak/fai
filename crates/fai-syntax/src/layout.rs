@@ -234,6 +234,7 @@ mod tests {
     use crate::token::TokenKind;
 
     fn run(src: &str) -> Layout {
+        fai_test_cases::program("syntax", src, "layout", ());
         let lexed = lex(SourceId::new(0), src);
         layout(SourceId::new(0), src, &lexed.tokens)
     }

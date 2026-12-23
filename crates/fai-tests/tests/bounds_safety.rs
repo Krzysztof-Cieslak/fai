@@ -25,6 +25,10 @@ fn assert_bounds_trap(case: &str, shadow: bool) {
     assert!(!output.status.success(), "invalid index was accepted");
     assert!(stderr.contains("array index out of bounds"), "{stderr}");
     assert!(!stderr.contains("bounds-check elimination unsound"), "{stderr}");
+    if fai_test_cases::enabled() {
+        let (db, file) = program(case);
+        fai_test_cases::checked(&db, file, "boundsTrap", case, shadow);
+    }
 }
 
 #[test]
@@ -72,6 +76,13 @@ fn generated_callers_supply_entry_facts() {
     let id = db.add_source("Main.fai".into(), source);
     let file = db.source_file(id).unwrap();
     let facts = fai_rc::entry_bounds(&db, file, fai_syntax::Symbol::intern("at"));
+    fai_test_cases::checked(
+        &db,
+        file,
+        "entryBounds",
+        "at",
+        [(fai_core::PTerm::Zero, fai_core::PTerm::Param(1), 0)],
+    );
     assert!(
         facts.edges.contains(&(
             fai_core::bounds::PTerm::Zero,
@@ -89,6 +100,7 @@ fn generated_first_class_uses_keep_unknown_callers_conservative() {
     let id = db.add_source("Main.fai".into(), FUSED_FUNCTION.into());
     let file = db.source_file(id).unwrap();
     let facts = fai_rc::entry_bounds(&db, file, fai_syntax::Symbol::intern("at"));
+    fai_test_cases::checked(&db, file, "unknownEntry", "at", &facts.edges);
     assert!(facts.is_empty(), "a first-class use has unknown callers: {facts:?}");
 }
 
@@ -142,10 +154,8 @@ fn same_named_external_split_results_are_not_self_tail_exits() {
     assert_bounds_trap("external-split-result", true);
 }
 
-#[test]
-fn bounds_worker() {
-    let Ok(case) = std::env::var("FAI_BOUNDS_CASE") else { return };
-    let source = match case.as_str() {
+fn program(case: &str) -> (FaiDatabase, fai_db::SourceFile) {
+    let source = match case {
         "add" => ADD,
         "sub" => SUB,
         "cross-call" => CROSS_CALL,
@@ -175,6 +185,13 @@ fn bounds_worker() {
     }
     let id = db.add_source("Main.fai".into(), source.into());
     let file = db.source_file(id).unwrap();
+    (db, file)
+}
+
+#[test]
+fn bounds_worker() {
+    let Ok(case) = std::env::var("FAI_BOUNDS_CASE") else { return };
+    let (db, file) = program(&case);
     fai_driver::set_bce_shadow(std::env::var("FAI_BOUNDS_SHADOW").as_deref() == Ok("1"));
     if case == "fused-wire" {
         let bundle = fai_driver::build_run_bundle(&db, file).bundle.unwrap();
@@ -219,8 +236,9 @@ fn contract_dependencies_remove_private_entry_assumptions() {
     let mut db = FaiDatabase::new();
     fai_types::std_lib::load_std(&mut db);
     let id = db.add_source("Main.fai".into(), source.into());
-    let facts =
-        fai_rc::entry_bounds(&db, db.source_file(id).unwrap(), fai_syntax::Symbol::intern("at"));
+    let file = db.source_file(id).unwrap();
+    let facts = fai_rc::entry_bounds(&db, file, fai_syntax::Symbol::intern("at"));
+    fai_test_cases::checked(&db, file, "unknownEntry", "at", &facts.edges);
     assert!(facts.is_empty(), "contract inputs are independent of ordinary callers: {facts:?}");
 }
 

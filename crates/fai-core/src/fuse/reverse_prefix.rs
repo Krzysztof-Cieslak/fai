@@ -36,34 +36,30 @@ impl Fuser<'_> {
 mod tests {
     use super::*;
 
-    fn lowered(body: &str) -> String {
+    fn fused(body: &str) -> bool {
         let mut db = fai_db::FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
-        let id = db.add_source("M.fai".into(), format!("module M\nlet f n xs ys = {body}\n"));
-        crate::pretty_def(&fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("f")).body)
+        let source = format!("module M\nlet f n xs ys = {body}\n");
+        let id = db.add_source("M.fai".into(), source.clone());
+        let text = crate::pretty_def(
+            &fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("f")).body,
+        );
+        fai_test_cases::Printed::new("sequenceAccess", &source, "f", text)
+            .contains("listReversePrefix")
     }
 
     #[test]
     fn identical_operands_fuse() {
-        assert!(
-            lowered("List.append (List.reverse (List.take n xs)) (List.drop n xs)")
-                .contains("listReversePrefix")
-        );
+        assert!(fused("List.append (List.reverse (List.take n xs)) (List.drop n xs)"));
     }
 
     #[test]
     fn different_sources_keep_the_original_operations() {
-        assert!(
-            !lowered("List.append (List.reverse (List.take n xs)) (List.drop n ys)")
-                .contains("listReversePrefix")
-        );
+        assert!(!fused("List.append (List.reverse (List.take n xs)) (List.drop n ys)"));
     }
 
     #[test]
     fn different_counts_keep_the_original_operations() {
-        assert!(
-            !lowered("List.append (List.reverse (List.take n xs)) (List.drop (n + 1) xs)")
-                .contains("listReversePrefix")
-        );
+        assert!(!fused("List.append (List.reverse (List.take n xs)) (List.drop (n + 1) xs)"));
     }
 }

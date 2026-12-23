@@ -1,0 +1,76 @@
+module IntrinsicChecks
+
+// Build this test program separately from the compiler. Only the literal
+// examples in IntrinsicSources have access to Prim. Its sole input is the
+// location of the authenticated SDK. No request supplies source text.
+let name = "TextCells"
+
+let path = Library.key name
+
+let target = NativeTarget.LinuxX64
+
+load : FileSystem -> String -> List Library.Module -> List String -> FunctionalBackend.Database -> Result (List String * FunctionalBackend.Database) String / { FileSystem }
+let load fs root pending keys db =
+  match pending with
+  | [] -> Ok (List.reverse keys, db)
+  | item :: rest ->
+    match SourceDriver.load fs (root ++ "/" ++ item.path) with
+    | Err message -> Err message
+    | Ok bytes ->
+      if item.name = name || not (Library.authenticate item bytes) then
+        Err ("incompatible library source: " ++ item.name)
+      else
+        let key = Library.key item.name
+        load fs root rest (key :: keys) (FunctionalBackend.put key bytes db)
+
+let executable keys db =
+  let files = path :: keys
+  let run = FunctionalWorkspace.selected (ScalarWorkspace.Executable path) files [path] None db
+  let objects = run.output.objects
+  match MachineJson.prepare target objects with
+  | Err why ->
+    (run.db, SourceDriver.failure (why ++ ": " ++ FunctionalReport.render run [] None ScalarReport.empty))
+  | Ok program ->
+    let encode _ batch = MachineJson.encodeFor target batch
+    let result = JsonText.object [
+      ("ok", "true"),
+      ("jit", MachineJson.request program [] []),
+      ("aot", JsonText.object (Dict.toList (Dict.map encode objects)))
+    ]
+    (run.db, result)
+
+inspect : List String -> Console -> FunctionalBackend.Database -> (String * String) -> FunctionalBackend.Database / { Console }
+let inspect keys console db item =
+  let (subject, suffix) = item
+  let bytes =
+    // The temporary module is outside the dependency closure used by these
+    // programs. Keep every byte after the module name, including blank lines.
+    Bytes.fromString ("module " ++ name ++ suffix)
+  let original = Bytes.fromString ("module M" ++ suffix)
+  let loaded = FunctionalBackend.put path bytes db
+  let (next, row) =
+    if subject = "main" then
+      executable keys loaded
+    else
+      CaseReport.inspect target keys [path] (name ++ "." ++ subject) loaded
+  let result = JsonText.object [
+    ("source", JsonText.string (SourceDriver.digest original)),
+    ("compiled", JsonText.string (SourceDriver.digest bytes)),
+    ("subject", JsonText.string subject),
+    ("observation", row)
+  ]
+  let _ = console.writeLine result
+  next
+
+public main : Runtime -> Unit / { Console, Env, FileSystem }
+let main rt =
+  match rt.env.args () with
+  | [sdk] ->
+    match load rt.fs sdk Library.standard [] (FunctionalBackend.empty 131072) with
+    | Err why -> rt.console.writeLine (SourceDriver.failure why)
+    | Ok (keys, db) ->
+      let request = MachineJson.encodeFor NativeTarget.WindowsArm64 NativeTargetTests.coffRequest
+      let _ = rt.console.writeLine (JsonText.object [("coff", request)])
+      let _ = List.foldl (inspect keys rt.console) db IntrinsicSources.examples
+      ()
+  | _ -> rt.console.writeLine (SourceDriver.failure "expected one SDK directory")

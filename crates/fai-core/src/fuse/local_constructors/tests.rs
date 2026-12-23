@@ -3,13 +3,14 @@
 use super::*;
 use fai_db::FaiDatabase;
 
-fn output(source: &str) -> String {
+fn output(source: &str) -> fai_test_cases::Printed<'_> {
     let mut db = FaiDatabase::new();
     fai_types::std_lib::load_std(&mut db);
     let id = db.add_source("M.fai".into(), source.into());
-    crate::pretty_def(
+    let body = crate::pretty_def(
         &crate::fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("run")).body,
-    )
+    );
+    fai_test_cases::Printed::new("constructorAccess", source, "run", body)
 }
 
 #[test]

@@ -1854,6 +1854,7 @@ mod tests {
     };
 
     fn parse(src: &str) -> Parsed {
+        fai_test_cases::program("syntax", src, "parse", ());
         parse_module(SourceId::new(0), src)
     }
 

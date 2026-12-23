@@ -272,7 +272,15 @@ let read fs paths state =
     let removed = Set.difference state.paths current
     let initialDb =
       match state.db with
-      | WithLibrary keys db -> WithLibrary keys (FunctionalBackend.unscoped db)
+      | WithLibrary keys db ->
+        // A fresh directory request has no package aliases. Complete SDK
+        // sessions still need the bodies of every authenticated module.
+        let fresh =
+          if keys = Library.keys then
+            FunctionalBackend.packages Dict.empty db
+          else
+            FunctionalBackend.unscoped db
+        WithLibrary keys fresh
       | _ -> state.db
     let db = Set.foldl remove initialDb removed
     match load fs paths db with
@@ -572,6 +580,34 @@ let finishCheck host state pending paths =
         (None, next, WorkspaceRead.render result)
       | _ -> rejected pending state "a resumable check needs a library workspace"
 
+inspectCase : Host -> Tools -> SessionState -> Bool -> String -> List String -> SessionState * String / { FileSystem }
+let inspectCase host tools state library subject paths =
+  match read host.fs paths state with
+  | Err reason -> (state, SourceDriver.failure reason)
+  | Ok loaded ->
+    match loaded.db with
+    | WithLibrary keys db ->
+      let dependencies = if library then keys else []
+      let (next, reply) = CaseReport.inspect tools.native.target dependencies paths subject db
+      ({ loaded with db = WithLibrary keys next, request = loaded.request + 1 }, reply)
+    | _ -> (state, SourceDriver.failure "inspection requires a library workspace")
+
+// No path or bytes from the request may occupy an SDK key. Reuse only
+// modules authenticated when the workspace was opened.
+inspectLibrary : Tools -> SessionState -> String -> String -> SessionState * String
+let inspectLibrary tools state name subject =
+  let path = Library.key name
+  match state.db with
+  | WithLibrary keys db ->
+    if keys <> Library.keys || not (List.member path keys) then
+      (state, SourceDriver.failure "unknown embedded module")
+    else
+      let others = List.filter (fun key -> key <> path) keys
+      let clean = FunctionalBackend.packages Dict.empty db
+      let (next, reply) = CaseReport.inspect tools.native.target others [path] subject clean
+      ({ state with db = WithLibrary keys next, request = state.request + 1 }, reply)
+  | _ -> (state, SourceDriver.failure "inspection requires a library workspace")
+
 scheduled : Host -> Tools -> SessionState -> Reading -> List String -> SessionReply / { Clock, Console, FileSystem, ProcessHost.Process }
 let scheduled host tools state pending command =
   match command with
@@ -590,6 +626,9 @@ let scheduled host tools state pending command =
   | _ ->
     let (next, reply) =
       match command with
+      | "inspect" :: subject :: paths -> inspectCase host tools state true subject paths
+      | "inspect-bare" :: subject :: paths -> inspectCase host tools state false subject paths
+      | ["inspect-sdk", name, subject] -> inspectLibrary tools state name subject
       | "check" :: paths -> request host tools ScalarWorkspace.Check paths state
       | "objects" :: paths -> request host tools ScalarWorkspace.Objects paths state
       | "run" :: paths -> launch jit host (workerTools tools) paths state

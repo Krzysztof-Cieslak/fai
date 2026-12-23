@@ -1,0 +1,539 @@
+"""Reconstruct ownership transfers from the Fai IR for the independent Rust interpreter."""
+
+from collections import Counter
+
+from bootstrap_native import check
+
+
+INCOMING = 0x7fff_ffff
+RESET = 0x4000_0000
+
+
+def owner_width(rep):
+    """The tag/cursor is always raw. A group owns every preceding lane."""
+    if rep in ("word", "option", "pointerOption", "result", "intState"):
+        return 1
+    if rep in ("int", "float"):
+        return 0
+    if isinstance(rep, list) and rep:
+        args = rep[1:]
+        check(all(type(n) is int for n in args), "invalid slot count")
+        if rep[0] == "spread" and len(args) == 1 and 1 <= args[0] <= 8:
+            return 0
+        if rep[0] == "fields" and len(args) == 1 and 1 <= args[0] <= 8:
+            return args[0]
+        if (rep[0] == "result" and len(args) == 2 and max(args) >= 2
+                and all(n == 0 or 2 <= n <= 7 for n in args)):
+            return max(args)
+    raise ValueError(f"unknown representation {rep!r}")
+
+
+def field_class(ty):
+    if ty[0] != "apply":
+        return "dynamic"
+    _, name, _ = ty
+    if name in ("Bool", "Unit", "Char"):
+        return "immediate"
+    if name == "Int":
+        return "int"
+    if name.startswith("#") or name in ("*", "->", "String", "Bytes", "Array", "List",
+                                         "Prelude.Option", "Prelude.Result"):
+        return "uniform"
+    return "dynamic"
+
+
+def parameter_class(ty, boxed):
+    if ty[0] != "apply":
+        return "both"
+    _, name, fields = ty
+    if name in ("Bool", "Char", "Unit"):
+        return "skip"
+    if name in ("String", "Bytes", "->"):
+        return "header"
+    if name == "Array":
+        [item] = fields
+        return "arrayLeaf" if item[0] == "apply" and not item[2] and item[1] in (
+            "Float", "Bool", "Char", "Unit") else "boxed"
+    if name in boxed or name in ("Float", "Prelude.Result"):
+        return "boxed"
+    if name == "*" or name.startswith("#="):
+        if not fields:
+            return "tag"
+        slots = list(map(field_class, fields))
+        return "boxed" if len(slots) - slots.count("immediate") > 8 else ["fixed", *slots]
+    if name.startswith("#+") and len(fields) > 1:
+        return "boxed"
+    return "tag"
+
+
+def check_parameters(view, entry):
+    """Reconstruct every entry's release policy from the physical type."""
+    arity, ty, _, _ = view["signature"]
+    args = []
+    for _ in range(arity):
+        check(ty[:2] == ["apply", "->"], "parameter outside the physical signature")
+        arg, _, ty = ty[2]
+        args.append(arg)
+    params = entry["parameters"]
+    types = dict(entry["registers"])
+    split = len(params) - arity
+    check(split >= 0 and all(types[i] == "int" for i in params[:split]), "invalid offset parameter")
+    expected = [[slot, parameter_class(arg, view["boxed"])]
+                for slot, arg in zip(params[split:], args, strict=True) if types[slot] == "word"]
+    check(expected == entry["counts"], f"wrong release classification: expected {expected}")
+    root = entry.get("tree")
+    if root is not None:
+        actual = dict(zip(params[split:], args, strict=True)).get(root)
+        check(actual and actual[0] == "apply" and not actual[2] and actual in view["plain"],
+              "tree cursor needs a resource-free physical input")
+
+
+def payload(rep, tag):
+    check(type(tag) is int and tag in (0, 1), "invalid result tag")
+    if rep == "result":
+        return "word"
+    check(isinstance(rep, list) and rep[0] == "result", "expected a split result")
+    width = rep[1 + tag]
+    return ["fields", width] if width else "word"
+
+
+def group(op, args, result, types):
+    """Verify payload widths separately from the block interpreter's owner counts."""
+    if op[0] == "native" and op[1][0] in {"regexSliceParts", "textPairsParts"}:
+        arity = 3 if op[1][0] == "regexSliceParts" else 2
+        check(result == "result" and [types[i] for i in args] == ["word"] * arity,
+              "native result requires uniform arguments and one owned payload")
+    elif op[0] == "native" and op[1][0] in {"slice", "sliceOwned"}:
+        check(result == "word" and [types[i] for i in args] == ["int", "int", "word"],
+              "byte slices require raw bounds and a uniform buffer")
+    elif op[0] == "native" and op[1][0] in {"payloadBit", "payloadInt"}:
+        check(result == "int" and [types[i] for i in args] == ["result"],
+              "nested result inspection needs a scalar payload carrier")
+    elif op[0] == "pack":
+        check(1 <= len(args) <= 8 and result == ["fields", len(args)] and all(types[i] == "word" for i in args),
+              "owned fields must be uniform slots")
+    elif op[0] == "part":
+        [base] = args
+        rep = types[base]
+        check(result == "word" and isinstance(rep, list) and rep[0] == "fields"
+              and type(op[1]) is int and 0 <= op[1] < rep[1], "invalid owned field projection")
+    elif op[0] == "optionCast":
+        [base] = args
+        check((types[base], result) in (("option", "pointerOption"), ("pointerOption", "option")),
+              "invalid option conversion")
+    elif op[0] == "empty":
+        check(not args and result in ("option", "pointerOption"), "invalid empty option")
+    elif op[0] == "tagged":
+        [arg] = args
+        if result in ("option", "pointerOption"):
+            check(op == ["tagged", 1] and types[arg] == "word", "invalid option payload")
+        else:
+            check(payload(result, op[1]) == types[arg], "wrong result payload layout")
+    elif op[0] == "unpack":
+        [base] = args
+        check(payload(types[base], op[1]) == result, "wrong extracted payload layout")
+    elif op[0] == "payload":
+        [base] = args
+        check(types[base] in ("option", "pointerOption", "intState", "result") and result == "word",
+              "invalid scalar payload layout")
+
+
+def access(op, args, calls):
+    """Which operands must still have their original owner at the end of this operation?"""
+    name = op[0]
+    if name == "call":
+        return calls[tuple(op[1])]["borrowed"]
+    if name == "intrinsic":
+        return op[1][4] if op[1][0] == "primitive" else [False] * len(args)
+    if name == "native":
+        if op[1][0] == "slice":
+            return [False, False, True]
+        if op[1][0] == "regexSliceParts":
+            return [True, False, False]
+        if op[1][0] == "findBytes":
+            return [True, True, False, False]
+        if op[1][0] == "spanBytes":
+            return [True, False, False, True]
+        if op[1][0] in {"textByte", "textEnd", "textClass"}:
+            return [True] + [False] * (len(args) - 1)
+        return [op[1][0] in {"length", "byteLength", "textLength", "get", "takeSlot", "byte",
+                             "payloadBit", "payloadInt",
+                             "immediateCompare", "structural", "rawOrder", "hash"}] * len(args)
+    if name == "pair":
+        return [True, False]
+    if name in {"tagged", "payload", "encode", "decode", "optionCast", "closure", "apply", "make", "pack", "unpack",
+                "update", "updateAt"}:
+        return [False] * len(args)
+    check(name in {"literal", "immediate", "text", "box", "unbox", "empty", "first",
+                   "arithmetic", "compare", "negate", "bundle", "component", "tag", "field",
+                   "fieldAt", "global", "foreign", "part"}, f"unknown ownership operation: {name}")
+    return [True] * len(args)
+
+
+def token_id(value):
+    if value == "incoming":
+        return INCOMING
+    check(type(value) is int and 0 <= value < INCOMING - RESET, "invalid reuse token identity")
+    return RESET + value
+
+
+def storage(block):
+    entry = block["storage"]
+    if entry is None:
+        return {}
+    key, width = entry
+    check(type(width) is int and width > 0, "invalid incoming token size")
+    return {token_id(key): width}
+
+
+def steps(block, types, tracked, calls, tokens):
+    widths = {}
+    for step in block["steps"]:
+        kind, reg = step[:2]
+        if kind in {"dup", "drop"}:
+            check(reg in tracked, f"{kind} of raw or missing register")
+            yield {kind: reg}
+        elif kind == "reset":
+            token = token_id(reg)
+            check(reg in widths and token not in tokens, "reset needs a distinct projected owner")
+            tokens[token] = widths.pop(reg)
+            yield {"reset": [reg, token]}
+        else:
+            check(kind == "eval", f"unknown ownership action {kind}")
+            _, _, _, op, args, token = step
+            group(op, args, types[reg], types)
+            if op[0] == "field":
+                check(0 <= op[1] < op[2], "field outside its known layout")
+                check(widths.setdefault(args[0], op[2]) == op[2], "inconsistent projection widths")
+            if op[0] == "call":
+                sig = calls[tuple(op[1])]
+                check([types[arg] for arg in args] == sig["arguments"] and types[reg] == sig["result"],
+                      "direct call disagrees with the callee layout")
+            if token is not None:
+                token = token_id(token)
+                check(op[0] in {"make", "call"}, "unexpected reuse token consumer")
+                width = len(args) if op[0] == "make" else calls[tuple(op[1])]["reuse"]
+                check(width and width == tokens.pop(token, None), "invalid or mismatched reuse token")
+            mask = access(op, args, calls)
+            uses = [[reg, loan] for reg, loan in zip(args, mask, strict=True) if reg in tracked]
+            yield {"eval": {"result": reg, "raw": reg not in tracked, "operands": uses, "reuse": token}}
+
+
+def destinations(block, types):
+    """Check write authority separately from normal reference-count transfers."""
+    _, holes, args = block["exit"]
+    slots = dict(holes)
+    check(slots and len(slots) == len(holes) and not slots.keys() & set(args),
+          "a recursive construction must transfer distinct cells")
+    empty, ready = set(), set()
+    for step in block["steps"]:
+        if step[0] != "eval":
+            check(step[1] not in slots, "recursive cell has a second owner or release")
+            continue
+        _, reg, _, op, inputs, _ = step
+        check(not slots.keys() & set(inputs), "recursive cell escaped before linking")
+        if op == ["immediate", 1]:
+            empty.add(reg)
+        if reg in slots:
+            index = slots[reg]
+            check(op[0] == "make" and 0 <= op[1] <= 2047 and len(inputs) <= 15
+                  and type(index) is int and 0 <= index < len(inputs)
+                  and all(types[i] == "word" for i in [reg, *inputs]) and inputs[index] in empty,
+                  "invalid recursive field or layout")
+            ready.add(reg)
+    check(ready == slots.keys(), "recursive cell was not constructed in this block")
+    return [cell for cell, _ in holes]
+
+
+def cursor_aliases(fn, types, blocks, loans):
+    cursors = set(fn["cursors"])
+    tree = fn.get("tree")
+    if not cursors:
+        check(tree is None, "tree root without descendant loans")
+        return set()
+    roots = cursors & set(fn["parameters"])
+    check(len(roots) == 1 and roots <= loans and not fn["captures"]
+          and all(types[i] == "word" for i in cursors), "cursor requires a single borrowed root")
+    check(tree is None or roots == {tree}, "unexpected tree cursor root")
+    fields = dict(fn.get("projections", []))
+    known = set(roots)
+    for block in blocks.values():
+        check(not (set(block["params"]) & cursors - known), "unproven incoming cursor")
+        for step in block["steps"]:
+            if step[0] != "eval" or step[1] not in cursors:
+                continue
+            if tree is None:
+                check(step[3] == ["field", 1, 2], "a borrowed cursor must be a list tail")
+            else:
+                check(step[3][0] == "field" and step[1] in fields, "unproved tree projection")
+            check(len(step[4]) == 1 and step[4][0] in known, "unrelated cursor owner")
+            known.add(step[1])
+        exit = block["exit"]
+        if exit[0] == "jump":
+            for source, dest in zip(exit[2], blocks[exit[1]]["params"], strict=True):
+                check((source in known) == (dest in cursors), "jump changes a cursor loan")
+                if source in known:
+                    known.add(dest)
+    check(known == cursors, "unproven cursor")
+    return cursors
+
+
+def slot_aliases(fn, types, blocks, loans, calls):
+    """Follow actual slot loads and check the ultimate owner at each inspection.
+
+    The block interpreter verifies the linear counts. It cannot infer from
+    those counts alone whether a borrowed word still refers to live storage.
+    """
+    peeks = dict(fn.get("peeks", []))
+    if not peeks:
+        return set()
+    fields = dict(fn["projections"])
+    check(len(fields) == len(fn["projections"]) and all(type(b) is bool for b in fields.values()),
+          "invalid field evidence")
+    check(len(peeks) == len(fn["peeks"]) and not fn["cursors"]
+          and all(slot not in loans and root not in peeks and types[slot] == types[root] == "word"
+                  for slot, root in peeks.items()), "invalid borrowed slot map")
+    found = set()
+    for block in blocks.values():
+        check(peeks.keys().isdisjoint(block["params"]), "a block argument cannot introduce a slot loan")
+        entered = block["params"] + block["inherited"]
+        counts = Counter(reg for reg in entered if reg not in loans and reg not in peeks)
+
+        def verify(reg):
+            if reg in peeks:
+                owner = peeks[reg]
+                check(owner in loans or counts[owner] > 0, "borrowed slot outlives its owner")
+
+        for reg in block["inherited"]:
+            verify(reg)
+        for step in block["steps"]:
+            kind, reg = step[:2]
+            if kind != "eval":
+                check(reg not in peeks, "count operation on a borrowed slot")
+                counts[reg] += 1 if kind == "dup" else -1
+                continue
+            op, args = step[3:5]
+            for operand, read in zip(args, access(op, args, calls), strict=True):
+                verify(operand)
+                if not read:
+                    check(operand not in peeks, "transferred a borrowed slot")
+                    counts[operand] -= 1
+            for operand in args:
+                verify(operand)
+            if reg in peeks:
+                array = op[0] == "native" and op[1][:2] == ["get", "uniform"] and len(args) == 2
+                field = op[0] == "field" and reg in fields and len(args) == 1
+                check(reg not in found and (array or field) and peeks[reg] == peeks.get(args[0], args[0]),
+                      "missing uniform slot or incorrect ultimate owner")
+                verify(reg)
+                found.add(reg)
+            elif owner_width(types[reg]):
+                counts[reg] += 1
+        exit = block["exit"]
+        if exit[0] == "branch":
+            verify(exit[1])
+            check(peeks.keys().isdisjoint(block["yes"] + block["no"]), "branch releases a borrowed slot")
+        elif exit[0] != "trap":
+            outgoing = exit[1:] if exit[0] == "return" else exit[-1]
+            check(peeks.keys().isdisjoint(outgoing), "borrowed slot escaped its lifetime")
+    check(found == peeks.keys(), "missing borrowed slot definition")
+    return found
+
+
+def slot_operations(fn):
+    return [s for b in fn["blocks"] for s in b["steps"] if
+            s[0] == "eval" and s[3][0] == "native" and s[3][1][0] in {"takeSlot", "putSlot"}]
+
+
+def exclusive_calls(fn):
+    """Identify generated calls receiving the only use of a fresh private array."""
+    used, unique, called = Counter(), set(), {}
+    for block in fn["blocks"]:
+        for step in block["steps"]:
+            if step[0] != "eval":
+                used[step[1]] += 1
+                continue
+            _, reg, _, op, args, _ = step
+            used.update(args)
+            if op == ["native", ["unique"]]:
+                unique.add(reg)
+            if op[0] == "call" and "$loop$" in op[1][1] and len(args) >= 4:
+                name = ".".join(op[1])
+                called[name] = args[3] if name not in called else None
+        exit = block["exit"]
+        if exit[0] in {"return", "branch"}:
+            used[exit[1]] += 1
+        elif exit[0] in {"jump", "link", "recur"}:
+            used.update(exit[-1])
+        used.update(block.get("yes", []))
+        used.update(block.get("no", []))
+    return {name for name, source in called.items() if source in unique and used[source] == 1}
+
+
+def moves(fn, types, blocks, loans):
+    """Check slot identity on all paths independently of ordinary reference counts."""
+    def transfer(step):
+        return (step[0] == "eval" and step[3][0] == "native"
+                and step[3][1][0] in {"takeSlot", "putSlot"})
+
+    if not slot_operations(fn):
+        return
+    parameters = fn["parameters"]
+    check(fn["id"] == -1 and len(parameters) >= 4 and not fn["captures"], "invalid map loop")
+    cursor, buffer = parameters[0], parameters[3]
+    check(types[cursor] == "int" and types[buffer] == "word" and buffer not in loans,
+          "a moved slot needs an owned buffer")
+    states = {0: None}
+    complete = False
+    for label, block in blocks.items():
+        check(label in states, "unproven slot state")
+        state = states[label]
+        held = {buffer}
+        if type(state) is int:
+            held.add(state)
+        for step in block["steps"]:
+            if transfer(step):
+                kind, element, mode = step[3][1]
+                args = step[4]
+                check(args[:2] == [buffer, cursor] and step[-1] is None,
+                      "changed buffer or index in a slot transfer")
+                rep = {"int": "int", "float": "float", "uniform": "word", "dynamic": "word"}[element]
+                check(mode in {"shadow", "proven", "checked"}, "unknown array guard")
+                if kind == "takeSlot":
+                    check(state is None and len(args) == 2 and types[step[1]] == rep, "invalid slot take")
+                    state = element, mode
+                else:
+                    check(state == (element, mode) and len(args) == 3 and types[args[2]] == rep
+                          and args[2] != buffer and types[step[1]] == "word", "invalid slot restore")
+                    state = step[1]
+                    held.add(state)
+            else:
+                uses = step[4] if step[0] == "eval" else [step[1]]
+                check(held.isdisjoint(uses), "exposed private array during map")
+        exit = block["exit"]
+        match exit[0]:
+            case "return":
+                check(state is None and exit[1] == buffer, "returned incomplete map")
+            case "recur":
+                check(type(state) is int and exit[1][3] == state
+                      and [i for i in exit[1] if i in held] == [state], "unrestored map back-edge")
+                complete = True
+            case "jump" | "branch":
+                uses = exit[2] if exit[0] == "jump" else [exit[1]]
+                check(held.isdisjoint(uses), "exposed map buffer on an edge")
+                for target in (exit[1:2] if exit[0] == "jump" else exit[2:]):
+                    check(states.setdefault(target, state) == state, "incompatible slot states at join")
+            case _:
+                check(exit == ["trap"], "unexpected map exit")
+    check(complete, "map lacks a complete iteration")
+
+
+def payload_guards(blocks):
+    """Reconstruct the successful low-bit test before a borrowed payload load."""
+    reads = [(label, step[4]) for label, block in blocks.items() for step in block["steps"]
+             if step[0] == "eval" and step[3] == ["native", ["payloadInt"]]]
+    if not reads:
+        return
+    incoming = {}
+    for block in blocks.values():
+        end = block["exit"]
+        targets = end[2:] if end[0] == "branch" else end[1:2] if end[0] == "jump" else []
+        for label in targets:
+            incoming.setdefault(label, []).append(block)
+    for label, operands in reads:
+        [owner] = operands
+        parents = incoming.get(label, [])
+        check(label and owner in blocks[label]["inherited"] and len(parents) == 1,
+              "unguarded result payload entry")
+        [parent] = parents
+        edge = parent["exit"]
+        check(edge[0] == "branch" and edge[2] == label and len(parent["steps"]) >= 3,
+              "unexpected payload edge")
+        bit, zero, test = parent["steps"][-3:]
+        check(all(s[0] == "eval" and s[5] is None for s in (bit, zero, test))
+              and bit[3:5] == [["native", ["payloadBit"]], [owner]]
+              and zero[3:5] == [["literal", 0], []]
+              and test[3:5] == [["compare", "="], [zero[1], bit[1]]] and edge[1] == test[1],
+              "invalid nested payload discriminator")
+
+
+def project(fn, calls):
+    types = dict(fn["registers"])
+    blocks = {b["label"]: b for b in fn["blocks"]}
+    check(len(blocks) == len(fn["blocks"]) and 0 in blocks, "invalid control-flow labels")
+    check(not blocks[0]["inherited"] and blocks[0]["params"] == fn["captures"] + fn["parameters"],
+          "entry parameters disagree with the captures and arguments")
+    check(len(types) == len(fn["registers"]) and all(0 <= i < RESET for i in types),
+          "invalid register identity")
+    counts = fn.get("counts", [])
+    check(len(counts) == len(dict(counts)) and all(slot in fn["parameters"] and types[slot] == "word"
+                                                   for slot, _ in counts),
+          "invalid release classification target")
+    sig = fn["signature"]
+    check(storage(blocks[0]) == ({} if sig["reuse"] is None else {INCOMING: sig["reuse"]}),
+          "entry storage differs from the reuse convention")
+    check([types[i] for i in fn["parameters"]] == sig["arguments"], "entry argument layout mismatch")
+    loans = set(fn["captures"])
+    loans.update(x for x, borrowed in zip(fn["parameters"], sig["borrowed"], strict=True) if borrowed)
+    cursors = cursor_aliases(fn, types, blocks, loans)
+    loans.update(cursors)
+    loans.update(slot_aliases(fn, types, blocks, loans, calls))
+    check(loans == set(fn["loans"]), "loan set disagrees with the call convention")
+    moves(fn, types, blocks, loans)
+    payload_guards(blocks)
+    tracked = {i for i, rep in types.items() if owner_width(rep)}
+    owners = tracked - loans
+    result = []
+    for label, block in blocks.items():
+        incoming = [i for i in block["params"] + block["inherited"] if i in tracked]
+        retained = [i for i in incoming if i in loans]
+        retained.extend(s[1] for s in block["steps"] if s[0] == "eval" and s[1] in loans)
+        tokens = storage(block)
+        incoming = [*tokens, *incoming]
+        actions = list(steps(block, types, tracked, calls, tokens))
+        exit = block["exit"]
+        targets = [(None, [])]
+        consumed = []
+        if exit[0] == "branch":
+            targets = [(exit[2], block["yes"]), (exit[3], block["no"])]
+        elif exit[0] == "jump":
+            targets = [(exit[1], [])]
+            consumed = [arg for arg in exit[2] if arg not in cursors]
+            check([types[i] for i in exit[2]] == [types[i] for i in blocks[exit[1]]["params"]],
+                  "jump crosses incompatible layouts")
+        elif exit[0] in {"link", "recur"}:
+            check([types[i] for i in exit[-1]] == sig["arguments"], "invalid loop arguments")
+            if exit[0] == "link":
+                check(sig["result"] == "word", "link requires an owned result")
+                consumed = destinations(block, types)
+            for i, loan in enumerate(sig["borrowed"]):
+                arg = exit[-1][i]
+                if loan:
+                    param = fn["parameters"][i]
+                    check(arg == param or {arg, param} <= cursors, "loop changes a loan")
+                else:
+                    consumed.append(arg)
+        elif exit[0] == "return":
+            check(types[exit[1]] == sig["result"], "wrong return layout")
+            consumed = exit[1:]
+        else:
+            check(exit == ["trap"], "unknown control-flow exit")
+        outgoing = [i for i in reversed(consumed) if i in tracked] + retained
+        paths = []
+        check(len(block["free"]) == 2 and (len(targets) == 2 or block["free"][1] is None),
+              "invalid token cleanup paths")
+        for index, (target, drops) in enumerate(targets):
+            remaining = tokens.copy()
+            release = block["free"][index]
+            if release is not None:
+                key = token_id(release)
+                check(key in remaining, "free of an unavailable token")
+                remaining.pop(key)
+                drops = [key, *drops]
+            expected = {} if target is None else storage(blocks[target])
+            check(remaining == expected, "unbalanced token transfer or mismatched width")
+            inherited = [] if target is None else blocks[target]["inherited"]
+            transfers = [*remaining, *[i for i in inherited if i in owners], *outgoing]
+            paths.append({"drops": drops, "transfers": transfers})
+        result.append({"id": label, "params": incoming, "paths": paths, "steps": actions})
+    return {"id": fn["id"], "borrowed": sig["borrowed"], "blocks": result}

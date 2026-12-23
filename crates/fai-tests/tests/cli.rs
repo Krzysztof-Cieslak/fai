@@ -1,13 +1,16 @@
-//! Golden snapshots of CLI output, driven in-process through `fai_cli::run`.
+//! Golden snapshots of CLI output.
 
 use camino::Utf8PathBuf;
 use indoc::indoc;
 
-/// Runs the CLI in-process, returning `(exit_code, stdout, stderr)`.
+#[path = "support/client.rs"]
+mod client;
+
+/// Runs the CLI, returning `(exit_code, stdout, stderr)`.
 fn run(args: &[&str]) -> (i32, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = fai_cli::run(args.iter().copied(), &mut out, &mut err);
+    let code = client::run(args.iter().copied(), &mut out, &mut err);
     (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
 }
 

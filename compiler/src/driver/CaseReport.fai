@@ -1,0 +1,298 @@
+module CaseReport
+
+// Observe one user source group in the same database as a normal request.
+// No evidence or expected answer is supplied by the caller. Keep private
+// observations separate from the public CLI and artifact inputs.
+let local kinds item =
+  let (name, ty) = item
+  JsonText.array [JsonText.string name, JsonText.string (TypeDisplay.render kinds Dict.empty ty)]
+
+let effects labels =
+  let names = List.map (fun label -> TypeDisplay.show (Poly.atom label)) (Set.toList labels)
+  JsonText.array (List.map JsonText.string (List.sort names))
+
+let binding kinds spelling locals item =
+  let (id, signature) = item
+  let parameters = Dict.getOr [] id locals
+  let types = List.map Functional.fieldValue parameters
+  let (names, display) = Dict.getOr (Dict.empty, signature.scheme) id spelling
+  let value = JsonText.object [
+    ("arity", Int.toString signature.arity),
+    ("type", JsonText.string (TypeDisplay.render kinds names display)),
+    ("scheme", JsonText.string (Poly.show signature.scheme)),
+    ("value", CoreSnapshot.ty signature.scheme),
+    ("effects", effects (FunctionInfo.labels signature)),
+    ("locals", JsonText.array (List.map (local kinds) parameters)),
+    ("shared", JsonText.array (List.map JsonText.string (TypeDisplay.together kinds types))),
+    ("solved", JsonText.array (List.map CoreSnapshot.ty types))
+  ]
+  (Global.text id, value)
+
+rejected : FunctionalWorkspace.Run -> FunctionalBackend.Value -> FunctionalBackend.Database * String
+let rejected run result =
+  let reason =
+    match result with
+    | FunctionalBackend.Failed message -> message
+    | FunctionalBackend.Rejected problem -> FunctionalReport.rejection problem
+    | _ -> "missing ownership or machine instructions"
+  (run.db, SourceDriver.failure reason)
+
+type Fields = List (String * String)
+
+affine : Anf.Function -> String
+let affine fn =
+  let all = List.concatMap (fun b -> b.bindings) fn.blocks
+  let facts = NativeScalar.inspect fn all
+  let encode p = JsonText.object [
+    ("test", Int.toString p.test),
+    ("difference", Int.toString p.difference),
+    ("counter", Int.toString p.counter),
+    ("fixed", Int.toString p.fixed),
+    ("operand", Int.toString p.operand),
+    ("sum", JsonText.boolean p.sum),
+    ("step", Int.toString p.step)
+  ]
+  JsonText.array (List.map encode (NativeAffine.analyze fn facts all))
+
+buffer : Owned.Function -> String
+let buffer fn =
+  let all = List.concatMap (fun b -> b.bindings) fn.original.blocks
+  let texts = List.foldl NativeText.collect Dict.empty all
+  let encode proof = JsonText.object [
+    ("kind", JsonText.string (if proof.kind = BufferLoop.ArrayBuffer then "array" else "string")),
+    ("root", Int.toString proof.root),
+    ("recheck", JsonText.boolean proof.recheck),
+    ("updates", CoreSnapshot.ids (Set.toList proof.updates))
+  ]
+  JsonText.option encode (BufferLoop.analyze fn texts)
+
+code : NativeTarget.Target -> Global.Name -> FunctionalWorkspace.Run -> FunctionalWorkspace.Run * Result Fields FunctionalBackend.Value
+let code target id run =
+  let (checked, owner) = FunctionalWorkspace.demand (FunctionalBackend.OwnershipOf id) run
+  match owner with
+  | FunctionalBackend.Function def ->
+    let (ready, result) = FunctionalWorkspace.demand (FunctionalBackend.Object id) checked
+    match result with
+    | FunctionalBackend.Native batch ->
+      let encoded = MachineJson.encodeFor target batch
+      let observed = [
+        ("definition", OwnershipSnapshot.definition def),
+        ("audit", OwnershipReport.definition def),
+        ("affine", affine def.entry.original),
+        ("buffer", buffer def.entry),
+        ("batchDigest", JsonText.string (SourceDriver.digest (Bytes.fromString encoded))),
+        ("batch", encoded)
+      ]
+      (ready, Ok observed)
+    | _ -> (ready, Err result)
+  | _ -> (checked, Err owner)
+
+// Include every synthesized loop in the audit. A one-call wrapper can
+// otherwise hide all the ownership and callback operations being tested.
+generated : NativeTarget.Target -> Fields -> List Global.Name -> Fields -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String
+let generated target fields pending loops run =
+  match pending with
+  | [] ->
+    let extra = JsonText.object (List.reverse loops)
+    (run.db, JsonText.object (("generated", extra) :: fields))
+  | id :: rest ->
+    let (next, result) = code target id run
+    match result with
+    | Err issue -> rejected next issue
+    | Ok data -> generated target fields rest ((Global.text id, JsonText.object data) :: loops) next
+
+let helper answer =
+  match answer with
+  | FunctionalBackend.Helper (Some typed) ->
+    if typed.signature.arity > 0 then Int.toString typed.signature.arity else "null"
+  | _ -> "null"
+
+let wrapper rule = JsonText.array [JsonText.string rule.operation, CoreSnapshot.ids rule.slots]
+
+let retention use =
+  match use with
+  | Escape.Inspected -> JsonText.string "inspected"
+  | Escape.Applied count -> Int.toString count
+  | Escape.Retained -> JsonText.string "retained"
+
+let position index = Int.toString (if index < 0 then 4294967295 else index)
+
+let term item =
+  match item with
+  | RangeRelation.Zero -> JsonText.string "Zero"
+  | RangeRelation.Param i -> JsonText.object [("Param", position i)]
+  | RangeRelation.Size i -> JsonText.object [("LenParam", position i)]
+  | RangeRelation.Value i -> JsonText.object [("ResultVal", position i)]
+  | RangeRelation.Length i -> JsonText.object [("ResultLen", position i)]
+
+let relations edges =
+  let encode item =
+    let ((x, y), k) = item
+    JsonText.array [term x, term y, Int.toString k]
+  JsonText.array (List.map encode (Dict.toList edges))
+
+let ranges answer =
+  match answer with
+  | FunctionalBackend.BoundsFor facts _ ->
+    let pair item =
+      let (field, arg) = item
+      JsonText.array [position field, position arg]
+    [
+      ("entryBounds", relations facts.entry),
+      ("resultBounds", relations facts.result),
+      ("lengths", JsonText.array (List.map pair (RangeRelation.preserved facts.result)))
+    ]
+  | _ -> []
+
+let applications typed inputs =
+  match inputs with
+  | FunctionalBackend.HelpersOf helpers ->
+    let classify n = JsonText.boolean (Totality.application helpers typed n)
+    JsonText.array (List.map classify (List.range 0 (typed.signature.arity + 2)))
+  | _ -> "null"
+
+emitted : NativeTarget.Target -> Global.Name -> Fields -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String
+let emitted target id fields run =
+  let (start, eligible) = FunctionalWorkspace.demand (FunctionalBackend.Eligible id) run
+  let (checked, result) = code target id start
+  match result with
+  | Err issue -> rejected checked issue
+  | Ok data ->
+    let (ready, lower) = FunctionalWorkspace.demand (FunctionalBackend.Lower id) checked
+    match lower with
+    | FunctionalBackend.Body body ->
+      let all = ("helper", helper eligible) :: List.append fields data
+      generated target all (Dict.keys body.generated) [] ready
+    | _ -> rejected ready lower
+
+let front key = FunctionalWorkspace.demand (FunctionalBackend.Frontend key)
+
+let native target id fields run =
+  let (next, source) = front (FunctionalQueries.Typed id) run
+  let (ready, physical) = front (FunctionalQueries.Represented id) next
+  match (source, physical) with
+  | (FunctionalBackend.Semantic (FunctionalQueries.Checked a), FunctionalBackend.Semantic (FunctionalQueries.Checked b)) ->
+    let summary = JsonText.option wrapper (NativeRule.wrapper b)
+    let (next, helpers) = FunctionalWorkspace.demand (FunctionalBackend.Helpers id) ready
+    let extra = ("total", applications b helpers) :: ("wrapper", summary) :: fields
+    let (scanned, result) = FunctionalWorkspace.demand (FunctionalBackend.EscapeOf id) next
+    match result with
+    | FunctionalBackend.Retention uses ->
+      let usage = ("escape", JsonText.array (List.map retention uses))
+      let (bounded, limits) = FunctionalWorkspace.demand (FunctionalBackend.BoundsOf id) scanned
+      let fields = List.append (ranges limits) extra
+      emitted target id (usage :: ("typed", CoreSnapshot.typed a b) :: fields) bounded
+    | _ -> rejected scanned result
+  | _ -> (ready.db, SourceDriver.failure "missing typed definition")
+
+let roles kinds pair =
+  let (name, declaration) = pair
+  let effects = Dict.getOr Set.empty name kinds
+  let values =
+    List.map (fun i -> JsonText.boolean (Set.member i effects)) (List.range 0 declaration.arity)
+  (name, JsonText.array values)
+
+let recovered current group =
+  let (run, values) = current
+  let (next, answer) = front (FunctionalQueries.Infer group) run
+  match answer with
+  | FunctionalBackend.Semantic (FunctionalQueries.Inferred info) ->
+    let add id labels acc = (Global.text id, effects labels) :: acc
+    (next, Dict.foldl add values info.rejectedEffects)
+  | _ -> (next, values)
+
+let visibility marker =
+  match marker with
+  | Ast.Public -> "public"
+  | Ast.Internal -> "internal"
+  | Ast.Private -> "private"
+
+header : Global.Name * Functional.Header -> String * String
+let header pair =
+  let (id, info) = pair
+  let value = JsonText.array [
+    JsonText.string (visibility info.visibility),
+    JsonText.boolean (Option.isSome info.signature)
+  ]
+  (Global.text id, value)
+
+let names group = JsonText.array (List.map (fun id -> JsonText.string (Global.text id)) group)
+
+let recursive edges =
+  let cyclic id members =
+    match members with
+    | [_] -> List.member id (Dict.getOr [] id edges)
+    | _ -> true
+  Dict.keys (Dict.filter cyclic (Components.groups edges))
+
+let contracts id references result =
+  if Global.contract id then Set.union result (Set.fromList references) else result
+
+// Signature names use declaration order. A solved type has been numbered
+// again in canonical field and effect order and cannot index this map.
+written : Dict Int (Dict Int String) -> Global.Name -> Functional.Locations -> (FunctionalWorkspace.Run * Dict Global.Name (Dict Int String * Poly.Ty)) -> (FunctionalWorkspace.Run * Dict Global.Name (Dict Int String * Poly.Ty))
+let written names id sites acc =
+  match Dict.get sites.signature.start names with
+  | Some spelling ->
+    let (run, entries) = acc
+    let (next, result) = front (FunctionalQueries.Header id) run
+    match result with
+    | FunctionalBackend.Semantic (FunctionalQueries.Declared { signature = Some ty | _ }) ->
+      (next, Dict.insert id (spelling, ty) entries)
+    | _ -> (next, entries)
+  | None -> acc
+
+let summary kinds path base =
+  let (run, value) = front (FunctionalQueries.File path) base
+  match value with
+  | FunctionalBackend.Semantic (FunctionalQueries.Collected file) ->
+    let groups = Set.toList (Set.fromList (Dict.values file.groups))
+    let edges = Dict.map (fun _ body -> body.globals) file.bodies
+    let uses = Set.toList (Dict.foldl contracts Set.empty edges)
+    let entries = List.map (roles kinds) (Dict.toList file.definitions)
+    let parse = FunctionalQueries.Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path))
+    let (next, parsed) = front parse run
+    let (prepared, spelling) =
+      match parsed with
+      | FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.SyntaxValue (SyntaxQueries.Parsed source))) ->
+        let names = DocumentIndex.spellings source.tree
+        Dict.foldl (written names) (next, Dict.empty) file.locations
+      | _ -> (next, Dict.empty)
+    let (ready, rejected) =
+      if List.isEmpty prepared.output.diagnostics then
+        (prepared, [])
+      else
+        List.foldl recovered (prepared, []) groups
+    (ready, spelling, [
+      ("module", JsonText.string file.name),
+      ("headers", JsonText.object (List.map header (Dict.toList file.headers))),
+      ("recursive", names (recursive edges)),
+      ("contracts", names uses),
+      ("rejectedEffects", JsonText.object rejected),
+      ("groups", JsonText.array (List.map names groups)),
+      ("kinds", JsonText.object entries)
+    ])
+  | _ -> (run, Dict.empty, [])
+
+internal inspect : NativeTarget.Target -> List String -> List String -> String -> FunctionalBackend.Database -> FunctionalBackend.Database * String
+let inspect target standard paths subject db =
+  let start =
+    FunctionalWorkspace.selected ScalarWorkspace.Check (List.append standard paths) paths None db
+  let (checked, catalog) = front FunctionalQueries.Catalog start
+  let kinds =
+    match catalog with
+    | FunctionalBackend.Semantic (FunctionalQueries.Defined table) -> table.kinds
+    | _ -> Dict.empty
+  let (run, spelling, details) =
+    match paths with
+    | [] -> (checked, Dict.empty, [])
+    | first :: _ -> summary kinds first checked
+  let entries = Dict.toList run.output.signatures
+  let bindings = JsonText.object (List.map (binding kinds spelling run.output.locals) entries)
+  let fields = ("bindings", bindings) :: List.append details (ProjectReply.fields run)
+  if subject = "-" || not (List.isEmpty run.output.diagnostics) then
+    (run.db, JsonText.object fields)
+  else
+    match List.find (fun id -> Global.text id = subject) (Dict.keys run.output.signatures) with
+    | None -> (run.db, SourceDriver.failure "missing definition in the checked source group")
+    | Some id -> native target id fields run

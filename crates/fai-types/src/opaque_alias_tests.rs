@@ -16,11 +16,13 @@ fn workspace(library: &str, client: &str) -> (FaiDatabase, SourceFile) {
 }
 
 fn diagnostics(db: &FaiDatabase, file: SourceFile) -> Vec<Diagnostic> {
-    fai_resolve::resolve::accumulated::<Diag>(db, file)
+    let errors: Vec<_> = fai_resolve::resolve::accumulated::<Diag>(db, file)
         .into_iter()
         .chain(crate::check_file::accumulated::<Diag>(db, file))
         .map(|d| d.0.clone())
-        .collect()
+        .collect();
+    fai_test_cases::diagnostics(db, file, &errors);
+    errors
 }
 
 #[track_caller]

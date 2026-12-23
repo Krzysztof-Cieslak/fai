@@ -369,7 +369,7 @@ mod tests {
         assert_eq!(body, original);
     }
 
-    fn lowered(source: &str, name: &str) -> String {
+    fn lowered<'a>(source: &'a str, name: &'a str) -> fai_test_cases::Printed<'a> {
         let mut db = fai_db::FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), source.into());
@@ -380,7 +380,8 @@ mod tests {
             if sig.exploitable_at(count) { sig.0.clone() } else { vec![false; count] }
         };
         crate::check_rc(&result, &borrows).unwrap();
-        fai_core::pretty_def(&result)
+        fai_test_cases::program("ownership", source, name, ());
+        fai_test_cases::Printed::new("slotAccess", source, name, fai_core::pretty_def(&result))
     }
 
     #[test]

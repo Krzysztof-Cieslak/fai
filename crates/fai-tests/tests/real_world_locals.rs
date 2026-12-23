@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use fai_tests::{local_type, local_types};
+#[path = "support/locals.rs"]
+mod observed;
+use observed::{local_type, local_types};
 
 fn fixture(name: &str) -> String {
     let path: PathBuf =

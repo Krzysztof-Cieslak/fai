@@ -260,55 +260,56 @@ mod tests {
     use super::*;
     use fai_db::{Db, FaiDatabase};
 
-    fn fused(source: &str) -> Arc<FuseResult> {
+    fn variants(source: &str) -> usize {
         let mut db = FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), source.into());
-        crate::fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("run"))
+        let result = crate::fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("run"));
+        fai_test_cases::value("variants", source, "run", result.loops.len())
     }
 
     const LEVELS: &str = "module M\nlet descend level n = if level = 0 then n else if n = 0 then descend (level - 1) 1 else descend level (n - 1)\n";
 
     #[test]
     fn the_number_of_variants_is_bounded() {
-        let result = fused(&format!("{LEVELS}let run n = descend 8 n\n"));
-        assert_eq!(result.loops.len(), 8);
+        let count = variants(&format!("{LEVELS}let run n = descend 8 n\n"));
+        assert_eq!(count, 8);
     }
 
     #[test]
     fn variable_control_arguments_keep_the_shared_entry() {
-        let result = fused(&format!("{LEVELS}let run level n = descend level n\n"));
-        assert!(result.loops.is_empty());
+        let count = variants(&format!("{LEVELS}let run level n = descend level n\n"));
+        assert_eq!(count, 0);
     }
 
     #[test]
     fn large_constants_keep_the_shared_entry() {
-        let result = fused(&format!("{LEVELS}let run n = descend 9 n\n"));
-        assert!(result.loops.is_empty());
+        let count = variants(&format!("{LEVELS}let run n = descend 9 n\n"));
+        assert_eq!(count, 0);
     }
 
     #[test]
     fn negative_constants_keep_the_shared_entry() {
-        let result = fused(&format!("{LEVELS}let run n = descend (-1) n\n"));
-        assert!(result.loops.is_empty());
+        let count = variants(&format!("{LEVELS}let run n = descend (-1) n\n"));
+        assert_eq!(count, 0);
     }
 
     #[test]
     fn exported_functions_keep_the_shared_entry() {
         let source = "module M\npublic descend : Int -> Int -> Int\nlet descend level n = if level = 0 then n else descend (level - 1) (n + 1)\nlet run n = descend 3 n\n";
-        assert!(fused(source).loops.is_empty());
+        assert_eq!(variants(source), 0);
     }
 
     #[test]
     fn increasing_controls_are_not_specialized() {
         let source = "module M\nlet ascend level n = if level >= 10 then n else ascend (level + 1) (n + 1)\nlet run n = ascend 3 n\n";
-        assert!(fused(source).loops.is_empty());
+        assert_eq!(variants(source), 0);
     }
 
     #[test]
     fn effectful_scalar_functions_are_not_specialized() {
         let source = "module M\nlet descend level n =\n  let _ = stdConsole.writeLine \"step\"\n  if level = 0 then n else descend (level - 1) (n + 1)\nlet run n = descend 3 n\n";
-        assert!(fused(source).loops.is_empty());
+        assert_eq!(variants(source), 0);
     }
 
     #[test]
@@ -319,10 +320,11 @@ mod tests {
         let id = db.add_source("M.fai".into(), source.into());
         let file = db.source_file(id).unwrap();
         let result = crate::fuse_def(&db, file, Symbol::intern("run"));
+        let count = fai_test_cases::value("variants", source, "run", result.loops.len());
         let base = crate::helper_inlined(&db, file, Symbol::intern("ack"));
         let mut calls = 0;
         assert!(
-            !result.loops.is_empty(),
+            count > 0,
             "{}\nsize={} supported={} abi={:?}",
             crate::pretty_def(&base),
             crate::helper_inline::node_count(&base.entry().body),

@@ -121,6 +121,16 @@ mod tests {
         let id = db.add_source("M.fai".into(), source.into());
         let original = crate::helper_inlined(&db, db.source_file(id).unwrap(), Symbol::intern("f"));
         let result = peel(&db, original.clone());
+        fai_test_cases::program(
+            "peel",
+            source,
+            "f",
+            (
+                !Arc::ptr_eq(&original, &result),
+                node_count(&original.entry().body),
+                node_count(&result.entry().body),
+            ),
+        );
         (original, result)
     }
 

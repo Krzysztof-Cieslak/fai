@@ -19,7 +19,8 @@ def validate_layout(layout):
     header = layout["header"]
     check(layout["wordBytes"] == 8 and layout["unit"] == 1 and layout["compact"]["fields"] == 8
           and (header["rc"], header["descriptor"], header["size"]) == (0, 8, 16)
-          and header["immortal"] == 1 << 38
+          and header["immortal"] == 1 << 38 and header.get("shared") == 1 << 39
+          and header.get("stateMask") == (1 << 40) - 1
           and layout["string"]["length"] == 24 and layout["string"]["bytes"] == 32
           and layout["closure"] == {"arity": 32, "captures": 40, "code": 24, "env": 48},
           "incompatible runtime object or closure layout")

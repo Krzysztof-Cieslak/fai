@@ -269,6 +269,7 @@ fn run_all_counted_at(
     fai_types::std_lib::load_std(&mut db);
     let id = db.add_source_with_origin(path.into(), src.to_owned(), origin);
     let user = db.source_file(id).unwrap();
+    assert_checked(&db, user);
 
     // Resolve every source id to its file and module label up front — this is
     // cheap (no lowering or codegen) and lets us map a referenced global's
@@ -358,7 +359,8 @@ fn run_all_counted_at(
     let closures = rt::closure_allocations();
     let paps = rt::pap_allocations();
     let out = rt::capture_take();
-    (code, out, allocs, closures, paps)
+    let observed = (code, out, allocs, closures, paps);
+    fai_test_cases::execution(src, origin == fai_db::SourceOrigin::StandardLibrary, observed)
 }
 
 /// Lowers `def_name` from `src` (plus, for direct-call arity, the globals it
@@ -452,7 +454,25 @@ fn function_ir_options(
         })
     };
     let bce = crate::Bce { entry_of: &entry_of, result_of: &result_of, shadow, concurrent };
-    crate::aot::function_ir_text(&lowered, &namer, &arity_of, &signature_of, &borrows_of, &bce)
+    let ir =
+        crate::aot::function_ir_text(&lowered, &namer, &arity_of, &signature_of, &borrows_of, &bce);
+    if fai_test_cases::enabled() {
+        let fixture = origin == fai_db::SourceOrigin::StandardLibrary;
+        let issues = fai_types::check_file::accumulated::<fai_db::Diag>(&db, user);
+        if issues.iter().all(|issue| !issue.0.severity.is_error()) {
+            fai_test_cases::native_case(
+                "instructions",
+                src,
+                def_name,
+                fixture,
+                (&abi[&target], shadow, concurrent),
+            );
+            return fai_test_cases::instructions(src, def_name, fixture, shadow, concurrent, ir);
+        } else {
+            fai_test_cases::rejection(&db, user, def_name, issues.iter().map(|d| &d.0));
+        }
+    }
+    ir
 }
 
 /// The Cranelift IR of a definition's **entry** function alone (index 0),
@@ -462,6 +482,26 @@ fn function_ir_options(
 /// whose tag/box guards would otherwise pollute a whole-definition IR scan.)
 fn entry_ir(src: &str, def_name: &str) -> String {
     function_ir(src, def_name).into_iter().next().expect("entry function IR")
+}
+
+/// Compile with the same inferred element types and visibility a program
+/// would have after successful checking. Other IR tests deliberately exercise
+/// error recovery and bypass this check.
+#[track_caller]
+fn assert_checked(db: &FaiDatabase, file: SourceFile) {
+    let mut issues = fai_types::check_file::accumulated::<fai_db::Diag>(db, file);
+    issues.extend(fai_resolve::resolve::accumulated::<fai_db::Diag>(db, file));
+    issues.retain(|issue| issue.0.severity.is_error());
+    assert!(issues.is_empty(), "unexpected diagnostics: {issues:?}");
+}
+
+#[track_caller]
+fn checked_entry_ir(src: &str, def_name: &str) -> String {
+    let mut db = FaiDatabase::new();
+    fai_types::std_lib::load_std(&mut db);
+    let id = db.add_source("M.fai".into(), src.to_owned());
+    assert_checked(&db, db.source_file(id).unwrap());
+    entry_ir(src, def_name)
 }
 
 /// As [`entry_ir`], but adds the source at a `<std>/…` path so the definition may
@@ -1175,15 +1215,22 @@ fn tagged_division_retains_only_its_real_fallback_return() {
 
 #[test]
 fn shadow_bounds_fault_is_terminal() {
-    let ir = function_ir_options("M.fai", "module M\npublic at : Array Float -> Float\nlet at xs = if Array.length xs > 0 then Array.unsafeGet 0 xs else 1.0\n", "at", fai_db::SourceOrigin::User, true, false).remove(0);
+    let src = "module M\npublic at : Array Float -> Float\nlet at xs = if Array.length xs > 0 then Array.unsafeGet 0 xs else 1.0\n";
+    let ir =
+        function_ir_options("M.fai", src, "at", fai_db::SourceOrigin::User, true, false).remove(0);
     assert_terminal_fault(&ir);
+    fai_test_cases::program("bounds", src, "at", ("get", "shadow", "f64"));
 }
 
 fn main_printing(expr: &str) -> String {
+    main_printing_with(expr, "Console")
+}
+
+fn main_printing_with(expr: &str, effects: &str) -> String {
     formatdoc! {r#"
         module M
 
-        public main : Runtime -> Unit / {{ Console }}
+        public main : Runtime -> Unit / {{ {effects} }}
         let main runtime = runtime.console.writeLine ({expr})
     "#}
 }
@@ -1864,7 +1911,7 @@ fn three_argument_direct_call() {
 
         let add3 a b c = a + b + c
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main runtime = runtime.console.writeLine (Int.toString (add3 10 20 12))
     "#};
     let (code, out) = run(src);
@@ -1884,7 +1931,7 @@ fn float_direct_call_uses_registers_and_is_leak_free() {
         powf : Float -> Int -> Float
         let powf x n = if n <= 0 then 1.0 else x * powf x (n - 1)
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main runtime = runtime.console.writeLine (Float.toString (powf 2.0 10))
     "#};
     let (code, out) = run(src);
@@ -1904,7 +1951,7 @@ fn function_used_both_directly_and_first_class() {
 
         let apply f x = f x
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main runtime = runtime.console.writeLine (Int.toString (inc (apply inc 40)))
     "#};
     let (code, out) = run(src);
@@ -1921,7 +1968,7 @@ fn aliased_function_is_a_direct_call() {
 
         let add x y = x + y
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main runtime =
           let g = add
           runtime.console.writeLine (Int.toString (g 40 2))
@@ -1941,7 +1988,7 @@ fn aliased_function_used_directly_and_as_a_value() {
 
         let apply f x = f x
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main runtime =
           let g = inc
           runtime.console.writeLine (Int.toString (g (apply g 40)))
@@ -1960,7 +2007,7 @@ fn over_application_of_a_closure_returning_function() {
 
         let constAdd x = fun y -> x + y
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main runtime = runtime.console.writeLine (Int.toString (constAdd 40 2))
     "#};
     let (code, out) = run(src);
@@ -1988,7 +2035,7 @@ fn over_application_of_a_borrowing_function_is_leak_free() {
 
         let chooseByLen xs = if len xs > 3 then add10 else add1
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main runtime =
           let nums = [1, 2, 3, 4, 5]
           runtime.console.writeLine (Int.toString (chooseByLen nums 5))
@@ -2008,7 +2055,7 @@ fn aliased_row_polymorphic_function_runs() {
 
         let getX r = r.x
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main runtime =
           let g = getX
           runtime.console.writeLine (Int.toString (g { x = 5, y = 9 }))
@@ -2175,6 +2222,7 @@ fn non_capturing_lambda_value_emits_no_make_closure_call() {
     assert!(ir.contains("symbol_value"), "references the static closure symbol:\n{ir}");
     assert!(!ir.contains("func_addr"), "no closure cell is built:\n{ir}");
     assert!(!ir.contains("(i64, i64, i64, i64) -> i64"), "no fai_make_closure call:\n{ir}");
+    fai_test_cases::program("storage", src, "useIt", "static");
 }
 
 #[test]
@@ -2210,6 +2258,7 @@ fn non_escaping_capturing_lambda_emits_stack_cell_not_make_closure() {
         !ir.contains("(i64, i64, i64, i64) -> i64"),
         "a stack closure does not call fai_make_closure:\n{ir}",
     );
+    fai_test_cases::program("storage", src, "useIt", "stack");
 }
 
 /// A loop that maps a *partially applied* function (`add k`) over a small list, so
@@ -2384,6 +2433,7 @@ fn escaping_capturing_lambda_emits_make_closure_call() {
         ir.contains("(i64, i64, i64, i64) -> i64"),
         "an escaping capturing lambda calls fai_make_closure:\n{ir}",
     );
+    fai_test_cases::program("storage", src, "collect", "heap");
 }
 
 #[test]
@@ -2637,7 +2687,7 @@ fn adt_constructor_and_match() {
     let src = indoc! {r#"
         module M
 
-        type Shape =
+        public type Shape =
           | Circle Int
           | Rect Int Int
 
@@ -3002,7 +3052,7 @@ fn record_update_runs() {
     let src = indoc! {r#"
         module M
 
-        type P = { a : Int, b : Int }
+        public type P = { a : Int, b : Int }
 
         public shift : P -> P
         let shift p = { p with a = p.a + 10 }
@@ -3022,7 +3072,7 @@ fn record_pattern_and_punning() {
     let src = indoc! {r#"
         module M
 
-        type Point = { x : Int, y : Int }
+        public type Point = { x : Int, y : Int }
 
         public describe : Point -> Int
         let describe pt =
@@ -3111,7 +3161,7 @@ fn float_list_fold_returns_correct_value() {
           | [] -> acc
           | x :: rest -> sumF (acc + x) rest
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r = r.console.writeLine (Float.toString (sumF 0.0 [1.0, 2.0, 3.0]))
     "#};
     let (code, out) = run(src);
@@ -3133,7 +3183,7 @@ fn mapped_float_list_fold_returns_correct_value() {
           | [] -> acc
           | x :: rest -> sumF (acc + x) rest
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r = r.console.writeLine (Float.toString (sumF 0.0 (List.map Int.toFloat (List.range 1 4))))
     "#};
     let (code, out) = run(src);
@@ -3155,7 +3205,7 @@ fn structural_ordering_sorts_constructors_by_declaration_order() {
     let src = indoc! {r#"
         module M
 
-        type Rank =
+        public type Rank =
           | Low
           | Mid
           | High
@@ -3945,7 +3995,7 @@ fn recursive_tree_fold() {
     let src = indoc! {r#"
         module M
 
-        type Tree =
+        public type Tree =
           | Leaf
           | Node Tree Int Tree
 
@@ -4046,14 +4096,18 @@ fn string_trim_and_lowercase() {
 #[test]
 fn random_capability_in_range() {
     // `nextInt 1` is deterministically `0` (the range `[0, 1)`).
-    let (code, out) = run(&main_printing("Int.toString (runtime.random.nextInt 1)"));
+    let (code, out) =
+        run(&main_printing_with("Int.toString (runtime.random.nextInt 1)", "Console, Random"));
     assert_eq!(code, 0);
     assert_eq!(out, "0\n");
 }
 
 #[test]
 fn clock_capability_reads_positive_time() {
-    let (code, out) = run(&main_printing("if runtime.clock.now () > 0 then \"ok\" else \"no\""));
+    let (code, out) = run(&main_printing_with(
+        "if runtime.clock.now () > 0 then \"ok\" else \"no\"",
+        "Clock, Console",
+    ));
     assert_eq!(code, 0);
     assert_eq!(out, "ok\n");
 }
@@ -4120,10 +4174,10 @@ fn row_polymorphic_evidence_threads_through_calls() {
     let src = indoc! {r#"
         module M
 
-        emit : { console : Console | 'r } -> String -> Unit
+        emit : { console : Console | 'r } -> String -> Unit / { Console }
         let emit env msg = env.console.writeLine msg
 
-        greet : { console : Console | 'r } -> Unit
+        greet : { console : Console | 'r } -> Unit / { Console }
         let greet env = emit env "hi"
 
         public main : Runtime -> Unit / { Console }
@@ -4293,7 +4347,7 @@ fn runtime_threaded_through_signatured_helper() {
     let src = indoc! {r#"
         module M
 
-        emit : Runtime -> String -> Unit
+        emit : Runtime -> String -> Unit / { Console }
         let emit runtime msg = runtime.console.writeLine msg
 
         public main : Runtime -> Unit / { Console }
@@ -5202,7 +5256,7 @@ fn var_divrem(op: char, a: &str, b: &str) -> (i32, String) {
         f : Int -> Int -> Int
         let f a b = a {op} b
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / {{ Console }}
         let main runtime = runtime.console.writeLine (Int.toString (f ({a}) ({b})))
     "#};
     run(&src)
@@ -5315,7 +5369,7 @@ fn fib_recursive_runs_and_is_leak_free() {
         fib : Int -> Int
         let fib n = if n < 2 then n else fib (n - 1) + fib (n - 2)
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r = r.console.writeLine (Int.toString (fib 20))
     "#};
     let (code, out) = run(src);
@@ -5334,7 +5388,7 @@ fn collatz_runs_and_is_leak_free() {
           else if n % 2 = 0 then steps (n / 2) (acc + 1)
           else steps (3 * n + 1) (acc + 1)
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r = r.console.writeLine (Int.toString (steps 27 0))
     "#};
     let (code, out) = run(src);
@@ -5352,7 +5406,7 @@ fn ackermann_runs_and_is_leak_free() {
           else if n = 0 then ack (m - 1) 1
           else ack (m - 1) (ack m (n - 1))
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r = r.console.writeLine (Int.toString (ack 2 3))
     "#};
     let (code, out) = run(src);
@@ -5376,7 +5430,7 @@ fn xorshift_loop(n: i64) -> String {
         let loop i n state =
           if i >= n then state else loop (i + 1) n (next state)
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / {{ Console }}
         let main r = r.console.writeLine (Int.toString (loop 0 {n} 88172645463325252))
     "#}
 }
@@ -5406,7 +5460,7 @@ fn raw_int_loop_preserves_a_value_beyond_the_immediate_range() {
         double : Int -> Int -> Int
         let double i acc = if i >= 62 then acc else double (i + 1) (acc + acc)
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r = r.console.writeLine (Int.toString (double 0 1))
     "#};
     let (code, out) = run(src);
@@ -5445,7 +5499,7 @@ fn raw_even_valued_int_local_is_dropped_without_a_pointer_access() {
         twice : Int -> Int
         let twice n = n + n
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r =
           let x = 1000000
           r.console.writeLine (Int.toString (twice x + x))
@@ -5463,7 +5517,7 @@ fn int_through_a_data_field_round_trips() {
 
         type Box = { value : Int }
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r =
           let b = { value = 4611686018427387904 + 1 }
           r.console.writeLine (Int.toString (b.value + 1))
@@ -5478,7 +5532,7 @@ fn int_through_a_closure_capture_round_trips() {
     let src = indoc! {r#"
         module M
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r =
           let n = 5000000000000000000
           let add = fun k -> n + k
@@ -5498,7 +5552,7 @@ fn int_through_a_polymorphic_position_round_trips() {
         id : 'a -> 'a
         let id x = x
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r = r.console.writeLine (Int.toString (id 9000000000000000000 + 1))
     "#};
     let (code, out) = run(src);
@@ -5519,7 +5573,7 @@ fn first_class_int_function_via_the_wrapper_is_leak_free() {
         apply : (Int -> Int) -> Int -> Int
         let apply f x = f x
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r = r.console.writeLine (Int.toString (apply inc 41))
     "#};
     let (code, out) = run(src);
@@ -5540,7 +5594,7 @@ fn mutually_recursive_int_functions_run_and_are_leak_free() {
         isOdd : Int -> Bool
         let isOdd n = if n = 0 then false else isEven (n - 1)
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r = r.console.writeLine (if isEven 10 then "even" else "odd")
     "#};
     let (code, out) = run(src);
@@ -5559,7 +5613,7 @@ fn scalar_int_argument_to_a_generic_borrowing_function_is_leak_free() {
         const3 : 'a -> Int
         let const3 x = 1 + 2
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r = r.console.writeLine (Int.toString (const3 6504279590443731508))
     "#};
     let (code, out) = run(src);
@@ -5576,7 +5630,7 @@ fn scalar_float_argument_to_a_generic_borrowing_function_is_leak_free() {
         const3 : 'a -> Float
         let const3 x = 3.0
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r = r.console.writeLine (Float.toString (const3 1.5))
     "#};
     let (code, out) = run(src);
@@ -5595,7 +5649,7 @@ fn int_contract_is_checked_eagerly() {
         let sq x = x * x
         example: sq 9 = 81
 
-        public main : Runtime -> Unit
+        public main : Runtime -> Unit / { Console }
         let main r = r.console.writeLine (Int.toString (sq 7))
     "#};
     let (code, out) = run(src);
@@ -5689,6 +5743,7 @@ fn array_int_get_inlines_a_bounds_checked_slot_load() {
     let ir = entry_ir(src, "g");
     assert!(ir.contains(" ult "), "inline unsigned bounds check:\n{ir}");
     assert!(ir.contains("load"), "inline slot load:\n{ir}");
+    fai_test_cases::program("bounds", src, "g", ("get", "checked", "i64"));
 }
 
 #[test]
@@ -5709,12 +5764,13 @@ fn array_float_get_inlines_a_raw_f64_slot_load_with_no_box_deref() {
     // Only the length and element slot are loaded. The caller retains the array,
     // and the slot word is the Float value rather than a pointer to a box.
     assert_eq!(load_count(&ir), 2, "one slot load, no box deref:\n{ir}");
+    fai_test_cases::program("bounds", src, "g", ("get", "checked", "f64"));
 }
 
 #[test]
 fn borrowed_array_loop_lengths_have_no_memory_dependencies() {
-    let source = "module M\nlet dot i acc xs ys = if i >= Array.length xs then acc else dot (i + 1) (acc + Array.unsafeGet i xs * Array.unsafeGet i ys) xs ys\npublic total : Array Float -> Array Float -> Float\nlet total xs ys = dot 0 0.0 xs ys\n";
-    let ir = entry_ir(source, "dot");
+    let source = "module M\ndot : Int -> Float -> Array Float -> Array Float -> Float\nlet dot i acc xs ys = if i >= Array.length xs then acc else dot (i + 1) (acc + Array.unsafeGet i xs * Array.unsafeGet i ys) xs ys\npublic total : Array Float -> Array Float -> Float\nlet total xs ys = dot 0 0.0 xs ys\n";
+    let ir = checked_entry_ir(source, "dot");
     assert_eq!(ir.matches("readonly").count(), 2, "{ir}");
 }
 
@@ -5955,6 +6011,7 @@ fn dominating_guards_elide_the_get_bounds_check() {
     let ir = entry_ir(src, "g");
     assert!(ir.contains("load"), "the element slot is still loaded:\n{ir}");
     assert!(!ir.contains(" ult "), "the redundant unsigned bounds check is elided:\n{ir}");
+    fai_test_cases::program("bounds", src, "g", ("get", "proven", "i64"));
 }
 
 #[test]
@@ -5972,6 +6029,7 @@ fn dominating_guards_elide_the_set_bounds_check() {
     assert!(ir.contains("icmp_imm"), "the unique-owner (rc == 1) check is kept:\n{ir}");
     assert!(ir.contains("store"), "the inline slot store is kept:\n{ir}");
     assert!(!ir.contains(" ult "), "the redundant unsigned bounds check is elided:\n{ir}");
+    fai_test_cases::program("bounds", src, "s", ("set", "proven", "i64"));
 }
 
 #[test]
@@ -5986,6 +6044,7 @@ fn unguarded_access_keeps_its_bounds_check() {
     "#};
     let ir = entry_ir(src, "g");
     assert!(ir.contains(" ult "), "an unprovable index keeps its bounds check:\n{ir}");
+    fai_test_cases::program("bounds", src, "g", ("get", "checked", "i64"));
 }
 
 #[test]
@@ -6000,6 +6059,7 @@ fn partial_guard_keeps_the_check() {
     "#};
     let ir = entry_ir(src, "g");
     assert!(ir.contains(" ult "), "without `i >= 0` the bounds check stays:\n{ir}");
+    fai_test_cases::program("bounds", src, "g", ("get", "checked", "i64"));
 }
 
 #[test]
@@ -6021,6 +6081,7 @@ fn loop_index_from_zero_elides_via_entry_facts() {
     let ir = entry_ir(src, "dot");
     assert!(ir.contains("load"), "the element slot is still loaded:\n{ir}");
     assert!(!ir.contains(" ult "), "the per-iteration bounds check is elided:\n{ir}");
+    fai_test_cases::program("bounds", src, "dot", ("get", "proven", "i64"));
 }
 
 #[test]
@@ -6031,7 +6092,7 @@ fn hash_bucket_mask_elides_via_entry_facts() {
     let src = indoc! {r#"
         module M
 
-        type Slot = Empty | Full Int
+        public type Slot = Empty | Full Int
 
         probe : Int -> Array Slot -> Int -> Int -> Bool
         let probe h slots cap i =
@@ -6044,8 +6105,9 @@ fn hash_bucket_mask_elides_via_entry_facts() {
           let cap = Array.length slots
           if cap = 0 then false else probe h slots cap (Int.and h (cap - 1))
     "#};
-    let ir = entry_ir(src, "probe");
+    let ir = checked_entry_ir(src, "probe");
     assert!(!ir.contains("icmp ult "), "the masked bucket access needs no bounds check:\n{ir}");
+    fai_test_cases::program("bounds", src, "probe", ("get", "proven", "i64"));
 }
 
 // --- Recursive in-place sorts (result-fact / length-preservation threading) ---
@@ -6110,6 +6172,7 @@ fn quicksort_partition_elides_its_bounds_checks() {
     let ir = entry_ir(QUICKSORT_SRC, "partition");
     assert!(ir.contains("load"), "the element slots are still loaded:\n{ir}");
     assert!(!ir.contains(" ult "), "partition's per-element bounds checks are elided:\n{ir}");
+    fai_test_cases::program("bounds", QUICKSORT_SRC, "partition", ("get", "proven", "i64"));
 }
 
 #[test]
@@ -6119,6 +6182,7 @@ fn quicksort_checksum_elides_its_bounds_check() {
     let ir = entry_ir(QUICKSORT_SRC, "checksum");
     assert!(ir.contains("load"), "the element slot is still loaded:\n{ir}");
     assert!(!ir.contains(" ult "), "checksum's per-iteration bounds check is elided:\n{ir}");
+    fai_test_cases::program("bounds", QUICKSORT_SRC, "checksum", ("get", "proven", "i64"));
 }
 
 /// The comparator-free median-of-three quicksort behind the standard `Array.sort`
@@ -6167,6 +6231,7 @@ fn median_sort_partition_scan_elides_its_bounds_checks() {
     let ir = entry_ir(MEDIAN_SORT_SRC, "partitionRange");
     assert!(ir.contains("load"), "the element slots are still loaded:\n{ir}");
     assert!(!ir.contains(" ult "), "the partition scan's bounds checks are elided:\n{ir}");
+    fai_test_cases::program("bounds", MEDIAN_SORT_SRC, "partitionRange", ("get", "proven", "i64"));
 }
 
 #[test]
@@ -6178,6 +6243,7 @@ fn quicksort_unprovable_access_still_checks() {
     );
     let ir = entry_ir(&src, "peek");
     assert!(ir.contains(" ult "), "an unprovable index keeps its bounds check:\n{ir}");
+    fai_test_cases::program("bounds", &src, "peek", ("get", "checked", "i64"));
 }
 
 // --- Inline structural hash (`Prim.hash`) ----------------------------------

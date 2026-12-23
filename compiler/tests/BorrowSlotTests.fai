@@ -116,12 +116,40 @@ let unknown _ =
   let unknown = { original with original = { original.original with projections = Dict.empty } }
   select unknown []
 
+let releaseSchedule settings =
+  let source = "type Slot 'a 'b = | Full 'a 'b\nlet f slot = match slot with | Full k v -> Some k"
+  let db = FunctionalBackend.configure settings (DataTests.source source)
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) db
+  let events step =
+    match step with
+    | Owned.Eval { op = Anf.Field 0 index 2 | _ } _ -> [index]
+    | Owned.Drop id -> [if id = 0 then -1 else -2]
+    | _ -> []
+  match reply.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let fn = def.entry
+    let schedule = List.concatMap (fun b -> List.concatMap events b.steps) fn.blocks
+    if OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def) then
+      Some (fn.signature.borrowed, schedule)
+    else
+      None
+  | _ -> None
+
+let wrapper _ =
+  let enabled = FunctionalOptimize.enabled
+  let normal = releaseSchedule enabled
+  let ordinary = releaseSchedule { enabled with niche = false }
+  Expect.isTrue "a wrapper-free option keeps the parent loan, while an owned match releases its discarded field after its parent" (normal = Some ([
+    true
+  ], [0]) && ordinary = Some ([false], [0, 1, -1, -2]))
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "array and field borrowing" [
   Test.test "a resource-free field can finish with its owner" (fun _ -> select (dropped true) [
     (3, 0)
   ]),
   Test.test "a function field keeps its release position" (fun _ -> select (dropped false) []),
+  Test.test "a boxed option preserves parent-before-field release order" wrapper,
   Test.test "a late read keeps a resource-free field owned" late,
   Test.test "an unknown field class cannot supply a loan" unknown,
   Test.test "a borrowed field follows its slot to the array" through,

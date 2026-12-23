@@ -127,14 +127,15 @@ mod tests {
     use super::*;
     use fai_db::FaiDatabase;
 
-    fn output(source: &str) -> String {
+    fn output(source: &str) -> fai_test_cases::Printed<'_> {
         let mut db = FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), source.into());
         let file = db.source_file(id).unwrap();
         let diagnostics = fai_types::check_file::accumulated::<fai_db::Diag>(&db, file);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        crate::pretty_def(&fuse_def(&db, file, Symbol::intern("run")).body)
+        let text = crate::pretty_def(&fuse_def(&db, file, Symbol::intern("run")).body);
+        fai_test_cases::Printed::new("sequenceAccess", source, "run", text)
     }
 
     #[test]
@@ -172,9 +173,10 @@ mod tests {
     #[test]
     fn oversized_literals_keep_the_library_fold() {
         let items = (1..=17).map(|n| n.to_string()).collect::<Vec<_>>().join(", ");
-        let body = output(&format!(
+        let source = format!(
             "module M\npublic run : Int -> Int\nlet run n = List.foldl (fun acc item -> acc / item) n [{items}]\n"
-        ));
+        );
+        let body = output(&source);
         assert!(body.contains("@foldl"), "{body}");
     }
 
@@ -182,15 +184,14 @@ mod tests {
     fn a_bounded_neighbour_producer_unrolls_at_its_consumer() {
         let mut db = FaiDatabase::new();
         fai_types::std_lib::load_std(&mut db);
-        let id = db.add_source(
-            "GameOfLife.fai".into(),
-            include_str!("../../../../samples/algorithms/GameOfLife.fai").into(),
-        );
+        let source = include_str!("../../../../samples/algorithms/GameOfLife.fai");
+        let id = db.add_source("GameOfLife.fai".into(), source.into());
         let body = crate::pretty_def(
             &fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("countNeighbors")).body,
         );
+        let body = fai_test_cases::Printed::new("sequenceAccess", source, "countNeighbors", body);
         assert!(!body.contains("@neighbors"), "{body}");
-        assert_eq!(body.matches("@bump").count(), 8, "{body}");
+        assert_eq!(body.occurrences("@bump"), 8, "{body}");
     }
 
     #[test]
@@ -205,7 +206,18 @@ mod tests {
         let body = crate::pretty_def(
             &fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("run")).body,
         );
-        assert!(body.contains("@items") && body.contains("@foldl"), "{body}");
+        let contains = |needle: &str| {
+            let (requested, value) = fai_test_cases::checked_value(
+                &db,
+                db.source_file(id).unwrap(),
+                "sequenceAccess",
+                "run",
+                (needle.to_owned(), body.contains(needle)),
+            );
+            assert_eq!(requested, needle);
+            value
+        };
+        assert!(contains("@items") && contains("@foldl"), "{body}");
     }
 
     #[test]

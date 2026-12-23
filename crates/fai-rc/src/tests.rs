@@ -28,7 +28,26 @@ pub(crate) fn db_with(src: &str) -> (FaiDatabase, SourceFile) {
 
 pub(crate) fn rc_of(src: &str, name: &str) -> String {
     let (db, file) = db_with(src);
-    pretty_def(&rc(&db, file, Symbol::intern(name)))
+    let sym = Symbol::intern(name);
+    let def = rc(&db, file, sym);
+    if fai_test_cases::enabled() {
+        assert_well_typed(&db, file).unwrap();
+        check_sound(&db, &def).unwrap();
+        let wire = fai_core::wire::def_to_wire(
+            &def,
+            &|id| {
+                let source = db.source_file(id.file).unwrap();
+                fai_resolve::module_name(&db, source).unwrap().0.as_str().to_owned()
+            },
+            def.entry().params.len(),
+            (*fai_core::abi_of(&db, def.def)).clone(),
+            Vec::new(),
+            Default::default(),
+            Default::default(),
+        );
+        fai_test_cases::program("ownershipGraph", src, name, (&wire.entry_borrowed, &wire.fns));
+    }
+    pretty_def(&def)
 }
 
 /// Reference-counts `name` in `src` and checks soundness, returning the first
@@ -39,7 +58,9 @@ pub(crate) fn check_program(src: &str, name: &str) -> Result<(), String> {
     let (db, file) = db_with(src);
     assert_well_typed(&db, file)?;
     let def = rc(&db, file, Symbol::intern(name));
-    check_sound(&db, &def)
+    check_sound(&db, &def)?;
+    fai_test_cases::program("ownership", src, name, ());
+    Ok(())
 }
 
 /// The inferred borrow signature of `name` in `src` (per-parameter: borrowed vs
@@ -47,7 +68,8 @@ pub(crate) fn check_program(src: &str, name: &str) -> Result<(), String> {
 pub(crate) fn borrow_sig(src: &str, name: &str) -> Vec<bool> {
     let (db, file) = db_with(src);
     assert_well_typed(&db, file).unwrap_or_else(|e| panic!("`{name}` {e}\n{src}"));
-    crate::borrow_signature(&db, file, Symbol::intern(name)).0
+    let mask = crate::borrow_signature(&db, file, Symbol::intern(name)).0;
+    fai_test_cases::value("borrow", src, name, mask)
 }
 
 /// The inferred escape signature of `name` in `src` (per-parameter: escapes its
@@ -55,7 +77,8 @@ pub(crate) fn borrow_sig(src: &str, name: &str) -> Vec<bool> {
 pub(crate) fn escape_sig(src: &str, name: &str) -> Vec<bool> {
     let (db, file) = db_with(src);
     assert_well_typed(&db, file).unwrap_or_else(|e| panic!("`{name}` {e}\n{src}"));
-    crate::escape_signature(&db, file, Symbol::intern(name)).0
+    let escapes = crate::escape_signature(&db, file, Symbol::intern(name)).0;
+    fai_test_cases::value("escape", src, name, escapes)
 }
 
 /// The inferred length-preservation pairs of `name` in `src` (sorted
@@ -63,7 +86,8 @@ pub(crate) fn escape_sig(src: &str, name: &str) -> Vec<bool> {
 pub(crate) fn lenpres_sig(src: &str, name: &str) -> Vec<(u32, u32)> {
     let (db, file) = db_with(src);
     assert_well_typed(&db, file).unwrap_or_else(|e| panic!("`{name}` {e}\n{src}"));
-    crate::length_preservation(&db, file, Symbol::intern(name)).0
+    let pairs = crate::length_preservation(&db, file, Symbol::intern(name)).0;
+    fai_test_cases::value("lengths", src, name, pairs)
 }
 
 /// The inferred entry-fact difference edges of `name` in `src`. Asserts the program
@@ -87,7 +111,8 @@ pub(crate) fn result_edges(src: &str, name: &str) -> Vec<(fai_core::RTerm, fai_c
 pub(crate) fn pure_total(src: &str, name: &str) -> bool {
     let (db, file) = db_with(src);
     assert_well_typed(&db, file).unwrap_or_else(|e| panic!("`{name}` {e}\n{src}"));
-    crate::purity::is_pure_total(&db, file, Symbol::intern(name))
+    let total = crate::purity::is_pure_total(&db, file, Symbol::intern(name));
+    fai_test_cases::value("total", src, name, total)
 }
 
 /// The flattenable mutual-tail-recursion groups in `src`, as member-name lists.
@@ -134,7 +159,8 @@ fn combined_calls_stay_direct_when_a_branch_also_forces_a_global() {
 pub(crate) fn reuse_sig(src: &str, name: &str) -> Vec<u32> {
     let (db, file) = db_with(src);
     assert_well_typed(&db, file).unwrap_or_else(|e| panic!("`{name}` {e}\n{src}"));
-    crate::reuse_signature(&db, file, Symbol::intern(name)).0
+    let classes = crate::reuse_signature(&db, file, Symbol::intern(name)).0;
+    fai_test_cases::value("reuseSignature", src, name, classes)
 }
 
 /// The reuse signature of `name` in the embedded standard-library module `module`
@@ -149,7 +175,9 @@ pub(crate) fn std_reuse_sig(module: &str, name: &str) -> Vec<u32> {
         .filter_map(|id| db.source_file(id))
         .find(|&f| fai_resolve::module_name(&db, f).is_some_and(|m| m.0 == want))
         .expect("std module is loaded");
-    crate::reuse_signature(&db, file, Symbol::intern(name)).0
+    let classes = crate::reuse_signature(&db, file, Symbol::intern(name)).0;
+    fai_test_cases::embedded(&db, file, "reuseSignature", name, &classes);
+    classes
 }
 
 /// Loads std and returns a database plus the `SourceFile` of module `module`.
@@ -165,24 +193,22 @@ fn std_db(module: &str) -> (FaiDatabase, SourceFile) {
     (db, file)
 }
 
-/// The pretty-printed emit-ready lowering of `name` in std module `module`.
-pub(crate) fn std_emit_pretty(module: &str, name: &str) -> String {
-    let (db, file) = std_db(module);
-    pretty_def(&crate::rc_emit(&db, file, Symbol::intern(name)))
-}
-
 /// Checks the emit-ready lowering of `name` in std module `module` is reference-
 /// count sound, returning the first violation if any.
 pub(crate) fn std_emit_sound(module: &str, name: &str) -> Result<(), String> {
     let (db, file) = std_db(module);
     let def = crate::rc_emit(&db, file, Symbol::intern(name));
-    check_sound(&db, &def)
+    check_sound(&db, &def)?;
+    fai_test_cases::embedded(&db, file, "ownership", name, ());
+    Ok(())
 }
 
 /// Whether `name` in std module `module` has a token-taking specialized entry.
 pub(crate) fn std_has_reuse_entry(module: &str, name: &str) -> bool {
     let (db, file) = std_db(module);
-    crate::rc_emit(&db, file, Symbol::intern(name)).reuse_entry.is_some()
+    let present = crate::rc_emit(&db, file, Symbol::intern(name)).reuse_entry.is_some();
+    fai_test_cases::embedded(&db, file, "reuseEntry", name, present);
+    present
 }
 
 /// Fails if `file` has any error-severity diagnostic. A program that does not
@@ -373,7 +399,9 @@ fn insert_forwards_its_freed_node_to_balance() {
     // The rebalance branch used to free the matched search-path node (`free-reuse`)
     // and call `balance`; the emit-ready lowering forwards that token into the call
     // (recorded as `@balance … @%token`) instead, so `balance` recycles it.
-    let pretty = std_emit_pretty("Dict", "insert");
+    let (db, file) = std_db("Dict");
+    let pretty = pretty_def(&crate::rc_emit(&db, file, Symbol::intern("insert")));
+    fai_test_cases::embedded(&db, file, "forwards", "insert", "Dict.balance");
     // Every `balance` call is a forwarding call: `(app @balance <args> @%token)`,
     // its argument list ending in a forwarded reuse token (`@%n`) rather than the
     // token being freed before the call. (Local slot numbers are not pinned, as
@@ -396,7 +424,9 @@ fn reverse_recycles_a_unique_spine() {
     // (`reset % … ; data@% …`), so reversing a uniquely-owned list allocates no
     // fresh spine — which is what keeps `List.foldr` allocation-free on a unique
     // list (it folds left over `reverse xs`).
-    let pretty = std_emit_pretty("List", "reverseOnto");
+    let (db, file) = std_db("List");
+    let pretty = pretty_def(&crate::rc_emit(&db, file, Symbol::intern("reverseOnto")));
+    fai_test_cases::embedded(&db, file, "reuse", "reverseOnto", true);
     assert!(pretty.contains("reset %"), "reverseOnto should reset the matched cell:\n{pretty}");
     assert!(
         pretty.contains("data@%"),
@@ -558,7 +588,14 @@ fn caller_lends_a_borrowed_argument_without_duplicating() {
 pub(crate) fn rc_checked(src: &str, name: &str) -> String {
     let (db, file) = db_with(src);
     assert_well_typed(&db, file).unwrap_or_else(|e| panic!("`{name}` {e}\n{src}"));
-    pretty_def(&rc(&db, file, Symbol::intern(name)))
+    let def = rc(&db, file, Symbol::intern(name));
+    fai_test_cases::program("rc", src, name, def.entry().params.len());
+    pretty_def(&def)
+}
+
+/// Keep the predicate over the Rust rendering available for independent replay.
+pub(crate) fn observed_rc<'a>(src: &'a str, name: &'a str) -> fai_test_cases::Printed<'a> {
+    fai_test_cases::Printed::new("ownerOp", src, name, rc_checked(src, name))
 }
 
 // ---------------------------------------------------------------------------
@@ -718,6 +755,7 @@ fn rc_is_sound_over_a_whole_program() {
             panic!("rc unsound for `{}`: {e}\n{}", def.name.as_str(), pretty_def(&lowered));
         }
     }
+    fai_test_cases::program("wholeProgram", src, "main", ["M.main", "Prelude.defaultRuntime"]);
 }
 
 /// Runs SROA on a one-line function whose body returns its fixed-shape

@@ -504,7 +504,11 @@ mod tests {
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), source.into());
         let result = crate::fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("loop"));
-        result.loops.iter().any(|function| function.lowered.def.name.as_str().contains("#iterate"))
+        let present = result
+            .loops
+            .iter()
+            .any(|function| function.lowered.def.name.as_str().contains("#iterate"));
+        fai_test_cases::value("iterations", source, "loop", present)
     }
 
     #[test]
@@ -565,15 +569,13 @@ mod tests {
             "module A\npublic step : Float -> Float\nlet step x = x * 0.5\n".into(),
         );
         let id = db.add_source("M.fai".into(), "module M\nlet loop i n xs = if i >= n then xs else loop (i + 1) n (Array.map A.step xs)\n".into());
-        let result = crate::fuse_def(&db, db.source_file(id).unwrap(), Symbol::intern("loop"));
-        assert!(
-            !result.loops.iter().any(|function| function
-                .lowered
-                .def
-                .name
-                .as_str()
-                .contains("#iterate"))
-        );
+        let file = db.source_file(id).unwrap();
+        let result = crate::fuse_def(&db, file, Symbol::intern("loop"));
+        let present = result
+            .loops
+            .iter()
+            .any(|function| function.lowered.def.name.as_str().contains("#iterate"));
+        assert!(!fai_test_cases::checked_value(&db, file, "iterations", "loop", present));
     }
 
     #[test]
@@ -591,7 +593,11 @@ mod tests {
                     || function.lowered.def.name.as_str().contains("#paired1")
             })
             .unwrap();
-        assert_eq!(*crate::abi_of(&db, paired.lowered.def), paired.abi);
-        assert!(paired.abi.spread_param(2).is_some());
+        let matches = *crate::abi_of(&db, paired.lowered.def) == paired.abi;
+        let spread = paired.abi.spread_param(2).is_some();
+        let (matches, spread) =
+            fai_test_cases::value("pairedIterations", source, "loop", (matches, spread));
+        assert!(matches, "paired worker ABI differs from the ABI selected for calls");
+        assert!(spread);
     }
 }

@@ -472,7 +472,7 @@ mod tests {
     // Inspect the real object writer on all test hosts without permitting
     // cross-target requests at the public process boundary.
     fn addresses(target: &str, pic: bool) -> Vec<u8> {
-        let batch: Batch = serde_json::from_value(json!({
+        let expected = json!({
             "version":1, "target":target, "settings":{"optLevel":"speed", "pic":pic},
             "imports":[], "dataImports":["external"],
             "data":[{"name":"cell","export":false,"writable":false,"align":8,
@@ -488,8 +488,18 @@ mod tests {
                            {"bin":["add",4,5]}],
                     "exit":{"return":[6]}}]}
             ]
-        }))
-        .unwrap();
+        });
+        let input = if let Some(path) = std::env::var_os("FAI_TEST_COFF_REQUEST").filter(|_| !pic) {
+            // Only accept the exact fixed program. Cross-target emission is
+            // confined to this test binary, outside the native adapter CLI.
+            let supplied: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(supplied, expected);
+            supplied
+        } else {
+            expected
+        };
+        let batch: Batch = serde_json::from_value(input).unwrap();
         object_for(target.parse().unwrap(), &batch, None).unwrap()
     }
 
@@ -507,6 +517,9 @@ mod tests {
             })
             .count();
         assert!(slots >= 3, "only {slots} absolute symbol slots");
+        if std::env::var_os("FAI_TEST_COFF_REQUEST").is_some() {
+            println!("FAI_TEST_COFF_OBJECT:{}", json!(bytes));
+        }
     }
 
     #[test]

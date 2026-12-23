@@ -131,12 +131,13 @@ def check_package(binary):
 
 
 def rust_tools(profile):
-    # Build both tools under the same Cargo feature selection. Their shared
+    # Build the tools under the same Cargo feature selection. Their shared
     # dependencies include a large embedded native archive.
     command = ["cargo", "build", "--locked", "--profile", profile, "--message-format",
                "json-render-diagnostics", "-p", "fai-driver", "-p", "fai-tests",
                "-p", "fai-clif-adapter", "--bin", "fai-clif-adapter",
-               "--example", "bootstrap_sdk", "--example", "bootstrap_oracle"]
+               "--example", "bootstrap_sdk", "--example", "bootstrap_oracle",
+               "-p", "fai-cli", "--example", "bootstrap_client"]
     output = subprocess.check_output(command, cwd=ROOT,
                                      env={**os.environ, "FAI_BUILD_PROFILE": profile})
     messages = (json.loads(line) for line in output.splitlines())
@@ -336,6 +337,7 @@ def rebuild_inputs(profile, no_build):
     adapter = rust_tools(profile)["fai-clif-adapter"]
     kit = sdk(profile)
     metadata = validate_sdk(kit, kit.name, pin()["target"], profile)
+    bootstrap_data.validate_layout(json.loads((kit / "runtime-abi.json").read_bytes()))
     linker = json.loads((OUT / "reports" / f"sdk-{profile}.json").read_text())["linker"]
     # PATH can select the /bin alias of /usr/bin across boots. Preserve
     # the driver basename and the exact binary in the linker inventory.

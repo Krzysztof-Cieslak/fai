@@ -26,7 +26,23 @@ pub fn decode_string(raw: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    fn decode_int(raw: &str) -> Option<i64> {
+        let result = super::decode_int(raw);
+        fai_test_cases::literal(raw, "integer", result);
+        result
+    }
+
+    fn decode_char(raw: &str) -> Option<char> {
+        let result = super::decode_char(raw);
+        fai_test_cases::literal(raw, "character", result.map(u32::from));
+        result
+    }
+
+    fn decode_string(raw: &str) -> Vec<u8> {
+        let result = super::decode_string(raw);
+        fai_test_cases::literal(raw, "text", std::str::from_utf8(&result).ok());
+        result
+    }
 
     #[test]
     fn decodes_integers() {

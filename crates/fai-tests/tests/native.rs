@@ -1,4 +1,4 @@
-//! End-to-end native tests: compile a program with `fai build` (in process) and
+//! End-to-end native tests: compile a program with `fai build` and
 //! run the produced executable, asserting its output and a clean, leak-free exit
 //! (the runtime aborts with a nonzero code if any object leaks).
 
@@ -7,6 +7,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use indoc::{formatdoc, indoc};
+
+#[path = "support/client.rs"]
+mod client;
 
 #[test]
 fn parameter_pattern_projects_inside_instance_methods_and_local_functions() {
@@ -220,7 +223,7 @@ fn build_and_run(src: &str) -> (String, Option<i32>) {
 
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = fai_cli::run(
+    let code = client::run(
         [
             "fai",
             "build",
@@ -258,7 +261,7 @@ fn build_and_run_captured(src: &str) -> (String, String, Option<i32>) {
     let exe = dir.join("prog");
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = fai_cli::run(
+    let code = client::run(
         [
             "fai",
             "build",
@@ -348,7 +351,7 @@ fn build_and_run_files(files: &[(&str, &str)]) -> (String, Option<i32>) {
     let exe = dir.join("prog");
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = fai_cli::run(
+    let code = client::run(
         [
             "fai",
             "build",
@@ -453,7 +456,7 @@ const char* fai_test_shout(const char* p, int64_t len, int64_t* out_len) {
     let exe = dir.join("prog");
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = fai_cli::run(
+    let code = client::run(
         [
             "fai",
             "build",
@@ -495,7 +498,7 @@ int64_t fai_initialized_value(int64_t add) { return initialized + add; }
     let executable = dir.join("program");
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = fai_cli::run(
+    let code = client::run(
         [
             "fai",
             "build",

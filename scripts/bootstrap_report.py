@@ -8,6 +8,7 @@ import bootstrap_measure as measure
 from bootstrap_native import check
 import bootstrap_qualification as qualification
 import bootstrap_rebuild as rebuild
+import bootstrap_receipts as receipts
 import compiler
 
 
@@ -62,6 +63,36 @@ def render(report, generations, checks):
     print(f"- Compiler tests: {checks['suites']['count']:,} cases with the seed and each generation.")
     print("- The compiler rejected missing sources, modified standard sources and an intentional "
           "type error. Separate source changes altered one diagnostic and one generated operation.")
+    cases = checks["cases"]
+    print("\n### Rust test inputs and assertions\n")
+    check(cases["counterparts"] == checks["suites"]["counterparts"], "different test correspondence")
+    print("| Suite | Matching observations | Partial | Fai counterparts only | Differences | Unavailable inputs | Workers | Unmapped |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|")
+    for name, counts in sorted(cases["suites"].items()):
+        values = [counts.get(k, 0) for k in
+                  ("observed", "partial", "counterpart", "different", "unavailable", "worker", "unmapped")]
+        check(sum(values) == sum(counts.values()), f"{name}: unknown test classification")
+        print(f"| `{name}` | " + " | ".join(f"{x:,}" for x in values) + " |")
+    print("\nPartial checks compare arity or representation and verify ownership and native emission, "
+          "or check rejection of deliberately invalid backend inputs. The original Rust assertions "
+          "can also require a particular optimization, instruction sequence or recovery node.")
+    print("\nWorker entries run only under their parent tests. The evidence lists each verified "
+          "parent and its input digest. The parent rows contain the observations.")
+    ir = cases["instructionAssertions"]
+    queries = cases["queryAssertions"]
+    print(f"\n{queries.get('passed', 0):,} of {sum(queries.values()):,} Rust tests accepted typed "
+          "answers from the Fai compiler for their recorded query helpers. Any other assertions "
+          "in the same tests still use the Rust implementation.")
+    print(f"\n{cases['originalAssertions']:,} original Rust execution tests also passed with "
+          f"measurements from Fai-generated programs. {ir.get('passed', 0):,} of {sum(ir.values()):,} "
+          "original instruction tests passed on the unmodified Cranelift text from the Fai batches. "
+          "Each other match covers the observations listed in `coverage.tsv`. Differences and "
+          "unmapped checks remain open for review.")
+    clients = checks["clients"]
+    check(clients["manifest"]["compiler"] == second["output"]["executable"],
+          "integration tests ran against a different compiler")
+    print(f"\nThe installed self-build passed {clients['count']:,} Rust CLI and executable "
+          f"tests across {len(clients['binaries'])} integration binaries.")
     print("\n### Identical-source compiler controls\n")
     controls = checks["controls"]
     host = controls["host"]
@@ -121,4 +152,7 @@ if __name__ == "__main__":
     parser.add_argument("--directory", type=Path, default=compiler.ROOT / "target/bootstrap")
     parser.add_argument("--profile", choices=compiler.PROFILES, default="ci")
     args = parser.parse_args()
-    render(*results(args.directory.resolve(strict=True), args.profile))
+    root = args.directory.resolve(strict=True)
+    report, generations, checks = results(root, args.profile)
+    receipts.verify_all(root / "rebuilds" / report["directory"] / "qualification", report, checks)
+    render(report, generations, checks)

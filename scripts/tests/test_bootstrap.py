@@ -326,7 +326,8 @@ class FunctionalEvidenceTests(unittest.TestCase):
     def test_wrong_closure_offset(self):
         incompatible = {
             "wordBytes": 8, "unit": 1, "compact": {"fields": 8},
-            "header": {"rc": 0, "descriptor": 8, "size": 16, "immortal": 1 << 38},
+            "header": {"rc": 0, "descriptor": 8, "size": 16, "immortal": 1 << 38,
+                       "shared": 1 << 39, "stateMask": (1 << 40) - 1},
             "string": {"length": 24, "bytes": 32},
             "closure": {"arity": 32, "captures": 40, "code": 24, "env": 56},
         }
@@ -340,7 +341,8 @@ class DataEvidenceTests(unittest.TestCase):
             "wordBytes": 8, "unit": 1, "float": 24, "int": 24,
             "compact": {"fields": 8, "bit": 1 << 63, "countShift": 59,
                         "scalarShift": 51, "tagShift": 40},
-            "header": {"rc": 0, "descriptor": 8, "size": 16, "immortal": 1 << 38},
+            "header": {"rc": 0, "descriptor": 8, "size": 16, "immortal": 1 << 38,
+                       "shared": 1 << 39, "stateMask": (1 << 40) - 1},
             "string": {"length": 24, "bytes": 32},
             "array": {"length": 24, "elements": 32},
             "closure": {"arity": 32, "captures": 40, "code": 24, "env": 48},
@@ -348,6 +350,16 @@ class DataEvidenceTests(unittest.TestCase):
 
     def test_private_runtime_layout(self):
         bootstrap_data.validate_layout(self.layout)
+
+    def test_count_mask_cannot_include_a_tag_bit(self):
+        self.layout["header"]["stateMask"] |= 1 << 40
+        with self.assertRaisesRegex(ValueError, "object or closure layout"):
+            bootstrap_data.validate_layout(self.layout)
+
+    def test_check_publication_bit_before_count_updates(self):
+        self.layout["header"]["shared"] = 1 << 37
+        with self.assertRaisesRegex(ValueError, "object or closure layout"):
+            bootstrap_data.validate_layout(self.layout)
 
     def test_wrong_array_payload_offset(self):
         self.layout["array"]["elements"] = 24

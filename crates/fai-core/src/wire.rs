@@ -1002,7 +1002,10 @@ mod tests {
         let file = db.source_file(id).unwrap();
         let lowered = core(&db, file, Symbol::intern(name));
 
-        let module_of = |_d: DefId| "M".to_owned();
+        let module_of = |def: DefId| {
+            let source = db.source_file(def.file).unwrap();
+            fai_resolve::module_name(&db, source).unwrap().0.as_str().to_owned()
+        };
         let wire = def_to_wire(
             &lowered,
             &module_of,
@@ -1012,6 +1015,7 @@ mod tests {
             crate::bounds::BoundSig::default(),
             crate::bounds::ResultSig::default(),
         );
+        fai_test_cases::program("expression", src, name, &wire.fns);
         let bundle = WireBundle {
             entry: wire.id.clone(),
             runtime: wire.id.clone(),
@@ -1064,7 +1068,10 @@ mod tests {
         let file = db.source_file(id).unwrap();
         let lowered = core(&db, file, Symbol::intern(name));
 
-        let module_of = |_d: DefId| "M".to_owned();
+        let module_of = |def: DefId| {
+            let source = db.source_file(def.file).unwrap();
+            fai_resolve::module_name(&db, source).unwrap().0.as_str().to_owned()
+        };
         let wire = def_to_wire(
             &lowered,
             &module_of,
@@ -1076,6 +1083,7 @@ mod tests {
         );
         let json = serde_json::to_string(&wire).unwrap();
         let decoded: WireDef = serde_json::from_str(&json).unwrap();
+        fai_test_cases::program("optionWire", src, name, &decoded.fns);
         let bundle = WireBundle {
             entry: decoded.id.clone(),
             runtime: decoded.id.clone(),

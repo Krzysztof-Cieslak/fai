@@ -1,7 +1,19 @@
 //! Multi-file (cross-module) type-checking scenarios, positive and negative.
 
-use fai_tests::check_named;
 use indoc::indoc;
+
+fn check_named(primary: &str, files: &[(&str, &str)]) -> fai_tests::CheckOutcome {
+    let result = fai_tests::check_named(primary, files);
+    if fai_test_cases::enabled() {
+        fai_test_cases::checked(&result.db, result.file, "check", "", result.codes());
+        if !result.has_errors() {
+            for (name, ty) in &result.types {
+                fai_test_cases::checked(&result.db, result.file, "scheme", name, ty);
+            }
+        }
+    }
+    result
+}
 
 /// The codes reported for the primary file.
 fn codes(primary: &str, files: &[(&str, &str)]) -> Vec<String> {

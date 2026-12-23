@@ -279,6 +279,7 @@ mod tests {
         }
         define_object_function(&mut module, entry, &mut context);
         let bytes = module.finish().emit().unwrap();
+        let bytes = fai_test_cases::object("aarch64-pc-windows-msvc", "entry", bytes);
         let object = object::File::parse(bytes.as_slice()).unwrap();
         assert_eq!(object.format(), object::BinaryFormat::Coff);
         assert_eq!(object.architecture(), object::Architecture::Aarch64);

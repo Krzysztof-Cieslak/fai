@@ -30,20 +30,22 @@ fn db_with_std(files: &[(&str, &str)]) -> (FaiDatabase, Vec<SourceFile>) {
 
 /// The rendered inferred type of a top-level binding.
 fn type_of(db: &dyn Db, file: SourceFile, name: &str) -> String {
-    render_scheme(&def_type(db, file, fai_syntax::Symbol::intern(name)))
+    let ty = render_scheme(&def_type(db, file, fai_syntax::Symbol::intern(name)));
+    fai_test_cases::checked_value(db, file, "scheme", name, ty)
 }
 
 /// All check diagnostics for a file, as codes.
 fn check_codes(db: &dyn Db, file: SourceFile) -> Vec<String> {
-    check_file::accumulated::<Diag>(db, file)
-        .into_iter()
-        .map(|d| d.0.code.as_str().to_owned())
-        .collect()
+    let errors = check_file::accumulated::<Diag>(db, file);
+    fai_test_cases::code_values(db, file, "types", errors.iter().map(|d| &d.0))
 }
 
 /// All check diagnostics for a file (full diagnostic, for span/message asserts).
 fn check_diags(db: &dyn Db, file: SourceFile) -> Vec<fai_diagnostics::Diagnostic> {
-    check_file::accumulated::<Diag>(db, file).into_iter().map(|d| d.0.clone()).collect()
+    let errors: Vec<_> =
+        check_file::accumulated::<Diag>(db, file).into_iter().map(|d| d.0.clone()).collect();
+    fai_test_cases::type_errors(db, file, &errors);
+    errors
 }
 
 #[test]
@@ -83,6 +85,7 @@ fn body_variable_identity_links_each_parameter_to_its_use() {
     assert_ne!(types.pat_type(params[0]), types.pat_type(params[1]));
     assert_eq!(types.pat_type(params[0]), types.get(items[1]));
     assert_eq!(types.pat_type(params[1]), types.get(items[0]));
+    fai_test_cases::checked(&db, files[0], "permutation", "swap", [1, 0]);
 }
 
 #[test]
@@ -519,6 +522,7 @@ fn embedded_std_library_typechecks() {
             file.path(&db),
             check_diags(&db, file)
         );
+        fai_test_cases::embedded(&db, file, "check", "", Vec::<String>::new());
         if file.path(&db).ends_with("Prelude.fai") {
             prelude = Some(file);
         }
@@ -526,6 +530,8 @@ fn embedded_std_library_typechecks() {
     let prelude = prelude.expect("the standard library should contain Prelude.fai");
     assert_eq!(type_of(&db, prelude, "identity"), "'a -> 'a");
     assert_eq!(type_of(&db, prelude, "const"), "'a -> 'b -> 'a");
+    fai_test_cases::embedded(&db, prelude, "scheme", "identity", "'a -> 'a");
+    fai_test_cases::embedded(&db, prelude, "scheme", "const", "'a -> 'b -> 'a");
 }
 
 #[test]
@@ -700,6 +706,7 @@ fn body_types_records_every_expression() {
     };
     assert_eq!(crate::render_canonical(types.get(*lhs).unwrap()), "Int");
     assert_eq!(crate::render_canonical(types.get(*rhs).unwrap()), "Int");
+    fai_test_cases::checked(&db, file, "terms", "f", ["Int", "Int", "Int"]);
 }
 
 // ── ADTs, constructors, and exhaustiveness ───────────────────────────────────
@@ -1094,6 +1101,7 @@ fn same_named_alias_cycle_reports_the_reference_that_closes_it() {
     let at = b.find("A.Value").unwrap();
     assert_eq!(diag.primary.start().to_usize(), at);
     assert_eq!(diag.primary.end().to_usize(), at + "A.Value".len());
+    fai_test_cases::diagnostics(&db, f[1], std::slice::from_ref(diag));
 }
 
 // ── Records and row polymorphism ─────────────────────────────────────────────
@@ -1141,7 +1149,8 @@ fn canonical_field_order_preserves_written_variable_names() {
 
 #[salsa::tracked]
 fn observed_record_type(db: &dyn Db, file: SourceFile) -> String {
-    type_of(db, file, "make")
+    // The observer depends only on the type, never on the recorder's source snapshot.
+    render_scheme(&def_type(db, file, fai_syntax::Symbol::intern("make")))
 }
 
 #[test]
@@ -1880,10 +1889,17 @@ fn parameterized_interface_method_access() {
 
 /// The inferred kinds of an interface's parameters (by its unqualified name).
 fn param_kinds(db: &dyn Db, file: SourceFile, iface: &str) -> Vec<crate::lower::ParamKind> {
-    crate::lower::interface_param_kinds(
+    let kinds = crate::lower::interface_param_kinds(
         db,
         fai_resolve::InterfaceRef::new(file.source(db), fai_syntax::Symbol::intern(iface)),
-    )
+    );
+    record_kinds(db, file, iface, &kinds);
+    kinds
+}
+
+fn record_kinds(db: &dyn Db, file: SourceFile, name: &str, kinds: &[crate::lower::ParamKind]) {
+    let effects: Vec<_> = kinds.iter().map(|k| *k == crate::lower::ParamKind::Effect).collect();
+    fai_test_cases::checked(db, file, "kinds", name, effects);
 }
 
 #[test]
@@ -2080,10 +2096,12 @@ fn effect_parameter_is_inferred_polymorphic_when_forwarded() {
 
 /// The inferred kinds of a user `type`/alias's parameters (by unqualified name).
 fn adt_kinds(db: &dyn Db, file: SourceFile, ty: &str) -> Vec<crate::lower::ParamKind> {
-    crate::lower::adt_param_kinds(
+    let kinds = crate::lower::adt_param_kinds(
         db,
         fai_resolve::AdtRef::new(file.source(db), fai_syntax::Symbol::intern(ty)),
-    )
+    );
+    record_kinds(db, file, ty, &kinds);
+    kinds
 }
 
 #[test]

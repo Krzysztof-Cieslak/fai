@@ -5,10 +5,20 @@ use fai_db::{Db, Diag, FaiDatabase};
 fn diagnostics(source: &str) -> Vec<fai_diagnostics::Diagnostic> {
     let mut db = FaiDatabase::new();
     let id = db.add_source("Main.fai".into(), source.into());
-    crate::resolve::accumulated::<Diag>(&db, db.source_file(id).unwrap())
-        .into_iter()
-        .map(|d| d.0.clone())
-        .collect()
+    let file = db.source_file(id).unwrap();
+    let errors: Vec<_> =
+        crate::resolve::accumulated::<Diag>(&db, file).into_iter().map(|d| d.0.clone()).collect();
+    observe(&db, file, &errors);
+    errors
+}
+
+fn observe(db: &FaiDatabase, file: fai_db::SourceFile, errors: &[fai_diagnostics::Diagnostic]) {
+    let visibility: Vec<_> = errors
+        .iter()
+        .filter(|d| d.code == crate::PRIVATE_TYPE_IN_PUBLIC_SIGNATURE)
+        .map(|d| (d.primary.start().raw(), d.primary.end().raw(), &d.message))
+        .collect();
+    fai_test_cases::checked(db, file, "visibility", "", visibility);
 }
 
 #[track_caller]
@@ -147,4 +157,6 @@ fn cross_file_internal_interfaces_do_not_escape_publicly() {
     );
     let errors = crate::resolve::accumulated::<Diag>(&db, db.source_file(id).unwrap());
     assert!(errors.iter().any(|d| d.0.code == crate::PRIVATE_TYPE_IN_PUBLIC_SIGNATURE));
+    let diagnostics: Vec<_> = errors.iter().map(|d| d.0.clone()).collect();
+    observe(&db, db.source_file(id).unwrap(), &diagnostics);
 }

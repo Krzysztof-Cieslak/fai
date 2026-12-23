@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from bootstrap_native import check, tool_identity
+import bootstrap_ownership as ownership
 import bootstrap_sandbox as isolation
 import bootstrap_scalar as scalar
 import bootstrap_services as services
@@ -187,6 +188,8 @@ def validate_core(name, row, expected):
     typed, owned = row["typed"], row["owned"]
     check(".".join(owned["id"]) == name and owned["entry"]["blocks"],
           f"{name}: invalid owned definition")
+    check(row["instructions"] == expected[name]["instructions"],
+          f"{name}: snapshot differs from actual emitted instructions")
     if "$loop$" in name:
         check(".".join(typed["generatedBy"]) == name.rsplit("$loop$", 1)[0]
               and ".".join(typed["generatedBy"]) in expected, f"{name}: orphaned loop")
@@ -196,12 +199,21 @@ def validate_core(name, row, expected):
         validate_view(name, typed["source"])
         if typed["physical"] != "same":
             validate_view(name, typed["physical"])
-    check(row["instructions"] == expected[name]["instructions"],
-          f"{name}: snapshot differs from actual emitted instructions")
+        physical = typed["source"] if typed["physical"] == "same" else typed["physical"]
+        ownership.check_parameters(physical, owned["entry"])
+    functions = [owned["entry"], *(fn for _, fn in owned["lambdas"])]
+    calls = {tuple(key): value for key, value in owned["calls"]}
+    projections = [ownership.project(fn, calls) for fn in functions]
+    check(all(not fn["counts"] for fn in functions[1:]),
+          f"{name}: a uniform lifted entry inherited its parent's physical type")
     shape = owned["entry"]["signature"]
     check(len(shape["borrowed"]) == len(shape["arguments"]), f"{name}: incomplete call layout")
     return {"typed": digest(typed), "owned": digest(owned),
-            "representations": digest([owned["entry"]["registers"], owned["calls"], shape]),
+            "moving": bool(ownership.slot_operations(owned["entry"])),
+            "privateArrays": sorted(ownership.exclusive_calls(owned["entry"])),
+            "representations": digest([owned["entry"]["registers"], owned["entry"]["counts"],
+                                       owned["calls"], shape]),
+            "projection": digest(projections),
             "blocks": len(owned["entry"]["blocks"]) +
                       sum(len(fn["blocks"]) for _, fn in owned["lambdas"])}
 
@@ -222,6 +234,11 @@ def snapshot(path, expected):
                   f"unknown or repeated snapshot definition: {name}")
             records[name] = validate_core(name, row, expected)
     check(list(records) == sorted(set(expected) - {"$launcher"}), "incomplete or unordered snapshot")
+    for name, record in records.items():
+        if record["moving"]:
+            owner, delimiter, _ = name.rpartition("$loop$")
+            check(delimiter and name in records[owner]["privateArrays"],
+                  f"{name}: missing unique array input at the generating call")
     sha = compiler.file_digest(path)
     with path.with_suffix(".jsonl.gz").open("wb") as output:
         with path.open("rb") as source, gzip.GzipFile(fileobj=output, filename="", mode="wb",

@@ -18,14 +18,14 @@ env:
   CARGO_PROFILE_CI_DEBUG: 0
   RAYON_NUM_THREADS: 2
   FAI_WORKERS: 2
-  FAI_TEST_DISCOVERY_TIMEOUT_MS: 120000
+  FAI_TEST_DISCOVERY_TIMEOUT_MS: 300000
 
 jobs:
   self-build:
     name: Reproduce and measure the compiler on Linux x86-64
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'Fai-Qualification=isolated')
     runs-on: ubuntu-22.04
-    timeout-minutes: 240
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
         with:
@@ -59,7 +59,7 @@ jobs:
         run: python -B -m unittest discover -s scripts/tests -p 'test_bootstrap*.py'
       - name: Verify the seed and compare isolated rebuilds
         run: python -B scripts/bootstrap.py self-build
-      - name: Check execution, edits, ownership and optimization controls
+      - name: Check execution, edits, ownership, optimization and Rust compiler cases
         run: python -B scripts/bootstrap.py qualify --no-build
       - name: Summarize verified observations
         run: python -B scripts/bootstrap_report.py >> "$GITHUB_STEP_SUMMARY"

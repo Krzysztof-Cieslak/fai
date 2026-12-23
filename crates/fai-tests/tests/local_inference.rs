@@ -8,8 +8,17 @@
 
 use std::collections::BTreeMap;
 
-use fai_tests::{check_source, local_type, local_types, type_of};
+use fai_tests::check_source;
 use indoc::{formatdoc, indoc};
+
+#[path = "support/locals.rs"]
+mod observed;
+use observed::{local_type, local_types};
+
+fn type_of(source: &str, name: &str) -> String {
+    let result = fai_tests::type_of(source, name);
+    fai_test_cases::value("scheme", source, name, result)
+}
 
 /// Wrap a body in a module with a single function `f` taking the given params.
 fn func(params: &str, body: &str) -> String {

@@ -212,22 +212,22 @@ pub(crate) fn retain_fields(db: &dyn Db, body: &mut CExpr) {
 
 #[cfg(test)]
 mod tests {
-    use crate::tests::{check_program, rc_checked};
+    use crate::tests::{check_program, observed_rc};
 
     #[test]
     fn repeated_uniform_results_share_one_explicit_box() {
         let source = "module M\npublic pair : Int -> (Int * Int)\nlet pair x = (x + 1, x + 1)\n";
         check_program(source, "pair").unwrap();
-        let body = rc_checked(source, "pair");
-        assert_eq!(body.matches("intBox").count(), 1, "{body}");
-        assert_eq!(body.matches("(+ ").count(), 1, "{body}");
+        let body = observed_rc(source, "pair");
+        assert_eq!(body.occurrences("intBox"), 1, "{body}");
+        assert_eq!(body.occurrences("(+ "), 1, "{body}");
     }
 
     #[test]
     fn branch_only_uses_keep_boxing_inside_the_branch() {
         let source = "module M\npublic pair : Bool -> Int -> (Int * Int)\nlet pair yes x =\n  let value = x + 1\n  if yes then (value, value) else (0, 0)\n";
         check_program(source, "pair").unwrap();
-        let body = rc_checked(source, "pair");
+        let body = observed_rc(source, "pair");
         assert!(!body.contains("intBox"), "{body}");
     }
 }
