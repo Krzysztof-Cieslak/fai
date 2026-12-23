@@ -68,6 +68,8 @@ let inspect site value observed ctor failure builder =
     | None -> readTag site value ctor builder
   let tag = ctor.head.tag
   match actual.layout with
+  | TagLayout.Constant ordinal ->
+    if tag = ordinal then a else Anf.fail "constructor tag disagrees with its family" a
   | TagLayout.Bit immediate ->
     let (zero, b) = Anf.add site Anf.Raw (Anf.Literal 0) a
     let op = if tag = immediate then "<>" else "="
@@ -97,16 +99,17 @@ let alternatives ctx outer site value slots join options builder =
     else
       alternatives ctx outer site value slots join rest (Anf.enter failure d)
 
-fields : Context -> Locals -> Int -> Int -> Int -> Int -> List Functional.Pattern -> Anf.Builder -> Locals * Anf.Builder
-let fields ctx locals site value size index children builder =
+fields : Context -> Bool -> Locals -> Int -> Int -> Int -> Int -> List Functional.Pattern -> Anf.Builder -> Locals * Anf.Builder
+let fields ctx nominal locals site value size index children builder =
   match children with
   | [] -> (locals, builder)
   | Functional.Pattern _ Functional.Any :: rest ->
-    fields ctx locals site value size (index + 1) rest builder
+    fields ctx nominal locals site value size (index + 1) rest builder
   | first :: rest ->
-    let (field, a) = Anf.project site value index size builder
+    let ty = Dict.get (Functional.site first) ctx.typed.types
+    let (field, a) = Anf.typedField nominal ty site value index size builder
     let (names, b) = pattern ctx locals first field a
-    fields ctx names site value size (index + 1) rest b
+    fields ctx nominal names site value size (index + 1) rest b
 
 recordFields : Context -> Locals -> Int -> Int -> List (String * Functional.Pattern) -> Anf.Builder -> Locals * Anf.Builder
 let recordFields ctx locals site value entries builder =
@@ -131,7 +134,7 @@ let selected ctx locals pat value observed builder =
     | Functional.As inner name -> pattern ctx (Dict.insert name value locals) inner value builder
     | Functional.Test literal -> (locals, test site value literal ctx.failure builder)
     | Functional.TuplePattern items ->
-      fields ctx locals site value (List.length items) 0 items builder
+      fields ctx false locals site value (List.length items) 0 items builder
     | Functional.RecordPattern entries _ ->
       match RecordLayout.labels ctx.typed site with
       | None -> recordFields ctx locals site value entries builder
@@ -139,7 +142,7 @@ let selected ctx locals pat value observed builder =
         let selected = Dict.fromList entries
         let ignored = Functional.Pattern (-1) Functional.Any
         let items = List.map (fun key -> Dict.getOr ignored key selected) labels
-        fields ctx locals site value (List.length labels) 0 items builder
+        fields ctx false locals site value (List.length labels) 0 items builder
     | Functional.Either cases ->
       let names = PatternTypes.slots pat
       let (join, a) = Anf.reserve (Anf.words (List.length names)) builder
@@ -156,7 +159,7 @@ let selected ctx locals pat value observed builder =
           let rep = Anf.payload ok error ctor.head.tag
           let (payload, ready) = Anf.add site rep (Anf.Unpack value ctor.head.tag) checked
           pattern ctx locals child payload ready
-        | _ -> fields ctx locals site value ctor.head.count 0 args checked
+        | _ -> fields ctx true locals site value ctor.head.count 0 args checked
       | _ -> (locals, Anf.fail "unresolved pattern constructor" builder)
 
 internal parameters : Context -> Locals -> List Functional.Pattern -> List Int -> Anf.Builder -> Locals * Anf.Builder

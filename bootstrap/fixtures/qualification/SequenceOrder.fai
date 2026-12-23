@@ -1,0 +1,52 @@
+module SequenceOrder
+
+let repeat n count xs =
+  if n <= 0 then
+    xs
+  else
+    repeat (n - 1) count (List.append (List.reverse (List.take count xs)) (List.drop count xs))
+
+let sum chunks =
+  let flat = List.concat chunks
+  List.foldl (fun n item -> n * 10 + item) 0 flat
+
+let neighbors p =
+  match p with
+  | (x, y) -> [(x - 1, y), (x, y - 1), (x + 1, y), (x, y + 1)]
+
+let contribution total p =
+  let (x, y) = p
+  total + x + y
+
+let tally x y = List.foldl contribution 0 (neighbors (x, y))
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let print n = rt.console.writeLine (Int.toString n)
+  let mark n =
+    let _ = print n
+    n
+  let make n =
+    let _ = print n
+    fun x acc ->
+      let _ = print (10 + x)
+      acc * 10 + x
+  let _ = print (List.foldr (make 100) (mark 0) [mark 1, mark 2, mark 3])
+  let _ = print (List.foldl (fun acc item -> acc / item) 504 [2, 3, 4])
+  let _ = print (tally 5 7)
+  let _ = print (sum [[], [1, 2], [], [3], [], []])
+  let _ = print (sum [])
+  let produce n =
+    let _ = print n
+    if n = 2 then [] else [n, n + 10]
+  let _ =
+    print (List.foldl (fun acc x ->
+      acc + mark (100 + x)) 0 (List.concatMap (fun i -> produce i) [1, 2, 3]))
+  let shared = List.range 1 129
+  let reversed = repeat 2001 64 shared
+  let _ = print (Option.withDefault 0 (List.head reversed))
+  let _ = print (Option.withDefault 0 (List.head shared))
+  let _ = print (List.sum reversed)
+  let _ = print (List.sum (repeat 1 (-1) shared))
+  let _ = print (Option.withDefault 0 (List.head (repeat 1 9223372036854775807 shared)))
+  print (List.length (repeat 1 7 []))

@@ -1,0 +1,141 @@
+module MapIterations
+
+// Transpose a counted traversal only when each element has its own
+// independent, total transition. All three parameters can be reordered.
+internal type Source =
+  | Step Global.Name
+  | Wrapper Global.Name
+
+internal type Loop = { array : Int, counter : Int, element : Poly.Ty, limit : Int, source : Source }
+
+let node body site = Dict.get (FunctionalOptimize.bare body site) body.nodes
+
+let slot body site =
+  match node body site with
+  | Some (Functional.Local index) -> Some index
+  | _ -> None
+
+let seek index pos patterns =
+  match patterns with
+  | [] -> -1
+  | Functional.Pattern _ (Functional.Bind id) :: rest ->
+    if id = index then pos else seek index (pos + 1) rest
+  | _ -> -1
+
+let param body site =
+  match slot body site with
+  | Some index -> seek index 0 body.parameters
+  | None -> -1
+
+let direct typed arg name =
+  match FunctionalOptimize.direct typed.body arg with
+  | Some id ->
+    if id.scope = typed.body.id.scope && id <> typed.body.id then Some (name id) else None
+  | _ -> None
+
+// Also recognize one small same-file helper whose entire body is
+// Array.map callback input. It still has its own ordinary compiled entry.
+let applied typed site array =
+  let body = typed.body
+  match Pipeline.application typed site with
+  | Some ("Array", "map", [step, source]) ->
+    if param body source = array then direct typed step Step else None
+  | Some (scope, name, [source]) ->
+    let id = Global.name scope name
+    if scope = body.id.scope && id <> body.id && param body source = array then
+      Some (Wrapper id)
+    else
+      None
+  | _ -> None
+
+internal unwrap : FunctionInfo.Typed -> Option Global.Name
+let unwrap typed =
+  match (typed.body.parameters, applied typed typed.body.root 0) with
+  | ([_], Some (Step name)) -> Some name
+  | _ -> None
+
+let increments body pos site =
+  match node body site with
+  | Some (Functional.Binary "+" x one) ->
+    param body x = pos && node body one = Some (Functional.Constant (Functional.Number 1))
+  | _ -> false
+
+let recurrence typed test done again =
+  let body = typed.body
+  let int site = Dict.get site typed.types = Some Poly.int
+  match (node body test, node body again, Dict.get done typed.types) with
+  | (Some (Functional.Binary ">=" i n), Some (Functional.Application head args), Some (Poly.Apply "Array" [element])) ->
+    let counter = param body i
+    let limit = param body n
+    let array = param body done
+    let actual position = Option.withDefault (-1) (List.head (List.drop position args))
+    if List.sort [
+      array,
+      counter,
+      limit
+    ] = [
+      0,
+      1,
+      2
+    ] && int i && int n && List.length args = 3 && FunctionalOptimize.direct body head = Some body.id && param body (actual limit) = limit && increments body counter (actual counter) then
+      Option.map (fun source -> {
+        array = array,
+        counter = counter,
+        element = element,
+        limit = limit,
+        source = source
+      }) (applied typed (actual array) array)
+    else
+      None
+  | _ -> None
+
+internal identify : FunctionalOptimize.Options -> FunctionInfo.Typed -> Option Loop
+let identify opts typed =
+  let body = typed.body
+  if typed.signature.arity <> 3 || not (opts.collections && opts.native && opts.fusion && opts.inline && opts.loops && opts.callbacks && opts.mapReuse && opts.aggregateHelpers) || not (List.member body.id body.globals) || Library.reserved (Global.file body.id.scope) then
+    None
+  else
+    match node body body.root with
+    | Some (Functional.Branch test done again) -> recurrence typed test done again
+    | _ -> None
+
+let numeric ty =
+  match Anf.representation true ty with
+  | Anf.Raw | Anf.Real | Anf.Spread _ -> true
+  | _ -> false
+
+safe : FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Int -> Functional.Op -> Bool
+let safe helpers typed site op =
+  let ty = Dict.getOr (Poly.Parameter 0) site typed.types
+  if not (numeric ty || ty = Poly.bool || ty = Poly.unit) then
+    false
+  else
+    match op with
+    | Functional.Alias _ | Functional.Local _ | Functional.Constant _ | Functional.Branch _ _ _ | Functional.Sequence _ _ | Functional.Unary _ _ | Functional.Tuple _ | Functional.Record _ | Functional.Field _ _ | Functional.Update _ _ ->
+      true
+    | Functional.Binary op _ _ ->
+      List.member op [
+        "+",
+        "-",
+        "*",
+        "=",
+        "<>",
+        "<",
+        "<=",
+        ">",
+        ">=",
+        "&&",
+        "||"
+      ] || (op = "/" && ty = Poly.atom "Float")
+    | Functional.Reference id ->
+      match Dict.get id helpers with
+      | Some value -> FunctionalOptimize.constantType value.signature
+      | None -> false
+    | _ -> false
+
+internal accepts : FunctionalOptimize.Options -> Loop -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Bool
+let accepts options loop helpers step =
+  let element = loop.element
+  let check site op valid = valid && safe helpers step site op
+  let signature = Poly.arrow element Poly.pure element
+  Anf.representation options.spread element <> Anf.Word && numeric element && step.signature.arity = 1 && step.signature.scheme = signature && Dict.size step.body.nodes <= 64 && Dict.foldl check true step.body.nodes && Totality.application helpers step 1

@@ -19,6 +19,9 @@ internal type Key =
   | Eligible Global.Name
   | Helpers Global.Name
   | Factory Global.Name
+  | LiteralProducer Global.Name
+  | OptionalProducer Global.Name
+  | ScalarTemplate Global.Name
   | Lower Global.Name
   | Calls Global.Name
   | Graph
@@ -152,8 +155,87 @@ let factory value =
   | FunctionalQueries.Checked typed -> Query.Done (Helper (DictionaryChoice.eligible typed))
   | _ -> Query.Done (Helper None)
 
-let lowered controls helpers typed factories =
-  match FunctionalLower.specialize controls helpers factories typed with
+let producer answer =
+  match semantic answer with
+  | FunctionalQueries.Checked typed ->
+    if OrderedFold.eligible typed && List.isEmpty (TestSite.discarded typed) then
+      Query.Demand (SourceComponent typed.body.id) (nonrecursive typed)
+    else
+      Query.Done (Helper None)
+  | _ -> Query.Done (Helper None)
+
+let scalarTemplate answer =
+  match semantic answer with
+  | FunctionalQueries.Checked typed ->
+    if ScalarVariants.eligible typed then
+      Query.Done (Helper (Some typed))
+    else
+      Query.Done (Helper None)
+  | _ -> Query.Done (Helper None)
+
+let optionalProducer answer =
+  match semantic answer with
+  | FunctionalQueries.Checked typed ->
+    if DemandedResult.eligible typed && List.isEmpty (TestSite.discarded typed) then
+      Query.Done (Helper (Some typed))
+    else
+      Query.Done (Helper None)
+  | _ -> Query.Done (Helper None)
+
+let templates query pending known finish =
+  match pending with
+  | [] -> finish known
+  | id :: rest ->
+    Query.Demand (query id) (fun result ->
+      match result with
+      | Helper (Some typed) -> templates query rest (Dict.insert id typed known) finish
+      | _ -> templates query rest known finish)
+
+let repeatCallback controls typed loop ordinary id =
+  let use step result =
+    match result with
+    | HelpersOf dependencies ->
+      if MapIterations.accepts controls loop dependencies step then
+        match FunctionalLower.repeated controls typed loop dependencies step with
+        | Ok definition -> Query.Done (Body definition)
+        | Err why -> rejected typed.body.id why
+      else
+        ordinary ()
+    | _ -> ordinary ()
+  Query.Demand (Eligible id) (fun answer ->
+    match answer with
+    | Helper (Some step) -> Query.Demand (Helpers id) (use step)
+    | _ -> ordinary ())
+
+let repeatWrapper callback ordinary answer =
+  match answer with
+  | Helper (Some wrapper) ->
+    match MapIterations.unwrap wrapper with
+    | Some step -> callback step
+    | None -> ordinary ()
+  | _ -> ordinary ()
+
+let lowered controls helpers source factories =
+  let typed = DemandedResult.expose controls source
+  let ordinary _ =
+    let remaining = lowerWith controls helpers typed factories
+    let next known =
+      templates OptionalProducer (DemandedResult.requests controls typed) known remaining
+    templates LiteralProducer (OrderedFold.requests controls typed) Dict.empty next
+  match MapIterations.identify controls typed with
+  | None -> ordinary ()
+  | Some loop ->
+    let callback = repeatCallback controls typed loop ordinary
+    match loop.source with
+    | MapIterations.Step id -> callback id
+    | MapIterations.Wrapper id -> Query.Demand (Eligible id) (repeatWrapper callback ordinary)
+
+let lowerWith controls helpers typed factories literals =
+  templates ScalarTemplate (ScalarVariants.requests controls typed) Dict.empty (emitBody controls helpers typed factories literals)
+
+let emitBody controls helpers typed factories literals scalar =
+  let family = ScalarVariants.prepare typed scalar
+  match FunctionalLower.family controls helpers factories literals family with
   | Ok definition -> Query.Done (Body definition)
   | Err why -> rejected typed.body.id why
 
@@ -200,15 +282,24 @@ admit : FunctionalOptimize.Options -> Global.Name -> List Global.Name -> Set Glo
 let admit controls id rest seen known result =
   match result with
   | Helper (Some helper) ->
-    let expand = controls.aggregateHelpers
-    if Pipeline.generates controls helper then
+    // Producers are collected for the definition containing the consuming
+    // call. Moving it would lose the producer dependency.
+    if Pipeline.generates controls helper || not (List.isEmpty (OrderedFold.requests controls helper)) || not (List.isEmpty (DemandedResult.requests controls helper)) then
       helpers controls rest seen known
-    else if expand || helper.signature.arity = 0 || (Dict.size helper.body.nodes <= 16 && FunctionalOptimize.leaf helper) then
-      let extra = if expand then candidates controls helper else []
-      helpers controls (List.append extra rest) seen (Dict.insert id helper known)
     else
-      helpers controls rest seen known
+      let continue = includeHelper controls id rest seen known helper
+      templates ScalarTemplate (ScalarVariants.requests controls helper) Dict.empty continue
   | _ -> helpers controls rest seen known
+
+includeHelper : FunctionalOptimize.Options -> Global.Name -> List Global.Name -> Set Global.Name -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> FunctionalOptimize.Helpers -> Step
+let includeHelper controls id rest seen known helper variants =
+  let expand = controls.aggregateHelpers
+  let small = Dict.size helper.body.nodes <= 16 && FunctionalOptimize.leaf helper
+  if Dict.isEmpty variants && (expand || helper.signature.arity = 0 || small) then
+    let extra = if expand then candidates controls helper else []
+    helpers controls (List.append extra rest) seen (Dict.insert id helper known)
+  else
+    helpers controls rest seen known
 
 type Candidates = Set Global.Name * Set Global.Name
 
@@ -287,12 +378,17 @@ edges : List Global.Name -> Dict Global.Name (List Global.Name) -> Step
 let edges ids graph =
   match ids with
   | [] -> Query.Done (Components (Components.groups graph))
-  | id :: rest -> Query.Demand (Calls id) (follow id rest graph)
+  | id :: rest ->
+    if Dict.member id graph then
+      edges rest graph
+    else
+      Query.Demand (Calls id) (follow id rest graph)
 
 let follow id rest graph answer =
   match answer with
   | Definitions targets ->
-    let loops = List.filter (fun target -> Global.owner target = Some id) targets
+    let owner = Option.withDefault id (Global.owner id)
+    let loops = List.filter (fun target -> Global.owner target = Some owner) targets
     edges (List.append loops rest) (Dict.insert id targets graph)
   | _ -> Query.Done answer
 
@@ -632,6 +728,10 @@ let evaluate key =
     Query.Demand (Frontend (FunctionalQueries.Represented id)) (fun result ->
       Query.Demand Lowering (gatherHelpers id result))
   | Factory id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) factory
+  | LiteralProducer id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) producer
+  | OptionalProducer id ->
+    Query.Demand (Frontend (FunctionalQueries.Represented id)) optionalProducer
+  | ScalarTemplate id -> Query.Demand (Frontend (FunctionalQueries.Represented id)) scalarTemplate
   | Lower id ->
     match Global.owner id with
     | Some owner -> Query.Demand (Lower owner) (generated id)

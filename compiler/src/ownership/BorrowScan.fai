@@ -1,10 +1,15 @@
 module BorrowScan
 
-// Only tails reachable through the original list may borrow the caller's
-// root. A scan can return a scalar or hand the cursor to a direct call
-// whose own parameter must also be borrowed. A changing array, a source
-// operation with effects or a stored cursor invalidates the whole proof.
-type Context = { header : Option Int, position : Int, primitive : Bool }
+// A list tail or a uniform descendant of a resource-free union may
+// borrow the caller's root. A changing array, an effect, or an escaping
+// cursor invalidates the whole proof. Only list scans may forward to a
+// direct call whose parameter must itself be borrowed.
+type Context = {
+  header : Option Int,
+  position : Int,
+  primitive : Bool,
+  projections : Dict Int Bool
+}
 
 type State = { advances : Bool, scan : Anf.Scan }
 
@@ -13,12 +18,22 @@ let scalar ty =
   | Poly.Apply name [] -> List.member name ["Int", "Float", "Bool", "Char", "Unit"]
   | _ -> false
 
-let input args index found =
+let input plain args index found =
   match args with
   | [] -> found
   | Poly.Apply "List" [ty] :: rest ->
-    if Option.isSome found then None else input rest (index + 1) (Some (index, scalar ty))
-  | ty :: rest -> if scalar ty then input rest (index + 1) found else None
+    if Option.isSome found then
+      None
+    else
+      input plain rest (index + 1) (Some (index, scalar ty, false))
+  | (Poly.Apply _ [] as ty) :: rest ->
+    if scalar ty then
+      input plain rest (index + 1) found
+    else if Option.isNone found && Set.member ty plain then
+      input plain rest (index + 1) (Some (index, true, true))
+    else
+      None
+  | _ -> None
 
 let cursor state id = Set.member id state.scan.cursors
 
@@ -42,10 +57,20 @@ let inspect ctx exit state binding =
   let allowed condition = if condition then Some state else None
   match binding.op with
   | Anf.Tag base _ -> allowed (cursor state base)
-  | Anf.Field base 0 2 -> allowed (ctx.primitive && cursor state base)
-  | Anf.Field base 1 2 -> if cursor state base then Some (derived state binding.id) else None
+  | Anf.Field base index width ->
+    if not (cursor state base) then
+      None
+    else if state.scan.tree then
+      if Dict.member binding.id ctx.projections then Some (derived state binding.id) else Some state
+    else if width = 2 && index = 1 then
+      Some (derived state binding.id)
+    else
+      allowed (ctx.primitive && width = 2 && index = 0)
+  | Anf.EmptyOption -> allowed state.scan.tree
+  | Anf.Tagged 1 id | Anf.Box id | Anf.Native (DataOp.TagInteger _) [id] ->
+    allowed (state.scan.tree && not (cursor state id))
   | Anf.Direct name args ->
-    if exit <> Anf.Return binding.id || not (List.any (cursor state) args) then
+    if state.scan.tree || exit <> Anf.Return binding.id || not (List.any (cursor state) args) then
       None
     else
       Some (List.foldl (forward name) state (List.zip (List.range 0 (List.length args)) args))
@@ -89,35 +114,49 @@ let initial fn position state =
 
 let cost n block = n + 1 + List.length block.bindings
 
-let analyze fn position primitive =
+let analyze fn position primitive tree =
   let root = at position fn.arguments
   let start = {
     advances = false,
-    scan = { cursors = Set.singleton root, forward = [], root = root }
+    scan = { cursors = Set.singleton root, forward = [], root = root, tree = tree }
   }
   if root < 0 || List.foldl cost 0 fn.blocks > 256 then
     None
   else
-    match initial fn position start with
+    match (if tree then Some (None, start) else initial fn position start) with
     | None -> None
     | Some (header, state) ->
-      let ctx = { header = header, position = position, primitive = primitive }
+      let ctx = {
+        header = header,
+        position = position,
+        primitive = primitive,
+        projections = fn.projections
+      }
       match List.foldl (block ctx) (Some state) fn.blocks with
       | Some result ->
         if result.advances && Set.size result.scan.cursors > 1 then Some result.scan else None
       | None -> None
 
-internal infer : FunctionInfo.Signature -> Anf.Function -> Option Anf.Scan
-let infer signature fn =
+let optional result =
+  match result with
+  | Poly.Apply "Prelude.Option" [item] -> scalar item
+  | _ -> false
+
+internal infer : Set Poly.Ty -> FunctionInfo.Signature -> Anf.Function -> Option Anf.Scan
+let infer plain signature fn =
   if signature.arity <> List.length fn.arguments || signature.arity = 0 then
     None
   else
     match Poly.split signature.arity signature.scheme with
     | Some (args, effects, result) ->
-      if effects <> Poly.pure || not (scalar result) then
+      if effects <> Poly.pure then
         None
       else
-        match input args 0 None with
-        | Some (index, primitive) -> analyze fn index primitive
+        match input plain args 0 None with
+        | Some (index, primitive, tree) ->
+          if scalar result || (tree && optional result && Anf.niche fn.shape.output) then
+            analyze fn index primitive tree
+          else
+            None
         | _ -> None
     | _ -> None

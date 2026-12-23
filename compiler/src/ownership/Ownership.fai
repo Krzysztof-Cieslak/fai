@@ -130,7 +130,7 @@ let function options calls analysis profiles scan signature fn =
   let empty = { blocks = [], candidates = Dict.empty, inherited = Dict.empty }
   let parents = if options.reuse then Reset.parents fn else Dict.empty
   let result = List.foldr (block options.reuse parents ctx) empty fn.blocks
-  {
+  let owned = {
     blocks = if options.reuse then
       Reset.route calls result.candidates signature.reuse result.blocks
     else
@@ -139,8 +139,13 @@ let function options calls analysis profiles scan signature fn =
     cursors = cursors,
     loans = loans,
     original = fn,
-    signature = signature
+    peeks = Dict.empty,
+    signature = signature,
+    tree = match scan with
+    | Some { root, tree = true | _ } -> if Set.member root cursors then Some root else None
+    | _ -> None
   }
+  if options.borrow then BorrowSlots.optimize calls owned else owned
 
 lifted : FunctionalOptimize.Options -> CallFacts.Table -> ClosureUse.Analysis -> Escape.Profiles -> Int -> Anf.Function -> Owned.Function
 let lifted options calls analysis profiles _ fn =
@@ -152,17 +157,21 @@ let insertWith options calls analysis profiles definition =
   match Dict.get definition.id calls with
   | None -> Err "missing ownership signature"
   | Some signature ->
-    let entry = function options calls analysis profiles definition.scan signature definition.entry
-    let lambdas = Dict.map (lifted options calls analysis profiles) definition.lambdas
-    Ok {
-      callbacks = options.callbacks,
-      calls = calls,
-      entry = entry,
-      id = definition.id,
-      lambdas = lambdas,
-      staticData = options.staticData,
-      targets = definition.targets
-    }
+    if not (SlotTransfer.validSources definition) then
+      Err "map loop requires a private source array"
+    else
+      let entry =
+        function options calls analysis profiles definition.scan signature definition.entry
+      let lambdas = Dict.map (lifted options calls analysis profiles) definition.lambdas
+      Ok {
+        callbacks = options.callbacks,
+        calls = calls,
+        entry = entry,
+        id = definition.id,
+        lambdas = lambdas,
+        staticData = options.staticData,
+        targets = definition.targets
+      }
 
 internal insert : FunctionalOptimize.Options -> CallFacts.Table -> Anf.Definition -> Result Owned.Definition String
 let insert options calls definition =

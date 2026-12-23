@@ -1,0 +1,156 @@
+module LocalCellTests
+
+let settings = { FunctionalOptimize.enabled with inline = false }
+
+let id = Global.name "M" "f"
+
+let checked source options =
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf id) db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    if OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def) then
+      Some def
+    else
+      None
+  | _ -> None
+
+let steps def = List.concatMap (fun block -> block.steps) def.entry.blocks
+
+let events step =
+  match step with
+  | Owned.Dup _ -> ["dup"]
+  | Owned.Reset _ -> ["reset"]
+  | Owned.Drop _ -> ["drop"]
+  | Owned.Eval binding _ ->
+    match binding.op with
+    | Anf.Make _ _ -> ["make"]
+    | Anf.Pack _ -> ["pack"]
+    | Anf.Part _ _ -> ["part"]
+    | Anf.Field _ _ _ -> ["field"]
+    | Anf.Apply _ _ -> ["invoke"]
+    | _ -> []
+
+let sequence def = List.concatMap events (steps def)
+
+let expect source predicate =
+  match checked source settings with
+  | Some def -> Expect.isTrue source (predicate def)
+  | None -> Expect.fail source
+
+let ordinary source =
+  expect source (fun def ->
+    List.member "make" (sequence def) && not (List.member "pack" (sequence def)))
+
+let projected source =
+  expect source (fun def ->
+    List.member "pack" (sequence def) && List.member "part" (sequence def) && not (List.member "make" (sequence def)))
+
+let source =
+  "let f x y observe =\n  let pair = (x, y)\n  let ignored = observe ()\n  match pair with | (_, last) -> last"
+
+let control _ =
+  match (checked source settings, checked source { settings with spread = false }) with
+  | (Some enabled, Some disabled) ->
+    Expect.isTrue "the control keeps a cell and the same projection" (sequence enabled = [
+      "pack",
+      "invoke",
+      "drop",
+      "part",
+      "drop"
+    ] && sequence disabled = ["make", "invoke", "drop", "field", "drop"])
+  | _ -> Expect.fail source
+
+let order _ =
+  let lifetime def =
+    let calls op =
+      match op with
+      | Machine.Call sig args -> [(sig.name, args)]
+      | _ -> []
+    match NativeBatch.emit def with
+    | Ok { functions = entry :: _ | _ } ->
+      let all = List.concatMap calls (ScalarCodeTests.operations entry)
+      match List.reverse all with
+      | ("fai_drop", [left]) :: ("fai_drop", [right]) :: ("fai_dup", [projected]) :: rest ->
+        left <> right && projected = right && List.any (fun pair ->
+          match pair with
+          | ("fai_apply_one", _) | ("fai_apply_n", _) -> true
+          | _ -> false) rest
+      | _ -> false
+    | _ -> false
+  expect source lifetime
+
+let twoReads =
+  "\n  let first = match pair with | (first, _) -> first\n  let ignored = observe first\n  match pair with | (_, last) -> last"
+
+let joined _ =
+  let text = "let f b x y observe =\n  let pair = if b then (x, y) else (y, x)" ++ twoReads
+  let single def =
+    let incoming block =
+      match block.label.params with
+      | [result] -> Dict.get result def.entry.original.repr = Some (Anf.Fields 2)
+      | _ -> false
+    let ops = sequence def
+    let count key = List.length (List.filter (fun event -> key = event) ops)
+    List.any incoming def.entry.blocks && count "pack" = 2 && count "make" = 0 && count "invoke" = 1 && count "part" = 2
+  expect text single
+
+let selected _ =
+  let text =
+    "let f yes x y observe =\n  let pair = (x, y)\n  if yes then\n    let (a, b) = pair\n    let _ = observe a\n    b\n  else\n    let (_, b) = pair\n    b"
+  projected text
+
+let shared _ =
+  let text =
+    "let f x y observe =\n  let pair = (x, y)\n  let _ = observe x\n  match pair with | (_, last) -> last"
+  expect text (fun def ->
+    List.take 3 (sequence def) = [
+      "dup",
+      "pack",
+      "invoke"
+    ] && not (List.member "reset" (sequence def)))
+
+let width n =
+  let copies name = String.join ", " (List.map (fun _ -> name) (List.range 0 n))
+  "let f x observe =\n  let values = (" ++ copies "x" ++ ", x)\n  let _ = observe ()\n  match values with | (first, " ++ copies "_" ++ ") -> first"
+
+let erased _ =
+  let text =
+    "public opaque type Resource = | Token Int\nf : Resource -> (Unit -> Unit) -> List Int\nlet f handle observe =\n  let pair = (handle, 1)\n  let ignored = observe ()\n  let answer = match pair with | (_, value) -> value\n  [answer]"
+  expect text (fun def ->
+    List.member "pack" (sequence def) && not (List.member "reset" (sequence def)))
+
+let change _ =
+  let run text db =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) db)
+  let before = "let f b x y =\n  let pair = if b then (x,y) else (y,x)\n  let (p,q) = pair\n  (q,p)"
+  let after = "let f b x y =\n  let pair = if b then (x,y) else (y,x)\n  pair"
+  let base = FunctionalBackend.configure settings (FunctionalBackend.empty 2048)
+  let first = run before base
+  let edited = run after first.db
+  let restored = run before edited.db
+  Expect.isTrue "the first escaping use restores a materialized pair" (List.isEmpty first.output.diagnostics && List.isEmpty edited.output.diagnostics && first.output.objects <> edited.output.objects && edited.output = (run after base).output && restored.output = first.output)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "local ownership groups" [
+  Test.test "a private tuple carries both owners without a cell" (fun _ ->
+    projected ("let f x y observe =\n  let pair = (x,y)" ++ twoReads)),
+  Test.test "the scalar replacement control retains the private cell" control,
+  Test.test "reverse-order field release follows the intervening operation" order,
+  Test.test "a captured pair remains a cell" (fun _ ->
+    ordinary "let f x y =\n  let pair = (x, y)\n  fun _ -> pair"),
+  Test.test "a returned pair remains a cell" (fun _ -> ordinary "let f x y = (x,y)"),
+  Test.test "a shared field is acquired before the group is constructed" shared,
+  Test.test "the owner group is released on both branches" selected,
+  Test.test "same-shape alternatives merge before a single callback" joined,
+  Test.test "a different constructor tag retains both cells" (fun _ ->
+    ordinary "type T 'a = | A 'a | B 'a\nlet f b x =\n  let item = if b then A x else B x\n  match item with | A a -> a | B a -> a"),
+  Test.test "a resource field never supplies storage for another cell" erased,
+  Test.test "eight owners fit a local group" (fun _ -> projected (width 7)),
+  Test.test "nine owners retain the original cell" (fun _ -> ordinary (width 8)),
+  Test.test "a niche conversion preserves the aggregate" (fun _ ->
+    ordinary "f : Option Int -> (Unit -> Unit) -> Option Int\nlet f x k =\n  let pair = (x, 1)\n  let _ = k ()\n  match pair with | (first, _) -> first"),
+  Test.test "an escape edit agrees with a clean compilation and revert" change
+]

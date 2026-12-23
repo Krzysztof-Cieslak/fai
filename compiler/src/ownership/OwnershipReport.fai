@@ -67,7 +67,7 @@ let block calls fn live item =
   let entered = List.filter (fun id -> Set.member id fn.loans) initial
   let alias step =
     match step with
-    | Owned.Eval binding _ -> if Set.member binding.id fn.cursors then [binding.id] else []
+    | Owned.Eval binding _ -> if Set.member binding.id fn.loans then [binding.id] else []
     | _ -> []
   let retained = List.append entered (List.concatMap alias item.steps)
   let next label =

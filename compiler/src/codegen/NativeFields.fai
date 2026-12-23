@@ -36,7 +36,10 @@ let group counts loans steps =
     match Dict.get owner counts with
     | Some (ValueShape.Fixed fields as kind) ->
       if ValueShape.transferable kind && width = List.length fields && not (Set.member owner loans) then
-        collect owner width 0 [] steps
+        match collect owner width 0 [] steps with
+        | Some group ->
+          if List.any (fun id -> Set.member id loans) group.fields then None else Some group
+        | None -> None
       else
         None
     | _ -> None

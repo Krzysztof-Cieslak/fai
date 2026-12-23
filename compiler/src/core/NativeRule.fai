@@ -22,8 +22,8 @@ let shape op =
   | DataOp.RawOrder -> sig [i, i] i
   | DataOp.UnsignedPower _ _ _ -> sig [i] i
   | DataOp.ByteAt _ -> sig [v, i] i
-  | DataOp.Get elem _ -> sig [v, i] (rep elem)
-  | DataOp.SetAt elem _ -> sig [v, i, rep elem] v
+  | DataOp.Get elem _ | DataOp.TakeSlot elem _ -> sig [v, i] (rep elem)
+  | DataOp.SetAt elem _ | DataOp.PutSlot elem _ -> sig [v, i, rep elem] v
   | DataOp.Push elem | DataOp.PushReserved elem _ -> sig [v, rep elem] v
   | DataOp.PushImmediate _ -> sig [v, i] v
   | DataOp.Reserve -> sig [i] v

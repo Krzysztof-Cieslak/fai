@@ -1,0 +1,217 @@
+module OwnershipGraphTests
+
+let options = { FunctionalOptimize.enabled with inline = false, tokens = false }
+
+let lowered source =
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) db
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    if OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def) then
+      Some def
+    else
+      None
+  | _ -> None
+
+let check source predicate =
+  match lowered source with
+  | Some def -> Expect.isTrue source (predicate def)
+  | None -> Expect.fail source
+
+let steps fn = List.concatMap (fun b -> b.steps) fn.blocks
+
+let actions fn =
+  let account step =
+    match step with
+    | Owned.Eval _ _ -> []
+    | _ -> [step]
+  List.concatMap account (steps fn)
+
+let returned source mask =
+  check source (fun def ->
+    match def.entry.blocks with
+    | [{ exit = Anf.Return 0, steps = [] | _ }] -> def.entry.signature.borrowed = mask
+    | _ -> false)
+
+let arithmetic _ =
+  check "let f x y = x + y" (fun def ->
+    match def.entry.blocks with
+    | [{ exit = Anf.Return result, steps = [Owned.Eval { id, op = Anf.Arithmetic "+" 0 1 | _ } None] | _ }] ->
+      id = result && Dict.get id def.entry.original.repr = Some Anf.Raw
+    | _ -> false)
+
+let reused _ =
+  check "let f a =\n  let b = a + 1\n  b + b" (fun def ->
+    match steps def.entry with
+    | [Owned.Eval { op = Anf.Literal 1 | _ } _, Owned.Eval { id, op = Anf.Arithmetic "+" 0 _ | _ } _, Owned.Eval { op = Anf.Arithmetic "+" left right | _ } _] ->
+      left = id && right = id && Dict.get id def.entry.original.repr = Some Anf.Raw
+    | _ -> false)
+
+let generic _ =
+  check "let f a =\n  let b = a\n  (a, b)" (fun def ->
+    match steps def.entry with
+    | [Owned.Dup 0, Owned.Eval { op = Anf.Make 0 [0, 0] | _ } None] -> true
+    | _ -> false)
+
+let capture _ =
+  let twice body =
+    match steps body with
+    | [Owned.Dup 0, Owned.Eval { id, op = Anf.Apply 0 [1] | _ } _, Owned.Dup 0, Owned.Eval { op = Anf.Apply 0 [arg] | _ } _] ->
+      id = arg && body.original.captures = [0]
+    | _ -> false
+  check "let f g = fun x -> g (g x)" (fun def ->
+    match (steps def.entry, Dict.values def.lambdas) with
+    | ([Owned.Eval { op = Anf.Closure _ [0] | _ } None], [body]) ->
+      twice body && Dict.values def.entry.closures = [ClosureUse.Heap]
+    | _ -> false)
+
+let alias _ =
+  check "let f a =\n  let copy = a\n  fun x -> (copy, x)" (fun def ->
+    match (steps def.entry, Dict.values def.lambdas) with
+    | ([Owned.Eval { op = Anf.Closure _ [0] | _ } None], [body]) ->
+      body.original.captures = [0] && actions body = [Owned.Dup 0]
+    | _ -> false)
+
+let shape _ =
+  let fields = ValueShape.Fixed [ValueShape.Uniform, ValueShape.Immediate]
+  check "f : String * Bool -> String * Bool\nlet f pair =\n  let alias = pair\n  alias" (fun def ->
+    List.isEmpty (steps def.entry) && Dict.get 0 def.entry.original.counts = Some fields)
+
+let bridge _ =
+  let source =
+    "let identity x = x\nf : Int -> Int\nlet f value =\n  let alias = value\n  identity alias"
+  check source (fun def ->
+    match steps def.entry with
+    | [Owned.Eval { id, op = Anf.Box 0 | _ } _, Owned.Eval { id = result, op = Anf.Direct _ [arg] | _ } _, Owned.Eval { op = Anf.Unbox raw | _ } _, Owned.Drop released] ->
+      id = arg && result = raw && released = result
+    | _ -> false)
+
+let conflict _ =
+  let raw = Anf.begin [Anf.Raw]
+  let (_, invalid) = Anf.coerce 1 Anf.Real 0 raw
+  let niche = Anf.begin [Anf.Niche]
+  let (_, changed) = Anf.coerce 1 Anf.PointerOption 0 niche
+  Expect.isTrue "incompatible locals cannot share a register" (invalid.errors = [
+    "mismatched scalar representations"
+  ] && List.map (fun b -> b.op) changed.bindings = [Anf.OptionCast 0])
+
+let lend _ =
+  let source =
+    "let len xs = match xs with | [] -> 0 | _ :: rest -> 1 + len rest\nlet f xs = len xs + len xs"
+  let callee s =
+    match s with
+    | Owned.Eval { op = Anf.Direct target [0] | _ } _ -> target = Global.name "M" "len"
+    | _ -> false
+  check source (fun def ->
+    def.entry.signature.borrowed = [
+      true
+    ] && List.isEmpty (actions def.entry) && List.length (List.filter callee (steps def.entry)) = 2)
+
+let corrupt source omit expected =
+  let rejected def =
+    let keep b = { b with steps = List.filter (fun item -> not (omit item)) b.steps }
+    let altered = { def.entry with blocks = List.map keep def.entry.blocks }
+    altered.blocks <> def.entry.blocks && OwnershipVerify.function def.calls altered = Err expected
+  check source rejected
+
+let expired _ =
+  corrupt "let second x y = y\nlet f x = second x x" (fun s ->
+    s = Owned.Dup 0) "loan expired during call"
+
+let absent _ =
+  let omit item =
+    match item with
+    | Owned.Eval { op = Anf.Direct { binding = "text" | _ } [] | _ } _ -> true
+    | _ -> false
+  corrupt "let text = \"sample\"\nlet f () = text = \"sample\"" omit "read after release or before definition"
+
+let width source expected =
+  let db =
+    FunctionalBackend.configure { FunctionalOptimize.enabled with
+      staticData = false
+    } (DataTests.source source)
+  let (_, answer) = Query.get (FunctionalBackend.Convention (Global.name "M" "f")) db
+  match answer.result with
+  | Ok (FunctionalBackend.Abi facts) -> Expect.isTrue source (facts.reuse = expected)
+  | _ -> Expect.fail source
+
+let spread _ =
+  let source = "f : Float * Float -> List Int\nlet f _ = [42]"
+  let enabled = { FunctionalOptimize.enabled with staticData = false }
+  ScalarCodeTests.configured enabled source (fun entry ->
+    entry.signature.params = [
+      Machine.I64,
+      Machine.F64,
+      Machine.F64
+    ] && List.member "fai_reuse_compact2" (ScalarCodeTests.calls entry))
+
+let pair = "f : Float * Float -> Float * Float\nlet f pair = pair"
+
+let boxed _ =
+  check pair (fun def ->
+    match NativeBatch.emit def with
+    | Ok { functions = entry :: wrapper :: _ | _ } ->
+      entry.signature.returns = [
+        Machine.F64,
+        Machine.F64
+      ] && wrapper.signature.returns = [
+        Machine.I64
+      ] && List.member "fai_make_data_scalar" (ScalarCodeTests.calls wrapper)
+    | _ -> false)
+
+let whole _ =
+  let source =
+    "interface Thing =\n  a : Unit -> Int\n  b : Unit -> Int\nlet inst = { Thing with a u = 1, b u = 2 }\nlet sum () = inst.a () + inst.b ()\nlet f r = sum () + r.key"
+  let settings = { options with dictionaries = false }
+  let run =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.configure settings (DataTests.source source))
+  let valid name =
+    let id = Global.name "M" name
+    let (_, result) = Query.get (FunctionalBackend.OwnershipOf id) run.db
+    match result.result with
+    | Ok (FunctionalBackend.Function def) ->
+      OwnershipVerify.check def = Ok () && Dict.member (Global.text id) run.output.objects
+    | _ -> false
+  Expect.isTrue "verify every definition including both lifted methods" (List.isEmpty run.output.diagnostics && List.all valid [
+    "inst",
+    "sum",
+    "f"
+  ])
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "ownership and representation boundaries" [
+  Test.test "identity transfers the original owner" (fun _ -> returned "let f x = x" [false]),
+  Test.test "the caller keeps the unused argument" (fun _ -> returned "let f x y = x" [
+    false,
+    true
+  ]),
+  Test.test "two raw operands need no count operations" arithmetic,
+  Test.test "a repeated raw sum uses one register twice" reused,
+  Test.test "two uniform results acquire exactly one more owner" generic,
+  Test.test "a generic alias has no conversion" (fun _ -> returned "let f x =\n  let alias = x\n  alias" [
+    false
+  ]),
+  Test.test "a captured alias refers to the original environment slot" alias,
+  Test.test "the surviving register keeps the complete field classification" shape,
+  Test.test "a scalar entering generic code retains its conversion" bridge,
+  Test.test "conflicting layouts cannot silently coalesce" conflict,
+  Test.test "each application borrows the captured callback from its environment" capture,
+  Test.test "both calls borrow one list without any count changes" lend,
+  Test.test "a transferred argument cannot invalidate an earlier loan" expired,
+  Test.test "a forced value must exist before its first loan" absent,
+  Test.test "a whole program verifies every method and its forcing sites" whole,
+  Test.test "a three-field tuple requests three slots" (fun _ ->
+    width "let f x = (x,x,x)" (Some 3)),
+  Test.test "a scalar result requests no storage" (fun _ -> width "let f x = x + 1" None),
+  Test.test "a list cell requests two slots" (fun _ -> width "let f x = [x]" (Some 2)),
+  Test.test "the token and unused spread input have disjoint slots" spread,
+  Test.test "the first-class bridge reconstructs a Float pair" boxed,
+  Test.test "the direct result stays in Float registers" (fun _ ->
+    ScalarCodeTests.inspect pair (fun entry ->
+      entry.signature.returns = [
+        Machine.F64,
+        Machine.F64
+      ] && List.isEmpty (ScalarCodeTests.calls entry)))
+]

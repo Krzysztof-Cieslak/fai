@@ -7,11 +7,54 @@ internal type Layout =
   | General
   | Constant Int
   | Bit Int
+  | OneBox Int
   | Immediate
   | Compact
   | Mixed
 
-let small item = item.tag >= 0 && item.tag <= 2047 && item.count >= 0 && item.count <= 8
+internal type Ordinals =
+  | Absent
+  | Single Int
+  | Several
+
+internal type Domain = { boxed : Ordinals, compact : Bool, immediate : Ordinals }
+
+let combine left right =
+  match (left, right) with
+  | (Absent, values) | (values, Absent) -> values
+  | _ -> if left = right then left else Several
+
+internal union : Domain -> Domain -> Domain
+let union left right = {
+  boxed = combine left.boxed right.boxed,
+  compact = left.compact && right.compact,
+  immediate = combine left.immediate right.immediate
+}
+
+let empty = { boxed = Absent, compact = true, immediate = Absent }
+
+// At most eight slots means that every possible scalar bitmap fits.
+// A single boxed ordinal needs no header access, even for a wide payload.
+let add seen item =
+  if item.count = 0 then
+    union seen { empty with immediate = Single item.tag }
+  else
+    let small = item.tag >= 0 && item.tag <= 2047 && item.count > 0 && item.count <= 8
+    union seen { empty with boxed = Single item.tag, compact = small }
+
+internal domain : List Algebra.Alternative -> Domain
+let domain family = List.foldl add empty family
+
+internal layout : Domain -> Layout
+let layout facts =
+  match (facts.boxed, facts.immediate) with
+  | (Absent, Absent) -> General
+  | (Single tag, Absent) | (Absent, Single tag) -> Constant tag
+  | (Single _, Single tag) -> Bit tag
+  | (Single tag, Several) -> OneBox tag
+  | (Absent, Several) -> Immediate
+  | (Several, Absent) -> if facts.compact then Compact else General
+  | (Several, _) -> if facts.compact then Mixed else General
 
 internal classify : List Algebra.Alternative -> Layout
 let classify family =
@@ -21,14 +64,5 @@ let classify family =
   | [a, b] ->
     if a.count = 0 && b.count > 0 then
       Bit a.tag
-    else if b.count = 0 && a.count > 0 then Bit b.tag else header family
-  | _ -> header family
-
-// At most eight slots means that every possible scalar bitmap fits.
-// A larger shape may use an extended header and needs the general read.
-let header family =
-  if List.all (fun c -> c.count = 0) family then
-    Immediate
-  else if not (List.all small family) then
-    General
-  else if List.any (fun c -> c.count = 0) family then Mixed else Compact
+    else if b.count = 0 && a.count > 0 then Bit b.tag else layout (domain family)
+  | _ -> layout (domain family)

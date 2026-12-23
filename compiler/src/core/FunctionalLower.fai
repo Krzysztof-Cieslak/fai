@@ -9,6 +9,8 @@ type Context = {
   local : LocalEvidence.Info,
   methods : StaticMethods.Index,
   options : FunctionalOptimize.Options,
+  peel : ScalarPeel.Policy,
+  producers : FunctionalOptimize.Helpers,
   routes : Dict Int TailCells.Route,
   self : Bool,
   shape : Anf.Shape,
@@ -192,6 +194,8 @@ let helperContext ctx helper = { ctx with
   keys = [],
   lambdas = Dict.empty,
   local = LocalEvidence.analyze helper,
+  peel = ScalarPeel.none,
+  producers = Dict.empty,
   routes = Dict.empty,
   self = false,
   shape = Anf.shapeFor helper.layouts ctx.options helper.signature,
@@ -217,9 +221,19 @@ let direct ctx names site reference name target args builder =
     let (offsets, first) =
       RecordLayout.supply ctx.typed (evidence ctx names) reference sig.scheme builder
     let (inputs, next) = Anf.adapt site shape.inputs (List.append offsets args) first
-    match helperFor ctx name next.budget with
-    | Some helper -> inlineBody ctx helper inputs next
-    | None -> Anf.add site shape.output (Anf.Direct name inputs) next
+    let policy = ctx.peel
+    if policy.depth > 0 && name = ctx.typed.body.id && next.budget >= 64 + policy.cost then
+      let nested = { ctx with peel = { policy with depth = policy.depth - 1 }, self = false }
+      let body = ctx.typed.body
+      let charged = { next with budget = next.budget - policy.cost }
+      let (bound, ready) =
+        MatchLower.parameters (matching nested) Dict.empty body.parameters inputs charged
+      let (result, done) = returnedValue nested bound body.root ready
+      Anf.coerce site shape.output result done
+    else
+      match helperFor ctx name next.budget with
+      | Some helper -> inlineBody ctx helper inputs next
+      | None -> Anf.add site shape.output (Anf.Direct name inputs) next
   | FunctionInfo.Missing problem -> Anf.error problem.message builder
 
 indirect : Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
@@ -281,6 +295,62 @@ let unroll ctx names site loop items builder =
     | _ -> Anf.error "unexpected literal consumer" next
   List.foldl step (seed, b) strict
 
+items : Context -> EnvMap -> Int -> Build -> List Int * Build
+let items ctx names site builder =
+  let body = ctx.typed.body
+  match Dict.get (FunctionalOptimize.bare body site) body.nodes with
+  | Some (Functional.ListValue entries) -> values ctx names entries [] builder
+  | Some (Functional.Sequence statements result) ->
+    let (locals, a) = bindings ctx names statements builder
+    items ctx locals result a
+  | Some (Functional.Match input [arm]) ->
+    let (id, a) = value ctx names input builder
+    let (locals, b) = MatchLower.pattern (matching ctx) names arm.pattern id a
+    items ctx locals arm.body b
+  | _ -> ([], Anf.fail "missing literal list result" builder)
+
+strictItems : Context -> EnvMap -> Int -> OrderedFold.Source -> Build -> List Int * Build
+let strictItems ctx names site source builder =
+  match source with
+  | OrderedFold.Items ids -> values ctx names ids [] builder
+  | OrderedFold.Producer helper args ->
+    let nested = helperContext ctx helper
+    let (inputs, a) = values ctx names args [] builder
+    let (adapted, b) = Anf.adapt site nested.shape.inputs inputs a
+    let (locals, c) =
+      MatchLower.parameters (matching nested) Dict.empty helper.body.parameters adapted b
+    items nested locals helper.body.root c
+
+let knownCallback ctx id =
+  match FunctionalOptimize.direct ctx.typed.body id with
+  | Some name ->
+    match Dict.get name ctx.typed.targets with
+    | Some (FunctionInfo.Function sig) ->
+      if sig.arity = 2 && List.isEmpty (OffsetEvidence.keys sig.scheme) then
+        Some (Pipeline.Named (FunctionalOptimize.bare ctx.typed.body id) name)
+      else
+        None
+    | _ -> None
+  | None -> None
+
+ordered : Context -> EnvMap -> Int -> OrderedFold.Recipe -> Build -> Int * Build
+let ordered ctx names site recipe builder =
+  let charged = { builder with budget = builder.budget - recipe.cost }
+  let known = knownCallback ctx recipe.callback
+  let (fn, a) =
+    if Option.isSome known then (-1, charged) else value ctx names recipe.callback charged
+  let (seed, b) = value ctx names recipe.initial a
+  let (inputs, c) = strictItems ctx names site recipe.source b
+  let step pair item =
+    let (acc, start) = pair
+    let args = if recipe.backwards then [item, acc] else [acc, item]
+    let (answer, next) =
+      match known with
+      | Some callback -> invoke ctx ctx.failure names callback args start
+      | None -> apply site fn args start
+    Anf.coerce site (representation ctx site) answer next
+  List.foldl step (seed, c) (if recipe.backwards then List.reverse inputs else inputs)
+
 application : Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
 let application ctx names site head args builder =
   let environment = {
@@ -289,20 +359,37 @@ let application ctx names site head args builder =
     options = ctx.options,
     typed = ctx.typed
   }
+  let prefix = if ctx.self then Pipeline.reversedPrefix environment site else None
+  match prefix with
+  | Some operands ->
+    let (inputs, next) = values ctx names operands [] builder
+    intrinsic site (FunctionInfo.Builtin Primitive.reversePrefix) inputs next
+  | None -> ordinaryApplication environment ctx names site head args builder
+
+ordinaryApplication : Pipeline.Context -> Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
+let ordinaryApplication environment ctx names site head args builder =
   let loop = if ctx.self then Pipeline.identify environment site else None
+  let literal =
+    Option.andThen (fun recipe -> Pipeline.unroll environment recipe builder.budget) loop
+  match (loop, literal) with
+  | (Some recipe, Some (items, cost)) -> unroll ctx names site recipe items { builder with
+    budget = builder.budget - cost
+  }
+  | _ ->
+    match OrderedFold.identify environment ctx.producers site builder.budget with
+    | Some recipe -> ordered ctx names site recipe builder
+    | None -> applicationBody loop ctx names site head args builder
+
+applicationBody : Option Pipeline.Loop -> Context -> EnvMap -> Int -> Int -> List Int -> Build -> Int * Build
+let applicationBody loop ctx names site head args builder =
   match loop with
   | Some recipe ->
-    match Pipeline.unroll environment recipe builder.budget with
-    | Some (items, cost) -> unroll ctx names site recipe items { builder with
-      budget = builder.budget - cost
+    let hooks = {
+      hidden = OffsetEvidence.slots ctx.keys,
+      invoke = invoke ctx,
+      read = value ctx names
     }
-    | None ->
-      let hooks = {
-        hidden = OffsetEvidence.slots ctx.keys,
-        invoke = invoke ctx,
-        read = value ctx names
-      }
-      CollectionLower.lower ctx.typed.body.id site ctx.options (representation ctx site) hooks names recipe builder
+    CollectionLower.lower ctx.typed.body.id site ctx.options (representation ctx site) hooks names recipe builder
   | None ->
     let choice =
       if ctx.options.dictionaries && not (Dict.isEmpty ctx.typed.selections) then
@@ -352,6 +439,8 @@ let dispatch ctx names actuals finish choice builder =
       keys = [],
       lambdas = Dict.empty,
       local = LocalEvidence.analyze typed,
+      peel = ScalarPeel.none,
+      producers = Dict.empty,
       typed = typed
     }
     let (bound, b) =
@@ -819,8 +908,92 @@ let cases ctx names dest input observed arms builder =
     let c = into ctx locals dest first.body b
     if List.isEmpty rest then c else cases ctx names dest input observed rest (Anf.enter failure c)
 
+type Routes = {
+  absent : Anf.Label,
+  arms : DemandedResult.Choice,
+  context : MatchLower.Context,
+  present : Anf.Label,
+  reps : List Anf.Rep,
+  site : Int,
+  slots : List Int
+}
+
+let send routes bound builder =
+  let values = List.map (argument bound) routes.slots
+  let (args, next) = Anf.adapt routes.site routes.reps values builder
+  Anf.jump routes.present args next
+
+// Constructor and call paths meet at the arm entry. The arm body and
+// its captures have just one copy even when several paths produce Some.
+produce : Context -> EnvMap -> Routes -> DemandedResult.ResultPath -> Build -> Build
+let produce ctx names routes path builder =
+  match path with
+  | DemandedResult.Present ids ->
+    let (items, a) = values ctx names ids [] builder
+    let (bound, b) = MatchLower.parameters routes.context Dict.empty routes.arms.fields items a
+    send routes bound b
+  | DemandedResult.Absent -> Anf.jump routes.absent [] builder
+  | DemandedResult.If test left right ->
+    let (condition, a) = value ctx names test builder
+    let (yes, b) = Anf.reserve [] a
+    let (no, c) = Anf.reserve [] b
+    let d = produce ctx names routes left (Anf.enter yes (Anf.branch condition yes no c))
+    produce ctx names routes right (Anf.enter no d)
+  | DemandedResult.Bind statements next ->
+    let (locals, a) = bindings ctx names statements builder
+    produce ctx locals routes next a
+  | DemandedResult.Other site ->
+    let (result, a) = value ctx names site builder
+    let (bound, b) =
+      MatchLower.pattern routes.context Dict.empty routes.arms.present.pattern result a
+    send routes bound b
+
+optional : Context -> EnvMap -> Destination -> Int -> DemandedResult.Recipe -> Build -> Build
+let optional ctx names dest input recipe builder =
+  let selected = recipe.choice
+  let slots =
+    List.map (fun pair ->
+      match pair with
+      | (id, _) -> id) selected.slots
+  let reps =
+    List.map (fun pair ->
+      match pair with
+      | (_, rep) -> rep) selected.slots
+  let (present, a) = Anf.reserve reps { builder with budget = builder.budget - recipe.cost }
+  let (absent, b) = Anf.reserve [] a
+  let routes = {
+    absent = absent,
+    arms = selected,
+    context = { failure = absent, keys = ctx.keys, typed = ctx.typed },
+    present = present,
+    reps = reps,
+    site = input,
+    slots = slots
+  }
+  let c =
+    match recipe.producer with
+    | None -> produce ctx names routes recipe.path b
+    | Some (fn, args) ->
+      let (actual, first) = values ctx names args [] b
+      let nested = helperContext ctx fn
+      let (inputs, next) = Anf.adapt input nested.shape.inputs actual first
+      let (bound, ready) =
+        MatchLower.parameters (matching nested) Dict.empty fn.body.parameters inputs next
+      produce nested bound routes recipe.path ready
+  let d = into ctx names dest selected.absent (Anf.enter absent c)
+  let locals = Dict.union (Dict.fromList (List.zip slots present.params)) names
+  into ctx locals dest selected.present.body (Anf.enter present d)
+
 choice : Context -> EnvMap -> Destination -> Int -> List Functional.Arm -> Build -> Build
 let choice ctx names dest input arms builder =
+  let demanded =
+    DemandedResult.identify ctx.options ctx.typed ctx.producers input arms builder.budget
+  match demanded with
+  | Some recipe -> optional ctx names dest input recipe builder
+  | None -> ordinaryChoice ctx names dest input arms builder
+
+ordinaryChoice : Context -> EnvMap -> Destination -> Int -> List Functional.Arm -> Build -> Build
+let ordinaryChoice ctx names dest input arms builder =
   let simplified =
     if ctx.options.constructors then FunctionalOptimize.eliminate ctx.typed input arms else None
   match simplified with
@@ -1030,7 +1203,12 @@ let lower ctx index captures params root =
     let known = if index < 0 then parameterCounts ctx.typed fn else fn
     let optimized =
       if ctx.self && ctx.options.loops then ScalarLoops.optimize final known else known
-    (IndexProof.optimize ctx.options optimized, final.generated)
+    let privateCells =
+      if ctx.options.spread && ctx.options.constructors then
+        LocalCells.optimize optimized
+      else
+        optimized
+    (IndexProof.optimize ctx.options privateCells, final.generated)
   Result.map complete (Anf.function index ctx.shape env args final)
 
 lift : Context -> Int -> FreeVariables.Lambda -> Result (Dict Int Anf.Function) String -> Result (Dict Int Anf.Function) String
@@ -1043,6 +1221,7 @@ let lift ctx index info acc =
     let shape = { inputs = Anf.words arity, output = Anf.Word }
     let nested = { ctx with
       keys = List.append frame.captured frame.own,
+      peel = ScalarPeel.none,
       routes = Dict.empty,
       self = false,
       shape = shape
@@ -1094,17 +1273,55 @@ let relocate ctx used index method previous =
         | None -> Err "missing relocated method"
 
 internal definition : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
-let definition options helpers typed = specialize options helpers Dict.empty typed
+let definition options helpers typed = specialize options helpers Dict.empty Dict.empty typed
 
-internal specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionInfo.Typed -> Result Anf.Definition String
-let specialize options helpers factories source =
-  let typed = FunctionAliases.expose source
+// A scalar entry may call another generated level, or inline a leaf. Emit
+// only members still reachable from actual calls, including a call in
+// another generated body. The ordinary call graph and ownership queries
+// determine each member's convention from its shortened signature.
+members : FunctionalOptimize.Options -> ScalarVariants.Family -> List Global.Name -> Anf.Definition -> Result Anf.Definition String
+let members options family pending def =
+  match pending with
+  | [] -> Ok def
+  | id :: rest ->
+    match Dict.get id family.members with
+    | None -> members options family rest def
+    | Some typed ->
+      if Dict.member id def.generated then
+        members options family rest def
+      else
+        match specialize options family.leaves Dict.empty Dict.empty typed with
+        | Err reason -> Err reason
+        | Ok variant ->
+          let next = { def with
+            generated = Dict.insert id variant.entry def.generated,
+            targets = Dict.union def.targets variant.targets
+          }
+          members options family (List.append (CallFacts.calls variant) rest) next
+
+internal family : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> ScalarVariants.Family -> Result Anf.Definition String
+let family options helpers factories producers variants =
+  let available = Dict.union variants.leaves helpers
+  match specialize options available factories producers variants.caller with
+  | Err reason -> Err reason
+  | Ok def ->
+    if Dict.isEmpty variants.members then
+      Ok def
+    else
+      let nested _ fn calls =
+        let entry = { def with entry = fn, lambdas = Dict.empty }
+        List.append (CallFacts.calls entry) calls
+      let targets = Dict.foldl nested (CallFacts.calls def) def.generated
+      members options variants targets def
+
+context : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Context
+let context options helpers factories producers typed =
   let local = LocalEvidence.analyze typed
   let lambdas = Dict.map (capture local) (FreeVariables.collect typed.body)
   let shape = Anf.shapeFor typed.layouts options typed.signature
   let routes =
     if options.loops && shape.output = Anf.Word then TailCells.analyze helpers typed else Dict.empty
-  let ctx = {
+  {
     factories = factories,
     failure = { id = -1, params = [] },
     helpers = helpers,
@@ -1113,11 +1330,36 @@ let specialize options helpers factories source =
     local = local,
     methods = StaticMethods.collect lambdas helpers,
     options = options,
+    peel = ScalarPeel.policy options shape typed.body,
+    producers = producers,
     routes = routes,
     self = true,
     shape = shape,
     typed = typed
   }
+
+internal repeated : FunctionalOptimize.Options -> FunctionInfo.Typed -> MapIterations.Loop -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
+let repeated options typed loop helpers step =
+  let ctx = context options helpers Dict.empty Dict.empty typed
+  let transition failure item builder =
+    inlineBody { ctx with failure = failure } step [item] builder
+  let definition pair =
+    let (entry, generated) = pair
+    {
+      entry = parameterCounts typed entry,
+      generated = generated,
+      id = typed.body.id,
+      lambdas = Dict.empty,
+      scan = None,
+      targets = Dict.foldl merge (Dict.union step.targets typed.targets) helpers
+    }
+  Result.map definition (RepeatedMap.lower options typed loop transition)
+
+internal specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
+let specialize options helpers factories producers source =
+  let typed = FunctionAliases.expose (ChunkFold.expose options source)
+  let ctx = context options helpers factories producers typed
+  let lambdas = ctx.lambdas
   match lower ctx (-1) [] typed.body.parameters typed.body.root with
   | Err message -> Err message
   | Ok (entry, generated) ->
@@ -1127,7 +1369,8 @@ let specialize options helpers factories source =
     match Dict.foldl copy own ctx.methods.methods with
     | Err message -> Err message
     | Ok lifted ->
-      let targets = Dict.foldl merge (Dict.foldl merge typed.targets helpers) factories
+      let existing = Dict.foldl merge (Dict.foldl merge typed.targets helpers) factories
+      let targets = Dict.foldl merge existing producers
       let complete = Dict.insert write (FunctionInfo.Primitive FunctionInfo.Write) targets
       let live = reachable lifted roots Dict.empty
       Ok {
@@ -1135,6 +1378,6 @@ let specialize options helpers factories source =
         generated = generated,
         id = typed.body.id,
         lambdas = live,
-        scan = BorrowScan.infer typed.signature entry,
+        scan = BorrowScan.infer typed.layouts.plain typed.signature entry,
         targets = complete
       }

@@ -73,6 +73,7 @@ pub(crate) fn functions() -> Addresses {
         fai_std_to_niche_b,
         fai_niche_b_to_std,
         fai_data_peek,
+        fai_list_reverse_prefix,
         fai_string_concat,
         fai_string_append_int_raw,
         fai_int_to_string,

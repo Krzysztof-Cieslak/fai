@@ -1,0 +1,153 @@
+module ScalarRecursionTests
+
+let options = FunctionalOptimize.enabled
+
+let name = Global.name "M" "f"
+
+let ack =
+  "let f m n = if m = 0 then n + 1 else if n = 0 then f (m - 1) 1 else f (m - 1) (f m (n - 1))"
+
+let fib = "let f n = if n <= 1 then n else f (n - 1) + f (n - 2)"
+
+let lower text configured =
+  let db = FunctionalBackend.configure configured (DataTests.source text)
+  let (_, answer) = Query.get (FunctionalBackend.Lower name) db
+  match answer.result with
+  | Ok (FunctionalBackend.Body fn) -> Some fn.entry
+  | _ -> None
+
+let cost fn = List.sum (List.map (fun block -> 1 + List.length block.bindings) fn.blocks)
+
+let residual target fn =
+  let self b =
+    match b.op with
+    | Anf.Direct id _ -> id = target
+    | _ -> false
+  List.any (fun block -> List.any self block.bindings) fn.blocks
+
+let compareBodies text predicate =
+  match (lower text { options with inline = false }, lower text options) with
+  | (Some before, Some after) ->
+    Expect.isTrue text (before.shape = after.shape && predicate before after)
+  | _ -> Expect.fail ("missing recursion: " ++ text)
+
+let ordinary text = compareBodies text (fun before after -> before = after)
+
+let expand text factor =
+  compareBodies text (fun before after ->
+    cost after > factor * cost before && cost after <= cost before + 224 && residual name after)
+
+let levels step =
+  "let descend level n = if level = 0 then n else if n = 0 then descend (level " ++ step ++ ") 1 else descend level (n - 1)\n"
+
+let use control = "let f n = descend " ++ control ++ " n"
+
+let input control = levels "- 1" ++ use control
+
+let initial = FunctionalBackend.empty 4096
+
+let run text old =
+  let db = FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ text)) old
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+
+let body result =
+  let (_, reply) = Query.get (FunctionalBackend.Lower name) result.db
+  match reply.result with
+  | Ok (FunctionalBackend.Body def) -> Some def
+  | _ -> None
+
+let inspect text predicate =
+  let result = run text initial
+  let errors = List.map (fun d -> d.issue.message) result.output.diagnostics
+  match body result with
+  | Some def ->
+    Expect.isTrue (text ++ String.join "; " errors) (List.isEmpty errors && Dict.member "M.f" result.output.objects && predicate def)
+  | _ -> Expect.fail ("missing caller: " ++ String.join "; " errors)
+
+let shared text =
+  inspect text (fun def ->
+    Dict.isEmpty def.generated && residual (Global.name "M" "descend") def.entry)
+
+let values n def =
+  let signature fn =
+    fn.shape = { inputs = [Anf.Raw], output = Anf.Raw } && List.length fn.arguments = 1
+  let owned target = Global.owner target = Some name
+  Dict.size def.generated = n && List.all owned (Dict.keys def.generated) && List.all signature (Dict.values def.generated)
+
+let bounded _ =
+  inspect (input "8") (fun def ->
+    values 8 def && List.any (residual (Global.name "M" "descend")) (Dict.values def.generated))
+
+let prefix _ =
+  let text =
+    "let descend m n = if m = 0 then n + 1 else if n = 0 then descend (m-1) 1 else descend (m-1) (descend m (n-1))\n" ++ use "3"
+  inspect text (fun def ->
+    values 3 def && residual (Global.loop name (-1)) def.entry && not (List.any (residual (Global.name "M" "descend")) (Dict.values def.generated)))
+
+let edit before after lowered =
+  let first = run before initial
+  let next = run after first.db
+  let fresh = run after initial
+  let revert = run before next.db
+  let ran key = List.member key next.trace.runs
+  Expect.isTrue after (List.isEmpty first.output.diagnostics && List.isEmpty next.output.diagnostics && next.output = fresh.output && revert.output = first.output && ran (FunctionalBackend.ScalarTemplate (Global.name "M" "descend")) && ran (FunctionalBackend.Lower name) = lowered)
+
+let changed _ =
+  let text term =
+    "let descend m n = if m = 0 then n + " ++ term ++ " else descend (m - 1) (n + m)\n" ++ use "3"
+  let before = text "1"
+  let after = text "2"
+  let object text = Dict.get "M.f$loop$-3" (run text initial).output.objects
+  if object before = object after then
+    Expect.fail "a changed leaf must reach its specialized caller"
+  else
+    edit before after true
+
+let members _ =
+  inspect (levels "- 1" ++ "let f n = descend 2 n + descend 3 n + descend 2 n") (values 3)
+
+let wide _ =
+  let text =
+    "let descend m a b c = if m = 0 then a + b + c else descend (m-1) b c a\nlet f n = descend 2 n 1 2"
+  let triple fn = fn.shape = { inputs = [Anf.Raw, Anf.Raw, Anf.Raw], output = Anf.Raw }
+  inspect text (fun def ->
+    Dict.size def.generated = 2 && List.all triple (Dict.values def.generated))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "bounded scalar recursion" [
+  Test.test "branching calls expand within one shared budget" (fun _ -> expand fib 4),
+  Test.test "four argument bindings share the same limit" (fun _ ->
+    expand "let f n a b c = if n <= 0 then a + b + c else f (n-1) a b c + f (n-1) c b a" 4),
+  Test.test "mixed tail paths keep the loop" (fun _ -> ordinary ack),
+  Test.test "a list argument keeps its ownership boundary" (fun _ ->
+    ordinary "let f xs = match xs with | [] -> 0 | x :: rest -> x + f rest"),
+  Test.test "a linear integer sum keeps its accumulator" (fun _ ->
+    ordinary "let f n = if n <= 0 then 0 else 1 + f (n-1)"),
+  Test.test "a large branching body stays shared" (fun _ ->
+    ordinary ("let f n = if n <= 0 then 0 else f (n - 1) + f (n - 2) + " ++ String.join " + " (List.map (fun _ ->
+      "n") (List.range 0 50)))),
+  Test.test "a Float recurrence can peel one level" (fun _ ->
+    expand "let f n = if n = 0 then 0.25 else f (n - 1) * 0.5" 1),
+  Test.test "five scalars keep their original boundary" (fun _ ->
+    ordinary "let f n a b c d = if n = 0 then a + b + c + d else f (n - 1) a b c d + f (n - 2) d c b a"),
+  Test.test "eight specialized entries leave one ordinary fallback" bounded,
+  Test.test "the constant control disappears from recursive arguments" prefix,
+  Test.test "multiple call sites share each reachable level" members,
+  Test.test "arguments after the control retain source positions" wide,
+  Test.test "a dynamic control stays shared" (fun _ -> shared (input "n")),
+  Test.test "nine is outside the entry limit" (fun _ -> shared (input "9")),
+  Test.test "a negative level is never requested" (fun _ -> shared (input "(-1)")),
+  Test.test "a computed control keeps its evaluation" (fun _ -> shared (input "(8 / n)")),
+  Test.test "exported recursion retains its public boundary" (fun _ ->
+    shared ("public descend : Int -> Int -> Int\n" ++ input "3")),
+  Test.test "an increasing control is rejected" (fun _ -> shared (levels "+ 1" ++ use "3")),
+  Test.test "a trapping body keeps its call" (fun _ ->
+    shared ("let descend m n = if m = 0 then 3 / n else descend (m-1) n\n" ++ use "3")),
+  Test.test "effects prevent scalar specialization" (fun _ ->
+    shared ("foreign \"probe\" probe : Int -> Int / { Clock }\nlet descend m n = if m = 0 then probe n else descend (m-1) n\n" ++ use "3")),
+  Test.test "a copied base case updates the final entry and reverts" changed,
+  Test.test "an ineligible edit stops at the eligibility query" (fun _ ->
+    edit (levels "+ 1" ++ use "3") (levels "+ 2" ++ use "3") false),
+  Test.test "losing a proof removes obsolete entries" (fun _ ->
+    edit (input "3") (levels "+ 1" ++ use "3") true)
+]

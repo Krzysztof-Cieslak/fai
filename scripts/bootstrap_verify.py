@@ -40,6 +40,11 @@ def scalar_answers():
 CASES = {
     "ArrayLayouts": ("1\n1\n1\n1\n1\n-9223372036854775808\n1\n-9223372036854775808\n1\n"
                      "9223372036854775807\n42\n0\n1\n20000\n", "no-native"),
+    "BorrowedSlots": ("5\n0\n9223372036854775807\nold7\n4\nold-8\nmissing\n10\n5\n5\n0\n"
+                      "-9223372036854775808\nraw\n", "no-borrow"),
+    "MapMoves": ("1\n8192\n8191\n1\n0\n0\n24\n-9223372036854775808\n9223372036854775807\n"
+                 "9223372036854775807\n0\n-9223372036854775808\n9221120237041090626\n"
+                 "kept\n2\n1\n3\n60\n", "no-map-reuse"),
     "CallbackEntries": ("200001\n13\n2\n0\n1\n2\n3\n42\n4\n6\n10\n1.25\n-4611686018427387905\n"
                         "4611686018427387904\n-9223372036854775808\n9223372036854775807\n42\n52\n",
                         "no-callbacks"),
@@ -70,7 +75,18 @@ CASES = {
                      "same\n42:17:17!\nerror:17\n17:17\n17:17\n42\n171717\n"
                      "last\nvalue\n42:value:last\n2100000\n", "no-results"),
     "Ranges": ("lo\nhi\n1\n2\n3\n6\n0\n4\n1\n50000\n", "no-fusion"),
+    "Recursion": ("46368\n253\n2\n1\n2\n3\n312\n42\n-9223372036854775807\n8\n"
+                  "0.125\n3\n2\n1\n0\n1\n2\n", "no-inline"),
+    "Iterations": ("4.0\n6.0\n3.0\n1.0\n3.0\n6.0\n0\n10003.0\n-9223372036854775807\n"
+                   "-9223372036854775806\n0.25\n-9223372036854775808\n1.5\n30015\n4\n9\n14\n19\n53\n",
+                   "no-fusion"),
+    "OptionalTuples": ("-1\n-1\n43\n100020000\nkept:0kept\nλ!!:0λ!!\n"
+                       "1\n2\n12\n12\n3\n4\n14\n14\n0\n0\n14\n", "no-constructors"),
     "RowCallbacks": ("42\n42\n42\n42\n42\n84\nonce\n82\n", "no-inline"),
+    "TreeReaders": ("9223372036854775807\n42\n-9223372036854775808\n-1\n-1\n"
+                    "2\n200000\n-1\n199998\n10\n20\n30\n", "no-borrow"),
+    "SequenceOrder": ("100\n0\n1\n2\n3\n13\n12\n11\n321\n21\n48\n123\n0\n"
+                      "1\n2\n3\n101\n111\n103\n113\n428\n64\n1\n8256\n8256\n128\n0\n", "no-fusion"),
     "State": ("9223372036854775807:9223372036854775807\n"
               "-9223372036854775808:-9223372036854775808\n5:five\nshared\n"
               "9223372036854775807:owned\n1000000\n", "no-spread"),
@@ -143,6 +159,53 @@ def controls(name, enabled, disabled):
                   and optimized["entry"]["name"] not in optimized["imports"]
                   and enabled["objects"][name] != disabled["objects"][name],
                   f"{key}: missing generic array loop with Float and shared fallbacks")
+    elif name == "BorrowedSlots":
+        symbol = "BorrowedSlots.probe"
+        on, off = (set(result["native"][symbol]["imports"]) for result in (enabled, disabled))
+        check("fai_data_peek" in on and "fai_data_peek" not in off
+              and "fai_data_field" in off and "fai_data_field" not in on,
+              "expected the array and the nested fields to keep a single root owner")
+        check("fai_data_field" in enabled["native"]["BorrowedSlots.reader"]["imports"],
+              "an escaped closure must own the captured payloads")
+    elif name == "MapMoves":
+        required = {"fai_array_unique", "fai_array_take", "fai_array_put"}
+        operations = {symbol for item in enabled["native"].values() for symbol in item["imports"]}
+        fallback = {symbol for item in disabled["native"].values() for symbol in item["imports"]}
+        check(required <= operations and {"fai_array_take", "fai_array_put"}.isdisjoint(fallback),
+              "generic mapping did not move a private self-tagged slot")
+        check(savings >= 8192, "a mapped record still shares its cell with the private buffer")
+    elif name == "Recursion":
+        for key, count in (("run", 3), ("bounded", 8), ("shift", 2), ("shared", 2)):
+            prefix = f"Recursion.{key}$loop$-"
+            variants = [n for n in enabled["native"] if n.startswith(prefix)]
+            check(len(variants) == count and not any(n.startswith(prefix) for n in disabled["native"]),
+                  f"{key}: incorrect number of reachable scalar variants")
+        key = "Recursion.fib"
+        on, off = (run["native"][key] for run in (enabled, disabled))
+        check(on["blocks"] > 4 * off["blocks"] and on["selfCalls"] > off["selfCalls"] > 0,
+              "branching scalar recursion must keep its residual calls")
+    elif name == "Iterations":
+        def entries(run, key):
+            return [fn for name, fn in run["native"].items()
+                    if name.startswith(f"Iterations.{key}$loop$")]
+        for key, count in (("run", 3), ("count", 2), ("decay", 3)):
+            check(len(entries(enabled, key)) == count and len(entries(disabled, key)) <= 1,
+                  f"{key}: missing scalar iteration worker")
+        paired = [fn for fn in entries(enabled, "run") if len(fn["entry"]["returns"]) == 4]
+        check(len(paired) == 1 and paired[0]["entry"]["params"] == ["i64"] * 2 + ["f64"] * 4
+              and paired[0]["entry"]["returns"] == ["f64"] * 4 and not paired[0]["imports"],
+              "the pair worker must iterate with four raw Float components")
+        check(len(entries(enabled, "ordered")) <= 1, "changed the order of an observable step")
+    elif name == "OptionalTuples":
+        check(savings >= 10_000, "an immediately consumed optional tuple still allocates")
+        name = "OptionalTuples.read"
+        step = enabled["native"]["OptionalTuples.step"]["entry"]["name"]
+        reader = enabled["native"][name]["entry"]["name"]
+        caller = "OptionalTuples.sum"
+        check(step in enabled["native"][name]["imports"] and reader in enabled["native"][caller]["imports"]
+              and step in disabled["native"][caller]["imports"]
+              and enabled["objects"][caller] != disabled["objects"][caller],
+              "a bounded expansion must retain a recursive call")
     elif name == "CallbackEntries":
         for key in ("walk", "fold"):
             fn = f"CallbackEntries.{key}"
@@ -244,6 +307,27 @@ def controls(name, enabled, disabled):
             check("RowCallbacks.key" in result["native"]
                   and len(result["native"]["RowCallbacks.key"]["entry"]["params"]) == 2,
                   "the named callback must receive its offset and record independently")
+    elif name == "SequenceOrder":
+        symbol = "fai_list_reverse_prefix"
+        key = "SequenceOrder.repeat"
+        check(symbol in enabled["native"][key]["imports"]
+              and symbol not in disabled["native"][key]["imports"] and savings >= 120_000,
+              "prefix reversal rebuilt a unique list")
+        check("List.concat" not in enabled["native"] and "List.concatMap" not in enabled["native"]
+              and "List.concat" in disabled["native"], "a fold materialized a flattened spine")
+        check("SequenceOrder.neighbors" not in enabled["native"],
+              "literal producer survived its single immediate fold")
+    elif name == "TreeReaders":
+        find = "TreeReaders.find"
+        check("fai_data_peek" in enabled["native"][find]["imports"]
+              and "fai_data_peek" not in disabled["native"][find]["imports"],
+              "a scalar search must borrow its descendants only with the proof enabled")
+        for result in (enabled, disabled):
+            for member in (find, "TreeReaders.subtree"):
+                body = result["native"][member]
+                check(body["entry"]["name"] not in body["imports"], "recursive tree search left a call")
+            check("fai_data_peek" not in result["native"]["TreeReaders.subtree"]["imports"],
+                  "an escaping subtree must keep its own reference")
     else:
         loops = data.generated(enabled["native"])
         materialized = {"List.range", "List.filter", "List.map"}

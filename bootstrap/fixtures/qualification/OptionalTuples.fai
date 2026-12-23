@@ -1,0 +1,57 @@
+module OptionalTuples
+
+let step index value =
+  if index <= 0 then
+    if index = 0 then Some (value, value + 1) else None
+  else
+    step (index - 1) (value + 2)
+
+let read i n =
+  match step i n with
+  | None -> -1
+  | Some (left, right) -> left + right
+
+let sum i total = if i = 0 then total else sum (i - 1) (total + read 0 i)
+
+let text n label = if n <= 0 then Some (label, ":", n, label) else text (n - 1) (label ++ "!")
+
+let pair n xs =
+  let parsed = text n xs
+  match parsed with
+  | Some (left, sep, x, right) -> left ++ sep ++ Int.toString x ++ right
+  | None -> ""
+
+let mark n =
+  let _ = stdConsole.writeLine (Int.toString n)
+  n
+
+let observed yes other =
+  let value = if yes then Some (mark 1, mark 2) else if other then Some (mark 3, mark 4) else None
+  match value with
+  | Some (_, right) -> mark (right + 10)
+  | None -> mark 0
+
+let stored n =
+  let x = step n 3
+  let y =
+    match x with
+    | None -> 0
+    | Some (a, b) -> a + b
+  (x, y)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let print n = rt.console.writeLine (Int.toString n)
+  let _ = print (read (-1) 2)
+  let _ = print (read 0 9223372036854775807)
+  let _ = print (read 10 1)
+  let _ = print (sum 10000 0)
+  let _ = rt.console.writeLine (pair 0 "kept")
+  let _ = rt.console.writeLine (pair 2 "λ")
+  let _ = print (observed true false)
+  let _ = print (observed false true)
+  let _ = print (observed false false)
+  let (x, total) = stored 0
+  match x with
+  | Some (a, b) -> print (a + b + total)
+  | None -> print (-1)

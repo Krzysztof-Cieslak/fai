@@ -1,0 +1,52 @@
+module ScalarPeel
+
+// Copy only non-tail calls with an entirely scalar calling convention.
+// A tail path belongs to the loop lowerer. A single Int recursion may
+// also acquire an accumulator, so it keeps its original expression tree.
+internal type Policy = { cost : Int, depth : Int }
+
+internal none : Policy
+let none = { cost = 0, depth = 0 }
+
+let scalar rep = rep = Anf.Raw || rep = Anf.Real
+
+let count body calls pending =
+  match pending with
+  | [] -> calls
+  | (site, tail) :: rest ->
+    let nested ids = List.append (List.map (fun id -> (id, false)) ids) rest
+    match Dict.get site body.nodes with
+    | None | Some (Functional.Lambda _ _) -> -1
+    | Some (Functional.Alias id) -> count body calls ((id, tail) :: rest)
+    | Some (Functional.Branch test a b) ->
+      count body calls ((test, false) :: (a, tail) :: (b, tail) :: rest)
+    | Some (Functional.Sequence bindings result) ->
+      let values = List.map (fun b -> (b.body, false)) bindings
+      count body calls (List.append values ((result, tail) :: rest))
+    | Some (Functional.Match root arms) ->
+      let values = List.map (fun arm -> (arm.body, tail)) arms
+      count body calls ((root, false) :: List.append values rest)
+    | Some (Functional.Application callee args) ->
+      if FunctionalOptimize.direct body callee = Some body.id then
+        if tail || List.length args <> List.length body.parameters then
+          -1
+        else
+          count body (calls + 1) (nested args)
+      else
+        count body calls (nested (callee :: args))
+    | Some op -> count body calls (nested (Functional.children op))
+
+internal policy : FunctionalOptimize.Options -> Anf.Shape -> Functional.Body -> Policy
+let policy options shape body =
+  let size = Dict.size body.nodes
+  if not (options.inline && options.loops) || size > 64 || List.length shape.inputs > 4 || not (scalar shape.output && List.all scalar shape.inputs) || not (List.member body.id body.globals) then
+    none
+  else
+    let calls = count body 0 [(body.root, true)]
+    if calls <= 0 || (calls = 1 && shape.output = Anf.Raw) then
+      none
+    else
+      // The accumulator can take one of the branches out of the copy
+      // tree. Charge each actual expansion to the same 192-node budget.
+      let depth = if calls = 1 || size > 32 then 1 else 3
+      { cost = size, depth = depth }

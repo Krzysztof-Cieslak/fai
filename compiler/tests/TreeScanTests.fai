@@ -1,0 +1,105 @@
+module TreeScanTests
+
+let name = Global.name "M" "f"
+
+let enabled = FunctionalOptimize.enabled
+
+let load options source =
+  let db = FunctionalBackend.configure options (DataTests.source source)
+  let (_, result) = Query.get (FunctionalBackend.OwnershipOf name) db
+  match result.result with
+  | Ok (FunctionalBackend.Function def) ->
+    if OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def) then
+      Some def
+    else
+      None
+  | _ -> None
+
+let recursive =
+  "type Tree = | End | Node Tree Int Int Tree\nlet f key tree = match tree with | End -> None | Node l k v r -> if key < k then f key l else if key > k then f key r else Some v"
+
+let chain field =
+  "type Chain = | Done | More " ++ field ++ " Chain\nlet f xs = match xs with | Done -> true | More _ rest -> f rest"
+
+let mutual field =
+  "type Tree = | End | Through Other\ntype Other = | Child Tree " ++ field ++ "\nlet f tree = match tree with | End -> true | Through (Child t _) -> f t"
+
+let loop b =
+  match b.exit with
+  | Anf.Recur _ -> true
+  | _ -> false
+
+let lent source expected =
+  match (load enabled source, load { enabled with borrow = false } source) with
+  | (Some fast, Some control) ->
+    let fn = fast.entry
+    Expect.isTrue source (fn.tree = Some expected && Set.member expected fn.cursors && Set.size fn.cursors > 1 && List.any loop fn.blocks && control.entry.tree = None && Set.isEmpty control.entry.cursors)
+  | _ -> Expect.fail source
+
+let ordinary source =
+  match load enabled source with
+  | Some def -> Expect.isTrue source (Option.isNone def.entry.tree && Set.isEmpty def.entry.cursors)
+  | None -> Expect.fail source
+
+let incremental _ =
+  let initial = DataTests.compile (mutual "Int")
+  let changed = mutual "(Unit -> Int)"
+  let run source db =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      "M"
+    ] (FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ source)) db)
+  let next = run changed initial.db
+  let restored = run (mutual "Int") next.db
+  let facts result =
+    let (_, answer) = Query.get (FunctionalBackend.Borrow name) result.db
+    answer.result
+  Expect.isTrue "a transitive payload changes the proof without changing the function body" (List.isEmpty initial.output.diagnostics && List.isEmpty next.output.diagnostics && facts initial = Ok (FunctionalBackend.Borrowed [
+    true
+  ]) && facts next = Ok (FunctionalBackend.Borrowed [
+    false
+  ]) && next.output = (DataTests.compile changed).output && restored.output = initial.output)
+
+let missing _ =
+  match load enabled recursive with
+  | None -> Expect.fail "missing search"
+  | Some def ->
+    let fn = def.entry
+    let broken = { fn with original = { fn.original with projections = Dict.empty } }
+    Expect.isTrue "a projected cursor must refer to uniform data" (fn.tree = Some 1 && Result.isErr (OwnershipVerify.function def.calls broken))
+
+let both _ =
+  ordinary "type T = | End | Node T Int\nf : T -> T -> Bool\nlet f a b = match a with | End -> false | Node child _ -> f child b"
+
+let barrier _ =
+  let source =
+    "type T = | End | Node T Int\nforeign \"report\" write : Int -> Unit / { Console }\nlet f tree = match tree with | End -> true | Node child n ->\n  let _ = write n\n  f child"
+  ordinary source
+
+let width field =
+  let source =
+    "type T = | End | Node T Int | Other " ++ field ++ "\nlet f tree = match tree with | End -> false | Node child _ -> f child | Other _ -> true"
+  ordinary source
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "resource-free traversal" [
+  Test.test "a scalar tree search borrows either child and returns an owned option" (fun _ ->
+    lent recursive 1),
+  Test.test "recursive scalar data can lend its descendants" (fun _ -> lent (chain "Float") 0),
+  Test.test "mutually recursive scalar data can lend nested children" (fun _ ->
+    lent (mutual "Int") 0),
+  Test.test "a recursive resource field prevents retaining the root" (fun _ ->
+    ordinary ("public opaque type Reader = | Reader Int\n" ++ mutual "Reader")),
+  Test.test "even a scalar placeholder hidden behind an opaque declaration is conservative" (fun _ ->
+    ordinary ("public opaque " ++ chain "Int")),
+  Test.test "an unexamined constructor can contain a closure" (fun _ -> width "(Unit -> Int)"),
+  Test.test "a generic payload cannot prove resource freedom" (fun _ ->
+    ordinary "type Tree 'a = | End | Node 'a (Tree 'a)\nlet f t = match t with | End -> true | Node _ child -> f child"),
+  Test.test "a stored function can own external resources" (fun _ ->
+    ordinary (chain "(Unit -> Int)")),
+  Test.test "an escaping subtree retains its independent owner" (fun _ ->
+    ordinary "type Tree = | End | Node Int Tree\nlet f n tree = match tree with | End -> End | Node value rest -> if n = value then tree else f n rest"),
+  Test.test "an effect between steps preserves the release schedule" barrier,
+  Test.test "a second data argument prevents the single-root proof" both,
+  Test.test "changing an indirect payload invalidates the previous proof" incremental,
+  Test.test "reject a derived cursor without uniform field evidence" missing
+]

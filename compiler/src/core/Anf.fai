@@ -75,11 +75,17 @@ internal type Function = {
   captures : List Int,
   counts : Dict Int ValueShape.Count,
   id : Int,
+  projections : Dict Int Bool,
   repr : Dict Int Rep,
   shape : Shape
 }
 
-internal type Scan = { cursors : Set Int, forward : List (Global.Name * Int), root : Int }
+internal type Scan = {
+  cursors : Set Int,
+  forward : List (Global.Name * Int),
+  root : Int,
+  tree : Bool
+}
 
 internal type Definition = {
   entry : Function,
@@ -99,6 +105,7 @@ internal type Builder = {
   generated : Dict Global.Name Function,
   labels : Int,
   next : Int,
+  projections : Dict Int Bool,
   repr : Dict Int Rep
 }
 
@@ -327,6 +334,7 @@ let begin args =
     generated = Dict.empty,
     labels = 1,
     next = next,
+    projections = Dict.empty,
     repr = table
   }
 
@@ -423,6 +431,30 @@ let project site base index width builder =
   | Some (Split _ _) -> error "a split payload needs a constructor tag" builder
   | _ -> add site Word (Field base index width) builder
 
+// Only a uniform slot can be inspected without acquiring or reboxing its
+// contents. An uninstantiated tuple field can hide a raw Float, whereas a
+// constructor stores generic payloads in uniform slots. Record separately
+// whether releasing the field can run a resource finalizer.
+internal typedField : Bool -> Option Poly.Ty -> Int -> Int -> Int -> Int -> Builder -> Int * Builder
+let typedField nominal ty site base index width builder =
+  let (id, result) = project site base index width builder
+  let known =
+    match ty with
+    | Some (Poly.Apply name _ as item) ->
+      if List.member name ["Int", "Float", "Unit", "Bool", "Char", "Prelude.Option"] then
+        None
+      else
+        Some (resourceFree item)
+    | Some (Poly.Parameter _) -> if nominal then Some false else None
+    | _ -> None
+  match known with
+  | Some plain ->
+    if id >= 0 && Dict.get base builder.repr = Some Word then
+      (id, { result with projections = Dict.insert id plain result.projections })
+    else
+      (id, result)
+  | None -> (id, result)
+
 let slot repr pair =
   match pair with
   | (index, id) -> if index < 64 && Dict.get id repr = Some Real then Real else Word
@@ -493,6 +525,7 @@ let function id shape captures arguments builder =
         captures = captures,
         counts = Dict.empty,
         id = id,
+        projections = builder.projections,
         repr = builder.repr,
         shape = shape
       }
