@@ -340,6 +340,8 @@ def required():
         "callback-diagnostic", "callback-provisional", "callback-repaired", "callback-reverted",
         "caller-diagnostic", "caller-provisional", "caller-conflict",
         "caller-incomplete", "caller-repaired", "caller-reverted",
+        *("preview-" + name for name, _, _ in PREVIEWS),
+        "transfer-check", "transfer-forward", "transfer-execution",
         "outline-standard", "outline-path", "api-path", "type-module-position",
         "nested-without-root", "malformed-search", "caps-nested", "caps-order", "caps-reordered",
         "caps-through-standard", "caps-standard-callees", "caps-after-detail",
@@ -596,6 +598,90 @@ def caller_edits(clients, project):
     caller_type("caller-repaired", "Bool -> String")
     write(file, broken)
     equal("reverted caller type", initial, caller_type("caller-reverted", "Bool -> Int"))
+
+
+PREVIEWS = (
+    ("value", "let z = (", {"z": "'a"}),
+    ("application", "let z = (\nlet fresh w = w+2", {"z": "Bool"}),
+    ("repair", "let z = (1)\nlet fresh w = w+2", {"z": "Int", "fresh": "Int -> Int"}),
+    ("revert", "let z = (\nlet fresh w = w+2", {"z": "Bool"}),
+    ("declared", "public z : Bool -> Int\nlet z = (", {"z": "Bool -> Int"}),
+    ("tuple", "let z x = (x,", {"z": "'a -> 'a * {error}"}),
+    ("lambda", "let z = fun x ->", {"z": "'a -> {error}"}),
+    ("selection", "let z x = x.", {"z": "{  : 'a | _ } -> 'a"}),
+    ("overflow", "let z = 18446744073709551616", {"z": "Int"}),
+    ("pattern", "let z n = match n with | 18446744073709551616 -> true | _ -> false", {"z": "Int -> Bool"}),
+)
+
+
+def preview_edits(clients, project):
+    """Exercise document-only types while editing the same source, including a repair and revert."""
+    source = project / "Preview.fai"
+    replies = {}
+    for label, body, expected in PREVIEWS:
+        write(source, "module Preview\n// λ\nlet positive y = y + 1\n" + body + "\n")
+        result = clients.pair("preview-" + label, project, "query", "symbols")
+        symbols = result["symbols"]
+        actual = {item["name"]: item["signature"] for item in symbols}
+        check(not result["truncated"] and len(actual) == len(symbols)
+              and actual == {"positive": "Int -> Int", **expected},
+              f"missing or stale provisional symbol after {label}: {actual}")
+        replies[label] = result
+    equal("restored editor ranges", replies["application"], replies["revert"])
+
+
+def transfer_program(tool, clients, project, source, arguments, expected):
+    """Build with one compiler, then run its own executable before the next compiler writes it."""
+    image = project / ("transfer" + SUFFIX)
+    image.unlink(missing_ok=True)
+    built = clients.invoke(tool, project, ["build", source, "--out", image], direct=True)
+    check(built["ok"] and image.is_file() and Path(built["artifact"]).samefile(image),
+          "missing transfer executable")
+    results = {}
+    for workers in (1, 2):
+        env = {**clients.env, "FAI_WORKERS": str(workers)}
+        jit = clients.invoke(tool, project, ["run", source, "--", *arguments], direct=True,
+                             structured=False, env=env)
+        aot = process([image, *arguments], project, env, timeout=60)
+        check(jit == expected and aot.stdout == expected.encode() and not aot.stderr,
+              f"incorrect transfer with {workers} workers: {jit!r}, {aot.stdout[:240]!r}, {aot.stderr[:240]!r}")
+        results[str(workers)] = {"jit": jit, "aot": aot.stdout.decode()}
+    return results
+
+
+def runtime_transfers(clients, project):
+    """Check callback, channel and structural key behavior under both scheduler configurations."""
+    fixture = compiler.ROOT / "bootstrap/fixtures/compatibility/RuntimeTransfer.fai"
+    write(project / fixture.name, rebuild.regular(fixture).read_text(encoding="utf-8"))
+    checked = clients.pair("transfer-check", project, "check", "--no-examples", direct=True)
+    check(checked["ok"] and not checked["diagnostics"], "invalid runtime transfer source")
+    result = clients.pair("transfer-forward", project, "query", "type", "RuntimeTransfer.forward", direct=True)
+    check(result["target"]["path"] == "RuntimeTransfer.forward"
+          and result["type"]["display"] == "('a -> 'b / 'e) -> 'a -> 'b / 'e", "wrong forwarded callback row")
+    expected = "calls:suspension:buffers:fields:keys:tables\n"
+    clients.record("transfer-execution", [
+        transfer_program(tool, clients, project, fixture.name, ["λ", "runtime"], expected) for tool in clients.tools
+    ])
+
+
+def numeric_expected():
+    """The source values determine these answers independently of the reference compiler."""
+    fixture = compiler.ROOT / "bootstrap/fixtures/compatibility/HigherOrderNumbers.fai"
+    return {"source": compiler.file_digest(rebuild.regular(fixture)),
+            "arguments": ["unary", "partial", "binary", "unknown"],
+            "results": {str(n): {"jit": "ok:ok:ok:wrong\n", "aot": "ok:ok:ok:wrong\n"} for n in (1, 2)}}
+
+
+def numeric_callbacks(clients, project):
+    """Do not take the result of an indirect full-width integer call from the Rust release."""
+    fixture = compiler.ROOT / "bootstrap/fixtures/compatibility/HigherOrderNumbers.fai"
+    expected = numeric_expected()
+    write(project / fixture.name, rebuild.regular(fixture).read_text(encoding="utf-8"))
+    observed = {"source": compiler.file_digest(project / fixture.name), "arguments": expected["arguments"]}
+    observed["results"] = transfer_program(clients.tools[1], clients, project, fixture.name,
+                                           observed["arguments"], expected["results"]["1"]["jit"])
+    equal("higher-order integer results", expected, observed)
+    rebuild.write(clients.output / "numeric-callbacks.json", observed)
 
 
 def commands(clients, project):
@@ -1373,6 +1459,8 @@ def qualify(reference, candidate, folder):
         root = Path(tmp).resolve()
         clients = Clients(reference, candidate, environment(root), output)
         for run, name in ((commands, "workspace"), (capability_queries, "capabilities"),
+                          (preview_edits, "preview"), (runtime_transfers, "transfers"),
+                          (numeric_callbacks, "numeric-callbacks"),
                           (entry_points, "entry"), (reachability, "reachability"),
                           (test_reports, "tests"), (generators, "generators"),
                           (deadlines, "deadlines"), (active_edit, "active"),

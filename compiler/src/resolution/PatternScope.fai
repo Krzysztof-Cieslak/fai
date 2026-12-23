@@ -94,7 +94,7 @@ let pattern ctx pid before =
   | Ast.PatInt raw ->
     match signed raw with
     | Some n -> make (Functional.Test (Functional.Number n)) scope
-    | None -> make Functional.Any (error span "FAI1005" "invalid integer" scope)
+    | None -> make Functional.InvalidIntegerPattern scope
   | Ast.PatString raw ->
     match Literal.string raw with
     | Ok text -> make (Functional.Test (Functional.Text text)) scope

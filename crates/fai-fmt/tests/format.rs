@@ -11,9 +11,12 @@ use proptest::test_runner::FileFailurePersistence;
 
 fn fmt(src: &str) -> String {
     let parsed = parse_module(SourceId::new(0), src);
+    formatted(&parsed, src)
+}
+
+fn formatted(parsed: &fai_syntax::Parsed, src: &str) -> String {
     let text = fai_fmt::format(&parsed.module, &parsed.comments, src);
-    fai_test_cases::program("format", src, "", &text);
-    text
+    fai_test_cases::value("format", src, "", text)
 }
 
 #[test]
@@ -147,6 +150,9 @@ mod comment_proptests {
 /// saved cases tidy and in source control (cargo runs the test with the package
 /// root as the working directory).
 fn regression_config() -> ProptestConfig {
+    if fai_test_cases::enabled() {
+        return ProptestConfig { failure_persistence: None, ..ProptestConfig::default() };
+    }
     ProptestConfig {
         failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
             "proptest-regressions/format.txt",
@@ -1562,7 +1568,7 @@ mod structure_proptests {
         fn fmt_preserves_structure(src in arb_program()) {
             let before = parse_module(SourceId::new(0), &src);
             prop_assume!(before.diagnostics.is_empty());
-            let once = fai_fmt::format(&before.module, &before.comments, &src);
+            let once = formatted(&before, &src);
             let after = parse_module(SourceId::new(0), &once);
             prop_assert!(after.diagnostics.is_empty(), "output did not reparse:\n{}", once);
             prop_assert_eq!(
@@ -1570,7 +1576,7 @@ mod structure_proptests {
                 shape(&after.module),
                 "fmt changed structure:\nsrc:\n{}\nout:\n{}", src, once,
             );
-            let twice = fai_fmt::format(&after.module, &after.comments, &once);
+            let twice = formatted(&after, &once);
             prop_assert_eq!(&twice, &once, "fmt is not idempotent:\n{}", once);
         }
 
@@ -1590,7 +1596,7 @@ mod structure_proptests {
             let src = format!("module M\nlet it = {expr}");
             let before = parse_module(SourceId::new(0), &src);
             prop_assume!(before.diagnostics.is_empty());
-            let once = fai_fmt::format(&before.module, &before.comments, &src);
+            let once = formatted(&before, &src);
             let after = parse_module(SourceId::new(0), &once);
             prop_assert!(after.diagnostics.is_empty(), "output did not reparse:\n{}", once);
             prop_assert_eq!(shape(&before.module), shape(&after.module), "src: {}\nout: {}", src, once);
@@ -1604,6 +1610,12 @@ mod structure_proptests {
             labels in proptest::collection::hash_set("[a-z][a-z0-9]{0,3}", 1..6),
         ) {
             prop_assume!(labels.iter().all(|l| TokenKind::keyword(l).is_none()));
+            // A property seed repeats the set but not its randomized iteration
+            // order. Exercise noncanonical field order on both recording runs.
+            let mut labels: Vec<_> = labels.iter().collect();
+            if fai_test_cases::enabled() {
+                labels.sort_unstable_by(|a, b| b.cmp(a));
+            }
             let fields = labels
                 .iter()
                 .enumerate()
@@ -1613,11 +1625,11 @@ mod structure_proptests {
             let src = format!("module M\nlet r = {{ {fields} }}");
             let before = parse_module(SourceId::new(0), &src);
             prop_assume!(before.diagnostics.is_empty());
-            let once = fai_fmt::format(&before.module, &before.comments, &src);
+            let once = formatted(&before, &src);
             let after = parse_module(SourceId::new(0), &once);
             prop_assert!(after.diagnostics.is_empty(), "output did not reparse:\n{}", once);
             prop_assert_eq!(shape(&before.module), shape(&after.module), "src: {}\nout: {}", src, once);
-            let twice = fai_fmt::format(&after.module, &after.comments, &once);
+            let twice = formatted(&after, &once);
             prop_assert_eq!(&twice, &once, "fmt is not idempotent:\n{}", once);
         }
 
@@ -1632,11 +1644,11 @@ mod structure_proptests {
             );
             let before = parse_module(SourceId::new(0), &src);
             prop_assume!(before.diagnostics.is_empty());
-            let once = fai_fmt::format(&before.module, &before.comments, &src);
+            let once = formatted(&before, &src);
             let after = parse_module(SourceId::new(0), &once);
             prop_assert!(after.diagnostics.is_empty(), "output did not reparse:\n{}", once);
             prop_assert_eq!(shape(&before.module), shape(&after.module), "src:\n{}\nout:\n{}", src, once);
-            let twice = fai_fmt::format(&after.module, &after.comments, &once);
+            let twice = formatted(&after, &once);
             prop_assert_eq!(&twice, &once, "fmt is not idempotent:\n{}", once);
         }
     }

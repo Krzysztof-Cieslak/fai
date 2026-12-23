@@ -1,0 +1,119 @@
+module NativeObjectTests
+
+let enabled = FunctionalOptimize.enabled
+
+let load options text =
+  let db = FunctionalBackend.configure options (DataTests.source text)
+  let result = FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] db
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) result.db
+  match (reply.result, Dict.get "M.f" result.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some { functions = entry :: wrapper :: _ | _ }) ->
+    if List.isEmpty result.output.diagnostics && OwnershipVerify.check def = Ok () then
+      Some (def.entry, entry, wrapper)
+    else
+      None
+  | _ -> None
+
+let calls = ScalarCodeTests.calls
+
+let uses name entry = List.member name (calls entry)
+
+let tokens text width reuse fresh =
+  match (load enabled text, load { enabled with tokens = false } text) with
+  | (Some (fn, entry, _), Some (other, direct, _)) ->
+    Expect.isTrue text (fn.signature.reuse = Some width && other.signature.reuse = None && fn.signature.shape = other.signature.shape && entry.signature.params = Machine.I64 :: direct.signature.params && uses reuse entry && not (uses fresh entry) && uses fresh direct && not (uses reuse direct))
+  | _ -> Expect.fail text
+
+let triple =
+  "type Packet 'a = | Empty | Triple 'a String Int\nf : 'a -> String -> Int -> Packet 'a\nlet f x label n = Triple x label n"
+
+let row = "type Row = { a : String, b : String, c : String, d : String }\n"
+
+let built =
+  row ++ "f : (Int -> String / 'e) -> Row / 'e\nlet f g = { a = g 1, b = g 2, c = g 3, d = g 4 }"
+
+let pair _ =
+  let source = "f : String -> Bytes -> (String * Bytes)\nlet f x y = (x,y)"
+  match load enabled source with
+  | Some (fn, entry, wrapper) ->
+    Expect.isTrue source (fn.signature.shape.output = Anf.Fields 2 && entry.signature.returns = [
+      Machine.I64,
+      Machine.I64
+    ] && List.isEmpty (calls entry) && uses "fai_make_compact2" wrapper)
+  | _ -> Expect.fail source
+
+let replace _ =
+  let source = row ++ "f : Row -> String -> Row\nlet f r text = { r with d = text }"
+  match load enabled source with
+  | Some (fn, entry, _) ->
+    let updated step =
+      match step with
+      | Owned.Eval { op = Anf.Update 0 3 1 | _ } None -> true
+      | _ -> false
+    Expect.isTrue source (fn.signature.borrowed = [
+      false,
+      false
+    ] && List.any (fun b ->
+      List.any updated b.steps) fn.blocks && calls entry = ["fai_record_update"])
+  | _ -> Expect.fail source
+
+let projected text loan expected =
+  match load enabled text with
+  | Some (fn, entry, _) ->
+    let reads =
+      List.filter (fun name ->
+        name = "fai_data_field" || name = "fai_take_fields" || name = "fai_reset_fields") (calls entry)
+    Expect.isTrue text (fn.signature.borrowed = loan && reads = expected)
+  | _ -> Expect.fail text
+
+let mixed _ =
+  let source =
+    "type Row = | Empty | Small Int String | Complete Int String Int\nf : Row -> String\nlet f value = match value with | Empty -> \"\" | Small n s -> if n > 0 then s else \"\" | Complete x s y -> if x + y < 0 then s else \"\""
+  projected source [true] (List.map (fun _ -> "fai_data_field") (List.range 0 5))
+
+let append _ =
+  let source =
+    "f : Int * String * Int -> String\nlet f p = match p with | (x,s,y) -> s ++ Int.toString (x + y)"
+  let int = Library.key "Int"
+  let body = "module Int\npublic toString : Int -> String\nlet toString x = Prim.intToString x"
+  let db = FunctionalBackend.put int (Bytes.fromString body) (DataTests.source source)
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["M", int] db
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) run.db
+  match (reply.result, Dict.get "M.f" run.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some { functions = entry :: _ | _ }) ->
+    Expect.isTrue source (def.entry.signature.borrowed = [
+      false
+    ] && OwnershipVerify.check def = Ok () && uses "fai_take_fields" entry && uses "fai_string_append_int_raw" entry)
+  | _ -> Expect.fail source
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native construction and field ownership" [
+  Test.test "a generic constructor receives the caller's one-slot token" (fun _ ->
+    tokens "type Box 'a = | Box 'a\nlet f x = Box x" 1 "fai_reuse_compact1" "fai_make_compact1"),
+  Test.test "a list constructor can consume a two-slot token" (fun _ ->
+    tokens "let f x xs = x :: xs" 2 "fai_reuse_compact2" "fai_make_compact2"),
+  Test.test "a generic triple has three uniform arguments after the header" (fun _ ->
+    tokens triple 3 "fai_reuse_compact3" "fai_make_compact3"),
+  Test.test "all four evaluated fields fit after the token and header" (fun _ ->
+    tokens built 4 "fai_reuse_compact4" "fai_make_compact4"),
+  Test.test "a fifth field retains the general array with or without a token" (fun _ ->
+    tokens "let f a b c d e = (a,b,c,d,e)" 5 "fai_reuse" "fai_make_data"),
+  Test.test "a mixed pair keeps the scalar descriptor across reuse" (fun _ ->
+    tokens "f : Float -> String -> Float * String\nlet f x s = (x,s)" 2 "fai_reuse_scalar" "fai_make_data_scalar"),
+  Test.test "a four-slot product keeps its scalar descriptor across reuse" (fun _ ->
+    tokens "f : Float -> String -> Int -> Char -> Float * String * Int * Char\nlet f x s n c = (x,s,n,c)" 4 "fai_reuse_scalar" "fai_make_data_scalar"),
+  Test.test "only the first-class wrapper constructs the returned pair" pair,
+  Test.test "record replacement consumes the record and its fourth field" replace,
+  Test.test "a borrowed generic constructor returns an acquired field" (fun _ -> projected "type Box 'a = | Box 'a\nlet f value = match value with | Box x -> x" [
+    true
+  ] ["fai_data_field"]),
+  Test.test "a borrowed union acquires the correct fields on both widths" mixed,
+  Test.test "decimal append transfers both integer boxes with the text" append,
+  Test.test "a callback takes both fields through one shared-safe transfer" (fun _ -> projected "f : (String -> String -> String) -> (String * String) -> String\nlet f g p = match p with | (a,b) -> g a b" [
+    false,
+    false
+  ] ["fai_take_fields"]),
+  Test.test "returning a singleton field can transfer the entire parent" (fun _ -> projected "f : { value : String } -> String\nlet f r = r.value" [
+    false
+  ] ["fai_take_fields"])
+]

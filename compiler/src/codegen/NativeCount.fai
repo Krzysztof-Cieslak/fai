@@ -90,6 +90,7 @@ let dispose expected fields value builder =
 internal type Local =
   | Decimal
   | Product Int (List Int)
+  | LeafBuffer
 
 // Only the newly formatted String is known to have inline bytes. An
 // arbitrary String (including a view) still needs a descriptor-aware drop.
@@ -98,6 +99,15 @@ let local repr known binding =
   match binding.op with
   | Anf.Native DataOp.ShowInt _ | Anf.Intrinsic FunctionInfo.ShowInt _ ->
     Dict.insert binding.id Decimal known
+  | Anf.Native DataOp.RepeatLeaf _ -> Dict.insert binding.id LeafBuffer known
+  | Anf.Native (DataOp.SetAt _ _ | DataOp.PutSlot _ _ | DataOp.Push _ | DataOp.PushReserved _ _ | DataOp.Unique) (source :: _) ->
+    // These operations preserve the element type on both the unique and
+    // copying paths. Even an immediate Int initializer is insufficient:
+    // a later write may store a box. Only propagate the entire type fact.
+    if Dict.get source known = Some LeafBuffer then
+      Dict.insert binding.id LeafBuffer known
+    else
+      known
   | Anf.Make tag slots ->
     if NativeLayout.compact tag (List.length slots) && List.all (fun id ->
       Dict.get id repr = Some Anf.Word) slots then
@@ -109,7 +119,7 @@ let local repr known binding =
 internal discard : Set Int -> Local -> Int -> Flow.Builder -> Flow.Builder
 let discard permanent kind value builder =
   match kind with
-  | Decimal -> dispose 1 [] value builder
+  | Decimal | LeafBuffer -> dispose 1 [] value builder
   | Product tag slots ->
     let field id = if Set.member id permanent then ValueShape.Immediate else ValueShape.Uniform
     dispose (NativeLayout.header tag (List.length slots)) (List.map field slots) value builder

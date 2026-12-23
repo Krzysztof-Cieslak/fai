@@ -33,21 +33,25 @@ pub(crate) fn rc_of(src: &str, name: &str) -> String {
     if fai_test_cases::enabled() {
         assert_well_typed(&db, file).unwrap();
         check_sound(&db, &def).unwrap();
-        let wire = fai_core::wire::def_to_wire(
-            &def,
-            &|id| {
-                let source = db.source_file(id.file).unwrap();
-                fai_resolve::module_name(&db, source).unwrap().0.as_str().to_owned()
-            },
-            def.entry().params.len(),
-            (*fai_core::abi_of(&db, def.def)).clone(),
-            Vec::new(),
-            Default::default(),
-            Default::default(),
-        );
+        let wire = wire_definition(&db, &def);
         fai_test_cases::program("ownershipGraph", src, name, (&wire.entry_borrowed, &wire.fns));
     }
     pretty_def(&def)
+}
+
+fn wire_definition(db: &dyn Db, def: &LoweredDef) -> fai_core::wire::WireDef {
+    fai_core::wire::def_to_wire(
+        def,
+        &|id| {
+            let source = db.source_file(id.file).unwrap();
+            fai_resolve::module_name(db, source).unwrap().0.as_str().to_owned()
+        },
+        def.entry().params.len(),
+        (*fai_core::abi_of(db, def.def)).clone(),
+        Vec::new(),
+        Default::default(),
+        Default::default(),
+    )
 }
 
 /// Reference-counts `name` in `src` and checks soundness, returning the first
@@ -586,10 +590,24 @@ fn caller_lends_a_borrowed_argument_without_duplicating() {
 /// Reference-counts `name`, asserting it typechecks first so a marker assertion
 /// is never made vacuously over `Error` nodes.
 pub(crate) fn rc_checked(src: &str, name: &str) -> String {
+    checked_body(src, name, false)
+}
+
+/// Capture the loop and ownership tree passed to the exact rendering assertion.
+pub(crate) fn tail_checked(src: &str, name: &str) -> String {
+    checked_body(src, name, true)
+}
+
+fn checked_body(src: &str, name: &str, tail: bool) -> String {
     let (db, file) = db_with(src);
     assert_well_typed(&db, file).unwrap_or_else(|e| panic!("`{name}` {e}\n{src}"));
     let def = rc(&db, file, Symbol::intern(name));
     fai_test_cases::program("rc", src, name, def.entry().params.len());
+    if tail && fai_test_cases::enabled() {
+        check_sound(&db, &def).unwrap();
+        let wire = wire_definition(&db, &def);
+        fai_test_cases::program("tailGraph", src, name, &wire.fns);
+    }
     pretty_def(&def)
 }
 

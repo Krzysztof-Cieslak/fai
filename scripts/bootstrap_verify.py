@@ -78,6 +78,9 @@ CASES = {
     "FieldTransfers": ("right4:left3\nleft3:right4\nright4:left3\nleft3right4/left3right4\n"
                        "left3right4\nright4\nordinary\n-9223372036854775808\nleft3:right4\n",
                        "no-reuse"),
+    "FieldReads": ("-9223372036854775808\n9221120237041090626\npart/1\npart/1,third\n"
+                   "first,part/1,third\n0\npart/1:-9223372036854775808\nnew:9223372036854775807\n"
+                   "-9223372036854775808\n", "no-native"),
     "StorageClasses": ("-1\n-1\n1\n-1\n1\n0\n0\n1\n1\n-1\n1\n0\n1\n1\n0\n1\n1\n"
                        "20000\n1\n31\n5\n5\n1\n9223372036854775807\nλ1234\n", "no-borrow"),
     "OptionalPayloads": ("24000\nthrough a closure\nempty\n-9223372036854775808\n11\n12\n"
@@ -263,6 +266,15 @@ def controls(name, enabled, disabled):
               "expected the array and the nested fields to keep a single root owner")
         check("fai_data_field" in enabled["native"]["BorrowedSlots.reader"]["imports"],
               "an escaped closure must own the captured payloads")
+    elif name == "FieldReads":
+        for function in ("FieldReads.read", "FieldReads.tail"):
+            symbols = enabled["native"][function]["imports"]
+            ordinary = disabled["native"][function]["imports"]
+            check("fai_data_field" in ordinary and "fai_data_field" not in symbols and "fai_dup" in symbols,
+                  f"{function}: missing owned field load or dynamic control")
+        check("fai_box_float" in enabled["native"]["FieldReads.read"]["imports"]
+              and "fai_take_fields" in enabled["native"]["FieldReads.pass"]["imports"],
+              "missing Float conversion or integer pair transfer")
     elif name == "MapMoves":
         required = {"fai_array_unique", "fai_array_take", "fai_array_put"}
         operations = {symbol for item in enabled["native"].values() for symbol in item["imports"]}

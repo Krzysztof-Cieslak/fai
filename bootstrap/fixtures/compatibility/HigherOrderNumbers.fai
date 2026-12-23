@@ -1,0 +1,31 @@
+module HigherOrderNumbers
+
+public forward : ('a -> 'b / 'e) -> 'a -> 'b / 'e
+let forward action value = action value
+
+pair : ('a -> 'b -> 'c / 'e) -> 'a -> 'b -> 'c / 'e
+let pair action x y = action x y
+
+let partial x =
+  let subtract a b = a - b
+  let saved = forward subtract x
+  (forward saved 0x7ffffffffffffffb, forward saved x)
+
+let check name =
+  let subtract a b = a - b
+  match name with
+  | "partial" -> partial 0x7fffffffffffffff = (4, 0)
+  | "binary" -> pair subtract 12 5 = 7
+  | "unary" -> forward identity 0x8000000000000000 = 0x8000000000000000
+  | _ -> false
+
+public main : Runtime -> Unit / { Concurrency, Console, Env }
+let main rt =
+  let c = rt.concurrency
+  let names = rt.env.args ()
+  let run nursery =
+    let task = c.spawn nursery (fun _ -> List.map check names)
+    c.await task
+  let results = c.scope run
+  let output = List.map (fun ok -> if ok then "ok" else "wrong") results
+  rt.console.writeLine (String.join ":" output)

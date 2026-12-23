@@ -5,7 +5,11 @@ module FieldRow
 internal type Row 'a = { fields : Dict String 'a, tail : Option 'a }
 
 internal name : List String -> Bool -> String
-let name labels open = (if open then "#+" else "#=") ++ String.join "," labels
+let name labels open =
+  // A missing label after a dot in a document is distinct from a row
+  // with no fields. The marker cannot occur in an identifier.
+  let text = if labels = [""] then "?" else String.join "," labels
+  (if open then "#+" else "#=") ++ text
 
 internal record : String -> Bool
 let record name = String.contains name "#"
@@ -13,7 +17,7 @@ let record name = String.contains name "#"
 internal labels : String -> List String
 let labels name =
   let text = String.drop 2 name
-  if text = "" then [] else String.split "," text
+  if text = "" then [] else if text = "?" then [""] else String.split "," text
 
 internal openRow : String -> Bool
 let openRow name = String.contains name "#+"

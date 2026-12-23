@@ -459,18 +459,17 @@ fn function_ir_options(
     if fai_test_cases::enabled() {
         let fixture = origin == fai_db::SourceOrigin::StandardLibrary;
         let issues = fai_types::check_file::accumulated::<fai_db::Diag>(&db, user);
-        if issues.iter().all(|issue| !issue.0.severity.is_error()) {
-            fai_test_cases::native_case(
-                "instructions",
-                src,
-                def_name,
-                fixture,
-                (&abi[&target], shadow, concurrent),
-            );
-            return fai_test_cases::instructions(src, def_name, fixture, shadow, concurrent, ir);
-        } else {
+        if issues.iter().any(|issue| issue.0.severity.is_error()) {
             fai_test_cases::rejection(&db, user, def_name, issues.iter().map(|d| &d.0));
         }
+        fai_test_cases::native_case(
+            "instructions",
+            src,
+            def_name,
+            fixture,
+            (&abi[&target], shadow, concurrent),
+        );
+        return fai_test_cases::instructions(src, def_name, fixture, shadow, concurrent, ir);
     }
     ir
 }

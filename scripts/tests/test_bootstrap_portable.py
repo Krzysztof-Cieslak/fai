@@ -416,6 +416,7 @@ class CombinedReports(unittest.TestCase):
                 "host": {**settings, "sourceId": self.digest, "toolBuildId": self.digest},
                 "client": {**settings, "sourceId": source_id, "toolBuildId": identity, "backendBuildId": identity},
                 "compatibility": dict.fromkeys(compatibility.required(), self.digest),
+                "numericCallbacks": compatibility.numeric_expected(),
                 "workspace": {
                     "check": {"cold": 10, "warm": 0},
                     "initial": {"transferred": len(portable.workspace.standard_keys()) + 2,
@@ -444,6 +445,27 @@ class CombinedReports(unittest.TestCase):
     def test_four_reports_cannot_qualify(self):
         self.path.unlink()
         with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.verify()
+
+    def test_a_wrong_integer_result_is_not_covered_by_matching_client_responses(self):
+        data = json.loads(self.path.read_bytes())
+        data["numericCallbacks"]["results"]["2"]["aot"] = "ok:wrong:ok:wrong\n"
+        rebuild.write(self.path, data)
+        with self.assertRaisesRegex(ValueError, "higher-order integer"):
+            self.verify()
+
+    def test_missing_unary_callback_run(self):
+        data = json.loads(self.path.read_bytes())
+        del data["numericCallbacks"]["results"]["1"]
+        rebuild.write(self.path, data)
+        with self.assertRaisesRegex(ValueError, "higher-order integer"):
+            self.verify()
+
+    def test_missing_message_transfer_evidence(self):
+        data = json.loads(self.path.read_bytes())
+        del data["compatibility"]["transfer-execution"]
+        rebuild.write(self.path, data)
+        with self.assertRaisesRegex(ValueError, "incomplete client"):
             self.verify()
 
     def test_intel_mac_cannot_replace_the_apple_silicon_report(self):
@@ -534,6 +556,41 @@ class CombinedReports(unittest.TestCase):
 
 
 class Clients(unittest.TestCase):
+    def test_same_missing_provisional_symbol_on_both_sides_is_an_error(self):
+        def pair(label, project, *args):
+            return {"symbols": [{"name": "positive", "signature": "Int -> Int"}], "truncated": False}
+
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "provisional symbol"):
+            compatibility.preview_edits(SimpleNamespace(pair=pair), Path(tmp))
+
+    def test_paired_recovery_retains_the_original_positions(self):
+        def pair(label, project, *args):
+            self.assertIn(label, compatibility.required())
+            shape = next(types for name, _, types in compatibility.PREVIEWS if "preview-" + name == label)
+            values = {"positive": "Int -> Int", **shape}
+            return {"symbols": [{"name": k, "signature": v} for k, v in values.items()],
+                    "truncated": False, "testPosition": int(label == "preview-revert")}
+
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "restored editor ranges"):
+            compatibility.preview_edits(SimpleNamespace(pair=pair), Path(tmp))
+
+    def test_a_matching_pure_callback_cannot_replace_the_forwarded_row(self):
+        def pair(label, *args, **options):
+            if label == "transfer-check":
+                return {"ok": True, "diagnostics": []}
+            return {"target": {"path": "RuntimeTransfer.forward"}, "type": {"display": "('a -> 'b) -> 'a -> 'b"}}
+
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "forwarded callback"):
+            compatibility.runtime_transfers(SimpleNamespace(pair=pair), Path(tmp))
+
+    def test_failed_build_cannot_reuse_the_previous_transfer_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ("transfer" + compatibility.SUFFIX)
+            path.write_bytes(b"old")
+            clients = SimpleNamespace(invoke=lambda *args, **opts: {"ok": True, "artifact": str(path)})
+            with self.assertRaisesRegex(ValueError, "missing transfer executable"):
+                compatibility.transfer_program("tool", clients, path.parent, "Test.fai", [], "ok")
+
     def sample_report(self):
         events = [{"kind": "example", "status": "passed"} for _ in range(159)]
         events.extend({"kind": "forall", "status": "passed"} for _ in range(22))

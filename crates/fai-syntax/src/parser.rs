@@ -3328,9 +3328,13 @@ mod proptests {
     use fai_span::SourceId;
     use proptest::prelude::*;
 
-    use super::parse_module;
     use crate::ast::{ExprId, ExprKind, ItemKind, Module, PatId, TypeId};
     use crate::token::TokenKind;
+
+    fn parse_module(source: SourceId, text: &str) -> super::Parsed {
+        fai_test_cases::program("syntax", text, "parse", ());
+        super::parse_module(source, text)
+    }
 
     // Walks every node via its id; panics (failing the test) if any id dangles.
     fn walk_expr(m: &Module, id: ExprId) {

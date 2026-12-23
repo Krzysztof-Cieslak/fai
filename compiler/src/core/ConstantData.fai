@@ -12,12 +12,14 @@ internal type Value =
   | Lambda Int
   | Function Global.Name
   | Prefix Global.Name (List Int)
+  | Packed (List Int)
+  | TableFromList Int
 
 internal type Table = Dict Int Value
 
 let slot values id =
   match Dict.get id values with
-  | None | Some (Raw _) | Some Absent -> false
+  | None | Some (Raw _) | Some Absent | Some (Packed _) -> false
   | Some _ -> true
 
 let encoded value =
@@ -47,10 +49,26 @@ let observe repr known binding =
   | Anf.GlobalValue name -> remember (Function name)
   | Anf.EmptyOption -> remember Absent
   | Anf.OptionCast arg -> if Dict.get arg known = Some Absent then remember Absent else known
+  | Anf.Pack fields ->
+    // Keep the separate registers until the value actually crosses a
+    // uniform boundary. Only complete, constant word groups can be boxed
+    // permanently; a raw Float or a borrowed dynamic field needs storage.
+    let width = List.length fields
+    if Dict.get binding.id repr = Some (Anf.Fields width) && eligible 0 fields && List.all (slot known) fields then
+      remember (Packed fields)
+    else
+      known
   | Anf.Encode arg ->
     // Both private absence markers become the same immediate None in
     // a uniform slot. A present payload can itself be the immediate 1.
-    if Dict.get arg known = Some Absent then remember (Immediate 1) else known
+    match Dict.get arg known with
+    | Some Absent -> remember (Immediate 1)
+    | Some (Packed fields) -> remember (Cell 0 fields)
+    | _ -> known
+  | Anf.Intrinsic (FunctionInfo.Builtin { symbol = "fai_text_pairs_from_list" | _ }) [source] ->
+    match Dict.get source known with
+    | Some (Immediate 1) | Some (Cell 1 [_, _]) -> remember (TableFromList source)
+    | _ -> known
   | Anf.Box arg | Anf.Native (DataOp.TagInteger DataOp.Proven) [arg] ->
     match integer known arg with
     | Some n -> remember (encoded n)

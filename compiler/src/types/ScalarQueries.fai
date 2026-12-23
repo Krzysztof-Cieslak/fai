@@ -4,11 +4,13 @@ internal type Input =
   | Source String
   | Members
   | Packages
+  | LibraryContracts String
 
 internal type Setting =
   | Content Bytes
   | Paths (List String)
   | Owners PackageScope.Environment
+  | IncludeContracts
 
 internal type Key =
   | SyntaxOf SyntaxQueries.Key

@@ -241,7 +241,11 @@ mod tests {
         fai_types::std_lib::load_std(&mut db);
         let id = db.add_source("M.fai".into(), source.into());
         let result = abi(&db, db.source_file(id).unwrap(), Symbol::intern("make"));
-        Arc::new(fai_test_cases::value("abi", source, "make", (*result).clone()))
+        let reply = fai_test_cases::value("abi", source, "make", (*result).clone());
+        // The wrapper must reconstruct the source result from every possible
+        // native return path, even if this particular body always returns Ok.
+        fai_test_cases::program("valueBridge", source, "make", result.as_ref());
+        Arc::new(reply)
     }
 
     #[test]

@@ -44,9 +44,11 @@ def inputs_for(root, report, part, oracle):
         scripts.extend(["bootstrap_observations", "bootstrap_expression", "bootstrap_history", "bootstrap_intrinsics",
                          "bootstrap_corpus", "bootstrap_space", "bootstrap_origins", "bootstrap_retained",
                          "bootstrap_differences", "bootstrap_diagnostics", "bootstrap_compatibility",
-                         "bootstrap_portable", "bootstrap_types"])
+                         "bootstrap_portable", "bootstrap_types", "bootstrap_bridges", "bootstrap_tail",
+                         "bootstrap_rejections"])
         sources["fixtures"] = rebuild.inventory(root / "bootstrap/fixtures/intrinsics")
         sources["targetTests"] = compiler.file_digest(root / "compiler/tests/NativeTargetTests.fai")
+        sources["rejectedTests"] = compiler.file_digest(root / "compiler/tests/RejectedLoweringTests.fai")
         sources["compiler"] = compiler.source_id(root)
         sources["assertionSources"] = rebuild.digest(differences.assertion_sources(root))
         sources["inventory"] = compiler.file_digest(root / "bootstrap/test-coverage.tsv")

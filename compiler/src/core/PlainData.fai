@@ -154,21 +154,22 @@ let boxed table names ty =
   | Poly.Apply "Prelude.Option" [payload] -> pointer table names payload
   | _ -> names
 
+let resultFacts table known result =
+  match result with
+  | Poly.Apply "Prelude.Result" _ | Poly.Apply "*" [_, _] ->
+    if Set.member result known || eligible None result || not (eligible (Some table) result) then
+      known
+    else
+      Set.insert result known
+  | _ -> known
+
 prove : Algebra.Catalog -> FunctionInfo.Signature -> FunctionInfo.Layouts -> FunctionInfo.Layouts
 let prove table signature known =
   match Poly.split signature.arity signature.scheme with
   | None -> known
   | Some (inputs, _, result) ->
     let pointers = List.foldl (boxed table) known.boxed (result :: inputs)
-    let plain =
-      match result with
-      | Poly.Apply "Prelude.Result" _ | Poly.Apply "*" [_, _] ->
-        if Set.member result known.plain || eligible None result || not (eligible (Some table) result) then
-          known.plain
-        else
-          Set.insert result known.plain
-      | _ -> known.plain
-    { boxed = pointers, plain = plain }
+    { boxed = pointers, plain = resultFacts table known.plain result }
 
 // A scan can delay the final release of the entire input. Check every
 // constructor reachable from the input, including alternatives outside a
@@ -188,6 +189,12 @@ let annotate table typed =
   let collect _ target known =
     match target with
     | FunctionInfo.Function sig -> prove table sig known
+    | FunctionInfo.Primitive (FunctionInfo.Builtin spec) ->
+      // A direct match inside the library need not mention the Result in
+      // any Fai signature. Check both payload types before keeping its lanes.
+      match DataOp.resultParts spec.symbol with
+      | Some _ -> { known with plain = resultFacts table known.plain spec.output }
+      | None -> known
     | _ -> known
   let initial = prove table typed.signature FunctionInfo.unknownLayouts
   let facts = Dict.foldl collect initial typed.targets

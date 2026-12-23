@@ -1,0 +1,112 @@
+module FieldReads
+
+public read : { value : 'a | _ } -> 'a
+let read row = row.value
+
+public tail : List String -> List String
+let tail xs =
+  match xs with
+  | [] -> []
+  | _ :: rest -> rest
+
+public pass : (Int -> String -> String) -> (Int * String) -> String
+let pass action input =
+  match input with
+  | (number, text) -> action number text
+
+let render number text = text ++ ":" ++ Int.toString number
+
+// Index 64 has the same low six bits as the raw Float in slot zero.
+// The high fields of an extended header always hold uniform words.
+wide : Float -> String -> String
+let wide first last = read {
+  a00 = first,
+  a01 = 1,
+  a02 = 2,
+  a03 = 3,
+  a04 = 4,
+  a05 = 5,
+  a06 = 6,
+  a07 = 7,
+  a08 = 8,
+  a09 = 9,
+  a10 = 10,
+  a11 = 11,
+  a12 = 12,
+  a13 = 13,
+  a14 = 14,
+  a15 = 15,
+  a16 = 16,
+  a17 = 17,
+  a18 = 18,
+  a19 = 19,
+  a20 = 20,
+  a21 = 21,
+  a22 = 22,
+  a23 = 23,
+  a24 = 24,
+  a25 = 25,
+  a26 = 26,
+  a27 = 27,
+  a28 = 28,
+  a29 = 29,
+  a30 = 30,
+  a31 = 31,
+  a32 = 32,
+  a33 = 33,
+  a34 = 34,
+  a35 = 35,
+  a36 = 36,
+  a37 = 37,
+  a38 = 38,
+  a39 = 39,
+  a40 = 40,
+  a41 = 41,
+  a42 = 42,
+  a43 = 43,
+  a44 = 44,
+  a45 = 45,
+  a46 = 46,
+  a47 = 47,
+  a48 = 48,
+  a49 = 49,
+  a50 = 50,
+  a51 = 51,
+  a52 = 52,
+  a53 = 53,
+  a54 = 54,
+  a55 = 55,
+  a56 = 56,
+  a57 = 57,
+  a58 = 58,
+  a59 = 59,
+  a60 = 60,
+  a61 = 61,
+  a62 = 62,
+  a63 = 63,
+  value = last
+}
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main rt =
+  let show n = rt.console.writeLine (Int.toString n)
+  let nan = Float.fromBits 0x7ff8000000000042
+  let compact = { a = "a", value = -0.0 }
+  let extended = { a = 1, b = 2, c = 3, d = 4, e = 5, f = 6, g = 7, h = 8, value = nan }
+  let label = String.join "/" ["part", Int.toString (String.length "λ")]
+  let values = ["first", label, "third"]
+  let takeTail = Array.unsafeGet 0 [| tail |]
+  let invoke = Array.unsafeGet 0 [| pass |]
+  let (left, right) =
+    Async.parallel2 rt.concurrency (fun _ -> takeTail values) (fun _ -> read extended)
+  let _ = show (Float.toBits (read compact))
+  let _ = show (Float.toBits right)
+  let _ = rt.console.writeLine (wide (nan + 0.0) label)
+  let _ = rt.console.writeLine (String.join "," left)
+  let _ = rt.console.writeLine (String.join "," values)
+  let _ = show (List.length (tail []))
+  let pair = (0x8000000000000000, label)
+  let _ = rt.console.writeLine (invoke render pair)
+  let _ = rt.console.writeLine (pass render (0x7fffffffffffffff, "new"))
+  let (n, _) = pair
+  show n

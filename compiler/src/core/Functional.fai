@@ -23,6 +23,7 @@ internal type Shape =
   | TuplePattern (List Pattern)
   | RecordPattern (List (String * Pattern)) Bool
   | Either (List Pattern)
+  | InvalidIntegerPattern
 
 internal type Arm = { body : Int, pattern : Pattern }
 
@@ -47,6 +48,8 @@ internal type Op =
   | Unary String Int
   | WriteLine Int
   | Alias Int
+  | Incomplete
+  | InvalidInteger
 
 internal type Body = {
   globals : List Global.Name,

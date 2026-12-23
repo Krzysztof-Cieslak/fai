@@ -424,6 +424,10 @@ let equations pending seen missing state =
       equations rest seen missing checked
     else
       match (left, right) with
+      | (Node "{error}" [], _) | (_, Node "{error}" []) ->
+        // A missing expression in a document has no constraints to contribute.
+        // In particular, a missing list element cannot bind the element type.
+        equations rest seen missing checked
       | (Node "->" [p, e, result], Node "->" [q, f, required]) ->
         equations ((p, q) :: (result, required) :: (e, f) :: rest) (Set.insert (x, y) seen) missing checked
       | (Node name args, Node other fields) ->

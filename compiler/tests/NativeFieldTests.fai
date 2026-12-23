@@ -157,6 +157,57 @@ let converted _ =
   ScalarCodeTests.inspect source (fun fn ->
     count "fai_take_fields" fn = 0 && count "fai_reset_fields" fn = 0)
 
+let offset n op =
+  match op with
+  | Machine.Load Machine.I64 _ value -> n = value
+  | _ -> false
+
+let tail _ =
+  let text =
+    "f : List String -> List String\nlet f xs = match xs with | [] -> [] | x :: rest -> rest"
+  ScalarCodeTests.inspect text (fun fn ->
+    count "fai_data_tag" fn = 0 && count "fai_data_field" fn = 0 && count "fai_dup" fn = 1 && List.any (offset 16) (ScalarCodeTests.operations fn))
+
+let dynamic _ =
+  let text = "f : { value : 'a | _ } -> 'a\nlet f r = r.value"
+  let control op =
+    match op with
+    | Machine.AtomicLoad _ -> [0]
+    | Machine.Imm Machine.Ushr _ 51 -> [51]
+    | Machine.Imm Machine.BitAnd _ 255 -> [255]
+    | Machine.Const Machine.I64 64 -> [64]
+    | Machine.Bin Machine.UnsignedLess _ _ -> [-1]
+    | _ -> []
+  let check fn =
+    let ops = ScalarCodeTests.operations fn
+    let tests = List.concatMap control ops
+    count "fai_data_field" fn = 0 && count "fai_box_float" fn = 1 && count "fai_dup" fn = 1 && List.length (List.filter (offset 8) ops) = 3 && List.any (offset 32) ops && tests = [
+      0,
+      51,
+      255,
+      64,
+      -1
+    ]
+  ScalarCodeTests.inspect text check
+
+let binary width =
+  let fields = String.join " " (List.map (fun _ -> "String") (List.range 0 width))
+  let children =
+    String.join " " (List.map (fun i -> if i + 1 = width then "last" else "_") (List.range 0 width))
+  let source =
+    "type T = | Box " ++ fields ++ " | End\nlet f x = match x with | End -> \"\" | Box " ++ children ++ " -> last"
+  ScalarCodeTests.inspect source (fun fn ->
+    if width <= 8 then
+      count "fai_data_field" fn = 0 && count "fai_dup" fn = 1 && List.any (offset (8 * width)) (ScalarCodeTests.operations fn)
+    else
+      count "fai_data_field" fn = 1)
+
+let intMatch _ =
+  let text =
+    "f : (Int -> String -> String) -> (Int * String) -> String\nlet f g p = match p with | (a,b) -> g a b"
+  ScalarCodeTests.inspect text (fun fn ->
+    count "fai_take_fields" fn = 1 && count "fai_data_field" fn = 0 && count "fai_box_int" fn = 0 && count "fai_marshal_int" fn = 0)
+
 let limit n permitted =
   let slots = List.map (fun _ -> ValueShape.Uniform) (List.range 0 n)
   let fields = List.map (fun i -> pick 0 i n (i + 1)) (List.range 0 n)
@@ -212,6 +263,11 @@ let tests = Test.describe "field transfers" [
   Test.test "an incomplete arm cannot transfer the full cell" partial,
   Test.test "a borrowed union arm keeps ordinary child projections" borrowed,
   Test.test "a Float conversion keeps the field extraction boundary" converted,
+  Test.test "an escaping list tail acquires its own reference at offset sixteen" tail,
+  Test.test "a row getter selects the header and checks the full scalar bit index" dynamic,
+  Test.test "a binary union can load the final uniform slot of eight" (fun _ -> binary 8),
+  Test.test "a ninth union slot retains the descriptor-aware reader" (fun _ -> binary 9),
+  Test.test "a matched Int and state pass their original words to a callback" intMatch,
   Test.test "a repeated field cannot be transferred twice" (fun _ -> ordinary [
     a,
     pick 0 0 2 2,

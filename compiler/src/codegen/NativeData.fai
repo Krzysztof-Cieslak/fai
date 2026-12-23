@@ -399,7 +399,7 @@ let operation borrowed op args builder =
         a
     (array, write true elem array index value ready)
   | (DataOp.Reserve, [size]) -> NativePool.reserve size builder
-  | (DataOp.Repeat, [size, item]) ->
+  | (DataOp.Repeat | DataOp.RepeatLeaf, [size, item]) ->
     let (count, a) = NativeOps.box Anf.Raw size builder
     NativeOps.call "fai_array_repeat" [count, item] a
   | (DataOp.Bits "complement", [x]) ->

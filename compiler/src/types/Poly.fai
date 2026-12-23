@@ -139,7 +139,7 @@ let rowText rows row =
     match row.tail with
     | None -> ""
     | Some tail -> " | " ++ render rows 0 tail
-  "{ " ++ entries ++ more ++ " }"
+  (if entries = "" then "{" else "{ " ++ entries) ++ more ++ " }"
 
 render : List Int -> Int -> Ty -> String
 let render rows precedence ty =

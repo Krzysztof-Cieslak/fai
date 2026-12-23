@@ -79,6 +79,19 @@ let length source name pairs =
   | Some info -> Expect.isTrue name (RangeRelation.preserved info.result = pairs)
   | _ -> Expect.fail ("no length proof for " ++ name)
 
+let mapped = "public double : Array Int -> Array Int\nlet double xs = Array.map (fun x -> x + x) xs"
+
+let mappedLength reuse =
+  let set flag db =
+    FunctionalBackend.configure { FunctionalOptimize.enabled with mapReuse = flag } db
+  let before = run mapped (set (not reuse) base)
+  let changed = run mapped (set reuse before.db)
+  let fresh = run mapped (set reuse base)
+  let restored = run mapped (set (not reuse) changed.db)
+  let pairs run = Option.map (fun info -> RangeRelation.preserved info.result) (facts "double" run)
+  let expected flag = Some (if flag then [(-1, 0)] else [])
+  Expect.isTrue "only the slot-replacing loop transfers its input's length proof" (pairs before = expected (not reuse) && pairs changed = expected reuse && pairs restored = pairs before && changed.output = fresh.output && before.output = restored.output && before.output.objects <> changed.output.objects)
+
 let parameter = RangeRelation.Param
 
 let size = RangeRelation.Size
@@ -191,7 +204,9 @@ let tests = Test.describe "private entry and result bounds" [
     (-1, 2)
   ]),
   Test.test "a growing result cannot claim equal length" (fun _ -> length "let extend xs = Array.push 7 xs" "extend" []),
-  Test.test "a fresh mapped array has no alias proof" (fun _ -> length "let mapped xs = Array.map (fun x -> x + x) xs" "mapped" []),
+  Test.test "a fresh mapped array has no alias proof" (fun _ -> mappedLength false),
+  Test.test "a slot-replacing map preserves length on every back edge" (fun _ -> mappedLength true),
+  Test.test "a map to a different element type cannot reuse its source" (fun _ -> length "let flags xs = Array.map (fun x -> x > 0) xs" "flags" []),
   Test.test "a changed recursive argument can invalidate a result length" (fun _ -> length "let grow xs n = if n <= 0 then xs else grow (Array.push n xs) (n - 1)" "grow" []),
   Test.test "one branch returning another array invalidates both candidates" (fun _ -> length "f : Bool -> Array Int -> Array Int -> Array Int\nlet f b x y = if b then x else y" "f" []),
   Test.test "a pivot is strictly below the initial upper bound" (fun _ ->

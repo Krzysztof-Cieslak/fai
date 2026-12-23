@@ -163,6 +163,8 @@ let selected ctx locals pat value observed builder =
     | Functional.Bind name -> (Dict.insert name value locals, builder)
     | Functional.As inner name -> pattern ctx (Dict.insert name value locals) inner value builder
     | Functional.Test literal -> (locals, test site value literal ctx.failure builder)
+    | Functional.InvalidIntegerPattern ->
+      (locals, Anf.fail "invalid integer pattern reached lowering" builder)
     | Functional.TuplePattern items ->
       fields ctx false locals site value (List.length items) 0 items builder
     | Functional.RecordPattern entries _ ->

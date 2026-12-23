@@ -1,0 +1,61 @@
+module NativeClasses
+
+// Byte classes are four consecutive 64-bit words. A span receives a
+// uniform tuple; the String reader takes four raw Int arguments instead.
+let word value =
+  match value with
+  | Some (ConstantData.Immediate tagged) -> Some (Int.shiftRight tagged 1)
+  | Some (ConstantData.Wide n) | Some (ConstantData.Raw n) -> Some n
+  | _ -> None
+
+let mask values ids =
+  let read id = word (Dict.get id values)
+  match List.map read ids with
+  | [Some a, Some b, Some c, Some d] -> Some (a, b, c, d)
+  | _ -> None
+
+let known values op =
+  match op with
+  | Anf.Native DataOp.SpanBytes [_, _, _, tuple] ->
+    match Dict.get tuple values with
+    | Some (ConstantData.Cell 0 fields) -> mask values fields
+    | _ -> None
+  | Anf.Native DataOp.TextClass (_ :: fields) -> mask values fields
+  | _ -> None
+
+// The first 256 bytes support scalar lookups. The vector reader shuffles
+// each low nibble through a table for each half of the byte domain, then
+// tests the bit selected by the high nibble within that half.
+internal encode : (Int * Int * Int * Int) -> Bytes
+let encode words =
+  let (a, b, c, d) = words
+  let member i =
+    let bits = if i < 64 then a else if i < 128 then b else if i < 192 then c else d
+    Int.and 1 (Int.shiftRightLogical bits (Int.and i 63))
+  let octet index =
+    let start = if index < 16 then index else index - 16 + 128
+    let add bits high = Int.or bits (Int.shiftLeft (member (start + high * 16)) high)
+    List.foldl add 0 (List.range 0 8)
+  let scalar = List.map member (List.range 0 256)
+  Bytes.fromList (List.append scalar (List.map octet (List.range 0 32)))
+
+internal type Tables = { data : List Machine.Data, names : Dict Int String }
+
+internal empty : Tables
+let empty = { data = [], names = Dict.empty }
+
+internal collect : String -> ConstantData.Table -> Tables -> Anf.Binding -> Tables
+let collect prefix values tables binding =
+  match known values binding.op with
+  | None -> tables
+  | Some words ->
+    let label = "class_" ++ prefix ++ "_" ++ Int.toString binding.id
+    let entry = {
+      align = 8,
+      bytes = encode words,
+      export = false,
+      name = label,
+      relocations = [],
+      writable = false
+    }
+    { data = entry :: tables.data, names = Dict.insert binding.id label tables.names }

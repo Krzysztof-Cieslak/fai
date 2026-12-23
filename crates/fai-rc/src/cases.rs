@@ -7,7 +7,7 @@
 
 use indoc::indoc;
 
-use crate::tests::{check_program, observed_rc, rc_checked};
+use crate::tests::{check_program, observed_rc, rc_checked, tail_checked};
 
 #[test]
 fn spread_entry_components_survive_an_update() {
@@ -5704,7 +5704,7 @@ fn trmc_inc_exact_shape() {
     // list still rebuilds in place and the recursion runs in constant stack. The
     // base and the unreachable exhaustive fallthrough both close the hole, keeping
     // every path's reference state consistent.
-    let out = rc_checked(
+    let out = tail_checked(
         indoc! {r#"
             module M
 
@@ -5847,7 +5847,7 @@ fn trmc_rowpoly_plain_exact_shape() {
     // the field projection (`field 0+%4 %2`) and consumed once per path — by the
     // back-edge on the recursive path, by a `drop` on the base/fallthrough paths —
     // so no duplicate is needed and every path's reference state stays consistent.
-    let out = rc_checked(
+    let out = tail_checked(
         indoc! {r#"
             module M
 
@@ -5987,7 +5987,7 @@ fn trmc_nested_two_deep_exact_shape() {
     // recycling the matched cell via the reuse token `%10`) — then links them into
     // the spine outermost-first (`%14` stores the outer at the loop hole, `%15`
     // stores the inner into the outer's recursive field) before the back-edge.
-    let out = rc_checked(
+    let out = tail_checked(
         indoc! {r#"
             module M
 

@@ -1,0 +1,71 @@
+module LibraryContractTests
+
+let array = Library.key "Array"
+
+let bytes = Library.key "Bytes"
+
+let source = "module Array\nlet bump n = n + 1\nexample: bump 3 = 4\nforall x: bump x = x + 1"
+
+let other = "module Bytes\nlet local n = n + 2\nexample: local 1 = 3"
+
+let base =
+  let first = FunctionalBackend.packages Dict.empty (FunctionalBackend.empty 4096)
+  let second = FunctionalBackend.put bytes (Bytes.fromString other) first
+  FunctionalBackend.put array (Bytes.fromString source) second
+
+let check = FunctionalWorkspace.run ScalarWorkspace.Check [array, bytes]
+
+let declarations run =
+  let names = List.filter Global.contract (Dict.keys run.output.signatures)
+  List.map Global.text names
+
+let selected db = check (FunctionalBackend.libraryContracts array true db)
+
+let isolated _ =
+  let ordinary = check base
+  let chosen = selected ordinary.db
+  let warm = selected chosen.db
+  let restored = check (FunctionalBackend.libraryContracts array false warm.db)
+  let sibling = FunctionalBackend.Frontend (FunctionalQueries.File bytes)
+  Expect.isTrue "only the selected SDK file exposes its inline contracts" (List.isEmpty ordinary.output.diagnostics && declarations ordinary = [] && List.isEmpty chosen.output.diagnostics && declarations chosen = [
+    "Array.$example0",
+    "Array.$forall1"
+  ] && not (List.member sibling chosen.trace.runs) && chosen.output = (selected base).output && warm.trace.runs = [] && restored.output = ordinary.output)
+
+let invalid _ =
+  let edit db =
+    let broken = "module Array\nlet bump n = n + 1\nexample: bump 3"
+    FunctionalBackend.put array (Bytes.fromString broken) db
+  let normal = check (edit base)
+  let active = selected normal.db
+  let again = check (FunctionalBackend.libraryContracts array false active.db)
+  Expect.isTrue "a failing type equation stays local to the test selection" (List.isEmpty normal.output.diagnostics && not (List.isEmpty active.output.diagnostics) && active.output = (selected (edit base)).output && again.output = normal.output)
+
+let updated _ =
+  let load text db = selected (FunctionalBackend.put array (Bytes.fromString text) db)
+  let before = selected base
+  let changed = "module Array\nlet bump n = n + 1\nforall x: x = bump (x - 1)"
+  let after = load changed before.db
+  let restored = load source after.db
+  Expect.isTrue "removing an example renumbers a property in the current revision" (declarations after = [
+    "Array.$forall0"
+  ] && after.output = (load changed base).output && restored.output = before.output)
+
+let disk _ =
+  let path = "<std>/collections/Array.fai"
+  let db = FunctionalBackend.packages Dict.empty (FunctionalBackend.empty 2048)
+  let input = FunctionalBackend.put path (Bytes.fromString source) db
+  let run =
+    FunctionalWorkspace.run ScalarWorkspace.Check [
+      path
+    ] (FunctionalBackend.libraryContracts path true input)
+  Expect.isTrue "selection does not grant a reserved module name" (List.any (fun d ->
+    d.issue.code = "FAI2016") run.output.diagnostics && declarations run = [])
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "private inline library contracts" [
+  Test.test "select and release one library file without disturbing its sibling" isolated,
+  Test.test "selection checks private references even when they fail" invalid,
+  Test.test "a source change replaces the selected contract identities" updated,
+  Test.test "a matching disk path never gains library privileges" disk
+]

@@ -190,7 +190,7 @@ let expression ctx names id build =
   | Ast.Integer raw ->
     match LexNumber.integer raw with
     | Some n -> Functional.node span (Functional.Constant (Functional.Number n)) build
-    | None -> reject span "invalid numeric literal" build
+    | None -> Functional.node span Functional.InvalidInteger build
   | Ast.Floating raw ->
     Functional.node span (Functional.Constant (Functional.Floating (FloatLiteral.bits raw))) build
   | Ast.Character raw ->
@@ -254,7 +254,7 @@ let expression ctx names id build =
     let (value, first) = expression ctx names input build
     let (cases, next) = branches ctx names arms [] first
     Functional.node span (Functional.Match value cases) next
-  | _ -> reject span "unsupported functional expression" build
+  | Ast.ExprError -> Functional.node span Functional.Incomplete build
 
 internal resolve : Functional.Context -> Global.Name -> List Ast.PatId -> Ast.ExprId -> Syntax.Span -> Syntax.Span -> Result (Functional.Body * Functional.Locations) (List Syntax.Issue)
 let resolve ctx id parameters root declaration annotation =

@@ -55,6 +55,83 @@ let tagged known binding =
   | Anf.Tag base TagLayout.Compact | Anf.Tag base TagLayout.Mixed -> Set.insert base known
   | _ -> known
 
+// A two-alternative family with a single boxed case uses tag 0 or 1.
+// Up to eight fields, even a full scalar bitmap fits a compact header.
+// A separate projection fact proves the requested slot is uniform.
+internal binary : Set Int -> Anf.Binding -> Set Int
+let binary known binding =
+  match binding.op with
+  | Anf.Tag base (TagLayout.Bit _) -> Set.insert base known
+  | _ -> known
+
+internal direct : Set Int -> Anf.Function -> Int -> Int -> Int -> Bool
+let direct binary fn owner width id =
+  width > 0 && width <= 8 && Set.member owner binary && Dict.member id fn.projections
+
+internal acquire : Int -> Int -> Flow.Builder -> NativeOps.Emission
+let acquire owner index builder =
+  let (word, next) = Flow.emit Machine.I64 (Machine.Load Machine.I64 owner (8 + 8 * index)) builder
+  NativeOps.call "fai_dup" [word] next
+
+// A stand-alone row getter returns a uniform word. Its incoming evidence
+// selects the slot, but only the owner's current layout distinguishes a
+// boxed value from raw Float bits. Limit the branch expansion to a getter.
+internal getter : Owned.Function -> Int -> Bool
+let getter fn id =
+  match fn.blocks with
+  | [{ exit = Anf.Return result, steps = Owned.Eval { id = first | _ } None :: _ | _ }] ->
+    result = id && first = id
+  | _ -> false
+
+let load base offset = Flow.emit Machine.I64 (Machine.Load Machine.I64 base offset)
+
+let bits op value amount = Flow.emit Machine.I64 (Machine.Imm op value amount)
+
+let parameter label = Option.withDefault (-1) (List.head label.params)
+
+let readLayout owner index builder =
+  let (compact, a) = Flow.reserve [] builder
+  let (extended, b) = Flow.reserve [] a
+  let (layout, c) = Flow.reserve [Machine.I64, Machine.I64] b
+  let (header, d) = Flow.emit Machine.I64 (Machine.AtomicLoad owner) c
+  let (small, e) = Flow.emit Machine.I8 (Machine.Imm Machine.Less header 0) d
+  let (offset, f) = bits Machine.Shl index 3 e
+  let (base, g) = Flow.emit Machine.I64 (Machine.Bin Machine.Add owner offset) f
+  let short = Flow.enter compact (Flow.branch small compact extended g)
+  let (shifted, h) = bits Machine.Ushr header 51 short
+  let (mask, i) = bits Machine.BitAnd shifted 255 h
+  let (first, j) = load base 8 i
+  let long = Flow.enter extended (Flow.jump layout [first, mask] j)
+  let (descriptor, k) = load owner 8 long
+  let (bitmap, l) = load descriptor 8 k
+  let (second, m) = load base 32 l
+  let joined = Flow.enter layout (Flow.jump layout [second, bitmap] m)
+  let scalars = Option.withDefault (-1) (List.head (List.tail layout.params))
+  (parameter layout, scalars, joined)
+
+// Native variable shifts wrap their amount. Indices past bit 63 are
+// uniform, even when the slot with the same low six bits is scalar.
+let isScalar index scalars builder =
+  let (limit, a) = NativeOps.constant 64 builder
+  let (inside, b) = Flow.emit Machine.I8 (Machine.Bin Machine.UnsignedLess index limit) a
+  let (selected, c) = Flow.emit Machine.I64 (Machine.Bin Machine.Ushr scalars index) b
+  let (bit, d) = bits Machine.BitAnd selected 1 c
+  let (set, e) = Flow.emit Machine.I8 (Machine.Imm Machine.Different bit 0) d
+  Flow.emit Machine.I8 (Machine.Bin Machine.BitAnd inside set) e
+
+internal dynamic : Int -> Int -> Flow.Builder -> NativeOps.Emission
+let dynamic owner index builder =
+  let (word, scalars, a) = readLayout owner index builder
+  let (scalar, b) = isScalar index scalars a
+  let (raw, c) = Flow.reserve [] b
+  let (uniform, d) = Flow.reserve [] c
+  let (done, e) = Flow.reserve [Machine.I64] d
+  let f = Flow.enter raw (Flow.branch scalar raw uniform e)
+  let (boxed, g) = NativeOps.call "fai_box_float" [word] f
+  let h = Flow.enter uniform (Flow.jump done [boxed] g)
+  let (held, i) = NativeOps.call "fai_dup" [word] h
+  (parameter done, Flow.enter done (Flow.jump done [held] i))
+
 internal select : Set Int -> Owned.Function -> List Owned.Step -> Option Group
 let select compact fn steps =
   match steps with

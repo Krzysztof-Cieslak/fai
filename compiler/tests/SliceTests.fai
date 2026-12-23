@@ -107,6 +107,39 @@ let table _ =
     ])
   | _ -> Expect.fail text
 
+// Neither the enclosing signature nor another call mentions the Result.
+// The private primitive must supply all the evidence for the match.
+let direct owner text options symbol =
+  let path = Library.key owner
+  let db = FunctionalBackend.configure options (FunctionalBackend.empty 2048)
+  let first = FunctionalBackend.put engine (Bytes.fromString regex) db
+  let ready =
+    FunctionalBackend.put path (Bytes.fromString ("module " ++ owner ++ "\n" ++ text)) first
+  let result =
+    FunctionalWorkspace.run ScalarWorkspace.Objects [
+      path,
+      engine
+    ] (FunctionalBackend.packages Dict.empty ready)
+  let (_, reply) = Query.get (FunctionalBackend.OwnershipOf (Global.name owner "f")) result.db
+  match (reply.result, Dict.get (owner ++ ".f") result.output.objects) with
+  | (Ok (FunctionalBackend.Function def), Some { functions = fn :: _ | _ }) ->
+    let calls = ScalarCodeTests.calls fn
+    let boxed step =
+      match step with
+      | Owned.Eval { op = Anf.Encode _ | _ } _ -> true
+      | _ -> false
+    let steps = List.concatMap (fun b -> b.steps) def.entry.blocks
+    Expect.isTrue (String.join " " calls) (List.isEmpty result.output.diagnostics && OwnershipVerify.check def = Ok () && List.member symbol calls && not (List.any boxed steps) && not (List.member "fai_make_compact1" calls))
+  | _ ->
+    Expect.fail (text ++ String.join "; " (List.map (fun d ->
+      d.issue.message) result.output.diagnostics))
+
+let directSlice =
+  "let f s start last = match Prim.regexSlice s start last with | Err _ -> \"\" | Ok piece -> piece"
+
+let directTable =
+  "internal opaque type Table = | Storage Int\nlet f s ranges = match Prim.textPairsFromRanges s ranges with | Ok table -> Prim.textPairsIsEmpty table | Err _ -> false"
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native slice ownership" [
   Test.test "a parameter lends its buffer" (fun _ -> slices "let f i j bytes = Bytes.slice i j bytes" [
@@ -130,5 +163,13 @@ let tests = Test.describe "native slice ownership" [
   Test.test "a checked text result has a raw tag and one owned word" operands,
   Test.test "turning off split results restores the ordinary native entry" disabled,
   Test.test "a partial text slice still retains its source" partial,
-  Test.test "a table result consumes both native operands" table
+  Test.test "a table result consumes both native operands" table,
+  Test.test "an internal slice match keeps its native payload unwrapped" (fun _ ->
+    direct "Url" directSlice enabled "fai_regex_slice_parts_borrowed"),
+  Test.test "an internal table match keeps its native payload unwrapped" (fun _ ->
+    direct "TextPairs" directTable enabled "fai_text_pairs_from_ranges_parts"),
+  Test.test "a disabled slice match consumes the ordinary native result" (fun _ ->
+    direct "Url" directSlice { enabled with results = false } "fai_regex_slice_borrowed"),
+  Test.test "a disabled table match consumes the ordinary native result" (fun _ ->
+    direct "TextPairs" directTable { enabled with results = false } "fai_text_pairs_from_ranges")
 ]

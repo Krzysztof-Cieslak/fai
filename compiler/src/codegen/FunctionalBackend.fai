@@ -575,8 +575,8 @@ let rangeBody rest left contracts known result frontend =
     if cost > left then
       noBounds
     else
-      let prepared = ArrayBounds.prepare typed def
-      rangeBodies rest (left - cost) contracts (Dict.insert def.id prepared known)
+      let prepared = ArrayBounds.include typed def known
+      rangeBodies rest (left - cost) contracts prepared
   | _ -> noBounds
 
 let fileBounds answer =
@@ -610,7 +610,7 @@ let specializeAccess def options result =
 let access id result options =
   match (result, options) with
   | (Body def, Options settings) ->
-    if settings.bounds && ArrayBounds.needed def.entry && Option.isNone (Global.owner id) && Option.isNone (Global.harness id) then
+    if settings.bounds && ArrayBounds.needed def.entry && Option.isNone (Global.harness id) then
       Query.Demand (BoundsOf id) (specializeAccess def settings)
     else
       Query.Done result
@@ -806,6 +806,13 @@ let packages owners db =
 
 internal unscoped : Database -> Database
 let unscoped db = Query.remove (Front ScalarQueries.Packages) db
+
+// Embedded contracts belong to their module's private lexical scope.
+// Ordinary programs omit them. Selection never changes source identity.
+internal libraryContracts : String -> Bool -> Database -> Database
+let libraryContracts path selected db =
+  let key = Front (ScalarQueries.LibraryContracts path)
+  if selected then Query.set key (Source ScalarQueries.IncludeContracts) db else Query.remove key db
 
 internal put : String -> Bytes -> Database -> Database
 let put path bytes db =

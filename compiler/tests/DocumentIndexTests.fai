@@ -46,7 +46,7 @@ let repaired _ =
   let (next, _, broken) = index true bad db
   let (_, _, cold) = fresh bad
   let (_, _, restored) = index true docs next
-  Expect.isTrue broken (String.contains broken "\"definitions\":[]" && not (String.contains broken "A.inc") && cold = broken && valid = restored)
+  Expect.isTrue broken (displayed "inc" "'a" broken && not (String.contains broken "Int -> Int") && not (String.contains broken "Add λ.") && isolated "inc" next && cold = broken && valid = restored)
 
 let callbacks =
   "foreign \"tick\" tick : Unit -> Unit / { Clock }\nboth : (Unit -> Unit / 'e) -> (Unit -> Unit / 'e) -> Unit / 'e\nlet both a b = const (a ()) (b ())\nlet bad k = both k "
@@ -342,7 +342,33 @@ let intactDeclaration _ =
     match key with
     | FunctionalBackend.Frontend (FunctionalQueries.Preview _ _ (FunctionalQueries.Infer _)) -> true
     | _ -> false
-  Expect.isTrue body (displayed "inc" "Int -> Int" body && not (String.contains body "A.more") && isolated "inc" first && shifted <> body && shifted = clean && not (List.any inferred work) && isolated "inc" second)
+  Expect.isTrue body (displayed "inc" "Int -> Int" body && displayed "more" "Bool -> Int" body && isolated "inc" first && isolated "more" first && shifted <> body && shifted = clean && not (List.any inferred work) && isolated "inc" second && isolated "more" second)
+
+let incomplete fragment expected =
+  let text = "// π\nlet good y = y + 2\n" ++ fragment ++ "\n"
+  let (db, _, full) = fresh text
+  let (smallDb, _, small) = index false text db
+  let run = FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] smallDb
+  let present json = displayed "good" "Int -> Int" json && displayed "bad" expected json
+  Expect.isTrue (fragment ++ ": " ++ full) (present full && present small && not (List.isEmpty run.output.diagnostics) && Dict.isEmpty run.output.signatures && Dict.isEmpty run.output.objects && isolated "bad" run.db && isolated "good" run.db)
+
+let incompleteEdit _ =
+  let prefix = "let positive y = y+1\nlet z = "
+  let broken = prefix ++ "(\nlet fresh w = w+2\n"
+  let repaired = prefix ++ "(1)\nlet fresh w = w+2\n"
+  let (first, _, initial) = fresh broken
+  let (same, hits, again) = index true broken first
+  let (changed, _, corrected) = index true repaired same
+  let (_, _, cold) = fresh repaired
+  let (final, _, reverted) = index true broken changed
+  let check db = (FunctionalWorkspace.run ScalarWorkspace.Objects ["a"] db).output
+  let failed = check first
+  let fixed = check changed
+  Expect.isTrue initial (displayed "positive" "Int -> Int" initial && displayed "z" "Bool" initial && not (String.contains initial "\"key\":\"A.fresh\"") && hits = [] && again = initial && displayed "z" "Int" corrected && displayed "fresh" "Int -> Int" corrected && cold = corrected && Dict.member "A.fresh" fixed.objects && List.isEmpty fixed.diagnostics && initial = reverted && failed = check final && List.length failed.diagnostics = 2 && Dict.isEmpty failed.objects && isolated "z" final)
+
+let duplicatePreview _ =
+  let (db, _, body) = fresh "let keep = 1\nlet keep = ("
+  Expect.isTrue body (displayed "keep" "Int" body && List.length (String.split "\"key\":\"A.keep\"" body) = 2 && isolated "keep" db)
 
 let separateErrors _ =
   let text = "public one wrong\nlet x = 1\npublic two wrong\nlet caller = x + 1\npublic three wrong"
@@ -436,6 +462,34 @@ let tests = Test.describe "editor document queries" [
   Test.test "a missing public signature can use an inferred caller type" unsignedCaller,
   Test.test "a malformed signature leaves the other definitions visible" malformedSignature,
   Test.test "an incomplete annotated binding cannot expose its neighbor for compilation" intactDeclaration,
+  Test.test "an incomplete value retains its provisional symbol" (fun _ ->
+    incomplete "let bad = (" "'a"),
+  Test.test "an incomplete function retains its parameter and missing result" (fun _ ->
+    incomplete "let bad x = (" "'a -> {error}"),
+  Test.test "an unfinished application can still determine a result" incompleteEdit,
+  Test.test "an incomplete lambda keeps the missing result visible" (fun _ ->
+    incomplete "let bad = fun x ->" "'a -> {error}"),
+  Test.test "an incomplete tuple retains its earlier component" (fun _ ->
+    incomplete "let bad x = (x," "'a -> 'a * {error}"),
+  Test.test "a missing operand keeps the preceding arithmetic constraint" (fun _ ->
+    incomplete "let bad x = x +" "Int -> Int"),
+  Test.test "a missing delimiter preserves the known inner type" (fun _ ->
+    incomplete "let bad = (1" "Int"),
+  Test.test "a missing branch retains the condition and first result" (fun _ ->
+    incomplete "let bad x = if x then 1" "Bool -> Int"),
+  Test.test "a partial list retains the input element type" (fun _ ->
+    incomplete "let bad x = [x," "'a -> List 'a"),
+  Test.test "a partial record keeps its field constraints" (fun _ ->
+    incomplete "let bad x = { f = x," "'a -> { f : 'a }"),
+  Test.test "a field access ending in a dot retains the unnamed field" (fun _ ->
+    incomplete "let bad x = x." "{  : 'a | _ } -> 'a"),
+  Test.test "a missing record base without fields retains only the row tail" (fun _ ->
+    incomplete "let bad = {" "{ | _ }"),
+  Test.test "an overflowing literal has a numeric editor type but no value" (fun _ ->
+    incomplete "let bad = 18446744073709551616" "Int"),
+  Test.test "an overflowing pattern retains a numeric input without matching anything" (fun _ ->
+    incomplete "let bad x = match x with | 18446744073709551616 -> true | _ -> false" "Int -> Bool"),
+  Test.test "a duplicate incomplete binding cannot shadow a complete definition" duplicatePreview,
   Test.test "collect valid declarations between independent syntax errors" separateErrors,
   Test.test "a document can use its own intact union without exporting it" syntaxPeers,
   Test.test "a match mismatch leaves enough information to check a caller" (fun _ ->

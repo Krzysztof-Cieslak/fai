@@ -3,6 +3,7 @@ fai-codegen::reuse_tests::record_update_copies_when_shared	RecordUpdateTests	a c
 fai-codegen::reuse_tests::record_update_copies_when_shared	RecordUpdateTests	a shared literal record keeps its old value when permanent data is disabled
 fai-codegen::tests::record_update_copies_a_shared_record	RecordUpdateTests	a dynamic unique record reaches the updater without duplication
 fai-codegen::tests::record_update_copies_a_shared_record	RecordUpdateTests	a dynamic shared record acquires one extra owner before updating
+fai-codegen::tests::unmatched_pattern_fallthrough_emits_a_trap	RejectedLoweringTests	a partial Boolean match has a native fallback trap
 fai-codegen::tests::unmatched_pattern_fallthrough_emits_a_trap	ValueShapeTests	match fallthrough retains the trap without a third release
 fai-codegen::tests::concurrent_boxed_union_dup_needs_no_header_or_tag_guard	ValueShapeTests	a boxed user union needs no immediate check
 fai-codegen::tests::concurrent_generic_dup_skips_immediates_before_reading_the_header	ValueShapeTests	a generalized argument tests both tag and header
@@ -25,7 +26,9 @@ fai-core::abi::tests::opaque_application_data_keeps_its_nominal_payload	Resource
 fai-core::abi::tests::ordinary_opaque_calendar_data_follows_the_checked_field_walk	ResourceLayoutTests	calendar data can transfer its ordinary payload
 fai-core::abi::tests::resource_bearing_results_stay_boxed	ResourceLayoutTests	a channel in a product prevents splitting
 fai-core::abi::tests::resources_nested_in_collections_keep_the_result_boxed	ResourceLayoutTests	lists of readers keep the entire Result boxed
+fai-core::tests::overflowing_integer_lowering_keeps_an_error_placeholder	RejectedLoweringTests	a bad integer cannot become a truncated literal
 fai-core::tests::overflowing_integer_lowering_keeps_an_error_placeholder	ResourceLayoutTests	an overflowing expression suppresses a previously emitted object
+fai-core::tests::overflowing_integer_pattern_keeps_an_error_placeholder	RejectedLoweringTests	a bad integer pattern cannot become a wildcard
 fai-core::tests::overflowing_integer_pattern_keeps_an_error_placeholder	ResourceLayoutTests	an overflowing pattern suppresses a previously emitted object
 fai-rc::cases::trmc_inc_exact_shape	TailCellTests	a list map resets before arithmetic and links the rebuilt cell
 fai-rc::cases::trmc_nested_two_deep_exact_shape	TailCellTests	two cells share the head and link outermost first
@@ -536,6 +539,7 @@ fai-rc::cases::float_addition_is_not_reassociated_into_an_accumulator	ScalarLoop
 fai-rc::cases::free_reuse_on_a_branch_that_builds_nothing	ReusePathTests	deleting a root releases the unclaimed token
 fai-rc::cases::gen_result_len_at_least_n	ArrayBoundsTests	an initialized array is at least as long as its count
 fai-rc::cases::lenpres_map_does_not_preserve	ArrayBoundsTests	a fresh mapped array has no alias proof
+fai-rc::cases::lenpres_map_does_not_preserve	ArrayBoundsTests	a slot-replacing map preserves length on every back edge
 fai-rc::cases::lenpres_partition_tuple_field_preserves_the_array	ArrayBoundsTests	a recursive partition transfers its array field
 fai-rc::cases::lenpres_qsort_is_coinductively_preserving	ArrayBoundsTests	a recursive sort preserves its input length
 fai-rc::cases::lenpres_swap_preserves_the_array	ArrayBoundsTests	an in-place swap returns the input length
@@ -831,6 +835,7 @@ fai-types::infer::ctx::tests::occurs_check_fails	UnifyTests	reject an infinite t
 fai-types::infer::ctx::tests::unifies_vars_and_cons	UnifyTests	solve a fresh variable against a concrete type
 fai-types::instance_scope_tests::cross_origin_internal_interface_is_rejected	PackageScopeTests	an internal interface cannot be implemented in a different package
 fai-types::local_function_effect_tests::body_type_query_preserves_a_forwarded_effect_across_edits	InferenceEditTests	a forwarded effect survives local type collection after an edit
+fai-types::local_function_effect_tests::declared_forwarded_effect_survives_local_type_collection	InferenceEditTests	the local callback and its application share the declared effect
 fai-types::lower::tests::monomorphic_import_edits_keep_kind_results_cached_and_clean	TypeKindsTests	an ordinary imported alias edit preserves kind classification
 fai-types::lower::tests::monomorphic_imports_do_not_recurse_during_kind_inference	TypeKindsTests	monomorphic imports do not expand transitively
 fai-types::lower::tests::parameterized_imports_still_classify_effect_arguments	TypeKindsTests	imported effect roles survive aliasing, edits and recovery
