@@ -286,6 +286,14 @@ class StandardCases(unittest.TestCase):
     def test_standard_sites_use_byte_offsets_after_multibyte_text(self):
         self.assertEqual(compiler_tests.check_standard(self.report, self.sites), {"example": 1, "forall": 1})
 
+    def test_resolver_work_directory_does_not_supply_sample_contracts(self):
+        project = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (project / ".fai").mkdir()
+        (project / ".fai/Old.fai").write_bytes(b"example: false\n")
+        source = project / "Main.fai"
+        source.write_bytes(b"example: true\n")
+        self.assertEqual(list(compiler_tests.source_contracts(project)), [(source, 0, "example")])
+
     def test_duplicate_success_does_not_cover_a_lost_property(self):
         self.report["results"][1] = self.report["results"][0]
         with self.assertRaisesRegex(ValueError, "repeated"):

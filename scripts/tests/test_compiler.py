@@ -229,7 +229,7 @@ class CompilerTests(unittest.TestCase):
             with self.assertRaisesRegex(compiler.BundleError, "invalid cross-os build selection"):
                 compiler.build_tests("cross-os", self.root, self.cache)
 
-    def test_package_only_ci_miss_builds_only_the_cli_in_the_requested_profile(self):
+    def test_historical_checkout_builds_its_standalone_cli_in_the_requested_profile(self):
         expected, _, info = self.build_fixture()
         with patch.dict("os.environ", {}, clear=True), patch.object(compiler, "host", return_value=HOST), \
                 patch.object(subprocess, "run") as run, \
