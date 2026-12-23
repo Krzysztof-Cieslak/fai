@@ -110,7 +110,7 @@ def seed(profile, no_build=False, *, native=False):
         return binary
 
 
-def check_package(binary):
+def check_package(binary, *, test_profile=None):
     project = ROOT / "compiler"
     command = [binary, "--no-local", "--no-daemon", "--frozen", "-C", project]
     for args in (["fmt", "--check"], ["check", "--no-examples"]):
@@ -119,8 +119,6 @@ def check_package(binary):
     destination = OUT / "stage1"
     destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination) as tmp:
-        cases = bootstrap_verify.run_seed_suites(binary, project, Path(tmp))
-        print(f"Passed {len(cases):,} named compiler tests", flush=True)
         candidate = Path(tmp) / "fai-boot"
         subprocess.run([*command, "build", "--bin", "fai-boot", "--out", candidate],
                        cwd=project, check=True)
@@ -128,6 +126,21 @@ def check_package(binary):
                                (["unknown"], {"schemaVersion": 1, "error": "invalid command"})):
             raw = subprocess.check_output([candidate, *args], cwd=tmp, timeout=30)
             require(json.loads(raw) == response, f"unexpected compiler response: {raw!r}")
+        if test_profile:
+            # The temporary client runs the just-built compiler with the same
+            # package boundaries and public report format as an installed kit.
+            import bootstrap_portable
+            directory = sdk(test_profile)
+            metadata = validate_sdk(directory, directory.name, pin()["target"], test_profile)
+            files = bootstrap_rebuild.inventory(project / "src")
+            client, _ = bootstrap_portable.assemble(candidate, Path(tmp), directory, metadata,
+                                                     rust_tools(test_profile), files)
+            bootstrap_verify.run_perceus(client, project / "perceus", Path(tmp))
+            print("Running the compiler tests with the private Fai compiler", flush=True)
+            cases = bootstrap_verify.run_private_suites(client, project)
+        else:
+            cases = bootstrap_verify.run_seed_suites(binary, project, Path(tmp))
+        print(f"Passed {len(cases):,} named compiler tests", flush=True)
         candidate.replace(destination / candidate.name)
     return destination / "fai-boot"
 
@@ -375,10 +388,14 @@ def main():
     parser.add_argument("--profile", choices=compiler.PROFILES, default="ci")
     parser.add_argument("--no-build", action="store_true", help="require a cached seed")
     parser.add_argument("--fai", type=Path, help="check the private package with another compiler")
+    parser.add_argument("--test-with-candidate", action="store_true",
+                        help="run compiler tests once using the newly built Fai compiler and current SDK")
     parser.add_argument("--candidate", type=Path, help="already checked fai-boot executable")
     parser.add_argument("--part", choices=[*bootstrap_qualification.PARTS, "summary"],
                         help="run one qualification check or revalidate all recorded evidence")
     args = parser.parse_args()
+    if args.test_with_candidate and args.action != "check":
+        parser.error("--test-with-candidate requires check")
     if args.part and args.action != "qualify":
         parser.error("--part requires qualify")
     if args.fai and args.action not in {"check", "queries", "scalar", "functional", "data", "services"}:
@@ -434,7 +451,10 @@ def main():
         write_json(path, bootstrap_native.queries(ROOT, OUT, binary))
         print(path)
         return
-    print(check_package(binary) if args.action == "check" else binary)
+    if args.action == "check":
+        print(check_package(binary, test_profile=args.profile if args.test_with_candidate else None))
+    else:
+        print(binary)
 
 
 if __name__ == "__main__":

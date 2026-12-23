@@ -3,6 +3,7 @@
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,6 +16,54 @@ import bootstrap_perceus as audit
 import bootstrap_rebuild as rebuild
 import bootstrap_report as report
 import bootstrap_retained as retained
+import bootstrap_verify as verify
+
+
+class NativeFaiTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.project = self.folder / "native tests"
+        self.project.mkdir()
+        self.client = self.folder / "private compiler"
+        self.command = [self.client, "--no-local", "--no-daemon", "--frozen", "-C", self.project]
+
+    def test_uses_the_just_built_executable_in_a_fresh_directory(self):
+        def build(args, **options):
+            self.assertTrue(options["check"])
+            if args[-1] == "--check":
+                self.assertEqual(args, [*self.command, "fmt", "--check"])
+            else:
+                self.assertEqual(args[:-1], [*self.command, "build", "--bin", "measure", "--out"])
+                self.assertTrue(args[-1].is_absolute())
+                args[-1].write_bytes(b"fresh")
+
+        def tests(client, project, program):
+            self.assertEqual((client, project), (self.client, self.project))
+            self.assertEqual(program.read_bytes(), b"fresh")
+            return {"measured"}
+
+        with (patch("bootstrap_verify.subprocess.run", side_effect=build) as run,
+              patch("bootstrap_verify.run_private_suites", side_effect=tests) as suite,
+              redirect_stdout(StringIO())):
+            verify.run_perceus(self.client, self.project, self.folder)
+        self.assertEqual(run.call_count, 2)
+        suite.assert_called_once()
+        self.assertFalse(suite.call_args.kwargs["program"].exists())
+
+    def test_success_without_a_new_workload_fails(self):
+        (self.folder / "measure").write_bytes(b"stale")
+        with patch("bootstrap_verify.subprocess.run"), patch("bootstrap_verify.run_private_suites") as suite:
+            with self.assertRaisesRegex(ValueError, "missing or non-regular"):
+                verify.run_perceus(self.client, self.project, self.folder)
+        suite.assert_not_called()
+
+    def test_failed_build_cannot_start_the_tests(self):
+        failure = subprocess.CalledProcessError(1, "build")
+        with (patch("bootstrap_verify.subprocess.run", side_effect=[None, failure]),
+              patch("bootstrap_verify.run_private_suites") as suite):
+            with self.assertRaises(subprocess.CalledProcessError):
+                verify.run_perceus(self.client, self.project, self.folder)
+        suite.assert_not_called()
 
 
 class Discovery(unittest.TestCase):

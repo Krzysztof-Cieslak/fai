@@ -389,6 +389,8 @@ let block ctx previous source =
   let saved = Dict.fromList source.storage
   if Option.isSome previous then
     previous
+  else if not two && not (List.isEmpty source.yes && List.isEmpty source.no) then
+    Some "unexpected conditional release"
   else if not two && not (List.isEmpty source.freeNo) then
     Some "unexpected second token cleanup"
   else if List.length source.storage > Owned.storageLimit || Dict.size saved <> List.length source.storage || List.any (fun n ->
@@ -475,6 +477,15 @@ let validLoans fn =
     Set.union (Set.fromList (Dict.keys fn.peeks)) (Set.union cursors external)
   proved && valid && validPeeks fn external && Set.size expected = Set.size fn.loans && Set.isEmpty (Set.difference expected fn.loans)
 
+// A balanced block can still spend the wrong owner if its incoming
+// registers differ from the slots supplied by the caller or environment.
+validEntry : Owned.Function -> Anf.Label -> Bool
+let validEntry fn label =
+  let source = fn.original
+  let captures = List.all (fun id -> Dict.get id source.repr = Some Anf.Word) source.captures
+  let order = label.params = List.append source.captures source.arguments
+  captures && order && source.shape = fn.signature.shape && reps source.repr source.arguments = List.map Some source.shape.inputs
+
 internal function : CallFacts.Table -> Owned.Function -> Result Unit String
 let function calls fn =
   let table = Dict.fromList (List.map (fun b -> (b.label.id, b)) fn.blocks)
@@ -494,6 +505,8 @@ let function calls fn =
   | first :: _ ->
     if first.label.id <> 0 || not (Set.isEmpty first.inherited) then
       Err "entry requires unavailable values"
+    else if not (validEntry fn first.label) then
+      Err "entry parameters do not match the calling convention"
     else if first.storage <> Owned.incoming fn.signature.reuse then
       Err "entry storage does not match reuse signature"
     else if Dict.size table <> List.length fn.blocks then

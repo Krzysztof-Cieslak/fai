@@ -1,0 +1,225 @@
+module RuntimeStats
+
+// One invocation owns one counter window. The test process and compiler
+// never contribute to the measured program's object or storage counts.
+internal type Window = {
+  allocatedBytes : Int,
+  allocations : Int,
+  arrayCopies : Int,
+  baselineBackingBytes : Int,
+  closureAllocations : Int,
+  partialAllocations : Int,
+  peakBackingBytes : Int,
+  peakLiveBytes : Int,
+  peakLiveObjects : Int,
+  retainedMappedBytes : Int,
+  retainedSlabBytes : Int,
+  retainedSystemBytes : Int,
+  stringCopies : Int,
+  stringViews : Int
+}
+
+let fields = [
+  "allocatedBytes",
+  "allocations",
+  "arrayCopies",
+  "baselineBackingBytes",
+  "baselineLiveBytes",
+  "baselineLiveObjects",
+  "closureAllocations",
+  "finalLiveBytes",
+  "finalLiveObjects",
+  "partialAllocations",
+  "peakBackingBytes",
+  "peakLiveBytes",
+  "peakLiveObjects",
+  "retainedMappedBytes",
+  "retainedSlabBytes",
+  "retainedSystemBytes",
+  "stringCopies",
+  "stringViews"
+]
+
+// The runtime writes a flat, versioned row of nonnegative decimal counts.
+// Missing, duplicate and overflowing counters invalidate the measurement.
+let collect remaining table =
+  match remaining with
+  | [] -> if Dict.keys table = fields then Ok table else Err "incomplete allocation counters"
+  | field :: rest ->
+    match String.splitOnce ":" field with
+    | Some (quoted, raw) ->
+      let key = String.substring 1 (String.length quoted - 2) quoted
+      match Int.fromString raw with
+      | Some n ->
+        if quoted = "\"" ++ key ++ "\"" && not (Dict.member key table) && n >= 0 && Int.toString n = raw then
+          collect rest (Dict.insert key n table)
+        else
+          Err ("invalid or repeated counter: " ++ field)
+      | None -> Err ("invalid count: " ++ field)
+    | None -> Err ("invalid counter: " ++ field)
+
+let prefix = "fai-allocation-stats: {\"domain\":\"fai-object-storage-v1\","
+
+let parse raw =
+  let text = String.trim raw
+  let start = String.length prefix
+  let end = String.length text - 1
+  if String.take start text <> prefix || String.drop end text <> "}" then
+    Err "expected one allocation report from an instrumented Fai runtime"
+  else
+    collect (String.split "," (String.substring start (end - start) text)) Dict.empty
+
+window : Dict String Int -> Result Window String
+let window counts =
+  let get key = Dict.getOr (-1) key counts
+  let bytes = get "baselineLiveBytes"
+  let objects = get "baselineLiveObjects"
+  if bytes <> get "finalLiveBytes" || objects <> get "finalLiveObjects" then
+    Err "the workload did not release all of its owners"
+  else if bytes > get "peakLiveBytes" || objects > get "peakLiveObjects" || get "peakBackingBytes" < get "baselineBackingBytes" then
+    Err "high-water marks cannot be smaller than the initial state"
+  else
+    Ok {
+      allocatedBytes = get "allocatedBytes",
+      allocations = get "allocations",
+      arrayCopies = get "arrayCopies",
+      baselineBackingBytes = get "baselineBackingBytes",
+      closureAllocations = get "closureAllocations",
+      partialAllocations = get "partialAllocations",
+      peakBackingBytes = get "peakBackingBytes",
+      peakLiveBytes = get "peakLiveBytes" - bytes,
+      peakLiveObjects = get "peakLiveObjects" - objects,
+      retainedMappedBytes = get "retainedMappedBytes",
+      retainedSlabBytes = get "retainedSlabBytes",
+      retainedSystemBytes = get "retainedSystemBytes",
+      stringCopies = get "stringCopies",
+      stringViews = get "stringViews"
+    }
+
+let decode raw =
+  match parse raw with
+  | Err why -> Err why
+  | Ok counts -> window counts
+
+drain : ProcessHost.Process -> ProcessHost.Session -> Int -> List Bytes -> List Bytes -> Result (String * String) String / { ProcessHost.Process }
+let drain host session left out err =
+  match host.next session with
+  | Err reason -> Err reason.message
+  | Ok None ->
+    match (Bytes.toString (Bytes.concatMany (List.reverse out)), Bytes.toString (Bytes.concatMany (List.reverse err))) with
+    | (Some answer, Some counters) -> Ok (answer, counters)
+    | _ -> Err "measurement output is not UTF-8"
+  | Ok (Some chunk) ->
+    let size = Bytes.length chunk.bytes
+    if size > left then
+      Err "measurement output exceeded 16 KiB"
+    else if chunk.stderr then
+      drain host session (left - size) out (chunk.bytes :: err)
+    else
+      drain host session (left - size) (chunk.bytes :: out) err
+
+run : String -> String -> Int -> Result (String * String) String / { ProcessHost.Process }
+let run executable name size =
+  let host = ProcessHost.native
+  let command = {
+    arguments = [name, Int.toString size],
+    directory = "",
+    edits = [
+      { name = "FAI_REPORT_ALLOCATIONS", value = Some "1" },
+      { name = "FAI_REPORT_RSS", value = None },
+      { name = "FAI_WORKERS", value = Some "1" }
+    ],
+    executable = executable,
+    inherit = true,
+    stderrMode = 0,
+    stdinMode = 2,
+    stdoutMode = 0
+  }
+  let options = {
+    bufferBytes = 16384,
+    chunkBytes = 4096,
+    drainTimeoutMs = Some 1000,
+    graceMs = 500,
+    pollMs = 10,
+    timeoutMs = Some 15000
+  }
+  match host.start [command] options with
+  | Err why -> Err why.message
+  | Ok session ->
+    let response = drain host session 16384 [] []
+    let closed = host.close session
+    match (response, closed.failure, closed.cleanup, closed.exits) with
+    | (Err why, _, _, _) -> Err why
+    | (_, Some why, _, _) | (_, _, why :: _, _) -> Err why.message
+    | (Ok output, None, [], [Some (ProcessHost.Exited 0)]) -> Ok output
+    | (Ok (_, stderr), _, _, _) -> Err ("measurement process failed: " ++ stderr)
+
+internal measure : Test.Context -> String -> Int -> Int -> (Window -> Test.Check / 'e) -> Test.Check / { Env, ProcessHost.Process | 'e }
+let measure ctx name size expected check =
+  match ctx.runtime.env.get "FAI_PERCEUS_PROGRAM" with
+  | None ->
+    Test.error "Set FAI_PERCEUS_PROGRAM to the absolute path of the compiled measure executable."
+  | Some path ->
+    if not (Result.withDefault false (Result.map Path.isAbsolute (Path.fromString path))) then
+      Test.error "FAI_PERCEUS_PROGRAM must be absolute"
+    else
+      match run path name size with
+      | Err why -> Test.error (name ++ ": " ++ why)
+      | Ok (answer, counters) ->
+        let label = name ++ " " ++ Int.toString size
+        let numbers = decode counters
+        Expect.context label (Expect.all [
+          Expect.equal identity (Int.toString expected ++ "\n") answer,
+          Expect.ok identity check numbers
+        ])
+
+internal count : String -> Int -> Int -> Test.Check
+let count label expected actual = Expect.context label (Expect.equal Int.toString expected actual)
+
+// The live peaks need not equal the total volume. A loop can allocate
+// and release one buffer per step while holding only a single buffer.
+internal bounded : String -> Int -> Int -> (Int -> Int) -> (Int -> Window -> Test.Check) -> Test.Context -> Test.Check / { Env, ProcessHost.Process }
+let bounded name short long answer inspect ctx =
+  let growth w = w.peakBackingBytes - w.baselineBackingBytes
+  let slabs w = w.retainedSlabBytes - w.baselineBackingBytes
+  let observe n stats =
+    Expect.context (Int.toString n) (Expect.all [
+      count "all page mappings released" 0 stats.retainedMappedBytes,
+      count "all system allocations released" 0 stats.retainedSystemBytes,
+      Expect.isTrue "peak backing covers live storage" (stats.peakBackingBytes >= stats.peakLiveBytes),
+      inspect n stats
+    ])
+  let same a b = Expect.all [
+    observe short a,
+    observe long b,
+    count "constant peak live objects" a.peakLiveObjects b.peakLiveObjects,
+    count "constant peak live bytes" a.peakLiveBytes b.peakLiveBytes,
+    count "constant peak backing growth" (growth a) (growth b),
+    count "constant retained slabs beyond startup" (slabs a) (slabs b)
+  ]
+  measure ctx name short (answer short) (fun a -> measure ctx name long (answer long) (same a))
+
+let zeros keys = String.join "," (List.map (fun key -> "\"" ++ key ++ "\":0") keys)
+
+let zero = zeros fields
+
+let invalid text =
+  Expect.isTrue "invalid counters cannot count as a successful measurement" (Result.isErr (parse text))
+
+let leak _ =
+  let leaked = Dict.insert "finalLiveObjects" 1 (Dict.fromList (List.map (fun k -> (k, 0)) fields))
+  Expect.isTrue "leak" (Result.isErr (window leaked))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "native allocation observations" [
+  Test.test "the zero baseline is valid" (fun _ ->
+    Expect.isTrue "complete window" (Result.isOk (decode (prefix ++ zero ++ "}")))),
+  Test.test "a missing report fails" (fun _ -> invalid ""),
+  Test.test "two reports cannot be mistaken for one" (fun _ ->
+    invalid (prefix ++ zero ++ "}\n" ++ prefix ++ zero ++ "}")),
+  Test.test "a missing field fails" (fun _ -> invalid (prefix ++ "\"allocations\":0}")),
+  Test.test "a duplicate field fails" (fun _ -> invalid (prefix ++ zero ++ ",\"allocations\":0}")),
+  Test.test "a counter that wraps to zero fails" (fun _ ->
+    invalid (prefix ++ "\"allocatedBytes\":18446744073709551616," ++ zeros (List.tail fields) ++ "}")),
+  Test.test "an unreleased object fails even if the returned answer is right" leak
+]

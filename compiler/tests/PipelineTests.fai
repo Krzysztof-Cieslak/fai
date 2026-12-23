@@ -7,6 +7,7 @@ let path = Library.key "Array"
 let standard =
   "module Array\npublic range : Int -> Int -> Array Int\nlet range lo hi = [| lo, hi |]\npublic map : ('a -> 'b / 'e) -> Array 'a -> Array 'b / 'e\nlet map f xs = [| f (Prim.arrayGet xs 0) |]\npublic sum : Array Int -> Int\nlet sum xs = Prim.arrayGet xs 0\npublic length : Array 'a -> Int\nlet length xs = Prim.arrayLength xs\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i xs = Prim.arrayGet xs i\n"
 
+internal initial : FunctionalOptimize.Options -> FunctionalBackend.Database
 let initial options =
   let base = FunctionalBackend.configure options (FunctionalBackend.empty 4096)
   FunctionalBackend.put path (Bytes.fromString standard) base

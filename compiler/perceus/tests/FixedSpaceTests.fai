@@ -1,0 +1,106 @@
+module FixedSpaceTests
+
+let count = RuntimeStats.count
+
+let array size = 32 + 8 * size
+
+let cell width = 8 + 8 * width
+
+let triangle n = n * (n + 1) / 2
+
+// Use different parity and a partial final block in the longer run.
+// The input is part of the allocation budget. None of these loops
+// should allocate another object after setting up their initial state.
+let fixed name expected objects bytes =
+  let setup _ stats = Expect.all [
+    count "initial objects only" objects stats.allocations,
+    count "initial storage only" bytes stats.allocatedBytes,
+    count "original owner count" objects stats.peakLiveObjects,
+    count "original live storage" bytes stats.peakLiveBytes,
+    count "no array copies" 0 stats.arrayCopies,
+    count "no heap callbacks" 0 stats.closureAllocations,
+    count "no heap partial applications" 0 stats.partialAllocations
+  ]
+  RuntimeStats.bounded name 8 4097 expected setup
+
+let list name expected = fixed name expected 32 (32 * cell 2)
+
+let records name expected width = fixed name expected 17 (array 16 + 16 * cell width)
+
+let scalar name expected = fixed name expected 0 0
+
+let registerLoop name answer =
+  let check _ stats = Expect.all [
+    count "no heap allocation" 0 stats.allocations,
+    count "no temporary objects" 0 stats.peakLiveObjects,
+    count "no temporary storage" 0 stats.peakLiveBytes
+  ]
+  RuntimeStats.bounded name 8 1000000 answer check
+
+let replacements =
+  let check n stats = Expect.all [
+    count "an existing key keeps the bucket array" 0 stats.arrayCopies,
+    Expect.isTrue "at most one new entry per operation" (stats.allocations <= n + 5),
+    Expect.isTrue "a one-key table keeps a bounded working set" (stats.peakLiveBytes > 0 && stats.peakLiveBytes <= 256)
+  ]
+  RuntimeStats.bounded "replacements" 8 4097 identity check
+
+let changing =
+  let check n stats = Expect.all [
+    count "one singleton per step plus the initial input" (n + 1) stats.allocations,
+    count "one live array" 1 stats.peakLiveObjects,
+    count "the prior input dies before the next iteration" (array 1) stats.peakLiveBytes,
+    count "no copies" 0 stats.arrayCopies
+  ]
+  RuntimeStats.bounded "changing" 8 4097 (fun _ -> 1) check
+
+let slots n = n / 16 * triangle 16 + triangle (n % 16)
+
+let searches n = 3 * (n / 32 * triangle 31 + triangle (n % 32))
+
+let updates n = triangle (if n > 16 then 16 else n)
+
+let evens n = n / 2 * (n / 2 + 1)
+
+let prefix n = if n % 2 = 0 then 496 else 6490
+
+let swapped n = if n % 2 = 0 then 42 else 24
+
+tests : Test.Suite Test.Context { Env, ProcessHost.Process }
+let tests = Test.describe "space at fixed state size" [
+  Test.test "row offsets preserve an open record through repeated updates" (fixed "openRecord" (fun n ->
+    5 + 3 * n) 1 (cell 3)),
+  Test.test "integer record maps retain the buffer and all sixteen cells" (records "points" (fun n ->
+    17 + 2 * n) 2),
+  Test.test "four raw Float fields never require per-step boxes" (records "vectors" (fun n ->
+    18 + n / 2) 4),
+  Test.test "paired map iterations handle the odd tail in the same space" (fixed "mapPairs" (fun n ->
+    2 * n) 6 (array 5 + 5 * cell 2)),
+  Test.test "standard list maps keep just the original spine" (list "lists" (fun n ->
+    496 + 32 * n)),
+  Test.test "reversing the first seven cells preserves the suffix" (list "prefixes" prefix),
+  Test.test "a repeated list traversal never duplicates the spine" (list "scans" (fun n ->
+    496 * n)),
+  Test.test "checked byte scans share one payload and return in registers" (fixed "buffers" (fun n ->
+    64 * n) 33 (32 * cell 2 + 40)),
+  Test.test "a borrowed array slot stays available through repeated matches" (records "slots" slots 1),
+  Test.test "a borrowed generic field keeps its outer array alive" (fixed "fields" identity 3 (array 1 + cell 1 + 40)),
+  Test.test "chunk folds avoid a flat copy even when the chunks stay live" (fixed "chunks" (fun n ->
+    n * (6 + n % 7)) 5 (5 * cell 2)),
+  Test.test "replacing a hash entry never grows its table" replacements,
+  Test.test "addition carries a million pending terms in one register" (registerLoop "sumDown" triangle),
+  Test.test "a decimal prefix read uses frame scratch" (scalar "decimal" (fun n -> 6 * n)),
+  Test.test "searches through both children reuse one borrowed tree" (fixed "searches" searches 32 (32 * cell 4)),
+  Test.test "changing recursive inputs release their previous storage" changing,
+  Test.test "the invariant unary callback needs no heap environment" (scalar "callback" identity),
+  Test.test "a carried pair of Floats needs no aggregate cell" (registerLoop "spread" (fun n ->
+    3 * n)),
+  Test.test "repeated subtraction keeps its callback and arguments off the heap" (scalar "binary" identity),
+  Test.test "numeric state updates share one private array" (fixed "updates" updates 1 (array 16)),
+  Test.test "swapping two String owners reuses their pair" (fixed "pairs" swapped 3 (cell 2 + 80)),
+  Test.test "returning the final cursor adds no tuple storage" (fixed "states" (fun n ->
+    7 + updates n) 1 (array 16)),
+  Test.test "an immediately deconstructed optional pair adds no loop storage" (scalar "even" evens),
+  Test.test "two affine differences need no per-element allocation" (list "affine" identity),
+  Test.test "a strict literal fold needs no temporary spine" (scalar "literals" (fun n -> 22 * n))
+]

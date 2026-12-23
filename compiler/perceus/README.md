@@ -1,0 +1,60 @@
+# Native ownership tests
+
+These are named Fai tests of programs built with **one** private compiler.
+Use an extracted, assertion-enabled kit. The SDK must support allocation
+accounting. Run from the repository root:
+
+```sh
+kit=/absolute/path/to/private-kit
+mkdir -p target
+"$kit/bin/fai" --no-local --frozen -C compiler/perceus build --bin measure --out "$PWD/target/measure"
+FAI_PERCEUS_PROGRAM="$PWD/target/measure" "$kit/bin/fai" --no-daemon --no-local --frozen -C compiler/perceus test --deny-focused
+```
+
+Rebuild `measure` after changing the workloads or the compiler that emits
+them. Use an absolute path to the tested executable. `--no-daemon` on the
+second command ensures that each run sees the requested path. A missing
+executable, malformed counter row, child failure or timeout fails the test.
+Use `--match "mapping fifty unique"` to select one case.
+
+The [lifetime tests](tests/LifetimeTests.fai) also run on their own:
+
+```sh
+"$kit/bin/fai" --no-local --frozen -C compiler/perceus test --deny-focused tests/LifetimeTests.fai
+```
+
+Each test observes the existence of a file inside its own temporary
+directory. The file belongs to an `Io.Temporary` whose last reference
+removes it. Checks before and after a call, overwrite, branch or channel
+transfer independently detect a premature release and a retained owner.
+
+The [cost tests](tests/PerceusTests.fai) start a fresh [workload](measure/Main.fai)
+for each input. Allocation accounting starts after argument decoding and
+stops before printing the answer. The same workload must compute the right
+value **and** meet its storage bound. For example, mapping 50 elements
+returns 1,325 and allocates 50 cells including the input. Keeping the
+original for a second sum returns 2,600 and allocates 100 cells.
+
+[FixedSpaceTests](tests/FixedSpaceTests.fai) uses short and long runs of the
+same loop. It checks a closed-form answer and accounts for the initial state
+separately. For instance, mapping 16 four-Float records 4,097 times allocates
+the original array plus 16 records, including the odd final iteration.
+[BufferSpaceTests](tests/BufferSpaceTests.fai) exercises defensive copies,
+boxed builder elements, byte growth, slice lifetimes and mixed size classes.
+Its rolling window of four `Headers` values uses the public constructor.
+The private HTTP request parser and allocator thread-exit behavior have
+separate native integration checks.
+
+[RuntimeStats](tests/RuntimeStats.fai) requires a single complete
+`fai-object-storage-v1` report. It checks that live objects and bytes return
+to their baseline and subtracts that baseline from the peak live counts.
+Allocation volume, peak live storage and retained allocator backing answer
+different questions. Replacing 12,000 large buffers allocates more bytes in
+total than replacing twelve. Both executions must have just one live buffer,
+the same peak backing growth and no remaining mapped buffer. These counters
+exclude process RSS, host allocations and OS page rounding.
+
+Linux CI runs the Fai assertions using the compiler and adapter it already
+built. The normal [compiler tests](../tests/) exercise optimization decisions
+and ownership graphs in memory, so edits to those tests need no workload
+build.

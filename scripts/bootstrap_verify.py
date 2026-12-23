@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -617,6 +618,19 @@ def mutations(seed, inputs, binaries, baseline, folder):
             "helper": {**second, "reference": normal, "observed": different}}
 
 
+def complete_suite(row, label):
+    """A complete named suite ran every leaf under the requested property settings."""
+    summary = row["summary"]
+    check(row["schemaVersion"] == 2 and not row.get("focused", True)
+          and row["seed"] == row["config"]["seed"] and row["notRun"] == 0
+          and summary["named"] == summary["passed"] == summary["total"] == row["total"] == row["passed"]
+          and all(summary[field] == 0 for field in ("examples", "properties", "errored", "skipped",
+                                                   "listed", "failed", "crashed", "timedOut", "notRun",
+                                                   "blocked", "filteredOut"))
+          and all(all(event[k] == v for k, v in row["config"].items()) for event in row["events"]),
+          f"{label}: incomplete named suite")
+
+
 def seed_cases(reference):
     """Validate package-scoped seed IDs before comparing file-list compiler roots."""
     if reference.get("kind") == "seed-suites":
@@ -625,46 +639,41 @@ def seed_cases(reference):
         expected, owners = set(), set()
         for path, item in reports.items():
             row = item["report"]
-            summary = row["summary"]
-            check(row["schemaVersion"] == 2 and not row.get("focused", True)
-                  and row["seed"] == row["config"]["seed"] and row["notRun"] == 0
-                  and summary["named"] == summary["passed"] == summary["total"] == row["total"] == row["passed"]
-                  and all(summary[field] == 0 for field in ("examples", "properties", "errored", "skipped",
-                                                          "listed", "failed", "crashed", "timedOut", "notRun",
-                                                          "blocked", "filteredOut"))
-                  and all(all(event[k] == v for k, v in row["config"].items()) for event in row["events"]),
-                  f"{path}: incomplete seed suite")
-            cases = seed_cases(row)
+            complete_suite(row, path)
+            cases = package_cases(row, "seed")
             check({f"tests/{module}.fai" for module, _, _ in cases} == {path},
                   f"{path}: test report from another source")
             owners.update(event["suite"].split(":")[1] for event in row["events"])
             expected.update(cases)
         check(len(owners) == 1, "seed reports disagree about their package and role")
         return expected
+    return package_cases(reference, "seed")
+
+
+def package_cases(reference, label):
+    """Check the package role, file, group and leaf of each named case."""
     check(reference["schemaVersion"] == 2 and reference["ok"] and not reference["diagnostics"]
           and reference["config"] == {"seed": 42, "trials": 128, "maxSize": 100},
-          "seed failed the compiler tests or used different generation settings")
+          f"{label} failed the compiler tests or used different generation settings")
     expected = set()
     owners = set()
     for case in reference["events"]:
         check(case["kind"] == "test" and case["status"] == "passed" and case["path"]
               and all(isinstance(part, str) and part for part in case["path"]),
-              "expected a passing named seed case")
-        # The seed loads the private package, while each candidate receives the
-        # same sources as one file group. Only the package/role prefix differs.
+              f"expected a passing named {label} case")
         suite = re.fullmatch(r"package:([a-f0-9]{64}):([A-Z][A-Za-z0-9_]*)", case["suite"])
-        check(suite is not None, f"invalid seed compiler suite: {case['suite']}")
+        check(suite is not None, f"invalid {label} compiler suite: {case['suite']}")
         owner, module = suite.groups()
         owners.add(owner)
         source = {"file": f"tests/{module}.fai", "origin": "user"}
         check(case.get("source") == source
               and json.loads(case["id"]) == [source, case["suite"], "tests", case["path"]],
-              f"seed test identity disagrees with its declaration: {module}")
+              f"{label} test identity disagrees with its declaration: {module}")
         identity = "".join(f"{len(piece)}:{piece}" for piece in case["path"])
         expected.add((module, identity, case["path"][-1]))
     check(len(owners) == 1, "expected one compiler test package and role")
     check(len(expected) == reference["total"] == len(reference["events"]) > 0,
-          "missing or duplicate seed test")
+          f"missing or duplicate {label} test")
     return expected
 
 
@@ -676,23 +685,32 @@ def seed_sources(project):
     return roots
 
 
-def suite_declarations(project, record):
+def suite_sites(path):
+    """The private suites declare one literal test name per source line."""
+    lines = rebuild.regular(path).read_text(encoding="utf-8").split("\n")
+    declaration = re.compile(r'^[ \t]*(Test\.(test|property)) +("([^"\\]|\\.)*")')
+    sites = {}
+    for line, text in enumerate(lines, 1):
+        match = declaration.match(text)
+        if match:
+            sites[line, match.start(1) + 1] = match[2], match[3]
+    return sites
+
+
+def declaration_sites(project, events):
     """Check the private compiler catalogue independently of both discovery implementations.
 
     Named examples and generated properties share the public event kind
     `test`. The compiler's test modules use one literal declaration per
-    source line, so the seed's location identifies which one actually ran.
+    source line, so the reported location identifies which one actually ran.
     """
     rows, properties = [], []
-    declaration = re.compile(r'^[ \t]*(Test\.(test|property)) +("([^"\\]|\\.)*")')
-    for path in seed_sources(project):
-        lines = rebuild.regular(project / path).read_text(encoding="utf-8").split("\n")
-        sites = {}
-        for line, text in enumerate(lines, 1):
-            match = declaration.match(text)
-            if match:
-                sites[line, match.start(1) + 1] = match[2], match[3]
-        for event in record["reports"][path]["report"]["events"]:
+    sources = seed_sources(project)
+    check(sorted(events) == sources, "missing or extra compiler test roots")
+    for path in sources:
+        sites = suite_sites(project / path)
+        check(sites, f"{path}: no named compiler tests")
+        for event in events[path]:
             location = event["location"]
             key = location["line"], location["column"]
             check(all(type(n) is int and n > 0 for n in key) and key in sites,
@@ -705,6 +723,51 @@ def suite_declarations(project, record):
                 properties.append([Path(path).stem, name])
         check(not sites, f"{path}: unexecuted compiler test declarations: {sorted(sites)[:3]}")
     return {"sites": rebuild.digest(rows), "properties": sorted(properties)}
+
+
+def suite_declarations(project, record):
+    return declaration_sites(project, {path: item["report"]["events"]
+                                       for path, item in record["reports"].items()})
+
+
+def private_cases(project, report):
+    """Check the Fai compiler's own suite against the declarations on disk."""
+    complete_suite(report, project)
+    cases = package_cases(report, "private")
+    by_file = {}
+    for event in report["events"]:
+        path = event["source"]["file"]
+        by_file.setdefault(path, []).append(event)
+    declaration_sites(project, by_file)
+    return cases
+
+
+def run_private_suites(client, project, *, program=None):
+    """Keep all compiler tests in one package request, each in its own supervised process."""
+    args = [client, "--no-daemon", "--no-local", "--frozen", "--message-format=json",
+            "-C", project, "test", "--deny-focused", "--seed", "42", "--count", "128",
+            "--max-size", "100", "tests"]
+    env = None if program is None else {**os.environ, "FAI_PERCEUS_PROGRAM": str(program)}
+    result = subprocess.run(args, capture_output=True, timeout=7200, env=env)
+    check(not result.stderr, f"private compiler stderr: {result.stderr[:600]!r}")
+    check(result.stdout, f"private compiler exited {result.returncode} without a test report")
+    report = json.loads(result.stdout)
+    failed = [(e["path"], e["status"]) for e in report.get("events", []) if e["status"] != "passed"]
+    check(result.returncode == 0 and report.get("ok") and not failed,
+          f"private compiler exit {result.returncode}: {failed[:5]} {report.get('diagnostics', [])[:4]}")
+    return private_cases(project, report)
+
+
+def run_perceus(client, project, folder):
+    """Use the installed package loader and complete standard library for both sides."""
+    command = [client, "--no-local", "--no-daemon", "--frozen", "-C", project]
+    subprocess.run([*command, "fmt", "--check"], check=True, timeout=120)
+    with tempfile.TemporaryDirectory(dir=folder) as output:
+        program = Path(output).resolve() / "measure"
+        subprocess.run([*command, "build", "--bin", "measure", "--out", program],
+                       check=True, timeout=300)
+        cases = run_private_suites(client, project, program=rebuild.regular(program))
+    print(f"Passed {len(cases):,} Fai tests of native allocation, retention and last use", flush=True)
 
 
 def check_seed_reports(project, folder, record):

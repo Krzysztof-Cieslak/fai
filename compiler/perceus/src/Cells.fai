@@ -1,0 +1,30 @@
+module Cells
+
+// Keep the constructor behind a file boundary. Recycling its caller's
+// input requires passing storage across a real call.
+public type Pair =
+  | Pair Int Int
+
+public make : Int -> Int -> Pair
+let make a b = Pair a b
+
+// A direct caller receives the cursor and one owned state separately.
+public state : Int -> List Int -> (Int * List Int)
+let state n xs = (n + 1, n :: xs)
+
+public lookup : Int -> Option Int
+let lookup n = if n = 0 then None else Some (n + 1)
+
+public checked : Int -> Result (Int * Int) Int
+let checked n = if n = 0 then Err 42 else Ok (n, n + 1)
+
+public difference : Int * Int -> Int
+let difference (a, b) = b - a
+
+public callback : Int -> (Int -> Int)
+let callback n = fun i -> n + i
+
+let plus x y = x + y
+
+public partial : Int -> (Int -> Int)
+let partial n = plus n

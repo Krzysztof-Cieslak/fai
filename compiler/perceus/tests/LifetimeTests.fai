@@ -1,0 +1,139 @@
+module LifetimeTests
+
+// The final reference to a temporary removes its file. Observe the path
+// through a separate filesystem call: a stale reference and an early drop
+// have different, externally visible outcomes. No test closes the resource.
+exists : FileSystem -> Path -> Bool -> Test.Check / { FileSystem }
+let exists fs path expected =
+  match fs.metadata path with
+  | Ok _ -> Expect.isTrue "the last owner should have released the file" expected
+  | Err why ->
+    if why.kind = FileSystem.NotFound then
+      Expect.isTrue "the file must outlive every use of the owner" (not expected)
+    else
+      Test.error (FileSystem.errorToString why)
+
+withOwner : (Runtime -> Path -> Io.Temporary -> Test.Check / 'e) -> Test.Context -> Test.Check / { FileSystem | 'e }
+let withOwner run ctx =
+  let fs = ctx.runtime.fs
+  match fs.createTemporary ctx.tempRoot false with
+  | Err why -> Test.error (FileSystem.errorToString why)
+  | Ok temp ->
+    match fs.temporaryPath temp with
+    | Err why -> Test.error (FileSystem.errorToString why)
+    | Ok path ->
+      let before = exists fs path true
+      let observed = run ctx.runtime path temp
+      let after = exists fs path false
+      Expect.all [before, observed, after]
+
+lastUse : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let lastUse rt path temp =
+  let value = rt.fs.temporaryPath temp
+  let gone = exists rt.fs path false
+  Expect.all [Expect.isTrue "the final read returned the path" (value = Ok path), gone]
+
+retain : FileSystem -> Io.Temporary -> (Unit -> Result Path FileSystem.Error / { FileSystem })
+let retain fs temp = fun _ -> fs.temporaryPath temp
+
+captured : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let captured rt path temp =
+  let read = retain rt.fs temp
+  let first = read ()
+  let kept = exists rt.fs path true
+  let last = read ()
+  let gone = exists rt.fs path false
+  Expect.all [
+    Expect.isTrue "both calls borrow the same captured file" (first = Ok path && last = first),
+    kept,
+    gone
+  ]
+
+let wrap temp = (temp, temp)
+
+aliased : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let aliased rt path temp =
+  let (one, two) = wrap temp
+  let first = rt.fs.temporaryPath one
+  let kept = exists rt.fs path true
+  let second = rt.fs.temporaryPath two
+  let gone = exists rt.fs path false
+  Expect.all [
+    Expect.isTrue "each field owns the same file" (first = Ok path && second = first),
+    kept,
+    gone
+  ]
+
+discard : Bool -> Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let discard use rt path temp = if use then lastUse rt path temp else exists rt.fs path false
+
+overwrite : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let overwrite rt path temp =
+  let owners = Array.repeat 2 (Some temp)
+  let one = Array.unsafeSet 0 None owners
+  let kept = exists rt.fs path true
+  let empty = Array.unsafeSet 1 None one
+  let gone = exists rt.fs path false
+  Expect.all [
+    kept,
+    gone,
+    Expect.isTrue "both references were overwritten" (empty = [| None, None |])
+  ]
+
+snapshot : Runtime -> Path -> Io.Temporary -> Test.Check / { FileSystem }
+let snapshot rt path temp =
+  let original = [| Some temp |]
+  let changed = Array.unsafeSet 0 None original
+  let kept = exists rt.fs path true
+  let seen =
+    match Array.unsafeGet 0 original with
+    | Some item -> rt.fs.temporaryPath item = Ok path
+    | None -> false
+  let gone = exists rt.fs path false
+  Expect.all [
+    kept,
+    gone,
+    Expect.isTrue "the update left the original owner intact" (seen && changed = [| None |])
+  ]
+
+send : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let send rt path temp =
+  let c = rt.concurrency
+  let channel = c.channel 1
+  let _ = c.send channel temp
+  let _ = c.close channel
+  let kept = exists rt.fs path true
+  let received =
+    match c.recv channel with
+    | Some owner -> rt.fs.temporaryPath owner = Ok path
+    | None -> false
+  let gone = exists rt.fs path false
+  let drained = c.recv channel
+  Expect.all [
+    kept,
+    gone,
+    Expect.isTrue "close allows one final receive" (received && drained = None)
+  ]
+
+closed : Runtime -> Path -> Io.Temporary -> Test.Check / { Concurrency, FileSystem }
+let closed rt path temp =
+  let c = rt.concurrency
+  let channel = c.channel 1
+  let _ = c.close channel
+  let _ = c.send channel temp
+  let gone = exists rt.fs path false
+  let drained = c.recv channel
+  Expect.all [gone, Expect.isTrue "the closed channel retained no message" (drained = None)]
+
+tests : Test.Suite Test.Context { Concurrency, FileSystem }
+let tests = Test.describe "last use of native resources" [
+  Test.test "a final argument is released before the next effect" (withOwner lastUse),
+  Test.test "a returned closure holds its resource across calls" (withOwner captured),
+  Test.test "a duplicated field survives the first consumption only" (withOwner aliased),
+  Test.test "the selected reader retains its argument" (withOwner (discard true)),
+  Test.test "the non-reading branch releases the unused argument on entry" (withOwner (discard false)),
+  Test.test "overwriting the final repeated element closes the file" (withOwner overwrite),
+  Test.test "a shared array keeps its file after a copying update" (withOwner snapshot),
+  Test.test "a buffered message owns the file until receipt" (withOwner send),
+  Test.test "a send after close discards its sole owner immediately" (withOwner closed)
+]

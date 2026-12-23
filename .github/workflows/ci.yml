@@ -206,9 +206,8 @@ jobs:
           # manifests. Keep the entire private run out of that cache in both directions.
           rm -rf -- target/bootstrap
           trap 'rm -rf -- target/bootstrap' EXIT
-          python scripts/bootstrap.py check --fai '${{ steps.compiler.outputs.binary }}'
+          python scripts/bootstrap.py check --test-with-candidate --fai '${{ steps.compiler.outputs.binary }}'
           python scripts/bootstrap.py queries --fai '${{ steps.compiler.outputs.binary }}'
-          python scripts/bootstrap.py sdk
           python scripts/bootstrap.py inventory
           python scripts/bootstrap.py baseline
           python scripts/bootstrap.py syntax --candidate target/bootstrap/stage1/fai-boot

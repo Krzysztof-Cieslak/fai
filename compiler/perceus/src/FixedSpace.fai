@@ -1,0 +1,254 @@
+module FixedSpace
+
+// Keep the state size constant while varying the number of transitions.
+// Read the final contents so an unchanged length cannot hide a missed write.
+let openLoop n p = if n <= 0 then p.x else openLoop (n - 1) { p with x = p.x + p.y }
+
+let openRecord n = openLoop n { extra = 37, x = 5, y = 3 }
+
+type Point = { x : Int, y : Int }
+
+move : Int -> Array Point -> Int
+let move n points =
+  if n <= 0 then
+    let last = Array.unsafeGet 15 points
+    last.x + last.y
+  else
+    move (n - 1) (Array.map (fun p -> { p with x = p.x + p.y }) points)
+
+let points n = move n (Array.init 16 (fun i -> { x = i, y = 2 }))
+
+type Vector = { w : Float, x : Float, y : Float, z : Float }
+
+translate : Int -> Array Vector -> Int
+let translate n values =
+  if n <= 0 then
+    let last = Array.unsafeGet 15 values
+    Float.toInt (last.x + last.y)
+  else
+    translate (n - 1) (Array.map (fun v -> { v with x = v.x + v.w }) values)
+
+let vectors n =
+  translate n (Array.init 16 (fun i -> { w = 0.5, x = Int.toFloat i, y = 3.0, z = 0.0 }))
+
+type Pair = { x : Float, y : Float }
+
+step : Pair -> Pair
+let step p = { x = p.x * 0.5, y = p.y + 1.0 }
+
+let mapLoop i n xs = if i >= n then xs else mapLoop (i + 1) n (Array.map step xs)
+
+let mapPairs n =
+  let values = mapLoop 0 n (Array.repeat 5 { x = 1.0, y = 0.0 })
+  Float.toInt ((Array.unsafeGet 0 values).y + (Array.unsafeGet 4 values).y)
+
+let bumpLoop n xs = if n <= 0 then List.sum xs else bumpLoop (n - 1) (List.map (fun x -> x + 1) xs)
+
+let lists n = bumpLoop n (List.range 0 32)
+
+let prefixLoop n xs =
+  if n <= 0 then
+    match xs with
+    | [] -> -1
+    | head :: tail -> head * 1000 + List.sum tail
+  else
+    prefixLoop (n - 1) (List.append (List.reverse (List.take 7 xs)) (List.drop 7 xs))
+
+let prefixes n = prefixLoop n (List.range 0 32)
+
+let sum total xs =
+  match xs with
+  | [] -> total
+  | head :: tail -> sum (total + head) tail
+
+let scanLoop n xs total = if n <= 0 then total else scanLoop (n - 1) xs (total + sum 0 xs)
+
+let scans n = scanLoop n (List.range 0 32) 0
+
+let checkedSize chunks total =
+  match chunks with
+  | [] -> Ok total
+  | chunk :: rest ->
+    let size = Bytes.length chunk
+    if size > 100000 - total then Err "too large" else checkedSize rest (size + total)
+
+let repeatRead n chunks total =
+  if n <= 0 then
+    total
+  else
+    match checkedSize chunks 0 with
+    | Err _ -> -1
+    | Ok size -> repeatRead (n - 1) chunks (total + size)
+
+let copies n chunk rest = if n <= 0 then rest else copies (n - 1) chunk (chunk :: rest)
+
+let buffers n = repeatRead n (copies 32 (Bytes.fromString "ab") []) 0
+
+type Slot =
+  | Full Int
+
+let read n index values total =
+  if n <= 0 then
+    total
+  else
+    let Full current = Array.unsafeGet index values
+    read (n - 1) (if index = 15 then 0 else index + 1) values (total + current)
+
+let slots n = read n 0 (Array.init 16 (fun i -> Full (i + 1))) 0
+
+type Entry 'a =
+  | Entry 'a
+
+let fieldLoop n key i xs total =
+  if n <= 0 then
+    total
+  else
+    let Entry text = Array.unsafeGet i xs
+    fieldLoop (n - 1) key i xs (if key = text then total + 1 else total)
+
+let fields n = fieldLoop n "42" 0 (Array.singleton (Entry (Int.toString 42))) 0
+
+let chunkLoop n chunks total =
+  if n <= 0 then
+    total
+  else
+    let value = List.foldl (fun acc x -> acc + x) 0 (List.concat chunks)
+    chunkLoop (n - 1) chunks (total + value)
+
+let chunks n = chunkLoop n [[1, 2], [], [3, n % 7]] 0
+
+let replace n table =
+  if n <= 0 then
+    HashDict.getOr (-1) 0 table
+  else
+    replace (n - 1) (HashDict.updateOr 0 (fun x -> x + 1) 0 table)
+
+let replacements n = replace n (HashDict.singleton 0 0)
+
+let sumDown n = if n <= 0 then 0 else n + sumDown (n - 1)
+
+let digits n total =
+  if n <= 0 then
+    total
+  else
+    digits (n - 1) (total + String.length ("abcde" ++ Int.toString (n % 10)))
+
+let decimal n = digits n 0
+
+type Tree =
+  | Leaf
+  | Node Tree Int Int Tree
+
+let build lo hi =
+  if lo >= hi then
+    Leaf
+  else
+    let mid = lo + (hi - lo) / 2
+    Node (build lo mid) mid (mid * 3) (build (mid + 1) hi)
+
+let search key tree =
+  match tree with
+  | Leaf -> None
+  | Node left k value right ->
+    if key < k then search key left else if key > k then search key right else Some value
+
+let searchLoop n tree total =
+  if n <= 0 then
+    total
+  else
+    let found =
+      match search (n % 32) tree with
+      | None -> -1
+      | Some v -> v
+    searchLoop (n - 1) tree (total + found)
+
+let searches n = searchLoop n (build 0 32) 0
+
+let swapInput n xs = if n <= 0 then Array.unsafeGet 0 xs else swapInput (n - 1) (Array.singleton n)
+
+let changing n = swapInput n (Array.singleton 0)
+
+let apply f n value = if n <= 0 then value else apply f (n - 1) (f value)
+
+let callback n = apply (fun x -> x + 1) n 0
+
+let subtract f n value = if n <= 0 then value else subtract f (n - 1) (f value 1)
+
+let binary n = subtract (fun x y -> x - y) n (2 * n)
+
+let numeric n xs = if n <= 0 then xs else numeric (n - 1) (Array.unsafeSet (n % 16) n xs)
+
+let updates n = Array.sum (numeric n (Array.repeat 16 0))
+
+let swap n pair =
+  let (one, two) = pair
+  if n <= 0 then String.length one * 10 + String.length two else swap (n - 1) (two, one)
+
+let pairs n = swap n (Int.toString 1234, Int.toString 56)
+
+let cursor n xs = if n <= 0 then (7, xs) else cursor (n - 1) (Array.unsafeSet (n % 16) n xs)
+
+let states n =
+  let (offset, xs) = cursor n (Array.repeat 16 0)
+  offset + Array.sum xs
+
+let evenLoop n total =
+  if n <= 0 then
+    total
+  else
+    let next = if n % 2 = 0 then Some (n, total) else None
+    match next with
+    | Some (value, previous) -> evenLoop (n - 1) (value + previous)
+    | None -> evenLoop (n - 1) total
+
+let even n = evenLoop n 0
+
+let scan fixed distance xs =
+  match xs with
+  | [] -> true
+  | x :: rest ->
+    if x - fixed = distance then
+      false
+    else if fixed - x = distance then false else scan fixed (distance + 1) rest
+
+let affineLoop n xs total =
+  if n <= 0 then total else affineLoop (n - 1) xs (if scan 1000 1 xs then total + 1 else total)
+
+let affine n = affineLoop n (List.range 0 32) 0
+
+let foldLoop n total =
+  if n <= 0 then
+    total
+  else
+    foldLoop (n - 1) (List.foldl (fun acc value -> acc + 12 / value) total [1, 2, 3])
+
+let literals n = foldLoop n 0
+
+internal select : String -> Option (Int -> Int)
+let select name =
+  match name with
+  | "openRecord" -> Some openRecord
+  | "points" -> Some points
+  | "vectors" -> Some vectors
+  | "mapPairs" -> Some mapPairs
+  | "lists" -> Some lists
+  | "prefixes" -> Some prefixes
+  | "scans" -> Some scans
+  | "buffers" -> Some buffers
+  | "slots" -> Some slots
+  | "fields" -> Some fields
+  | "chunks" -> Some chunks
+  | "replacements" -> Some replacements
+  | "sumDown" -> Some sumDown
+  | "decimal" -> Some decimal
+  | "searches" -> Some searches
+  | "changing" -> Some changing
+  | "callback" -> Some callback
+  | "binary" -> Some binary
+  | "updates" -> Some updates
+  | "pairs" -> Some pairs
+  | "states" -> Some states
+  | "even" -> Some even
+  | "affine" -> Some affine
+  | "literals" -> Some literals
+  | _ -> None

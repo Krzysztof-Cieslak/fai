@@ -16,6 +16,23 @@
   runtime tests can check live objects and bytes reliably.
 
 ### Deferred
+- Run the compiler's named Fai suites in a single private compiler
+  invocation in Linux CI, checking every result against its source and
+  declared location. Separate qualification retains the seed replay.
+- Exercise each private compiler optimization control in Fai, including
+  independent controls for aggregate helpers and integer-state returns.
+  Use local tuple bindings so the bootstrap compiler can execute the same
+  optimization controls and generated ownership laws.
+  Check native and worker code after edits, repeated reads and restoration.
+- Check the private Fai compiler's reference counts for repeated call
+  arguments and branch joins. Generate call graphs, closure uses and
+  branching reconstructions to check borrowing, escape and storage reuse.
+  Reject mismatched incoming owners and releases attached to nonexistent
+  edges before native emission.
+- Run independent Fai tests of native allocation counts, storage
+  retention, copy-on-share behavior and last-use resource cleanup in
+  Linux CI. Check short and long runs of fixed-size list, array, tree,
+  text, header and binary workloads with the same private compiler.
 - Prepare a large named suite once in the Fai-written compiler. Each case
   runs in a fresh process with separate arguments, deadlines and cleanup.
   After an edit, the private native adapter reuses validated units and
