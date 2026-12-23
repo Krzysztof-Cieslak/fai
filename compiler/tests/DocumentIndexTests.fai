@@ -141,16 +141,18 @@ let transferred _ =
   let input =
     FunctionalBackend.put "b" (Bytes.fromString "module B\nlet answer = A.inc 41") (put docs (FunctionalBackend.empty 2048))
   let paths = ["b", "a"]
-  let run = FunctionalWorkspace.run ScalarWorkspace.Check paths input
+  let run = FunctionalWorkspace.diagnostics paths paths input
+  let full = FunctionalWorkspace.run ScalarWorkspace.Check paths input
   let detail = Set.fromList paths
   let collect acc row = row :: acc
   let (next, found) = ProjectReply.documents collect [] paths detail known run
   let (_, ordinary) = ProjectReply.describe paths detail known run
+  let (_, reference) = ProjectReply.describe paths detail known full
   let (_, final) = ProjectReply.stream (fun _ -> ()) paths detail known next
   match found with
   | Some [last, first] ->
     let rendered = JsonText.array [first, last]
-    Expect.isTrue "ordered, complete updates" (String.contains first "\"B.answer\"" && String.contains last ",null]" && String.contains ordinary rendered && String.contains final "\"documentCount\":2" && not (String.contains final "\"documents\""))
+    Expect.isTrue "ordered, complete updates" (ordinary = reference && String.contains first "\"B.answer\"" && String.contains last ",null]" && String.contains ordinary rendered && String.contains final "\"documentCount\":2" && not (String.contains final "\"documents\""))
   | _ -> Expect.fail "expected one cold and one retained document"
 
 let emptyStream _ =

@@ -109,3 +109,27 @@ as the authority. The private
 compiler additionally generalizes certain local functions, aliases and known
 partial applications. See [structural comparisons](README.md#comparing-the-compilers-own-types)
 for the exact limits of the compatibility claim.
+
+## Writing code for both compilers
+
+Two small programs distinguish source compatibility from native execution
+on Linux x86-64. The pinned seed and the published compiler agree on both.
+
+- [RowCallbacks](fixtures/qualification/RowCallbacks.fai) passes with one
+  record layout. Change the second record from `{ a = -9, key = 22 }` to
+  `{ key = 22, z = -9 }`. Each saved callback now receives `key` at two
+  different offsets. Both Rust producers report seven `FAI3001` errors, one
+  at each application to `right`. The Fai compiler accepts the two layouts
+  and preserves the output, including a single `once` line. While targeting
+  both compilers, put the polymorphic callback at module scope or use a
+  common layout.
+- The [driver comparison](../scripts/bootstrap_driver.py) uses the original
+  `public lt : Int -> Int -> Bool` and `let lt = (<)` example. Both Rust
+  producers accept `check` and then report `FAI7001` at `(<)` during `run`
+  and `build`. The Fai compiler prints `lt` through JIT and AOT. Writing
+  `let lt x y = x < y` produces the same result on all three compilers.
+
+The [wide constructor example](fixtures/qualification/WideFields.fai) is
+a control. All three compilers print `same` in both execution modes when
+the final bitmap field and the first field beyond it carry different
+floating-point values.

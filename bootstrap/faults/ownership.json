@@ -1,0 +1,422 @@
+[
+  {
+    "module": "FunctionalLower",
+    "fault": "Keep recursive calls under constructors instead of linking destinations",
+    "before": "then TailCells.analyze helpers typed else Dict.empty",
+    "after": "then Dict.empty else Dict.empty",
+    "tests": {
+      "TailCellTests": [
+        "two cells share the head and link outermost first"
+      ]
+    }
+  },
+  {
+    "module": "BorrowSlots",
+    "fault": "Move resource cleanup across the original release boundary",
+    "before": "loan.plain && cleanup loan.slot rest",
+    "after": "cleanup loan.slot rest",
+    "tests": {
+      "BorrowSlotTests": [
+        "a function field keeps its release position"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Disable wrapper-free options",
+    "before": "  niche = true,",
+    "after": "  niche = false,",
+    "tests": {
+      "BorrowSlotTests": [
+        "a boxed option preserves parent-before-field release order"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalLower",
+    "fault": "Rebox the second read of an integer register",
+    "before": "Anf.add site (representation ctx site) (Anf.Arithmetic op a b) second",
+    "after": "if a = b && representation ctx site = Anf.Raw then\n      let (boxed, e) = Anf.add site Anf.Word (Anf.Box b) second\n      let (again, f) = Anf.add site Anf.Raw (Anf.Unbox boxed) e\n      Anf.add site Anf.Raw (Anf.Arithmetic op a again) f\n    else\n      Anf.add site (representation ctx site) (Anf.Arithmetic op a b) second",
+    "tests": {
+      "OwnershipGraphTests": [
+        "a repeated raw sum uses one register twice"
+      ]
+    }
+  },
+  {
+    "module": "Ownership",
+    "fault": "Duplicate every consuming argument and release the original separately",
+    "before": "    let transfer = last && not count.reads\n    let number = count.transfers - (if transfer then 1 else 0)\n    let after = if last && count.reads then Owned.Drop id :: acc.after else acc.after",
+    "after": "    let number = count.transfers\n    let after = if last then Owned.Drop id :: acc.after else acc.after",
+    "tests": {
+      "OwnershipGraphTests": [
+        "two uniform results acquire exactly one more owner"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Allocate the constant input at runtime",
+    "before": "  staticData = true,",
+    "after": "  staticData = false,",
+    "tests": {
+      "RecordUpdateTests": [
+        "a consumed literal record uses one permanent input",
+        "a shared literal record keeps its old value when permanent data is disabled"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Keep the helper boundary between the consumed record and its update",
+    "before": "  inline = true,",
+    "after": "  inline = false,",
+    "tests": {
+      "RecordUpdateTests": [
+        "a dynamic unique record reaches the updater without duplication",
+        "a dynamic shared record acquires one extra owner before updating"
+      ]
+    }
+  },
+  {
+    "module": "Reset",
+    "fault": "Stop at the first incompatible construction",
+    "before": "if skipped && barrier binding.op then",
+    "after": "if skipped then",
+    "tests": {
+      "ResetTests": [
+        "a later matching construction receives the token",
+        "a list prefix cannot consume the three-field constructor's storage"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Keep the search root owned",
+    "before": "  borrow = true,",
+    "after": "  borrow = false,",
+    "tests": {
+      "TreeScanTests": [
+        "a scalar tree search borrows either child and returns an owned option"
+      ]
+    }
+  },
+  {
+    "module": "Reset",
+    "fault": "Reuse storage without checking the requested width",
+    "before": "need = Some width && Option.isNone token",
+    "after": "Option.isSome need && Option.isNone token",
+    "tests": {
+      "ResetTests": [
+        "a size mismatch keeps the original drop"
+      ]
+    }
+  },
+  {
+    "module": "Reset",
+    "fault": "Let a skipped cell cross an ordinary call",
+    "before": "if skipped && barrier binding.op then",
+    "after": "if skipped && barrier binding.op && Option.isSome token then",
+    "tests": {
+      "ResetTests": [
+        "a skipped construction cannot extend storage across a call"
+      ]
+    }
+  },
+  {
+    "module": "Reset",
+    "fault": "Stop at a call even before the first construction",
+    "before": "if skipped && barrier binding.op then",
+    "after": "if barrier binding.op then",
+    "tests": {
+      "ResetTests": [
+        "a call before the first construction keeps early reset"
+      ]
+    }
+  },
+  {
+    "module": "Reset",
+    "fault": "Omit the release of unused storage on the negative edge",
+    "before": "(discard left, discard right)",
+    "after": "(discard left, None)",
+    "tests": {
+      "ResetTests": [
+        "the incompatible branch frees its incoming token"
+      ]
+    }
+  },
+  {
+    "module": "Reset",
+    "fault": "Search one step beyond the local limit",
+    "before": "state.targets width false 256",
+    "after": "state.targets width false 257",
+    "tests": {
+      "ResetTests": [
+        "exhausted local search keeps the drop"
+      ]
+    }
+  },
+  {
+    "module": "Reset",
+    "fault": "Ignore one-field projections in the reuse search",
+    "before": "let valid id width = width > 0",
+    "after": "let valid id width = width > 1",
+    "tests": {
+      "ResetTests": [
+        "equally wide alternatives both reuse the source",
+        "different alternatives are checked at each projection"
+      ]
+    }
+  },
+  {
+    "module": "Reset",
+    "fault": "Ignore a surviving parent when the projected child has no later use",
+    "before": "Dict.member id sizes && retained links live id 32",
+    "after": "Dict.member id sizes && retained links live id 32 && Set.member id live",
+    "tests": {
+      "ResetTests": [
+        "a live parent blocks recycling its child",
+        "a retained alias of the parent also blocks reuse",
+        "a later closure retains the parent"
+      ]
+    }
+  },
+  {
+    "module": "Reset",
+    "fault": "Treat the projection itself as proof that the parent survives",
+    "before": "Set.member root live || retained links live root (fuel - 1)",
+    "after": "Dict.member id links || retained links live root (fuel - 1)",
+    "tests": {
+      "ResetTests": [
+        "a dead parent leaves the projected cell eligible"
+      ]
+    }
+  },
+  {
+    "module": "Ownership",
+    "fault": "Release an inspected owner before its surviving alias",
+    "before": "let last = Owned.owned ctx id && not (Set.member id later)",
+    "after": "let last = Owned.owned ctx id && (count.reads || not (Set.member id later))",
+    "tests": {
+      "ResetTests": [
+        "an alias and its original share one last use"
+      ]
+    }
+  },
+  {
+    "module": "BorrowSlots",
+    "fault": "Refuse cleanup through adjacent releases",
+    "before": "loan.plain && cleanup loan.slot rest",
+    "after": "loan.plain && List.isEmpty rest",
+    "tests": {
+      "BorrowSlotTests": [
+        "a resource-free field can finish with its owner"
+      ]
+    }
+  },
+  {
+    "module": "BorrowSlots",
+    "fault": "Extend a loan past a read between owner and slot release",
+    "before": "loan.plain && cleanup loan.slot rest",
+    "after": "loan.plain && List.any (fun step -> step = Owned.Drop loan.slot) rest",
+    "tests": {
+      "BorrowSlotTests": [
+        "a late read keeps a resource-free field owned"
+      ]
+    }
+  },
+  {
+    "module": "OwnershipVerify",
+    "fault": "Accept a borrowed read as long as the parent was once defined",
+    "before": "| Some owner -> alive ctx state owner",
+    "after": "| Some owner -> Set.member owner state.defined",
+    "tests": {
+      "BorrowSlotTests": [
+        "reject a read after releasing the array",
+        "reject a nested read after releasing the array"
+      ]
+    }
+  },
+  {
+    "module": "OwnershipVerify",
+    "fault": "Allow borrowed slots to escape a call",
+    "before": "else if mode = CallFacts.Consume && Dict.member id ctx.fn.peeks then",
+    "after": "else if mode = CallFacts.Consume && Dict.member id ctx.fn.peeks && not (Set.member id ctx.fn.loans) then",
+    "tests": {
+      "BorrowSlotTests": [
+        "reject storing a borrowed slot"
+      ]
+    }
+  },
+  {
+    "module": "OwnershipVerify",
+    "fault": "Skip the second loan check after consuming call arguments",
+    "before": "List.foldl (borrowed ctx) after uses",
+    "after": "after",
+    "tests": {
+      "OwnershipGraphTests": [
+        "a transferred argument cannot invalidate an earlier loan"
+      ]
+    }
+  },
+  {
+    "module": "OwnershipVerify",
+    "fault": "Treat a forward reference as an available owner",
+    "before": "if not (Set.member id state.defined) then\n    false",
+    "after": "if not (Set.member id state.defined) then\n    true",
+    "tests": {
+      "OwnershipGraphTests": [
+        "a forced value must exist before its first loan"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalLower",
+    "fault": "Materialize a redundant identity operation on an existing uniform register",
+    "before": "| None -> (stored, builder)",
+    "after": "| None ->\n    if Dict.get stored builder.repr = Some Anf.Word then\n      Anf.add site Anf.Word (Anf.Intrinsic FunctionInfo.Identity [stored]) builder\n    else\n      (stored, builder)",
+    "tests": {
+      "OwnershipGraphTests": [
+        "a generic alias has no conversion",
+        "a captured alias refers to the original environment slot"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalLower",
+    "fault": "Discard the field classes of a surviving parameter",
+    "before": "Dict.insert id (ValueShape.count typed.layouts.boxed ty) table",
+    "after": "Dict.insert id ValueShape.CheckBoth table",
+    "tests": {
+      "OwnershipGraphTests": [
+        "the surviving register keeps the complete field classification"
+      ]
+    }
+  },
+  {
+    "module": "Anf",
+    "fault": "Pass a raw scalar directly into a uniform argument",
+    "before": "add site Word (Box value) builder",
+    "after": "(value, builder)",
+    "tests": {
+      "OwnershipGraphTests": [
+        "a scalar entering generic code retains its conversion"
+      ]
+    }
+  },
+  {
+    "module": "Anf",
+    "fault": "Coalesce two different niche conventions",
+    "before": "add site wanted (OptionCast value) builder",
+    "after": "(value, builder)",
+    "tests": {
+      "OwnershipGraphTests": [
+        "conflicting layouts cannot silently coalesce"
+      ]
+    }
+  },
+  {
+    "module": "CallFacts",
+    "fault": "Count the header as a reusable field",
+    "before": "else\n          Some width\n      | _ -> None",
+    "after": "else\n          Some (width + 1)\n      | _ -> None",
+    "tests": {
+      "OwnershipGraphTests": [
+        "a three-field tuple requests three slots",
+        "a list cell requests two slots"
+      ]
+    }
+  },
+  {
+    "module": "CallFacts",
+    "fault": "Advertise a storage token even for a scalar return",
+    "before": "          Some width\n      | _ -> None\n    | _ -> None\n  | _ -> if scalarBranches",
+    "after": "          Some width\n      | _ -> Some 1\n    | _ -> None\n  | _ -> if scalarBranches",
+    "tests": {
+      "OwnershipGraphTests": [
+        "a scalar result requests no storage"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Remove the incoming storage slot from the spread call",
+    "before": "  tokens = true",
+    "after": "  tokens = false",
+    "tests": {
+      "OwnershipGraphTests": [
+        "the token and unused spread input have disjoint slots"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Box the Float pair at the direct call boundary",
+    "before": "  spread = true",
+    "after": "  spread = false",
+    "tests": {
+      "OwnershipGraphTests": [
+        "the first-class bridge reconstructs a Float pair",
+        "the direct result stays in Float registers"
+      ]
+    }
+  },
+  {
+    "module": "Locality",
+    "fault": "Preserve first-iteration freshness at interior loop headers",
+    "before": "if Set.member label ctx.loops then",
+    "after": "if Set.member label ctx.loops && label = 0 then",
+    "tests": {
+      "LocalityTests": [
+        "a loop input may be from an earlier iteration"
+      ],
+      "LocalityCallTests": [
+        "repeated inputs lose their first-iteration origin"
+      ]
+    }
+  },
+  {
+    "module": "Provenance",
+    "fault": "Traverse a graph one level beyond its depth budget",
+    "before": "depth > 128",
+    "after": "depth > 129",
+    "tests": {
+      "LocalityTests": [
+        "deep construction preserves all sites at the depth limit"
+      ]
+    }
+  },
+  {
+    "module": "Locality",
+    "fault": "Report a reset as an ordinary release",
+    "before": "site id Reset)",
+    "after": "site id Release)",
+    "tests": {
+      "LocalityTests": [
+        "collecting sites preserves the owned definition"
+      ]
+    }
+  },
+  {
+    "module": "Locality",
+    "fault": "Omit the lifted functions of an entry that can accept a reuse token",
+    "before": "(definition.entry :: Dict.values definition.lambdas)",
+    "after": "[definition.entry]",
+    "tests": {
+      "LocalityTests": [
+        "the reuse entry and its lifted function each get one report"
+      ]
+    }
+  },
+  {
+    "module": "Locality",
+    "fault": "Reverse the correspondence between reports and caller definitions",
+    "before": "reports = current, rounds = rounds",
+    "after": "reports = List.reverse current, rounds = rounds",
+    "tests": {
+      "LocalityCallTests": [
+        "reports preserve every input definition"
+      ]
+    }
+  }
+]

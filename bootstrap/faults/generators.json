@@ -1,0 +1,168 @@
+[
+  {
+    "module": "ArbitraryGraph",
+    "fault": "Index the custom generator by the record itself instead of its element",
+    "before": "Dict.insert ty (id :: Dict.getOr [] ty entries) entries",
+    "after": "Dict.insert sig.scheme (id :: Dict.getOr [] ty entries) entries",
+    "tests": {
+      "GeneratorTests": [
+        "extract the type of a complete generator"
+      ]
+    }
+  },
+  {
+    "module": "ArbitraryGraph",
+    "fault": "Accept a generator with an unknown row tail",
+    "before": "  | _ -> entries\n",
+    "after": "  | Poly.Apply \"#+gen,show,shrink\" [_, Poly.Apply \"->\" [ty, _, _], _, _] -> Dict.insert ty [id] entries\n  | _ -> entries\n",
+    "tests": {
+      "GeneratorTests": [
+        "reject an open generator record"
+      ]
+    }
+  },
+  {
+    "module": "ArbitraryGraph",
+    "fault": "Accept any renderer for a generator with the right field names",
+    "before": "mono ty && arbitrary ty = sig.scheme",
+    "after": "mono ty",
+    "tests": {
+      "GeneratorTests": [
+        "reject a renderer returning an integer"
+      ]
+    }
+  },
+  {
+    "module": "ArbitraryGraph",
+    "fault": "Treat the first field of an unrelated record as a generator witness",
+    "before": "  | _ -> entries\n",
+    "after": "  | Poly.Apply name (ty :: _) -> if FieldRow.record name then Dict.insert ty [id] entries else entries\n  | _ -> entries\n",
+    "tests": {
+      "GeneratorTests": [
+        "reject ordinary records as generators"
+      ]
+    }
+  },
+  {
+    "module": "ContractArbitrary",
+    "fault": "Use the ordinary list generator through a recursive field",
+    "before": "\"recList\"",
+    "after": "\"list\"",
+    "tests": {
+      "GeneratorTests": [
+        "use a recursive list generator"
+      ]
+    }
+  },
+  {
+    "module": "ContractArbitrary",
+    "fault": "Use the ordinary array generator through a recursive field",
+    "before": "\"recArray\"",
+    "after": "\"array\"",
+    "tests": {
+      "GeneratorTests": [
+        "use a recursive array generator"
+      ]
+    }
+  },
+  {
+    "module": "ArbitraryGraph",
+    "fault": "Dispatch an integer to the recursive collection generator",
+    "before": "(\"Int\", 0) -> Some \"int\"",
+    "after": "(\"Int\", 0) -> Some \"recList\"",
+    "tests": {
+      "GeneratorTests": [
+        "a scalar needs no recursive sequence generator"
+      ]
+    }
+  },
+  {
+    "module": "ArbitraryGraph",
+    "fault": "Ignore the sole user override when choosing the structural generator",
+    "before": "| [id] -> Ok (Custom id)",
+    "after": "| [id] -> structural catalog overrides ty name args",
+    "tests": {
+      "GeneratorTests": [
+        "custom generators supply user data"
+      ]
+    }
+  },
+  {
+    "module": "ArbitraryGraph",
+    "fault": "Let a custom generator replace a standard primitive",
+    "before": "| Some member -> Ok (Builtin member args)",
+    "after": "| Some member ->\n      match Dict.get ty overrides with\n      | Some [id] -> Ok (Custom id)\n      | _ -> Ok (Builtin member args)",
+    "tests": {
+      "GeneratorTests": [
+        "builtins retain their own generators"
+      ]
+    }
+  },
+  {
+    "module": "ArbitraryGraph",
+    "fault": "Recognize an Option by its suffix alone",
+    "before": "match combinator name (List.length args) with",
+    "after": "match (if String.drop (String.length name - 7) name = \".Option\" then Some \"option\" else combinator name (List.length args)) with",
+    "tests": {
+      "GeneratorTests": [
+        "same-spelled user wrappers admit custom generators",
+        "a user Option must have a finite value"
+      ]
+    }
+  },
+  {
+    "module": "ContractArbitrary",
+    "fault": "Fail to debit the enclosing recursive node",
+    "before": "binary \"-\" size (number 1)",
+    "after": "binary \"-\" size (number 0)",
+    "tests": {
+      "GeneratorTests": [
+        "one recursive child decrements its budget"
+      ]
+    }
+  },
+  {
+    "module": "ContractArbitrary",
+    "fault": "Split the entire budget before accounting for the parent",
+    "before": "binary \"/\" remaining (number count)",
+    "after": "binary \"/\" size (number count)",
+    "tests": {
+      "GeneratorTests": [
+        "three recursive children divide the remaining budget"
+      ]
+    }
+  },
+  {
+    "module": "ArbitraryGraph",
+    "fault": "Ignore a field whose type has no finite rank",
+    "before": "| None -> None\n    | Some rank -> maximum ranks",
+    "after": "| None -> maximum ranks rest worst\n    | Some rank -> maximum ranks",
+    "tests": {
+      "GeneratorTests": [
+        "a missing field rank makes a product unavailable"
+      ]
+    }
+  },
+  {
+    "module": "ArbitraryGraph",
+    "fault": "Use the last field rank instead of the maximum",
+    "before": "maximum ranks rest (if rank > worst then rank else worst)",
+    "after": "maximum ranks rest rank",
+    "tests": {
+      "GeneratorTests": [
+        "a product has the deepest field rank"
+      ]
+    }
+  },
+  {
+    "module": "ArbitraryGraph",
+    "fault": "Charge an empty product for one recursive level",
+    "before": "| [] -> Some worst",
+    "after": "| [] -> Some (if worst = 0 then 1 else worst)",
+    "tests": {
+      "GeneratorTests": [
+        "no fields need zero recursive depth"
+      ]
+    }
+  }
+]

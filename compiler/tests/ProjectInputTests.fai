@@ -86,6 +86,52 @@ let selected _ =
   Expect.isTrue "other sources stay visible without selecting their diagnostics" (one.output.diagnostics = [] && List.map (fun item ->
     item.path) all.output.diagnostics = ["b"])
 
+let checkFiles =
+  let a = "module A\npublic k : Int\nlet k = 1\nlet compare a b = a - b"
+  let b = "module B\nlet read x = x + A.k"
+  let one = FunctionalBackend.put "a" (Bytes.fromString a) (FunctionalBackend.empty 1024)
+  FunctionalBackend.put "b" (Bytes.fromString b) one
+
+let compact _ =
+  let files = ["b", "a"]
+  let check = FunctionalWorkspace.diagnostics files files
+  let full = FunctionalWorkspace.run ScalarWorkspace.Check files
+  let cold = check checkFiles
+  let detail = full checkFiles
+  let warm = check cold.db
+  let later = full warm.db
+  Expect.isTrue "both replies have the warning and only inspection merges nonempty tables" (List.isEmpty cold.output.diagnostics && List.length cold.output.warnings = 1 && cold.trace = detail.trace && ProjectReply.checked cold = ProjectReply.checked detail && Dict.isEmpty cold.output.signatures && Dict.isEmpty cold.output.locals && Dict.isEmpty cold.output.discarded && not (Dict.isEmpty detail.output.signatures) && not (Dict.isEmpty detail.output.locals) && warm.output = cold.output && warm.trace.runs = [] && warm.trace.edges = 0 && later.output = detail.output && later.trace.runs = [])
+
+let relocated _ =
+  let files = ["b", "a"]
+  let check = FunctionalWorkspace.diagnostics files files
+  let source = "module B\npublic read : Int -> Bool\nlet read x = x + A.k"
+  let put text db = FunctionalBackend.put "b" (Bytes.fromString text) db
+  let prior = check checkFiles
+  let failed = check (put source prior.db)
+  let moved = "// λ\n" ++ source
+  let updated = check (put moved failed.db)
+  let fresh = FunctionalWorkspace.run ScalarWorkspace.Check files (put moved checkFiles)
+  let repaired =
+    check (FunctionalBackend.put "b" (Bytes.fromString "module B\nlet read x = x + A.k") updated.db)
+  match (failed.output.diagnostics, updated.output.diagnostics) with
+  | ([first], [second]) ->
+    Expect.isTrue "move both locations and withdraw the failure after repair" (first.issue.code = "FAI3004" && second.issue.span.start = first.issue.span.start + 6 && second.issue.related <> first.issue.related && updated.output.diagnostics = fresh.output.diagnostics && updated.output.warnings = fresh.output.warnings && repaired.output = prior.output)
+  | _ -> Expect.fail "expected one located signature error in each revision"
+
+let selectedMessages _ =
+  let paths = ["a", "b"]
+  let broken =
+    FunctionalBackend.put "a" (Bytes.fromString "module A\nlet bad = missing") (FunctionalBackend.empty 1024)
+  let input = FunctionalBackend.put "b" (Bytes.fromString "module B\nlet other = absent") broken
+  let first = FunctionalWorkspace.diagnostics paths ["b"] input
+  let both = FunctionalWorkspace.diagnostics paths (List.reverse paths) first.db
+  let none = FunctionalWorkspace.diagnostics paths [] both.db
+  let errors run = List.map (fun d -> d.path) run.output.diagnostics
+  Expect.isTrue "membership and selected errors remain independent and ordered" (errors first = [
+    "b"
+  ] && errors both = paths && errors none = [] && none.trace.runs = [])
+
 let warning _ =
   let source = "module A\nlet compare a b = a - b"
   let put text db = FunctionalBackend.put "a" (Bytes.fromString text) db
@@ -135,6 +181,9 @@ let tests = Test.describe "workspace requests" [
   Test.test "legacy files may contain named suites" legacy,
   Test.test "only exports and their reachable helpers warm the object cache" exported,
   Test.test "validation selection is separate from membership" selected,
+  Test.test "diagnostic checks keep file memos for later inspection" compact,
+  Test.test "diagnostic checks relocate signature labels and recover" relocated,
+  Test.test "diagnostic checks retain the selected error order" selectedMessages,
   Test.test "warnings move without blocking native artifacts" warning,
   Test.test "infer a missing nested signature while blocking emission" missingSignature,
   Test.test "secondary signature spans move with the binding" related,

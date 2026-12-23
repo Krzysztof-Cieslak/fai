@@ -22,11 +22,20 @@
 - Compare public command timings on identical compiler-source edits in
   six persistent daemons, checking error locations, assertion details and
   rebuilt program behavior after every change.
+- In the private compiler, answer workspace checks and document requests
+  from cached per-file reports. Detailed types stay available for later
+  queries without merging them across the project on each check.
 - Replay generated unification, record sharing, row offsets and literal
   decoding on the private compiler. Check the solved types independently
   and keep malformed-input termination separate from exact decoded values.
   Exercise compatible nested equations and cycles through aliases in
   both unification directions.
+- Exercise named Fai compiler tests against deliberate implementation edits
+  and verify their failures, repeated reads and repairs. Check shared Boolean
+  uses, removed source identities and imported argument counts directly.
+  Locate each failed assertion in the original source, including test helpers.
+  Check an opaque constructor from both the declaring file and its client
+  before and after a rejected client edit.
 - Account for the final block in the private compiler's ownership analysis
   even when it has no instructions. Check the depth, work, field and
   allocation limits independently at their boundaries.
@@ -41,6 +50,8 @@
   private compiler, including first-class construction and recursive
   updates. Generic fields keep uniform storage. Compare the field layouts
   and recursive resource checks with the original Rust assertions.
+  Exercise the 64-bit scalar bitmap boundary through partial applications,
+  task transfer and dictionary lookup.
 - Keep callers cached in the private compiler when a helper changes from
   returning a parameter to selecting that same parameter with a literal
   Boolean condition. Both call arguments retain strict evaluation.

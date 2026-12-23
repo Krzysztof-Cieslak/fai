@@ -1,0 +1,466 @@
+[
+  {
+    "module": "Poly",
+    "fault": "Omit parentheses around a callback argument",
+    "before": "render rows 1 arg ++ \" -> \"",
+    "after": "render rows 0 arg ++ \" -> \"",
+    "tests": {
+      "TypeDisplayTests": [
+        "parenthesize a callback before a type application"
+      ]
+    }
+  },
+  {
+    "module": "Poly",
+    "fault": "Reverse product fields during printing",
+    "before": "String.join \" * \" (List.map (render rows 2) fields)",
+    "after": "String.join \" * \" (List.map (render rows 2) (List.reverse fields))",
+    "tests": {
+      "TypeDisplayTests": [
+        "print tuple components in order"
+      ]
+    }
+  },
+  {
+    "module": "Poly",
+    "fault": "Parenthesize curried arrow results",
+    "before": " ++ render rows 0 result ++",
+    "after": " ++ render rows 1 result ++",
+    "tests": {
+      "TypeDisplayTests": [
+        "arrows associate on the right"
+      ]
+    }
+  },
+  {
+    "module": "Poly",
+    "fault": "Print a redundant effect row on a pure arrow",
+    "before": "| Apply \"!\" [] -> \"\"",
+    "after": "| Apply \"!\" [] -> \" / {}\"",
+    "tests": {
+      "TypeDisplayTests": [
+        "a pure arrow needs no suffix"
+      ]
+    }
+  },
+  {
+    "module": "EffectRow",
+    "fault": "Omit braces around closed effects",
+    "before": "| None -> if fields = \"\" then \"{}\" else \"{ \" ++ fields ++ \" }\"",
+    "after": "| None -> fields",
+    "tests": {
+      "TypeDisplayTests": [
+        "print a single closed effect"
+      ]
+    }
+  },
+  {
+    "module": "EffectRow",
+    "fault": "Print effect atoms in reverse order",
+    "before": "String.join \", \" labels",
+    "after": "String.join \", \" (List.reverse labels)",
+    "tests": {
+      "TypeDisplayTests": [
+        "sort multiple effects and separate them with commas"
+      ]
+    }
+  },
+  {
+    "module": "TypeDisplay",
+    "fault": "Allocate effect variables from the value namespace",
+    "before": "variable 101 names.nextEffect",
+    "after": "variable 97 names.nextEffect",
+    "tests": {
+      "TypeDisplayTests": [
+        "a lone effect variable is the row"
+      ]
+    }
+  },
+  {
+    "module": "EffectRow",
+    "fault": "Discard the tail of a nonempty open effect",
+    "before": "\" | \" ++ last ++ \" }\"",
+    "after": "\" }\"",
+    "tests": {
+      "TypeDisplayTests": [
+        "keep the tail after concrete effects"
+      ]
+    }
+  },
+  {
+    "module": "Poly",
+    "fault": "Attach the body effect to the first arrow of a curried function",
+    "before": "input :: rest -> arrow input pure (function rest effect output)",
+    "after": "input :: rest -> arrow input effect (function rest pure output)",
+    "tests": {
+      "TypeDisplayTests": [
+        "the final arrow performs the effect"
+      ]
+    }
+  },
+  {
+    "module": "TypeSyntax",
+    "fault": "Treat a concrete builtin as a type constructor with an argument",
+    "before": "| \"!\" ->\n    Some 0",
+    "after": "| \"!\" ->\n    Some 1",
+    "tests": {
+      "TypeDisplayTests": [
+        "recognize Int",
+        "recognize Float",
+        "recognize Bool",
+        "recognize String",
+        "recognize Bytes",
+        "recognize Char"
+      ]
+    }
+  },
+  {
+    "module": "TypeSyntax",
+    "fault": "Omit the element parameter of a collection type",
+    "before": "| \"List\" | \"Array\" -> Some 1",
+    "after": "| \"List\" | \"Array\" -> Some 0",
+    "tests": {
+      "TypeDisplayTests": [
+        "recognize List",
+        "recognize Array"
+      ]
+    }
+  },
+  {
+    "module": "TypeSyntax",
+    "fault": "Classify every unrecognized declaration as a builtin scalar",
+    "before": "| \"->\" -> Some 3\n  | _ -> None",
+    "after": "| \"->\" -> Some 3\n  | _ -> Some 0",
+    "tests": {
+      "TypeDisplayTests": [
+        "a user declaration is not a builtin"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Return success without connecting a free variable to the checked type",
+    "before": "| Ok next -> connect id other next\n    | Err problem -> Err problem",
+    "after": "| Ok next -> Ok next\n    | Err problem -> Err problem",
+    "tests": {
+      "UnifyTests": [
+        "solve a fresh variable against a concrete type"
+      ],
+      "TypeLawTests": [
+        "a unifier makes both sides identical under one renaming"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Default the printed number without updating its solver cell",
+    "before": "let stable = write id (Node \"Int\" []) next",
+    "after": "let stable = next",
+    "tests": {
+      "UnifyTests": [
+        "default free numeric variables to Int"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Accept a Boolean as a numeric operand",
+    "before": "| Node \"Int\" [] | Node \"Float\" [] -> Ok next",
+    "after": "| Node \"Int\" [] | Node \"Float\" [] | Node \"Bool\" [] -> Ok next",
+    "tests": {
+      "UnifyTests": [
+        "reject Bool through a numeric constraint"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Compare only the number of type arguments",
+    "before": "else if name <> other || List.length args <> List.length fields then",
+    "after": "else if List.length args <> List.length fields then",
+    "tests": {
+      "UnifyTests": [
+        "reject incompatible constructors"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Treat error nodes as type conflicts and report cascading errors",
+    "before": "        equations rest seen missing checked\n      | (Node \"->\"",
+    "after": "        Err (Mismatch, checked)\n      | (Node \"->\"",
+    "tests": {
+      "UnifyTests": [
+        "an unknown expression avoids cascading type failures"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Replace accumulated solver work with the last path length",
+    "before": "resolved = stats.resolved + count + 1",
+    "after": "resolved = count + 1",
+    "tests": {
+      "UnifyTests": [
+        "work counters accumulate independently in each solver"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Accept an occurrence of the variable being bound",
+    "before": "if id = needle then\n      Err Infinite",
+    "after": "if id = needle then\n      Ok next",
+    "tests": {
+      "UnifyTests": [
+        "reject an infinite type"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Run an occurs check against an already identical variable",
+    "before": "if x = y || Set.member (x, y) seen then",
+    "after": "if x = y then\n      Err (Infinite, checked)\n    else if Set.member (x, y) seen then",
+    "tests": {
+      "TypeLawTests": [
+        "each type unifies with itself and an equal copy"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Allow binding a free variable only on the left",
+    "before": "match bind y level x left checked with",
+    "after": "match (if x <> y then Err Mismatch else bind y level x left checked) with",
+    "tests": {
+      "TypeLawTests": [
+        "success is symmetric in independent solver states"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Refuse a fresh peer at the same solver level",
+    "before": "| Free depth -> if depth < level then connect id other state else connect other id state",
+    "after": "| Free depth -> if depth = level then Err Mismatch else connect id other state",
+    "tests": {
+      "TypeLawTests": [
+        "a fresh variable can take every generated type"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Construct an instantiated type in stack order",
+    "before": "let args = List.reverse (List.take count copies.stack)",
+    "after": "let args = List.take count copies.stack",
+    "tests": {
+      "TypeLawTests": [
+        "instantiate and reify is idempotent"
+      ]
+    }
+  },
+  {
+    "module": "TypeDisplay",
+    "fault": "Expose internal variable numbers in standalone type display",
+    "before": "variable 97 names.nextValue",
+    "after": "variable 97 id",
+    "tests": {
+      "TypeLawTests": [
+        "rendering survives canonical renumbering"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Allocate unrelated solver variables at repeated occurrences of a type parameter",
+    "before": "parameters = Dict.insert index id copies.parameters,",
+    "after": "parameters = copies.parameters,",
+    "tests": {
+      "TypeLawTests": [
+        "field permutations preserve variable sharing"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Omit callback results when unifying function types",
+    "before": "equations ((p, q) :: (result, required) :: (e, f) :: rest)",
+    "after": "equations ((p, q) :: (e, f) :: rest)",
+    "tests": {
+      "TypeLawTests": [
+        "compatible nested equations have their intended solution"
+      ]
+    }
+  },
+  {
+    "module": "Unify",
+    "fault": "Test only the original occurrence before following a variable link",
+    "before": "if id = needle then\n      Err Infinite",
+    "after": "if first = needle then\n      Err Infinite",
+    "tests": {
+      "TypeLawTests": [
+        "an alias cannot hide a recursive equation"
+      ]
+    }
+  },
+  {
+    "module": "OffsetEvidence",
+    "fault": "Require runtime evidence even for a closed row",
+    "before": "| _ -> rows\n\nlet enumerate",
+    "after": "| None -> { labels = Dict.singleton 0 (Set.fromList (Dict.keys fields)), reversed = [0] }\n  | _ -> rows\n\nlet enumerate",
+    "tests": {
+      "OffsetEvidenceTests": [
+        "closed record and scalar arrows need no offsets"
+      ]
+    }
+  },
+  {
+    "module": "OffsetEvidence",
+    "fault": "Discard the contribution of the current row",
+    "before": "let all = Set.union (Option.withDefault Set.empty known) (Set.fromList (Dict.keys fields))",
+    "after": "let all = Option.withDefault Set.empty known",
+    "tests": {
+      "OffsetEvidenceTests": [
+        "one open field requires one offset"
+      ]
+    }
+  },
+  {
+    "module": "OffsetEvidence",
+    "fault": "Order offsets by descending label",
+    "before": "(variable, name)) labels",
+    "after": "(variable, name)) (List.reverse labels)",
+    "tests": {
+      "OffsetEvidenceTests": [
+        "sort labels lexically within a tail"
+      ]
+    }
+  },
+  {
+    "module": "OffsetEvidence",
+    "fault": "Sort row variables by solver ID instead of first occurrence",
+    "before": "(enumerate rows) (List.reverse rows.reversed)",
+    "after": "(enumerate rows) (List.sort rows.reversed)",
+    "tests": {
+      "OffsetEvidenceTests": [
+        "order tail variables by first appearance"
+      ],
+      "TypeLawTests": [
+        "row evidence is complete unique and in first-use order"
+      ]
+    }
+  },
+  {
+    "module": "OffsetEvidence",
+    "fault": "Append duplicate evidence for each occurrence of an open tail",
+    "before": "if Option.isNone known then variable :: rows.reversed else rows.reversed",
+    "after": "variable :: rows.reversed",
+    "tests": {
+      "OffsetEvidenceTests": [
+        "deduplicate repeated labels across one tail"
+      ]
+    }
+  },
+  {
+    "module": "Algebra",
+    "fault": "Retain monomorphic declaration bodies in the effect-kind equations",
+    "before": "if item.arity = 0 && List.all ordinary item.types then inputs else Dict.insert name item inputs",
+    "after": "Dict.insert name item inputs",
+    "tests": {
+      "TypeKindsTests": [
+        "monomorphic imports do not expand transitively",
+        "an ordinary imported alias edit preserves kind classification"
+      ]
+    }
+  },
+  {
+    "module": "TypeKinds",
+    "fault": "Drop the effect roles inherited through imported type constructors",
+    "before": "Dict.getOr Set.empty name table",
+    "after": "Set.empty",
+    "tests": {
+      "TypeKindsTests": [
+        "imported effect roles survive aliasing, edits and recovery"
+      ]
+    }
+  },
+  {
+    "module": "ExpressionTypes",
+    "fault": "Check only file identity for an internal interface instance",
+    "before": "else if info.visibility = Ast.Internal && not (Library.sameOrigin info.id.scope ctx.body.id.scope) then",
+    "after": "else if info.visibility = Ast.Internal && Global.sameFile info.id.scope ctx.body.id.scope then",
+    "tests": {
+      "PackageScopeTests": [
+        "an internal interface cannot be implemented in a different package"
+      ]
+    }
+  },
+  {
+    "module": "Algebra",
+    "fault": "Discard the opaque marker when registering an exported type’s constructor",
+    "before": "hidden = declaration.hidden,",
+    "after": "hidden = false,",
+    "tests": {
+      "OpacityTests": [
+        "the opaque name survives while its constructor stays hidden"
+      ]
+    }
+  },
+  {
+    "module": "Algebra",
+    "fault": "Expand a hidden alias across module boundaries",
+    "before": "if declaration.hidden && Option.isSome ctx.observer && not (Global.sameFile (Option.withDefault \"\" ctx.observer) declaration.id.scope) then",
+    "after": "if declaration.hidden && ctx.observer = Some declaration.id.scope then",
+    "tests": {
+      "OpacityTests": [
+        "a hidden layout edit preserves inference of an unsigned client"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalInfer",
+    "fault": "Lose effects performed by a top-level initializer",
+    "before": "forcing = if draft.header.arity = 0 then effect else Poly.pure",
+    "after": "forcing = Poly.pure",
+    "tests": {
+      "InferenceEditTests": [
+        "unchanged forcing effects stop at the inferred interface"
+      ]
+    }
+  },
+  {
+    "module": "FieldRow",
+    "fault": "Associate sorted record labels with reversed field types",
+    "before": "let values = Dict.values row.fields",
+    "after": "let values = List.reverse (Dict.values row.fields)",
+    "tests": {
+      "InferenceEditTests": [
+        "reordered record fields preserve the use site's type"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalQueries",
+    "fault": "Drop a forwarded effect when collecting the type of a local callback",
+    "before": "| Some name -> (name, ty) :: found",
+    "after": "| Some name ->\n    match ty with\n    | Poly.Apply \"->\" [arg, Poly.Parameter _, result] -> (name, Poly.arrow arg Poly.pure result) :: found\n    | _ -> (name, ty) :: found",
+    "tests": {
+      "InferenceEditTests": [
+        "a forwarded effect survives local type collection after an edit"
+      ]
+    }
+  },
+  {
+    "module": "Query",
+    "fault": "Drop early cutoff on a source movement of a returned callback",
+    "before": "let same = db.same memo.value value",
+    "after": "let same = false",
+    "tests": {
+      "InferenceEditTests": [
+        "a returned callback retains its promised effects across files"
+      ]
+    }
+  }
+]

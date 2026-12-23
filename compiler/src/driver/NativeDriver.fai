@@ -500,7 +500,7 @@ let applyProject host tools state keys loaded =
     let (next, text) = ProjectReply.format req.selected loaded.db
     complete next text
   else
-    let legacy = Dict.isEmpty (Dict.filter (fun _ owner -> owner.package <> "") req.owners)
+    let legacy = List.all (fun owner -> owner.package = "") (Dict.values req.owners)
     let validate =
       if legacy && List.member req.action [
         ProjectInput.Check,
@@ -511,7 +511,11 @@ let applyProject host tools state keys loaded =
         List.append keys req.selected
       else
         paths
-    let compiled = FunctionalWorkspace.selected mode paths validate (Some req.selected) loaded.db
+    let compiled =
+      if req.action = ProjectInput.Check || req.action = ProjectInput.Describe then
+        FunctionalWorkspace.diagnostics paths validate loaded.db
+      else
+        FunctionalWorkspace.selected mode paths validate (Some req.selected) loaded.db
     let worker = workerTools tools
     let selected = { worker with libraries = req.libraries }
     match req.action with

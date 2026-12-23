@@ -1,0 +1,237 @@
+[
+  {
+    "module": "OwnershipSnapshot",
+    "fault": "Erase the consumer of recycled storage when recording the ownership graph",
+    "before": "JsonText.option token storage",
+    "after": "\"null\"",
+    "tests": {
+      "WireTests": [
+        "a reset reaches the rebuilding instruction"
+      ]
+    }
+  },
+  {
+    "module": "OwnershipSnapshot",
+    "fault": "Serialize the positive branch cleanup twice",
+    "before": "(List.map token item.freeNo)",
+    "after": "(List.map token item.freeYes)",
+    "tests": {
+      "WireTests": [
+        "an unused branch frees the original token"
+      ]
+    }
+  },
+  {
+    "module": "OwnershipSnapshot",
+    "fault": "Record a destination link in the head instead of the tail slot",
+    "before": "ids [h.cell, h.index]",
+    "after": "ids [h.cell, 0]",
+    "tests": {
+      "WireTests": [
+        "the destination link records its cell field and arguments"
+      ]
+    }
+  },
+  {
+    "module": "OwnershipSnapshot",
+    "fault": "Lose native argument types from a foreign call",
+    "before": "array (List.map CoreSnapshot.ty spec.inputs)",
+    "after": "\"[]\"",
+    "tests": {
+      "WireTests": [
+        "a foreign entry preserves its symbol and native argument type"
+      ]
+    }
+  },
+  {
+    "module": "MachineJson",
+    "fault": "Use application arguments as the shared library list",
+    "before": "array (List.map string libraries)",
+    "after": "array (List.map string arguments)",
+    "tests": {
+      "WireTests": [
+        "worker libraries arguments and entry names are independent fields"
+      ]
+    }
+  },
+  {
+    "module": "MachineJson",
+    "fault": "Reverse the worker execution arguments",
+    "before": "array (List.map string arguments)",
+    "after": "array (List.map string (List.reverse arguments))",
+    "tests": {
+      "WireTests": [
+        "the suite worker retains seed count size and case identity"
+      ]
+    }
+  },
+  {
+    "module": "OwnershipSnapshot",
+    "fault": "Export every argument as consumed in the ownership snapshot",
+    "before": "array (List.map bool sig.borrowed)",
+    "after": "array (List.map (fun _ -> bool false) sig.borrowed)",
+    "tests": {
+      "WireTests": [
+        "a primitive comparison preserves both loans"
+      ]
+    }
+  },
+  {
+    "module": "NativeCount",
+    "fault": "Ignore the array element class when emitting its release",
+    "before": "| ValueShape.LeafArray -> if duplicate then action value builder else dispose 1 [] value builder",
+    "after": "| ValueShape.LeafArray -> action value builder",
+    "tests": {
+      "WireTests": [
+        "shape evidence participates in the object fingerprint"
+      ]
+    }
+  },
+  {
+    "module": "NativeFunction",
+    "fault": "Assume an array with no layout evidence has no children",
+    "before": "| None -> NativeOps.drop (slot reg id) builder",
+    "after": "| None -> NativeCount.account false ValueShape.LeafArray (slot reg id) builder",
+    "tests": {
+      "WireTests": [
+        "missing release evidence never implies a child-free value"
+      ]
+    }
+  },
+  {
+    "module": "ValueShape",
+    "fault": "Restrict leaf release to raw Float buffers",
+    "before": "if immediate name || name = \"Float\" then LeafArray",
+    "after": "if name = \"Float\" then LeafArray",
+    "tests": {
+      "WireTests": [
+        "an immediate buffer retains its child-free class"
+      ]
+    }
+  },
+  {
+    "module": "ValueShape",
+    "fault": "Ignore possible full-width integer owners",
+    "before": "if immediate name || name = \"Float\" then LeafArray",
+    "after": "if immediate name || name = \"Float\" || name = \"Int\" then LeafArray",
+    "tests": {
+      "WireTests": [
+        "an integer array can own full-width boxes"
+      ]
+    }
+  },
+  {
+    "module": "ValueShape",
+    "fault": "Give generic buffers a child-free representation",
+    "before": "if name = \"Array\" || name = \"Float\" || name = \"Prelude.Result\"",
+    "after": "if name = \"Array\" then LeafArray else if name = \"Float\" || name = \"Prelude.Result\"",
+    "tests": {
+      "WireTests": [
+        "a generic array can own arbitrary children"
+      ]
+    }
+  },
+  {
+    "module": "Query",
+    "fault": "Re-emit the function after a position-only change",
+    "before": "let same = db.same memo.value value",
+    "after": "let same = false",
+    "tests": {
+      "FingerprintTests": [
+        "fresh databases agree across a Unicode position shift"
+      ]
+    }
+  },
+  {
+    "module": "NativeLayout",
+    "fault": "Ignore the module when constructing the exported symbol",
+    "before": "\"ff_\" ++ digest (Global.text name)",
+    "after": "\"ff_\" ++ digest name.binding",
+    "tests": {
+      "FingerprintTests": [
+        "definition scope is part of the key",
+        "imported module scope is part of the key"
+      ]
+    }
+  },
+  {
+    "module": "MachineJson",
+    "fault": "Keep only the first argument type when encoding a native signature",
+    "before": "(\"params\", types sig.params)",
+    "after": "(\"params\", types (List.take 1 sig.params))",
+    "tests": {
+      "FingerprintTests": [
+        "a change to callee arity changes the direct entry"
+      ]
+    }
+  },
+  {
+    "module": "Anf",
+    "fault": "Erase the distinction between raw and uniform Float conventions",
+    "before": "| Poly.Apply \"Float\" [] -> Real",
+    "after": "| Poly.Apply \"Float\" [] -> Word",
+    "tests": {
+      "FingerprintTests": [
+        "the Float parameter and return convention matters",
+        "the caller depends on the callee's Float convention"
+      ]
+    }
+  },
+  {
+    "module": "Anf",
+    "fault": "Erase the distinction between raw and uniform Int conventions",
+    "before": "| Poly.Apply \"Int\" [] -> Raw",
+    "after": "| Poly.Apply \"Int\" [] -> Word",
+    "tests": {
+      "FingerprintTests": [
+        "a tagged identity and raw Int identity differ",
+        "the caller depends on the callee's Int convention"
+      ]
+    }
+  },
+  {
+    "module": "NativeTarget",
+    "fault": "Use the System V return budget on Windows x64",
+    "before": "| WindowsX64 -> count > 1",
+    "after": "| WindowsX64 -> count > 2",
+    "tests": {
+      "FingerprintTests": [
+        "a definition includes its register transport",
+        "an import includes its register transport"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalOptimize",
+    "fault": "Omit the callee reuse token from both calling conventions",
+    "before": "  tokens = true",
+    "after": "  tokens = false",
+    "tests": {
+      "FingerprintTests": [
+        "a token convention crosses the call boundary independently of the body"
+      ]
+    }
+  },
+  {
+    "module": "Anf",
+    "fault": "Sort spread products by register number instead of component order",
+    "before": "add site layout (Bundle values) next",
+    "after": "add site layout (Bundle (List.sort values)) next",
+    "tests": {
+      "FingerprintTests": [
+        "changing spread component order changes the native batch"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalBackend",
+    "fault": "Ignore the requested shadow checks in generated loops",
+    "before": "shadow = opts.shadow,",
+    "after": "shadow = false,",
+    "tests": {
+      "FingerprintTests": [
+        "a reservation proof changes the generated loop key"
+      ]
+    }
+  }
+]

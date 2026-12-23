@@ -96,6 +96,7 @@ CASES = {
                      "3\n13\n2\n12\n1\n11\n42\n", "no-reuse"),
     "VariantFields": ("item1:10002.0\nitem1:2.0\n-9223372036854775808:9221120237041090626\n"
                       "9221120237041090626:-9223372036854775808\nequal\ndistinct\n3000\n", "no-reuse"),
+    "WideFields": ("same\n", "no-reuse"),
     "OwnedReturns": ("9223372036854775807\n-9223372036854775808:-9223372036854775808\n"
                      "same\n42:17:17!\nerror:17\n17:17\n17:17\n42\n171717\n"
                      "last\nvalue\n42:value:last\n2100000\n", "no-results"),
@@ -404,6 +405,19 @@ def controls(name, enabled, disabled):
         check("fai_reuse_scalar" in fast and "fai_make_data_scalar" in slow and
               {"fai_box_float", "fai_reuse_scalar"}.isdisjoint(slow) and "fai_box_float" not in fast
               and savings >= 9999, "a shared initial sample must copy once and reuse subsequent cells")
+    elif name == "WideFields":
+        for result in (enabled, disabled):
+            entry = result["native"]["WideFields.main"]["imports"]
+            read = result["native"]["WideFields.read"]["imports"]
+            check({"fai_make_data_scalar", "fai_apply_n", "fai_box_float"} <= set(entry),
+                  "missing wide constructor or first-class application")
+            check("fai_marshal_float" in read and {"fai_box_float", "fai_data_field"}.isdisjoint(read),
+                  "wide Float reads must accept boxed slots without reboxing raw fields")
+        fast = enabled["native"]["WideFields.read"]
+        slow = disabled["native"]["WideFields.read"]
+        check(fast["entry"]["params"] == ["i64", "i64"] and "fai_reuse" in fast["imports"]
+              and slow["entry"]["params"] == ["i64"] and "fai_reuse" not in slow["imports"]
+              and "fai_make_data" in slow["imports"], "missing reuse control for the five returned words")
     elif name == "OwnedReturns":
         check(savings >= 199_900, "missing result and payload allocation savings")
         for member, width in (("words", 8), ("choose", 4), ("both", 3), ("pair", 2)):

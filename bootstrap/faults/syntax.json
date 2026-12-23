@@ -1,0 +1,255 @@
+[
+  {
+    "module": "TreeReport",
+    "fault": "Normalize variable spelling in the syntax report",
+    "before": "| Ast.Var s -> tag \"Var\" [string s]",
+    "after": "| Ast.Var s -> tag \"Var\" [string (String.toUpper s)]",
+    "tests": {
+      "NameIdentityTests": [
+        "a symbol is printed with its source spelling"
+      ]
+    }
+  },
+  {
+    "module": "ModuleSpace",
+    "fault": "Stop at the first automatic provider of a name",
+    "before": "then owner :: others else others",
+    "after": "then [owner] else others",
+    "tests": {
+      "NameIdentityTests": [
+        "a duplicate automatic export retains both providers"
+      ]
+    }
+  },
+  {
+    "module": "Global",
+    "fault": "Resolve a qualified name in the calling module",
+    "before": "name (String.join \".\" (List.reverse (parent :: rest))) last",
+    "after": "name scope last",
+    "tests": {
+      "NameIdentityTests": [
+        "a global name includes its declaring file"
+      ]
+    }
+  },
+  {
+    "module": "FunctionalResolve",
+    "fault": "Count local slots from one when resolving their uses",
+    "before": "| Some index -> Functional.node span (Functional.Local index) state",
+    "after": "| Some index -> Functional.node span (Functional.Local (index + 1)) state",
+    "tests": {
+      "NameIdentityTests": [
+        "a local slot round trips through resolution"
+      ]
+    }
+  },
+  {
+    "module": "Global",
+    "fault": "Require a module name to consist entirely of uppercase text",
+    "before": "first >= \"A\" && first <= \"Z\"",
+    "after": "value = String.toUpper value",
+    "tests": {
+      "NameIdentityTests": [
+        "an upper identifier begins with an ASCII capital"
+      ]
+    }
+  },
+  {
+    "module": "Global",
+    "fault": "Classify a qualified name by its last character",
+    "before": "let first = String.take 1 value",
+    "after": "let first = String.drop (String.length value - 1) value",
+    "tests": {
+      "NameIdentityTests": [
+        "a lower identifier can contain capitals"
+      ]
+    }
+  },
+  {
+    "module": "Global",
+    "fault": "Treat a leading underscore as a module prefix",
+    "before": "first >= \"A\" && first <= \"Z\"",
+    "after": "first = \"_\" || (first >= \"A\" && first <= \"Z\")",
+    "tests": {
+      "NameIdentityTests": [
+        "a leading underscore does not introduce a module"
+      ]
+    }
+  },
+  {
+    "module": "Syntax",
+    "fault": "Omit the first byte when looking up a token spelling",
+    "before": "Bytes.slice range.start range.finish bytes",
+    "after": "Bytes.slice (range.start + 1) range.finish bytes",
+    "tests": {
+      "NameIdentityTests": [
+        "two occurrences of a spelling have one identity"
+      ]
+    }
+  },
+  {
+    "module": "SourceLines",
+    "fault": "Count UTF-8 continuation bytes as additional source columns",
+    "before": "if byte < 128 || byte >= 192 then count + 1 else count",
+    "after": "count + 1",
+    "tests": {
+      "SyntaxLawTests": [
+        "token positions agree with lines and scalar columns"
+      ]
+    }
+  },
+  {
+    "module": "Pretty",
+    "fault": "Break a group that exactly fills its available line",
+    "before": "if width < 0 then",
+    "after": "if width <= 0 then",
+    "tests": {
+      "FormatTests": [
+        "a group fits exactly at the width limit"
+      ]
+    }
+  },
+  {
+    "module": "Pretty",
+    "fault": "Give the group one extra column",
+    "before": "fits (100 - column)",
+    "after": "fits (101 - column)",
+    "tests": {
+      "FormatTests": [
+        "a group one column too wide breaks"
+      ]
+    }
+  },
+  {
+    "module": "Pretty",
+    "fault": "Use only one space for a nested break",
+    "before": "job.indent + 2",
+    "after": "job.indent + 1",
+    "tests": {
+      "FormatTests": [
+        "nest indents only the broken content"
+      ]
+    }
+  },
+  {
+    "module": "Pretty",
+    "fault": "Suppress a mandatory break in a group",
+    "before": "if line = Hard || not job.flat",
+    "after": "if (line <> Hard && not job.flat)",
+    "tests": {
+      "FormatTests": [
+        "a hard line forces a short group to break"
+      ]
+    }
+  },
+  {
+    "module": "Pretty",
+    "fault": "Keep the width of a multiline comment after its final newline",
+    "before": "String.length (Array.unsafeGet (Array.length lines - 1) lines)",
+    "after": "String.length text",
+    "tests": {
+      "FormatTests": [
+        "embedded newlines reset the current column"
+      ]
+    }
+  },
+  {
+    "module": "Format",
+    "fault": "Offer a replacement for a source with parser errors",
+    "before": "    Some (Pretty.print doc ++ \"\\n\")\n  else\n    None",
+    "after": "    Some (Pretty.print doc ++ \"\\n\")\n  else\n    Some \"\"",
+    "tests": {
+      "FormatLawTests": [
+        "arbitrary Unicode input has a total formatting decision"
+      ]
+    }
+  },
+  {
+    "module": "LexNumber",
+    "fault": "Limit decimal literal magnitudes to the signed range",
+    "before": "| _ -> 1844674407370955161",
+    "after": "| _ -> 922337203685477580",
+    "tests": {
+      "LiteralLawTests": [
+        "signed words and unsigned magnitudes agree"
+      ]
+    }
+  },
+  {
+    "module": "LexNumber",
+    "fault": "Reject an uppercase hexadecimal prefix",
+    "before": "| 120 | 88 -> 16",
+    "after": "| 120 -> 16",
+    "tests": {
+      "LiteralLawTests": [
+        "hex literals preserve every bit and accept either case"
+      ]
+    }
+  },
+  {
+    "module": "LexNumber",
+    "fault": "Reject an uppercase octal prefix",
+    "before": "| 111 | 79 -> 8",
+    "after": "| 111 -> 8",
+    "tests": {
+      "LiteralLawTests": [
+        "octal literals preserve every bit"
+      ]
+    }
+  },
+  {
+    "module": "LexNumber",
+    "fault": "Reject an uppercase binary prefix",
+    "before": "| 98 | 66 -> 2",
+    "after": "| 98 -> 2",
+    "tests": {
+      "LiteralLawTests": [
+        "binary literals preserve every bit"
+      ]
+    }
+  },
+  {
+    "module": "LexNumber",
+    "fault": "Treat a separator as a zero digit",
+    "before": "magnitude bytes base limit (i + 1) current any overflow",
+    "after": "magnitude bytes base limit (i + 1) (current * base) any overflow",
+    "tests": {
+      "LiteralLawTests": [
+        "interspersed separators leave the word unchanged"
+      ]
+    }
+  },
+  {
+    "module": "Literal",
+    "fault": "Decode the newline escape as a carriage return",
+    "before": "| Some 110 -> Ok (i + 1, Bytes.fromList [10])",
+    "after": "| Some 110 -> Ok (i + 1, Bytes.fromList [13])",
+    "tests": {
+      "LiteralLawTests": [
+        "quoted strings preserve UTF-8 runs and short escapes"
+      ]
+    }
+  },
+  {
+    "module": "Literal",
+    "fault": "Accumulate Unicode escape digits as decimal",
+    "before": "value * 16 + digit",
+    "after": "value * 10 + digit",
+    "tests": {
+      "LiteralLawTests": [
+        "Unicode escapes reconstruct the original text"
+      ]
+    }
+  },
+  {
+    "module": "Literal",
+    "fault": "Lose the explanation of an invalid escape during decoding",
+    "before": "| Err error -> Err error",
+    "after": "| Err error -> Err \"\"",
+    "tests": {
+      "LiteralLawTests": [
+        "arbitrary literal spellings return text or a decoding error"
+      ]
+    }
+  }
+]
