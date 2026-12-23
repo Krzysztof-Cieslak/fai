@@ -67,7 +67,7 @@ pub struct GlobalArgs {
     /// Metadata target matrix; compilation supports the host target only.
     #[arg(long = "target", global = true, value_name = "TRIPLE")]
     pub targets: Vec<String>,
-    /// Run in-process; do not spawn or connect to a daemon.
+    /// Use a fresh session without spawning or connecting to a daemon.
     #[arg(long, global = true)]
     pub no_daemon: bool,
     /// Colorize human output.

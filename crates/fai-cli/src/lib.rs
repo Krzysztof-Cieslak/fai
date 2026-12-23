@@ -1168,26 +1168,20 @@ fn run_reference(
     exit
 }
 
-/// Spawns the `__run-worker` subprocess on `bundle_path` with inherited stdio,
-/// applying any `env` (e.g. resource limits). Returns the program's exit code.
+/// Run the selected JIT worker with inherited stdio and the requested limits.
 fn spawn_worker(
     bundle_path: &std::path::Path,
     program_args: &[String],
     env: &[(&str, String)],
     err: &mut dyn Write,
 ) -> i32 {
-    let exe = match std::env::current_exe() {
-        Ok(path) => path,
+    let mut command = match fai_driver::candidate::worker_command(bundle_path, program_args) {
+        Ok(command) => command,
         Err(error) => {
-            let _ = writeln!(err, "error: cannot locate the fai executable: {error}");
+            let _ = writeln!(err, "error: cannot select the run worker: {error}");
             return EXIT_WORKSPACE;
         }
     };
-    let mut command = fai_driver::candidate::worker_command(bundle_path).unwrap_or_else(|| {
-        let mut command = std::process::Command::new(exe);
-        command.arg("__run-worker").arg(bundle_path).arg("--").args(program_args);
-        command
-    });
     for (key, value) in env {
         command.env(key, value);
     }

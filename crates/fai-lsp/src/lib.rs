@@ -259,13 +259,14 @@ fn server_capabilities(encoding: Encoding) -> ServerCapabilities {
     }
 }
 
-/// The server's mutable state: the warm session plus the open buffers.
+/// The document index for the active compiler.
 enum Index<'a> {
     Workspace(candidate::Analysis<'a>),
     #[cfg(feature = "rust-reference")]
     Reference,
 }
 
+/// The server's mutable state: the warm session plus the open buffers.
 struct Server {
     session: Session,
     root: Utf8PathBuf,

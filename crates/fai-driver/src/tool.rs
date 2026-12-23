@@ -23,7 +23,7 @@ pub struct BuildInfo {
     pub source_id: &'static str,
     /// Executable identity including compiler/build settings.
     pub tool_build_id: &'static str,
-    /// Separate, narrower identity used by the native object cache.
+    /// Identity used by the native object cache, shared with the tool for Fai installations.
     pub backend_build_id: &'static str,
     /// Native target triple.
     pub target: &'static str,

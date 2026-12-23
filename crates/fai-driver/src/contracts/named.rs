@@ -5,6 +5,7 @@ use super::ContractSource;
 use super::ContractSourceOrigin;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+
 #[cfg(feature = "rust-reference")]
 mod reference;
 #[cfg(feature = "rust-reference")]
@@ -36,6 +37,7 @@ pub struct TestOptions {
     /// Reject every focus marker in the requested sources, before name filtering.
     pub deny_focused: bool,
 }
+
 /// A failure returned by Fai; `source` is resolved against captured coordinates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Issue {
@@ -52,9 +54,10 @@ pub struct Issue {
     /// Compiler-issued source-site key.
     pub source: String,
 }
+
+/// The worker's returned checks or a supervisor-detected failure.
 #[cfg(feature = "rust-reference")]
 #[derive(Debug)]
-/// The worker's returned checks or a supervisor-detected failure.
 pub enum Completion {
     /// Normal return, potentially containing failed checks.
     Passed(Vec<Issue>),
@@ -99,6 +102,7 @@ pub(super) fn discovery_error(completion: &Completion) -> String {
 pub(super) fn identity(source: &ContractSource, suite: &str, path: &[String]) -> String {
     serde_json::to_string(&(source, suite, "tests", path)).expect("test identity is serializable")
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
