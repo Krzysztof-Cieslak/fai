@@ -69,7 +69,7 @@ class IndependentTests(unittest.TestCase):
                                  "id": json.dumps([source, suite, "tests", path]),
                                   "status": "passed", "kind": "test"}]}
         self.candidate = {"schemaVersion": 1, "ok": True, **self.seed["config"],
-                          "compilation": {"schemaVersion": 1, "ok": True,
+                          "compilation": {"schemaVersion": 1, "ok": True, "retained": 151234, "work": {"evictions": 0},
                                           "diagnostics": [], "objects": []},
                           "results": [{"status": "passed", "kind": "case", "path": "tests/M.fai",
                                        "subject": "M.tests", "id": "5:group3:π:λ",
@@ -83,6 +83,16 @@ class IndependentTests(unittest.TestCase):
     def test_group_renamed(self):
         self.candidate["results"][0]["id"] = "5:other3:π:λ"
         with self.assertRaisesRegex(ValueError, "identities"):
+            verify.candidate_cases(self.candidate, verify.seed_cases(self.seed))
+
+    def test_eviction_during_a_successful_compiler_suite_is_visible(self):
+        self.candidate["compilation"]["work"]["evictions"] = 1
+        with self.assertRaisesRegex(ValueError, "bounded working set"):
+            verify.candidate_cases(self.candidate, verify.seed_cases(self.seed))
+
+    def test_test_suite_cannot_disable_the_memo_limit(self):
+        self.candidate["compilation"]["retained"] = 196609
+        with self.assertRaisesRegex(ValueError, "bounded working set"):
             verify.candidate_cases(self.candidate, verify.seed_cases(self.seed))
 
     def test_missing_package_identity(self):

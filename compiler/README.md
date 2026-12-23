@@ -24,11 +24,13 @@ all results. Persistent ordered dictionaries share unchanged paths between
 snapshots. An explicit work stack handles deep dependency chains. A trace
 belongs to one request and records executions, hits, cutoffs and edge checks.
 
-Full program sessions and package workspaces each retain up to 131,072
-query results. Storage grows on demand. The self-build checks for zero
-evictions across the complete front end, ownership and code generation,
-then checks that an unchanged request executes zero queries. A hit in the
-native object cache alone cannot establish either property.
+Full program sessions and package workspaces each retain up to 196,608
+query results. Storage grows on demand. The full compiler test suite
+includes generated harnesses and encoded worker units, and must finish
+without evicting results. The compiler build itself has a tighter guard
+of 131,072 results with zero evictions across the front end, ownership
+and code generation. An unchanged request must execute zero queries,
+including when the native object cache is already warm.
 
 `QuerySession` runs readers on immutable snapshots, rechecks the current input
 revision at publication and between chunks of 128 engine transitions, and
@@ -37,8 +39,9 @@ run to completion between checks. Completed readers of the same revision
 merge their results. A cancelled task cannot lose the session's channel token.
 `FixedPoint` models bounded monotone groups of recursive facts. Ordinary
 cycles return the offending key. The experiments cover both descending borrow
-facts and ascending reuse facts; the compiler's general call graph is still
-under development.
+facts and ascending reuse facts. The compiler tracks recursive groups in
+the source graph separately from the lowered call graph, which can include
+generated functions or lose calls through inlining.
 
 `Query.indexed` adds a reverse index for repeated requests over a resident
 workspace. Completion order supplies a topological order. A changed input
@@ -141,8 +144,15 @@ current column, including alternatives, for coverage and usefulness.
 
 `FunctionalLower` sequences field and argument evaluation, lifts lambdas,
 separates saturated direct calls from partial and indirect applications,
-eliminates directly matched constructors, and inlines small, same-file leaf
-helpers. `Anf` records native integer and uniform representations. The
+eliminates directly matched constructors, and expands small nonrecursive
+helpers within a file. The copy budget is shared across nested helpers.
+For an eligible cross-file call the `Wrapper` query returns only a
+primitive operation and the permutation of its parameters. This lets
+arithmetic and array operations use the caller's concrete types, including
+inside a generated fold. Arguments are evaluated before applying the
+permutation. Repeated, missing or computed operands disqualify a wrapper.
+Changing a body that remains ineligible leaves callers warm.
+`Anf` records native integer and uniform representations. The
 control-flow graph has explicit join arguments; backwards liveness determines
 the other values needed on each edge. `Ownership` inserts acquire and release
 operations, including distinct cleanup on each branch. Borrowing propagates
@@ -160,6 +170,24 @@ control flow when all rewritten calls return directly and the bodies have
 no frame-local addresses. Other calls retain normal native frames. The
 launcher uses the runtime's entry shim, including leak checks and optional
 RSS reporting.
+
+An indirect call can use a permanent closure's code address when its
+descriptor and arity match. A bounded loop can carry that address as an
+extra block parameter if every back-edge passes the unchanged callback
+and every use agrees on arity. A zero address selects ordinary application,
+including for partial applications and closures with captures. Capture-free
+two-argument Int addition and subtraction can keep immediate inputs tagged
+through a single overflow-checked operation. The fallback consumes both
+original words so full-width boxed inputs retain wrapping arithmetic.
+
+`ValueShape` derives immediate, pointer and field information from physical
+parameter types. A complete in-order read of up to eight known uniform fields
+followed immediately by release or reset can transfer the parent in one call.
+The runtime acquires children before relinquishing a shared parent. Integer
+conversions occur after transfer. Mutable recursive links, generic fields
+that can store raw Float bits, and incomplete or interleaved reads retain
+ordinary projections. A matched input pair can supply storage for a boxed
+return even through an expanded constructor helper.
 
 The functional target currently understands explicit local source groups,
 the core primitive types, `List`, `Option`, `Result`, user-declared unions
@@ -199,6 +227,22 @@ owner and enough capacity. Shared updates and growth use the runtime. A
 same-type map over a materialized numeric array can keep a unique buffer;
 fixed Float record elements additionally require the complete expected
 header and a sole owner before writing a field.
+
+Generic reads and updates inspect the array descriptor to distinguish
+raw Float slots from uniform elements. A straight-line sequence can share
+that test. In a multi-buffer copy loop, layout predicates can travel through
+the header when every transition keeps the original buffer or performs a
+layout-preserving update or private copy. A parameter swap, replacement,
+growth or unknown helper result needs a fresh test. Capacity, bounds and
+ownership checks continue to refer to the current buffer.
+
+`TextChain` flattens concatenations in operand order. A direct decimal append
+can use a raw integer and include the next literal suffix. `NativeText` checks
+the visible byte length before comparing a literal of up to 16 UTF-8 bytes;
+two overlapping loads can cover an odd width without touching bytes beyond
+the window. Appending a short literal in place requires a unique local owner,
+inline storage and sufficient capacity. The operation preserves shared strings,
+views and the runtime's ASCII length information.
 
 `Pipeline` recognizes direct standard producers, maps, filters and left
 folds, sums and lengths. Literal callbacks and known saturated named
@@ -296,10 +340,14 @@ answers for multiple record layouts. For single-use generalized locals the
 reference check compares the concrete use and pins the generalized binder.
 This extension is private to the experimental compiler.
 
-Direct options use an immortal `None` sentinel and one owned uniform word
-for `Some`. Concrete Float and nested options keep their ordinary layout.
-An eligible direct `Result` returns one owned payload and a raw tag. Resource
-handles, generic result payloads and uncertain shapes remain boxed. Fields,
+Direct options use the payload as the `Some` value. `None` is an immediate
+when every payload is a pointer; otherwise it is a distinct immortal sentinel.
+Crossing between the two conventions replaces only the absence marker.
+Concrete Float payloads and nested options that could clash with a marker
+keep the ordinary layout. An eligible direct `Result` returns an owned payload
+and a raw tag. A bounded, resource-free tuple or record payload can use two
+through seven separate uniform words. Resource handles, generic result
+payloads and uncertain shapes remain boxed. Fields,
 closure environments, first-class calls and comparisons cross explicit
 uniform conversions. Bounded same-file dictionary selections can evaluate
 the receiver's branches, bind captures, and run a selected scalar method
@@ -317,6 +365,12 @@ element type is known to be free of native resources. `no-fusion` keeps the
 intermediate sequences. The compiler itself uses these shapes in its builders
 and reports.
 
+`no-static` disables permanent data construction in the `program` compiler.
+Closed compact cells can contain immediate values and relocations to other
+permanent objects, including full-width integer boxes. A mutable link or a
+pending storage token prevents the substitution. Each copy of a combined
+mutual loop carries its own private literal graph.
+
 ### Comparing compiler generations
 
 `snapshot` streams JSON lines. On success the first line contains
@@ -328,7 +382,7 @@ locals. Identical solved types share an index in a per-definition table.
 The physical view records any change caused by representation expansion.
 Generated loops identify their owner. The owned view includes ordered
 operations, acquisition and release, token origin, control-flow edges, block
-parameters, register layouts, call conventions and closure placement. Each
+parameters, register layouts, parameter release classes, call conventions and closure placement. Each
 line also identifies the exact encoded native batch. An error response or
 a truncated stream invalidates the comparison.
 
@@ -353,12 +407,39 @@ snapshot. The protocol holds at most one suspended read; the separate
 `QuerySession` API also supports concurrent readers. A single process
 owns the session and its fresh work directory.
 
+Private test inspection uses `inspect SUBJECT FILE...` for a source group
+with the SDK, `inspect-bare SUBJECT FILE...` for a group without it, and
+`inspect-sdk MODULE SUBJECT` for an already authenticated embedded input.
+`SUBJECT` is `-` for a frontend observation or a qualified definition for
+typed IR, ownership and machine instructions. Generated definitions have
+separate ownership reports and hashes of the actual AOT and JIT encodings.
+The same session performs checks, builds and supervised executions.
+Inspection accepts no expected answer or native code from the test.
+
+`inspect-revision sdk FILE...` or `inspect-revision bare FILE...` replaces
+the entire source group, including removal of the last file. It returns
+membership, source and line identities, syntax and item trees, located
+dependencies, diagnostics, signatures, shared local types and query work.
+`inspect-locality FILE...` runs the local and interprocedural provenance
+analyses on verified definitions. It includes sites, reasons, escape paths,
+field summaries and convergence information. These facts are diagnostic:
+they grant no permission to mutate data or use non-atomic counts.
+`inspect-image FILE` includes the ordinary launcher and the file's exported
+functions. This lets a test worker call an exported closure with the same
+allocation measurement window as the Rust test.
+
 `run` and `test` use [isolated native workers](../bootstrap/PROTOCOL.md#jit-worker).
 Compiler queries and objects stay warm across requests, while worker
 results are evaluated afresh. `--library` requires an absolute shared
 library path. The AOT driver takes the native objects in its linker flags.
 User foreign calls marshal scalar, text and Unit values. Only authenticated
 standard declarations use the raw runtime ABI.
+
+For a named test image containing at least 32 units, discovery and case
+workers can reuse Cranelift's compiled functions in the session's private
+directory. Every worker validates its own image and rebinds symbols before
+execution. `no-jit-cache` disables this reuse. One-shot `run` requests keep
+their original worker and storage behavior.
 
 `test` accepts `--seed`, `--trials`, `--size`, `--timeout-ms`, `--discovery-ms`,
 `--cleanup-ms`, `--list`, `--filter`, `--deny-focused` and `--examples`. Defaults are seed 1,

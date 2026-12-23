@@ -1,0 +1,213 @@
+module WrapperEditTests
+
+let callee = Global.name "Op" "combine"
+
+let caller = Global.name "Use" "invoke"
+
+let put path source db = FunctionalBackend.put path (Bytes.fromString source) db
+
+let operation ty body =
+  "module Op\npublic combine : " ++ ty ++ " -> " ++ ty ++ " -> " ++ ty ++ "\nlet combine a b = " ++ body
+
+let user body = "module Use\nlet invoke x y = " ++ body
+
+let foldl =
+  "module Array\npublic foldl : ('a -> 'b -> 'a / 'e) -> 'a -> Array 'b -> 'a / 'e\nlet foldl f seed xs = f seed (Prim.arrayGet xs 0)\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i xs = Prim.arrayGet xs i\npublic unsafeSet : Int -> 'a -> Array 'a -> Array 'a\nlet unsafeSet i x xs = Prim.arraySet xs i x\npublic push : 'a -> Array 'a -> Array 'a\nlet push x xs = Prim.arrayPush xs x"
+
+let array = Library.key "Array"
+
+let base = put array foldl (FunctionalBackend.empty 16384)
+
+let build source client db =
+  let state = put "Op" source (put "Use" client db)
+  FunctionalWorkspace.run ScalarWorkspace.Objects ["Use", "Op", array] state
+
+let lower result =
+  let (_, answer) = Query.get (FunctionalBackend.Lower caller) result.db
+  match answer.result with
+  | Ok (FunctionalBackend.Body value) -> Some value
+  | _ -> None
+
+let ops fn = List.map (fun b -> b.op) (List.concatMap (fun block -> block.bindings) fn.blocks)
+
+let arithmetic op =
+  match op with
+  | Anf.Arithmetic sign a b -> [(sign, a, b)]
+  | _ -> []
+
+let targets op =
+  match op with
+  | Anf.Direct id _ | Anf.GlobalValue id -> id = callee
+  | _ -> false
+
+let uses def = List.any targets (ops def.entry)
+
+let symbol entry =
+  let (value, _, _) = entry
+  value
+
+let direct ty =
+  let source = operation ty "b - a"
+  let client = user "Op.combine x y"
+  let optimized = build source client base
+  let options = FunctionalOptimize.enabled
+  let control =
+    build source client (FunctionalBackend.configure { options with inline = false } base)
+  match (lower optimized, lower control) with
+  | (Some folded, Some ordinary) ->
+    let fn = folded.entry
+    Expect.isTrue "only the arithmetic operands change order, and the control keeps the call" (List.isEmpty optimized.output.diagnostics && not (uses folded) && uses ordinary && List.concatMap arithmetic (ops fn) = [
+      ("-", 1, 0)
+    ])
+  | _ -> Expect.fail "missing a wrapper or its control"
+
+let untouched body =
+  let client = user body
+  let first = build (operation "Int" "a + b") client base
+  let next = build (operation "Int" "a - b") client first.db
+  match lower next with
+  | Some def ->
+    Expect.isTrue "a function value keeps its ordinary dependency" (uses def && List.isEmpty next.output.diagnostics && not (List.member (FunctionalBackend.Lower caller) next.trace.runs))
+  | _ -> Expect.fail "missing first-class call"
+
+let loop = "module Use\nlet invoke xs = Array.foldl Op.combine 0 xs"
+
+let generated sign run =
+  match lower run with
+  | Some def ->
+    match Dict.values def.generated with
+    | [worker] ->
+      let body = ops worker
+      let signs = List.map symbol (List.concatMap arithmetic body)
+      not (List.any targets body) && List.member sign signs
+    | _ -> false
+  | _ -> false
+
+let editLoop _ =
+  let plus = operation "Int" "a + b"
+  let minus = operation "Int" "b - a"
+  let first = build plus loop base
+  let second = build minus loop first.db
+  let clean = build minus loop base
+  let restored = build plus loop second.db
+  let changed key =
+    match key with
+    | FunctionalBackend.Object id -> String.contains (Global.text id) "Use.invoke$loop$"
+    | _ -> false
+  Expect.isTrue "a projected operation change reaches the actual callback loop" (List.isEmpty second.output.diagnostics && first.output = restored.output && second.output = clean.output && generated "+" first && generated "-" second && List.any changed second.trace.runs)
+
+let stable before after client =
+  let a = build (operation "Int" before) client base
+  let b = build (operation "Int" after) client a.db
+  let cold = build (operation "Int" after) client base
+  let affected key =
+    match key with
+    | FunctionalBackend.Lower id | FunctionalBackend.Object id -> id.scope = "Use"
+    | _ -> false
+  Expect.isTrue "a stable wrapper decision does not invalidate its user" (List.isEmpty b.output.diagnostics && not (List.any affected b.trace.runs) && List.member (FunctionalBackend.Object callee) b.trace.runs && b.output = cold.output)
+
+let become _ =
+  let client = user "Op.combine x y"
+  let ordinary = operation "Int" "a + a"
+  let eligible = operation "Int" "a + b"
+  let first = build ordinary client base
+  let second = build eligible client first.db
+  let last = build ordinary client second.db
+  match (lower first, lower second, lower last) with
+  | (Some a, Some b, Some c) ->
+    Expect.isTrue "a repeated operand cannot substitute for a permutation" (uses a && not (uses b) && uses c && List.isEmpty last.output.diagnostics && first.output = last.output && second.output = (build eligible client base).output)
+  | _ -> Expect.fail "missing wrapper change"
+
+let order _ =
+  let source = operation "Int" "b / a"
+  let client = user "Op.combine (x / 2) (y % 3)"
+  let result = build source client base
+  match lower result with
+  | Some def ->
+    let ordered = List.concatMap arithmetic (ops def.entry)
+    Expect.isTrue "evaluate the left and right expressions once before permuting the arguments" (not (uses def) && List.map symbol ordered = [
+      "/",
+      "%",
+      "/"
+    ])
+  | _ -> Expect.fail "missing ordered arguments"
+
+let changed _ =
+  let source symbol = operation "Int" ("a " ++ symbol ++ " b")
+  let client = user "Op.combine x y"
+  let prove count =
+    let paths = List.map (fun n -> "F" ++ Int.toString n) (List.range 0 count)
+    let add db p = put p ("module " ++ p ++ "\nlet f x = x + 1") db
+    let users = put "Use" client (List.foldl add base paths)
+    let run sign db =
+      FunctionalWorkspace.run ScalarWorkspace.Objects ("Op" :: "Use" :: paths) (put "Op" (source sign) db)
+    let first = run "+" users
+    let next = run "-" first.db
+    let emitted key =
+      match key with
+      | FunctionalBackend.Object id -> [Global.text id]
+      | _ -> []
+    List.isEmpty next.output.diagnostics && List.sort (List.concatMap emitted next.trace.runs) = [
+      "Op.combine",
+      "Use.invoke"
+    ] && next.output = (run "-" users).output
+  Expect.isTrue "only direct consumers observe the changed operation" (prove 5 && prove 50)
+
+let arrayReader _ =
+  let make index =
+    "module Op\npublic combine : Int -> Array 'a -> 'a\nlet combine i xs = Array.unsafeGet " ++ index ++ " xs"
+  let client =
+    "module Use\npublic invoke : Int -> Array Float -> Float\nlet invoke i xs = Op.combine i xs"
+  let before = build (make "i") client base
+  let edited = build (make "(i + 1)") client before.db
+  let restored = build (make "i") client edited.db
+  match (lower before, lower edited) with
+  | (Some a, Some b) ->
+    let access item =
+      match item with
+      | Anf.Native (DataOp.Get DataOp.FloatSlot _) [1, 0] -> true
+      | _ -> false
+    Expect.isTrue "a remote generic wrapper uses the caller's Float layout until its index changes" (List.any access (ops a.entry) && not (uses a) && uses b && not (List.any access (ops b.entry)) && List.isEmpty edited.output.diagnostics && edited.output = (build (make "(i + 1)") client base).output && restored.output = before.output)
+  | _ -> Expect.fail "missing remote array reader"
+
+let arrayWriter push =
+  let header =
+    if push then
+      "public combine : Array 'a -> 'a -> Array 'a\nlet combine xs x = Array.push x xs"
+    else
+      "public combine : Array 'a -> 'a -> Int -> Array 'a\nlet combine xs x i = Array.unsafeSet i x xs"
+  let use =
+    if push then
+      "public invoke : Array Float -> Float -> Array Float\nlet invoke xs x = Op.combine xs x"
+    else
+      "public invoke : Array Float -> Float -> Int -> Array Float\nlet invoke xs x i = Op.combine xs x i"
+  let run = build ("module Op\n" ++ header) ("module Use\n" ++ use) base
+  let ordered item =
+    match item with
+    | Anf.Native (DataOp.Push DataOp.FloatSlot) [0, 1] -> push
+    | Anf.Native (DataOp.SetAt DataOp.FloatSlot _) [0, 2, 1] -> not push
+    | _ -> false
+  match lower run with
+  | Some def ->
+    Expect.isTrue "the updated buffer, index and Float value retain their source bindings" (List.isEmpty run.output.diagnostics && List.any ordered (ops def.entry) && not (uses def))
+  | _ -> Expect.fail "missing remote array update"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "primitive wrapper dependencies" [
+  Test.test "a remote reader retains Float layout and loses eligibility after an index edit" arrayReader,
+  Test.test "a remote writer reorders three already evaluated operands" (fun _ ->
+    arrayWriter false),
+  Test.test "a remote push restores the native buffer operand order" (fun _ -> arrayWriter true),
+  Test.test "a remote integer operation respects the source permutation" (fun _ -> direct "Int"),
+  Test.test "a remote Float operation respects the source permutation" (fun _ -> direct "Float"),
+  Test.test "a changed operation reaches only its direct caller" changed,
+  Test.test "a changed callback operation reaches the generated loop" editLoop,
+  Test.test "a rejected callback stays behind its signature" (fun _ ->
+    stable "a + b + 1" "a + b + 2" loop),
+  Test.test "a change within a nonwrapper preserves the direct caller" (fun _ ->
+    stable "a + b + 1" "a + b + 2" (user "Op.combine x y")),
+  Test.test "a duplicated operand loses wrapper status" become,
+  Test.test "escaping function values keep their call boundary" (fun _ -> untouched "Op.combine"),
+  Test.test "partial applications keep their call boundary" (fun _ -> untouched "Op.combine x"),
+  Test.test "permuted divisions preserve strict operand order" order
+]

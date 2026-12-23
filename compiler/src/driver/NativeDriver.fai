@@ -189,11 +189,10 @@ let configured capacity language selection =
   }
   FunctionalBackend.configure options (FunctionalBackend.empty capacity)
 
-// A complete compiler build retains both its inference graph and its
-// generated native objects. Use the same bounded working set for file
-// sessions and package requests so a build cannot evict the next check.
+// A complete compiler test run retains its inference graph, generated
+// harnesses and the encoded worker units. The tables grow on demand.
 let functionalDb language selection =
-  configured (if language = Program then 131072 else 65536) language selection
+  configured (if language = Program then 196608 else 65536) language selection
 
 library : FileSystem -> String -> List Library.Module -> List String -> FunctionalBackend.Database -> Result Database String / { FileSystem }
 let library fs sdk entries keys db =
@@ -264,8 +263,12 @@ let load fs paths db =
 
 read : FileSystem -> List String -> SessionState -> Result SessionState String / { FileSystem }
 let read fs paths state =
+  if List.isEmpty paths then Err "expected distinct source paths" else snapshot fs paths state
+
+snapshot : FileSystem -> List String -> SessionState -> Result SessionState String / { FileSystem }
+let snapshot fs paths state =
   let current = Set.fromList paths
-  if List.isEmpty paths || List.length paths <> Set.size current || Set.member "" current || List.any (fun path ->
+  if List.length paths <> Set.size current || Set.member "" current || List.any (fun path ->
     String.contains path "\0") paths then
     Err "expected distinct source paths"
   else
@@ -592,6 +595,33 @@ let inspectCase host tools state library subject paths =
       ({ loaded with db = WithLibrary keys next, request = loaded.request + 1 }, reply)
     | _ -> (state, SourceDriver.failure "inspection requires a library workspace")
 
+// An edit can remove the final source. Observe that empty revision before
+// reactivating any of its paths.
+type Inspection = List String -> List String -> FunctionalBackend.Database -> FunctionalBackend.Database * String
+
+inspectRevision : Host -> SessionState -> Inspection -> Bool -> List String -> SessionState * String / { FileSystem }
+let inspectRevision host state observe library paths =
+  match snapshot host.fs paths state with
+  | Err reason -> (state, SourceDriver.failure reason)
+  | Ok loaded ->
+    match loaded.db with
+    | WithLibrary keys db ->
+      let dependencies = if library then keys else []
+      let (next, reply) = observe dependencies paths db
+      ({ loaded with db = WithLibrary keys next, request = loaded.request + 1 }, reply)
+    | _ -> (state, SourceDriver.failure "inspection requires a library workspace")
+
+inspectImage : Host -> Tools -> SessionState -> String -> SessionState * String / { FileSystem }
+let inspectImage host tools state path =
+  match read host.fs [path] state with
+  | Err why -> (state, SourceDriver.failure why)
+  | Ok loaded ->
+    match loaded.db with
+    | WithLibrary keys db ->
+      let (next, reply) = CaseReport.image tools.native.target keys path db
+      ({ loaded with db = WithLibrary keys next, request = loaded.request + 1 }, reply)
+    | _ -> (state, SourceDriver.failure "inspection requires a library workspace")
+
 // No path or bytes from the request may occupy an SDK key. Reuse only
 // modules authenticated when the workspace was opened.
 inspectLibrary : Tools -> SessionState -> String -> String -> SessionState * String
@@ -628,6 +658,13 @@ let scheduled host tools state pending command =
       match command with
       | "inspect" :: subject :: paths -> inspectCase host tools state true subject paths
       | "inspect-bare" :: subject :: paths -> inspectCase host tools state false subject paths
+      | "inspect-revision" :: "sdk" :: paths ->
+        inspectRevision host state CaseReport.revision true paths
+      | "inspect-revision" :: "bare" :: paths ->
+        inspectRevision host state CaseReport.revision false paths
+      | "inspect-locality" :: paths ->
+        inspectRevision host state LocalitySnapshot.inspect true paths
+      | ["inspect-image", path] -> inspectImage host tools state path
       | ["inspect-sdk", name, subject] -> inspectLibrary tools state name subject
       | "check" :: paths -> request host tools ScalarWorkspace.Check paths state
       | "objects" :: paths -> request host tools ScalarWorkspace.Objects paths state

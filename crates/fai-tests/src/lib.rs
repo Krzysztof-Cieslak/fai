@@ -102,6 +102,7 @@ pub type Revision<'a> = &'a [(&'a str, &'a str)];
 /// # Panics
 ///
 /// Panics if any revision's incremental result differs from the clean result.
+#[track_caller]
 pub fn assert_incremental_matches_clean<T, Q>(revisions: &[Revision], query: Q)
 where
     T: PartialEq + Debug,
@@ -112,6 +113,7 @@ where
 
 /// Verifies revisions with the embedded standard library loaded in both databases.
 /// Revision entries are user inputs and cannot replace the library's identities.
+#[track_caller]
 pub fn assert_incremental_with_std_matches_clean<T, Q>(revisions: &[Revision], query: Q)
 where
     T: PartialEq + Debug,
@@ -120,11 +122,13 @@ where
     verify_revisions(revisions, query, true);
 }
 
+#[track_caller]
 fn verify_revisions<T, Q>(revisions: &[Revision], query: Q, with_std: bool)
 where
     T: PartialEq + Debug,
     Q: Fn(&FaiDatabase, &[SourceId]) -> T,
 {
+    let replay = fai_test_cases::revisions(revisions, with_std);
     let mut incremental = FaiDatabase::new();
     if with_std {
         fai_types::std_lib::load_std(&mut incremental);
@@ -140,6 +144,11 @@ where
         let clean_ids = load(&mut clean, revision);
         let clean_result = query(&clean, &clean_ids);
 
+        // Keep the Rust query and all of its own assertions active. The
+        // optional second component compares the same revision in Fai.
+        let pair = replay.as_ref().map(|observations| &observations[index]);
+        let incremental_result = (incremental_result, pair.map(|(warm, _)| warm));
+        let clean_result = (clean_result, pair.map(|(_, clean)| clean));
         assert_eq!(
             incremental_result, clean_result,
             "incremental result diverged from a clean build at revision {index}"

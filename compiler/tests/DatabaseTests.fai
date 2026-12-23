@@ -1,0 +1,166 @@
+module DatabaseTests
+
+let fresh = FunctionalBackend.empty 8192
+
+let put file text db = FunctionalBackend.put file (Bytes.fromString text) db
+
+let plain = "module A\npublic f : Int\nlet f = 1"
+
+let other = "module B\nlet g = A.f"
+
+let source key = FunctionalBackend.Frontend (FunctionalQueries.Source key)
+
+let syntax key = source (ScalarQueries.SyntaxOf key)
+
+let summary file = syntax (SyntaxQueries.Items file)
+
+let count file = syntax (SyntaxQueries.PublicCount file)
+
+let parse file = syntax (SyntaxQueries.Parse file)
+
+let empty files = FunctionalBackend.members files fresh
+
+let start = put "A" plain (empty ["A"])
+
+let populated db = FunctionalBackend.members ["A", "B"] (put "B" other db)
+
+let index = source ScalarQueries.Index
+
+let registered expected result =
+  match result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.Modules names))) ->
+    Dict.keys names = expected
+  | _ -> false
+
+let addition _ =
+  let (first, before) = Query.get index start
+  let (_, after) = Query.get index (populated first)
+  Expect.isTrue "a registered source is visible at the next revision" (registered [
+    "A"
+  ] before.result && registered ["A", "B"] after.result && List.member index after.trace.runs)
+
+let unchanged _ =
+  let (db, before) = Query.get index (populated start)
+  let (_, after) = Query.get index (put "A" (plain ++ "0") db)
+  Expect.isTrue "a changed body does not change the module directory" (registered [
+    "A",
+    "B"
+  ] before.result && before.result = after.result && not (List.member index after.trace.runs))
+
+let isolated _ =
+  let (db, first) = Query.get (summary "A") start
+  let (_, next) = Query.get (summary "A") (populated db)
+  Expect.isTrue "a new sibling cannot invalidate an existing file lookup" (Result.isOk first.result && first.result = next.result && List.isEmpty next.trace.runs && next.trace.edges = 0)
+
+let independent _ =
+  let (db, first) = Query.get (parse "A") (populated start)
+  let (second, _) = Query.get (parse "B") (put "B" (other ++ " + 1") db)
+  let (_, original) = Query.get (parse "A") second
+  Expect.isTrue "a first demand for the changed file cannot cool its sibling" (Result.isOk first.result && first.result = original.result && List.isEmpty original.trace.runs && original.trace.edges = 0)
+
+let reactivation _ =
+  let select files db = FunctionalWorkspace.run ScalarWorkspace.Check files db
+  let all = select ["A", "B"] (populated start)
+  let one = select ["B"] (FunctionalBackend.remove "A" all.db)
+  let none = select [] (FunctionalBackend.remove "B" one.db)
+  let edit = put "A" (plain ++ "0") none.db
+  let restored = select ["B", "A"] (put "B" other edit)
+  let expected = select ["B", "A"] (put "A" (plain ++ "0") (populated start))
+  let names r = Dict.keys r.output.signatures
+  Expect.isTrue "removal, an empty workspace and reactivation agree with clean loading" (List.isEmpty all.output.diagnostics && not (List.isEmpty one.output.diagnostics) && List.isEmpty (names none) && names all = names restored && not (List.isEmpty (names all)) && restored.output = expected.output && List.isEmpty restored.output.diagnostics)
+
+let dependency _ =
+  let key = Library.key "TextCells"
+  let load text db = put key ("module TextCells\nlet answer = " ++ text) db
+  let (first, old) = Query.get (parse key) (load "1" (empty [key]))
+  let (second, stable) = Query.get (parse key) (put "other" other first)
+  let (_, edited) = Query.get (parse key) (load "2" second)
+  let (_, clean) = Query.get (parse key) (load "2" (empty [key]))
+  Expect.isTrue "only replacing the dependency invalidates its syntax" (Result.isOk old.result && old.result = stable.result && List.isEmpty stable.trace.runs && old.result <> edited.result && edited.result = clean.result && List.member (parse key) edited.trace.runs)
+
+let movement _ =
+  let path = "src/M.fai"
+  let text = "let x =\n  1\n"
+  let position offset code db =
+    let (after, reply) = Query.get (syntax (SyntaxQueries.Lines path)) (put path code db)
+    match reply.result with
+    | Ok (FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.SyntaxValue (SyntaxQueries.Positions lines)))) ->
+      (after, Some (SourceLines.at offset lines))
+    | _ -> (after, None)
+  let (db, original) = position 10 text fresh
+  let (_, edited) = position 16 ("// λ\n" ++ text) db
+  Expect.isTrue "byte locations use this file's current line index" (original = Some {
+    column = 3,
+    line = 2
+  } && edited = Some { column = 3, line = 3 })
+
+let lineCount _ =
+  let query bytes db =
+    let (after, reply) =
+      Query.get (SyntaxQueries.Lines "a") (Query.set "a" (Bytes.fromString bytes) db)
+    match reply.result with
+    | Ok (SyntaxQueries.Positions lines) -> (after, (SourceLines.at 1000 lines).line)
+    | _ -> (after, 0)
+  let load state text =
+    let (db, counts, agree) = state
+    let (next, value) = query text db
+    let (_, cold) = query text (SyntaxQueries.empty 64)
+    (next, value :: counts, agree && cold = value)
+  let (_, reversed, ok) = List.foldl load (SyntaxQueries.empty 64, [], true) [
+    "x\ny",
+    "x\ny\nz",
+    "p\nq\nr",
+    "one",
+    "one\n"
+  ]
+  Expect.isTrue "content, equal-length edits and a trailing newline" (ok && List.reverse reversed = [
+    2,
+    3,
+    3,
+    1,
+    2
+  ])
+
+let cutoff text =
+  let (first, initial) = Query.get (count "A") start
+  let (db, edited) = Query.get (count "A") (put "A" text first)
+  let renamed = "module A\npublic g : Int\nlet g = 1"
+  let (_, last) = Query.get (count "A") (put "A" renamed db)
+  let ran key = List.member key edited.trace.runs
+  Expect.isTrue "the summary observes the edit, its dependent observes only the rename" (initial.result = Ok (FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.SyntaxValue (SyntaxQueries.Count 1)))) && edited.result = initial.result && last.result = initial.result && ran (parse "A") && ran (summary "A") && not (ran (count "A")) && List.member (count "A") last.trace.runs)
+
+let errors _ =
+  let bad = "module A\nlet f = missing\nlet g = absent"
+  let run name db = FunctionalWorkspace.run ScalarWorkspace.Check ["A"] (put "A" name db)
+  let first = run bad fresh
+  let repair = run plain first.db
+  let restored = run bad repair.db
+  let locations = List.map (fun d -> (d.path, d.issue.code, d.issue.span)) first.output.diagnostics
+  Expect.isTrue "report each independent failing read once, then withdraw and restore both" (locations = [
+    ("A", "FAI2001", Syntax.span 17 24),
+    ("A", "FAI2001", Syntax.span 33 39)
+  ] && List.isEmpty repair.output.diagnostics && restored.output = first.output)
+
+let interrupt _ =
+  let initial = put "B" other (empty ["B"])
+  let previous = WorkspaceRead.begin "B" 1 initial
+  let loaded = FunctionalBackend.members ["A", "B"] (put "A" plain initial)
+  let result = WorkspaceRead.finish previous 0 ["A", "B"] loaded
+  let clean = FunctionalWorkspace.run ScalarWorkspace.Check ["A", "B"] loaded
+  Expect.isTrue "the pending diagnostic must see the newly available provider" (result.retries = 1 && result.run.output = clean.output && List.isEmpty clean.output.diagnostics)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "source database observations" [
+  Test.test "adding a file invalidates cached membership" addition,
+  Test.test "body edits do not invalidate module membership" unchanged,
+  Test.test "an unrelated addition leaves existing source lookups warm" isolated,
+  Test.test "a first demand after an edit preserves other files" independent,
+  Test.test "removing all sources and reactivating them preserves identities" reactivation,
+  Test.test "a library dependency changes independently of user inputs" dependency,
+  Test.test "resolve multibyte source locations after movement" movement,
+  Test.test "line index revisions agree with fresh indexes" lineCount,
+  Test.test "comment edits stop at the item tree" (fun _ -> cutoff ("// comment\n" ++ plain)),
+  Test.test "body edits stop at the item tree" (fun _ -> cutoff (plain ++ "000")),
+  Test.test "accumulated diagnostics are revision local" errors,
+  Test.test "adding a provider cancels an older snapshot" interrupt
+]

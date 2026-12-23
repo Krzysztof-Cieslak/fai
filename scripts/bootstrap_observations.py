@@ -28,8 +28,9 @@ BACK = {"ownership", "borrow", "reuse", "update", "loop", "lower", "rc", "instru
         "primitive", "permuted", "foreign", "sequence", "application", "total", "escape",
         "bounds", "storage", "entryBounds", "resultBounds", "unbounded", "lengths", "unknownEntry",
         "recursiveStorage"}
-EXECUTE = {"execute", "jit", "aot", "boundsTrap"}
-QUERIES = {"scheme", "effects", "check", "types", "local", "locals", "abi", "helper", "application", "total", "borrow",
+COUNTERS = {"allocations", "stringCopies", "stringViews", "arrayCopies"}
+EXECUTE = COUNTERS | {"execute", "jit", "aot", "boundsTrap"}
+QUERIES = COUNTERS | {"scheme", "effects", "check", "types", "local", "locals", "abi", "helper", "application", "total", "borrow",
            "nativeObject",
            "ownerOp", "ownerOpCount", "ownerOpOrder",
            "escape", "lengths", "reuseSignature", "slotAccess", "cellAccess", "cellAccessCount",
@@ -453,6 +454,17 @@ def instruction_bytes(row):
     return encoded
 
 
+def worker_digest(row):
+    """The cached JIT unit must be identical apart from its relocation setting."""
+    batch = row["batch"]
+    same("native relocation setting", True, batch["settings"]["pic"])
+    unit = {**batch, "settings": {**batch["settings"], "pic": False}}
+    raw = json.dumps(unit, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    value = hashlib.sha256(raw).hexdigest()
+    same("JIT unit transport", row["workerDigest"], value)
+    return value
+
+
 def compiled(name, row, tools, oracle, directory, *, inspect=False):
     owned, batch = row["definition"], row["batch"]
     blocks = verify_ownership(name, owned, row["audit"], oracle)
@@ -465,7 +477,7 @@ def compiled(name, row, tools, oracle, directory, *, inspect=False):
     check(result["ok"] and result["version"] == 1 and result["inputBytes"] == request.stat().st_size
           and result["objectBytes"] == obj.stat().st_size > 0 and obj.read_bytes().startswith(b"\x7fELF"),
           f"adapter did not emit an ELF object for {name}")
-    evidence = {"blocks": blocks, "owned": digest(owned), "batch": digest(batch),
+    evidence = {"blocks": blocks, "owned": digest(owned), "batch": digest(batch), "worker": worker_digest(row),
                 "object": hashlib.sha256(obj.read_bytes()).hexdigest()}
     if inspect:
         ir = result["ir"]

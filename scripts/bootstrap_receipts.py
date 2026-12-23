@@ -99,6 +99,15 @@ def comparisons(directory, summary, inputs, expected_cases):
         queries(directory, name, group, results[name])
     for instructions in (False, True):
         native(directory, corpus["fai-codegen"], results["fai-codegen"], instructions=instructions)
+    for mode, subset in cases.selections(corpus):
+        folder = directory / mode
+        control = cases.control_results(mode, subset, results)
+        same("recorded control observations", control, read(folder / "results.json"))
+        for name, group in subset.items():
+            if name == "fai-codegen":
+                native(folder, group, control[name], instructions=mode == "no-tokens")
+            else:
+                queries(folder, name, group, control[name])
 
 
 def installed(directory, summary, inputs):

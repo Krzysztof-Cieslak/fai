@@ -16,6 +16,9 @@ let offsets bytes i starts =
 internal index : Bytes -> Index
 let index bytes = { bytes = bytes, starts = offsets bytes 0 [| 0 |] }
 
+internal contents : Index -> Bytes * Int
+let contents source = (source.bytes, Array.length source.starts)
+
 let line starts offset lo hi =
   if hi - lo <= 1 then
     lo

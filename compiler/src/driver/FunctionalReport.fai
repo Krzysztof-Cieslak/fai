@@ -22,7 +22,7 @@ count : String -> List (String * String) -> String
 let count name events =
   Int.toString (List.length (List.filter (fun item -> eventName name item) events))
 
-work : Query.Trace FunctionalBackend.Key -> String
+internal work : Query.Trace FunctionalBackend.Key -> String
 let work trace =
   let events = List.concatMap event trace.runs
   JsonText.object [

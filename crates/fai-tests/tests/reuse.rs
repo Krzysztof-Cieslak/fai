@@ -33,6 +33,11 @@ fn lock() -> MutexGuard<'static, ()> {
 /// `(exit_code, output, allocations)`. An exit code of 0 implies a leak-free run
 /// (the runtime aborts with 70 if any object is still live at exit).
 fn run_counted(src: &str) -> (i32, String, i64) {
+    measured(src, "allocations", rt::allocations)
+}
+
+#[track_caller]
+fn measured(src: &str, kind: &str, count: fn() -> i64) -> (i32, String, i64) {
     let _g = lock();
     let mut db = FaiDatabase::new();
     fai_types::std_lib::load_std(&mut db);
@@ -41,9 +46,9 @@ fn run_counted(src: &str) -> (i32, String, i64) {
     rt::capture_start();
     rt::reset_allocations();
     let outcome = jit_run_program(&db, file);
-    let allocs = rt::allocations();
+    let allocs = count();
     let out = rt::capture_take();
-    (outcome.exit_code, out, allocs)
+    fai_test_cases::value(kind, src, "main", (outcome.exit_code, out, allocs))
 }
 
 /// A program with `build`/`sum`/`len` list helpers plus the injected `defs`,
@@ -777,17 +782,7 @@ fn float_record_fields_allocate_no_boxes() {
 /// Compiles and JIT-runs `src`, returning `(exit_code, output, string_copies)` —
 /// the number of uniqueness-loss string forks the run performed.
 fn run_string_copies(src: &str) -> (i32, String, i64) {
-    let _g = lock();
-    let mut db = FaiDatabase::new();
-    fai_types::std_lib::load_std(&mut db);
-    let id = db.add_source("M.fai".into(), src.to_owned());
-    let file = db.source_file(id).unwrap();
-    rt::capture_start();
-    rt::reset_allocations();
-    let outcome = jit_run_program(&db, file);
-    let copies = rt::string_copies();
-    let out = rt::capture_take();
-    (outcome.exit_code, out, copies)
+    measured(src, "stringCopies", rt::string_copies)
 }
 
 /// A program that builds a string by appending the literal `"ab"` onto a fresh
@@ -918,17 +913,7 @@ fn concat_chain_reassociation_preserves_effect_order() {
 
 /// Compiles and JIT-runs `src`, returning `(exit_code, output, string_views)`.
 fn run_string_views(src: &str) -> (i32, String, i64) {
-    let _g = lock();
-    let mut db = FaiDatabase::new();
-    fai_types::std_lib::load_std(&mut db);
-    let id = db.add_source("M.fai".into(), src.to_owned());
-    let file = db.source_file(id).unwrap();
-    rt::capture_start();
-    rt::reset_allocations();
-    let outcome = jit_run_program(&db, file);
-    let views = rt::string_views();
-    let out = rt::capture_take();
-    (outcome.exit_code, out, views)
+    measured(src, "stringViews", rt::string_views)
 }
 
 /// A program that builds an `n`-character base and prints the length of a slice of

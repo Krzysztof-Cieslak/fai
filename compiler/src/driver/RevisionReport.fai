@@ -1,0 +1,104 @@
+module RevisionReport
+
+// Source bytes and line counts come from the actual query result. Reading
+// the file again here would conceal an invalidation bug in the line index.
+let syntax key =
+  FunctionalWorkspace.demand (FunctionalBackend.Frontend (FunctionalQueries.Source (ScalarQueries.SyntaxOf key)))
+
+let observed reply =
+  match reply with
+  | FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.SyntaxValue result)) ->
+    result
+  | _ -> SyntaxQueries.Absent
+
+let strings words = JsonText.array (List.map JsonText.string words)
+
+let visibility level =
+  match level with
+  | Ast.Private -> "0"
+  | Ast.Internal -> "1"
+  | Ast.Public -> "2"
+
+let item entry =
+  let (ItemTree.Item level name kind) = entry
+  let (label, members) =
+    match kind with
+    | ItemTree.Signature -> ("signature", "[]")
+    | ItemTree.Binding -> ("binding", "[]")
+    | ItemTree.Foreign -> ("foreign", "[]")
+    | ItemTree.Union variants -> ("union", strings variants)
+    | ItemTree.Alias -> ("alias", "[]")
+    | ItemTree.Interface methods -> ("interface", strings methods)
+    | ItemTree.Nested entries -> ("module", JsonText.array (List.map item entries))
+    | ItemTree.Example -> ("example", "[]")
+    | ItemTree.Forall -> ("forall", "[]")
+    | ItemTree.Invalid -> ("invalid", "[]")
+  JsonText.array [visibility level, JsonText.string name, JsonText.string label, members]
+
+let imported entry = JsonText.array [
+  visibility entry.visibility,
+  JsonText.string entry.name,
+  strings entry.path
+]
+
+internal source : String -> FunctionalWorkspace.Run -> FunctionalWorkspace.Run * List (String * String)
+let source path run =
+  let (a, lines) = syntax (SyntaxQueries.Lines path) run
+  let (b, syntaxTree) = syntax (SyntaxQueries.Parse path) a
+  let (c, items) = syntax (SyntaxQueries.Items path) b
+  match (observed lines, observed syntaxTree, observed items) with
+  | (SyntaxQueries.Positions index, SyntaxQueries.Parsed parsed, SyntaxQueries.Summary tree) ->
+    let (bytes, count) = SourceLines.contents index
+    let header = JsonText.array [
+      JsonText.option JsonText.string tree.name,
+      JsonText.array (List.map imported tree.imports),
+      JsonText.array (List.map item tree.items)
+    ]
+    (c, [
+      ("path", JsonText.string path),
+      ("sha256", JsonText.string (SourceDriver.digest bytes)),
+      ("lines", Int.toString count),
+      ("tree", TreeReport.tree parsed.tree),
+      ("items", header),
+      ("parseDiagnostics", SyntaxReport.issues parsed.diagnostics)
+    ])
+  | _ -> (c, [])
+
+let slots render table =
+  let entry pair =
+    let (slot, value) = pair
+    JsonText.array [Int.toString slot, render value]
+  JsonText.array (List.map entry (Dict.toList table))
+
+let location pair =
+  let (id, sites) = pair
+  let fields = [
+    ("binding", TreeReport.span sites.binding),
+    ("signature", TreeReport.span sites.signature),
+    ("locals", slots JsonText.string sites.locals),
+    ("positions", slots TreeReport.span sites.positions),
+    ("qualified", slots JsonText.string sites.qualified),
+    ("related", slots TreeReport.span sites.related)
+  ]
+  (Global.text id, JsonText.object fields)
+
+internal resolved : Functional.Module -> List (String * String)
+let resolved file =
+  let deps pair =
+    let (id, body) = pair
+    (Global.text id, strings (List.map Global.text body.globals))
+  [
+    ("dependencies", JsonText.object (List.map deps (Dict.toList file.bodies))),
+    ("locations", JsonText.object (List.map location (Dict.toList file.locations)))
+  ]
+
+internal membership : List String -> FunctionalWorkspace.Run -> FunctionalWorkspace.Run * String
+let membership standard run =
+  let key = FunctionalBackend.Frontend (FunctionalQueries.Source ScalarQueries.Index)
+  let (ready, reply) = FunctionalWorkspace.demand key run
+  match reply with
+  | FunctionalBackend.Semantic (FunctionalQueries.SourceValue (ScalarQueries.Modules modules)) ->
+    let paths = List.concat (Dict.values modules)
+    let user = List.filter (fun path -> not (List.member path standard)) paths
+    (ready, strings (List.sort user))
+  | _ -> (ready, "null")

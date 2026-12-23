@@ -78,16 +78,27 @@ def render(report, generations, checks):
           "can also require a particular optimization, instruction sequence or recovery node.")
     print("\nWorker entries run only under their parent tests. The evidence lists each verified "
           "parent and its input digest. The parent rows contain the observations.")
-    ir = cases["instructionAssertions"]
-    queries = cases["queryAssertions"]
-    print(f"\n{queries.get('passed', 0):,} of {sum(queries.values()):,} Rust tests accepted typed "
-          "answers from the Fai compiler for their recorded query helpers. Any other assertions "
-          "in the same tests still use the Rust implementation.")
-    print(f"\n{cases['originalAssertions']:,} original Rust execution tests also passed with "
-          f"measurements from Fai-generated programs. {ir.get('passed', 0):,} of {sum(ir.values()):,} "
-          "original instruction tests passed on the unmodified Cranelift text from the Fai batches. "
-          "Each other match covers the observations listed in `coverage.tsv`. Differences and "
-          "unmapped checks remain open for review.")
+    print("\n### Original assertions evaluated with Fai answers\n")
+    print("| Input to the Rust test | Passed | Different | Total |")
+    print("|---|---:|---:|---:|")
+    families = cases["queryFamilies"]
+    for label, values in (
+            ("Typed queries and IR predicates", families["queries"]),
+            ("Warm and clean revisions", families["incremental"]),
+            ("Live and retained storage", families["storage"]),
+            ("Driver allocation, copy and view counters", families["counters"]),
+            ("Code generator execution", cases["executionAssertions"]),
+            ("Unmodified Cranelift text", cases["instructionAssertions"])):
+        print(f"| {label} | {values.get('passed', 0):,} | {values.get('different', 0):,} | "
+              f"{sum(values.values()):,} |")
+    observations = cases["observations"]
+    revisions = sum(n for key, n in observations.items() if key.endswith("Edits"))
+    print(f"\nVerified {revisions:,} complete revisions and {observations['editedObjects']:,} "
+          "native objects, counting each generated function's object separately. Repeated "
+          "reads executed zero queries. Other assertions within a Rust test still run on Rust.")
+    controls = ", ".join(f"`{mode}`: {count}" for mode, count in sorted(cases["controls"].items()))
+    print(f"\nSuccessful source-identical controls ({controls}) are separate from the default "
+          "outcomes above. `coverage.tsv` lists the checked facts and all differences.")
     clients = checks["clients"]
     check(clients["manifest"]["compiler"] == second["output"]["executable"],
           "integration tests ran against a different compiler")

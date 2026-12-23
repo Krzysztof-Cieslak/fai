@@ -592,6 +592,9 @@ def seed_cases(reference):
 
 def candidate_cases(report, expected):
     services.worker(report)
+    compiled = report["compilation"]
+    check(0 < compiled.get("retained", 0) <= 196_608 and compiled.get("work", {}).get("evictions") == 0,
+          "compiler test suite exceeded the bounded working set")
     failures = [case for case in report["results"] if case["status"] != "passed"]
     check(report["ok"] and not failures and report["seed"] == 42 and report["trials"] == 128
           and report["maxSize"] == 100, f"candidate failed compiler tests: {failures[:2]}")

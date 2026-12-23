@@ -1,0 +1,59 @@
+module RevisionReportTests
+
+let base = FunctionalBackend.empty 8192
+
+let put path text db = FunctionalBackend.put path (Bytes.fromString text) db
+
+let source = "module A\npublic inc : Int -> Int\nlet inc n = n + 1\n"
+
+let use = "module B\nlet run x = A.inc x\n"
+
+let group = put "a" source (put "b" use base)
+
+let complete _ =
+  let (warm, first) = CaseReport.revision [] ["b", "a"] group
+  let (_, next) = CaseReport.revision [] ["b", "a"] warm
+  let has = String.contains next
+  let digest = SourceDriver.digest (Bytes.fromString use)
+  Expect.isTrue "observe registered membership and the original declaration order" (String.contains first "\"ok\":true" && has "\"membership\":[\"a\",\"b\"]" && has "\"sources\":[{\"path\":\"b\"" && has digest && has "\"lines\":3" && has "\"dependencies\":{\"B.run\":[\"A.inc\"]}" && has "\"locations\":{\"B.run\":" && has "\"executions\":0" && has "\"events\":[]")
+
+let malformed _ =
+  let (warm, _) = CaseReport.revision [] ["a"] (put "a" source base)
+  let (bad, issue) = CaseReport.revision [] ["a"] (put "a" "module A\nlet f = 1 let g = 2\n" warm)
+  let (_, fixed) = CaseReport.revision [] ["a"] (put "a" source bad)
+  Expect.isTrue "the syntax and diagnostic survive a broken declaration, and clear on repair" (String.contains issue "\"parseDiagnostics\":[[\"FAI1020\"" && String.contains issue "\"ok\":false" && String.contains issue "\"items\":" && String.contains fixed "\"ok\":true" && not (String.contains fixed "FAI1020"))
+
+let absent _ =
+  let (warm, _) = CaseReport.revision [] ["a", "b"] group
+  let cleared = FunctionalBackend.remove "a" (FunctionalBackend.remove "b" warm)
+  let (none, reply) = CaseReport.revision [] [] cleared
+  let (_, after) = CaseReport.revision [] ["b"] (put "b" use none)
+  Expect.isTrue "the empty revision drops all names and dependencies" (String.contains reply "\"membership\":[]" && String.contains reply "\"sources\":[]" && String.contains reply "\"bindings\":{}" && String.contains after "\"ok\":false" && String.contains after "\"membership\":[\"b\"]")
+
+let native _ =
+  let inspect = CaseReport.inspect NativeTarget.LinuxX64 [] ["b", "a"] "B.run"
+  let (first, cold) = inspect group
+  let (_, hot) = inspect first
+  Expect.isTrue "native work includes the final object query" (String.contains cold "{\"object\":\"B.run\"}" && String.contains hot "\"objects\":0" && String.contains hot "\"batchDigest\":" && String.contains hot "\"workerDigest\":" && String.contains hot "\"events\":[]")
+
+let locality _ =
+  let body value =
+    "module A\npublic wrap : String -> String * String\nlet wrap x = (" ++ value ++ ",x)\n"
+  let load value db = put "a" (body value) (put "b" "module B\nlet run s = A.wrap s" db)
+  let inspect = LocalitySnapshot.inspect [] ["a", "b"]
+  let (initial, first) = inspect (load "x" base)
+  let edit = "x ++ \"!\""
+  let (next, changed) = inspect (load edit initial)
+  let (_, repeated) = inspect next
+  let (_, cold) = inspect (load edit base)
+  let view row = List.head (String.split ",\"schemaVersion\":" row)
+  Expect.isTrue "a changed helper refreshes the diagnostic without changing its input" (String.contains changed "\"converged\":true" && String.contains repeated "\"executions\":0" && String.contains changed "\"program\":" && String.contains changed "\"local\":" && view first <> view changed && view changed = view repeated && view changed = view cold)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "inspected revisions" [
+  Test.test "report a complete source group and reuse its cached answers" complete,
+  Test.test "inspect parser recovery and repair" malformed,
+  Test.test "drop the last source before reactivating its client" absent,
+  Test.test "record work through final emission" native,
+  Test.test "compare local and whole-program ownership reports after a helper edit" locality
+]

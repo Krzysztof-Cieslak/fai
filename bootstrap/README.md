@@ -330,12 +330,14 @@ accepts `--directory PATH` pointing to an extracted evidence archive.
 | `programs` | Known answers and seed execution, JIT and AOT through all three compilers, diagnostics, allocation controls and machine signatures |
 | `refusals` | Missing compiler source, modified Prelude and a compiler type error, all before any native output |
 | `mutations` | Changing one diagnostic or a reachable arithmetic helper changes exactly the expected object and the resulting compiler's behavior |
-| `ownership` | Independent Rust interpretation of all projected ownership blocks, including synthesized loops, from each compiler |
+| `ownership` | Independent Rust interpretation of all projected ownership blocks, including synthesized loops, from each compiler. For linked code, reconstruct each verifier input separately from the saved owned IR. |
 | `controls` | Generation 2 and five copies built with one mechanism disabled, all compiling the same complete compiler sources with default settings |
 | `space` | Repeated fixed-size source edits, with different counts of unrelated modules, measuring work, memo count, allocation, backing and process RSS |
 | `edits` | Warm checks and builds after a comment, a private edit, an error, movement, a signature change and a repair; compare every revision with fresh outputs |
 | `tests` | A compiler command edit breaks a named test, then a repair restores it. Fresh and warm diagnostics and test observations must agree. |
 | `suites` | Run the private compiler tests with the pinned seed and all three compilers, checking the entire set of case identities |
+| `cases` | Run the selected Rust compiler tests, replay their inputs and supported assertions against generation 2, and compare the resulting coverage inventory |
+| `clients` | Run the original CLI and native integration tests against a relocated installation using generation 3 |
 
 `controls` relinks the same native objects with a release runtime for
 timing. An assertion-enabled runtime reports Fai allocations, copies,
@@ -362,6 +364,94 @@ executable native code; only execute trusted artifacts. To recover from a
 failed comparison, keep the failed run, verify the original seed and build
 in a new directory. Neither installation nor the public release channel is
 changed by this workflow.
+
+## Comparing compiler tests
+
+`python3 -B scripts/bootstrap.py qualify --no-build --part cases` discovers
+individual Rust tests from Cargo's test binaries. Its first run of each
+binary uses the Rust compiler. A development-only dependency,
+[`fai-test-cases`](../crates/fai-test-cases/), records source groups, assertion
+inputs and observations during execution. A failing or incomplete reference
+run stops the comparison. The private Fai workspace then receives the source
+group and requested definition. Expected answers stay in the host process.
+Disk inputs have ordinary user privileges. An embedded source is selected by
+module name only after checking its exact bytes against the SDK.
+For tests that directly require private intrinsics, a separately compiled
+[fixture driver](fixtures/intrinsics/) contains the reviewed programs as
+literals. It checks the SDK sources and takes no source text from the test.
+The harness checks both the original and relocated source hashes. An
+independent adapter test also emits the Fai-generated ARM64 COFF request
+for the Rust object-reader assertion.
+
+The comparison retains several kinds of evidence:
+
+- Query replies preserve variable sharing, local binders, effects, borrow
+  masks, escape requirements, range facts and calling conventions. Where the
+  Rust test consumes a supported typed reply, its original assertion runs
+  again with the Fai answer. Each receipt binds the answer to the input and
+  test, including repeated queries and multi-program assertions.
+- Lowering comparisons reconstruct expression graphs from the Rust worker
+  format and from Fai registers. They retain evaluation order, shared values,
+  captured variables and exact literal bits. The ownership comparison separately
+  checks field representations, parameter loans, cursor provenance, storage
+  tokens and control transfers. The Rust verifier checks the projected paths.
+- Executable comparisons retain output and measured allocation counters.
+  Both ordinary bounds faults and deliberately checked bounds proofs are
+  exercised. A failed proof cannot count as an expected bounds fault.
+- Instruction comparisons use Cranelift's verified function text from
+  `fai-clif-adapter --inspect-ir`. Inspection emits the same object as the
+  ordinary request. The Rust assertion sees the original text, including
+  private entries, wrappers and differences in instruction selection.
+- The Rust incremental verifier records each revision's complete ordered
+  source group. A warm Fai session and a new process with private storage
+  handle each revision. The next unchanged read must run zero queries.
+  The Rust verifier compares both observations at the original assertion
+  alongside its own query. The comparison includes source membership and
+  positions, syntax, inference and diagnostics. Backend cases also check
+  per-definition ownership, generated functions, cached JIT units and
+  actual native object bytes. The two locality cases additionally compare
+  local and whole-program provenance. This tests agreement between each
+  compiler's incremental and clean answers; their internal representations
+  can differ.
+- The reuse tests receive execution counters. For `perceus_space` and
+  the user-source cases of `perceus_storage`, the adapter's test binary
+  invokes a checked `Int -> Int` export in a fresh process. It counts live
+  objects, allocations, buffer copies, bytes and retained backing, then
+  checks the final drop and thread exit. The original Rust assertions
+  compare short and long runs. The native allocator-only and privileged
+  HTTP storage tests run separately in the Rust suite.
+
+[`test-coverage.tsv`](test-coverage.tsv) records each selected Rust test's
+result and the observations checked. `observed` covers the listed facts;
+the `rust-query-assertions`, `rust-assertions` and `rust-ir-assertions` labels
+identify actual assertion replay. `partial` means that a weaker fact, such
+as arity or argument layout, could be compared. `different` retains a failed
+comparison, including an intentional representation difference. `unavailable`
+includes fixtures requiring a synthetic privileged source. `counterpart`
+identifies a separately implemented Fai test. `worker` identifies an isolated
+test entry exercised through a checked set of parent tests. Unmapped tests
+block qualification. Every partial, differing or unavailable case also
+requires an executed Fai counterpart.
+
+`control:MODE` records a second successful run of the same Rust assertion
+on identical sources. The ordinary outcome stays in its original category.
+For example, with permanent data enabled the initial record literal needs
+no allocation and both the unique and shared cases allocate the updated
+record. With `no-static`, the unique input updates in place and the shared
+case allocates one more cell. `no-tokens` exercises the compact constructor
+without a caller-supplied reuse token. `no-borrow` exercises a projected
+field whose parent otherwise stays borrowed.
+
+Review the generated `observations/coverage.tsv` against the checked-in
+inventory whenever either compiler or its tests change. A change to the
+inventory fails the check until reviewed. [`counterparts.tsv`](counterparts.tsv)
+links individual Rust test names to named cases in `compiler/tests/`.
+The reference run verifies the Rust identities; `suites` checks each linked
+case against actual discovery and execution with the seed and each compiler.
+The archive checker recomputes these identities, assertion receipts and
+control results from the saved reports. [`client-cases.txt`](client-cases.txt)
+is the separate list of installed-client tests. Keep these counts separate
+from the source-package tests and optional property runs.
 
 ## Optimization coverage
 

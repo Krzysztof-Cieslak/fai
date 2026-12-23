@@ -1,0 +1,329 @@
+module EditGuardTests
+
+let base = FunctionalBackend.empty 16384
+
+let put path body db =
+  FunctionalBackend.put path (Bytes.fromString ("module " ++ path ++ "\n" ++ body)) db
+
+let run = FunctionalWorkspace.run ScalarWorkspace.Objects
+
+let objects keys =
+  let emitted k =
+    match k with
+    | FunctionalBackend.Object id -> [Global.text id]
+    | _ -> []
+  List.sort (List.concatMap emitted keys)
+
+let inferred keys =
+  let group k =
+    match k with
+    | FunctionalBackend.Frontend (FunctionalQueries.Infer ids) -> List.map Global.text ids
+    | _ -> []
+  List.sort (List.concatMap group keys)
+
+let name n = "Filler" ++ Int.toString n
+
+let populate n =
+  let paths = List.map name (List.range 0 n)
+  let add db path = put path "public nop : Int -> Int\nlet nop x = x + 1" db
+  (paths, List.foldl add base paths)
+
+let cold _ =
+  let work n =
+    let (files, db) = populate n
+    let result = FunctionalWorkspace.run ScalarWorkspace.Check files db
+    (List.length (inferred result.trace.runs), List.length result.trace.runs, result.output.diagnostics)
+  let (a, small, first) = work 10
+  let (b, large, second) = work 100
+  Expect.isTrue "cold checking runs one inference per independent declaration" (first = [] && second = [] && a = 10 && b = 100 && small > 0 && large <= small * 10)
+
+let change n before after user =
+  let (files, db) = populate n
+  let load text input = put "Provider" text (put "Main" user input)
+  let compile = run ("Provider" :: "Main" :: files)
+  let a = compile (load before db)
+  let b = compile (load after a.db)
+  let c = compile (load after db)
+  let d = compile (load before b.db)
+  let valid =
+    List.isEmpty a.output.diagnostics && List.isEmpty b.output.diagnostics && a.output = d.output && b.output = c.output
+  (valid, inferred b.trace.runs, objects b.trace.runs)
+
+let scale before after user types code =
+  let small = change 5 before after user
+  let large = change 50 before after user
+  Expect.isTrue after (small = (true, types, code) && small = large)
+
+let provider body = "public f : Int -> Int\nlet f x = " ++ body
+
+let consumer = "let apply x = Provider.f x"
+
+let helper n = "let step x = x + " ++ n ++ "\n" ++ provider "step x"
+
+let reuse n =
+  "public type T = | Pair Int Int\npublic f : Int -> Int -> T\nlet f x y = Pair x (y + " ++ n ++ ")"
+
+let pairConsumer = "let apply p = match p with | Provider.Pair a b -> Provider.f b a"
+
+let nested _ =
+  let body n =
+    "module Inner =\n  let local x = x + " ++ n ++ "\n  public f : Int -> Int\n  let f x = local x"
+  let caller = "let apply x = Provider.Inner.f x"
+  scale (body "1") (body "2") caller [
+    "Provider.Inner.local"
+  ] ["Provider.Inner.f", "Provider.Inner.local"]
+
+let globalRead _ =
+  let paths = List.range 0 128
+  let pair n = ["C" ++ Int.toString n, "G" ++ Int.toString n]
+  let fill db n =
+    let suffix = Int.toString n
+    let next = put ("G" ++ suffix) "public next : Int -> Int\nlet next x = x + 1" db
+    put ("C" ++ suffix) ("let call x = G" ++ suffix ++ ".next x + " ++ suffix) next
+  let full = run ("Main" :: "Value" :: List.concatMap pair paths)
+  let values =
+    "public offset : Float\nlet offset = 1.5\npublic adjustment : Float\nlet adjustment = 2.0\npublic bias : Float\nlet bias = 3.0"
+  let filled = List.foldl fill (put "Value" values (FunctionalBackend.empty 32768)) paths
+  let compile field db =
+    full (put "Main" ("public add : Float -> Float\nlet add x = x + " ++ field) db)
+  let first = compile "1.0" filled
+  let edit state field =
+    let (previous, valid) = state
+    let next = compile ("Value." ++ field) previous.db
+    let code run = Dict.get "Main.add" run.output.objects
+    let keys = next.trace.runs
+    (next, valid && List.isEmpty next.output.diagnostics && next.trace.evictions = 0 && code previous <> code next && inferred keys = [
+      "Main.add"
+    ] && objects keys = ["Main.add"])
+  let (last, clean) = List.foldl edit (first, true) ["offset", "adjustment", "bias"]
+  Expect.isTrue "changing the referenced global visits only the edited caller" (clean && Dict.size last.output.objects = 260 && last.output = (compile "Value.bias" filled).output)
+
+let optional _ =
+  let body n =
+    "public step : Int -> Option (Int * Int)\nlet step n = if n <= 0 then Some (n, " ++ n ++ ") else step (n - 1)"
+  let user =
+    "let unpack n = match Provider.step n with | None -> 0 | Some (left, right) -> left + right"
+  scale (body "42") (body "43") user ["Provider.step"] ["Provider.step"]
+
+let newConvention _ =
+  let both = ["Main.apply", "Provider.f"]
+  let changed =
+    "public type T = | Pair Int Int\npublic f : Int -> Int -> T\nlet f x y = if x < y then Pair x y else Pair y x"
+  scale (reuse "1") changed pairConsumer ["Provider.f"] both
+
+let bounds _ =
+  let key = Library.key "Array"
+  let array =
+    "module Array\npublic length : Array 'a -> Int\nlet length a = Prim.arrayLength a\npublic unsafeGet : Int -> Array 'a -> 'a\nlet unsafeGet i a = Prim.arrayGet a i"
+  let user =
+    "read : Int -> Int -> Array Int -> Int\nlet read n i a = if n <= 0 then Array.unsafeGet i a else read (n - 1) i a\nlet f n = read n 0 [| 42 |]"
+  let verify n =
+    let (paths, db) = populate n
+    let use = FunctionalBackend.put key (Bytes.fromString array) (put "M" user db)
+    let compile k state = run (key :: "M" :: paths) (put "Filler0" (provider k) state)
+    let first = compile "x+1" use
+    let changed = compile "x+100" first.db
+    let proof = FunctionalBackend.BoundsOf (Global.name "M" "read")
+    let (_, observed) = Query.get proof changed.db
+    match (observed.result, Dict.get "M.read" changed.output.objects) with
+    | (Ok (FunctionalBackend.BoundsFor facts _), Some emitted) ->
+      let checked = List.any (fun sig -> sig.name = "fai_array_index_panic") emitted.imports
+      not checked && not (Dict.isEmpty facts.entry) && List.isEmpty changed.output.diagnostics && not (List.member proof changed.trace.runs) && objects changed.trace.runs = [
+        "Filler0.f"
+      ] && changed.output = (compile "x+100" use).output
+    | _ -> false
+  Expect.isTrue "an independent edit cannot invalidate the array read" (verify 5 && verify 50)
+
+let signature _ =
+  let a = provider "x + 1"
+  let b = "public f : Bool -> Bool\nlet f x = not x"
+  let touched = ["Main.apply", "Provider.f"]
+  scale a b consumer touched touched
+
+let stableAlias _ =
+  let header = "public type Value = B.Value\npublic id : Value -> Value\nlet id x = x"
+  let before = "public type Value = Int\nlet hidden = 1"
+  let after = "public type Value = Int\nlet hidden = 2"
+  let client = put "C" "let answer = A.id 41" (put "A" header base)
+  let compile text db = run ["A", "B", "C"] (put "B" text db)
+  let first = compile before client
+  let edit = compile after first.db
+  Expect.isTrue "a same-named alias is unchanged by private edits" (List.isEmpty edit.output.diagnostics && inferred edit.trace.runs = [
+    "B.hidden"
+  ] && edit.output = (compile after client).output && objects edit.trace.runs = ["B.hidden"])
+
+let interfaceShape before after =
+  let key =
+    FunctionalBackend.Frontend (FunctionalQueries.Source (ScalarQueries.SyntaxOf (SyntaxQueries.Items "A")))
+  let summary text db = Query.get key (put "A" text db)
+  let (db, first) = summary before base
+  let (_, edited) = summary after db
+  Expect.isTrue after (first.result = edited.result && List.member key edited.trace.runs && edited.trace.unchanged > 0 && (run [
+    "A"
+  ] (put "A" before base)).output <> (run ["A"] (put "A" after base)).output)
+
+let move before =
+  let after = "// λ\n" ++ before
+  let first = run ["M"] (put "M" before base)
+  let next = run ["M"] (put "M" after first.db)
+  let cold = run ["M"] (put "M" after base)
+  let lower key =
+    match key with
+    | FunctionalBackend.Lower _ | FunctionalBackend.OwnershipOf _ | FunctionalBackend.Object _ ->
+      true
+    | _ -> false
+  Expect.isTrue before (List.isEmpty next.output.diagnostics && not (Dict.isEmpty first.output.objects) && next.output = cold.output && first.output = next.output && inferred next.trace.runs = [] && not (List.any lower next.trace.runs))
+
+let subject = Global.name "M" "f"
+
+let editOther code =
+  let program constant = code ++ "\nlet independent n = n + " ++ constant
+  let check n db = run ["M"] (put "M" (program n) db)
+  let before = check "1" base
+  let changed = check "2" before.db
+  Expect.isTrue code (List.isEmpty changed.output.diagnostics && objects changed.trace.runs = [
+    "M.independent"
+  ] && Dict.member "M.f" changed.output.objects && not (List.member (FunctionalBackend.Lower subject) changed.trace.runs) && changed.output = (check "2" base).output)
+
+let tree =
+  "type T = | End | Node Int T\nlet f t = match t with | End -> 0 | Node _ child -> f child"
+
+let shape = "type T = | A Bool | B Bool\nlet f t = match t with | A b -> b | B b -> not b"
+
+let crossFile union user =
+  let source n = "public type T = | End | " ++ union ++ "\n" ++ provider ("x + " ++ n)
+  let base = put "Main" user base
+  let compile n db = run ["Main", "Provider"] (put "Provider" (source n) db)
+  let initial = compile "1" base
+  let changed = compile "2" initial.db
+  let consumer = Global.name "Main" "inspect"
+  let keys = changed.trace.runs
+  Expect.isTrue "a provider body cannot invalidate its exported layout" (List.isEmpty changed.output.diagnostics && Dict.member "Main.inspect" changed.output.objects && objects keys = [
+    "Provider.f"
+  ] && not (List.member (FunctionalBackend.OwnershipOf consumer) keys) && changed.output = (compile "2" base).output)
+
+let fusion _ =
+  let key = Library.key "Array"
+  let definitions body =
+    "module Array\npublic range : Int -> Int -> Array Int\nlet range lo hi = [| lo |]\npublic sum : Array Int -> Int\nlet sum xs = 0\npublic map : ('a -> 'b / 'e) -> Array 'a -> Array 'b / 'e\nlet map f xs = " ++ body
+  let compile body k db =
+    let user = "let f n = Array.sum (Array.map (fun x -> x * " ++ k ++ ") (Array.range 0 n))"
+    let lib = FunctionalBackend.put key (Bytes.fromString (definitions body)) db
+    run ["M", key] (put "M" user lib)
+  let a = "[| f (Prim.arrayGet xs 0) |]"
+  let b = "[| f (Prim.arrayGet xs (1 - 1)) |]"
+  let first = compile a "2" base
+  let second = compile b "2" first.db
+  let third = compile b "3" second.db
+  let generated =
+    List.filter (fun name -> String.contains name "M.f$loop$") (Dict.keys first.output.objects)
+  Expect.isTrue "only the callback edit recompiles the fused worker; its caller stays warm" (List.isEmpty first.output.diagnostics && List.length generated = 1 && Dict.member "M.f" first.output.objects && objects second.trace.runs = [
+    "Array.map"
+  ] && second.output = (compile b "2" base).output && objects third.trace.runs = generated && third.output.objects <> second.output.objects && third.output = (compile b "3" base).output)
+
+let eviction _ =
+  let key = FunctionalBackend.Object subject
+  let code = "let f x = x + 1"
+  let first = put "M" code (FunctionalBackend.members ["M"] (FunctionalBackend.empty 32))
+  let (warm, before) = Query.get key first
+  let fill db n =
+    let path = name n
+    let (next, _) =
+      Query.get (FunctionalBackend.Frontend (FunctionalQueries.File path)) (put path "let x = 1" db)
+    next
+  let full = List.foldl fill warm (List.range 0 15)
+  let (updated, after) = Query.get key full
+  match before.result with
+  | Ok (FunctionalBackend.Native _) ->
+    Expect.isTrue "an evicted object is recomputed exactly" (Query.retained full = 32 && Query.retained updated = 32 && after.result = before.result && List.member key after.trace.runs && after.trace.evictions > 0)
+  | _ -> Expect.fail "missing object before eviction"
+
+let document _ =
+  let query = FunctionalBackend.Frontend (FunctionalQueries.Document "A" true)
+  let initial = put "A" (provider "x + 1") (FunctionalBackend.members ["A", "B"] base)
+  let request text db = Query.get query (put "B" text db)
+  let (first, before) = request "let x = 1" initial
+  let (_, after) = request "let x = 2" first
+  match after.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Indexed _ rendered)) ->
+    Expect.isTrue "hover types and declaration locations remain valid" (String.contains rendered "Int -> Int" && String.contains rendered "A.f" && after.result = before.result && not (List.member query after.trace.runs) && inferred after.trace.runs = [])
+  | _ -> Expect.fail "missing document index"
+
+let diagnostics _ =
+  let query = FunctionalBackend.Frontend (FunctionalQueries.Check "A")
+  let initial = put "A" "let f x = x + true" (FunctionalBackend.members ["A", "B"] base)
+  let request text db = Query.get query (put "B" text db)
+  let (first, before) = request "let x = 1" initial
+  let (_, after) = request "let x = 2" first
+  match after.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Reported report)) ->
+    Expect.isTrue "the other file cannot invalidate this diagnostic" (not (List.isEmpty report.errors) && after.result = before.result && not (List.member query after.trace.runs))
+  | _ -> Expect.fail "missing diagnostic report"
+
+let solver source =
+  let query = FunctionalBackend.Frontend (FunctionalQueries.Infer [subject])
+  let (_, reply) = Query.get query (DataTests.source source)
+  match reply.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Inferred info)) ->
+    if List.isEmpty info.errors then Some info.work else None
+  | _ -> None
+
+let linear program cost =
+  match (solver (program 100), solver (program 200)) with
+  | (Some small, Some large) ->
+    Expect.isTrue "doubling the input grows solver work at most threefold" (cost small > 0 && cost large > cost small && cost large <= 3 * cost small)
+  | _ -> Expect.fail "missing solver measurements"
+
+let bindings n =
+  let line i = "  let a" ++ Int.toString i ++ " = []\n"
+  "let f =\n" ++ String.join "" (List.map line (List.range 0 n)) ++ "  0"
+
+let chain n = "let f x = x + " ++ String.join " + " (List.map Int.toString (List.range 0 n))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "incremental work and eligibility" [
+  Test.test "cold checking scales with independent files" cold,
+  Test.test "a private edit inside a nested module does not reach clients" nested,
+  Test.test "three consecutive global reads preserve unrelated native code" globalRead,
+  Test.test "a recursive optional producer keeps a separate cross-file body" optional,
+  Test.test "a changed reuse signature reaches only the forwarding caller" newConvention,
+  Test.test "unrelated edits keep private entry bounds and native code warm" bounds,
+  Test.test "a stable exported signature stops at its provider" (fun _ -> scale (provider "x+1") (provider "x+2") consumer [
+    "Provider.f"
+  ] ["Provider.f"]),
+  Test.test "only callers of a changed signature are inferred again" signature,
+  Test.test "a moved comment reuses every inferred and generated definition" (fun _ -> scale (provider "x+1") ("// λ\n" ++ provider "x+1") consumer [] []),
+  Test.test "replacing identical source content reuses all answers" (fun _ -> scale (provider "x+1") (provider "x+1") consumer [] []),
+  Test.test "a local helper edit stays within its module" (fun _ -> scale (helper "1") (helper "2") consumer [
+    "Provider.step"
+  ] ["Provider.f", "Provider.step"]),
+  Test.test "a stable reuse signature leaves the forwarding caller warm" (fun _ -> scale (reuse "1") (reuse "2") pairConsumer [
+    "Provider.f"
+  ] ["Provider.f"]),
+  Test.test "a private change behind chained aliases preserves inference" stableAlias,
+  Test.test "the public name set is stable across a private body edit" (fun _ ->
+    interfaceShape (helper "1") (helper "2")),
+  Test.test "signature type changes leave the public name set stable" (fun _ ->
+    interfaceShape (provider "x") "public f : Bool -> Bool\nlet f x = x"),
+  Test.test "moving a captured local function reuses its native object" (fun _ ->
+    move "let f k =\n  let add x = k + x\n  fun n -> add n"),
+  Test.test "moving an optional producer preserves its consumer" (fun _ ->
+    move "let step n = if n <= 0 then Some (n,42) else step (n-1)\nlet f n = match step n with | None -> 0 | Some (a,b) -> a+b"),
+  Test.test "moving a union definition preserves its tag observations" (fun _ -> move shape),
+  Test.test "moving shared or-pattern binders preserves native code" (fun _ ->
+    move "let f xs = match xs with | [0,x] | [x,0] -> x | _ -> 42"),
+  Test.test "a sibling edit leaves the constructor layout warm" (fun _ -> editOther shape),
+  Test.test "a sibling edit leaves the search proof warm" (fun _ -> editOther tree),
+  Test.test "a remote body edit preserves the owned constructor access" (fun _ ->
+    crossFile "C Int" "public inspect : Provider.T -> Int\nlet inspect x = match x with | Provider.End -> 0 | Provider.C v -> v"),
+  Test.test "a remote body edit preserves a resource-free search" (fun _ ->
+    crossFile "Node Int T" "public inspect : Provider.T -> Bool\nlet inspect x = match x with | Provider.End -> true | Provider.Node _ rest -> inspect rest"),
+  Test.test "a fused loop ignores the combinator implementation" fusion,
+  Test.test "an evicted native object has the same bytes on demand" eviction,
+  Test.test "one file's diagnostics survive another file's edits" diagnostics,
+  Test.test "typed document queries survive an unrelated edit" document,
+  Test.test "local polymorphic generalization grows linearly" (fun _ ->
+    linear bindings (fun w -> w.generalized)),
+  Test.test "arithmetic chain resolution grows linearly" (fun _ ->
+    linear chain (fun w -> w.resolved))
+]
