@@ -34,7 +34,7 @@ let uses blocks =
 let immediate block =
   match (block.label.params, block.exit, block.steps) with
   | ([flag], Anf.Branch test _ _, []) ->
-    flag = test && block.label.id <> 0 && Option.isNone block.storage && Option.isNone block.freeYes && Option.isNone block.freeNo && List.member flag block.yes && List.member flag block.no
+    flag = test && block.label.id <> 0 && List.isEmpty block.storage && List.isEmpty block.freeYes && List.isEmpty block.freeNo && List.member flag block.yes && List.member flag block.no
   | _ -> false
 
 let leaf op =
@@ -53,7 +53,7 @@ let incoming references counts block =
         binding.id = id && leaf binding.op && Dict.get id references = Some 1
       | _ -> false
     let previous = Dict.getOr 0 target counts
-    let safe = local && previous >= 0 && Option.isNone block.freeYes && Option.isNone block.freeNo
+    let safe = local && previous >= 0 && List.isEmpty block.freeYes && List.isEmpty block.freeNo
     Dict.insert target (if safe then previous + 1 else -1) counts
   | _ -> List.foldl (fun known id -> Dict.insert id (-1) known) counts (Anf.targets block.exit)
 

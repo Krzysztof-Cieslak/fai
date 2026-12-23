@@ -902,16 +902,16 @@ let deliver ctx destination site result builder =
     let (joined, next) = Anf.coerce site rep result builder
     Anf.jump label [joined] next
 
-// When a pair can reuse a matching input, expose the actual construction
-// to ownership analysis instead of packing two registers and boxing them.
-// The same return convention applies to an expanded constructor helper.
-returnedValue : Context -> EnvMap -> Int -> Build -> Int * Build
-let returnedValue ctx names site builder =
-  match (ctx.shape.output, Dict.get site ctx.typed.body.nodes) with
+// A pair delivered into a uniform slot can reuse a matching input cell.
+// Expose that construction before ownership analysis, preserving the order
+// of all statements and fields. Other layouts retain their conversions.
+boundaryValue : Context -> EnvMap -> Anf.Rep -> Int -> Build -> Int * Build
+let boundaryValue ctx names wanted site builder =
+  match (wanted, Dict.get site ctx.typed.body.nodes) with
   | (Anf.Word, Some (Functional.Sequence statements last)) ->
     let (locals, next) = bindings ctx names statements builder
-    returnedValue ctx locals last next
-  | (Anf.Word, Some (Functional.Alias inner)) -> returnedValue ctx names inner builder
+    boundaryValue ctx locals wanted last next
+  | (Anf.Word, Some (Functional.Alias inner)) -> boundaryValue ctx names wanted inner builder
   | (Anf.Word, Some (Functional.Tuple ids)) ->
     match representation ctx site with
     | Anf.Fields _ ->
@@ -919,6 +919,9 @@ let returnedValue ctx names site builder =
       Anf.product site Anf.Word args first
     | _ -> value ctx names site builder
   | _ -> value ctx names site builder
+
+returnedValue : Context -> EnvMap -> Int -> Build -> Int * Build
+let returnedValue ctx names site builder = boundaryValue ctx names ctx.shape.output site builder
 
 let ordinary ctx names dest site builder =
   let (result, next) =
@@ -1067,9 +1070,19 @@ let recursive ctx site =
       None
   | _ -> None
 
+// Hidden offsets are already evaluated. Match the source arguments with
+// their own loop slots, independently of the function's return layout.
+let carried ctx names inputs args reversed builder =
+  match (inputs, args) with
+  | (rep :: slots, input :: rest) ->
+    let (id, next) = boundaryValue ctx names rep input builder
+    carried ctx names slots rest (id :: reversed) next
+  | _ -> values ctx names args reversed builder
+
 let nextState ctx names site args builder =
-  let (raw, first) = values ctx names args [] builder
   let offsets = List.map (argument names) (OffsetEvidence.slots ctx.keys)
+  let inputs = List.drop (List.length offsets) ctx.shape.inputs
+  let (raw, first) = carried ctx names inputs args [] builder
   Anf.adapt site ctx.shape.inputs (List.append offsets raw) first
 
 // A literal or an existing Int binding has no work that can be observed

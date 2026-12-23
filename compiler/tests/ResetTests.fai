@@ -33,6 +33,24 @@ let later _ =
     withToken 3 3 0
   ])
 
+let prefix _ =
+  let source =
+    "type Cell = | Cell Int Int Int\ntype Wrapped = | Wrapped (List Int) Cell\nlet f again cell =\n  if again then f false cell else\n    match cell with\n    | Cell a b c ->\n      let prefix = [a]\n      Wrapped prefix (Cell a b c)"
+  let db = DataTests.source source
+  let (_, answer) = Query.get (FunctionalBackend.OwnershipOf (Global.name "M" "f")) db
+  let cells step =
+    match step with
+    | Owned.Eval { op = Anf.Make tag fields | _ } token -> [(tag, List.length fields, token)]
+    | _ -> []
+  match answer.result with
+  | Ok (FunctionalBackend.Function def) ->
+    let steps = List.concatMap (fun b -> b.steps) def.entry.blocks
+    let expected = [(1, 2, None), (0, 3, Some (Owned.Recycled 1)), (0, 2, None)]
+    Expect.isTrue "the prefix and wrapper cannot use three-field storage" (resets def = [
+      1
+    ] && List.concatMap cells steps = expected && OwnershipVerify.check def = Ok () && Result.isOk (NativeBatch.emit def))
+  | _ -> Expect.fail source
+
 let recursive _ =
   let result = assign [read, Owned.Drop 0, call, build 5 3]
   Expect.isTrue "reclaim the dying parent before recursion" (result = [
@@ -126,8 +144,7 @@ let branch _ =
   let source =
     "type T = | A Int Int | B Int Int Int\nlet f flag t = match t with | A x y -> if flag then A y x else B x y x | B _ _ _ -> t"
   let inspect def =
-    let branches =
-      List.filter (fun block -> block.freeNo = Some (Owned.Recycled 1)) def.entry.blocks
+    let branches = List.filter (fun block -> block.freeNo = [Owned.Recycled 1]) def.entry.blocks
     let consume step =
       match step with
       | Owned.Eval { op = Anf.Make _ fields | _ } (Some (Owned.Recycled 1)) -> [List.length fields]
@@ -154,6 +171,7 @@ let tests = Test.describe "select reusable storage" [
     build 2 2
   ]),
   Test.test "a later matching construction receives the token" later,
+  Test.test "a list prefix cannot consume the three-field constructor's storage" prefix,
   Test.test "a skipped construction cannot extend storage across a call" (fun _ -> same [
     read,
     Owned.Drop 0,

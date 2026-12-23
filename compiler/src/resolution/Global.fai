@@ -37,12 +37,14 @@ let contract id = String.take 8 id.binding = "$example" || String.take 7 id.bind
 internal type Runner =
   | Contract
   | Discover
+  | FullDiscovery
   | Execute
 
 let marker kind =
   match kind with
   | Contract -> "$check$"
   | Discover -> "$discover$"
+  | FullDiscovery -> "$fullDiscovery$"
   | Execute -> "$execute$"
 
 internal runner : Runner -> Name -> Name
@@ -58,6 +60,7 @@ let decode id =
     match kind with
     | "check" -> Some (Contract, original)
     | "discover" -> Some (Discover, original)
+    | "fullDiscovery" -> Some (FullDiscovery, original)
     | "execute" -> Some (Execute, original)
     | _ -> None
   | None -> None

@@ -12,15 +12,26 @@ internal type Step =
 
 internal type Block = {
   exit : Anf.Exit,
-  freeNo : Option Token,
-  freeYes : Option Token,
+  freeNo : List Token,
+  freeYes : List Token,
   inherited : Set Int,
   label : Anf.Label,
   no : List Int,
   steps : List Step,
-  storage : Option (Token * Int),
+  storage : List (Token * Int),
   yes : List Int
 }
+
+// One slot can come from a caller. A branching reconstruction can also
+// consume two projected nodes while retaining that slot for its result.
+internal storageLimit : Int
+let storageLimit = 3
+
+internal incoming : Option Int -> List (Token * Int)
+let incoming width =
+  match width with
+  | None -> []
+  | Some n -> [(Incoming, n)]
 
 internal type Function = {
   blocks : List Block,

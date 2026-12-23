@@ -99,6 +99,70 @@ fn consecutive_workers_relocate_cached_calls_in_the_current_module() {
     cached(dir.path(), &second, b"6\n");
 }
 
+fn many_units() -> Value {
+    let mut request = image();
+    let units = request["units"].as_array_mut().unwrap();
+    for i in 0..126 {
+        units.push(unit(&format!("peer_{i}"), 0));
+    }
+    request
+}
+
+fn measured_imports(number: i64, field: i64) -> Value {
+    let mut request = many_units();
+    let units = request["units"].as_array_mut().unwrap();
+    let data = &mut units[0];
+    data["imports"] = json!([
+        {"name":"number","params":[],"returns":["i64"]},
+        {"name":"fai_int_add","params":["i64","i64"],"returns":["i64"]},
+        {"name":"fai_int_to_string","params":["i64"],"returns":["i64"]},
+        {"name":"fai_console_write_line","params":["i64"],"returns":["i64"]}
+    ]);
+    data["dataImports"] = json!(["FAI_CLOSURE_DESC", "field"]);
+    data["functions"][0]["blocks"][0] = json!({
+        "params":["i64","i64"],
+        "ops":[{"call":["number",[]]}, {"address":"field"}, {"load":["i64",3,0]},
+               {"call":["fai_int_add",[2,4]]},{"call":["fai_int_to_string",[5]]},
+               {"call":["fai_console_write_line",[6]]}],
+        "exit":{"return":[7]}
+    });
+    let last = units.last_mut().unwrap();
+    last["data"].as_array_mut().unwrap().push(json!({
+        "name":"field", "export":true, "writable":false, "align":8,
+        "bytes":(field * 2 + 1).to_le_bytes(), "relocations":[]
+    }));
+    last["functions"].as_array_mut().unwrap().push(json!({
+        "signature":{"name":"number","params":[],"returns":["i64"]},
+        "export":true,"slots":[],"blocks":[{"params":[],"ops":[{"const":["i64",number * 2 + 1]}],
+                                            "exit":{"return":[0]}}]
+    }));
+    request
+}
+
+#[test]
+fn large_worker_rebinds_calls_and_data_after_module_ids_move() {
+    let dir = tempfile::tempdir().unwrap();
+    cached(dir.path(), &measured_imports(40, 2), b"42\n");
+    let mut changed = measured_imports(-10, 3);
+    changed["units"].as_array_mut().unwrap().insert(0, unit("preceding_unit", 0));
+    cached(dir.path(), &changed, b"-7\n");
+    cached(dir.path(), &measured_imports(40, 2), b"42\n");
+}
+
+#[test]
+fn large_worker_checks_a_changed_block_before_reusing_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut program = many_units();
+    cached(dir.path(), &program, b"");
+    let path = dir.path().join("jit-functions.bin");
+    let stored = fs::read(&path).unwrap();
+    program["units"][0]["functions"][0]["blocks"][0]["exit"] = json!({"return":[9]});
+    let out = worker_in(dir.path(), &program, "--jit-pure", &["--session-cache"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("undefined value"));
+    assert_eq!(fs::read(path).unwrap(), stored);
+}
+
 #[test]
 fn changing_a_literal_recompiles_its_function() {
     let dir = tempfile::tempdir().unwrap();

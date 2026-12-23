@@ -128,8 +128,8 @@ let execute suite runtime =
     ContractTerm.once result detail
   publish (arguments run)
 
-internal create : Algebra.Catalog -> ArbitraryGraph.Overrides -> Global.Name -> Global.Name -> FunctionInfo.Signature -> Result Functional.Module Global.Problem
-let create catalog overrides id original sig =
+internal create : Algebra.Catalog -> ArbitraryGraph.Overrides -> Global.Name -> Global.Name -> FunctionInfo.Signature -> Option SuiteMetadata.Tree -> Result Functional.Module Global.Problem
+let create catalog overrides id original sig metadata =
   let subject = ContractTerm.reference original
   let file = ContractTerm.empty id.scope
   let entry body = Ok (ContractTerm.define id None body file)
@@ -156,6 +156,9 @@ let create catalog overrides id original sig =
         Err (Global.problem "FAI6007" "tests must be a private, pure suite value")
       else if expected <> Ok context || not (EffectRow.isRow effect) then
         Err (Global.problem "FAI6007" "tests must take Test.Context with a closed effect row")
-      else if kind = Global.Discover then entry (discover subject) else entry (execute subject)
+      else if kind = Global.Discover then
+        let suite = Option.withDefault subject (Option.map SuiteMetadata.term metadata)
+        entry (discover suite)
+      else if kind = Global.FullDiscovery then entry (discover subject) else entry (execute subject)
     | _ -> Err (Global.problem "FAI6007" "expected a Test.Suite Test.Context value")
   | None -> Err (Global.problem "FAI6002" "unknown test entry")

@@ -61,6 +61,10 @@ def render(report, generations, checks):
     print(f"- Independent ownership checks: {checks['ownership']['two']['blocks']:,} blocks "
           f"across {checks['ownership']['two']['definitions']:,} definitions per compiler.")
     print(f"- Compiler tests: {checks['suites']['count']:,} cases with the seed and each generation.")
+    discovery = checks["suites"]["discovery"]
+    print(f"- Discovery agreed on every name and source location. "
+          f"{discovery['smaller']:,} of {discovery['suites']:,} worker images shrank "
+          f"({discovery['full']:,} to {discovery['projected']:,} units in total).")
     print("- The compiler rejected missing sources, modified standard sources and an intentional "
           "type error. Separate source changes altered one diagnostic and one generated operation.")
     cases = checks["cases"]

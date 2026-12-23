@@ -24,6 +24,7 @@ import bootstrap_services
 import bootstrap_rebuild
 import bootstrap_qualification
 import bootstrap_sandbox
+import bootstrap_verify
 
 ROOT = compiler.ROOT
 OUT = ROOT / "target/bootstrap"
@@ -112,13 +113,14 @@ def seed(profile, no_build=False, *, native=False):
 def check_package(binary):
     project = ROOT / "compiler"
     command = [binary, "--no-local", "--no-daemon", "--frozen", "-C", project]
-    for args in (["fmt", "--check"], ["check", "--no-examples"],
-                 ["test", "--seed", "42", "--count", "128", "--deny-focused"]):
+    for args in (["fmt", "--check"], ["check", "--no-examples"]):
         subprocess.run([*command, *args], cwd=project, check=True)
     # Never accept a stale executable after a failed build.
     destination = OUT / "stage1"
     destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination) as tmp:
+        cases = bootstrap_verify.run_seed_suites(binary, project, Path(tmp))
+        print(f"Passed {len(cases):,} named compiler tests", flush=True)
         candidate = Path(tmp) / "fai-boot"
         subprocess.run([*command, "build", "--bin", "fai-boot", "--out", candidate],
                        cwd=project, check=True)

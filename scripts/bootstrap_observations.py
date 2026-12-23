@@ -940,7 +940,7 @@ def recursive_storage(row, expected):
     crossed, constructed = set(), set()
     freed = False
     for block in blocks.values():
-        live = {block["storage"][0]} if block["storage"] is not None else set()
+        live = {key for key, _ in block["storage"]}
         for step in block["steps"]:
             if step[0] == "reset":
                 live.add(step[1])
@@ -959,8 +959,8 @@ def recursive_storage(row, expected):
                 live.remove(token)
         dest = block["exit"]
         targets = dest[2:] if dest[0] == "branch" else dest[1:2] if dest[0] == "jump" else []
-        for index, token in enumerate(block["free"]):
-            if type(token) is int and (not targets or blocks[targets[index]]["exit"] != ["trap"]):
+        for index, tokens in enumerate(block["free"]):
+            if any(type(t) is int for t in tokens) and (not targets or blocks[targets[index]]["exit"] != ["trap"]):
                 freed = True
     same("recursive reconstruction", True, bool(crossed) and crossed <= constructed)
     same("release on a non-constructing branch", release, freed)

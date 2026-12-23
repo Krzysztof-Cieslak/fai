@@ -16,8 +16,9 @@
 ### Deferred
 - Shorten repeated test preparation in the private compiler by compiling
   verified functions in parallel and sharing a bounded Cranelift cache across
-  isolated named-test workers. Revalidate each image and bind its current
-  symbols before execution.
+  isolated named-test workers. Rebind saved machine code in large images
+  and omit deferred callbacks from literal suite discovery while retaining
+  the original checks, warnings and execution.
 - Recycle complete product fields and specialize callback dispatch, option
   layouts, literal data, UTF-8 comparisons, decimal appends and generic array
   operations in the Fai-written backend. Retain the compiler's full working
@@ -27,6 +28,14 @@
   fixture annotations, solved local types, edit histories, native answers
   and storage assertions tied to their original test identities. Recheck
   the recorded assertions and installed-client logs in archived evidence.
+- Bound the Rust seed's memory during compiler testing by selecting each
+  named suite separately within the same frozen project and verifying
+  every reported case against the complete Fai runs.
+- Compare diagnostic, test and build latency for matching edits to the
+  Fai and Rust compiler implementations, verifying failures and repairs.
+- Reuse unpacked pairs in the Fai compiler's tail loops. Carry separate
+  storage for reconstructed tree nodes across branches, including the
+  inner nodes of `Dict` and `Set` rotations.
 - Track the operation and parameter order of arithmetic and array wrappers
   across files in the Fai-written compiler, including callbacks inside
   generated folds. Unrelated body edits preserve cached caller code.

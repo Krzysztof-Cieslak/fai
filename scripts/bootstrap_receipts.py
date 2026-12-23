@@ -139,17 +139,24 @@ def installed(directory, summary, inputs):
 def suites(directory, summary):
     path = directory / "seed.json"
     check(compiler.file_digest(path) == summary["seedReport"], "seed report changed")
-    expected = verify.seed_cases(read(path))
+    reference = read(path)
+    expected = verify.check_seed_reports(directory / "compiler", directory, reference)
     check(len(expected) == summary["count"] and rebuild.digest(sorted(expected)) == summary["identities"],
           "compiler suite identities differ")
     check(rebuild.inventory(directory / "compiler") == summary["inputs"], "compiler test sources changed")
     for key in ("one", "two", "three"):
+        check(not rebuild.regular(directory / f"{key}.stderr").read_bytes(), "unexpected compiler suite stderr")
         report = read(directory / f"{key}.json")
         verify.candidate_cases(report, expected)
+        verify.suite_order(reference, report)
         same("compiler test results", summary["candidates"][key],
-             {"results": rebuild.digest(report["results"]),
-              "semantics": rebuild.digest(services.semantic(report["compilation"]))})
+              {"results": rebuild.digest(report["results"]),
+               "units": rebuild.digest(report["discoveryUnits"]),
+               "semantics": rebuild.digest(services.semantic(report["compilation"]))})
         same("compiler generation tests", summary["candidates"]["one"], summary["candidates"][key])
+    check(not rebuild.regular(directory / "listing.stderr").read_bytes(), "unexpected listing stderr")
+    listed = verify.discovery_control(read(directory / "two.json"), read(directory / "listing.json"))
+    same("compiler discovery control", summary["discovery"], listed)
     return expected
 
 

@@ -1,0 +1,132 @@
+module SuiteMetadataTests
+
+let path = Library.key "Test"
+
+let library =
+  "module Test\npublic type Context = { id : String }\npublic opaque type Check = | Pass\npublic pass : Check\nlet pass = Pass\npublic opaque type Suite 'a 'e = | Case String ('a -> Check / 'e) | Group String (List (Suite 'a 'e))\npublic test : String -> ('a -> Check / 'e) -> Suite 'a 'e\nlet test name fn = Case name fn\npublic describe : String -> List (Suite 'a 'e) -> Suite 'a 'e\nlet describe name items = Group name items\npublic focus : Suite 'a 'e -> Suite 'a 'e\nlet focus item = item\npublic skip : String -> Suite 'a 'e -> Suite 'a 'e\nlet skip why item = item"
+
+let root = Global.name "M" "tests"
+
+let key item = FunctionalBackend.Frontend item
+
+let projected = key (FunctionalQueries.Discovery root)
+
+let harness kind = key (FunctionalQueries.Harness (Global.runner kind root))
+
+let base =
+  let db = FunctionalBackend.put path (Bytes.fromString library) (FunctionalBackend.empty 4096)
+  FunctionalBackend.members ["M", path] db
+
+let source helpers tree =
+  "module M\n" ++ helpers ++ "\ntests : Test.Suite Test.Context { }\nlet tests = " ++ tree
+
+let program tree = source "let body _ = Test.pass" tree
+
+let text value db = FunctionalBackend.put "M" (Bytes.fromString value) db
+
+let answer query value db = Query.get query (text value db)
+
+let summary value =
+  let (db, ready) = answer (key (FunctionalQueries.Typed root)) value base
+  let (_, read) = Query.get projected db
+  match (ready.result, read.result) with
+  | (Ok (FunctionalBackend.Semantic (FunctionalQueries.Checked typed)), Ok (FunctionalBackend.Semantic (FunctionalQueries.Metadata outline))) ->
+    Some (typed, outline)
+  | _ -> None
+
+let refused value =
+  match summary value with
+  | Some (_, None) -> Test.pass
+  | Some (_, Some _) -> Expect.fail ("unexpected projection: " ++ value)
+  | None -> Expect.fail ("input did not check: " ++ value)
+
+let tree =
+  "Test.describe \"π\" [Test.test \"one\" body, Test.focus (Test.skip \"later\" (Test.test \"two\" (fun _ -> Test.pass)))]"
+
+let structure _ =
+  match summary (program tree) with
+  | Some (typed, Some (SuiteMetadata.Group group "π" [SuiteMetadata.Leaf left "one", SuiteMetadata.Focus (SuiteMetadata.Skip "later" (SuiteMetadata.Leaf right "two"))])) ->
+    let site id op acc =
+      match op with
+      | Functional.Reference { binding = "describe", scope = "Test" } | Functional.Reference { binding = "test", scope = "Test" } ->
+        TestSite.key root id :: acc
+      | _ -> acc
+    let keys = Dict.foldl site [] typed.body.nodes
+    Expect.isTrue "the manifest uses the three original source references in order" (List.reverse keys = [
+      group,
+      left,
+      right
+    ])
+  | _ -> Expect.fail "missing suite outline"
+
+let uses kind name result =
+  match result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Collected file)) ->
+    match Dict.get (Global.runner kind root) file.bodies with
+    | Some body -> List.member name body.globals
+    | _ -> false
+  | _ -> false
+
+let ordinary kind =
+  let (_, result) = answer (harness kind) (program tree) base
+  Expect.isTrue "the ordinary worker must read the real suite" (uses kind root result.result)
+
+let cutoff _ =
+  let original = program "Test.test \"one\" (fun _ -> Test.pass)"
+  let body = program "Test.test \"one\" (fun _ -> if true then Test.pass else Test.pass)"
+  let label = program "Test.test \"other\" (fun _ -> if true then Test.pass else Test.pass)"
+  let read = answer (harness Global.Discover)
+  let (db, a) = read original base
+  let (warm, b) = read body db
+  let (edit, c) = read label warm
+  let (_, d) = read original edit
+  let (_, clean) = read label base
+  let manifest = Global.name "Test" "manifest"
+  let instrumented = Global.name "Test" "testAt"
+  let has = uses Global.Discover
+  let changed result = List.member (harness Global.Discover) result.trace.runs
+  Expect.isTrue "a deferred body edit stops at the projection; a new name refreshes the worker" (has manifest a.result && has instrumented a.result && not (has root a.result) && a.result = b.result && List.member projected b.trace.runs && not (changed b) && changed c && c.result <> a.result && clean.result = c.result && d.result = a.result)
+
+let transition _ =
+  let a = program "Test.test \"one\" body"
+  let b = source "let body =\n  let _ = 1 / 0\n  fun _ -> Test.pass" "Test.test \"one\" body"
+  let read = answer (harness Global.Discover)
+  let (db, projected) = read a base
+  let (next, ordinary) = read b db
+  let (_, fresh) = read b base
+  let (_, restored) = read a next
+  let actual result = uses Global.Discover root result.result
+  Expect.isTrue "a zero-argument initializer is forced before creating the case" (not (actual projected) && actual ordinary && ordinary.result = fresh.result && projected.result = restored.result)
+
+let fake =
+  "let build name fn = Test.test name fn\nmodule Inner =\n  module Test =\n    let test name fn = build name fn\n"
+
+let deep count =
+  let prefixes = String.join "" (List.map (fun _ -> "Test.focus (") (List.range 0 count))
+  let suffix = String.join "" (List.map (fun _ -> ")") (List.range 0 count))
+  program (prefixes ++ "Test.test \"case\" body" ++ suffix)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "named suite discovery" [
+  Test.test "literal metadata preserves group, focus, skip and source identities" structure,
+  Test.test "a body-only edit leaves the discovery harness cached" cutoff,
+  Test.test "a function-valued initializer restores ordinary discovery" transition,
+  Test.test "execution always receives the original cases" (fun _ -> ordinary Global.Execute),
+  Test.test "the full discovery control receives the original cases" (fun _ ->
+    ordinary Global.FullDiscovery),
+  Test.test "a computed test name stays strict" (fun _ ->
+    refused (program "Test.test (\"x\" ++ \"y\") body")),
+  Test.test "a computed skip reason stays strict" (fun _ ->
+    refused (program "Test.skip (\"x\" ++ \"y\") (Test.test \"name\" body)")),
+  Test.test "a partial application can trap while constructing a case" (fun _ ->
+    refused (source "let make n ctx = Test.pass" "Test.test \"name\" (make (1 / 0))")),
+  Test.test "a computed list of children stays strict" (fun _ ->
+    refused (source "let items = [Test.test \"one\" (fun _ -> Test.pass)]" "Test.describe \"group\" items")),
+  Test.test "an alias can force a function-valued initializer" (fun _ ->
+    refused (source "let saved = Test.test" "saved \"one\" (fun _ -> Test.pass)")),
+  Test.test "a user helper with the same final component has no special status" (fun _ ->
+    refused (source fake "Inner.Test.test \"group\" (fun _ -> Test.pass)")),
+  Test.test "a dynamic sibling prevents projection of the whole group" (fun _ ->
+    refused (program "Test.describe \"g\" [Test.test \"a\" body, Test.test (\"b\" ++ \"c\") body]")),
+  Test.test "deeply nested annotations retain ordinary discovery" (fun _ -> refused (deep 32))
+]

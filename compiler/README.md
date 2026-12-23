@@ -158,6 +158,12 @@ the other values needed on each edge. `Ownership` inserts acquire and release
 operations, including distinct cleanup on each branch. Borrowing propagates
 over recursive call components and respects changing loop arguments. `Reset`
 pairs dead projected cells with later constructions and eligible calls.
+It can route storage to the reconstruction of a loop argument, releasing
+the unused token on a terminating path. A branching builder can reserve
+one caller-supplied cell for its result and carry up to two more projected
+cells to same-width constructions. A join keeps a slot only when all
+predecessors supply the same identity and width. Single and double tree
+rotations can therefore recycle all of the old nodes.
 `OwnershipVerify` checks ownership counts, loan lifetimes, calling conventions,
 token consumers and outgoing transfers before native emission.
 
@@ -385,6 +391,8 @@ operations, acquisition and release, token origin, control-flow edges, block
 parameters, register layouts, parameter release classes, call conventions and closure placement. Each
 line also identifies the exact encoded native batch. An error response or
 a truncated stream invalidates the comparison.
+The `storage` array lists `[token, width]` pairs in block-argument order;
+`free` lists the tokens released on each of the two outgoing paths.
 
 `profile` checks all definitions, including unreachable functions. It
 demands lowering and the call graph, calling conventions, ownership and
@@ -438,8 +446,20 @@ standard declarations use the raw runtime ABI.
 For a named test image containing at least 32 units, discovery and case
 workers can reuse Cranelift's compiled functions in the session's private
 directory. Every worker validates its own image and rebinds symbols before
-execution. `no-jit-cache` disables this reuse. One-shot `run` requests keep
-their original worker and storage behavior.
+execution. From 128 units, supported machine relocations can be saved using
+unit-local symbol positions. Stencils and native code share one 32 MiB limit.
+`no-jit-cache` disables this reuse. One-shot `run` requests keep their
+original worker and storage behavior.
+
+Discovery projects the names and source sites of literal `Test.describe`,
+`Test.test`, `Test.focus` and `Test.skip` trees into a separate query. Only
+an unapplied single-argument function or literal lambda can be omitted from
+the discovery image. The compiler still checks and lowers every body and
+reports its warnings. Computed trees, names and callback initializers use
+ordinary evaluation. The isolated `Test.manifest` worker determines paths,
+focus and duplicates in both modes. `full-discovery` keeps the entire suite
+available for comparison. File-group test replies include `discoveryUnits`
+per suite. Execution always receives the original bodies.
 
 `test` accepts `--seed`, `--trials`, `--size`, `--timeout-ms`, `--discovery-ms`,
 `--cleanup-ms`, `--list`, `--filter`, `--deny-focused` and `--examples`. Defaults are seed 1,

@@ -1,0 +1,96 @@
+module SuiteMetadata
+
+// A manifest observes the tree and source sites but never calls a case.
+// Project only literal constructors whose arguments need no evaluation
+// beyond creating lists and closures. A computed name, partial call or
+// function-valued initializer can fail before discovery and must still run.
+internal type Tree =
+  | Leaf String String
+  | Group String String (List Tree)
+  | Focus Tree
+  | Skip String Tree
+
+let original body id = Dict.get (FunctionalOptimize.bare body id) body.nodes
+
+let text body id =
+  match original body id with
+  | Some (Functional.Constant (Functional.Text value)) -> Some value
+  | _ -> None
+
+deferred : FunctionInfo.Typed -> Int -> Bool
+let deferred typed id =
+  match original typed.body id with
+  | Some (Functional.Lambda [_] _) -> true
+  | Some (Functional.Reference name) ->
+    match Dict.get name typed.targets with
+    | Some (FunctionInfo.Function sig) ->
+      sig.arity = 1 && sig.forcing = Poly.pure && List.isEmpty (OffsetEvidence.keys sig.scheme)
+    | _ -> false
+  | _ -> false
+
+project : FunctionInfo.Typed -> Int -> Int -> Option Tree
+let project typed depth id =
+  let body = typed.body
+  if depth <= 0 then
+    None
+  else
+    match original body id with
+    | Some (Functional.Application head args) ->
+      let site = FunctionalOptimize.bare body head
+      match Dict.get site body.nodes with
+      | Some (Functional.Reference { binding, scope = "Test" }) ->
+        let source = TestSite.key body.id site
+        let target = Dict.get (Global.name "Test" binding) typed.targets
+        match (target, binding, args) with
+        | (Some (FunctionInfo.Function { arity = 2 | _ }), "test", [name, fn]) ->
+          if deferred typed fn then Option.map (Leaf source) (text body name) else None
+        | (Some (FunctionInfo.Function { arity = 2 | _ }), "describe", [name, children]) ->
+          match (text body name, original body children) with
+          | (Some label, Some (Functional.ListValue items)) ->
+            Option.map (Group source label) (group typed (depth - 1) items [])
+          | _ -> None
+        | (Some (FunctionInfo.Function { arity = 1 | _ }), "focus", [child]) ->
+          Option.map Focus (project typed (depth - 1) child)
+        | (Some (FunctionInfo.Function { arity = 2 | _ }), "skip", [reason, child]) ->
+          match text body reason with
+          | Some explanation -> Option.map (Skip explanation) (project typed (depth - 1) child)
+          | None -> None
+        | _ -> None
+      | _ -> None
+    | _ -> None
+
+group : FunctionInfo.Typed -> Int -> List Int -> List Tree -> Option (List Tree)
+let group typed depth pending reversed =
+  match pending with
+  | [] -> Some (List.reverse reversed)
+  | item :: rest ->
+    match project typed depth item with
+    | Some next -> group typed depth rest (next :: reversed)
+    | None -> None
+
+internal select : FunctionInfo.Typed -> Option Tree
+let select typed =
+  if typed.signature.arity <> 0 || typed.signature.forcing <> Poly.pure || Dict.size typed.body.nodes > 8192 then
+    None
+  else
+    project typed 32 typed.body.root
+
+let build callback tree =
+  let invoke = ContractTerm.invoke "Test"
+  let text = ContractTerm.text
+  match tree with
+  | Leaf source name -> invoke "testAt" [text source, text name, callback]
+  | Group source name children -> invoke "describeAt" [
+    text source,
+    text name,
+    ContractTerm.list (List.map (build callback) children)
+  ]
+  | Focus child -> invoke "focus" [build callback child]
+  | Skip reason child -> invoke "skip" [text reason, build callback child]
+
+// Keep Test.manifest in the supervised worker. It remains responsible for
+// traversal, Unicode path IDs, focus propagation and nested skip reasons.
+internal term : Tree -> ContractTerm.Term
+let term tree =
+  let unused = ContractTerm.lambda [ContractTerm.Ignore] (fun _ -> ContractTerm.test "pass")
+  ContractTerm.once unused (fun callback -> build callback tree)

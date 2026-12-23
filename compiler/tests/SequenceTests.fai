@@ -145,6 +145,33 @@ let grouped text =
   inspect (compile text initial) (fun def ops ->
     not (List.any (reference "List" "concat") ops) && Dict.size def.generated = 1 && List.all isChunk (Dict.values def.generated))
 
+let chunkStorage _ =
+  let source =
+    "let walk n chunks acc =\n  if n <= 0 then acc else\n    let total = " ++ fold ++ "(List.concat chunks)\n    walk (n - 1) chunks (acc + total)\nlet f n = walk n [[1,2],[],[3,4]] 0"
+  let run enabled db =
+    compile source (FunctionalBackend.configure { FunctionalOptimize.enabled with
+      staticData = enabled
+    } db)
+  let cells output =
+    match Dict.get "M.f" output.objects with
+    | Some batch ->
+      let header = NativeLayout.bytes [Int.or NativeLayout.immortal (NativeLayout.header 1 2 - 1)]
+      let spine item =
+        not item.writable && not item.export && Bytes.length item.bytes = 24 && Bytes.slice 0 8 item.bytes = header
+      let make op =
+        match op with
+        | Machine.Call { name = "fai_make_compact2" | _ } _ -> true
+        | _ -> false
+      let ops =
+        List.concatMap (fun block ->
+          block.ops) (List.concatMap (fun fn -> fn.blocks) batch.functions)
+      Some (List.length (List.filter spine batch.data), List.length (List.filter make ops))
+    | _ -> None
+  let first = run true initial
+  let dynamic = run false first.db
+  let restored = run true dynamic.db
+  Expect.isTrue "only the list input has seven cells and all seven can be permanent" (List.isEmpty first.output.diagnostics && cells first.output = Some (7, 0) && cells dynamic.output = Some (0, 7) && dynamic.output = (run false initial).output && restored.output = first.output)
+
 let staged _ =
   let text = "let f xs = " ++ fold ++ "(List.concatMap (fun x -> [x, x+1]) xs)"
   let producer fn =
@@ -187,6 +214,7 @@ let tests = Test.describe "ordered folds and list fusion" [
   Test.test "a callback argument keeps the producer call lifetime" resource,
   Test.test "a direct concatenation has two cursors and no flat list" (fun _ ->
     grouped ("let f chunks = " ++ fold ++ "(List.concat chunks)")),
+  Test.test "repeated folds share all seven cells of the nested list literal" chunkStorage,
   Test.test "a single-use concatenation binding retains its source position" (fun _ ->
     grouped ("let f chunks =\n  let flat = List.concat chunks\n  " ++ fold ++ "flat")),
   Test.test "a shared flattened value retains its construction" (fun _ ->

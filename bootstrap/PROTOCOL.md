@@ -123,8 +123,20 @@ settings. Each process binds the current call and data references, links
 the module, and starts an independent runtime. The cache holds no program
 state, test output, argument list or resolved library addresses.
 
-Each worker verifies the IR, compiles independent functions in bounded
-parallel groups, then registers code and relocations in declaration order.
+For images with at least 128 units, the same bounded file can also hold
+verified machine code with relocations relative to its unit. The key
+covers the worker executable, the complete validated unit including
+target and settings, the resolved colocation of imported symbols, and
+the function's index. Function and data references use separate ordinals
+in the unit's sorted symbol tables. An offset within a function refers to
+the current function. Each worker resolves all of them anew. An unsupported
+relocation, invalid patch range, missing symbol or inability to read the
+worker executable leaves the Cranelift stencil path available.
+
+Every worker validates the entire image and its imports before reuse.
+On a machine-code miss, it builds and verifies Cranelift IR and compiles
+independent functions in bounded parallel groups. Both paths register
+code and relocations in declaration order.
 Only a successfully linked image can publish the cache, by temporary file
 and replacement. Invalid lengths, truncation and a mismatched SHA-256
 checksum discard the entire file. The directory must be trusted: this

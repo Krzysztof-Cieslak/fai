@@ -32,7 +32,7 @@ let fixed repr permanent action =
 
 let safe repr permanent block =
   let harmless id = Set.member id permanent
-  List.all harmless block.yes && List.all harmless block.no && Option.isNone block.storage && List.all (fixed repr permanent) block.steps
+  List.all harmless block.yes && List.all harmless block.no && List.isEmpty block.storage && List.all (fixed repr permanent) block.steps
 
 let loop block =
   match block.exit with

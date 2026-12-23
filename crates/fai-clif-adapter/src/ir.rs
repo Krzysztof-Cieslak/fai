@@ -19,7 +19,7 @@ pub(crate) fn native_target(name: &str) -> bool {
     ) && name == target_lexicon::HOST.to_string()
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Ty {
     I8,
@@ -29,7 +29,7 @@ pub(crate) enum Ty {
     F64,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Signature {
     pub name: String,
@@ -41,7 +41,7 @@ pub(crate) struct Signature {
     pub tail: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Batch {
     pub version: u32,
@@ -53,14 +53,14 @@ pub(crate) struct Batch {
     pub functions: Vec<Function>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Settings {
     pub opt_level: String,
     pub pic: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Data {
     pub name: String,
@@ -71,7 +71,7 @@ pub(crate) struct Data {
     pub relocations: Vec<(u32, String)>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Function {
     pub signature: Signature,
@@ -80,7 +80,7 @@ pub(crate) struct Function {
     pub blocks: Vec<Block>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Block {
     pub params: Vec<Ty>,
@@ -88,7 +88,7 @@ pub(crate) struct Block {
     pub exit: Exit,
 }
 
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Deserialize, Serialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Binary {
     Add,
@@ -112,7 +112,7 @@ pub(crate) enum Binary {
 }
 
 /// Constant-right-operand forms emitted directly by the instruction selector.
-#[derive(Deserialize, Clone, Copy)]
+#[derive(Deserialize, Serialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Immediate {
     Add,
@@ -130,7 +130,7 @@ pub(crate) enum Immediate {
     Ge,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Op {
     Cold,
@@ -160,7 +160,7 @@ pub(crate) enum Op {
 
 pub(crate) type Edge = (usize, Vec<usize>);
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Exit {
     Jump(Edge),

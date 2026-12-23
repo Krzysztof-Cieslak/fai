@@ -402,6 +402,16 @@ def contracts(tools, binary, fixtures, directory):
     check(listed["ok"] and len(listed["results"]) == 6
           and all(r["status"] == "listed" and not r["stdout"] for r in listed["results"]),
           "discovery ran a test or omitted a leaf")
+    original = tools.worker("test", directory / "full", named, ["--list"], mode="full-discovery")
+    check(original["ok"] and original["results"] == listed["results"]
+          and original["compilation"]["warnings"] == listed["compilation"]["warnings"],
+          "compact discovery changed a source location, a warning or a leaf")
+    projected, complete = listed["discoveryUnits"], original["discoveryUnits"]
+    check(projected.keys() == complete.keys() == {"MixedSuite.tests", "Suite.tests"}
+          and 0 < projected["MixedSuite.tests"] < complete["MixedSuite.tests"]
+          and projected["Suite.tests"] == complete["Suite.tests"],
+          "expected only the literal cases to lose callback dependencies")
+    report["discoveryUnits"] = {"default": projected, "full-discovery": complete}
     run = tools.worker("test", directory / "execute", named)
     cases = {r["name"]: r for r in run["results"]}
     check(not run["ok"] and cases.keys() == {"pure", "console", "assertion", "a λ:\ncase",
@@ -413,7 +423,52 @@ def contracts(tools, binary, fixtures, directory):
           and sum(r["status"] == "passed" for r in run["results"]) == 4,
           f"named test isolation or reporting failed: {cases}")
     report["named"] = run["results"]
+    report["discovery"] = discovery(tools, directory / "discovery")
     return report
+
+
+def discovery(tools, directory):
+    """Compare fresh and warm manifests with ordinary suite evaluation in a child."""
+    directory.mkdir()
+    path = directory / "Names.fai"
+    header = "module Names\n// λ\n"
+    body = "let body _ =\n  let _ = Expect.fail \"unused\"\n  Test.pass\n"
+    signature = "tests : Test.Suite Test.Context { }\nlet tests = "
+    group = ('Test.describe "π" [Test.focus (Test.test "first" body),'
+             ' Test.skip "later" (Test.test "second" (fun _ -> Test.pass))]\n')
+    literal = header + body + signature + group
+    initializer = header + 'let body =\n  let _ = 1 / 0\n  fun _ -> Test.pass\n' + signature + group
+    replies = {}
+    with scalar.session(tools, directory / "warm") as process:
+        for label, source, options in (
+                ("literal", literal, []), ("same", literal, []),
+                ("focused", literal, ["--deny-focused"]),
+                ("renamed", literal.replace('"first"', '"new λ"'), []),
+                ("duplicate", literal.replace('"second"', '"first"'), []),
+                ("initializer", initializer, []), ("repair", literal, [])):
+            path.write_text(source, encoding="utf-8")
+            args = ["--list", *options]
+            warm = worker(scalar.exchange(process, "test", [*args, path])[0])
+            full = tools.worker("test", directory / label, [path], args, mode="full-discovery")
+            check(warm["ok"] == full["ok"] and warm["results"] == full["results"]
+                  and warm["compilation"]["warnings"] == full["compilation"]["warnings"],
+                  f"{label}: discovery differs from ordinary evaluation")
+            check(warm["ok"] == (label in {"literal", "same", "renamed", "repair"}),
+                  f"{label}: unexpectedly accepted or rejected suite")
+            if label == "same":
+                check(warm["compilation"]["work"]["executions"] == 0,
+                      "repeated listing recomputed compiler queries")
+            if label == "literal":
+                check([row["code"] for row in warm["compilation"]["warnings"]] == ["FAI6011"],
+                      "listing lost the discarded check in the deferred body")
+            if label == "initializer":
+                check(any(row["code"] == "FAI6008" and "division by zero" in row["message"]
+                          for row in warm["results"]), "a function-valued initializer was not forced")
+                check(warm["discoveryUnits"] == full["discoveryUnits"], "unexpected initializer projection")
+            replies[label] = warm["results"]
+    check(replies["literal"] == replies["same"] == replies["repair"] != replies["renamed"],
+          "wrong manifest after rename or repair")
+    return replies
 
 
 def started_session(process, files):

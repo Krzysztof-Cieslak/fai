@@ -18,15 +18,13 @@ let tokenId value =
 
 let token value = number (tokenId value)
 
-let storage slot values =
-  match slot with
-  | Some (id, _) -> tokenId id :: values
-  | None -> values
+let storage slots values =
+  let add pair rest =
+    let (id, _) = pair
+    tokenId id :: rest
+  List.foldr add values slots
 
-let cleanup slot drops =
-  match slot with
-  | Some id -> tokenId id :: drops
-  | None -> drops
+let cleanup slots drops = List.append (List.map tokenId slots) drops
 
 let useArg fn pair =
   match pair with

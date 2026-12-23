@@ -1,9 +1,10 @@
 //! Bounded Cranelift compilation cache for workers in one private session.
 //!
 //! Only the parent compiler opts in, using its own fresh work directory.
-//! The file contains relocatable stencils, never process addresses, argument
-//! vectors, library handles, user data or execution results. Treat the work
-//! directory as trusted compiler storage, like the native object cache.
+//! The file contains relocatable stencils and code with symbolic references.
+//! It retains no process addresses, argument vectors, library handles or
+//! execution results. Treat the work directory as trusted compiler storage,
+//! like the native object cache.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -14,9 +15,9 @@ use std::path::Path;
 use cranelift_codegen::incremental_cache::CacheKvStore;
 use sha2::{Digest, Sha256};
 
-const MAGIC: &[u8] = b"FAIJIT01";
+const MAGIC: &[u8] = b"FAIJIT02";
 const MAX_FILE: usize = 32 << 20;
-const MAX_ENTRY: usize = 2 << 20;
+pub(crate) const MAX_ENTRY: usize = 2 << 20;
 const MAX_KEYS: usize = 65_536;
 const CHECKSUM: usize = 32;
 const PREFIX: usize = 32 + 4;
@@ -54,6 +55,16 @@ impl CacheKvStore for Lookup<'_> {
 }
 
 impl Cache {
+    pub(crate) fn native(&self, key: &Key) -> Option<&[u8]> {
+        self.entries.get(key).map(Vec::as_slice)
+    }
+
+    pub(crate) fn save_native(&mut self, key: Key, bytes: Vec<u8>) {
+        if (1..=MAX_ENTRY).contains(&bytes.len()) {
+            self.add(Addition(key, bytes));
+        }
+    }
+
     pub(crate) fn lookup(&self) -> Lookup<'_> {
         Lookup { source: self, addition: None }
     }

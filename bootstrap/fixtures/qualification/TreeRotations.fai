@@ -1,0 +1,43 @@
+module TreeRotations
+
+// Insert in descending, ascending and alternating adjacent order. The
+// final ordering exercises the inner-child case of a rotation.
+let key order n =
+  if order < 0 then -n else if order > 0 then n else if n % 2 = 0 then n - 1 else n + 1
+
+let dict order n values =
+  if n <= 0 then values else dict order (n - 1) (Dict.insert (key order n) (3 * n) values)
+
+let set order n values =
+  if n <= 0 then values else set order (n - 1) (Set.insert (key order n) values)
+
+let audit order n entries keys total =
+  if n <= 0 then
+    total
+  else
+    let k = key order n
+    let found = Dict.getOr (-1) k entries
+    if found <> 3 * n || not (Set.member k keys) then
+      -1
+    else
+      audit order (n - 1) entries keys (total + found)
+
+let check order =
+  let entries = dict order 512 Dict.empty
+  let keys = set order 512 Set.empty
+  let more = Dict.insert 0 42 entries
+  let extended = Set.insert 0 keys
+  if Dict.size entries <> 512 || Set.size keys <> 512 then
+    -2
+  else if Dict.member 0 entries || Set.member 0 keys then
+    -3
+  else if Dict.getOr 0 0 more <> 42 || not (Set.member 0 extended) then
+    -4
+  else
+    audit order 512 entries keys 0
+
+public main : Runtime -> Unit / { Console }
+let main runtime =
+  let _ = runtime.console.writeLine (Int.toString (check 1))
+  let _ = runtime.console.writeLine (Int.toString (check (-1)))
+  runtime.console.writeLine (Int.toString (check 0))

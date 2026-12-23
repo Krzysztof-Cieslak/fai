@@ -178,12 +178,15 @@ def token_id(value):
 
 
 def storage(block):
-    entry = block["storage"]
-    if entry is None:
-        return {}
-    key, width = entry
-    check(type(width) is int and width > 0, "invalid incoming token size")
-    return {token_id(key): width}
+    entries = block["storage"]
+    check(isinstance(entries, list) and len(entries) <= 3, "invalid storage slot count")
+    tokens = {}
+    for key, width in entries:
+        check(type(width) is int and width > 0, "invalid incoming token size")
+        index = token_id(key)
+        check(index not in tokens, "duplicate storage slot")
+        tokens[index] = width
+    return tokens
 
 
 def steps(block, types, tracked, calls, tokens):
@@ -520,20 +523,21 @@ def project(fn, calls):
             check(exit == ["trap"], "unknown control-flow exit")
         outgoing = [i for i in reversed(consumed) if i in tracked] + retained
         paths = []
-        check(len(block["free"]) == 2 and (len(targets) == 2 or block["free"][1] is None),
+        check(len(block["free"]) == 2 and all(isinstance(keys, list) for keys in block["free"])
+              and (len(targets) == 2 or not block["free"][1]),
               "invalid token cleanup paths")
         for index, (target, drops) in enumerate(targets):
             remaining = tokens.copy()
-            release = block["free"][index]
-            if release is not None:
-                key = token_id(release)
+            release = [token_id(k) for k in block["free"][index]]
+            for key in release:
                 check(key in remaining, "free of an unavailable token")
                 remaining.pop(key)
-                drops = [key, *drops]
             expected = {} if target is None else storage(blocks[target])
             check(remaining == expected, "unbalanced token transfer or mismatched width")
             inherited = [] if target is None else blocks[target]["inherited"]
-            transfers = [*remaining, *[i for i in inherited if i in owners], *outgoing]
-            paths.append({"drops": drops, "transfers": transfers})
+            # The successor's storage slots determine the order of the
+            # block arguments, independently of the order of the resets.
+            transfers = [*expected, *[i for i in inherited if i in owners], *outgoing]
+            paths.append({"drops": [*release, *drops], "transfers": transfers})
         result.append({"id": label, "params": incoming, "paths": paths, "steps": actions})
     return {"id": fn["id"], "borrowed": sig["borrowed"], "blocks": result}

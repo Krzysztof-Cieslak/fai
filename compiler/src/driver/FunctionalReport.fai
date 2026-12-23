@@ -68,6 +68,7 @@ let render run objects program times =
     ("revision", Int.toString (Query.revision run.db)),
     ("retained", Int.toString (Query.retained run.db)),
     ("diagnostics", JsonText.array (List.map ScalarReport.diagnostic run.output.diagnostics)),
+    ("warnings", JsonText.array (List.map ScalarReport.diagnostic run.output.warnings)),
     ("signatures", JsonText.object (List.map signature (Dict.toList signatures))),
     ("locals", JsonText.object locals),
     ("work", work run.trace),

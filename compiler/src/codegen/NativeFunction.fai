@@ -22,7 +22,7 @@ type Context = {
   prefix : List Int,
   scalarCalls : Set Int,
   scalars : NativeScalar.Facts,
-  storage : Dict Int Owned.Token,
+  storage : Dict Int (List Owned.Token),
   texts : Dict Int Bytes,
   traps : Set Int,
   unique : Set Int
@@ -55,7 +55,7 @@ let token state source =
 // though each predecessor calls it by the same owner ID.
 let supply ctx state target args =
   match Dict.get target ctx.storage with
-  | Some key -> Dict.getOr (-1) key state.tokens :: args
+  | Some keys -> List.foldr (fun key rest -> Dict.getOr (-1) key state.tokens :: rest) args keys
   | None -> args
 
 callback : Context -> Int -> Option Int
@@ -330,22 +330,22 @@ let label labels id = Dict.getOr { id = -1, params = [] } id labels
 // A branch owns all values needed on either path. Cleanup belongs on the
 // selected edge, after the predicate has been consumed.
 let release state storage builder =
-  match token state storage with
-  | None -> builder
-  | Some value ->
+  let free current key =
     let sig = Machine.signature "fai_free_reuse" [Machine.I64] []
-    let (_, next) = Flow.apply [] (Machine.Call sig [value]) builder
+    let value = Dict.getOr (-1) key state.tokens
+    let (_, next) = Flow.apply [] (Machine.Call sig [value]) current
     next
+  List.foldl free builder storage
 
 let cleanup target drops storage builder =
-  if List.isEmpty drops && Option.isNone storage then
+  if List.isEmpty drops && List.isEmpty storage then
     (target, builder)
   else
     let (edge, next) = Flow.reserve [] builder
     (edge, next)
 
 let trampoline state drop start target args drops storage builder =
-  if List.isEmpty drops && Option.isNone storage then
+  if List.isEmpty drops && List.isEmpty storage then
     builder
   else
     let after = List.foldl drop (release state storage (Flow.enter start builder)) drops
@@ -450,8 +450,9 @@ let emitBlock ctx state block =
     if block.label.id = 0 then
       (List.drop (List.length ctx.prefix) entry.params, state.tokens)
     else
-      match block.storage with
-      | Some (key, _) -> (List.tail entry.params, Dict.singleton key (first entry.params))
+      match Dict.get block.label.id ctx.storage with
+      | Some keys ->
+        (List.drop (List.length keys) entry.params, Dict.fromList (List.zip keys entry.params))
       | None -> (entry.params, Dict.empty)
   let table = install ctx.fn.original.repr state.registers block.label.params params
   let initial =
@@ -480,7 +481,8 @@ let reserve repr prefix blocks table builder =
     let params =
       if block.label.id = 0 then
         List.append prefix args
-      else if Option.isSome block.storage then Machine.I64 :: args else args
+      else
+        List.foldr (fun _ rest -> Machine.I64 :: rest) args block.storage
     let (label, next) = Flow.reserve params builder
     reserve repr prefix rest (Dict.insert block.label.id label table) next
 
@@ -513,12 +515,16 @@ let expand pair =
   | (skip, rep) -> List.map (fun _ -> skip) (NativeLayout.lanes rep)
 
 let storage slots block =
-  match block.storage with
-  | Some (key, _) -> if block.label.id = 0 then slots else Dict.insert block.label.id key slots
-  | None -> slots
+  if block.label.id = 0 || List.isEmpty block.storage then
+    slots
+  else
+    let keyOf pair =
+      let (key, _) = pair
+      key
+    Dict.insert block.label.id (List.map keyOf block.storage) slots
 
 let trap labels block =
-  if block.exit = Anf.Trap && List.isEmpty block.steps && Option.isNone block.storage then
+  if block.exit = Anf.Trap && List.isEmpty block.steps && List.isEmpty block.storage then
     Set.insert block.label.id labels
   else
     labels

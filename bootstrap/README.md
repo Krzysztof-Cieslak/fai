@@ -34,7 +34,11 @@ demonstrate compatibility with the compiler sources. Keep the old revision
 available in Git.
 
 `check` formats in check-only mode, checks and tests the private package with
-its frozen graph, then builds `target/bootstrap/stage1/fai-boot`. It runs that
+its frozen graph, then builds `target/bootstrap/stage1/fai-boot`. The Rust
+compiler retains an independent lowered program for each selected suite.
+To bound that storage, the harness runs at most two test files concurrently,
+each in a fresh process against the complete, unmodified package. Each
+invocation forbids focus and uses seed 42, 128 trials and size 100. It runs that
 binary in a fresh directory and verifies success and error responses. `main`
 returns `Unit`; process success alone cannot establish request success.
 `--fai /absolute/path/to/fai` checks compatibility with another compiler, as
@@ -365,6 +369,36 @@ failed comparison, keep the failed run, verify the original seed and build
 in a new directory. Neither installation nor the public release channel is
 changed by this workflow.
 
+## Timing implementation edits
+
+On Linux x86-64, start from a clean committed checkout with the pinned
+toolchain and Cargo dependencies available offline. Use the directory
+containing `candidate.json` from the matching native comparison:
+
+```sh
+python3 -B scripts/bootstrap_feedback.py "/path/to/relocated candidate" --jobs 4
+```
+
+The script verifies the candidate against both source inventories, extracts
+the commit to scratch storage and times the implementations in sequence.
+Each workload has a setup run, an unchanged read, then five distinct edits
+and their repairs. A backend edit replaces integer addition with subtraction,
+multiplication or one of three shifts. A command edit renames the compiler
+identity command. Each test must fail at the original assertion on the edit
+and pass again after repair. The script exercises linked binaries outside
+the timed interval, checking the requested name or a compiled arithmetic
+probe. It rejects extra object emissions and inference work on a local edit.
+
+The table reports wall-clock medians for the five edits. Diagnostics time
+a request in a live Fai workspace containing the compiler, tests and benchmark;
+the two Cargo checks select either the backend crate or the complete CLI graph.
+Fai test and build requests use a persistent session and the native `ci` kit
+with allocation counters. Rust uses incremental Cargo `dev` and `test` builds
+with debug information disabled. Each Cargo invocation includes process
+startup. These are developer workflows; they do not measure language-server
+latency or optimized program speed. `target/bootstrap/feedback/run-*/` retains
+individual observations, tool and source identities and host settings.
+
 ## Comparing compiler tests
 
 `python3 -B scripts/bootstrap.py qualify --no-build --part cases` discovers
@@ -438,9 +472,13 @@ on identical sources. The ordinary outcome stays in its original category.
 For example, with permanent data enabled the initial record literal needs
 no allocation and both the unique and shared cases allocate the updated
 record. With `no-static`, the unique input updates in place and the shared
-case allocates one more cell. `no-tokens` exercises the compact constructor
-without a caller-supplied reuse token. `no-borrow` exercises a projected
-field whose parent otherwise stays borrowed.
+case allocates one more cell. The same check covers a three-field constructor
+rebuilt after an unrelated two-field list prefix. Folding nested literal
+lists uses zero runtime cells with static data enabled. `no-static` restores
+the seven list cells required by the Rust guard's positive peak, independent
+of iteration count. `no-tokens` exercises the compact constructor without a
+caller-supplied reuse token. `no-borrow` exercises a projected field whose
+parent otherwise stays borrowed.
 
 Review the generated `observations/coverage.tsv` against the checked-in
 inventory whenever either compiler or its tests change. A change to the
@@ -448,6 +486,15 @@ inventory fails the check until reviewed. [`counterparts.tsv`](counterparts.tsv)
 links individual Rust test names to named cases in `compiler/tests/`.
 The reference run verifies the Rust identities; `suites` checks each linked
 case against actual discovery and execution with the seed and each compiler.
+`seed-reports/` retains the original stdout and stderr per test source.
+`seed.json` indexes those reports by source with a checksum and process
+status. All roots must have the same package and test scope. Duplicate,
+missing, focused, filtered or failed cases invalidate the comparison. Each
+Fai compiler then runs the whole group in one invocation. File order, paths
+and leaf ordinals must agree with the seed. A separate `full-discovery` run
+on generation 2 must find every name and source location in the same order,
+retain the same warnings and run no case. Its unit counts bound those of the
+projected workers.
 The archive checker recomputes these identities, assertion receipts and
 control results from the saved reports. [`client-cases.txt`](client-cases.txt)
 is the separate list of installed-client tests. Keep these counts separate
