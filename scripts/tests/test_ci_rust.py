@@ -118,6 +118,17 @@ class CiBuildConfigurationTests(unittest.TestCase):
         self.assertEqual(workflow.count("run: python scripts/compiler.py fetch-producer"), 2)
         self.assertNotIn("scripts/bootstrap.py", workflow)
 
+    def test_project_edit_properties_use_a_matching_installation_in_both_jobs(self):
+        def assert_project_setup(job):
+            setup, run = job.split("run: cargo nextest run", 1)
+            self.assertIn("FAI_BUILD_PROFILE: ci", setup)
+            self.assertIn("scripts/compiler.py ensure --profile ci --offline", setup)
+            self.assertIn("FAI_BOOTSTRAP_TEST_CLIENT=$client", setup)
+            self.assertIn("--cargo-profile ci --profile proptest", run)
+        workflows = ROOT / ".github/workflows"
+        assert_project_setup((workflows / "ci.yml").read_text().split("\n  proptest:\n", 1)[1])
+        assert_project_setup((workflows / "proptest-nightly.yml").read_text())
+
     def test_native_lint_and_tests_preserve_the_default_feature_boundary(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("run: python scripts/compiler.py check-graph", workflow)

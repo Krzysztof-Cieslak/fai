@@ -52,14 +52,22 @@ def suite(client, project, junit, program=None):
     print(f"{project.name}: {len(cases):,} named Fai tests passed", flush=True)
 
 
-def standard_sites(directory):
-    """Read the exact UTF-8 byte offset of every top-level library contract."""
-    sites = {}
+def source_contracts(directory):
+    """Locate top-level contracts in the tracked source layout, using UTF-8 byte offsets."""
     for path in sorted(directory.rglob("*.fai")):
+        if not path.is_file() or ".fai" in path.relative_to(directory).parts:
+            continue
         for declaration in re.finditer(rb"^(example|forall)(?=:| )", path.read_bytes(), re.M):
-            site = ("\0standard:" + path.stem, declaration.start())
-            check(site not in sites, f"duplicate library site in {path}")
-            sites[site] = declaration[1].decode()
+            yield path, declaration.start(), declaration[1].decode()
+
+
+def standard_sites(directory):
+    """The standard library uses authenticated module keys in its worker reports."""
+    sites = {}
+    for path, start, kind in source_contracts(directory):
+        site = ("\0standard:" + path.stem, start)
+        check(site not in sites, f"duplicate library site in {path}")
+        sites[site] = kind
     return sites
 
 
@@ -102,6 +110,54 @@ def samples(client, project, junit):
     report = cli(client, project, "test", "--seed", "42", "--count", "128", "--deny-focused", "--junit", junit)
     compatibility.check_sample_tests(report)
     print(f"Language samples: {report['passed']} passed, one documented skip", flush=True)
+    # These projects have independent module scopes. The published-json
+    # sample is tied to a released dependency that supports 0.1 and 0.2.
+    for name in ("algorithms", "store", "opaque_aliases", "package_imports"):
+        source = ROOT / "samples" / name
+        copied = project.parent / name
+        for file in source.rglob("*"):
+            if ".fai" in file.relative_to(source).parts:
+                continue
+            if file.is_file() and (file.suffix == ".fai" or file.name == "fai.toml"):
+                destination = copied / file.relative_to(source)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(file, destination)
+        if name == "package_imports":
+            subprocess.run([client, "--no-daemon", "--no-local", "--offline", "-C", copied, "resolve"],
+                           check=True, stdout=subprocess.DEVNULL, timeout=120)
+        check(not cli(client, copied, "fmt", "--check")["changed"], f"{name}: samples need formatting")
+        result = cli(client, copied, "test", "--seed", "42", "--count", "128", "--deny-focused",
+                     "--junit", junit.with_name(f"samples-{name}.xml"))
+        expected = Counter(kind for _, _, kind in source_contracts(copied))
+        executed = Counter(event["kind"] for event in result["events"] if event["status"] == "passed")
+        check(result["ok"] and not result["focused"] and not result["summary"]["filteredOut"]
+              and result["passed"] == result["total"] == sum(expected.values()) > 0 and executed == expected,
+              f"{name}: missing sample contracts")
+        print(f"{name}: {result['passed']} sample contracts passed", flush=True)
+
+
+def transfers(client, work):
+    """Run known answers under one and two workers, including the negative input."""
+    for name, args, expected in (
+        ("HigherOrderNumbers", ["unary", "partial", "binary", "unknown"], "ok:ok:ok:wrong\n"),
+        ("RuntimeTransfer", ["λ", "runtime"], "calls:suspension:buffers:fields:keys:tables\n"),
+    ):
+        project = work / name
+        project.mkdir()
+        source = name + ".fai"
+        shutil.copyfile(ROOT / "bootstrap/fixtures/compatibility" / source, project / source)
+        image = project / ("transfer" + client.suffix)
+        build = cli(client, project, "build", source, "--out", image)
+        check(build["ok"] and Path(build["artifact"]).samefile(image), f"{name}: missing native executable")
+        for count in (1, 2):
+            env = {**os.environ, "FAI_WORKERS": str(count)}
+            for command in ([client, "--no-daemon", "--no-local", "--frozen", "-C", project,
+                             "run", source, "--", *args], [image, *args]):
+                response = subprocess.run(command, env=env, cwd=project, capture_output=True, timeout=180)
+                check(response.returncode == 0 and not response.stderr
+                      and response.stdout.replace(b"\r\n", b"\n") == expected.encode(),
+                      f"{name}, {count} workers: {response.stdout[:250]!r} {response.stderr[:500]!r}")
+        print(f"{name}: JIT and AOT passed with one and two workers", flush=True)
 
 
 def controls(client, kit, info, work):
@@ -142,6 +198,7 @@ def run(client, full):
         suite(client, project / "perceus", junit / "perceus.xml", measure)
         standard(kit, info, work / "standard")
         samples(client, work / "samples", junit / "samples.xml")
+        transfers(client, work)
         with self_hosted.link_environment(info["target"], os.environ):
             linker = os.environ["FAI_LINKER"] if suffix else shutil.which(os.environ.get("CC", "cc"))
             check(linker, "native linker unavailable")

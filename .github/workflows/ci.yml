@@ -477,6 +477,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       PROPTEST_CASES: '4096'
+      FAI_BUILD_PROFILE: ci
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -488,6 +489,11 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
+      - name: Assemble the compiler for project edit properties
+        run: |
+          python scripts/compiler.py fetch-producer
+          client="$(python scripts/compiler.py ensure --profile ci --offline)"
+          echo "FAI_BOOTSTRAP_TEST_CLIENT=$client" >> "$GITHUB_ENV"
       - run: cargo nextest run --locked --cargo-profile ci --profile proptest
       - name: Test summary
         if: always()

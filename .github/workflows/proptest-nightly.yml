@@ -32,6 +32,7 @@ jobs:
     timeout-minutes: 120
     env:
       PROPTEST_CASES: ${{ github.event.inputs.cases || '16384' }}
+      FAI_BUILD_PROFILE: ci
     steps:
       - uses: actions/checkout@v4
 
@@ -52,8 +53,13 @@ jobs:
         with:
           tool: nextest
 
+      - name: Assemble the compiler for project edit properties
+        run: |
+          python scripts/compiler.py fetch-producer
+          client="$(python scripts/compiler.py ensure --profile ci --offline)"
+          echo "FAI_BOOTSTRAP_TEST_CLIENT=$client" >> "$GITHUB_ENV"
       - name: Property tests (deep)
-        run: cargo nextest run --locked --profile proptest
+        run: cargo nextest run --locked --cargo-profile ci --profile proptest
 
       - name: Test summary
         if: always()
