@@ -341,7 +341,7 @@ accepts `--directory PATH` pointing to an extracted evidence archive.
 | `tests` | A compiler command edit breaks a named test, then a repair restores it. Fresh and warm diagnostics and test observations must agree. |
 | `suites` | Run the private compiler tests with the pinned seed and all three compilers, checking the entire set of case identities |
 | `cases` | Run the selected Rust compiler tests, replay their inputs and supported assertions against generation 2, and compare the resulting coverage inventory |
-| `clients` | Run the original CLI and native integration tests against a relocated installation using generation 3 |
+| `clients` | Run the original CLI, native and language-server integration tests against a relocated installation using generation 3 |
 
 `controls` relinks the same native objects with a release runtime for
 timing. An assertion-enabled runtime reports Fai allocations, copies,
@@ -416,6 +416,12 @@ literals. It checks the SDK sources and takes no source text from the test.
 The harness checks both the original and relocated source hashes. An
 independent adapter test also emits the Fai-generated ARM64 COFF request
 for the Rust object-reader assertion.
+The same test executable has a separate, literal set of twelve visibility
+fixtures. It checks synthetic library and user origins in memory. The host
+matches hashes of both source files before and after relocating the library
+module names, maps each primary range back to the original UTF-8 bytes and
+compares the code, severity and message. The Rust assertion then receives
+the measured diagnostics. No disk source or display path obtains this role.
 
 The comparison retains several kinds of evidence:
 
@@ -480,6 +486,25 @@ of iteration count. `no-tokens` exercises the compact constructor without a
 caller-supplied reuse token. `no-borrow` exercises a projected field whose
 parent otherwise stays borrowed.
 
+The [difference checks](../scripts/bootstrap_differences.py) retain the owned
+definition and the native batch for each reviewed code difference. The archive
+reader rechecks their digests and verifies the reason for the disagreement:
+
+| Observation | What the Fai implementation checks |
+|---|---|
+| Nullary Float initializer | One call returns `f64` directly. There is no load or bit cast. |
+| Array append and overwrite | Cranelift prints `store` without a suffix. The batch carries the word or `f64` operand type, byte offsets, bounds and ownership branches. |
+| Three- and four-field constructors | A leading token supplies storage for the compact constructor. The `no-tokens` control reaches the original argument count. |
+| Generic drops | Each discarded value has an immediate check followed by an atomic immortal-header check before the runtime release. |
+| Tree search | The caller owns the root and the search borrows both descendants. No local root decrement is needed. |
+| Single-buffer update | One layout test runs inside the loop and supplies the update. |
+| Row division | The offset and integer use raw registers. The zero fault and signed division remain, and the original instruction predicate passes. |
+| Parent and field lifetime | The parent is borrowed and only the escaping field is acquired. |
+| Repeated sum | Both uses read the same unboxed result. The reference graph has an additional duplication. |
+
+An unrelated failure of the same assertion must fail review. These checks
+and the independently executed Fai cases leave the original outcomes visible.
+
 Review the generated `observations/coverage.tsv` against the checked-in
 inventory whenever either compiler or its tests change. A change to the
 inventory fails the check until reviewed. [`counterparts.tsv`](counterparts.tsv)
@@ -499,6 +524,32 @@ The archive checker recomputes these identities, assertion receipts and
 control results from the saved reports. [`client-cases.txt`](client-cases.txt)
 is the separate list of installed-client tests. Keep these counts separate
 from the source-package tests and optional property runs.
+
+### Native integration assertions
+
+Some Rust tests construct arrays or other runtime values themselves and
+pass them to a compiled function. Their assertions can examine pointer
+identity, sharing, full-width numeric values, allocation counts and the
+release of individual results. Comparing stdout alone would miss these checks.
+
+The `cases` comparison also builds the opt-in `retained_images` test target.
+It includes the original integration modules by path. For each selected test
+one process uses the Rust compiler and records the exact source group,
+standard-library digests, controls and exported function lookups. Generation 2
+then checks the group and constructs the launcher and exported functions.
+The harness validates their instruction batches, ownership and synthesized
+loops. A second process links those images through the native adapter.
+The original test supplies the actual inputs and runs its assertions on the
+returned values. A program test instead invokes the image's entry and runtime
+builder. Both processes have the same property seed.
+
+The runner checks the ordered image requests, counts of each closure lookup,
+and the digest of each linked image. Missing images, fallback to a different
+implementation, changed test names and silent skips fail the comparison.
+The [test inventory](retained-cases.txt) is separate from the internal query,
+instruction and allocation reports. The installed language-server assertions
+use the same editor requests as the ordinary in-process tests, transported over
+the relocated client's `fai lsp` stdio endpoint. Each session must exit cleanly.
 
 ## Optimization coverage
 

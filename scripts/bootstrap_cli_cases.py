@@ -1,4 +1,4 @@
-"""Run Cargo's CLI and native integration assertions against the installed self-build."""
+"""Run CLI, editor and native integration assertions against the installed self-build."""
 
 import json
 import os
@@ -25,6 +25,8 @@ def suites(root):
         targets[f"fai-cli::{path.stem}"] = path
     for name in ("cli", "native"):
         targets[f"fai-tests::{name}"] = root / f"crates/fai-tests/tests/{name}.rs"
+    for path in sorted((root / "crates/fai-lsp/tests").glob("*.rs")):
+        targets[f"fai-lsp::{path.stem}"] = path
     return targets
 
 
@@ -32,7 +34,9 @@ def artifacts(root, profile, targets):
     # Use the current Cargo invocation as the sole authority on binary
     # identity. Several versions of a test can coexist in target/*/deps.
     args = ["cargo", "test", "--locked", "--no-run", "--profile", profile,
-            "--message-format=json-render-diagnostics", "-p", "fai-cli", "-p", "fai-tests"]
+            "--message-format=json-render-diagnostics"]
+    for package in sorted({group.partition("::")[0] for group in targets}):
+        args.extend(["-p", package])
     for name in sorted({path.stem for path in targets.values()}):
         args.extend(["--test", name])
     raw = subprocess.check_output(args, cwd=root, env={**os.environ, "FAI_BUILD_PROFILE": profile},
@@ -106,7 +110,7 @@ def exercise(root, kit, group, binary, names, identity, folder):
     info = json.loads(subprocess.check_output([*prefix, client, "build-info"], timeout=30))
     check(info == identity, f"{group}: integration executable resolves to a different installation")
     args = [*prefix, "/tests/suite", "--test-threads=1", "--exact"]
-    if group.startswith("fai-tests::"):
+    if not group.startswith("fai-cli::"):
         # Observe invocation receipts without mixing them into the captured
         # compiler stdout and stderr asserted by each test.
         args.append("--show-output")

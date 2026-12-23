@@ -318,16 +318,17 @@ let revision standard paths db =
 // A space measurement calls a public function through its uniform closure,
 // outside startup and teardown. Use the ordinary launcher and include the
 // exported roots even when the test program's main does no work.
-internal image : NativeTarget.Target -> List String -> String -> FunctionalBackend.Database -> FunctionalBackend.Database * String
-let image target standard path db =
-  let paths = path :: standard
+internal image : NativeTarget.Target -> List String -> String -> List String -> FunctionalBackend.Database -> FunctionalBackend.Database * String
+let image target standard path others db =
+  let sources = path :: others
+  let paths = List.append sources standard
   let executable =
-    FunctionalWorkspace.selected (ScalarWorkspace.Executable path) paths [path] None db
+    FunctionalWorkspace.selected (ScalarWorkspace.Executable path) paths sources None db
   if not (List.isEmpty executable.output.diagnostics) then
     (executable.db, ProjectReply.checked executable)
   else
     let exports =
-      FunctionalWorkspace.selected ScalarWorkspace.Objects paths [path] (Some [path]) executable.db
+      FunctionalWorkspace.selected ScalarWorkspace.Objects paths sources (Some [path]) executable.db
     if not (List.isEmpty exports.output.diagnostics) then
       (exports.db, ProjectReply.checked exports)
     else

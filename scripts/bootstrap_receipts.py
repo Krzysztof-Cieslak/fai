@@ -9,6 +9,7 @@ import bootstrap_cli_cases as clients
 from bootstrap_native import check
 from bootstrap_observations import same
 import bootstrap_rebuild as rebuild
+import bootstrap_retained as retained
 import bootstrap_services as services
 import bootstrap_verify as verify
 import compiler
@@ -87,7 +88,7 @@ def comparisons(directory, summary, inputs, expected_cases):
     cases.verify_counterparts(groups, expected_cases)
     rows, observed = cases.summarize(corpus, results, groups)
     same("compiler case observations", observed,
-         {k: v for k, v in summary.items() if k not in {"compiler", "reference"}})
+          {k: v for k, v in summary.items() if k not in {"compiler", "reference", "retained"}})
     check(summary["reference"].keys() == corpus.keys(), "incomplete Rust binary selection")
     cases.compare_inventory(directory / "coverage.tsv", rows)
     check(compiler.file_digest(directory / "coverage.tsv") == inputs["inventory"], "coverage differs")
@@ -117,7 +118,7 @@ def installed(directory, summary, inputs):
           "incorrect installed tool identity")
     inventory = []
     for group, record in summary["binaries"].items():
-        check(re.fullmatch(r"fai-(?:cli|tests)::[a-z0-9_]+", group), "invalid integration binary name")
+        check(re.fullmatch(r"fai-(?:cli|tests|lsp)::[a-z0-9_]+", group), "invalid integration binary name")
         folder = directory / group.replace("::", "-")
         results = read(folder / "cases.json")
         check(rebuild.digest(results) == record["results"] and len(results) == record["count"] > 0,
@@ -169,7 +170,13 @@ def verify_all(directory, report, summaries):
           "different compiler test mappings")
     generations = report["generations"]
     check(summaries["cases"]["compiler"] == generations["two"]["executable"]
+          and summaries["cases"]["retained"]["compiler"] == generations["two"]["executable"]
           and summaries["clients"]["manifest"]["compiler"] == generations["three"]["executable"],
           "comparison used another compiler")
     comparisons(folders["cases"], summaries["cases"], indices["cases"]["inputs"], expected)
+    manifest = directory.parent.parent.parent / "sdk" / report["sdk"] / "manifest.json"
+    check(compiler.file_digest(rebuild.regular(manifest)) == report["sdk"], "retained image SDK changed")
+    checked = retained.verify(folders["cases"] / "retained", retained.standard(read(manifest)),
+                              indices["cases"]["inputs"]["retained"])
+    same("retained integration assertions", summaries["cases"]["retained"], checked)
     installed(folders["clients"], summaries["clients"], indices["clients"]["inputs"])

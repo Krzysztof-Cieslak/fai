@@ -2868,7 +2868,7 @@ fn internal_type_is_usable_from_a_same_origin_file() {
     let a = "module A\n\ninternal type Box = Int\n";
     let b = "module B\n\ng : A.Box -> A.Box\nlet g x = x\n";
     let (db, f) = std_origin_db(&[("A.fai", a), ("B.fai", b)]);
-    let cs = check_codes(&db, f[1]);
+    let cs = origin_codes(&db, f[1]);
     assert!(cs.is_empty(), "same-origin internal type resolves cleanly: {cs:?}");
 }
 
@@ -2882,10 +2882,21 @@ fn internal_type_is_hidden_from_another_origin() {
         "module User\n\ng : A.Box -> A.Box\nlet g x = x\n".to_owned(),
     );
     let user = db.source_file(id).unwrap();
-    let cs = check_codes(&db, user);
+    let cs = origin_codes(&db, user);
     assert!(
         cs.contains(&"FAI2020".to_owned()),
         "cross-origin internal type is FAI2020, got {cs:?}"
     );
     assert!(!cs.contains(&"FAI3008".to_owned()), "not a bare unknown-type error: {cs:?}");
+}
+
+fn origin_codes(db: &dyn Db, file: SourceFile) -> Vec<String> {
+    let errors = check_file::accumulated::<Diag>(db, file);
+    if !fai_test_cases::enabled() {
+        return errors.iter().map(|d| d.0.code.as_str().to_owned()).collect();
+    }
+    fai_test_cases::origin_diagnostics(db, file, "originTypes", errors.iter().map(|d| &d.0))
+        .into_iter()
+        .map(|(code, ..)| code)
+        .collect()
 }

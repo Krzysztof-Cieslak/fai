@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 import bootstrap_observations as obs
+import bootstrap_origins as origins
 from bootstrap_native import check
 import bootstrap_rebuild as rebuild
 import bootstrap_services as services
@@ -115,11 +116,11 @@ def coff_case(case):
 def adapter_tests(root, profile):
     check(profile in compiler.PROFILES, "unknown adapter build profile")
     args = ["cargo", "test", "--locked", "--profile", profile, "-p", "fai-clif-adapter",
-            "--bin", "fai-clif-adapter", "--no-run", "--message-format=json-render-diagnostics"]
+            "--lib", "--no-run", "--message-format=json-render-diagnostics"]
     built = subprocess.check_output(args, cwd=root, timeout=3600)
     [binary] = [Path(item["executable"]) for item in map(json.loads, built.splitlines())
                 if item["reason"] == "compiler-artifact" and item.get("executable")
-                and item["target"]["name"] == "fai-clif-adapter"]
+                and item["target"]["name"] == "fai_clif_adapter"]
     return binary
 
 
@@ -145,11 +146,14 @@ def prepare(root, tools, corpus, destination):
                  if case["library"] == "fixture"}
     objects = [case for group in corpus.values() for cases in group.values() for case in cases
                if case["kind"] == "nativeObject"]
-    if not requested and not objects:
-        return {}, None
+    origin_inputs = {rebuild.digest(origins.identify(case)[0])
+                     for group in corpus.values() for cases in group.values() for case in cases
+                     if case["library"] == "origin"}
+    if not requested and not objects and not origin_inputs:
+        return {}, None, {}
     check(not objects or (len(objects) == 1 and coff_case(objects[0])), "unknown object case")
     fixtures = root / "bootstrap/fixtures/intrinsics"
-    sources = [fixtures / "IntrinsicChecks.fai", fixtures / "IntrinsicSources.fai",
+    sources = [fixtures / "IntrinsicChecks.fai", fixtures / "IntrinsicSources.fai", fixtures / "OriginSources.fai",
                root / "compiler/tests/NativeTargetTests.fai",
                *services.compiler_files(root)[1:]]
     inventory = {str(p.relative_to(root)): compiler.file_digest(p) for p in sources}
@@ -165,7 +169,10 @@ def prepare(root, tools, corpus, destination):
             subprocess.run([program, tools.sdk], stdout=stream, check=True, timeout=600)
             stream.seek(0)
             header = json.loads(stream.readline())
-            check(header.keys() == {"coff"}, "missing native target test request")
+            check(header.keys() == {"coff", "origins"}, "incomplete fixture driver reply")
+            origin_rows = origins.index(header["origins"])
+            check(origin_inputs <= origin_rows.keys(), "unrecognized synthetic module contents")
+            inputs["origins"] = sorted(origin_rows)
             if objects:
                 sdk = json.loads((tools.sdk / "manifest.json").read_bytes())
                 inputs["coff"] = coff(root, header["coff"], folder, sdk["compiler"]["profile"])
@@ -179,4 +186,4 @@ def prepare(root, tools, corpus, destination):
                 results[identity] = observation
     check(requested <= results.keys(), f"unknown intrinsic fixture: {requested - results.keys()}")
     inputs["sources"] = sorted(results)
-    return results, inputs
+    return results, inputs, origin_rows

@@ -46,6 +46,31 @@ fn resolve_diags(db: &dyn Db, file: SourceFile) -> Vec<fai_diagnostics::Diagnost
     errors
 }
 
+// Preserve the original assertions on diagnostic severity, code, text
+// and primary span when checking synthetic standard-library observations.
+fn origin_diags(db: &dyn Db, file: SourceFile) -> Vec<fai_diagnostics::Diagnostic> {
+    use fai_diagnostics::Diagnostic;
+    use fai_span::{ByteOffset, Span, TextRange};
+
+    let errors = resolve::accumulated::<Diag>(db, file);
+    if !fai_test_cases::enabled() {
+        return errors.into_iter().map(|d| d.0.clone()).collect();
+    }
+    fai_test_cases::origin_diagnostics(db, file, "originResolution", errors.iter().map(|d| &d.0))
+        .into_iter()
+        .map(|(code, level, start, end, message)| {
+            let id = crate::CODES.iter().find(|item| item.code.as_str() == code).unwrap().code;
+            let severity = match level.as_str() {
+                "error" => Severity::Error,
+                "warning" => Severity::Warning,
+                _ => panic!("unexpected resolution severity: {level}"),
+            };
+            let range = TextRange::new(ByteOffset::new(start), ByteOffset::new(end));
+            Diagnostic::new(id, severity, message, Span::new(file.source(db), range))
+        })
+        .collect()
+}
+
 fn codes(diags: &[fai_diagnostics::Diagnostic]) -> Vec<&str> {
     diags.iter().map(|d| d.code.as_str()).collect()
 }
@@ -466,7 +491,7 @@ fn shadowing_prelude_warns() {
             "#},
         ),
     ]);
-    let diags = resolve_diags(&db, files[1]);
+    let diags = origin_diags(&db, files[1]);
     let warn = diags.iter().find(|d| d.code.as_str() == "FAI2010");
     assert!(warn.is_some(), "expected shadow warning, got {:?}", codes(&diags));
     assert_eq!(warn.unwrap().severity, Severity::Warning);
@@ -483,7 +508,7 @@ fn standard_library_module_may_use_prim() {
             let neg b = Prim.not b
         "#},
     )]);
-    let diags = resolve_diags(&db, files[0]);
+    let diags = origin_diags(&db, files[0]);
     assert!(diags.is_empty(), "a std module may use Prim, got {:?}", codes(&diags));
 }
 
@@ -542,7 +567,7 @@ fn prim_unknown_intrinsic_is_unbound() {
             let f x = Prim.nope x
         "#},
     )]);
-    let diags = resolve_diags(&db, files[0]);
+    let diags = origin_diags(&db, files[0]);
     assert!(diags.iter().any(|d| d.code.as_str() == "FAI2001"), "got {:?}", codes(&diags));
 }
 
@@ -1035,7 +1060,7 @@ fn internal_value_is_visible_to_a_same_origin_file() {
         let use x = A.helper x
     "#};
     let (db, files) = std_db_with(&[("A.fai", a), ("B.fai", b)]);
-    let diags = resolve_diags(&db, files[1]);
+    let diags = origin_diags(&db, files[1]);
     assert!(diags.is_empty(), "same-origin internal use is fine: {:?}", codes(&diags));
 }
 
@@ -1056,7 +1081,7 @@ fn internal_value_is_hidden_from_another_origin() {
     let (mut db, _) = std_db_with(&[("A.fai", a)]);
     let user_id = db.add_source("User.fai".into(), user.to_owned());
     let user_file = db.source_file(user_id).unwrap();
-    let diags = resolve_diags(&db, user_file);
+    let diags = origin_diags(&db, user_file);
     assert_eq!(codes(&diags), vec!["FAI2020"], "cross-origin internal is FAI2020");
     assert_eq!(primary_text(user, &diags[0]), "A.helper");
     assert!(diags[0].message.contains("internal"), "message: {}", diags[0].message);
@@ -1100,7 +1125,7 @@ fn internal_constructor_is_visible_to_a_same_origin_file() {
         let make = A.MkT 1
     "#};
     let (db, files) = std_db_with(&[("A.fai", a), ("B.fai", b)]);
-    let diags = resolve_diags(&db, files[1]);
+    let diags = origin_diags(&db, files[1]);
     assert!(diags.is_empty(), "same-origin internal ctor use is fine: {:?}", codes(&diags));
 }
 
@@ -1120,7 +1145,7 @@ fn internal_constructor_is_hidden_from_another_origin() {
     let (mut db, _) = std_db_with(&[("A.fai", a)]);
     let user_id = db.add_source("User.fai".into(), user.to_owned());
     let user_file = db.source_file(user_id).unwrap();
-    let diags = resolve_diags(&db, user_file);
+    let diags = origin_diags(&db, user_file);
     assert_eq!(codes(&diags), vec!["FAI2020"], "cross-origin internal ctor is FAI2020");
 }
 
@@ -1140,7 +1165,7 @@ fn internal_opaque_constructor_is_opaque_even_same_origin() {
         let make = A.MkT 1
     "#};
     let (db, files) = std_db_with(&[("A.fai", a), ("B.fai", b)]);
-    let diags = resolve_diags(&db, files[1]);
+    let diags = origin_diags(&db, files[1]);
     assert_eq!(codes(&diags), vec!["FAI2018"], "same-origin internal-opaque ctor is opaque");
 }
 
@@ -1161,7 +1186,7 @@ fn internal_opaque_constructor_is_internal_first_cross_origin() {
     let (mut db, _) = std_db_with(&[("A.fai", a)]);
     let user_id = db.add_source("User.fai".into(), user.to_owned());
     let user_file = db.source_file(user_id).unwrap();
-    let diags = resolve_diags(&db, user_file);
+    let diags = origin_diags(&db, user_file);
     assert_eq!(codes(&diags), vec!["FAI2020"], "origin is checked before opacity");
 }
 
@@ -1235,7 +1260,7 @@ fn public_signature_exposing_a_cross_module_internal_type_is_a_leak() {
         let f x = x
     "#};
     let (db, files) = std_db_with(&[("A.fai", a), ("B.fai", b)]);
-    let diags = resolve_diags(&db, files[1]);
+    let diags = origin_diags(&db, files[1]);
     assert_eq!(codes(&diags), vec!["FAI2015"], "public exposing cross-module internal leaks");
     assert_eq!(primary_text(b, &diags[0]), "A.Secret");
 }

@@ -130,6 +130,31 @@ let outside declaration use =
   let lib = source "Library" (library "lib" []) ("module Library\n" ++ declaration)
   problem [lib, app [("lib", "lib")] ("import lib.Library\n" ++ use)] "FAI2020"
 
+let hiddenTypeSites _ =
+  let lib =
+    source "Library" (library "lib" []) "module Library\ninternal type Box = Int\ninternal type Tag = Int"
+  let text alias =
+    "// λ\nimport lib.Library as " ++ alias ++ "\ng : " ++ alias ++ ".Box -> (" ++ alias ++ ".Tag * " ++ alias ++ ".Box)\nlet g x = (x, x)"
+  let sources alias = [lib, app [("lib", "lib")] (text alias)]
+  let first = cold (sources "First")
+  let after = run (sources "Next") first.db
+  let located alias output =
+    let contents = Bytes.fromString ("module App\n" ++ text alias)
+    let found row =
+      let issue = row.issue
+      let name = Syntax.spelling contents issue.span
+      (row.path, issue.code, issue.span.start, name, issue.message)
+    let at start kind =
+      let name = alias ++ "." ++ kind
+      ("app", "FAI2020", start, name, "the type `" ++ name ++ "` is internal to its package")
+    let n = String.length alias
+    let start =
+      Bytes.length (Bytes.fromString ("module App\n// λ\nimport lib.Library as " ++ alias ++ "\ng : "))
+    let second = start + n + String.length ".Box -> ("
+    let last = second + n + String.length ".Tag * "
+    List.sort (List.map found output.diagnostics) = [at start "Box", at second "Tag", at last "Box"]
+  Expect.isTrue "report each inaccessible type at the current written name" (located "First" first.output && located "Next" after.output && after.output = (cold (sources "Next")).output && first.output = (run (sources "First") after.db).output)
+
 let localNames _ =
   let secret =
     source "Library" (library "lib" []) "module Library\ninternal secret : Int\nlet secret = 42"
@@ -232,6 +257,7 @@ let tests = Test.describe "package module resolution" [
   Test.test "a public signature cannot expose an internal peer type" exposed,
   Test.test "an internal alias cannot appear in a different package" (fun _ ->
     outside "internal type Box = Int" "g : Library.Box -> Library.Box\nlet g x = x"),
+  Test.test "repeated internal types retain each qualified byte range after an alias edit" hiddenTypeSites,
   Test.test "an internal constructor cannot be used in a different package" (fun _ ->
     outside "internal type Box = | Box Int" "let answer = Library.Box 42"),
   Test.test "an internal interface cannot be implemented in a different package" (fun _ ->

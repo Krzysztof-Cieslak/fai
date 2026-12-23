@@ -44,6 +44,15 @@ class ClientReplay(unittest.TestCase):
         self.assertFalse(clients.passed("fai-tests::native", "output", 0, self.log))
         self.assertTrue(clients.passed("fai-tests::native", "output", 0, self.log + clients.MARKER))
 
+    def test_editor_requires_a_completed_stdio_session(self):
+        self.assertFalse(clients.passed("fai-lsp::server", "output", 0, self.log))
+        self.assertTrue(clients.passed("fai-lsp::server", "output", 0, self.log + clients.MARKER))
+
+    def test_editor_uses_the_installed_endpoint(self):
+        command = clients.command(self.root, self.root / "kit", "fai-lsp::server", self.binary, self.version)
+        self.assertEqual(command[command.index("FAI_BOOTSTRAP_TEST_CLIENT") + 1], clients.CLIENT)
+        self.assertIn(self.root / "crates/fai-lsp", command)
+
     def test_ignored_foreign_tool_failure(self):
         self.assertFalse(clients.passed("fai-tests::native", "output", 0,
                                         self.log + clients.MARKER + b"\nskipping: no compiler"))

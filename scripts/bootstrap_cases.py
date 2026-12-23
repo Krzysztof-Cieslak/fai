@@ -13,9 +13,11 @@ import tempfile
 
 from bootstrap_native import check
 import bootstrap_corpus
+import bootstrap_differences as differences
 import bootstrap_history as history
 import bootstrap_intrinsics as intrinsics
 import bootstrap_observations as observations
+import bootstrap_origins as origins
 from bootstrap_observations import Difference, same
 import bootstrap_rebuild as rebuild
 import bootstrap_scalar as scalar
@@ -132,11 +134,12 @@ def read_cases(folder, name, names, *, receipts=False):
                   f"{name}: unexpected observation origin {origin!r}")
             if entry["kind"].startswith("query:"):
                 entry["kind"] = entry["kind"].removeprefix("query:")
-                check(entry["kind"] in observations.QUERIES | history.KINDS | space.KINDS, "unsupported query replay")
+                check(entry["kind"] in observations.QUERIES | history.KINDS | space.KINDS | origins.KINDS.keys(),
+                      "unsupported query replay")
                 entry["query"] = True
             replay = {"replayedIr", "replayedExecution", "replayedQuery"} if receipts else set()
             check(entry["kind"] in observations.FRONT | observations.BACK | observations.EXECUTE
-                  | SYNTAX | history.KINDS | space.KINDS | replay | {"nativeObject"},
+                  | SYNTAX | history.KINDS | space.KINDS | origins.KINDS.keys() | replay | {"nativeObject"},
                   f"{name}: unrecognized assertion {entry['kind']}")
             if entry["kind"] in history.KINDS:
                 check(entry.get("query") and name.startswith("fai-tests::")
@@ -149,7 +152,11 @@ def read_cases(folder, name, names, *, receipts=False):
             paths = [p for p, _ in entry["files"]]
             check(paths and len(set(paths)) == len(paths) and entry["focus"] in paths,
                   f"invalid file group for {name} {test}")
-            check(entry["library"] in {"sdk", "bare", "synthetic", "embedded", "fixture", "object"}, "unknown source origin")
+            check(entry["library"] in {"sdk", "bare", "synthetic", "embedded", "fixture", "object", "origin"},
+                  "unknown source origin")
+            if entry["library"] == "origin" or entry["kind"] in origins.KINDS:
+                check(origins.KINDS.get(entry["kind"]) == name, "wrong origin fixture owner")
+                origins.identify(entry)
             if entry["library"] == "object" or entry["kind"] == "nativeObject":
                 check(name == "fai-codegen" and intrinsics.coff_case(entry), "unknown native object request")
             if entry["library"] == "fixture":
@@ -336,6 +343,7 @@ class Session:
         self.last = None
         self.inspections = {}
         self.fixtures = {}
+        self.origins = {}
         self.fixture_tools = None
         self.measurements = None
         self.control = control
@@ -404,6 +412,14 @@ class Session:
         if kind == "nativeObject":
             check(intrinsics.coff_case(case), "invalid object observation")
             return {"coffObject": 1}, self.fixture_tools["coff"]
+        if kind in origins.KINDS:
+            key = rebuild.digest(origins.identify(case)[0])
+            info = origins.measure(case, self.origins[key])
+            info["driver"] = self.fixture_tools
+            try:
+                return origins.compare(case, info), info
+            except Difference as delta:
+                return {}, {**info, "difference": vars(delta)}
         if case["library"] == "fixture":
             identity = intrinsics.key(case)
             row = self.fixtures[identity]
@@ -432,6 +448,7 @@ class Session:
                 return counts, values
             return counts, {"execution": values}
         row, info = self.inspect(case, paths)
+        info = differences.retain(case, row, info)
         if kind == "retainedResult":
             ident = row["module"] + "." + case["name"]
             control = request(self.process("no-inline"), "inspect", [ident, *paths])
@@ -465,7 +482,7 @@ class Session:
         except Difference as delta:
             if case.get("query"):
                 return {}, {**(info or {}), "answer": answer, "difference": vars(delta)}
-            if kind == "instructions":
+            if kind in {"instructions", "ownershipGraph"}:
                 return {}, {**info, "difference": vars(delta)}
             raise
         if kind == "wholeProgram":
@@ -688,7 +705,8 @@ def run(root, tools, oracle, programs, corpus, directory, *, control=None):
         if any(case["kind"] in space.KINDS for group in corpus.values()
                for cases in group.values() for case in cases):
             active.measurements = space.Worker(root, tools, Path(tmp))
-        active.fixtures, active.fixture_tools = intrinsics.prepare(root, tools, corpus, Path(tmp) / "intrinsics")
+        active.fixtures, active.fixture_tools, active.origins = intrinsics.prepare(
+            root, tools, corpus, Path(tmp) / "intrinsics")
         syntax = syntax_cases(root, corpus, tools, oracle, Path(tmp))
         for binary, group in sorted(corpus.items()):
             by_test = {}
@@ -782,6 +800,14 @@ def inventory(corpus, results, *, check_controls=True):
             for case, item in zip(cases, recorded, strict=True):
                 kind = case["kind"]
                 same("observation kind", kind, item["kind"])
+                if kind in origins.KINDS:
+                    facts = item["evidence"]
+                    observed = origins.measure(case, facts["fixture"])
+                    same("origin fixture answer", observed["answer"], facts["answer"])
+                    check(rebuild.digest(facts["fixture"]["files"]) in facts["driver"]["origins"],
+                          "missing origin fixture binding")
+                    if "difference" not in item:
+                        same("origin checks", origins.compare(case, observed), item["assertions"])
                 if "difference" in item:
                     key = f"{kind}!{item['difference']['observation']}"
                 elif "unavailable" in item:
@@ -972,6 +998,7 @@ def summarize(corpus, results, groups):
     }
     summary["counterparts"] = len(groups)
     summary["workers"] = workers
+    summary["differences"] = differences.reviewed(corpus, results)
     summary["cases"] = rebuild.digest(corpus)
     summary["results"] = rebuild.digest(results)
     return rows, summary

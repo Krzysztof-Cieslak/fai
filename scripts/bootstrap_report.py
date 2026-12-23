@@ -103,10 +103,22 @@ def render(report, generations, checks):
     controls = ", ".join(f"`{mode}`: {count}" for mode, count in sorted(cases["controls"].items()))
     print(f"\nSuccessful source-identical controls ({controls}) are separate from the default "
           "outcomes above. `coverage.tsv` lists the checked facts and all differences.")
+    verified = cases["differences"]
+    check(sum(verified.values()) == sum(g.get("different", 0) for g in cases["suites"].values()),
+          "unaccounted compiler differences")
+    if verified:
+        print("\nVerified causes of differing results: " +
+              ", ".join(f"`{key}`: {n}" for key, n in sorted(verified.items())) + ".")
+    direct = cases["retained"]
+    print(f"\nThe retained-image runner passed {direct['count']:,} additional Rust integration "
+          f"tests, including {direct['properties']:,} property tests. They executed "
+          f"{direct['exports']:,} functions across {direct['programs']:,} source groups. "
+          "The original tests supplied arguments and checked returned values, ownership "
+          "and allocation behavior in the same process as each linked program.")
     clients = checks["clients"]
     check(clients["manifest"]["compiler"] == second["output"]["executable"],
           "integration tests ran against a different compiler")
-    print(f"\nThe installed self-build passed {clients['count']:,} Rust CLI and executable "
+    print(f"\nThe installed self-build passed {clients['count']:,} Rust CLI, editor and executable "
           f"tests across {len(clients['binaries'])} integration binaries.")
     print("\n### Identical-source compiler controls\n")
     controls = checks["controls"]
@@ -169,5 +181,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     root = args.directory.resolve(strict=True)
     report, generations, checks = results(root, args.profile)
+    rebuild.archived(root, report, generations, args.profile)
     receipts.verify_all(root / "rebuilds" / report["directory"] / "qualification", report, checks)
     render(report, generations, checks)

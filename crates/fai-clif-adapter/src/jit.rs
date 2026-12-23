@@ -132,6 +132,103 @@ pub(crate) enum Execution {
     },
 }
 
+fn builder(
+    request: &Request,
+    functions: runtime::Addresses,
+    data: runtime::Addresses,
+) -> Result<JITBuilder> {
+    let isa = emit::isa(target_lexicon::HOST, false, &request.units[0].settings.opt_level)?;
+    let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+    for (name, pointer) in functions.into_iter().chain(data) {
+        builder.symbol(name, pointer);
+    }
+    Ok(builder)
+}
+
+fn link(
+    request: &Request,
+    builder: JITBuilder,
+    storage: Option<&Path>,
+) -> Result<(JITModule, i64, i64)> {
+    let mut module = JITModule::new(builder);
+    let mut cache = storage.map(Cache::open);
+    emit::jit(&mut module, &request.units, cache.as_mut())?;
+    module.finalize_definitions().map_err(Fault::new)?;
+    let entry = address(&module, &request.entry)?;
+    let runtime = address(&module, &request.builder)?;
+    if let (Some(cache), Some(path)) = (cache, storage) {
+        // A cache is optional, including when the private directory is full.
+        let _ = cache.publish(path);
+    }
+    Ok((module, entry, runtime))
+}
+
+/// A trusted compiler test image. Holding the module keeps its code and
+/// data live for the entire period in which the test applies its closures.
+#[cfg(feature = "test-images")]
+pub struct TestImage {
+    module: JITModule,
+    symbols: BTreeSet<String>,
+    entry: i64,
+    runtime: i64,
+    concurrent: bool,
+}
+
+#[cfg(feature = "test-images")]
+impl TestImage {
+    /// Link the checked exports of a compiler-generated fixture in a fresh
+    /// test process. The image must require no foreign code or arguments.
+    /// As in the normal worker, instructions must come from a trusted compiler.
+    pub fn prepare(bytes: &[u8]) -> std::result::Result<Self, String> {
+        Self::validated(bytes).map_err(|fault| format!("{fault:?}"))
+    }
+
+    fn validated(bytes: &[u8]) -> Result<Self> {
+        let request: Request = serde_json::from_slice(bytes).map_err(Fault::new)?;
+        let functions = runtime::functions();
+        let data = runtime::data();
+        let external = validate_request(&request, &functions, &data)?;
+        if !external.is_empty() || !request.libraries.is_empty() || !request.arguments.is_empty() {
+            return Err(Fault::new("retained test images require ordinary runtime imports only"));
+        }
+        let mut symbols = BTreeSet::new();
+        for unit in &request.units {
+            for value in &unit.data {
+                if value.export && value.name.ends_with("_closure") {
+                    let word = value.bytes.get(32..40).and_then(|raw| raw.try_into().ok());
+                    let arity = u64::from_le_bytes(
+                        word.ok_or_else(|| Fault::new("missing closure arity"))?,
+                    );
+                    closure(unit, value, arity)?;
+                    symbols.insert(value.name.clone());
+                }
+            }
+        }
+        let builder = builder(&request, functions, data)?;
+        let (module, entry, runtime) = link(&request, builder, None)?;
+        Ok(Self { module, symbols, entry, runtime, concurrent: request.concurrent })
+    }
+
+    /// Resolve an exported uniform closure, valid only while the image lives.
+    pub fn function(&self, name: &str) -> Option<fai_runtime::Value> {
+        if !self.symbols.contains(name) {
+            return None;
+        }
+        address(&self.module, name).ok()
+    }
+
+    /// Run a complete fixture through the validated launcher and builder.
+    pub fn run(self) -> i32 {
+        fai_runtime::with_program_args(&[], || {
+            if self.concurrent {
+                fai_runtime::run_entry_concurrent(self.entry, self.runtime)
+            } else {
+                fai_runtime::run_entry(self.entry, self.runtime)
+            }
+        })
+    }
+}
+
 pub(crate) fn run(bytes: &[u8], execution: Execution, storage: Option<&Path>) -> Result<i32> {
     let request: Request = serde_json::from_slice(bytes).map_err(Fault::new)?;
     let functions = runtime::functions();
@@ -153,11 +250,7 @@ pub(crate) fn run(bytes: &[u8], execution: Execution, storage: Option<&Path>) ->
     } else {
         fai_runtime::native_libraries::load(&request.libraries).map_err(Fault::new)?
     };
-    let isa = emit::isa(target_lexicon::HOST, false, &request.units[0].settings.opt_level)?;
-    let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
-    for (name, pointer) in functions.into_iter().chain(data) {
-        builder.symbol(name, pointer);
-    }
+    let mut builder = builder(&request, functions, data)?;
     for name in external {
         let pointer = if matches!(execution, Execution::NoForeign) {
             fai_runtime::discovery_foreign_address()
@@ -169,19 +262,10 @@ pub(crate) fn run(bytes: &[u8], execution: Execution, storage: Option<&Path>) ->
         };
         builder.symbol(name, pointer);
     }
-    let mut module = JITModule::new(builder);
-    let mut cache = storage.map(Cache::open);
-    emit::jit(&mut module, &request.units, cache.as_mut())?;
-    module.finalize_definitions().map_err(Fault::new)?;
-    let entry = address(&module, &request.entry)?;
-    let runtime = address(&module, &request.builder)?;
-    if let (Some(cache), Some(path)) = (cache, storage) {
-        // A cache is optional, including when the private directory is full.
-        let _ = cache.publish(path);
-    }
+    let (_image, entry, runtime) = link(&request, builder, storage)?;
     #[cfg(test)]
     if let Execution::Measure { symbol, input, output } = execution {
-        let function = address(&module, &symbol)?;
+        let function = address(&_image, &symbol)?;
         output.send(measurements::observe(function, input)).map_err(Fault::new)?;
         return Ok(0);
     }
