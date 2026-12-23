@@ -1,100 +1,49 @@
 name: Benchmarks
 
-# Wall-clock benchmarks are informational, never a pass/fail gate (shared runners
-# are noisy — performance is gated by the deterministic guard tests in the `CI`
-# workflow). Optional runs are manual-only and the workflow is disabled in the
-# repository settings. When explicitly enabled and dispatched, it publishes the
-# benchmark report and raw results without competing with automatic merge checks.
+# Timings are informational. The Fai tests in CI check deterministic work counts.
 on:
   workflow_dispatch:
 
-# Serialize intentional manual reports without cancelling an in-flight report.
 concurrency:
   group: bench-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
   contents: read
+  actions: read
 
 env:
-  CARGO_TERM_COLOR: never
+  BOOTSTRAP_REVISION: ${{ github.sha }}
+  GH_TOKEN: ${{ github.token }}
+  FAI_WORKERS: 2
+  RAYON_NUM_THREADS: 2
 
 jobs:
   bench:
-    name: performance benchmarks
+    name: Fai compiler edits and allocation controls
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
-
-      - name: Select pinned toolchain
-        run: |
-          cargo --version
-          rustc --version
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Install pinned OCaml with Flambda
-        uses: ocaml/setup-ocaml@v3
         with:
-          ocaml-compiler: "ocaml-variants.5.5.1+options,ocaml-option-flambda"
-          opam-pin: false
-
-      - name: Verify and record benchmark toolchains
-        run: |
-          mkdir -p target
-          compiler="$(opam var bin)/ocamlopt"
-          test "$("$compiler" -version)" = "5.5.1"
-          test "$("$compiler" -config-var flambda)" = "true"
-          "$compiler" -config > target/ocaml-config.txt
-          printf 'FAI_BENCH_OCAMLOPT=%s\n' "$compiler" >> "$GITHUB_ENV"
-          printf '%s -O3 baseline.ml -o baseline\n' "$compiler" > target/ocaml-command.txt
-          printf 'OCAMLPARAM=%s\nOCAMLRUNPARAM=%s\n' "${OCAMLPARAM-}" "${OCAMLRUNPARAM-}" > target/ocaml-environment.txt
-          rustc -Vv > target/rustc-version.txt
-
-      - name: Run benchmarks
-        # `DIVAN_MAX_TIME` caps the wall time per benchmarked function. A
-        # manual run uses a generous cap (120s):
-        # enough for the process-spawn benches (algorithms_aot, the daemon e2e at
-        # 200 modules, the fai test loop) to reach divan's full ~100-sample target
-        # for steadier medians, while still bounding any pathological function.
-        # `pipefail` surfaces a benchmark that actually crashes or whose result
-        # diverges from its oracle (a bug, not a perf regression) while still
-        # capturing the output rendered below.
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - id: compiler
+        uses: ./.github/actions/compiler
+      - name: Measure changes to the Fai compiler
         env:
-          DIVAN_MAX_TIME: '120'
-          # The warm AOT sampler retains its own paired raw batches and floors.
-          FAI_BENCH_ARTIFACT_DIR: target/bench-native
+          FAI: ${{ steps.compiler.outputs.binary }}
+        shell: bash
         run: |
-          set -o pipefail
-          mkdir -p target
-          opam exec -- cargo bench --workspace --benches --locked 2>&1 | tee target/bench-output.txt
-
-      - name: Measure source-identical allocation controls
-        env:
-          FAI_BENCH_ARTIFACT_DIR: target/bench-native/allocation-controls
-        run: |
-          set -o pipefail
-          opam exec -- cargo bench -p fai-tests --features allocation-stats --bench allocation_design --locked 2>&1 | tee -a target/bench-output.txt
-
-      - name: Render report
+          python -Bu scripts/qualify_compiler.py benchmark --fai "$FAI" \
+            --output "$RUNNER_TEMP/observations" | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/measurements.txt"
+      - uses: actions/upload-artifact@v4
         if: always()
-        # Appends a Markdown report to the run summary ($GITHUB_STEP_SUMMARY) and
-        # writes the parsed JSON artifact. Reads GITHUB_SERVER_URL/REPOSITORY/SHA
-        # to link real-world rows to their source line. Never fails the build.
-        run: cargo run -q -p fai-tests --bin bench-summary -- target/bench-output.txt target/bench-results.json
-
-      - name: Upload benchmark results
-        if: always()
-        uses: actions/upload-artifact@v4
         with:
           name: benchmark-results
           path: |
-            target/bench-output.txt
-            target/bench-results.json
-            target/ocaml-config.txt
-            target/ocaml-command.txt
-            target/ocaml-environment.txt
-            target/rustc-version.txt
-            target/bench-native/
-          if-no-files-found: ignore
+            ${{ runner.temp }}/observations/*.json
+            ${{ runner.temp }}/measurements.txt
+          if-no-files-found: warn

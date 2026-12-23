@@ -111,14 +111,24 @@ class CiBuildConfigurationTests(unittest.TestCase):
         self.assertIn("prefix-key: fai-rust-v1", action)
         self.assertIn("cache-bin: false", action)
 
-    def test_private_compiler_outputs_do_not_cross_the_rust_cache_boundary(self):
+    def test_every_native_test_job_runs_the_installed_compiler_tests(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        step = workflow.split("- name: Exercise the private compiler", 1)[1].split("\n      - ", 1)[0]
-        before, checks = step.split("python scripts/bootstrap.py check", 1)
-        self.assertIn("\n          rm -rf -- target/bootstrap\n", before)
-        self.assertIn("trap 'rm -rf -- target/bootstrap' EXIT", before)
-        self.assertIn("--test-with-candidate --fai", checks.splitlines()[0])
-        self.assertIn("python scripts/bootstrap_ci.py", checks)
+        self.assertEqual(workflow.count("run: python scripts/compiler_tests.py"), 2)
+        self.assertIn("run: python scripts/compiler_tests.py --controls", workflow)
+        self.assertEqual(workflow.count("run: python scripts/compiler.py fetch-producer"), 2)
+        self.assertNotIn("scripts/bootstrap.py", workflow)
+
+    def test_native_lint_and_tests_preserve_the_default_feature_boundary(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        self.assertIn("run: python scripts/compiler.py check-graph", workflow)
+        for name in ("--workspace", "--all-features", "rust-reference", "-p fai-tests"):
+            self.assertNotIn(name, workflow)
+
+    def test_manually_triggered_workflows_cannot_select_the_reference_compiler(self):
+        contents = "\n".join(file.read_text() for file in (ROOT / ".github/workflows").glob("*.yml"))
+        self.assertNotRegex(contents, r"cargo [^\n]*(--workspace|--all-features|rust-reference|-p fai-tests)")
+        self.assertNotIn("scripts/bootstrap.py qualify", contents)
+        self.assertIn("scripts/qualify_compiler.py benchmark", contents)
 
     def test_required_workflow_and_compiler_misses_use_shared_cache_action(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -151,11 +161,11 @@ class CiBuildConfigurationTests(unittest.TestCase):
 
     def test_doctests_and_partition_reuse_the_ci_build(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("cargo test --workspace --locked --profile ci --doc", workflow)
+        self.assertIn("cargo test --locked --profile ci --doc", workflow)
         self.assertIn("./scripts/check-nextest-partition.sh ci", workflow)
 
     def test_network_waits_fail_within_a_bounded_timeout(self):
         config = tomllib.loads((ROOT / ".config/nextest.toml").read_text())
         rule = next(rule for rule in config["profile"]["default"]["overrides"]
-                    if rule["filter"] == "binary(net) | (package(fai-runtime) & test(reactor::tests::))")
+                    if rule["filter"] == "package(fai-runtime) & test(reactor::tests::)")
         self.assertEqual(rule["slow-timeout"], {"period": "10s", "terminate-after": 3})

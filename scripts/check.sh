@@ -8,25 +8,29 @@ echo "== rustfmt =="
 cargo fmt --all -- --check
 
 echo "== clippy =="
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+python3 scripts/compiler.py check-graph
+cargo clippy --all-targets --locked -- -D warnings
 
-echo "== build =="
-cargo build --workspace --all-targets --locked
+echo "== self-hosted compiler =="
+export FAI_BUILD_PROFILE=ci
+FAI_BOOTSTRAP_TEST_CLIENT=$(python3 scripts/compiler.py ensure --profile ci)
+export FAI_BOOTSTRAP_TEST_CLIENT
+python3 scripts/compiler_tests.py
 
 echo "== test =="
 # CI runs the suite with cargo-nextest (readable summaries) plus doctests
 # separately. Mirror that when nextest is installed; otherwise fall back so this
 # script works on a stock toolchain.
 if command -v cargo-nextest >/dev/null 2>&1; then
-  cargo nextest run --workspace --locked
-  cargo test --workspace --locked --doc
+  cargo nextest run --locked --cargo-profile ci
+  cargo test --locked --profile ci --doc
   echo "== nextest lane partition =="
   # CI runs the unit and property tests in separate parallel lanes; assert they
   # still partition the suite (reuses the build above).
-  ./scripts/check-nextest-partition.sh
+  ./scripts/check-nextest-partition.sh ci
 else
   echo "(cargo-nextest not installed; using 'cargo test'. Install: https://nexte.st)"
-  cargo test --workspace --locked
+  cargo test --locked --profile ci
 fi
 
 echo "All checks passed."

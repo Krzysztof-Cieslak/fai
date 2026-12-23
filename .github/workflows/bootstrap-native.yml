@@ -1,9 +1,7 @@
-name: Private compiler compatibility
+name: Native compiler qualification
 
 on:
   workflow_dispatch:
-  push:
-    branches: [bootstrap/production-compatibility]
 
 permissions:
   contents: read
@@ -24,7 +22,6 @@ env:
 jobs:
   prepare:
     name: Check the native host inventory
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, 'Fai-Qualification=native')
     runs-on: ubuntu-22.04
     outputs:
       rust: ${{ steps.hosts.outputs.rust }}
@@ -79,21 +76,21 @@ jobs:
           output = Path("target/bootstrap")
           if output.exists():
               shutil.rmtree(output)
+      - name: Verify the published bootstrap compiler
+        run: python -B scripts/compiler.py fetch-producer
       - name: Verify the native compiler and relocated clients
-        run: python -B scripts/bootstrap_portable.py --target ${{ matrix.target }}
+        run: python -Bu scripts/qualify_compiler.py native --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         if: always() && !cancelled()
         with:
           name: compiler-evidence-${{ matrix.target }}
           path: |
-            target/bootstrap/seed/ci/manifest.json
             target/bootstrap/native/run-*/compiler/
             target/bootstrap/native/run-*/two/
             target/bootstrap/native/run-*/three/
             target/bootstrap/native/run-*/candidate.zip
-            target/bootstrap/native/run-*/compatibility/
-            target/bootstrap/native/run-*/workspace/
             target/bootstrap/native/run-*/native.json
+            ${{ runner.temp }}/fai-junit/*.xml
           retention-days: 14
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
@@ -126,4 +123,4 @@ jobs:
           pattern: compiler-report-*
           path: target/reports
           merge-multiple: true
-      - run: python -B scripts/bootstrap_portable.py --verify-reports target/reports >> "$GITHUB_STEP_SUMMARY"
+      - run: python -B scripts/qualify_compiler.py reports target/reports >> "$GITHUB_STEP_SUMMARY"

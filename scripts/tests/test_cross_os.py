@@ -30,7 +30,8 @@ def metadata():
         {"id": "other-id", "name": "other", "targets": [target("other", "lib"), target("unrelated")]},
         {"id": "external-id", "name": "external", "targets": [target("native")]},
     ]
-    return {"workspace_members": ["phase-id", "shared-id", "other-id"], "packages": packages}
+    members = ["phase-id", "shared-id", "other-id"]
+    return {"workspace_members": members, "workspace_default_members": members.copy(), "packages": packages}
 
 
 def inventory(*cases):
@@ -63,6 +64,16 @@ class BuildSelectionTests(unittest.TestCase):
 
     def test_external_package_targets_do_not_become_workspace_roots(self):
         self.assertNotIn("external", cross_os.plan(self.metadata, POLICY))
+
+    def test_workspace_members_outside_the_native_build_cannot_be_requested(self):
+        self.metadata["workspace_default_members"].remove("phase-id")
+        with self.assertRaisesRegex(cross_os.SelectionError, "unknown cross-os packages"):
+            cross_os.plan(self.metadata, POLICY)
+
+    def test_binary_lookup_cannot_add_historical_compiler_tests(self):
+        self.metadata["workspace_default_members"].remove("shared-id")
+        with self.assertRaisesRegex(cross_os.SelectionError, "unknown cross-os binaries"):
+            cross_os.plan(self.metadata, POLICY)
 
     def test_runtime_static_and_rust_libraries_use_the_library_selector(self):
         self.metadata["packages"][0]["targets"] = [{"name": "phase", "kind": ["staticlib", "rlib"], "test": True}]
@@ -201,6 +212,7 @@ class DriverTests(unittest.TestCase):
                 patch.object(cross_os.subprocess, "check_output", side_effect=[json.dumps(tests), json.dumps(tests)]) as calls, \
                 redirect_stdout(io.StringIO()):
             self.assertEqual(cross_os.verify(Path("workspace")), {"tests": 1, "binaries": 1})
-        self.assertIn("--workspace", calls.call_args_list[0].args[0])
+        self.assertNotIn("--workspace", calls.call_args_list[0].args[0])
+        self.assertNotIn("--package", calls.call_args_list[0].args[0])
         self.assertNotIn("--workspace", calls.call_args_list[1].args[0])
         self.assertIn("--package", calls.call_args_list[1].args[0])
