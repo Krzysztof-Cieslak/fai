@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.0-alpha] - 2026-12-23
+
 ### Highlights
 
 - Fai now compiles itself. The compiler used by `fai fmt`, `check`, `query`,
