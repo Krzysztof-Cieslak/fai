@@ -1,16 +1,17 @@
 # Bootstrapping the Fai compiler
 
-**Goal:** a Fai-written incremental, optimizing compiler efficiently and
-reproducibly compiles itself. We also want evidence of what incrementality,
-ownership analysis and optimization contribute when the application is the
-compiler itself.
+**0.3.0-alpha** uses the Fai-written incremental, optimizing compiler by
+default. Fai 0.2.0 is the final Rust compiler and remains the stable channel.
+The alpha keeps native tooling around the compiler. Stable 0.3.0 is reserved
+for the migration of that tooling to Fai.
 
-This is the implementation roadmap following the [feasibility study](SELF_HOSTING.md).
-The study's batch self-build establishes a useful experiment. Qualification here
-also requires warm edits, optimization evidence and bounded space. Keep the Rust
-compiler available as the production tool and an independent reference throughout
-development. The [shipping design](MEMORY.md) applies until a replacement is
-explicitly qualified.
+Start with [the build instructions](DEVELOPMENT.md#building-the-self-hosted-compiler).
+The immutable [0.2.0 manifest](../bootstrap/producer.json) identifies the
+bootstrap executable on each of six hosts. The first build uses that release;
+the second uses the new Fai compiler and current SDK. The release workflow
+also compares a third build, the object files, typed IR, ownership and layouts.
+The [original feasibility study](SELF_HOSTING.md) and the comparisons below
+document how the compiler was qualified.
 
 ## How to develop the compiler
 
@@ -39,18 +40,11 @@ implement its semantics, efficient representation, relevant optimizations and
 invalidation rules together. A cold build evaluates the same queries against an
 empty database. A control that disables an optimization is a test input.
 
-Each numbered section below corresponds to one pull request in a single native
-GitHub stack, in dependency order. Group changes into independently reviewable
-commits within each branch. Document the evidence and remaining limitations as
-the work lands. Keep experimental tools separate from the public `fai` commands,
-published packages and release channel.
-
-**Merge policy:** keep [stack #995](https://github.com/Krzysztof-Cieslak/fai/stack/995)
-open throughout development. The first four PRs already form the base at
-`3a5e16df`. Leave that base in place. Keep the remaining branches separate
-from `main`, including after their individual CI runs pass. Do not merge any
-further part of this stack or enable auto-merge. Review the complete compiler
-and qualification evidence together before requesting explicit approval to land.
+The numbered sections correspond to the changes in
+[stack #995](https://github.com/Krzysztof-Cieslak/fai/stack/995). Its first
+four PRs form the original base at `3a5e16df`. The repository owner approved
+landing the remaining stack after qualification and preparing the opt-in alpha.
+Publication and promotion of a stable release are separate decisions.
 
 ### Architecture
 
@@ -344,33 +338,22 @@ features in the compiler, first ship a producer that accepts them. Retain
 the old binaries, source revisions and build instructions for recovery and
 for bringing up a new host. An empty machine still needs a first compiler.
 
-There are two separate dependencies to remove:
+The native Cargo graph has explicit default members. `check-graph` rejects
+the old language phases and `rust-reference`, including test dependencies.
+The [host](../crates/fai-driver/src/candidate.rs) reads the diagnostic
+catalogue, verifies the installed SDK and translates Fai responses to native
+CLI, daemon and editor protocols. `fai-db` stores workspace inputs and the
+authenticated standard sources. `fai-ide` supplies shared result types.
+The Fai compiler owns language queries, inference, lowering, optimization,
+ownership, native instructions and test synthesis. It compares exported
+declarations for package publication as well.
 
-1. **Building the Fai compiler.** A trusted private kit already supplies
-   the compiler, client, adapter, standard sources and runtime archive.
-   With the native linker installed, editing and building `compiler/src`
-   through that kit needs neither Cargo nor the Rust compiler sources.
-   CI still builds the first Fai executable with the Rust compiler; change
-   that input to a pinned Fai release after it has been qualified.
-2. **Building the tools around it.** The [private client](../crates/fai-cli/examples/bootstrap_client.rs)
-   still links the shared [driver](../crates/fai-driver/Cargo.toml).
-   Its [session](../crates/fai-driver/src/session.rs) stores source and package
-   state in `FaiDatabase` and loads the standard library through `fai-types`.
-   Its [diagnostic conversion](../crates/fai-driver/src/candidate/operations.rs)
-   uses the Rust phases' code tables. The [editor bridge](../crates/fai-driver/src/candidate/index.rs)
-   and [LSP](../crates/fai-lsp/Cargo.toml) share `fai-ide` result types.
-   Separate source storage, diagnostic definitions, protocol types and SDK
-   packaging from the old compiler phases. Then build the client, daemon,
-   editor, installer and release tools from a checkout that excludes those
-   phases, and run the public command and recovery checks on every host.
-
-Once both builds work independently and the replacement has been approved,
-the Rust language implementation can leave the active tree. Preserve its
-last release in Git and move any remaining critical assertions to Fai or
-to the native component they exercise. The [runtime](../crates/fai-runtime/Cargo.toml)
-and [Cranelift adapter](../crates/fai-clif-adapter/Cargo.toml) have independent
-jobs and no dependency on the old language implementation. Rebuilding those
-components from source still requires Rust.
+The original compiler crates remain available for historical comparisons.
+CI uses the released executable only when bootstrapping. Building the
+[runtime](../crates/fai-runtime/Cargo.toml), platform services and
+[Cranelift adapter](../crates/fai-clif-adapter/Cargo.toml) from source
+continues to require Rust. Installed kits support an offline Fai-only
+compiler edit and rebuild loop.
 
 ## Independent qualification evidence
 

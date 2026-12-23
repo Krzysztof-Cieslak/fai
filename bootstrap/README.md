@@ -1,13 +1,27 @@
 # Compiler development tools
 
 The [implementation guide](../docs/BOOTSTRAPPING.md) defines what to verify.
-Run the following commands from the repository root on Linux x86-64 with
-Python 3.11.4+, Git, the pinned Rust toolchain, Cargo dependencies and `cc`.
-The private `compiler` package uses the standard library only.
+The `compiler` package uses the standard library only. An existing
+installation and native linker suffice for editing, building and testing it.
+For a first build, see [the host prerequisites](../docs/DEVELOPMENT.md#building-the-self-hosted-compiler).
+From the repository root:
+
+```sh
+python3 scripts/compiler.py fetch-producer
+client=$(python3 scripts/compiler.py ensure --profile ci)
+kit=$(dirname "$(dirname "$client")")
+python3 scripts/compiler_tests.py --fai "$client"
+```
+
+On Linux x86-64, add `--controls` to exercise the native instruction and
+allocation checks. `scripts/qualify_compiler.py isolated` compares Linux
+rebuilds with restricted filesystem access. `native --target TARGET` also
+checks a relocated installation and recovery on a release host. Both
+qualification commands require a clean commit and verified producer.
 
 ## Running one compiler test
 
-For day-to-day edits, point `kit` at an extracted [private compiler](#native-client-qualification).
+For day-to-day edits, point `kit` at the directory containing `bin/` and `sdk/`.
 Use the same installation and working directory across edits:
 
 ```sh
@@ -115,6 +129,11 @@ ordinary bounds checks and shadow checks have direct instruction tests:
 each can change the emitted program without changing its allocation count.
 
 ## Reference and rebuild commands
+
+The following reference comparisons document the transition from the Rust
+compiler. Use the original comparison revision for historical replays. They
+require the Rust compiler sources and tools, and run separately from the
+self-hosted build and required CI checks.
 
 ```sh
 python3 scripts/bootstrap.py seed

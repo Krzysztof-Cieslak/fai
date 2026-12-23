@@ -1,5 +1,32 @@
 # Benchmarking
 
+## Self-hosted compiler
+
+The manual [Benchmarks workflow](../.github/workflows/bench.yml) measures
+edits to the Fai compiler on Linux x86-64. It records unchanged reads,
+diagnostic failures and repairs, selected tests and compiler builds, including
+the effects of editing an instruction. Download `benchmark-results` for the
+observations and machine description. Each measurement uses a disposable
+checkout. The same run also exercises the [allocation controls](../scripts/bootstrap_costs.py).
+Run it locally from a clean commit with an assertion-enabled compiler:
+
+```sh
+python3 scripts/compiler.py fetch-producer
+fai=$(python3 scripts/compiler.py ensure --profile ci)
+python3 scripts/qualify_compiler.py benchmark --fai "$fai" --output target/observations
+```
+
+Use a fresh output path. [Routine CI](../scripts/compiler_tests.py) checks
+operation counts, storage, ownership, and incremental invalidation. Wall-clock
+times are informational.
+
+## Historical compiler comparisons
+
+The following Rust harness and cross-language reports describe the earlier
+compiler. Reproduce them with the source revision recorded in each report.
+The last Rust release is `v0.2.0`. These comparisons do not characterize
+the performance of the self-hosted compiler.
+
 This document explains how performance is measured and protected in the Fai
 compiler: the two layers of performance protection (the deterministic gate vs the
 informational wall-clock benches), how to run the benches, how the CI report is

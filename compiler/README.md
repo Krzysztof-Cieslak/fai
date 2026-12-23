@@ -1,9 +1,10 @@
 # Fai-written compiler
 
-This is a private package for developing the compiler on the stable Fai
-surface. Start with the [development commands](../bootstrap/README.md) and
-[qualification criteria](../docs/BOOTSTRAPPING.md). The installed compiler
-is still the Rust implementation.
+This package implements the compiler used by `0.3.0-alpha`. It stays private
+to the repository and builds with the final Rust release, `0.2.0`. Start
+with [building the installation](../docs/DEVELOPMENT.md#building-the-self-hosted-compiler),
+[running one test](../bootstrap/README.md#running-one-compiler-test) and
+[qualification criteria](../docs/BOOTSTRAPPING.md).
 
 ## Query model
 

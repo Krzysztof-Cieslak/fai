@@ -6288,5 +6288,23 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   Integer patterns require `Int`. Already typed values never change numeric
   type implicitly.
 
+- **D175 Self-hosted compiler distribution.** Fai 0.2.0 is the final Rust
+  compiler. Pin its published manifest and executable hashes for each host.
+  The first compiler built with those bytes compiles the installed Fai
+  executable. For releases that executable must reproduce itself, including
+  its typed and owned IR, instructions and object files. Keep the client's
+  identity tied to the exact Fai executable, native adapter and SDK so a
+  different implementation cannot reuse a warm session. The native host
+  retains CLI, daemon, editor and package operations in 0.3.0-alpha. Reserve
+  stable 0.3.0 for their migration to Fai. The runtime, platform bindings
+  and Cranelift adapter have independent native implementation requirements.
+  An older stable installation remains usable alongside a prerelease.
+
+- **D176 Prerelease compiler selection.** An omitted local compiler constraint
+  permits an explicitly selected prerelease. An explicit requirement, including
+  `*`, still follows ordinary SemVer prerelease rules. Publication continues to
+  require an explicit compiler requirement. Do not reinterpret published source
+  requirements when qualifying repository packages against a new compiler.
+
 To change a locked decision: update this log **and** the table in `AGENTS.md`,
 and note the migration in the affected decisions.

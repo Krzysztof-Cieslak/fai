@@ -23,7 +23,10 @@ TLS roots, and the JIT/AOT commands. `.github/actions/postgres` provisions the C
 service and executes the Fai examples directly whenever dependency-aware
 selection includes `postgres`; pure contracts still run through `fai test`.
 
-## Experimental ownership locality report
+## Historical Rust ownership locality report
+
+Use the `v0.2.0` checkout for this report. Current ownership tests live in
+[`compiler/perceus`](../compiler/perceus/README.md).
 
 `cargo run -p fai-tests --example locality_report -- ROOT ENTRY` prints JSON
 diagnostics for the final ownership IR of a program. Package preparation is
@@ -188,7 +191,8 @@ Filesystem and process interoperability reports are written below
 `$RUNNER_TEMP/fai-junit` in CI. Their temporary projects supply environment/OS
 inputs without introducing implicit requirements into ordinary package tests.
 
-Activate a cached compiler once in the shell when working from a checkout:
+Activate a cached compiler once in the shell when working from a checkout.
+If the cache is empty, first follow [the build instructions](#building-the-self-hosted-compiler).
 
 ```sh
 export PATH="$(dirname "$(python3 scripts/compiler.py ensure --profile ci)"):$PATH"
@@ -313,6 +317,49 @@ no compiler. Changes to the shared runner, classifier or workflow still select
 the full infrastructure/compiler lane. Adding another ordinary Fai integration
 therefore requires no workflow edit.
 
+## Building the self-hosted compiler
+
+Use Python 3.11.4+, the pinned native Rust toolchain and the system
+[linker and SDK](INSTALLATION.md#building-native-programs). On Windows,
+run inside the native MSVC developer environment. From a fresh checkout:
+
+```sh
+python3 scripts/compiler.py fetch-producer
+python3 scripts/compiler.py check-graph
+export FAI_BUILD_PROFILE=ci
+export FAI_BOOTSTRAP_TEST_CLIENT="$(python3 scripts/compiler.py ensure --profile ci)"
+export PATH="$(dirname "$FAI_BOOTSTRAP_TEST_CLIENT"):$PATH"
+fai build-info
+fai --no-local --frozen -C compiler test --match "identify the compiler" tests/CompilerCommandTests.fai
+```
+
+The producer is the host's published Fai **0.2.0** binary. The fetch command
+checks the pinned `bootstrap/producer.json`, archive size and hash, executable
+hash and complete `build-info`. To use a copy you already have, set
+`FAI_BOOTSTRAP_COMPILER` to the absolute path of the matching compiler
+executable. A launcher or locally rebuilt binary will fail verification.
+`fetch-producer --offline` checks availability without a download.
+
+Cargo builds the native client, runtime, SDK exporter and low-level Cranelift
+adapter. The published binary builds `compiler/src`, and that Fai executable
+builds the compiler again against the current SDK. `ensure` installs this
+second generation. A bare Cargo build produces only the host components.
+The old compiler crates and `rust-reference` feature are for historical
+comparisons. Avoid `--workspace` and `--all-features` in the native build.
+
+Run `python3 scripts/compiler_tests.py` with the environment above for the
+named compiler tests, native ownership suite, authenticated library contracts,
+language samples and incremental workspace checks. Linux x86-64 also supports
+`--controls` to measure individual optimizations. For native host changes,
+use `cargo nextest run --locked --cargo-profile ci --profile unit -p fai-cli`
+or select the relevant native crate. Rebuild the installation after a host
+edit; the tests verify the host identity before attaching it.
+
+Once a kit is available, compiler development needs no Rust tools. Use
+`python3 scripts/bootstrap_dev.py --kit "$(dirname "$(dirname "$FAI_BOOTSTRAP_TEST_CLIENT")")" -- run samples/Hello.fai`
+to build edited compiler sources and run a sample without replacing the
+working installation. See [the compiler development guide](../bootstrap/README.md).
+
 ## Cached compilers for source packages
 
 Public compiler distribution uses the native launcher and optimized `release`
@@ -334,21 +381,22 @@ The default cache is `$XDG_CACHE_HOME/fai/compilers` (falling back to
 `FAI_COMPILER_CACHE` and `--cache-dir` override it. `ensure` prints the compiler
 path on stdout; progress goes to stderr. It first checks the local exact-key
 bundle, then looks for a matching successful GitHub CI artifact with `gh`, then
-builds `fai-cli` if necessary. `--offline` skips remote lookup; `--no-build`
+uses the verified 0.2.0 producer and builds the current native components
+if necessary. `--offline` skips remote bundle lookup; `--no-build`
 reports a missing bundle instead of invoking Cargo.
 
-CI publishes the optimized, assertion-enabled `ci` compiler already produced by
-its Rust test build. Full compiler jobs package that binary once and reuse it for
-native package checks and relocation fixtures; they do not build a second
-`package-dev` compiler. Package-only jobs restore the exact `ci` bundle or build
-only `fai-cli` with that profile on a miss. A full job missing its prepared bundle
+CI publishes the optimized, assertion-enabled `ci` toolchain assembled alongside
+the native tests. Full compiler jobs reuse it for the native host tests,
+Fai tests, package checks and relocation fixtures. Package-only jobs restore
+the exact `ci` bundle or bootstrap it on a miss. A full job missing its prepared bundle
 fails instead of silently rebuilding or substituting another artifact.
 
 `--profile package-dev` retains the more highly optimized local-development
 profile and remains the script's default for compatibility. Both profiles keep
 assertions and runtime leak checks, but have distinct cache keys and provenance;
 an archive from one cannot be restored as the other. Use the same explicit profile
-with `key`, `ensure`, `pack`, and `restore`. The cache key covers the named inputs in `scripts/compiler-inputs.json`,
+with `key`, `ensure`, `pack`, and `restore`. The cache key covers the files in `compiler/src`,
+the compiler project metadata, the pinned producer, the native inputs in `scripts/compiler-inputs.json`,
 the native target and host compatibility, build environment and bundle schema.
 It is independent of branch names, commits, timestamps and checkout paths.
 Package sources and documentation under `packages/`, and the Python presentation
@@ -357,15 +405,16 @@ Cargo configuration, dependency changes and embedded `std/`
 sources invalidate the key. The compiler reports its source digest and complete
 executable identity through `fai build-info`.
 
-Bundles are checksum-verified ZIPs containing a manifest and the executable:
+Bundles are checksum-verified ZIPs containing the installation and a cache manifest:
 
 ```sh
 python3 scripts/compiler.py pack --profile ci --output compiler.zip
 python3 scripts/compiler.py restore --profile ci --archive compiler.zip
 ```
 
-The executable embeds the standard library, runtime archive and non-system
-native import libraries. AOT still needs the platform C linker/SDK; Windows
+Copy the complete directory containing `bin/`, `libexec/`, `candidate.json`
+and `sdk/`. The SDK includes standard sources, the runtime archive and non-system
+native import libraries. AOT needs the platform C linker/SDK; Windows
 requires the MSVC developer environment. It does not need the producer's Cargo
 registry or build directories. Remote reuse accepts successful default-branch
 builds and same-repository ancestral PR builds, supporting native PR stacks;
@@ -374,8 +423,8 @@ are checked before an archive becomes a local cache entry.
 
 Daemons are keyed by the full executable build identity as well as the workspace
 and version. Switching compiler builds cannot silently retain an old warm
-database. The backend object-cache identity remains narrower, preserving its
-existing semantic cache boundary.
+database. The Fai installation uses the same identity for native cache isolation;
+individual objects are keyed by their instruction batches within that installation.
 
 ## Tooling checks
 
@@ -389,7 +438,7 @@ python3 -m unittest discover -s scripts/tests -v
 python3 scripts/tests/smoke_compiler.py --fai /path/to/fai
 ```
 
-The smoke test relocates the executable, gives it empty Rust homes, checks warm
+The smoke test relocates the installation, gives it empty Rust homes, checks warm
 daemon reuse, and runs contracts, JIT and AOT. `--other-fai /path/to/another/build`
 also verifies that two builds with the same package version use different daemons.
 Compiler maintainers can additionally run `scripts/tests/json_toolchain.py` and
@@ -402,15 +451,15 @@ they are compiler/toolchain checks, separate from the direct package contracts.
 Rust test jobs use Cargo's `ci` profile (`--cargo-profile ci` for nextest):
 optimization level 1 and reduced debug information, with debug assertions and
 overflow checks explicitly enabled. Runtime counters and native leak guards
-remain enabled. The nextest `unit`, `cross-os`, and optional `proptest` filters
-are unchanged. Build and test execution are separate workflow steps so their
+remain enabled. The nextest `unit` and optional `proptest` filters partition
+the native default members. Build and test execution are separate workflow steps so their
 times remain visible; doctests, test-partition validation, and the relocation
 launcher reuse the same Cargo profile. The task-migration regression still runs
 separately with `--release` to check the fully optimized runtime.
 
 The build steps run `scripts/compiler.py build-tests --test-profile unit` (or
-`cross-os`), which invokes the same nextest compilation command and records its
-`fai` executable as a `ci` bundle. The source identity is checked before and after
+`cross-os`), which builds the native tests, assembles the Fai toolchain and sets
+`FAI_BOOTSTRAP_TEST_CLIENT` for later steps. The source identity is checked before and after
 compilation; native target, profile and enabled assertions are verified before
 installation. Later nextest execution uses the same build environment, avoiding a
 profile/provenance change that would invalidate the compiler's Cargo artifacts.
@@ -426,7 +475,7 @@ closed rather than silently dropping coverage.
 
 `python scripts/cross_os.py plan` shows the derived Cargo arguments;
 `python scripts/cross_os.py run` runs that scope with the existing `ci` Cargo and
-`cross-os` nextest profiles. Linux retains its full workspace build and runs
+`cross-os` nextest profiles. Linux builds all native default members and runs
 `python scripts/cross_os.py verify`: it lists tests under both the full build and
 the narrowed selectors, comparing exact binary/test identities, not just counts.
 Any missing or additional selected test fails the required Linux job. Platform
@@ -450,13 +499,12 @@ predecessor, not unconditionally with `main`.
 | Package library source, e.g. `packages/json/src/**` | Package and affected consumers' formatting, type checks, contracts, and integrations |
 | Package test source or executable entrypoint | Owning package's checks and integrations, not production consumers |
 | Package-local `ci.json` integration metadata | Owning package's integrations, without contract checks or downstream tests |
-| Package/root README, `AGENTS.md`, `llms.txt`/`llm.txt`, or Markdown/text under `docs/` | Lightweight change/catalog validation; no compiler or Rust build |
+| Package/root README, `AGENTS.md`, `llms.txt`/`llm.txt`, or Markdown/text under `docs/` except the embedded error catalogue | Lightweight change/catalog validation; no compiler or Rust build |
 | `packages/fai.toml` or `packages/fai.lock` | Affected members, override consumers and changed lock-graph roots plus dependents; whole-workspace locked validation; no Rust suite on a cache hit |
 | `scripts/performance_report/**` | Python syntax and two presentation fixtures; no Cargo or compiler bundle |
 | `editors/vscode/**` only | TypeScript checks, grammar tests and VSIX packaging; no Rust or compiler bundle |
 | Explicit Python-tooling files | Selected unit tests; release tooling also runs cached-compiler archive/relocation checks, without the Rust workspace suite |
-| Compiler, runtime, embedded `std/`, build/CI infrastructure, or unknown paths | Full Rust checks and all packages; compiler execution fixtures and VS Code checks |
-| Root documentation and `docs/*.md` / `docs/*.txt` only | Change/catalog validation |
+| Compiler, runtime, `docs/ERROR_CODES.md`, embedded `std/`, build/CI infrastructure, or unknown paths | Fai compiler and full native host checks, all packages, execution fixtures and VS Code checks |
 
 Dependency impact uses both the base and head catalogs, so deleting or changing
 an edge does not hide an affected dependent. Normal dependencies propagate library
@@ -568,7 +616,7 @@ when per-case timings are unavailable.
 Linux, macOS, and Windows each restore an exact compiler bundle and put its
 directory on PATH. On a valid cache hit there are no Cargo, rustup, nextest,
 Rust tests, Clippy, or compiler-fixture invocations. A miss first tries a published
-matching `ci` bundle, then builds only `fai-cli`. Source/package tests still run on a
+matching `ci` bundle, then assembles the toolchain with the verified producer. Source/package tests still run on a
 miss; it does not trigger the full Rust suite.
 
 Compiler/default-branch runs (and successful cold-cache package runs) publish `compiler.zip`

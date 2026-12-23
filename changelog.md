@@ -2,373 +2,73 @@
 
 ## [Unreleased]
 
+### Highlights
+
+- Fai now compiles itself. The compiler used by `fai fmt`, `check`, `query`,
+  `test`, `run`, `build` and the language server is written in Fai. It handles
+  incremental queries, type inference, optimization, reference counting and
+  instruction selection. The CLI, package manager, daemon and editor host
+  still use Rust. The runtime and low-level Cranelift adapter remain native.
+- This alpha is opt-in. Fai 0.2.0 remains the stable release and the last
+  Rust compiler. Stable 0.3.0 is reserved for the migration of the surrounding
+  tools to Fai.
+
+### Upgrading from Fai 0.2
+
+- Use the alpha's own versioned installation script. The 0.2.0 installer
+  only understands the earlier archive format. Keep the complete compiler
+  directory together when moving it. `fai build-info` reports the hashes of
+  the Fai executable, native adapter and runtime SDK under `selfHosted`.
+  An invalid installation stops with an error.
+- Install both versions side by side. Use `fai +0.3.0-alpha check` in an
+  unpinned project or pin the exact version. `fai toolchain default 0.2.0`
+  restores the previous default. Upgrading the launcher preserves a newer
+  alpha launcher while the stable channel tracks 0.2.0.
+- An explicit `fai-version` must admit this prerelease. Use
+  `^0.2.0 || 0.3.0-alpha` for a project tested with both. Omitting the
+  requirement permits the selected local compiler. All repository packages
+  now admit the alpha. Published tags retain their original constraints;
+  use 0.2.0 for the published `json` 0.1.1 example.
+
 ### Changed
+
+- Generalize eligible local functions, aliases and known partial applications
+  across different record layouts. Computed data retains a single type.
+  See `samples/LocalRows.fai`. First-class operators such as `(<)` work when
+  passed to higher-order functions.
+- Keep exported signatures and unaffected editor results cached across
+  private edits. Restore source coordinates after comments or source moves,
+  keep independent symbols visible around invalid definitions, and report
+  operator references and nested capability calls at their use sites.
+- Preserve strict evaluation order and last-use cleanup when fusing sequence
+  operations, transferring array elements through callbacks and reusing
+  uniquely owned records, lists and balanced-tree nodes. Shared values keep
+  their original contents.
+- Reuse prepared code across large named test suites. Cases still run in
+  isolated processes with independent arguments, deadlines and cleanup.
+- Bootstrap each host from the verified 0.2.0 executable. Release builds
+  compare successive self-builds down to typed and owned IR, native objects
+  and executable bytes. CI runs the Fai compiler, ownership and standard
+  library suites without compiling the Rust language implementation.
 - Run source-package publication checks once on Linux x86-64, retaining
   dependency checks for macOS and Windows. Native PR checks and all six
   compiler release targets stay in place.
-- Refresh the published JSON example to use `json` 0.1.1 on Fai 0.1.x and
-  0.2.x. Check that the README command matches the sample's dependency.
 
 ### Fixed
-- Include `as` pattern aliases in the Rust compiler's local type
-  observations, preserving their shared type with the matched value.
+
+- Reject recursive equations that require infinite types (`FAI3002`), such
+  as `let bad x = [bad x]`. Give recursive functions a consistent argument
+  and result type, and declare any capability effects reached through peers.
+- Check effect bounds through interface method values, aliases and partially
+  applied functions. Pooled HTTP readers account for their concurrency gate.
+- Preserve full-width integers through higher-order calls, exact Float bits
+  through generic comparison and hashing, and all native return registers
+  across storage reuse. Integer literals inferred as `Float` now use their
+  binary64 representation.
+- Report repeated record updates (`FAI3010`) and refutable parameter patterns
+  (`FAI4001`). Assign each field once and use `match` for partial patterns.
 - Isolate TCP, UDP and regex tests that allocate Fai values so parallel
   runtime tests can check live objects and bytes reliably.
-
-### Deferred
-- Build and try edits to the private Fai compiler with a trusted
-  prebuilt kit. The development command runs a sample or the native
-  ownership suite without Cargo and leaves the installed compiler intact.
-- Recycle the original record when a private array map converts boxed
-  Float fields to raw slots. Preserve aliases, dispose of the old boxes
-  once and reject invalid record widths before emission.
-- Check the effects of optimized Fai code in execution order, including
-  strict operands, fold direction and callback stages. Observe file
-  lifetimes across partial applications, maps, stored results and tasks.
-- Move same-type array elements through indirect map callbacks in the
-  private compiler. Evaluate the callback before its input, preserve
-  snapshots and release a replaced element before the next callback.
-- Run the compiler's named Fai suites in a single private compiler
-  invocation in Linux CI, checking every result against its source and
-  declared location. Separate qualification retains the seed replay.
-- Exercise each private compiler optimization control in Fai, including
-  independent controls for aggregate helpers and integer-state returns.
-  Use local tuple bindings so the bootstrap compiler can execute the same
-  optimization controls and generated ownership laws.
-  Check native and worker code after edits, repeated reads and restoration.
-  An optional Linux check disables individual optimizations and verifies
-  that the corresponding Fai allocation assertions detect the extra work.
-  Include permanent cells, selected methods, decimal appends and text views.
-- Check the private Fai compiler's reference counts for repeated call
-  arguments and branch joins. Generate call graphs, closure uses and
-  branching reconstructions to check borrowing, escape and storage reuse.
-  Reject mismatched incoming owners and releases attached to nonexistent
-  edges before native emission.
-- Run independent Fai tests of native allocation counts, storage
-  retention, copy-on-share behavior and last-use resource cleanup in
-  Linux CI. Check short and long runs of fixed-size list, array, tree,
-  text, header and binary workloads with the same private compiler.
-  Measure the cost of sharing each list link and rebuilding ordered
-  dictionaries and sets, including rotations and incompatible cell sizes.
-- Prepare a large named suite once in the Fai-written compiler. Each case
-  runs in a fresh process with separate arguments, deadlines and cleanup.
-  After an edit, the private native adapter reuses validated units and
-  checks their links against the new program.
-- Preserve the private compiler's dependency index when an edit adds a
-  previously unseen query that reads only inputs or earlier results. New
-  dependencies that change evaluation order still use cycle detection.
-- Check the private compiler's product release classes and comparison
-  loads against the generated fields. Verify first-class worker exports,
-  cross-module names and cache invalidation after edits and repairs.
-- Compare public command timings on identical compiler-source edits in
-  six persistent daemons, checking error locations, assertion details and
-  rebuilt program behavior after every change.
-- In the private compiler, answer workspace checks and document requests
-  from cached per-file reports. Detailed types stay available for later
-  queries without merging them across the project on each check.
-  Test requests also reuse each file's assertion locations and retain
-  reachability-dependent warnings without merging unused types.
-- Replay generated unification, record sharing, row offsets and literal
-  decoding on the private compiler. Check the solved types independently
-  and keep malformed-input termination separate from exact decoded values.
-  Exercise compatible nested equations and cycles through aliases in
-  both unification directions.
-- Exercise named Fai compiler tests against deliberate implementation edits
-  and verify their failures, repeated reads and repairs. Check shared Boolean
-  uses, removed source identities and imported argument counts directly.
-  Locate each failed assertion in the original source, including test helpers.
-  Check an opaque constructor from both the declaring file and its client
-  before and after a rejected client edit.
-  Distinguish effects on partial and saturated calls, check error types in
-  both operand positions, and verify that a stable calling convention
-  preserves the caller's ownership analysis. Check both eligible and
-  ineligible reuse across union alternatives of different sizes.
-- Account for the final block in the private compiler's ownership analysis
-  even when it has no instructions. Check the depth, work, field and
-  allocation limits independently at their boundaries.
-- Check the private compiler's mutual recursion groups against separately
-  compiled members, including their typed transfers and first-class wrappers.
-- Replay private bounds, ownership and storage tests against the Fai
-  implementation. The comparison checks the reconstructed inputs and
-  ordered replies, including generated publication and arithmetic cases.
-- Treat a raw Float read as a scalar in the private compiler's ownership
-  diagnostics. Publishing the bits leaves the original box local.
-- Store declared Float fields of union constructors directly in the
-  private compiler, including first-class construction and recursive
-  updates. Generic fields keep uniform storage. Compare the field layouts
-  and recursive resource checks with the original Rust assertions.
-  Exercise the 64-bit scalar bitmap boundary through partial applications,
-  task transfer and dictionary lookup.
-- Keep callers cached in the private compiler when a helper changes from
-  returning a parameter to selecting that same parameter with a literal
-  Boolean condition. Both call arguments retain strict evaluation.
-- Fuse eligible list and array operations across module boundaries in
-  the private compiler. An imported scalar callback stays a direct call;
-  only a change to its totality proof affects the caller's fusion decision.
-- Compare loop invariants, dictionary reductions and closure placement
-  directly with Rust's compiler tests. Preserve the results before and
-  after inlining and check large ownership blocks in the test interpreter.
-- Forward a caller's released cell through scalar recursion in the private
-  compiler when the base case builds a fresh record and the other branch
-  rebuilds the recursive result. Check the affected caller objects, cache
-  partitioning, retained aliases and allocation costs.
-- Keep incomplete bindings, missing field names, and overflowing integers
-  visible in the private compiler's document queries. Invalid expressions
-  and patterns retain error nodes and cannot produce executable code.
-- Check the private compiler's recursive result equations, forwarded effects,
-  first-class result reconstruction and list ownership against independent
-  tests. Replay the formatter assertions on its actual output.
-- Compare self-builds from the pinned seed and the published Fai 0.2.0
-  compiler. Exercise callback arguments, task suspension, channel transfers
-  and structural keys through the private client.
-- Verify more ownership tests with the private compiler, including native
-  executables, serialized workers, cross-thread buffer release and bounded
-  HTTP header retention. Store constant list-backed text tables and their
-  literal pairs in read-only data.
-- Keep checked text slices and indexed table results unboxed through an
-  immediate match in library code. Preserve full-width integer owners during
-  tuple matching and load proven uniform list fields directly. Check the
-  private compiler's emitted objects with the original symbol assertions.
-- Emit scalar and vector byte membership tables for constant classes in the
-  private compiler. Repeated arrays of `Float`, `Bool`, `Char` or `Unit`
-  keep their fast final release through updates and worker serialization.
-- Infer entry and result bounds for generated collection loops in the private
-  compiler. Same-type array maps can preserve a caller's length proof. Check
-  fresh-process cache behavior when adding or removing a reuse parameter.
-- Check the private compiler with generated expression types and pattern
-  coverage, and run the original contract leak guards on its worker images,
-  including contracts in authenticated standard modules.
-- Preserve intact symbols around a syntax error in the private compiler's
-  editor index. Use provisional types in missing-signature suggestions.
-  Recovery remains local to the document. Compare dependent errors and
-  inferred caller types across edits using both installed compilers.
-- Keep the private compiler's opaque type lookup stable when unrelated
-  declarations change the shape of the type dictionary. Adding a transparent
-  type no longer causes the whole workspace to repeat inference.
-- Keep checking callers of a failed inferred definition in the private
-  compiler. Report independent argument, result and effect errors without
-  repeating the original error at each use. Withhold affected definitions
-  from native compilation until the dependency is repaired. Show the whole
-  function type on over-application and retain finite callback types after
-  an occurs check fails.
-- Preserve unrelated query subscriptions in the private compiler when an
-  edit introduces a dependency or changes its evaluation order. Recheck
-  affected readers on demand, including cycle detection and recovery. The
-  development feedback comparison checks dependency visits and retained
-  results across edits, type errors and repairs. The pinned seed can run the
-  constructor-edit regression with the same assertions as the private compiler.
-- Compare 2,304 conditional expressions with both compilers and an independent
-  type solver. Verify complete inferred types, occurs checks, diagnostic
-  messages and byte ranges across edits.
-- Preserve solved components of a mismatched tuple or record in the private
-  compiler's diagnostics and editor types. Check a record literal's fields in
-  written order before reporting missing labels. A failed function argument
-  can still constrain the types of later tuple components.
-- Stream the private compiler's editor index one document at a time so
-  projects larger than a single 128 MiB reply remain queryable. Validate
-  every source key and the final count before replacing the current index.
-- Generate opaque HTTP headers through the SDK's ordered text-pair generator
-  in the private compiler. Preserve local overrides and report unsupported
-  contract expressions before selecting a generator.
-- Report operand types before numeric defaulting in the private compiler.
-  Locate incompatible arguments, collection elements and record operations,
-  and preserve the function equality error on either operand.
-- Retain the written interface and method assignment ranges in private
-  compiler diagnostics. List missing methods in declaration order and
-  check method bodies even after an invalid instance name.
-- Check visibility, required capabilities and native argument types independently
-  for private compiler foreign declarations. Report the first unsupported type in
-  call order, and include repair guidance for inconsistent or-pattern bindings.
-- Report each conflicting module header in the current package and target
-  scope. A user file with a standard module's name no longer hides that
-  module from the private compiler's other standard sources.
-- Identify conflicting type and effect parameters by name and point to
-  each incorrect argument in the private compiler. Moving an annotation
-  refreshes its locations without solving its kinds again.
-- Keep record shape errors independent of subpattern literals in the private
-  compiler. A rejected constructor or record pattern leaves the match open.
-  Distinguish opaque construction from field access, and show both callback
-  types when their effects are incompatible.
-- Compare complete public check responses for ordinary resolver and inference
-  fixtures in both compilers. Retain the original file groups and ordered
-  replies for independent verification.
-- Check the compiler's own signatures and local environments as structural
-  types. Verify each reviewed difference in local generalization by applying
-  one substitution across the entire observation.
-- Preserve caller-supplied effects when a pure callback shares a bound with
-  another argument in the Fai compiler. Keep pending callbacks open inside
-  products and exclude a deferred writer's fixed effects from its residual row.
-- Inline saturated calls through scalar primitive wrappers across files in
-  the private Fai compiler. Executable warnings follow the files still linked
-  after inlining and refresh when the wrapper body changes.
-- Keep the types resolved before a callback mismatch available to the
-  private client's editor and symbol queries. Rejected functions remain
-  unavailable to type checking and code generation.
-- Use the ordinary ARM64 calling convention for wide direct returns in the
-  Fai compiler. This lets the compiler return a tag and seven payload words
-  on Linux, macOS and Windows. Reject unsupported result layouts before
-  passing a request to Cranelift.
-- Shorten repeated test preparation in the private compiler by compiling
-  verified functions in parallel and sharing a bounded Cranelift cache across
-  isolated named-test workers. Rebind saved machine code in large images
-  and omit deferred callbacks from literal suite discovery while retaining
-  the original checks, warnings and execution.
-- Recycle complete product fields and specialize callback dispatch, option
-  layouts, literal data, UTF-8 comparisons, decimal appends and generic array
-  operations in the Fai-written backend. Retain the compiler's full working
-  set across local edits.
-- Compare the private Fai compiler with programs exercised by the Rust
-  syntax, inference, lowering, ownership and code generation tests. Keep
-  fixture annotations, solved local types, edit histories, native answers
-  and storage assertions tied to their original test identities. Recheck
-  the recorded assertions and installed-client logs in archived evidence.
-  Match a failed replay to its final measured reply and the exact predicate
-  in the Rust test source. Report compiler libraries separately from selected
-  integration targets and reject duplicate tests across inventories.
-- Bound the Rust seed's memory during compiler testing by selecting each
-  named suite separately within the same frozen project and verifying
-  every reported case against the complete Fai runs. Run the seed checks
-  alongside one self-built compiler at a time.
-- Compare diagnostic, test and build latency for matching edits to the
-  Fai and Rust compiler implementations, verifying failures and repairs.
-- Reuse unpacked pairs in the Fai compiler's tail loops. Carry separate
-  storage for reconstructed tree nodes across branches, including the
-  inner nodes of `Dict` and `Set` rotations.
-- Track the operation and parameter order of arithmetic and array wrappers
-  across files in the Fai-written compiler, including callbacks inside
-  generated folds. Unrelated body edits preserve cached caller code.
-- Locate invalid types at their applied names and keep checking independent
-  declarations and pattern matches after export errors. Preserve local
-  callback effects. Successful package executable builds report warnings
-  from the files they link.
-- Report repeated internal type uses at each written name in the private
-  compiler and preserve the intrinsic-specific message for missing
-  `Prim` operations. Compare synthetic source origins in a separate test binary.
-- Exercise the Fai compiler's exported functions with the original Rust
-  integration tests, including generated inputs, buffer sharing and exact
-  allocation checks. Run editor scenarios against a relocated `fai lsp`.
-  Compare a returned partial application with a local stack callback and
-  check their allocation counts with stack placement disabled. Verify
-  borrowing and transfer separately on the same matched cell. Check
-  that changing an allocation control selects a different image and
-  restoring it selects the original image again. Verify the alignment,
-  header and fields of permanent pairs used in allocation comparisons.
-- The private compiler now reports every unreachable match arm together
-  with missing alternatives, even across nested matches and body errors.
-  Its diagnostics name missing constructors in declaration order and
-  suggest a `match` for a refutable parameter.
-- Fix the private compiler's lookup of values, constructors and operators
-  declared in a nested module when an enclosing module uses the same name.
-- Keep computed local data at one type in the private compiler so later
-  uses establish the record layout of earlier projections. Generalized
-  function values and unsaturated calls retain their row offsets.
-- Run the compiler's generative Rust tests with repeatable inputs and
-  compare their observations with independent Fai checks for syntax, type
-  inference, ownership and native execution. Verify every compiler test
-  against its source location and require generated counterparts for
-  properties involving private compiler state.
-- Reuse the selected input cell in a list merge, forward full-width
-  integer boxes through destructuring and optional payloads, and share
-  a single wrapper for repeated stored results in the private compiler.
-  Closed dictionaries and partial applications can use permanent data.
-- Specialize calls through local aliases of a captured interface choice
-  in the private compiler. Evaluate its condition once at the binding
-  and keep escaping instances available to other callers.
-- Reduce applied scalar compositions in the Fai-written compiler. Carry
-  wrapping integer sums in loops and skip repeated pure floating-point
-  transitions when every changing component is bitwise unchanged.
-- Allow the private native adapter to return up to eight integer words
-  from a generated function, including the tag and fields of a `Result`.
-- Exercise an opt-in native client for the Fai-written compiler with package
-  graphs, editor overlays, typed queries, test events and JUnit. Verify
-  relocated compiler archives independently on each release host. Limit
-  native analysis to demanded function groups and locate failures at their
-  source definitions. Support a function-valued `main` and report where
-  the selected runtime was defined if its type disagrees with `main`.
-  Directory builds validate files reached from the program and its
-  runtime, so an error in an independent program stays local.
-  The private client reports infix string concatenations in references
-  and call hierarchies, with the source range of each operator.
-  Its CLI and editor outlines show bindings and nested modules, keeping
-  foreign declarations available separately through symbol queries.
-  Capability queries preserve nested interface names and traversal order
-  through repeated calls and compact standard-library documents.
-  Programs that call the allocation counters directly can measure their
-  own interval without overlapping the launcher's automatic measurement.
-  Inferred result types and pure initializers close unused effect tails;
-  declared and caller-supplied effects stay visible. Interface names in
-  effect rows now display consistently with the Rust client.
-  The same source revision can request isolated Linux measurements
-  and native comparisons on five CI hosts. Private compiler CI skips Intel
-  macOS; explicit local builds and manual compiler releases still support it.
-  Native comparisons keep verified copies of the host executables so a
-  concurrent Cargo command cannot change the adapter used for a self-build.
-- Number inferred type variables in canonical record field order. Reordering
-  independent fields or projections keeps the same inferred signature and
-  avoids invalidating callers that only read that signature.
-- Respect separate discovery, execution and cleanup deadlines in the
-  private test client. Keep foreign libraries unloaded during discovery,
-  cancel timed-out cases cooperatively and retain fixture failures.
-- Let the private native adapter and runtime SDK target Linux, macOS and
-  Windows on x86-64 and ARM64. Reject machine batches for other hosts.
-- Rebuild the Fai compiler with the pinned Rust seed and two isolated
-  Linux x86-64 self-builds. Compare typed and ownership IR, native
-  instructions, objects, link inputs and executable bytes. Keep private
-  compiler outputs separate from the Rust dependency cache in CI.
-- Carry integer cursors and owned state in separate registers in the
-  experimental compiler, including across branch joins and direct returns.
-  Build mapped integer ranges directly and count filtered, resource-free
-  data without a second list.
-- Let the private Fai compiler check and emit its own source modules, resolve
-  capability instances, and use the native runtime. The standalone adapter
-  compiles independent object requests in parallel and runs verified
-  instruction batches in an isolated JIT worker. Both JIT hosts use the
-  same loader for explicit native libraries.
-- Compile tuples, structural records, Floats, arrays and text and byte
-  operations in the private Fai compiler. Load verified standard-library
-  sources from the runtime SDK and track borrowing per native argument.
-- Check effects throughout interface method values, including aliases and
-  partially applied functions. Declare any effects used to construct an entry
-  on the builder and the stored function's effects on its method. Pooled HTTP
-  body readers now account for the scoped concurrency gate.
-- Offer each quick fix once per source location when the same diagnostic
-  reaches the editor through both name resolution and type checking.
-- Preserve every native return register when forwarding reusable storage
-  into a helper. Calls returning an integer and state, a pair, or a `Result`
-  now reconstruct the complete value at a boxed boundary.
-- Report `FAI3010` for repeated field names in a record update. Supply
-  each replacement once, using a local binding for any intermediate value.
-- Lower integer-spelled literals inferred as `Float` to binary64 constants,
-  preventing invalid native operations in expressions such as `Float.sqrt 9`.
-- Reserve unused incoming Float component slots when allocating reuse tokens
-  and verify ownership of the actual spread parameters in native entries.
-- Keep row variables shared between parameter patterns and expression types.
-  Multiple open records now select the correct field offsets even when read
-  in reverse parameter order or passed through partially applied functions.
-- Preserve integer and floating-point comparisons across inlined generic
-  helpers. Equality, ordering and hashing read the exact Float bits even
-  when an operand still occupies a uniform slot.
-- Lower destructuring parameters before computing captures and ownership,
-  preventing invalid native reads from unbound fields. Parameters must cover
-  every possible input (`FAI4001`); move partial tests into a `match` with
-  an explicit fallback.
-- Add polymorphic inference, higher-order functions, pattern coverage,
-  closure storage, list reuse and interprocedural ownership to the private
-  Fai compiler. Compare its local types and ownership with Rust.
-- Compile a first subset of Fai directly from source in the experimental
-  compiler, including scalar inference, direct register calls, native tail
-  loops and incremental object reuse across workspace edits.
-- Add revisioned, demand-driven queries, syntax analysis and canonical
-  formatting to the experimental Fai compiler. Compare its output with Rust
-  across tracked source files, generated malformed inputs and edit sequences.
-- Add a private Cranelift adapter for verified, typed instruction batches
-  targeting Linux x86-64 relocatable objects. Exercise Fai-owned list reuse
-  and cached native emission against the Rust implementation, and bound
-  retained query storage over repeated source edits.
-- Add a private Fai compiler package and a reproducible Rust seed check for
-  self-hosting development.
-- Preserve forwarded callback effects in Rust local, pattern and expression
-  type queries for functions with explicit effect-polymorphic signatures.
 
 ## [0.2.0] - 2026-12-22
 

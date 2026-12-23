@@ -1,11 +1,11 @@
 # Native ownership tests
 
-These are named Fai tests of programs built with **one** private compiler.
-Use an extracted, assertion-enabled kit. The SDK must support allocation
-accounting. Run from the repository root:
+These are named Fai tests of programs built with **one** compiler. Use an
+[assertion-enabled installation](../../docs/DEVELOPMENT.md#building-the-self-hosted-compiler).
+The SDK must support allocation accounting. Run from the repository root:
 
 ```sh
-kit=/absolute/path/to/private-kit
+kit=/absolute/path/to/installation
 mkdir -p target
 "$kit/bin/fai" --no-local --frozen -C compiler/perceus build --bin measure --out "$PWD/target/measure"
 FAI_PERCEUS_PROGRAM="$PWD/target/measure" "$kit/bin/fai" --no-daemon --no-local --frozen -C compiler/perceus test --deny-focused
@@ -65,11 +65,11 @@ total than replacing twelve. Both executions must have just one live buffer,
 the same peak backing growth and no remaining mapped buffer. These counters
 exclude process RSS, host allocations and OS page rounding.
 
-Linux CI runs the Fai assertions using the compiler and adapter it already
+CI runs the Fai assertions using the compiler and adapter it already
 built. The normal [compiler tests](../tests/) exercise optimization decisions
 and ownership graphs in memory, so edits to those tests need no workload
 build.
 
 The [allocation controls](../../bootstrap/README.md#choosing-an-optimization-test)
-are optional. They verify that the named assertions fail for the intended
+run in Linux CI. They verify that the named assertions fail for the intended
 reason when rebuilding the same sources with an optimization disabled.
