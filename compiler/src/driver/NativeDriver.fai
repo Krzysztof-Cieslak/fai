@@ -381,7 +381,7 @@ let compile host tools root saved pending =
   | Err message -> Err message
   | Ok staged ->
     let prepared = host.clock.now ()
-    match ObjectStore.finish host.fs host.process tools.native staged with
+    match ObjectStore.finish host.fs host.clock host.process tools.native staged with
     | Err message -> Err message
     | Ok objects ->
       let done = host.clock.now ()

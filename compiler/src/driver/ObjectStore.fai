@@ -35,8 +35,63 @@ let unpack target key entry =
   else
     None
 
-write : FileSystem -> Io.Temporary -> Path -> Bytes -> Result Unit FileSystem.Error / { FileSystem }
-let write fs resource file bytes =
+internal type Collision =
+  | Installed
+  | Repair
+  | Wait Int
+  | Stop
+
+// Windows can deny a rename briefly while a reader still has the old
+// destination open. Retry only this transfer, with the same closed writer.
+let busy windows error =
+  windows && error.kind <> FileSystem.Cancelled && List.member error.nativeCode [
+    Some 5,
+    Some 32,
+    Some 33
+  ]
+
+internal collision : Bool -> Bool -> Int -> FileSystem.Error -> Bytes -> Result Bytes FileSystem.Error -> Collision
+let collision windows replacing delay cause bytes existing =
+  let accept = cause.kind = FileSystem.AlreadyExists || busy windows cause
+  let retry = if delay <= 32 then Wait delay else Stop
+  if not accept then
+    Stop
+  else
+    match existing with
+    | Ok entry ->
+      if entry = bytes then
+        Installed
+      else if not replacing then Repair else if busy windows cause then retry else Stop
+    | Err read ->
+      if read.kind = FileSystem.Cancelled then
+        Stop
+      else if read.kind = FileSystem.TooLarge && not replacing then
+        Repair
+      else if busy windows cause || busy windows read then retry else Stop
+
+// A cache key normally has a single immutable value. Install without
+// replacing it, accepting a competing writer only after comparing the
+// complete packed entry. A damaged entry still needs an atomic replacement.
+install : FileSystem -> Clock -> Io.Temporary -> Path -> Bytes -> Bool -> Int -> Result Unit FileSystem.Error / { Clock, FileSystem }
+let install fs clock resource file bytes replacing delay =
+  match fs.persistTemporary resource file replacing with
+  | Ok _ -> Ok ()
+  | Err cause ->
+    let windows = Path.nativeEncoding = "windows"
+    if cause.kind <> FileSystem.AlreadyExists && not (busy windows cause) then
+      Err cause
+    else
+      let existing = fs.readBytes file (Bytes.length bytes)
+      match collision windows replacing delay cause bytes existing with
+      | Installed -> Ok ()
+      | Stop -> Err cause
+      | Repair -> install fs clock resource file bytes true delay
+      | Wait ms ->
+        let _ = clock.sleep ms
+        install fs clock resource file bytes replacing (delay * 2)
+
+write : FileSystem -> Clock -> Io.Temporary -> Path -> Bytes -> Result Unit FileSystem.Error / { Clock, FileSystem }
+let write fs clock resource file bytes =
   match fs.temporaryWriter resource with
   | Err e -> Err e
   | Ok writer ->
@@ -45,14 +100,14 @@ let write fs resource file bytes =
     | Ok _ ->
       match fs.closeWriter writer with
       | Err e -> Err e
-      | Ok _ -> Result.map (fun _ -> ()) (fs.persistTemporary resource file true)
+      | Ok _ -> install fs clock resource file bytes false 1
 
-publish : FileSystem -> Path -> Path -> Bytes -> Result Unit String / { FileSystem }
-let publish fs directory file bytes =
+internal publish : FileSystem -> Clock -> Path -> Path -> Bytes -> Result Unit String / { Clock, FileSystem }
+let publish fs clock directory file bytes =
   match fs.createTemporary directory false with
   | Err e -> Err (FileSystem.errorToString e)
   | Ok resource ->
-    let result = write fs resource file bytes
+    let result = write fs clock resource file bytes
     let cleanup = fs.closeTemporary resource
     match (result, cleanup) with
     | (Ok _, Ok _) -> Ok ()
@@ -128,30 +183,30 @@ let paths staged =
   | Hit _ -> []
   | Emit job -> [job.input, job.output]
 
-commit : FileSystem -> Miss -> String -> Result Artifact String / { FileSystem }
-let commit fs job reply =
+commit : FileSystem -> Clock -> Miss -> String -> Result Artifact String / { Clock, FileSystem }
+let commit fs clock job reply =
   match fs.readBytes job.file 67108864 with
   | Err e -> Err (FileSystem.errorToString e)
   | Ok bytes ->
     if not (NativeTarget.object job.target bytes) then
       Err ("adapter produced an invalid object for " ++ NativeTarget.triple job.target)
     else
-      match publish fs job.cache job.cached (pack job.id bytes) with
+      match publish fs clock job.cache job.cached (pack job.id bytes) with
       | Err e -> Err e
       | Ok _ -> Ok { hit = false, key = job.id, object = job.output, reply = reply }
 
-collect : FileSystem -> List Staged -> List String -> List Artifact -> Result (List Artifact) String / { FileSystem }
-let collect fs staged replies reversed =
+collect : FileSystem -> Clock -> List Staged -> List String -> List Artifact -> Result (List Artifact) String / { Clock, FileSystem }
+let collect fs clock staged replies reversed =
   match staged with
   | [] -> if List.isEmpty replies then Ok reversed else Err "unexpected adapter output"
-  | Hit artifact :: rest -> collect fs rest replies (artifact :: reversed)
+  | Hit artifact :: rest -> collect fs clock rest replies (artifact :: reversed)
   | Emit job :: rest ->
     match replies with
     | [] -> Err "missing adapter response"
     | reply :: more ->
-      match commit fs job reply with
+      match commit fs clock job reply with
       | Err error -> Err error
-      | Ok artifact -> collect fs rest more (artifact :: reversed)
+      | Ok artifact -> collect fs clock rest more (artifact :: reversed)
 
 // Keep native objects independent while amortizing process startup. No
 // object from a failed adapter invocation reaches the persistent cache.
@@ -170,11 +225,11 @@ let invoke process tools files =
       else
         Err "wrong number of adapter responses"
 
-internal finish : FileSystem -> ProcessHost.Process -> Tools -> List Staged -> Result (List Artifact) String / { FileSystem, ProcessHost.Process }
-let finish fs process tools staged = batches fs process tools staged []
+internal finish : FileSystem -> Clock -> ProcessHost.Process -> Tools -> List Staged -> Result (List Artifact) String / { Clock, FileSystem, ProcessHost.Process }
+let finish fs clock process tools staged = batches fs clock process tools staged []
 
-batches : FileSystem -> ProcessHost.Process -> Tools -> List Staged -> List Artifact -> Result (List Artifact) String / { FileSystem, ProcessHost.Process }
-let batches fs process tools pending reversed =
+batches : FileSystem -> Clock -> ProcessHost.Process -> Tools -> List Staged -> List Artifact -> Result (List Artifact) String / { Clock, FileSystem, ProcessHost.Process }
+let batches fs clock process tools pending reversed =
   match pending with
   | [] -> Ok (List.reverse reversed)
   | _ ->
@@ -182,16 +237,16 @@ let batches fs process tools pending reversed =
     match invoke process tools (List.concatMap paths chunk) with
     | Err message -> Err message
     | Ok replies ->
-      match collect fs chunk replies reversed with
+      match collect fs clock chunk replies reversed with
       | Err error -> Err error
-      | Ok next -> batches fs process tools (List.drop 32 pending) next
+      | Ok next -> batches fs clock process tools (List.drop 32 pending) next
 
-internal compile : FileSystem -> ProcessHost.Process -> Tools -> String -> Machine.Batch -> Result Artifact String / { FileSystem, ProcessHost.Process }
-let compile fs process tools directory batch =
+internal compile : FileSystem -> Clock -> ProcessHost.Process -> Tools -> String -> Machine.Batch -> Result Artifact String / { Clock, FileSystem, ProcessHost.Process }
+let compile fs clock process tools directory batch =
   match prepare fs tools directory (MachineJson.encodeFor tools.target batch) with
   | Err error -> Err error
   | Ok staged ->
-    match finish fs process tools [staged] with
+    match finish fs clock process tools [staged] with
     | Err error -> Err error
     | Ok [artifact] -> Ok artifact
     | Ok _ -> Err "expected one object"
