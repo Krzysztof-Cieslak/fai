@@ -385,7 +385,9 @@ Use `cargo nextest run --locked --cargo-profile ci --profile unit -p fai-cli
 and artifact checks, including interrupted submissions.
 
 For package-manager changes, `ToolRootTests.fai` and `ToolLayoutTests.fai`
-exercise membership and source ownership. `ToolPolicyTests.fai`,
+exercise membership and source ownership. `ToolPackageCommandTests.fai`
+drives package commands with a pure provider, including interrupted
+previews, target selection and vendoring. `ToolPolicyTests.fai`,
 `ToolPackageTests.fai` and `ToolPublicationTests.fai` cover target selection,
 resolution and publication decisions. With the installed client configured,
 `cargo test --locked --profile ci -p fai-driver --test layout --test

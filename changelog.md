@@ -53,6 +53,11 @@
   and compares public APIs with the prior eligible release.
   `fai add` previews the selected workspace member even when another
   member has a lock graph for the same target.
+- A single Fai session now directs each package command from selection to
+  reporting. `fai add` and `fai vendor` detect changes to personal overrides
+  during preparation and report `FAI0825` before publishing stale metadata.
+  Retry after checking the active configuration. `--no-local` continues to
+  ignore personal overrides.
 - The language server now handles LSP requests, document edits, diagnostic
   publication, background restore generations and UTF-8/UTF-16 positions in
   Fai. Editors continue to use `fai lsp` over standard I/O.
