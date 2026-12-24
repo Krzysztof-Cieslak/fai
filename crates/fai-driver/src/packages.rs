@@ -14,7 +14,7 @@ use crate::project::{
 use crate::{DriverError, candidate::Tool};
 
 /// Explicit package operation; source edits are prepared before publication.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub enum PackageCommand {
     /// Conservatively repair selected graph records.
@@ -102,12 +102,163 @@ pub struct PackageOutput {
 struct Added {
     alias: String,
     requirement: Option<VersionRequirement>,
-    notice: String,
 }
 
-fn operation<T: serde::de::DeserializeOwned>(request: serde_json::Value) -> Result<T, DriverError> {
-    Tool::once("package", &request)
-        .map_err(|error| failure(format!("cannot run the package manager: {error}")))
+#[derive(Deserialize)]
+enum Mode {
+    Commit,
+    Inspect,
+    Snapshot,
+}
+
+#[derive(Deserialize)]
+struct Preparation {
+    mode: Mode,
+    targets: Vec<TargetPlatform>,
+    policy: PreparePolicy,
+    edit: Option<Added>,
+}
+
+#[derive(Deserialize)]
+enum Action {
+    Select,
+    Preview { alias: DependencyAlias, targets: Vec<TargetPlatform> },
+    ReadName(String),
+    Prepare(Preparation),
+    Done(Report),
+    Failure(String),
+}
+
+fn service_error(error: std::io::Error) -> DriverError {
+    failure(format!("cannot run the package manager: {error}"))
+}
+
+fn exchange(tool: &mut Tool, data: impl Serialize) -> Result<Action, DriverError> {
+    match tool.exchange(&data).map_err(service_error)? {
+        Action::Failure(reason) => Err(failure(reason)),
+        action => Ok(action),
+    }
+}
+
+struct Edit {
+    root: Utf8PathBuf,
+    path: Utf8PathBuf,
+    original: ManifestDocument,
+    mode: PrepareMode,
+}
+
+impl Edit {
+    fn select(root: &Utf8Path, options: &ProjectOptions) -> Result<Self, DriverError> {
+        let selected = required_project(prepare_request(
+            root,
+            &[],
+            options,
+            None,
+            PrepareMode {
+                selection_only: true,
+                metadata_only: true,
+                targets: vec![host()?],
+                write: false,
+                ..Default::default()
+            },
+        )?)?;
+        let [(_, root)] = selected.roots.as_slice() else {
+            return Err(failure("add/remove requires one selected package; use --package"));
+        };
+        let path = root.join("fai.toml");
+        let original = read_manifest(&path)?;
+        let mut mode = PrepareMode { metadata_only: true, write: false, ..Default::default() };
+        mode.expected_inputs.insert(
+            path.clone(),
+            fai_package_store::FileEdit::fingerprint(original.text().as_bytes()),
+        );
+        Ok(Self { root: root.clone(), path, original, mode })
+    }
+
+    fn replace(
+        &mut self,
+        changed: Result<ManifestDocument, Vec<fai_diagnostics::Diagnostic>>,
+    ) -> Result<(), DriverError> {
+        let changed = changed.map_err(|diagnostics| {
+            manifest_failure(&self.path, self.original.text(), diagnostics)
+        })?;
+        self.mode.manifest_edits.insert(self.path.clone(), changed.text().into());
+        Ok(())
+    }
+
+    fn preview(
+        &mut self,
+        tool: &mut Tool,
+        root: &Utf8Path,
+        options: &ProjectOptions,
+        alias: DependencyAlias,
+        targets: Vec<TargetPlatform>,
+        command: &PackageCommand,
+    ) -> Result<Action, DriverError> {
+        let PackageCommand::Add { dependency, development, .. } = command else {
+            return Err(failure("unexpected dependency preview"));
+        };
+        self.mode.targets = targets;
+        self.replace(self.original.with_dependency(&alias, dependency, *development))?;
+        let preview =
+            required_project(prepare_request(root, &[], options, None, self.mode.clone())?)?;
+        let lock =
+            preview.lock.as_ref().ok_or_else(|| failure("dependency preview produced no graph"))?;
+        let packages = lock
+            .packages
+            .iter()
+            .map(|item| json!({"id":item.id,"version":item.version}))
+            .collect::<Vec<_>>();
+        let mut reply = exchange(
+            tool,
+            json!({
+                "root":relative(&preview.configuration_root,&self.root),
+                "packages":packages, "graphs":lock.graphs
+            }),
+        )?;
+        if let Action::ReadName(id) = reply {
+            let package = lock
+                .package(&id)
+                .ok_or_else(|| failure("dependency preview has no selected source"))?;
+            let metadata = selected_manifest(&preview.configuration_root, package, options)?;
+            let package = metadata
+                .manifest()
+                .package
+                .as_ref()
+                .ok_or_else(|| failure("added source is not a package"))?;
+            reply = exchange(tool, &package.name)?;
+        }
+        self.mode.preview = preview.into_preview();
+        Ok(reply)
+    }
+
+    fn apply(
+        mut self,
+        command: &PackageCommand,
+        edit: Option<Added>,
+    ) -> Result<PrepareMode, DriverError> {
+        match (command, edit) {
+            (PackageCommand::Remove { alias, development }, None) => {
+                self.replace(self.original.without_dependency(alias, *development))?;
+            }
+            (PackageCommand::Add { dependency, development, .. }, Some(added))
+                if self.mode.preview.is_some() =>
+            {
+                let alias = DependencyAlias::parse(&added.alias).map_err(|_| {
+                    failure("package name is not an available import alias; supply --as")
+                })?;
+                let mut dependency = dependency.clone();
+                if let Some(requirement) = added.requirement
+                    && let Dependency::Git { selector, .. } = &mut dependency
+                {
+                    *selector = GitSelector::Version(requirement);
+                }
+                self.replace(self.original.with_dependency(&alias, &dependency, *development))?;
+            }
+            _ => return Err(failure("unexpected manifest edit")),
+        }
+        Ok(self.mode)
+    }
 }
 
 /// Executes package preparation or a manifest edit without compiling source bodies.
@@ -117,151 +268,61 @@ pub fn run_package_command(
     options: &ProjectOptions,
     targets: &[TargetPlatform],
 ) -> Result<PackageOutput, DriverError> {
-    if let PackageCommand::Vendor { directory } = command {
-        return vendor_project(root, directory.as_ref(), options, targets);
-    }
-    let name = match command {
-        PackageCommand::Resolve => "resolve",
-        PackageCommand::Fetch => "fetch",
-        PackageCommand::Update(_) => "update",
-        PackageCommand::Deps { .. } => "deps",
-        PackageCommand::Vendor { .. } => "vendor",
-        PackageCommand::Add { .. } => "add",
-        PackageCommand::Remove { .. } => "remove",
-    };
-    let mut mode =
-        PrepareMode { metadata_only: true, targets: targets.to_vec(), ..PrepareMode::default() };
-    let mut edited_root = None;
-    let mut authored = None;
-    match command {
-        PackageCommand::Resolve | PackageCommand::Fetch => mode.policy = PreparePolicy::Resolve,
-        PackageCommand::Update(selectors) => mode.policy = PreparePolicy::Update(selectors.clone()),
-        PackageCommand::Deps { .. } => {
-            mode.inspect = true;
-            mode.write = false;
+    let mut tool = Tool::start("package").map_err(service_error)?;
+    let mut action =
+        exchange(&mut tool, json!({"command":command,"targets":targets,"host":host()?}))?;
+    let mut selected = None;
+    if matches!(action, Action::Select) {
+        let mut edit = Edit::select(root, options)?;
+        let manifest = edit.original.manifest();
+        let aliases = manifest
+            .dependencies
+            .keys()
+            .chain(manifest.dev_dependencies.keys())
+            .collect::<Vec<_>>();
+        action = exchange(&mut tool, aliases)?;
+        if let Action::Preview { alias, targets } = action {
+            action = edit.preview(&mut tool, root, options, alias, targets, command)?;
         }
-        PackageCommand::Vendor { .. } => unreachable!("handled before graph mutation"),
-        PackageCommand::Add { .. } | PackageCommand::Remove { .. } => {
-            if mode.targets.is_empty() {
-                mode.targets.push(host()?);
-            }
-            let selected = required_project(prepare_request(
-                root,
-                &[],
-                options,
-                None,
-                PrepareMode {
-                    selection_only: true,
-                    metadata_only: true,
-                    targets: vec![host()?],
-                    write: false,
-                    ..Default::default()
-                },
-            )?)?;
-            if selected.roots.len() != 1 {
-                return Err(failure("add/remove requires one selected package; use --package"));
-            }
-            let path = selected.roots[0].1.join("fai.toml");
-            let original = read_manifest(&path)?;
-            mode.expected_inputs.insert(
-                path.clone(),
-                fai_package_store::FileEdit::fingerprint(original.text().as_bytes()),
-            );
-            edited_root = Some(selected.roots[0].1.clone());
-            match command {
-                PackageCommand::Remove { alias, development } => {
-                    let changed = original.without_dependency(alias, *development).map_err(
-                        |diagnostics| manifest_failure(&path, original.text(), diagnostics),
-                    )?;
-                    mode.manifest_edits.insert(path.clone(), changed.text().to_owned());
-                }
-                PackageCommand::Add { dependency, alias, development, default_version } => {
-                    let aliases: Vec<_> = original
-                        .manifest()
-                        .dependencies
-                        .keys()
-                        .chain(original.manifest().dev_dependencies.keys())
-                        .collect();
-                    let temporary: DependencyAlias = operation(json!({
-                        "action":"preview", "alias":alias, "aliases":aliases,
-                    }))?;
-                    let changed =
-                        original.with_dependency(&temporary, dependency, *development).map_err(
-                            |diagnostics| manifest_failure(&path, original.text(), diagnostics),
-                        )?;
-                    mode.manifest_edits.insert(path.clone(), changed.text().into());
-                    mode.write = false;
-                    let preview =
-                        required_project(prepare_request(root, &[], options, None, mode.clone())?)?;
-                    let lock = preview
-                        .lock
-                        .as_ref()
-                        .ok_or_else(|| failure("dependency preview produced no graph"))?;
-                    let chosen: Result<String, String> = operation(json!({
-                        "action":"selection", "alias":temporary, "development":development,
-                        "root":relative(&preview.configuration_root, &selected.roots[0].1),
-                        "target":mode.targets[0], "graphs":lock.graphs,
-                    }))?;
-                    let package = lock
-                        .package(&chosen.map_err(failure)?)
-                        .ok_or_else(|| failure("dependency preview has no selected source"))?;
-                    let name = if alias.is_some() {
-                        String::new()
-                    } else {
-                        let metadata =
-                            selected_manifest(&preview.configuration_root, package, options)?;
-                        let name = &metadata
-                            .manifest()
-                            .package
-                            .as_ref()
-                            .ok_or_else(|| failure("added source is not a package"))?
-                            .name;
-                        name.to_string()
-                    };
-                    let result: Result<Added, String> = operation(json!({
-                        "action":"added", "alias":alias, "aliases":aliases, "name":name,
-                        "version":package.version,"default":default_version,
-                    }))?;
-                    let added = result.map_err(failure)?;
-                    let selected_alias = DependencyAlias::parse(&added.alias).map_err(|_| {
-                        failure("package name is not an available import alias; supply --as")
-                    })?;
-                    let mut selected_dependency = dependency.clone();
-                    if let Some(requirement) = added.requirement
-                        && let Dependency::Git { selector, .. } = &mut selected_dependency
-                    {
-                        *selector = GitSelector::Version(requirement);
-                    }
-                    let changed = original
-                        .with_dependency(&selected_alias, &selected_dependency, *development)
-                        .map_err(|diagnostics| {
-                            manifest_failure(&path, original.text(), diagnostics)
-                        })?;
-                    mode.manifest_edits.insert(path.clone(), changed.text().into());
-                    authored = Some(added.notice);
-                    mode.expected_lock = Some(
-                        preview
-                            .original_lock
-                            .as_ref()
-                            .map(|text| fai_package_store::FileEdit::fingerprint(text.as_bytes())),
-                    );
-                    mode.seed_lock = preview.lock;
-                    mode.write = true;
-                }
-                _ => unreachable!(),
-            }
-        }
+        selected = Some(edit);
     }
-    let prepared = required_project(prepare_request(root, &[], options, None, mode)?)?;
-    let why = match command {
-        PackageCommand::Deps { why } => why.as_deref(),
-        _ => None,
+    let Action::Prepare(request) = action else {
+        return Err(failure("missing package preparation"));
     };
-    let mut output = output(name, &prepared, edited_root.as_deref(), why)?;
-    if let Some(notice) = authored {
-        output.notices.push(notice);
+    let edited = selected.as_ref().map(|edit| edit.root.clone());
+    let mut mode = match selected {
+        Some(edit) => edit.apply(command, request.edit)?,
+        None => PrepareMode { metadata_only: true, ..Default::default() },
+    };
+    mode.targets = request.targets;
+    mode.policy = request.policy;
+    mode.write = matches!(request.mode, Mode::Commit);
+    mode.inspect = matches!(request.mode, Mode::Inspect);
+    let snapshot = matches!(request.mode, Mode::Snapshot);
+    // A read-only command must never modify a lock or materialize an edited
+    // manifest, even if the private request stream is interrupted.
+    if snapshot != matches!(command, PackageCommand::Vendor { .. })
+        || mode.inspect != matches!(command, PackageCommand::Deps { .. })
+        || edited.is_some()
+            != matches!(command, PackageCommand::Add { .. } | PackageCommand::Remove { .. })
+    {
+        return Err(failure("inconsistent package preparation"));
     }
-    Ok(output)
+    let restore = ProjectOptions { no_vendor: snapshot || options.no_vendor, ..options.clone() };
+    let project = required_project(prepare_request(root, &[], &restore, None, mode)?)?;
+    let manifest = if snapshot {
+        Some(read_manifest(&project.configuration_root.join("fai.toml"))?)
+    } else {
+        None
+    };
+    let (output, directory) = output(tool, &project, edited.as_deref(), manifest.as_ref())?;
+    match (manifest, directory) {
+        (Some(document), Some(directory)) => {
+            vendor_project(&project, document, directory, output, options)
+        }
+        (None, None) => Ok(output),
+        _ => Err(failure("inconsistent vendor destination")),
+    }
 }
 
 fn required_project(project: Option<PreparedProject>) -> Result<PreparedProject, DriverError> {
@@ -269,25 +330,12 @@ fn required_project(project: Option<PreparedProject>) -> Result<PreparedProject,
 }
 
 fn vendor_project(
-    root: &Utf8Path,
-    requested: Option<&fai_package::PackagePath>,
+    project: &PreparedProject,
+    document: ManifestDocument,
+    directory: fai_package::PackagePath,
+    mut result: PackageOutput,
     options: &ProjectOptions,
-    targets: &[TargetPlatform],
 ) -> Result<PackageOutput, DriverError> {
-    let restore = ProjectOptions { no_vendor: true, ..options.clone() };
-    let project = required_project(prepare_request(
-        root,
-        &[],
-        &restore,
-        None,
-        PrepareMode {
-            metadata_only: true,
-            write: false,
-            targets: targets.to_vec(),
-            ..Default::default()
-        },
-    )?)?;
-    let mut result = output("vendor", &project, None, None)?;
     let lock =
         project.lock.as_ref().ok_or_else(|| failure("vendor preparation has no selected graph"))?;
     let selected =
@@ -305,7 +353,6 @@ fn vendor_project(
         }
     }
     let manifest_path = project.configuration_root.join("fai.toml");
-    let document = read_manifest(&manifest_path)?;
     if project.observed.iter().any(|(path, expected)| {
         path == &manifest_path
             && fai_package_store::FileEdit::fingerprint(document.text().as_bytes()) != *expected
@@ -316,10 +363,6 @@ fn vendor_project(
         }
         .into());
     }
-    let directory = requested
-        .cloned()
-        .or_else(|| document.manifest().vendor_dir.clone())
-        .unwrap_or_else(|| fai_package::PackagePath::parse("vendor").expect("literal vendor path"));
     if directory.is_root() {
         return Err(failure("vendor directory must be a project subdirectory"));
     }
@@ -375,26 +418,17 @@ fn vendor_project(
             lock.to_toml()?,
         ));
     }
-    let observed = project
-        .observed
-        .iter()
-        .map(|(path, digest)| (path.to_string(), Some(digest.clone())))
-        .collect();
+    let observed = project.preconditions().collect();
     fai_package_store::MetadataTransaction::new(edits, observed)
         .commit(&project.configuration_root)?;
-    result.notices.push(format!(
-        "vendored {} Git package sources into {directory}",
-        selected
-            .packages
-            .iter()
-            .filter(|package| matches!(package.source, LockSource::Git { .. }))
-            .count()
-    ));
     Ok(result)
 }
 
 #[derive(Deserialize)]
 struct Report {
+    command: String,
+    notice: Option<String>,
+    directory: Option<fai_package::PackagePath>,
     changes: Vec<PackageChange>,
     stale: Vec<String>,
     graph: Option<LockFile>,
@@ -402,11 +436,11 @@ struct Report {
 }
 
 fn output(
-    command: &str,
+    mut tool: Tool,
     project: &PreparedProject,
     edited: Option<&Utf8Path>,
-    why: Option<&str>,
-) -> Result<PackageOutput, DriverError> {
+    manifest: Option<&ManifestDocument>,
+) -> Result<(PackageOutput, Option<fai_package::PackagePath>), DriverError> {
     let lock = project
         .lock
         .as_ref()
@@ -424,31 +458,36 @@ fn output(
     } else {
         None
     };
-    let report: Report = operation(json!({
-        "action":"report", "command":command, "roots":roots, "targets":project.targets,
-        "lock":lock, "previous":project.previous_lock,"stale":project.stale_graphs,
-        "why":why, "edited":edited, "shared":shared,
-    }))?;
-    if let Some(selector) = why
-        && report.why.as_ref().and_then(serde_json::Value::as_array).is_none_or(Vec::is_empty)
-    {
-        return Err(failure(format!("no recorded dependency matches `{selector}`")));
-    }
-    Ok(PackageOutput {
-        schema_version: 1,
-        command: command.into(),
-        ok: true,
-        context: lock.context,
-        lockfile: if project.local { "fai.local.lock" } else { "fai.lock" }.into(),
-        roots,
-        targets: project.targets.iter().map(ToString::to_string).collect(),
-        changes: report.changes,
-        stale_graphs: report.stale,
-        diagnostics: Vec::new(),
-        graph: report.graph,
-        why: report.why,
-        notices: project.notices.clone(),
-    })
+    let reply = exchange(
+        &mut tool,
+        json!({
+            "roots":roots, "targets":project.targets,
+            "lock":lock, "previous":project.previous_lock,"stale":project.stale_graphs,
+            "edited":edited, "shared":shared,"vendor":manifest.and_then(|doc|doc.manifest().vendor_dir.as_ref()),
+        }),
+    )?;
+    tool.finish().map_err(service_error)?;
+    let Action::Done(report) = reply else { return Err(failure("incomplete package report")) };
+    let mut notices = project.notices.clone();
+    notices.extend(report.notice);
+    Ok((
+        PackageOutput {
+            schema_version: 1,
+            command: report.command,
+            ok: true,
+            context: lock.context,
+            lockfile: if project.local { "fai.local.lock" } else { "fai.lock" }.into(),
+            roots,
+            targets: project.targets.iter().map(ToString::to_string).collect(),
+            changes: report.changes,
+            stale_graphs: report.stale,
+            diagnostics: Vec::new(),
+            graph: report.graph,
+            why: report.why,
+            notices,
+        },
+        report.directory,
+    ))
 }
 
 fn selected_manifest(
@@ -531,10 +570,14 @@ pub fn init_package(path: &Utf8Path, name: Option<&str>, library: bool) -> Resul
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(source) => return Err(DriverError::Io { path: ignore, source }),
     };
-    let initial: InitialFiles = operation(json!({
-        "action":"init", "compiler":env!("CARGO_PKG_VERSION"), "name":name,
-        "library":library, "ignore":original,
-    }))?;
+    let initial: InitialFiles = Tool::once(
+        "init",
+        &json!({
+            "compiler":env!("CARGO_PKG_VERSION"), "name":name,
+            "library":library, "ignore":original,
+        }),
+    )
+    .map_err(service_error)?;
     let files = [
         (path.join("fai.toml"), initial.manifest.as_str()),
         (path.join(initial.entry.as_str()), initial.source.as_str()),
@@ -565,4 +608,53 @@ pub fn init_package(path: &Utf8Path, name: Option<&str>, library: bool) -> Resul
     }
     fai_package_store::atomic_write(&ignore, initial.ignore.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Split the operation at the vendor lock to reproduce a configuration
+    // change during source preparation without relying on thread timing.
+    fn vendor_after_personal_file_appears(no_local: bool) -> Result<PackageOutput, DriverError> {
+        crate::candidate::activate_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap().canonicalize_utf8().unwrap();
+        let manifest = root.join("fai.toml");
+        let original = "manifest-version = 1\n[package]\nname = 'sample'\nversion = '0.1.0'\n";
+        std::fs::write(&manifest, original).unwrap();
+        let options =
+            ProjectOptions { no_local, offline: true, no_vendor: true, ..Default::default() };
+        run_package_command(&root, &PackageCommand::Resolve, &options, &[]).unwrap();
+        let output =
+            run_package_command(&root, &PackageCommand::Deps { why: None }, &options, &[]).unwrap();
+        let mode = PrepareMode { metadata_only: true, write: false, ..Default::default() };
+        let project = prepare_request(&root, &[], &options, None, mode).unwrap().unwrap();
+        let document = read_manifest(&manifest).unwrap();
+        let previous = std::fs::read(root.join("fai.lock")).unwrap();
+        std::fs::write(root.join("fai.local.toml"), "manifest-version = 1\n").unwrap();
+        let directory = fai_package::PackagePath::parse("vendor").unwrap();
+        let outcome = vendor_project(&project, document, directory, output, &options);
+        assert_eq!(root.join("vendor/fai-vendor.toml").exists(), no_local);
+        assert_eq!(std::fs::read(root.join("fai.lock")).unwrap(), previous);
+        if !no_local {
+            assert_eq!(std::fs::read_to_string(manifest).unwrap(), original);
+        }
+        outcome
+    }
+
+    #[test]
+    fn vendor_rejects_a_new_personal_configuration_before_publishing() {
+        let Err(DriverError::Project(error)) = vendor_after_personal_file_appears(false) else {
+            panic!("expected an input change");
+        };
+        assert_eq!(error.diagnostics[0].code, "FAI0825");
+        assert!(error.diagnostics[0].message.contains("fai.local.toml"));
+    }
+
+    #[test]
+    fn shared_only_vendor_ignores_a_new_personal_configuration() {
+        let result = vendor_after_personal_file_appears(true).unwrap();
+        assert_eq!(result.context, LockContext::Shared);
+    }
 }

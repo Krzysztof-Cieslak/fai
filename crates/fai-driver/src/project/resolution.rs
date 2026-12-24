@@ -38,9 +38,13 @@ impl State {
             ));
         }
         let context = if loader.project.local { LockContext::Local } else { LockContext::Shared };
-        let original = read_optional(&root.join(lock_name(context)))?;
-        if loader.mode.expected_lock.as_ref().is_some_and(|expected| {
-            *expected != original.as_ref().map(|text| FileEdit::fingerprint(text.as_bytes()))
+        let path = root.join(lock_name(context));
+        let original = read_optional(&path)?;
+        if loader.mode.preview.as_ref().is_some_and(|preview| {
+            &preview.root != root
+                || preview.lock.context != context
+                || preview.inputs.get(path.as_str())
+                    != Some(&original.as_deref().map(|text| FileEdit::fingerprint(text.as_bytes())))
         }) {
             return Err(error(
                 fai_package::INPUTS_CHANGED,
@@ -73,7 +77,11 @@ impl State {
                 "this metadata operation requires lock mutation and cannot use --locked",
             ));
         }
-        let lock = loader.mode.seed_lock.clone().unwrap_or_else(|| on_disk.clone());
+        let lock = loader
+            .mode
+            .preview
+            .as_ref()
+            .map_or_else(|| on_disk.clone(), |preview| preview.lock.clone());
         let cache = loader
             .mode
             .cache_dir
@@ -281,34 +289,49 @@ impl State {
                 self.shared_text.as_deref().map(|text| FileEdit::fingerprint(text.as_bytes())),
             ));
         }
-        let expected_lock =
-            if self.mode.write && (self.changed || !self.mode.manifest_edits.is_empty()) {
-                let after = self.lock.to_toml()?;
-                let mut edits = Vec::new();
-                for (path, after) in &self.mode.manifest_edits {
-                    let relative = path.strip_prefix(&loader.configuration_root).map_err(|_| {
-                        error(
-                            fai_package::INVALID_SOURCE,
-                            "edited manifest is outside the active project",
-                        )
-                    })?;
-                    edits.push(FileEdit {
-                        path: portable_path(relative),
-                        before: loader.observed.get(path).cloned(),
-                        after: after.clone(),
-                    });
+        let expected_lock = if self.mode.write
+            && (self.changed || !self.mode.manifest_edits.is_empty())
+        {
+            let after = self.lock.to_toml()?;
+            let mut edits = Vec::new();
+            for (path, after) in &self.mode.manifest_edits {
+                let relative = path.strip_prefix(&loader.configuration_root).map_err(|_| {
+                    error(
+                        fai_package::INVALID_SOURCE,
+                        "edited manifest is outside the active project",
+                    )
+                })?;
+                edits.push(FileEdit {
+                    path: portable_path(relative),
+                    before: loader.observed.get(path).cloned(),
+                    after: after.clone(),
+                });
+            }
+            edits.push(FileEdit::new(
+                lock_name(self.lock.context).into(),
+                self.original.as_deref(),
+                after.clone(),
+            ));
+            let mut inputs = observations.iter().cloned().collect::<BTreeMap<_, _>>();
+            if let Some(preview) = &self.mode.preview {
+                for (path, expected) in &preview.inputs {
+                    if inputs
+                        .insert(path.clone(), expected.clone())
+                        .is_some_and(|seen| &seen != expected)
+                    {
+                        return Err(error(
+                            fai_package::INPUTS_CHANGED,
+                            format!("metadata {path} changed after the dependency edit preview"),
+                        ));
+                    }
                 }
-                edits.push(FileEdit::new(
-                    lock_name(self.lock.context).into(),
-                    self.original.as_deref(),
-                    after.clone(),
-                ));
-                MetadataTransaction::new(edits, observations.clone())
-                    .commit(&loader.configuration_root)?;
-                Some(after)
-            } else {
-                self.original.clone()
-            };
+            }
+            MetadataTransaction::new(edits, inputs.into_iter().collect())
+                .commit(&loader.configuration_root)?;
+            Some(after)
+        } else {
+            self.original.clone()
+        };
         for (path, fingerprint) in observations {
             if let Some(fingerprint) = fingerprint {
                 if self.mode.write && self.mode.manifest_edits.contains_key(Utf8Path::new(&path)) {
@@ -1081,6 +1104,64 @@ fn error(code: fai_diagnostics::DiagnosticCode, message: impl Into<String>) -> D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn changed_preview(personal_first: bool, personal_after: bool) {
+        crate::candidate::activate_for_tests();
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap().canonicalize_utf8().unwrap();
+        let personal = root.join("fai.local.toml");
+        std::fs::write(
+            root.join("fai.toml"),
+            "manifest-version = 1\n[package]\nname = 'app'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
+        if personal_first {
+            std::fs::write(&personal, "manifest-version = 1\n").unwrap();
+        }
+        let options = ProjectOptions { offline: true, ..Default::default() };
+        let preview = PrepareMode { metadata_only: true, write: false, ..Default::default() };
+        let before = prepare_request(&root, &[], &options, None, preview).unwrap().unwrap();
+        assert_eq!(before.local, personal_first);
+        assert!(before.original_lock.is_none());
+        if personal_after {
+            std::fs::write(personal, "manifest-version = 1\n# changed during preview\n").unwrap();
+        } else {
+            std::fs::remove_file(personal).unwrap();
+        }
+        // Both lock files are absent. The digest of the previous file alone
+        // cannot distinguish which configuration the preview used.
+        let manifest = root.join("fai.toml");
+        let original = std::fs::read_to_string(&manifest).unwrap();
+        let mode = PrepareMode {
+            metadata_only: true,
+            preview: before.into_preview(),
+            manifest_edits: BTreeMap::from([(manifest.clone(), format!("{original}# edited\n"))]),
+            ..Default::default()
+        };
+        let Err(DriverError::Project(error)) = prepare_request(&root, &[], &options, None, mode)
+        else {
+            panic!("a preview cannot publish over a changed configuration");
+        };
+        assert_eq!(error.diagnostics[0].code, "FAI0825");
+        assert_eq!(std::fs::read_to_string(manifest).unwrap(), original);
+        assert!(!root.join("fai.lock").exists());
+        assert!(!root.join("fai.local.lock").exists());
+    }
+
+    #[test]
+    fn a_shared_dependency_preview_cannot_publish_as_a_personal_edit() {
+        changed_preview(false, true);
+    }
+
+    #[test]
+    fn a_personal_dependency_preview_cannot_publish_as_a_shared_edit() {
+        changed_preview(true, false);
+    }
+
+    #[test]
+    fn an_edited_personal_manifest_invalidates_the_dependency_preview() {
+        changed_preview(true, true);
+    }
 
     #[test]
     fn an_unchanged_preparation_cannot_adopt_a_concurrently_replaced_lock() {

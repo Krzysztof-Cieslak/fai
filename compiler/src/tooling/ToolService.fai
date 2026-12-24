@@ -9,7 +9,8 @@ let run fs console args =
     match args with
     | ["cli"] -> CliActions.serve fs console input
     | ["resolve"] -> PackageProtocol.serve console input
-    | ["package"] -> ToolWire.reply console (PackageActions.handle input)
+    | ["package"] -> PackageCommand.serve console input
+    | ["init"] -> ToolWire.reply console (PackageEdits.initialize input)
     | ["publication"] -> PackagePublication.serve console input
     | ["layout"] -> PackageLayout.serve console input
     | ["test-output"] -> TestConsole.serve console input

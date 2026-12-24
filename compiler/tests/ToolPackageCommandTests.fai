@@ -1,0 +1,184 @@
+module ToolPackageCommandTests
+
+let parse text = Result.withDefault Json.Null (Json.parse text)
+
+let get = ToolData.get
+
+let strings = ToolWire.array Json.String
+
+let ready =
+  parse "{\"lock\":{\"graphs\":[],\"packages\":[]},\"roots\":[\"app\"],\"targets\":[\"host\"]}"
+
+let input intent targets = { host = "host", intent = intent, targets = targets }
+
+let check intent targets response name =
+  match PackageCommand.execute response (input intent targets) with
+  | Err reason -> Expect.fail reason
+  | Ok reply -> Expect.equal identity name (ToolData.text "command" (get "Done" reply))
+
+let prepared policy mode targets message =
+  let action = get "Prepare" message
+  if ToolData.text "mode" action = mode && get "policy" action = policy && get "targets" action = strings targets then
+    Ok ready
+  else
+    Err ("unexpected operation: " ++ Json.toString message)
+
+let conservative = Json.String "Conservative"
+
+let restore = Json.String "Resolve"
+
+let update names = ToolWire.tagged "Update" (strings names)
+
+let remove message =
+  if message = Json.String "Select" then
+    Ok (strings ["lib"])
+  else if get "edit" (get "Prepare" message) <> Json.Null then
+    Err "remove cannot add a dependency"
+  else
+    prepared conservative "Commit" ["host"] message
+
+let preview alias from = ToolWire.object [
+  ("root", Json.String "app"),
+  ("packages", parse "[{\"id\":\"picked\",\"version\":\"1.3.2\"}]"),
+  ("graphs", ToolWire.array identity [
+    parse "{\"root\":\"other\",\"target\":\"host\",\"edges\":[]}",
+    ToolWire.object [
+      ("root", Json.String "app"),
+      ("target", Json.String "host"),
+      ("root-package", Json.String "main"),
+      ("edges", ToolWire.array identity [
+        ToolWire.object [
+          ("from", Json.String from),
+          ("alias", Json.String alias),
+          ("to", Json.String "picked")
+        ]
+      ])
+    ]
+  ])
+]
+
+let choose explicit message =
+  let alias = if explicit then "pinned" else "__fai_added_1"
+  if message = Json.String "Select" then
+    Ok (strings ["__fai_added_0"])
+  else if get "Preview" message <> Json.Null then
+    if get "alias" (get "Preview" message) = Json.String alias && get "targets" (get "Preview" message) = strings [
+      "host"
+    ] then
+      Ok (preview alias (if explicit then "$root" else "main"))
+    else
+      Err "incorrect temporary edge"
+  else if get "ReadName" message = Json.String "picked" && not explicit then
+    Ok (Json.String "my-package")
+  else
+    let edit = ToolData.at ["Prepare", "edit"] message
+    let expected = if explicit then "pinned" else "my_package"
+    let version = if explicit then Json.Null else Json.String "^1.3.2"
+    if get "alias" edit = Json.String expected && get "requirement" edit = version then
+      prepared conservative "Commit" ["host"] message
+    else
+      Err ("unnecessary read or wrong declaration: " ++ Json.toString message)
+
+let add explicit =
+  let alias = if explicit then Some "pinned" else None
+  let request = input (PackageCommand.Add alias explicit (not explicit)) []
+  match PackageCommand.execute (choose explicit) request with
+  | Err reason -> Expect.fail reason
+  | Ok reply ->
+    let name = Option.withDefault "my_package" alias
+    Expect.equal identity ("added " ++ name ++ " at 1.3.2") (ToolData.text "notice" (get "Done" reply))
+
+let failure response expected =
+  let request = input (PackageCommand.Add None false true) []
+  match PackageCommand.execute response request with
+  | Ok action -> Expect.fail (Json.toString action)
+  | Err why -> Expect.equal identity expected why
+
+let rejectPreview message =
+  if message = Json.String "Select" then
+    Ok (strings [])
+  else if get "Preview" message <> Json.Null then
+    Err "cannot restore"
+  else
+    Err "an unsuccessful preview reached the final edit"
+
+let missing message =
+  if message = Json.String "Select" then
+    Ok (strings ["__fai_added_0"])
+  else if get "Preview" message <> Json.Null then
+    Ok (ToolData.replace "packages" (Json.Array [||]) (preview "__fai_added_1" "main"))
+  else
+    Err "an absent candidate reached a later operation"
+
+let depsWhy _ =
+  let request = input (PackageCommand.Deps (Some "missing")) []
+  match PackageCommand.execute (prepared conservative "Inspect" []) request with
+  | Err reason -> Expect.equal identity "no recorded dependency matches `missing`" reason
+  | Ok _ -> Expect.fail "unmatched dependency selector succeeded"
+
+let vendor _ =
+  let selected =
+    parse "{\"packages\":[{\"id\":\"a\",\"source\":{\"git\":\"git\"}},{\"id\":\"b\",\"source\":{\"path\":\"src\"}},{\"id\":\"c\",\"source\":{\"git\":\"git2\"}}],\"graphs\":[{\"root\":\"app\",\"target\":\"host\",\"packages\":[\"a\",\"b\"]},{\"root\":\"other\",\"target\":\"host\",\"packages\":[\"c\"]}]}"
+  let snapshot =
+    ToolData.replace "vendor" (Json.String "saved") (ToolData.replace "lock" selected ready)
+  let service data = Result.map (fun _ -> snapshot) (prepared conservative "Snapshot" [] data)
+  match PackageCommand.execute service (input (PackageCommand.Vendor None) []) with
+  | Err why -> Expect.fail why
+  | Ok result ->
+    Expect.equal identity "vendored 1 Git package sources into saved" (ToolData.text "notice" (get "Done" result))
+
+let directory requested configured expected =
+  match PackageCommand.vendorDirectory requested configured with
+  | Err reason -> Expect.fail reason
+  | Ok path -> Expect.equal identity expected path
+
+let incomplete _ =
+  match PackageCommand.execute (fun _ -> Ok Json.Null) (input PackageCommand.Resolve []) with
+  | Err reason -> Expect.equal identity "incomplete package snapshot" reason
+  | Ok _ -> Expect.fail "a missing snapshot was reported as a successful operation"
+
+let previewError _ =
+  let host message =
+    if message = Json.String "Select" then
+      Ok (strings [])
+    else if get "Preview" message <> Json.Null then
+      Ok (preview "__fai_added_0" "main")
+    else if get "ReadName" message = Json.String "picked" then
+      Err "manifest changed"
+    else
+      Err "unexpected edit after an unreadable candidate"
+  failure host "manifest changed"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Package commands" [
+  Test.test "resolve restores every declared target by default" (fun _ ->
+    check PackageCommand.Resolve [] (prepared restore "Commit" []) "resolve"),
+  Test.test "fetch preserves the explicit target selection" (fun _ ->
+    check PackageCommand.Fetch ["x", "y"] (prepared restore "Commit" ["x", "y"]) "fetch"),
+  Test.test "an empty selector list updates all" (fun _ ->
+    check (PackageCommand.Update []) [] (prepared (update []) "Commit" []) "update"),
+  Test.test "a targeted update keeps selector order" (fun _ ->
+    check (PackageCommand.Update [
+      "b",
+      "a"
+    ]) [] (prepared (update ["b", "a"]) "Commit" []) "update"),
+  Test.test "dependency inspection cannot write a lock" (fun _ ->
+    check (PackageCommand.Deps None) [] (prepared conservative "Inspect" []) "deps"),
+  Test.test "explain an absent selector" depsWhy,
+  Test.test "remove selects a root without previewing an addition" (fun _ ->
+    check PackageCommand.Remove [] remove "remove"),
+  Test.test "infer the name and requirement from the selected member" (fun _ -> add false),
+  Test.test "an explicit development alias skips the name lookup" (fun _ -> add true),
+  Test.test "propagate selection failure" (fun _ -> failure (fun _ -> Err "no member") "no member"),
+  Test.test "stop on the first provider failure" (fun _ -> failure rejectPreview "cannot restore"),
+  Test.test "an unreadable candidate name stops the edit" previewError,
+  Test.test "a truncated snapshot cannot produce a success report" incomplete,
+  Test.test "an edge must point at an available source" (fun _ ->
+    failure missing "dependency preview has no selected source"),
+  Test.test "count only Git sources from selected graphs" vendor,
+  Test.test "default vendor directory" (fun _ -> directory None None "vendor"),
+  Test.test "explicit vendor directory takes precedence" (fun _ ->
+    directory (Some "λ/vendor") (Some "old") "λ/vendor"),
+  Test.test "reject the root as a vendor directory" (fun _ ->
+    Expect.isTrue "root directory" (Result.isErr (PackageCommand.vendorDirectory (Some ".") None)))
+]

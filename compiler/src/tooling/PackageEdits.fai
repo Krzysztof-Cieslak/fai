@@ -30,6 +30,13 @@ let create name compiler library previous =
     ("ignore", Json.String (ignore previous))
   ]
 
+internal initialize : Json.Value -> Result Json.Value String
+let initialize input =
+  let string field = JsonDecode.field field JsonDecode.string
+  let decoder =
+    JsonDecode.succeed create |> JsonDecode.andMap (string "name") |> JsonDecode.andMap (string "compiler") |> JsonDecode.andMap (JsonDecode.field "library" JsonDecode.bool) |> JsonDecode.andMap (string "ignore")
+  ToolWire.decode decoder input
+
 let available aliases index =
   let name = "__fai_added_" ++ Int.toString index
   if Set.member name aliases then available aliases (index + 1) else name

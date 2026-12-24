@@ -1,0 +1,203 @@
+module PackageCommand
+
+// A single package command keeps its original operation and targets through
+// selection, dependency preview and reporting. The host retains the exact
+// manifest, lock and candidate handles used by the filesystem transaction.
+internal type Intent =
+  | Resolve
+  | Fetch
+  | Update (List String)
+  | Deps (Option String)
+  | Vendor (Option String)
+  | Add (Option String) Bool Bool
+  | Remove
+
+internal type Request = { host : String, intent : Intent, targets : List String }
+
+let optional name = JsonDecode.field name (JsonDecode.nullable JsonDecode.string)
+
+let flag name = JsonDecode.field name JsonDecode.bool
+
+let strings = JsonDecode.list JsonDecode.string
+
+let simple name =
+  match name with
+  | "Resolve" -> JsonDecode.succeed Resolve
+  | "Fetch" -> JsonDecode.succeed Fetch
+  | _ -> JsonDecode.fail "unknown package request"
+
+let intent =
+  let add =
+    JsonDecode.succeed Add |> JsonDecode.andMap (optional "alias") |> JsonDecode.andMap (flag "development") |> JsonDecode.andMap (flag "default_version")
+  JsonDecode.oneOf [
+    JsonDecode.andThen simple JsonDecode.string,
+    JsonDecode.map Update (JsonDecode.field "Update" strings),
+    JsonDecode.map Deps (JsonDecode.field "Deps" (optional "why")),
+    JsonDecode.map Vendor (JsonDecode.field "Vendor" (optional "directory")),
+    JsonDecode.field "Add" add,
+    JsonDecode.field "Remove" (JsonDecode.map (fun _ ->
+      Remove) (JsonDecode.field "alias" JsonDecode.string))
+  ]
+
+let request =
+  JsonDecode.succeed (fun host intent targets -> {
+    host = host,
+    intent = intent,
+    targets = targets
+  }) |> JsonDecode.andMap (JsonDecode.field "host" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "command" intent) |> JsonDecode.andMap (JsonDecode.field "targets" strings)
+
+internal name : Intent -> String
+let name item =
+  match item with
+  | Resolve -> "resolve"
+  | Fetch -> "fetch"
+  | Update _ -> "update"
+  | Deps _ -> "deps"
+  | Vendor _ -> "vendor"
+  | Remove -> "remove"
+  | Add _ _ _ -> "add"
+
+let targets input =
+  match (input.targets, input.intent) with
+  | ([], Add _ _ _) | ([], Remove) -> [input.host]
+  | _ -> input.targets
+
+let policy item =
+  match item with
+  | Resolve | Fetch -> Json.String "Resolve"
+  | Update names -> ToolWire.tagged "Update" (ToolWire.array Json.String names)
+  | _ -> Json.String "Conservative"
+
+let prepare input edit =
+  let mode =
+    match input.intent with
+    | Deps _ -> "Inspect"
+    | Vendor _ -> "Snapshot"
+    | _ -> "Commit"
+  ToolWire.tagged "Prepare" (ToolWire.object [
+    ("targets", ToolWire.array Json.String (targets input)),
+    ("policy", policy input.intent),
+    ("mode", Json.String mode),
+    ("edit", edit)
+  ])
+
+let lookup host candidate alias =
+  match alias with
+  | Some _ -> Ok ""
+  | None ->
+    match host (ToolWire.tagged "ReadName" (Json.String candidate)) with
+    | Ok (Json.String value) -> Ok value
+    | Ok _ -> Err "missing package name"
+    | Err reason -> Err reason
+
+let preview host input aliases alias development defaultVersion =
+  let key = PackageEdits.temporary aliases alias
+  let request =
+    ToolWire.tagged "Preview" (ToolWire.object [
+      ("alias", Json.String key),
+      ("targets", ToolWire.array Json.String (targets input))
+    ])
+  match host request with
+  | Err reason -> Err reason
+  | Ok snapshot ->
+    let root = ToolData.text "root" snapshot
+    let target = Option.withDefault input.host (List.head (targets input))
+    let rows field = ToolData.list (ToolData.get field snapshot)
+    match PackageEdits.selection root target key development (rows "graphs") with
+    | Err reason -> Err reason
+    | Ok id ->
+      match List.find (fun item -> ToolData.text "id" item = id) (rows "packages") with
+      | None -> Err "dependency preview has no selected source"
+      | Some package ->
+        match lookup host id alias with
+        | Err reason -> Err reason
+        | Ok source ->
+          PackageEdits.added aliases alias source (ToolData.text "version" package) defaultVersion
+
+let edit host input =
+  match input.intent with
+  | Add _ _ _ | Remove ->
+    match host (Json.String "Select") with
+    | Err reason -> Err reason
+    | Ok selected ->
+      match ToolWire.decode strings selected with
+      | Err reason -> Err reason
+      | Ok aliases ->
+        match input.intent with
+        | Add alias development inferred -> preview host input aliases alias development inferred
+        | _ -> Ok Json.Null
+  | _ -> Ok Json.Null
+
+internal vendorDirectory : Option String -> Option String -> Result String String
+let vendorDirectory requested configured =
+  let directory = Option.withDefault (Option.withDefault "vendor" configured) requested
+  if directory = "." || directory = "" then
+    Err "vendor directory must be a project subdirectory"
+  else
+    Ok directory
+
+let vendor directory snapshot graph =
+  let configured =
+    match ToolData.get "vendor" snapshot with
+    | Json.String path -> Some path
+    | _ -> None
+  match vendorDirectory directory configured with
+  | Err reason -> Err reason
+  | Ok path ->
+    let git item = ToolData.at ["source", "git"] item <> Json.Null
+    let count = List.length (List.filter git (ToolData.list (ToolData.get "packages" graph)))
+    let notice = "vendored " ++ Int.toString count ++ " Git package sources into " ++ path
+    Ok (Some path, Some notice)
+
+let summarize input edit snapshot =
+  let why =
+    match input.intent with
+    | Deps selector -> selector
+    | _ -> None
+  let summary =
+    PackageReport.report (ToolData.replace "command" (Json.String (name input.intent)) (ToolData.replace "why" (ToolWire.option Json.String why) snapshot))
+  let finish (directory, notice) =
+    let withNotice = ToolData.replace "notice" (ToolWire.option Json.String notice) summary
+    let withDirectory =
+      ToolData.replace "directory" (ToolWire.option Json.String directory) withNotice
+    ToolWire.tagged "Done" (ToolData.replace "command" (Json.String (name input.intent)) withDirectory)
+  match (input.intent, why) with
+  | (Vendor requested, _) ->
+    Result.map finish (vendor requested snapshot (ToolData.get "graph" summary))
+  | (_, Some selector) ->
+    if List.isEmpty (ToolData.list (ToolData.get "why" summary)) then
+      Err ("no recorded dependency matches `" ++ selector ++ "`")
+    else
+      Ok (finish (None, None))
+  | (Add _ _ _, _) -> Ok (finish (None, Some (ToolData.text "notice" edit)))
+  | _ -> Ok (finish (None, None))
+
+let report input change snapshot =
+  let lock = ToolData.get "lock" snapshot
+  match (ToolData.get "roots" snapshot, ToolData.get "targets" snapshot, ToolData.get "packages" lock, ToolData.get "graphs" lock) with
+  | (Json.Array _, Json.Array _, Json.Array _, Json.Array _) -> summarize input change snapshot
+  | _ -> Err "incomplete package snapshot"
+
+internal execute : (Json.Value -> Result Json.Value String / 'e) -> Request -> Result Json.Value String / 'e
+let execute host input =
+  match edit host input with
+  | Err reason -> Err reason
+  | Ok change ->
+    match host (prepare input change) with
+    | Err reason -> Err reason
+    | Ok snapshot -> report input change snapshot
+
+internal serve : Console -> Json.Value -> Unit / { Console }
+let serve console input =
+  let host action =
+    let _ = ToolWire.reply console (Ok action)
+    match ToolWire.read console with
+    | Ok (Some snapshot) -> Ok snapshot
+    | Ok None -> Err "incomplete package operation"
+    | Err reason -> Err reason
+  let result =
+    match ToolWire.decode request input with
+    | Ok command -> execute host command
+    | Err reason -> Err reason
+  ToolWire.reply console (Ok (Result.getOrElse (fun reason ->
+    ToolWire.tagged "Failure" (Json.String reason)) result))

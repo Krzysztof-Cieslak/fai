@@ -34,7 +34,7 @@ pub struct ProjectOptions {
     pub no_vendor: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum PreparePolicy {
     #[default]
     Conservative,
@@ -51,8 +51,7 @@ pub(crate) struct PrepareMode {
     pub write: bool,
     pub targets: Vec<TargetPlatform>,
     pub manifest_edits: BTreeMap<Utf8PathBuf, String>,
-    pub seed_lock: Option<fai_package::LockFile>,
-    pub expected_lock: Option<Option<fai_package::Digest>>,
+    pub preview: Option<Arc<DependencyPreview>>,
     pub expected_inputs: BTreeMap<Utf8PathBuf, fai_package::Digest>,
     pub release_validation: bool,
     pub transports: BTreeMap<fai_package::GitRepository, fai_package::GitRepository>,
@@ -71,8 +70,7 @@ impl Default for PrepareMode {
             write: true,
             targets: Vec::new(),
             manifest_edits: BTreeMap::new(),
-            seed_lock: None,
-            expected_lock: None,
+            preview: None,
             expected_inputs: BTreeMap::new(),
             release_validation: false,
             transports: BTreeMap::new(),
@@ -157,6 +155,34 @@ pub(crate) struct PreparedProject {
     pub stale_graphs: Vec<String>,
     pub notices: Vec<String>,
     pub required_compiler: Option<PackageVersion>,
+}
+
+// A dependency name and version are derived from one immutable preview.
+// Its lock can seed the edit only with the same root and metadata inputs.
+pub(crate) struct DependencyPreview {
+    root: Utf8PathBuf,
+    lock: fai_package::LockFile,
+    inputs: BTreeMap<String, Option<fai_package::Digest>>,
+}
+
+impl PreparedProject {
+    pub(crate) fn preconditions(
+        &self,
+    ) -> impl Iterator<Item = (String, Option<fai_package::Digest>)> {
+        self.observed
+            .iter()
+            .map(|(path, digest)| (path.to_string(), Some(digest.clone())))
+            .chain(self.absent_metadata.iter().map(|path| (path.to_string(), None)))
+    }
+
+    pub(crate) fn into_preview(self) -> Option<Arc<DependencyPreview>> {
+        let inputs = self.preconditions().collect();
+        Some(Arc::new(DependencyPreview {
+            root: self.configuration_root,
+            lock: self.lock?,
+            inputs,
+        }))
+    }
 }
 
 struct LoadedPackage {

@@ -48,10 +48,17 @@ subdirectory. Ambiguity is checked by logical identity within one graph.
 The native provider retains source objects and manifest locations, supplying
 their handles to Fai. A valid lock can be checked without any request for
 new candidates. The provider closes the solver before committing metadata.
-`PackageEdits` derives declarations from the selected root's preview, generates
-new package files and checks version intent. `PackageReport` compares matched
+`PackageCommand` handles one metadata command per session. It requests root
+selection, a dependency preview and a name lookup only when required. It
+selects inspection, lock preparation or a vendor snapshot and carries the
+original target list through to the report. `PackageEdits` derives declarations
+from the selected root's preview, generates new package files and checks
+version intent. `PackageReport` compares matched
 root/target graphs and traverses incoming edges for `deps why`. The host retains
 the original manifest documents, source checksums and atomic publication.
+An edit keeps its preview's configuration root, lock context and file
+observations. A concurrent change to an input, including the appearance
+of an absent optional file, invalidates publication.
 `PackagePublication` selects members and version intent, the destination,
 portability rules, the prior release for each package and public API changes.
 The host resolves member handles, verifies Git refs and retains the journal.

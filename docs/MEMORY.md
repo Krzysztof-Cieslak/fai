@@ -6326,5 +6326,14 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   return `FAI0008` and record an unsuccessful JUnit result when requested.
   A named test may already have performed external effects.
 
+- **D179 Package command snapshots.** The Fai command retains the requested
+  operation, selectors, aliases and targets while the native host retains
+  the original documents and exact storage identities. A dependency preview
+  belongs to one configuration root and lock context, including when both
+  lockfiles are absent. Revalidate the preview's inputs and the final
+  selection's inputs together before publishing edits. Vendor publication
+  uses the same presence and absence checks. Personal metadata is outside
+  the read set when `--no-local` is selected.
+
 To change a locked decision: update this log **and** the table in `AGENTS.md`,
 and note the migration in the affected decisions.

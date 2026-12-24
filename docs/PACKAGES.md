@@ -1098,6 +1098,13 @@ repair the host graph unless other targets are explicitly selected, and report
 other affected graphs as stale. This avoids silently turning a local edit into
 an all-platform transaction. Explicit `resolve`/`update` prepares the matrix.
 
+`add` derives the import alias and any inferred version requirement from
+the selected root's preview. The final edit requires the same configuration
+root, shared or personal lock context, and observed metadata. Creating,
+removing or editing `fai.local.toml` during that preview can invalidate it
+even when neither lockfile exists. On `FAI0825` the command leaves the
+authored manifest and lock untouched; retry with the intended configuration.
+
 ### 12.3 Add/remove
 
 `add` accepts `--as`, `--version`, `--branch`, `--rev`, `--subdir`, `--path`,
@@ -1291,6 +1298,12 @@ It selects roots and the lock target matrix, conservatively prepares missing/sta
 active graphs unless locked, and copies verified package trees. To regenerate a
 stale vendor tree, the command may use the cache/Git rather than being blocked by
 its existing vendor configuration.
+
+Before publishing the index, manifest and lock, the transaction checks
+the files used during preparation, including optional files that were absent.
+If another process creates a personal override during preparation, the
+command reports `FAI0825`. `--no-local` keeps vendoring independent of those
+personal files. Verified source content may already have been cached.
 
 ### 15.2 Layout and index
 
@@ -1912,7 +1925,7 @@ type or function definition.
 
 | Component | Responsibility |
 |---|---|
-| `compiler/src/tooling/Package*.fai` | Workspace members, targets, source ownership, version and selector matching, dependency search, lock validation, updates, publication decisions and API comparison |
+| `compiler/src/tooling/Package*.fai` | Package command sessions, workspace members, targets, source ownership, dependency previews and search, version and selector matching, lock validation, updates, vendor selection, publication decisions and API comparison |
 | `fai-package` / `fai-package-store` | Manifest and lock models, Git/cache providers, vendor and metadata transactions |
 | `fai-driver` | Native directory inventories, physical path validation, manifest locations and preparation of compiler input snapshots |
 | `fai-db` | Stable owners, source registries, graph/context inputs and projections |
