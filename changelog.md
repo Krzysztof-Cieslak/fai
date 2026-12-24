@@ -4,8 +4,12 @@
 
 ### Changed
 
-- CI can identify intermediate pull requests in a native GitHub stack and
-  compare the top against both its immediate predecessor and `main`.
+- Intermediate pull requests in native GitHub stacks run lint and affected
+  Linux suites. The lowest unmerged PR and the top retain macOS and Windows
+  coverage. The top and full reruns include both the immediate diff and all
+  changes since `main`, including affected source packages. Run
+  `python3 scripts/ci.py merge-point PR_NUMBER` before merging a stack;
+  it identifies any intermediate PR that needs a full rerun.
 - Retired the two manual compiler qualification workflows used for the alpha.
   Use the Release workflow with `build_only=true` to check all six release
   targets without publishing. Isolated and native checks remain available

@@ -6,6 +6,12 @@ on:
       check_all:
         type: boolean
         default: false
+      linux_only:
+        type: boolean
+        default: false
+      stack_base:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -35,6 +41,7 @@ jobs:
       - id: scope
         env:
           CHANGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          STACK_BASE: ${{ inputs.stack_base }}
         run: python packages/ci/scope.py --github-output ${{ inputs.check_all && '--all' || '' }}
 
   test:
@@ -44,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ fromJSON(inputs.linux_only && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:

@@ -197,7 +197,42 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(self.packages.index("uses: actions/cache@"), self.packages.index("packages/ci/install.py"))
         self.assertLess(self.packages.index("packages/ci/install.py"), self.packages.index("packages/ci/run.py"))
         self.assertNotIn("restore-keys:", self.packages)
-        self.assertIn("os: [ubuntu-latest, macos-latest, windows-latest]", self.packages)
+        self.assertIn("""fromJSON(inputs.linux_only && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]')""",
+                      self.packages)
+
+    def test_both_workflows_share_the_platform_decision_and_cumulative_base(self):
+        self.assertIn("python scripts/ci.py scope --github-output --stack", self.ci)
+        self.assertIn("coverage: ${{ steps.scope.outputs.coverage }}", self.ci)
+        self.assertIn("CI_PR_BASE: ${{ github.event.pull_request.base.ref }}", self.ci)
+        self.assertIn("stack_base: ${{ steps.scope.outputs.stack_base }}", self.ci)
+        self.assertIn("linux_only: ${{ needs.changes.outputs.coverage == 'middle' }}", self.ci)
+        self.assertIn("stack_base: ${{ needs.changes.outputs.stack_base }}", self.ci)
+        self.assertIn("STACK_BASE: ${{ inputs.stack_base }}", self.packages)
+        self.assertIn("linux_only:\n        type: boolean\n        default: false", self.packages)
+        # Changelog validation and the per-layer package comparison keep their original base.
+        for workflow in (self.ci, self.packages):
+            self.assertIn("CHANGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}", workflow)
+
+    def test_intermediate_wrappers_validate_coverage_without_repeating_linux_suites(self):
+        jobs = self.ci.split("\n  test:\n", 1)[1].split("\n  shared-rc-miri:", 1)[0]
+        runner = jobs.split("runs-on:", 1)[1].split("\n", 1)[0]
+        self.assertIn("needs.changes.outputs.coverage == 'middle'", runner)
+        self.assertIn("&& 'ubuntu-latest' || matrix.os", runner)
+        self.assertIn("name: Validate ${{ needs.changes.outputs.coverage }} coverage", jobs)
+        self.assertIn("run: python scripts/ci.py require --platform ${{ matrix.os }}", jobs)
+        self.assertNotIn("if: env.CI_COMPILER", jobs)
+        self.assertIn("steps.platform.outputs.deferred != 'true'", jobs)
+        self.assertIn("if: steps.compiler.outcome == 'success'", jobs)
+        self.assertIn("if: steps.pack.outcome == 'success'", jobs)
+        self.assertEqual(jobs.count("if: always() && steps.platform.outputs.compiler == 'true'"), 4)
+
+    def test_stack_lookup_has_read_only_access_in_the_selector(self):
+        self.assertIn("pull-requests: read", self.ci.split("\n  changes:", 1)[1].split("\n  packages:", 1)[0])
+        self.assertEqual(self.ci.count("pull-requests:"), 1)
+        release = (ci.ROOT / ".github/workflows/release.yml").read_text()
+        verify = release.split("\n  verify:", 1)[1].split("\n  build:", 1)[0]
+        self.assertIn("pull-requests: read", verify)
+        self.assertIn("force_full: true", verify)
 
     def test_compiler_builds_exclude_the_package_workspace(self):
         compiler_checkout = self.ci.split("with: &checkout", 1)[1].split("- uses:", 1)[0]

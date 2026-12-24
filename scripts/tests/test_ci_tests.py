@@ -27,7 +27,7 @@ class SuiteSelection(unittest.TestCase):
         return {"SCOPE_RESULT": "success", "CI_MODE": chosen["mode"],
                 "CI_COMPILER": json.dumps(chosen["compiler"]), "CI_REPORTING": json.dumps(chosen["reporting"]),
                 "CI_VSCODE": json.dumps(chosen["vscode"]), "CI_TOOLING": json.dumps(chosen["tooling"]),
-                "PACKAGE_SCOPE": chosen["packages"],
+                "PACKAGE_SCOPE": chosen["packages"], "CI_COVERAGE": "standard", "CI_STACK_BASE": "",
                 "FAI_BOOTSTRAP_TEST_CLIENT": "/compiler kit/bin/fai", "RUNNER_TEMP": "/temp folder"}
 
     def test_full_linux_uses_instruction_controls_and_only_compiler_fixtures(self):
@@ -48,6 +48,11 @@ class SuiteSelection(unittest.TestCase):
         self.assertIn(["cargo", "test", "--locked", "--release", "-p", "fai-runtime", "--lib",
                        "migrated_task_reads_the_resuming_threads_context"], jobs["integrations"])
         self.assertIn("--launcher", jobs["native"][-1])
+
+    def test_an_intermediate_linux_run_keeps_the_full_selected_work(self):
+        normal = self.selection("compiler/src/Main.fai")
+        middle = {**normal, "CI_COVERAGE": "middle", "GITHUB_EVENT_NAME": "pull_request", "CI_PR_BASE": "parent"}
+        self.assertEqual(ci_tests.suites(normal, linux=True), ci_tests.suites(middle, linux=True))
 
     def test_smoke_test_uses_the_launcher_built_for_the_integration_tests(self):
         jobs = ci_tests.suites(self.selection("Cargo.lock"), linux=True)

@@ -225,7 +225,7 @@ class CiBuildConfigurationTests(unittest.TestCase):
     def test_release_verification_never_restores_native_test_executables(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         key = workflow.split("- id: test-key\n", 1)[1].split("- id: compiler\n", 1)[0]
-        self.assertIn("if: env.CI_COMPILER == 'true' && !inputs.force_full", key)
+        self.assertIn("if: steps.platform.outputs.compiler == 'true' && !inputs.force_full", key)
         self.assertIn("if: steps.test-key.outcome == 'success'", key)
         self.assertIn("key: fai-nextest-v1-${{ runner.os }}-${{ steps.test-key.outputs.key }}", key)
         self.assertNotIn("restore-keys:", key)

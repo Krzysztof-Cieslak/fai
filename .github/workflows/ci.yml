@@ -30,6 +30,9 @@ jobs:
   changes:
     name: Select affected checks
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       compiler: ${{ steps.scope.outputs.compiler }}
       reporting: ${{ steps.scope.outputs.reporting }}
@@ -37,6 +40,8 @@ jobs:
       tooling: ${{ steps.scope.outputs.tooling }}
       packages: ${{ steps.scope.outputs.packages }}
       mode: ${{ steps.scope.outputs.mode }}
+      coverage: ${{ steps.scope.outputs.coverage }}
+      stack_base: ${{ steps.scope.outputs.stack_base }}
     env:
       CHANGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
@@ -47,8 +52,10 @@ jobs:
       - uses: actions/setup-python@v5
         with: &python
           python-version: '3.x'
+      # Read github.event.pull_request.stack from the event file. Keep the
+      # changelog check on the immediate diff even for a cumulative run.
       - id: scope
-        run: python scripts/ci.py scope --github-output ${{ inputs.force_full && '--force-full' || '' }}
+        run: python scripts/ci.py scope --github-output --stack ${{ inputs.force_full && '--force-full' || '' }}
       - run: python scripts/release.py check-changelog
       - name: Package publisher tests
         if: steps.scope.outputs.publication == 'true'
@@ -60,6 +67,8 @@ jobs:
     uses: ./.github/workflows/packages.yml
     with:
       check_all: ${{ needs.changes.outputs.packages == 'all' }}
+      linux_only: ${{ needs.changes.outputs.coverage == 'middle' }}
+      stack_base: ${{ needs.changes.outputs.stack_base }}
 
   # Run both workflows independently; one protected check requires both results.
   checks:
@@ -95,6 +104,10 @@ jobs:
       CI_VSCODE: ${{ needs.changes.outputs.vscode }}
       CI_TOOLING: ${{ needs.changes.outputs.tooling }}
       PACKAGE_SCOPE: ${{ needs.changes.outputs.packages }}
+      CI_COVERAGE: ${{ needs.changes.outputs.coverage }}
+      CI_STACK_BASE: ${{ needs.changes.outputs.stack_base }}
+      # GITHUB_BASE_REF can name the protected trunk for a linked stack.
+      CI_PR_BASE: ${{ github.event.pull_request.base.ref }}
     steps:
       - uses: actions/checkout@v4
         with: &checkout
@@ -157,35 +170,37 @@ jobs:
             profile: cross-os
             report: windows-latest
             rust-report: windows-latest
-    runs-on: ${{ (needs.changes.result != 'success' || needs.changes.outputs.mode == 'packages' || needs.changes.outputs.mode == 'vscode' || needs.changes.outputs.mode == 'docs') && 'ubuntu-latest' || matrix.os }}
+    runs-on: ${{ (needs.changes.result != 'success' || needs.changes.outputs.coverage == 'middle' || needs.changes.outputs.mode == 'packages' || needs.changes.outputs.mode == 'vscode' || needs.changes.outputs.mode == 'docs') && 'ubuntu-latest' || matrix.os }}
     env: *selection
     steps:
       - uses: actions/checkout@v4
         with: *checkout
       - uses: actions/setup-python@v5
         with: *python
-      - run: python scripts/ci.py require
+      - name: Validate ${{ needs.changes.outputs.coverage }} coverage
+        id: platform
+        run: python scripts/ci.py require --platform ${{ matrix.os }}
       - name: Portable tooling tests
         if: env.CI_TOOLING != '[]' && runner.os != 'Linux'
         run: python scripts/ci_tooling.py
       - name: Report presentation tests
-        if: env.CI_REPORTING == 'true'
+        if: env.CI_REPORTING == 'true' && steps.platform.outputs.deferred != 'true'
         run: python -m unittest discover -s scripts/performance_report/tests -v
       - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows' && (env.CI_COMPILER == 'true' || contains(fromJSON(env.CI_TOOLING), 'release'))
+        if: runner.os == 'Windows' && steps.platform.outputs.prepare == 'true'
       - uses: ./.github/actions/rust-cache
-        if: env.CI_COMPILER == 'true'
+        if: steps.platform.outputs.compiler == 'true'
         with:
           shared-key: native-tests
       - name: Verify native dependencies
-        if: env.CI_COMPILER == 'true'
+        if: steps.platform.outputs.compiler == 'true'
         run: python scripts/compiler.py check-graph
       - uses: taiki-e/install-action@v2
-        if: env.CI_COMPILER == 'true'
+        if: steps.platform.outputs.compiler == 'true'
         with:
           tool: nextest
       - id: test-key
-        if: env.CI_COMPILER == 'true' && !inputs.force_full
+        if: steps.platform.outputs.compiler == 'true' && !inputs.force_full
         run: python scripts/ci_rust.py test-key
       - id: test-cache
         if: steps.test-key.outcome == 'success'
@@ -195,7 +210,7 @@ jobs:
           key: fai-nextest-v1-${{ runner.os }}-${{ steps.test-key.outputs.key }}
       - id: compiler
         uses: ./.github/actions/compiler
-        if: env.CI_COMPILER == 'true' || contains(fromJSON(env.CI_TOOLING), 'release')
+        if: steps.platform.outputs.prepare == 'true'
         with:
           rust-ready: ${{ env.CI_COMPILER }}
           fresh: ${{ inputs.force_full || false }}
@@ -206,11 +221,11 @@ jobs:
           FAI_BUILD_PROFILE: ci
           NATIVE_TESTS_RESTORED: ${{ steps.test-cache.outputs.cache-hit }}
         run: python -u scripts/ci_tests.py
-      - if: env.CI_COMPILER == 'true'
+      - if: steps.platform.outputs.compiler == 'true'
         run: python scripts/ci_rust.py cache --stage built
       - name: Package verified compiler
         id: pack
-        if: env.CI_COMPILER == 'true'
+        if: steps.platform.outputs.compiler == 'true'
         run: python scripts/compiler.py pack --profile ci --offline --no-build --output "${{ runner.temp }}/compiler.zip"
       - uses: actions/upload-artifact@v4
         if: steps.pack.outcome == 'success'
@@ -221,19 +236,19 @@ jobs:
           retention-days: 30
           if-no-files-found: error
       - name: Rust test summary
-        if: always() && env.CI_COMPILER == 'true'
+        if: always() && steps.platform.outputs.compiler == 'true'
         run: python scripts/junit-summary.py target/nextest/${{ matrix.profile }}/junit.xml
       - uses: actions/upload-artifact@v4
-        if: always() && env.CI_COMPILER == 'true'
+        if: always() && steps.platform.outputs.compiler == 'true'
         with:
           name: junit-report-${{ matrix.rust-report }}
           path: target/nextest/${{ matrix.profile }}/junit.xml
           if-no-files-found: ignore
       - name: Fai test summary
-        if: always() && env.CI_COMPILER == 'true'
+        if: always() && steps.platform.outputs.compiler == 'true'
         run: python scripts/junit-summary.py "${{ runner.temp }}/fai-junit"
       - uses: actions/upload-artifact@v4
-        if: always() && env.CI_COMPILER == 'true'
+        if: always() && steps.platform.outputs.compiler == 'true'
         with:
           name: junit-report-fai-${{ matrix.report }}
           path: ${{ runner.temp }}/fai-junit/*.xml

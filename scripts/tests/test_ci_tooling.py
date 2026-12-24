@@ -154,5 +154,6 @@ class ToolingRunnerTests(unittest.TestCase):
 
     def test_release_smoke_selects_the_compiler_for_the_platform_matrix(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("contains(fromJSON(env.CI_TOOLING), 'release')", workflow)
+        self.assertIn("runner.os == 'Windows' && steps.platform.outputs.prepare == 'true'", workflow)
+        self.assertIn("uses: ./.github/actions/compiler\n        if: steps.platform.outputs.prepare == 'true'", workflow)
         self.assertIn("run: python -u scripts/ci_tests.py", workflow)
