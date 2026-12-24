@@ -610,9 +610,9 @@ tooling group locally with `python scripts/ci_tooling.py --groups '["junit"]'`.
 
 ### Package CI
 
-The package jobs check out the workspace and a generic JUnit renderer. The
-selector, installer, fixture actions, Python tests and integration runner all
-live under `packages/ci/`. Run `python3 packages/ci/scope.py --base origin/main`
+The package jobs check out only `packages/`. The selector, installer, fixture
+actions, Python tests, integration runner and report checks all live under
+`packages/ci/`. Run `python3 packages/ci/scope.py --base origin/main`
 to review the affected projects, or `--all` for the full list.
 
 Workspace metadata is compared structurally against the same base. Literal member
@@ -653,10 +653,10 @@ fai check --no-examples --locked -C packages --package PACKAGE
 
 Contract tests run before the separate check so compilation failures also reach
 the JUnit report. CI writes per-package reports beneath the job's temporary
-`fai-junit` directory, outside restored caches. An `always()` summary/upload step
-preserves available XML on test failures. `scripts/junit-summary.py` accepts a
-report file or a directory, aggregates package reports and uses suite duration
-when per-case timings are unavailable.
+`fai-junit` directory, outside restored caches. `packages/ci/reports.py` checks
+the counts against the reported cases and requires a report for each selected
+package and applicable native service suite. Integration-only runs may have
+no contracts. An `always()` upload preserves available XML on failures.
 
 Package CI caches the versioned manifest and compressed release archive by
 host and pin. Every restore verifies their bytes before extraction. A missing

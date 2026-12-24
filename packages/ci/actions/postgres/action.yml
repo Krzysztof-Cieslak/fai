@@ -17,19 +17,20 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        fai run --no-daemon -C packages postgres/examples/Integration.fai | tee "$RUNNER_TEMP/postgres-jit.log"
+        cd "$GITHUB_ACTION_PATH/../../.."
+        fai run --no-daemon postgres/examples/Integration.fai | tee "$RUNNER_TEMP/postgres-jit.log"
         grep -Fx 'PostgreSQL checks passed' "$RUNNER_TEMP/postgres-jit.log"
-        fai build -C packages postgres/examples/Integration.fai --out "$RUNNER_TEMP/postgres-check.exe"
+        fai build postgres/examples/Integration.fai --out "$RUNNER_TEMP/postgres-check.exe"
         "$RUNNER_TEMP/postgres-check.exe" | tee "$RUNNER_TEMP/postgres-aot.log"
         grep -Fx 'PostgreSQL checks passed' "$RUNNER_TEMP/postgres-aot.log"
-        fai run --no-daemon -C packages postgres/examples/WireChecks.fai | tee "$RUNNER_TEMP/postgres-wire.log"
+        fai run --no-daemon postgres/examples/WireChecks.fai | tee "$RUNNER_TEMP/postgres-wire.log"
         grep -Fx 'PostgreSQL wire checks passed' "$RUNNER_TEMP/postgres-wire.log"
-        fai build -C packages postgres/examples/WireChecks.fai --out "$RUNNER_TEMP/postgres-wire.exe"
+        fai build postgres/examples/WireChecks.fai --out "$RUNNER_TEMP/postgres-wire.exe"
         "$RUNNER_TEMP/postgres-wire.exe" | tee "$RUNNER_TEMP/postgres-wire-aot.log"
         grep -Fx 'PostgreSQL wire checks passed' "$RUNNER_TEMP/postgres-wire-aot.log"
     - name: Named PostgreSQL integration suites
       shell: bash
-      run: python packages/ci/fixtures/postgres_suites.py
+      run: python "$GITHUB_ACTION_PATH/../../fixtures/postgres_suites.py"
     - name: Configure a verified TLS endpoint
       if: runner.os == 'Linux'
       shell: bash
@@ -56,8 +57,9 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        fai run --no-daemon -C packages postgres/examples/Integration.fai | tee "$RUNNER_TEMP/postgres-tls.log"
+        cd "$GITHUB_ACTION_PATH/../../.."
+        fai run --no-daemon postgres/examples/Integration.fai | tee "$RUNNER_TEMP/postgres-tls.log"
         grep -Fx 'PostgreSQL checks passed' "$RUNNER_TEMP/postgres-tls.log"
         "$RUNNER_TEMP/postgres-check.exe" | tee "$RUNNER_TEMP/postgres-tls-aot.log"
         grep -Fx 'PostgreSQL checks passed' "$RUNNER_TEMP/postgres-tls-aot.log"
-        python packages/ci/fixtures/postgres_suites.py
+        python ci/fixtures/postgres_suites.py

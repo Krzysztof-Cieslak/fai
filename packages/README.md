@@ -62,11 +62,13 @@ compiler and each library's `fai-version` range alone. On Windows, use the
 MSVC developer environment and add the installation's `bin` directory to PATH.
 The package workspace needs no compiler checkout or Rust installation.
 
-The [package workflow](../.github/workflows/packages.yml) runs on Linux,
-macOS and Windows for changes to this workspace. It follows normal dependencies
+The [package workflow](../.github/workflows/packages.yml) checks out only this
+workspace and runs on Linux, macOS and Windows. It follows normal dependencies
 transitively and includes direct development consumers. A test or executable
 edit stays local. A change to `ci.json` selects the owning integrations.
 Changes to shared CI code or the compiler pin test the whole workspace.
+CI checks the JUnit files against the selected packages and service suites.
+An incomplete set fails the job and available reports are still uploaded.
 
 Inline `example` and `forall` declarations document nearby library implementations.
 Dedicated test sources use named `Test.test` cases and `Test.property` laws with
