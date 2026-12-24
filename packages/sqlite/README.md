@@ -111,4 +111,4 @@ Native in-memory/file-backed tests cover binding, transactions, cancellation,
 cursor lifetime and JIT/AOT execution. The compiler embeds SQLite; applications
 do not need a separately installed SQLite library.
 The package's `ci.json` declares the UUID interoperability fixture for JIT/AOT
-execution by `scripts/package_integrations.py` with the prepared compiler.
+execution by `packages/ci/integrations.py` with the pinned Fai release.

@@ -165,7 +165,7 @@ Directory cursors close through the standard cancellation-masked cleanup path.
 
 ```sh
 fai test -C packages --package glob --seed 42 --count 128
-python3 scripts/package_integrations.py glob-examples --no-dependents --fai /path/to/fai
+python3 packages/ci/integrations.py glob-examples --no-dependents --fai /path/to/fai
 ```
 
 The native fixtures exercise temporary trees, scope precedence, pruning, symlinks,

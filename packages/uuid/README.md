@@ -89,7 +89,7 @@ without probabilistic assertions about distinct outputs.
 
 ```sh
 fai run -C packages uuid/examples/Generate.fai
-python3 scripts/package_integrations.py uuid --fai /path/to/fai
+python3 packages/ci/integrations.py uuid --fai /path/to/fai
 ```
 
 The integration entrypoint is declared in `ci.json` for both JIT and AOT. This

@@ -77,8 +77,10 @@ checks:
 
 The plan records Linux in `validatedHost` and the other two platforms in
 `metadataTargets`. Metadata checks resolve dependencies without executing
-code on those platforms. Required PR checks and full compiler CI continue to
-run native package tests and integrations on Linux, macOS and Windows.
+code on those platforms. The [package development workflow](../.github/workflows/packages.yml)
+runs affected native tests and integrations on Linux, macOS and Windows using
+[its own release pin](../packages/ci/compiler.json). The publication workflow
+uses the exact `compiler_version` specified for qualification.
 [Compiler releases](RELEASING.md) still qualify all six native targets.
 Private example projects keep their workspace checks and integration programs
 in CI and receive no package tags.

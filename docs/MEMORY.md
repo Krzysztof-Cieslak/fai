@@ -243,11 +243,10 @@ retired; IDs are not reused).
   errors through the standard directory walker's scoped lifetime.
 
 - Source-package workspace manifests and locks are package CI inputs. Their
-  changes conservatively select every current source package and reuse the exact
-  prepared compiler. Locked resolution validates all declared platform graphs
+  changes select affected roots and consumers, falling back to the whole workspace
+  for unscoped changes. Locked resolution validates all declared platform graphs
   before package operations, rejecting malformed or stale metadata without repair,
-  including when no package remains selected. Compiler and CI implementation
-  changes continue to require the full Rust checks.
+  including when no package remains selected.
 
 - Binary-to-ASCII encoding is a pure optional source package covering the RFC
   4648 alphabets. Standard Base64 and Base32 default to complete padding;
@@ -294,10 +293,10 @@ retired; IDs are not reused).
   version; v4/v7 construction validates its own layout and timestamp inputs.
 
 - Ordinary package integration programs are declared in package-local `ci.json`
-  metadata and executed by a generic JIT/AOT runner using the prepared compiler.
+  metadata and executed by a generic JIT/AOT runner using the pinned release.
   Arguments, environment, output checks and commit-pinned data fixtures remain
   with the package. These edits select affected package checks; changes to the
-  shared runner, classifier and workflow retain full infrastructure validation.
+  package runner, classifier and workflow select the entire workspace.
 
 - CSV field and record accumulation use reversed lists plus one materialization.
   This keeps append work linear across immutable parser states, including when
@@ -5955,8 +5954,8 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   workspace and each owns its Fai contracts; compiler integration fixtures load
   their sources at runtime rather than embedding them in Rust artifacts.
 
-- **D150 Portable compiler bundles and executable identity.** Source packages use
-  a cached `package-dev` compiler: optimized with assertions and runtime leak
+- **D150 Portable compiler bundles and executable identity.** Compiler builds use
+  cached, optimized `ci` or `package-dev` bundles with assertions and runtime leak
   checking. A declared source manifest is hashed identically by the build script
   and Python bootstrap, including newly added compiler files and optional Cargo
   configuration but excluding package sources. The bundle key also includes host,
@@ -5967,17 +5966,14 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   dependency libraries are embedded with the runtime and extracted at link time;
   a relocated executable needs only the platform linker/SDK. Bundles are installed
   atomically under a process lock and verified by identity and checksum.
-  Local package development activates the cached compiler on PATH once and uses
-  native `fai check`/`test`/`fmt` commands with a stable workspace root. The daemon
-  remains warm; there is no extra test wrapper. Per-package `ci.json` files carry
-  the repository CI dependency graph, independently of the Fai contract runner.
-  CI compares a PR with its actual base and classifies package-only work separately
-  from compiler/runtime/std/infrastructure edits. Package diffs select transitive
-  dependents using both old and new graphs. They run direct Fai commands on Linux,
-  macOS and Windows with exact compiler bundles, invoking no Rust tools on a hit;
-  a miss builds just the compiler. The four protected check names remain stable
-  and explicitly reject a failed classifier. Compiler CI retains the full Rust
-  suite and execution fixtures and publishes reusable fingerprinted bundles.
+  Compiler CI publishes reusable fingerprinted bundles. The source packages use
+  a separate workflow and an independent published release pin. Its manifest
+  digest authenticates the platform archives, which are verified on every restore.
+  A cache miss downloads the release. The package workflow uses the old and new
+  `fai.toml` graphs to select transitive dependents and runs `fai fmt`, `test`,
+  `check` and `ci.json` integrations on Linux, macOS and Windows. Compiler-only
+  changes skip this workflow. The four protected checks remain stable; a failed
+  classifier or selected package workflow blocks merging.
 
 - **D151 Typed command-line declarations.** `packages/cli` is a pure Fai source
   library over already-tokenized argv. An opaque typed parser pairs static

@@ -1187,9 +1187,9 @@ package dependencies in `fai.toml`; package modules are not embedded in std.
 Source packages own named Fai tests and inline contracts: run `fai test -C packages --package json` or
 `fai test -C packages --package web` directly, retaining the warm daemon. Each
 package's `fai.toml` also supplies dependency-aware CI selection; optional `ci.json`
-files declare native integration programs and pinned fixtures. Compiler-only
-JIT/AOT/differential fixtures live under
-`scripts/tests/`, and library edits require no Rust compiler/test rebuild.
+files declare native integration programs and pinned fixtures. Package
+JIT/AOT, transport and differential checks live under `packages/ci/`.
+Compiler-specific fixtures live under `scripts/tests/`.
 `JsonDecode` adds pure composable typed decoders, with field/index error paths,
 checked numeric conversion, explicit missing-versus-null handling, alternatives
 and recursive decoders. Its entry points reject duplicate names throughout the
@@ -1692,8 +1692,8 @@ workflow documented in `docs/RELEASING_PACKAGES.md`. Their versions, READMEs,
 compiler requirements, and `changelog.md` sections must already be committed and
 merged. Package publication runs `fai publish --plan` once on Linux x86-64
 using the exact published compiler. The plan checks macOS ARM64 and Windows
-x86-64 dependency metadata. Native checks on those platforms remain in PR and
-compiler CI. The publisher verifies the Linux report against the immutable
+x86-64 dependency metadata. The package workflow runs native checks on
+those platforms. The publisher verifies the Linux report against the immutable
 compiler release before creating tags. Publication
 pushes only immutable package tags, never a new main commit; package releases
 never replace the compiler's Latest channel. Package releases at 0.1.1 support
@@ -1753,7 +1753,7 @@ commands, qualification, recovery, and rollback are in `docs/RELEASING.md`.
 
 ## 8. Rust coding conventions
 
-Source-package development can reuse an optimized assertion-enabled compiler
+Compiler development can reuse an optimized assertion-enabled compiler
 bundle through `scripts/compiler.py` (see `docs/DEVELOPMENT.md`). Its exact key
 includes all declared tool sources, embedded std, dependencies, profile and host
 compatibility, but excludes `packages/`. `fai build-info` exposes source, whole-tool
@@ -2420,12 +2420,11 @@ and reactor tests have bounded CI timeouts so a stalled wait fails promptly.
 
 Rust CI tests use the optimized Cargo `ci` profile without debug symbols,
 retaining debug assertions, overflow checks, runtime counters and leak guards.
-One test matrix prepares a verified compiler on each host. `scripts/ci_tests.py`
-runs independent native, compiler, package and integration groups in parallel
+The compiler matrix prepares a verified compiler on each host. `scripts/ci_tests.py`
+runs independent native, compiler and integration groups in parallel
 on that runner. Each group keeps its command order and failures. The exact
 compiler, pinned producer and native build tools have separate cache keys.
-Package-only jobs restore the `ci` profile; `package-dev` remains a distinct,
-explicitly selectable local-development bundle.
+`package-dev` remains a distinct, explicitly selectable local-development bundle.
 macOS/Windows derive narrower Cargo build targets from the same `cross-os`
 nextest policy and Cargo metadata. Linux builds the native default members and
 checks that full and narrowed selectors yield identical cross-platform test
@@ -2433,9 +2432,9 @@ identities; unknown selector forms and missing targets fail closed.
 The separate release-mode task-migration regression
 still checks the fully optimized runtime. The shared Rust cache action uses a
 populated-cache namespace and reports compiled artifacts, not just key hits;
-package-only compiler-bundle hits do not restore or publish Rust dependency caches.
+the package workflow never restores or publishes Rust dependency caches.
 
-Automatic CI runs only the four branch-protection-required checks: `fmt + clippy`,
+Automatic CI retains the four branch-protection-required checks: `fmt + clippy`,
 `unit + e2e tests (linux)`, and platform tests on macOS and Windows. The optional
 Miri/property jobs are disabled; Benchmarks, Fuzz, and deep properties are disabled
 workflows with manual-only triggers. The Editors workflow remains a manual entry
@@ -2459,10 +2458,15 @@ workflows and unknown scripts retain full validation. Mixed changes keep all
 selected lanes. Docs-only required-check wrappers use Ubuntu rather than waiting
 for native macOS/Windows hosts; checks requiring those hosts retain them.
 
-Those four check names have dependency-aware lanes. Package-only diffs restore
-an exact cached compiler and run native `fai fmt`/`check`/`test` for changed
-packages and transitive dependents, plus their declared Fai integration programs,
-without Rust commands on a cache hit. Library changes propagate through normal
+The repository router calls `.github/workflows/packages.yml` for changes to
+`packages/` or that workflow. The package workspace owns its fixtures, scripts
+and release pin (`packages/ci/compiler.json`). Run `python3 packages/ci/install.py
+/path/to/new/installation` and add its `bin/` to PATH to reproduce CI locally.
+The package matrix verifies release downloads on every restore and has no source
+build fallback. The compiler matrix skips package work, including for release
+qualification. Mixed edits run both independently. The protected `fmt + clippy`
+check requires successful lint and any selected package workflow.
+Library changes propagate through normal
 dependencies; development edges select only the consuming root's checks, not its
 production consumers. Declared test roots and executable entries remain local
 to their owning package. Integration-only `ci.json` edits run the owner's
@@ -2473,10 +2477,10 @@ retain every check selected by the code. Ambiguous source ownership remains
 conservative. **Declare ordinary Fai integrations in the
 owning package's `ci.json`** (`integrations`: entrypoint, arguments, environment,
 output expectations; optional commit-pinned `fixtures`). The generic
-`scripts/package_integrations.py` runs JIT/AOT on the existing compiler. Adding
+`packages/ci/integrations.py` runs JIT/AOT on the installed compiler. Adding
 a package integration must not require a package-specific GitHub action or a
-shared-workflow edit. Metadata-only changes stay in the package lane; shared
-runner/classifier/workflow changes retain full checks. See `docs/DEVELOPMENT.md`
+shared-workflow edit. Package runner, selector, workflow and pin changes test
+the entire package workspace. See `docs/DEVELOPMENT.md`
 for the schema and local command. Protected check names remain the same across
 lanes; the job summary identifies which Rust steps were selected or skipped.
 The selector reports native package checks separately from integrations;

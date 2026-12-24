@@ -283,4 +283,5 @@ fai test -C packages http-client
 ```
 
 The package depends on `json` and `sse`; its `fai.toml` participates in dependency-aware
-package checks. Repeated edits reuse the cached compiler and warm daemon.
+package checks. Run the event-fold JIT/AOT fixture with
+`python3 packages/ci/integrations.py http-client --no-dependents`.
