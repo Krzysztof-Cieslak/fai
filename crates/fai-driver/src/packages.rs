@@ -14,7 +14,8 @@ use crate::project::{
 use crate::{DriverError, candidate::Tool};
 
 /// Explicit package operation; source edits are prepared before publication.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum PackageCommand {
     /// Conservatively repair selected graph records.
     Resolve,

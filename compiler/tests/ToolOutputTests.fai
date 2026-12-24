@@ -1,0 +1,82 @@
+module ToolOutputTests
+
+let report kind json data expected notices =
+  let (out, err) = CliOutput.render kind json data
+  Expect.isTrue (out ++ err) (out = expected && err = notices)
+
+let row text = Result.withDefault Json.Null (Json.parse text)
+
+let packages =
+  row "{\"schemaVersion\":1,\"command\":\"update\",\"context\":\"local\",\"targets\":[\"linux\"],\"changes\":[{\"kind\":\"add\",\"package\":{\"path\":\"dep\"},\"before\":null,\"after\":{\"version\":\"1.0.0\"}}],\"staleGraphs\":[\"other@linux\"],\"notices\":[\"one\",\"two\"]}"
+
+let notes = "one\ntwo\nstale graph: other@linux\nusing personal package overrides (local context)\n"
+
+let machine _ =
+  let (out, err) = CliOutput.render CliOutput.Packages true packages
+  Expect.isTrue out (Json.parse out = Ok packages && err = notes && out = Json.toPrettyString packages ++ "\n")
+
+let human _ =
+  report CliOutput.Packages false packages "update: 1 graph target(s), Local context\nadd \"dep\": - -> 1.0.0\n" notes
+
+let git _ =
+  let receipt =
+    row "{\"command\":\"deps\",\"context\":\"shared\",\"targets\":[\"a\",\"b\"],\"graph\":{\"packages\":[{\"logical\":{\"git\":\"https://host/repo\",\"subdir\":\"pkg\"},\"version\":\"2.0.0\",\"source\":{\"git\":\"https://host/repo\",\"subdir\":\"pkg\",\"rev\":\"sha1:abc\"}}]},\"why\":[]}"
+  report CliOutput.Packages false receipt "deps: 2 graph target(s), Shared context\nhttps://host/repo#pkg 2.0.0 (https://host/repo#pkg@sha1:abc)\n[]\n" ""
+
+let publication _ =
+  let result =
+    row "{\"status\":\"prepared\",\"commit\":\"abc\",\"packages\":[{\"name\":\"lib\",\"before\":\"1.0.0\",\"version\":\"1.1.0\",\"tag\":\"lib/v1.1.0\"}],\"apiChanges\":[{\"name\":\"lib:Lib.f\",\"kind\":\"added\"}],\"apiComplete\":false,\"notices\":[\"no prior version\"]}"
+  report CliOutput.Published false result "prepared release abc\nlib: 1.0.0 -> 1.1.0 (lib/v1.1.0)\nAPI added: lib:Lib.f\nAPI comparison is partial; public re-export expansion or baseline data is incomplete\n" "no prior version\n"
+
+let daemon count total maximum expected =
+  let data = ToolWire.object [
+    ("pid", ToolWire.number 7),
+    ("protocol_version", ToolWire.number 9),
+    ("compiler_version", Json.String "version"),
+    ("compiler_build_id", Json.String "build"),
+    ("max_concurrency", ToolWire.number 2),
+    ("uptime_secs", ToolWire.number 4),
+    ("commands_served", ToolWire.number count),
+    ("command_micros_total", ToolWire.number total),
+    ("command_micros_max", ToolWire.number maximum)
+  ]
+  let body =
+    "daemon running: pid 7, version version, protocol 9, uptime 4s\n  commands served: " ++ Int.toString count ++ " " ++ expected ++ "\n  peak concurrency: 2\n  compiler build: build\n"
+  report (CliOutput.Daemon "status") false data body ""
+
+let path text =
+  let (out, err) = CliOutput.render CliOutput.Created true (Json.String text)
+  match Json.parse out with
+  | Err why -> Expect.fail (Json.errorToString why)
+  | Ok data ->
+    Expect.isTrue out (err = "" && ToolData.get "path" data = Json.String text && ToolData.get "ok" data = Json.Boolean true)
+
+let choice command expected =
+  Expect.isTrue "choose a result reader for the selected operation" (CliOutput.select command = expected)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Command reports" [
+  Test.test "metadata JSON retains every field and separates notices" machine,
+  Test.test "human changes show paths and versions" human,
+  Test.test "show exact Git identity and selected revision" git,
+  Test.test "preserve publication notices and API completeness" publication,
+  Test.test "no toolchains" (fun _ -> report CliOutput.Toolchains false (Json.Array [||]) "" ""),
+  Test.test "empty inventory still has a JSON schema" (fun _ ->
+    report CliOutput.Toolchains true (Json.Array [||]) "{\"schemaVersion\":1,\"toolchains\":[]}\n" ""),
+  Test.test "daemon status before the first command" (fun _ ->
+    daemon 0 0 0 "(avg 0.0ms, max 0.0ms)"),
+  Test.test "round the mean once" (fun _ -> daemon 2 501 350 "(avg 0.3ms, max 0.4ms)"),
+  Test.test "round an exact tie to even" (fun _ -> daemon 2 500 350 "(avg 0.2ms, max 0.4ms)"),
+  Test.test "handle a saturated clock" (fun _ ->
+    daemon 1 9223372036854775807 9223372036854775807 "(avg 9223372036854775.8ms, max 9223372036854775.8ms)"),
+  Test.test "absent daemon" (fun _ ->
+    report (CliOutput.Daemon "status") false Json.Null "no daemon running for this workspace\n" ""),
+  Test.test "stop after shutdown" (fun _ ->
+    report (CliOutput.Daemon "stop") false (Json.Boolean false) "no daemon running for this workspace\n" ""),
+  Test.test "a subscription does not request a final report" (fun _ ->
+    choice ["daemon", "tap"] None),
+  Test.test "program streams stay separate" (fun _ -> choice ["run"] None),
+  Test.test "dependency explanations use a package report" (fun _ ->
+    choice ["deps", "why"] (Some CliOutput.Packages)),
+  Test.property "JSON preserves the exact initialized path" Test.string path
+]

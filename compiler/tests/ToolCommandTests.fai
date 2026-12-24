@@ -61,7 +61,59 @@ let tests = Test.describe "Fai command-line client" [
       "github:a/b",
       "--version",
       "^2.0.0"
-    ] ["command", "Add", "version"] JsonDecode.string "^2.0.0"),
+    ] [
+      "command",
+      "Package",
+      "Add",
+      "dependency",
+      "Git",
+      "selector",
+      "Version"
+    ] JsonDecode.string "^2.0.0"),
+  Test.test "an omitted Git selector requests an inferred caret bound" (fun _ ->
+    selected [
+      "add",
+      "github:a/b"
+    ] ["command", "Package", "Add", "default_version"] JsonDecode.bool true),
+  Test.test "an explicit wildcard stays a wildcard" (fun _ ->
+    selected [
+      "add",
+      "github:a/b",
+      "--version=*"
+    ] ["command", "Package", "Add", "default_version"] JsonDecode.bool false),
+  Test.test "a path can carry an optional version" (fun _ ->
+    selected [
+      "add",
+      "--path",
+      "../helpers",
+      "--version=~1.0.0"
+    ] ["command", "Package", "Add", "dependency", "Path", "version"] JsonDecode.string "~1.0.0"),
+  Test.test "a named branch is a separate source selector" (fun _ ->
+    selected [
+      "add",
+      "github:a/b",
+      "--branch",
+      "dev"
+    ] [
+      "command",
+      "Package",
+      "Add",
+      "dependency",
+      "Git",
+      "selector",
+      "Branch"
+    ] JsonDecode.string "dev"),
+  Test.test "remove preserves the development scope" (fun _ ->
+    selected [
+      "remove",
+      "--dev",
+      "foo"
+    ] ["command", "Package", "Remove", "development"] JsonDecode.bool true),
+  Test.test "preserve target order for updates" (fun _ -> selected [
+    "update",
+    "b",
+    "a"
+  ] ["command", "Package", "Update"] (JsonDecode.list JsonDecode.string) ["b", "a"]),
   Test.test "workspace short options accept attached Unicode paths" (fun _ ->
     parsed ["-vvC=é😀", "check"] (fun args -> Dict.get "project" args.options = Some ["é😀"])),
   Test.test "short option bundles preserve counts" (fun _ ->
@@ -106,7 +158,9 @@ let tests = Test.describe "Fai command-line client" [
   Test.test "explicit color overrides a redirected stream" (fun _ ->
     selected ["--color=always", "build"] ["global", "color"] JsonDecode.bool true),
   Test.test "absent dependency selector lists everything" (fun _ ->
-    selected ["deps"] ["command", "Deps", "why"] (JsonDecode.nullable JsonDecode.string) None),
+    selected [
+      "deps"
+    ] ["command", "Package", "Deps", "why"] (JsonDecode.nullable JsonDecode.string) None),
   Test.test "the executable default is independent of the first program word" (fun _ ->
     parsed ["run", "--", "file.fai"] (fun args -> args.values = [] && args.program = ["file.fai"])),
   Test.test "the terminator permits a flag-shaped selection" (fun _ ->

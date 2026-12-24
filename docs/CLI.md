@@ -254,6 +254,11 @@ version and source, reason, and affected `root@target` graphs. `deps` adds the
 selected `graph` records and optional `why` edges. It never refreshes refs or
 restores source content.
 
+Human change summaries show `kind source: before -> after`, with `-` for
+an absent version. Local paths are quoted. A Git source uses its canonical
+repository and `#subdirectory`, with the revision shown for an exact source.
+Advisory notices and stale graphs go to standard error in either format.
+
 ### Vendored snapshots
 
 `fai vendor [--dir <directory>]` prepares the selected lock matrix, copies verified

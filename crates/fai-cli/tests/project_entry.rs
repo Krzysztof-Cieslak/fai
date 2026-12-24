@@ -38,6 +38,29 @@ impl Fixture {
 }
 
 #[test]
+fn package_commands_preserve_unicode_paths_and_keep_notices_out_of_json() {
+    let fixture = Fixture::new();
+    fixture.write("fai.toml", "manifest-version = 1\n[package]\nname = 'app'\nversion = '1.0.0'\n");
+    fixture.write(
+        "λ helper/fai.toml",
+        "manifest-version = 1\n[package]\nname = 'math-lib'\nversion = '1.0.0'\n",
+    );
+    let result =
+        fixture.run(&["add", "--offline", "--path", "λ helper", "--dev", "--message-format=json"]);
+    assert!(result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["command"], "add");
+    assert_eq!(report["ok"], true);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("added math_lib at 1.0.0"));
+    let manifest = std::fs::read_to_string(fixture.root.join("fai.toml")).unwrap();
+    assert!(manifest.contains("math_lib") && manifest.contains("λ helper"), "{manifest}");
+    let removed = fixture.run(&["remove", "--offline", "--dev", "math_lib"]);
+    assert!(removed.status.success(), "{removed:?}");
+    let text = String::from_utf8(removed.stdout).unwrap();
+    assert!(text.contains("remove \"λ helper\": 1.0.0 -> -"), "{text}");
+}
+
+#[test]
 fn standalone_files_do_not_discover_neighboring_modules() {
     let fixture = Fixture::new();
     fixture.write("Main.fai", "module Main\nlet value = Neighbor.value\n");

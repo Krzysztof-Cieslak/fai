@@ -71,7 +71,7 @@ pub struct BinaryTarget {
 }
 
 /// A selector on a single logical Git package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub enum GitSelector {
     /// A requirement over canonical release tags.
     Version(VersionRequirement),
@@ -82,7 +82,8 @@ pub enum GitSelector {
 }
 
 /// A checked dependency declaration; aliases are stored by the owning manifest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Dependency {
     /// A Git source and exactly one selector.
     Git {

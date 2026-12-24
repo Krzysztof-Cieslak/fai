@@ -7,7 +7,7 @@ let run fs console args =
   | Ok None -> ()
   | Ok (Some input) ->
     match args with
-    | ["cli"] -> ToolWire.reply console (CliActions.handle fs input)
+    | ["cli"] -> CliActions.serve fs console input
     | ["resolve"] -> PackageProtocol.serve console input
     | ["package"] -> ToolWire.reply console (PackageActions.handle input)
     | ["publication"] -> PackagePublication.serve console input

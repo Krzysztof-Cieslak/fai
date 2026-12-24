@@ -21,7 +21,10 @@ operands and conflicts. `CliWorkspace` locates the nearest manifest and
 chooses standalone, fresh or warm execution. `CliActions` selects the
 operation, project policy and output mode. The host executes the typed request
 once. Exact compiler dispatch passes the original argument vector to the
-selected installation.
+selected installation. For package, publication, toolchain and daemon
+reports the same Fai client reads one result and `CliOutput` formats both
+streams. Program I/O, subscriptions and workspace responses have their
+own transports and do not send this final report.
 
 `PackageGraph` defines the dependency model and selector rules shared by
 `PackageSearch` and `PackageLocked`. The solver requests candidate batches

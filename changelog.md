@@ -31,6 +31,10 @@
   owning workspace and selects execution in Fai. Usage diagnostics and help
   have new wording. Global flags, exit codes, JSON commands and application
   arguments after `run --` keep their existing meanings.
+- The Fai client builds typed package requests and renders package,
+  publication, toolchain and daemon reports. Human package changes show
+  source paths and version numbers directly. Machine output keeps its
+  existing schema and notices stay on standard error.
 - Dependency resolution and lock checks now run in Fai. The solver shares
   version and source rules between fresh selections and frozen builds, and
   keeps each root's candidate cache separate. Fai selects update targets

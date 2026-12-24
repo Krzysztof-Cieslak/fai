@@ -1,0 +1,164 @@
+module CliOutput
+
+// Keep success output on stdout and advisory notices on stderr in both
+// formats. The native service supplies the exact result of its one operation.
+internal type Report =
+  | Toolchains
+  | Created
+  | Packages
+  | Published
+  | Daemon String
+
+internal select : List String -> Option Report
+let select command =
+  match command with
+  | ["toolchain", _] -> Some Toolchains
+  | ["init"] -> Some Created
+  | ["publish"] -> Some Published
+  | ["daemon", "tap"] -> None
+  | ["daemon", name] -> Some (Daemon name)
+  | ("add" | "remove" | "resolve" | "fetch" | "update" | "deps" | "vendor") :: _ -> Some Packages
+  | _ -> None
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let rows name data = ToolData.list (get name data)
+
+let line text = text ++ "\n"
+
+let lines render items = String.join "" (List.map (fun entry -> line (render entry)) items)
+
+let notices data = lines ToolData.string (rows "notices" data)
+
+let toolchain item =
+  text "version" item ++ " " ++ text "target" item ++ " " ++ text "executable" item
+
+let packageNotice data =
+  let stale = lines (fun row -> "stale graph: " ++ ToolData.string row) (rows "staleGraphs" data)
+  let context =
+    if text "context" data = "local" then
+      "using personal package overrides (local context)\n"
+    else
+      ""
+  notices data ++ stale ++ context
+
+let locator data =
+  match get "path" data with
+  | Json.String _ as path -> Json.toString path
+  | _ ->
+    let revision =
+      match get "rev" data with
+      | Json.String rev -> "@" ++ rev
+      | _ -> ""
+    text "git" data ++ "#" ++ text "subdir" data ++ revision
+
+let version data = if data = Json.Null then "-" else text "version" data
+
+let change item =
+  text "kind" item ++ " " ++ locator (get "package" item) ++ ": " ++ version (get "before" item) ++ " -> " ++ version (get "after" item)
+
+let package item =
+  locator (get "logical" item) ++ " " ++ version item ++ " (" ++ locator (get "source" item) ++ ")"
+
+let summary data =
+  let context = if text "context" data = "local" then "Local" else "Shared"
+  let count = Int.toString (List.length (rows "targets" data))
+  let header =
+    text "command" data ++ ": " ++ count ++ " graph target(s), " ++ context ++ " context\n"
+  let changes = lines change (rows "changes" data)
+  let packages = lines package (rows "packages" (get "graph" data))
+  let why =
+    match get "why" data with
+    | Json.Null -> ""
+    | value -> line (Json.toString value)
+  header ++ changes ++ packages ++ why
+
+let publish result =
+  let header = line (text "status" result ++ " release " ++ text "commit" result)
+  let release row =
+    text "name" row ++ ": " ++ text "before" row ++ " -> " ++ version row ++ " (" ++ text "tag" row ++ ")"
+  let entry row = "API " ++ text "kind" row ++ ": " ++ text "name" row
+  let warning =
+    if get "apiComplete" result = Json.Boolean true then
+      ""
+    else
+      "API comparison is partial; public re-export expansion or baseline data is incomplete\n"
+  header ++ lines release (rows "packages" result) ++ lines entry (rows "apiChanges" result) ++ warning
+
+// Round a mean duration once, at the last decimal place. Dividing before
+// scaling avoids overflow even when the daemon has saturated its timer.
+let milliseconds total count =
+  if count <= 0 then
+    "0.0"
+  else
+    let micros = total / count
+    let tenths = micros / 100
+    let remainder = micros % 100
+    let roundUp = remainder > 50 || (remainder = 50 && (total % count <> 0 || tenths % 2 <> 0))
+    let rounded = if roundUp then tenths + 1 else tenths
+    Int.toString (rounded / 10) ++ "." ++ Int.toString (rounded % 10)
+
+let status data =
+  let field name = Json.toString (get name data)
+  let n name =
+    match get name data with
+    | Json.Number number -> Result.withDefault 0 (JsonNumber.toInt number)
+    | _ -> 0
+  let average = milliseconds (n "command_micros_total") (n "commands_served")
+  let maximum = milliseconds (n "command_micros_max") 1
+  let header =
+    "daemon running: pid " ++ field "pid" ++ ", version " ++ text "compiler_version" data ++ ", protocol " ++ field "protocol_version" ++ ", uptime " ++ field "uptime_secs" ++ "s\n"
+  let stats =
+    "  commands served: " ++ field "commands_served" ++ " (avg " ++ average ++ "ms, max " ++ maximum ++ "ms)\n"
+  header ++ stats ++ "  peak concurrency: " ++ field "max_concurrency" ++ "\n  compiler build: " ++ text "compiler_build_id" data ++ "\n"
+
+let daemon name data =
+  match name with
+  | "start" -> "daemon running\n"
+  | "restart" -> "daemon restarted\n"
+  | "stop" ->
+    if data = Json.Boolean true then
+      "daemon stopped\n"
+    else
+      "no daemon running for this workspace\n"
+  | _ -> if data = Json.Null then "no daemon running for this workspace\n" else status data
+
+internal render : Report -> Bool -> Json.Value -> String * String
+let render report json data =
+  let pretty human = if json then line (Json.toPrettyString data) else human data
+  match report with
+  | Toolchains ->
+    if json then
+      (line (Json.toString (ToolWire.object [
+        ("schemaVersion", ToolWire.number 1),
+        ("toolchains", data)
+      ])), "")
+    else
+      (lines toolchain (ToolData.list data), "")
+  | Created ->
+    if json then
+      (line (Json.toString (ToolWire.object [
+        ("command", Json.String "init"),
+        ("ok", Json.Boolean true),
+        ("path", data),
+        ("schemaVersion", ToolWire.number 1)
+      ])), "")
+    else
+      (line ("created package at " ++ ToolData.string data), "")
+  | Packages -> (pretty summary, packageNotice data)
+  | Published -> (pretty publish, notices data)
+  | Daemon name -> (daemon name data, "")
+
+internal receive : Console -> Report -> Bool -> Unit / { Console }
+let receive console report json =
+  match ToolWire.read console with
+  | Ok None -> ()
+  | Err reason -> ToolWire.reply console (Err reason)
+  | Ok (Some value) ->
+    let (out, err) = render report json value
+    ToolWire.reply console (Ok (ToolWire.object [
+      ("stdout", Json.String out),
+      ("stderr", Json.String err)
+    ]))
