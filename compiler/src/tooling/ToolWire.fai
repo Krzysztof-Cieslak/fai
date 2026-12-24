@@ -1,0 +1,40 @@
+module ToolWire
+
+// A private, line-delimited channel on the verified compiler image. The
+// public CLI, daemon and editor encodings are independent of this channel.
+internal object : List (String * Json.Value) -> Json.Value
+let object fields = Json.Object (Array.fromList fields)
+
+internal array : ('a -> Json.Value) -> List 'a -> Json.Value
+let array encode items = Json.Array (Array.fromList (List.map encode items))
+
+internal number : Int -> Json.Value
+let number n = Json.Number (JsonNumber.fromInt n)
+
+internal option : ('a -> Json.Value) -> Option 'a -> Json.Value
+let option encode value = Option.withDefault Json.Null (Option.map encode value)
+
+internal tagged : String -> Json.Value -> Json.Value
+let tagged name value = object [(name, value)]
+
+internal send : Console -> Json.Value -> Unit / { Console }
+let send console value = console.writeLine (Json.toString value)
+
+internal read : Console -> Result (Option Json.Value) String / { Console }
+let read console =
+  match console.readLine () with
+  | Err reason -> Err reason
+  | Ok None -> Ok None
+  | Ok (Some text) -> Result.map Some (Result.mapError Json.errorToString (Json.parse text))
+
+internal decode : JsonDecode.Decoder 'a -> Json.Value -> Result 'a String
+let decode decoder value =
+  Result.mapError JsonDecode.errorToString (JsonDecode.decode decoder value)
+
+internal reply : Console -> Result Json.Value String -> Unit / { Console }
+let reply console result =
+  let field =
+    match result with
+    | Ok value -> ("result", value)
+    | Err reason -> ("error", Json.String reason)
+  send console (object [("schemaVersion", number 1), field])

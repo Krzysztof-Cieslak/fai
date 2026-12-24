@@ -1,0 +1,11 @@
+{
+  "json": {
+    "version": "0.1.1",
+    "commit": "0917a19969d170b8a7b9fdc8ed890148e24b3d56",
+    "files": {
+      "Json.fai": "1f82cd738ddf781c437b20d67b55dffc5b287a351a4201e2e954a9cff1531fdc",
+      "JsonNumber.fai": "11417cb6bfb657a8107597728a86ae4c6b57807cc92b6d495c356919d3f5ab43",
+      "JsonDecode.fai": "ac0086416e8f433de962cb59b7ed3d0386f24530c1c560cfd41711bb7b90e4f6"
+    }
+  }
+}

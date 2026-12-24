@@ -5,6 +5,7 @@
 mod index;
 mod installation;
 pub(crate) mod operations;
+mod tool;
 pub(crate) mod transport;
 
 use std::sync::OnceLock;
@@ -14,6 +15,7 @@ pub use index::{Analysis, analysis, document};
 use installation::Installation;
 pub(crate) use operations::{build, library};
 pub use operations::{check, format, image, worker_command};
+pub use tool::Tool;
 pub(crate) use transport::Connection;
 pub use transport::close_idle;
 

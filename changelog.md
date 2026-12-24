@@ -24,6 +24,10 @@
   on all six hosts. Run `python3 scripts/compiler.py fetch-producer` once, or
   point `FAI_BOOTSTRAP_COMPILER` at `bin/fai` in a complete alpha installation
   (`bin/fai.exe` on Windows). Fai 0.2.0 remains the stable release.
+- The installed compiler now parses commands, generates help and selects
+  operations in Fai. Usage diagnostics and help have new wording. Global
+  flags, exit codes, JSON commands and application arguments after `run --`
+  keep their existing meanings.
 
 ## [0.3.0-alpha] - 2026-12-23
 

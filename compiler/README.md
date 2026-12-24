@@ -6,6 +6,31 @@ with [building the installation](../docs/DEVELOPMENT.md#building-the-self-hosted
 [running one test](../bootstrap/README.md#running-one-compiler-test) and
 [qualification criteria](../docs/BOOTSTRAPPING.md).
 
+## Installed tools
+
+The same self-built executable contains the tools under `src/tooling`.
+The native client verifies the installation before opening a private
+line-delimited JSON channel to `fai-compiler tool`. `ToolWire` validates
+inputs and writes one versioned reply per request. Command arguments travel
+on this channel, so empty words, line breaks and the program's own switches
+survive independently of the host shell. The child has its own stdin and
+stdout. The native client retains the caller's streams.
+
+`CliGrammar` is the source of help and valid switches. `CliParse` checks
+operands and conflicts, and `CliActions` selects the operation, project
+policy and output mode. The host executes the resulting typed request
+once. Exact compiler dispatch passes the original argument vector to the
+selected installation.
+
+The bootstrap builds use the checked-in source files in `src/vendor`, with
+release commits and checksums in `vendor.json`. They are ordinary compiler
+sources without standard-library privileges. No package checkout, Git access
+or network service is needed to build them. To refresh a pin, review the
+release sources, update the commit, version and checksums, then run
+`python3 scripts/tests/test_tooling_sources.py --restore` in a checkout
+with that commit available. Run the same command without `--restore` to
+verify the complete offline inventory.
+
 ## Query model
 
 `Query.Database inputKey queryKey inputValue result` owns typed inputs, pure

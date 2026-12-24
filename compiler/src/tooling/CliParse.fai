@@ -1,0 +1,205 @@
+module CliParse
+
+internal type Arguments = {
+  options : Dict String (List String),
+  path : List String,
+  program : List String,
+  values : List String
+}
+
+internal type Outcome =
+  | Parsed Arguments
+  | Display String
+  | Usage String
+
+type State = {
+  args : Arguments,
+  command : CliGrammar.Command,
+  flags : List CliGrammar.Flag,
+  local : Set String,
+  version : String
+}
+
+type Cursor =
+  | Words (List String)
+  | Shorts Bytes Int (List String)
+
+let enter version args command = {
+  args = args,
+  command = command,
+  flags = CliGrammar.flags command,
+  local = Set.empty,
+  version = version
+}
+
+let problem state message =
+  Usage ("error: " ++ message ++ "\n\n" ++ CliGrammar.usage state.args.path state.command ++ "\n\nFor more information, try '--help'.\n")
+
+let digits bytes i negative n =
+  if i >= Bytes.length bytes then
+    Some (if negative then n else 0 - n)
+  else
+    let d = Bytes.unsafeGet i bytes - 48
+    let last = if negative then 8 else 7
+    if d < 0 || d > 9 || n < -922337203685477580 || (n = -922337203685477580 && d > last) then
+      None
+    else
+      digits bytes (i + 1) negative (n * 10 - d)
+
+// Accumulate negative values so the minimum signed seed also fits.
+internal integer : String -> Option Int
+let integer text =
+  let sign = String.take 1 text
+  let start = if sign = "-" || sign = "+" then 1 else 0
+  let bytes = Bytes.fromString text
+  if Bytes.length bytes <= start then None else digits bytes start (sign = "-") 0
+
+let valid name value =
+  match name with
+  | "color" -> List.member value ["auto", "always", "never"]
+  | "message-format" -> List.member value ["human", "json"]
+  | "seed" | "count" | "max-size" -> Option.isSome (integer value)
+  | _ -> true
+
+let save state name value =
+  let args = state.args
+  let repeated = Set.member name state.local
+  if repeated && name <> "target" && name <> "verbose" then
+    Err (problem state ("the argument '--" ++ name ++ "' cannot be used multiple times"))
+  else if not (valid name value) then
+    Err (problem state ("invalid value '" ++ value ++ "' for '--" ++ name ++ "'"))
+  else
+    let previous = if repeated then Dict.getOr [] name args.options else []
+    let options = Dict.insert name (value :: previous) args.options
+    Ok { state with args = { args with options = options }, local = Set.insert name state.local }
+
+let optionLike word = String.take 1 word = "-" && word <> "-"
+
+let consume state spec attached words =
+  let name = spec.name
+  let missing =
+    "a value is required for '--" ++ name ++ " <" ++ spec.value ++ ">' but none was supplied"
+  if spec.value = "" then
+    if Option.isSome attached then
+      Err (problem state ("unexpected value for '--" ++ name ++ "'"))
+    else if name = "help" then
+      Err (Display (CliGrammar.help state.args.path state.command))
+    else if name = "version" then
+      Err (Display ("fai " ++ state.version ++ "\n"))
+    else
+      Result.map (fun next -> (next, words)) (save state name "")
+  else
+    match (attached, words) with
+    | (Some value, _) -> Result.map (fun next -> (next, words)) (save state name value)
+    | (None, []) -> Err (problem state missing)
+    | (None, value :: rest) ->
+      if optionLike value then
+        Err (problem state missing)
+      else
+        Result.map (fun next -> (next, rest)) (save state name value)
+
+let extra state value = problem state ("unexpected argument '" ++ value ++ "' found")
+
+let positional state values =
+  match (state.command.argument, values) with
+  | (CliGrammar.Empty, first :: _) -> Some (extra state first)
+  | (CliGrammar.Required name, []) ->
+    Some (problem state ("missing required argument <" ++ name ++ ">"))
+  | (CliGrammar.Many _, _) -> None
+  | (_, _ :: second :: _) -> Some (extra state second)
+  | _ -> None
+
+let conflicts state values =
+  let has name = Dict.member name state.args.options
+  let present = not (List.isEmpty values)
+  match state.command.name with
+  | "build" | "run" ->
+    if has "bin" && present then Some "--bin cannot be used with [PATH]" else None
+  | "publish" ->
+    if has "resume" && (present || has "plan") then
+      Some "--resume cannot be used with --plan or version intents"
+    else
+      None
+  | "test" -> if has "list" && has "junit" then Some "--list cannot be used with --junit" else None
+  | "add" ->
+    if has "path" && (present || has "branch" || has "rev" || has "subdir") then
+      Some "--path cannot be used with a Git source, --branch, --rev or --subdir"
+    else if not (has "path") && not present then
+      Some "missing required argument <SOURCE> or --path"
+    else if (has "version" && (has "branch" || has "rev")) || (has "branch" && has "rev") then
+      Some "choose only one of --version, --branch and --rev"
+    else
+      None
+  | _ -> None
+
+let finish state trailing =
+  let args = state.args
+  let run = state.command.name = "run"
+  let values = List.append (List.reverse args.values) (if run then [] else trailing)
+  if state.command.name <> "deps" && not (List.isEmpty (CliGrammar.children state.command.name)) then
+    Usage (CliGrammar.help args.path state.command)
+  else
+    match positional state values with
+    | Some failure -> failure
+    | None ->
+      match conflicts state values with
+      | Some message -> problem state message
+      | None -> Parsed { args with program = if run then trailing else [], values = values }
+
+let longFlag word =
+  let text = String.drop 2 word
+  match String.splitOnce "=" text with
+  | None -> (text, None)
+  | Some (name, value) -> (name, Some value)
+
+let shortValue bytes start =
+  let i = if Bytes.get start bytes = Some 61 then start + 1 else start
+  Bytes.toString (Bytes.slice i (Bytes.length bytes) bytes)
+
+// Keep short bundles and arbitrarily long program argument lists off the
+// call stack. Once `run` sees `--`, the tail belongs entirely to the program.
+scan : State -> Cursor -> Outcome
+let scan state cursor =
+  match cursor with
+  | Words [] -> finish state []
+  | Words ("--" :: rest) -> finish state rest
+  | Words (word :: rest) ->
+    if String.take 2 word = "--" then
+      let (name, value) = longFlag word
+      match List.find (fun flag -> flag.name = name) state.flags with
+      | None -> extra state word
+      | Some spec ->
+        match consume state spec value rest with
+        | Err result -> result
+        | Ok (next, more) -> scan next (Words more)
+    else if optionLike word then
+      scan state (Shorts (Bytes.fromString word) 1 rest)
+    else
+      let args = state.args
+      if List.isEmpty (CliGrammar.children state.command.name) then
+        scan { state with args = { args with values = word :: args.values } } (Words rest)
+      else
+        match CliGrammar.child state.command.name word with
+        | None -> problem state ("unrecognized subcommand '" ++ word ++ "'")
+        | Some command ->
+          let next = { args with path = List.append args.path [word] }
+          scan (enter state.version next command) (Words rest)
+  | Shorts bytes i words ->
+    if i >= Bytes.length bytes then
+      scan state (Words words)
+    else
+      let alias = Bytes.toString (Bytes.slice i (i + 1) bytes)
+      match List.find (fun flag -> Some flag.alias = alias) state.flags with
+      | None -> extra state (Option.withDefault "-" (Bytes.toString bytes))
+      | Some spec ->
+        let attached =
+          if spec.value <> "" && i + 1 < Bytes.length bytes then shortValue bytes (i + 1) else None
+        match consume state spec attached words with
+        | Err result -> result
+        | Ok (next, more) ->
+          if spec.value <> "" then scan next (Words more) else scan next (Shorts bytes (i + 1) more)
+
+internal parse : String -> List String -> Outcome
+let parse version words =
+  let args = { options = Dict.empty, path = [], program = [], values = [] }
+  scan (enter version args CliGrammar.root) (Words words)

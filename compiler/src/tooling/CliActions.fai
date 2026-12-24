@@ -1,0 +1,168 @@
+module CliActions
+
+// Build the request once, including policy that must agree between exact
+// toolchain dispatch and execution in the current installation.
+let values args name = List.reverse (Dict.getOr [] name args.options)
+
+let value args name = List.head (values args name)
+
+let optional args name = ToolWire.option Json.String (value args name)
+
+let flag args name = Dict.member name args.options
+
+let switch args name = Json.Boolean (flag args name)
+
+let integer args name =
+  ToolWire.option ToolWire.number (Option.andThen CliParse.integer (value args name))
+
+let named text = String.toUpper (String.take 1 text) ++ String.drop 1 text
+
+let field name value = ToolWire.tagged name value
+
+let request name fields = field name (ToolWire.object fields)
+
+let query args name target =
+  let fields =
+    match name with
+    | "symbols" -> []
+    | "api" -> [("module", target)]
+    | "search" -> [("pattern", target)]
+    | "dependents" -> [("target", target), ("transitive", switch args "transitive")]
+    | _ -> [("target", target)]
+  field "Query" (request (named name) fields)
+
+action : CliParse.Arguments -> Result Json.Value String
+let action args =
+  let first = List.head args.values
+  let source = ToolWire.option Json.String first
+  let entry = Json.String (Option.withDefault "" first)
+  let bin = ("bin", optional args "bin")
+  let dev = ("dev", switch args "dev")
+  match args.path with
+  | ["query", name] -> Ok (query args name source)
+  | ["daemon", name] -> Ok (field "Daemon" (Json.String (named name)))
+  | ["toolchain", "list"] -> Ok (field "Toolchain" (Json.String "List"))
+  | ["toolchain", "register"] ->
+    Ok (field "Toolchain" (request "Register" [("executable", source)]))
+  | ["__daemon-serve"] -> Ok (Json.String "DaemonServe")
+  | ["build-info"] -> Ok (Json.String "BuildInfo")
+  | ["init"] ->
+    Ok (request "Init" [
+      ("path", Json.String (Option.withDefault "." first)),
+      ("name", optional args "name"),
+      ("library", switch args "lib")
+    ])
+  | ["publish"] ->
+    Ok (request "Publish" [
+      ("intents", ToolWire.array Json.String args.values),
+      ("plan", switch args "plan"),
+      ("resume", switch args "resume"),
+      ("remote", optional args "remote"),
+      ("branch", optional args "branch")
+    ])
+  | ["add"] ->
+    Ok (request "Add" [
+      ("source", source),
+      ("path", optional args "path"),
+      ("subdir", optional args "subdir"),
+      ("version", optional args "version"),
+      ("branch", optional args "branch"),
+      ("rev", optional args "rev"),
+      ("alias", optional args "as"),
+      dev
+    ])
+  | ["remove"] -> Ok (request "Remove" [("alias", source), dev])
+  | ["deps"] | ["deps", "why"] -> Ok (request "Deps" [("why", source)])
+  | ["vendor"] -> Ok (request "Vendor" [("directory", optional args "dir")])
+  | ["update"] -> Ok (request "Update" [("packages", ToolWire.array Json.String args.values)])
+  | ["resolve"] -> Ok (Json.String "Resolve")
+  | ["fetch"] -> Ok (Json.String "Fetch")
+  | ["lsp"] -> Ok (Json.String "Lsp")
+  | ["build"] ->
+    Ok (request "Build" [
+      ("path", entry),
+      bin,
+      ("out", optional args "out"),
+      ("release", switch args "release")
+    ])
+  | ["run"] ->
+    Ok (request "Run" [("path", entry), bin, ("args", ToolWire.array Json.String args.program)])
+  | ["check"] ->
+    Ok (request "Check" [
+      ("path", source),
+      ("examples", Json.Boolean (not (flag args "no-examples")))
+    ])
+  | ["fmt"] -> Ok (request "Fmt" [("path", source), ("check", switch args "check")])
+  | ["test"] ->
+    Ok (request "Test" [
+      ("path", source),
+      ("list", switch args "list"),
+      ("deny_focused", switch args "deny-focused"),
+      ("junit", optional args "junit"),
+      ("match", optional args "match"),
+      ("seed", integer args "seed"),
+      ("count", integer args "count"),
+      ("max_size", integer args "max-size")
+    ])
+  | _ -> Err "missing host operation for the selected command"
+
+let format args =
+  match value args "message-format" with
+  | Some "json" -> "Json"
+  | None -> if List.head args.path = Some "query" then "Json" else "Human"
+  | _ -> "Human"
+
+let color automatic args =
+  match value args "color" with
+  | Some "always" -> true
+  | Some "never" -> false
+  | _ -> automatic
+
+let global automatic args =
+  let frozen = flag args "frozen"
+  let project = ToolWire.object [
+    ("locked", Json.Boolean (frozen || flag args "locked")),
+    ("offline", Json.Boolean (frozen || flag args "offline")),
+    ("no_local", switch args "no-local"),
+    ("no_vendor", switch args "no-vendor")
+  ]
+  let local = List.member (Option.withDefault "" (List.head args.path)) [
+    "init",
+    "toolchain",
+    "daemon",
+    "__daemon-serve",
+    "build-info"
+  ]
+  let verbosity = List.length (values args "verbose")
+  ToolWire.object [
+    ("project", optional args "project"),
+    ("package", optional args "package"),
+    ("options", project),
+    ("targets", ToolWire.array Json.String (values args "target")),
+    ("select_compiler", Json.Boolean (not local)),
+    ("message_format", Json.String (format args)),
+    ("color", Json.Boolean (color automatic args)),
+    ("no_daemon", switch args "no-daemon"),
+    ("verbose", ToolWire.number (if verbosity > 255 then 255 else verbosity)),
+    ("quiet", switch args "quiet"),
+    ("protocol_log", optional args "protocol-log")
+  ]
+
+internal dispatch : String -> Bool -> List String -> Result Json.Value String
+let dispatch version automatic words =
+  match CliParse.parse version words with
+  | CliParse.Display text -> Ok (field "Display" (Json.String text))
+  | CliParse.Usage text -> Ok (field "Usage" (Json.String text))
+  | CliParse.Parsed args ->
+    Result.map (fun command -> request "Execute" [
+      ("global", global automatic args),
+      ("command", command)
+    ]) (action args)
+
+internal handle : Json.Value -> Result Json.Value String
+let handle input =
+  let decoder =
+    JsonDecode.succeed dispatch |> JsonDecode.andMap (JsonDecode.field "version" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "color" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "args" (JsonDecode.list JsonDecode.string))
+  match ToolWire.decode decoder input with
+  | Ok result -> result
+  | Err error -> Err error

@@ -372,6 +372,13 @@ use `cargo nextest run --locked --cargo-profile ci --profile unit -p fai-cli`
 or select the relevant native crate. Rebuild the installation after a host
 edit; the tests verify the host identity before attaching it.
 
+The [installed tools](../compiler/README.md#installed-tools) are compiled
+with the compiler. Test the command grammar and dispatch decisions with
+`fai --no-local --frozen -C compiler test tests/ToolCommandTests.fai`.
+The native client and its in-process tests require a matching installation
+even for `--help`. Tooling dependencies are pinned under `compiler/` so
+compiler development remains independent of the `packages/` workspace.
+
 Once a kit is available, compiler development needs no Rust tools. Use
 `python3 scripts/bootstrap_dev.py --kit "$(dirname "$(dirname "$FAI_BOOTSTRAP_TEST_CLIENT")")" -- run samples/Hello.fai`
 to build edited compiler sources and run a sample without replacing the

@@ -242,11 +242,11 @@ impl Drop for Worker {
     }
 }
 
-const RESPONSE_LIMIT: u64 = 128 << 20;
+pub(super) const RESPONSE_LIMIT: u64 = 128 << 20;
 
 type Progress<'a> = &'a mut dyn FnMut(Value) -> Result<(), String>;
 
-fn pump(stream: impl Read, results: mpsc::SyncSender<io::Result<Vec<u8>>>, limit: u64) {
+pub(super) fn pump(stream: impl Read, results: mpsc::SyncSender<io::Result<Vec<u8>>>, limit: u64) {
     let mut reader = BufReader::new(stream);
     loop {
         let mut line = Vec::new();
