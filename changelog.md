@@ -30,7 +30,8 @@
 - The installed compiler now parses commands, generates help, locates the
   owning workspace and selects execution in Fai. Usage diagnostics and help
   have new wording. Global flags, exit codes, JSON commands and application
-  arguments after `run --` keep their existing meanings.
+  arguments after `run --` keep their existing meanings. An unexpected
+  positional argument still reports a usage error before a later `--help`.
 - The Fai client builds typed package requests and renders package,
   publication, toolchain and daemon reports. Human package changes show
   source paths and version numbers directly. Machine output keeps its
