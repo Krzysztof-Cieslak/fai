@@ -136,19 +136,21 @@ class EditorGateTests(unittest.TestCase):
 class EditorWorkflowTests(unittest.TestCase):
     def test_required_editor_checks_run_once_under_the_existing_lint_gate(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        lint = workflow.split("  lint:", 1)[1].split("  unit:", 1)[0]
+        lint = workflow.split("  lint:", 1)[1].split("  test:", 1)[0]
         self.assertEqual(workflow.count("uses: ./.github/actions/vscode"), 1)
         self.assertIn("uses: ./.github/actions/vscode", lint)
-        self.assertIn("if: needs.changes.outputs.vscode == 'true'", lint)
+        self.assertIn("if: env.CI_VSCODE == 'true'", lint)
 
     def test_editor_selection_reaches_every_required_job(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertEqual(workflow.count("CI_VSCODE: ${{ needs.changes.outputs.vscode }}"), 3)
+        self.assertIn("CI_VSCODE: ${{ needs.changes.outputs.vscode }}", workflow)
+        self.assertIn("env: &selection", workflow)
+        self.assertIn("env: *selection", workflow)
         self.assertIn("vscode: ${{ steps.scope.outputs.vscode }}", workflow)
 
     def test_isolated_editor_wrappers_do_not_require_native_platform_runners(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("runs-on: ${{ (needs.changes.outputs.mode == 'vscode' || needs.changes.outputs.mode == 'docs') && 'ubuntu-latest' || matrix.os }}", workflow)
+        self.assertIn("needs.changes.outputs.mode == 'vscode' || needs.changes.outputs.mode == 'docs') && 'ubuntu-latest' || matrix.os", workflow)
 
     def test_manual_workflow_reuses_the_same_editor_checks(self):
         workflow = (ROOT / ".github/workflows/editors.yml").read_text()

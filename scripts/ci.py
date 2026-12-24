@@ -266,6 +266,20 @@ def selected_checks(encoded, names, selected, mode):
     return checks
 
 
+def validated_selection(result, env):
+    """Both the required check and its command runner consume the same selection."""
+    require(result, env.get("CI_MODE"), env.get("CI_COMPILER"), env.get("CI_REPORTING"),
+            env.get("CI_VSCODE"), env.get("CI_TOOLING"))
+    selected = selected_packages(env.get("CI_PACKAGES", "null"), env.get("PACKAGE_NAMES", ""))
+    checks = selected_checks(env.get("CI_PACKAGE_CHECKS", "null"), env.get("PACKAGE_CHECK_NAMES", ""),
+                             selected, env["CI_MODE"])
+    catalog = packages.discover()
+    packages.affected(catalog, selected, False)
+    if env["CI_MODE"] == "compiler" and selected != packages.validate(catalog):
+        raise ValueError("full compiler checks require every workspace member")
+    return selected, checks
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -306,11 +320,7 @@ def main():
                 details = "\n\nSelection reasons:\n" + "\n".join(f"- {reason}" for reason in result["reasons"])
                 summary(lane_summary("Selected CI lane", result["mode"], result["compiler"], result["packages"], result["package_checks"], result["vscode"], result["tooling"]) + details)
             return
-        require(args.result, os.environ.get("CI_MODE"), os.environ.get("CI_COMPILER"), os.environ.get("CI_REPORTING"), os.environ.get("CI_VSCODE"), os.environ.get("CI_TOOLING"))
-        selected = selected_packages(os.environ.get("CI_PACKAGES", "null"), os.environ.get("PACKAGE_NAMES", ""))
-        checks = selected_checks(os.environ.get("CI_PACKAGE_CHECKS", "null"), os.environ.get("PACKAGE_CHECK_NAMES", ""),
-                                 selected, os.environ["CI_MODE"])
-        packages.affected(packages.discover(), selected, False)
+        selected, checks = validated_selection(args.result, os.environ)
         summary(lane_summary("CI lane", os.environ["CI_MODE"], os.environ["CI_COMPILER"] == "true", selected, checks, os.environ["CI_VSCODE"] == "true", ci_tooling.selection(os.environ["CI_TOOLING"])))
     except (packages.PackageError, ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"CI: {error}\n")

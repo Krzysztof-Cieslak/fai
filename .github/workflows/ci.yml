@@ -24,6 +24,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   GH_TOKEN: ${{ github.token }}
+  PYTHONUTF8: '1'
 
 jobs:
   changes:
@@ -39,33 +40,27 @@ jobs:
       package_checks: ${{ steps.scope.outputs.package_checks }}
       package_check_names: ${{ steps.scope.outputs.package_check_names }}
       mode: ${{ steps.scope.outputs.mode }}
+    env:
+      CHANGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@v4
-        with:
+        with: &checkout
           fetch-depth: 0
           ref: ${{ inputs.source_sha || github.sha }}
       - uses: actions/setup-python@v5
-        with:
+        with: &python
           python-version: '3.x'
-      - name: Compare with the actual base, including stacked PRs
-        id: scope
-        env:
-          CHANGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      - id: scope
         run: python scripts/ci.py scope --github-output ${{ inputs.force_full && '--force-full' || '' }}
-      - name: Require compiler, tooling, and standard-library changelog entries
-        env:
-          CHANGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: python scripts/release.py check-changelog
+      - run: python scripts/release.py check-changelog
 
-  # Keep the four branch-protection check names. Each runs even when selection
-  # fails, so a failed classifier cannot turn required checks into skipped greens.
-  # Cancellation still stops superseded runs and releases their concurrency slot.
+  # Every protected job validates the selection even when the selector failed.
   lint:
     name: fmt + clippy
     needs: changes
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
-    env:
+    env: &selection
       SCOPE_RESULT: ${{ needs.changes.result }}
       CI_MODE: ${{ needs.changes.outputs.mode }}
       CI_COMPILER: ${{ needs.changes.outputs.compiler }}
@@ -78,379 +73,142 @@ jobs:
       PACKAGE_CHECK_NAMES: ${{ needs.changes.outputs.package_check_names }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ inputs.source_sha || github.sha }}
+        with: *checkout
       - uses: actions/setup-python@v5
-        with:
-          python-version: '3.x'
-      - name: Require successful change classification
-        run: python scripts/ci.py require
+        with: *python
+      - run: python scripts/ci.py require
       - uses: ./.github/actions/vscode
-        if: needs.changes.outputs.vscode == 'true'
+        if: env.CI_VSCODE == 'true'
         timeout-minutes: 10
       - name: Tooling tests
-        if: needs.changes.outputs.compiler == 'true'
+        if: env.CI_COMPILER == 'true'
         run: python -m unittest discover -s scripts/tests -v
-      - name: Independent Python tooling tests
-        if: needs.changes.outputs.compiler != 'true' && needs.changes.outputs.tooling != '[]'
+      - name: Selected tooling tests
+        if: env.CI_COMPILER != 'true' && env.CI_TOOLING != '[]'
         run: python scripts/ci_tooling.py
       - name: Report presentation syntax
-        if: needs.changes.outputs.reporting == 'true'
+        if: env.CI_REPORTING == 'true'
         run: python -m compileall -q scripts/performance_report
       - uses: ./.github/actions/rust-cache
-        if: needs.changes.outputs.compiler == 'true'
+        if: env.CI_COMPILER == 'true'
         with:
           shared-key: lint
-      - name: Rust format
-        if: needs.changes.outputs.compiler == 'true'
-        run: cargo fmt --all -- --check
-      - name: Check native dependencies including test dependencies
-        if: needs.changes.outputs.compiler == 'true'
-        run: python scripts/compiler.py check-graph
+      - name: Rust formatting and native dependency boundary
+        if: env.CI_COMPILER == 'true'
+        run: |
+          cargo fmt --all -- --check
+          python scripts/compiler.py check-graph
       - name: Clippy
-        if: needs.changes.outputs.compiler == 'true'
+        if: env.CI_COMPILER == 'true'
         run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Report built Rust artifacts
-        if: needs.changes.outputs.compiler == 'true'
+      - if: env.CI_COMPILER == 'true'
         run: python scripts/ci_rust.py cache --stage built
-      - uses: ./.github/actions/compiler
-        if: needs.changes.outputs.mode == 'packages'
-      - name: Validate locked package workspace
-        if: needs.changes.outputs.mode == 'packages'
-        run: python scripts/ci.py validate-packages
-      - name: Package formatting
-        if: needs.changes.outputs.compiler != 'true' && needs.changes.outputs.package_checks != '[]'
-        run: |
-          for package in $PACKAGE_CHECK_NAMES; do
-            fai fmt --check --locked -C packages --package "$package"
-          done
 
-  unit:
-    name: unit + e2e tests (linux)
-    needs: changes
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    env:
-      FAI_BUILD_PROFILE: ci
-      SCOPE_RESULT: ${{ needs.changes.result }}
-      CI_MODE: ${{ needs.changes.outputs.mode }}
-      CI_COMPILER: ${{ needs.changes.outputs.compiler }}
-      CI_REPORTING: ${{ needs.changes.outputs.reporting }}
-      CI_VSCODE: ${{ needs.changes.outputs.vscode }}
-      CI_TOOLING: ${{ needs.changes.outputs.tooling }}
-      CI_PACKAGES: ${{ needs.changes.outputs.packages }}
-      PACKAGE_NAMES: ${{ needs.changes.outputs.package_names }}
-      CI_PACKAGE_CHECKS: ${{ needs.changes.outputs.package_checks }}
-      PACKAGE_CHECK_NAMES: ${{ needs.changes.outputs.package_check_names }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ inputs.source_sha || github.sha }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.x'
-      - name: Require successful change classification
-        run: python scripts/ci.py require
-      - name: Independent Python tooling tests
-        if: needs.changes.outputs.compiler != 'true' && needs.changes.outputs.tooling != '[]'
-        run: python scripts/ci_tooling.py
-      - name: Report presentation fixtures
-        if: needs.changes.outputs.reporting == 'true'
-        run: python -m unittest discover -s scripts/performance_report/tests -v
-      - uses: ./.github/actions/rust-cache
-        if: needs.changes.outputs.compiler == 'true'
-        with:
-          shared-key: linux-tests
-      - name: Install nextest
-        if: needs.changes.outputs.compiler == 'true'
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-      - name: Verify the published bootstrap compiler
-        if: needs.changes.outputs.compiler == 'true'
-        run: python scripts/compiler.py fetch-producer
-      - name: Build native tests and compile Fai with itself
-        if: needs.changes.outputs.compiler == 'true'
-        run: python scripts/compiler.py build-tests --test-profile unit
-      - name: Report built Rust artifacts
-        if: needs.changes.outputs.compiler == 'true'
-        run: python scripts/ci_rust.py cache --stage built
-      - name: Rust unit and integration tests
-        if: needs.changes.outputs.compiler == 'true'
-        run: cargo nextest run --locked --cargo-profile ci --profile unit
-      - name: Doctests
-        if: needs.changes.outputs.compiler == 'true'
-        run: cargo test --locked --profile ci --doc
-      - name: Optimized task migration regression
-        if: needs.changes.outputs.compiler == 'true'
-        run: cargo test --locked --release -p fai-runtime --lib migrated_task_reads_the_resuming_threads_context
-      - name: Verify nextest partition
-        if: needs.changes.outputs.compiler == 'true'
-        run: ./scripts/check-nextest-partition.sh ci
-      - name: Verify cross-platform test coverage
-        if: needs.changes.outputs.compiler == 'true'
-        run: python scripts/cross_os.py verify
-      - uses: ./.github/actions/compiler
-        id: compiler
-        if: needs.changes.outputs.mode == 'compiler' || needs.changes.outputs.mode == 'packages' || contains(fromJSON(needs.changes.outputs.tooling), 'release')
-        with:
-          prepared: ${{ needs.changes.outputs.compiler == 'true' }}
-      - name: Release tooling packaging smoke
-        if: contains(fromJSON(needs.changes.outputs.tooling), 'release')
-        run: python scripts/tests/tooling_packaging.py --fai '${{ steps.compiler.outputs.binary }}'
-      - name: Validate locked package workspace
-        if: needs.changes.outputs.mode == 'compiler' || needs.changes.outputs.mode == 'packages'
-        run: python scripts/ci.py validate-packages
-      - name: Exercise the installed Fai compiler, ownership and standard library
-        if: needs.changes.outputs.compiler == 'true'
-        timeout-minutes: 90
-        env:
-          FAI_TEST_DISCOVERY_TIMEOUT_MS: 300000
-        run: python scripts/compiler_tests.py --controls
-      - name: Native package checks
-        if: needs.changes.outputs.package_checks != '[]'
-        run: |
-          for package in $PACKAGE_CHECK_NAMES; do
-            fai fmt --check --locked -C packages --package "$package"
-            fai test --locked -C packages --package "$package" --seed 42 --count 128 --deny-focused --junit "$RUNNER_TEMP/fai-junit/$package.xml"
-            fai check --no-examples --locked -C packages --package "$package"
-          done
-      - name: Build launcher for relocation fixture
-        if: needs.changes.outputs.compiler == 'true' && needs.changes.outputs.packages != '[]'
-        run: cargo build --locked --profile ci -p fai-installer --bin fai-installer
-      - name: Compiler relocation and execution fixtures
-        if: needs.changes.outputs.compiler == 'true' && needs.changes.outputs.packages != '[]'
-        run: |
-          python scripts/tests/smoke_compiler.py --fai '${{ steps.compiler.outputs.binary }}' --launcher target/ci/fai-installer
-          python scripts/tests/json_toolchain.py --fai '${{ steps.compiler.outputs.binary }}'
-          python scripts/tests/web_toolchain.py --fai '${{ steps.compiler.outputs.binary }}'
-      - uses: ./.github/actions/postgres
-        if: contains(fromJSON(needs.changes.outputs.packages), 'postgres') || contains(fromJSON(needs.changes.outputs.packages), 'postgres-examples')
-        timeout-minutes: 10
-      - uses: ./.github/actions/tui
-        if: contains(fromJSON(needs.changes.outputs.packages), 'tui')
-        timeout-minutes: 10
-      - uses: ./.github/actions/process
-        if: contains(fromJSON(needs.changes.outputs.packages), 'process')
-        timeout-minutes: 10
-      - uses: ./.github/actions/http-client
-        if: contains(fromJSON(needs.changes.outputs.packages), 'http-client')
-        timeout-minutes: 10
-      - uses: ./.github/actions/llm
-        if: contains(fromJSON(needs.changes.outputs.packages), 'llm') || contains(fromJSON(needs.changes.outputs.packages), 'llm-examples')
-        timeout-minutes: 10
-      - uses: ./.github/actions/logging
-        if: contains(fromJSON(needs.changes.outputs.packages), 'logging')
-        timeout-minutes: 10
-      - uses: ./.github/actions/regex
-        if: contains(fromJSON(needs.changes.outputs.packages), 'regex')
-        timeout-minutes: 10
-      - name: Package-declared Fai integrations
-        if: needs.changes.outputs.packages != '[]'
-        run: python scripts/package_integrations.py --ci
-      - name: Native filesystem compiler fixture
-        if: needs.changes.outputs.compiler == 'true' && needs.changes.outputs.packages != '[]'
-        run: python scripts/tests/filesystem_toolchain.py --fai '${{ steps.compiler.outputs.binary }}'
-      - name: Package verified compiler bundle
-        if: needs.changes.outputs.packages != '[]' && (needs.changes.outputs.compiler == 'true' || steps.compiler.outputs.source == 'build' || github.event_name == 'push')
-        run: python scripts/compiler.py pack --profile ci --offline --no-build --output "$RUNNER_TEMP/compiler.zip"
-      - uses: actions/upload-artifact@v4
-        if: needs.changes.outputs.packages != '[]' && (needs.changes.outputs.compiler == 'true' || steps.compiler.outputs.source == 'build' || github.event_name == 'push')
-        with:
-          name: ${{ steps.compiler.outputs.artifact }}
-          path: ${{ runner.temp }}/compiler.zip
-          retention-days: 30
-          if-no-files-found: error
-      - name: Rust test summary
-        if: always() && needs.changes.outputs.compiler == 'true'
-        run: python scripts/junit-summary.py target/nextest/unit/junit.xml
-      - name: Fai test summary
-        if: always() && needs.changes.outputs.package_checks != '[]'
-        run: python scripts/junit-summary.py "${{ runner.temp }}/fai-junit"
-      - uses: actions/upload-artifact@v4
-        if: always() && needs.changes.outputs.package_checks != '[]'
-        with:
-          name: junit-report-fai-linux
-          path: ${{ runner.temp }}/fai-junit/*.xml
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: always() && needs.changes.outputs.compiler == 'true'
-        with:
-          name: junit-report-unit
-          path: target/nextest/unit/junit.xml
-          if-no-files-found: ignore
-
-  cross-os:
-    name: platform tests
+  test:
+    name: ${{ matrix.check }}
     needs: changes
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ (needs.changes.outputs.mode == 'vscode' || needs.changes.outputs.mode == 'docs') && 'ubuntu-latest' || matrix.os }}
-    env:
-      FAI_BUILD_PROFILE: ci
-      SCOPE_RESULT: ${{ needs.changes.result }}
-      CI_MODE: ${{ needs.changes.outputs.mode }}
-      CI_COMPILER: ${{ needs.changes.outputs.compiler }}
-      CI_REPORTING: ${{ needs.changes.outputs.reporting }}
-      CI_VSCODE: ${{ needs.changes.outputs.vscode }}
-      CI_TOOLING: ${{ needs.changes.outputs.tooling }}
-      CI_PACKAGES: ${{ needs.changes.outputs.packages }}
-      PACKAGE_NAMES: ${{ needs.changes.outputs.package_names }}
-      CI_PACKAGE_CHECKS: ${{ needs.changes.outputs.package_checks }}
-      PACKAGE_CHECK_NAMES: ${{ needs.changes.outputs.package_check_names }}
+        include:
+          - os: ubuntu-latest
+            check: unit + e2e tests (linux)
+            profile: unit
+            report: linux
+            rust-report: unit
+          - os: macos-latest
+            check: platform tests (macos-latest)
+            profile: cross-os
+            report: macos-latest
+            rust-report: macos-latest
+          - os: windows-latest
+            check: platform tests (windows-latest)
+            profile: cross-os
+            report: windows-latest
+            rust-report: windows-latest
+    runs-on: ${{ (needs.changes.result != 'success' || needs.changes.outputs.mode == 'vscode' || needs.changes.outputs.mode == 'docs') && 'ubuntu-latest' || matrix.os }}
+    env: *selection
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ inputs.source_sha || github.sha }}
+        with: *checkout
       - uses: actions/setup-python@v5
-        with:
-          python-version: '3.x'
-      - name: Require successful change classification
-        run: python scripts/ci.py require
-      - name: Independent Python tooling tests
-        if: needs.changes.outputs.tooling != '[]'
+        with: *python
+      - run: python scripts/ci.py require
+      - name: Portable tooling tests
+        if: env.CI_TOOLING != '[]' && runner.os != 'Linux'
         run: python scripts/ci_tooling.py
-      - name: Report presentation fixtures
-        if: needs.changes.outputs.reporting == 'true'
+      - name: Report presentation tests
+        if: env.CI_REPORTING == 'true'
         run: python -m unittest discover -s scripts/performance_report/tests -v
-      - name: Set up native Windows linker
-        if: runner.os == 'Windows' && (needs.changes.outputs.mode == 'compiler' || needs.changes.outputs.mode == 'packages' || contains(fromJSON(needs.changes.outputs.tooling), 'release'))
-        uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows' && (env.CI_COMPILER == 'true' || env.CI_MODE == 'packages' || contains(fromJSON(env.CI_TOOLING), 'release'))
       - uses: ./.github/actions/rust-cache
-        if: needs.changes.outputs.compiler == 'true'
+        if: env.CI_COMPILER == 'true'
         with:
-          shared-key: platform-tests
+          shared-key: native-tests
+      - name: Verify native dependencies
+        if: env.CI_COMPILER == 'true'
+        run: python scripts/compiler.py check-graph
       - uses: taiki-e/install-action@v2
-        if: needs.changes.outputs.compiler == 'true'
+        if: env.CI_COMPILER == 'true'
         with:
           tool: nextest
-      - name: Verify the published bootstrap compiler
-        if: needs.changes.outputs.compiler == 'true'
-        run: python scripts/compiler.py fetch-producer
-      - name: Build native platform tests and compile Fai with itself
-        if: needs.changes.outputs.compiler == 'true'
-        run: python scripts/compiler.py build-tests --test-profile cross-os
-      - name: Report built Rust artifacts
-        if: needs.changes.outputs.compiler == 'true'
-        run: python scripts/ci_rust.py cache --stage built
-      - name: Rust platform tests
-        if: needs.changes.outputs.compiler == 'true'
-        run: python scripts/cross_os.py run
-      - name: Optimized task migration regression
-        if: needs.changes.outputs.compiler == 'true'
-        run: cargo test --locked --release -p fai-runtime --lib migrated_task_reads_the_resuming_threads_context
-      - uses: ./.github/actions/compiler
-        id: compiler
-        if: needs.changes.outputs.mode == 'compiler' || needs.changes.outputs.mode == 'packages' || contains(fromJSON(needs.changes.outputs.tooling), 'release')
+      - id: compiler
+        uses: ./.github/actions/compiler
+        if: env.CI_COMPILER == 'true' || env.CI_MODE == 'packages' || contains(fromJSON(env.CI_TOOLING), 'release')
         with:
-          prepared: ${{ needs.changes.outputs.compiler == 'true' }}
-      - name: Release tooling packaging smoke
-        if: contains(fromJSON(needs.changes.outputs.tooling), 'release')
-        run: python scripts/tests/tooling_packaging.py --fai '${{ steps.compiler.outputs.binary }}'
-      - name: Validate locked package workspace
-        if: needs.changes.outputs.mode == 'compiler' || needs.changes.outputs.mode == 'packages'
+          rust-ready: ${{ env.CI_COMPILER }}
+          fresh: ${{ inputs.force_full || false }}
+      - name: Validate all locked package graphs
+        if: env.CI_COMPILER == 'true' || env.CI_MODE == 'packages'
         run: python scripts/ci.py validate-packages
-      - name: Exercise the installed Fai compiler, ownership and standard library
-        if: needs.changes.outputs.compiler == 'true'
+      - name: Run selected test suites in parallel
+        if: steps.compiler.outcome == 'success'
         timeout-minutes: 90
         env:
-          FAI_TEST_DISCOVERY_TIMEOUT_MS: 300000
-        run: python scripts/compiler_tests.py
-      - name: Native package checks (macOS)
-        if: runner.os != 'Windows' && needs.changes.outputs.package_checks != '[]'
-        run: |
-          for package in $PACKAGE_CHECK_NAMES; do
-            fai fmt --check --locked -C packages --package "$package"
-            fai test --locked -C packages --package "$package" --seed 42 --count 128 --deny-focused --junit "$RUNNER_TEMP/fai-junit/$package.xml"
-            fai check --no-examples --locked -C packages --package "$package"
-          done
-      - name: Native package checks (Windows)
-        if: runner.os == 'Windows' && needs.changes.outputs.package_checks != '[]'
-        run: |
-          foreach ($package in $env:PACKAGE_CHECK_NAMES.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) {
-            fai fmt --check --locked -C packages --package $package
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            fai test --locked -C packages --package $package --seed 42 --count 128 --deny-focused --junit "$env:RUNNER_TEMP/fai-junit/$package.xml"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            fai check --no-examples --locked -C packages --package $package
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-      - name: Build launcher for relocation fixture
-        if: needs.changes.outputs.compiler == 'true' && needs.changes.outputs.packages != '[]'
-        run: cargo build --locked --profile ci -p fai-installer --bin fai-installer
-      - name: Compiler relocation fixture
-        if: needs.changes.outputs.compiler == 'true' && needs.changes.outputs.packages != '[]'
-        run: python scripts/tests/smoke_compiler.py --fai '${{ steps.compiler.outputs.binary }}' --launcher target/ci/fai-installer
-      - name: JSON compiler fixtures
-        if: needs.changes.outputs.compiler == 'true' && needs.changes.outputs.packages != '[]'
-        run: python scripts/tests/json_toolchain.py --fai '${{ steps.compiler.outputs.binary }}'
-      - name: HTTP compiler fixtures
-        if: needs.changes.outputs.compiler == 'true' && needs.changes.outputs.packages != '[]'
-        run: python scripts/tests/web_toolchain.py --fai '${{ steps.compiler.outputs.binary }}'
+          FAI_BUILD_PROFILE: ci
+        run: python -u scripts/ci_tests.py
       - uses: ./.github/actions/postgres
-        if: contains(fromJSON(needs.changes.outputs.packages), 'postgres') || contains(fromJSON(needs.changes.outputs.packages), 'postgres-examples')
+        if: contains(fromJSON(env.CI_PACKAGES), 'postgres') || contains(fromJSON(env.CI_PACKAGES), 'postgres-examples')
         timeout-minutes: 10
       - uses: ./.github/actions/tui
-        if: contains(fromJSON(needs.changes.outputs.packages), 'tui')
-        timeout-minutes: 10
-      - uses: ./.github/actions/process
-        if: contains(fromJSON(needs.changes.outputs.packages), 'process')
+        if: contains(fromJSON(env.CI_PACKAGES), 'tui')
         timeout-minutes: 10
       - uses: ./.github/actions/http-client
-        if: contains(fromJSON(needs.changes.outputs.packages), 'http-client')
+        if: contains(fromJSON(env.CI_PACKAGES), 'http-client')
         timeout-minutes: 10
-      - uses: ./.github/actions/llm
-        if: contains(fromJSON(needs.changes.outputs.packages), 'llm') || contains(fromJSON(needs.changes.outputs.packages), 'llm-examples')
-        timeout-minutes: 10
-      - uses: ./.github/actions/logging
-        if: contains(fromJSON(needs.changes.outputs.packages), 'logging')
-        timeout-minutes: 10
-      - uses: ./.github/actions/regex
-        if: contains(fromJSON(needs.changes.outputs.packages), 'regex')
-        timeout-minutes: 10
-      - name: Package-declared Fai integrations
-        if: needs.changes.outputs.packages != '[]'
-        run: python scripts/package_integrations.py --ci
-      - name: Native filesystem compiler fixture
-        if: needs.changes.outputs.compiler == 'true' && needs.changes.outputs.packages != '[]'
-        run: python scripts/tests/filesystem_toolchain.py --fai '${{ steps.compiler.outputs.binary }}'
-      - name: Package verified compiler bundle
-        if: needs.changes.outputs.packages != '[]' && (needs.changes.outputs.compiler == 'true' || steps.compiler.outputs.source == 'build' || github.event_name == 'push')
-        shell: python
-        run: |
-          import os, subprocess, sys
-          from pathlib import Path
-          subprocess.run([sys.executable, "scripts/compiler.py", "pack", "--profile", "ci", "--offline", "--no-build", "--output", str(Path(os.environ["RUNNER_TEMP"]) / "compiler.zip")], check=True)
+      - if: env.CI_COMPILER == 'true'
+        run: python scripts/ci_rust.py cache --stage built
+      - name: Package verified compiler
+        id: pack
+        if: env.CI_PACKAGES != '[]' && (env.CI_COMPILER == 'true' || steps.compiler.outputs.source == 'build' || github.event_name == 'push')
+        run: python scripts/compiler.py pack --profile ci --offline --no-build --output "${{ runner.temp }}/compiler.zip"
       - uses: actions/upload-artifact@v4
-        if: needs.changes.outputs.packages != '[]' && (needs.changes.outputs.compiler == 'true' || steps.compiler.outputs.source == 'build' || github.event_name == 'push')
+        if: steps.pack.outcome == 'success'
         with:
           name: ${{ steps.compiler.outputs.artifact }}
           path: ${{ runner.temp }}/compiler.zip
+          compression-level: 0
           retention-days: 30
           if-no-files-found: error
       - name: Rust test summary
-        if: always() && needs.changes.outputs.compiler == 'true'
-        run: python scripts/junit-summary.py target/nextest/cross-os/junit.xml
+        if: always() && env.CI_COMPILER == 'true'
+        run: python scripts/junit-summary.py target/nextest/${{ matrix.profile }}/junit.xml
+      - uses: actions/upload-artifact@v4
+        if: always() && env.CI_COMPILER == 'true'
+        with:
+          name: junit-report-${{ matrix.rust-report }}
+          path: target/nextest/${{ matrix.profile }}/junit.xml
+          if-no-files-found: ignore
       - name: Fai test summary
-        if: always() && needs.changes.outputs.package_checks != '[]'
+        if: always() && (env.CI_COMPILER == 'true' || env.CI_PACKAGES != '[]')
         run: python scripts/junit-summary.py "${{ runner.temp }}/fai-junit"
       - uses: actions/upload-artifact@v4
-        if: always() && needs.changes.outputs.package_checks != '[]'
+        if: always() && (env.CI_COMPILER == 'true' || env.CI_PACKAGES != '[]')
         with:
-          name: junit-report-fai-${{ matrix.os }}
+          name: junit-report-fai-${{ matrix.report }}
           path: ${{ runner.temp }}/fai-junit/*.xml
-          if-no-files-found: ignore
-      - uses: actions/upload-artifact@v4
-        if: always() && needs.changes.outputs.compiler == 'true'
-        with:
-          name: junit-report-${{ matrix.os }}
-          path: target/nextest/cross-os/junit.xml
           if-no-files-found: ignore
 
   shared-rc-miri:
@@ -463,6 +221,7 @@ jobs:
       MIRIFLAGS: -Zmiri-permissive-provenance
     steps:
       - uses: actions/checkout@v4
+        with: *checkout
       - run: rustup toolchain install nightly-2026-10-08 --profile minimal --component miri,rust-src
       - uses: ./.github/actions/rust-cache
         with:
@@ -480,23 +239,20 @@ jobs:
       FAI_BUILD_PROFILE: ci
     steps:
       - uses: actions/checkout@v4
+        with: *checkout
       - uses: actions/setup-python@v5
-        with:
-          python-version: '3.x'
+        with: *python
       - uses: ./.github/actions/rust-cache
         with:
-          shared-key: linux-tests
+          shared-key: native-tests
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
-      - name: Assemble the compiler for project edit properties
-        run: |
-          python scripts/compiler.py fetch-producer
-          client="$(python scripts/compiler.py ensure --profile ci --offline)"
-          echo "FAI_BOOTSTRAP_TEST_CLIENT=$client" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/compiler
+        with:
+          rust-ready: 'true'
       - run: cargo nextest run --locked --cargo-profile ci --profile proptest
-      - name: Test summary
-        if: always()
+      - if: always()
         run: python scripts/junit-summary.py target/nextest/proptest/junit.xml
       - uses: actions/upload-artifact@v4
         if: always()

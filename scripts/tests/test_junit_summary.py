@@ -10,6 +10,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ci_tests
+
 spec = importlib.util.spec_from_file_location("junit_summary", Path(__file__).resolve().parents[1] / "junit-summary.py")
 summary = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(summary)
@@ -106,16 +109,16 @@ class JunitSummaryTests(unittest.TestCase):
             self.assertIn("No JUnit report was produced", output.getvalue())
 
     def test_package_ci_requests_reports_outside_restored_caches(self):
-        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
-        commands = [line.strip() for line in workflow.splitlines() if line.strip().startswith("fai test --locked")]
-        self.assertEqual(len(commands), 3)
-        self.assertTrue(all("--junit" in command and "RUNNER_TEMP/fai-junit/" in command for command in commands))
-        self.assertTrue(all("--deny-focused" in command for command in commands))
+        junit = Path("runner temp/fai-junit")
+        _, test, _ = ci_tests.package_tests(["json"], "fai", junit)
+        self.assertEqual(test, ["fai", "test", "--locked", "-C", "packages", "--package", "json",
+                                "--seed", "42", "--count", "128", "--deny-focused",
+                                "--junit", str(junit / "json.xml")])
 
     def test_package_ci_publishes_reports_on_failure(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
-        self.assertEqual(workflow.count("- name: Fai test summary\n        if: always()"), 2)
+        self.assertIn("- name: Fai test summary\n        if: always()", workflow)
         blocks = workflow.split("- uses: actions/upload-artifact@v4")
         reports = [block for block in blocks if "name: junit-report-fai-" in block.split("- name:", 1)[0]]
-        self.assertEqual(len(reports), 2)
+        self.assertEqual(len(reports), 1)
         self.assertTrue(all("if: always()" in block and "${{ runner.temp }}/fai-junit/*.xml" in block for block in reports))

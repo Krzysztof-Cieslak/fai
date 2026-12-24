@@ -301,12 +301,11 @@ The [divan] benches under `crates/fai-tests/benches/` (and
 are **not a CI pass/fail gate** — shared runners are too noisy for that, which is
 precisely why the deterministic guards above exist.
 
-When compiler checks are selected, the `CI` lint job checks benchmark targets with
-`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`
-on Linux. Test jobs build through `scripts/compiler.py build-tests` and nextest
-using the `ci` profile; macOS/Windows use the narrower cross-platform test
-selection. They do not run a blanket cross-platform `cargo build --all-targets`
-benchmark gate.
+When compiler checks are selected, the `CI` lint job checks the native default
+members with `cargo clippy --all-targets --locked -- -D warnings` on Linux.
+The platform matrix runs nextest with the `ci` profile; macOS and Windows use
+the narrower cross-platform selection. Historical Rust compiler benchmarks
+remain outside the native build.
 
 The separate **Benchmarks workflow** is disabled by default and has a manual-only
 trigger. An intentional run after re-enabling it builds and executes the benches

@@ -1,114 +1,89 @@
-name: Cached Fai compiler
-description: Restore an exact compiler bundle, or build just the compiler on a miss.
+name: Prepare Fai
+description: Reuse an exact compiler or assemble it from the pinned release and native tools.
 inputs:
-  prepared:
-    description: Require the self-hosted compiler assembled alongside this job's native tests.
+  rust-ready:
+    description: The caller already restored Cargo dependencies for its native tests.
     default: 'false'
-  profile:
-    description: Cargo profile included in the compiler bundle identity.
-    default: ci
+  fresh:
+    description: Rebuild the compiler and native tools for release verification.
+    default: 'false'
 outputs:
   binary:
-    description: Absolute path of the compiler executable.
-    value: ${{ steps.identity.outputs.binary }}
-  key:
-    description: Content-addressed compiler key.
-    value: ${{ steps.identity.outputs.key }}
+    description: Validated compiler executable.
+    value: ${{ steps.key.outputs.binary }}
   artifact:
-    description: Name for publishing this compiler bundle.
-    value: ${{ steps.identity.outputs.artifactName }}
+    description: Name of the portable CI bundle.
+    value: ${{ steps.key.outputs.artifactName }}
   source:
-    description: test-build, cache, artifact, or build.
-    value: ${{ steps.expose.outputs.source }}
+    description: cache, artifact or build.
+    value: ${{ steps.activate.outputs.source }}
 runs:
   using: composite
   steps:
-    - name: Fingerprint compiler inputs
-      id: identity
-      shell: python
-      env:
-        BUNDLE_PROFILE: ${{ inputs.profile }}
-      run: |
-        import os, subprocess, sys
-        subprocess.run([sys.executable, "scripts/compiler.py", "key", "--profile", os.environ["BUNDLE_PROFILE"], "--github-output"], check=True)
-
-    - name: Locate exact compiler cache
-      id: cache
-      uses: actions/cache@v4
-      with:
-        path: ${{ steps.identity.outputs.cacheDir }}
-        key: fai-compiler-v2-${{ runner.os }}-${{ steps.identity.outputs.key }}
-        # Keep the just-tested compiler in place while retaining save-on-success.
-        lookup-only: ${{ inputs.prepared == 'true' }}
-
-    - name: Validate cache or restore a published bundle
-      id: available
-      shell: python
-      env:
-        BUNDLE_PROFILE: ${{ inputs.profile }}
-        BUNDLE_PREPARED: ${{ inputs.prepared }}
-      run: |
-        import os, sys
-        sys.path.insert(0, "scripts")
-        import compiler
-        if os.environ["BUNDLE_PREPARED"] == "true":
-            expected = compiler.identity(profile=os.environ["BUNDLE_PROFILE"])
-            compiler.validate(compiler.cache_root() / expected["key"], expected)
-            available = "true"
-        else:
-            try:
-                compiler.ensure(no_build=True, profile=os.environ["BUNDLE_PROFILE"])
-                available = "true"
-            except compiler.BundleError:
-                available = "false"
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            print(f"available={available}", file=output)
-
-    - name: Restore Rust build cache only on a compiler miss
-      if: steps.available.outputs.available != 'true'
-      uses: ./.github/actions/rust-cache
-      with:
-        shared-key: compiler-${{ inputs.profile }}
-
-    - name: Build compiler only on a miss
-      if: steps.available.outputs.available != 'true'
-      shell: python
-      env:
-        BUNDLE_PROFILE: ${{ inputs.profile }}
-      run: |
-        import os, subprocess, sys
-        subprocess.run([sys.executable, "scripts/compiler.py", "check-graph"], check=True)
-        subprocess.run([sys.executable, "scripts/compiler.py", "fetch-producer"], check=True)
-        subprocess.run([sys.executable, "scripts/compiler.py", "ensure", "--profile", os.environ["BUNDLE_PROFILE"], "--offline"], check=True)
-
-    - name: Report built Rust artifacts
-      if: steps.available.outputs.available != 'true'
+    - id: key
       shell: python
       run: |
         import subprocess, sys
-        subprocess.run([sys.executable, "scripts/ci_rust.py", "cache", "--stage", "built"], check=True)
-
-    - name: Activate the compiler
-      id: expose
+        subprocess.run([sys.executable, "-B", "scripts/compiler.py", "key", "--profile", "ci", "--github-output"], check=True)
+    - id: compiler
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.key.outputs.cacheDir }}
+        key: fai-compiler-v2-${{ runner.os }}-${{ steps.key.outputs.key }}
+        lookup-only: ${{ inputs.fresh == 'true' }}
+    - name: Check for an exact compiler bundle
+      id: ready
+      if: inputs.fresh != 'true'
       shell: python
-      env:
-        EXPECTED_KEY: ${{ steps.identity.outputs.key }}
-        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
-        AVAILABLE: ${{ steps.available.outputs.available }}
-        BUNDLE_PROFILE: ${{ inputs.profile }}
-        BUNDLE_PREPARED: ${{ inputs.prepared }}
       run: |
         import os, sys
         sys.path.insert(0, "scripts")
         import compiler
-        expected = compiler.identity(profile=os.environ["BUNDLE_PROFILE"])
+        try:
+            compiler.ensure(profile="ci", no_build=True)
+        except compiler.BundleError:
+            pass
+        else:
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                print("found=true", file=out)
+    - uses: ./.github/actions/producer
+      if: steps.ready.outputs.found != 'true'
+    - id: native
+      uses: actions/cache@v4
+      if: steps.ready.outputs.found != 'true' && inputs.fresh != 'true'
+      with:
+        path: ${{ steps.key.outputs.nativeDir }}
+        key: fai-native-v1-${{ runner.os }}-${{ steps.key.outputs.nativeKey }}
+    - uses: ./.github/actions/rust-cache
+      if: inputs.rust-ready != 'true' && steps.ready.outputs.found != 'true' && steps.native.outputs.cache-hit != 'true'
+      with:
+        shared-key: compiler-ci
+    - name: Assemble the compiler
+      if: steps.ready.outputs.found != 'true'
+      shell: python
+      run: |
+        import subprocess, sys
+        subprocess.run([sys.executable, "-B", "scripts/compiler.py", "ensure", "--profile", "ci",
+                        "--offline", "--cache-native"], check=True)
+    - name: Validate and activate the installation
+      id: activate
+      shell: python
+      env:
+        EXPECTED_KEY: ${{ steps.key.outputs.key }}
+        SOURCE: ${{ steps.ready.outputs.found != 'true' && 'build' || steps.compiler.outputs.cache-hit == 'true' && 'cache' || 'artifact' }}
+      run: |
+        import os, sys
+        sys.path.insert(0, "scripts")
+        import compiler
+        expected = compiler.identity(profile="ci")
         if expected["key"] != os.environ["EXPECTED_KEY"]:
-            raise RuntimeError("compiler configuration changed during preparation")
-        binary = compiler.validate(compiler.cache_root() / expected["key"], expected)
-        source = "test-build" if os.environ["BUNDLE_PREPARED"] == "true" else "build" if os.environ["AVAILABLE"] != "true" else "cache" if os.environ["CACHE_HIT"] == "true" else "artifact"
-        with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as output:
-            print(binary.parent, file=output)
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            print(f"source={source}", file=output)
-        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as output:
-            print(f"### Compiler bundle\nSource: **{source}**\n\nProfile: `{expected['profile']}`\n\nKey: `{expected['key']}`\n\nTarget: `{expected['target']}`", file=output)
+            raise RuntimeError("compiler inputs changed during preparation")
+        client = compiler.validate(compiler.cache_root() / expected["key"], expected)
+        def append(name, text):
+            with open(os.environ[name], "a", encoding="utf-8") as out:
+                print(text, file=out)
+        append("GITHUB_PATH", client.parent)
+        append("GITHUB_ENV", f"FAI_BOOTSTRAP_TEST_CLIENT={client}")
+        append("GITHUB_OUTPUT", "source=" + os.environ["SOURCE"])
+        append("GITHUB_STEP_SUMMARY", f"### Fai compiler · {os.environ['SOURCE']}\n\n"
+               f"`{expected['target']}` · `{expected['profile']}` · `{expected['key']}`")

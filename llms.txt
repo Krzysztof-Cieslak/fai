@@ -2850,7 +2850,10 @@ Different builds of the same version use distinct workspace daemons. Keep
 For source-package work, `python3 scripts/compiler.py ensure --profile ci`
 selects a cached compiler; a first local build needs `python3 scripts/compiler.py
 fetch-producer` and the native build tools. The pinned producer is the complete
-0.3.0-alpha installation. See `docs/DEVELOPMENT.md`.
+0.3.0-alpha installation. Add `--cache-native` to `ensure` to reuse the
+client, adapter and SDK exporter across compiler source edits. CI uses that
+cache separately from the bootstrap release and the full compiler bundle.
+See `docs/DEVELOPMENT.md`.
 Running the installation needs no Cargo directories; AOT needs the system linker/SDK.
 After activating that compiler on PATH, use `fai check`, `fai test`, and `fai fmt`
 directly. For repository packages, use `-C packages --package json`,
