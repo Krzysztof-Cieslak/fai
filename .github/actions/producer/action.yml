@@ -6,10 +6,17 @@ runs:
     - id: pin
       shell: bash
       run: python -B scripts/compiler.py key --profile ci --github-output
-    - uses: actions/cache@v4
+    - id: restore
+      uses: actions/cache/restore@v4
       with:
         path: ${{ steps.pin.outputs.producerDir }}
         key: fai-producer-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.pin.outputs.producerKey }}
     - name: Verify the published bootstrap compiler
       shell: bash
       run: python -B scripts/compiler.py fetch-producer
+    # A nested composite's post-job hook loses the inner step's path output.
+    - uses: actions/cache/save@v4
+      if: steps.restore.outputs.cache-hit != 'true' && steps.restore.outputs.cache-primary-key != ''
+      with:
+        path: ${{ steps.pin.outputs.producerDir }}
+        key: ${{ steps.restore.outputs.cache-primary-key }}
