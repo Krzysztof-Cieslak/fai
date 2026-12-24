@@ -414,7 +414,7 @@ locations and identities:
 
 | Cache | Identity | Reuse |
 |---|---|---|
-| `producers/<producerKey>` | Published installation ID from the pinned release | Verify again after every restore |
+| `producers/<producerKey>` | Published installation ID from the pinned release | Save immediately after verification; verify again after every restore |
 | `native/<nativeKey>` | Native sources, build settings, target, host compatibility and profile | Fai compiler edits reuse the three checked executables |
 | `<key>` | Complete compiler inputs, including Fai sources and project metadata | Skip the bootstrap builds on an exact hit |
 

@@ -184,6 +184,17 @@ class CiBuildConfigurationTests(unittest.TestCase):
         self.assertLess(producer.index("uses: actions/cache"), producer.index("compiler.py fetch-producer"))
         self.assertIn("uses: ./.github/actions/producer", (ROOT / ".github/workflows/release.yml").read_text())
 
+    def test_nested_producer_cache_saves_after_verification_with_the_original_key_and_path(self):
+        producer = (ROOT / ".github/actions/producer/action.yml").read_text()
+        before, after = producer.split("run: python -B scripts/compiler.py fetch-producer")
+        self.assertIn("id: restore\n      uses: actions/cache/restore@v4", before)
+        self.assertIn("uses: actions/cache/save@v4", after)
+        self.assertIn("if: steps.restore.outputs.cache-hit != 'true'", after)
+        self.assertIn("key: ${{ steps.restore.outputs.cache-primary-key }}", after)
+        self.assertIn("path: ${{ steps.pin.outputs.producerDir }}", before)
+        self.assertIn("path: ${{ steps.pin.outputs.producerDir }}", after)
+        self.assertNotIn("uses: actions/cache@", producer)
+
     def test_ci_bundle_packaging_uses_the_ci_profile(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         self.assertIn("compiler.py pack --profile ci --offline --no-build", workflow)
