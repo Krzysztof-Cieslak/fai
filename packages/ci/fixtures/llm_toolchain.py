@@ -81,7 +81,7 @@ def main():
             assert b"tools completed" in run([*common, "--prompt", "continue"])
             if os.name != "nt":
                 from tui_terminal import exercise
-                exercise([*common, "--session", "ui"], b"Fai coding assistant", b"read files\r", b"\x03", expected=b"completed", finish_when=b"completed")
+                exercise([*common, "--session", "ui"], b"Fai coding assistant", b"read files\r", b"\x03", expected=b"completed")
         finally:
             mock.terminate()
             try:
