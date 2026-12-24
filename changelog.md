@@ -4,6 +4,10 @@
 
 ### Changed
 
+- Retired the two manual compiler qualification workflows used for the alpha.
+  Use the Release workflow with `build_only=true` to check all six release
+  targets without publishing. Isolated and native checks remain available
+  locally through `scripts/qualify_compiler.py`.
 - Compiler CI runs native tests, Fai compiler tests and integration fixtures
   concurrently on each host. Fai source edits can reuse the cached native
   tools and pinned bootstrap installation. CI saves the published compiler
