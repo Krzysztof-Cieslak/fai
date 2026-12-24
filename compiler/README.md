@@ -38,6 +38,13 @@ assembles editor responses. The native host multiplexes the LSP transport and
 background project updates. Neither source storage nor a pending update grants
 permission to publish diagnostics for an older generation.
 
+`DaemonControl` runs once per daemon. It tracks the initialized connections
+and outstanding requests, receives monotonic elapsed times, and answers status
+and idle-expiration requests. The host serializes only these control messages.
+Concurrent snapshot reads, raw program streams and worker supervision run
+outside the control lock. A request remains active through its terminal frame;
+a tap releases that guard as soon as its subscription is acknowledged.
+
 The bootstrap builds use the checked-in source files in `src/vendor`, with
 release commits and checksums in `vendor.json`. They are ordinary compiler
 sources without standard-library privileges. No package checkout, Git access

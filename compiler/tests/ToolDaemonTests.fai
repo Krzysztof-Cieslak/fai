@@ -1,0 +1,102 @@
+module ToolDaemonTests
+
+let host = { build = "working installation", protocol = 7, version = "0.3.0-alpha" }
+
+let initial = DaemonControl.initial { host = host, idleMicros = 100, pid = 123 }
+
+let run state events =
+  match events with
+  | [] -> Err "empty event trace"
+  | event :: rest ->
+    match DaemonControl.step state event with
+    | Err reason -> Err reason
+    | Ok (next, value) -> if List.isEmpty rest then Ok value else run next rest
+
+let expect events expected =
+  Expect.isTrue "unexpected daemon action" (run initial events = Ok expected)
+
+let begin connection time = DaemonControl.Begin connection time 0 (DaemonControl.Initialize host)
+
+let mismatch client =
+  match run initial [DaemonControl.Begin 3 0 0 (DaemonControl.Initialize client)] with
+  | Ok value ->
+    let message = EditorJson.string (EditorJson.at ["Reply", "Error"] value)
+    Expect.isTrue "report a handshake mismatch" (String.contains message "compiler mismatch")
+  | Err reason -> Expect.fail reason
+
+let overlap _ =
+  let prefix = [begin 1 0, begin 2 5, DaemonControl.End 1 10, DaemonControl.End 2 500]
+  let at time = run initial (List.append prefix [DaemonControl.Tick time])
+  Expect.isTrue "idle time starts after the final reply" (at 599 = Ok (Json.Boolean false) && at 600 = Ok (Json.Boolean true))
+
+let counters _ =
+  match run initial [
+    begin 1 0,
+    DaemonControl.End 1 10,
+    DaemonControl.Record 310,
+    DaemonControl.Record 150,
+    DaemonControl.Begin 1 2010101 3 DaemonControl.Status
+  ] with
+  | Err reason -> Expect.fail reason
+  | Ok value ->
+    let status = EditorJson.at ["Reply", "Status"] value
+    let read name = EditorJson.number name status
+    Expect.isTrue "status counters" (read "commands_served" = 2 && read "command_micros_max" = 310 && read "command_micros_total" = 460 && read "uptime_secs" = 2 && read "max_concurrency" = 3)
+
+let passive _ =
+  expect [
+    begin 1 0,
+    DaemonControl.End 1 5,
+    DaemonControl.Begin 1 20 0 DaemonControl.Tap,
+    DaemonControl.End 1 30,
+    DaemonControl.Tick 130
+  ] (Json.Boolean true)
+
+let unauthorized _ =
+  match run initial [
+    begin 3 0,
+    DaemonControl.End 3 10,
+    DaemonControl.Begin 4 20 0 DaemonControl.Run
+  ] with
+  | Ok value ->
+    Expect.isTrue "the handshake is per connection" (EditorJson.at [
+      "Reply",
+      "Error"
+    ] value <> Json.Null)
+  | Err reason -> Expect.fail reason
+
+let uptime n =
+  let time = Int.and n 0x7FFF_FFFF_FFFF_FFFF
+  expect [begin 2 0, DaemonControl.Tick time] (Json.Boolean false)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Workspace daemon" [
+  Test.test "expire at the initial idle deadline" (fun _ ->
+    expect [DaemonControl.Tick 100] (Json.Boolean true)),
+  Test.test "retain the server before its first deadline" (fun _ ->
+    expect [DaemonControl.Tick 99] (Json.Boolean false)),
+  Test.test "a command on one connection cannot overlap a second" (fun _ ->
+    Expect.isTrue "overlap" (Result.isErr (run initial [begin 1 0, begin 1 10]))),
+  Test.test "reject a repeated completion" (fun _ ->
+    Expect.isTrue "missing request" (Result.isErr (run initial [
+      begin 1 0,
+      DaemonControl.End 1 10,
+      DaemonControl.End 1 20
+    ]))),
+  Test.test "the final worker response restarts idle timing" overlap,
+  Test.test "a passive tap cannot keep the workspace alive" passive,
+  Test.test "a shared version does not authorize another installation" (fun _ -> mismatch { host with
+    build = "other"
+  }),
+  Test.test "reject an older protocol" (fun _ -> mismatch { host with protocol = 6 }),
+  Test.test "reject an older compiler" (fun _ -> mismatch { host with version = "0.2.0" }),
+  Test.test "a handshake only applies to its own connection" unauthorized,
+  Test.test "late input is discarded" (fun _ ->
+    expect [
+      begin 1 0,
+      DaemonControl.End 1 1,
+      DaemonControl.Begin 1 20 0 DaemonControl.Input
+    ] (Json.String "Discard")),
+  Test.test "status reports latency totals and peak concurrency" counters,
+  Test.property "no active request expires" Test.int uptime
+]
