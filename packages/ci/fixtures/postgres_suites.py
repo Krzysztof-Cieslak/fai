@@ -27,7 +27,7 @@ def main():
         tests = directory / "tests"
         tests.mkdir()
         for name in ("Basic", "Integration", "WireChecks"):
-            source = (ROOT / "packages/postgres/examples" / f"{name}.fai").read_text(encoding="utf-8")
+            source = (ROOT / "postgres/examples" / f"{name}.fai").read_text(encoding="utf-8")
             (tests / f"{name}.fai").write_text(source.replace("public tests :", "tests :"), encoding="utf-8")
         mode = "tls" if os.environ.get("FAI_PG_ROOT") else "plain"
         report = Path(os.environ.get("RUNNER_TEMP", temporary)) / "fai-junit" / f"postgres-{mode}.xml"

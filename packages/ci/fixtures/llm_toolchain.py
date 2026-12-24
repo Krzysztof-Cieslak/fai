@@ -59,7 +59,7 @@ def main():
         for name, marker, arguments in cases:
             source = f"llm/examples/{name}.fai"
             binary = directory / f"{name}.exe"
-            run([compiler, "build", "--no-daemon", "-C", "packages", source, "--out", str(binary)])
+            run([compiler, "build", "--no-daemon", source, "--out", str(binary)])
             output = run([str(binary), *arguments])
             assert marker in output and b"FAILED" not in output, output
         negative = directory / "negative"
@@ -67,8 +67,8 @@ def main():
         negative_checks(compiler, negative)
         assistant = directory / "assistant.exe"
         server = directory / "server.exe"
-        run([compiler, "build", "--no-daemon", "-C", "packages", "llm/examples/Assistant.fai", "--out", str(assistant)])
-        run([compiler, "build", "--no-daemon", "-C", "packages", "llm/examples/MockServer.fai", "--out", str(server)])
+        run([compiler, "build", "--no-daemon", "llm/examples/Assistant.fai", "--out", str(assistant)])
+        run([compiler, "build", "--no-daemon", "llm/examples/MockServer.fai", "--out", str(server)])
         assert b"MODEL" in run([str(assistant), "--help"])
         mock = subprocess.Popen([str(server)], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:

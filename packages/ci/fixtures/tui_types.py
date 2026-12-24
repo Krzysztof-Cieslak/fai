@@ -17,7 +17,7 @@ def main():
     compiler = str(candidate.resolve()) if candidate.exists() else shutil.which(args.fai)
     if compiler is None:
         parser.error("fai executable not found")
-    source_root = Path(__file__).resolve().parents[2] / "packages" / "tui" / "src"
+    source_root = Path(__file__).resolve().parents[2] / "tui" / "src"
     with tempfile.TemporaryDirectory(prefix="fai-tui-types-") as temporary:
         root = Path(temporary)
         shutil.copy2(source_root / "Ui.fai", root)

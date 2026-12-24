@@ -19,8 +19,7 @@ def main():
     compiler = str(candidate.resolve()) if candidate.exists() else shutil.which(args.fai)
     if compiler is None:
         parser.error("fai was not found; pass --fai /path/to/fai")
-    package = Path(__file__).resolve().parents[2] / "packages" / "web"
-    root = package.parent
+    root = Path(__file__).resolve().parents[2]
     if not (root / "json" / "src" / "Json.fai").exists():
         parser.error("place the json package beside the web package")
 

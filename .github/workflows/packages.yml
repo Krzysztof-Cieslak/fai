@@ -1,0 +1,89 @@
+name: Packages
+
+on:
+  workflow_call:
+    inputs:
+      check_all:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+
+jobs:
+  select:
+    name: Select affected packages
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.scope.outputs.packages }}
+      checks: ${{ steps.scope.outputs.checks }}
+      validate: ${{ steps.scope.outputs.validate }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          sparse-checkout: /packages/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: &python
+          python-version: '3.12'
+      - run: python -m unittest discover -s packages/ci/tests -v
+      - id: scope
+        env:
+          CHANGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python packages/ci/scope.py --github-output ${{ inputs.check_all && '--all' || '' }}
+
+  test:
+    name: Package tests (${{ matrix.os }})
+    needs: select
+    if: needs.select.outputs.validate != 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CI_PACKAGES: ${{ needs.select.outputs.packages }}
+      CI_PACKAGE_CHECKS: ${{ needs.select.outputs.checks }}
+      FAI_WORKERS: '2'
+      RAYON_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /packages/
+            /scripts/junit-summary.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with: *python
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/fai-package-downloads
+          key: package-fai-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/ci/compiler.json') }}
+      - name: Verify and install the pinned release
+        run: python packages/ci/install.py "${{ runner.temp }}/fai-package-compiler" --cache "${{ runner.temp }}/fai-package-downloads" --github-path
+      - name: Validate locked graphs and run selected suites
+        run: python -u packages/ci/run.py
+      - uses: ./packages/ci/actions/postgres
+        if: contains(fromJSON(env.CI_PACKAGES), 'postgres') || contains(fromJSON(env.CI_PACKAGES), 'postgres-examples')
+        timeout-minutes: 10
+      - uses: ./packages/ci/actions/tui
+        if: contains(fromJSON(env.CI_PACKAGES), 'tui')
+        timeout-minutes: 10
+      - name: Package test summary
+        if: always()
+        run: python scripts/junit-summary.py "${{ runner.temp }}/fai-junit"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: junit-report-packages-${{ matrix.os }}
+          path: ${{ runner.temp }}/fai-junit/*.xml
+          if-no-files-found: ignore

@@ -10,7 +10,6 @@ import time
 
 import ci
 import ci_tooling
-import packages
 
 
 def native_tests(linux, client):
@@ -27,43 +26,26 @@ def native_tests(linux, client):
     yield [sys.executable, "scripts/tests/smoke_compiler.py", "--fai", client, "--launcher", "target/ci/fai-installer"]
 
 
-def package_tests(checks, client, junit):
-    for name in checks:
-        package = ["--locked", "-C", "packages", "--package", name]
-        yield [client, "fmt", "--check", *package]
-        yield [client, "test", *package, "--seed", "42", "--count", "128", "--deny-focused",
-               "--junit", str(junit / f"{name}.xml")]
-        yield [client, "check", "--no-examples", *package]
-
-
-def integrations(selected, client, full, tooling):
+def integrations(client, full, tooling):
     if "release" in tooling:
         yield [sys.executable, "scripts/tests/tooling_packaging.py", "--fai", client]
     if full:
-        for name in ("json", "web", "filesystem"):
-            yield [sys.executable, f"scripts/tests/{name}_toolchain.py", "--fai", client]
-    for name in ("process", "llm", "logging", "regex"):
-        if name in selected or (name == "llm" and "llm-examples" in selected):
-            yield [sys.executable, f"scripts/tests/{name}_toolchain.py", "--fai", client]
-    if selected:
-        yield [sys.executable, "scripts/package_integrations.py", "--ci", "--fai", client]
+        yield [sys.executable, "scripts/tests/filesystem_toolchain.py", "--fai", client]
 
 
 def suites(env, linux):
-    selected, checks = ci.validated_selection(env.get("SCOPE_RESULT"), env)
+    ci.validated_selection(env)
     full = env["CI_COMPILER"] == "true"
+    tooling = ci_tooling.selection(env["CI_TOOLING"])
+    if not full and "release" not in tooling:
+        return {}
     client = env["FAI_BOOTSTRAP_TEST_CLIENT"]
-    junit = Path(env["RUNNER_TEMP"]) / "fai-junit"
     groups = {}
     if full:
         groups["native"] = list(native_tests(linux, client))
         groups["compiler"] = [[sys.executable, "-u", "scripts/compiler_tests.py",
                                *(["--controls"] if linux else [])]]
-    if checks:
-        groups["packages"] = list(package_tests(checks, client, junit))
-    fixtures = list(integrations(selected, client, full, ci_tooling.selection(env["CI_TOOLING"])))
-    if fixtures:
-        groups["integrations"] = fixtures
+    groups["integrations"] = list(integrations(client, full, tooling))
     return groups
 
 
@@ -119,5 +101,5 @@ def run(groups, directory):
 if __name__ == "__main__":
     try:
         run(suites(os.environ, sys.platform == "linux"), Path(os.environ["RUNNER_TEMP"]))
-    except (KeyError, OSError, ValueError, packages.PackageError) as error:
+    except (KeyError, OSError, ValueError) as error:
         sys.exit(f"CI: {error}")

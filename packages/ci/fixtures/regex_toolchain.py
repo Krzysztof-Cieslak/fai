@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import tempfile
 from package_fixture import prepare
-from smoke_compiler import relocate
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -49,7 +48,16 @@ def main():
     temporary_base = Path("/tmp/opencode") if Path("/tmp/opencode").is_dir() else None
     with tempfile.TemporaryDirectory(prefix="fai-regex-", dir=temporary_base) as temporary:
         root = Path(temporary)
-        relocated = relocate(compiler, root / "toolchain")
+        client = Path(compiler).resolve()
+        kit = root / "toolchain"
+        if (client.parent.parent / "candidate.json").is_file():
+            for directory in ("bin", "libexec", "sdk"):
+                shutil.copytree(client.parent.parent / directory, kit / directory)
+            shutil.copy2(client.parent.parent / "candidate.json", kit)
+            relocated = kit / "bin" / client.name
+        else:
+            kit.mkdir()
+            relocated = Path(shutil.copy2(client, kit))
         environment = {**os.environ, "CARGO_HOME": str(root / "cargo"), "RUSTUP_HOME": str(root / "rustup")}
         cases = [
             ("NativeChecks", b"regex native checks passed\n"),
@@ -60,7 +68,7 @@ def main():
         for name, expected in cases:
             source = f"regex/examples/{name}.fai"
             binary = root / f"{name}.exe"
-            run([str(relocated), "build", "--no-daemon", "-C", "packages", source, "--out", str(binary)], environment)
+            run([str(relocated), "build", "--no-daemon", source, "--out", str(binary)], environment)
             output = run([str(binary)], environment)
             assert output == expected, (name, output)
         negatives = root / "negative"

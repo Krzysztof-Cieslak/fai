@@ -1,153 +1,157 @@
-"""Change classification, stack-base selection, and required-gate behavior."""
+"""Repository routing and branch protection across the two workflows."""
 
+from contextlib import redirect_stdout
+import io
+import os
 from pathlib import Path
-import json
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
-from unittest import mock
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ci
-import packages
-
-
-def catalog(web_dependencies=("json",)):
-    return {"json": packages.Package("json", Path("packages/json"), ()),
-            "web": packages.Package("web", Path("packages/web"), web_dependencies)}
 
 
 class ClassificationTests(unittest.TestCase):
-    def test_json_changes_select_native_tests_and_dependents(self):
-        result = ci.classify(["packages/json/src/Json.fai"], catalog(), catalog())
-        self.assertFalse(result["compiler"])
-        self.assertEqual(result["packages"], ["json", "web"])
+    def compiler_only(self, *paths):
+        result = ci.classify(paths)
+        self.assertEqual((result["mode"], result["compiler"], result["packages"]), ("compiler", True, "none"))
 
-    def test_web_changes_select_only_web(self):
-        result = ci.classify(["packages/web/test/WebSpec.fai"], catalog(), catalog())
-        self.assertEqual(result["packages"], ["web"])
-        self.assertEqual(result["mode"], "packages")
+    def test_runtime_change(self):
+        self.compiler_only("crates/fai-runtime/src/lib.rs")
 
-    def test_rust_changes_run_full_checks(self):
-        result = ci.classify(["crates/fai-runtime/src/lib.rs"], catalog(), catalog())
-        self.assertTrue(result["compiler"])
-        self.assertEqual(result["packages"], ["json", "web"])
+    def test_cargo_lock(self):
+        self.compiler_only("Cargo.lock")
 
-    def test_embedded_std_changes_are_compiler_changes(self):
-        self.assertTrue(ci.classify(["std/core/Prelude.fai"], catalog(), catalog())["compiler"])
+    def test_standard_library(self):
+        self.compiler_only("std/core/Prelude.fai")
 
-    def test_embedded_error_catalogue_is_a_compiler_input(self):
-        self.assertTrue(ci.classify(["docs/ERROR_CODES.md"], catalog(), catalog())["compiler"])
+    def test_error_catalogue_is_embedded(self):
+        self.compiler_only("docs/ERROR_CODES.md")
 
-    def test_self_hosted_compiler_edits_run_all_checks(self):
-        self.assertTrue(ci.classify(["compiler/src/Main.fai"], catalog(), catalog())["compiler"])
+    def test_self_hosted_compiler(self):
+        self.compiler_only("compiler/src/Main.fai")
 
-    def test_workflow_changes_run_full_checks(self):
-        self.assertTrue(ci.classify([".github/workflows/ci.yml"], catalog(), catalog())["compiler"])
+    def test_compiler_workflow(self):
+        self.compiler_only(".github/workflows/ci.yml")
 
-    def test_package_integration_metadata_stays_in_the_package_lane(self):
-        result = ci.classify(["packages/json/ci.json", "packages/json/examples/Runtime.fai"], catalog(), catalog())
-        self.assertEqual((result["mode"], result["compiler"], result["packages"]),
-                         ("packages", False, ["json", "web"]))
+    def test_compiler_build_tools(self):
+        self.compiler_only("scripts/ci.py", "scripts/compiler.py", "bootstrap/producer.json")
 
-    def test_package_integration_runner_changes_run_full_checks(self):
-        self.assertTrue(ci.classify(["scripts/package_integrations.py"], catalog(), catalog())["compiler"])
+    def test_unknown_inputs(self):
+        self.compiler_only("new-build-input.txt")
 
-    def test_unknown_paths_run_full_checks(self):
-        self.assertTrue(ci.classify(["new-build-input.txt"], catalog(), catalog())["compiler"])
+    def test_similar_directory_name(self):
+        self.compiler_only("packages-old/json/src/Json.fai")
 
-    def test_docs_changes_need_no_compiler(self):
-        result = ci.classify(["docs/DEVELOPMENT.md", "README.md"], catalog(), catalog())
-        self.assertEqual((result["mode"], result["compiler"], result["packages"]), ("docs", False, []))
+    def test_docs_do_not_hide_compiler_changes(self):
+        self.compiler_only("README.md", "AGENTS.md", "crates/fai-runtime/src/lib.rs")
+
+    def test_docs_are_lightweight(self):
+        result = ci.classify(["docs/DEVELOPMENT.md", "README.md", "llms.txt"])
+        self.assertEqual((result["mode"], result["compiler"], result["packages"]), ("docs", False, "none"))
 
     def test_report_presentation_selects_only_python_checks(self):
-        result = ci.classify(["scripts/performance_report/__init__.py", "docs/PERFORMANCE_REPORTS.md"], catalog(), catalog())
+        result = ci.classify(["scripts/performance_report/__init__.py", "docs/PERFORMANCE_REPORTS.md"])
         self.assertEqual((result["mode"], result["compiler"], result["reporting"], result["packages"]),
-                         ("reporting", False, True, []))
+                         ("reporting", False, True, "none"))
 
     def test_report_and_package_edits_select_both_without_rust(self):
-        result = ci.classify(["scripts/performance_report/tests/fixtures/normal.json", "packages/json/src/Json.fai"], catalog(), catalog())
+        result = ci.classify(["scripts/performance_report/render.py", "packages/json/src/Json.fai"])
         self.assertEqual((result["mode"], result["compiler"], result["reporting"], result["packages"]),
-                         ("packages", False, True, ["json", "web"]))
+                         ("reporting", False, True, "changed"))
 
     def test_report_data_edits_still_run_compiler_checks(self):
-        result = ci.classify(["crates/fai-tests/src/bench_summary/tracking/data.rs"], catalog(), catalog())
+        result = ci.classify(["crates/fai-tests/src/bench_summary/tracking/data.rs"])
         self.assertTrue(result["compiler"] and result["reporting"])
 
+    def test_package_change_does_not_select_a_source_build(self):
+        result = ci.classify(["packages/json/src/Json.fai"])
+        self.assertEqual((result["mode"], result["compiler"], result["vscode"], result["packages"]),
+                         ("packages", False, False, "changed"))
+
+    def test_package_infrastructure_is_owned_by_the_package_workflow(self):
+        result = ci.classify(["packages/ci/compiler.json", "packages/ci/run.py"])
+        self.assertEqual((result["mode"], result["packages"]), ("packages", "changed"))
+
+    def test_package_workflow_changes_test_all_packages(self):
+        result = ci.classify([".github/workflows/packages.yml", "packages/cli/README.md"])
+        self.assertEqual((result["mode"], result["packages"]), ("packages", "all"))
+
+    def test_mixed_change_does_not_expand_package_selection(self):
+        result = ci.classify(["packages/fai.lock", "crates/fai-cli/src/lib.rs"])
+        self.assertEqual((result["mode"], result["packages"]), ("compiler", "changed"))
+
+    def test_publisher_uses_its_own_tests(self):
+        self.assertTrue(ci.classify(["scripts/package_release.py"])["publication"])
+        self.assertFalse(ci.classify(["compiler/src/Main.fai"])["publication"])
+
+    def test_unavailable_base_keeps_both_workflows(self):
+        result = ci.scope(ci.ROOT, "0" * 40)
+        self.assertEqual((result["mode"], result["packages"]), ("compiler", "all"))
+
+    def test_forced_compiler_release_never_schedules_workspace_tests(self):
+        output = Path(self.enterContext(tempfile.TemporaryDirectory())) / "output"
+        with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(output.with_suffix(".md"))}), \
+                patch.object(sys, "argv", ["ci.py", "scope", "--force-full", "--github-output"]), redirect_stdout(io.StringIO()):
+            ci.main()
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        self.assertEqual((values["compiler"], values["vscode"], values["packages"]), ("true", "true", "none"))
+
+
+class GitSelection(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.git("init", "-b", "main")
+        self.git("config", "user.name", "CI")
+        self.git("config", "user.email", "ci@example.invalid")
+        (self.root / "packages").mkdir()
+        (self.root / "packages/fai.toml").write_text("malformed workspace")
+        self.source = self.root / "compiler.fai"
+        self.source.write_text("module Old\n")
+        self.base = self.commit()
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root, stderr=subprocess.DEVNULL).decode().strip()
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-m", "Change inputs")
+        return self.git("rev-parse", "HEAD")
+
+    def test_compiler_scope_ignores_unrelated_invalid_package_metadata(self):
+        self.source.write_text("module New\n")
+        self.commit()
+        self.assertEqual(ci.scope(self.root, self.base)["packages"], "none")
+
+    def test_stack_uses_its_immediate_base(self):
+        self.source.write_text("module New\n")
+        base = self.commit()
+        (self.root / "packages/Case.fai").write_text("module Case\n")
+        self.commit()
+        self.assertEqual(ci.scope(self.root, base)["mode"], "packages")
+        self.assertEqual(ci.scope(self.root, self.base)["mode"], "compiler")
+
+    def test_moves_across_the_boundary_run_both_workflows(self):
+        self.source.rename(self.root / "packages/Library.fai")
+        self.commit()
+        result = ci.scope(self.root, self.base)
+        self.assertEqual((result["compiler"], result["packages"]), (True, "changed"))
+
+    def test_package_deletion_is_a_package_change(self):
+        (self.root / "packages/fai.toml").unlink()
+        self.commit()
+        self.assertEqual(ci.scope(self.root, self.base)["mode"], "packages")
+
+
+class GateTests(unittest.TestCase):
     def test_reporting_mode_cannot_skip_its_checks(self):
         with self.assertRaisesRegex(ValueError, "reporting selection"):
             ci.require("success", "reporting", "false", "false")
         ci.require("success", "reporting", "false", "true")
-
-    def test_removed_dependency_edges_still_select_previous_dependents(self):
-        result = ci.classify(["packages/json/src/Json.fai"], catalog(()), catalog())
-        self.assertEqual(result["packages"], ["json", "web"])
-
-    def test_nested_example_edit_uses_its_own_package_and_development_dependents(self):
-        nested = catalog()
-        nested["web-examples"] = packages.Package("web-examples", Path("packages/web/examples"), ("web",))
-        nested["web"] = packages.Package("web", Path("packages/web"), ("json",), development=("web-examples",))
-        result = ci.classify(["packages/web/examples/App.fai"], nested, nested)
-        self.assertEqual(result["packages"], ["web", "web-examples"])
-        self.assertFalse(result["compiler"])
-
-    def test_workspace_manifest_without_snapshots_selects_all_packages_without_rust(self):
-        result = ci.classify(["packages/fai.toml"], catalog(), catalog())
-        self.assertEqual((result["mode"], result["compiler"], result["reporting"], result["packages"]),
-                         ("packages", False, False, ["json", "web"]))
-        self.assertEqual(result["reasons"], ["package workspace: packages/fai.toml"])
-
-    def test_workspace_lock_without_snapshots_selects_all_packages_without_rust(self):
-        result = ci.classify(["packages/fai.lock"], catalog(), catalog())
-        self.assertEqual((result["mode"], result["compiler"], result["packages"]),
-                         ("packages", False, ["json", "web"]))
-
-    def test_new_package_without_snapshots_conservatively_keeps_the_package_lane(self):
-        current = {**catalog(), "encoding": packages.Package("encoding", Path("packages/encoding"), ())}
-        result = ci.classify(["packages/encoding/fai.toml", "packages/encoding/src/Hex.fai",
-                              "packages/fai.toml", "packages/fai.lock"], current, catalog())
-        self.assertEqual((result["mode"], result["compiler"], result["packages"]),
-                         ("packages", False, ["encoding", "json", "web"]))
-
-    def test_workspace_metadata_with_rust_changes_still_runs_full_checks(self):
-        result = ci.classify(["packages/fai.lock", "crates/fai-cli/src/lib.rs"], catalog(), catalog())
-        self.assertEqual((result["mode"], result["compiler"], result["packages"]),
-                         ("compiler", True, ["json", "web"]))
-
-    def test_workspace_metadata_with_presentation_changes_runs_both_lanes(self):
-        result = ci.classify(["packages/fai.toml", "scripts/performance_report/__init__.py"], catalog(), catalog())
-        self.assertEqual((result["mode"], result["compiler"], result["reporting"], result["packages"]),
-                         ("packages", False, True, ["json", "web"]))
-
-    def test_workspace_removal_selects_only_surviving_packages(self):
-        current = {"web": catalog(())["web"]}
-        result = ci.classify(["packages/fai.toml", "packages/json/fai.toml"], current, catalog())
-        self.assertEqual((result["mode"], result["compiler"], result["packages"]),
-                         ("packages", False, ["web"]))
-
-    def test_empty_workspace_metadata_still_requires_package_validation(self):
-        result = ci.classify(["packages/fai.toml", "packages/fai.lock"], {}, catalog())
-        self.assertEqual((result["mode"], result["compiler"], result["packages"]),
-                         ("packages", False, []))
-
-    def test_cargo_lock_changes_still_run_full_checks(self):
-        self.assertTrue(ci.classify(["Cargo.lock"], catalog(), catalog())["compiler"])
-
-    def test_unrecognized_workspace_files_still_run_full_checks(self):
-        self.assertTrue(ci.classify(["packages/build.py"], catalog(), catalog())["compiler"])
-
-    def test_classifier_changes_still_run_full_checks(self):
-        self.assertTrue(ci.classify(["scripts/ci.py", "packages/fai.toml"], catalog(), catalog())["compiler"])
-
-    def test_removed_package_selects_remaining_previous_dependents(self):
-        current = {"web": catalog(())["web"]}
-        result = ci.classify(["packages/json/src/Json.fai"], current, catalog())
-        self.assertEqual(result["packages"], ["web"])
-
-    def test_renames_include_both_paths(self):
-        self.assertEqual(ci.diff_paths(b"R100\0packages/json/old.fai\0packages/web/new.fai\0"),
-                         ["packages/json/old.fai", "packages/web/new.fai"])
 
     def test_classification_failure_cannot_pass_a_required_gate(self):
         with self.assertRaisesRegex(ValueError, "did not succeed"):
@@ -168,220 +172,71 @@ class ClassificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "classification outputs"):
             ci.require("success", "compiler", "false")
 
-    def test_missing_selection_cannot_pass_a_required_gate(self):
-        with self.assertRaisesRegex(ValueError, "package selection"):
-            ci.selected_packages("null", "")
-
-    def test_selection_cannot_disagree_with_the_test_loop(self):
-        with self.assertRaisesRegex(ValueError, "inconsistent"):
-            ci.selected_packages('["json", "web"]', "")
-
-    def test_selection_reaches_the_test_loop_unchanged(self):
-        self.assertEqual(ci.selected_packages('["json", "web"]', "json web"), ["json", "web"])
-
-    def test_stack_diff_uses_immediate_base_instead_of_main(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-
-            def git(*args):
-                return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.DEVNULL).decode().strip()
-
-            git("init", "-b", "base")
-            git("config", "user.email", "test@example.invalid")
-            git("config", "user.name", "Test")
-            for name, package in catalog().items():
-                directory = root / "packages" / name
-                directory.mkdir(parents=True)
-                dependencies = "\n".join(f'{dependency} = {{path = "../{dependency}"}}' for dependency in package.dependencies)
-                (directory / packages.MANIFEST).write_text(f'manifest-version = 1\n[package]\nname = "{name}"\nversion = "0.1.0"\n[dependencies]\n{dependencies}\n')
-                (directory / "Code.fai").write_text("module Code\n")
-            (root / "compiler.rs").write_text("old")
-            git("add", ".")
-            git("commit", "-m", "base")
-            base = git("rev-parse", "HEAD")
-            git("switch", "-c", "compiler-change")
-            (root / "compiler.rs").write_text("new")
-            git("commit", "-am", "compiler")
-            immediate = git("rev-parse", "HEAD")
-            git("switch", "-c", "package-change")
-            (root / "packages/web/Code.fai").write_text("module Changed\n")
-            git("commit", "-am", "package")
-            result = ci.scope(root, immediate)
-            self.assertEqual((result["mode"], result["packages"]), ("packages", ["web"]))
-            self.assertTrue(ci.scope(root, base)["compiler"])
-
-    def test_committed_integration_manifest_edit_uses_package_lane(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-
-            def git(*args):
-                return subprocess.check_output(["git", *args], cwd=root, stderr=subprocess.DEVNULL).decode().strip()
-
-            git("init", "-b", "main")
-            git("config", "user.email", "test@example.invalid")
-            git("config", "user.name", "Test")
-            directory = root / "packages/example"
-            directory.mkdir(parents=True)
-            manifest = {"schemaVersion": 1}
-            (directory / packages.MANIFEST).write_text('manifest-version = 1\n[package]\nname = "example"\nversion = "0.1.0"\n')
-            (directory / packages.LEGACY_MANIFEST).write_text(json.dumps(manifest))
-            git("add", ".")
-            git("commit", "-m", "Add package")
-            base = git("rev-parse", "HEAD")
-            (directory / "Run.fai").write_text("module Run\n")
-            manifest["integrations"] = [{"name": "runtime", "entry": "Run.fai", "stdoutLines": ["passed"]}]
-            (directory / packages.LEGACY_MANIFEST).write_text(json.dumps(manifest))
-            git("add", ".")
-            git("commit", "-m", "Add integration entrypoint")
-            result = ci.scope(root, base)
-            self.assertEqual((result["mode"], result["compiler"], result["packages"], result["reasons"]),
-                             ("packages", False, ["example"], ["package integrations: example", "package local: example", "package: example"]))
+    def test_missing_package_scope_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "package workflow"):
+            ci.validated_selection({"SCOPE_RESULT": "success", "CI_MODE": "docs", "CI_COMPILER": "false",
+                                    "CI_REPORTING": "false", "CI_VSCODE": "false", "CI_TOOLING": "[]"})
 
 
-class WorkspaceMetadataScopeTests(unittest.TestCase):
+class WorkflowTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        self.git("init", "-b", "main")
-        self.git("config", "user.email", "test@example.invalid")
-        self.git("config", "user.name", "Test")
-        for name in ("json", "web"):
-            directory = self.root / "packages" / name
-            directory.mkdir(parents=True)
-            (directory / "fai.toml").write_text(
-                f'manifest-version = 1\n[package]\nname = "{name}"\nversion = "0.1.0"\n')
-        self.workspace = self.root / "packages/fai.toml"
-        self.workspace.write_text('manifest-version = 1\n[workspace]\nmembers = ["json", "web"]\n')
-        self.lock = self.root / "packages/fai.lock"
-        self.lock.write_text('lock-version = 1\nresolver-version = 1\ncontext = "shared"\n' + "".join(
-            f'\n[[packages]]\nid = "{name}"\nversion = "0.1.0"\nmanifest-fingerprint = "original"\n'
-            f'[packages.logical]\npath = "{name}"\n[packages.source]\npath = "{name}"\n'
-            for name in ("json", "web")) + "".join(
-            f'\n[[graphs]]\nid = "{name}-linux"\nroot = "{name}"\ntarget = "x86_64-unknown-linux-gnu"\n'
-            f'root-package = "{name}"\ninput-fingerprint = "original"\npackages = ["{name}"]\n'
-            'resolved-with = "0.0.1"\n' for name in ("json", "web")))
-        self.git("add", ".")
-        self.git("commit", "-m", "Add workspace")
-        self.base = self.git("rev-parse", "HEAD")
+        workflows = ci.ROOT / ".github/workflows"
+        self.ci = (workflows / "ci.yml").read_text()
+        self.packages = (workflows / "packages.yml").read_text()
 
-    def git(self, *arguments):
-        return subprocess.check_output(["git", *arguments], cwd=self.root,
-                                       stderr=subprocess.DEVNULL).decode().strip()
+    def test_router_only_calls_the_package_workflow_when_selected(self):
+        self.assertIn("if: needs.changes.outputs.packages != 'none'\n    uses: ./.github/workflows/packages.yml", self.ci)
+        self.assertIn("check_all: ${{ needs.changes.outputs.packages == 'all' }}", self.ci)
+        self.assertIn("workflow_call:", self.packages)
+        self.assertNotIn("CI_PACKAGE_CHECKS", self.ci)
+        self.assertNotIn("packages/ci/run.py", self.ci)
 
-    def classify(self):
-        self.git("add", "-A")
-        self.git("commit", "-m", "Change workspace metadata")
-        return ci.scope(self.root, self.base)
+    def test_package_jobs_cannot_build_or_restore_a_checkout_compiler(self):
+        self.assertNotRegex(self.packages, r"(?i)cargo|rustup|rust-cache|scripts/compiler|actions/compiler|bootstrap|download-artifact")
+        self.assertIn("hashFiles('packages/ci/compiler.json')", self.packages)
+        self.assertLess(self.packages.index("uses: actions/cache@"), self.packages.index("packages/ci/install.py"))
+        self.assertLess(self.packages.index("packages/ci/install.py"), self.packages.index("packages/ci/run.py"))
+        self.assertNotIn("restore-keys:", self.packages)
+        self.assertIn("os: [ubuntu-latest, macos-latest, windows-latest]", self.packages)
 
-    def test_committed_lock_comment_needs_only_workspace_validation(self):
-        with self.lock.open("a") as output:
-            output.write("# Updated graph records\n")
-        result = self.classify()
-        self.assertEqual((result["mode"], result["compiler"], result["packages"]),
-                         ("packages", False, []))
+    def test_compiler_builds_exclude_the_package_workspace(self):
+        compiler_checkout = self.ci.split("with: &checkout", 1)[1].split("- uses:", 1)[0]
+        self.assertIn("!/packages/", compiler_checkout)
+        platform_jobs = self.ci.split("\n  test:\n", 1)[1].split("\n  shared-rc-miri:", 1)[0]
+        self.assertIn("with: *checkout", platform_jobs)
 
-    def test_committed_lock_graph_edit_selects_only_its_package(self):
-        prefix, web = self.lock.read_text().split('id = "web-linux"', 1)
-        self.lock.write_text(prefix + 'id = "web-linux"' + web.replace('input-fingerprint = "original"',
-                                                                     'input-fingerprint = "changed"'))
-        result = self.classify()
-        self.assertEqual((result["mode"], result["compiler"], result["packages"]),
-                         ("packages", False, ["web"]))
+    def test_separate_package_reports_survive_failure(self):
+        self.assertIn("- name: Package test summary\n        if: always()", self.packages)
+        self.assertIn("if: always()\n        with:\n          name: junit-report-packages-", self.packages)
+        self.assertIn("path: ${{ runner.temp }}/fai-junit/*.xml", self.packages)
 
-    def test_new_package_registration_does_not_retest_existing_packages(self):
-        directory = self.root / "packages/yaml"
-        directory.mkdir()
-        (directory / "fai.toml").write_text(
-            'manifest-version = 1\n[package]\nname = "yaml"\nversion = "0.1.0"\n'
-            '[dependencies]\njson = {path = "../json"}\n')
-        self.workspace.write_text(
-            self.workspace.read_text().replace('["json", "web"]', '["json", "web", "yaml"]')
-            + '\n[[overrides]]\nreplace = {git = "https://github.com/Krzysztof-Cieslak/fai.git", subdir = "packages/yaml"}\n'
-            'with = {path = "yaml"}\n')
-        with self.lock.open("a") as output:
-            output.write('\n[[packages]]\nid = "yaml"\nversion = "0.1.0"\nmanifest-fingerprint = "new"\n'
-                         '[packages.logical]\npath = "yaml"\n[packages.source]\npath = "yaml"\n'
-                         '[[graphs]]\nid = "yaml-linux"\nroot = "yaml"\ntarget = "x86_64-unknown-linux-gnu"\n'
-                         'root-package = "yaml"\ninput-fingerprint = "new"\npackages = ["yaml", "json"]\n'
-                         'resolved-with = "0.0.1"\n[[graphs.edges]]\nfrom = "yaml"\nto = "json"\nalias = "json"\nkind = "normal"\n')
-        result = self.classify()
-        self.assertEqual((result["mode"], result["compiler"], result["packages"]),
-                         ("packages", False, ["yaml"]))
+    def gate(self, mode, result, lint="success", selection="success"):
+        gate = self.ci.split("\n  checks:\n")[1].split("\n  lint:\n")[0]
+        self.assertIn("name: fmt + clippy", gate)
+        self.assertIn("needs: [changes, lint, packages]", gate)
+        self.assertIn("RESULT: ${{ needs.packages.result }}", gate)
+        script = textwrap.dedent(gate.split("run: |\n")[1])
+        return subprocess.run(["bash", "-ec", script], capture_output=True,
+                              env={**os.environ, "SELECTION": selection, "LINT": lint,
+                                   "PACKAGES": mode, "RESULT": result}).returncode
 
-    def test_workspace_override_edit_selects_every_package(self):
-        with self.workspace.open("a") as output:
-            output.write('\n[[overrides]]\nreplace = {git = "https://example.invalid/repo", subdir = "lib"}\nwith = {path = "json"}\n')
-        result = self.classify()
-        self.assertEqual((result["mode"], result["compiler"], result["packages"]),
-                         ("packages", False, ["json", "web"]))
+    def test_compiler_only_accepts_a_skipped_package_workflow(self):
+        self.assertEqual(self.gate("none", "skipped"), 0)
 
-    def test_deleting_workspace_metadata_keeps_package_checks(self):
-        self.workspace.unlink()
-        self.lock.unlink()
-        result = self.classify()
-        self.assertEqual((result["mode"], result["compiler"], result["packages"]),
-                         ("packages", False, ["json", "web"]))
+    def test_successful_selected_packages_pass(self):
+        self.assertEqual(self.gate("changed", "success"), 0)
 
-    def test_invalid_workspace_toml_fails_selection(self):
-        self.workspace.write_text('manifest-version = [\n')
-        with self.assertRaises(ValueError):
-            self.classify()
+    def test_selected_package_failure_blocks_merge(self):
+        self.assertNotEqual(self.gate("changed", "failure"), 0)
 
-    def test_invalid_lock_toml_fails_selection(self):
-        self.lock.write_text('lock-version = [\n')
-        with self.assertRaises(ValueError):
-            self.classify()
+    def test_skipped_selected_packages_block_merge(self):
+        self.assertNotEqual(self.gate("all", "skipped"), 0)
 
-    def test_committed_root_guides_stay_lightweight(self):
-        (self.root / "README.md").write_text("Guide\n")
-        (self.root / "AGENTS.md").write_text("Agent guide\n")
-        (self.root / "llms.txt").write_text("Language guide\n")
-        result = self.classify()
-        self.assertEqual((result["mode"], result["compiler"], result["packages"], result["package_checks"]),
-                         ("docs", False, [], []))
+    def test_missing_package_decision_blocks_merge(self):
+        self.assertNotEqual(self.gate("", "skipped"), 0)
 
-    def test_committed_package_readme_stays_lightweight(self):
-        (self.root / "packages/json/README.md").write_text("JSON guide\n")
-        result = self.classify()
-        self.assertEqual((result["mode"], result["compiler"], result["packages"], result["package_checks"]),
-                         ("docs", False, [], []))
+    def test_failed_lint_blocks_merge(self):
+        self.assertNotEqual(self.gate("changed", "success", lint="failure"), 0)
 
-    def test_committed_integration_metadata_skips_contract_checks(self):
-        (self.root / "packages/json/ci.json").write_text('{"schemaVersion":1,"integrations":[]}')
-        result = self.classify()
-        self.assertEqual((result["mode"], result["compiler"], result["packages"], result["package_checks"]),
-                         ("packages", False, ["json"], []))
-
-
-class PackageWorkspaceValidationTests(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
-        self.workspace = self.root / "packages"
-        self.workspace.mkdir()
-
-    def test_versioned_workspace_uses_prepared_compiler_and_locked_resolution(self):
-        (self.workspace / "fai.toml").write_text('manifest-version = 1\n[workspace]\nmembers = []\n')
-        with mock.patch.object(ci.subprocess, "run") as run:
-            ci.validate_package_workspace(self.root, "prepared-fai")
-        run.assert_called_once_with(["prepared-fai", "resolve", "--locked", "-C", str(self.workspace)], check=True)
-
-    def test_compiler_rejecting_metadata_fails_validation(self):
-        (self.workspace / "fai.toml").write_text('manifest-version = 1\n[workspace]\nmembers = []\n')
-        with mock.patch.object(ci.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["fai"])):
-            with self.assertRaises(subprocess.CalledProcessError):
-                ci.validate_package_workspace(self.root, "fai")
-
-    def test_workspace_lock_without_manifest_fails_validation(self):
-        (self.workspace / "fai.lock").write_text('lock-version = 1\n')
-        with mock.patch.object(ci.subprocess, "run") as run:
-            with self.assertRaisesRegex(packages.PackageError, "lock.*manifest"):
-                ci.validate_package_workspace(self.root, "fai")
-        run.assert_not_called()
-
-    def test_legacy_package_tree_needs_no_workspace_lock(self):
-        with mock.patch.object(ci.subprocess, "run") as run:
-            ci.validate_package_workspace(self.root, "fai")
-        run.assert_not_called()
+    def test_failed_routing_blocks_merge(self):
+        self.assertNotEqual(self.gate("none", "skipped", selection="failure"), 0)

@@ -462,7 +462,7 @@ class PublicationTests(PackageFixture):
 
 class RepositoryReleaseTests(unittest.TestCase):
     def test_every_source_package_has_versioned_documentation(self):
-        catalog = package_release.packages.discover(package_release.ROOT)
+        catalog = package_release.packages.discover(package_release.ROOT / "packages")
         self.assertTrue(catalog)
         # A development checkout may have Unreleased notes. Release readiness is
         # checked on prepared candidates, including the fixture tests above.

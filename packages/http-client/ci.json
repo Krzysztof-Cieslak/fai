@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "integrations": [
+    {
+      "name": "event-fold",
+      "entry": "examples/EventFoldChecks.fai",
+      "stdoutLines": ["event fold checks passed"]
+    }
+  ]
+}

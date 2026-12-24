@@ -10,10 +10,12 @@ import sys
 import tempfile
 import tomllib
 
-import packages
 import release
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "packages/ci"))
+import packages
+
 NATIVE_TARGET = "x86_64-unknown-linux-gnu"
 METADATA_TARGETS = ("aarch64-apple-darwin", "x86_64-pc-windows-msvc")
 
@@ -27,7 +29,7 @@ def write_json(path, value):
 
 
 def prepared_packages(selection, root=ROOT):
-    catalog = packages.discover(root)
+    catalog = packages.discover(root / "packages")
     metadata = {name: tomllib.loads((package.directory / "fai.toml").read_text(encoding="utf-8"))["package"]
                 for name, package in catalog.items()}
     for name, item in metadata.items():

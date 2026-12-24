@@ -57,10 +57,10 @@ def main():
         for name, expected in cases:
             source = f"logging/examples/{name}.fai"
             binary = root / f"{name}.exe"
-            run([compiler, "build", "--no-daemon", "-C", "packages", source, "--out", str(binary)])
+            run([compiler, "build", "--no-daemon", source, "--out", str(binary)])
             result = run([str(binary)])
             assert result.stdout == expected, (name, result.stdout, result.stderr)
-        result = run([compiler, "run", "--no-daemon", "-C", "packages", "logging/examples/Example.fai"])
+        result = run([compiler, "run", "--no-daemon", "logging/examples/Example.fai"])
         assert result.stdout == b"", result.stdout
         record = json.loads(result.stderr)
         assert record["fields"] == {"request_id": "request-1", "status": 200}, record

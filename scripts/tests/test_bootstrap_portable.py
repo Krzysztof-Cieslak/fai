@@ -387,7 +387,27 @@ class Reproduction(unittest.TestCase):
                 self.assertEqual(archive.getinfo("candidate.json").external_attr >> 16, 0o100644)
 
 
-class CombinedReports(unittest.TestCase):
+class CatalogFixture(unittest.TestCase):
+    """Exercise catalog comparisons with a private example and two public libraries."""
+
+    @classmethod
+    def setUpClass(cls):
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.enterClassContext(patch.object(compatibility, "PACKAGE_ROOT", root))
+        for query in (compatibility.projects, compatibility.catalog):
+            query.cache_clear()
+            cls.addClassCleanup(query.cache_clear)
+        (root / "fai.toml").write_text('[workspace]\nmembers = ["db", "db/examples", "client"]\n')
+        for name in ("db", "client"):
+            library = root / name
+            (library / "src").mkdir(parents=True)
+            (library / "fai.toml").write_text(f'[package]\nname = "{name}"\n')
+            (library / "src/Library.fai").write_text("module Library\n")
+        (root / "db/examples").mkdir()
+        (root / "db/examples/fai.toml").write_text('[package]\nname = "db-examples"\npublish = false\n')
+
+
+class CombinedReports(CatalogFixture):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -558,7 +578,7 @@ class CombinedReports(unittest.TestCase):
             self.verify()
 
 
-class Clients(unittest.TestCase):
+class Clients(CatalogFixture):
     def test_same_missing_provisional_symbol_on_both_sides_is_an_error(self):
         def pair(label, project, *args):
             return {"symbols": [{"name": "positive", "signature": "Int -> Int"}], "truncated": False}
@@ -646,20 +666,20 @@ class Clients(unittest.TestCase):
 
     def test_every_published_source_library_is_a_required_comparison(self):
         members, libraries = compatibility.catalog()
-        self.assertIn("postgres/examples", members)
-        self.assertNotIn("postgres-examples", libraries)
-        self.assertIn("catalog-postgres", compatibility.required())
-        self.assertIn("catalog-llm", compatibility.required())
+        self.assertIn("db/examples", members)
+        self.assertNotIn("db-examples", libraries)
+        self.assertIn("catalog-db", compatibility.required())
+        self.assertIn("catalog-client", compatibility.required())
 
     def test_private_examples_and_test_scopes_have_separate_coverage(self):
         projects = compatibility.projects()
         members, libraries = compatibility.catalog()
         self.assertEqual(len(projects), len(members))
-        self.assertEqual(projects["postgres-examples"][0], "postgres/examples")
-        self.assertNotIn("postgres-examples", libraries)
-        self.assertIn("catalog-member-postgres-examples", compatibility.required())
-        self.assertIn("catalog-member-postgres", compatibility.required())
-        self.assertIn("catalog-postgres", compatibility.required())
+        self.assertEqual(projects["db-examples"][0], "db/examples")
+        self.assertNotIn("db-examples", libraries)
+        self.assertIn("catalog-member-db-examples", compatibility.required())
+        self.assertIn("catalog-member-db", compatibility.required())
+        self.assertIn("catalog-db", compatibility.required())
 
     def test_package_queries_select_the_helpers_in_their_own_scope(self):
         calls = []

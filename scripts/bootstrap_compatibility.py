@@ -23,6 +23,7 @@ import compiler
 
 
 SUFFIX = ".exe" if os.name == "nt" else ""
+PACKAGE_ROOT = compiler.ROOT / "packages"
 
 ARITHMETIC = """module Arithmetic
 
@@ -307,7 +308,7 @@ PACKAGE_ERRORS = {
 @cache
 def projects():
     """Keep the lockfile's member paths and the CLI's package selectors distinct."""
-    root = compiler.ROOT / "packages"
+    root = PACKAGE_ROOT
     members = tomllib.loads((root / "fai.toml").read_text(encoding="utf-8"))["workspace"]["members"]
     projects = {}
     for member in members:
@@ -327,7 +328,7 @@ def catalog():
     for name, (member, package) in projects().items():
         if package.get("publish", True):
             source = package.get("source-dir", "src")
-            check(any((compiler.ROOT / "packages" / member / source).rglob("*.fai")),
+            check(any((PACKAGE_ROOT / member / source).rglob("*.fai")),
                   f"empty source library: {name}")
             libraries[name] = source
     check(libraries, "no published source libraries")
@@ -1251,7 +1252,7 @@ def native_inputs(clients, project):
 
 def libraries(clients, base):
     for name in ("encoding", "semver"):
-        source = compiler.ROOT / "packages" / name
+        source = PACKAGE_ROOT / name
         for directory in ("src", "examples"):
             shutil.copytree(source / directory, base / name / directory)
         shutil.copyfile(source / "fai.toml", base / name / "fai.toml")

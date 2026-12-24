@@ -36,15 +36,12 @@ jobs:
       vscode: ${{ steps.scope.outputs.vscode }}
       tooling: ${{ steps.scope.outputs.tooling }}
       packages: ${{ steps.scope.outputs.packages }}
-      package_names: ${{ steps.scope.outputs.package_names }}
-      package_checks: ${{ steps.scope.outputs.package_checks }}
-      package_check_names: ${{ steps.scope.outputs.package_check_names }}
       mode: ${{ steps.scope.outputs.mode }}
     env:
       CHANGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@v4
-        with: &checkout
+        with:
           fetch-depth: 0
           ref: ${{ inputs.source_sha || github.sha }}
       - uses: actions/setup-python@v5
@@ -53,10 +50,40 @@ jobs:
       - id: scope
         run: python scripts/ci.py scope --github-output ${{ inputs.force_full && '--force-full' || '' }}
       - run: python scripts/release.py check-changelog
+      - name: Package publisher tests
+        if: steps.scope.outputs.publication == 'true'
+        run: python -m unittest discover -s scripts/package_release_tests -v
 
-  # Every protected job validates the selection even when the selector failed.
-  lint:
+  packages:
+    needs: changes
+    if: needs.changes.outputs.packages != 'none'
+    uses: ./.github/workflows/packages.yml
+    with:
+      check_all: ${{ needs.changes.outputs.packages == 'all' }}
+
+  # Run both workflows independently; one protected check requires both results.
+  checks:
     name: fmt + clippy
+    needs: [changes, lint, packages]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require selected checks
+        env:
+          SELECTION: ${{ needs.changes.result }}
+          LINT: ${{ needs.lint.result }}
+          PACKAGES: ${{ needs.changes.outputs.packages }}
+          RESULT: ${{ needs.packages.result }}
+        run: |
+          test "$SELECTION" = success
+          test "$LINT" = success
+          case "$PACKAGES:$RESULT" in
+            none:skipped|changed:success|all:success) ;;
+            *) echo "Package workflow: $PACKAGES, result: $RESULT"; exit 1 ;;
+          esac
+
+  lint:
+    name: Compiler lint and tooling
     needs: changes
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
@@ -67,13 +94,16 @@ jobs:
       CI_REPORTING: ${{ needs.changes.outputs.reporting }}
       CI_VSCODE: ${{ needs.changes.outputs.vscode }}
       CI_TOOLING: ${{ needs.changes.outputs.tooling }}
-      CI_PACKAGES: ${{ needs.changes.outputs.packages }}
-      PACKAGE_NAMES: ${{ needs.changes.outputs.package_names }}
-      CI_PACKAGE_CHECKS: ${{ needs.changes.outputs.package_checks }}
-      PACKAGE_CHECK_NAMES: ${{ needs.changes.outputs.package_check_names }}
+      PACKAGE_SCOPE: ${{ needs.changes.outputs.packages }}
     steps:
       - uses: actions/checkout@v4
-        with: *checkout
+        with: &checkout
+          fetch-depth: 0
+          ref: ${{ inputs.source_sha || github.sha }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/packages/
       - uses: actions/setup-python@v5
         with: *python
       - run: python scripts/ci.py require
@@ -127,7 +157,7 @@ jobs:
             profile: cross-os
             report: windows-latest
             rust-report: windows-latest
-    runs-on: ${{ (needs.changes.result != 'success' || needs.changes.outputs.mode == 'vscode' || needs.changes.outputs.mode == 'docs') && 'ubuntu-latest' || matrix.os }}
+    runs-on: ${{ (needs.changes.result != 'success' || needs.changes.outputs.mode == 'packages' || needs.changes.outputs.mode == 'vscode' || needs.changes.outputs.mode == 'docs') && 'ubuntu-latest' || matrix.os }}
     env: *selection
     steps:
       - uses: actions/checkout@v4
@@ -142,7 +172,7 @@ jobs:
         if: env.CI_REPORTING == 'true'
         run: python -m unittest discover -s scripts/performance_report/tests -v
       - uses: ilammy/msvc-dev-cmd@v1
-        if: runner.os == 'Windows' && (env.CI_COMPILER == 'true' || env.CI_MODE == 'packages' || contains(fromJSON(env.CI_TOOLING), 'release'))
+        if: runner.os == 'Windows' && (env.CI_COMPILER == 'true' || contains(fromJSON(env.CI_TOOLING), 'release'))
       - uses: ./.github/actions/rust-cache
         if: env.CI_COMPILER == 'true'
         with:
@@ -156,33 +186,21 @@ jobs:
           tool: nextest
       - id: compiler
         uses: ./.github/actions/compiler
-        if: env.CI_COMPILER == 'true' || env.CI_MODE == 'packages' || contains(fromJSON(env.CI_TOOLING), 'release')
+        if: env.CI_COMPILER == 'true' || contains(fromJSON(env.CI_TOOLING), 'release')
         with:
           rust-ready: ${{ env.CI_COMPILER }}
           fresh: ${{ inputs.force_full || false }}
-      - name: Validate all locked package graphs
-        if: env.CI_COMPILER == 'true' || env.CI_MODE == 'packages'
-        run: python scripts/ci.py validate-packages
       - name: Run selected test suites in parallel
         if: steps.compiler.outcome == 'success'
         timeout-minutes: 90
         env:
           FAI_BUILD_PROFILE: ci
         run: python -u scripts/ci_tests.py
-      - uses: ./.github/actions/postgres
-        if: contains(fromJSON(env.CI_PACKAGES), 'postgres') || contains(fromJSON(env.CI_PACKAGES), 'postgres-examples')
-        timeout-minutes: 10
-      - uses: ./.github/actions/tui
-        if: contains(fromJSON(env.CI_PACKAGES), 'tui')
-        timeout-minutes: 10
-      - uses: ./.github/actions/http-client
-        if: contains(fromJSON(env.CI_PACKAGES), 'http-client')
-        timeout-minutes: 10
       - if: env.CI_COMPILER == 'true'
         run: python scripts/ci_rust.py cache --stage built
       - name: Package verified compiler
         id: pack
-        if: env.CI_PACKAGES != '[]' && (env.CI_COMPILER == 'true' || steps.compiler.outputs.source == 'build' || github.event_name == 'push')
+        if: env.CI_COMPILER == 'true'
         run: python scripts/compiler.py pack --profile ci --offline --no-build --output "${{ runner.temp }}/compiler.zip"
       - uses: actions/upload-artifact@v4
         if: steps.pack.outcome == 'success'
@@ -202,10 +220,10 @@ jobs:
           path: target/nextest/${{ matrix.profile }}/junit.xml
           if-no-files-found: ignore
       - name: Fai test summary
-        if: always() && (env.CI_COMPILER == 'true' || env.CI_PACKAGES != '[]')
+        if: always() && env.CI_COMPILER == 'true'
         run: python scripts/junit-summary.py "${{ runner.temp }}/fai-junit"
       - uses: actions/upload-artifact@v4
-        if: always() && (env.CI_COMPILER == 'true' || env.CI_PACKAGES != '[]')
+        if: always() && env.CI_COMPILER == 'true'
         with:
           name: junit-report-fai-${{ matrix.report }}
           path: ${{ runner.temp }}/fai-junit/*.xml
