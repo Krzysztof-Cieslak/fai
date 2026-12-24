@@ -1,0 +1,150 @@
+module ToolPackageReportTests
+
+let json text = Result.withDefault Json.Null (Json.parse text)
+
+let edge from alias to = ToolWire.object [
+  ("from", Json.String from),
+  ("alias", Json.String alias),
+  ("to", Json.String to)
+]
+
+let git revision = ToolWire.object [
+  ("git", Json.String "https://example.com/repository.git"),
+  ("subdir", Json.String ""),
+  ("rev", Json.String revision)
+]
+
+let local path = ToolWire.tagged "path" (Json.String path)
+
+let entry id version source = ToolWire.object [
+  ("id", Json.String id),
+  ("logical", local id),
+  ("version", Json.String version),
+  ("source", source)
+]
+
+let graph name edges ids = ToolWire.object [
+  ("id", Json.String name),
+  ("root", Json.String name),
+  ("target", Json.String "target"),
+  ("edges", ToolWire.array identity edges),
+  ("packages", ToolWire.array Json.String ids)
+]
+
+let lock packages graphs = ToolWire.object [
+  ("packages", ToolWire.array identity packages),
+  ("graphs", ToolWire.array identity graphs)
+]
+
+let base =
+  json "{\"command\":\"deps\",\"roots\":[\"app\"],\"targets\":[\"target\"],\"why\":\"dependency\"}"
+
+let details _ =
+  let packages = List.map (fun id ->
+    entry id "1.0.0" (local id)) ["app", "a", "b", "c", "unrelated"]
+  let edges = [edge "a" "dependency" "b", edge "app" "direct" "a", edge "app" "unrelated" "c"]
+  let current = lock packages [
+    graph "app" edges ["app", "a", "b", "c"],
+    graph "other" [] ["unrelated"]
+  ]
+  let report = PackageReport.report (ToolData.replace "lock" current base)
+  let why =
+    List.map (fun row ->
+      ToolData.at ["edge", "alias"] row) (ToolData.list (ToolData.get "why" report))
+  let active = ToolData.get "graph" report
+  Expect.isTrue "selected graph and every incoming edge" (why = [
+    Json.String "dependency",
+    Json.String "direct"
+  ] && List.length (ToolData.list (ToolData.get "packages" active)) = 4 && List.length (ToolData.list (ToolData.get "graphs" active)) = 1)
+
+let differences old new expected =
+  let package item = lock [item] [graph "app" [] ["pkg"]]
+  let input = ToolWire.object [
+    ("command", Json.String "update"),
+    ("previous", package old),
+    ("lock", package new)
+  ]
+  let changes = ToolData.list (ToolData.get "changes" (PackageReport.report input))
+  match changes with
+  | [change] ->
+    Expect.isTrue "selection and reason" (ToolData.text "kind" change = expected && ToolData.text "reason" change = "requested-update")
+  | _ -> Expect.fail "expected one selection change"
+
+let version before after expected =
+  differences (entry "pkg" before (local "pkg")) (entry "pkg" after (local "pkg")) expected
+
+let stale _ =
+  let shared = lock [entry "lib" "1.0.0" (local "lib")] [graph "app" [] ["lib"]]
+  let input = ToolWire.object [
+    ("command", Json.String "add"),
+    ("shared", shared),
+    ("edited", Json.String "lib"),
+    ("previous", lock [] [graph "lib" [] []]),
+    ("stale", Json.Array [| Json.String "lib@target" |])
+  ]
+  let result = ToolData.get "stale" (PackageReport.report input)
+  Expect.isTrue "stable unique stale records" (result = Json.Array [|
+    Json.String "lib@target",
+    Json.String "shared:app@target"
+  |])
+
+let initialized _ =
+  let output = PackageEdits.create "my-app" "0.3.0-alpha" false "target/\r\n.fai/\r\nkeep"
+  let ignore = ToolData.text "ignore" output
+  let second = PackageEdits.create "my-app" "0.3.0-alpha" false ignore
+  Expect.isTrue "preserve user lines and avoid duplicates" (ignore = "target/\r\n.fai/\r\nkeep\nfai.local.toml\nfai.local.lock\n" && output = second)
+
+let inferred _ =
+  match PackageEdits.added [] None "my-package" "0.2.1" true with
+  | Ok result ->
+    Expect.isTrue "derive the alias and exact selected caret" (ToolData.text "alias" result = "my_package" && ToolData.text "requirement" result = "^0.2.1")
+  | Err reason -> Expect.fail reason
+
+let preview _ =
+  let first =
+    ToolData.replace "root-package" (Json.String "a") (graph "alpha" [edge "a" "lib" "first"] [])
+  let second =
+    ToolData.replace "root-package" (Json.String "b") (graph "beta" [edge "b" "lib" "second"] [])
+  Expect.isTrue "select beta" (PackageEdits.selection "beta" "target" "lib" false [
+    first,
+    second
+  ] = Ok "second")
+
+let development _ =
+  let edges = [edge "library" "lib" "other", edge "$root" "lib" "expected"]
+  Expect.isTrue "development edge" (PackageEdits.selection "app" "target" "lib" true [
+    graph "app" edges []
+  ] = Ok "expected")
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Package operations" [
+  Test.test "preview the selected root even when another graph uses the same alias" preview,
+  Test.test "development previews select the synthetic root" development,
+  Test.test "dependency explanation follows incoming edges in recorded order" details,
+  Test.test "compute stale local and shared roots" stale,
+  Test.test "classify a numeric upgrade" (fun _ -> version "2.0.0" "10.0.0" "upgrade"),
+  Test.test "classify a prerelease downgrade" (fun _ -> version "1.2.0" "1.2.0-rc.1" "downgrade"),
+  Test.test "classify an unchanged version moving to another commit" (fun _ ->
+    differences (entry "pkg" "1.0.0" (git "old")) (entry "pkg" "1.0.0" (git "new")) "branch-move"),
+  Test.test "classify a local replacement" (fun _ ->
+    differences (entry "pkg" "1.0.0" (git "old")) (entry "pkg" "1.0.0" (local "new")) "source-replacement"),
+  Test.test "initialize ignores once and retain existing CRLF" initialized,
+  Test.test "skip occupied preview aliases" (fun _ ->
+    Expect.equal identity "__fai_added_2" (PackageEdits.temporary [
+      "__fai_added_0",
+      "__fai_added_1"
+    ] None)),
+  Test.test "infer the alias and caret after source selection" inferred,
+  Test.test "reject implicit alias collisions" (fun _ ->
+    Expect.isTrue "select another alias" (Result.isErr (PackageEdits.added [
+      "my_pkg"
+    ] None "my-pkg" "1.0.0" true))),
+  Test.test "a minor bump clears the patch" (fun _ ->
+    Expect.isTrue "minor" (PackageEdits.release "1.2.3" "minor" = Ok "1.3.0")),
+  Test.test "a patch bump honors the unsigned version limit" (fun _ ->
+    Expect.isTrue "overflow" (PackageEdits.release "1.0.18446744073709551615" "patch" = Err "package version overflow")),
+  Test.test "a prerelease transition requires an exact intent" (fun _ ->
+    Expect.isTrue "exact intent" (Result.isErr (PackageEdits.release "1.0.0-rc.1" "patch"))),
+  Test.test "an exact target can leave a prerelease" (fun _ ->
+    Expect.isTrue "stable target" (PackageEdits.release "1.0.0-rc.1" "1.0.0" = Ok "1.0.0"))
+]

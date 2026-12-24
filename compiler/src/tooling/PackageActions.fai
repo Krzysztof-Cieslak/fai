@@ -1,0 +1,41 @@
+module PackageActions
+
+// Graph preparation and edits share the same manifest snapshots. An add
+// first previews a temporary edge, then derives the final declaration from
+// the selected candidate. No write is requested before that selection.
+let alias = JsonDecode.field "alias" (JsonDecode.nullable JsonDecode.string)
+
+let names = JsonDecode.field "aliases" (JsonDecode.list JsonDecode.string)
+
+let preview = JsonDecode.map2 PackageEdits.temporary names alias
+
+let selection =
+  JsonDecode.succeed PackageEdits.selection |> JsonDecode.andMap (JsonDecode.field "root" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "target" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "alias" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "development" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "graphs" (JsonDecode.list JsonDecode.value))
+
+let added =
+  JsonDecode.succeed PackageEdits.added |> JsonDecode.andMap names |> JsonDecode.andMap alias |> JsonDecode.andMap (JsonDecode.field "name" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "version" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "default" JsonDecode.bool)
+
+let initialize =
+  JsonDecode.succeed PackageEdits.create |> JsonDecode.andMap (JsonDecode.field "name" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "compiler" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "library" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "ignore" JsonDecode.string)
+
+let release =
+  JsonDecode.map2 PackageEdits.release (JsonDecode.field "version" JsonDecode.string) (JsonDecode.field "intent" JsonDecode.string)
+
+let result data =
+  match data with
+  | Ok value -> ToolWire.tagged "Ok" value
+  | Err message -> ToolWire.tagged "Err" (Json.String message)
+
+internal handle : Json.Value -> Result Json.Value String
+let handle input =
+  match ToolWire.decode (JsonDecode.field "action" JsonDecode.string) input with
+  | Ok "init" -> ToolWire.decode initialize input
+  | Ok "preview" -> Result.map Json.String (ToolWire.decode preview input)
+  | Ok "selection" ->
+    Result.map (fun reply ->
+      result (Result.map Json.String reply)) (ToolWire.decode selection input)
+  | Ok "added" -> Result.map result (ToolWire.decode added input)
+  | Ok "report" -> Ok (PackageReport.report input)
+  | Ok "release" ->
+    Result.map (fun reply -> result (Result.map Json.String reply)) (ToolWire.decode release input)
+  | _ -> Err "invalid package operation"

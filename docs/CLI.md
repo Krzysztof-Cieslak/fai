@@ -228,7 +228,9 @@ fai --no-local --frozen check   # use the snapshot without cache or network
 intent it solves conservatively first, then records `^<selected-version>`. Bare
 full versions supplied explicitly are exact. Default aliases come from the selected
 package name with hyphens changed to underscores. `--dev` selects the development
-table for add/remove. Failed edits preserve the existing manifest and lock.
+table for add/remove. In a workspace the preview uses the selected member's
+graph for the requested target. Failed edits preserve the existing manifest
+and lock.
 
 Add/remove prepare the host graph by default. Explicit `--target` arguments replace
 that selection. Resolve/fetch/update use `lock-targets`, or the host when absent.

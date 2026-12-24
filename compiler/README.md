@@ -29,6 +29,10 @@ as it encounters constraints and keeps a cache scoped to one solution.
 The native provider retains source objects and manifest locations, supplying
 their handles to Fai. A valid lock can be checked without any request for
 new candidates. The provider closes the solver before committing metadata.
+`PackageEdits` derives declarations from the selected root's preview, generates
+new package files and checks version intent. `PackageReport` compares matched
+root/target graphs and traverses incoming edges for `deps why`. The host retains
+the original manifest documents, source checksums and atomic publication.
 
 `EditorSession` owns each language server's open documents, saved example
 results and project restoration generation. `EditorRequest` decodes requests,

@@ -29,12 +29,15 @@
   (`bin/fai.exe` on Windows). Fai 0.2.0 remains the stable release.
 - The installed compiler now parses commands, generates help, locates the
   owning workspace and selects execution in Fai. Usage diagnostics and help
-  have new wording. Global
-  flags, exit codes, JSON commands and application arguments after `run --`
-  keep their existing meanings.
+  have new wording. Global flags, exit codes, JSON commands and application
+  arguments after `run --` keep their existing meanings.
 - Dependency resolution and lock checks now run in Fai. The solver shares
   version and source rules between fresh selections and frozen builds, and
   keeps each root's candidate cache separate.
+- Package templates, inferred dependency aliases and requirements, update
+  reports, dependency explanations and release version changes now use Fai.
+  `fai add` previews the selected workspace member even when another
+  member has a lock graph for the same target.
 - The language server now handles LSP requests, document edits, diagnostic
   publication, background restore generations and UTF-8/UTF-16 positions in
   Fai. Editors continue to use `fai lsp` over standard I/O.

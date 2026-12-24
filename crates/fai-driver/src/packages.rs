@@ -1,18 +1,17 @@
-//! Package metadata commands using the same preparation path as compiler sessions.
-
-use std::collections::{BTreeMap, BTreeSet};
+//! Package metadata, source and transactional storage services for Fai commands.
 
 use camino::{Utf8Path, Utf8PathBuf};
 use fai_package::{
     Dependency, DependencyAlias, GitSelector, LockContext, LockFile, LockLocator, LockSource,
     ManifestDocument, PackageName, PackageVersion, TargetPlatform, VersionRequirement,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
-use crate::DriverError;
 use crate::project::{
     PrepareMode, PreparePolicy, PreparedProject, ProjectError, ProjectOptions, prepare_request,
 };
+use crate::{DriverError, candidate::Tool};
 
 /// Explicit package operation; source edits are prepared before publication.
 #[derive(Debug, Clone)]
@@ -39,7 +38,7 @@ pub enum PackageCommand {
 }
 
 /// Exact source selection before or after a package operation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageSelection {
     /// Declared package version.
     pub version: PackageVersion,
@@ -48,7 +47,7 @@ pub struct PackageSelection {
 }
 
 /// One graph-local source selection change.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackageChange {
     /// Addition, removal, version change, branch movement, or replacement.
     pub kind: String,
@@ -96,6 +95,18 @@ pub struct PackageOutput {
     pub why: Option<serde_json::Value>,
     /// Advisory preparation details, printed separately from machine output.
     pub notices: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Added {
+    alias: String,
+    requirement: Option<VersionRequirement>,
+    notice: String,
+}
+
+fn operation<T: serde::de::DeserializeOwned>(request: serde_json::Value) -> Result<T, DriverError> {
+    Tool::once("package", &request)
+        .map_err(|error| failure(format!("cannot run the package manager: {error}")))
 }
 
 /// Executes package preparation or a manifest edit without compiling source bodies.
@@ -164,22 +175,15 @@ pub fn run_package_command(
                     mode.manifest_edits.insert(path.clone(), changed.text().to_owned());
                 }
                 PackageCommand::Add { dependency, alias, development, default_version } => {
-                    let temporary = match alias {
-                        Some(alias) => alias.clone(),
-                        None => {
-                            let mut index = 0;
-                            loop {
-                                let alias = DependencyAlias::parse(&format!("__fai_added_{index}"))
-                                    .map_err(|error| failure(error.to_string()))?;
-                                if !original.manifest().dependencies.contains_key(&alias)
-                                    && !original.manifest().dev_dependencies.contains_key(&alias)
-                                {
-                                    break alias;
-                                }
-                                index += 1;
-                            }
-                        }
-                    };
+                    let aliases: Vec<_> = original
+                        .manifest()
+                        .dependencies
+                        .keys()
+                        .chain(original.manifest().dev_dependencies.keys())
+                        .collect();
+                    let temporary: DependencyAlias = operation(json!({
+                        "action":"preview", "alias":alias, "aliases":aliases,
+                    }))?;
                     let changed =
                         original.with_dependency(&temporary, dependency, *development).map_err(
                             |diagnostics| manifest_failure(&path, original.text(), diagnostics),
@@ -192,28 +196,16 @@ pub fn run_package_command(
                         .lock
                         .as_ref()
                         .ok_or_else(|| failure("dependency preview produced no graph"))?;
-                    let graph = lock
-                        .graphs
-                        .iter()
-                        .find(|graph| graph.target == mode.targets[0])
-                        .ok_or_else(|| failure("dependency preview has no host graph"))?;
-                    let edge = graph
-                        .edges
-                        .iter()
-                        .find(|edge| {
-                            edge.alias == temporary
-                                && if *development {
-                                    edge.from == "$root"
-                                } else {
-                                    edge.from == graph.root_package
-                                }
-                        })
-                        .ok_or_else(|| failure("dependency preview has no added edge"))?;
+                    let chosen: Result<String, String> = operation(json!({
+                        "action":"selection", "alias":temporary, "development":development,
+                        "root":relative(&preview.configuration_root, &selected.roots[0].1),
+                        "target":mode.targets[0], "graphs":lock.graphs,
+                    }))?;
                     let package = lock
-                        .package(&edge.to)
+                        .package(&chosen.map_err(failure)?)
                         .ok_or_else(|| failure("dependency preview has no selected source"))?;
-                    let selected_alias = if let Some(alias) = alias {
-                        alias.clone()
+                    let name = if alias.is_some() {
+                        String::new()
                     } else {
                         let metadata =
                             selected_manifest(&preview.configuration_root, package, options)?;
@@ -223,26 +215,21 @@ pub fn run_package_command(
                             .as_ref()
                             .ok_or_else(|| failure("added source is not a package"))?
                             .name;
-                        DependencyAlias::parse(&name.as_str().replace('-', "_")).map_err(|_| {
-                            failure("package name is not an available import alias; supply --as")
-                        })?
+                        name.to_string()
                     };
-                    if alias.is_none()
-                        && (original.manifest().dependencies.contains_key(&selected_alias)
-                            || original.manifest().dev_dependencies.contains_key(&selected_alias))
-                    {
-                        return Err(failure(format!(
-                            "dependency alias `{selected_alias}` already exists; choose --as"
-                        )));
-                    }
+                    let result: Result<Added, String> = operation(json!({
+                        "action":"added", "alias":alias, "aliases":aliases, "name":name,
+                        "version":package.version,"default":default_version,
+                    }))?;
+                    let added = result.map_err(failure)?;
+                    let selected_alias = DependencyAlias::parse(&added.alias).map_err(|_| {
+                        failure("package name is not an available import alias; supply --as")
+                    })?;
                     let mut selected_dependency = dependency.clone();
-                    if *default_version
+                    if let Some(requirement) = added.requirement
                         && let Dependency::Git { selector, .. } = &mut selected_dependency
                     {
-                        *selector = GitSelector::Version(
-                            VersionRequirement::parse(&format!("^{}", package.version))
-                                .map_err(|error| failure(error.to_string()))?,
-                        );
+                        *selector = GitSelector::Version(requirement);
                     }
                     let changed = original
                         .with_dependency(&selected_alias, &selected_dependency, *development)
@@ -250,7 +237,7 @@ pub fn run_package_command(
                             manifest_failure(&path, original.text(), diagnostics)
                         })?;
                     mode.manifest_edits.insert(path.clone(), changed.text().into());
-                    authored = Some(format!("added {selected_alias} at {}", package.version));
+                    authored = Some(added.notice);
                     mode.expected_lock = Some(
                         preview
                             .original_lock
@@ -265,79 +252,13 @@ pub fn run_package_command(
         }
     }
     let prepared = required_project(prepare_request(root, &[], options, None, mode)?)?;
-    let mut output = output(name, &prepared)?;
+    let why = match command {
+        PackageCommand::Deps { why } => why.as_deref(),
+        _ => None,
+    };
+    let mut output = output(name, &prepared, edited_root.as_deref(), why)?;
     if let Some(notice) = authored {
         output.notices.push(notice);
-    }
-    if let Some(edited) = edited_root {
-        let edited = relative(&prepared.configuration_root, &edited);
-        if let Some(previous) = &prepared.previous_lock {
-            output.stale_graphs.extend(
-                previous
-                    .graphs
-                    .iter()
-                    .filter(|graph| {
-                        graph.root == edited && !prepared.targets.contains(&graph.target)
-                    })
-                    .map(|graph| format!("{}@{}", graph.root, graph.target)),
-            );
-        }
-        if prepared.local
-            && let Ok(text) = std::fs::read_to_string(prepared.configuration_root.join("fai.lock"))
-            && let Ok(shared) = LockFile::parse(&text)
-        {
-            for graph in &shared.graphs {
-                let affected = graph.root == edited || graph.packages.iter().filter_map(|id| shared.package(id)).any(|package| matches!(&package.source, LockSource::Path { path } if path == &edited));
-                if affected {
-                    output.stale_graphs.push(format!("shared:{}@{}", graph.root, graph.target));
-                }
-            }
-        }
-    }
-    output.stale_graphs.sort();
-    output.stale_graphs.dedup();
-    if let PackageCommand::Deps { why } = command {
-        output.graph = prepared.lock.clone().map(|mut lock| {
-            lock.graphs.retain(|graph| {
-                output.roots.contains(&graph.root) && prepared.targets.contains(&graph.target)
-            });
-            let ids: BTreeSet<_> =
-                lock.graphs.iter().flat_map(|graph| &graph.packages).cloned().collect();
-            lock.packages.retain(|package| ids.contains(&package.id));
-            lock
-        });
-        if let (Some(selector), Some(lock)) = (why, output.graph.as_ref()) {
-            let mut reasons = Vec::new();
-            for graph in &lock.graphs {
-                let selected: BTreeSet<_> = graph
-                    .edges
-                    .iter()
-                    .filter(|edge| edge.alias.as_str() == selector)
-                    .map(|edge| edge.to.clone())
-                    .collect();
-                let mut needed = selected;
-                loop {
-                    let before = needed.len();
-                    for edge in &graph.edges {
-                        if needed.contains(&edge.to) {
-                            needed.insert(edge.from.clone());
-                        }
-                    }
-                    if before == needed.len() {
-                        break;
-                    }
-                }
-                for edge in &graph.edges {
-                    if needed.contains(&edge.to) {
-                        reasons.push(serde_json::json!({"root": graph.root, "target": graph.target, "edge": edge}));
-                    }
-                }
-            }
-            if reasons.is_empty() {
-                return Err(failure(format!("no recorded dependency matches `{selector}`")));
-            }
-            output.why = Some(serde_json::Value::Array(reasons));
-        }
     }
     Ok(output)
 }
@@ -365,16 +286,12 @@ fn vendor_project(
             ..Default::default()
         },
     )?)?;
-    let mut result = output("vendor", &project)?;
+    let mut result = output("vendor", &project, None, None)?;
     let lock =
         project.lock.as_ref().ok_or_else(|| failure("vendor preparation has no selected graph"))?;
-    let mut selected = lock.clone();
-    selected.graphs.retain(|graph| {
-        result.roots.contains(&graph.root) && project.targets.contains(&graph.target)
-    });
-    let used: BTreeSet<_> =
-        selected.graphs.iter().flat_map(|graph| &graph.packages).cloned().collect();
-    selected.packages.retain(|package| used.contains(&package.id));
+    let selected =
+        result.graph.take().ok_or_else(|| failure("vendor preparation has no selected graph"))?;
+    selected.validate()?;
     for package in &selected.packages {
         if let LockSource::Path { path } = &package.source {
             let actual =
@@ -475,52 +392,46 @@ fn vendor_project(
     Ok(result)
 }
 
-fn output(command: &str, project: &PreparedProject) -> Result<PackageOutput, DriverError> {
+#[derive(Deserialize)]
+struct Report {
+    changes: Vec<PackageChange>,
+    stale: Vec<String>,
+    graph: Option<LockFile>,
+    why: Option<serde_json::Value>,
+}
+
+fn output(
+    command: &str,
+    project: &PreparedProject,
+    edited: Option<&Utf8Path>,
+    why: Option<&str>,
+) -> Result<PackageOutput, DriverError> {
     let lock = project
         .lock
         .as_ref()
         .ok_or_else(|| failure("package preparation produced no lock model"))?;
-    let mut changes = Vec::new();
-    for graph in &lock.graphs {
-        let before = project
-            .previous_lock
-            .as_ref()
-            .and_then(|lock| {
-                lock.graph(&graph.root, &graph.target).map(|graph| selections(lock, graph))
-            })
-            .unwrap_or_default();
-        let after = selections(lock, graph);
-        let keys: BTreeSet<_> = before.keys().chain(after.keys()).cloned().collect();
-        for key in keys {
-            let left = before.get(&key);
-            let right = after.get(&key);
-            if left == right {
-                continue;
-            }
-            let kind = match (left, right) {
-                (None, _) => "add",
-                (_, None) => "remove",
-                (Some(left), Some(right)) if left.version < right.version => "upgrade",
-                (Some(left), Some(right)) if left.version > right.version => "downgrade",
-                (Some(left), Some(right)) if matches!((&left.source, &right.source), (LockSource::Git { git: a, subdir: x, .. }, LockSource::Git { git: b, subdir: y, .. }) if a == b && x == y) => {
-                    "branch-move"
-                }
-                _ => "source-replacement",
-            };
-            changes.push(PackageChange {
-                kind: kind.into(),
-                package: key,
-                before: left.cloned(),
-                after: right.cloned(),
-                reason: if command == "update" {
-                    "requested-update"
-                } else {
-                    "conservative-resolution"
-                }
-                .into(),
-                graphs: vec![format!("{}@{}", graph.root, graph.target)],
-            });
-        }
+    let roots = project
+        .roots
+        .iter()
+        .map(|(_, path)| relative(&project.configuration_root, path))
+        .collect::<Vec<_>>();
+    let edited = edited.map(|path| relative(&project.configuration_root, path));
+    let shared = if edited.is_some() && project.local {
+        std::fs::read_to_string(project.configuration_root.join("fai.lock"))
+            .ok()
+            .and_then(|text| LockFile::parse(&text).ok())
+    } else {
+        None
+    };
+    let report: Report = operation(json!({
+        "action":"report", "command":command, "roots":roots, "targets":project.targets,
+        "lock":lock, "previous":project.previous_lock,"stale":project.stale_graphs,
+        "why":why, "edited":edited, "shared":shared,
+    }))?;
+    if let Some(selector) = why
+        && report.why.as_ref().and_then(serde_json::Value::as_array).is_none_or(Vec::is_empty)
+    {
+        return Err(failure(format!("no recorded dependency matches `{selector}`")));
     }
     Ok(PackageOutput {
         schema_version: 1,
@@ -528,39 +439,15 @@ fn output(command: &str, project: &PreparedProject) -> Result<PackageOutput, Dri
         ok: true,
         context: lock.context,
         lockfile: if project.local { "fai.local.lock" } else { "fai.lock" }.into(),
-        roots: project
-            .roots
-            .iter()
-            .map(|(_, path)| relative(&project.configuration_root, path))
-            .collect(),
+        roots,
         targets: project.targets.iter().map(ToString::to_string).collect(),
-        changes,
-        stale_graphs: project.stale_graphs.clone(),
+        changes: report.changes,
+        stale_graphs: report.stale,
         diagnostics: Vec::new(),
-        graph: None,
-        why: None,
+        graph: report.graph,
+        why: report.why,
         notices: project.notices.clone(),
     })
-}
-
-fn selections(
-    lock: &LockFile,
-    graph: &fai_package::LockedGraph,
-) -> BTreeMap<LockLocator, PackageSelection> {
-    graph
-        .packages
-        .iter()
-        .filter_map(|id| lock.package(id))
-        .map(|package| {
-            (
-                package.logical.clone(),
-                PackageSelection {
-                    version: package.version.clone(),
-                    source: package.source.clone(),
-                },
-            )
-        })
-        .collect()
 }
 
 fn selected_manifest(
@@ -625,26 +512,32 @@ fn failure(message: impl Into<String>) -> DriverError {
         .into()
 }
 
+#[derive(Deserialize)]
+struct InitialFiles {
+    manifest: String,
+    entry: fai_package::PackagePath,
+    source: String,
+    ignore: String,
+}
+
 /// Creates a package from explicit name intent without fetching dependencies.
 pub fn init_package(path: &Utf8Path, name: Option<&str>, library: bool) -> Result<(), DriverError> {
     let name = PackageName::parse(name.unwrap_or_else(|| path.file_name().unwrap_or("app")))
         .map_err(|error| failure(error.to_string()))?;
-    let manifest = format!(
-        "manifest-version = 1\n\n[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nfai-version = \"^{}\"\n",
-        env!("CARGO_PKG_VERSION")
-    );
-    let (entry, source) = if library {
-        (
-            "src/Library.fai",
-            "module Library\n\npublic identity : 'a -> 'a\nlet identity value = value\n",
-        )
-    } else {
-        (
-            "src/Main.fai",
-            "module Main\n\npublic main : Runtime -> Unit / { Console }\nlet main runtime = runtime.console.writeLine \"Hello, Fai!\"\n",
-        )
+    let ignore = path.join(".gitignore");
+    let original = match std::fs::read_to_string(&ignore) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(source) => return Err(DriverError::Io { path: ignore, source }),
     };
-    let files = [(path.join("fai.toml"), manifest.as_str()), (path.join(entry), source)];
+    let initial: InitialFiles = operation(json!({
+        "action":"init", "compiler":env!("CARGO_PKG_VERSION"), "name":name,
+        "library":library, "ignore":original,
+    }))?;
+    let files = [
+        (path.join("fai.toml"), initial.manifest.as_str()),
+        (path.join(initial.entry.as_str()), initial.source.as_str()),
+    ];
     if files.iter().any(|(path, _)| path.exists()) {
         return Err(failure(
             "package initialization would overwrite an existing manifest or source",
@@ -669,21 +562,6 @@ pub fn init_package(path: &Utf8Path, name: Option<&str>, library: bool) -> Resul
         }
         created.push(path);
     }
-    let ignore = path.join(".gitignore");
-    let mut text = match std::fs::read_to_string(&ignore) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(source) => return Err(DriverError::Io { path: ignore, source }),
-    };
-    for entry in [".fai/", "fai.local.toml", "fai.local.lock"] {
-        if !text.lines().any(|line| line == entry) {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(entry);
-            text.push('\n');
-        }
-    }
-    fai_package_store::atomic_write(&ignore, text.as_bytes())?;
+    fai_package_store::atomic_write(&ignore, initial.ignore.as_bytes())?;
     Ok(())
 }

@@ -1,0 +1,167 @@
+module PackageReport
+
+// The same logical key can have a different selection for each root and
+// platform. Build one package index per lock and compare corresponding graphs.
+let string key value = ToolData.text key value
+
+let rows name value = ToolData.list (ToolData.get name value)
+
+let name graph = string "root" graph ++ "@" ++ string "target" graph
+
+let pair field item = (string field item, item)
+
+let index key items = Dict.fromList (List.map (pair key) items)
+
+let key locator =
+  match ToolData.get "path" locator with
+  | Json.String path -> PackageGraph.Local path
+  | _ -> PackageGraph.Git (string "git" locator) (string "subdir" locator)
+
+let selected packages graph =
+  let add table id =
+    match Dict.get (ToolData.string id) packages with
+    | None -> table
+    | Some item -> Dict.insert (key (ToolData.get "logical" item)) item table
+  List.foldl add Dict.empty (rows "packages" graph)
+
+let projection item =
+  if item = Json.Null then
+    Json.Null
+  else
+    ToolWire.object [
+      ("version", ToolData.get "version" item),
+      ("source", ToolData.get "source" item)
+    ]
+
+let parseVersion text =
+  let bytes = Bytes.length (Bytes.fromString text)
+  SemverFai.parseVersionWith { maxBytes = bytes, maxIdentifiers = bytes } text
+
+let direction left right =
+  if left = Json.Null then
+    "add"
+  else if right = Json.Null then
+    "remove"
+  else
+    let before = string "version" left
+    let after = string "version" right
+    if before = after then
+      if key (ToolData.get "source" left) = key (ToolData.get "source" right) then
+        "branch-move"
+      else
+        "source-replacement"
+    else
+      match (parseVersion before, parseVersion after) with
+      | (Ok a, Ok b) -> if Semver.compareVersions a b < 0 then "upgrade" else "downgrade"
+      | _ -> "source-replacement"
+
+let changes command previous current =
+  let reason = if command = "update" then "requested-update" else "conservative-resolution"
+  let prior = index "id" (rows "packages" previous)
+  let present = index "id" (rows "packages" current)
+  let graphs = index "id" (rows "graphs" previous)
+  let compareGraph graph =
+    let original = Dict.getOr Json.Null (string "id" graph) graphs
+    let before = selected prior original
+    let after = selected present graph
+    let describe logical =
+      let old = Dict.getOr Json.Null logical before
+      let new = Dict.getOr Json.Null logical after
+      let left = projection old
+      let right = projection new
+      if left = right then
+        []
+      else
+        let item = if old = Json.Null then new else old
+        [
+          ToolWire.object [
+            ("kind", Json.String (direction left right)),
+            ("package", ToolData.get "logical" item),
+            ("before", left),
+            ("after", right),
+            ("reason", Json.String reason),
+            ("graphs", Json.Array [| Json.String (name graph) |])
+          ]
+        ]
+    List.concatMap describe (Dict.keys (Dict.union before after))
+  List.concatMap compareGraph (rows "graphs" current)
+
+// Traverse incoming edges from every occurrence of the requested alias.
+// Keep the original graph and edge order when emitting explanations.
+let visit incoming seen todo =
+  match todo with
+  | [] -> seen
+  | id :: rest ->
+    if Set.member id seen then
+      visit incoming seen rest
+    else
+      visit incoming (Set.insert id seen) (List.append (Dict.getOr [] id incoming) rest)
+
+let explain selector graph =
+  let edges = rows "edges" graph
+  let add incoming edge =
+    let to = string "to" edge
+    Dict.insert to (string "from" edge :: Dict.getOr [] to incoming) incoming
+  let requested = List.filter (fun edge -> string "alias" edge = selector) edges
+  let needed = visit (List.foldl add Dict.empty edges) Set.empty (List.map (string "to") requested)
+  let reason edge = ToolWire.object [
+    ("root", ToolData.get "root" graph),
+    ("target", ToolData.get "target" graph),
+    ("edge", edge)
+  ]
+  List.map reason (List.filter (fun edge -> Set.member (string "to" edge) needed) edges)
+
+let strings field input = Set.fromList (List.map ToolData.string (rows field input))
+
+let active input lock =
+  let targets = strings "targets" input
+  let roots = strings "roots" input
+  let include graph =
+    Set.member (string "root" graph) roots && Set.member (string "target" graph) targets
+  let graphs = List.filter include (rows "graphs" lock)
+  let ids =
+    Set.fromList (List.concatMap (fun graph ->
+      List.map ToolData.string (rows "packages" graph)) graphs)
+  let packages = List.filter (fun item -> Set.member (string "id" item) ids) (rows "packages" lock)
+  ToolData.replace "graphs" (ToolWire.array identity graphs) (ToolData.replace "packages" (ToolWire.array identity packages) lock)
+
+let stale input previous =
+  let initial = strings "stale" input
+  match ToolData.get "edited" input with
+  | Json.String edited ->
+    let targets = strings "targets" input
+    let other set graph =
+      if string "root" graph = edited && not (Set.member (string "target" graph) targets) then
+        Set.insert (name graph) set
+      else
+        set
+    let shared = ToolData.get "shared" input
+    let affected package = ToolData.at ["source", "path"] package = Json.String edited
+    let ids = Set.fromList (List.map (string "id") (List.filter affected (rows "packages" shared)))
+    let sharedGraph set graph =
+      if string "root" graph = edited || List.any (fun id ->
+        Set.member (ToolData.string id) ids) (rows "packages" graph) then
+        Set.insert ("shared:" ++ name graph) set
+      else
+        set
+    let local = List.foldl other initial (rows "graphs" previous)
+    List.foldl sharedGraph local (rows "graphs" shared)
+  | _ -> initial
+
+internal report : Json.Value -> Json.Value
+let report input =
+  let command = string "command" input
+  let previous = ToolData.get "previous" input
+  let lock = ToolData.get "lock" input
+  let current = if command = "deps" || command = "vendor" then active input lock else Json.Null
+  let why =
+    match ToolData.get "why" input with
+    | Json.String selector ->
+      ToolWire.array identity (List.concatMap (explain selector) (rows "graphs" current))
+    | _ -> Json.Null
+  ToolWire.object [
+    ("changes", ToolWire.array identity (changes command previous lock)),
+    ("stale", ToolWire.array Json.String (Set.toList (stale input previous))),
+    ("graph", current),
+    ("why", why)
+  ]
