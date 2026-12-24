@@ -1,0 +1,64 @@
+module PackagePolicy
+
+internal type Operation =
+  | Conservative
+  | Resolve
+  | Update (List String)
+
+internal type Snapshot = {
+  aliases : List (String * PackageGraph.Key),
+  current : Bool,
+  keys : List PackageGraph.Key,
+  locked : Bool,
+  operation : Operation,
+  previous : Dict PackageGraph.Key PackageGraph.Pin,
+  shared : Dict PackageGraph.Key PackageGraph.Pin
+}
+
+internal type Choice = {
+  policy : PackageGraph.Policy,
+  reselectCompiler : Bool,
+  restore : Bool,
+  shared : List PackageGraph.Key
+}
+
+let name key =
+  match key with
+  | PackageGraph.Local path -> path
+  | PackageGraph.Git repository subdir -> repository ++ "#" ++ subdir
+
+// The same logical identity can occur under more than one alias. Count
+// distinct keys across active root requirements and recorded graph edges.
+let index aliases keys =
+  let insert table (label, key) =
+    Dict.insert label (Set.insert key (Dict.getOr Set.empty label table)) table
+  let byAlias = List.foldl insert Dict.empty aliases
+  List.foldl (fun table key -> insert table (name key, key)) byAlias keys
+
+let targets table selected pending =
+  match pending with
+  | [] -> Ok (PackageGraph.Update selected)
+  | selector :: rest ->
+    match Set.toList (Dict.getOr Set.empty selector table) with
+    | [key] -> targets table (Set.insert key selected) rest
+    | _ -> Err ("update selector `" ++ selector ++ "` must identify one dependency in this graph")
+
+let policy input =
+  match input.operation with
+  | Conservative | Resolve -> Ok PackageGraph.Conservative
+  | Update [] -> Ok PackageGraph.UpdateAll
+  | Update selectors -> targets (index input.aliases input.keys) Set.empty selectors
+
+// A local graph retains its own version unless the corresponding shared
+// selection changed since this local graph was prepared. Compare actual
+// sources as well as versions so moving a branch is observable.
+internal choose : Snapshot -> Result Choice String
+let choose input =
+  let moved key pin = Dict.get key input.previous <> Some pin
+  let select preference = {
+    policy = preference,
+    reselectCompiler = input.operation = Resolve && not input.locked,
+    restore = input.current && (input.locked || preference = PackageGraph.Conservative),
+    shared = Dict.keys (Dict.filter moved input.shared)
+  }
+  Result.map select (policy input)

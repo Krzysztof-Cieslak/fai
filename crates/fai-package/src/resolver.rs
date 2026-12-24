@@ -144,7 +144,7 @@ pub trait ResolverProvider {
 }
 
 /// Observable version-selection preference, after all constraints are enforced.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolutionPolicy {
     /// Retain existing pins where possible, then select newest eligible sources.
     Conservative,

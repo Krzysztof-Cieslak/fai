@@ -1,0 +1,106 @@
+module ToolPolicyTests
+
+let lib = PackageGraph.Git "https://example.invalid/source" "pkg/lib"
+
+let local = PackageGraph.Local "pkg/main"
+
+let base = {
+  aliases = [("api", lib), ("dev", local)],
+  current = true,
+  keys = [lib, local],
+  locked = false,
+  operation = PackagePolicy.Conservative,
+  previous = Dict.empty,
+  shared = Dict.empty
+}
+
+let chosen snapshot check =
+  match PackagePolicy.choose snapshot with
+  | Err reason -> Expect.fail reason
+  | Ok result -> Expect.isTrue "unexpected graph operation" (check result)
+
+let update selectors = { base with operation = PackagePolicy.Update selectors }
+
+let targets selectors expected =
+  chosen (update selectors) (fun choice ->
+    choice.policy = PackageGraph.Update (Set.fromList expected) && not choice.restore)
+
+let reject snapshot name =
+  match PackagePolicy.choose snapshot with
+  | Ok _ -> Expect.fail "expected an unambiguous dependency"
+  | Err why ->
+    Expect.equal identity ("update selector `" ++ name ++ "` must identify one dependency in this graph") why
+
+let ambiguous alias target =
+  let input = update [alias]
+  reject { input with aliases = (alias, target) :: input.aliases } alias
+
+let shared change useShared =
+  match (Semver.parse "1.0.0", Semver.parse "1.0.1") with
+  | (Ok version, Ok next) ->
+    let before = { key = lib, revision = Some "a", version = version }
+    let snapshot = { base with
+      previous = Dict.singleton lib before,
+      shared = Dict.singleton lib (change before next)
+    }
+    chosen snapshot (fun result -> result.shared = if useShared then [lib] else [])
+  | _ -> Expect.fail "fixture version"
+
+let added _ =
+  match Semver.parse "1.0.0" with
+  | Err _ -> Expect.fail "fixture version"
+  | Ok version ->
+    let pin = { key = lib, revision = Some "b", version = version }
+    chosen { base with shared = Dict.singleton lib pin } (fun result -> result.shared = [lib])
+
+let repeated aliases =
+  let names = List.map (fun n -> "dep" ++ Int.toString n) aliases
+  let requirements = List.map (fun name -> (name, lib)) names
+  let input = update ("api" :: names)
+  chosen { input with
+    aliases = ("api", lib) :: requirements
+  } (fun result -> result.policy = PackageGraph.Update (Set.singleton lib))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Package preparation policy" [
+  Test.test "preserve a current graph for a conservative read" (fun _ ->
+    chosen base (fun choice ->
+      choice.restore && not choice.reselectCompiler && choice.policy = PackageGraph.Conservative)),
+  Test.test "ignore an out-of-date recorded selection" (fun _ ->
+    chosen { base with current = false } (fun choice -> not choice.restore)),
+  Test.test "resolve may replace a compiler-incompatible pin" (fun _ ->
+    chosen { base with
+      operation = PackagePolicy.Resolve
+    } (fun choice -> choice.restore && choice.reselectCompiler)),
+  Test.test "locked resolve cannot replace a compiler-incompatible pin" (fun _ ->
+    chosen { base with
+      locked = true,
+      operation = PackagePolicy.Resolve
+    } (fun choice -> choice.restore && not choice.reselectCompiler)),
+  Test.test "an unqualified update considers every key" (fun _ ->
+    chosen (update []) (fun choice ->
+      choice.policy = PackageGraph.UpdateAll && not choice.restore)),
+  Test.test "target by git repository and subdirectory" (fun _ -> targets [
+    "https://example.invalid/source#pkg/lib"
+  ] [lib]),
+  Test.test "target by local path" (fun _ -> targets ["pkg/main"] [local]),
+  Test.test "target normal and development dependencies" (fun _ -> targets [
+    "api",
+    "dev"
+  ] [lib, local]),
+  Test.test "duplicate selectors identify one package" (fun _ -> targets ["api", "api"] [lib]),
+  Test.test "one alias naming different packages is ambiguous" (fun _ -> ambiguous "api" local),
+  Test.test "an alias cannot shadow another logical path" (fun _ -> ambiguous "pkg/main" lib),
+  Test.test "reject an unknown selector after a valid one" (fun _ ->
+    reject (update ["api", "unknown"]) "unknown"),
+  Test.test "preserve a local choice when the shared baseline is unchanged" (fun _ ->
+    shared (fun pin _ -> pin) false),
+  Test.test "refresh a moved branch at the same version" (fun _ ->
+    shared (fun pin _ -> { pin with revision = Some "b" }) true),
+  Test.test "refresh a new version" (fun _ ->
+    shared (fun pin next -> { pin with version = next }) true),
+  Test.test "refresh a replacement source" (fun _ ->
+    shared (fun pin _ -> { pin with key = local, revision = None }) true),
+  Test.test "adopt a newly shared package" added,
+  Test.property "aliases of one key never create an ambiguous target" (Test.list Test.int) repeated
+]

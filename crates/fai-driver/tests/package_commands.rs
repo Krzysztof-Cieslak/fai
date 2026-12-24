@@ -57,6 +57,61 @@ fn metadata_resolution_prepares_the_declared_target_matrix() {
 }
 
 #[test]
+fn update_accepts_a_transitive_alias_and_its_recorded_path_as_one_key() {
+    let fixture = Fixture::new();
+    fixture.package("app", "app", "1.0.0", "[dependencies]\ninternal_lib = { path = 'helper' }\n");
+    fixture.package(
+        "app/helper",
+        "helper",
+        "1.0.0",
+        "[dependencies]\nleaf = { path = '../util' }\n",
+    );
+    fixture.package("app/util", "util", "1.0.0", "");
+    fixture.resolve("app", true);
+    fixture.package("app/util", "util", "1.1.0", "");
+    let result = run_package_command(
+        &fixture.root.join("app"),
+        &PackageCommand::Update(vec!["leaf".into(), "util".into()]),
+        &ProjectOptions { no_local: true, offline: true, ..Default::default() },
+        &[],
+    )
+    .unwrap();
+    assert!(result.changes.iter().any(|row| {
+        row.after.as_ref().is_some_and(|selected| selected.version.to_string() == "1.1.0")
+    }));
+}
+
+#[test]
+fn ambiguous_recorded_alias_leaves_the_lock_unchanged() {
+    let fixture = Fixture::new();
+    fixture.package(
+        "app",
+        "app",
+        "1.0.0",
+        "[dependencies]\nx = { path = 'x' }\ny = { path = 'y' }\n",
+    );
+    fixture.package("app/x", "x", "1.0.0", "[dependencies]\nshared = { path = '../one' }\n");
+    fixture.package("app/y", "y", "1.0.0", "[dependencies]\nshared = { path = '../two' }\n");
+    fixture.package("app/one", "one", "1.0.0", "");
+    fixture.package("app/two", "two", "1.0.0", "");
+    fixture.resolve("app", true);
+    let path = fixture.root.join("app/fai.lock");
+    let before = std::fs::read(&path).unwrap();
+    let error = run_package_command(
+        &fixture.root.join("app"),
+        &PackageCommand::Update(vec!["shared".into()]),
+        &ProjectOptions { no_local: true, offline: true, ..Default::default() },
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("update selector `shared` must identify one dependency"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[test]
 fn a_body_edit_does_not_rewrite_the_lock() {
     let fixture = Fixture::new();
     fixture.package("app", "app", "1.0.0", "");

@@ -28,6 +28,7 @@ let parseWith parse =
 // bounds both the number of comparators and the number of identifiers.
 let versionLimits size = { maxBytes = size, maxIdentifiers = size }
 
+internal version : JsonDecode.Decoder Semver.Version
 let version =
   parseWith (fun text ->
     SemverFai.parseVersionWith (versionLimits (Bytes.length (Bytes.fromString text))) text)
@@ -201,15 +202,65 @@ let check input =
     | PackageLocked.Mismatch id -> Ok (ToolWire.tagged "Mismatch" (ToolWire.number id))
     | PackageLocked.Compiler id -> Ok (ToolWire.tagged "Compiler" (ToolWire.number id))
 
+let operation =
+  let ordinary name =
+    match name with
+    | "Conservative" -> JsonDecode.succeed PackagePolicy.Conservative
+    | "Resolve" -> JsonDecode.succeed PackagePolicy.Resolve
+    | _ -> JsonDecode.fail "unknown package preparation operation"
+  JsonDecode.oneOf [
+    JsonDecode.andThen ordinary JsonDecode.string,
+    JsonDecode.map PackagePolicy.Update (JsonDecode.field "Update" (JsonDecode.list JsonDecode.string))
+  ]
+
+let snapshot =
+  let alias =
+    JsonDecode.map2 (fun name id ->
+      (name, id)) (JsonDecode.index 0 JsonDecode.string) (JsonDecode.index 1 key)
+  let input operation locked current aliases keys previous shared = {
+    aliases = aliases,
+    current = current,
+    keys = keys,
+    locked = locked,
+    operation = operation,
+    previous = previous,
+    shared = shared
+  }
+  JsonDecode.succeed input |> JsonDecode.andMap (JsonDecode.field "operation" operation) |> JsonDecode.andMap (JsonDecode.field "locked" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "current" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "aliases" (JsonDecode.list alias)) |> JsonDecode.andMap (JsonDecode.field "keys" (JsonDecode.list key)) |> JsonDecode.andMap (JsonDecode.field "previous" (table source)) |> JsonDecode.andMap (JsonDecode.field "shared" (table source))
+
+let encodePolicy selected =
+  match selected with
+  | PackageGraph.Conservative -> Json.String "Conservative"
+  | PackageGraph.UpdateAll -> Json.String "UpdateAll"
+  | PackageGraph.Update keys ->
+    ToolWire.tagged "Update" (ToolWire.array encodeKey (Set.toList keys))
+
+let prepare input =
+  match ToolWire.decode snapshot input with
+  | Err reason -> Err reason
+  | Ok state ->
+    match PackagePolicy.choose state with
+    | Err reason -> Ok (ToolWire.tagged "Err" (Json.String reason))
+    | Ok choice ->
+      Ok (ToolWire.tagged "Ok" (ToolWire.object [
+        ("policy", encodePolicy choice.policy),
+        ("shared", ToolWire.array encodeKey choice.shared),
+        ("restore", Json.Boolean choice.restore),
+        ("reselectCompiler", Json.Boolean choice.reselectCompiler)
+      ]))
+
 // Reuse the process for a batch of roots. Each graph starts with its own
 // candidate table and empty solver cache.
 internal serve : Console -> Json.Value -> Unit / { Console }
 let serve console input =
   let reply =
-    match ToolWire.decode (JsonDecode.field "locked" JsonDecode.bool) input with
-    | Err reason -> Err reason
-    | Ok true -> check input
-    | Ok false -> resolve console input
+    if ToolData.get "operation" input <> Json.Null then
+      prepare input
+    else
+      match ToolWire.decode (JsonDecode.field "locked" JsonDecode.bool) input with
+      | Err reason -> Err reason
+      | Ok true -> check input
+      | Ok false -> resolve console input
   let _ = ToolWire.reply console reply
   match ToolWire.read console with
   | Ok (Some more) -> serve console more

@@ -33,7 +33,8 @@
   arguments after `run --` keep their existing meanings.
 - Dependency resolution and lock checks now run in Fai. The solver shares
   version and source rules between fresh selections and frozen builds, and
-  keeps each root's candidate cache separate.
+  keeps each root's candidate cache separate. Fai selects update targets
+  and reconciles personal pins when the shared graph changes.
 - Package templates, inferred dependency aliases and requirements, update
   reports, dependency explanations and release version changes now use Fai.
   `fai add` previews the selected workspace member even when another

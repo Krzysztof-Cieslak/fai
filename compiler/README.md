@@ -26,6 +26,10 @@ selected installation.
 `PackageGraph` defines the dependency model and selector rules shared by
 `PackageSearch` and `PackageLocked`. The solver requests candidate batches
 as it encounters constraints and keeps a cache scoped to one solution.
+`PackagePolicy` selects which recorded graph to restore, which keys an
+update targets and which new shared pins replace local preferences. A
+target can match a root or transitive alias, a path, or a repository and
+subdirectory. Ambiguity is checked by logical identity within one graph.
 The native provider retains source objects and manifest locations, supplying
 their handles to Fai. A valid lock can be checked without any request for
 new candidates. The provider closes the solver before committing metadata.

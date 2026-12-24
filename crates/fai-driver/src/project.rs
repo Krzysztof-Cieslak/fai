@@ -33,7 +33,7 @@ pub struct ProjectOptions {
     pub no_vendor: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) enum PreparePolicy {
     #[default]
     Conservative,
