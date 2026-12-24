@@ -378,6 +378,11 @@ with the compiler. Test the command grammar and dispatch decisions with
 The native client and its in-process tests require a matching installation
 even for `--help`. Tooling dependencies are pinned under `compiler/` so
 compiler development remains independent of the `packages/` workspace.
+`ToolTestReportTests.fai` covers live lines, summaries and JUnit rendering.
+Use `cargo nextest run --locked --cargo-profile ci --profile unit -p fai-cli
+--test daemon --test junit --test suites --test test` for worker, transport
+and artifact checks, including interrupted submissions.
+
 For package-manager changes, `ToolRootTests.fai` and `ToolLayoutTests.fai`
 exercise membership and source ownership. `ToolPolicyTests.fai`,
 `ToolPackageTests.fai` and `ToolPublicationTests.fai` cover target selection,

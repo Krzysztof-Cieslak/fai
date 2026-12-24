@@ -35,6 +35,10 @@
   publication, toolchain and daemon reports. Human package changes show
   source paths and version numbers directly. Machine output keeps its
   existing schema and notices stay on standard error.
+- `fai test` now renders live progress, human summaries and JUnit XML in
+  Fai. If the daemon disconnects after submission, the CLI reports `FAI0008`
+  and exits with status 3 without running the tests again. A requested
+  JUnit report records the lost result as an error.
 - Dependency resolution and lock checks now run in Fai. The solver shares
   version and source rules between fresh selections and frozen builds, and
   keeps each root's candidate cache separate. Fai selects update targets

@@ -503,7 +503,7 @@ isolated worker spawned by the daemon (capabilities provided by the host).
 
 If the daemon is unavailable before submission, the CLI can run locally. After
 submission may have started, a lost result is `FAI0008` (exit `3`) and the program
-is not restarted. The same no-replay rule applies to `build` and writing `fmt`
+is not restarted. The same no-replay rule applies to `test`, `build` and writing `fmt`
 requests. A live daemon reaps a run worker when its client disconnects, including
 while the program is silent.
 
@@ -543,6 +543,10 @@ in a supervised isolated worker, so a body that traps on a generated input fails
   as its worker frame arrives (`TestEvent`, from the daemon), before later
   contracts finish. An acknowledged result is emitted once, including when a
   later contract crashes or times out and the worker resumes after it.
+  If the daemon connection fails after submission, the client reports
+  `FAI0008` and exits with status `3`. Cases may already have performed
+  effects, so the client never reruns the suite automatically. With `--junit`,
+  the client writes an unsuccessful report for the lost result.
 - **Output (json):** the test report uses **`schemaVersion: 2`** (diagnostic and
   other command schemas remain unchanged). The envelope retains `total`,
   `passed`, `notRun`, `seed`, `config`, `summary`, `events`, `diagnostics`, and `ok`,
@@ -887,7 +891,7 @@ shows dependency progress and failures in its status bar.
   not have a general disconnect-cancellation guarantee; their normal resource
   limits and result-delivery failures still apply.
 - **No replay after uncertain execution:** the CLI does not automatically rerun
-  a submitted `Run`, `Build`, or writing `Fmt` when its result is lost. It reports
+  a submitted `Run`, `Test`, `Build`, or writing `Fmt` when its result is lost. It reports
   `FAI0008` instead of potentially repeating effects.
 
 ### 7.5 File-state sync

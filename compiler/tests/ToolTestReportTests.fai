@@ -1,0 +1,127 @@
+module ToolTestReportTests
+
+let parse raw = Result.withDefault Json.Null (Json.parse raw)
+
+let exampleEvent =
+  parse "{\"kind\":\"example\",\"status\":\"passed\",\"location\":{\"line\":3,\"column\":5},\"ordinal\":0,\"symbol\":\"A.x\",\"source\":{\"origin\":\"user\",\"file\":\"A.fai\"}}"
+
+let propertyEvent =
+  parse "{\"kind\":\"forall\",\"status\":\"timedOut\",\"ordinal\":1,\"source\":{\"origin\":\"standardLibrary\",\"file\":\"λ.fai\"}}"
+
+let namedEvent =
+  parse "{\"kind\":\"test\",\"status\":\"skipped\",\"reason\":\"x\\ny\",\"location\":{\"line\":4,\"column\":6},\"symbol\":\"suite::a\\nb\",\"source\":{\"origin\":\"user\",\"file\":\"A.fai\"},\"suite\":\"S\",\"path\":[\"suite\",\"a\\nb\"]}"
+
+let stats = parse "{\"total\":1,\"elapsedMs\":1099,\"filteredOut\":2,\"blocked\":0,\"passed\":1}"
+
+let config = parse "{\"seed\":-9,\"trials\":23,\"maxSize\":7}"
+
+let declaration = ToolData.replace "span" (Json.String "a") exampleEvent
+
+let failed = ToolData.replace "status" (Json.String "failed") exampleEvent
+
+let issue =
+  parse "{\"span\":\"a\",\"code\":\"FAI6001\",\"error\":true,\"message\":\"failed <&>\",\"display\":\"diagnostic\\n\"}"
+
+let report ok events metadata diagnostics = ToolWire.object [
+  ("ok", Json.Boolean ok),
+  ("config", config),
+  ("focused", Json.Boolean false),
+  ("summary", stats),
+  ("events", ToolWire.array identity events),
+  ("metadata", ToolWire.array identity metadata),
+  ("diagnostics", ToolWire.array identity diagnostics)
+]
+
+let xml input expected =
+  match TestJunit.document input with
+  | Err why -> Expect.fail why
+  | Ok text -> Expect.isTrue text (String.contains text expected)
+
+let missing _ =
+  let data = report true [] [] []
+  Expect.isTrue "a truncated result cannot appear successful" (Result.isErr (TestJunit.document data))
+
+let blocked _ =
+  let summary = ToolData.replace "blocked" (ToolWire.number 1) stats
+  let data = ToolData.replace "summary" summary (report false [] [declaration] [])
+  xml data "<error type=\"contract\" message=\"contract blocked before execution\">"
+
+let output _ =
+  let passed = ToolData.replace "status" (Json.String "passed") namedEvent
+  let event = ToolData.replace "output" (Json.String "λ\u{0}<>&\n") passed
+  xml (report true [event] [] []) "<system-out>λ\\u{0}&lt;&gt;&amp;&#10;</system-out>"
+
+let setup _ =
+  let data =
+    ToolWire.tagged "preparation" (Json.String "\u{1b}[1;31mfailed\u{1b}[0m λ\u{0}\u{fffe}\u{ffff}\r\n")
+  xml data "failed λ\\u{0}\\u{fffe}\\u{ffff}&#13;&#10;"
+
+let replay _ =
+  let data = ToolData.replace "diagnostics" (Json.String "") (report false [propertyEvent] [] [])
+  let result = TestConsole.summary false data
+  Expect.isTrue result (String.contains result "--seed -9 --count 23 --max-size 7" && String.contains result "2 filtered out; finished in 1.09s")
+
+let escape text =
+  let value = TestText.xml text
+  let disallowed raw = List.any (String.contains raw) [
+    "\n",
+    "\r",
+    "\t",
+    "\u{0}",
+    "\u{1b}",
+    "\u{fffe}",
+    "\u{ffff}",
+    "<",
+    ">",
+    "\"",
+    "'"
+  ]
+  Expect.isTrue "attribute values contain no raw delimiters or line breaks" (not (disallowed value))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Test presentation" [
+  Test.test "one named suite" (fun _ ->
+    Expect.equal identity "discovering 1 named suite; 4 contracts selected\n\n" (TestConsole.header 1 4 3 0 false false 1 2 3)),
+  Test.test "listing a property includes generator options" (fun _ ->
+    Expect.equal identity "listing 1 contract (0 examples, 1 property)\nseed: -1; trials per property: 2; max size: 5\n\n" (TestConsole.header 0 1 0 0 true false (-1) 2 5)),
+  Test.test "distinguish a filtered run from an empty directory" (fun _ ->
+    Expect.isTrue "no matches" (String.contains (TestConsole.header 0 0 0 1 false false 0 0 0) "no contracts matched the filter")),
+  Test.test "single-line progress" (fun _ ->
+    Expect.equal identity "test A.x [example, A.fai:3:5] ... ok\n" (TestConsole.line false exampleEvent)),
+  Test.test "a subjectless result keeps its origin and ordinal" (fun _ ->
+    Expect.equal identity "test forall [std:λ.fai: #2] ... TIMED OUT\n" (TestConsole.line false propertyEvent)),
+  Test.test "escape label and skip reason independently" (fun _ ->
+    Expect.equal identity "test suite::a\\nb [test, A.fai:4:6] ... SKIPPED (x\\ny)\n" (TestConsole.line false namedEvent)),
+  Test.test "style only the verdict" (fun _ ->
+    Expect.equal identity "test A.x [example, A.fai:3:5] ... \u{1b}[1;31mFAILED\u{1b}[0m\n" (TestConsole.line true failed)),
+  Test.test "property failures include reproduction settings" replay,
+  Test.test "escape C1 controls and preserve UTF-8" (fun _ ->
+    Expect.equal identity "λ\\u{80}\\u{9f}😀" (TestText.printable "λ\u{80}\u{9f}😀")),
+  Test.test "a passing case keeps the declaration site" (fun _ ->
+    xml (report true [
+      exampleEvent
+    ] [
+      declaration
+    ] []) "<testcase name=\"A.x::example#1\" classname=\"A.fai\" file=\"A.fai\" line=\"3\"/>"),
+  Test.test "JUnit retains millisecond precision" (fun _ ->
+    xml (report true [exampleEvent] [declaration] []) "time=\"1.099\""),
+  Test.test "an inline failure retains the escaped diagnostic" (fun _ ->
+    xml (report false [
+      failed
+    ] [
+      declaration
+    ] [
+      issue
+    ]) "<failure type=\"FAI6001\" message=\"failed &lt;&amp;&gt;\">diagnostic&#10;</failure>"),
+  Test.test "a runtime error can invalidate a passing contract" (fun _ ->
+    xml (report false [exampleEvent] [declaration] [issue]) "<error type=\"FAI6001\""),
+  Test.test "an unattached failure keeps the report unsuccessful" (fun _ ->
+    xml (report false [exampleEvent] [declaration] []) "tests=\"2\" failures=\"0\" errors=\"1\""),
+  Test.test "skip reasons preserve their original line breaks" (fun _ ->
+    xml (report true [namedEvent] [] []) "<skipped message=\"x&#10;y\"/>"),
+  Test.test "compiler errors are not skips" blocked,
+  Test.test "escaped captured output" output,
+  Test.test "preparation failures remove terminal styles" setup,
+  Test.test "reject incomplete event sets" missing,
+  Test.property "arbitrary output is safe inside an XML attribute" Test.string escape
+]

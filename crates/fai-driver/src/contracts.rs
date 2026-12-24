@@ -7,13 +7,13 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 mod candidate;
+#[cfg(feature = "rust-reference")]
 mod junit;
 mod named;
 #[cfg(feature = "rust-reference")]
 mod reference;
 mod report;
 pub use candidate::{CandidateProgress, CandidateRun, CandidateTests, prepare_candidate_tests};
-pub use junit::junit_error_report;
 #[cfg(feature = "rust-reference")]
 pub use junit::render_junit;
 pub use named::TestOptions;
@@ -21,7 +21,9 @@ pub use named::TestOptions;
 pub use named::worker as named_suite_worker;
 #[cfg(feature = "rust-reference")]
 pub use reference::*;
-pub use report::{TestSummary, render_test_event_line};
+#[cfg(feature = "rust-reference")]
+pub use report::render_test_event_line;
+pub use report::{TestDisplay, TestSummary, junit_error_report};
 
 use fai_diagnostics::{CONTRACT_ABORTED, CONTRACT_FAILED, ContractKind};
 

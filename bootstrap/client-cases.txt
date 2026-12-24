@@ -27,6 +27,7 @@ fai-cli::check::trapping_example_is_isolated_and_check_succeeds
 fai-cli::check::wrong_example_is_reported_by_check
 fai-cli::daemon::a_finished_run_does_not_wait_for_client_stdin
 fai-cli::daemon::a_mid_run_daemon_disconnect_does_not_repeat_side_effects
+fai-cli::daemon::a_mid_test_daemon_disconnect_does_not_repeat_side_effects
 fai-cli::daemon::a_passive_tap_does_not_prevent_genuine_idle_shutdown
 fai-cli::daemon::a_silent_run_worker_outlives_the_daemon_idle_timeout
 fai-cli::daemon::a_test_batch_outlives_the_daemon_idle_timeout

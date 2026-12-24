@@ -520,6 +520,13 @@ fn run_test_inner(
         fai_driver::TestOptions { list: args.list, deny_focused: args.deny_focused },
     ) {
         Ok(exit) => exit,
+        Err(error) if error.may_have_executed() => {
+            let outcome = DriverError::CommandOutcomeUnknown(error.to_string());
+            if args.junit.is_some() {
+                *junit = Some(crate::junit::preparation_error(&outcome, opts));
+            }
+            emit_error(&outcome, format, color, out, err)
+        }
         Err(daemon_error) => {
             let _ = writeln!(
                 err,
@@ -602,16 +609,16 @@ fn run_test_in_process(
         options,
     );
     drop(session);
+    let mut display = fai_driver::TestDisplay::default();
+    let mut printed = Ok(());
     let mut notify = |update: fai_driver::CandidateProgress<'_>| {
-        if matches!(format, MessageFormat::Human) {
+        if matches!(format, MessageFormat::Human) && printed.is_ok() {
             let text = match update {
-                fai_driver::CandidateProgress::Header(text) => text,
-                fai_driver::CandidateProgress::Event(event) => {
-                    fai_driver::render_test_event_line(event, color)
-                }
+                fai_driver::CandidateProgress::Header(text) => Ok(text),
+                fai_driver::CandidateProgress::Event(event) => display.line(event, color),
             };
-            let _ = out.write_all(text.as_bytes());
-            let _ = out.flush();
+            printed =
+                text.and_then(|line| out.write_all(line.as_bytes())).and_then(|()| out.flush());
         }
     };
     let run = match prepared
@@ -628,11 +635,24 @@ fn run_test_in_process(
         }
     };
     if args.junit.is_some() {
-        *junit = Some(run.junit());
+        match run.junit() {
+            Ok(xml) => *junit = Some(xml),
+            Err(error) => {
+                let _ = writeln!(err, "cannot render completed test run as JUnit: {error}");
+                return EXIT_INTERNAL;
+            }
+        }
+    }
+    if let Err(error) = printed.and_then(|()| display.finish()) {
+        let _ = writeln!(err, "cannot print completed test run: {error}");
+        return EXIT_INTERNAL;
     }
     let rendered = run.render(RenderOpts { format, color });
-    let _ = out.write_all(rendered.stdout.as_bytes());
-    let _ = err.write_all(rendered.stderr.as_bytes());
+    if out.write_all(rendered.stdout.as_bytes()).is_err()
+        || err.write_all(rendered.stderr.as_bytes()).is_err()
+    {
+        return EXIT_INTERNAL;
+    }
     rendered.exit
 }
 

@@ -1,0 +1,242 @@
+module TestJunit
+
+// Named tests bind failure details to assertion sites. Inline contracts use
+// their declaration span, including when checking failed before execution.
+type Status =
+  | Pass
+  | Failure
+  | Error
+  | Skip
+
+type Case = {
+  class : String,
+  code : String,
+  details : String,
+  file : Option String,
+  line : Option Int,
+  message : String,
+  name : String,
+  status : Status
+}
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let number = TestText.number
+
+let rows name data = ToolData.list (get name data)
+
+let flag key row = get key row = Json.Boolean true
+
+let escape = TestText.xml
+
+let integer = Int.toString
+
+let line row =
+  match get "location" row with
+  | Json.Null -> None
+  | site -> Some (number "line" site)
+
+let failure row =
+  let first = text "kind" row ++ ": " ++ text "message" row ++ "\n"
+  let site =
+    match get "location" row with
+    | Json.Null -> ""
+    | at -> "  --> " ++ text "file" row ++ ":" ++ TestText.position at ++ "\n"
+  let expected = text "expected" row
+  let actual = text "actual" row
+  let facts =
+    if expected = "" && actual = "" then
+      ""
+    else
+      "expected: " ++ expected ++ "\nactual: " ++ actual ++ "\n"
+  let context =
+    String.join "" (List.map (fun note -> ToolData.string note ++ "\n") (rows "context" row))
+  first ++ site ++ facts ++ context
+
+let named event =
+  let errors = rows "failures" event
+  let file = ToolData.string (ToolData.at ["source", "file"] event)
+  let status =
+    match text "status" event with
+    | "passed" -> Pass
+    | "failed" -> Failure
+    | "skipped" | "listed" -> Skip
+    | _ -> Error
+  let message =
+    match (get "reason" event, errors) with
+    | (Json.String reason, _) -> reason
+    | (_, first :: _) -> text "message" first
+    | _ -> ""
+  let suite =
+    match get "suite" event with
+    | Json.String name -> name
+    | _ -> "tests"
+  {
+    class = suite ++ ":" ++ file,
+    code = if status = Failure then "FAI6009" else "FAI6010",
+    details = String.join "" (List.map failure errors) ++ text "output" event,
+    file = Some file,
+    line = line event,
+    message = message,
+    name = Json.toString (get "path" event),
+    status = status
+  }
+
+let result status error =
+  match status with
+  | "passed" -> if error then (Error, "contract runtime error") else (Pass, "")
+  | "failed" -> (Failure, "contract does not hold")
+  | "crashed" -> (Error, "contract crashed")
+  | "timedOut" -> (Error, "contract timed out")
+  | "notRun" -> (Error, "contract could not run")
+  | "errored" -> (Error, "test operation failed")
+  | "skipped" -> (Skip, "test skipped")
+  | "listed" -> (Skip, "listed without execution")
+  | _ -> (Error, "contract blocked before execution")
+
+let error row = flag "error" row
+
+let order row = (text "path" row, number "start" row, text "code" row)
+
+let details diagnostics =
+  let sorted = List.sortBy (fun a b -> compare (order a) (order b)) diagnostics
+  String.join "\n" (List.map (text "display") sorted)
+
+let identityKey row =
+  let source = get "source" row
+  (text "file" source, TestText.origin source, number "ordinal" row)
+
+let inlineCase events metadata diagnostics =
+  let source = get "source" metadata
+  let file = text "file" source
+  let issue = List.find error diagnostics
+  let event = Dict.getOr Json.Null (identityKey metadata) events
+  let (status, fallback) = result (text "status" event) (Option.isSome issue)
+  let subject =
+    match get "symbol" metadata with
+    | Json.String name -> name
+    | _ -> "contract"
+  {
+    class = TestText.origin source ++ file,
+    code = Option.withDefault "contract" (Option.map (text "code") issue),
+    details = details diagnostics,
+    file = Some file,
+    line = line metadata,
+    message = Option.withDefault fallback (Option.map (text "message") issue),
+    name = subject ++ "::" ++ text "kind" metadata ++ "#" ++ integer (number "ordinal" metadata + 1),
+    status = status
+  }
+
+let runError why = {
+  class = "fai",
+  code = "tooling",
+  details = why,
+  file = None,
+  line = None,
+  message = "test run could not complete",
+  name = "test run",
+  status = Error
+}
+
+let position row =
+  let location = get "location" row
+  (text "file" row, number "line" location, number "column" location)
+
+let cases data =
+  let events = rows "events" data
+  let metadata = if flag "focused" data then [] else rows "metadata" data
+  let inline = List.filter (fun event -> text "kind" event <> "test") events
+  let leaves = List.filter (fun event -> text "kind" event = "test") events
+  let index = Dict.fromList (List.map (fun row -> (identityKey row, row)) inline)
+  let sites = Set.fromList (List.map position (List.concatMap (rows "failures") leaves))
+  let diagnostics = rows "diagnostics" data
+  let group table issue =
+    let key = text "span" issue
+    Dict.insert key (issue :: Dict.getOr [] key table) table
+  let bySpan = List.foldr (fun row acc -> group acc row) Dict.empty diagnostics
+  let attach (table, acc) meta =
+    let key = text "span" meta
+    let item = inlineCase index meta (Dict.getOr [] key table)
+    (Dict.remove key table, item :: acc)
+  let order a b = compare (identityKey a) (identityKey b)
+  let (remaining, reversed) = List.foldl attach (bySpan, []) (List.sortBy order metadata)
+  let unmatched issue =
+    Dict.member (text "span" issue) remaining && not (Set.member (position issue) sites)
+  let other = List.filter unmatched diagnostics
+  let completed = List.append (List.reverse reversed) (List.map named leaves)
+  if List.any error other then
+    List.append completed [runError (details other)]
+  else if not (flag "ok" data) && List.all (fun row -> row.status = Pass) completed then
+    List.append completed [runError "test run did not complete successfully"]
+  else
+    completed
+
+let attribute name value = " " ++ name ++ "=\"" ++ escape value ++ "\""
+
+let optional name value = Option.withDefault "" (Option.map (attribute name) value)
+
+let content row =
+  let body = escape row.details
+  let message = attribute "message" row.message
+  match row.status with
+  | Pass -> "      <system-out>" ++ body ++ "</system-out>\n"
+  | Skip -> "      <skipped" ++ message ++ "/>\n"
+  | Failure | Error ->
+    let tag = if row.status = Failure then "failure" else "error"
+    "      <" ++ tag ++ attribute "type" row.code ++ message ++ ">" ++ body ++ "</" ++ tag ++ ">\n"
+
+render : Case -> String
+let render row =
+  let open = "    <testcase" ++ attribute "name" row.name ++ attribute "classname" row.class
+  let site = optional "file" row.file ++ optional "line" (Option.map integer row.line)
+  if row.status = Pass && row.details = "" then
+    open ++ site ++ "/>\n"
+  else
+    open ++ site ++ ">\n" ++ content row ++ "    </testcase>\n"
+
+let counts elapsed items =
+  let count status = integer (List.length (List.filter (fun row -> row.status = status) items))
+  attribute "tests" (integer (List.length items)) ++ attribute "failures" (count Failure) ++ attribute "errors" (count Error) ++ attribute "skipped" (count Skip) ++ attribute "time" (TestText.seconds true elapsed)
+
+let properties data =
+  let config = get "config" data
+  let summary = get "summary" data
+  let property name value =
+    "      <property" ++ attribute "name" name ++ attribute "value" (integer value) ++ "/>\n"
+  let setting name = property name (number name config)
+  let selection =
+    property "selected" (number "total" summary) ++ property "filteredOut" (number "filteredOut" summary)
+  "    <properties>\n" ++ setting "seed" ++ setting "trials" ++ setting "maxSize" ++ selection ++ "    </properties>\n"
+
+let suite millis properties items =
+  let tally = counts millis items
+  let start =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites" ++ tally ++ ">\n  <testsuite name=\"fai test\"" ++ tally ++ ">\n"
+  let body = String.join "" (List.map render items)
+  start ++ properties ++ body ++ "  </testsuite>\n</testsuites>\n"
+
+let validated data =
+  let fields =
+    JsonDecode.succeed (fun _ _ _ _ _ _ total blocked ->
+      (total, blocked)) |> JsonDecode.andMap (JsonDecode.field "ok" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "focused" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "metadata" (JsonDecode.list JsonDecode.value)) |> JsonDecode.andMap (JsonDecode.field "events" (JsonDecode.list JsonDecode.value)) |> JsonDecode.andMap (JsonDecode.field "diagnostics" (JsonDecode.list JsonDecode.value)) |> JsonDecode.andMap (JsonDecode.at [
+      "summary",
+      "elapsedMs"
+    ] JsonDecode.int) |> JsonDecode.andMap (JsonDecode.at [
+      "summary",
+      "total"
+    ] JsonDecode.int) |> JsonDecode.andMap (JsonDecode.at ["summary", "blocked"] JsonDecode.int)
+  match ToolWire.decode fields data with
+  | Err reason -> Err reason
+  | Ok (total, blocked) ->
+    if blocked < 0 || total < blocked || total - blocked <> List.length (rows "events" data) then
+      Err "incomplete JUnit input"
+    else
+      Ok (suite (number "elapsedMs" (get "summary" data)) (properties data) (cases data))
+
+internal document : Json.Value -> Result String String
+let document data =
+  match get "preparation" data with
+  | Json.String why -> Ok (suite 0 "" [runError (TestText.unstyled why)])
+  | _ -> validated data

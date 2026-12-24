@@ -24,7 +24,6 @@ pub struct CandidateTests {
     job: Detached,
     coordinates: Locations,
     config: TestConfig,
-    list: bool,
     started: Instant,
 }
 
@@ -83,7 +82,7 @@ pub fn prepare_candidate_tests(
     request.args = &args;
     request.native = Some(&deps);
     let (job, coordinates) = detach(session, request).map_err(crate::project::message_error)?;
-    Ok(CandidateTests { job, coordinates, config, started, list: options.list })
+    Ok(CandidateTests { job, coordinates, config, started })
 }
 
 #[derive(Deserialize)]
@@ -99,7 +98,9 @@ struct Declaration {
 #[derive(Deserialize)]
 struct Header {
     blocked: bool,
-    suites: usize,
+    #[serde(rename = "suites")]
+    _suites: usize,
+    text: String,
     total: usize,
     examples: usize,
     filtered: usize,
@@ -383,7 +384,7 @@ impl CandidateTests {
         let data = self.job.execute(&mut |value| {
             let update: Update = serde_json::from_value(value).map_err(|e| e.to_string())?;
             match update {
-                Update::Header(start) => {
+                Update::Header(mut start) => {
                     if header.is_some()
                         || start.examples > start.total
                         || start.total != start.declarations.len()
@@ -392,16 +393,7 @@ impl CandidateTests {
                     {
                         return Err("inconsistent test header".into());
                     }
-                    let text = super::report::header(
-                        start.suites,
-                        start.total,
-                        start.examples,
-                        start.filtered,
-                        self.list,
-                        start.blocked,
-                        self.config,
-                    );
-                    notify(CandidateProgress::Header(text));
+                    notify(CandidateProgress::Header(std::mem::take(&mut start.text)));
                     header = Some(start);
                 }
                 Update::Event(row) => {
@@ -517,9 +509,8 @@ impl CandidateTests {
 
 impl CandidateRun {
     /// Render the shared JUnit format using the detached revision.
-    #[must_use]
-    pub fn junit(&self) -> String {
-        super::junit::render_cases(self.metadata.iter(), &self.map, &self.outcome)
+    pub fn junit(&self) -> std::io::Result<String> {
+        super::report::junit(&self.metadata, &self.outcome, &self.map)
     }
 
     /// Render the public test schema or human report with stable coordinates.
@@ -538,7 +529,18 @@ impl CandidateRun {
                     }
                 }
             }
-            OutputFormat::Human => self.outcome.render_human(&self.map, options.color),
+            OutputFormat::Human => {
+                match super::report::summary(&self.outcome, &self.map, options.color) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        return Rendered {
+                            stdout: String::new(),
+                            stderr: format!("cannot render completed test run: {error}\n"),
+                            exit: crate::EXIT_INTERNAL,
+                        };
+                    }
+                }
+            }
         };
         Rendered { stdout, stderr: String::new(), exit: if self.outcome.ok { 0 } else { 1 } }
     }

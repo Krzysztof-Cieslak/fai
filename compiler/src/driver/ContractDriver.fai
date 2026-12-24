@@ -462,11 +462,19 @@ let header send settings sites blocked locations =
     let inline = List.filter (fun site -> site.kind <> "case") sites
     let selected = List.filter (fun site -> chosen settings (single site)) inline
     let examples = List.filter (fun site -> site.kind = "example") selected
+    let total = List.length selected
+    let concrete = List.length examples
+    let suites = List.length named
+    let filtered = List.length inline - total
+    let options = settings.options
+    let text =
+      TestConsole.header suites total concrete filtered options.list blocked options.seed options.trials options.size
     send (frame "header" (JsonText.object [
-      ("suites", Int.toString (List.length named)),
-      ("total", Int.toString (List.length selected)),
-      ("examples", Int.toString (List.length examples)),
-      ("filtered", Int.toString (List.length inline - List.length selected)),
+      ("suites", Int.toString suites),
+      ("total", Int.toString total),
+      ("examples", Int.toString concrete),
+      ("filtered", Int.toString filtered),
+      ("text", JsonText.string text),
       ("blocked", JsonText.boolean blocked),
       ("declarations", JsonText.array (List.map declaration selected)),
       ("locations", locations)
