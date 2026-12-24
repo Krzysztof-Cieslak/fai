@@ -44,6 +44,11 @@ the original manifest documents, source checksums and atomic publication.
 portability rules, the prior release for each package and public API changes.
 The host resolves member handles, verifies Git refs and retains the journal.
 The Fai process must finish cleanly before the host publishes the receipt.
+`PackageRoots` chooses workspace members, targets and executable identities.
+`PackageLayout` filters directory entries before the native host descends,
+then assigns the complete inventory to library, test and executable scopes.
+The host checks every returned path against that inventory and maps failures
+to their original manifest fields. A dependency supplies only its library.
 
 `EditorSession` owns each language server's open documents, saved example
 results and project restoration generation. `EditorRequest` decodes requests,

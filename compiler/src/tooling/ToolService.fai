@@ -11,6 +11,7 @@ let run fs console args =
     | ["resolve"] -> PackageProtocol.serve console input
     | ["package"] -> ToolWire.reply console (PackageActions.handle input)
     | ["publication"] -> PackagePublication.serve console input
+    | ["layout"] -> PackageLayout.serve console input
     | ["lsp"] -> EditorSession.serve console input
     | ["daemon"] -> DaemonControl.serve console input
     | _ -> ToolWire.reply console (Err "unknown tooling operation")

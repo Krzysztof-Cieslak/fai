@@ -1,13 +1,18 @@
+//! Source ownership and located manifest diagnostics from the installed package manager.
+
 use fai_diagnostics::Diagnostic;
 use fai_package::{ManifestDocument, PackagePath, SourcePlan, TargetPlatform};
 use fai_span::SourceId;
 
+mod support;
+
 const BASE: &str = "manifest-version = 1\n[package]\nname = 'demo'\nversion = '0.1.0'\n";
 
 fn plan(text: &str, target: &str, files: &[&str]) -> Result<SourcePlan, Vec<Diagnostic>> {
+    support::activate();
     let document = ManifestDocument::parse(SourceId::new(0), text).unwrap();
     let files = files.iter().map(|file| PackagePath::parse(file).unwrap()).collect::<Vec<_>>();
-    SourcePlan::build(&document, &TargetPlatform::parse(target).unwrap(), &files)
+    fai_driver::source_layout(&document, &TargetPlatform::parse(target).unwrap(), &files, true)
 }
 
 fn linux(text: &str, files: &[&str]) -> SourcePlan {
@@ -156,4 +161,36 @@ fn file_inventory_order_and_duplicates_do_not_change_the_plan() {
     let ordered = linux(BASE, &["src/A.fai", "src/B.fai", "src/Main.fai"]);
     let shuffled = linux(BASE, &["src/Main.fai", "src/B.fai", "src/A.fai", "src/B.fai"]);
     assert_eq!(ordered, shuffled);
+}
+
+#[test]
+fn dependencies_receive_no_tests_or_executable_sources() {
+    support::activate();
+    let text =
+        format!("{BASE}default-run = 'extra'\n[[bin]]\nname = 'extra'\npath = 'extra.fai'\n");
+    let document = ManifestDocument::parse(SourceId::new(0), &text).unwrap();
+    let files = ["src/Api.fai", "tests/ApiTests.fai", "src/Main.fai"]
+        .map(|path| PackagePath::parse(path).unwrap());
+    let target = TargetPlatform::parse("x86_64-unknown-linux-gnu").unwrap();
+    let result = fai_driver::source_layout(&document, &target, &files, false).unwrap();
+    assert_eq!(names(&result.library), ["src/Api.fai"]);
+    assert!(
+        result.tests.is_empty() && result.executables.is_empty() && result.default_run.is_none()
+    );
+}
+
+#[test]
+fn multiple_diagnostics_keep_each_binarys_own_source_location() {
+    let text = format!(
+        "{BASE}[[bin]]\nname = 'two'\npath = 't/Second.fai'\n[[bin]]\nname = 'one'\npath = 't/First.fai'\n"
+    );
+    let issues = plan(&text, "x86_64-unknown-linux-gnu", &[]).unwrap_err();
+    let fields: Vec<_> = issues
+        .iter()
+        .map(|issue| {
+            let span = issue.primary;
+            &text[span.start().to_usize()..span.end().to_usize()]
+        })
+        .collect();
+    assert_eq!(fields, ["'t/First.fai'", "'t/Second.fai'"]);
 }

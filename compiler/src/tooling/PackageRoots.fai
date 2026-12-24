@@ -1,0 +1,69 @@
+module PackageRoots
+
+// The host canonicalizes native paths before lookup. An existing directory
+// takes precedence over a package name and must itself be a workspace member.
+let only reason candidates =
+  match candidates with
+  | [(index, _)] -> Ok index
+  | _ -> Err reason
+
+let enumerate rows = List.zip (List.range 0 (List.length rows)) rows
+
+internal member : String -> Option String -> List (String * Option String) -> Result Int String
+let member selector path roots =
+  let matches (_, (directory, name)) =
+    match path with
+    | Some canonical -> directory = canonical
+    | None -> name = Some selector
+  let message = "package selector `" ++ selector ++ "` must identify exactly one workspace member"
+  only message (List.filter matches (enumerate roots))
+
+internal executable : Option String -> Option (String * String) -> List (String * String) -> Result Int String
+let executable binary defaultRun entries =
+  let matches (_, (package, name)) =
+    match binary with
+    | Some key -> name = key
+    | None -> defaultRun = Some (package, name)
+  let message = "select exactly one executable with --package/--bin or configure default-run"
+  only message (List.filter matches (enumerate entries))
+
+internal matrix : Bool -> Bool -> String -> List String -> List String -> List String * Bool
+let matrix metadata single host declared requested =
+  match requested with
+  | _ :: _ -> (requested, true)
+  | [] ->
+    if metadata && not (List.isEmpty declared) then
+      (declared, false)
+    else
+      ([host], single && not metadata)
+
+let tuple a b = JsonDecode.map2 (fun x y -> (x, y)) (JsonDecode.index 0 a) (JsonDecode.index 1 b)
+
+let pair = tuple JsonDecode.string JsonDecode.string
+
+let memberInput =
+  let root = tuple JsonDecode.string (JsonDecode.nullable JsonDecode.string)
+  JsonDecode.succeed member |> JsonDecode.andMap (JsonDecode.field "selector" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "path" (JsonDecode.nullable JsonDecode.string)) |> JsonDecode.andMap (JsonDecode.field "roots" (JsonDecode.list root))
+
+let entryInput =
+  JsonDecode.succeed executable |> JsonDecode.andMap (JsonDecode.field "name" (JsonDecode.nullable JsonDecode.string)) |> JsonDecode.andMap (JsonDecode.field "default" (JsonDecode.nullable pair)) |> JsonDecode.andMap (JsonDecode.field "entries" (JsonDecode.list pair))
+
+let matrixInput =
+  JsonDecode.succeed matrix |> JsonDecode.andMap (JsonDecode.field "metadata" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "single" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "host" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "declared" (JsonDecode.list JsonDecode.string)) |> JsonDecode.andMap (JsonDecode.field "requested" (JsonDecode.list JsonDecode.string))
+
+let answer selection =
+  match selection with
+  | Ok index -> ToolWire.tagged "Ok" (ToolWire.number index)
+  | Err message -> ToolWire.tagged "Err" (Json.String message)
+
+internal handle : String -> Json.Value -> Result Json.Value String
+let handle name input =
+  match name with
+  | "member" -> Result.map answer (ToolWire.decode memberInput input)
+  | "entry" -> Result.map answer (ToolWire.decode entryInput input)
+  | "matrix" ->
+    Result.map (fun (targets, strict) -> Json.Array [|
+      ToolWire.array Json.String targets,
+      Json.Boolean strict
+    |]) (ToolWire.decode matrixInput input)
+  | _ -> Err "unknown package selection"

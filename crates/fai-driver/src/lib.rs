@@ -81,6 +81,7 @@ mod packages;
 mod publish;
 mod solver;
 mod toolchains;
+pub use project::layout::source_layout;
 pub use project::required_project_compiler;
 pub use publish::{ApiChange, PublishOptions, PublishOutput, PublishedPackage, publish};
 pub use solver::resolve_graph;

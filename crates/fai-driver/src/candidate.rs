@@ -50,6 +50,16 @@ pub fn active() -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn activate_for_tests() {
+    static COMPILER: std::sync::Once = std::sync::Once::new();
+    COMPILER.call_once(|| {
+        let client = std::env::var_os("FAI_BOOTSTRAP_TEST_CLIENT").unwrap();
+        let root = std::path::Path::new(&client).parent().unwrap().parent().unwrap();
+        activate_at(root).unwrap();
+    });
+}
+
+#[cfg(test)]
 pub(crate) fn source_identity(session: &crate::Session, file: fai_db::SourceFile) -> blake3::Hash {
     transport::fingerprint(session, &transport::Request::new("check", &[file]))
         .expect("registered workspace input")

@@ -1,6 +1,6 @@
 # fai-package
 
-`resolve_graph` selects one source per logical package for a root/compiler/target
+`fai_driver::resolve_graph` selects one source per logical package for a root/compiler/target
 request. Source providers supply immutable candidate metadata and branch snapshots.
 The resolver combines the root's normal/development constraints, follows only
 normal edges in consumed packages, and supports conservative, targeted-update,
@@ -13,8 +13,8 @@ retains unrelated selections; local baselines record shared selections per key.
 Filesystem publication and exact source retrieval belong to `fai-package-store`.
 
 Pure project metadata for Fai's package system. The crate validates manifests,
-package source identities, version requirements, platform declarations, and source
-ownership without filesystem access or compiler database queries.
+package source identities, version requirements and platform declarations
+without filesystem access or compiler database queries.
 
 `ManifestDocument::parse` accepts a versioned package/workspace manifest or a
 legacy native-only document. `parse_local` restricts personal configuration to
@@ -22,11 +22,12 @@ root overrides. Errors are ordinary located Fai diagnostics, including secondary
 locations for conflicts. Semantic `Manifest` values are independent of text
 offsets; `ManifestDocument::location` retains the source side table.
 
-`SourcePlan::build` takes the parsed document, a target, and an explicit inventory
-of package-relative files. It selects shared library modules, isolated executable
-entries, and test modules while excluding inactive platform subtrees and nested
-packages. The caller owns file enumeration and physical symlink-containment
-checks.
+`fai_driver::source_layout` sends the parsed document's source settings,
+target and inventory of package-relative paths to `PackageLayout` in the
+installed Fai compiler. It returns a `SourcePlan` for library modules,
+isolated executable entries and tests. Native enumeration checks physical
+symlink containment. Run the installed-client tests with
+`cargo test -p fai-driver --test layout` using `FAI_BOOTSTRAP_TEST_CLIENT`.
 
 `with_package_version` prepares a new validated document while retaining comments.
 It does not write files. Git retrieval, graph resolution, lockfile transactions,

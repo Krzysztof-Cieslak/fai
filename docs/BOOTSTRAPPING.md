@@ -2,8 +2,11 @@
 
 **0.3.0-alpha** uses the Fai-written incremental, optimizing compiler by
 default. Fai 0.2.0 is the final Rust compiler and remains the stable channel.
-The alpha keeps native tooling around the compiler. Stable 0.3.0 is reserved
-for the migration of that tooling to Fai.
+The published alpha keeps native tooling around the compiler. Stable 0.3.0
+is reserved for the migration of that tooling to Fai. Current source builds
+include the [Fai tools](../compiler/README.md#installed-tools) in the same
+verified compiler image. The host supplies installation and workspace
+services, process supervision, native transports and storage.
 
 Start with [the build instructions](DEVELOPMENT.md#building-the-self-hosted-compiler).
 The [pinned 0.3.0-alpha manifest](../bootstrap/producer.json) identifies the

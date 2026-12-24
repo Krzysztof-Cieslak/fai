@@ -1,6 +1,6 @@
 //! Pure package metadata, source identities, and span-preserving project manifests.
 //!
-//! Parsing and source planning take explicit inputs and perform no filesystem,
+//! Parsing and metadata checks take explicit inputs and perform no filesystem,
 //! network, or compiler-database operations. Semantic models exclude source spans;
 //! their document retains locations for diagnostics and comment-preserving edits.
 

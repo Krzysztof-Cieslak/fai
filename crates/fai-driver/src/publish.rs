@@ -899,7 +899,7 @@ fn api(
             }
         }
     }
-    let plan = fai_package::SourcePlan::build_library(&document, target, &inventory)
+    let plan = crate::source_layout(&document, target, &inventory, false)
         .map_err(|_| fail("cannot inspect API source layout"))?;
     let mut result = BTreeMap::new();
     let mut complete = true;
@@ -1100,18 +1100,9 @@ mod tests {
         version
     }
 
-    fn activate() {
-        static COMPILER: std::sync::Once = std::sync::Once::new();
-        COMPILER.call_once(|| {
-            let client = std::env::var_os("FAI_BOOTSTRAP_TEST_CLIENT").unwrap();
-            let root = std::path::Path::new(&client).parent().unwrap().parent().unwrap();
-            crate::candidate::activate_at(root).unwrap();
-        });
-    }
-
     #[test]
     fn minor_bump_resets_patch() {
-        activate();
+        crate::candidate::activate_for_tests();
         assert_eq!(
             next_version(&PackageVersion::parse("1.2.3").unwrap(), "minor").unwrap().to_string(),
             "1.3.0"
@@ -1120,7 +1111,7 @@ mod tests {
 
     #[test]
     fn overflowing_patch_is_a_diagnostic_error() {
-        activate();
+        crate::candidate::activate_for_tests();
         assert!(
             next_version(&PackageVersion::parse("1.2.18446744073709551615").unwrap(), "patch")
                 .is_err()
@@ -1129,7 +1120,7 @@ mod tests {
 
     #[test]
     fn prerelease_bumps_require_exact_intent() {
-        activate();
+        crate::candidate::activate_for_tests();
         assert!(next_version(&PackageVersion::parse("1.0.0-rc.1").unwrap(), "patch").is_err());
     }
 }

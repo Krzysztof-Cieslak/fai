@@ -378,6 +378,13 @@ with the compiler. Test the command grammar and dispatch decisions with
 The native client and its in-process tests require a matching installation
 even for `--help`. Tooling dependencies are pinned under `compiler/` so
 compiler development remains independent of the `packages/` workspace.
+For package-manager changes, `ToolRootTests.fai` and `ToolLayoutTests.fai`
+exercise membership and source ownership. `ToolPolicyTests.fai`,
+`ToolPackageTests.fai` and `ToolPublicationTests.fai` cover target selection,
+resolution and publication decisions. With the installed client configured,
+`cargo test --locked --profile ci -p fai-driver --test layout --test
+package_commands` checks the native boundary. `cargo test --locked --profile
+ci -p fai-cli --test publish` uses disposable Git repositories.
 For language server changes, run `fai --no-local --frozen -C compiler test
 tests/ToolEditorTests.fai`. With a rebuilt installation, run `cargo nextest
 run --locked --cargo-profile ci --profile unit -p fai-lsp` to exercise

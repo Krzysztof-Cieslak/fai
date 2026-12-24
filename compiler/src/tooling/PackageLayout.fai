@@ -1,0 +1,253 @@
+module PackageLayout
+
+// Paths here have already been normalized against an explicit package root.
+// The host owns native spelling, inventory reads and symlink containment.
+internal type Root = { active : Bool, path : String, tests : Bool }
+
+internal type Binary = { name : String, path : String }
+
+internal type Configuration = {
+  auto : Bool,
+  binaries : List Binary,
+  defaultRun : Option String,
+  name : String,
+  platform : List Root,
+  source : String,
+  targets : Bool,
+  tests : String,
+  vendor : Option String
+}
+
+type Entry = { field : String, path : String }
+
+internal opaque type Context = {
+  config : Configuration,
+  entries : Dict String Entry,
+  entryPaths : Set String,
+  main : String,
+  roots : List Root
+}
+
+internal type Executable = { entry : String, name : String, sources : List String }
+
+internal type Selection = {
+  defaultRun : Option String,
+  executables : List Executable,
+  library : List String,
+  tests : List String
+}
+
+internal type Problem = { field : String, message : String }
+
+internal configure : Configuration -> Context
+let configure config =
+  let main = if config.source = "." then "Main.fai" else config.source ++ "/Main.fai"
+  let entry (index, table) row =
+    let field = "bin[" ++ Int.toString index ++ "].path"
+    (index + 1, Dict.insert row.name { field = field, path = row.path } table)
+  let (_, entries) = List.foldl entry (0, Dict.empty) config.binaries
+  let paths = Set.fromList (List.map (fun row -> row.path) config.binaries)
+  {
+    config = config,
+    entries = entries,
+    entryPaths = if config.auto then Set.insert main paths else paths,
+    main = main,
+    roots = {
+      active = true,
+      path = config.source,
+      tests = false
+    } :: { active = true, path = config.tests, tests = true } :: config.platform
+  }
+
+let within path root =
+  root = "." || path = root || String.take (String.length root + 1) path = root ++ "/"
+
+let excluded ctx path =
+  within path ".fai" || Option.withDefault false (Option.map (within path) ctx.config.vendor)
+
+// A more specific directory reserves its whole subtree even when inactive.
+// For multiple declarations at one depth, prefer the first active one.
+let owner ctx path =
+  let select (width, active) root =
+    let size = if root.path = "." then 0 else String.length root.path
+    if size < width || not (within path root.path) then
+      (width, active)
+    else if width = size && Option.isSome active then
+      (width, active)
+    else
+      (size, if root.active then Some root else None)
+  let (_, selected) = List.foldl select (-1, None) ctx.roots
+  selected
+
+internal relevant : Context -> String -> Bool
+let relevant ctx path =
+  let active root = root.active && (ctx.config.targets || not root.tests)
+  if excluded ctx path then
+    false
+  else if Set.member path ctx.entryPaths then
+    ctx.config.targets
+  else if ctx.config.targets && List.any (fun binary ->
+    within binary.path path) ctx.config.binaries then
+    true
+  else if List.any (fun root -> active root && within root.path path) ctx.roots then
+    true
+  else
+    Option.withDefault false (Option.map active (owner ctx path))
+
+let packageDirectory path =
+  match List.reverse (String.split "/" path) with
+  | "fai.toml" :: first :: rest -> [String.join "/" (List.reverse (first :: rest))]
+  | _ -> []
+
+let entries ctx inventory =
+  if not ctx.config.targets then
+    Dict.empty
+  else if ctx.config.auto && Set.member ctx.main inventory && not (Dict.member ctx.config.name ctx.entries) && not (List.any (fun row ->
+    row.path = ctx.main) ctx.config.binaries) then
+    Dict.insert ctx.config.name { field = "package.source-dir", path = ctx.main } ctx.entries
+  else
+    ctx.entries
+
+let validate ctx inventory hidden active =
+  let check (name, entry) =
+    let problem message = [
+      {
+        field = entry.field,
+        message = "executable `" ++ name ++ "` entry `" ++ entry.path ++ "` " ++ message
+      }
+    ]
+    if not (Set.member entry.path inventory) then
+      problem "is missing"
+    else if hidden entry.path then problem "is outside this package's source ownership" else []
+  let missing =
+    match ctx.config.defaultRun with
+    | Some name ->
+      if ctx.config.targets && not (Dict.member name active) then
+        [
+          {
+            field = "package.default-run",
+            message = "default-run names unknown executable `" ++ name ++ "`"
+          }
+        ]
+      else
+        []
+    | None -> []
+  List.append (List.concatMap check (Dict.toList active)) missing
+
+internal select : Context -> List String -> Result Selection (List Problem)
+let select ctx files =
+  let inventory = Set.fromList files
+  let nested = List.concatMap packageDirectory files
+  let hidden path = excluded ctx path || List.any (within path) nested
+  let active = entries ctx inventory
+  match validate ctx inventory hidden active with
+  | _ :: _ as problems -> Err problems
+  | [] ->
+    let add path (library, tests) =
+      if String.drop (String.length path - 4) path <> ".fai" || Set.member path ctx.entryPaths || hidden path then
+        (library, tests)
+      else
+        match owner ctx path with
+        | Some root ->
+          if not root.tests then
+            (path :: library, tests)
+          else if ctx.config.targets then (library, path :: tests) else (library, tests)
+        | None -> (library, tests)
+    let (library, tests) = List.foldr add ([], []) (Set.toList inventory)
+    let executable (name, row) = {
+      entry = row.path,
+      name = name,
+      sources = List.sort (row.path :: library)
+    }
+    let defaultRun =
+      match (ctx.config.defaultRun, Dict.keys active) with
+      | (_, []) -> None
+      | (None, [name]) -> Some name
+      | (other, _) -> other
+    Ok {
+      defaultRun = defaultRun,
+      executables = List.map executable (Dict.toList active),
+      library = library,
+      tests = tests
+    }
+
+let strings name = JsonDecode.field name (JsonDecode.list JsonDecode.string)
+
+let string name = JsonDecode.field name JsonDecode.string
+
+let flag name = JsonDecode.field name JsonDecode.bool
+
+let optional name = JsonDecode.field name (JsonDecode.nullable JsonDecode.string)
+
+let binary =
+  JsonDecode.map2 (fun name path -> { name = name, path = path }) (string "name") (string "path")
+
+let root =
+  JsonDecode.succeed (fun path active tests -> {
+    active = active,
+    path = path,
+    tests = tests
+  }) |> JsonDecode.andMap (string "path") |> JsonDecode.andMap (flag "active") |> JsonDecode.andMap (flag "tests")
+
+let configuration =
+  let read name source tests vendor auto defaultRun targets platform binaries = configure {
+    auto = auto,
+    binaries = binaries,
+    defaultRun = defaultRun,
+    name = name,
+    platform = platform,
+    source = source,
+    targets = targets,
+    tests = tests,
+    vendor = vendor
+  }
+  JsonDecode.succeed read |> JsonDecode.andMap (string "name") |> JsonDecode.andMap (string "source") |> JsonDecode.andMap (string "tests") |> JsonDecode.andMap (optional "vendor") |> JsonDecode.andMap (flag "auto") |> JsonDecode.andMap (optional "defaultRun") |> JsonDecode.andMap (flag "targets") |> JsonDecode.andMap (JsonDecode.field "platform" (JsonDecode.list root)) |> JsonDecode.andMap (JsonDecode.field "binaries" (JsonDecode.list binary))
+
+let encode selection =
+  let paths = ToolWire.array Json.String
+  let binary item = ToolWire.object [
+    ("name", Json.String item.name),
+    ("entry", Json.String item.entry),
+    ("sources", paths item.sources)
+  ]
+  let problem row = ToolWire.object [
+    ("field", Json.String row.field),
+    ("message", Json.String row.message)
+  ]
+  match selection with
+  | Err problems -> ToolWire.tagged "Err" (ToolWire.array problem problems)
+  | Ok result ->
+    ToolWire.tagged "Ok" (ToolWire.object [
+      ("library", paths result.library),
+      ("tests", paths result.tests),
+      ("executables", ToolWire.array binary result.executables),
+      ("defaultRun", ToolWire.option Json.String result.defaultRun)
+    ])
+
+let handle prior input =
+  match (ToolData.text "action" input, prior) with
+  | (("member" | "entry" | "matrix") as name, None) ->
+    Result.map (fun value -> (None, value)) (PackageRoots.handle name input)
+  | ("configure", _) ->
+    Result.map (fun config -> (Some config, Json.Null)) (ToolWire.decode configuration input)
+  | ("scan", Some ctx) ->
+    Result.map (fun paths ->
+      (prior, ToolWire.array (fun path ->
+        Json.Boolean (relevant ctx path)) paths)) (ToolWire.decode (strings "files") input)
+  | ("select", Some ctx) ->
+    Result.map (fun files ->
+      (None, encode (select ctx files))) (ToolWire.decode (strings "files") input)
+  | _ -> Err "expected a package source configuration"
+
+let loop console prior input =
+  match handle prior input with
+  | Err why -> ToolWire.reply console (Err why)
+  | Ok (next, output) ->
+    let _ = ToolWire.reply console (Ok output)
+    match ToolWire.read console with
+    | Ok None -> ()
+    | Err why -> ToolWire.reply console (Err why)
+    | Ok (Some request) -> loop console next request
+
+internal serve : Console -> Json.Value -> Unit / { Console }
+let serve console input = loop console None input

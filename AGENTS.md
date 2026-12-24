@@ -8,7 +8,8 @@
 > to that implementation. Do not rebuild it in CI or change it to match Fai.
 > Read `docs/BOOTSTRAPPING.md` and `docs/DEVELOPMENT.md` before compiler work.
 > `compiler/src/tooling` owns the client grammar, help, validation and command
-> selection, dependency search, code intelligence, the language server and daemon control.
+> selection, package source ownership, resolution, publication policy,
+> code intelligence, the language server and daemon control.
 > The native host supplies process, storage, transport and workspace services.
 > The runtime and Cranelift adapter
 > remain native. Stable 0.3.0 is reserved for the tooling migration.
