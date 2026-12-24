@@ -79,7 +79,20 @@ impl Host {
             candidate::editor_read(&self.session, file, &json!(query))?
         };
         let mut ids = BTreeSet::new();
-        source_ids(&value, &mut ids);
+        // Hover, hints, tokens and signatures already have their open
+        // document. Only operations returning workspace locations need URIs.
+        if matches!(
+            query,
+            Query::Definition { .. }
+                | Query::References { .. }
+                | Query::Prepare { .. }
+                | Query::Rename { .. }
+                | Query::Actions { .. }
+                | Query::Outline
+                | Query::Symbols { .. }
+        ) {
+            source_ids(&value, &mut ids);
+        }
         let files = ids.into_iter().filter_map(|id| self.snapshot(id)).collect();
         let mut packet = serde_json::Map::new();
         packet.insert("files".into(), Value::Array(files));

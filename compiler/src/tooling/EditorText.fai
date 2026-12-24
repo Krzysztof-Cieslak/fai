@@ -62,7 +62,9 @@ let lineOf starts byte lo hi =
     else
       lineOf starts byte lo mid
 
-let shiftAt points byte lo hi =
+// Checkpoints increase in both byte and UTF-16 order. Searching the latter
+// yields the number of extra bytes before a requested UTF-16 coordinate.
+let shiftAt points units target lo hi =
   if lo >= hi then
     if lo = 0 then
       0
@@ -71,11 +73,15 @@ let shiftAt points byte lo hi =
       shift
   else
     let mid = lo + (hi - lo) / 2
-    let (boundary, _) = Array.unsafeGet mid points
-    if boundary <= byte then shiftAt points byte (mid + 1) hi else shiftAt points byte lo mid
+    let (boundary, extra) = Array.unsafeGet mid points
+    let coordinate = if units then boundary - extra else boundary
+    if coordinate <= target then
+      shiftAt points units target (mid + 1) hi
+    else
+      shiftAt points units target lo mid
 
 let shift doc byte =
-  if doc.encoding = Utf8 then 0 else shiftAt doc.points byte 0 (Array.length doc.points)
+  if doc.encoding = Utf8 then 0 else shiftAt doc.points false byte 0 (Array.length doc.points)
 
 internal position : Document -> Int -> Position
 let position doc offset =
@@ -84,22 +90,33 @@ let position doc offset =
   let start = lineStart doc line
   { character = byte - start - shift doc byte + shift doc start, line = line }
 
-// Round positions inside a scalar forward to the next boundary. An
-// oversized column stops at the content end, before a CR or LF.
-let advance doc i units =
-  if units <= 0 || i >= size doc then
-    i
+// A byte column in the middle of a scalar or a UTF-16 column between a
+// surrogate pair can land on a continuation byte. Skip at most three.
+let boundary bytes i end =
+  if i >= end then
+    end
   else
-    let byte = Bytes.unsafeGet i doc.bytes
-    if byte = 10 || byte = 13 then
-      i
-    else
-      let bytes = width byte
-      let count = if doc.encoding = Utf8 then bytes else if bytes = 4 then 2 else 1
-      advance doc (i + bytes) (units - count)
+    let byte = Bytes.unsafeGet i bytes
+    if byte >= 128 && byte < 192 then boundary bytes (i + 1) end else i
 
 internal offset : Document -> Position -> Int
-let offset doc point = advance doc (lineStart doc point.line) point.character
+let offset doc point =
+  let start = lineStart doc point.line
+  if point.character <= 0 || start = size doc then
+    start
+  else
+    let end = contentEnd doc.bytes start (lineStart doc (point.line + 1))
+    if point.character >= end - start then
+      end
+    else
+      let target = start + point.character
+      let byte =
+        if doc.encoding = Utf8 || Array.length doc.points = 0 then
+          target
+        else
+          let units = target - shift doc start
+          units + shiftAt doc.points true units 0 (Array.length doc.points)
+      boundary doc.bytes byte end
 
 internal span : Document -> Int -> Int -> Range
 let span doc start end = { end = position doc end, start = position doc start }

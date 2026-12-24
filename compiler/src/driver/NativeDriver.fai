@@ -537,7 +537,7 @@ applyProject : Host -> Tools -> SessionState -> List String -> ProjectInput.Load
 let applyProject host tools state keys loaded =
   let req = loaded.request
   let paths = List.append keys (Set.toList loaded.paths)
-  let current = { state with db = WithLibrary keys loaded.db, paths = loaded.paths }
+  let current = { state with db = WithLibrary keys loaded.db, index = None, paths = loaded.paths }
   let complete next message =
     ({ current with db = WithLibrary keys next, request = state.request + 1 }, message)
   let mode =
@@ -546,7 +546,7 @@ let applyProject host tools state keys loaded =
     | ProjectInput.Objects -> ScalarWorkspace.Objects
     | _ -> ScalarWorkspace.Check
   if req.action = ProjectInput.Inspect then
-    let (db, index, reply) = ProjectInspection.run paths req.arguments loaded.db current.index
+    let (db, index, reply) = ProjectInspection.run paths req.arguments loaded.db state.index
     ({ current with db = WithLibrary keys db, index = index, request = state.request + 1 }, reply)
   else if req.action = ProjectInput.Format then
     let (next, text) = ProjectReply.format req.selected loaded.db
@@ -702,9 +702,30 @@ let inspectLibrary tools state name subject =
       ({ state with db = WithLibrary keys next, request = state.request + 1 }, reply)
   | _ -> (state, SourceDriver.failure "inspection requires a library workspace")
 
+// The native workspace serializes accesses to one live process. A repeated
+// inspection can reuse its registration table and supply only edited files.
+revisit : Host -> Tools -> SessionState -> String -> List String -> SessionReply / { FileSystem }
+let revisit host tools state encoded changed =
+  match (state.db, state.index) with
+  | (WithLibrary keys db, Some cache) ->
+    if not (ProjectInspection.current cache db) then
+      rejected None state "stale navigation snapshot"
+    else
+      match ProjectInput.revise host.fs tools.work state.paths changed db with
+      | Err reason -> rejected None state reason
+      | Ok edited ->
+        let (next, index, reply) = ProjectInspection.repeat cache encoded edited
+        (None, { state with
+          db = WithLibrary keys next,
+          index = index,
+          request = state.request + 1
+        }, reply)
+  | _ -> rejected None state "no navigation snapshot"
+
 scheduled : Host -> Tools -> SessionState -> Reading -> List String -> SessionReply / { Clock, Console, FileSystem, ProcessHost.Process }
 let scheduled host tools state pending command =
   match command with
+  | "navigate" :: encoded :: changed -> revisit host tools state encoded changed
   | ["request"] ->
     let (next, response) = project host tools state
     (None, next, response)
@@ -738,7 +759,7 @@ let scheduled host tools state pending command =
       | "build" :: first :: rest ->
         request host tools (ScalarWorkspace.Executable first) (first :: rest) state
       | _ -> (state, SourceDriver.failure "invalid session command")
-    (pending, next, reply)
+    (pending, { next with index = None }, reply)
 
 // Each line selects a complete snapshot of the workspace. Missing paths
 // remove inputs. A failed read leaves the previous snapshot intact.

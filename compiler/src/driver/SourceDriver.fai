@@ -12,14 +12,22 @@ let digest bytes =
 internal failure : String -> String
 let failure message = JsonText.object [("schemaVersion", "1"), ("error", JsonText.string message)]
 
+read : FileSystem -> Path -> Result Bytes String / { FileSystem }
+let read fs file = Result.mapError FileSystem.errorToString (fs.readBytes file 16777216)
+
 internal load : FileSystem -> String -> Result Bytes String / { FileSystem }
 let load fs path =
   match Path.fromString path with
   | Err _ -> Err "invalid source path"
-  | Ok file ->
-    match fs.readBytes file 16777216 with
-    | Err problem -> Err (FileSystem.errorToString problem)
-    | Ok bytes -> Ok bytes
+  | Ok file -> read fs file
+
+// Verbatim Windows directory names require native separators even when
+// the child is a fixed ASCII filename.
+internal loadChild : FileSystem -> String -> String -> Result Bytes String / { FileSystem }
+let loadChild fs folder name =
+  match (Path.fromString folder, Path.fromString name) with
+  | (Ok directory, Ok leaf) -> read fs (Path.join directory leaf)
+  | _ -> Err "invalid source path"
 
 let failed path message = JsonText.object [
   ("path", JsonText.string path),

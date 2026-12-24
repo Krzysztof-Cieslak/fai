@@ -61,6 +61,9 @@ to their original manifest fields. A dependency supplies only its library.
 results and project restoration generation. `EditorRequest` decodes requests,
 asks the host for workspace reads and produces one terminal reply. `EditorText`
 indexes line starts and non-ASCII boundaries for the negotiated encoding.
+Its checkpoints are ordered by both byte and UTF-16 offset. A position
+inside a scalar rounds forward and a long column stops before the line
+ending, without a linear scan from the start of the line.
 `EditorResults` converts byte spans against their own source identity and
 assembles editor responses. `EditorFormat` aligns complete lines with the
 pinned `Diff` algorithm, groups adjacent edits, and clips the requested
@@ -81,6 +84,13 @@ visibility and selection. The workspace reuses a view only at the same
 database revision and with an identical registry. A document depends on its
 source bytes as well as its typed symbol data, so an edit inside an
 unchanged span can update the text returned by `fai query docs`.
+On a repeated inspection the native host compares the full registration
+and import bindings. An unchanged registry permits a `navigate` request
+with just the operation and the keys of the edited files. Fai validates
+those keys and reads all new bytes before replacing the snapshot. A
+different source set, role, binding or intervening compilation requires a
+complete request. When documents change, the view removes their old names
+before adding any new ones, so simultaneous renames can exchange names.
 `IndexQuery` resolves names and one-based Unicode-scalar coordinates, walks
 call and dependency graphs and renders the public CLI results.
 `IndexEditor` uses the same bindings for hover, definitions, references,

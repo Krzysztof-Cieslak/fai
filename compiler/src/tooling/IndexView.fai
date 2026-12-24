@@ -126,6 +126,28 @@ let assemble files =
   let empty = { constructors = Dict.empty, definitions = Dict.empty, files = Dict.empty }
   List.foldl insert (Ok empty) files
 
+// Called only with an identical registration table. Drop old keys for every
+// changed document before adding replacements: two files can exchange names
+// in one edit. Unchanged query results share the complete document value.
+internal refresh : View -> List File -> Result View String
+let refresh view files =
+  let remove table item = Dict.remove item.key table
+  let collect (retained, changed) file =
+    match Dict.get file.meta.id view.files with
+    | Some old ->
+      if old = file then
+        (retained, changed)
+      else
+        let next = {
+          constructors = List.foldl remove retained.constructors old.doc.constructors,
+          definitions = List.foldl remove retained.definitions old.doc.definitions,
+          files = Dict.remove file.meta.id retained.files
+        }
+        (next, file :: changed)
+    | None -> (retained, file :: changed)
+  let (base, changed) = List.foldl collect (view, []) files
+  List.foldl insert (Ok base) (List.reverse changed)
+
 internal selected : View -> String -> Option File
 let selected view name =
   let consider _ file known =

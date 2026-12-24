@@ -7,6 +7,8 @@ internal opaque type Cache = {
   detail : Option Int,
   diagnostics : String,
   issues : List IndexCompletion.Issue,
+  metadata : List IndexView.Metadata,
+  paths : List String,
   registry : String,
   revision : Int,
   view : IndexView.View
@@ -38,19 +40,37 @@ let issue row = {
   signature = row.issue.signature
 }
 
-collect : Option Int -> Run -> List IndexView.File -> List IndexView.Metadata -> Run * Result IndexView.View String
-let collect detail run files pending =
+collect : Option Int -> Option IndexView.View -> Run -> List IndexView.File -> List IndexView.Metadata -> Run * Result IndexView.View String
+let collect detail previous run files pending =
   match pending with
-  | [] -> (run, IndexView.assemble files)
+  | [] ->
+    match previous with
+    | Some view -> (run, IndexView.refresh view files)
+    | None -> (run, IndexView.assemble files)
   | meta :: rest ->
     let full = not meta.standard || Some meta.id = detail
     let key = FunctionalBackend.Frontend (FunctionalQueries.Navigation meta.path full)
     let (next, answer) = FunctionalWorkspace.demand key run
     match answer with
     | FunctionalBackend.Semantic (FunctionalQueries.Navigated (Ok doc)) ->
-      collect detail next ({ doc = doc, meta = meta } :: files) rest
+      collect detail previous next ({ doc = doc, meta = meta } :: files) rest
     | FunctionalBackend.Semantic (FunctionalQueries.Navigated (Err reason)) -> (next, Err reason)
     | _ -> (next, Err ("missing document index for " ++ meta.label))
+
+let update paths descriptor metadata detail db previous =
+  let checked = FunctionalWorkspace.diagnostics paths paths db
+  let (next, result) = collect detail previous checked [] metadata
+  let store view = {
+    detail = detail,
+    diagnostics = ProjectReply.checked checked,
+    issues = List.map issue checked.output.diagnostics,
+    metadata = metadata,
+    paths = paths,
+    registry = descriptor,
+    revision = Query.revision next.db,
+    view = view
+  }
+  (next.db, Result.map store result)
 
 assemble : List String -> String -> Option Int -> Database -> Database * Result Cache String
 let assemble paths descriptor detail db =
@@ -62,26 +82,18 @@ let assemble paths descriptor detail db =
       Set.member path inputs) paths) then
       (db, Err "source registry disagrees with workspace membership")
     else
-      let checked = FunctionalWorkspace.diagnostics paths paths db
-      let (next, result) = collect detail checked [] metadata
-      let store view = {
-        detail = detail,
-        diagnostics = ProjectReply.checked checked,
-        issues = List.map issue checked.output.diagnostics,
-        registry = descriptor,
-        revision = Query.revision next.db,
-        view = view
-      }
-      (next.db, Result.map store result)
+      update paths descriptor metadata detail db None
 
 prepare : List String -> String -> Option Int -> Database -> Option Cache -> Database * Result Cache String
 let prepare paths descriptor detail db prior =
   match prior with
   | Some cache ->
-    if cache.revision = Query.revision db && cache.registry = descriptor && (detail = None || detail = cache.detail) then
+    if cache.registry <> descriptor || cache.paths <> paths then
+      assemble paths descriptor detail db
+    else if cache.revision = Query.revision db && (detail = None || detail = cache.detail) then
       (db, Ok cache)
     else
-      assemble paths descriptor detail db
+      update paths descriptor cache.metadata detail db (Some cache.view)
   | None -> assemble paths descriptor detail db
 
 let failed db reason = (db, None, SourceDriver.failure reason)
@@ -127,8 +139,7 @@ let rename paths db cache file offset name =
   | Ok (Some change) ->
     let edited = Dict.foldl FunctionalBackend.put db change.edits
     let checked = FunctionalWorkspace.diagnostics paths paths edited
-    let entries = List.map (fun row -> row.meta) (Dict.values cache.view.files)
-    let (_, result) = collect None checked [] entries
+    let (_, result) = collect None (Some cache.view) checked [] cache.metadata
     match result with
     | Err _ -> Err IndexRename.changed
     | Ok after ->
@@ -183,25 +194,33 @@ let editor paths db cache params =
   ]
   (db, Some cache, reply)
 
+let answer paths descriptor encoded db prior =
+  match operation encoded with
+  | Err reason -> failed db reason
+  | Ok (kind, params) ->
+    let detail =
+      if kind = "Editor" && ToolData.get "standard" params = Json.Boolean true then
+        Some (number "source" params)
+      else
+        None
+    let (next, result) = prepare paths descriptor detail db prior
+    match result with
+    | Err reason -> failed next reason
+    | Ok cache ->
+      match kind with
+      | "Diagnostics" -> (next, Some cache, cache.diagnostics)
+      | "Editor" -> editor paths next cache params
+      | _ -> cli paths descriptor next cache kind params
+
+internal current : Cache -> FunctionalBackend.Database -> Bool
+let current cache db = cache.revision = Query.revision db
+
+internal repeat : Cache -> String -> FunctionalBackend.Database -> FunctionalBackend.Database * Option Cache * String
+let repeat cache encoded db = answer cache.paths cache.registry encoded db (Some cache)
+
 internal run : List String -> List String -> FunctionalBackend.Database -> Option Cache -> FunctionalBackend.Database * Option Cache * String
 let run paths arguments db prior =
   match arguments with
   | [encoded, descriptor] ->
-    match operation encoded with
-    | Err reason -> failed db reason
-    | Ok (kind, params) ->
-      let current = FunctionalBackend.members paths db
-      let detail =
-        if kind = "Editor" && ToolData.get "standard" params = Json.Boolean true then
-          Some (number "source" params)
-        else
-          None
-      let (next, result) = prepare paths descriptor detail current prior
-      match result with
-      | Err reason -> failed next reason
-      | Ok cache ->
-        match kind with
-        | "Diagnostics" -> (next, Some cache, cache.diagnostics)
-        | "Editor" -> editor paths next cache params
-        | _ -> cli paths descriptor next cache kind params
+    answer paths descriptor encoded (FunctionalBackend.members paths db) prior
   | _ -> failed db "expected one inspection and a source registry"

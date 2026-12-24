@@ -1,0 +1,186 @@
+module ToolSnapshotTests
+
+let first = String.padStart 64 "a" ""
+
+let second = String.padStart 64 "b" ""
+
+let members = [first, second]
+
+let sources = Set.fromList members
+
+let fresh = FunctionalBackend.packages Dict.empty (FunctionalBackend.empty 4096)
+
+let registration key id name = ToolWire.object [
+  ("path", Json.String key),
+  ("id", ToolWire.number id),
+  ("label", Json.String name),
+  ("origin", Json.String ""),
+  ("selected", Json.Boolean true),
+  ("readOnly", Json.Boolean false),
+  ("standard", Json.Boolean false)
+]
+
+let registry =
+  Json.toString (ToolWire.array identity [
+    registration first 1 "a.fai",
+    registration second 2 "b.fai"
+  ])
+
+let symbols = "{\"Symbols\":{}}"
+
+let types = "{\"Type\":{\"target\":\"B.value\"}}"
+
+let a = "module A\npublic n : Int\nlet n = 1\n"
+
+let b = "module B\nlet value = A.n\n"
+
+let changed = "module A\npublic n : String\nlet n = \"λ\"\n"
+
+let load left right db =
+  FunctionalBackend.put second (Bytes.fromString right) (FunctionalBackend.put first (Bytes.fromString left) db)
+
+let full left right query =
+  ProjectInspection.run members [query, registry] (load left right fresh) None
+
+let read query check =
+  let (db, cache, reply) = full a b query
+  match cache with
+  | None -> Expect.fail reply
+  | Some view -> check db view reply
+
+let same db view reply =
+  let (after, retained, again) = ProjectInspection.repeat view symbols db
+  Expect.isTrue reply (ProjectInspection.current view db && Query.revision after = Query.revision db && Option.isSome retained && reply = again)
+
+let dependency db view reply =
+  let edited = load changed b db
+  let (next, cache, incremental) = ProjectInspection.repeat view types edited
+  let (_, _, clean) = full changed b types
+  match cache with
+  | None -> Expect.fail incremental
+  | Some current ->
+    let (_, _, reverted) = ProjectInspection.repeat current types (load a b next)
+    Expect.isTrue incremental (not (ProjectInspection.current view edited) && ProjectInspection.current current next && incremental = clean && incremental <> reply && String.contains incremental "String" && reverted = reply)
+
+let exchange db view reply =
+  let (next, cache, moved) = ProjectInspection.repeat view symbols (load b a db)
+  let (_, _, clean) = full b a symbols
+  Expect.isTrue moved (Option.isSome cache && clean = moved && moved <> reply && Query.revision next > Query.revision db)
+
+let rebind _ =
+  let third = String.padStart 64 "c" ""
+  let paths = [first, second, third]
+  let entries =
+    Json.toString (ToolWire.array identity [
+      registration first 1 "one/A.fai",
+      registration second 2 "app/B.fai",
+      registration third 3 "two/A.fai"
+    ])
+  let owner name uses = { dependencies = Dict.fromList uses, package = name, role = "L" }
+  let bind target db =
+    FunctionalBackend.packages (Dict.fromList [
+      (first, owner first []),
+      (second, owner second [("lib", target)]),
+      (third, owner third [])
+    ]) db
+  let source = "module B\nimport lib.A\nlet value = A.n\n"
+  let initial = FunctionalBackend.put third (Bytes.fromString changed) (load a source fresh)
+  let request target db prior = ProjectInspection.run paths [types, entries] (bind target db) prior
+  let (warm, old, before) = request first initial None
+  let (next, current, after) = request third warm old
+  let (_, _, clean) = request third initial None
+  let (_, _, reverted) = request first next current
+  Expect.isTrue after (Option.isSome old && Option.isSome current && String.contains before "Int" && String.contains after "String" && after = clean && before = reverted && before <> after)
+
+let removed db view reply =
+  let (_, cache, updated) =
+    ProjectInspection.repeat view symbols (load a "module B\nlet other = 1" db)
+  Expect.isTrue updated (Option.isSome cache && String.contains reply "B.value" && not (String.contains updated "B.value") && String.contains updated "B.other")
+
+let bad db view reply =
+  let (_, cache, failure) = ProjectInspection.repeat view "{" db
+  let (_, _, again) = ProjectInspection.repeat view symbols db
+  Expect.isTrue failure (cache = None && String.contains failure "invalid inspection" && again = reply)
+
+let rejected keys ctx =
+  match Path.toString ctx.tempRoot with
+  | Err why -> Expect.fail (Path.errorToString why)
+  | Ok dir ->
+    match ProjectInput.revise ctx.runtime.fs dir sources keys fresh with
+    | Ok _ -> Expect.fail "rejected key changed the snapshot"
+    | Err reason -> Expect.equal identity "invalid or repeated source in navigation update" reason
+
+staged : FunctionalBackend.Database -> ProjectInspection.Cache -> String -> Test.Context -> Test.Check / { FileSystem }
+let staged db view reply ctx =
+  match (Path.toString ctx.tempRoot, Path.fromString (first ++ ".fai")) with
+  | (Ok dir, Ok name) ->
+    let path = Path.join ctx.tempRoot name
+    let fs = ctx.runtime.fs
+    match fs.writeFile path changed with
+    | Err why -> Expect.fail (FileSystem.errorToString why)
+    | Ok _ ->
+      let failed = ProjectInput.revise fs dir sources members db
+      let (_, _, unmodified) = ProjectInspection.repeat view types db
+      match ProjectInput.revise fs dir sources [first] db with
+      | Err why -> Expect.fail why
+      | Ok edited ->
+        let (_, _, fresh) = full changed b types
+        let (_, _, actual) = ProjectInspection.repeat view types edited
+        Expect.isTrue "an incomplete update cannot commit its prefix" (Result.isErr failed && unmodified = reply && actual = fresh && actual <> reply)
+  | _ -> Expect.fail "invalid temporary file"
+
+let actualFiles ctx =
+  let (db, cache, reply) = full a b types
+  match cache with
+  | None -> Expect.fail reply
+  | Some view -> staged db view reply ctx
+
+initialFiles : Test.Context -> Test.Check / { FileSystem }
+let initialFiles ctx =
+  match (Path.toString ctx.tempRoot, Path.fromString "request", Path.fromString (first ++ ".fai")) with
+  | (Ok dir, Ok frame, Ok name) ->
+    let fs = ctx.runtime.fs
+    let request = String.join "\0" [
+      "fai-workspace-1",
+      "check",
+      "",
+      "source",
+      first,
+      "read",
+      "",
+      "",
+      "selected",
+      "end"
+    ]
+    match fs.writeFile (Path.join ctx.tempRoot frame) request with
+    | Err why -> Expect.fail (FileSystem.errorToString why)
+    | Ok _ ->
+      match fs.writeFile (Path.join ctx.tempRoot name) a with
+      | Err why -> Expect.fail (FileSystem.errorToString why)
+      | Ok _ ->
+        match ProjectInput.load fs dir Set.empty fresh with
+        | Err why -> Expect.fail why
+        | Ok loaded ->
+          let result = FunctionalWorkspace.diagnostics [first] [first] loaded.db
+          Expect.isTrue "read the frame and source from the same directory" (loaded.paths = Set.singleton first && loaded.request.selected = [
+            first
+          ] && List.isEmpty result.output.diagnostics)
+  | _ -> Expect.fail "invalid temporary path"
+
+tests : Test.Suite Test.Context { FileSystem }
+let tests = Test.describe "Repeated workspace inspections" [
+  Test.test "reuse an unchanged request" (fun _ -> read symbols same),
+  Test.test "a changed provider refreshes its untouched consumer" (fun _ -> read types dependency),
+  Test.test "two documents can exchange module identities in one edit" (fun _ ->
+    read symbols exchange),
+  Test.test "rebinding a package alias with unchanged bytes refreshes its importer" rebind,
+  Test.test "new bindings cannot retain a removed name" (fun _ -> read symbols removed),
+  Test.test "a malformed operation cannot publish a new cache" (fun _ -> read symbols bad),
+  Test.test "reject an unregistered key" (fun ctx -> rejected [String.padStart 64 "f" ""] ctx),
+  Test.test "reject a duplicate changed key before reading" (fun ctx ->
+    rejected [first, first] ctx),
+  Test.test "reject path components in place of a key" (fun ctx -> rejected ["../file"] ctx),
+  Test.test "reject an embedded module key" (fun ctx -> rejected [Library.key "List"] ctx),
+  Test.test "commit every changed source or none" actualFiles,
+  Test.test "read the initial request and source from the native temporary directory" initialFiles
+]
