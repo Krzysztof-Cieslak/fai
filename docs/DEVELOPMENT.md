@@ -378,6 +378,11 @@ with the compiler. Test the command grammar and dispatch decisions with
 The native client and its in-process tests require a matching installation
 even for `--help`. Tooling dependencies are pinned under `compiler/` so
 compiler development remains independent of the `packages/` workspace.
+For language server changes, run `fai --no-local --frozen -C compiler test
+tests/ToolEditorTests.fai`. With a rebuilt installation, run `cargo nextest
+run --locked --cargo-profile ci --profile unit -p fai-lsp` to exercise
+protocol sessions, including the native position reference and restoration
+of package-backed projects.
 
 Once a kit is available, compiler development needs no Rust tools. Use
 `python3 scripts/bootstrap_dev.py --kit "$(dirname "$(dirname "$FAI_BOOTSTRAP_TEST_CLIENT")")" -- run samples/Hello.fai`

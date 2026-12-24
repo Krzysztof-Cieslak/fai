@@ -1,0 +1,73 @@
+module EditorDiagnostics
+
+// Diagnostics use the current text of their own document.
+internal publish : Console -> String -> List Json.Value -> Unit / { Console }
+let publish console uri diagnostics =
+  EditorJson.notify console "textDocument/publishDiagnostics" (ToolWire.object [
+    ("uri", Json.String uri),
+    ("diagnostics", ToolWire.array identity diagnostics)
+  ])
+
+let severity row =
+  match EditorJson.text "severity" row with
+  | "warning" -> 2
+  | "info" -> 3
+  | _ -> 1
+
+internal diagnostic : EditorText.Document -> Json.Value -> Json.Value
+let diagnostic doc row =
+  let help =
+    match EditorJson.get "help" row with
+    | Json.String text -> "\n" ++ text
+    | _ -> ""
+  EditorJson.fields [
+    ("source", Json.String "fai"),
+    ("severity", ToolWire.number (severity row)),
+    ("code", EditorJson.get "code" row),
+    ("message", Json.String (EditorJson.text "message" row ++ help)),
+    ("range", EditorJson.span doc row)
+  ]
+
+internal manifest : Console -> String -> EditorText.Document -> Unit / { Console }
+let manifest console uri doc =
+  let issues = EditorJson.call console "Manifest" [
+    ("uri", Json.String uri),
+    ("text", Json.String (EditorText.text doc))
+  ]
+  publish console uri (List.map (diagnostic doc) (EditorJson.list issues))
+
+internal log : Console -> Int -> String -> Unit / { Console }
+let log console level message =
+  EditorJson.notify console "window/logMessage" (ToolWire.object [
+    ("type", ToolWire.number level),
+    ("message", Json.String message)
+  ])
+
+internal status : Console -> Int -> String -> Unit / { Console }
+let status console generation state =
+  EditorJson.notify console "$/fai/projectStatus" (ToolWire.object [
+    ("schemaVersion", ToolWire.number 1),
+    ("generation", ToolWire.number generation),
+    ("state", Json.String state)
+  ])
+
+internal errors : Console -> EditorText.Encoding -> Dict String EditorText.Document -> Json.Value -> List String / { Console }
+let errors console encoding opened result =
+  let report file =
+    let uri = EditorJson.text "uri" file
+    let doc =
+      match Dict.get uri opened with
+      | Some doc -> Some doc
+      | None ->
+        match EditorJson.get "text" file with
+        | Json.String text -> Some (EditorText.document encoding text)
+        | _ -> None
+    let render row =
+      match doc with
+      | Some text -> diagnostic text row
+      | None ->
+        let blank = EditorText.document encoding ""
+        EditorJson.replace "range" (EditorJson.get "fallback" row) (diagnostic blank row)
+    let _ = publish console uri (List.map render (EditorJson.list (EditorJson.get "issues" file)))
+    uri
+  List.map report (EditorJson.list (EditorJson.get "files" result))

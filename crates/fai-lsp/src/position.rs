@@ -1,4 +1,4 @@
-//! Position conversion between Fai's byte offsets and LSP positions.
+//! Independent native reference for the Fai editor's position conversions.
 //!
 //! Fai spans are byte offsets into UTF-8 source; an LSP position is a 0-based line
 //! plus a 0-based character offset within that line, measured in the negotiated
@@ -7,6 +7,10 @@
 //! including non-BMP characters (two UTF-16 units, four UTF-8 bytes).
 
 use lsp_types::Position;
+use serde_json::json;
+
+#[path = "../tests/harness/mod.rs"]
+mod harness;
 
 /// The unit an LSP position's `character` field counts, negotiated at
 /// initialization.
@@ -101,9 +105,42 @@ impl<'a> LineMap<'a> {
     }
 }
 
-#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_editor(encoding: Encoding) {
+        let source = "module Main\r\n\r\nlet text = \"α😀x\"";
+        let map = LineMap::with_encoding(source, encoding);
+        let name = if encoding == Encoding::Utf8 { "utf-8" } else { "utf-16" };
+        let (mut harness, _) = harness::Harness::start_with_caps(
+            "unicode-positions",
+            &[("Main.fai", source)],
+            json!({"general":{"positionEncodings":[name]}}),
+        );
+        let uri = harness.did_open("Main.fai", source);
+        assert!(harness.diagnostics(&uri).is_empty());
+        let edit = harness.formatting(&uri);
+        assert_eq!(edit[0]["range"]["end"], json!(map.end()));
+        let x = source.rfind('x').unwrap();
+        harness.did_change_range(
+            &uri,
+            json!({"start":map.position(x), "end":map.position(x+1)}),
+            "changed",
+        );
+        let updated = harness.formatting(&uri);
+        assert!(updated[0]["newText"].as_str().unwrap().contains("α😀changed\""));
+        harness.shutdown();
+    }
+
+    #[test]
+    fn editor_matches_utf8_reference() {
+        check_editor(Encoding::Utf8);
+    }
+
+    #[test]
+    fn editor_matches_utf16_reference() {
+        check_editor(Encoding::Utf16);
+    }
 
     #[test]
     fn round_trips_ascii() {

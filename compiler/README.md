@@ -29,6 +29,15 @@ The native provider retains source objects and manifest locations, supplying
 their handles to Fai. A valid lock can be checked without any request for
 new candidates. The provider closes the solver before committing metadata.
 
+`EditorSession` owns each language server's open documents, saved example
+results and project restoration generation. `EditorRequest` decodes requests,
+asks the host for workspace reads and produces one terminal reply. `EditorText`
+indexes line starts and non-ASCII boundaries for the negotiated encoding.
+`EditorResults` converts byte spans against their own source identity and
+assembles editor responses. The native host multiplexes the LSP transport and
+background project updates. Neither source storage nor a pending update grants
+permission to publish diagnostics for an older generation.
+
 The bootstrap builds use the checked-in source files in `src/vendor`, with
 release commits and checksums in `vendor.json`. They are ordinary compiler
 sources without standard-library privileges. No package checkout, Git access

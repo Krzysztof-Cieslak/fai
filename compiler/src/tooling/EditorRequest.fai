@@ -1,0 +1,195 @@
+module EditorRequest
+
+// Decode the method-specific parameters before invoking a workspace service.
+type At =
+  | Hover
+  | Definition
+  | References Bool
+  | Prepare
+  | Rename String
+  | Complete
+  | Signature
+
+type Action =
+  | Locate EditorText.Position At
+  | Format (Option EditorText.Range)
+  | Outline
+  | Actions EditorText.Range
+  | Hints EditorText.Range
+  | Tokens
+
+type Request =
+  | Document String Action
+  | Symbols String
+  | Resolve Json.Value
+
+let location action = JsonDecode.map2 Locate (JsonDecode.field "position" EditorJson.point) action
+
+let formatting action =
+  let options =
+    JsonDecode.map2 (fun _ _ ->
+      ()) (JsonDecode.field "tabSize" EditorJson.unsigned) (JsonDecode.field "insertSpaces" JsonDecode.bool)
+  JsonDecode.map2 (fun _ value -> value) (JsonDecode.field "options" options) action
+
+let onType point _ =
+  let line number = { character = 0, line = number }
+  Format (Some {
+    end = line (point.line + 1),
+    start = line (if point.line = 0 then 0 else point.line - 1)
+  })
+
+let document method =
+  match method with
+  | "textDocument/hover" -> Some (location (JsonDecode.succeed Hover))
+  | "textDocument/definition" -> Some (location (JsonDecode.succeed Definition))
+  | "textDocument/references" ->
+    Some (location (JsonDecode.map References (JsonDecode.at [
+      "context",
+      "includeDeclaration"
+    ] JsonDecode.bool)))
+  | "textDocument/prepareRename" -> Some (location (JsonDecode.succeed Prepare))
+  | "textDocument/rename" ->
+    Some (location (JsonDecode.map Rename (JsonDecode.field "newName" JsonDecode.string)))
+  | "textDocument/completion" -> Some (location (JsonDecode.succeed Complete))
+  | "textDocument/signatureHelp" -> Some (location (JsonDecode.succeed Signature))
+  | "textDocument/formatting" -> Some (formatting (JsonDecode.succeed (Format None)))
+  | "textDocument/rangeFormatting" ->
+    Some (formatting (JsonDecode.map (fun range ->
+      Format (Some range)) (JsonDecode.field "range" EditorJson.range)))
+  | "textDocument/onTypeFormatting" ->
+    Some (formatting (JsonDecode.map2 onType (JsonDecode.field "position" EditorJson.point) (JsonDecode.field "ch" JsonDecode.string)))
+  | "textDocument/documentSymbol" -> Some (JsonDecode.succeed Outline)
+  | "textDocument/codeAction" ->
+    Some (JsonDecode.map2 (fun range _ ->
+      Actions range) (JsonDecode.field "range" EditorJson.range) (JsonDecode.at [
+      "context",
+      "diagnostics"
+    ] (JsonDecode.list JsonDecode.value)))
+  | "textDocument/inlayHint" ->
+    Some (JsonDecode.map Hints (JsonDecode.field "range" EditorJson.range))
+  | "textDocument/semanticTokens/full" -> Some (JsonDecode.succeed Tokens)
+  | _ -> None
+
+let decoder method =
+  match method with
+  | "completionItem/resolve" ->
+    Some (JsonDecode.map2 (fun _ item ->
+      Resolve item) (JsonDecode.field "label" JsonDecode.string) JsonDecode.value)
+  | "workspace/symbol" -> Some (JsonDecode.map Symbols (JsonDecode.field "query" JsonDecode.string))
+  | _ -> Option.map (JsonDecode.map2 Document EditorJson.uri) (document method)
+
+let invalid method reason =
+  EditorJson.reject (-32602) ("invalid parameters for " ++ method ++ ": " ++ reason)
+
+let atPosition action =
+  match action with
+  | Hover -> ("Hover", [])
+  | Definition -> ("Definition", [])
+  | References include -> ("References", [("declaration", Json.Boolean include)])
+  | Rename name -> ("Rename", [("name", Json.String name)])
+  | Prepare -> ("Prepare", [])
+  | Complete -> ("Complete", [])
+  | Signature -> ("Signature", [])
+
+let query doc action =
+  let bounds range = [
+    ("start", ToolWire.number (EditorText.offset doc range.start)),
+    ("end", ToolWire.number (EditorText.offset doc range.end))
+  ]
+  match action with
+  | Locate position kind ->
+    let (name, args) = atPosition kind
+    (name, ("offset", ToolWire.number (EditorText.offset doc position)) :: args)
+  | Format selection -> ("Format", [("hunks", Json.Boolean (Option.isSome selection))])
+  | Outline -> ("Outline", [])
+  | Actions range -> ("Actions", bounds range)
+  | Hints range -> ("Hints", bounds range)
+  | Tokens -> ("Tokens", [])
+
+let convert doc files action result =
+  match action with
+  | Locate _ Hover -> EditorResults.hover doc result
+  | Locate _ Definition ->
+    let locations = EditorResults.locations files result
+    if locations = Json.Array [||] then Json.Null else locations
+  | Locate _ (References _) -> EditorResults.locations files result
+  | Locate _ Prepare -> EditorResults.prepare files result
+  | Locate _ Complete -> EditorResults.completions result
+  | Locate _ Signature -> EditorResults.signature result
+  | Locate _ (Rename _) -> Json.Null
+  | Outline -> EditorResults.outline files result
+  | Actions _ -> EditorResults.actions files result
+  | Hints _ -> EditorResults.hints doc result
+  | Format range -> EditorResults.format doc range result
+  | Tokens -> EditorResults.tokens doc result
+
+let noTarget action =
+  match action with
+  | Locate _ (Rename _) -> EditorJson.reject (-32602) "no renameable symbol at this position"
+  | _ -> EditorJson.answer Json.Null
+
+let respond encoding opened doc action packet =
+  let files = EditorResults.files encoding opened packet
+  let result = EditorJson.get "value" packet
+  match (EditorJson.get "error" packet, action) with
+  | (Json.String reason, Locate _ (Rename _)) -> EditorJson.reject (-32602) reason
+  | _ ->
+    if result = Json.Null then
+      noTarget action
+    else
+      match action with
+      | Locate _ (Rename name) ->
+        match EditorResults.rename files name result with
+        | Ok edit -> EditorJson.answer edit
+        | Err reason -> EditorJson.reject (-32602) reason
+      | _ -> EditorJson.answer (convert doc files action result)
+
+let lookup console encoding opened uri action =
+  match Dict.get uri opened with
+  | Some doc -> Some doc
+  | None ->
+    // Navigation can start in a read-only standard source. The immutable
+    // text comes from the verified installation even if an editor sent
+    // different text for that URI.
+    match action with
+    | Outline -> Some (EditorText.document encoding "")
+    | Locate _ _ ->
+      match EditorJson.call console "Standard" [("uri", Json.String uri)] with
+      | Json.String text -> Some (EditorText.document encoding text)
+      | _ -> None
+    | _ -> None
+
+let execute console encoding opened request =
+  match request with
+  | Symbols search ->
+    let packet = EditorJson.call console "Symbols" [("search", Json.String search)]
+    let files = EditorResults.files encoding opened packet
+    EditorJson.answer (EditorResults.symbols files (EditorJson.get "value" packet))
+  | Resolve item ->
+    match EditorJson.get "data" item with
+    | Json.Null -> EditorJson.answer item
+    | data ->
+      let docs = EditorJson.call console "CompletionDocs" [("data", data)]
+      EditorJson.answer (EditorResults.resolve item docs)
+  | Document uri action ->
+    match lookup console encoding opened uri action with
+    | None -> noTarget action
+    | Some doc ->
+      let (method, fields) = query doc action
+      let packet = EditorJson.call console "Inspect" [
+        ("uri", Json.String uri),
+        ("query", ToolWire.object (("kind", Json.String method) :: fields))
+      ]
+      respond encoding opened doc action packet
+
+internal run : Console -> EditorText.Encoding -> Dict String EditorText.Document -> String -> Json.Value -> Json.Value / { Console }
+let run console encoding opened method params =
+  if method = "shutdown" then
+    invalid method "expected null"
+  else
+    match decoder method with
+    | None -> EditorJson.reject (-32601) ("unsupported method: " ++ method)
+    | Some handler ->
+      match ToolWire.decode handler params with
+      | Err reason -> invalid method reason
+      | Ok request -> execute console encoding opened request

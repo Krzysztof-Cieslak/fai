@@ -1,0 +1,259 @@
+module EditorSession
+
+// Open text remains authoritative until the client closes it.
+type State = {
+  examples : Dict String (List Json.Value),
+  generation : Int,
+  manifests : Set String,
+  opened : Dict String EditorText.Document,
+  project : Bool,
+  projectErrors : List String,
+  restoring : Bool,
+  settings : EditorInitialize.Settings
+}
+
+let clear console uri = EditorDiagnostics.publish console uri []
+
+let notices console result =
+  let report message =
+    let _ = EditorDiagnostics.log console 3 (EditorJson.string message)
+    ()
+  let _ = List.map report (EditorJson.list (EditorJson.get "notices" result))
+  ()
+
+// The warm database computes one index for all open source files. Examples
+// execute on save only; an effective edit invalidates every saved result.
+publish : Console -> State -> Unit / { Console }
+let publish console state =
+  if state.restoring then
+    ()
+  else
+    let files = Dict.keys state.opened
+    let regular = List.filter (fun uri -> not (Set.member uri state.manifests)) files
+    let issues =
+      if List.isEmpty regular then
+        Json.Null
+      else
+        EditorJson.call console "Diagnostics" [("uris", ToolWire.array Json.String regular)]
+    let report _ (uri, doc) =
+      if Set.member uri state.manifests then
+        EditorDiagnostics.manifest console uri doc
+      else
+        let current = EditorJson.list (EditorJson.get uri issues)
+        let saved = Dict.getOr [] uri state.examples
+        EditorDiagnostics.publish console uri (List.map (EditorDiagnostics.diagnostic doc) (List.append current saved))
+    List.foldl report () (Dict.toList state.opened)
+
+let startRestore console state =
+  let overlay (uri, doc) = Json.Array [| Json.String uri, Json.String (EditorText.text doc) |]
+  let _ = EditorDiagnostics.status console state.generation "restoring"
+  let _ = EditorDiagnostics.log console 3 "restoring package dependencies"
+  let started = EditorJson.call console "Restore" [
+    ("generation", ToolWire.number state.generation),
+    ("overlays", ToolWire.array overlay (Dict.toList state.opened))
+  ]
+  match started with
+  | Json.Boolean true -> { state with restoring = true }
+  | _ ->
+    let _ =
+      EditorDiagnostics.log console 1 ("cannot start dependency restoration: " ++ EditorJson.string started)
+    let _ = EditorDiagnostics.status console state.generation "failed"
+    { state with restoring = false }
+
+let schedule console state =
+  let next = { state with generation = state.generation + 1 }
+  if state.restoring then next else startRestore console next
+
+// At most one background preparation runs. A newer notification supersedes
+// it before publication and the next request carries the newest overlays.
+let restored console state generation =
+  if generation <> state.generation then
+    startRestore console state
+  else
+    let result = EditorJson.call console "Apply" [("generation", ToolWire.number generation)]
+    let next = { state with restoring = false }
+    match EditorJson.text "state" result with
+    | "retry" -> schedule console next
+    | "ready" ->
+      let _ = List.map (clear console) state.projectErrors
+      let _ = notices console result
+      let _ = EditorDiagnostics.status console generation "ready"
+      let ready = { next with examples = Dict.empty, projectErrors = [] }
+      let _ = publish console ready
+      ready
+    | _ ->
+      let _ = EditorDiagnostics.log console 1 (EditorJson.text "message" result)
+      let errors = EditorDiagnostics.errors console state.settings.encoding state.opened result
+      let _ = EditorDiagnostics.status console generation "failed"
+      { next with projectErrors = List.append errors state.projectErrors }
+
+let refresh console state uri doc saved =
+  let result = EditorJson.call console "Overlay" [
+    ("uri", Json.String uri),
+    ("text", Json.String (EditorText.text doc)),
+    ("project", Json.Boolean state.project)
+  ]
+  if result = Json.Null then
+    state
+  else
+    let examples = if EditorJson.enabled "changed" result then Dict.empty else state.examples
+    let checked =
+      if saved && state.settings.examples then
+        let issues = EditorJson.call console "Examples" [("uri", Json.String uri)]
+        Dict.insert uri (EditorJson.list issues) examples
+      else
+        examples
+    let next = { state with examples = checked }
+    if state.project && not saved && not (EditorJson.enabled "known" result) then
+      schedule console next
+    else
+      let _ = publish console next
+      next
+
+let close console state uri =
+  let result = EditorJson.call console "Close" [
+    ("uri", Json.String uri),
+    ("project", Json.Boolean state.project)
+  ]
+  let next = { state with
+    examples = if result = Json.Boolean true then Dict.empty else Dict.remove uri state.examples,
+    manifests = Set.remove uri state.manifests,
+    opened = Dict.remove uri state.opened
+  }
+  let _ = clear console uri
+  if state.project then
+    schedule console next
+  else
+    let _ = publish console next
+    next
+
+type Event =
+  | Open String
+  | Change (List EditorText.Change)
+  | Save (Option String)
+  | Close
+
+let document encoding previous event =
+  match event with
+  | Open text | Save (Some text) -> Some (EditorText.document encoding text)
+  | Change edits ->
+    let initial = Option.getOrElse (fun _ -> EditorText.document encoding "") previous
+    Some (List.foldl EditorText.change initial edits)
+  | Save None -> previous
+  | Close -> None
+
+let update console state uri event =
+  let info = EditorJson.call console "Describe" [("uri", Json.String uri)]
+  if EditorJson.enabled "standard" info then
+    let _ =
+      match event with
+      | Open _ -> clear console uri
+      | _ -> ()
+    state
+  else if event = Close then
+    close console state uri
+  else
+    let saved =
+      match event with
+      | Save _ -> true
+      | _ -> false
+    match document state.settings.encoding (Dict.get uri state.opened) event with
+    | None -> state
+    | Some doc ->
+      let next = { state with opened = Dict.insert uri doc state.opened }
+      if EditorJson.enabled "manifest" info then
+        let _ = EditorDiagnostics.manifest console uri doc
+        let pending = { next with manifests = Set.insert uri next.manifests }
+        if saved then
+          schedule console { pending with project = EditorJson.enabled "project" info }
+        else
+          pending
+      else
+        refresh console next uri doc saved
+
+let watched console state params =
+  let event =
+    JsonDecode.map2 (fun uri _ ->
+      uri) (JsonDecode.field "uri" JsonDecode.string) (JsonDecode.field "type" EditorJson.unsigned)
+  match ToolWire.decode (JsonDecode.field "changes" (JsonDecode.list event)) params with
+  | Err _ -> state
+  | Ok uris ->
+    let result = EditorJson.call console "Watched" [
+      ("uris", ToolWire.array Json.String uris),
+      ("project", Json.Boolean state.project)
+    ]
+    if EditorJson.enabled "restore" result then
+      schedule console { state with project = true }
+    else if EditorJson.enabled "changed" result then
+      let _ = notices console result
+      let next = { state with examples = Dict.empty }
+      let _ = publish console next
+      next
+    else
+      state
+
+let notification console state method params =
+  let apply decoder =
+    match ToolWire.decode (JsonDecode.map2 (fun uri event ->
+      (uri, event)) EditorJson.uri decoder) params with
+    | Ok (uri, event) -> update console state uri event
+    | Err _ -> state
+  match method with
+  | "textDocument/didOpen" ->
+    apply (JsonDecode.map Open (JsonDecode.at ["textDocument", "text"] JsonDecode.string))
+  | "textDocument/didChange" -> apply (JsonDecode.map Change EditorJson.changes)
+  | "textDocument/didSave" ->
+    apply (JsonDecode.map Save (JsonDecode.optionalField "text" JsonDecode.string))
+  | "textDocument/didClose" -> apply (JsonDecode.succeed Close)
+  | "workspace/didChangeWatchedFiles" -> watched console state params
+  | _ -> state
+
+let ready console state message =
+  let _ = notices console message
+  let _ =
+    if state.settings.watch then
+      let _ = EditorJson.call console "Register" [("params", EditorInitialize.registration)]
+      ()
+    else
+      ()
+  if EditorJson.enabled "project" message then
+    schedule console { state with project = true }
+  else
+    state
+
+let turn console state message =
+  let method = EditorJson.text "method" message
+  let params = EditorJson.get "params" message
+  let done updated = (updated, Json.String "Done")
+  match EditorJson.text "event" message with
+  | "ready" -> done (ready console state message)
+  | "request" ->
+    (state, EditorRequest.run console state.settings.encoding state.opened method params)
+  | "notification" -> done (notification console state method params)
+  | "restored" -> done (restored console state (EditorJson.number "generation" message))
+  | _ -> (state, EditorJson.reject (-32603) "unknown editor event")
+
+let loop console state =
+  match ToolWire.read console with
+  | Ok None -> ()
+  | Err reason -> ToolWire.reply console (Err reason)
+  | Ok (Some message) ->
+    let (next, result) = turn console state message
+    let _ = ToolWire.reply console (Ok result)
+    loop console next
+
+internal serve : Console -> Json.Value -> Unit / { Console }
+let serve console input =
+  let settings = EditorInitialize.settings (EditorJson.get "params" input)
+  let capabilities = EditorInitialize.capabilities settings (EditorJson.get "legend" input)
+  let _ = ToolWire.reply console (Ok capabilities)
+  loop console {
+    examples = Dict.empty,
+    generation = 0,
+    manifests = Set.empty,
+    opened = Dict.empty,
+    project = false,
+    projectErrors = [],
+    restoring = false,
+    settings = settings
+  }

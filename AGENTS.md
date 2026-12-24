@@ -8,8 +8,8 @@
 > to that implementation. Do not rebuild it in CI or change it to match Fai.
 > Read `docs/BOOTSTRAPPING.md` and `docs/DEVELOPMENT.md` before compiler work.
 > `compiler/src/tooling` owns the client grammar, help, validation and command
-> selection. The native host supplies process, package, daemon and editor
-> services. The runtime and Cranelift adapter
+> selection, dependency search and the language server. The native host
+> supplies process, storage, daemon and workspace services. The runtime and Cranelift adapter
 > remain native. Stable 0.3.0 is reserved for the tooling migration.
 >
 > The Fai compiler owns parsing, formatting, name resolution, types, incremental
@@ -384,7 +384,7 @@ table **and** the decision log in `docs/MEMORY.md`).
 | Vendoring | `fai vendor` records exact locked Git sources and checksums under the configured root. Required entries are verified and never silently replaced from the network; `--no-vendor` explicitly bypasses them. Refresh preserves unrelated files and rejects outside-project mutable paths in self-contained snapshots. |
 | Publishing | Explicit version intent prepares a candidate Git tree from clean committed code. Normal-consumer and development validation are independent, batches advertise planned tags in an isolated provider, and authored ranges stay intact. API differences are advisory. A journal retains the validated commit/tree/edits/tags for atomic push and exact resume; release tags are never force-moved. |
 | Project entry and compiler | Standalone file selections load only that file and std; owning manifests define project scope, and explicit directory roots retain migration compatibility. Package builds warm libraries and emit selected executables under target/profile/package-specific paths. Exact root compiler pins dispatch only to verified, explicitly registered installed executables; there are no automatic compiler downloads. |
-| Editor package restoration | Manifest and lock changes trigger coalesced background preparation. Editor requests remain available, source overlays remain authoritative, and superseded generations cannot publish over newer metadata. Unsaved manifests receive syntax feedback without writing locks. `$/fai/projectStatus` exposes restoration state. |
+| Editor package restoration | `compiler/src/tooling/EditorSession.fai` coalesces manifest and lock changes during background preparation. Editor requests remain available, source overlays remain authoritative, and superseded generations cannot publish over newer metadata. Unsaved manifests receive syntax feedback without writing locks. `$/fai/projectStatus` exposes restoration state. |
 | Package model | **`docs/PACKAGES.md`** specifies Git repository + subdirectory identities, path-scoped release tags, explicit module imports, and per-root/platform locked graphs. **`compiler/src/tooling/PackageSearch.fai`** and **`PackageLocked.fai`** select and check dependency graphs. **`fai-package`** holds metadata, source and lock models; **`fai-driver`** supplies native project snapshots across clients and dependency commands. Library/executable/test sources have explicit ownership, native symbols include package/scope identity, and shared/personal configurations retain independent warm contexts. Valid pins are retained; Git restoration and metadata edits obey locked/offline policy and compare-and-replace publication. |
 | Database access | The reserved standard module **`SqliteHost`** exposes an explicit SQLite capability over the bundled native engine. Optional **`sql`** and **`sqlite`** source packages provide common values, typed row decoding, scoped cursors and pinned transaction sessions. Database operations carry their capability effect; the default Runtime is extended explicitly by applications that need it. |
 
