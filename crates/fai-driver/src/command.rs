@@ -3,8 +3,8 @@
 //!
 //! Both the in-process CLI and the daemon call [`run_command`], so warm
 //! (daemon) output is identical to the one-shot (`--no-daemon`) path by
-//! construction — there is a single rendering and I/O implementation. The result
-//! is a [`Rendered`] (`stdout`, `stderr`, `exit`); any file I/O a command implies
+//! construction. The Fai client formats the resolved snapshot into a
+//! [`Rendered`] (`stdout`, `stderr`, `exit`); any file I/O a command implies
 //! (formatting in place, linking an artifact) is performed here, since whoever
 //! runs the command (the client or the daemon) has workspace access.
 
@@ -228,25 +228,25 @@ fn run_check(
         Err(error) => return render_workspace_error(&error, opts),
     };
     let result = session.check(&files, examples);
-    let resolver = session.resolver();
-    let mut r = Rendered::default();
-    match opts.format {
-        OutputFormat::Json => match serde_json::to_string_pretty(&result.to_output(&resolver)) {
-            Ok(json) => {
-                let _ = writeln!(r.stdout, "{json}");
-            }
-            Err(error) => {
-                let _ = writeln!(r.stderr, "internal error: failed to serialize output: {error}");
-                r.exit = EXIT_INTERNAL;
-                return r;
-            }
-        },
-        OutputFormat::Human => {
-            let _ = write!(r.stdout, "{}", result.render_human(&resolver, opts.color));
-        }
+    display(session, "check", opts, result.to_output(&session.resolver()))
+}
+
+// Preserve the wire order of struct fields all the way to the renderer.
+// Project builds use their existing compact, sorted object representation.
+fn display(session: &Session, command: &str, opts: RenderOpts, output: impl Serialize) -> Rendered {
+    #[derive(Serialize)]
+    struct Report<'a, T> {
+        command: &'a str,
+        opts: RenderOpts,
+        output: T,
     }
-    r.exit = if result.ok { EXIT_OK } else { EXIT_FAILURES };
-    r
+    crate::candidate::transport::display(session, &Report { command, opts, output }).unwrap_or_else(
+        |error| Rendered {
+            stdout: String::new(),
+            stderr: format!("internal error: cannot render {command} result: {error}\n"),
+            exit: EXIT_INTERNAL,
+        },
+    )
 }
 
 fn run_fmt(
@@ -275,28 +275,8 @@ fn run_fmt(
         }
     }
 
-    let resolver = session.resolver();
-    match opts.format {
-        OutputFormat::Json => match serde_json::to_string_pretty(&result.to_output(&resolver)) {
-            Ok(json) => {
-                let _ = writeln!(r.stdout, "{json}");
-            }
-            Err(error) => {
-                let _ = writeln!(r.stderr, "internal error: failed to serialize output: {error}");
-                r.exit = EXIT_INTERNAL;
-                return r;
-            }
-        },
-        OutputFormat::Human => {
-            let _ = write!(r.stdout, "{}", result.render_human(&resolver, opts.color, check_only));
-        }
-    }
-    r.exit = if result.has_errors() || (check_only && result.has_changes()) {
-        EXIT_FAILURES
-    } else {
-        EXIT_OK
-    };
-    r
+    let command = if check_only { "format-check" } else { "format" };
+    display(session, command, opts, result.to_output(&session.resolver()))
 }
 
 fn run_build(
@@ -310,7 +290,6 @@ fn run_build(
     if path.as_str().is_empty() && session.is_package_project() {
         return build_project(session, out, release, opts);
     }
-    let mut r = Rendered::default();
     let entry = match session.entry_file(path) {
         Ok(entry) => entry,
         Err(error) => return render_workspace_error(&error, opts),
@@ -369,24 +348,7 @@ fn run_build(
         Err(error) => return render_workspace_error(&error, opts),
     };
     let outcome = session.build(entry, &artifact, &native);
-    let resolver = session.resolver();
-    match opts.format {
-        OutputFormat::Json => match serde_json::to_string_pretty(&outcome.to_output(&resolver)) {
-            Ok(json) => {
-                let _ = writeln!(r.stdout, "{json}");
-            }
-            Err(error) => {
-                let _ = writeln!(r.stderr, "internal error: failed to serialize output: {error}");
-                r.exit = EXIT_INTERNAL;
-                return r;
-            }
-        },
-        OutputFormat::Human => {
-            let _ = write!(r.stdout, "{}", outcome.render_human(&resolver, opts.color));
-        }
-    }
-    r.exit = if outcome.ok { EXIT_OK } else { EXIT_FAILURES };
-    r
+    display(session, "build", opts, outcome.to_output(&session.resolver()))
 }
 
 fn project_artifact(
@@ -463,26 +425,12 @@ fn build_project(
             artifacts.extend(built.artifact);
         }
     }
-    let stdout = match opts.format {
-        OutputFormat::Json => {
-            let wire = result.to_output(&session.resolver());
-            let output = serde_json::json!({"schemaVersion": wire.schema_version, "ok": result.ok, "diagnostics": wire.diagnostics,
-                "artifact": if artifacts.len() == 1 { artifacts.first() } else { None }, "artifacts": artifacts});
-            format!("{output}\n")
-        }
-        OutputFormat::Human => {
-            let mut text = result.render_human(&session.resolver(), opts.color);
-            for artifact in artifacts {
-                let _ = writeln!(text, "built {artifact}");
-            }
-            text
-        }
-    };
-    Rendered {
-        stdout,
-        stderr: String::new(),
-        exit: if result.ok { EXIT_OK } else { EXIT_FAILURES },
-    }
+    let wire = result.to_output(&session.resolver());
+    let output = serde_json::json!({
+        "schemaVersion": wire.schema_version, "ok": result.ok, "diagnostics": wire.diagnostics,
+        "artifact": if artifacts.len() == 1 { artifacts.first() } else { None }, "artifacts": artifacts
+    });
+    display(session, "project", opts, output)
 }
 
 fn run_query_command(session: &Session, request: &QueryRequest, opts: RenderOpts) -> Rendered {

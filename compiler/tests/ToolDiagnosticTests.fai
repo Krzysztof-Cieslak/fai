@@ -1,0 +1,115 @@
+module ToolDiagnosticTests
+
+let parse text = Result.withDefault Json.Null (Json.parse text)
+
+let issue =
+  parse "{\"code\":\"FAI3001\",\"severity\":\"error\",\"message\":\"two types\",\"primary\":{\"file\":\"α.fai\",\"start\":{\"line\":2,\"column\":3}},\"secondary\":[{\"label\":\"other type\",\"span\":{\"file\":\"β.fai\",\"start\":{\"line\":5,\"column\":8}}}],\"help\":\"add a signature\",\"suggestions\":[{\"replacement\":\"λ\"}]}"
+
+let severity name = ToolData.replace "severity" (Json.String name) issue
+
+let unknown =
+  parse "{\"code\":\"FAI0003\",\"severity\":\"error\",\"message\":\"workspace\",\"primary\":{\"file\":\"<unknown>\",\"start\":{\"line\":0,\"column\":0}}}"
+
+let plain =
+  "error[FAI3001]: two types\n  --> α.fai:2:3\n  note: other type\n   --> β.fai:5:8\n  = help: add a signature\n  = suggestion: replace with `λ`\n"
+
+let missing = "error[FAI0003]: workspace\n  --> <unknown>\n"
+
+let checked = parse "{\"schemaVersion\":1,\"diagnostics\":[],\"ok\":true}"
+
+let formatted = parse "{\"schemaVersion\":1,\"changed\":[\"x y.fai\",\"λ.fai\"],\"diagnostics\":[]}"
+
+let built =
+  parse "{\"schemaVersion\":1,\"artifact\":\"app/debug/main\",\"diagnostics\":[],\"ok\":true}"
+
+let project =
+  parse "{\"artifact\":null,\"artifacts\":[\"α\",\"β\"],\"diagnostics\":[],\"ok\":true,\"schemaVersion\":1}"
+
+let located item data = ToolData.replace "diagnostics" (ToolWire.array identity [item]) data
+
+let verify command json color output code stdout =
+  match CliDiagnostics.render command json color output with
+  | Err reason -> Expect.fail reason
+  | Ok reply ->
+    Expect.isTrue (Json.toString reply) (ToolData.get "exit" reply = ToolWire.number code && ToolData.get "stdout" reply = Json.String stdout && ToolData.get "stderr" reply = Json.String "")
+
+let invalid command output =
+  Expect.isTrue "a malformed report cannot succeed" (Result.isErr (CliDiagnostics.render command false false output))
+
+let styled level codes =
+  let result = CliDiagnostics.diagnostic true (severity level)
+  let prefix = "\u{1b}[" ++ codes ++ "m" ++ level ++ "[FAI3001]\u{1b}[0m: two types\n"
+  Expect.isTrue result (String.take (String.length prefix) result = prefix && String.contains result "\u{1b}[1;32mhelp:\u{1b}[0m add a signature\n")
+
+let machine text =
+  let row = located (ToolData.replace "message" (Json.String text) issue) checked
+  match CliDiagnostics.render "check" true true row with
+  | Err why -> Expect.fail why
+  | Ok reply ->
+    let body = ToolData.text "stdout" reply
+    Expect.isTrue body (Json.parse body = Ok row && String.drop (String.length body - 1) body = "\n" && not (String.contains body "\u{1b}"))
+
+let warning _ =
+  let data = located (severity "warning") (ToolData.replace "changed" (Json.Array [||]) formatted)
+  verify "format-check" true false data 0 (Json.toPrettyString data ++ "\n")
+
+let standalone _ =
+  let raw = ToolWire.object [
+    ("color", Json.Boolean false),
+    ("diagnostics", ToolWire.array identity [issue])
+  ]
+  match CliDiagnostics.standalone raw with
+  | Err why -> Expect.fail why
+  | Ok value -> Expect.equal identity plain (ToolData.string value)
+
+let protocol _ =
+  let request =
+    parse "{\"opts\":{\"format\":\"Human\",\"color\":false},\"command\":\"check\",\"output\":{\"schemaVersion\":1,\"diagnostics\":[],\"ok\":true}}"
+  let reply = parse (CliDiagnostics.reply (Json.toString request))
+  Expect.isTrue "the workspace transports the same result as a one-shot request" (CliDiagnostics.handle request = Ok (ToolData.get "display" reply) && ToolData.get "ok" reply = Json.Boolean true)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Workspace command results" [
+  Test.test "standalone errors retain the resolved locations" standalone,
+  Test.test "a standalone request needs a complete batch" (fun _ ->
+    Expect.isTrue "invalid diagnostics" (Result.isErr (CliDiagnostics.standalone checked))),
+  Test.test "direct and persistent display requests agree" protocol,
+  Test.test "a malformed request cannot print success" (fun _ ->
+    Expect.isTrue "invalid report" (ToolData.get "error" (parse (CliDiagnostics.reply "{")) <> Json.Null)),
+  Test.test "retain the primary, secondary, help and suggestion" (fun _ ->
+    Expect.equal identity plain (CliDiagnostics.diagnostic false issue)),
+  Test.test "separate diagnostics and omit coordinates for unknown spans" (fun _ ->
+    Expect.equal identity (plain ++ "\n" ++ missing) (CliDiagnostics.diagnostics false [
+      issue,
+      unknown
+    ])),
+  Test.test "color the error and help prefixes" (fun _ -> styled "error" "1;31"),
+  Test.test "color a warning" (fun _ -> styled "warning" "1;33"),
+  Test.test "color an informational message" (fun _ -> styled "info" "1;36"),
+  Test.test "a passing check is silent" (fun _ -> verify "check" false false checked 0 ""),
+  Test.test "a failed check uses the failure status" (fun _ ->
+    verify "check" false false (ToolData.replace "ok" (Json.Boolean false) (located issue checked)) 1 plain),
+  Test.test "use ordered pretty JSON with a final newline" (fun _ ->
+    verify "check" true true checked 0 "{\n  \"schemaVersion\": 1,\n  \"diagnostics\": [],\n  \"ok\": true\n}\n"),
+  Test.test "write mode lists changed paths" (fun _ ->
+    verify "format" false false formatted 0 "reformatted x y.fai\nreformatted λ.fai\n"),
+  Test.test "check mode returns failure on drift" (fun _ ->
+    verify "format-check" false false formatted 1 "would reformat x y.fai\nwould reformat λ.fai\n"),
+  Test.test "no drift with warnings" warning,
+  Test.test "write mode diagnoses errors before listing successes" (fun _ ->
+    verify "format" false false (located unknown formatted) 1 (missing ++ "reformatted x y.fai\nreformatted λ.fai\n")),
+  Test.test "single build emits one artifact" (fun _ ->
+    verify "build" false false built 0 "built app/debug/main\n"),
+  Test.test "project build retains artifact order" (fun _ ->
+    verify "project" false false project 0 "built α\nbuilt β\n"),
+  Test.test "project JSON is compact" (fun _ ->
+    verify "project" true true project 0 (Json.toString project ++ "\n")),
+  Test.test "reject an unknown command" (fun _ -> invalid "other" checked),
+  Test.test "reject an unsupported report schema" (fun _ ->
+    invalid "check" (ToolData.replace "schemaVersion" (ToolWire.number 2) checked)),
+  Test.test "reject missing drift information" (fun _ -> invalid "format" checked),
+  Test.test "reject missing build status" (fun _ -> invalid "build" formatted),
+  Test.test "reject malformed output options" (fun _ ->
+    Expect.isTrue "invalid request" (Result.isErr (CliDiagnostics.handle checked))),
+  Test.property "arbitrary messages survive machine rendering without raw terminal controls" Test.string machine
+]

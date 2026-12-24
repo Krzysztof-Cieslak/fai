@@ -3,7 +3,7 @@
 use camino::Utf8PathBuf;
 use fai_db::{Db, SourceFile};
 use fai_diagnostics::wire::{DiagnosticWire, to_wire};
-use fai_diagnostics::{Diagnostic, SCHEMA_VERSION, render_human};
+use fai_diagnostics::{Diagnostic, SCHEMA_VERSION};
 use fai_span::SpanResolver;
 use serde::Serialize;
 
@@ -77,10 +77,11 @@ impl BuildOutcome {
     }
 
     /// Renders the outcome for humans (diagnostics, then the artifact path).
+    #[cfg(feature = "rust-reference")]
     #[must_use]
     pub fn render_human(&self, resolver: &dyn SpanResolver, color: bool) -> String {
         use std::fmt::Write as _;
-        let mut out = render_human(&self.diagnostics, resolver, color);
+        let mut out = fai_diagnostics::render_human(&self.diagnostics, resolver, color);
         if let Some(artifact) = &self.artifact {
             let _ = writeln!(out, "built {artifact}");
         }

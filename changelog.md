@@ -35,8 +35,9 @@
   publication, toolchain and daemon reports. Human package changes show
   source paths and version numbers directly. Machine output keeps its
   existing schema and notices stay on standard error.
-- `fai test` now renders live progress, human summaries and JUnit XML in
-  Fai. If the daemon disconnects after submission, the CLI reports `FAI0008`
+- Fai now renders workspace diagnostics, `check`, `fmt` and `build` reports,
+  and `test` progress, summaries, JSON and JUnit XML. If the daemon disconnects
+  after test submission, the CLI reports `FAI0008`
   and exits with status 3 without running the tests again. A requested
   JUnit report records the lost result as an error.
 - Dependency resolution and lock checks now run in Fai. The solver shares
@@ -66,7 +67,8 @@
   Repeated editor reads now transfer only changed source files and reuse
   unchanged declarations. A change to package imports refreshes the view
   even if every source file has the same contents. Position lookups on
-  long lines use the document's existing Unicode index.
+  long lines use the document's existing Unicode index. Rejected requests
+  leave the previous editor snapshot available.
 - The language server computes range and on-type formatting edits in Fai.
   Edits respect CR, LF and CRLF line endings and end at the actual document
   boundary when the last line has no terminator.

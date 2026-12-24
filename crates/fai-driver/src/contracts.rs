@@ -1,8 +1,11 @@
 //! Test configuration, event and result types shared with the CLI and daemon.
 
+#[cfg(feature = "rust-reference")]
 use fai_diagnostics::wire::{DiagnosticWire, to_wire};
 use fai_diagnostics::{Diagnostic, DiagnosticCode};
-use fai_span::{Span, SpanResolver};
+use fai_span::Span;
+#[cfg(feature = "rust-reference")]
+use fai_span::SpanResolver;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -244,6 +247,7 @@ pub struct TestOutcome {
 }
 
 /// The JSON envelope for `fai test`.
+#[cfg(feature = "rust-reference")]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TestOutput {
@@ -271,6 +275,7 @@ pub struct TestOutput {
     pub ok: bool,
 }
 
+#[cfg(feature = "rust-reference")]
 impl TestOutcome {
     /// Builds the JSON wire envelope.
     #[must_use]
