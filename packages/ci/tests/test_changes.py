@@ -182,6 +182,67 @@ class WorkspaceMetadataScopeTests(unittest.TestCase):
         result = self.classify()
         self.assertEqual(result["packages"], ["web"])
 
+    def test_docs_tip_includes_a_lower_package_test(self):
+        tests = self.root / "packages/json/tests"
+        tests.mkdir()
+        (tests / "Case.fai").write_text("module Case\n")
+        self.classify()
+        predecessor = self.git("rev-parse", "HEAD")
+        (self.root / "README.md").write_text("Updated guide")
+        self.classify()
+        self.assertFalse(scope.scope(self.root / "packages", predecessor)["validate"])
+        selected = scope.scope(self.root / "packages", predecessor, stack_base=self.base)
+        self.assertTrue(selected["validate"])
+        self.assertEqual((selected["checks"], selected["packages"]), (["json"], ["json"]))
+
+    def test_cumulative_selection_preserves_integration_only_work(self):
+        (self.root / "packages/json/ci.json").write_text('{"schemaVersion":1}')
+        self.classify()
+        predecessor = self.git("rev-parse", "HEAD")
+        (self.root / "packages/web/Code.fai").write_text("module Web\n")
+        self.classify()
+        selected = scope.scope(self.root / "packages", predecessor, stack_base=self.base)
+        self.assertEqual((selected["checks"], selected["packages"]), (["web"], ["json", "web"]))
+
+    def test_reverted_lock_edit_and_net_edit_both_select_their_graph(self):
+        original = self.lock.read_text()
+        self.lock.write_text(original.replace('input-fingerprint = "original"', 'input-fingerprint = "lower"', 1))
+        self.classify()
+        predecessor = self.git("rev-parse", "HEAD")
+        prefix, web = original.split('id = "web-linux"', 1)
+        self.lock.write_text(prefix + 'id = "web-linux"' + web.replace('input-fingerprint = "original"',
+                                                                       'input-fingerprint = "top"'))
+        self.classify()
+        self.assertEqual(scope.scope(self.root / "packages", self.base)["checks"], ["web"])
+        combined = scope.scope(self.root / "packages", predecessor, stack_base=self.base)
+        self.assertEqual(combined["checks"], ["json", "web"])
+
+    def test_cumulative_selection_retains_dependency_order(self):
+        (self.root / "packages/json/fai.toml").write_text(
+            'manifest-version = 1\n[package]\nname = "json"\nversion = "0.1.0"\n'
+            '[dependencies]\nweb = {path = "../web"}\n')
+        self.classify()
+        predecessor = self.git("rev-parse", "HEAD")
+        (self.root / "packages/web/Code.fai").write_text("module Web\n")
+        self.classify()
+        combined = scope.scope(self.root / "packages", predecessor, stack_base=self.base)
+        self.assertEqual(combined["checks"], ["web", "json"])
+
+    def test_cumulative_metadata_only_request_still_validates_the_workspace(self):
+        self.lock.write_text(self.lock.read_text() + "\n# Comment\n")
+        self.classify()
+        predecessor = self.git("rev-parse", "HEAD")
+        (self.root / "README.md").write_text("Updated guide")
+        self.classify()
+        selected = scope.scope(self.root / "packages", predecessor, stack_base=self.base)
+        self.assertEqual((selected["validate"], selected["checks"], selected["packages"]), (True, [], []))
+
+    def test_unavailable_stack_base_selects_every_package(self):
+        (self.root / "README.md").write_text("Updated guide")
+        self.classify()
+        selected = scope.scope(self.root / "packages", self.base, stack_base="0" * 40)
+        self.assertEqual(selected["checks"], ["json", "web"])
+
     def test_new_package_registration_does_not_retest_existing_packages(self):
         directory = self.root / "packages/yaml"
         directory.mkdir()

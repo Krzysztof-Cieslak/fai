@@ -227,3 +227,166 @@ class StackDiff(unittest.TestCase):
         selected = dict(row.split("=", 1) for row in output.read_text().splitlines())
         self.assertEqual((selected["coverage"], selected["stack_base"], selected["compiler"]),
                          ("cumulative", self.base, "true"))
+
+
+class PlatformGate(unittest.TestCase):
+    def setUp(self):
+        self.env = {"SCOPE_RESULT": "success", "CI_MODE": "compiler", "CI_COMPILER": "true",
+                    "CI_TOOLING": '["junit","performance","release"]', "CI_REPORTING": "true", "CI_VSCODE": "true",
+                    "CI_COVERAGE": "middle", "CI_STACK_BASE": "", "PACKAGE_SCOPE": "none",
+                    "GITHUB_EVENT_NAME": "pull_request", "CI_PR_BASE": "lower", "GITHUB_BASE_REF": "lower",
+                    "RUNNER_OS": "Linux"}
+
+    def require(self, platform, **changes):
+        env = {**self.env, **changes}
+        ci.validated_selection(env)
+        return ci_stack.platform(env, platform)
+
+    def test_a_middle_linux_job_keeps_compiler_and_native_checks(self):
+        self.assertEqual(self.require("ubuntu-latest"), {"deferred": False, "compiler": True, "prepare": True})
+
+    def test_branch_protection_can_target_main_while_the_layer_targets_its_predecessor(self):
+        self.assertTrue(self.require("macos-latest", GITHUB_BASE_REF="main")["deferred"])
+
+    def test_tip_uses_the_event_base_even_when_the_runner_reports_the_trunk(self):
+        work = self.require("windows-latest", GITHUB_BASE_REF="main", CI_COVERAGE="cumulative",
+                            CI_STACK_BASE="d" * 40, RUNNER_OS="Windows")
+        self.assertTrue(work["compiler"])
+
+    def test_a_middle_windows_job_defers_compiler_and_packaging(self):
+        self.assertEqual(self.require("windows-latest"), {"deferred": True, "compiler": False, "prepare": False})
+
+    def test_a_middle_macos_job_explains_what_it_checked(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        output, summary = directory / "output", directory / "summary"
+        env = {**self.env, "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary)}
+        with patch.dict(os.environ, env), patch.object(sys, "argv", ["ci.py", "require", "--platform", "macos-latest"]), \
+                redirect_stdout(io.StringIO()):
+            ci.main()
+        self.assertIn("macos-latest deferred", summary.read_text())
+        self.assertIn("Rerun all jobs", summary.read_text())
+        self.assertEqual(dict(line.split("=") for line in output.read_text().splitlines()),
+                         {"deferred": "true", "compiler": "false", "prepare": "false"})
+
+    def test_a_tip_runs_the_selected_suites_on_the_windows_host(self):
+        work = self.require("windows-latest", CI_COVERAGE="cumulative", CI_STACK_BASE="d" * 40, RUNNER_OS="Windows")
+        self.assertEqual(work, {"deferred": False, "compiler": True, "prepare": True})
+
+    def test_a_standard_macos_job_uses_its_native_runner(self):
+        work = self.require("macos-latest", CI_COVERAGE="standard", GITHUB_BASE_REF="main", RUNNER_OS="macOS")
+        self.assertEqual(work, {"deferred": False, "compiler": True, "prepare": True})
+
+    def test_a_tip_cannot_substitute_linux_for_a_required_macos_runner(self):
+        with self.assertRaisesRegex(ValueError, "expected macOS"):
+            self.require("macos-latest", CI_COVERAGE="cumulative", CI_STACK_BASE="a" * 40)
+
+    def test_a_docs_only_tip_preserves_the_lightweight_jobs(self):
+        work = self.require("windows-latest", CI_COVERAGE="cumulative", CI_STACK_BASE="a" * 40, CI_MODE="docs",
+                            CI_COMPILER="false", CI_REPORTING="false", CI_VSCODE="false", CI_TOOLING="[]")
+        self.assertEqual(work, {"deferred": False, "compiler": False, "prepare": False})
+
+    def test_release_tooling_prepares_a_compiler_without_running_native_tests(self):
+        work = self.require("windows-latest", CI_COVERAGE="standard", RUNNER_OS="Windows", CI_MODE="tooling",
+                            CI_COMPILER="false", CI_REPORTING="false", CI_VSCODE="false", CI_TOOLING='["release"]')
+        self.assertEqual(work, {"deferred": False, "compiler": False, "prepare": True})
+
+    def test_release_tooling_cannot_prepare_a_compiler_in_a_deferred_job(self):
+        work = self.require("macos-latest", CI_MODE="tooling", CI_COMPILER="false", CI_REPORTING="false",
+                            CI_VSCODE="false", CI_TOOLING='["release"]')
+        self.assertEqual(work, {"deferred": True, "compiler": False, "prepare": False})
+
+    def test_missing_coverage_fails_the_protected_job(self):
+        with self.assertRaisesRegex(ValueError, "platform coverage"):
+            self.require("ubuntu-latest", CI_COVERAGE="")
+
+    def test_main_cannot_defer_platforms(self):
+        with self.assertRaisesRegex(ValueError, "pull request"):
+            self.require("windows-latest", GITHUB_EVENT_NAME="push")
+
+    def test_lowest_unmerged_cannot_defer_platforms(self):
+        with self.assertRaisesRegex(ValueError, "above the trunk"):
+            self.require("windows-latest", CI_PR_BASE="main")
+
+    def test_missing_cumulative_base_fails_the_protected_job(self):
+        with self.assertRaisesRegex(ValueError, "stack base"):
+            self.require("ubuntu-latest", CI_COVERAGE="cumulative")
+
+    def test_unknown_trunk_must_include_packages(self):
+        with self.assertRaisesRegex(ValueError, "stack base"):
+            self.require("ubuntu-latest", CI_COVERAGE="cumulative", CI_STACK_BASE="0" * 40)
+
+    def test_the_full_fallback_requires_both_workflows(self):
+        work = self.require("ubuntu-latest", CI_COVERAGE="cumulative", CI_STACK_BASE="0" * 40, PACKAGE_SCOPE="all")
+        self.assertTrue(work["compiler"] and work["prepare"])
+
+    def test_a_middle_job_cannot_claim_cumulative_selection(self):
+        with self.assertRaisesRegex(ValueError, "inconsistent stack base"):
+            self.require("ubuntu-latest", CI_STACK_BASE="b" * 40)
+
+
+class MergePoint(unittest.TestCase):
+    def setUp(self):
+        repo = {"full_name": "owner/repo"}
+        self.pr = {"number": 15, "draft": False, "state": "open",
+                   "base": {"ref": "lower", "repo": repo, "sha": "b" * 40},
+                   "head": {"ref": "upper", "repo": repo, "sha": "c" * 40}}
+        self.run = {"id": 99, "head_sha": "c" * 40, "head_branch": "upper", "status": "completed",
+                    "conclusion": "success", "pull_requests": [{"number": 15}], "html_url": "https://example.com/run"}
+        self.runs = [self.run]
+        self.jobs = [{"name": name, "head_sha": "c" * 40, "conclusion": "success",
+                      "steps": [{"name": "Validate cumulative coverage", "conclusion": "success"}]} for name in (
+                          "unit + e2e tests (linux)", "platform tests (macos-latest)", "platform tests (windows-latest)")]
+        self.jobs.append({"name": "fmt + clippy", "head_sha": "c" * 40, "conclusion": "success"})
+        self.pr_lookup = self.enterContext(patch.object(ci_stack, "current_pr", return_value=self.pr))
+        self.enterContext(patch.object(ci_stack, "api", side_effect=[{"workflow_runs": self.runs}, {"jobs": self.jobs}]))
+
+    def test_exact_cumulative_run_can_terminate_a_partial_merge(self):
+        self.assertIn(f"#15 at {'c' * 40} passed cumulative coverage", ci_stack.merge_point(15))
+
+    def test_the_lowest_layer_uses_standard_coverage(self):
+        self.pr["base"]["ref"] = "main"
+        for job in self.jobs[:3]:
+            job["steps"][0]["name"] = "Validate standard coverage"
+        self.assertIn("passed standard coverage", ci_stack.merge_point(15))
+
+    def test_four_green_jobs_with_an_intermediate_decision_need_a_full_rerun(self):
+        self.jobs[1]["steps"][0]["name"] = "Validate middle coverage"
+        with self.assertRaisesRegex(ValueError, "gh run rerun 99"):
+            ci_stack.merge_point(15)
+
+    def test_missing_coverage_marker_cannot_authorize_a_merge(self):
+        self.jobs[0]["steps"] = []
+        with self.assertRaisesRegex(ValueError, "needs cumulative"):
+            ci_stack.merge_point(15)
+
+    def test_a_different_pr_on_the_same_head_is_not_evidence(self):
+        self.run["pull_requests"] = [{"number": 16}]
+        with self.assertRaisesRegex(ValueError, "no CI run"):
+            ci_stack.merge_point(15)
+
+    def test_a_newer_failed_run_disqualifies_old_results(self):
+        self.runs.append({**self.run, "id": 100, "conclusion": "failure"})
+        with self.assertRaisesRegex(ValueError, "has not passed"):
+            ci_stack.merge_point(15)
+
+    def test_a_skipped_required_job_is_not_success(self):
+        self.jobs[-1]["conclusion"] = "skipped"
+        with self.assertRaisesRegex(ValueError, "missing required checks"):
+            ci_stack.merge_point(15)
+
+    def test_repeated_checks_cannot_replace_another_host(self):
+        self.jobs[1] = self.jobs[0]
+        with self.assertRaisesRegex(ValueError, "missing required checks"):
+            ci_stack.merge_point(15)
+
+    def test_a_job_from_an_old_revision_is_rejected(self):
+        self.jobs[2]["head_sha"] = "d" * 40
+        with self.assertRaisesRegex(ValueError, "missing required checks"):
+            ci_stack.merge_point(15)
+
+    def test_a_rebase_during_verification_stops_the_merge(self):
+        changed = copy.deepcopy(self.pr)
+        changed["head"]["sha"] = "d" * 40
+        self.pr_lookup.side_effect = [self.pr, changed]
+        with self.assertRaisesRegex(ValueError, "changed during verification"):
+            ci_stack.merge_point(15)

@@ -73,7 +73,8 @@ def scope(root, base, head="HEAD", *, stack_base=""):
         # Deletion plus addition includes both paths of a rename across workflow boundaries.
         # Keep the layer diff even when the top reverts an earlier edit.
         paths = set()
-        for revision in (base, stack_base) if stack_base and stack_base != base else (base,):
+        revisions = (base, stack_base) if stack_base and stack_base != base else (base,)
+        for revision in revisions:
             changes = subprocess.check_output(["git", "diff", "--name-only", "-z", "--no-renames",
                                                "--merge-base", revision, head], cwd=root).decode("utf-8")
             paths.update(changes.split("\0"))
@@ -117,6 +118,7 @@ def validated_selection(env):
     if (packages not in {"none", "changed", "all"} or (env["CI_MODE"] == "packages" and packages == "none")
             or (env["CI_MODE"] == "docs" and packages != "none")):
         raise ValueError("missing or inconsistent package workflow selection")
+    ci_stack.validate(env)
 
 
 def main():
@@ -128,9 +130,15 @@ def main():
     classify_parser.add_argument("--github-output", action="store_true")
     classify_parser.add_argument("--stack", action="store_true", help="read native stack metadata from GitHub Actions")
     classify_parser.add_argument("--force-full", action="store_true")
-    sub.add_parser("require")
+    gate = sub.add_parser("require")
+    gate.add_argument("--platform", choices=("ubuntu-latest", "macos-latest", "windows-latest"))
+    verify = sub.add_parser("merge-point", help="verify the highest pull request in a proposed stack merge")
+    verify.add_argument("number", type=int)
     args = parser.parse_args()
     try:
+        if args.action == "merge-point":
+            print(ci_stack.merge_point(args.number))
+            return
         if args.action == "scope":
             selection = ci_stack.select(ROOT, os.environ) if args.stack and not args.force_full else ci_stack.Selection()
             result = (full("full compiler release verification", release=True) if args.force_full
@@ -148,9 +156,20 @@ def main():
                         + "\n".join(f"- {reason}" for reason in result["reasons"]))
             return
         validated_selection(os.environ)
-        summary(f"### CI: {os.environ['CI_MODE']}\n\nCompiler and native checks: {os.environ['CI_COMPILER']}\n\n"
+        if args.platform:
+            work = ci_stack.platform(os.environ, args.platform)
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+                for field, selected in work.items():
+                    print(f"{field}={json.dumps(selected)}", file=stream)
+            if work["deferred"]:
+                summary(f"### Intermediate stack PR: {args.platform} deferred\n\n"
+                        "This Ubuntu job validated the selection. Linux runs the affected suites. "
+                        "Rerun all jobs for cumulative coverage before merging through this PR.")
+                return
+        summary(f"### CI: {os.environ['CI_MODE']} ({os.environ['CI_COVERAGE']})\n\n"
+                f"Compiler and native checks: {os.environ['CI_COMPILER']}\n\n"
                 f"VS Code: {os.environ['CI_VSCODE']}\n\nPython tooling: {os.environ['CI_TOOLING']}")
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f"CI: {error}\n")
 
 

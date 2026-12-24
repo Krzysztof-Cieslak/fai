@@ -28,9 +28,13 @@ def middle(stack):
             and 1 < stack["position"] < stack["size"])
 
 
-def current_pr(repository, number):
+def api(path):
     return json.loads(subprocess.check_output(
-        ["gh", "api", f"repos/{repository}/pulls/{number}"], stderr=subprocess.DEVNULL, timeout=10))
+        ["gh", "api", f"repos/{path}"], stderr=subprocess.DEVNULL, timeout=10))
+
+
+def current_pr(repository, number):
+    return api(f"{repository}/pulls/{number}")
 
 
 def same_revision(event, live):
@@ -80,7 +84,7 @@ def select(root, env):
     trunk = original.get("base") if isinstance(original, dict) else None
     if isinstance(trunk, dict) and trunk.get("ref") not in (None, "main"):
         return Selection()
-    revision = trunk.get("sha") if isinstance(trunk, dict) else None
+    revision = trunk.get("sha") if isinstance(trunk, dict) and trunk.get("ref") == "main" else None
     if not commit(revision):
         # The REST representation can omit the base SHA. The selector uses
         # a full checkout; pin this revision once for both workflows.
@@ -104,3 +108,66 @@ def select(root, env):
             return Selection("middle", "", f"Stack #{stack['number']}, PR {stack['position']} of {stack['size']}: "
                              "Linux only. Rerun all jobs before merging through this PR.")
     return Selection("cumulative", revision, "Stack tip or unconfirmed position: check the layer and the entire prefix.")
+
+
+def validate(env):
+    coverage = env.get("CI_COVERAGE")
+    base = env.get("CI_STACK_BASE", "")
+    if coverage not in ("standard", "middle", "cumulative"):
+        raise ValueError("missing or unknown platform coverage")
+    if coverage != "standard" and (env.get("GITHUB_EVENT_NAME") != "pull_request"
+                                   or env.get("CI_PR_BASE") in (None, "", "main")):
+        raise ValueError("stack coverage requires a pull request above the trunk")
+    if coverage == "cumulative":
+        fallback = base == "0" * 40 and env["CI_COMPILER"] == "true" and env["PACKAGE_SCOPE"] == "all"
+        if not commit(base) and not fallback:
+            raise ValueError("missing or invalid stack base for cumulative coverage")
+    elif base != "":
+        raise ValueError("inconsistent stack base for layer coverage")
+
+
+def platform(env, runner):
+    """The two protected platform jobs still validate the decision on Linux."""
+    hosts = {"ubuntu-latest": "Linux", "macos-latest": "macOS", "windows-latest": "Windows"}
+    deferred = env["CI_COVERAGE"] == "middle" and runner != "ubuntu-latest"
+    lightweight = env["CI_MODE"] in ("docs", "packages", "vscode")
+    expected = "Linux" if deferred or lightweight else hosts[runner]
+    if env.get("RUNNER_OS") != expected:
+        raise ValueError(f"expected {expected} for {runner} with {env['CI_COVERAGE']} coverage")
+    compiler = not deferred and env["CI_COMPILER"] == "true"
+    return {"deferred": deferred, "compiler": compiler,
+            "prepare": compiler or (not deferred and "release" in json.loads(env["CI_TOOLING"]))}
+
+
+def merge_point(number):
+    """Verify the highest PR being merged, in addition to GitHub's per-PR protections."""
+    repository = "{owner}/{repo}"
+    pr = current_pr(repository, number)
+    head = pr["head"]
+    if pr["state"] != "open" or pr["draft"] or not commit(head["sha"]):
+        raise ValueError(f"#{number} needs an open, ready pull request")
+    runs = api(f"{repository}/actions/workflows/ci.yml/runs?event=pull_request&head_sha={head['sha']}&per_page=100")
+    matching = [row for row in runs["workflow_runs"]
+                if row["head_sha"] == head["sha"] and row["head_branch"] == head["ref"]
+                and any(item["number"] == number for item in row["pull_requests"])]
+    if not matching:
+        raise ValueError(f"no CI run for #{number} at {head['sha']}")
+    run = max(matching, key=lambda row: row["id"])
+    if run["status"] != "completed" or run["conclusion"] != "success":
+        raise ValueError(f"CI for #{number} has not passed: {run['html_url']}")
+    jobs = api(f"{repository}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
+    coverage = "standard" if pr["base"]["ref"] == "main" else "cumulative"
+    platforms = {"unit + e2e tests (linux)", "platform tests (macos-latest)", "platform tests (windows-latest)"}
+    required = platforms | {"fmt + clippy"}
+    checks = [job for job in jobs if job["name"] in required]
+    if (len(checks) != len(required) or {job["name"] for job in checks} != required
+            or any(job["head_sha"] != head["sha"] or job["conclusion"] != "success" for job in checks)):
+        raise ValueError(f"missing required checks for #{number} at {head['sha']}")
+    for job in checks:
+        if job["name"] in platforms and not any(step["name"] == f"Validate {coverage} coverage"
+                                                and step["conclusion"] == "success" for step in job["steps"]):
+            raise ValueError(f"#{number} needs {coverage} coverage. Rerun all jobs: gh run rerun {run['id']}")
+    final = current_pr(repository, number)
+    if not same_revision(pr, final) or final["draft"]:
+        raise ValueError(f"#{number} changed during verification")
+    return f"#{number} at {head['sha']} passed {coverage} coverage: {run['html_url']}"

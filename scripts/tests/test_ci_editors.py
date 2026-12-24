@@ -126,7 +126,7 @@ class EditorGateTests(unittest.TestCase):
     def test_mixed_package_editor_flags_are_valid(self):
         ci.validated_selection({"SCOPE_RESULT": "success", "CI_MODE": "vscode", "CI_COMPILER": "false",
                                 "CI_REPORTING": "false", "CI_VSCODE": "true", "CI_TOOLING": "[]",
-                                "PACKAGE_SCOPE": "changed"})
+                                "PACKAGE_SCOPE": "changed", "CI_COVERAGE": "standard", "CI_STACK_BASE": ""})
 
 
 class EditorWorkflowTests(unittest.TestCase):

@@ -123,8 +123,7 @@ def classify(paths, current, previous, root=packages.ROOT, workspace_impact=None
             "validate": bool(reasons), "reasons": sorted(reasons)}
 
 
-def scope(root, base, head="HEAD"):
-    current = packages.discover(root)
+def comparison(root, current, base, head):
     if not base or not base.strip("0"):
         return all_packages(current, "no comparison base")
     try:
@@ -147,13 +146,31 @@ def scope(root, base, head="HEAD"):
     return classify(paths, current, previous, root, impact)
 
 
+def scope(root, base, head="HEAD", *, stack_base=""):
+    current = packages.discover(root)
+    layer = comparison(root, current, base, head)
+    if not stack_base or stack_base == base:
+        return layer
+    # Each comparison needs its own old catalog and lock graph. Merge the
+    # affected roots in dependency order, preserving integration-only checks.
+    combined = comparison(root, current, stack_base, head)
+
+    def union(key):
+        return packages.affected(current, layer[key] + combined[key], dependents=False)
+
+    return {"packages": union("packages"), "checks": union("checks"),
+            "validate": layer["validate"] or combined["validate"],
+            "reasons": sorted(set(layer["reasons"]) | set(combined["reasons"]))}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", default=os.environ.get("CHANGE_BASE"))
+    parser.add_argument("--stack-base", default=os.environ.get("STACK_BASE", ""))
     parser.add_argument("--all", action="store_true")
     parser.add_argument("--github-output", action="store_true")
     args = parser.parse_args()
-    selected = scope(packages.ROOT, None if args.all else args.base)
+    selected = scope(packages.ROOT, None if args.all else args.base, stack_base="" if args.all else args.stack_base)
     print(json.dumps(selected, indent=2))
     if args.github_output:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
