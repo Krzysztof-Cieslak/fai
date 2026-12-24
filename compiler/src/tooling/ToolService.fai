@@ -1,13 +1,13 @@
 module ToolService
 
-internal run : Console -> List String -> Unit / { Console }
-let run console args =
+internal run : FileSystem -> Console -> List String -> Unit / { Console, FileSystem }
+let run fs console args =
   match ToolWire.read console with
   | Err reason -> ToolWire.reply console (Err reason)
   | Ok None -> ()
   | Ok (Some input) ->
     match args with
-    | ["cli"] -> ToolWire.reply console (CliActions.handle input)
+    | ["cli"] -> ToolWire.reply console (CliActions.handle fs input)
     | ["resolve"] -> PackageProtocol.serve console input
     | ["lsp"] -> EditorSession.serve console input
     | ["daemon"] -> DaemonControl.serve console input

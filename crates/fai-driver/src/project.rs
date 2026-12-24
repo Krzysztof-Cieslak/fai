@@ -839,17 +839,6 @@ fn host_target() -> Result<TargetPlatform, DriverError> {
         .map_err(|failure| project_message(failure.to_string()))
 }
 
-/// Finds the nearest project manifest, retaining the starting directory for
-/// compatibility when no project has been declared.
-#[must_use]
-pub fn discover_project_root(directory: &Utf8Path) -> Utf8PathBuf {
-    directory
-        .ancestors()
-        .find(|ancestor| ancestor.join(fai_package::MANIFEST_NAME).is_file())
-        .unwrap_or(directory)
-        .to_owned()
-}
-
 /// Reads the active root's exact compiler pin without resolving dependencies.
 pub fn required_project_compiler(root: &Utf8Path) -> Result<Option<PackageVersion>, DriverError> {
     if !root.join(fai_package::MANIFEST_NAME).is_file() {

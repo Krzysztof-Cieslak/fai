@@ -8,7 +8,15 @@ use serde::Deserialize;
 pub(crate) enum Action {
     Display(String),
     Usage(String),
+    Workspace { message: String, format: OutputFormat, color: bool },
     Execute(Box<Cli>),
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    Standalone,
+    Local,
+    Daemon,
 }
 
 #[derive(Deserialize)]
@@ -19,7 +27,7 @@ pub(crate) struct Cli {
 
 #[derive(Deserialize)]
 pub(crate) struct GlobalArgs {
-    pub project: Option<Utf8PathBuf>,
+    pub root: Utf8PathBuf,
     pub package: Option<String>,
     pub targets: Vec<String>,
     pub options: ProjectOptions,
@@ -28,7 +36,7 @@ pub(crate) struct GlobalArgs {
     pub color: bool,
     pub verbose: u8,
     pub quiet: bool,
-    pub no_daemon: bool,
+    pub delivery: Delivery,
     pub protocol_log: Option<Utf8PathBuf>,
 }
 

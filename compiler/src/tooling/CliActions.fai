@@ -118,7 +118,8 @@ let color automatic args =
   | Some "never" -> false
   | _ -> automatic
 
-let global automatic args =
+let global automatic selection =
+  let args = selection.arguments
   let frozen = flag args "frozen"
   let project = ToolWire.object [
     ("locked", Json.Boolean (frozen || flag args "locked")),
@@ -134,35 +135,48 @@ let global automatic args =
     "build-info"
   ]
   let verbosity = List.length (values args "verbose")
+  let delivery =
+    if selection.standalone then
+      "Standalone"
+    else if flag args "no-daemon" then "Local" else "Daemon"
   ToolWire.object [
-    ("project", optional args "project"),
+    ("root", Json.String selection.root),
     ("package", optional args "package"),
     ("options", project),
     ("targets", ToolWire.array Json.String (values args "target")),
     ("select_compiler", Json.Boolean (not local)),
     ("message_format", Json.String (format args)),
     ("color", Json.Boolean (color automatic args)),
-    ("no_daemon", switch args "no-daemon"),
+    ("delivery", Json.String delivery),
     ("verbose", ToolWire.number (if verbosity > 255 then 255 else verbosity)),
     ("quiet", switch args "quiet"),
     ("protocol_log", optional args "protocol-log")
   ]
 
-internal dispatch : String -> Bool -> List String -> Result Json.Value String
-let dispatch version automatic words =
+internal dispatch : (CliParse.Arguments -> Result CliWorkspace.Selection String / 'e) -> String -> Bool -> List String -> Result Json.Value String / 'e
+let dispatch locate version automatic words =
   match CliParse.parse version words with
   | CliParse.Display text -> Ok (field "Display" (Json.String text))
   | CliParse.Usage text -> Ok (field "Usage" (Json.String text))
   | CliParse.Parsed args ->
-    Result.map (fun command -> request "Execute" [
-      ("global", global automatic args),
-      ("command", command)
-    ]) (action args)
+    match locate args with
+    | Err reason ->
+      Ok (request "Workspace" [
+        ("message", Json.String reason),
+        ("format", Json.String (format args)),
+        ("color", Json.Boolean (color automatic args))
+      ])
+    | Ok selection ->
+      Result.map (fun command -> request "Execute" [
+        ("global", global automatic selection),
+        ("command", command)
+      ]) (action selection.arguments)
 
-internal handle : Json.Value -> Result Json.Value String
-let handle input =
+internal handle : FileSystem -> Json.Value -> Result Json.Value String / { FileSystem }
+let handle fs input =
   let decoder =
-    JsonDecode.succeed dispatch |> JsonDecode.andMap (JsonDecode.field "version" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "color" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "args" (JsonDecode.list JsonDecode.string))
+    JsonDecode.succeed (fun version automatic words ->
+      (version, automatic, words)) |> JsonDecode.andMap (JsonDecode.field "version" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "color" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "args" (JsonDecode.list JsonDecode.string))
   match ToolWire.decode decoder input with
-  | Ok result -> result
+  | Ok (version, automatic, words) -> dispatch (CliWorkspace.locate fs) version automatic words
   | Err error -> Err error

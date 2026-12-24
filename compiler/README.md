@@ -17,8 +17,9 @@ survive independently of the host shell. The child has its own stdin and
 stdout. The native client retains the caller's streams.
 
 `CliGrammar` is the source of help and valid switches. `CliParse` checks
-operands and conflicts, and `CliActions` selects the operation, project
-policy and output mode. The host executes the resulting typed request
+operands and conflicts. `CliWorkspace` locates the nearest manifest and
+chooses standalone, fresh or warm execution. `CliActions` selects the
+operation, project policy and output mode. The host executes the typed request
 once. Exact compiler dispatch passes the original argument vector to the
 selected installation.
 
