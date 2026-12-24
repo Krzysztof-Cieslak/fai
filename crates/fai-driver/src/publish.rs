@@ -1,7 +1,7 @@
 //! Candidate release validation and journaled, atomic Git publication.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     io::Write,
     process::{Command, Stdio},
 };
@@ -13,9 +13,33 @@ use fai_package::{
 };
 use fai_package_store::{FileEdit, GitStore, MetadataTransaction, atomic_write, lock_file};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::project::{PrepareMode, PreparePolicy, ProjectOptions, prepare_request};
 use crate::{DriverError, Session};
+
+struct Publication(crate::candidate::Tool);
+
+impl Publication {
+    fn start() -> Result<Self, DriverError> {
+        crate::candidate::Tool::start("publication")
+            .map(Self)
+            .map_err(|error| fail(error.to_string()))
+    }
+
+    fn request<T: serde::de::DeserializeOwned>(
+        &mut self,
+        input: serde_json::Value,
+    ) -> Result<T, DriverError> {
+        let result: Result<T, String> =
+            self.0.exchange(&input).map_err(|error| fail(error.to_string()))?;
+        result.map_err(fail)
+    }
+
+    fn finish(self) -> Result<(), DriverError> {
+        self.0.finish().map_err(|error| fail(error.to_string()))
+    }
+}
 
 /// Explicit release intent and destination selection.
 #[derive(Debug, Clone, Default)]
@@ -162,7 +186,13 @@ pub fn publish(
         },
     )?
     .ok_or_else(|| fail("publish requires a versioned package or workspace"))?;
-    let selected = select_intents(&project.roots, &options.intents)?;
+    let mut publication = Publication::start()?;
+    let selected: Vec<(usize, String)> = publication.request(json!({
+        "action":"select", "members":project.roots, "intents":options.intents
+    }))?;
+    if selected.len() != options.intents.len() || !selected.is_sorted_by(|a, b| a.0 < b.0) {
+        return Err(fail("invalid publication selection"));
+    }
     let base = revision(&repository, "HEAD")?;
     let local_branch =
         git(&repository, &["symbolic-ref", "--quiet", "--short", "HEAD"], None, None)?
@@ -170,29 +200,18 @@ pub fn publish(
             .to_owned();
     let remotes = git(&repository, &["remote"], None, None)?;
     let names: Vec<_> = remotes.lines().collect();
-    let remote = options
-        .remote
-        .clone()
-        .or_else(|| {
-            optional_git(
-                &repository,
-                &["config", "--get", &format!("branch.{local_branch}.remote")],
-            )
-            .filter(|name| name != ".")
-        })
-        .or_else(|| (names.len() == 1).then(|| names[0].to_owned()))
-        .ok_or_else(|| fail("select an unambiguous publication remote with --remote"))?;
+    let configured = |key: &str| {
+        optional_git(&repository, &["config", "--get", &format!("branch.{local_branch}.{key}")])
+    };
+    let (remote, destination): (String, String) = publication.request(json!({
+        "action":"destination", "remote":options.remote, "branch":options.branch,
+        "current":local_branch, "remotes":names,
+        "configured":options.remote.is_none().then(|| configured("remote")).flatten(),
+        "upstream":options.branch.is_none().then(|| configured("merge")).flatten()
+    }))?;
     if !names.contains(&remote.as_str()) {
         return Err(fail("publication remote is not configured in this repository"));
     }
-    let destination = options
-        .branch
-        .clone()
-        .or_else(|| {
-            optional_git(&repository, &["config", "--get", &format!("branch.{local_branch}.merge")])
-                .map(|branch| branch.trim_start_matches("refs/heads/").to_owned())
-        })
-        .unwrap_or_else(|| local_branch.clone());
     git(&repository, &["check-ref-format", &format!("refs/heads/{destination}")], None, None)?;
     let remote_url =
         git(&repository, &["config", "--get", &format!("remote.{remote}.url")], None, None)?
@@ -210,7 +229,9 @@ pub fn publish(
 
     let mut packages = Vec::new();
     let mut edits = Vec::new();
-    for (name, directory, intent) in selected {
+    for (id, intent) in selected {
+        let (name, directory) =
+            project.roots.get(id).ok_or_else(|| fail("unknown selected publication member"))?;
         let relative = directory
             .strip_prefix(&repository)
             .map_err(|_| fail("all published packages must belong to one Git repository"))?;
@@ -224,15 +245,7 @@ pub fn publish(
             .package
             .as_ref()
             .ok_or_else(|| fail("selected member is not a package"))?;
-        if !metadata.publish {
-            return Err(fail(format!("{name} is private (package.publish = false)")));
-        }
-        if !metadata.explicit_fai_version {
-            return Err(fail(format!(
-                "{name} must declare package.fai-version before publication"
-            )));
-        }
-        for dependency in document
+        let dependencies = document
             .manifest()
             .dependencies
             .values()
@@ -240,22 +253,17 @@ pub fn publish(
             .chain(document.manifest().platforms.iter().flat_map(|platform| {
                 platform.dependencies.values().chain(platform.dev_dependencies.values())
             }))
-        {
-            match dependency {
-                Dependency::Path { .. } => {
-                    return Err(fail(format!(
-                        "{name} contains a nonportable path dependency; publish portable Git declarations"
-                    )));
-                }
-                Dependency::Git { package, .. }
-                    if package.repository.is_local() && !logical_repository.is_local() =>
-                {
-                    return Err(fail(format!("{name} contains a local-only Git dependency")));
-                }
-                _ => {}
-            }
-        }
-        let version = next_version(&metadata.version, &intent)?;
+            .map(|dependency| match dependency {
+                Dependency::Path { .. } => "path",
+                Dependency::Git { package, .. } if package.repository.is_local() => "local",
+                Dependency::Git { .. } => "remote",
+            })
+            .collect::<Vec<_>>();
+        let version: PackageVersion = publication.request(json!({
+            "action":"version", "name":name, "version":metadata.version, "intent":intent,
+            "publish":metadata.publish, "explicit":metadata.explicit_fai_version,
+            "local":logical_repository.is_local(), "dependencies":dependencies
+        }))?;
         let identity = GitPackage { repository: logical_repository.clone(), subdir: path.clone() };
         let tag = identity.release_tag(&version).map_err(|error| fail(error.to_string()))?;
         let candidate = document
@@ -264,7 +272,7 @@ pub fn publish(
         let manifest = if path.is_root() { "fai.toml".into() } else { format!("{path}/fai.toml") };
         edits.push(FileEdit::new(manifest, Some(&text), candidate.text().into()));
         packages.push(PublishedPackage {
-            name,
+            name: name.clone(),
             path,
             before: metadata.version.clone(),
             version,
@@ -494,7 +502,7 @@ pub fn publish(
         }
         let (after, complete) = api(&directory, &host)?;
         api_complete &= complete;
-        let baseline = prior_release(&repository, &identity, package, &base)?;
+        let baseline = prior_release(&mut publication, &repository, &identity, package, &base)?;
         let before = if let Some(baseline) = baseline {
             match snapshots.materialize(&identity, &baseline, None).and_then(|tree| {
                 api(&tree.directory, &host).map_err(|error| fai_package::ProviderFailure {
@@ -515,22 +523,12 @@ pub fn publish(
         } else {
             BTreeMap::new()
         };
-        for name in before.keys().chain(after.keys()).cloned().collect::<BTreeSet<_>>() {
-            if before.get(&name) != after.get(&name) {
-                api_changes.push(ApiChange {
-                    name: format!("{}:{name}", package.name),
-                    kind: if !before.contains_key(&name) {
-                        "added"
-                    } else if !after.contains_key(&name) {
-                        "removed"
-                    } else {
-                        "changed"
-                    }
-                    .into(),
-                });
-            }
-        }
+        let changes: Vec<ApiChange> = publication.request(json!({
+            "action":"changes", "name":package.name, "before":before, "after":after
+        }))?;
+        api_changes.extend(changes);
     }
+    publication.finish()?;
     let output = PublishOutput {
         schema_version: 1,
         ok: true,
@@ -835,48 +833,6 @@ fn located_validation_error(
     }))
 }
 
-fn select_intents(
-    roots: &[(String, Utf8PathBuf)],
-    intents: &[String],
-) -> Result<Vec<(String, Utf8PathBuf, String)>, DriverError> {
-    let mut selected = BTreeMap::new();
-    for intent in intents {
-        let (root, intent) = if let Some((selector, intent)) = intent.rsplit_once('=') {
-            let matches: Vec<_> = roots
-                .iter()
-                .filter(|(name, path)| name == selector || path.ends_with(selector))
-                .collect();
-            if matches.len() != 1 {
-                return Err(fail(format!(
-                    "release selector {selector} must identify exactly one package"
-                )));
-            }
-            (matches[0], intent)
-        } else {
-            if roots.len() != 1 || intents.len() != 1 {
-                return Err(fail("a release batch requires package=intent entries"));
-            }
-            (&roots[0], intent.as_str())
-        };
-        if selected
-            .insert(root.1.clone(), (root.0.clone(), root.1.clone(), intent.to_owned()))
-            .is_some()
-        {
-            return Err(fail("a package was selected more than once"));
-        }
-    }
-    Ok(selected.into_values().collect())
-}
-
-fn next_version(current: &PackageVersion, intent: &str) -> Result<PackageVersion, DriverError> {
-    let answer: Result<String, String> = crate::candidate::Tool::once(
-        "package",
-        &serde_json::json!({"action":"release", "version":current, "intent":intent}),
-    )
-    .map_err(|error| fail(error.to_string()))?;
-    PackageVersion::parse(&answer.map_err(fail)?).map_err(|error| fail(error.to_string()))
-}
-
 fn check_clean(root: &Utf8Path, packages: &[PublishedPackage]) -> Result<(), DriverError> {
     let status =
         git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"], None, None)?;
@@ -900,18 +856,26 @@ fn check_clean(root: &Utf8Path, packages: &[PublishedPackage]) -> Result<(), Dri
 }
 
 fn prior_release(
+    publication: &mut Publication,
     root: &Utf8Path,
     identity: &GitPackage,
     package: &PublishedPackage,
     base: &GitRevision,
 ) -> Result<Option<GitRevision>, DriverError> {
     let tags = git(root, &["tag", "--merged", base.as_str()], None, None)?;
-    let selected = tags
-        .lines()
-        .filter_map(|tag| identity.version_from_tag(tag).map(|version| (version, tag)))
-        .filter(|(version, _)| version <= &package.before && version <= &package.version)
-        .max_by(|a, b| a.0.cmp(&b.0));
-    selected.map(|(_, tag)| revision(root, &format!("refs/tags/{tag}^{{commit}}"))).transpose()
+    let versions: Vec<_> = tags.lines().filter_map(|tag| identity.version_from_tag(tag)).collect();
+    let selected: Option<PackageVersion> = publication.request(json!({
+        "action":"baseline", "before":package.before, "after":package.version, "versions":versions
+    }))?;
+    selected
+        .map(|version| {
+            if !versions.contains(&version) {
+                return Err(fail("unknown publication baseline"));
+            }
+            let tag = identity.release_tag(&version).map_err(|error| fail(error.to_string()))?;
+            revision(root, &format!("refs/tags/{tag}^{{commit}}"))
+        })
+        .transpose()
 }
 
 fn api(
@@ -1125,6 +1089,16 @@ fn fail(message: impl Into<String>) -> DriverError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn next_version(current: &PackageVersion, intent: &str) -> Result<PackageVersion, DriverError> {
+        let mut tool = Publication::start()?;
+        let version = tool.request(json!({
+            "action":"version", "name":"sample", "version":current, "intent":intent,
+            "publish":true, "explicit":true, "local":false, "dependencies":[]
+        }));
+        tool.finish()?;
+        version
+    }
 
     fn activate() {
         static COMPILER: std::sync::Once = std::sync::Once::new();

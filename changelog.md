@@ -37,6 +37,8 @@
   and reconciles personal pins when the shared graph changes.
 - Package templates, inferred dependency aliases and requirements, update
   reports, dependency explanations and release version changes now use Fai.
+  Fai also selects publication batches and destinations, checks portability
+  and compares public APIs with the prior eligible release.
   `fai add` previews the selected workspace member even when another
   member has a lock graph for the same target.
 - The language server now handles LSP requests, document edits, diagnostic

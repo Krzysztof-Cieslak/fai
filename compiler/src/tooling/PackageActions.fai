@@ -18,9 +18,6 @@ let added =
 let initialize =
   JsonDecode.succeed PackageEdits.create |> JsonDecode.andMap (JsonDecode.field "name" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "compiler" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "library" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "ignore" JsonDecode.string)
 
-let release =
-  JsonDecode.map2 PackageEdits.release (JsonDecode.field "version" JsonDecode.string) (JsonDecode.field "intent" JsonDecode.string)
-
 let result data =
   match data with
   | Ok value -> ToolWire.tagged "Ok" value
@@ -36,6 +33,4 @@ let handle input =
       result (Result.map Json.String reply)) (ToolWire.decode selection input)
   | Ok "added" -> Result.map result (ToolWire.decode added input)
   | Ok "report" -> Ok (PackageReport.report input)
-  | Ok "release" ->
-    Result.map (fun reply -> result (Result.map Json.String reply)) (ToolWire.decode release input)
   | _ -> Err "invalid package operation"

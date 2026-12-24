@@ -1,0 +1,111 @@
+module ToolPublicationTests
+
+let batch = [("core", "pkg/core"), ("app", "pkg/cli")]
+
+let config = {
+  branch = None,
+  configured = None,
+  current = "main",
+  remote = None,
+  remotes = ["origin"],
+  upstream = None
+}
+
+let package = {
+  dependencies = ["remote"],
+  explicit = true,
+  local = false,
+  name = "app",
+  publish = true
+}
+
+let selected inputs expected =
+  Expect.isTrue "members and version intent" (PackagePublication.select batch inputs = Ok expected)
+
+let error expected result =
+  match result with
+  | Err why -> Expect.isTrue why (String.contains why expected)
+  | Ok _ -> Expect.fail "expected publication to be rejected"
+
+let reject item message = error message (PackagePublication.version item "1.0.0" "minor")
+
+let version _ =
+  let permitted = { package with dependencies = ["local"], local = true }
+  Expect.isTrue "a local repository may use another local repository" (PackagePublication.version permitted "1.0.0" "minor" = Ok "1.1.0")
+
+let baseline before after expected =
+  let parse text =
+    match Semver.parse text with
+    | Ok value -> [value]
+    | Err _ -> []
+  let versions = List.concatMap parse ["2.0.1", "1.1.0", "2.0.0-rc.2", "1.0.0", "2.0.0-rc.11"]
+  match (Semver.parse before, Semver.parse after) with
+  | (Ok left, Ok right) ->
+    let found = PackagePublication.baseline left right versions
+    Expect.isTrue "greatest eligible release" (Option.map Semver.toString found = expected)
+  | _ -> Expect.fail "invalid version fixture"
+
+let changes _ =
+  let before = Dict.fromList [("f", "Int"), ("g", "Int"), ("x", "String")]
+  let after = Dict.fromList [("g", "String"), ("x", "String"), ("b", "Bool")]
+  Expect.isTrue "compare the union of keys in name order" (PackagePublication.changes "lib" before after = [
+    ("lib:b", "added"),
+    ("lib:f", "removed"),
+    ("lib:g", "changed")
+  ])
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Package publication decisions" [
+  Test.test "a single member accepts one unqualified intent" (fun _ ->
+    Expect.isTrue "one patch" (PackagePublication.select [
+      ("lib", "packages/lib")
+    ] ["patch"] = Ok [(0, "patch")])),
+  Test.test "a batch uses member identity order" (fun _ -> selected [
+    "app=1.0.0",
+    "core=minor"
+  ] [(0, "minor"), (1, "1.0.0")]),
+  Test.test "match a complete path component" (fun _ -> selected ["cli=minor"] [(1, "minor")]),
+  Test.test "reject a partial path component" (fun _ ->
+    error "exactly one" (PackagePublication.select batch ["li=minor"])),
+  Test.test "require explicit batch intent" (fun _ ->
+    error "package=intent" (PackagePublication.select batch ["minor"])),
+  Test.test "reject duplicate selection through a name and a path" (fun _ ->
+    error "more than once" (PackagePublication.select batch ["app=patch", "cli=major"])),
+  Test.test "reject ambiguous path suffixes" (fun _ ->
+    error "exactly one" (PackagePublication.select [("a", "a/src"), ("b", "b/src")] ["src=major"])),
+  Test.test "explicit destination overrides configured tracking" (fun _ ->
+    Expect.isTrue "explicit" (PackagePublication.destination { config with
+      branch = Some "release",
+      configured = Some "upstream",
+      remote = Some "origin"
+    } = Ok ("origin", "release"))),
+  Test.test "a tracking ref supplies the branch" (fun _ ->
+    Expect.isTrue "remote" (PackagePublication.destination { config with
+      configured = Some ".",
+      current = "feature",
+      upstream = Some "refs/heads/dev"
+    } = Ok ("origin", "dev"))),
+  Test.test "reject a missing remote" (fun _ ->
+    error "not configured" (PackagePublication.destination { config with remote = Some "other" })),
+  Test.test "reject an ambiguous remote" (fun _ ->
+    error "unambiguous" (PackagePublication.destination { config with
+      remotes = ["upstream", "origin"]
+    })),
+  Test.test "private members cannot be selected" (fun _ ->
+    reject { package with publish = false } "is private"),
+  Test.test "require an authored compiler constraint" (fun _ ->
+    reject { package with explicit = false } "fai-version"),
+  Test.test "reject a path in any dependency table" (fun _ ->
+    reject { package with dependencies = ["remote", "path"] } "nonportable"),
+  Test.test "reject local Git sources for a remote release" (fun _ ->
+    reject { package with dependencies = ["local"] } "local-only"),
+  Test.test "allow local Git sources for a local destination" version,
+  Test.test "a later tag cannot replace the current baseline" (fun _ ->
+    baseline "1.1.0" "3.0.0" (Some "1.1.0")),
+  Test.test "an explicit downgrade limits the baseline" (fun _ ->
+    baseline "2.1.0" "1.0.2" (Some "1.0.0")),
+  Test.test "compare numeric prerelease components" (fun _ ->
+    baseline "2.0.0" "2.0.1" (Some "2.0.0-rc.11")),
+  Test.test "a first release has no earlier API" (fun _ -> baseline "0.1.0" "0.1.0" None),
+  Test.test "include added, removed and changed API entries" changes
+]
