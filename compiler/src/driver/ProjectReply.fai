@@ -42,7 +42,7 @@ let fields run =
 internal checked : FunctionalWorkspace.Run -> String
 let checked run = JsonText.object (fields run)
 
-type Search = { matches : List String, run : FunctionalWorkspace.Run }
+type Search = { matches : List (String * Int), run : FunctionalWorkspace.Run }
 
 hit : TypeSearch.Shape -> Global.Name -> FunctionInfo.Signature -> Search -> Search
 let hit pattern id signature state =
@@ -58,18 +58,23 @@ let hit pattern id signature state =
     let matches =
       match TypeSearch.score pattern ty with
       | None -> state.matches
-      | Some score ->
-        JsonText.array [JsonText.string (Global.text id), Int.toString score] :: state.matches
+      | Some score -> (Global.text id, score) :: state.matches
     { matches = matches, run = run }
 
-internal search : String -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String
-let search query run =
+internal ranked : String -> FunctionalWorkspace.Run -> FunctionalWorkspace.Run * List (String * Int)
+let ranked query run =
   let initial = { matches = [], run = run }
   let result =
     match TypeSearch.parse query with
     | None -> initial
     | Some pattern -> Dict.foldl (hit pattern) initial run.output.signatures
-  (result.run.db, JsonText.object (("matches", JsonText.array result.matches) :: fields result.run))
+  (result.run, result.matches)
+
+internal search : String -> FunctionalWorkspace.Run -> FunctionalBackend.Database * String
+let search query run =
+  let (next, matches) = ranked query run
+  let row (key, score) = JsonText.array [JsonText.string key, Int.toString score]
+  (next.db, JsonText.object (("matches", JsonText.array (List.map row matches)) :: fields next))
 
 artifact : ScalarReport.Artifact -> String
 let artifact file = JsonText.object [

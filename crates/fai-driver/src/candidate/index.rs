@@ -1,5 +1,4 @@
-//! Read-only projection of the Fai engine's document indexes. Keep the stable
-//! symbol identities separate from human-readable paths and late coordinates.
+//! Installed compiler queries and the editor's native document transport.
 
 mod editor;
 mod queries;
@@ -9,12 +8,12 @@ use std::sync::{Arc, Mutex};
 
 use fai_db::SourceFile;
 use fai_ide::repr::{Contract, Doc, Location, SpanJson, SymbolKind, SymbolRef, Visibility};
-use fai_span::{ByteOffset, LineCol, LineIndex, SourceId, Span, TextRange};
+use fai_span::{ByteOffset, SourceId, Span, TextRange};
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::operations::display;
-use super::transport::{Request, Response, fingerprint, request, with_overlays};
+use super::transport::{Request, Response, fingerprint, with_overlays};
 use crate::{QueryRequest, QueryResult, Session};
 
 const VERSION: u32 = fai_ide::repr::SCHEMA_VERSION;
@@ -68,12 +67,10 @@ struct Definition {
     ty: Option<String>,
     doc: String,
     locals: Vec<Local>,
-    dependencies: Vec<String>,
     references: Vec<Use>,
     calls: Vec<Call>,
     expressions: Vec<Expression>,
     contracts: Vec<(String, Vec<String>, Range)>,
-    capabilities: Vec<(String, String)>,
 }
 
 impl Definition {
@@ -367,58 +364,6 @@ impl Analysis<'_> {
         })
     }
 
-    fn by_path(&self, path: &str) -> Option<SourceId> {
-        let db = self.session.db();
-        self.index
-            .files
-            .keys()
-            .copied()
-            .find(|&id| db.source_file(id).is_some_and(|file| file.path(db) == path))
-    }
-
-    fn selected_module(&self, module: &str) -> Option<SourceId> {
-        let db = self.session.db();
-        self.index
-            .selected
-            .iter()
-            .copied()
-            .filter(|id| self.index.files.get(id).is_some_and(|doc| display(&doc.root) == module))
-            .min_by_key(|&id| db.source_file(id).map(|file| file.path(db)))
-    }
-
-    fn resolve(&self, name: &str) -> Option<Position> {
-        let mut parts = name.rsplitn(3, ':');
-        if let (Some(column), Some(line), Some(file)) = (parts.next(), parts.next(), parts.next())
-            && let (Ok(column), Ok(line)) = (column.parse(), line.parse())
-        {
-            let id = self.by_path(file)?;
-            let text = self.text(id)?;
-            let at = LineIndex::new(text).offset(text, LineCol { line, column })?.raw();
-            return self
-                .file(id)
-                .definitions
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry.contract().is_none())
-                .flat_map(|(i, entry)| [entry.span, entry.signature].map(|range| (i, range)))
-                .filter(|(_, range)| range.contains(at))
-                .min_by_key(|(_, range)| range.len())
-                .map(|(i, _)| (id, i));
-        }
-        let mut exact = self.entries().filter_map(|(pos, item)| {
-            (item.contract().is_none() && display(&item.key) == name).then_some(pos)
-        });
-        if let Some(first) = exact.next() {
-            return exact.next().is_none().then_some(first);
-        }
-        let mut matches = self.entries().filter_map(|(pos, item)| {
-            (item.contract().is_none() && item.name_in(&self.file(pos.0).root) == name)
-                .then_some(pos)
-        });
-        let first = matches.next()?;
-        matches.next().is_none().then_some(first)
-    }
-
     fn docs(&self, (source, i): Position) -> (Option<Doc>, Vec<Contract>) {
         let entry = self.entry((source, i));
         let raw = &entry.doc;
@@ -440,19 +385,15 @@ impl Analysis<'_> {
 }
 
 pub(crate) fn query(session: &Session, request: &QueryRequest) -> QueryResult {
-    let selected = analysis(session).and_then(|index| {
-        if let QueryRequest::Callees { target } = request
-            && let Some(pos) = index.resolve(target)
-            && let Some(file) = session.db().source_file(pos.0)
-            && file.is_std(session.db())
-        {
-            document(session, file)
-        } else {
-            Ok(index)
-        }
+    let result = super::transport::inspect(session, request).and_then(|mut reply| {
+        let ok = reply["ok"].as_bool().ok_or("missing inspection status")?;
+        let Value::String(json) = reply["rendered"].take() else {
+            return Err("missing rendered query response".to_owned());
+        };
+        Ok(QueryResult { human: json.clone(), json, ok })
     });
-    match selected {
-        Ok(index) => index.query(request),
+    match result {
+        Ok(answer) => answer,
         Err(problem) => QueryResult::from_serializable(
             &serde_json::json!({
                 "schemaVersion": VERSION, "error": problem

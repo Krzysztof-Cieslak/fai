@@ -10,6 +10,7 @@ internal type Action =
   | Image
   | Tests
   | Describe
+  | Inspect
   | Search
   | Objects
 
@@ -37,6 +38,7 @@ let action name =
   | "image" -> Some Image
   | "tests" -> Some Tests
   | "describe" -> Some Describe
+  | "inspect" -> Some Inspect
   | "search" -> Some Search
   | "objects" -> Some Objects
   | _ -> None
@@ -73,6 +75,8 @@ let finalize request =
     Err "unexpected entry for workspace operation"
   else if request.action = Search && List.length request.arguments <> 1 then
     Err "expected one type pattern"
+  else if request.action = Inspect && List.length request.arguments <> 2 then
+    Err "expected one inspection and a source registry"
   else if request.action = Describe && List.length request.arguments > 1 then
     Err "expected at most one detailed standard module"
   else
@@ -144,7 +148,7 @@ let fields remaining request =
     else
       Err "expected an absolute shared library input"
   | "argument" :: value :: tail ->
-    if request.action = Image || request.action = Tests || request.action = Search || (request.action = Describe && List.member (Library.key value) Library.keys) then
+    if request.action = Image || request.action = Tests || request.action = Search || request.action = Inspect || (request.action = Describe && List.member (Library.key value) Library.keys) then
       fields tail { request with arguments = value :: request.arguments }
     else
       Err "unexpected operation argument"

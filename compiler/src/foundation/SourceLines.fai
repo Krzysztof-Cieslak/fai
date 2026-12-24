@@ -41,3 +41,27 @@ let at offset source =
   let end = if offset > Bytes.length source.bytes then Bytes.length source.bytes else offset
   let row = line source.starts end 0 (Array.length source.starts)
   { column = column source.bytes (Array.unsafeGet row source.starts) end 1, line = row + 1 }
+
+let advance bytes i end remaining =
+  if remaining = 0 then
+    Some i
+  else if i >= end then
+    None
+  else
+    let byte = Bytes.unsafeGet i bytes
+    let width = if byte < 128 then 1 else if byte < 224 then 2 else if byte < 240 then 3 else 4
+    advance bytes (i + width) end (remaining - 1)
+
+/// Inverse at Unicode-scalar boundaries. The CLI uses one-based line and
+/// column coordinates. A trailing LF opens an empty final line.
+internal offset : Position -> Index -> Option Int
+let offset point source =
+  if point.line < 1 || point.column < 1 || point.line > Array.length source.starts then
+    None
+  else
+    let start = Array.unsafeGet (point.line - 1) source.starts
+    let end =
+      match Array.get point.line source.starts with
+      | None -> Bytes.length source.bytes
+      | Some after -> after - 1
+    advance source.bytes start end (point.column - 1)

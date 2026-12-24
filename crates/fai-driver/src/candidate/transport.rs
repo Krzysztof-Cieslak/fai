@@ -558,14 +558,46 @@ pub(super) fn request(session: &Session, request: Request<'_>) -> Result<Respons
     with_overlays(session, request, &BTreeMap::new(), None)
 }
 
+/// Attach client-local source ids and display paths to the compiler's stable
+/// input keys. This registry is specific to the same snapshot as the bytes.
+pub(super) fn inspect(
+    session: &Session,
+    operation: &impl serde::Serialize,
+) -> Result<Value, String> {
+    let files = session.user_files();
+    let mut job = Request::new("inspect", &files);
+    let inputs = sources(session, &job)?;
+    let db = session.db();
+    let metadata = |path: &str, file: SourceFile, origin: &str, selected: bool| {
+        serde_json::json!({
+            "path": path,
+            "id": file.source(db).raw(),
+            "label": file.path(db),
+            "origin": origin,
+            "readOnly": session.is_read_only(file),
+            "selected": selected,
+            "standard": file.is_std(db),
+        })
+    };
+    let mut registry = inputs
+        .iter()
+        .map(|input| metadata(&input.key, input.file, &input.package, input.selected))
+        .collect::<Vec<_>>();
+    registry.extend(standard_inputs(db).map(|(key, file)| metadata(&key, file, "std", false)));
+    let args = [
+        serde_json::to_string(operation).map_err(|error| error.to_string())?,
+        serde_json::to_string(&registry).map_err(|error| error.to_string())?,
+    ];
+    job.args = &args;
+    send_request(session, job, inputs, None).map(|response| response.data)
+}
+
 pub(super) fn with_overlays(
     session: &Session,
     request: Request<'_>,
     overlays: &BTreeMap<SourceId, String>,
     progress: Option<Progress<'_>>,
 ) -> Result<Response, String> {
-    let kit = super::current().ok_or("no active Fai compiler")?;
-    let slot = session.candidate.worker()?;
     // Read every overlay before taking the process lock. Cancellation during
     // snapshot collection cannot publish half a request or poison the channel.
     let mut inputs = sources(session, &request)?;
@@ -574,6 +606,17 @@ pub(super) fn with_overlays(
             input.text = text;
         }
     }
+    send_request(session, request, inputs, progress)
+}
+
+fn send_request(
+    session: &Session,
+    request: Request<'_>,
+    inputs: Vec<Input<'_>>,
+    progress: Option<Progress<'_>>,
+) -> Result<Response, String> {
+    let kit = super::current().ok_or("no active Fai compiler")?;
+    let slot = session.candidate.worker()?;
     let mut slot = slot.lock().map_err(|_| "compiler workspace was interrupted")?;
     if slot.is_none() {
         *slot = Some(Worker::spawn(kit, session).map_err(|e| e.to_string())?);

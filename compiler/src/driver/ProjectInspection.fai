@@ -1,0 +1,121 @@
+module ProjectInspection
+
+// The query database memoizes each source document. A workspace additionally
+// retains one assembled view for repeated requests on the same revision. The
+// source registry includes caller-assigned ids, labels, ownership and selection.
+internal opaque type Cache = {
+  detail : Option Int,
+  registry : String,
+  revision : Int,
+  view : IndexView.View
+}
+
+type Database = FunctionalBackend.Database
+
+type Run = FunctionalWorkspace.Run
+
+type ResultRow = Database * Option Cache * String
+
+let registry text =
+  let decoder = JsonDecode.list IndexView.metadata
+  Result.mapError JsonDecode.readErrorToString (JsonDecode.fromString decoder text)
+
+let operation text =
+  match Json.parse text with
+  | Ok (Json.Object fields) ->
+    match Array.toList fields with
+    | [item] -> Ok item
+    | _ -> Err "expected one inspection operation"
+  | _ -> Err "invalid inspection operation"
+
+collect : Option Int -> Run -> List IndexView.File -> List IndexView.Metadata -> Run * Result IndexView.View String
+let collect detail run files pending =
+  match pending with
+  | [] -> (run, IndexView.assemble files)
+  | meta :: rest ->
+    let full = not meta.standard || Some meta.id = detail
+    let key = FunctionalBackend.Frontend (FunctionalQueries.Navigation meta.path full)
+    let (next, answer) = FunctionalWorkspace.demand key run
+    match answer with
+    | FunctionalBackend.Semantic (FunctionalQueries.Navigated (Ok doc)) ->
+      collect detail next ({ doc = doc, meta = meta } :: files) rest
+    | FunctionalBackend.Semantic (FunctionalQueries.Navigated (Err reason)) -> (next, Err reason)
+    | _ -> (next, Err ("missing document index for " ++ meta.label))
+
+assemble : List String -> String -> Option Int -> Database -> Database * Result Cache String
+let assemble paths descriptor detail db =
+  match registry descriptor with
+  | Err reason -> (db, Err reason)
+  | Ok metadata ->
+    let inputs = Set.fromList (List.map (fun entry -> entry.path) metadata)
+    if Set.size inputs <> List.length paths || List.length metadata <> List.length paths || not (List.all (fun path ->
+      Set.member path inputs) paths) then
+      (db, Err "source registry disagrees with workspace membership")
+    else
+      let checked = FunctionalWorkspace.diagnostics paths paths db
+      let (next, result) = collect detail checked [] metadata
+      let store view = {
+        detail = detail,
+        registry = descriptor,
+        revision = Query.revision next.db,
+        view = view
+      }
+      (next.db, Result.map store result)
+
+prepare : List String -> String -> Option Int -> Database -> Option Cache -> Database * Result Cache String
+let prepare paths descriptor detail db prior =
+  match prior with
+  | Some cache ->
+    if cache.revision = Query.revision db && cache.registry = descriptor && (detail = None || detail = cache.detail) then
+      (db, Ok cache)
+    else
+      assemble paths descriptor detail db
+  | None -> assemble paths descriptor detail db
+
+let failed db reason = (db, None, SourceDriver.failure reason)
+
+let rendered db cache result =
+  let reply = JsonText.object [
+    ("schemaVersion", "1"),
+    ("ok", JsonText.boolean result.ok),
+    ("rendered", JsonText.string (Json.toPrettyString result.output))
+  ]
+  (db, Some cache, reply)
+
+// Detailed standard-library occurrences are only needed for outgoing edges
+// of an embedded declaration. Ordinary API queries use compact summaries.
+let detailed view kind params =
+  if kind = "Callees" then
+    match IndexQuery.resolve view (ToolData.text "target" params) with
+    | Some target -> if target.file.meta.standard then Some target.file.meta.id else None
+    | None -> None
+  else
+    None
+
+cli : List String -> String -> Database -> Cache -> String -> Json.Value -> ResultRow
+let cli paths descriptor db cache kind params =
+  let detail = detailed cache.view kind params
+  let (next, result) = prepare paths descriptor detail db (Some cache)
+  match result with
+  | Err reason -> failed next reason
+  | Ok ready ->
+    if kind = "Search" then
+      let run = FunctionalWorkspace.run ScalarWorkspace.Check paths next
+      let (searched, matches) = ProjectReply.ranked (ToolData.text "pattern" params) run
+      rendered searched.db ready (IndexQuery.run ready.view kind params matches)
+    else
+      rendered next ready (IndexQuery.run ready.view kind params [])
+
+internal run : List String -> List String -> FunctionalBackend.Database -> Option Cache -> FunctionalBackend.Database * Option Cache * String
+let run paths arguments db prior =
+  match arguments with
+  | [encoded, descriptor] ->
+    match operation encoded with
+    | Err reason -> failed db reason
+    | Ok (kind, params) ->
+      let current = FunctionalBackend.members paths db
+      let (next, result) = prepare paths descriptor None current prior
+      match result with
+      | Err reason -> failed next reason
+      | Ok cache -> cli paths descriptor next cache kind params
+  | _ -> failed db "expected one inspection and a source registry"

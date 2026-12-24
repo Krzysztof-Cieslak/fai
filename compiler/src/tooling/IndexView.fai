@@ -1,0 +1,226 @@
+module IndexView
+
+internal type Metadata = {
+  id : Int,
+  label : String,
+  origin : String,
+  path : String,
+  readOnly : Bool,
+  selected : Bool,
+  standard : Bool
+}
+
+internal type File = { doc : IndexDocument.Document, meta : Metadata }
+
+internal type Binding = { file : File, item : IndexDocument.Definition }
+
+internal type Variant = { file : File, item : IndexDocument.Constructor }
+
+internal type View = {
+  constructors : Dict String Variant,
+  definitions : Dict String Binding,
+  files : Dict Int File
+}
+
+internal type Site = { file : File, range : IndexDocument.Range }
+
+internal metadata : JsonDecode.Decoder Metadata
+let metadata =
+  JsonDecode.succeed (fun id label origin path readOnly selected standard -> {
+    id = id,
+    label = label,
+    origin = origin,
+    path = path,
+    readOnly = readOnly,
+    selected = selected,
+    standard = standard
+  }) |> JsonDecode.andMap (JsonDecode.field "id" JsonDecode.int) |> JsonDecode.andMap (JsonDecode.field "label" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "origin" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "path" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "readOnly" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "selected" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "standard" JsonDecode.bool)
+
+let hex bytes i after =
+  if i = after then
+    true
+  else
+    let byte = Bytes.unsafeGet i bytes
+    let digit =
+      (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102) || (byte >= 65 && byte <= 70)
+    digit && hex bytes (i + 1) after
+
+// Strip only the complete package/role prefix embedded in a resolved name.
+// A literal P in a module or type name is ordinary source text.
+let prefix bytes i =
+  if i + 68 > Bytes.length bytes || Bytes.unsafeGet (i + 65) bytes <> 36 || not (hex bytes (i + 1) (i + 65)) then
+    None
+  else
+    match Bytes.unsafeGet (i + 66) bytes with
+    | 76 | 84 -> if Bytes.unsafeGet (i + 67) bytes = 36 then Some (i + 68) else None
+    | 69 ->
+      if i + 132 <= Bytes.length bytes && Bytes.unsafeGet (i + 131) bytes = 36 && hex bytes (i + 67) (i + 131) then
+        Some (i + 132)
+      else
+        None
+    | _ -> None
+
+let strip bytes start i result =
+  if i >= Bytes.length bytes then
+    result ++ IndexDocument.slice bytes start i
+  else if Bytes.unsafeGet i bytes <> 80 then
+    strip bytes start (i + 1) result
+  else
+    match prefix bytes i with
+    | None -> strip bytes start (i + 1) result
+    | Some next -> strip bytes next next (result ++ IndexDocument.slice bytes start i)
+
+internal display : String -> String
+let display text = if String.contains text "$" then strip (Bytes.fromString text) 0 0 "" else text
+
+internal relative : String -> String -> String
+let relative root key =
+  let count = String.length root + 1
+  if String.take count key = root ++ "." then String.drop count key else key
+
+internal split : String -> String * String
+let split key =
+  match List.reverse (String.split "." key) with
+  | label :: rest -> (String.join "." (List.reverse rest), label)
+  | [] -> ("", key)
+
+internal bare : String -> String
+let bare name =
+  let (_, label) = split name
+  label
+
+internal contract : String -> Bool
+let contract key =
+  let name = bare key
+  String.take 8 name = "$example" || String.take 7 name = "$forall"
+
+let add kind file result item =
+  match result with
+  | Err reason -> Err reason
+  | Ok table ->
+    if Dict.member item.key table then
+      Err ("ambiguous indexed " ++ kind ++ " " ++ display item.key)
+    else
+      Ok (Dict.insert item.key { file = file, item = item } table)
+
+let insert result file =
+  match result with
+  | Err reason -> Err reason
+  | Ok view ->
+    if Dict.member file.meta.id view.files || file.meta.path <> file.doc.path then
+      Err "invalid indexed document identity"
+    else
+      let values = List.foldl (add "definition" file) (Ok view.definitions) file.doc.definitions
+      let variants =
+        List.foldl (add "constructor" file) (Ok view.constructors) file.doc.constructors
+      match (values, variants) with
+      | (Ok definitions, Ok constructors) -> Ok {
+        constructors = constructors,
+        definitions = definitions,
+        files = Dict.insert file.meta.id file view.files
+      }
+      | (Err reason, _) | (_, Err reason) -> Err reason
+
+internal assemble : List File -> Result View String
+let assemble files =
+  let empty = { constructors = Dict.empty, definitions = Dict.empty, files = Dict.empty }
+  List.foldl insert (Ok empty) files
+
+internal selected : View -> String -> Option File
+let selected view name =
+  let consider _ file known =
+    if file.meta.selected && display file.doc.root = name then
+      match known with
+      | Some current -> if current.meta.label < file.meta.label then known else Some file
+      | None -> Some file
+    else
+      known
+  Dict.foldl consider None view.files
+
+internal byPath : View -> String -> Option File
+let byPath view path = List.find (fun file -> file.meta.label = path) (Dict.values view.files)
+
+internal provider : View -> String -> Option File
+let provider view scope =
+  let root = Option.withDefault scope (List.head (String.split "." scope))
+  List.find (fun file -> file.doc.root = root) (Dict.values view.files)
+
+let position index offset =
+  let at = SourceLines.at offset index
+  ToolWire.object [("line", ToolWire.number at.line), ("column", ToolWire.number at.column)]
+
+internal span : File -> IndexDocument.Range -> Json.Value
+let span file range = ToolWire.object [
+  ("file", Json.String file.meta.label),
+  ("start", position file.doc.lines range.start),
+  ("end", position file.doc.lines range.end),
+  ("byteStart", ToolWire.number range.start),
+  ("byteEnd", ToolWire.number range.end)
+]
+
+internal editorSpan : File -> IndexDocument.Range -> Json.Value
+let editorSpan file range = ToolWire.object [
+  ("source", ToolWire.number file.meta.id),
+  ("byteStart", ToolWire.number range.start),
+  ("byteEnd", ToolWire.number range.end)
+]
+
+internal location : Site -> Json.Value
+let location site = ToolWire.tagged "span" (span site.file site.range)
+
+internal name : Binding -> String
+let name binding = relative binding.file.doc.root binding.item.key
+
+internal ty : Binding -> String
+let ty binding = Option.withDefault "{unknown}" (Option.map display binding.item.ty)
+
+internal symbol : Binding -> Json.Value
+let symbol binding =
+  let item = binding.item
+  ToolWire.object [
+    ("path", Json.String (display item.key)),
+    ("name", Json.String (name binding)),
+    ("kind", Json.String (if item.function then "function" else "value")),
+    ("module", Json.String (display binding.file.doc.root)),
+    ("visibility", Json.String item.visibility),
+    ("signature", Json.String (ty binding)),
+    ("span", span binding.file item.span)
+  ]
+
+internal documentation : Binding -> List (String * Json.Value)
+let documentation binding =
+  let describe fact = ToolWire.object [
+    ("kind", Json.String fact.kind),
+    ("binders", ToolWire.array Json.String fact.binders),
+    ("source", Json.String (IndexDocument.text binding.file.doc fact.range)),
+    ("span", span binding.file fact.range)
+  ]
+  let contracts = ("contracts", ToolWire.array describe binding.item.contracts)
+  if binding.item.doc = "" then
+    [contracts]
+  else
+    [("doc", ToolWire.tagged "markdown" (Json.String binding.item.doc)), contracts]
+
+let addSite file table range =
+  let index = (file.meta.label, range.start, file.meta.id)
+  if Dict.member index table then table else Dict.insert index { file = file, range = range } table
+
+internal uses : View -> String -> Bool -> Bool -> List Site
+let uses view key declarations editor =
+  let collect _ file sites =
+    if not editor && not file.meta.selected then
+      sites
+    else
+      let add = addSite file
+      let local acc binder = if key = binder.key then add acc binder.range else acc
+      let reference acc row =
+        if row.key <> key then acc else add acc (if editor then row.range else row.full)
+      let definition acc item =
+        let names =
+          if declarations && item.key = key then add (add acc item.name) item.annotation else acc
+        let binders = if declarations then List.foldl local names item.locals else names
+        List.foldl reference binders item.references
+      let variant acc row = if row.key = key then add acc row.name else acc
+      let ordinary = List.foldl definition sites file.doc.definitions
+      if declarations then List.foldl variant ordinary file.doc.constructors else ordinary
+  Dict.values (Dict.foldl collect Dict.empty view.files)
