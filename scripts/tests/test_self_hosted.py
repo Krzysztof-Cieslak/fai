@@ -110,6 +110,10 @@ class NativeTests(unittest.TestCase):
         with self.assertRaisesRegex(compiler.BundleError, "fai-types"):
             self_hosted.check_graph(NATIVE + "fai-types v0.2.0 (dependency)|\n")
 
+    def test_rust_ide_is_excluded_even_without_reference_features(self):
+        with self.assertRaisesRegex(compiler.BundleError, "fai-ide"):
+            self_hosted.check_graph(NATIVE + "fai-ide v0.2.0 (dependency)|\n")
+
     def test_enabling_reference_feature_is_rejected(self):
         with self.assertRaisesRegex(compiler.BundleError, "rust-reference"):
             self_hosted.check_graph(NATIVE + "fai-driver v0.2.0 (path)|default,rust-reference\n")

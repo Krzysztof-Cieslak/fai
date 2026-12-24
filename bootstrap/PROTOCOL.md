@@ -252,7 +252,7 @@ is the last field, with no trailing delimiter.
 | `name` | source key, display path, package/role prefix for test IDs |
 | `flag` | one AOT object, library or linker argument, in order |
 | `library` | absolute dynamic library path for execution |
-| `argument` | one program/test argument, type search pattern or requested standard module |
+| `argument` | one program/test argument, type search pattern, requested standard module or inspection field |
 | `known` | a previously received document digest, for `describe` |
 | `events` | no fields; requests live progress from `tests` or individual document updates from `describe` |
 
@@ -276,14 +276,26 @@ worker. The host consumes each executable or image, retaining only the last
 active set of native objects. On a broken transport it discards the process
 and sends the next request as a complete set of reads.
 
+`inspect` takes two `argument` records: a JSON object with one operation
+and a JSON array of source registrations. Every source, including the SDK
+modules, occurs once with a stable `path` key, a numeric `id`, a display
+`label`, an `origin` and the `readOnly`, `selected` and `standard` flags.
+The set of keys must match the snapshot. A revision or registry change
+invalidates the assembled view. CLI operations return `ok` and the public
+JSON text in `rendered`; `Diagnostics` returns the `check` fields. `Editor`
+contains `source`, `standard` and a `query` with a `kind`. Its response
+contains either `ok: true` and `value` (including null), or `ok: false`
+and `problem`. Source references use `source`, `byteStart` and `byteEnd`.
+Rename runs against a separate immutable database and returns offsets in
+the original files. Neither success nor rejection changes the live inputs.
+
 `describe` returns `[sourceKey, digest, document]` triples. Without `events`
 these form a `documents` array. With `events` each line contains a single
 triple under `progress`, followed by a final response with `documentCount`
-and the ordinary revision and diagnostic fields. The installed client uses
-this form for analysis and speculative renames. Each frame observes the
-128 MiB limit. The client accepts one update per source, including every
-standard source, and verifies the final count and complete set of keys
-before publishing the index. Failure or interruption discards the prefix.
+and the ordinary revision and diagnostic fields. Each frame observes the
+128 MiB limit. A consumer must check for one update per source, including
+every standard source, and verify the final count and complete set of keys
+before using the index. Failure or interruption discards the prefix.
 `document`
 is null only if the caller supplied its exact digest. The digest covers
 the complete document, including the key, source ranges and observed

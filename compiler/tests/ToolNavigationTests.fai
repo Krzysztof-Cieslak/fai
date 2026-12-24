@@ -1,0 +1,186 @@
+module ToolNavigationTests
+
+let file path id = ToolWire.object [
+  ("path", Json.String path),
+  ("label", Json.String (path ++ ".fai")),
+  ("id", ToolWire.number id),
+  ("origin", Json.String ""),
+  ("selected", Json.Boolean true),
+  ("readOnly", Json.Boolean false),
+  ("standard", Json.Boolean false)
+]
+
+let registry = [file "a" 4, file "b" 7]
+
+let sources a b =
+  let inputs = FunctionalBackend.packages Dict.empty (FunctionalBackend.empty 4096)
+  let first = FunctionalBackend.put "a" (Bytes.fromString ("module A\n" ++ a)) inputs
+  FunctionalBackend.put "b" (Bytes.fromString ("module B\n" ++ b)) first
+
+let request db prior entries operation =
+  let args = [Json.toString operation, Json.toString (ToolWire.array identity entries)]
+  let (next, cache, response) = ProjectInspection.run ["a", "b"] args db prior
+  (next, cache, Result.withDefault Json.Null (Json.parse response))
+
+let inspect db cache query =
+  let op =
+    ToolWire.tagged "Editor" (ToolWire.object [
+      ("source", ToolWire.number 7),
+      ("standard", Json.Boolean false),
+      ("query", query)
+    ])
+  request db cache registry op
+
+let query kind fields = ToolWire.object (("kind", Json.String kind) :: fields)
+
+let at kind offset = query kind [("offset", ToolWire.number offset)]
+
+let replace offset name = query "Rename" [
+  ("offset", ToolWire.number offset),
+  ("name", Json.String name)
+]
+
+let value response = ToolData.get "value" response
+
+let success response =
+  ToolData.get "ok" response = Json.Boolean true && ToolData.get "problem" response = Json.Null
+
+let run a b action =
+  let (_, _, response) = inspect (sources a b) None action
+  response
+
+let one b action = run "let first = 1" b action
+
+let api = "/// Project the value.\npublic inc : Int -> Int\nlet inc n = n\nexample: inc 2 = 2"
+
+let call = "let answer = A.inc 42"
+
+let rejection entries =
+  let (_, cache, response) =
+    request (sources api call) None entries (ToolWire.tagged "Diagnostics" Json.Null)
+  Expect.isTrue (Json.toString response) (Option.isNone cache && ToolData.text "error" response <> "")
+
+let mixed _ =
+  let (db, cache, initial) = inspect (sources api call) None (at "Hover" 25)
+  let (same, kept, symbols) =
+    request db cache registry (ToolWire.tagged "Symbols" (ToolWire.object []))
+  let (_, _, again) = inspect same kept (at "Hover" 25)
+  Expect.isTrue (Json.toString initial) (success initial && Option.isSome kept && initial = again && ToolData.get "ok" symbols = Json.Boolean true && ToolData.at [
+    "value",
+    "doc",
+    "markdown"
+  ] again = Json.String "Project the value." && ToolData.at [
+    "value",
+    "type",
+    "display"
+  ] again = Json.String "Int -> Int")
+
+let moved _ =
+  let (db, cache, first) = inspect (sources api call) None (at "Definition" 25)
+  let edit = "// π\n" ++ api
+  let changed = FunctionalBackend.put "a" (Bytes.fromString ("module A\n" ++ edit)) db
+  let (_, _, incremental) = inspect changed cache (at "Definition" 25)
+  let cold = run edit call (at "Definition" 25)
+  let firstSpan reply = Option.withDefault Json.Null (List.head (ToolData.list (value reply)))
+  let start reply = EditorJson.number "byteStart" (firstSpan reply)
+  Expect.isTrue (Json.toString incremental) (success first && success incremental && cold = incremental && EditorJson.number "source" (firstSpan incremental) = 4 && start incremental = start first + 6)
+
+let restored name ok =
+  let (db, cache, before) = inspect (sources api call) None (at "Definition" 25)
+  let (trial, retained, rename) = inspect db cache (replace 25 name)
+  let (_, _, after) = inspect trial retained (at "Definition" 25)
+  Expect.isTrue (Json.toString rename) (success before && success rename = ok && (if ok then
+    List.length (ToolData.list (value rename)) = 4
+  else
+    ToolData.text "problem" rename <> "") && Query.revision db = Query.revision trial && before = after)
+
+let ordered _ =
+  let response = one "let a = 1\nlet middle = a" (replace 13 "z")
+  let offsets = List.map (EditorJson.number "byteStart") (ToolData.list (value response))
+  Expect.isTrue (Json.toString response) (success response && offsets = [13, 32])
+
+let captured _ =
+  let response = one "let a = 1\nlet middle z = a" (replace 13 "z")
+  Expect.isTrue (Json.toString response) (ToolData.text "problem" response = IndexRename.changed)
+
+let local _ =
+  let response = one "let a param = (param, param)" (replace 15 "shorter")
+  Expect.isTrue (Json.toString response) (success response && List.length (ToolData.list (value response)) = 3)
+
+let noChange _ =
+  let response = run api call (replace 25 "inc")
+  Expect.isTrue (Json.toString response) (success response && value response = Json.Array [||])
+
+let invalid name =
+  let response = run api call (replace 25 name)
+  Expect.isTrue (Json.toString response) (not (success response) && String.contains (ToolData.text "problem" response) "non-keyword identifier")
+
+let renameConstructor _ =
+  let response = one "type T = | Old Int\nlet a = Old 1\nlet read (Old n) = n" (replace 20 "New")
+  Expect.isTrue (Json.toString response) (success response && List.length (ToolData.list (value response)) = 3)
+
+let classified a b =
+  let items = ToolData.list (value (run a b (query "Tokens" [])))
+  List.map (fun row -> (EditorJson.number "offset" row, EditorJson.number "kind" row)) items
+
+let qualifier _ =
+  let pairs = classified api "let n = A(* λ *).inc 1"
+  Expect.isTrue "classify the direct receiver despite the intervening comment" (List.member (17, 6) pairs && List.member (18, 10) pairs && List.member (27, 1) pairs)
+
+let nested _ =
+  let pairs = classified "module M =\n  public f : Int -> Int\n  let f n = n" "let n = A.M.f 1"
+  Expect.isTrue "no bare receiver for a nested path" (List.member (17, 3) pairs && List.member (21, 1) pairs)
+
+let members _ =
+  let result = run (api ++ "\nlet secret = 0") call (at "Complete" 24)
+  let items = ToolData.list (ToolData.get "items" (value result))
+  let data = List.map (ToolData.at ["data", "file"]) items
+  Expect.isTrue (Json.toString result) (List.map (ToolData.text "label") items = [
+    "inc"
+  ] && data = [ToolWire.number 4])
+
+let docs _ =
+  let identity = ToolWire.object [("file", ToolWire.number 4), ("name", Json.String "inc")]
+  let result = run api call (query "CompletionDocs" [("data", identity)])
+  let facts = ToolData.list (ToolData.get "contracts" (value result))
+  Expect.isTrue (Json.toString result) (List.map (ToolData.text "source") facts = [
+    "example: inc 2 = 2"
+  ])
+
+let signature _ =
+  let result =
+    run "public f : Int -> Int -> Int\nlet f x y = x" "let n = A.f 1 2" (at "Signature" 23)
+  Expect.isTrue (Json.toString result) (ToolData.text "label" (value result) = "f : Int -> Int -> Int" && EditorJson.number "active_parameter" (value result) = 1)
+
+let actions _ =
+  let request = query "Actions" [("start", ToolWire.number 0), ("end", ToolWire.number 100)]
+  let response = run api "let n = inc 42" request
+  let titles = List.map (ToolData.text "title") (ToolData.list (value response))
+  Expect.isTrue (Json.toString response) (titles = ["Qualify as `A.inc`"])
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Editor navigation" [
+  Test.test "reject missing sources" (fun _ -> rejection [file "a" 4]),
+  Test.test "reject surplus sources" (fun _ -> rejection (file "c" 9 :: registry)),
+  Test.test "reject a substituted source" (fun _ -> rejection [file "c" 4, file "b" 7]),
+  Test.test "reject a duplicate source key" (fun _ -> rejection [file "a" 4, file "a" 7]),
+  Test.test "reject a duplicate source id" (fun _ -> rejection [file "a" 4, file "b" 4]),
+  Test.test "one snapshot supports editor and CLI readers" mixed,
+  Test.test "an edit in another file refreshes byte offsets" moved,
+  Test.test "cross-file rename leaves the original view intact" (fun _ -> restored "later" true),
+  Test.test "a failed rename leaves the original view intact" (fun _ -> restored "module" false),
+  Test.test "renaming across a sibling in key order preserves source order" ordered,
+  Test.test "reordering still detects captured references" captured,
+  Test.test "rename a local binder and both uses" local,
+  Test.test "renaming to the original name has no edits" noChange,
+  Test.test "reject a reserved keyword using the lexer" (fun _ -> invalid "let"),
+  Test.test "reject an empty new name" (fun _ -> invalid ""),
+  Test.test "reject a change of namespace" (fun _ -> invalid "Inc"),
+  Test.test "rename a constructor in patterns and expressions" renameConstructor,
+  Test.test "a module qualifier ignores intervening comments" qualifier,
+  Test.test "a nested path has no bare module receiver" nested,
+  Test.test "qualified completion retains public declaration identity" members,
+  Test.test "resolve a completion to the declaring file's contracts" docs,
+  Test.test "the second argument activates the second signature parameter" signature,
+  Test.test "offer a qualification edit for an unbound name" actions
+]

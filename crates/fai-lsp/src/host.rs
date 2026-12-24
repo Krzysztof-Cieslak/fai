@@ -229,18 +229,15 @@ impl Host {
     }
 
     fn diagnostics(&self, uris: &[String]) -> Value {
-        let index = candidate::analysis(&self.session);
+        let index = candidate::editor_diagnostics(&self.session);
         let mut results = serde_json::Map::new();
         for uri in uris {
             let Some(file) = self.source(uri) else { continue };
             let source = file.source(self.session.db());
             let rows = match &index {
-                Ok(index) => index
-                    .diagnostics()
-                    .iter()
-                    .filter(|d| d.primary.source() == source)
-                    .map(diagnostic)
-                    .collect(),
+                Ok(index) => {
+                    index.iter().filter(|d| d.primary.source() == source).map(diagnostic).collect()
+                }
                 Err(message) => vec![json!({"message":message})],
             };
             results.insert(uri.clone(), Value::Array(rows));
@@ -315,18 +312,18 @@ impl Host {
                         .collect(),
                 )
             }
-            Service::Symbols { search } => self.symbols(&search),
-            Service::CompletionDocs { data } => {
-                let Some(data) = serde_json::from_value(data).ok() else { return Value::Null };
-                json!(
-                    candidate::analysis(&self.session)
-                        .ok()
-                        .and_then(|idx| idx.completion_docs(&data))
-                )
+            Service::Symbols { search } => {
+                self.inspect(None, Query::Symbols { search }).unwrap_or_default()
             }
+            Service::CompletionDocs { data } => candidate::editor_read(
+                &self.session,
+                None,
+                &json!({"kind":"CompletionDocs","data":data}),
+            )
+            .unwrap_or_default(),
             Service::Inspect { uri, query } => {
                 let Some(file) = self.source(&uri) else { return Value::Null };
-                self.inspect(file, query).unwrap_or_else(|error| json!({"error":error}))
+                self.inspect(Some(file), query).unwrap_or_else(|error| json!({"error":error}))
             }
         }
     }

@@ -2,7 +2,7 @@
 //! stay in the project loader. All language operations on a session go
 //! through the Fai compiler, including editor overlays.
 
-mod index;
+mod inspection;
 mod installation;
 pub(crate) mod operations;
 mod tool;
@@ -10,8 +10,8 @@ pub(crate) mod transport;
 
 use std::sync::OnceLock;
 
-pub(crate) use index::query;
-pub use index::{Analysis, analysis, document};
+pub(crate) use inspection::query;
+pub use inspection::{editor_diagnostics, editor_read};
 use installation::Installation;
 pub(crate) use operations::{build, library};
 pub use operations::{check, format, image, worker_command};

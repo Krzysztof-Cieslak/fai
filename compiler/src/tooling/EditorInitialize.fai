@@ -17,8 +17,9 @@ let settings params =
     watch = watch = Json.Boolean true
   }
 
-internal capabilities : Settings -> Json.Value -> Json.Value
-let capabilities config legend =
+internal capabilities : Settings -> Json.Value
+let capabilities config =
+  let legend = ToolWire.array Json.String IndexTokens.legend
   let encoding = if config.encoding = EditorText.Utf8 then "utf-8" else "utf-16"
   let flag = Json.Boolean true
   let triggers text = ("triggerCharacters", Json.Array [| Json.String text |])

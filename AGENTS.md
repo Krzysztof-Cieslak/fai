@@ -8,7 +8,7 @@
 > to that implementation. Do not rebuild it in CI or change it to match Fai.
 > Read `docs/BOOTSTRAPPING.md` and `docs/DEVELOPMENT.md` before compiler work.
 > `compiler/src/tooling` owns the client grammar, help, validation and command
-> selection, dependency search, the language server and daemon control.
+> selection, dependency search, code intelligence, the language server and daemon control.
 > The native host supplies process, storage, transport and workspace services.
 > The runtime and Cranelift adapter
 > remain native. Stable 0.3.0 is reserved for the tooling migration.
@@ -201,7 +201,7 @@
 > as part of this work. The default `Float` generator is **finite and
 > size-bounded** (never NaN/inf); an opt-in `Test.floatAll` covers the full
 > IEEE-754 domain.) A standard **language server** (`fai lsp`, the `fai-lsp`
-> crate) is built: it reuses the warm session and the `fai-ide` engine to serve
+> crate) is built: it reuses the warm Fai compiler workspace to serve
 > diagnostics, hover (type, `///` docs, and contracts), go-to-definition,
 > completion (whose chosen item resolves its `///` docs and contracts lazily via
 > `completionItem/resolve`), signature help, document & workspace symbols,
@@ -379,7 +379,7 @@ table **and** the decision log in `docs/MEMORY.md`).
 | Compilation model | **Demand-driven Fai query engine**; per-workspace **daemon** retains the compiler database; **content-addressed on-disk cache**; **JIT** for `run`/`test`, **AOT** for `build`; incremental at definition/SCC granularity |
 | Compiler distribution | Bootstrap from the complete, verified Fai 0.3.0-alpha release for the host, pinned by `bootstrap/producer.json`. Install the second generation and require a matching third generation for releases. Preserve `bin/`, `libexec/`, `candidate.json` and `sdk/` together. Native Cargo builds use only the default members and exclude `rust-reference`. |
 | Prereleases | An absent `fai-version` permits a selected prerelease. Authored constraints, including `*`, follow SemVer prerelease rules. The repository packages explicitly admit `0.3.0-alpha`; published tags keep their original constraints. |
-| Tooling | `fai build/run/check/fmt/test/lsp` + read-only `fai query …` (code intelligence); per-workspace daemon (MessagePack JSON-RPC); global `--message-format=json`; stable error codes `FAInnnn`. Full reference: **`docs/CLI.md`** |
+| Tooling | `fai build/run/check/fmt/test/lsp` + read-only `fai query …`; CLI and editor code intelligence share a Fai workspace view tied to the database revision and source registry. Rename checks a speculative snapshot. Per-workspace daemon (MessagePack JSON-RPC); global `--message-format=json`; stable error codes `FAInnnn`. Full reference: **`docs/CLI.md`** |
 | Dependency resolution | One selected source per logical package in each root/platform graph. Root normal and development constraints resolve together; consumed dependencies contribute only normal edges. Conservative solving first retains pins; targeted updates prioritize requested keys, and full updates prefer root dependencies before transitive keys. Providers supply immutable metadata and explicit branch bindings; retrieval failures never become silent version fallback. |
 | Package storage | Versioned lock records validate graph-local references, aliases, reachability and normal cycles. `fai-package-store` uses installed Git for exact raw source snapshots, canonical tree checksums and immutable observed release mappings. Metadata publication is journaled and compare-and-replace; recovery retains conflicting user edits. |
 | Vendoring | `fai vendor` records exact locked Git sources and checksums under the configured root. Required entries are verified and never silently replaced from the network; `--no-vendor` explicitly bypasses them. Refresh preserves unrelated files and rejects outside-project mutable paths in self-contained snapshots. |
@@ -1153,19 +1153,21 @@ fai/
 │   ├── fai-fmt/         # canonical formatter (AST → pretty)         (M1)
 │   ├── fai-resolve/     # module graph, name resolution, visibility  (M1/M2)
 │   ├── fai-types/       # HM inference, rows, dictionaries, exhaustiveness; embeds std/ (build.rs) (M2/M4)
-│   ├── fai-ide/         # code intelligence (powers `fai query` + LSP) (M2/M8)
+│   ├── fai-ide/         # historical Rust code-intelligence implementation
 │   ├── fai-core/        # typed, desugared Core IR                   (M3)
 │   ├── fai-rc/          # Perceus dup/drop + reuse analysis on Core  (M3/M6)
 │   ├── fai-codegen/     # Core IR → Cranelift IR → objects (AOT) + JIT (M3)
 │   ├── fai-runtime/     # Rust lib: RC (biased), allocator, builtins, capability hosts, M:N scheduler (M3). Cargo-built archive (has native deps)
 │   ├── fai-contracts/   # example/forall checking + generators       (M7)
 │   ├── fai-server/      # per-workspace daemon (MessagePack JSON-RPC) (M3+)
-│   └── fai-lsp/         # language server (reuses fai-ide)           (M8)
+│   └── fai-lsp/         # native editor transport, workspace and URI services
 ```
 
 The native client in `fai-cli` selects the verified installation. `fai-driver`
-owns the bridge to Fai, `fai-db` retains source inputs, `fai-ide` shares result
-types, and `fai-clif-adapter` translates low-level instructions to machine code.
+owns the bridge to Fai, `fai-db` retains source inputs, and `fai-clif-adapter`
+translates low-level instructions to machine code. CLI and language-server
+reads share `ProjectInspection` and the per-document `Navigation` query in
+Fai. `fai-ide` is available only for historical comparisons.
 
 `Http.withClientWith` fixes additional trusted PEM roots for one pool's lifetime.
 `Http.withResponseOn` consumes a single response in a callback: completion permits
@@ -1909,8 +1911,8 @@ and serves a thin CLI client over MessagePack JSON-RPC (see `docs/CLI.md`).
 Read commands run **concurrently** on cloned database snapshots (the lock is held
 only to sync inputs and clone a snapshot); an input change **cancels** in-flight
 reads, which retry on the new revision. With LRU eviction to bound memory.
-`fai-ide` exposes code-intelligence queries to both the CLI (`fai query`) and the
-LSP.
+`IndexView` shares declarations and resolved uses between `fai query` and the
+LSP. Both the database revision and source registry must match for reuse.
 
 **Execution.** `fai check` runs front-end queries only (no codegen/link); JIT
 serves the `run`/`test` inner loop (no link); AOT (`fai build`) uses the object

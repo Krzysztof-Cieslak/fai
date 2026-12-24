@@ -1072,7 +1072,6 @@ dependencies = [
  "fai-db",
  "fai-diagnostics",
  "fai-driver",
- "fai-ide",
  "fai-package",
  "fai-span",
  "indoc",

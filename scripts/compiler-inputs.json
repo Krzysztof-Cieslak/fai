@@ -19,7 +19,7 @@
     "crates/fai-span", "crates/fai-diagnostics", "crates/fai-db",
     "crates/fai-package", "crates/fai-package-store", "crates/fai-toolchain",
     "crates/fai-cli", "crates/fai-driver", "crates/fai-server", "crates/fai-lsp",
-    "crates/fai-ide", "crates/fai-clif-adapter", "crates/fai-runtime",
+    "crates/fai-clif-adapter", "crates/fai-runtime",
     "std", ".cargo"
   ],
   "ignoredDirectories": ["target", "node_modules", "__pycache__", ".git"],

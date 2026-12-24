@@ -1,0 +1,243 @@
+module IndexCompletion
+
+type Kind =
+  | Function
+  | Value
+  | Constructor
+  | Field
+  | Module
+
+type Items = Dict (String * Kind) Json.Value
+
+let kindName kind =
+  match kind with
+  | Function -> "function"
+  | Value -> "value"
+  | Constructor -> "constructor"
+  | Field -> "field"
+  | Module -> "module"
+
+// Insert in lexical order. The nearest scope supplies the documentation
+// identity when the same label and kind are visible through multiple paths.
+let offer label kind detail data items =
+  let key = (label, kind)
+  if Dict.member key items then
+    items
+  else
+    let item = EditorJson.fields [
+      ("label", Json.String label),
+      ("kind", Json.String (kindName kind)),
+      ("detail", ToolWire.option Json.String detail),
+      ("data", data)
+    ]
+    Dict.insert key item items
+
+let moduleItem name items = offer name Module None Json.Null items
+
+let visible requester provider access =
+  requester.id = provider.id || access = "public" || (access = "internal" && requester.origin = provider.origin)
+
+let members view requester scope includeModules items =
+  match IndexView.provider view scope with
+  | None -> items
+  | Some file ->
+    let member acc key access kind detail =
+      let (parent, label) = IndexView.split key
+      if scope <> parent || not (visible requester file.meta access) then
+        acc
+      else
+        let data = ToolWire.object [
+          ("file", ToolWire.number file.meta.id),
+          ("name", Json.String (IndexView.relative file.doc.root key))
+        ]
+        offer label kind detail data acc
+    let definition acc item =
+      if IndexView.contract item.key then
+        acc
+      else
+        let kind = if item.function then Function else Value
+        member acc item.key item.visibility kind (Some (IndexView.ty { file = file, item = item }))
+    let variant acc row =
+      member acc row.key row.visibility Constructor (Option.map IndexView.display row.ty)
+    let values = List.foldl definition items file.doc.definitions
+    let all = List.foldl variant values file.doc.constructors
+    if not includeModules then
+      all
+    else
+      let child acc (key, _) =
+        let (parent, label) = IndexView.split key
+        if parent = scope then moduleItem label acc else acc
+      let nested = List.foldl child all file.doc.nested
+      if scope <> file.doc.root then
+        nested
+      else
+        Dict.foldl (fun name _ acc -> moduleItem name acc) nested file.doc.exports
+
+let upper b = b >= 65 && b <= 90
+
+let nameByte b = upper b || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b = 95
+
+let before allowDot bytes i =
+  if i <= 0 then
+    0
+  else
+    let byte = Bytes.unsafeGet (i - 1) bytes
+    if nameByte byte || (allowDot && byte = 46) then before allowDot bytes (i - 1) else i
+
+let context bytes offset =
+  if offset > Bytes.length bytes then
+    None
+  else
+    let dot = before false bytes offset - 1
+    if dot <= 0 || Bytes.unsafeGet dot bytes <> 46 then
+      None
+    else
+      let start = before true bytes dot
+      if dot <= start then None else Some (IndexDocument.slice bytes start dot, dot)
+
+let moduleName name =
+  match Bytes.get 0 (Bytes.fromString name) with
+  | None -> false
+  | Some b -> upper b
+
+let resolve view doc first rest dot =
+  let select old (name, _) =
+    let (parent, label) = IndexView.split name
+    let enclosing (key, span) = key = parent && IndexDocument.contains dot span
+    if first <> label || (parent <> doc.root && not (List.any enclosing doc.nested)) then
+      old
+    else
+      match old with
+      | Some scope -> if String.length scope > String.length name then old else Some name
+      | None -> Some name
+  let initial =
+    match List.foldl select None doc.nested with
+    | Some scope -> Some scope
+    | None ->
+      match Dict.get first doc.modules with
+      | Some scope -> Some scope
+      | None ->
+        let standard file = file.meta.standard && file.doc.root = first
+        if List.any standard (Dict.values view.files) then Some first else None
+  let child scope name =
+    let exported file = file.doc.root = scope
+    let parent = List.find exported (Dict.values view.files)
+    let supplied = Option.andThen (fun file -> Dict.get name file.doc.exports) parent
+    Option.withDefault (scope ++ "." ++ name) supplied
+  Option.map (fun scope -> List.foldl child scope rest) initial
+
+let fields doc dot =
+  let choose old row =
+    if row.range.end <> dot then
+      old
+    else
+      match old with
+      | None -> Some row
+      | Some known ->
+        if IndexDocument.width known.range > IndexDocument.width row.range then old else Some row
+  let found =
+    List.foldl (fun acc item -> List.foldl choose acc item.expressions) None doc.definitions
+  let field acc (name, ty) = offer name Field (Some (IndexView.display ty)) Json.Null acc
+  match found with
+  | None -> Dict.empty
+  | Some row -> List.foldl field Dict.empty row.fields
+
+let scopeItems view file offset =
+  let order a b = compare (IndexDocument.width a.scope) (IndexDocument.width b.scope)
+  let gather row = List.filter (fun local -> IndexDocument.contains offset local.scope) row.locals
+  let locals = List.sortBy order (List.concatMap gather file.doc.definitions)
+  let local acc row = offer row.name Value (Option.map IndexView.display row.ty) Json.Null acc
+  let nearby = List.foldl local Dict.empty locals
+  let nested acc (scope, range) =
+    if IndexDocument.contains offset range then members view file.meta scope false acc else acc
+  let inner = List.foldl nested nearby file.doc.nested
+  let root = members view file.meta file.doc.root false inner
+  let prelude = members view file.meta "Prelude" false root
+  let imported acc row = if row.target = "" then acc else moduleItem row.name acc
+  List.foldl imported prelude file.doc.imports
+
+internal items : IndexView.View -> IndexView.File -> Int -> Json.Value
+let items view file offset =
+  let selected =
+    match context file.doc.bytes offset with
+    | None -> scopeItems view file offset
+    | Some (name, dot) ->
+      let parts = String.split "." name
+      if List.all moduleName parts then
+        match parts with
+        | [] -> Dict.empty
+        | first :: rest ->
+          match resolve view file.doc first rest dot with
+          | None -> Dict.empty
+          | Some scope -> members view file.meta scope true Dict.empty
+      else
+        fields file.doc dot
+  ToolWire.tagged "items" (ToolWire.array identity (Dict.values selected))
+
+internal docs : IndexView.View -> Int -> String -> Json.Value
+let docs view id name =
+  match Dict.get id view.files with
+  | None -> Json.Null
+  | Some file ->
+    match List.find (fun item ->
+      IndexView.relative file.doc.root item.key = name) file.doc.definitions with
+    | Some item -> ToolWire.object (IndexView.documentation { file = file, item = item })
+    | None -> Json.Null
+
+internal type Issue = {
+  code : String,
+  path : String,
+  range : IndexDocument.Range,
+  signature : Option String
+}
+
+let action file title range text =
+  let edit = ToolWire.object [("span", IndexView.editorSpan file range), ("text", Json.String text)]
+  ToolWire.object [("title", Json.String title), ("edits", Json.Array [| edit |])]
+
+let lineStart bytes offset =
+  if offset <= 0 || Bytes.unsafeGet (offset - 1) bytes = 10 then
+    offset
+  else
+    lineStart bytes (offset - 1)
+
+let signature file range value =
+  let bytes = file.doc.bytes
+  match Bytes.findIn range.start range.end (Bytes.fromString "let") bytes with
+  | None -> []
+  | Some offset ->
+    let indent = IndexDocument.slice bytes (lineStart bytes range.start) range.start
+    let replacement = IndexView.display value ++ "\n" ++ indent
+    [action file "Add the inferred signature" { end = offset, start = range.start } replacement]
+
+let qualify view file range =
+  let name = IndexDocument.text file.doc range
+  let available value =
+    match value with
+    | None -> false
+    | Some entry -> visible file.meta entry.file.meta entry.item.visibility
+  let offer (label, scope) =
+    let key = scope ++ "." ++ name
+    let exported =
+      available (Dict.get key view.definitions) || available (Dict.get key view.constructors)
+    if scope = file.doc.root || not exported then
+      []
+    else
+      let new = label ++ "." ++ name
+      [action file ("Qualify as `" ++ new ++ "`") range new]
+  let standard _ row acc =
+    if row.meta.standard then Dict.insert row.doc.root row.doc.root acc else acc
+  let all = Dict.foldl standard Dict.empty view.files
+  List.concatMap offer (Dict.toList (Dict.union file.doc.modules all))
+
+internal actions : IndexView.View -> IndexView.File -> Int -> Int -> List Issue -> Json.Value
+let actions view file start end issues =
+  let edits issue =
+    if issue.path <> file.meta.path || issue.range.start > end || issue.range.end < start then
+      []
+    else
+      match (issue.code, issue.signature) with
+      | ("FAI3003", Some value) -> signature file issue.range value
+      | ("FAI2001", _) | ("FAI2002", _) -> qualify view file issue.range
+      | _ -> []
+  ToolWire.array identity (List.concatMap edits issues)

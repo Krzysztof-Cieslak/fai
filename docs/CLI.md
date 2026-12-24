@@ -40,8 +40,10 @@ The native `bin/fai` client in a compiler installation operates in three roles:
 
 Design priorities, in order: **fast feedback for AI agents**, **machine-readable
 output**, **determinism**, and a **read-only introspection surface** that agents
-can drive without risk. The CLI and the LSP share one code-intelligence engine
-through the same Fai workspace and `fai-ide` response types.
+can drive without risk. The CLI and the LSP use the same Fai workspace
+queries for declarations, inferred types and resolved references. The CLI
+reports one-based Unicode-scalar coordinates. The LSP uses its negotiated
+zero-based position encoding.
 
 Key properties:
 
