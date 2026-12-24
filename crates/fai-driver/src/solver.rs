@@ -4,15 +4,16 @@
 use std::collections::BTreeMap;
 
 use fai_package::{
-    CandidateSet, DependencyAlias, GitBranch, GitRevision, PackageCandidate, PackageKey,
-    PackagePin, PackageRequirement, PackageSource, PackageVersion, ProviderFailure,
-    ResolutionConflict, ResolutionError, ResolutionRequest, ResolvedEdge, ResolvedGraph,
-    ResolverProvider, TargetPlatform,
+    CandidateSet, DependencyAlias, GitBranch, GitRevision, LockFile, LockedGraph, PackageCandidate,
+    PackageKey, PackagePin, PackageRequirement, PackageSource, PackageVersion, ProviderFailure,
+    ResolutionConflict, ResolutionError, ResolutionPolicy, ResolutionRequest, ResolvedEdge,
+    ResolvedGraph, ResolverProvider, TargetPlatform,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::candidate::Tool;
+use crate::project::PreparePolicy;
 
 type Branches = BTreeMap<GitBranch, GitRevision>;
 
@@ -233,6 +234,24 @@ enum Validation {
 #[derive(Default)]
 pub(crate) struct Solver(Option<Tool>);
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Choice {
+    pub policy: ResolutionPolicy,
+    pub restore: bool,
+    pub reselect_compiler: bool,
+    shared: Vec<PackageKey>,
+}
+
+pub(crate) struct Snapshot<'a> {
+    pub operation: &'a PreparePolicy,
+    pub locked: bool,
+    pub current: bool,
+    pub lock: &'a LockFile,
+    pub graph: Option<&'a LockedGraph>,
+    pub shared: BTreeMap<PackageKey, PackagePin>,
+}
+
 impl Solver {
     fn tool(&mut self) -> Result<&mut Tool, ProviderFailure> {
         if self.0.is_none() {
@@ -246,6 +265,58 @@ impl Solver {
             tool.finish().map_err(unavailable)?;
         }
         Ok(())
+    }
+
+    /// Send only the names and source identities needed by the selection
+    /// policy. The original pins retain their branch and release evidence.
+    pub(crate) fn prepare(
+        &mut self,
+        request: &mut ResolutionRequest,
+        mut snapshot: Snapshot<'_>,
+    ) -> Result<Choice, ProviderFailure> {
+        let mut aliases = Vec::new();
+        let mut keys = Vec::new();
+        if matches!(snapshot.operation, PreparePolicy::Update(names) if !names.is_empty()) {
+            for (alias, requirement) in
+                request.candidate.dependencies.iter().chain(&request.candidate.development)
+            {
+                aliases.push((alias, requirement.package.clone()));
+            }
+            for edge in snapshot.graph.into_iter().flat_map(|graph| &graph.edges) {
+                if let Some(package) = snapshot.lock.package(&edge.to) {
+                    aliases.push((&edge.alias, package.logical.key()));
+                }
+            }
+            keys.extend(request.pins.keys());
+        }
+        let previous: Vec<_> = snapshot
+            .graph
+            .into_iter()
+            .flat_map(|graph| &graph.base_packages)
+            .map(|row| (row.logical.key(), source(&row.source.source(), &row.version)))
+            .collect();
+        let shared: Vec<_> = snapshot
+            .shared
+            .iter()
+            .map(|(key, pin)| (key, source(&pin.source, &pin.version)))
+            .collect();
+        let input = json!({
+            "operation":snapshot.operation, "locked":snapshot.locked, "current":snapshot.current,
+            "aliases":aliases, "keys":keys, "previous":previous, "shared":shared
+        });
+        let choice: Result<Choice, String> = self.tool()?.exchange(&input).map_err(unavailable)?;
+        let mut choice = choice.map_err(|message| ProviderFailure {
+            code: fai_package::RESOLUTION_CONFLICT,
+            message,
+        })?;
+        for key in choice.shared.drain(..) {
+            let pin = snapshot
+                .shared
+                .remove(&key)
+                .ok_or_else(|| unavailable("unknown shared pin in solver reply"))?;
+            request.pins.insert(key, pin);
+        }
+        Ok(choice)
     }
 
     pub(crate) fn validate(

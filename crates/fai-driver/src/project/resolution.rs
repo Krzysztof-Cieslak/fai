@@ -127,44 +127,38 @@ impl State {
             overrides,
             policy: ResolutionPolicy::Conservative,
         };
-        if let PreparePolicy::Update(selectors) = &self.mode.policy {
-            request.policy = update_policy(selectors, &request, &self.lock, previous.as_ref())?;
-        }
-        if self.lock.context == LockContext::Local {
-            reconcile(
-                &mut request.pins,
-                previous.as_ref(),
-                self.shared.as_ref(),
-                baseline.as_ref(),
-            );
-        }
         let current_fingerprint = inputs(&request, &selected_keys(&self.lock, previous.as_ref()))?;
-        let locked = if !matches!(self.mode.policy, PreparePolicy::Update(_)) || self.options.locked
+        let baseline_hash = baseline.as_ref().map(LockedGraph::semantic_hash).transpose()?;
+        let current = previous.as_ref().is_some_and(|graph| {
+            graph.input_fingerprint == current_fingerprint && graph.base_graph_hash == baseline_hash
+        });
+        let shared =
+            self.shared.as_ref().map_or_else(BTreeMap::new, |lock| pins(lock, baseline.as_ref()));
+        let choice = self.solver.prepare(
+            &mut request,
+            crate::solver::Snapshot {
+                operation: &self.mode.policy,
+                locked: self.options.locked,
+                current,
+                lock: &self.lock,
+                graph: previous.as_ref(),
+                shared,
+            },
+        )?;
+        request.policy = choice.policy;
+        let locked = if let Some(previous) = previous.as_ref().filter(|_| current && choice.restore)
         {
-            if let Some(previous) = &previous {
-                let baseline_hash =
-                    baseline.as_ref().map(LockedGraph::semantic_hash).transpose()?;
-                if previous.input_fingerprint == current_fingerprint
-                    && previous.base_graph_hash == baseline_hash
+            match provider.locked_graph(&mut self.solver, &request, &self.lock, previous) {
+                Err(DriverError::Project(failure))
+                    if choice.reselect_compiler
+                        && failure
+                            .diagnostics
+                            .iter()
+                            .any(|d| d.code == fai_package::COMPILER_MISMATCH.as_str()) =>
                 {
-                    match provider.locked_graph(&mut self.solver, &request, &self.lock, previous) {
-                        Err(DriverError::Project(failure))
-                            if self.mode.policy == PreparePolicy::Resolve
-                                && !self.options.locked
-                                && failure
-                                    .diagnostics
-                                    .iter()
-                                    .any(|diagnostic| diagnostic.code == "FAI0809") =>
-                        {
-                            None
-                        }
-                        result => result?,
-                    }
-                } else {
                     None
                 }
-            } else {
-                None
+                result => result?,
             }
         } else {
             None
@@ -1032,30 +1026,6 @@ fn pins(lock: &LockFile, graph: Option<&LockedGraph>) -> BTreeMap<PackageKey, Pa
         .collect()
 }
 
-fn reconcile(
-    pins: &mut BTreeMap<PackageKey, PackagePin>,
-    previous: Option<&LockedGraph>,
-    shared: Option<&LockFile>,
-    baseline: Option<&LockedGraph>,
-) {
-    let (Some(shared), Some(baseline)) = (shared, baseline) else {
-        return;
-    };
-    let old: BTreeMap<_, _> = previous
-        .into_iter()
-        .flat_map(|graph| &graph.base_packages)
-        .map(|package| (package.logical.key(), (&package.version, package.source.source())))
-        .collect();
-    for (key, pin) in self::pins(shared, Some(baseline)) {
-        if old
-            .get(&key)
-            .is_none_or(|(version, source)| *version != &pin.version || source != &pin.source)
-        {
-            pins.insert(key, pin);
-        }
-    }
-}
-
 fn selected_keys(lock: &LockFile, graph: Option<&LockedGraph>) -> BTreeSet<PackageKey> {
     graph
         .into_iter()
@@ -1102,59 +1072,6 @@ fn read_optional(path: &Utf8Path) -> Result<Option<String>, DriverError> {
 
 fn lock_name(context: LockContext) -> &'static str {
     if context == LockContext::Shared { "fai.lock" } else { "fai.local.lock" }
-}
-
-fn update_policy(
-    selectors: &[String],
-    request: &ResolutionRequest,
-    lock: &LockFile,
-    previous: Option<&LockedGraph>,
-) -> Result<ResolutionPolicy, DriverError> {
-    if selectors.is_empty() {
-        return Ok(ResolutionPolicy::UpdateAll);
-    }
-    let mut keys = BTreeSet::new();
-    for selector in selectors {
-        let mut matches = BTreeSet::new();
-        for (alias, requirement) in
-            request.candidate.dependencies.iter().chain(&request.candidate.development)
-        {
-            if alias.as_str() == selector {
-                matches.insert(requirement.package.clone());
-            }
-        }
-        if let Some(previous) = previous {
-            for edge in &previous.edges {
-                if edge.alias.as_str() == selector
-                    && let Some(package) = lock.package(&edge.to)
-                {
-                    matches.insert(package.logical.key());
-                }
-            }
-            for id in &previous.packages {
-                if let Some(package) = lock.package(id) {
-                    let key = package.logical.key();
-                    let name = match &key {
-                        PackageKey::Path(path) => path.clone(),
-                        PackageKey::Git(package) => {
-                            format!("{}#{}", package.repository, package.subdir)
-                        }
-                    };
-                    if &name == selector {
-                        matches.insert(key);
-                    }
-                }
-            }
-        }
-        if matches.len() != 1 {
-            return Err(error(
-                fai_package::RESOLUTION_CONFLICT,
-                format!("update selector `{selector}` must identify one dependency in this graph"),
-            ));
-        }
-        keys.extend(matches);
-    }
-    Ok(ResolutionPolicy::Update(keys))
 }
 
 fn error(code: fai_diagnostics::DiagnosticCode, message: impl Into<String>) -> DriverError {
