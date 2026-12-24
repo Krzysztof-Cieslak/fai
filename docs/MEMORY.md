@@ -6308,7 +6308,11 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   projects resolved names, scopes and display types for both `fai query` and
   the language server. Each navigation result includes its source revision's
   bytes. A workspace view can be reused only with the corresponding source
-  registry, including package identity, source ids and read-only flags. Rename
+  registry, including package identity, source ids, read-only flags and
+  dependency alias bindings. A repeated read can stage only changed sources.
+  Validate the entire update against the registered keys before publishing
+  it. When several files change, remove all replaced bindings before adding
+  new ones so a single revision can exchange module names. Rename
   is speculative: recheck edited snapshots and compare bindings in source
   order before returning changes. The historical `fai-ide` crate stays outside
   the installed graph. CLI and LSP coordinates retain their respective units.

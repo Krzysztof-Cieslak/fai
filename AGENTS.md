@@ -1914,6 +1914,8 @@ only to sync inputs and clone a snapshot); an input change **cancels** in-flight
 reads, which retry on the new revision. With LRU eviction to bound memory.
 `IndexView` shares declarations and resolved uses between `fai query` and the
 LSP. Both the database revision and source registry must match for reuse.
+Repeated reads can supply only changed files if membership, source identities
+and dependency aliases agree. A failed update leaves the old snapshot intact.
 
 **Execution.** `fai check` runs front-end queries only (no codegen/link); JIT
 serves the `run`/`test` inner loop (no link); AOT (`fai build`) uses the object

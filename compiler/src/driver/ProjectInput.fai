@@ -184,7 +184,7 @@ let readAll fs folder pending db =
   match pending with
   | [] -> Ok db
   | key :: rest ->
-    match SourceDriver.load fs (folder ++ "/" ++ key ++ ".fai") with
+    match SourceDriver.loadChild fs folder (key ++ ".fai") with
     | Err why -> Err why
     | Ok bytes ->
       if Bytes.isValidUtf8 bytes then
@@ -192,9 +192,21 @@ let readAll fs folder pending db =
       else
         Err "source input must be UTF-8"
 
+// Only an established user key can receive new bytes. A membership, role,
+// alias or registry change requires a complete request.
+internal revise : FileSystem -> String -> Set String -> List String -> FunctionalBackend.Database -> Result FunctionalBackend.Database String / { FileSystem }
+let revise fs folder previous changed db =
+  let known name = key name && Set.member name previous
+  if List.isEmpty changed then
+    Ok db
+  else if not (List.all known changed) || Set.size (Set.fromList changed) <> List.length changed then
+    Err "invalid or repeated source in navigation update"
+  else
+    readAll fs folder changed db
+
 internal load : FileSystem -> String -> Set String -> FunctionalBackend.Database -> Result Loaded String / { FileSystem }
 let load fs folder previous db =
-  match SourceDriver.load fs (folder ++ "/request") with
+  match SourceDriver.loadChild fs folder "request" with
   | Err message -> Err message
   | Ok bytes ->
     match parse (Option.withDefault "" (Bytes.toString bytes)) with

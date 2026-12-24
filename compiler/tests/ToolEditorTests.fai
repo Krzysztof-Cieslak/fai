@@ -41,6 +41,24 @@ let registration _ =
 let offset text value expected =
   Expect.isTrue "clamped byte offset" (EditorText.offset (utf16 text) value = expected)
 
+// Independent scalar walk, including every partial code unit on this line.
+let columns input =
+  let clean text = String.join "" (String.split "\r" (String.join "" (String.split "\n" text)))
+  let line = "😃aΩ" ++ clean input ++ "水😀"
+  let text = "é😀\r\n" ++ line ++ "\r☕\n"
+  let check encoding =
+    let doc = EditorText.document encoding text
+    let at column end = EditorText.offset doc (point 1 column) = end
+    let step (correct, column, byte) i =
+      let width = Bytes.length (Bytes.fromString (String.substring i 1 line))
+      let units = if encoding = EditorText.Utf8 then width else if width = 4 then 2 else 1
+      let after = byte + width
+      let valid = List.all (fun index -> at (column + index) after) (List.range 1 (units + 1))
+      (correct && valid, column + units, after)
+    let (ok, limit, finish) = List.foldl step (at 0 8, 0, 8) (List.range 0 (String.length line))
+    ok && at (limit + 1) finish && at 9223372036854775807 finish
+  Expect.isTrue "each column rounds up within its own line" (check EditorText.Utf8 && check EditorText.Utf16)
+
 let hover _ =
   let input =
     Result.withDefault Json.Null (Json.parse "{\"name\":\"item\",\"type\":{\"display\":\"Int\"},\"doc\":{\"markdown\":\"Number.\"},\"contracts\":[{\"source\":\"example: item = 1\\n\"}],\"span\":{\"byteStart\":6,\"byteEnd\":7}}")
@@ -104,5 +122,6 @@ let tests = Test.describe "Fai language server" [
     Expect.isTrue "insertion" (EditorText.overlaps (range (point 0 0) (point 2 0)) 2 2)),
   Test.test "hover includes docs with a negotiated range" hover,
   Test.test "rename respects immutable files across sources" readonly,
-  Test.property "Unicode scalar boundaries round trip" Test.string roundTrip
+  Test.property "Unicode scalar boundaries round trip" Test.string roundTrip,
+  Test.property "all byte and UTF-16 columns agree with a scalar walk" Test.string columns
 ]

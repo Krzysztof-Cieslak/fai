@@ -63,9 +63,15 @@
   affected locations, types, references and contract text. Rename checks
   a temporary copy of the affected sources before returning edits. Local
   navigation reads typed documents directly, avoiding a JSON round trip.
+  Repeated editor reads now transfer only changed source files and reuse
+  unchanged declarations. A change to package imports refreshes the view
+  even if every source file has the same contents. Position lookups on
+  long lines use the document's existing Unicode index.
 - The language server computes range and on-type formatting edits in Fai.
   Edits respect CR, LF and CRLF line endings and end at the actual document
   boundary when the last line has no terminator.
+- Workspace requests and source updates use native path separators, including
+  in Windows temporary directories with a verbatim path prefix.
 
 ## [0.3.0-alpha] - 2026-12-23
 

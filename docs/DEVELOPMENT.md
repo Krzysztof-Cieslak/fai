@@ -390,8 +390,11 @@ resolution and publication decisions. With the installed client configured,
 `cargo test --locked --profile ci -p fai-driver --test layout --test
 package_commands` checks the native boundary. `cargo test --locked --profile
 ci -p fai-cli --test publish` uses disposable Git repositories.
+
 For language server changes, run `fai --no-local --frozen -C compiler test
-tests/ToolEditorTests.fai`. With a rebuilt installation, run `cargo nextest
+tests/ToolEditorTests.fai`. `ToolSnapshotTests.fai` compares incremental
+inspections against fresh workspaces, including dependency and alias changes.
+With a rebuilt installation, run `cargo nextest
 run --locked --cargo-profile ci --profile unit -p fai-lsp` to exercise
 protocol sessions, including the native position reference and restoration
 of package-backed projects.
