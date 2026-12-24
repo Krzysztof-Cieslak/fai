@@ -1912,7 +1912,7 @@ type or function definition.
 
 | Component | Responsibility |
 |---|---|
-| `compiler/src/tooling/Package*.fai` | Version and selector matching, dependency search, update preferences and validation against locked edges |
+| `compiler/src/tooling/Package*.fai` | Version and selector matching, dependency search, lock validation, updates, publication decisions and API comparison |
 | `fai-package` / `fai-package-store` | Manifest and lock models, Git/cache providers, vendor and metadata transactions |
 | `fai-driver` | Unified project preparation; pass resolved inputs to all build/check/run/test paths; native requirement projections |
 | `fai-db` | Stable owners, source registries, graph/context inputs and projections |
@@ -1930,7 +1930,11 @@ stops the solve with the original diagnostic. Git and filesystem operations
 run outside semantic queries, before the driver publishes prepared inputs
 to the compiler database. The provider-backed resolution tests are in
 `crates/fai-driver/tests/resolution.rs`; the in-memory graph and lock checks
-are in `compiler/tests/ToolPackageTests.fai`.
+are in `compiler/tests/ToolPackageTests.fai`. `ToolPolicyTests.fai` covers
+target selection and shared baselines. `ToolPublicationTests.fai` checks batch
+membership, portability, eligible release tags and API changes without a Git
+repository. The native publication tests exercise actual Git transactions
+in temporary local repositories.
 
 ### 20.5 Migration
 

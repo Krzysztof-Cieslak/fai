@@ -1,0 +1,208 @@
+module PackagePublication
+
+// The host owns the checked-out directories, Git refs and manifest edits.
+// A batch selects only handles into the supplied member list.
+let pathParts text =
+  match Path.fromString text with
+  | Err _ -> None
+  | Ok path -> Some (List.reverse (Array.toList (Path.components path)))
+
+let matches wanted suffix (_, (name, directory)) =
+  if wanted = name then
+    true
+  else
+    match (suffix, pathParts directory) with
+    | (Some parts, Some path) -> List.take (List.length parts) path = parts
+    | _ -> false
+
+let intent roots individual text =
+  match List.reverse (String.split "=" text) with
+  | value :: (first :: rest) ->
+    let selector = String.join "=" (List.reverse (first :: rest))
+    match List.filter (matches selector (pathParts selector)) roots with
+    | [(id, _)] -> Ok (id, value)
+    | _ -> Err ("release selector " ++ selector ++ " must identify exactly one package")
+  | _ ->
+    match roots with
+    | [(id, _)] ->
+      if individual then Ok (id, text) else Err "a release batch requires package=intent entries"
+    | _ -> Err "a release batch requires package=intent entries"
+
+internal select : List (String * String) -> List String -> Result (List (Int * String)) String
+let select members intents =
+  let roots = List.zip (List.range 0 (List.length members)) members
+  let individual = List.length intents = 1
+  let add found item =
+    match found with
+    | Err reason -> Err reason
+    | Ok selected ->
+      match intent roots individual item with
+      | Err reason -> Err reason
+      | Ok (id, value) ->
+        if Dict.member id selected then
+          Err "a package was selected more than once"
+        else
+          Ok (Dict.insert id value selected)
+  if List.isEmpty intents then
+    Err "publish requires explicit version or bump intent"
+  else
+    Result.map Dict.toList (List.foldl add (Ok Dict.empty) intents)
+
+internal type Destination = {
+  branch : Option String,
+  configured : Option String,
+  current : String,
+  remote : Option String,
+  remotes : List String,
+  upstream : Option String
+}
+
+let inferred config =
+  match config.configured with
+  | Some name -> if name = "." then None else Some name
+  | None -> None
+
+let stripHead branch =
+  let prefix = "refs/heads/"
+  if String.take (String.length prefix) branch = prefix then
+    stripHead (String.drop (String.length prefix) branch)
+  else
+    branch
+
+internal destination : Destination -> Result (String * String) String
+let destination config =
+  let remote =
+    match (config.remote, inferred config, config.remotes) with
+    | (Some name, _, _) | (_, Some name, _) | (_, _, [name]) -> Some name
+    | _ -> None
+  let upstream = Option.withDefault config.current (Option.map stripHead config.upstream)
+  match remote with
+  | None -> Err "select an unambiguous publication remote with --remote"
+  | Some name ->
+    if List.member name config.remotes then
+      Ok (name, Option.withDefault upstream config.branch)
+    else
+      Err "publication remote is not configured in this repository"
+
+internal type Package = {
+  dependencies : List String,
+  explicit : Bool,
+  local : Bool,
+  name : String,
+  publish : Bool
+}
+
+internal version : Package -> String -> String -> Result String String
+let version item current intent =
+  let blocked source = source = "path" || (source = "local" && not item.local)
+  if not item.publish then
+    Err (item.name ++ " is private (package.publish = false)")
+  else if not item.explicit then
+    Err (item.name ++ " must declare package.fai-version before publication")
+  else
+    match List.find blocked item.dependencies with
+    | Some "path" ->
+      Err (item.name ++ " contains a nonportable path dependency; publish portable Git declarations")
+    | Some _ -> Err (item.name ++ " contains a local-only Git dependency")
+    | None -> PackageEdits.release current intent
+
+// Only merged, canonical tags for this exact package are candidates.
+// An explicit downgrade cannot compare against a later release.
+internal baseline : Semver.Version -> Semver.Version -> List Semver.Version -> Option Semver.Version
+let baseline before after versions =
+  let add selected candidate =
+    if Semver.compareVersions candidate before > 0 || Semver.compareVersions candidate after > 0 then
+      selected
+    else
+      match selected with
+      | None -> Some candidate
+      | Some current ->
+        if Semver.compareVersions candidate current >= 0 then Some candidate else selected
+  List.foldl add None versions
+
+internal changes : String -> Dict String String -> Dict String String -> List (String * String)
+let changes name before after =
+  let compareEntry key =
+    let left = Dict.get key before
+    let right = Dict.get key after
+    if left = right then
+      []
+    else
+      let kind = if left = None then "added" else if right = None then "removed" else "changed"
+      [(name ++ ":" ++ key, kind)]
+  List.concatMap compareEntry (Dict.keys (Dict.union before after))
+
+let strings name = JsonDecode.field name (JsonDecode.list JsonDecode.string)
+
+let optional name = JsonDecode.field name (JsonDecode.nullable JsonDecode.string)
+
+let member =
+  JsonDecode.map2 (fun a b ->
+    (a, b)) (JsonDecode.index 0 JsonDecode.string) (JsonDecode.index 1 JsonDecode.string)
+
+let batch =
+  JsonDecode.map2 select (JsonDecode.field "members" (JsonDecode.list member)) (strings "intents")
+
+let config =
+  JsonDecode.succeed (fun branch configured current remote remotes upstream -> destination {
+    branch = branch,
+    configured = configured,
+    current = current,
+    remote = remote,
+    remotes = remotes,
+    upstream = upstream
+  }) |> JsonDecode.andMap (optional "branch") |> JsonDecode.andMap (optional "configured") |> JsonDecode.andMap (JsonDecode.field "current" JsonDecode.string) |> JsonDecode.andMap (optional "remote") |> JsonDecode.andMap (strings "remotes") |> JsonDecode.andMap (optional "upstream")
+
+let release =
+  let field name = JsonDecode.field name JsonDecode.bool
+  let package name publish explicit local dependencies current intent =
+    version {
+      dependencies = dependencies,
+      explicit = explicit,
+      local = local,
+      name = name,
+      publish = publish
+    } current intent
+  JsonDecode.succeed package |> JsonDecode.andMap (JsonDecode.field "name" JsonDecode.string) |> JsonDecode.andMap (field "publish") |> JsonDecode.andMap (field "explicit") |> JsonDecode.andMap (field "local") |> JsonDecode.andMap (strings "dependencies") |> JsonDecode.andMap (JsonDecode.field "version" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "intent" JsonDecode.string)
+
+let prior =
+  JsonDecode.succeed baseline |> JsonDecode.andMap (JsonDecode.field "before" PackageProtocol.version) |> JsonDecode.andMap (JsonDecode.field "after" PackageProtocol.version) |> JsonDecode.andMap (JsonDecode.field "versions" (JsonDecode.list PackageProtocol.version))
+
+let api =
+  let table name =
+    JsonDecode.field name (JsonDecode.map Dict.fromList (JsonDecode.keyValuePairs JsonDecode.string))
+  JsonDecode.succeed changes |> JsonDecode.andMap (JsonDecode.field "name" JsonDecode.string) |> JsonDecode.andMap (table "before") |> JsonDecode.andMap (table "after")
+
+let answer encode result =
+  match result with
+  | Ok value -> ToolWire.tagged "Ok" (encode value)
+  | Err reason -> ToolWire.tagged "Err" (Json.String reason)
+
+let handle action input =
+  match action with
+  | "select" ->
+    let row (id, text) = Json.Array [| ToolWire.number id, Json.String text |]
+    Result.map (answer (ToolWire.array row)) (ToolWire.decode batch input)
+  | "destination" ->
+    let pair (remote, branch) = Json.Array [| Json.String remote, Json.String branch |]
+    Result.map (answer pair) (ToolWire.decode config input)
+  | "version" -> Result.map (answer Json.String) (ToolWire.decode release input)
+  | "baseline" ->
+    Result.map (fun value ->
+      answer (ToolWire.option (Semver.toString >> Json.String)) (Ok value)) (ToolWire.decode prior input)
+  | "changes" ->
+    let change (name, kind) = ToolWire.object [
+      ("name", Json.String name),
+      ("kind", Json.String kind)
+    ]
+    Result.map (fun result ->
+      answer (ToolWire.array change) (Ok result)) (ToolWire.decode api input)
+  | _ -> Err "unknown publication operation"
+
+internal serve : Console -> Json.Value -> Unit / { Console }
+let serve console input =
+  let _ = ToolWire.reply console (handle (ToolData.text "action" input) input)
+  match ToolWire.read console with
+  | Ok (Some more) -> serve console more
+  | Ok None -> ()
+  | Err reason -> ToolWire.reply console (Err reason)

@@ -10,6 +10,7 @@ let run fs console args =
     | ["cli"] -> ToolWire.reply console (CliActions.handle fs input)
     | ["resolve"] -> PackageProtocol.serve console input
     | ["package"] -> ToolWire.reply console (PackageActions.handle input)
+    | ["publication"] -> PackagePublication.serve console input
     | ["lsp"] -> EditorSession.serve console input
     | ["daemon"] -> DaemonControl.serve console input
     | _ -> ToolWire.reply console (Err "unknown tooling operation")

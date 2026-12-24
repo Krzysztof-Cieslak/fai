@@ -37,6 +37,10 @@ new candidates. The provider closes the solver before committing metadata.
 new package files and checks version intent. `PackageReport` compares matched
 root/target graphs and traverses incoming edges for `deps why`. The host retains
 the original manifest documents, source checksums and atomic publication.
+`PackagePublication` selects members and version intent, the destination,
+portability rules, the prior release for each package and public API changes.
+The host resolves member handles, verifies Git refs and retains the journal.
+The Fai process must finish cleanly before the host publishes the receipt.
 
 `EditorSession` owns each language server's open documents, saved example
 results and project restoration generation. `EditorRequest` decodes requests,
