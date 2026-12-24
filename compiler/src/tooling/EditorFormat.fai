@@ -1,0 +1,57 @@
+module EditorFormat
+
+// LSP range edits replace complete line runs. Keep the line terminator
+// attached so a missing final LF and a CRLF conversion remain visible.
+internal type Hunk = { end : Int, start : Int, text : String }
+
+let lines bytes first i result =
+  if i >= Bytes.length bytes then
+    if first = i then result else Array.push (Bytes.slice first i bytes) result
+  else
+    let byte = Bytes.unsafeGet i bytes
+    if byte = 10 || byte = 13 then
+      let after = if byte = 13 && Bytes.get (i + 1) bytes = Some 10 then i + 2 else i + 1
+      lines bytes after after (Array.push (Bytes.slice first after bytes) result)
+    else
+      lines bytes first (i + 1) result
+
+let split text = lines (Bytes.fromString text) 0 0 Array.empty
+
+let inserted source start end pieces =
+  if end = start then
+    Option.withDefault "" (Bytes.toString (Bytes.concatMany pieces))
+  else
+    inserted source start (end - 1) (Array.unsafeGet (end - 1) source :: pieces)
+
+// A replacement is one edit, whether the shortest script visits its
+// deletion or its insertion first. A match separates independent edits.
+let collect source edits =
+  let flush pending rows =
+    match pending with
+    | None -> rows
+    | Some (first, last) ->
+      {
+        end = last.old.end,
+        start = first.old.start,
+        text = inserted source first.new.start last.new.end []
+      } :: rows
+  let step (pending, rows) edit =
+    match edit.kind with
+    | Diff.Match -> (None, flush pending rows)
+    | _ ->
+      match pending with
+      | None -> (Some (edit, edit), rows)
+      | Some (first, _) -> (Some (first, edit), rows)
+  let (pending, reversed) = Array.foldl step (None, []) edits
+  List.reverse (flush pending reversed)
+
+internal changes : String -> String -> Result (List Hunk) String
+let changes original formatted =
+  if original = formatted then
+    Ok []
+  else
+    let previous = split original
+    let current = split formatted
+    match Diff.diff previous current with
+    | Ok script -> Ok (collect current script.edits)
+    | Err reason -> Err (Diff.errorToString reason)

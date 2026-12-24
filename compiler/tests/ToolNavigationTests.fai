@@ -152,6 +152,12 @@ let signature _ =
     run "public f : Int -> Int -> Int\nlet f x y = x" "let n = A.f 1 2" (at "Signature" 23)
   Expect.isTrue (Json.toString result) (ToolData.text "label" (value result) = "f : Int -> Int -> Int" && EditorJson.number "active_parameter" (value result) = 1)
 
+let gap text expected =
+  let body = "let n = A.inc" ++ text
+  let offset = 9 + Bytes.length (Bytes.fromString body)
+  let result = run api body (at "Signature" offset)
+  Expect.isTrue (Json.toString result) (success result && (value result <> Json.Null) = expected)
+
 let actions _ =
   let request = query "Actions" [("start", ToolWire.number 0), ("end", ToolWire.number 100)]
   let response = run api "let n = inc 42" request
@@ -182,5 +188,7 @@ let tests = Test.describe "Editor navigation" [
   Test.test "qualified completion retains public declaration identity" members,
   Test.test "resolve a completion to the declaring file's contracts" docs,
   Test.test "the second argument activates the second signature parameter" signature,
+  Test.test "signature help follows a trailing whitespace gap" (fun _ -> gap "   " true),
+  Test.test "a comment ends the signature gap" (fun _ -> gap " (* stop *) " false),
   Test.test "offer a qualification edit for an unbound name" actions
 ]

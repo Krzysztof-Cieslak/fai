@@ -228,21 +228,17 @@ let tokens doc result =
   let data = EditorText.tokens doc (List.map triple (EditorJson.list result))
   ToolWire.tagged "data" (ToolWire.array ToolWire.number data)
 
-internal format : EditorText.Document -> Option EditorText.Range -> Json.Value -> Json.Value
+internal format : EditorText.Document -> Option EditorText.Range -> String -> Result Json.Value String
 let format doc selection result =
-  let point line = { character = 0, line = line }
-  let hunk range row =
-    let start = EditorJson.number "start" row
-    let end = EditorJson.number "end" row
-    if EditorText.overlaps range start end then
-      edit (EditorJson.encodeRange {
-        end = point end,
-        start = point start
-      }) (EditorJson.text "text" row)
-    else
-      Json.Null
+  let hunk row =
+    let first = EditorText.lineStart doc row.start
+    let end = EditorText.lineStart doc row.end
+    edit (EditorJson.encodeRange (EditorText.span doc first end)) row.text
   match selection with
   | None ->
     let range = EditorJson.encodeRange (EditorText.span doc 0 (EditorText.size doc))
-    Json.Array [| edit range (EditorJson.string result) |]
-  | Some range -> array (hunk range) result
+    Ok (Json.Array [| edit range result |])
+  | Some range ->
+    let selected row = EditorText.overlaps range row.start row.end
+    Result.map (fun edits ->
+      ToolWire.array hunk (List.filter selected edits)) (EditorFormat.changes (EditorText.text doc) result)

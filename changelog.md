@@ -47,7 +47,11 @@
 - `fai query` and the language server share the Fai compiler's document
   index. Repeated requests reuse a workspace view while edits refresh
   affected locations, types, references and contract text. Rename checks
-  a temporary copy of the affected sources before returning edits.
+  a temporary copy of the affected sources before returning edits. Local
+  navigation reads typed documents directly, avoiding a JSON round trip.
+- The language server computes range and on-type formatting edits in Fai.
+  Edits respect CR, LF and CRLF line endings and end at the actual document
+  boundary when the last line has no terminator.
 
 ## [0.3.0-alpha] - 2026-12-23
 

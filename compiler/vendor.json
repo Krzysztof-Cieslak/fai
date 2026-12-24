@@ -1,4 +1,11 @@
 {
+  "diff": {
+    "version": "0.1.1",
+    "commit": "00be6525d98d4443514caee6199ce369b7bc3362",
+    "files": {
+      "Diff.fai": "b406b38fac6d856bf101392620dc5cfe2ea761cb4d9d1f5236e6485077b91993"
+    }
+  },
   "json": {
     "version": "0.1.1",
     "commit": "0917a19969d170b8a7b9fdc8ed890148e24b3d56",

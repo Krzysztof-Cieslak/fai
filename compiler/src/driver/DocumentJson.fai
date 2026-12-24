@@ -1,0 +1,90 @@
+module DocumentJson
+
+// Keep the external document format and digest independent of the ordering
+// used for name lookup and cursor operations inside the compiler.
+let text = JsonText.string
+
+let array f rows = JsonText.array (List.map f rows)
+
+let span range = "[" ++ Int.toString range.start ++ "," ++ Int.toString range.end ++ "]"
+
+let pair (key, value) = JsonText.array [text key, text value]
+
+let local item = JsonText.array [
+  span item.range,
+  text item.key,
+  text item.name,
+  JsonText.option text item.ty,
+  span item.scope,
+  JsonText.boolean item.editable
+]
+
+let reference item = JsonText.array [span item.full, span item.range, text item.key, text item.name]
+
+let call item = JsonText.array [
+  span item.range,
+  span item.head,
+  text item.key,
+  text item.name,
+  text item.ty,
+  array text item.parameters,
+  array span item.arguments
+]
+
+let expression item = JsonText.array [span item.range, text item.ty, array pair item.fields]
+
+let contract item = JsonText.array [text item.kind, array text item.binders, span item.range]
+
+definition : IndexDocument.Definition -> String
+let definition item = JsonText.object [
+  ("key", text item.key),
+  ("visibility", text item.visibility),
+  ("foreign", JsonText.boolean item.native),
+  ("function", JsonText.boolean item.function),
+  ("span", span item.span),
+  ("name", span item.name),
+  ("signature", span item.signature),
+  ("annotation", span item.annotation),
+  ("type", JsonText.option text item.ty),
+  ("doc", text item.doc),
+  ("locals", array local item.locals),
+  ("dependencies", array text item.dependencies),
+  ("references", array reference item.references),
+  ("calls", array call item.calls),
+  ("expressions", array expression item.expressions),
+  ("contracts", array contract item.contracts),
+  ("capabilities", array pair item.capabilities)
+]
+
+let constructor item = JsonText.array [
+  text item.key,
+  span item.span,
+  span item.name,
+  text item.visibility,
+  JsonText.option text item.ty
+]
+
+let imported item = JsonText.array [
+  span item.range,
+  text item.name,
+  text item.target,
+  array span item.pieces
+]
+
+let token (range, kind) = JsonText.array [span range, text kind]
+
+let nested (key, range) = JsonText.array [text key, span range]
+
+internal render : IndexDocument.Document -> String
+let render doc = JsonText.object [
+  ("path", text doc.path),
+  ("root", text doc.root),
+  ("header", span doc.header),
+  ("definitions", array definition doc.definitions),
+  ("constructors", array constructor doc.constructors),
+  ("imports", array imported doc.imports),
+  ("tokens", array token doc.tokens),
+  ("nested", array nested doc.nested),
+  ("modules", array pair (Dict.toList doc.modules)),
+  ("exports", array pair (List.reverse (Dict.toList doc.exports)))
+]

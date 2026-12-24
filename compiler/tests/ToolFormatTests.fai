@@ -1,0 +1,105 @@
+module ToolFormatTests
+
+let hunk start end text = { end = end, start = start, text = text }
+
+let expect before after edits =
+  match EditorFormat.changes before after with
+  | Err why -> Expect.fail why
+  | Ok actual -> Expect.isTrue "the complete line replacements match the selection" (actual = edits)
+
+let selection first last = Some {
+  end = { character = 0, line = last },
+  start = { character = 0, line = first }
+}
+
+let selected _ =
+  let doc = EditorText.document EditorText.Utf16 "let a=1\n\nlet b=2\n"
+  match EditorResults.format doc (selection 0 1) "let a = 1\n\nlet b = 2\n" with
+  | Ok (Json.Array rows) ->
+    match Array.toList rows with
+    | [row] ->
+      Expect.isTrue (Json.toString row) (ToolData.text "newText" row = "let a = 1\n" && ToolData.at [
+        "range",
+        "start",
+        "line"
+      ] row = ToolWire.number 0 && ToolData.at ["range", "end", "line"] row = ToolWire.number 1)
+    | _ -> Expect.fail "expected one selected replacement"
+  | _ -> Expect.fail "expected a successful range format"
+
+let unterminated encoding width =
+  let doc = EditorText.document encoding "first\nλ😀"
+  match EditorResults.format doc (selection 1 2) "first\nλ😀\n" with
+  | Ok (Json.Array rows) ->
+    match Array.toList rows with
+    | [row] ->
+      Expect.isTrue (Json.toString row) (ToolData.at [
+        "range",
+        "end",
+        "line"
+      ] row = ToolWire.number 1 && ToolData.at [
+        "range",
+        "end",
+        "character"
+      ] row = ToolWire.number width)
+    | _ -> Expect.fail "expected a replacement for the last line"
+  | _ -> Expect.fail "expected a successful range format"
+
+let loneCr _ =
+  let doc = EditorText.document EditorText.Utf8 "x\ry\r\nz\n"
+  Expect.isTrue "standalone CR, CRLF and LF each separate two lines" (List.map (EditorText.lineStart doc) [
+    0,
+    1,
+    2,
+    3
+  ] = [0, 2, 5, 7])
+
+let sample n =
+  match Int.and n 7 with
+  | 0 -> "\n"
+  | 1 -> "\r"
+  | 2 -> "a\r\n"
+  | 3 -> "λ😀"
+  | 4 -> "a\n"
+  | 5 -> "b\n"
+  | 6 -> "let f x = x\n"
+  | _ -> "// comment\n"
+
+let generated (left, right) =
+  let render parts = String.join "" (List.map sample parts)
+  let original = render left
+  let expected = render right
+  let doc = EditorText.document EditorText.Utf8 original
+  let bytes = Bytes.fromString original
+  let apply (known, previous, parts) edit =
+    let start = EditorText.lineStart doc edit.start
+    let end = EditorText.lineStart doc edit.end
+    (known && previous <= start && start <= end, end, Bytes.fromString edit.text :: Bytes.slice previous start bytes :: parts)
+  match EditorFormat.changes original expected with
+  | Err reason -> Expect.fail reason
+  | Ok edits ->
+    let (ordered, end, parts) = List.foldl apply (true, 0, []) edits
+    let suffix = Bytes.slice end (Bytes.length bytes) bytes
+    let rebuilt = Bytes.concatMany (List.reverse (suffix :: parts))
+    Expect.isTrue "all ordered edits reconstruct the formatted file" (ordered && rebuilt = Bytes.fromString expected)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Editor formatting edits" [
+  Test.test "empty file" (fun _ -> expect "" "" []),
+  Test.test "insert into an empty file" (fun _ -> expect "" "φ\n" [hunk 0 0 "φ\n"]),
+  Test.test "remove the only line" (fun _ -> expect "a" "" [hunk 0 1 ""]),
+  Test.test "preserve blank line runs" (fun _ -> expect "a\n\n\nb\n" "a\n\n\nc\n" [hunk 3 4 "c\n"]),
+  Test.test "replace adjacent changed lines together" (fun _ -> expect "a\nb\nc\n" "a\nx\ny\n" [
+    hunk 1 3 "x\ny\n"
+  ]),
+  Test.test "a matching line separates edits" (fun _ -> expect "a\nb\nc\n" "x\nb\ny\n" [
+    hunk 0 1 "x\n",
+    hunk 2 3 "y\n"
+  ]),
+  Test.test "insert at end of input" (fun _ -> expect "x\n" "x\ny" [hunk 1 1 "y"]),
+  Test.test "CRLF is one complete line ending" (fun _ -> expect "λ\r\nx" "λ\nx" [hunk 0 1 "λ\n"]),
+  Test.test "line starts handle all three LSP line endings" loneCr,
+  Test.test "exclude edits beyond the requested range" selected,
+  Test.test "end the final edit on a UTF-8 boundary" (fun _ -> unterminated EditorText.Utf8 6),
+  Test.test "end the final edit on a UTF-16 boundary" (fun _ -> unterminated EditorText.Utf16 3),
+  Test.property "applying every edit reconstructs the exact new source" (Test.tuple2 (Test.list Test.int) (Test.list Test.int)) generated
+]
