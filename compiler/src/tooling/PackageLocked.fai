@@ -1,0 +1,43 @@
+module PackageLocked
+
+internal type Error =
+  | Aliases
+  | Absent
+  | Mismatch Int
+  | Edges
+  | Compiler Int
+
+let verify context graph requirements =
+  match requirements with
+  | [] -> Ok ()
+  | requirement :: rest ->
+    let key = PackageGraph.normalize context requirement.key
+    match Dict.get key graph.packages with
+    | None -> Err Absent
+    | Some candidate ->
+      let branches = Dict.getOr Dict.empty key graph.branches
+      if PackageGraph.satisfies context branches candidate requirement then
+        verify context graph rest
+      else
+        Err (Mismatch requirement.origin)
+
+// A current lock is evidence for the exact selected graph. Check it without
+// asking for available releases, refreshing branches or selecting new pins.
+internal validate : PackageGraph.Request -> PackageGraph.Graph -> Result Unit Error
+let validate request graph =
+  match PackageGraph.aliases request with
+  | _ :: _ :: _ -> Err Aliases
+  | aliases ->
+    let context = { alias = List.head aliases, request = request }
+    let packages = Dict.values graph.packages
+    let normal = List.concatMap (fun row -> row.dependencies) packages
+    match verify context graph (List.append normal request.development) with
+    | Err reason -> Err reason
+    | Ok _ ->
+      if List.sort (PackageGraph.edges context graph.packages) <> List.sort graph.edges then
+        Err Edges
+      else
+        match List.find (fun row ->
+          not (SemverRange.matches row.compiler request.compiler)) packages with
+        | None -> Ok ()
+        | Some row -> Err (Compiler row.id)

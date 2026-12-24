@@ -1,0 +1,245 @@
+module ToolPackageTests
+
+let key name = PackageGraph.Git name ""
+
+let local = PackageGraph.Local "."
+
+let dep alias name origin selector = {
+  alias = alias,
+  key = key name,
+  origin = origin,
+  selector = selector
+}
+
+let row name number version range edges = {
+  compiler = range,
+  dependencies = edges,
+  id = number,
+  platform = true,
+  released = true,
+  source = { key = key name, revision = Some (Int.toString number), version = version }
+}
+
+let root version range deps dev =
+  let candidate = row "root" 0 version range deps
+  {
+    candidate = { candidate with
+      released = false,
+      source = { key = local, revision = None, version = version }
+    },
+    compiler = version,
+    development = dev,
+    overrides = Dict.empty,
+    pins = Dict.empty,
+    policy = PackageGraph.UpdateAll,
+    root = local
+  }
+
+let fixture run =
+  match (Semver.parse "1.0.0", Semver.parse "2.0.0", SemverRange.parse "*", SemverRange.parse "^1.0.0") with
+  | (Ok one, Ok two, Ok any, Ok first) -> run one two any first
+  | _ -> Expect.fail "invalid fixture versions"
+
+let catalog candidates query = Ok {
+  branches = Dict.empty,
+  candidates = List.filter (fun c -> c.source.key = query.actual) candidates
+}
+
+let selection expected result =
+  match result with
+  | Ok graph ->
+    let ids = List.map (fun row -> row.id) (Dict.values graph.packages)
+    Expect.isTrue "selected the wrong candidates" (ids = expected)
+  | Err _ -> Expect.fail "expected a solution"
+
+let diamond one two any first =
+  let a = dep "a" "a" 1 (PackageGraph.Version any)
+  let b = dep "b" "b" 2 (PackageGraph.Version any)
+  let x = dep "x" "x" 3 (PackageGraph.Version first)
+  let other = { x with origin = 4, selector = PackageGraph.Revision "6" }
+  let rows = [
+    row "a" 1 one any [other],
+    row "a" 2 two any [x],
+    row "b" 3 one any [x],
+    row "b" 4 two any [other],
+    row "x" 5 one any [],
+    row "x" 6 two any []
+  ]
+  (root one any [a, b] [], rows)
+
+let newest one two any first =
+  let (request, rows) = diamond one two any first
+  selection [2, 3, 5, 0] (PackageSearch.resolve (catalog rows) request)
+
+let targeted one two any first =
+  let (request, rows) = diamond one two any first
+  let update = PackageGraph.Update (Set.fromList [key "b"])
+  selection [1, 4, 6, 0] (PackageSearch.resolve (catalog rows) { request with policy = update })
+
+let pinned one two any first =
+  let (request, rows) = diamond one two any first
+  let pin = { key = key "x", revision = Some "6", version = two }
+  selection [
+    1,
+    4,
+    6,
+    0
+  ] (PackageSearch.resolve (catalog rows) { request with
+    pins = Dict.singleton (key "x") pin,
+    policy = PackageGraph.Conservative
+  })
+
+let development one _ any _ =
+  let helper = dep "helper" "helper" 10 (PackageGraph.Version any)
+  let self = { alias = "self", key = local, origin = 11, selector = PackageGraph.Path None }
+  let request = root one any [] [helper]
+  match PackageSearch.resolve (catalog [row "helper" 3 one any [self]]) request with
+  | Ok graph ->
+    Expect.isTrue "two different edge sources" (graph.edges = [
+      { alias = "self", from = Some (key "helper"), to = local },
+      { alias = "helper", from = None, to = key "helper" }
+    ])
+  | Err _ -> Expect.fail "a development helper may use the root"
+
+let cycle one _ any _ =
+  let loop = dep "lib" "lib" 1 (PackageGraph.Version any)
+  let again = { loop with origin = 2 }
+  let request = root one any [loop] []
+  match PackageSearch.resolve (catalog [row "lib" 1 one any [again]]) request with
+  | Err (PackageGraph.Conflict PackageGraph.Cycle edges) ->
+    Expect.isTrue "keep both manifest locations" (List.sort (List.map (fun r ->
+      r.origin) edges) = [1, 2])
+  | _ -> Expect.fail "expected a cycle"
+
+let branch one _ any _ =
+  let edge = dep "lib" "lib" 1 (PackageGraph.Branch "stable")
+  let request = root one any [edge] []
+  let fetch query =
+    if not query.refresh then
+      Err "expected refresh"
+    else
+      Ok {
+        branches = Dict.fromList [("stable", "1"), ("main", "1")],
+        candidates = [row "lib" 1 one any []]
+      }
+  match PackageSearch.resolve fetch request with
+  | Ok graph ->
+    Expect.isTrue "only active bindings" (graph.branches = Dict.singleton (key "lib") (Dict.singleton "stable" "1"))
+  | _ -> Expect.fail "expected branch selection"
+
+let fatal one two any _ =
+  let a = dep "lib" "lib" 1 (PackageGraph.Version any)
+  let b = dep "extra" "extra" 2 (PackageGraph.Version any)
+  let request = root one any [a] []
+  let fetch query =
+    if query.actual = key "extra" then
+      Err "unavailable"
+    else
+      catalog [row "lib" 1 one any [], row "lib" 2 two any [b]] query
+  match PackageSearch.resolve fetch request with
+  | Err (PackageGraph.Provider "unavailable") -> Expect.isTrue "fatal result" true
+  | _ -> Expect.fail "a provider error must stop version fallback"
+
+let replaced one two any first =
+  let a = dep "lib" "lib" 1 (PackageGraph.Version first)
+  let target = {
+    alias = "",
+    key = PackageGraph.Local "lib",
+    origin = 2,
+    selector = PackageGraph.Path None
+  }
+  let request = root one any [a] []
+  let candidate = row "lib" 1 two any []
+  let actual = { candidate with source = { key = target.key, revision = None, version = two } }
+  let result = PackageSearch.resolve (catalog [
+    actual
+  ]) { request with overrides = Dict.singleton a.key target }
+  match result with
+  | Err (PackageGraph.Conflict (PackageGraph.NoCandidate _) [reason]) ->
+    Expect.isTrue "authored range is still required" (reason.origin = 1)
+  | _ -> Expect.fail "a replacement cannot remove a version constraint"
+
+let sameVersion one _ any _ =
+  let request = root one any [dep "lib" "lib" 1 (PackageGraph.Version any)] []
+  let rows = [row "lib" 5 one any [], row "lib" 4 one any []]
+  selection [4, 0] (PackageSearch.resolve (catalog rows) request)
+
+let order (a, b, x) =
+  let check one two any first =
+    let (request, rows) = diamond one two any first
+    let backwards = List.reverse rows
+    let fetch query =
+      let reverse = if query.actual = key "a" then a else if query.actual = key "b" then b else x
+      catalog (if reverse then backwards else rows) query
+    selection [2, 3, 5, 0] (PackageSearch.resolve fetch request)
+  fixture check
+
+let locked change expected =
+  let check one two any first =
+    let (request, rows) = diamond one two any first
+    match PackageSearch.resolve (catalog rows) request with
+    | Err _ -> Expect.fail "expected a solution"
+    | Ok graph ->
+      let (current, selected) = change request graph
+      Expect.isTrue "locked validation" (PackageLocked.validate current selected = expected)
+  fixture check
+
+let changedRevision request graph =
+  let change candidate = { candidate with
+    released = false,
+    source = { candidate.source with revision = None }
+  }
+  (request, { graph with packages = Dict.update (key "x") (Option.map change) graph.packages })
+
+let releaseRule _ =
+  match (Semver.parse "0.3.0-alpha", SemverRange.parse "*", SemverRange.parse "^0.2.0 || =0.3.0-alpha") with
+  | (Ok alpha, Ok any, Ok explicit) ->
+    let request = root alpha explicit [] []
+    Expect.isTrue "each alternative must admit the prerelease" (PackageGraph.eligible request request.candidate && not (PackageGraph.eligible request { request.candidate with
+      compiler = any
+    }))
+  | _ -> Expect.fail "release fixture"
+
+let depth _ =
+  let check one _ any _ =
+    let dependency n = dep "next" (Int.toString n) n (PackageGraph.Version any)
+    let fetch query =
+      match query.selectors with
+      | [edge] ->
+        let n = edge.origin
+        let candidate = row (Int.toString n) n one any [dependency (n + 1)]
+        Ok { branches = Dict.empty, candidates = [candidate] }
+      | _ -> Err "expected one selector"
+    match PackageSearch.resolve fetch (root one any [dependency 1] []) with
+    | Err (PackageGraph.Conflict PackageGraph.Depth []) -> Expect.isTrue "bounded search" true
+    | _ -> Expect.fail "expected the package decision bound"
+  fixture check
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Package dependency solver" [
+  Test.test "resolve converging requirements with backtracking" (fun _ -> fixture newest),
+  Test.test "maximize a targeted dependency before its siblings" (fun _ -> fixture targeted),
+  Test.test "prefer an existing transitive pin" (fun _ -> fixture pinned),
+  Test.test "separate development root permits a back reference" (fun _ -> fixture development),
+  Test.test "normal cycles retain the authored locations" (fun _ -> fixture cycle),
+  Test.test "return only the requested branch bindings" (fun _ -> fixture branch),
+  Test.test "a retrieval failure stops backtracking" (fun _ -> fixture fatal),
+  Test.test "overrides still satisfy authored constraints" (fun _ -> fixture replaced),
+  Test.test "break version ties by source order" (fun _ -> fixture sameVersion),
+  Test.test "a lock retains unordered edges" (fun _ ->
+    locked (fun request graph ->
+      (request, { graph with edges = List.reverse graph.edges })) (Ok ())),
+  Test.test "a missing lock edge cannot hide a dependency" (fun _ ->
+    locked (fun request graph ->
+      (request, { graph with edges = List.drop 1 graph.edges })) (Err PackageLocked.Edges)),
+  Test.test "a missing logical package fails validation" (fun _ ->
+    locked (fun request graph ->
+      (request, { graph with
+        packages = Dict.remove (key "x") graph.packages
+      })) (Err PackageLocked.Absent)),
+  Test.test "a lock cannot substitute an untagged revision" (fun _ ->
+    locked changedRevision (Err (PackageLocked.Mismatch 3))),
+  Test.test "a prerelease compiler needs explicit opt-in" releaseRule,
+  Test.test "bound search at 256 decisions" depth,
+  Test.property "provider order is independent of selection" (Test.tuple3 Test.bool Test.bool Test.bool) order
+]

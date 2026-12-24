@@ -22,6 +22,13 @@ policy and output mode. The host executes the resulting typed request
 once. Exact compiler dispatch passes the original argument vector to the
 selected installation.
 
+`PackageGraph` defines the dependency model and selector rules shared by
+`PackageSearch` and `PackageLocked`. The solver requests candidate batches
+as it encounters constraints and keeps a cache scoped to one solution.
+The native provider retains source objects and manifest locations, supplying
+their handles to Fai. A valid lock can be checked without any request for
+new candidates. The provider closes the solver before committing metadata.
+
 The bootstrap builds use the checked-in source files in `src/vendor`, with
 release commits and checksums in `vendor.json`. They are ordinary compiler
 sources without standard-library privileges. No package checkout, Git access
@@ -30,6 +37,9 @@ release sources, update the commit, version and checksums, then run
 `python3 scripts/tests/test_tooling_sources.py --restore` in a checkout
 with that commit available. Run the same command without `--restore` to
 verify the complete offline inventory.
+The import script gives the SemVer comparator the local name
+`Semver.compareVersions` to avoid shadowing `Prelude.compare`. Verification
+checks both the original bytes and the exact local substitution.
 
 ## Query model
 

@@ -1,0 +1,217 @@
+module PackageProtocol
+
+// Decode the private package requests separately from the search algorithm.
+// The host retains the original source objects and locations. Only handles
+// to candidates and authored selectors already supplied by this provider
+// can cross back into the materialized result.
+let key = JsonDecode.oneOf [
+  JsonDecode.map PackageGraph.Local (JsonDecode.field "Path" JsonDecode.string),
+  JsonDecode.field "Git" (JsonDecode.map2 PackageGraph.Git (JsonDecode.field "repository" JsonDecode.string) (JsonDecode.field "subdir" JsonDecode.string))
+]
+
+let encodeKey name =
+  match name with
+  | PackageGraph.Local path -> ToolWire.tagged "Path" (Json.String path)
+  | PackageGraph.Git repository subdir ->
+    ToolWire.tagged "Git" (ToolWire.object [
+      ("repository", Json.String repository),
+      ("subdir", Json.String subdir)
+    ])
+
+let parseWith parse =
+  JsonDecode.andThen (fun text ->
+    match parse text with
+    | Err reason -> JsonDecode.fail (Semver.errorToString reason)
+    | Ok value -> JsonDecode.succeed value) JsonDecode.string
+
+// These are canonical, already validated manifest fields. Their wire length
+// bounds both the number of comparators and the number of identifiers.
+let versionLimits size = { maxBytes = size, maxIdentifiers = size }
+
+let version =
+  parseWith (fun text ->
+    SemverFai.parseVersionWith (versionLimits (Bytes.length (Bytes.fromString text))) text)
+
+let parseRange text =
+  let size = Bytes.length (Bytes.fromString text)
+  SemverFai.parseRequirementWith {
+    maxAlternatives = size,
+    maxBytes = size,
+    maxComparators = size,
+    version = versionLimits size
+  } text
+
+let range = parseWith parseRange
+
+let source =
+  JsonDecode.succeed (fun key revision version -> {
+    key = key,
+    revision = revision,
+    version = version
+  }) |> JsonDecode.andMap (JsonDecode.field "key" key) |> JsonDecode.andMap (JsonDecode.field "revision" (JsonDecode.nullable JsonDecode.string)) |> JsonDecode.andMap (JsonDecode.field "version" version)
+
+let selector = JsonDecode.oneOf [
+  JsonDecode.map PackageGraph.Branch (JsonDecode.field "Branch" JsonDecode.string),
+  JsonDecode.map PackageGraph.Revision (JsonDecode.field "Revision" JsonDecode.string),
+  JsonDecode.map PackageGraph.Path (JsonDecode.field "Path" (JsonDecode.nullable range)),
+  JsonDecode.map PackageGraph.Version (JsonDecode.field "Version" range)
+]
+
+let requirement =
+  JsonDecode.succeed (fun alias key origin selector -> {
+    alias = alias,
+    key = key,
+    origin = origin,
+    selector = selector
+  }) |> JsonDecode.andMap (JsonDecode.field "alias" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "key" key) |> JsonDecode.andMap (JsonDecode.field "origin" JsonDecode.int) |> JsonDecode.andMap (JsonDecode.field "selector" selector)
+
+let candidate =
+  JsonDecode.succeed (fun id source released platform compiler dependencies -> {
+    compiler = compiler,
+    dependencies = dependencies,
+    id = id,
+    platform = platform,
+    released = released,
+    source = source
+  }) |> JsonDecode.andMap (JsonDecode.field "id" JsonDecode.int) |> JsonDecode.andMap (JsonDecode.field "source" source) |> JsonDecode.andMap (JsonDecode.field "released" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "platform" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "compiler" range) |> JsonDecode.andMap (JsonDecode.field "dependencies" (JsonDecode.list requirement))
+
+let table decoder =
+  JsonDecode.map Dict.fromList (JsonDecode.list (JsonDecode.map2 (fun k v ->
+    (k, v)) (JsonDecode.index 0 key) (JsonDecode.index 1 decoder)))
+
+let policy =
+  let simple name =
+    match name with
+    | "Conservative" -> JsonDecode.succeed PackageGraph.Conservative
+    | "UpdateAll" -> JsonDecode.succeed PackageGraph.UpdateAll
+    | _ -> JsonDecode.fail "unknown resolution policy"
+  JsonDecode.oneOf [
+    JsonDecode.andThen simple JsonDecode.string,
+    JsonDecode.map (fun keys ->
+      PackageGraph.Update (Set.fromList keys)) (JsonDecode.field "Update" (JsonDecode.list key))
+  ]
+
+let request =
+  JsonDecode.succeed (fun name candidate compiler development overrides pins policy -> {
+    candidate = candidate,
+    compiler = compiler,
+    development = development,
+    overrides = overrides,
+    pins = pins,
+    policy = policy,
+    root = name
+  }) |> JsonDecode.andMap (JsonDecode.field "root" key) |> JsonDecode.andMap (JsonDecode.field "candidate" candidate) |> JsonDecode.andMap (JsonDecode.field "compiler" version) |> JsonDecode.andMap (JsonDecode.field "development" (JsonDecode.list requirement)) |> JsonDecode.andMap (JsonDecode.field "overrides" (table requirement)) |> JsonDecode.andMap (JsonDecode.field "pins" (table source)) |> JsonDecode.andMap (JsonDecode.field "policy" policy)
+
+let branches = JsonDecode.map Dict.fromList (JsonDecode.keyValuePairs JsonDecode.string)
+
+let batch =
+  JsonDecode.map2 (fun branches candidates -> {
+    branches = branches,
+    candidates = candidates
+  }) (JsonDecode.field "branches" branches) (JsonDecode.field "candidates" (JsonDecode.list candidate))
+
+let origins requirements =
+  ToolWire.array (fun requirement -> ToolWire.number requirement.origin) requirements
+
+let provider console query =
+  let message =
+    ToolWire.tagged "Fetch" (ToolWire.object [
+      ("key", encodeKey query.key),
+      ("actual", encodeKey query.actual),
+      ("pin", Json.Boolean query.pin),
+      ("refresh", Json.Boolean query.refresh),
+      ("selectors", origins query.selectors)
+    ])
+  let _ = ToolWire.reply console (Ok message)
+  match ToolWire.read console with
+  | Ok (Some value) -> ToolWire.decode batch value
+  | Ok None -> Err "package provider disconnected"
+  | Err reason -> Err reason
+
+let conflict reason =
+  match reason with
+  | PackageGraph.Duplicate alias -> ToolWire.tagged "Duplicate" (Json.String alias)
+  | PackageGraph.RootAliases -> Json.String "RootAliases"
+  | PackageGraph.UnsupportedRoot -> Json.String "UnsupportedRoot"
+  | PackageGraph.Incompatible key id ->
+    ToolWire.tagged "Incompatible" (Json.Array [| encodeKey key, ToolWire.number id |])
+  | PackageGraph.NoCandidate key -> ToolWire.tagged "NoCandidate" (encodeKey key)
+  | PackageGraph.Cycle -> Json.String "Cycle"
+  | PackageGraph.Depth -> Json.String "Depth"
+  | PackageGraph.Unsatisfiable -> Json.String "Unsatisfiable"
+
+let encodeTable encode rows =
+  ToolWire.array (fun (key, value) -> Json.Array [|
+    encodeKey key,
+    encode value
+  |]) (Dict.toList rows)
+
+let encodeBranches table =
+  ToolWire.object (List.map (fun (key, rev) -> (key, Json.String rev)) (Dict.toList table))
+
+let edge row = ToolWire.object [
+  ("from", ToolWire.option encodeKey row.from),
+  ("alias", Json.String row.alias),
+  ("to", encodeKey row.to)
+]
+
+let solved graph =
+  ToolWire.tagged "Solved" (ToolWire.object [
+    ("packages", encodeTable (fun row -> ToolWire.number row.id) graph.packages),
+    ("edges", ToolWire.array edge graph.edges),
+    ("branches", encodeTable encodeBranches graph.branches)
+  ])
+
+let resolve console input =
+  match ToolWire.decode request input with
+  | Err reason -> Err reason
+  | Ok problem ->
+    match PackageSearch.resolve (provider console) problem with
+    | Ok graph -> Ok (solved graph)
+    | Err (PackageGraph.Provider error) -> Err error
+    | Err (PackageGraph.Conflict reason requirements) ->
+      Ok (ToolWire.tagged "Conflict" (ToolWire.object [
+        ("reason", conflict reason),
+        ("requirements", origins requirements)
+      ]))
+
+let recordedEdge =
+  JsonDecode.succeed (fun alias from to -> {
+    alias = alias,
+    from = from,
+    to = to
+  }) |> JsonDecode.andMap (JsonDecode.field "alias" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "from" (JsonDecode.nullable key)) |> JsonDecode.andMap (JsonDecode.field "to" key)
+
+let locked =
+  JsonDecode.succeed (fun request packages edges branches -> PackageLocked.validate request {
+    branches = branches,
+    edges = edges,
+    packages = packages
+  }) |> JsonDecode.andMap (JsonDecode.field "request" request) |> JsonDecode.andMap (JsonDecode.field "packages" (table candidate)) |> JsonDecode.andMap (JsonDecode.field "edges" (JsonDecode.list recordedEdge)) |> JsonDecode.andMap (JsonDecode.field "branches" (table branches))
+
+let check input =
+  match ToolWire.decode locked input with
+  | Err reason -> Err reason
+  | Ok (Ok _) -> Ok (Json.String "Valid")
+  | Ok (Err reason) ->
+    match reason with
+    | PackageLocked.Aliases -> Ok (Json.String "Aliases")
+    | PackageLocked.Absent -> Ok (Json.String "Absent")
+    | PackageLocked.Edges -> Ok (Json.String "Edges")
+    | PackageLocked.Mismatch id -> Ok (ToolWire.tagged "Mismatch" (ToolWire.number id))
+    | PackageLocked.Compiler id -> Ok (ToolWire.tagged "Compiler" (ToolWire.number id))
+
+// Reuse the process for a batch of roots. Each graph starts with its own
+// candidate table and empty solver cache.
+internal serve : Console -> Json.Value -> Unit / { Console }
+let serve console input =
+  let reply =
+    match ToolWire.decode (JsonDecode.field "locked" JsonDecode.bool) input with
+    | Err reason -> Err reason
+    | Ok true -> check input
+    | Ok false -> resolve console input
+  let _ = ToolWire.reply console reply
+  match ToolWire.read console with
+  | Ok (Some more) -> serve console more
+  | Ok None -> ()
+  | Err reason -> ToolWire.reply console (Err reason)

@@ -40,7 +40,6 @@ pub use resolver::{
     CandidateSet, PackageCandidate, PackageKey, PackagePin, PackageRequirement, PackageSelector,
     PackageSource, ProviderFailure, RequirementOrigin, ResolutionConflict, ResolutionError,
     ResolutionPolicy, ResolutionRequest, ResolvedEdge, ResolvedGraph, ResolverProvider,
-    matches_selector as candidate_satisfies, resolve_graph,
 };
 pub use version::{PackageVersion, VersionRequirement};
 

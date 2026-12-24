@@ -1,0 +1,261 @@
+module PackageSearch
+
+// Provider calls are explicit effects. Tests can supply a pure catalog.
+type Key = PackageGraph.Key
+
+type Pins = Dict Key PackageGraph.Pin
+
+type Entry = { catalog : PackageGraph.Catalog, selectors : List PackageGraph.Selector }
+
+type State = { cache : Dict Key Entry, failure : PackageGraph.Failure }
+
+type Solver 'e = {
+  context : PackageGraph.Context,
+  provider : PackageGraph.Lookup -> Result PackageGraph.Catalog String / 'e,
+  rank : Dict Key Int,
+  targets : List Key
+}
+
+type Attempt = Result (Option PackageGraph.Graph * State) PackageGraph.Failure
+
+let requiredSelectors request key requirements =
+  match Dict.get key request.overrides with
+  | Some replacement -> [replacement]
+  | None ->
+    // A provider sees a deterministic set of requested selectors. Keep the
+    // original edges separately so conflicts retain every authored location.
+    Dict.values (Dict.fromList (List.map (fun row -> (row.selector, row)) requirements))
+
+let refresh policy key =
+  match policy with
+  | PackageGraph.Conservative -> false
+  | PackageGraph.UpdateAll -> true
+  | PackageGraph.Update targets -> Set.member key targets
+
+let lookup request key requirements =
+  let actual = Option.withDefault key (Option.map (fun r -> r.key) (Dict.get key request.overrides))
+  let pinned = Option.map (fun pin -> pin.key) (Dict.get key request.pins) = Some actual
+  {
+    actual = actual,
+    key = key,
+    pin = pinned,
+    refresh = refresh request.policy key,
+    selectors = requiredSelectors request key requirements
+  }
+
+let empty = { branches = Dict.empty, candidates = [] }
+
+catalog : Solver 'e -> State -> Key -> List PackageGraph.Requirement -> Result (PackageGraph.Catalog * State) PackageGraph.Failure / 'e
+let catalog solver state key requirements =
+  let request = solver.context.request
+  if key = request.root then
+    Ok (empty, state)
+  else
+    let query = lookup request key requirements
+    let selectors = List.map (fun edge -> edge.selector) query.selectors
+    let cached = Dict.get key state.cache
+    if Option.map (fun entry -> entry.selectors) cached = Some selectors then
+      Ok (Option.withDefault empty (Option.map (fun entry -> entry.catalog) cached), state)
+    else
+      match solver.provider query with
+      | Err reason -> Err (PackageGraph.Provider reason)
+      | Ok batch ->
+        let eligible = List.filter (PackageGraph.eligible request) batch.candidates
+        let found = { batch with candidates = List.sortBy PackageGraph.ordered eligible }
+        let cache = Dict.insert key { catalog = found, selectors = selectors } state.cache
+        Ok (found, { state with cache = cache })
+
+let accepts context fixed key requirements branches candidate =
+  let pinned =
+    match Dict.get key fixed with
+    | None -> true
+    | Some source -> candidate.source = source
+  pinned && List.all (PackageGraph.satisfies context branches candidate) requirements
+
+let rootMatches context key candidate =
+  if key <> context.request.root then
+    true
+  else
+    match Option.andThen (fun name -> Dict.get name context.request.overrides) context.alias with
+    | None -> true
+    | Some replacement -> PackageGraph.matches Dict.empty candidate replacement.selector
+
+// A newly selected package may add a constraint or a branch binding for a
+// package already in the graph. Recheck those decisions before going deeper.
+validate : Solver 'e -> Pins -> Dict Key (List PackageGraph.Requirement) -> State -> List (Key * PackageGraph.Candidate) -> Result (Bool * State) PackageGraph.Failure / 'e
+let validate solver fixed required state remaining =
+  match remaining with
+  | [] -> Ok (true, state)
+  | (key, candidate) :: rest ->
+    let inputs = Dict.getOr [] key required
+    match catalog solver state key inputs with
+    | Err failure -> Err failure
+    | Ok (batch, next) ->
+      if accepts solver.context fixed key inputs batch.branches candidate && rootMatches solver.context key candidate then
+        validate solver fixed required next rest
+      else
+        let failure = PackageGraph.Conflict (PackageGraph.Incompatible key candidate.id) inputs
+        Ok (false, { next with failure = failure })
+
+let nextKey solver required selected =
+  let consider key _ best =
+    if Dict.member key selected then
+      best
+    else
+      let item = (Dict.getOr 2 key solver.rank, key)
+      match best with
+      | Some prior -> if prior <= item then best else Some item
+      | None -> Some item
+  Option.map (fun (_, key) -> key) (Dict.foldl consider None required)
+
+let bindings request state key inputs =
+  match Dict.get key state.cache with
+  | None -> Dict.empty
+  | Some entry ->
+    let save result edge =
+      match edge.selector with
+      | PackageGraph.Branch branch ->
+        match Dict.get branch entry.catalog.branches with
+        | None -> result
+        | Some revision -> Dict.insert branch revision result
+      | _ -> result
+    List.foldl save Dict.empty (requiredSelectors request key inputs)
+
+let graph context state required selected =
+  let branches = Dict.map (bindings context.request state) required
+  {
+    branches = Dict.filter (fun _ table -> not (Dict.isEmpty table)) branches,
+    edges = PackageGraph.edges context selected,
+    packages = selected
+  }
+
+type Work =
+  | Visit PackageGraph.Selection
+  | Alternatives PackageGraph.Selection Key (List PackageGraph.Candidate)
+
+let reject state reason required = { state with
+  failure = PackageGraph.Conflict reason (List.concat (Dict.values required))
+}
+
+// Each remaining alternative shares the exact immutable prefix from before
+// the decision. Fetch failures are fatal even when a lower version exists.
+search : Solver 'e -> Pins -> State -> List Work -> Attempt / 'e
+let search solver fixed state pending =
+  match pending with
+  | [] -> Ok (None, state)
+  | Alternatives _ _ [] :: rest -> search solver fixed state rest
+  | Alternatives selected key (candidate :: more) :: rest ->
+    let chosen = Dict.insert key candidate selected
+    search solver fixed state (Visit chosen :: Alternatives selected key more :: rest)
+  | Visit selected :: rest ->
+    if Dict.size selected > 257 then
+      Err (PackageGraph.Conflict PackageGraph.Depth [])
+    else
+      let required = PackageGraph.requirements solver.context selected
+      match validate solver fixed required state (Dict.toList selected) with
+      | Err failure -> Err failure
+      | Ok (false, next) -> search solver fixed next rest
+      | Ok (true, next) ->
+        if PackageGraph.cyclic solver.context selected then
+          search solver fixed (reject next PackageGraph.Cycle required) rest
+        else
+          match nextKey solver required selected with
+          | None ->
+            if List.all (fun key -> Dict.member key selected) solver.targets then
+              Ok (Some (graph solver.context next required selected), next)
+            else
+              search solver fixed next rest
+          | Some key ->
+            let inputs = Dict.getOr [] key required
+            match catalog solver next key inputs with
+            | Err failure -> Err failure
+            | Ok (batch, loaded) ->
+              let choices =
+                List.filter (accepts solver.context fixed key inputs batch.branches) batch.candidates
+              if List.isEmpty choices then
+                search solver fixed (reject loaded (PackageGraph.NoCandidate key) required) rest
+              else
+                search solver fixed loaded (Alternatives selected key choices :: rest)
+
+let attempt solver fixed state =
+  let request = solver.context.request
+  search solver fixed state [Visit (Dict.singleton request.root request.candidate)]
+
+retain : Solver 'e -> Pins -> State -> PackageGraph.Graph -> List (Key * PackageGraph.Pin) -> Attempt / 'e
+let retain solver fixed state best remaining =
+  match remaining with
+  | [] -> Ok (Some best, state)
+  | (key, pin) :: rest ->
+    let trial = Dict.insert key pin fixed
+    match attempt solver trial state with
+    | Err failure -> Err failure
+    | Ok (None, next) -> retain solver fixed next best rest
+    | Ok (Some graph, next) -> retain solver trial next graph rest
+
+// Try retaining the lock as a whole before repairing it one pin at a time.
+// A fixed targeted update always has priority over a previous selection.
+prefer : Solver 'e -> Pins -> State -> Attempt / 'e
+let prefer solver fixed state =
+  let request = solver.context.request
+  let pins =
+    Dict.filter (fun key _ -> key <> request.root && not (Dict.member key fixed)) request.pins
+  if request.policy = PackageGraph.UpdateAll || Dict.isEmpty pins then
+    attempt solver fixed state
+  else
+    match attempt solver (Dict.union fixed pins) state with
+    | Ok (None, tried) ->
+      match attempt solver fixed tried with
+      | Ok (Some best, next) -> retain solver fixed next best (Dict.toList pins)
+      | outcome -> outcome
+    | outcome -> outcome
+
+let cachedChoices state key =
+  match Dict.get key state.cache with
+  | None -> []
+  | Some row -> row.catalog.candidates
+
+// Fix the best feasible release of each requested package in key order.
+// A target that was a transitive requirement must still be reachable.
+maximize : Solver 'e -> Pins -> State -> List Key -> Option (List PackageGraph.Candidate) -> Attempt / 'e
+let maximize solver fixed state targets alternatives =
+  match targets with
+  | [] -> prefer solver fixed state
+  | key :: rest ->
+    if key = solver.context.request.root then
+      maximize solver fixed state rest None
+    else
+      match alternatives with
+      | None -> maximize solver fixed state targets (Some (cachedChoices state key))
+      | Some [] -> Ok (None, state)
+      | Some (candidate :: more) ->
+        let trial = Dict.insert key candidate.source fixed
+        match prefer solver trial state with
+        | Err failure -> Err failure
+        | Ok (None, next) -> maximize solver fixed next targets (Some more)
+        | Ok (Some _, next) -> maximize solver trial next rest None
+
+let solve solver =
+  let state = { cache = Dict.empty, failure = PackageGraph.Conflict PackageGraph.Unsatisfiable [] }
+  match solver.context.request.policy with
+  | PackageGraph.Update _ ->
+    match attempt solver Dict.empty state with
+    | Ok (Some _, initial) -> maximize solver Dict.empty initial solver.targets None
+    | other -> other
+  | _ -> prefer solver Dict.empty state
+
+internal resolve : (PackageGraph.Lookup -> Result PackageGraph.Catalog String / 'e) -> PackageGraph.Request -> Result PackageGraph.Graph PackageGraph.Failure / 'e
+let resolve provider request =
+  match PackageGraph.context request with
+  | Err failure -> Err failure
+  | Ok context ->
+    let targets =
+      match request.policy with
+      | PackageGraph.Update keys -> Set.toList keys
+      | _ -> []
+    let rank n ranks edge = Dict.insert (PackageGraph.normalize context edge.key) n ranks
+    let dev = List.foldl (rank 1) Dict.empty request.development
+    let ranks = List.foldl (rank 0) dev request.candidate.dependencies
+    match solve { context = context, provider = provider, rank = ranks, targets = targets } with
+    | Err failure -> Err failure
+    | Ok (None, state) -> Err state.failure
+    | Ok (Some graph, _) -> Ok graph
