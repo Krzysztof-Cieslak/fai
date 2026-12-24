@@ -147,7 +147,7 @@ envelope. Invalid configuration is rejected before a scoped worker/file is opene
 fai fmt --check -C packages logging
 fai check -C packages logging
 fai test -C packages logging
-python scripts/tests/logging_toolchain.py --fai /path/to/fai
+python packages/ci/fixtures/logging_toolchain.py --fai /path/to/fai
 ```
 
 Named tests and properties cover pure fields, filters, rendering, errors and boundaries.

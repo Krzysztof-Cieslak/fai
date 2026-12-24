@@ -179,7 +179,7 @@ across the batch. Parser/model limits apply before application.
 ```sh
 fai test -C packages --package diff --seed 42 --count 256
 fai test -C packages --package diff-examples
-python3 scripts/package_integrations.py diff-examples --no-dependents --fai /path/to/fai
+python3 packages/ci/integrations.py diff-examples --no-dependents --fai /path/to/fai
 fai run -C packages diff/examples/Cli.fai -- old.txt new.txt
 fai run -C packages diff/examples/Viewer.fai -- old.txt new.txt
 ```

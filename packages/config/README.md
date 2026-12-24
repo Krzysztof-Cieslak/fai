@@ -92,5 +92,5 @@ same Fai programs on Linux, macOS and Windows, alongside the pinned TOML corpus.
 All assertions and test logic are Fai; the generic package runner supplies inputs
 and invokes the commands. `config/ci.json` declares the
 runtime fixture and environment, while `toml/ci.json` owns its conformance corpus.
-Run `python3 scripts/package_integrations.py config --fai /path/to/fai` locally.
+Run `python3 packages/ci/integrations.py config --fai /path/to/fai` locally.
 No compiler or standard-library extension is needed.

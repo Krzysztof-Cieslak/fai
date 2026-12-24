@@ -185,7 +185,7 @@ out-of-range machine conversions are distinct from syntax failures.
 
 ```sh
 fai test -C packages --package semver --seed 42 --count 128
-python3 scripts/package_integrations.py semver --no-dependents --fai /path/to/fai
+python3 packages/ci/integrations.py semver --no-dependents --fai /path/to/fai
 fai run -C packages semver/examples/SelectVersion.fai -- '^1.2.0' v1.2.0 1.4.0+first 1.4.0+second 2.0.0
 ```
 

@@ -139,7 +139,7 @@ a limit error rather than silently discarding conversation items.
 
 ```sh
 fai test -C packages llm
-python scripts/tests/llm_toolchain.py --fai /path/to/fai
+python packages/ci/fixtures/llm_toolchain.py --fai /path/to/fai
 ```
 
 Library tests cover pure encoders, reducers, schema decoding, tool invocation,

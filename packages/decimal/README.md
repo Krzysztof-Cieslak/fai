@@ -187,7 +187,7 @@ Kinds include `InvalidSyntax`, `InvalidOptions`, `DivisionByZero`,
 
 ```sh
 fai test -C packages --package decimal --seed 42 --count 128
-python3 scripts/package_integrations.py decimal --no-dependents --fai /path/to/fai
+python3 packages/ci/integrations.py decimal --no-dependents --fai /path/to/fai
 ```
 
 Contracts cover exact arithmetic, all rounding modes, exceptional values,

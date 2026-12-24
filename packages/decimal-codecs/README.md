@@ -39,7 +39,7 @@ values; YAML specials do too. Integer negative zero normalizes to zero.
 
 ```sh
 fai test -C packages --package decimal-codecs --seed 42 --count 128
-python3 scripts/package_integrations.py decimal-codecs --no-dependents --fai /path/to/fai
+python3 packages/ci/integrations.py decimal-codecs --no-dependents --fai /path/to/fai
 ```
 
 Named tests and JIT/AOT examples test values beyond binary64 precision,

@@ -191,7 +191,7 @@ coordinates refer to the original input even for UTF-16/UTF-32 and CRLF input.
 ```sh
 fai fmt --check -C packages --package yaml
 fai test -C packages --package yaml --seed 42 --count 128
-python3 scripts/package_integrations.py yaml --no-dependents --fai /path/to/fai
+python3 packages/ci/integrations.py yaml --no-dependents --fai /path/to/fai
 ```
 
 The conformance executable accounts for all **402** cases in the published

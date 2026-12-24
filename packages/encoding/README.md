@@ -167,7 +167,7 @@ fai fmt --check -C packages --package encoding
 fai check --no-examples -C packages --package encoding
 fai test -C packages --package encoding --seed 42 --count 128
 fai run -C packages encoding/examples/EncodingExample.fai
-python3 scripts/package_integrations.py encoding --no-dependents --fai /path/to/fai
+python3 packages/ci/integrations.py encoding --no-dependents --fai /path/to/fai
 ```
 
 Contracts cover RFC vectors, independent Python reference vectors for every byte

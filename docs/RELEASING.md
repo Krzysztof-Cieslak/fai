@@ -42,8 +42,9 @@ python3 scripts/release.py validate --version 0.3.0-alpha
 Validation requires a clean checkout, matching Cargo versions and lock records,
 an exact nonempty dated changelog section, and no ordinary Unreleased entries.
 Publish the preparation PR and require all protected checks before merging.
-Prerelease compiler compatibility follows the package requirement rules: source
-packages exercised by full CI must explicitly accept the candidate prerelease.
+Compiler release verification is independent of the source packages. The
+package workspace can adopt a new prerelease after publication by changing
+its CI pin and explicitly admitting it in the relevant `fai-version` ranges.
 
 To qualify a prepared commit without publishing, dispatch a **build-only**
 run from a branch that contains the self-hosted release workflow:

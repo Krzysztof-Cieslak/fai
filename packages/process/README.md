@@ -103,7 +103,7 @@ unterminated line is emitted at EOF.
 ```sh
 fai run -C packages process/examples/Capture.fai -- git status --short
 fai run -C packages process/examples/TaskRunner.fai -- git status --short
-python scripts/tests/process_toolchain.py --fai /path/to/fai
+python packages/ci/fixtures/process_toolchain.py --fai /path/to/fai
 ```
 
 The task runner uses the TUI package, displays live output, supports cancellation

@@ -121,7 +121,7 @@ normalization. Multiline/CRLF and dot-newline behavior are explicit options.
 
 ```sh
 fai run -C packages regex/examples/UnicodeScan.fai
-python scripts/tests/regex_toolchain.py --fai /path/to/fai
+python packages/ci/fixtures/regex_toolchain.py --fai /path/to/fai
 ```
 
 The integration fixture uses a relocated compiler for JIT/AOT execution, shared

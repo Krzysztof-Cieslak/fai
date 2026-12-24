@@ -40,11 +40,41 @@ modules in private nested projects. Select them by names such as `llm-examples`,
 or run an explicit example file. Tests needing those helpers live in the private
 project, so published libraries do not acquire example-only dependencies.
 
-Repository CI reads normal and development dependencies directly from these
-manifests. Inline `example` and `forall` declarations document nearby library
-implementations. Dedicated test sources use named `Test.test` cases and
-`Test.property` laws with explicit generators; `fai test` runs both forms.
-Compiler-specific JIT/AOT, transport, and differential fixtures live in
-`scripts/tests/`.
-Optional `ci.json` files contain only integration-program and external-fixture
-metadata; package identities and dependency edges come from `fai.toml`.
+## Development and CI
+
+Package CI uses the published Fai **0.3.0-alpha** release pinned in
+[`ci/compiler.json`](ci/compiler.json). To reproduce it with Python 3.12 and
+the system linker, run these commands from the workspace directory (`packages/`):
+
+```sh
+python3 ci/install.py /path/to/new/installation
+export PATH="/path/to/new/installation/bin:$PATH"
+fai resolve --locked
+fai test --locked --package json --deny-focused
+python3 ci/integrations.py http-client --no-dependents
+python3 ci/scope.py --base origin/main
+python3 -m unittest discover -s ci/tests
+```
+
+The installer verifies the release manifest, archive, executable and build
+identity before printing the compiler path. It leaves the user's default
+compiler and each library's `fai-version` range alone. On Windows, use the
+MSVC developer environment and add the installation's `bin` directory to PATH.
+The package workspace needs no compiler checkout or Rust installation.
+
+The [package workflow](../.github/workflows/packages.yml) runs on Linux,
+macOS and Windows for changes to this workspace. It follows normal dependencies
+transitively and includes direct development consumers. A test or executable
+edit stays local. A change to `ci.json` selects the owning integrations.
+Changes to shared CI code or the compiler pin test the whole workspace.
+
+Inline `example` and `forall` declarations document nearby library implementations.
+Dedicated test sources use named `Test.test` cases and `Test.property` laws with
+explicit generators; `fai test` runs both forms. Declare ordinary JIT/AOT programs
+and pinned data fixtures in `ci.json` beside `fai.toml`. Special transport,
+terminal and differential checks live in [`ci/fixtures`](ci/fixtures).
+
+To update the CI compiler, verify the versioned release and its `release.json`
+asset, then change `version` and the file's SHA-256 in `ci/compiler.json`
+together. Each package's requirements must admit that release. The bootstrap
+compiler and package publication settings are independent.

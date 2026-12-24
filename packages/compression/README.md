@@ -123,7 +123,7 @@ the remainder, and checksums are not authentication. Compose file writes with
 ```sh
 fai fmt --check -C packages compression
 fai test -C packages compression
-python3 scripts/package_integrations.py compression --no-dependents --fai /path/to/fai
+python3 packages/ci/integrations.py compression --no-dependents --fai /path/to/fai
 ```
 
 Native engine tests cover independent zlib-rs interoperability, arbitrary binary

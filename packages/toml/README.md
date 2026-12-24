@@ -39,7 +39,7 @@ checks all valid values against its JSON oracle, rejects invalid inputs, and
 round-trips normalized output. The reviewed corpus is `toml-lang/toml-test` at
 `ff49d109861c1ad25af53f687f2aef19ab650600` (712 TOML files).
 The package's `ci.json` pins that fixture and declares the JIT/AOT entrypoint.
-`python3 scripts/package_integrations.py toml --fai /path/to/fai` prepares it
+`python3 packages/ci/integrations.py toml --fai /path/to/fai` prepares it
 and runs the conformance program plus selected dependent-package integrations.
 
 ```sh

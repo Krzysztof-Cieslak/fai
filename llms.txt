@@ -2491,7 +2491,7 @@ only RFC-variant v7 timestamps. Test with `fai test -C packages uuid`.
 `v7 { clock = clock, entropy = entropy }` generate with explicit effects.
 Entropy is requested once (16/10 bytes); wrong lengths and
 provider failures return typed errors. See `uuid/examples/Generate.fai`; native
-integration runs through the package's `ci.json` with the cached compiler.
+integration runs through the package's `ci.json` with the pinned release.
 `SqlUuid.Uuid` aliases `Uuid.Uuid`, so generated IDs go directly into `Sql.Uuid`.
 Legacy `SqlUuid.parse` retains canonical-only syntax and its String error; SQL
 decoders return the shared type. The SQL, SQLite and PostgreSQL packages include
@@ -2499,9 +2499,9 @@ the UUID source dependency; database storage and wire spellings remain canonical
 
 Package CI entrypoints live in each package's `ci.json`. Declare ordinary Fai
 integration programs there instead of editing GitHub workflows; the generic
-`scripts/package_integrations.py` runner uses an existing compiler for JIT/AOT.
+`packages/ci/integrations.py` runner uses an existing compiler for JIT/AOT.
 See `docs/DEVELOPMENT.md` for arguments, environment, output checks and pinned
-data fixtures. Package-only metadata/source edits keep cached-compiler checks.
+data fixtures. Package CI verifies the release pinned in `packages/ci/compiler.json`.
 
 `packages/csv` provides a pure incremental CSV parser with text and byte modes,
 strict width by default, doubled-quote escaping and configurable limits. Feed
@@ -2847,7 +2847,7 @@ tool build identity, backend identity, target, profile and bundled native
 libraries. `selfHosted` identifies the Fai executable, adapter and SDK by SHA-256.
 Different builds of the same version use distinct workspace daemons. Keep
 `bin/`, `libexec/`, `candidate.json` and `sdk/` together when moving an installation.
-For source-package work, `python3 scripts/compiler.py ensure --profile ci`
+For compiler work, `python3 scripts/compiler.py ensure --profile ci`
 selects a cached compiler; a first local build needs `python3 scripts/compiler.py
 fetch-producer` and the native build tools. The pinned producer is the complete
 0.3.0-alpha installation. Add `--cache-native` to `ensure` to reuse the
@@ -2859,10 +2859,12 @@ After activating that compiler on PATH, use `fai check`, `fai test`, and `fai fm
 directly. For repository packages, use `-C packages --package json`,
 `--package web`, or a package-local test file; omit `--no-daemon` for warm feedback. Python
 is used for compiler setup and CI infrastructure, not as the package test runner.
-Repository CI uses each package's `fai.toml` dependencies, including development
-edges and nested example packages, to select affected contracts. Cached compiler
-bundles keep package-only Linux/macOS/Windows jobs free of Rust builds on cache
-hits. Compiler, embedded std, or CI infrastructure edits retain full validation.
+The independent package workflow uses each `fai.toml`'s dependencies, including
+development edges and nested example packages, to select affected contracts.
+Use `python3 packages/ci/install.py /path/to/new/installation` to get the same
+published release and add its `bin/` to PATH. Package CI never builds Rust or
+the compiler. Compiler-only changes skip package checks. Mixed changes use
+each workflow's own compiler.
 
 The `fai` binary is a thin client to a per-workspace daemon that keeps the
 incremental database warm, so repeated commands are near-instant.

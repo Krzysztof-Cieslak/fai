@@ -137,7 +137,7 @@ host Unicode database. The derived data is licensed under `UNICODE-LICENSE.txt`.
 python3 packages/unicode/tools/generate.py --download
 python3 packages/unicode/tools/generate.py --check
 fai test -C packages --package unicode --seed 42 --count 128
-python3 scripts/package_integrations.py unicode --no-dependents --fai /path/to/fai
+python3 packages/ci/integrations.py unicode --no-dependents --fai /path/to/fai
 ```
 
 The native conformance program checks every pinned grapheme, word, folding and
