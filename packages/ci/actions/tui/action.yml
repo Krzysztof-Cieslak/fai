@@ -5,7 +5,7 @@ runs:
   steps:
     - name: Attribute and callback compiler checks
       shell: bash
-      run: python scripts/tests/tui_types.py
+      run: python packages/ci/fixtures/tui_types.py
     - name: JIT and AOT runtime checks
       shell: bash
       run: |
@@ -21,4 +21,4 @@ runs:
     - name: Unix terminal input and restoration
       if: runner.os != 'Windows'
       shell: bash
-      run: python scripts/tests/tui_terminal.py --directory "$RUNNER_TEMP"
+      run: python packages/ci/fixtures/tui_terminal.py --directory "$RUNNER_TEMP"

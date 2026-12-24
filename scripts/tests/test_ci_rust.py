@@ -120,7 +120,7 @@ class CiBuildConfigurationTests(unittest.TestCase):
         self.assertIn("check: platform tests (macos-latest)", workflow)
         self.assertIn("check: platform tests (windows-latest)", workflow)
         self.assertEqual(workflow.count("run: python -u scripts/ci_tests.py"), 1)
-        self.assertEqual(workflow.count("if: ${{ !cancelled() }}"), 2)
+        self.assertEqual(workflow.count("if: ${{ !cancelled() }}"), 3)
         self.assertIn("fail-fast: false", workflow)
         self.assertNotIn("scripts/bootstrap.py", workflow)
 

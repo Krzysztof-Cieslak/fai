@@ -2,7 +2,6 @@
 """Run package-declared Fai integration programs with an existing compiler."""
 
 import argparse
-import json
 import os
 from pathlib import Path
 import platform
@@ -23,24 +22,6 @@ def host_platform():
     if name is None:
         raise IntegrationError(f"unsupported integration host: {platform.system()}")
     return name
-
-
-def selected(catalog, names, ci=False, dependents=True, environment=None):
-    environment = os.environ if environment is None else environment
-    if ci:
-        if names:
-            raise IntegrationError("--ci cannot be combined with package names")
-        try:
-            names = json.loads(environment.get("CI_PACKAGES", "null"))
-        except ValueError as error:
-            raise IntegrationError(f"invalid CI_PACKAGES: {error}") from error
-        if (not isinstance(names, list) or not all(isinstance(name, str) for name in names)
-                or len(set(names)) != len(names) or names != environment.get("PACKAGE_NAMES", "").split()):
-            raise IntegrationError("missing or inconsistent CI package selection")
-        dependents = False
-    elif not names:
-        raise IntegrationError("provide package names or --ci")
-    return packages.affected(catalog, names, dependents)
 
 
 def plan(catalog, names, host):
@@ -162,7 +143,7 @@ def run(catalog, names, compiler, root=packages.ROOT, host=None, environment=Non
     if resolved is None:
         raise IntegrationError(f"compiler executable not found: {compiler}")
     compiler = Path(resolved).resolve()
-    workspace = (root / "packages").resolve()
+    workspace = root.resolve()
     if temporary_parent is None:
         preferred = Path("/tmp/opencode")
         temporary_parent = preferred if preferred.is_dir() else environment.get("RUNNER_TEMP")
@@ -191,15 +172,14 @@ def main():
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("packages", nargs="*")
+    parser.add_argument("packages", nargs="+")
     parser.add_argument("--fai", default="fai", help="existing compiler executable (default: fai on PATH)")
-    parser.add_argument("--ci", action="store_true", help="use the exact CI_PACKAGES/PACKAGE_NAMES selection")
     parser.add_argument("--no-dependents", action="store_true", help="run only the named packages")
     parser.add_argument("--list", action="store_true", help="list selected programs without executing them")
     args = parser.parse_args()
     try:
         catalog = packages.discover()
-        names = selected(catalog, args.packages, args.ci, not args.no_dependents)
+        names = packages.affected(catalog, args.packages, not args.no_dependents)
         if args.list:
             for package, integration, _ in plan(catalog, names, host_platform()):
                 print(f"{package.name}/{integration.name}: {integration.entry} [{', '.join(integration.modes)}]")

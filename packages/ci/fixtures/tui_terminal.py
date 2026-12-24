@@ -114,7 +114,7 @@ def main():
              expected=b"Connected to localhost:5432")
     exercise([str(args.directory / "tui-AgentDemo.exe")], b"Fai agent console", b"hello\r", b"\x03")
     exercise([str(args.directory / "tui-DataBrowser.exe")], b"SQLite data browser", b"\x1b[F", b"\x1b")
-    exercise([args.fai, "run", "--no-daemon", "-C", "packages", "tui/examples/FormDemo.fai"],
+    exercise([args.fai, "run", "--no-daemon", "tui/examples/FormDemo.fai"],
              b"Connection settings", b"\t\t\r", expected=b"Connected to localhost:5432")
     print("TUI PTY input, resize, and restoration checks passed")
 

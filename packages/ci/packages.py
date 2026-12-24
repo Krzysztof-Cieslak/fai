@@ -1,4 +1,4 @@
-"""Dependency-aware CI selection from the source packages' real manifests."""
+"""Discover the source workspace independently of its checkout directory."""
 
 from dataclasses import dataclass, replace
 import json
@@ -278,7 +278,10 @@ def bind(catalog, root=ROOT):
         result = set()
         for dependency in dependencies:
             if dependency.startswith("repo:"):
-                path = str((root / dependency[5:]).resolve())
+                subdir = PurePosixPath(dependency[5:])
+                if not subdir.is_relative_to("packages"):
+                    raise PackageError(f"unknown package dependency: {subdir}")
+                path = str((root / subdir.relative_to("packages")).resolve())
             elif dependency.startswith("path:"):
                 path = dependency[5:]
             else:
@@ -323,11 +326,8 @@ def validate(catalog):
 
 def discover(root=ROOT):
     catalog = {}
-    workspace = root / "packages"
-    if not workspace.exists():
-        return catalog
     sources = []
-    for directory, children, files in os.walk(workspace):
+    for directory, children, files in os.walk(root):
         children[:] = sorted(name for name in children if not name.startswith(".") and name not in {"target", "node_modules"})
         directory = Path(directory)
         sources.extend(directory / name for name in files if name.endswith(".fai"))

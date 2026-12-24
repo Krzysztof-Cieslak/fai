@@ -8,25 +8,20 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ci
-import packages
 
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def catalog():
-    return {"json": packages.Package("json", Path("packages/json"), (), source_roots=("src",), test_roots=("test",))}
-
-
 class EditorSelectionTests(unittest.TestCase):
     def selected(self, paths):
-        return ci.classify(paths, catalog(), catalog())
+        return ci.classify(paths)
 
     def editor_only(self, path):
         result = self.selected([path])
         self.assertEqual((result["mode"], result["compiler"], result["reporting"], result["vscode"],
-                          result["packages"], result["package_checks"]),
-                         ("vscode", False, False, True, [], []))
+                          result["packages"]),
+                         ("vscode", False, False, True, "none"))
 
     def test_extension_source_uses_only_editor_checks(self):
         self.editor_only("editors/vscode/src/extension.ts")
@@ -54,7 +49,7 @@ class EditorSelectionTests(unittest.TestCase):
     def test_editor_and_package_changes_select_both_without_rust(self):
         result = self.selected(["packages/json/src/Json.fai", "editors/vscode/src/extension.ts"])
         self.assertEqual((result["mode"], result["compiler"], result["vscode"], result["packages"]),
-                         ("packages", False, True, ["json"]))
+                         ("vscode", False, True, "changed"))
 
     def test_editor_and_reporting_changes_select_both_without_rust(self):
         result = self.selected(["scripts/performance_report/render.py", "editors/vscode/src/extension.ts"])
@@ -77,8 +72,7 @@ class EditorSelectionTests(unittest.TestCase):
         self.assertTrue(self.selected(["editors/vscode-tools/check.py"])["compiler"])
 
     def test_rename_out_of_editor_tree_retains_destination_checks(self):
-        paths = ci.diff_paths(b"R100\0editors/vscode/src/old.ts\0scripts/new.ts\0")
-        self.assertTrue(self.selected(paths)["compiler"])
+        self.assertTrue(self.selected(["editors/vscode/src/old.ts", "scripts/new.ts"])["compiler"])
 
     def test_committed_editor_diff_uses_the_editor_lane(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -98,7 +92,7 @@ class EditorSelectionTests(unittest.TestCase):
             git("commit", "-am", "Update extension")
             result = ci.scope(root, base)
         self.assertEqual((result["mode"], result["compiler"], result["vscode"], result["packages"]),
-                         ("vscode", False, True, []))
+                         ("vscode", False, True, "none"))
 
 
 class EditorGateTests(unittest.TestCase):
@@ -125,12 +119,14 @@ class EditorGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reporting selection"):
             ci.require("success", "vscode", "false", "true", "true")
 
-    def test_editor_lane_cannot_hide_package_work(self):
-        with self.assertRaisesRegex(ValueError, "non-package lane"):
-            ci.selected_checks("[]", "", ["json"], "vscode")
+    def test_package_only_lane_cannot_hide_editor_work(self):
+        with self.assertRaisesRegex(ValueError, "VS Code selection"):
+            ci.require("success", "packages", "false", "false", "true")
 
     def test_mixed_package_editor_flags_are_valid(self):
-        ci.require("success", "packages", "false", "false", "true")
+        ci.validated_selection({"SCOPE_RESULT": "success", "CI_MODE": "vscode", "CI_COMPILER": "false",
+                                "CI_REPORTING": "false", "CI_VSCODE": "true", "CI_TOOLING": "[]",
+                                "PACKAGE_SCOPE": "changed"})
 
 
 class EditorWorkflowTests(unittest.TestCase):

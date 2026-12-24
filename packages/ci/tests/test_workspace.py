@@ -6,14 +6,14 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import ci
+import scope
 import ci_workspace
 import packages
 
 
 TARGETS = ("aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu")
-MANIFEST = "packages/fai.toml"
-LOCK = "packages/fai.lock"
+MANIFEST = "fai.toml"
+LOCK = "fai.lock"
 
 
 def descriptor(name):
@@ -37,9 +37,9 @@ def override(name, **updates):
 class WorkspaceImpactTests(unittest.TestCase):
     def setUp(self):
         self.previous = {
-            "json": packages.Package("json", Path("packages/json"), ()),
-            "web": packages.Package("web", Path("packages/web"), ("json",)),
-            "cli": packages.Package("cli", Path("packages/cli"), ()),
+            "json": packages.Package("json", Path("json"), ()),
+            "web": packages.Package("web", Path("web"), ("json",)),
+            "cli": packages.Package("cli", Path("cli"), ()),
         }
         self.current = dict(self.previous)
         self.before = {
@@ -56,15 +56,15 @@ class WorkspaceImpactTests(unittest.TestCase):
         return ci_workspace.affected(self.before, self.after, self.current, self.previous)
 
     def selected(self):
-        result = ci.classify([MANIFEST, LOCK], self.current, self.previous, workspace_impact=self.impact())
-        self.assertEqual((result["mode"], result["compiler"]), ("packages", False))
+        result = scope.classify([MANIFEST, LOCK], self.current, self.previous, workspace_impact=self.impact())
+        self.assertTrue(result["validate"])
         return result["packages"]
 
     def web_graph(self):
         return next(item for item in self.after[LOCK]["graphs"] if item["root"] == "web")
 
     def test_new_yaml_package_and_platform_graphs_select_only_yaml(self):
-        self.current["yaml"] = packages.Package("yaml", Path("packages/yaml"), ("json",))
+        self.current["yaml"] = packages.Package("yaml", Path("yaml"), ("json",))
         self.after[MANIFEST]["workspace"]["members"].append("yaml")
         self.after[MANIFEST]["overrides"].append(override("yaml"))
         self.after[LOCK]["packages"].append(descriptor("yaml"))
@@ -75,7 +75,7 @@ class WorkspaceImpactTests(unittest.TestCase):
     def test_membership_removal_retains_previous_dependents(self):
         self.after[MANIFEST]["workspace"]["members"].remove("json")
         del self.current["json"]
-        self.current["web"] = packages.Package("web", Path("packages/web"), ())
+        self.current["web"] = packages.Package("web", Path("web"), ())
         self.assertEqual(self.selected(), ["web"])
 
     def test_member_reordering_needs_only_workspace_validation(self):
@@ -204,7 +204,7 @@ class WorkspaceImpactTests(unittest.TestCase):
         self.assertEqual(self.selected(), ["cli", "json", "web"])
 
     def test_nested_paths_resolve_to_package_names(self):
-        self.current["web-examples"] = packages.Package("web-examples", Path("packages/web/examples"), ("web",))
+        self.current["web-examples"] = packages.Package("web-examples", Path("web/examples"), ("web",))
         self.after[MANIFEST]["workspace"]["members"].append("web/examples")
         self.assertEqual(self.selected(), ["web-examples"])
 

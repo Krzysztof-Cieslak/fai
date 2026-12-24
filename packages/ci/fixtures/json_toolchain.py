@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compiler JIT/AOT and differential checks using the JSON package as a fixture."""
+"""Compare the JSON package's JIT and AOT output against independent oracles."""
 
 import argparse
 from decimal import Decimal
@@ -23,7 +23,7 @@ def main():
     compiler = str(candidate.resolve()) if candidate.exists() else shutil.which(args.fai)
     if compiler is None:
         parser.error("fai was not found; pass --fai /path/to/fai")
-    root = Path(__file__).resolve().parents[2] / "packages" / "json"
+    root = Path(__file__).resolve().parents[2] / "json"
 
     def fai(*arguments, **kwargs):
         return subprocess.run(

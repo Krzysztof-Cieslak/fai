@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import package_integrations as integrations
+import integrations
 import packages
 
 
@@ -36,7 +36,7 @@ class IntegrationTests(unittest.TestCase):
     def run_package(self, package=None, **kwargs):
         package = package or self.package
         return integrations.run({package.name: package}, [package.name], self.compiler,
-                                root=self.root, host="linux", temporary_parent=self.root, **kwargs)
+                                root=self.directory.parent, host="linux", temporary_parent=self.root, **kwargs)
 
     def test_jit_and_aot_use_the_same_argv_environment_and_workspace(self):
         spec = replace(self.spec, args=("--value", "é two words;$(false)"), env=(("ANSWER", "42"),), timeout_seconds=31)
@@ -186,22 +186,16 @@ class IntegrationTests(unittest.TestCase):
     def test_ci_selection_does_not_expand_a_second_time(self):
         dependent = packages.Package("dependent", self.root / "packages/dependent", ("example",))
         catalog = {"example": self.package, "dependent": dependent}
-        self.assertEqual(integrations.selected(catalog, [], ci=True,
-                         environment={"CI_PACKAGES": '["example"]', "PACKAGE_NAMES": "example"}), ["example"])
+        self.assertEqual(packages.affected(catalog, ["example"], dependents=False), ["example"])
 
     def test_local_selection_includes_dependents(self):
         dependent = packages.Package("dependent", self.root / "packages/dependent", ("example",))
-        self.assertEqual(integrations.selected({"example": self.package, "dependent": dependent}, ["example"]),
+        self.assertEqual(packages.affected({"example": self.package, "dependent": dependent}, ["example"]),
                          ["example", "dependent"])
-
-    def test_invalid_ci_selection_is_rejected(self):
-        with self.assertRaisesRegex(integrations.IntegrationError, "inconsistent CI package selection"):
-            integrations.selected({"example": self.package}, [], ci=True,
-                                  environment={"CI_PACKAGES": '["example"]', "PACKAGE_NAMES": "other"})
 
     def test_unknown_selected_package_is_rejected(self):
         with self.assertRaisesRegex(packages.PackageError, "unknown packages"):
-            integrations.selected({"example": self.package}, ["absent"])
+            packages.affected({"example": self.package}, ["absent"])
 
 
 if __name__ == "__main__":

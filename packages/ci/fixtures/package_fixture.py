@@ -10,13 +10,13 @@ ROOT = Path(__file__).resolve().parents[2]
 def prepare(directory, dependencies, *, portable=False):
     """Match transitive Git identities when fixtures exchange package-owned types."""
     directory.mkdir(parents=True, exist_ok=True)
-    workspace = tomllib.loads((ROOT / "packages/fai.toml").read_text(encoding="utf-8"))
+    workspace = tomllib.loads((ROOT / "fai.toml").read_text(encoding="utf-8"))
     lines = [
         "manifest-version = 1", "[package]", 'name = "compiler-fixture"',
         'version = "0.1.0"', 'source-dir = "."', "auto-main = false", "[dependencies]",
     ]
     for name in dependencies:
-        path = ROOT / "packages" / name
+        path = ROOT / name
         alias = name.replace("-", "_")
         if portable:
             source = next(rule["replace"] for rule in workspace["overrides"] if rule["with"].get("path") == name)
@@ -28,6 +28,6 @@ def prepare(directory, dependencies, *, portable=False):
         lines.extend([
             "[[overrides]]",
             "replace = {git = " + json.dumps(rule["replace"]["git"]) + ", subdir = " + json.dumps(rule["replace"]["subdir"]) + "}",
-            "with = {path = " + json.dumps(str(ROOT / "packages" / rule["with"]["path"])) + "}",
+            "with = {path = " + json.dumps(str(ROOT / rule["with"]["path"])) + "}",
         ])
     (directory / "fai.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")

@@ -58,8 +58,7 @@ def directory_names(catalog, root):
         directory = package.directory
         if directory.is_absolute():
             directory = directory.relative_to(root)
-        path = directory.relative_to("packages").as_posix()
-        result[path] = name
+        result[directory.as_posix()] = name
     return result
 
 
@@ -189,9 +188,9 @@ def affected(before, after, current, previous, root=packages.ROOT):
         if any(document is None for document in (*before.values(), *after.values())):
             raise Unscoped("workspace metadata added or removed")
         catalogs = (directory_names(current, root), directory_names(previous, root))
-        selected, reasons = manifest_impact(before["packages/fai.toml"], after["packages/fai.toml"], catalogs)
-        old_graphs = lock_graphs(before["packages/fai.lock"])
-        new_graphs = lock_graphs(after["packages/fai.lock"])
+        selected, reasons = manifest_impact(before["fai.toml"], after["fai.toml"], catalogs)
+        old_graphs = lock_graphs(before["fai.lock"])
+        new_graphs = lock_graphs(after["fai.lock"])
         for key in sorted(old_graphs.keys() | new_graphs.keys()):
             if old_graphs.get(key) != new_graphs.get(key):
                 path, target = key

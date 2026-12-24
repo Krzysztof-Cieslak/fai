@@ -65,7 +65,7 @@ def main():
     compiler = str(candidate.resolve()) if candidate.exists() else shutil.which(args.fai)
     if compiler is None:
         parser.error("fai executable not found")
-    fixture = str(ROOT / "scripts/tests/process_child.py")
+    fixture = str(Path(__file__).with_name("process_child.py").resolve())
     program = "process/examples/RuntimeChecks.fai"
     with tempfile.TemporaryDirectory(prefix="fai-process-") as temporary:
         directory = Path(temporary)
@@ -74,7 +74,7 @@ def main():
         suite = directory / "suite"
         prepare(suite, ["process"])
         (suite / "tests").mkdir()
-        source = (ROOT / "packages" / program).read_text(encoding="utf-8")
+        source = (ROOT / program).read_text(encoding="utf-8")
         source = source.replace("module ProcessRuntimeChecks\n", "module ProcessRuntimeChecks\n\nimport process.Process\n", 1)
         (suite / "tests/RuntimeChecks.fai").write_text(source, encoding="utf-8")
         reports = Path(os.environ.get("RUNNER_TEMP", temporary)) / "fai-junit"
@@ -89,7 +89,7 @@ def main():
             for case in cases
         ), ET.tostring(ET.parse(report).getroot())
         executable = directory / "process-checks.exe"
-        run([compiler, "build", "--no-daemon", "-C", "packages", program,
+        run([compiler, "build", "--no-daemon", program,
              "--out", str(executable)])
         output = run([str(executable), sys.executable, fixture])
         assert b"process checks passed" in output and b"FAIL" not in output and b"inherited-marker" in output, output
@@ -97,7 +97,7 @@ def main():
         assert b"inherited input ok" in output, output
         negative_checks(compiler, directory)
         for example in ("Capture", "TaskRunner"):
-            run([compiler, "build", "--no-daemon", "-C", "packages",
+            run([compiler, "build", "--no-daemon",
                  f"process/examples/{example}.fai", "--out", str(directory / f"{example}.exe")])
         if os.name != "nt":
             from tui_terminal import exercise

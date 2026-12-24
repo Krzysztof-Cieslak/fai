@@ -10,9 +10,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import ci_tests
-
 spec = importlib.util.spec_from_file_location("junit_summary", Path(__file__).resolve().parents[1] / "junit-summary.py")
 summary = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(summary)
@@ -108,14 +105,7 @@ class JunitSummaryTests(unittest.TestCase):
                 self.assertEqual(summary.main(), 0)
             self.assertIn("No JUnit report was produced", output.getvalue())
 
-    def test_package_ci_requests_reports_outside_restored_caches(self):
-        junit = Path("runner temp/fai-junit")
-        _, test, _ = ci_tests.package_tests(["json"], "fai", junit)
-        self.assertEqual(test, ["fai", "test", "--locked", "-C", "packages", "--package", "json",
-                                "--seed", "42", "--count", "128", "--deny-focused",
-                                "--junit", str(junit / "json.xml")])
-
-    def test_package_ci_publishes_reports_on_failure(self):
+    def test_compiler_ci_publishes_reports_on_failure(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml").read_text()
         self.assertIn("- name: Fai test summary\n        if: always()", workflow)
         blocks = workflow.split("- uses: actions/upload-artifact@v4")

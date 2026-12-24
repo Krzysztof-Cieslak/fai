@@ -15,13 +15,13 @@ class PackageTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name) / "packages"
         self.add_package("json", [])
         self.add_package("web", ["json"])
         self.add_package("app", ["web"])
 
     def add_package(self, name, dependencies):
-        directory = self.root / "packages" / name
+        directory = self.root / name
         (directory / "test").mkdir(parents=True, exist_ok=True)
         declarations = "\n".join(f'{dependency} = {{path = "../{dependency}"}}' for dependency in dependencies) if all(isinstance(value, str) for value in dependencies) else 'invalid = false'
         (directory / packages.MANIFEST).write_text(f'manifest-version = 1\n[package]\nname = "{name}"\nversion = "0.1.0"\n[dependencies]\n{declarations}\n')
@@ -46,7 +46,7 @@ class PackageTests(unittest.TestCase):
             packages.discover(self.root)
 
     def test_unregistered_source_package_is_rejected(self):
-        directory = self.root / "packages/new"
+        directory = self.root / "new"
         directory.mkdir()
         (directory / "New.fai").write_text("module New\n")
         with self.assertRaisesRegex(packages.PackageError, "missing"):
@@ -62,20 +62,20 @@ class PackageTests(unittest.TestCase):
             packages.affected(packages.discover(self.root), ["unknown"])
 
     def test_nested_example_packages_are_selected_by_manifest_identity(self):
-        directory = self.root / "packages/web/examples"
+        directory = self.root / "web/examples"
         directory.mkdir()
         (directory / packages.MANIFEST).write_text('manifest-version = 1\n[package]\nname = "web-examples"\nversion = "0.1.0"\n[dependencies]\nweb = {path = ".."}\n')
         self.assertEqual(packages.affected(packages.discover(self.root), ["web"]), ["web", "app", "web-examples"])
 
     def test_development_helper_back_edges_do_not_form_a_normal_cycle(self):
-        directory = self.root / "packages/json"
+        directory = self.root / "json"
         with (directory / packages.MANIFEST).open("a") as output:
             output.write('[dev-dependencies]\nhelper = {path = "../app"}\n')
         catalog = packages.discover(self.root)
         self.assertEqual(packages.affected(catalog, ["app"]), ["json", "web", "app"])
 
     def test_github_shorthand_preserves_checkout_dependency_identity(self):
-        directory = self.root / "packages/web"
+        directory = self.root / "web"
         (directory / packages.MANIFEST).write_text('manifest-version = 1\n[package]\nname = "web"\nversion = "0.1.0"\n[dependencies]\ndata = {git = "github:Krzysztof-Cieslak/fai", subdir = "packages/json", version = "*"}\n')
         self.assertEqual(packages.discover(self.root)["web"].dependencies, ("json",))
 
@@ -275,7 +275,7 @@ class IntegrationMetadataTests(unittest.TestCase):
 
 class RepositoryTestStyleTests(unittest.TestCase):
     def test_dedicated_fai_tests_use_named_cases_and_properties(self):
-        root = Path(__file__).resolve().parents[2] / "packages"
+        root = packages.ROOT
         violations = []
         for file in sorted(root.rglob("*.fai")):
             if "test" not in file.relative_to(root).parts or ".fai" in file.parts:

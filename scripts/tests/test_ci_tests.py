@@ -15,37 +15,23 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ci
 import ci_tests
-import packages
 
 
 class SuiteSelection(unittest.TestCase):
-    def setUp(self):
-        self.catalog = {name: packages.Package(name, Path("packages") / name, (), source_roots=("src",))
-                        for name in ("a", "llm-examples", "logging", "process", "regex")}
-        self.enterContext(patch.object(packages, "discover", return_value=self.catalog))
-
     def selection(self, *paths):
-        chosen = ci.classify(paths, self.catalog, self.catalog)
+        chosen = ci.classify(paths)
         return {"SCOPE_RESULT": "success", "CI_MODE": chosen["mode"],
                 "CI_COMPILER": json.dumps(chosen["compiler"]), "CI_REPORTING": json.dumps(chosen["reporting"]),
                 "CI_VSCODE": json.dumps(chosen["vscode"]), "CI_TOOLING": json.dumps(chosen["tooling"]),
-                "CI_PACKAGES": json.dumps(chosen["packages"]), "PACKAGE_NAMES": " ".join(chosen["packages"]),
-                "CI_PACKAGE_CHECKS": json.dumps(chosen["package_checks"]),
-                "PACKAGE_CHECK_NAMES": " ".join(chosen["package_checks"]),
+                "PACKAGE_SCOPE": chosen["packages"],
                 "FAI_BOOTSTRAP_TEST_CLIENT": "/compiler kit/bin/fai", "RUNNER_TEMP": "/temp folder"}
 
-    def test_full_linux_uses_every_package_and_instruction_controls(self):
+    def test_full_linux_uses_instruction_controls_and_only_compiler_fixtures(self):
         jobs = ci_tests.suites(self.selection("compiler/src/Main.fai"), linux=True)
-        self.assertEqual(set(jobs), {"native", "compiler", "packages", "integrations"})
+        self.assertEqual(set(jobs), {"native", "compiler", "integrations"})
         self.assertEqual(jobs["compiler"], [[sys.executable, "-u", "scripts/compiler_tests.py", "--controls"]])
-        self.assertEqual([cmd[cmd.index("--package") + 1] for cmd in jobs["packages"] if cmd[1] == "test"],
-                         packages.validate(self.catalog))
         self.assertEqual([cmd[1] for cmd in jobs["integrations"]], [
-            "scripts/tests/tooling_packaging.py", "scripts/tests/json_toolchain.py",
-            "scripts/tests/web_toolchain.py", "scripts/tests/filesystem_toolchain.py",
-            "scripts/tests/process_toolchain.py", "scripts/tests/llm_toolchain.py",
-            "scripts/tests/logging_toolchain.py", "scripts/tests/regex_toolchain.py",
-            "scripts/package_integrations.py"])
+            "scripts/tests/tooling_packaging.py", "scripts/tests/filesystem_toolchain.py"])
 
     def test_platforms_use_the_same_compiler_suite_and_optimized_runtime_regression(self):
         jobs = ci_tests.suites(self.selection("std/core/Prelude.fai"), linux=False)
@@ -56,18 +42,14 @@ class SuiteSelection(unittest.TestCase):
         self.assertIn("--launcher", jobs["native"][-1])
 
     def test_a_package_only_diff_needs_no_rust_or_compiler_tests(self):
-        jobs = ci_tests.suites(self.selection("packages/a/src/A.fai"), linux=False)
-        self.assertEqual(set(jobs), {"packages", "integrations"})
-        self.assertEqual([cmd[1] for cmd in jobs["packages"]], ["fmt", "test", "check"])
-        self.assertTrue(all(cmd[0] == "/compiler kit/bin/fai" and "--locked" in cmd for cmd in jobs["packages"]))
-        self.assertEqual(jobs["integrations"], [[sys.executable, "scripts/package_integrations.py",
-                                                "--ci", "--fai", "/compiler kit/bin/fai"]])
+        env = self.selection("packages/a/src/A.fai")
+        del env["FAI_BOOTSTRAP_TEST_CLIENT"]
+        self.assertEqual(ci_tests.suites(env, linux=False), {})
 
-    def test_integration_metadata_only_preserves_the_selected_fixture(self):
-        jobs = ci_tests.suites(self.selection("packages/llm-examples/ci.json"), linux=True)
-        self.assertEqual(set(jobs), {"integrations"})
-        self.assertEqual([cmd[1] for cmd in jobs["integrations"]],
-                         ["scripts/tests/llm_toolchain.py", "scripts/package_integrations.py"])
+    def test_mixed_changes_keep_the_same_compiler_work(self):
+        source = "compiler/src/Main.fai"
+        self.assertEqual(ci_tests.suites(self.selection(source, "packages/a/src/A.fai"), linux=True),
+                         ci_tests.suites(self.selection(source), linux=True))
 
     def test_release_only_uses_the_existing_compiler(self):
         jobs = ci_tests.suites(self.selection("scripts/release.py"), linux=False)
@@ -83,10 +65,10 @@ class SuiteSelection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "classification did not succeed"):
             ci_tests.suites(env, linux=True)
 
-    def test_matching_lists_cannot_silently_drop_a_full_build_member(self):
-        env = self.selection(".github/workflows/ci.yml")
-        env.update(CI_PACKAGES='["a"]', CI_PACKAGE_CHECKS='["a"]', PACKAGE_NAMES="a", PACKAGE_CHECK_NAMES="a")
-        with self.assertRaisesRegex(ValueError, "every workspace member"):
+    def test_package_only_selection_cannot_skip_the_package_workflow(self):
+        env = self.selection("packages/a/fai.toml")
+        env.update(PACKAGE_SCOPE="none")
+        with self.assertRaisesRegex(ValueError, "package workflow"):
             ci_tests.suites(env, linux=True)
 
 
@@ -98,7 +80,7 @@ class ParallelSuites(unittest.TestCase):
 
     def test_groups_overlap_but_each_sequence_waits_for_its_previous_command(self):
         barrier = threading.Barrier(2, timeout=30)
-        history = {"compiler": [], "packages": []}
+        history = {"compiler": [], "integrations": []}
 
         def execute(cmd, env, stdout, **_):
             name, step = cmd
@@ -111,8 +93,8 @@ class ParallelSuites(unittest.TestCase):
         groups = {name: [[name, "first"], [name, "second"]] for name in history}
         with patch.object(subprocess, "run", side_effect=execute):
             ci_tests.run(groups, self.directory)
-        self.assertEqual(history, {"compiler": ["first", "second"], "packages": ["first", "second"]})
-        self.assertNotIn("compiler:", (self.directory / "packages.log").read_text())
+        self.assertEqual(history, {"compiler": ["first", "second"], "integrations": ["first", "second"]})
+        self.assertNotIn("compiler:", (self.directory / "integrations.log").read_text())
 
     def test_a_failed_command_stops_its_group_and_keeps_other_reports(self):
         def execute(cmd, **_):
@@ -129,4 +111,4 @@ class ParallelSuites(unittest.TestCase):
     def test_timeout_is_a_failure(self):
         with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("test", 1)), \
                 self.assertRaisesRegex(ValueError, "timed out"):
-            ci_tests.run({"integrations": [["python", "scripts/tests/process_toolchain.py"]]}, self.directory)
+            ci_tests.run({"integrations": [["python", "scripts/tests/filesystem_toolchain.py"]]}, self.directory)

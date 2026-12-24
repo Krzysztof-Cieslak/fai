@@ -9,19 +9,18 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ci
 import ci_tooling
-import packages
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class ToolingSelectionTests(unittest.TestCase):
     def selected(self, paths):
-        return ci.classify(paths, {}, {})
+        return ci.classify(paths)
 
     def test_release_script_selects_release_checks_without_rust(self):
         result = self.selected(["scripts/release.py"])
         self.assertEqual((result["mode"], result["compiler"], result["tooling"], result["packages"]),
-                         ("tooling", False, ["release"], []))
+                         ("tooling", False, ["release"], "none"))
 
     def test_installer_templates_select_portable_release_validation(self):
         result = self.selected(["scripts/install/install.sh", "scripts/install/install.ps1"])
@@ -36,7 +35,7 @@ class ToolingSelectionTests(unittest.TestCase):
     def test_junit_renderer_needs_neither_compiler_nor_package_checks(self):
         result = self.selected(["scripts/junit-summary.py", "scripts/tests/test_junit_summary.py"])
         self.assertEqual((result["mode"], result["tooling"], result["vscode"], result["packages"]),
-                         ("tooling", ["junit"], False, []))
+                         ("tooling", ["junit"], False, "none"))
 
     def test_mixed_tooling_groups_are_combined(self):
         result = self.selected(["scripts/release.py", "scripts/performance.py"])
@@ -44,10 +43,9 @@ class ToolingSelectionTests(unittest.TestCase):
         self.assertTrue(result["reporting"])
 
     def test_mixed_package_changes_keep_the_package_lane(self):
-        catalog = {"json": packages.Package("json", Path("packages/json"), ())}
-        result = ci.classify(["scripts/release.py", "packages/json/Json.fai"], catalog, catalog)
-        self.assertEqual((result["mode"], result["tooling"], result["package_checks"]),
-                         ("packages", ["release"], ["json"]))
+        result = self.selected(["scripts/release.py", "packages/json/Json.fai"])
+        self.assertEqual((result["mode"], result["tooling"], result["packages"]),
+                         ("tooling", ["release"], "changed"))
 
     def test_compiler_bootstrap_still_selects_full_checks(self):
         result = self.selected(["scripts/compiler.py", "scripts/release.py"])
@@ -67,8 +65,7 @@ class ToolingSelectionTests(unittest.TestCase):
         self.assertTrue(self.selected(["scripts/tests/tooling_packaging.py"])["compiler"])
 
     def test_renaming_a_tool_outside_the_allowlist_remains_full(self):
-        paths = ci.diff_paths(b"R100\0scripts/release.py\0scripts/other-release.py\0")
-        self.assertTrue(self.selected(paths)["compiler"])
+        self.assertTrue(self.selected(["scripts/release.py", "scripts/other-release.py"])["compiler"])
 
     def test_doc_changes_do_not_select_any_tooling(self):
         result = self.selected(["README.md", "AGENTS.md", "llms.txt"])
@@ -103,9 +100,9 @@ class ToolingGateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci_tooling.selection('["release","release"]')
 
-    def test_tooling_lane_cannot_hide_package_work(self):
-        with self.assertRaisesRegex(ValueError, "non-package"):
-            ci.selected_checks("[]", "", ["json"], "tooling")
+    def test_package_only_lane_cannot_hide_tooling_work(self):
+        with self.assertRaisesRegex(ValueError, "tooling selection"):
+            ci.require("success", "packages", "false", "false", "false", '["junit"]')
 
 
 class ToolingRunnerTests(unittest.TestCase):
