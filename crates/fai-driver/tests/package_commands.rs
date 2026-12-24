@@ -90,6 +90,42 @@ fn unselected_stale_member_graphs_do_not_block_a_frozen_member() {
 }
 
 #[test]
+fn add_previews_the_selected_member_when_another_root_sorts_first() {
+    let fixture = Fixture::new();
+    fixture.write("fai.toml", "manifest-version = 1\n[workspace]\nmembers = ['alpha', 'beta']\n");
+    fixture.package("alpha", "alpha", "1.0.0", "");
+    fixture.package("beta", "beta", "1.0.0", "");
+    fixture.package("helper", "my-helper", "1.0.0", "");
+    fixture.resolve("", true);
+    let first = std::fs::read(fixture.root.join("alpha/fai.toml")).unwrap();
+    let result = run_package_command(
+        &fixture.root.join("beta"),
+        &PackageCommand::Add {
+            dependency: Dependency::Path { path: "../helper".into(), version: None },
+            alias: None,
+            development: false,
+            default_version: false,
+        },
+        &ProjectOptions { no_local: true, offline: true, ..Default::default() },
+        &[],
+    )
+    .unwrap();
+    assert!(result.notices.iter().any(|n| n == "added my_helper at 1.0.0"));
+    assert_eq!(std::fs::read(fixture.root.join("alpha/fai.toml")).unwrap(), first);
+    let manifest = std::fs::read_to_string(fixture.root.join("beta/fai.toml")).unwrap();
+    assert!(manifest.contains("my_helper"));
+    assert!(!manifest.contains("__fai_added"));
+    let lock =
+        LockFile::parse(&std::fs::read_to_string(fixture.root.join("fai.lock")).unwrap()).unwrap();
+    let beta = lock.graphs.iter().find(|graph| graph.root == "beta").unwrap();
+    assert!(
+        beta.edges
+            .iter()
+            .any(|edge| edge.from == beta.root_package && edge.alias.as_str() == "my_helper")
+    );
+}
+
+#[test]
 fn local_add_leaves_shared_graph_bytes_untouched_and_reports_staleness() {
     let fixture = Fixture::new();
     fixture.package("app", "app", "1.0.0", "");

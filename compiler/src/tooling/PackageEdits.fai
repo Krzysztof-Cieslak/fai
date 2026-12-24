@@ -1,0 +1,87 @@
+module PackageEdits
+
+// Generate the two source templates from validated package metadata. The
+// host creates the files exclusively and publishes the ignore file atomically.
+let source library =
+  if library then
+    "module Library\n\npublic identity : 'a -> 'a\nlet identity value = value\n"
+  else
+    "module Main\n\npublic main : Runtime -> Unit / { Console }\nlet main runtime = runtime.console.writeLine \"Hello, Fai!\"\n"
+
+let ignore text =
+  let lines = String.split "\n" text
+  let add output item =
+    if List.member item lines || List.member (item ++ "\r") lines then
+      output
+    else
+      let separator =
+        if output = "" || String.drop (String.length output - 1) output = "\n" then "" else "\n"
+      output ++ separator ++ item ++ "\n"
+  List.foldl add text [".fai/", "fai.local.toml", "fai.local.lock"]
+
+internal create : String -> String -> Bool -> String -> Json.Value
+let create name compiler library previous =
+  let manifest =
+    "manifest-version = 1\n\n[package]\nname = \"" ++ name ++ "\"\nversion = \"0.1.0\"\nfai-version = \"^" ++ compiler ++ "\"\n"
+  ToolWire.object [
+    ("manifest", Json.String manifest),
+    ("entry", Json.String (if library then "src/Library.fai" else "src/Main.fai")),
+    ("source", Json.String (source library)),
+    ("ignore", Json.String (ignore previous))
+  ]
+
+let available aliases index =
+  let name = "__fai_added_" ++ Int.toString index
+  if Set.member name aliases then available aliases (index + 1) else name
+
+internal temporary : List String -> Option String -> String
+let temporary aliases explicit =
+  match explicit with
+  | Some name -> name
+  | None -> available (Set.fromList aliases) 0
+
+internal selection : String -> String -> String -> Bool -> List Json.Value -> Result String String
+let selection root target alias development graphs =
+  let current row = ToolData.text "root" row = root && ToolData.text "target" row = target
+  match List.find current graphs with
+  | None -> Err "dependency preview has no host graph"
+  | Some graph ->
+    let from = if development then "$root" else ToolData.text "root-package" graph
+    let added edge = ToolData.text "from" edge = from && ToolData.text "alias" edge = alias
+    match List.find added (ToolData.list (ToolData.get "edges" graph)) with
+    | None -> Err "dependency preview has no added edge"
+    | Some edge -> Ok (ToolData.text "to" edge)
+
+internal added : List String -> Option String -> String -> String -> Bool -> Result Json.Value String
+let added aliases explicit name version defaultVersion =
+  let alias = Option.withDefault (String.join "_" (String.split "-" name)) explicit
+  if explicit = None && List.member alias aliases then
+    Err ("dependency alias `" ++ alias ++ "` already exists; choose --as")
+  else
+    Ok (ToolWire.object [
+      ("alias", Json.String alias),
+      ("requirement", if defaultVersion then Json.String ("^" ++ version) else Json.Null),
+      ("notice", Json.String ("added " ++ alias ++ " at " ++ version))
+    ])
+
+internal release : String -> String -> Result String String
+let release current intent =
+  let explicit = not (List.member intent ["major", "minor", "patch"])
+  let text = if explicit then intent else current
+  let length = Bytes.length (Bytes.fromString text)
+  match SemverFai.parseVersionWith { maxBytes = length, maxIdentifiers = length } text with
+  | Err reason -> Err (Semver.errorToString reason)
+  | Ok version ->
+    if explicit then
+      Ok (Semver.toString version)
+    else if not (List.isEmpty (Semver.parts version).prerelease) then
+      Err "prerelease transitions require an exact version"
+    else
+      let next =
+        match intent with
+        | "major" -> Semver.bumpMajor version
+        | "minor" -> Semver.bumpMinor version
+        | _ -> Semver.bumpPatch version
+      match SemverFai.validateVersion next with
+      | Err _ -> Err "package version overflow"
+      | Ok _ -> Ok (Semver.toString next)

@@ -869,23 +869,12 @@ fn select_intents(
 }
 
 fn next_version(current: &PackageVersion, intent: &str) -> Result<PackageVersion, DriverError> {
-    if !matches!(intent, "patch" | "minor" | "major") {
-        return PackageVersion::parse(intent).map_err(|error| fail(error.to_string()));
-    }
-    let current = current.as_semver();
-    if !current.pre.is_empty() {
-        return Err(fail("prerelease transitions require an exact version"));
-    }
-    let (major, minor, patch) = match intent {
-        "major" => (current.major.checked_add(1), Some(0), Some(0)),
-        "minor" => (Some(current.major), current.minor.checked_add(1), Some(0)),
-        _ => (Some(current.major), Some(current.minor), current.patch.checked_add(1)),
-    };
-    let (Some(major), Some(minor), Some(patch)) = (major, minor, patch) else {
-        return Err(fail("package version overflow"));
-    };
-    PackageVersion::parse(&format!("{major}.{minor}.{patch}"))
-        .map_err(|error| fail(error.to_string()))
+    let answer: Result<String, String> = crate::candidate::Tool::once(
+        "package",
+        &serde_json::json!({"action":"release", "version":current, "intent":intent}),
+    )
+    .map_err(|error| fail(error.to_string()))?;
+    PackageVersion::parse(&answer.map_err(fail)?).map_err(|error| fail(error.to_string()))
 }
 
 fn check_clean(root: &Utf8Path, packages: &[PublishedPackage]) -> Result<(), DriverError> {
@@ -1137,8 +1126,18 @@ fn fail(message: impl Into<String>) -> DriverError {
 mod tests {
     use super::*;
 
+    fn activate() {
+        static COMPILER: std::sync::Once = std::sync::Once::new();
+        COMPILER.call_once(|| {
+            let client = std::env::var_os("FAI_BOOTSTRAP_TEST_CLIENT").unwrap();
+            let root = std::path::Path::new(&client).parent().unwrap().parent().unwrap();
+            crate::candidate::activate_at(root).unwrap();
+        });
+    }
+
     #[test]
     fn minor_bump_resets_patch() {
+        activate();
         assert_eq!(
             next_version(&PackageVersion::parse("1.2.3").unwrap(), "minor").unwrap().to_string(),
             "1.3.0"
@@ -1147,6 +1146,7 @@ mod tests {
 
     #[test]
     fn overflowing_patch_is_a_diagnostic_error() {
+        activate();
         assert!(
             next_version(&PackageVersion::parse("1.2.18446744073709551615").unwrap(), "patch")
                 .is_err()
@@ -1155,6 +1155,7 @@ mod tests {
 
     #[test]
     fn prerelease_bumps_require_exact_intent() {
+        activate();
         assert!(next_version(&PackageVersion::parse("1.0.0-rc.1").unwrap(), "patch").is_err());
     }
 }

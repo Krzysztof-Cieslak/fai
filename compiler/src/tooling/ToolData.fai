@@ -1,0 +1,37 @@
+module ToolData
+
+// Read fields from normalized host data. Missing optional members act like
+// JSON null; inputs that can trigger operations use explicit typed decoders.
+internal get : String -> Json.Value -> Json.Value
+let get name value =
+  match value with
+  | Json.Object fields ->
+    match Array.find (fun (key, _) -> key = name) fields with
+    | Some (_, item) -> item
+    | None -> Json.Null
+  | _ -> Json.Null
+
+internal at : List String -> Json.Value -> Json.Value
+let at path input = List.foldl (fun value key -> get key value) input path
+
+internal list : Json.Value -> List Json.Value
+let list value =
+  match value with
+  | Json.Array items -> Array.toList items
+  | _ -> []
+
+internal string : Json.Value -> String
+let string value =
+  match value with
+  | Json.String text -> text
+  | _ -> ""
+
+internal text : String -> Json.Value -> String
+let text name value = string (get name value)
+
+internal replace : String -> Json.Value -> Json.Value -> Json.Value
+let replace name item value =
+  match value with
+  | Json.Object pairs ->
+    ToolWire.object ((name, item) :: List.filter (fun (key, _) -> key <> name) (Array.toList pairs))
+  | _ -> value
