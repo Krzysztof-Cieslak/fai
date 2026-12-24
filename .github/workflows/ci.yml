@@ -184,6 +184,15 @@ jobs:
         if: env.CI_COMPILER == 'true'
         with:
           tool: nextest
+      - id: test-key
+        if: env.CI_COMPILER == 'true' && !inputs.force_full
+        run: python scripts/ci_rust.py test-key
+      - id: test-cache
+        if: steps.test-key.outcome == 'success'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/native-tests
+          key: fai-nextest-v1-${{ runner.os }}-${{ steps.test-key.outputs.key }}
       - id: compiler
         uses: ./.github/actions/compiler
         if: env.CI_COMPILER == 'true' || contains(fromJSON(env.CI_TOOLING), 'release')
@@ -195,6 +204,7 @@ jobs:
         timeout-minutes: 90
         env:
           FAI_BUILD_PROFILE: ci
+          NATIVE_TESTS_RESTORED: ${{ steps.test-cache.outputs.cache-hit }}
         run: python -u scripts/ci_tests.py
       - if: env.CI_COMPILER == 'true'
         run: python scripts/ci_rust.py cache --stage built

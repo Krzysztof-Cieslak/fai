@@ -195,6 +195,18 @@ class CoverageTests(unittest.TestCase):
 
 
 class DriverTests(unittest.TestCase):
+    def test_archives_are_listed_independently_under_the_same_cross_os_policy(self):
+        folder = Path("native tests")
+        tests = inventory(("phase", "a", "matches"))
+        with patch.object(cross_os.subprocess, "check_output", return_value=json.dumps(tests)) as calls, \
+                redirect_stdout(io.StringIO()):
+            cross_os.verify(archives=folder)
+        self.assertEqual([call.args[0] for call in calls.call_args_list], [
+            ["cargo", "nextest", "list", "--profile", "cross-os", "--archive-file", str(folder / "unit.tar.zst"),
+             "--message-format", "json"],
+            ["cargo", "nextest", "list", "--profile", "cross-os", "--archive-file", str(folder / "cross-os.tar.zst"),
+             "--message-format", "json"]])
+
     def test_planning_reads_cargo_metadata_without_building_tests(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

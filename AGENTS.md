@@ -2426,6 +2426,11 @@ in parallel. The launcher smoke test uses Cargo's integration-test executable,
 and the optimized runtime regression runs alongside the native suite.
 Each group keeps its command order and failures. The exact
 compiler, pinned producer and native build tools have separate cache keys.
+Native nextest archives also have their own key, including Rust test sources,
+fixtures, tool versions, policies and absolute paths. Every selected test runs
+against the current compiler on a cache hit. Linux lists the full and narrowed
+archives independently and repeats both coverage checks. Release verification
+rebuilds the tests.
 `package-dev` remains a distinct, explicitly selectable local-development bundle.
 macOS/Windows derive narrower Cargo build targets from the same `cross-os`
 nextest policy and Cargo metadata. Linux builds the native default members and

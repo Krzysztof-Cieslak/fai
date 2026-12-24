@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -99,6 +100,55 @@ class CacheInventoryTests(unittest.TestCase):
         self.assertIsNone(json.loads(output.splitlines()[0])["cacheHit"])
 
 
+class NativeTestKeyTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        self.write("crates/example/tests/lib.rs")
+        self.write("compiler/src/Main.fai")
+        self.write("samples/Example.fai")
+        self.write("bootstrap/producer.json")
+        self.write(".config/nextest.toml")
+        self.key = ci_rust.test_key(self.root, "native", ["tools"])
+
+    def write(self, name, value="original"):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value)
+        subprocess.run(["git", "add", "--", name], cwd=self.root, check=True)
+
+    def test_a_fai_compiler_edit_reuses_native_tests(self):
+        self.write("compiler/src/Main.fai", "changed")
+        self.assertEqual(self.key, ci_rust.test_key(self.root, "native", ["tools"]))
+
+    def test_a_new_native_test_invalidates_the_archive(self):
+        self.write("crates/example/tests/new.rs")
+        self.assertNotEqual(self.key, ci_rust.test_key(self.root, "native", ["tools"]))
+
+    def test_an_embedded_sample_invalidates_the_archive(self):
+        self.write("samples/Example.fai", "new fixture")
+        self.assertNotEqual(self.key, ci_rust.test_key(self.root, "native", ["tools"]))
+
+    def test_a_bootstrap_fixture_invalidates_the_archive(self):
+        self.write("bootstrap/producer.json", "different producer")
+        self.assertNotEqual(self.key, ci_rust.test_key(self.root, "native", ["tools"]))
+
+    def test_a_policy_change_invalidates_the_archive(self):
+        self.write(".config/nextest.toml", "different policy")
+        self.assertNotEqual(self.key, ci_rust.test_key(self.root, "native", ["tools"]))
+
+    def test_a_native_input_change_invalidates_the_archive(self):
+        self.assertNotEqual(self.key, ci_rust.test_key(self.root, "other", ["tools"]))
+
+    def test_a_tool_change_invalidates_the_archive(self):
+        self.assertNotEqual(self.key, ci_rust.test_key(self.root, "native", ["new tools"]))
+
+    def test_a_different_checkout_root_invalidates_absolute_paths(self):
+        with mock.patch.object(ci_rust.subprocess, "check_output", return_value=b""):
+            self.assertNotEqual(ci_rust.test_key(self.root, "native", ["tools"]),
+                                ci_rust.test_key(self.root / "copy", "native", ["tools"]))
+
+
 class CiBuildConfigurationTests(unittest.TestCase):
     def test_optimized_profile_keeps_assertions_and_overflow_checks(self):
         profile = tomllib.loads((ROOT / "Cargo.toml").read_text())["profile"]["ci"]
@@ -155,14 +205,31 @@ class CiBuildConfigurationTests(unittest.TestCase):
         self.assertIn("uses: ./.github/actions/rust-cache", workflow)
         self.assertIn("uses: ./.github/actions/rust-cache", compiler)
 
-    def test_nextest_build_and_run_commands_use_the_same_cargo_profile(self):
-        linux = list(ci_tests.native_tests(True, "client"))
-        cross = list(ci_tests.native_tests(False, "client"))
-        self.assertEqual(linux[0], ["cargo", "nextest", "run", "--locked", "--cargo-profile", "ci", "--profile", "unit"])
-        self.assertIn([sys.executable, "scripts/cross_os.py", "verify"], linux)
-        self.assertEqual(cross[0], [sys.executable, "scripts/cross_os.py", "run"])
-        self.assertEqual(linux[-1], cross[-1])
-        self.assertIn("--launcher", linux[-1])
+    def test_nextest_build_and_run_use_the_same_profile_and_archive(self):
+        folder = Path("archive directory")
+        with mock.patch.object(ci_tests.cross_os, "cargo_args", return_value=["--package", "fai-cli"]):
+            linux = list(ci_tests.native_tests(True, "client", folder, False))
+            cross = list(ci_tests.native_tests(False, "client", folder, False))
+        self.assertEqual(linux[0][:8], ["cargo", "nextest", "archive", "--locked", "--cargo-profile", "ci",
+                                        "--profile", "unit"])
+        self.assertEqual(linux[0][-1], str(folder / "unit.tar.zst"))
+        self.assertEqual(linux[1], ["cargo", "nextest", "run", "--profile", "unit", "--archive-file",
+                                    linux[0][-1], "--no-tests=fail"])
+        self.assertEqual(linux[-2], cross[0])
+        self.assertEqual(cross[0][-1], str(folder / "cross-os.tar.zst"))
+        self.assertEqual(cross[1], ["cargo", "nextest", "run", "--profile", "cross-os", "--archive-file",
+                                    cross[0][-1], "--no-tests=fail"])
+        self.assertEqual(linux[2], cross[2])
+        self.assertIn("--launcher", linux[2])
+
+    def test_release_verification_never_restores_native_test_executables(self):
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        key = workflow.split("- id: test-key\n", 1)[1].split("- id: compiler\n", 1)[0]
+        self.assertIn("if: env.CI_COMPILER == 'true' && !inputs.force_full", key)
+        self.assertIn("if: steps.test-key.outcome == 'success'", key)
+        self.assertIn("key: fai-nextest-v1-${{ runner.os }}-${{ steps.test-key.outputs.key }}", key)
+        self.assertNotIn("restore-keys:", key)
+        self.assertIn("NATIVE_TESTS_RESTORED: ${{ steps.test-cache.outputs.cache-hit }}", workflow)
 
     def test_release_checks_rebuild_the_current_sources(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -201,10 +268,11 @@ class CiBuildConfigurationTests(unittest.TestCase):
         self.assertIn("compiler.py pack --profile ci --offline --no-build", workflow)
         self.assertIn("name: ${{ steps.compiler.outputs.artifact }}", workflow)
 
-    def test_doctests_and_partition_reuse_the_ci_build(self):
-        commands = list(ci_tests.native_tests(True, "client"))
-        self.assertIn(["cargo", "test", "--locked", "--profile", "ci", "--doc"], commands)
-        self.assertIn(["sh", "scripts/check-nextest-partition.sh", "ci"], commands)
+    def test_partition_and_cross_platform_inventory_run_on_archive_hits(self):
+        archives = Path("archives")
+        commands = list(ci_tests.native_tests(True, "client", archives, True))
+        self.assertIn(["sh", "scripts/check-nextest-partition.sh", "ci", str(archives / "unit.tar.zst")], commands)
+        self.assertIn([sys.executable, "scripts/cross_os.py", "verify", "--archives", "archives"], commands)
 
     def test_network_waits_fail_within_a_bounded_timeout(self):
         config = tomllib.loads((ROOT / ".config/nextest.toml").read_text())

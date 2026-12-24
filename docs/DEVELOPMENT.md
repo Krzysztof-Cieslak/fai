@@ -494,10 +494,10 @@ four independent groups on each runner and reports elapsed time per group.
 
 | Group | Work |
 |---|---|
-| Native | nextest, Linux doctests and test inventory checks, launcher and relocation |
+| Native | nextest, Linux test inventory checks, launcher and relocation |
 | Compiler | The complete named compiler suite with source-site checks |
 | Execution | Ownership, standard library, samples, incremental checks and Linux optimization controls |
-| Integrations | Filesystem, release archive, relocated compiler fixtures and optimized task migration |
+| Integrations | Filesystem, release archive, relocated compiler fixtures, optimized task migration and Linux doctests |
 
 Commands within each group run in order. A failure stops its group and fails
 the job. Other groups finish and keep their reports. Separate Fai runtime
@@ -506,6 +506,14 @@ executable Cargo already builds for the launcher's integration tests. The
 release-mode runtime regression uses its own profile while native tests run.
 `scripts/compiler_tests.py` runs both Fai groups by default. For targeted runs
 use `--group compiler` or `--group execution` (add `--controls` on Linux x64).
+
+On a miss, `cargo nextest archive` builds the native tests and their companion
+executables. The platform job always runs `cargo nextest run` against this
+archive with the current compiler. CI keys the archive on the native compiler
+inputs, Rust test sources, embedded fixtures, test policy, host, tool versions
+and absolute build paths. Changes under `compiler/src/` can reuse those Rust
+executables. The archive contains no results. Compiler release verification
+always builds fresh archives.
 
 Cross-platform Rust builds derive Cargo package and target selectors from the
 existing `cross-os` filter in `.config/nextest.toml` and `cargo metadata`.
@@ -520,7 +528,10 @@ closed rather than silently dropping coverage.
 `python scripts/cross_os.py run` runs that scope with the existing `ci` Cargo and
 `cross-os` nextest profiles. Linux builds all native default members and runs
 `python scripts/cross_os.py verify`: it lists tests under both the full build and
-the narrowed selectors, comparing exact binary/test identities, not just counts.
+the narrowed selectors, comparing exact binary/test identities. In CI,
+`--archives DIR` lists the independently built `unit.tar.zst` and `cross-os.tar.zst`
+under the same cross-platform policy. The partition check also reruns on the
+full archive. These checks run on every native test job on Linux, including hits.
 Any missing or additional selected test fails the required Linux job. Platform
 jobs continue to compile and execute their own platform-specific test cases.
 

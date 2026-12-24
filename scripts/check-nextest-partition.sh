@@ -10,10 +10,16 @@
 set -eu
 
 profile=${1:-dev}
+archive=${2:-}
 
 count() {
-  cargo nextest list --locked \
-    --cargo-profile "$profile" --profile "$1" --message-format json \
+  selection=$1
+  if [ -n "$archive" ]; then
+    set -- --archive-file "$archive"
+  else
+    set -- --locked --cargo-profile "$profile"
+  fi
+  cargo nextest list "$@" --profile "$selection" --message-format json \
   | python3 -c 'import sys, json
 d = json.load(sys.stdin)
 print(sum(

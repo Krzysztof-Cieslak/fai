@@ -135,12 +135,15 @@ def compare(full, narrowed):
     return {"tests": len(actual), "binaries": len({binary for binary, _ in actual})}
 
 
-def verify(root=ROOT):
-    selection = cargo_args(root)
-    def listed(arguments):
-        return json.loads(subprocess.check_output(
-            [*command("list", arguments), "--message-format", "json"], cwd=root, text=True))
-    result = compare(listed([]), listed(selection))
+def verify(root=ROOT, archives=None):
+    def listed(profile):
+        if archives:
+            args = ["cargo", "nextest", "list", "--profile", "cross-os",
+                    "--archive-file", str(archives / f"{profile}.tar.zst")]
+        else:
+            args = command("list", [] if profile == "unit" else cargo_args(root))
+        return json.loads(subprocess.check_output([*args, "--message-format", "json"], cwd=root, text=True))
+    result = compare(listed("unit"), listed("cross-os"))
     print(json.dumps({"crossOsCoverage": "unchanged", **result}, sort_keys=True))
     return result
 
@@ -148,10 +151,13 @@ def verify(root=ROOT):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("plan", "run", "verify"))
+    parser.add_argument("--archives", type=Path, help="compare the full and narrowed nextest archives")
     args = parser.parse_args()
+    if args.archives and args.action != "verify":
+        parser.error("--archives is only valid with verify")
     try:
         if args.action == "verify":
-            verify()
+            verify(archives=args.archives)
         elif args.action == "plan":
             print(json.dumps(cargo_args()))
         else:
