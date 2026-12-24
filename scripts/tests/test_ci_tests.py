@@ -15,6 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ci
 import ci_tests
+import compiler_tests
 
 
 class SuiteSelection(unittest.TestCase):
@@ -28,18 +29,26 @@ class SuiteSelection(unittest.TestCase):
 
     def test_full_linux_uses_instruction_controls_and_only_compiler_fixtures(self):
         jobs = ci_tests.suites(self.selection("compiler/src/Main.fai"), linux=True)
-        self.assertEqual(set(jobs), {"native", "compiler", "integrations"})
-        self.assertEqual(jobs["compiler"], [[sys.executable, "-u", "scripts/compiler_tests.py", "--controls"]])
-        self.assertEqual([cmd[1] for cmd in jobs["integrations"]], [
+        self.assertEqual(set(jobs), {"native", "compiler", "execution", "integrations"})
+        self.assertEqual(jobs["compiler"], [[sys.executable, "-u", "scripts/compiler_tests.py", "--group", "compiler"]])
+        self.assertEqual(jobs["execution"], [[sys.executable, "-u", "scripts/compiler_tests.py",
+                                              "--group", "execution", "--controls"]])
+        self.assertEqual([cmd[1] for cmd in jobs["integrations"][:-1]], [
             "scripts/tests/tooling_packaging.py", "scripts/tests/filesystem_toolchain.py"])
 
     def test_platforms_use_the_same_compiler_suite_and_optimized_runtime_regression(self):
         jobs = ci_tests.suites(self.selection("std/core/Prelude.fai"), linux=False)
-        self.assertEqual(jobs["compiler"], [[sys.executable, "-u", "scripts/compiler_tests.py"]])
+        self.assertEqual(jobs["compiler"], [[sys.executable, "-u", "scripts/compiler_tests.py", "--group", "compiler"]])
+        self.assertEqual(jobs["execution"], [[sys.executable, "-u", "scripts/compiler_tests.py", "--group", "execution"]])
         self.assertEqual(jobs["native"][0], [sys.executable, "scripts/cross_os.py", "run"])
         self.assertIn(["cargo", "test", "--locked", "--release", "-p", "fai-runtime", "--lib",
-                       "migrated_task_reads_the_resuming_threads_context"], jobs["native"])
+                       "migrated_task_reads_the_resuming_threads_context"], jobs["integrations"])
         self.assertIn("--launcher", jobs["native"][-1])
+
+    def test_smoke_test_uses_the_launcher_built_for_the_integration_tests(self):
+        jobs = ci_tests.suites(self.selection("Cargo.lock"), linux=True)
+        self.assertEqual(jobs["native"][-1][-2:], ["--launcher", "target/ci/fai-installer"])
+        self.assertNotIn(["cargo", "build"], [cmd[:2] for cmds in jobs.values() for cmd in cmds])
 
     def test_a_package_only_diff_needs_no_rust_or_compiler_tests(self):
         env = self.selection("packages/a/src/A.fai")
@@ -112,3 +121,32 @@ class ParallelSuites(unittest.TestCase):
         with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("test", 1)), \
                 self.assertRaisesRegex(ValueError, "timed out"):
             ci_tests.run({"integrations": [["python", "scripts/tests/filesystem_toolchain.py"]]}, self.directory)
+
+
+class CompilerGroups(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"RUNNER_TEMP": str(self.directory)}))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.enterContext(patch.object(compiler_tests.native, "run_json", return_value={
+            "selfHosted": True, "debugAssertions": True, "target": compiler_tests.compiler.host()[0],
+            "sourceId": "matching"}))
+        self.enterContext(patch.object(compiler_tests.self_hosted, "sources", return_value="matching"))
+        self.enterContext(patch.object(compiler_tests.self_hosted, "verify_identity"))
+        self.timed = self.enterContext(patch.object(compiler_tests, "timed"))
+
+    def observed(self, *args):
+        self.timed.reset_mock()
+        compiler_tests.run(Path(sys.executable), *args)
+        return [call.args[0] for call in self.timed.call_args_list]
+
+    def test_linux_groups_cover_the_default_run_once(self):
+        expected = self.observed(True)
+        self.assertCountEqual(expected, ["compiler tests", "execution checks",
+                                         "instruction controls", "allocation controls"])
+        self.assertCountEqual(self.observed(False, "compiler") + self.observed(True, "execution"), expected)
+
+    def test_platform_groups_cover_the_default_run_once(self):
+        expected = self.observed(False)
+        self.assertCountEqual(expected, ["compiler tests", "execution checks"])
+        self.assertCountEqual(self.observed(False, "compiler") + self.observed(False, "execution"), expected)

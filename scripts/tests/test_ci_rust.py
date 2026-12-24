@@ -161,7 +161,8 @@ class CiBuildConfigurationTests(unittest.TestCase):
         self.assertEqual(linux[0], ["cargo", "nextest", "run", "--locked", "--cargo-profile", "ci", "--profile", "unit"])
         self.assertIn([sys.executable, "scripts/cross_os.py", "verify"], linux)
         self.assertEqual(cross[0], [sys.executable, "scripts/cross_os.py", "run"])
-        self.assertEqual(linux[-3:], cross[-3:])
+        self.assertEqual(linux[-1], cross[-1])
+        self.assertIn("--launcher", linux[-1])
 
     def test_release_checks_rebuild_the_current_sources(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()

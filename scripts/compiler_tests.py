@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 import bootstrap_compatibility as compatibility
 import bootstrap_costs
@@ -178,7 +179,34 @@ def controls(client, kit, info, work):
               f"{control}: {disabled['counters']['allocations']:,}", flush=True)
 
 
-def run(client, full):
+def timed(label, check, *args):
+    start = time.monotonic()
+    check(*args)
+    print(f"Timing: {label} {time.monotonic() - start:.1f}s", flush=True)
+
+
+def execution(client, kit, info, work, junit):
+    """Exercise generated programs and query behavior independently of the compiler's own suite."""
+    project = ROOT / "compiler"
+    measure = work / ("measure" + client.suffix)
+    cli(client, project / "perceus", "build", "--bin", "measure", "--out", measure)
+    timed("ownership", suite, client, project / "perceus", junit / "perceus.xml", measure)
+    timed("standard library", standard, kit, info, work / "standard")
+    timed("samples", samples, client, work / "samples", junit / "samples.xml")
+    timed("native transfers", transfers, client, work)
+    with self_hosted.link_environment(info["target"], os.environ):
+        linker = os.environ["FAI_LINKER"] if client.suffix else shutil.which(os.environ.get("CC", "cc"))
+        check(linker, "native linker unavailable")
+        edits = workspace.qualify(client, work / "workspace", linker, info)
+    print(f"Incremental workspace: {edits['warm']} in-memory and {edits['disk']} disk hits", flush=True)
+    query = work / ("query-work" + client.suffix)
+    cli(client, project, "build", "--bin", "query-work", "--out", query)
+    native.query_series(query, False)
+    native.query_series(query, True)
+    print("Query counts and storage verified through 10,000 edits", flush=True)
+
+
+def run(client, full, group="all"):
     client = client.resolve(strict=True)
     kit = client.parent.parent
     info = native.run_json([client, "build-info"])
@@ -186,40 +214,26 @@ def run(client, full):
           and info["target"] == compiler.host()[0] and info["sourceId"] == self_hosted.sources(ROOT),
           "expected an assertion-enabled installation for the current checkout")
     self_hosted.verify_identity(kit, info)
-    project = ROOT / "compiler"
     parent = os.environ.get("RUNNER_TEMP")
     with tempfile.TemporaryDirectory(prefix="fai-tests-", dir=parent) as directory:
         work = Path(directory).resolve()
         junit = (Path(parent) if parent else work) / "fai-junit"
         junit.mkdir(parents=True, exist_ok=True)
-        suffix = client.suffix
-        measure = work / ("measure" + suffix)
-        cli(client, project / "perceus", "build", "--bin", "measure", "--out", measure)
-        suite(client, project / "perceus", junit / "perceus.xml", measure)
-        standard(kit, info, work / "standard")
-        samples(client, work / "samples", junit / "samples.xml")
-        transfers(client, work)
-        with self_hosted.link_environment(info["target"], os.environ):
-            linker = os.environ["FAI_LINKER"] if suffix else shutil.which(os.environ.get("CC", "cc"))
-            check(linker, "native linker unavailable")
-            edits = workspace.qualify(client, work / "workspace", linker, info)
-        print(f"Incremental workspace: {edits['warm']} in-memory and {edits['disk']} disk hits", flush=True)
-        query = work / ("query-work" + suffix)
-        cli(client, project, "build", "--bin", "query-work", "--out", query)
-        native.query_series(query, False)
-        native.query_series(query, True)
-        print("Query counts and storage verified through 10,000 edits", flush=True)
-        suite(client, project, junit / "compiler.xml")
+        if group in ("all", "execution"):
+            timed("execution checks", execution, client, kit, info, work, junit)
+        if group in ("all", "compiler"):
+            timed("compiler tests", suite, client, ROOT / "compiler", junit / "compiler.xml")
         if full:
-            controls(client, kit, info, work)
-            bootstrap_costs.run(kit, bootstrap_costs.CONTROLS)
+            timed("instruction controls", controls, client, kit, info, work)
+            timed("allocation controls", bootstrap_costs.run, kit, bootstrap_costs.CONTROLS)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fai", type=Path, default=os.environ.get("FAI_BOOTSTRAP_TEST_CLIENT"))
+    parser.add_argument("--group", choices=("all", "compiler", "execution"), default="all")
     parser.add_argument("--controls", action="store_true", help="also run the Linux x86-64 native controls")
     options = parser.parse_args()
     if not options.fai:
         parser.error("supply --fai or set FAI_BOOTSTRAP_TEST_CLIENT to the assembled client")
-    run(options.fai, options.controls)
+    run(options.fai, options.controls, options.group)
