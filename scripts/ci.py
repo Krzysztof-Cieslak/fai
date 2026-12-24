@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 
+import ci_stack
 import ci_tooling
 
 
@@ -65,16 +66,20 @@ def full(reason, *, release=False):
             "publication": not release, "reasons": [reason]}
 
 
-def scope(root, base, head="HEAD"):
-    if not base or not base.strip("0"):
+def scope(root, base, head="HEAD", *, stack_base=""):
+    if not base or not base.strip("0") or (stack_base and not stack_base.strip("0")):
         return full("no comparison base")
     try:
         # Deletion plus addition includes both paths of a rename across workflow boundaries.
-        paths = subprocess.check_output(["git", "diff", "--name-only", "-z", "--no-renames",
-                                         "--merge-base", base, head], cwd=root).decode("utf-8")
+        # Keep the layer diff even when the top reverts an earlier edit.
+        paths = set()
+        for revision in (base, stack_base) if stack_base and stack_base != base else (base,):
+            changes = subprocess.check_output(["git", "diff", "--name-only", "-z", "--no-renames",
+                                               "--merge-base", revision, head], cwd=root).decode("utf-8")
+            paths.update(changes.split("\0"))
     except (subprocess.CalledProcessError, ValueError):
         return full("cannot compare revisions")
-    return classify(filter(None, paths.split("\0")))
+    return classify(filter(None, paths))
 
 
 def summary(text):
@@ -121,19 +126,25 @@ def main():
     classify_parser.add_argument("--base", default=os.environ.get("CHANGE_BASE"))
     classify_parser.add_argument("--head", default="HEAD")
     classify_parser.add_argument("--github-output", action="store_true")
+    classify_parser.add_argument("--stack", action="store_true", help="read native stack metadata from GitHub Actions")
     classify_parser.add_argument("--force-full", action="store_true")
     sub.add_parser("require")
     args = parser.parse_args()
     try:
         if args.action == "scope":
-            result = full("full compiler release verification", release=True) if args.force_full else scope(ROOT, args.base, args.head)
+            selection = ci_stack.select(ROOT, os.environ) if args.stack and not args.force_full else ci_stack.Selection()
+            result = (full("full compiler release verification", release=True) if args.force_full
+                      else scope(ROOT, args.base, args.head, stack_base=selection.stack_base))
+            result.update(coverage=selection.coverage, stack_base=selection.stack_base)
             print(json.dumps(result, sort_keys=True))
             if args.github_output:
                 with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
-                    for field in ("mode", "compiler", "reporting", "vscode", "tooling", "packages", "publication"):
+                    for field in ("mode", "compiler", "reporting", "vscode", "tooling", "packages", "publication",
+                                  "coverage", "stack_base"):
                         value = result[field]
                         print(f"{field}={value if isinstance(value, str) else json.dumps(value, separators=(',', ':'))}", file=stream)
-                summary(f"### CI: {result['mode']}\n\nPackage workflow: {result['packages']}\n\n"
+                summary(f"### CI: {result['mode']} ({selection.coverage})\n\n{selection.reason}\n\n"
+                        f"Package workflow: {result['packages']}\n\n"
                         + "\n".join(f"- {reason}" for reason in result["reasons"]))
             return
         validated_selection(os.environ)

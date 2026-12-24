@@ -4,6 +4,8 @@
 
 ### Changed
 
+- CI can identify intermediate pull requests in a native GitHub stack and
+  compare the top against both its immediate predecessor and `main`.
 - Retired the two manual compiler qualification workflows used for the alpha.
   Use the Release workflow with `build_only=true` to check all six release
   targets without publishing. Isolated and native checks remain available
