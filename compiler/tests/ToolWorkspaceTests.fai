@@ -1,0 +1,79 @@
+module ToolWorkspaceTests
+
+// Supply a pure filesystem view so the same selections run on every host.
+let path text = Result.withDefault Path.empty (Path.fromString text)
+
+let parent = path "workspace"
+
+let package = Path.join parent (path "library")
+
+let cwd = Path.join package (path "src")
+
+let source = Path.join cwd (path "Example.fai")
+
+let spelling value = Result.withDefault "" (Path.toString value)
+
+let manifest directory = Path.join directory (path "fai.toml")
+
+let select files words =
+  match CliParse.parse "0.3.0-alpha" words with
+  | CliParse.Parsed args -> CliWorkspace.select (fun name -> List.member name files) cwd args
+  | _ -> Err "usage"
+
+let check files words root standalone values =
+  match select files words with
+  | Err reason -> Expect.fail reason
+  | Ok selection ->
+    Expect.isTrue "workspace, standalone status and selected files" (selection.root = spelling root && selection.standalone = standalone && selection.arguments.values = values)
+
+let route files words expected =
+  let find args = CliWorkspace.select (fun item -> List.member item files) cwd args
+  match CliActions.dispatch find "0.3.0-alpha" false words with
+  | Err reason -> Expect.fail reason
+  | Ok value ->
+    let decoder = JsonDecode.at ["Execute", "global", "delivery"] JsonDecode.string
+    Expect.isTrue "command delivery" (ToolWire.decode decoder value = Ok expected)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "CLI source ownership" [
+  Test.test "a single source owns its session" (fun _ ->
+    route [source] ["check", "Example.fai"] "Standalone"),
+  Test.test "a workspace command reuses the daemon" (fun _ ->
+    route [source, manifest package] ["check", "Example.fai"] "Daemon"),
+  Test.test "an explicit fresh session bypasses the daemon" (fun _ ->
+    route [manifest package] ["check", "--no-daemon"] "Local"),
+  Test.test "an existing file selects its nearest manifest" (fun _ -> check [
+    source,
+    manifest package,
+    manifest parent
+  ] ["check", "Example.fai"] package false [spelling source]),
+  Test.test "select a standalone source without its siblings" (fun _ -> check [
+    source
+  ] ["test", "Example.fai"] cwd true [spelling source]),
+  Test.test "an explicit project keeps relative selections" (fun _ -> check [
+    source,
+    manifest package
+  ] ["-C", "other", "build", "Example.fai"] (Path.join cwd (path "other")) false ["Example.fai"]),
+  Test.test "a default executable can use its ancestor project" (fun _ -> check [
+    manifest parent
+  ] ["run", "--bin", "app", "--", "--help"] parent false []),
+  Test.test "an absent file outside a project reports a workspace error" (fun _ ->
+    Expect.isTrue "workspace error" (select [] [
+      "run",
+      "missing.fai"
+    ] = Err "outside a project, select one .fai file or create a package with fai init")),
+  Test.test "format can operate in an explicit legacy directory" (fun _ -> check [] [
+    "fmt",
+    "-C",
+    "legacy"
+  ] (Path.join cwd (path "legacy")) false []),
+  Test.test "dependency names are never path selections" (fun _ -> check [
+    source,
+    manifest package
+  ] ["update", "Example.fai"] package false ["Example.fai"]),
+  Test.test "init uses the current directory inside a project" (fun _ -> check [
+    manifest parent
+  ] ["init", "new"] (Path.join cwd (path ".")) false ["new"]),
+  Test.test "the no-argument check requires a project" (fun _ ->
+    Expect.isTrue "expected project error" (Result.isErr (select [] ["check"])))
+]

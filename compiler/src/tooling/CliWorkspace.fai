@@ -1,0 +1,88 @@
+module CliWorkspace
+
+internal type Selection = { arguments : CliParse.Arguments, root : String, standalone : Bool }
+
+let path text = Result.mapError (fun _ -> "invalid path") (Path.fromString text)
+
+let spelling name =
+  Result.mapError (fun _ -> "the workspace path is not valid UTF-8") (Path.toString name)
+
+file : FileSystem -> Path -> Bool / { FileSystem }
+let file fs name =
+  match fs.metadata name with
+  | Ok info -> info.kind = FileSystem.RegularFile
+  | Err _ -> false
+
+let manifest = Result.withDefault Path.empty (Path.fromString "fai.toml")
+
+// Walk ancestors lexically. Resolving symlinks here would change which
+// manifest owns a selection and which daemon the caller connects to.
+let discover exists directory =
+  if exists (Path.join directory manifest) then
+    Some directory
+  else
+    match Path.parent directory with
+    | None -> None
+    | Some parent -> discover exists parent
+
+let selected directory args single =
+  Result.map (fun root -> {
+    arguments = args,
+    root = root,
+    standalone = single
+  }) (spelling directory)
+
+let implicit exists cwd args operation file =
+  let present = file <> Path.empty && exists file
+  let base = if present then Option.withDefault cwd (Path.parent file) else cwd
+  match discover exists base with
+  | Some root -> selected root args false
+  | None ->
+    if not present && List.member operation ["build", "run", "check", "test"] then
+      Err "outside a project, select one .fai file or create a package with fai init"
+    else
+      selected base args present
+
+let rooted cwd name = if Path.isAbsolute name then name else Path.join cwd name
+
+internal select : (Path -> Bool / 'e) -> Path -> CliParse.Arguments -> Result Selection String / 'e
+let select exists cwd args =
+  let operation = Option.withDefault "" (List.head args.path)
+  match List.head (Dict.getOr [] "project" args.options) with
+  | Some explicit ->
+    match path explicit with
+    | Err reason -> Err reason
+    | Ok directory -> selected (rooted cwd directory) args false
+  | None ->
+    if operation = "init" then
+      match path "." with
+      | Ok dot -> selected (Path.join cwd dot) args false
+      | Err reason -> Err reason
+    else
+      let useFile = List.member operation ["check", "test", "fmt", "run", "build"]
+      let name = Option.withDefault "" (List.head args.values)
+      if useFile && name <> "" then
+        match path name with
+        | Err reason -> Err reason
+        | Ok relative ->
+          let file = rooted cwd relative
+          match spelling file with
+          | Err reason -> Err reason
+          | Ok absolute -> implicit exists cwd { args with values = [absolute] } operation file
+      else
+        implicit exists cwd args operation Path.empty
+
+internal locate : FileSystem -> CliParse.Arguments -> Result Selection String / { FileSystem }
+let locate fs args =
+  match args.path with
+  | ["build-info"] | "toolchain" :: _ -> Ok { arguments = args, root = "", standalone = false }
+  | _ ->
+    let explicit =
+      Option.andThen (fun text ->
+        Result.toOption (path text)) (List.head (Dict.getOr [] "project" args.options))
+    if Option.map Path.isAbsolute explicit = Some true then
+      selected (Option.withDefault Path.empty explicit) args false
+    else
+      match fs.currentDirectory () with
+      | Ok cwd -> select (file fs) cwd args
+      | Err reason -> Err (FileSystem.errorToString reason)

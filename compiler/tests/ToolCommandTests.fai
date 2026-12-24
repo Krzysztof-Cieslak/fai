@@ -15,7 +15,8 @@ let parsed words check =
   | CliParse.Display _ -> Expect.fail "unexpected help"
 
 let selected words path decoder expected =
-  match CliActions.dispatch "1.2.3" false words with
+  let locate args = Ok { arguments = args, root = ".", standalone = false }
+  match CliActions.dispatch locate "1.2.3" false words with
   | Err reason -> Expect.fail reason
   | Ok reply ->
     match ToolWire.decode (JsonDecode.at ("Execute" :: path) decoder) reply with
@@ -62,7 +63,7 @@ let tests = Test.describe "Fai command-line client" [
       "^2.0.0"
     ] ["command", "Add", "version"] JsonDecode.string "^2.0.0"),
   Test.test "workspace short options accept attached Unicode paths" (fun _ ->
-    selected ["-vvC=é😀", "check"] ["global", "project"] JsonDecode.string "é😀"),
+    parsed ["-vvC=é😀", "check"] (fun args -> Dict.get "project" args.options = Some ["é😀"])),
   Test.test "short option bundles preserve counts" (fun _ ->
     selected ["check", "-vvvq"] ["global", "verbose"] JsonDecode.int 3),
   Test.test "nested commands accept global flags at each level" (fun _ ->

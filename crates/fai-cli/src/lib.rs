@@ -20,7 +20,7 @@ use fai_driver::{
     CommandSpec, DriverError, OutputFormat as MessageFormat, RenderOpts, Rendered, Session,
 };
 
-use crate::cli::{Action, BuildArgs, Cli, Command, DaemonCommand, GlobalArgs, RunArgs};
+use crate::cli::{Action, BuildArgs, Cli, Command, DaemonCommand, Delivery, GlobalArgs, RunArgs};
 
 /// Success: no errors.
 const EXIT_OK: i32 = 0;
@@ -92,6 +92,9 @@ fn execute(args: &[OsString], select: bool, out: &mut dyn Write, err: &mut dyn W
             return EXIT_USAGE;
         }
         Ok(Action::Execute(cli)) => *cli,
+        Ok(Action::Workspace { message, format, color }) => {
+            return emit_error(&metadata_error(message), format, color, out, err);
+        }
         Err(error) => {
             let _ = writeln!(err, "fai: cannot read command: {error}");
             return EXIT_INTERNAL;
@@ -100,8 +103,7 @@ fn execute(args: &[OsString], select: bool, out: &mut dyn Write, err: &mut dyn W
     if select && parsed.global.select_compiler {
         let format = parsed.global.message_format;
         let selected = (|| -> Result<Option<fai_driver::InstalledCompiler>, DriverError> {
-            let root = command_root(&parsed)?;
-            let Some(required) = fai_driver::required_project_compiler(&root)? else {
+            let Some(required) = fai_driver::required_project_compiler(&parsed.global.root)? else {
                 return Ok(None);
             };
             if required.to_string() == env!("CARGO_PKG_VERSION") {
@@ -140,7 +142,7 @@ fn execute(args: &[OsString], select: bool, out: &mut dyn Write, err: &mut dyn W
 }
 
 /// Runs a successfully parsed command.
-fn dispatch(mut parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+fn dispatch(parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     init_tracing(parsed.global.verbose, parsed.global.quiet);
 
     let format = parsed.global.message_format;
@@ -179,13 +181,7 @@ fn dispatch(mut parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             };
         }
         Command::Init { path, name, library } => {
-            let root = match workspace_root(Some(
-                parsed.global.project.clone().unwrap_or_else(|| Utf8PathBuf::from(".")),
-            )) {
-                Ok(root) => root,
-                Err(error) => return emit_error(&error, format, color, out, err),
-            };
-            let path = root.join(path);
+            let path = parsed.global.root.join(path);
             if let Err(error) = fai_driver::init_package(&path, name.as_deref(), *library) {
                 return emit_error(&error, format, color, out, err);
             }
@@ -219,35 +215,7 @@ fn dispatch(mut parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         _ => {}
     }
 
-    let mut root = match command_root(&parsed) {
-        Ok(root) => root,
-        Err(error) => return emit_error(&error, format, color, out, err),
-    };
-    if parsed.global.project.is_none() {
-        let cwd = match current_directory() {
-            Ok(cwd) => cwd,
-            Err(error) => return emit_error(&error, format, color, out, err),
-        };
-        absolute_selections(&mut parsed.command, &cwd);
-    }
-    if parsed.global.project.is_none()
-        && !root.join("fai.toml").is_file()
-        && matches!(
-            parsed.command,
-            Command::Check { .. } | Command::Test(_) | Command::Build(_) | Command::Run(_)
-        )
-        && selected_file(&parsed.command).is_none_or(|path| !path.is_file())
-    {
-        return emit_error(
-            &metadata_error(
-                "outside a project, select one .fai file or create a package with fai init".into(),
-            ),
-            format,
-            color,
-            out,
-            err,
-        );
-    }
+    let mut root = parsed.global.root.clone();
     if let Some(package) = &parsed.global.package {
         root = match fai_driver::project_package_root_with_options(
             &root,
@@ -539,12 +507,12 @@ fn route(
         CommandSpec::Build { path, .. } => Some(path.as_path()),
         _ => None,
     };
-    let rendered = if let Some(file) = standalone(global, root, path) {
+    let rendered = if let Some(file) = path.filter(|_| global.delivery == Delivery::Standalone) {
         match Session::open_standalone(file) {
             Ok(session) => fai_driver::run_command(&session, &spec, opts),
             Err(error) => return emit_error(&error, format, color, out, err),
         }
-    } else if global.no_daemon {
+    } else if global.delivery == Delivery::Local {
         match run_in_process(root, &spec, opts, global.options.clone()) {
             Ok(rendered) => rendered,
             Err(error) => return emit_error(&error, format, color, out, err),
@@ -651,8 +619,8 @@ fn run_test_inner(
         trials: args.count.unwrap_or(defaults.trials),
         max_size: args.max_size.unwrap_or(defaults.max_size),
     };
-    let single = standalone(global, root, args.path.as_deref());
-    if global.no_daemon || single.is_some() {
+    let single = args.path.as_deref().filter(|_| global.delivery == Delivery::Standalone);
+    if global.delivery != Delivery::Daemon {
         return run_test_in_process(
             root,
             args,
@@ -898,14 +866,7 @@ fn build_spec(
 
 /// Runs the per-workspace daemon in this process (the `__daemon-serve` worker).
 fn run_daemon_serve(global: &GlobalArgs, err: &mut dyn Write) -> i32 {
-    let root = match workspace_root(global.project.clone()) {
-        Ok(root) => root,
-        Err(error) => {
-            let _ = writeln!(err, "error: {error}");
-            return EXIT_WORKSPACE;
-        }
-    };
-    match fai_server::serve(root) {
+    match fai_server::serve(global.root.clone()) {
         Ok(()) => EXIT_OK,
         Err(error) => {
             let _ = writeln!(err, "daemon error: {error}");
@@ -1026,8 +987,8 @@ fn run_program(
         }
         None => args.path.clone(),
     };
-    let single = standalone(global, root, Some(&path)).is_some();
-    if global.no_daemon || single {
+    let single = global.delivery == Delivery::Standalone;
+    if global.delivery != Delivery::Daemon {
         return run_in_process_worker(root, &path, &args.args, err, global.options.clone(), single);
     }
     match fai_server::run_in_context(
@@ -1216,82 +1177,6 @@ fn emit_error(
     let _ = out.write_all(rendered.stdout.as_bytes());
     let _ = err.write_all(rendered.stderr.as_bytes());
     rendered.exit
-}
-
-/// Resolves the workspace root from `--project`, defaulting to the current dir,
-/// and makes it absolute (so the client and daemon agree on the endpoint).
-fn workspace_root(project: Option<Utf8PathBuf>) -> Result<Utf8PathBuf, DriverError> {
-    match project {
-        Some(path) if path.is_absolute() => Ok(path),
-        Some(path) => Ok(current_directory()?.join(path)),
-        None => Ok(fai_driver::discover_project_root(&current_directory()?)),
-    }
-}
-
-fn current_directory() -> Result<Utf8PathBuf, DriverError> {
-    std::env::current_dir()
-        .map_err(|source| DriverError::Io { path: Utf8PathBuf::from("."), source })
-        .and_then(|path| {
-            Utf8PathBuf::from_path_buf(path)
-                .map_err(|path| DriverError::NonUtf8Path(path.to_string_lossy().into_owned()))
-        })
-}
-
-fn selected_file(command: &Command) -> Option<&Utf8Path> {
-    match command {
-        Command::Check { path, .. } | Command::Fmt { path, .. } => path.as_deref(),
-        Command::Test(args) => args.path.as_deref(),
-        Command::Build(args) if !args.path.as_str().is_empty() => Some(&args.path),
-        Command::Run(args) if !args.path.as_str().is_empty() => Some(&args.path),
-        _ => None,
-    }
-}
-
-fn command_root(parsed: &Cli) -> Result<Utf8PathBuf, DriverError> {
-    if parsed.global.project.is_none()
-        && let Some(file) = selected_file(&parsed.command)
-    {
-        let file = current_directory()?.join(file);
-        if file.is_file()
-            && let Some(parent) = file.parent()
-        {
-            return Ok(fai_driver::discover_project_root(parent));
-        }
-    }
-    workspace_root(parsed.global.project.clone())
-}
-
-fn standalone<'a>(
-    global: &GlobalArgs,
-    root: &Utf8Path,
-    path: Option<&'a Utf8Path>,
-) -> Option<&'a Utf8Path> {
-    if global.project.is_none() && !root.join("fai.toml").is_file() {
-        path.filter(|path| path.is_file())
-    } else {
-        None
-    }
-}
-
-fn absolute_selections(command: &mut Command, cwd: &Utf8Path) {
-    let absolute = |path: &mut Utf8PathBuf| {
-        if !path.as_str().is_empty() && !path.is_absolute() {
-            *path = cwd.join(&*path);
-        }
-    };
-    match command {
-        Command::Check { path: Some(path), .. } | Command::Fmt { path: Some(path), .. } => {
-            absolute(path)
-        }
-        Command::Test(args) => {
-            if let Some(path) = &mut args.path {
-                absolute(path);
-            }
-        }
-        Command::Build(args) => absolute(&mut args.path),
-        Command::Run(args) => absolute(&mut args.path),
-        _ => {}
-    }
 }
 
 /// Installs a stderr tracing subscriber at a verbosity-derived level.
