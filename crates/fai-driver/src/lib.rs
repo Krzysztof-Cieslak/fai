@@ -79,9 +79,11 @@ pub use session::{PreparedProjectUpdate, Session};
 pub use storage::set_cache_dir;
 mod packages;
 mod publish;
+mod solver;
 mod toolchains;
 pub use project::{discover_project_root, required_project_compiler};
 pub use publish::{ApiChange, PublishOptions, PublishOutput, PublishedPackage, publish};
+pub use solver::resolve_graph;
 pub use toolchains::{InstalledCompiler, installed_compilers, register_compiler, select_compiler};
 mod project;
 pub use packages::{

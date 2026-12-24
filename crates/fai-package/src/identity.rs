@@ -347,7 +347,7 @@ fn valid_ref_path(text: &str) -> bool {
 }
 
 /// A logical package identified independently of its version, alias, and transport.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize)]
 pub struct GitPackage {
     /// Canonical repository locator.
     pub repository: GitRepository,

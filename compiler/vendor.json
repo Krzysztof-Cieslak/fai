@@ -7,5 +7,14 @@
       "JsonNumber.fai": "11417cb6bfb657a8107597728a86ae4c6b57807cc92b6d495c356919d3f5ab43",
       "JsonDecode.fai": "ac0086416e8f433de962cb59b7ed3d0386f24530c1c560cfd41711bb7b90e4f6"
     }
+  },
+  "semver": {
+    "version": "0.1.1",
+    "commit": "00be6525d98d4443514caee6199ce369b7bc3362",
+    "files": {
+      "Semver.fai": "aad1a04467a8c4f506e882e041f3ae2cdc17e5ef4a93d609f4eadf48d3f453a4",
+      "SemverFai.fai": "a9f9a4fcd8e24d6da22b5764d37c38bf077b8f20724a4d26f15b83c24df4ce2b",
+      "SemverRange.fai": "8d4b75c32f14d58d8d455c3240f4f94a37a2dbc160ff76d16dd4501bac8cba12"
+    }
   }
 }

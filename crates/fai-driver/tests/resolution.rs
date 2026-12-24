@@ -4,6 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fai_package::*;
 
+mod support;
+
+fn resolve_graph(
+    provider: &mut impl ResolverProvider,
+    request: &ResolutionRequest,
+) -> Result<ResolvedGraph, ResolutionError> {
+    support::activate();
+    fai_driver::resolve_graph(provider, request)
+}
+
 #[derive(Default, Clone)]
 struct Catalog(BTreeMap<PackageKey, CandidateSet>);
 

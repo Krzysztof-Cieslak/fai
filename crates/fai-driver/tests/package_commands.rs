@@ -13,6 +13,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        support::activate();
         let temp = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(temp.path().to_owned()).unwrap();
         Self { _temp: temp, root }
@@ -166,7 +167,6 @@ fn read_only_dependency_inspection_reports_a_missing_graph() {
 
 #[test]
 fn initialization_creates_a_formatted_application_without_a_lock() {
-    support::activate();
     let fixture = Fixture::new();
     let path = fixture.root.join("new-app");
     fai_driver::init_package(&path, None, false).unwrap();

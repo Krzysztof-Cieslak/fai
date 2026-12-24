@@ -1912,7 +1912,8 @@ type or function definition.
 
 | Component | Responsibility |
 |---|---|
-| Package tooling layer | Manifests, ranges, graph solver, Git/cache providers, locks, overrides, vendor and release transactions |
+| `compiler/src/tooling/Package*.fai` | Version and selector matching, dependency search, update preferences and validation against locked edges |
+| `fai-package` / `fai-package-store` | Manifest and lock models, Git/cache providers, vendor and metadata transactions |
 | `fai-driver` | Unified project preparation; pass resolved inputs to all build/check/run/test paths; native requirement projections |
 | `fai-db` | Stable owners, source registries, graph/context inputs and projections |
 | `fai-syntax` / `fai-fmt` | Import/re-export grammar, item-tree representation, canonical formatting |
@@ -1922,9 +1923,13 @@ type or function definition.
 | `fai-server` / `fai-lsp` / `fai-ide` | Snapshot publication, async restore, context-aware navigation/completion/diagnostics |
 | CI/package scripts | Read manifests for dependency-aware selection; keep CI-only settings separate |
 
-`fai-package` contains the pure models and resolver. `fai-package-store` and the
-driver perform Git and filesystem I/O outside semantic queries, before publishing
-prepared inputs to the compiler database.
+The self-built Fai solver receives immutable, target-specific candidate
+metadata. It requests sources through a provider, so a retrieval failure
+stops the solve with the original diagnostic. Git and filesystem operations
+run outside semantic queries, before the driver publishes prepared inputs
+to the compiler database. The provider-backed resolution tests are in
+`crates/fai-driver/tests/resolution.rs`; the in-memory graph and lock checks
+are in `compiler/tests/ToolPackageTests.fai`.
 
 ### 20.5 Migration
 

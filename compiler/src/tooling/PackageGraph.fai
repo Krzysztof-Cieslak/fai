@@ -1,0 +1,185 @@
+module PackageGraph
+
+// Logical identity stays separate from the source selected by a replacement.
+// The order matches the lock writer: repository/subdirectory, then local path.
+internal type Key =
+  | Git String String
+  | Local String
+
+internal type Selector =
+  | Branch String
+  | Path (Option SemverRange.Requirement)
+  | Revision String
+  | Version SemverRange.Requirement
+
+// An origin identifies the original manifest field in the provider. The
+// same package may be required by many aliases with different locations.
+internal type Requirement = { alias : String, key : Key, origin : Int, selector : Selector }
+
+internal type Pin = { key : Key, revision : Option String, version : Semver.Version }
+
+internal type Candidate = {
+  compiler : SemverRange.Requirement,
+  dependencies : List Requirement,
+  id : Int,
+  platform : Bool,
+  released : Bool,
+  source : Pin
+}
+
+internal type Policy =
+  | Conservative
+  | UpdateAll
+  | Update (Set Key)
+
+internal type Request = {
+  candidate : Candidate,
+  compiler : Semver.Version,
+  development : List Requirement,
+  overrides : Dict Key Requirement,
+  pins : Dict Key Pin,
+  policy : Policy,
+  root : Key
+}
+
+internal type Bindings = Dict String String
+
+internal type Catalog = { branches : Bindings, candidates : List Candidate }
+
+internal type Lookup = {
+  actual : Key,
+  key : Key,
+  pin : Bool,
+  refresh : Bool,
+  selectors : List Requirement
+}
+
+internal type Selection = Dict Key Candidate
+
+internal type Edge = { alias : String, from : Option Key, to : Key }
+
+internal type Graph = { branches : Dict Key Bindings, edges : List Edge, packages : Selection }
+
+internal type Conflict =
+  | Duplicate String
+  | RootAliases
+  | UnsupportedRoot
+  | Incompatible Key Int
+  | NoCandidate Key
+  | Cycle
+  | Depth
+  | Unsatisfiable
+
+internal type Failure =
+  | Provider String
+  | Conflict Conflict (List Requirement)
+
+internal type Context = { alias : Option Key, request : Request }
+
+internal normalize : Context -> Key -> Key
+let normalize context key = if Some key = context.alias then context.request.root else key
+
+internal eligible : Request -> Candidate -> Bool
+let eligible request candidate =
+  candidate.platform && SemverRange.matches candidate.compiler request.compiler
+
+internal matches : Bindings -> Candidate -> Selector -> Bool
+let matches branches candidate selector =
+  let source = candidate.source
+  match selector with
+  | Version range -> candidate.released && SemverRange.matches range source.version
+  | Path constraint ->
+    match source.key with
+    | Git _ _ -> false
+    | Local _ ->
+      match constraint with
+      | None -> true
+      | Some range -> SemverRange.matches range source.version
+  | Revision revision -> source.revision = Some revision
+  | Branch branch -> Option.isSome source.revision && source.revision = Dict.get branch branches
+
+internal satisfies : Context -> Bindings -> Candidate -> Requirement -> Bool
+let satisfies context branches candidate requirement =
+  match Dict.get requirement.key context.request.overrides with
+  | None ->
+    candidate.source.key = requirement.key && matches branches candidate requirement.selector
+  | Some replacement ->
+    // A replacement changes the source, but every authored version bound
+    // still applies to the version that the replacement declares.
+    let compatible =
+      match requirement.selector with
+      | Version range | Path (Some range) -> SemverRange.matches range candidate.source.version
+      | _ -> true
+    compatible && candidate.source.key = replacement.key && matches branches candidate replacement.selector
+
+internal ordered : Candidate -> Candidate -> Int
+let ordered a b =
+  let byVersion = Semver.compareVersions b.source.version a.source.version
+  if byVersion = 0 then compare a.source.revision b.source.revision else byVersion
+
+internal requirements : Context -> Selection -> Dict Key (List Requirement)
+let requirements context selected =
+  let add result edge =
+    let key = normalize context edge.key
+    Dict.insert key (edge :: Dict.getOr [] key result) result
+  let normal =
+    Dict.foldl (fun _ candidate result ->
+      List.foldl add result candidate.dependencies) Dict.empty selected
+  Dict.map (fun _ items -> List.reverse items) (List.foldl add normal context.request.development)
+
+internal edges : Context -> Selection -> List Edge
+let edges context packages =
+  let edge owner requirement = {
+    alias = requirement.alias,
+    from = owner,
+    to = normalize context requirement.key
+  }
+  let normal =
+    List.concatMap (fun (key, candidate) ->
+      List.map (edge (Some key)) candidate.dependencies) (Dict.toList packages)
+  List.append normal (List.map (edge None) context.request.development)
+
+// Remove nodes with no incoming normal dependencies. The development root
+// is synthetic, so a test helper can depend on the selected library.
+let removeReady context packages incoming ready =
+  match ready with
+  | [] -> not (Dict.isEmpty incoming)
+  | key :: rest ->
+    let decrease (counts, queue) edge =
+      let child = normalize context edge.key
+      match Dict.get child counts with
+      | None -> (counts, queue)
+      | Some n -> (Dict.insert child (n - 1) counts, if n = 1 then child :: queue else queue)
+    let children =
+      Option.withDefault [] (Option.map (fun row -> row.dependencies) (Dict.get key packages))
+    let (next, queue) = List.foldl decrease (Dict.remove key incoming, rest) children
+    removeReady context packages next queue
+
+internal cyclic : Context -> Selection -> Bool
+let cyclic context packages =
+  let zero = Dict.map (fun _ _ -> 0) packages
+  let increase counts edge =
+    Dict.update (normalize context edge.key) (Option.map (fun n -> n + 1)) counts
+  let counts =
+    Dict.foldl (fun _ item acc -> List.foldl increase acc item.dependencies) zero packages
+  removeReady context packages counts (Dict.keys (Dict.filter (fun _ count -> count = 0) counts))
+
+internal aliases : Request -> List Key
+let aliases request =
+  Dict.keys (Dict.filter (fun _ replacement ->
+    match replacement.key with
+    | Local _ -> replacement.key = request.candidate.source.key
+    | Git _ _ -> false) request.overrides)
+
+internal context : Request -> Result Context Failure
+let context request =
+  let deps = Dict.fromList (List.map (fun dep -> (dep.alias, dep)) request.candidate.dependencies)
+  let duplicate = List.find (fun dep -> Dict.member dep.alias deps) request.development
+  match (duplicate, aliases request) with
+  | (Some dep, _) -> Err (Conflict (Duplicate dep.alias) [Dict.getOr dep dep.alias deps, dep])
+  | (_, _ :: _ :: _) -> Err (Conflict RootAliases [])
+  | (_, names) ->
+    if eligible request request.candidate then
+      Ok { alias = List.head names, request = request }
+    else
+      Err (Conflict UnsupportedRoot [])

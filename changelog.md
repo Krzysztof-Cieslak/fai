@@ -31,6 +31,9 @@
   operations in Fai. Usage diagnostics and help have new wording. Global
   flags, exit codes, JSON commands and application arguments after `run --`
   keep their existing meanings.
+- Dependency resolution and lock checks now run in Fai. The solver shares
+  version and source rules between fresh selections and frozen builds, and
+  keeps each root's candidate cache separate.
 
 ## [0.3.0-alpha] - 2026-12-23
 

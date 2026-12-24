@@ -11,6 +11,7 @@ use fai_package_store::{FileEdit, GitStore, MetadataTransaction};
 use super::*;
 
 pub(super) struct State {
+    solver: crate::solver::Solver,
     options: ProjectOptions,
     store: GitStore,
     lock: LockFile,
@@ -87,6 +88,7 @@ impl State {
             store = store.with_transport(logical.clone(), actual.clone());
         }
         Ok(Self {
+            solver: crate::solver::Solver::default(),
             options: options.clone(),
             store,
             lock,
@@ -145,7 +147,7 @@ impl State {
                 if previous.input_fingerprint == current_fingerprint
                     && previous.base_graph_hash == baseline_hash
                 {
-                    match provider.locked_graph(&request, &self.lock, previous) {
+                    match provider.locked_graph(&mut self.solver, &request, &self.lock, previous) {
                         Err(DriverError::Project(failure))
                             if self.mode.policy == PreparePolicy::Resolve
                                 && !self.options.locked
@@ -179,7 +181,7 @@ impl State {
                     ),
                 ));
             }
-            let result = fai_package::resolve_graph(&mut provider, &request);
+            let result = self.solver.resolve(&mut provider, &request);
             let mut resolved = match result {
                 Ok(resolved) => resolved,
                 Err(failure) => return Err(provider.resolution_error(failure)),
@@ -267,6 +269,7 @@ impl State {
     }
 
     pub(super) fn commit(self, loader: &mut Loader<'_>) -> Result<(), DriverError> {
+        self.solver.finish()?;
         if self.changed && self.options.offline {
             loader.project.notices.push("resolved selected dependency graphs offline".into());
         }
@@ -596,6 +599,7 @@ impl<'a, 'files> Provider<'a, 'files> {
 
     fn locked_graph(
         &mut self,
+        solver: &mut crate::solver::Solver,
         request: &ResolutionRequest,
         lock: &LockFile,
         graph: &LockedGraph,
@@ -661,37 +665,6 @@ impl<'a, 'files> Provider<'a, 'files> {
                 .or_default()
                 .insert(binding.branch.clone(), binding.rev.clone());
         }
-        let aliases = root_aliases(request);
-        if aliases.len() > 1 {
-            return Err(error(
-                fai_package::RESOLUTION_CONFLICT,
-                "multiple logical identities replace the selected root",
-            ));
-        }
-        let normalize = |key: &PackageKey| {
-            if aliases.contains(key) { request.root.clone() } else { key.clone() }
-        };
-        let mut expected = Vec::new();
-        for (key, candidate) in &packages {
-            for (alias, requirement) in &candidate.dependencies {
-                check_requirement(request, &packages, &branches, requirement, &normalize)?;
-                expected.push(ResolvedEdge {
-                    from: Some(key.clone()),
-                    alias: alias.clone(),
-                    to: normalize(&requirement.package),
-                });
-            }
-        }
-        for (alias, requirement) in &request.candidate.development {
-            check_requirement(request, &packages, &branches, requirement, &normalize)?;
-            expected.push(ResolvedEdge {
-                from: None,
-                alias: alias.clone(),
-                to: normalize(&requirement.package),
-            });
-        }
-        let edge_key =
-            |edge: &ResolvedEdge| (edge.from.clone(), edge.alias.clone(), edge.to.clone());
         let mut recorded: Vec<_> = graph
             .edges
             .iter()
@@ -701,26 +674,10 @@ impl<'a, 'files> Provider<'a, 'files> {
                 to: ids[&edge.to].clone(),
             })
             .collect();
-        expected.sort_by_key(&edge_key);
-        recorded.sort_by_key(&edge_key);
-        if expected != recorded {
-            return Err(error(
-                fai_package::INVALID_LOCK,
-                "locked edges disagree with selected package manifests",
-            ));
-        }
-        for candidate in packages.values() {
-            if !candidate.compiler.matches(&request.compiler) {
-                return Err(error(
-                    fai_package::COMPILER_MISMATCH,
-                    format!(
-                        "valid locked package {:?} requires Fai {}; selected compiler is {}",
-                        candidate.source, candidate.compiler, request.compiler
-                    ),
-                ));
-            }
-        }
-        Ok(Some(ResolvedGraph { root: root.clone(), packages, edges: expected, branches }))
+        recorded.sort_by_key(|edge| (edge.from.clone(), edge.alias.clone(), edge.to.clone()));
+        let resolved = ResolvedGraph { root: root.clone(), packages, edges: recorded, branches };
+        solver.validate(request, &resolved)?;
+        Ok(Some(resolved))
     }
 
     fn materialize(&mut self, graph: &mut ResolvedGraph) -> Result<(), DriverError> {
@@ -1133,58 +1090,6 @@ fn inputs(
     ))
     .map_err(|failure| project_message(failure.to_string()))?;
     Ok(Digest::of("fai.graph-inputs.v1", &bytes))
-}
-
-fn root_aliases(request: &ResolutionRequest) -> BTreeSet<PackageKey> {
-    request
-        .overrides
-        .iter()
-        .filter(|(_, replacement)| replacement.package == request.root)
-        .map(|(key, _)| key.clone())
-        .collect()
-}
-
-fn check_requirement(
-    request: &ResolutionRequest,
-    packages: &BTreeMap<PackageKey, PackageCandidate>,
-    branches: &BTreeMap<PackageKey, BTreeMap<fai_package::GitBranch, fai_package::GitRevision>>,
-    requirement: &PackageRequirement,
-    normalize: &impl Fn(&PackageKey) -> PackageKey,
-) -> Result<(), DriverError> {
-    let key = normalize(&requirement.package);
-    let candidate = packages.get(&key).ok_or_else(|| {
-        error(fai_package::INVALID_LOCK, "required logical package is absent from the lock")
-    })?;
-    let empty = BTreeMap::new();
-    let bindings = branches.get(&key).unwrap_or(&empty);
-    let actual = match &candidate.source {
-        PackageSource::Path(path) => PackageKey::Path(path.clone()),
-        PackageSource::Git { package, .. } => PackageKey::Git(package.clone()),
-    };
-    let valid = if let Some(replacement) = request.overrides.get(&requirement.package) {
-        let version = match &requirement.selector {
-            PackageSelector::Version(version) | PackageSelector::Path(Some(version)) => {
-                version.matches(&candidate.version)
-            }
-            _ => true,
-        };
-        actual == replacement.package
-            && version
-            && fai_package::candidate_satisfies(candidate, &replacement.selector, bindings)
-    } else {
-        actual == requirement.package
-            && fai_package::candidate_satisfies(candidate, &requirement.selector, bindings)
-    };
-    if !valid {
-        return Err(error(
-            fai_package::INVALID_LOCK,
-            format!(
-                "locked selection violates {:?} for {:?}",
-                requirement.selector, requirement.package
-            ),
-        ));
-    }
-    Ok(())
 }
 
 fn read_optional(path: &Utf8Path) -> Result<Option<String>, DriverError> {

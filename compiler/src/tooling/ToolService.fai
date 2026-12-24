@@ -8,4 +8,5 @@ let run console args =
   | Ok (Some input) ->
     match args with
     | ["cli"] -> ToolWire.reply console (CliActions.handle input)
+    | ["resolve"] -> PackageProtocol.serve console input
     | _ -> ToolWire.reply console (Err "unknown tooling operation")
