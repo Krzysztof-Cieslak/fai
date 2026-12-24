@@ -19,6 +19,9 @@ import compiler_tests
 
 
 class SuiteSelection(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(ci_tests.cross_os, "cargo_args", return_value=["--package", "fai-cli"]))
+
     def selection(self, *paths):
         chosen = ci.classify(paths)
         return {"SCOPE_RESULT": "success", "CI_MODE": chosen["mode"],
@@ -33,22 +36,42 @@ class SuiteSelection(unittest.TestCase):
         self.assertEqual(jobs["compiler"], [[sys.executable, "-u", "scripts/compiler_tests.py", "--group", "compiler"]])
         self.assertEqual(jobs["execution"], [[sys.executable, "-u", "scripts/compiler_tests.py",
                                               "--group", "execution", "--controls"]])
-        self.assertEqual([cmd[1] for cmd in jobs["integrations"][:-1]], [
+        self.assertEqual([cmd[1] for cmd in jobs["integrations"][:2]], [
             "scripts/tests/tooling_packaging.py", "scripts/tests/filesystem_toolchain.py"])
+        self.assertEqual(jobs["integrations"][-1], ["cargo", "test", "--locked", "--profile", "ci", "--doc"])
 
     def test_platforms_use_the_same_compiler_suite_and_optimized_runtime_regression(self):
         jobs = ci_tests.suites(self.selection("std/core/Prelude.fai"), linux=False)
         self.assertEqual(jobs["compiler"], [[sys.executable, "-u", "scripts/compiler_tests.py", "--group", "compiler"]])
         self.assertEqual(jobs["execution"], [[sys.executable, "-u", "scripts/compiler_tests.py", "--group", "execution"]])
-        self.assertEqual(jobs["native"][0], [sys.executable, "scripts/cross_os.py", "run"])
+        self.assertEqual(jobs["native"][0][:5], ["cargo", "nextest", "archive", "--package", "fai-cli"])
         self.assertIn(["cargo", "test", "--locked", "--release", "-p", "fai-runtime", "--lib",
                        "migrated_task_reads_the_resuming_threads_context"], jobs["integrations"])
         self.assertIn("--launcher", jobs["native"][-1])
 
     def test_smoke_test_uses_the_launcher_built_for_the_integration_tests(self):
         jobs = ci_tests.suites(self.selection("Cargo.lock"), linux=True)
-        self.assertEqual(jobs["native"][-1][-2:], ["--launcher", "target/ci/fai-installer"])
+        smoke = next(cmd for cmd in jobs["native"] if "--launcher" in cmd)
+        target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+        self.assertEqual(smoke[-2:], ["--launcher", str(target / "ci/fai-installer")])
         self.assertNotIn(["cargo", "build"], [cmd[:2] for cmds in jobs.values() for cmd in cmds])
+
+    def test_native_cache_changes_only_the_build_steps(self):
+        env = self.selection("compiler/src/Main.fai")
+        fresh = ci_tests.suites(env, linux=True)
+        cached = ci_tests.suites({**env, "NATIVE_TESTS_RESTORED": "true"}, linux=True)
+        for group in ("compiler", "execution", "integrations"):
+            self.assertEqual(fresh[group], cached[group])
+        self.assertEqual([cmd[:3] for cmd in cached["native"] if cmd[0] == "cargo"],
+                         [["cargo", "nextest", "run"]])
+        self.assertIn("--extract-overwrite", cached["native"][0])
+        self.assertIn("--launcher", cached["native"][1])
+        self.assertEqual(cached["native"][2:], [fresh["native"][3], fresh["native"][-1]])
+
+    def test_only_an_exact_hit_can_skip_the_test_build(self):
+        env = self.selection("compiler/src/Main.fai")
+        miss = ci_tests.suites({**env, "NATIVE_TESTS_RESTORED": "false"}, linux=False)
+        self.assertEqual(miss["native"][0][:3], ["cargo", "nextest", "archive"])
 
     def test_a_package_only_diff_needs_no_rust_or_compiler_tests(self):
         env = self.selection("packages/a/src/A.fai")

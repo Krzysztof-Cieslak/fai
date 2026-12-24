@@ -8,9 +8,9 @@
   concurrently on each host. Fai source edits can reuse the cached native
   tools and pinned bootstrap installation. CI saves the published compiler
   immediately after verifying it. Compiler tests overlap with execution
-  checks, and the launcher smoke test reuses the integration build.
-  The `ci` profile omits debug
-  symbols and keeps assertions and leak checks.
+  checks, and the launcher smoke test reuses the integration build. Unchanged
+  native tests can run from cached nextest archives against each new compiler.
+  The `ci` profile omits debug symbols and keeps assertions and leak checks.
 - Package changes run in a separate workflow using the published Fai
   0.3.0-alpha release pinned in `packages/ci/compiler.json`. Compiler-only
   edits skip the package matrix. Package jobs check out only `packages/` and

@@ -10,27 +10,45 @@ import time
 
 import ci
 import ci_tooling
+import cross_os
 
 
-def native_tests(linux, client):
-    if linux:
-        yield ["cargo", "nextest", "run", "--locked", "--cargo-profile", "ci", "--profile", "unit"]
-        yield ["cargo", "test", "--locked", "--profile", "ci", "--doc"]
-        yield ["sh", "scripts/check-nextest-partition.sh", "ci"]
-        yield [sys.executable, "scripts/cross_os.py", "verify"]
-    else:
-        yield [sys.executable, "scripts/cross_os.py", "run"]
+def archive(profile, directory):
+    selection = cross_os.cargo_args() if profile == "cross-os" else []
+    return ["cargo", "nextest", "archive", *selection, "--locked", "--cargo-profile", "ci",
+            "--profile", profile, "--zstd-level", "1", "--zstd-long",
+            "--archive-file", str(directory / f"{profile}.tar.zst")]
+
+
+def native_tests(linux, client, directory, restored):
+    profile = "unit" if linux else "cross-os"
+    source = str(directory / f"{profile}.tar.zst")
+    target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
+    if not restored:
+        yield archive(profile, directory)
+    # Cargo embeds the installer's absolute location in the integration tests.
+    # A cache hit restores it alongside the test executables at that location.
+    extract = ["--extract-to", str(target.resolve().parent), "--extract-overwrite"] if restored else []
+    yield ["cargo", "nextest", "run", "--profile", profile, "--archive-file", source, *extract, "--no-tests=fail"]
     # The launcher integration tests already require this executable from Cargo.
-    yield [sys.executable, "scripts/tests/smoke_compiler.py", "--fai", client, "--launcher", "target/ci/fai-installer"]
+    yield [sys.executable, "scripts/tests/smoke_compiler.py", "--fai", client,
+           "--launcher", str(target / "ci/fai-installer")]
+    if linux:
+        yield ["sh", "scripts/check-nextest-partition.sh", "ci", source]
+        if not restored:
+            yield archive("cross-os", directory)
+        yield [sys.executable, "scripts/cross_os.py", "verify", "--archives", str(directory)]
 
 
-def integrations(client, full, tooling):
+def integrations(client, full, tooling, linux):
     if "release" in tooling:
         yield [sys.executable, "scripts/tests/tooling_packaging.py", "--fai", client]
     if full:
         yield [sys.executable, "scripts/tests/filesystem_toolchain.py", "--fai", client]
         yield ["cargo", "test", "--locked", "--release", "-p", "fai-runtime", "--lib",
                "migrated_task_reads_the_resuming_threads_context"]
+        if linux:
+            yield ["cargo", "test", "--locked", "--profile", "ci", "--doc"]
 
 
 def suites(env, linux):
@@ -42,11 +60,13 @@ def suites(env, linux):
     client = env["FAI_BOOTSTRAP_TEST_CLIENT"]
     groups = {}
     if full:
-        groups["native"] = list(native_tests(linux, client))
+        archives = Path(env["RUNNER_TEMP"]) / "native-tests"
+        restored = env.get("NATIVE_TESTS_RESTORED") == "true"
+        groups["native"] = list(native_tests(linux, client, archives, restored))
         command = [sys.executable, "-u", "scripts/compiler_tests.py", "--group"]
         groups["compiler"] = [[*command, "compiler"]]
         groups["execution"] = [[*command, "execution", *(["--controls"] if linux else [])]]
-    groups["integrations"] = list(integrations(client, full, tooling))
+    groups["integrations"] = list(integrations(client, full, tooling, linux))
     return groups
 
 
@@ -78,6 +98,8 @@ def run(groups, directory):
     if not groups:
         return
     (directory / "fai-junit").mkdir(exist_ok=True)
+    if "native" in groups:
+        (directory / "native-tests").mkdir(exist_ok=True)
     failures = []
     print("Running in parallel: " + ", ".join(groups), flush=True)
     with ThreadPoolExecutor(max_workers=len(groups)) as pool:
