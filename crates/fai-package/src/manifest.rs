@@ -243,7 +243,9 @@ impl ManifestDocument {
         Self::parse(self.source, &document.to_string())
     }
 
-    pub(crate) fn diagnostic(
+    /// Locate a diagnostic on a checked manifest field, falling back to the
+    /// start of this document when the field is implicit.
+    pub fn diagnostic(
         &self,
         code: DiagnosticCode,
         message: impl Into<String>,

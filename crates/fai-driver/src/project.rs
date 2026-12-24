@@ -17,6 +17,7 @@ use fai_span::SourceMap;
 
 use crate::{DriverError, NativeDeps};
 
+pub(crate) mod layout;
 mod resolution;
 
 /// Package preparation policy shared by CLI, daemon, and language server.
@@ -160,7 +161,6 @@ pub(crate) struct PreparedProject {
 
 struct LoadedPackage {
     directory: Utf8PathBuf,
-    document: Arc<ManifestDocument>,
     active: ActiveConfiguration,
     plan: SourcePlan,
 }
@@ -174,6 +174,7 @@ struct RootOverride {
 }
 
 struct Loader<'a> {
+    layout: layout::Layout,
     base: Utf8PathBuf,
     configuration_root: Utf8PathBuf,
     target: TargetPlatform,
@@ -227,6 +228,7 @@ pub(crate) fn prepare_request(
         compiler: PackageVersion::parse(env!("CARGO_PKG_VERSION"))
             .map_err(|error| project_message(error.to_string()))?,
         overlays,
+        layout: layout::Layout::default(),
         sources: SourceMap::new(),
         documents: BTreeMap::new(),
         loaded: BTreeMap::new(),
@@ -343,30 +345,23 @@ pub(crate) fn prepare_request(
         let by_path = std::fs::canonicalize(&requested)
             .ok()
             .and_then(|path| Utf8PathBuf::from_path_buf(path).ok());
-        let mut selected = Vec::new();
-        for root in roots {
-            if let Some(path) = &by_path {
-                if path == &root {
-                    selected.push(root);
-                }
-                continue;
-            }
-            let metadata = loader.document(&root.join(fai_package::MANIFEST_NAME), false)?;
-            if metadata
-                .manifest()
-                .package
-                .as_ref()
-                .is_some_and(|package| package.name.as_str() == selector)
-            {
-                selected.push(root);
-            }
+        let mut members = Vec::with_capacity(roots.len());
+        for root in &roots {
+            let name = if by_path.is_none() {
+                let metadata = loader.document(&root.join(fai_package::MANIFEST_NAME), false)?;
+                metadata.manifest().package.as_ref().map(|package| package.name.clone())
+            } else {
+                None
+            };
+            members.push((root, name));
         }
-        if selected.len() != 1 {
-            return Err(project_message(format!(
-                "package selector `{selector}` must identify exactly one workspace member"
-            )));
-        }
-        roots = selected;
+        let choice: Result<usize, String> = loader.layout.request(&serde_json::json!({
+            "action":"member", "selector":selector, "path":by_path, "roots":members
+        }))?;
+        let index = choice.map_err(project_message)?;
+        let root =
+            roots.get(index).ok_or_else(|| project_message("invalid package selection".into()))?;
+        roots = vec![root.clone()];
     }
     loader.project.configuration_root = loader.configuration_root.clone();
     loader.vendor_dir = configuration
@@ -378,14 +373,15 @@ pub(crate) fn prepare_request(
     if loader.mode.release_validation {
         loader.vendor_dir = None;
     }
-    let explicit_targets = !loader.mode.targets.is_empty();
-    let targets = if explicit_targets {
-        loader.mode.targets.clone()
-    } else if loader.mode.metadata_only && !configuration.manifest().lock_targets.is_empty() {
-        configuration.manifest().lock_targets.clone()
-    } else {
-        vec![loader.target.clone()]
-    };
+    let (targets, strict): (Vec<TargetPlatform>, bool) =
+        loader.layout.request(&serde_json::json!({
+            "action":"matrix", "host":loader.target, "single":one_root,
+            "metadata":loader.mode.metadata_only, "requested":loader.mode.targets,
+            "declared":configuration.manifest().lock_targets
+        }))?;
+    if targets.is_empty() {
+        return Err(project_message("empty package target selection".into()));
+    }
     loader.project.targets = targets.clone();
     let mut state = if loader.mode.selection_only {
         None
@@ -411,7 +407,7 @@ pub(crate) fn prepare_request(
                     .iter()
                     .any(|predicate| predicate.matches(&loader.target))
             {
-                if explicit_targets || (one_root && !loader.mode.metadata_only) {
+                if strict {
                     return Err(loader.error(
                         &document,
                         "package.supported-platforms",
@@ -480,17 +476,12 @@ pub(crate) fn prepare_request(
                 loader.project.entries.push(PreparedEntry { name, path, package: key.clone() });
             }
             if one_root {
-                let metadata =
-                    package.document.manifest().package.as_ref().expect("validated package");
-                if let Some(default) = &metadata.default_run {
-                    loader.project.default_entry = Some((key.clone(), default.to_string()));
-                } else if package.plan.executables.len() == 1 {
-                    loader.project.default_entry =
-                        Some((key.clone(), package.plan.executables[0].name.to_string()));
-                }
+                loader.project.default_entry =
+                    package.plan.default_run.as_ref().map(|name| (key, name.to_string()));
             }
         }
     }
+    std::mem::take(&mut loader.layout).finish()?;
     if let Some(state) = state {
         state.commit(&mut loader)?;
     }
@@ -568,23 +559,19 @@ pub fn project_entry_path_with_options(
     .ok_or_else(|| {
         project_message("executable selection requires a versioned package manifest".into())
     })?;
-    let entries: Vec<_> = project
+    let entries: Vec<_> =
+        project.entries.iter().map(|entry| (&entry.package, &entry.name)).collect();
+    let mut service = layout::Layout::default();
+    let choice: Result<usize, String> = service.request(&serde_json::json!({
+        "action":"entry", "name":binary, "default":project.default_entry, "entries":entries
+    }))?;
+    service.finish()?;
+    let index = choice.map_err(project_message)?;
+    project
         .entries
-        .iter()
-        .filter(|entry| match binary {
-            Some(name) => entry.name == name,
-            None => project
-                .default_entry
-                .as_ref()
-                .is_some_and(|(package, name)| package == &entry.package && name == &entry.name),
-        })
-        .collect();
-    if entries.len() != 1 {
-        return Err(project_message(
-            "select exactly one executable with --package/--bin or configure default-run".into(),
-        ));
-    }
-    Ok(entries[0].path.clone())
+        .get(index)
+        .map(|entry| entry.path.clone())
+        .ok_or_else(|| project_message("invalid executable selection".into()))
 }
 
 impl Loader<'_> {
@@ -733,12 +720,11 @@ impl Loader<'_> {
             )
         })?;
         let mut files = Vec::new();
+        self.layout.configure(&document, &self.target, targets)?;
         collect_inventory(
             directory,
             directory,
-            &document,
-            &self.target,
-            targets,
+            &mut self.layout,
             &mut BTreeSet::new(),
             &mut files,
         )?;
@@ -749,14 +735,11 @@ impl Loader<'_> {
                 files.push(path);
             }
         }
-        let plan = if targets {
-            SourcePlan::build(&document, &self.target, &files)
-        } else {
-            SourcePlan::build_library(&document, &self.target, &files)
-        }
-        .map_err(|diagnostics| self.failure(diagnostics))?;
-        let package =
-            Arc::new(LoadedPackage { directory: directory.to_owned(), document, active, plan });
+        let plan = self
+            .layout
+            .select(&document, &files)
+            .map_err(|diagnostics| self.failure(diagnostics))?;
+        let package = Arc::new(LoadedPackage { directory: directory.to_owned(), active, plan });
         self.loaded.insert((directory.to_owned(), targets), package.clone());
         Ok(package)
     }
@@ -852,9 +835,7 @@ pub fn required_project_compiler(root: &Utf8Path) -> Result<Option<PackageVersio
 fn collect_inventory(
     root: &Utf8Path,
     directory: &Utf8Path,
-    document: &ManifestDocument,
-    target: &TargetPlatform,
-    targets: bool,
+    layout: &mut layout::Layout,
     ancestors: &mut BTreeSet<Utf8PathBuf>,
     out: &mut Vec<PackagePath>,
 ) -> Result<(), DriverError> {
@@ -866,6 +847,8 @@ fn collect_inventory(
     }
     let entries = std::fs::read_dir(directory)
         .map_err(|source| DriverError::Io { path: directory.to_owned(), source })?;
+    let mut paths = Vec::new();
+    let mut native_paths = Vec::new();
     for entry in entries {
         let entry =
             entry.map_err(|source| DriverError::Io { path: directory.to_owned(), source })?;
@@ -879,7 +862,12 @@ fn collect_inventory(
             path.strip_prefix(root).map_err(|error| project_message(error.to_string()))?;
         let relative = PackagePath::parse(&portable_path(relative))
             .map_err(|error| project_message(error.to_string()))?;
-        if !source_path_relevant(document, target, &relative, targets) {
+        paths.push(relative);
+        native_paths.push(path);
+    }
+    let selected = layout.relevant(&paths)?;
+    for ((relative, path), include) in paths.into_iter().zip(native_paths).zip(selected) {
+        if !include {
             continue;
         }
         if path.is_dir() {
@@ -893,65 +881,17 @@ fn collect_inventory(
                         .map_err(|error| project_message(error.to_string()))?,
                 );
             } else {
-                collect_inventory(root, &path, document, target, targets, ancestors, out)?;
+                collect_inventory(root, &path, layout, ancestors, out)?;
             }
         } else if path.extension() == Some("fai") {
             if !canonical(&path)?.starts_with(root) {
                 return Err(project_message(format!("source {path} escapes its package")));
             }
-            let relative =
-                path.strip_prefix(root).map_err(|error| project_message(error.to_string()))?;
-            out.push(
-                PackagePath::parse(&portable_path(relative))
-                    .map_err(|error| project_message(error.to_string()))?,
-            );
+            out.push(relative);
         }
     }
     ancestors.remove(&real);
     Ok(())
-}
-
-fn source_path_relevant(
-    document: &ManifestDocument,
-    target: &TargetPlatform,
-    path: &PackagePath,
-    targets: bool,
-) -> bool {
-    let manifest = document.manifest();
-    if manifest.vendor_dir.as_ref().is_some_and(|vendor| path.is_within(vendor)) {
-        return false;
-    }
-    let Some(package) = &manifest.package else {
-        return false;
-    };
-    if manifest.binaries.iter().any(|binary| &binary.path == path) {
-        return targets;
-    }
-    if targets && manifest.binaries.iter().any(|binary| binary.path.is_within(path)) {
-        return true;
-    }
-    let main = if package.source_dir.is_root() {
-        "Main.fai".to_owned()
-    } else {
-        format!("{}/Main.fai", package.source_dir)
-    };
-    if package.auto_main && path.as_str() == main {
-        return targets;
-    }
-    let mut roots = vec![(&package.source_dir, true), (&package.test_dir, targets)];
-    for platform in &manifest.platforms {
-        let active = platform.when.matches(target);
-        roots.extend(platform.source_dirs.iter().map(|root| (root, active)));
-        roots.extend(platform.test_source_dirs.iter().map(|root| (root, active && targets)));
-    }
-    if roots.iter().any(|(root, active)| *active && root.is_within(path)) {
-        return true;
-    }
-    let depth =
-        roots.iter().filter(|(root, _)| path.is_within(root)).map(|(root, _)| root.depth()).max();
-    roots
-        .iter()
-        .any(|(root, active)| *active && Some(root.depth()) == depth && path.is_within(root))
 }
 
 fn portable_path(path: &Utf8Path) -> String {

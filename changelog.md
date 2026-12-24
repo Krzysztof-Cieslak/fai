@@ -39,6 +39,9 @@
   version and source rules between fresh selections and frozen builds, and
   keeps each root's candidate cache separate. Fai selects update targets
   and reconciles personal pins when the shared graph changes.
+- Workspace member and executable selection, target choice and source
+  ownership now run in Fai. Consumed packages contribute only their
+  library sources. Native directory reads retain symlink containment checks.
 - Package templates, inferred dependency aliases and requirements, update
   reports, dependency explanations and release version changes now use Fai.
   Fai also selects publication batches and destinations, checks portability

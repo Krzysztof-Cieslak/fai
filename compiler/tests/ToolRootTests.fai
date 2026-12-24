@@ -1,0 +1,39 @@
+module ToolRootTests
+
+let members = [("dir/app", Some "one"), ("dir/lib", Some "app")]
+
+let entries = [("p", "main"), ("p", "extra"), ("q", "main")]
+
+let host = "x86_64-unknown-linux-gnu"
+
+let other = "aarch64-apple-darwin"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Workspace member selection" [
+  Test.test "an existing member path takes precedence over a name" (fun _ ->
+    Expect.isTrue "path" (PackageRoots.member "app" (Some "dir/app") members = Ok 0)),
+  Test.test "a name is used when no such path exists" (fun _ ->
+    Expect.isTrue "name" (PackageRoots.member "app" None members = Ok 1)),
+  Test.test "an existing non-member is not a name fallback" (fun _ ->
+    Expect.isTrue "unknown path" (Result.isErr (PackageRoots.member "app" (Some "other") members))),
+  Test.test "two members can have an ambiguous display name" (fun _ ->
+    Expect.isTrue "duplicate" (Result.isErr (PackageRoots.member "app" None (("other", Some "app") :: members)))),
+  Test.test "resolve the default by package and executable together" (fun _ ->
+    Expect.isTrue "default" (PackageRoots.executable None (Some ("q", "main")) entries = Ok 2)),
+  Test.test "a requested binary takes precedence over the default" (fun _ ->
+    Expect.isTrue "explicit" (PackageRoots.executable (Some "extra") (Some ("q", "main")) entries = Ok 1)),
+  Test.test "a repeated executable name requires a package selector" (fun _ ->
+    Expect.isTrue "ambiguous" (Result.isErr (PackageRoots.executable (Some "main") None entries))),
+  Test.test "a library has no implicit program" (fun _ ->
+    Expect.isTrue "no entry" (Result.isErr (PackageRoots.executable None None []))),
+  Test.test "explicit targets are mandatory and preserve order" (fun _ ->
+    Expect.isTrue "explicit" (PackageRoots.matrix true false host [
+      other
+    ] [other, host] = ([other, host], true))),
+  Test.test "implicit metadata targets allow platform-limited members" (fun _ ->
+    Expect.isTrue "declared" (PackageRoots.matrix true true host [other] [] = ([other], false))),
+  Test.test "native compilation of one root requires its host" (fun _ ->
+    Expect.isTrue "native" (PackageRoots.matrix false true host [other] [] = ([host], true))),
+  Test.test "a full workspace can skip unsupported roots" (fun _ ->
+    Expect.isTrue "workspace" (PackageRoots.matrix false false host [other] [] = ([host], false)))
+]

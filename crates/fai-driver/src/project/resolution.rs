@@ -1084,6 +1084,7 @@ mod tests {
 
     #[test]
     fn an_unchanged_preparation_cannot_adopt_a_concurrently_replaced_lock() {
+        crate::candidate::activate_for_tests();
         let directory = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(directory.path().to_owned())
             .unwrap()
@@ -1106,6 +1107,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let mut loader = Loader {
+            layout: layout::Layout::default(),
             base: root.clone(),
             configuration_root: root.clone(),
             target: host_target().unwrap(),

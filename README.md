@@ -22,11 +22,14 @@ straightforward to generate, quick to iterate on, and practical to run.
 
 ## Install
 
-The stable channel uses **0.2.0**, the final Rust compiler. **0.3.0-alpha**
-uses the self-hosted compiler for language and code generation work. The
-command-line host, package manager, daemon and language server still use Rust.
+The stable channel uses **0.2.0**, the final Rust compiler. The published
+**0.3.0-alpha** compiler is self-hosted and builds this checkout. The
+checkout also implements the CLI, package selection and resolution, language
+server, code intelligence and daemon control [in Fai](compiler/README.md#installed-tools).
+The native host verifies installations, manages processes and transports,
+and handles filesystem, manifest and Git transactions.
 See [building from source](docs/DEVELOPMENT.md#building-the-self-hosted-compiler)
-to try the checkout, or [installation](docs/INSTALLATION.md) for exact releases.
+to try these changes, or [installation](docs/INSTALLATION.md) for exact releases.
 The commands below follow the stable channel.
 
 Linux and macOS:

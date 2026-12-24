@@ -1,0 +1,158 @@
+module ToolLayoutTests
+
+let base = {
+  auto = true,
+  binaries = [],
+  defaultRun = None,
+  name = "demo",
+  platform = [],
+  source = "src",
+  targets = true,
+  tests = "tests",
+  vendor = None
+}
+
+let entry name path = { name = name, path = path }
+
+let root path active tests = { active = active, path = path, tests = tests }
+
+let selected config files check =
+  let ctx = PackageLayout.configure config
+  match PackageLayout.select ctx files with
+  | Err _ -> Expect.fail "expected a source selection"
+  | Ok result -> Expect.isTrue (String.join ", " result.library) (check result)
+
+let executable _ =
+  selected base [
+    "src/z.fai",
+    "src/Main.fai",
+    "src/a.fai",
+    "tests/T.fai"
+  ] (fun result ->
+    result.defaultRun = Some "demo" && result.library = [
+      "src/a.fai",
+      "src/z.fai"
+    ] && result.tests = [
+      "tests/T.fai"
+    ] && result.executables = [
+      {
+        entry = "src/Main.fai",
+        name = "demo",
+        sources = ["src/Main.fai", "src/a.fai", "src/z.fai"]
+      }
+    ])
+
+let consume _ =
+  let config = { base with
+    binaries = [entry "app" "app/Main.fai"],
+    defaultRun = Some "unavailable",
+    targets = false
+  }
+  selected config [
+    "src/Main.fai",
+    "src/Lib.fai",
+    "tests/Test.fai"
+  ] (fun result ->
+    result.library = [
+      "src/Lib.fai"
+    ] && result.tests = [] && result.executables = [] && result.defaultRun = None)
+
+let reserved _ =
+  let config = { base with
+    platform = [root "src/unix" false false, root "src/unix/tools" true false]
+  }
+  let ctx = PackageLayout.configure config
+  selected config [
+    "src/unix/a.fai",
+    "src/unix/tools/b.fai",
+    "src/unixLike/c.fai"
+  ] (fun result ->
+    PackageLayout.relevant ctx "src/unix" && not (PackageLayout.relevant ctx "src/unix/a.fai") && result.library = [
+      "src/unix/tools/b.fai",
+      "src/unixLike/c.fai"
+    ])
+
+let attempts _ =
+  let config = { base with
+    binaries = [entry "second" "bin/Two.fai", entry "first" "bin/One.fai"],
+    defaultRun = Some "missing"
+  }
+  match PackageLayout.select (PackageLayout.configure config) [] with
+  | Ok _ -> Expect.fail "accepted unavailable entries"
+  | Err errors ->
+    Expect.isTrue "all errors retain original field identities" (List.map (fun issue ->
+      issue.field) errors = ["bin[1].path", "bin[0].path", "package.default-run"])
+
+let roots _ =
+  let config = { base with source = ".", vendor = Some "vendor" }
+  selected config [
+    ".fai/cached.fai",
+    "base.fai",
+    "vendor/sub.fai",
+    "vendorX/sub.fai",
+    "child/fai.toml",
+    "child/src/Main.fai",
+    "tests/Test.fai",
+    "λ.fai",
+    "fai.toml"
+  ] (fun result ->
+    result.tests = ["tests/Test.fai"] && result.library = ["base.fai", "vendorX/sub.fai", "λ.fai"])
+
+let shadow _ =
+  let config = { base with binaries = [entry "demo" "tools/Main.fai"] }
+  selected config [
+    "src/Main.fai",
+    "tools/Main.fai"
+  ] (fun result ->
+    result.library = [] && List.map (fun row -> row.entry) result.executables = ["tools/Main.fai"])
+
+let adjacent _ =
+  let ctx = PackageLayout.configure { base with
+    source = "src/λ",
+    targets = false,
+    vendor = Some "src/λ/internal"
+  }
+  Expect.isTrue "match whole components" (PackageLayout.relevant ctx "src" && PackageLayout.relevant ctx "src/λ/Lib.fai" && not (PackageLayout.relevant ctx "src/λx") && not (PackageLayout.relevant ctx "tests") && not (PackageLayout.relevant ctx "src/λ/Main.fai") && not (PackageLayout.relevant ctx "src/λ/internal/subdir"))
+
+let one n =
+  match Int.and n 7 with
+  | 0 -> "src/Lib.fai"
+  | 1 -> "tests/Test.fai"
+  | 2 -> "src/Main.fai"
+  | 3 -> "src/optional/T.fai"
+  | 4 -> "src/child/fai.toml"
+  | 5 -> "src/child/A.fai"
+  | 6 -> "a.txt"
+  | _ -> "src/Z.fai"
+
+let permutation ns =
+  let files = List.map one ns
+  let ctx = PackageLayout.configure { base with platform = [root "src/optional" false false] }
+  let result = PackageLayout.select ctx files
+  let repeated = PackageLayout.select ctx (List.reverse (List.append files files))
+  Expect.isTrue "duplicate entries and traversal order cannot affect ownership" (Result.isOk result && result = repeated)
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Package source selection" [
+  Test.test "the conventional main file belongs to one executable" executable,
+  Test.test "consumers require only library files" consume,
+  Test.test "a deeper active directory remains reachable inside a reserved root" reserved,
+  Test.test "all missing targets retain their manifest fields" attempts,
+  Test.test "broad roots exclude generated files, nested packages and vendor trees" roots,
+  Test.test "an explicit binary replaces the conventional main" shadow,
+  Test.test "directory scans respect Unicode, sibling boundaries and inactive inputs" adjacent,
+  Test.test "a disabled implicit main is an ordinary library source" (fun _ ->
+    selected { base with
+      auto = false
+    } [
+      "src/Main.fai"
+    ] (fun result -> result.library = ["src/Main.fai"] && result.executables = [])),
+  Test.test "equal roots prefer the first active section" (fun _ ->
+    selected { base with
+      platform = [root "extra" false false, root "extra" true true]
+    } ["extra/Test.fai"] (fun result -> result.library = [] && result.tests = ["extra/Test.fai"])),
+  Test.test "a package can have no sources" (fun _ ->
+    selected base [] (fun result ->
+      result.library = [] && result.tests = [] && result.executables = [])),
+  Test.property "the source selection is independent of inventory order and repetition" (Test.list Test.int) permutation
+]

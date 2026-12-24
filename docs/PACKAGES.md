@@ -1912,14 +1912,14 @@ type or function definition.
 
 | Component | Responsibility |
 |---|---|
-| `compiler/src/tooling/Package*.fai` | Version and selector matching, dependency search, lock validation, updates, publication decisions and API comparison |
+| `compiler/src/tooling/Package*.fai` | Workspace members, targets, source ownership, version and selector matching, dependency search, lock validation, updates, publication decisions and API comparison |
 | `fai-package` / `fai-package-store` | Manifest and lock models, Git/cache providers, vendor and metadata transactions |
-| `fai-driver` | Unified project preparation; pass resolved inputs to all build/check/run/test paths; native requirement projections |
+| `fai-driver` | Native directory inventories, physical path validation, manifest locations and preparation of compiler input snapshots |
 | `fai-db` | Stable owners, source registries, graph/context inputs and projections |
-| `fai-syntax` / `fai-fmt` | Import/re-export grammar, item-tree representation, canonical formatting |
-| `fai-resolve` / `fai-types` | Scoped module/alias lookup, visibility, identity-preserving re-exports, public-signature resolution |
-| `fai-core` / `fai-codegen` / wire formats | Context-correct definition IDs, symbols, ABI/cache boundaries |
-| `fai-cli` | Consistent root/target/context selection, commands, transactions, structured results |
+| `compiler/src/syntax` and `format` | Import/re-export grammar, item-tree representation, canonical formatting |
+| `compiler/src/resolution` and `types` | Scoped module/alias lookup, visibility, identity-preserving re-exports, public-signature resolution |
+| `compiler/src/core` and `codegen` | Context-correct definition IDs, symbols, ABI/cache boundaries |
+| `compiler/src/tooling/Cli*.fai` | Command grammar, workspace and execution mode selection, package requests and reports |
 | `fai-server` / `fai-lsp` | Native snapshot publication, asynchronous restoration and editor transport |
 | `compiler/src/tooling` | Package-aware navigation, completion, diagnostics and editor restore generations |
 | CI/package scripts | Read manifests for dependency-aware selection; keep CI-only settings separate |
