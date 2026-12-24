@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Compiler builds now start from the published Fai 0.3.0-alpha installation
+  on all six hosts. Run `python3 scripts/compiler.py fetch-producer` once, or
+  point `FAI_BOOTSTRAP_COMPILER` at `bin/fai` in a complete alpha installation
+  (`bin/fai.exe` on Windows). Fai 0.2.0 remains the stable release.
+
 ## [0.3.0-alpha] - 2026-12-23
 
 ### Highlights

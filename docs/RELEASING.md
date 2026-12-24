@@ -123,11 +123,13 @@ policy change.
 The reusable CI workflow forces full verification on the selected commit. Native
 jobs also test runtime and installer code. The pinned Rust toolchain builds
 the client, launcher, low-level adapter and runtime SDK. Each host verifies
-its published 0.2.0 executable against `bootstrap/producer.json` before it
-builds generation one. Generation one compiles generation two, which builds
-generation three. Release packaging requires identical instructions, objects,
-typed and owned IR, and executable bytes for the last two builds. Each host
-installs the resulting archive through a local GitHub-shaped download server.
+its complete published 0.3.0-alpha installation against `bootstrap/producer.json`
+before building generation one. The `selfBuild.producer` field records that
+installation's `toolBuildId`. Generation one compiles generation two with
+the current SDK, then generation two builds generation three. Release
+packaging requires identical instructions, objects, typed and owned IR,
+and executable bytes for the last two builds. Each host installs the
+resulting archive through a local GitHub-shaped download server.
 Qualification covers checksums, installation,
 selection, missing pins without downloads, contracts, JIT, AOT, daemon, LSP,
 upgrade behavior, and corrupt-transfer recovery. Published previous stable
@@ -135,6 +137,13 @@ compilers are exercised alongside the candidate when available; first releases
 also have native multi-version launcher fixtures.
 Native build archives are retained before smoke tests to support diagnosis of a
 failed qualification. Publishing still requires every qualification job to pass.
+
+Advance the bootstrap compiler in a separate change after publication. Verify
+the new release and its `release.json` with `gh release verify` and
+`gh release verify-asset`. Copy those exact manifest bytes to
+`bootstrap/producer.json` and update the version and SHA-256 in
+`scripts/self_hosted.py`. Exercise all six hosts in a build-only run.
+The stable download channel is independent of this pin.
 
 For local native packaging:
 

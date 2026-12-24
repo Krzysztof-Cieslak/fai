@@ -333,17 +333,23 @@ fai build-info
 fai --no-local --frozen -C compiler test --match "identify the compiler" tests/CompilerCommandTests.fai
 ```
 
-The producer is the host's published Fai **0.2.0** binary. The fetch command
-checks the pinned `bootstrap/producer.json`, archive size and hash, executable
-hash and complete `build-info`. To use a copy you already have, set
-`FAI_BOOTSTRAP_COMPILER` to the absolute path of the matching compiler
-executable. A launcher or locally rebuilt binary will fail verification.
-`fetch-producer --offline` checks availability without a download.
+The producer is the published **Fai 0.3.0-alpha** installation for the host.
+`fetch-producer` checks the pinned [release manifest](../bootstrap/producer.json),
+archive size and SHA-256, client, Fai compiler, Cranelift adapter and every
+SDK file. It checks `build-info` before placing the installation in the cache.
+This leaves the global default and the stable 0.2.0 installation untouched.
+
+To reuse a downloaded release, set `FAI_BOOTSTRAP_COMPILER` to the absolute
+path of its `bin/fai` (`bin/fai.exe` on Windows). Keep `candidate.json`,
+`libexec/` and `sdk/` alongside `bin/`. A launcher, a standalone executable
+or a locally rebuilt kit will fail verification. `fetch-producer --offline`
+verifies the selected or cached installation without a download.
 
 Cargo builds the native client, runtime, SDK exporter and low-level Cranelift
-adapter. The published binary builds `compiler/src`, and that Fai executable
-builds the compiler again against the current SDK. `ensure` installs this
-second generation. A bare Cargo build produces only the host components.
+adapter. The published compiler uses its own SDK to build `compiler/src`.
+The resulting executable builds the compiler again with the current SDK.
+`ensure` installs this second generation. A bare Cargo build produces only
+the host components.
 The old compiler crates and `rust-reference` feature are for historical
 comparisons. Avoid `--workspace` and `--all-features` in the native build.
 
@@ -388,7 +394,7 @@ The default cache is `$XDG_CACHE_HOME/fai/compilers` (falling back to
 `FAI_COMPILER_CACHE` and `--cache-dir` override it. `ensure` prints the compiler
 path on stdout; progress goes to stderr. It first checks the local exact-key
 bundle, then looks for a matching successful GitHub CI artifact with `gh`, then
-uses the verified 0.2.0 producer and builds the current native components
+uses the verified 0.3.0-alpha producer and builds the current native components
 if necessary. `--offline` skips remote bundle lookup; `--no-build`
 reports a missing bundle instead of invoking Cargo.
 

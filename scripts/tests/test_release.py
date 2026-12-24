@@ -459,7 +459,9 @@ class RepositoryTests(unittest.TestCase):
 
 class ArtifactTests(unittest.TestCase):
     def test_old_compiler_can_still_be_used_for_rollback(self):
-        release.validate_manifest(json.loads((release.ROOT / "bootstrap/producer.json").read_bytes()))
+        previous = json.loads((release.ROOT / "bootstrap/releases/0.2.0.json").read_bytes())
+        self.assertEqual(previous["version"], "0.2.0")
+        release.validate_manifest(previous)
 
     def test_self_hosted_compiler_requires_a_launcher_that_understands_its_layout(self):
         self.assertEqual(release.config()["minimumInstaller"], "0.3.0-alpha")

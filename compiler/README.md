@@ -1,7 +1,7 @@
 # Fai-written compiler
 
-This package implements the compiler used by `0.3.0-alpha`. It stays private
-to the repository and builds with the final Rust release, `0.2.0`. Start
+This private package implements the Fai compiler. The published `0.3.0-alpha`
+compiler builds the current sources. Start
 with [building the installation](../docs/DEVELOPMENT.md#building-the-self-hosted-compiler),
 [running one test](../bootstrap/README.md#running-one-compiler-test) and
 [qualification criteria](../docs/BOOTSTRAPPING.md).

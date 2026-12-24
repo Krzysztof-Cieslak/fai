@@ -111,7 +111,8 @@ def isolated_build(target, revision, seed, graph, tools):
     binaries.mkdir(exist_ok=True)
     sdk, metadata = self_hosted.export_sdk(ROOT, binaries, tools, target, "ci")
     entry = self_hosted.pinned(ROOT, target)
-    manifest = {"schemaVersion": 1, "sha256": compiler.file_digest(seed),
+    self_hosted.verify_producer(seed, entry)
+    manifest = {"schemaVersion": 1, "sha256": entry["compiler"]["executableSha256"],
                 "buildInfo": entry["buildInfo"], "release": self_hosted.PRODUCER}
     bootstrap.write_json(OUT / "seed/ci/manifest.json", manifest)
     adapter = tools["fai-clif-adapter"]
@@ -120,6 +121,7 @@ def isolated_build(target, revision, seed, graph, tools):
     inputs, programs, baseline = rebuild.restore(ROOT, OUT, manifest, adapter, sdk, metadata, linker, report)
     run = OUT / "rebuilds" / report["directory"]
     answers = verify.mutations(seed, inputs, programs, baseline, run / "mutations")
+    self_hosted.verify_producer(seed, entry)
     rebuild.write(run / "mutations.json", answers)
     check(revision == portable.source_revision(ROOT) == report["sourceRevision"], "checkout changed during rebuild")
     bootstrap.write_json(OUT / "reports/self-build-ci.json", {**report, "nativePackages": graph})

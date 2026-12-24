@@ -1,6 +1,7 @@
-"""Build the Fai compiler with the last published Rust binary and the current native SDK."""
+"""Build the Fai compiler with a pinned Fai release and the current native SDK."""
 
 from contextlib import contextmanager, nullcontext, redirect_stdout
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,10 +19,11 @@ import zipfile
 import compiler
 
 
-# SHA-256 of the immutable release.json asset for v0.2.0. The file is also
-# checked in so an offline build needs only its host's verified executable.
-PRODUCER = "e4b43055edd3f0f453e224e5f5fa46a2bb94afad105f167ecdf0693e820760a0"
-RELEASE = "https://github.com/Krzysztof-Cieslak/fai/releases/download/v0.2.0/"
+# SHA-256 of the immutable release.json asset, checked in for offline builds.
+PRODUCER_VERSION = "0.3.0-alpha"
+PRODUCER = "0cccf59714dc5ca2726de2d79b7e5a8f1c1adc7fb509cbedfba58d395ae13af4"
+RELEASE = f"https://github.com/Krzysztof-Cieslak/fai/releases/download/v{PRODUCER_VERSION}/"
+RELEASE_FILES = ("metadata.json", "LICENSE")
 REFERENCE = frozenset({
     "fai-syntax", "fai-fmt", "fai-resolve", "fai-types", "fai-core", "fai-rc",
     "fai-codegen", "fai-contracts", "fai-tests", "fai-test-cases",
@@ -34,45 +36,65 @@ def require(condition, message):
 
 
 def pinned(root, target):
-    path = root / "bootstrap/producer.json"
-    require(compiler.file_digest(path) == PRODUCER, "unexpected bootstrap release manifest")
-    release = json.loads(path.read_bytes())
-    require(release["version"] == "0.2.0" and release["tag"] == "v0.2.0"
-            and target in release["targets"], f"no verified Fai 0.2.0 compiler for {target}")
+    data = (root / "bootstrap/producer.json").read_bytes()
+    require(hashlib.sha256(data).hexdigest() == PRODUCER, "unexpected bootstrap release manifest")
+    release = json.loads(data)
+    require(release["version"] == PRODUCER_VERSION and release["tag"] == f"v{PRODUCER_VERSION}"
+            and target in release["targets"], f"no verified Fai {PRODUCER_VERSION} compiler for {target}")
     return release["targets"][target]
 
 
-def producer_binary(archive, dest, asset):
-    """Read only the pinned executable, without extracting archive paths."""
+def unpack_producer(archive, directory, entry):
+    """Only a verified compiler archive can provide the first build's SDK and tools."""
+    asset = entry["compiler"]
+    info = entry["buildInfo"]
     require(archive.stat().st_size == asset["size"] and compiler.file_digest(archive) == asset["sha256"],
-            "Fai 0.2.0 archive checksum mismatch")
-    with dest.open("xb") as output:
-        if asset["name"].endswith(".zip"):
-            with zipfile.ZipFile(archive) as zipped, zipped.open("bin/fai.exe") as src:
-                shutil.copyfileobj(src, output)
-        else:
-            with tarfile.open(archive, "r:gz") as tar:
-                entry = tar.getmember("bin/fai")
-                require(entry.isfile(), "invalid Fai 0.2.0 executable")
-                with tar.extractfile(entry) as src:
-                    shutil.copyfileobj(src, output)
-    require(compiler.file_digest(dest) == asset["executableSha256"], "incorrect Fai 0.2.0 executable")
-    dest.chmod(0o755)
+            f"Fai {PRODUCER_VERSION} archive checksum mismatch")
+    with (zipfile.ZipFile(archive) if asset["name"].endswith(".zip") else tarfile.open(archive, "r:gz")) as source:
+        unpack(source, directory, info["target"], metadata=RELEASE_FILES)
+
+
+def verify_producer(binary, entry):
+    """Authenticate the entire installation before invoking even its build-info command."""
+    info = entry["buildInfo"]
+    require(binary.is_file() and not binary.is_symlink(),
+            f"missing Fai {PRODUCER_VERSION}; run python3 scripts/compiler.py fetch-producer or set FAI_BOOTSTRAP_COMPILER")
+    require(compiler.file_digest(binary) == entry["compiler"]["executableSha256"],
+            f"Fai {PRODUCER_VERSION} executable checksum mismatch")
+    directory = binary.parent.parent
+    require(binary == directory / "bin" / compiler.executable_name(info), "expected the bootstrap kit's bin/fai")
+    # A launcher-managed installation also has an ownership receipt.
+    paths = files(directory, info["target"], metadata=(*RELEASE_FILES, "receipt.json"))
+    require(paths.keys() == verify_identity(directory, info).keys(), "unexpected files in bootstrap compiler kit")
+    metadata = directory / "metadata.json"
+    if metadata.exists():
+        require(json.loads(metadata.read_bytes()) == info, "incorrect bootstrap archive metadata")
 
 
 def producer(root, target, cache, *, fetch=False):
     entry = pinned(root, target)
     asset = entry["compiler"]
-    key = asset["executableSha256"]
-    binary = cache / "producers" / key / ("fai.exe" if "windows" in target else "fai")
+    info = entry["buildInfo"]
+    # The same native client can run different Fai compilers. The installation
+    # identity binds the client, Fai executable, adapter and SDK together.
+    key = info["toolBuildId"]
+    directory = cache / "producers" / key
+    relative = Path("bin") / compiler.executable_name(info)
+
+    def probe(binary):
+        verify_producer(binary, entry)
+        observed = json.loads(subprocess.check_output([binary, "build-info"], cwd=root, timeout=60))
+        require(observed == info, f"Fai {PRODUCER_VERSION} compiler identity mismatch")
+        return binary
+
     if "FAI_BOOTSTRAP_COMPILER" in os.environ:
-        binary = Path(os.environ["FAI_BOOTSTRAP_COMPILER"]).expanduser().absolute()
-    elif fetch:
+        return probe(Path(os.environ["FAI_BOOTSTRAP_COMPILER"]).expanduser().absolute())
+    if fetch:
         with compiler.bundle_lock(cache, key):
-            if not binary.exists():
-                print(f"Fetching the pinned Fai 0.2.0 compiler for {target}", file=sys.stderr)
-                binary.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory(dir=binary.parent) as tmp:
+            if not directory.exists():
+                print(f"Fetching the pinned Fai {PRODUCER_VERSION} compiler for {target}", file=sys.stderr)
+                directory.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(dir=directory.parent) as tmp:
                     archive = Path(tmp) / asset["name"]
                     with urllib.request.urlopen(RELEASE + asset["name"], timeout=180) as response:
                         with archive.open("xb") as output:
@@ -80,15 +102,12 @@ def producer(root, target, cache, *, fetch=False):
                             while remaining and (block := response.read(min(remaining, 1 << 20))):
                                 remaining -= len(block)
                                 output.write(block)
-                    dest = Path(tmp) / binary.name
-                    producer_binary(archive, dest, asset)
-                    dest.replace(binary)
-    require(binary.is_file() and not binary.is_symlink(),
-            "missing Fai 0.2.0; run python3 scripts/compiler.py fetch-producer or set FAI_BOOTSTRAP_COMPILER")
-    require(compiler.file_digest(binary) == key, "Fai 0.2.0 executable checksum mismatch")
-    observed = json.loads(subprocess.check_output([binary, "build-info"], cwd=root, timeout=60))
-    require(observed == entry["buildInfo"], "Fai 0.2.0 compiler identity mismatch")
-    return binary
+                    staged = Path(tmp) / "kit"
+                    unpack_producer(archive, staged, entry)
+                    probe(staged / relative)
+                    staged.rename(directory)
+                    return directory / relative
+    return probe(directory / relative)
 
 
 def check_graph(tree):
@@ -197,8 +216,7 @@ def build_kit(root, destination, tools, seed, target, env, *, reproduce=False, e
 
     profile = env["FAI_BUILD_PROFILE"]
     expected = sources(root)
-    pinned_hash = pinned(root, target)["compiler"]["executableSha256"]
-    require(compiler.file_digest(seed) == pinned_hash, "bootstrap compiler changed before use")
+    entry = pinned(root, target)
     # Each source path is an argument. A deep cache key repeated for every
     # module can exceed the Windows command-line limit.
     staging = nullcontext(evidence) if evidence else tempfile.TemporaryDirectory(prefix="fai-build-")
@@ -214,9 +232,11 @@ def build_kit(root, destination, tools, seed, target, env, *, reproduce=False, e
         inputs = rebuild.inventory(project / "src")
         require(rebuild.digest([metadata["compiler"]["sourceId"], inputs]) == expected,
                 "compiler inputs changed before bootstrap")
+        verify_producer(seed, entry)
         first = portable.compiler_one(seed, project, work)
+        verify_producer(seed, entry)
         second, output = portable.generation(first, tools, sdk, metadata, target, work, project / "src", "two")
-        proof = {"producer": pinned_hash, "first": compiler.file_digest(first),
+        proof = {"producer": entry["buildInfo"]["toolBuildId"], "first": compiler.file_digest(first),
                  "second": output["executable"], "objects": len(output["objects"]),
                  "objectDigest": rebuild.digest(output["objects"]), "snapshot": output["snapshot"]["sha256"],
                  "semantics": portable.semantics(output)}
@@ -229,7 +249,7 @@ def build_kit(root, destination, tools, seed, target, env, *, reproduce=False, e
         info = json.loads(subprocess.check_output([client, "build-info"], cwd=root, timeout=60))
         require(installed["compiler"] == proof["second"] and installed["adapter"] == output["adapter"]
                 and installed["sdk"] == sdk.name and info["sourceId"] == expected == sources(root)
-                and compiler.file_digest(seed) == pinned_hash and rebuild.inventory(project / "src") == inputs,
+                and rebuild.inventory(project / "src") == inputs,
                 "compiler or native inputs changed while building")
         verify_identity(destination, info)
         return info, proof
@@ -255,7 +275,7 @@ def verify_build(info, proof, *, pinned, reproduce=False):
 
     components = info.get("selfHosted", {})
     semantics = proof.get("semantics", {})
-    require(proof.get("producer") == pinned["compiler"]["executableSha256"]
+    require(proof.get("producer") == pinned["buildInfo"]["toolBuildId"]
             and pinned["buildInfo"]["target"] == info["target"]
             and all(digest(proof.get(key)) for key in ("first", "second", "objectDigest", "snapshot"))
             and all(digest(components.get(key)) for key in ("compilerSha256", "adapterSha256", "sdkSha256"))
@@ -273,17 +293,22 @@ def verify_build(info, proof, *, pinned, reproduce=False):
 
 def verify_identity(directory, info):
     """Verify host and program identities without starting any cached program."""
-    manifest = directory / "candidate.json"
-    kit = json.loads(manifest.read_bytes())
+    def manifest(name, expected):
+        path = directory / name
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 1 << 20,
+                f"missing or invalid compiler manifest: {name}")
+        data = path.read_bytes()
+        require(hashlib.sha256(data).hexdigest() == expected, f"compiler checksum mismatch: {name}")
+        return json.loads(data)
+
+    kit = manifest("candidate.json", info["toolBuildId"])
+    sdk = manifest("sdk/manifest.json", kit["sdk"])
     suffix = ".exe" if "windows" in info["target"] else ""
     required = {
         "bin/fai" + suffix: kit["client"],
         "libexec/fai-compiler" + suffix: kit["compiler"],
         "libexec/fai-clif-adapter" + suffix: kit["adapter"],
-        "sdk/manifest.json": kit["sdk"],
-        "candidate.json": info["toolBuildId"],
     }
-    sdk = json.loads((directory / "sdk/manifest.json").read_bytes())
     require(kit["schemaVersion"] == sdk["schemaVersion"] == sdk["runtimeAbiVersion"] == 1
             and kit["sources"] == info["sourceId"] and kit["target"] == info["target"]
             and sdk["compiler"]["toolBuildId"] == kit["hostToolBuildId"]
@@ -303,10 +328,10 @@ def verify_identity(directory, info):
         require(file_allowed(name, bool(suffix)) and path.is_file() and not path.is_symlink()
                 and (suffix or not name.startswith(("bin/", "libexec/")) or os.access(path, os.X_OK))
                 and compiler.file_digest(path) == expected, f"compiler checksum mismatch: {name}")
-    return required
+    return {**required, "candidate.json": info["toolBuildId"], "sdk/manifest.json": kit["sdk"]}
 
 
-def files(directory, target):
+def files(directory, target, *, metadata=("manifest.json",)):
     require(directory.is_dir() and not directory.is_symlink(), "invalid compiler directory")
     items = {}
     for path in directory.rglob("*"):
@@ -314,25 +339,37 @@ def files(directory, target):
         if path.is_dir():
             continue
         name = path.relative_to(directory).as_posix()
-        if name == "manifest.json":
+        if name in metadata:
+            require(path.is_file(), f"invalid compiler metadata: {name}")
             continue
         require(path.is_file() and file_allowed(name, "windows" in target), f"unexpected compiler file: {name}")
         items[name] = path
     return items
 
 
-def unpack(zipped, directory, target):
-    entries = zipped.infolist()
-    names = {item.filename for item in entries}
-    require(len(names) == len(entries) <= 1024 and "manifest.json" in names
-            and sum(item.file_size for item in entries) < 2**31, "invalid compiler bundle size or duplicate file")
-    for item in entries:
-        name = item.filename
-        require((name == "manifest.json" or file_allowed(name, "windows" in target))
-                and stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG), "unsafe compiler archive members")
+def unpack(archive, directory, target, *, metadata=("manifest.json",)):
+    """Use the same regular-file and size limits for cached bundles and published kits."""
+    zipped = isinstance(archive, zipfile.ZipFile)
+    seen = set()
+    remaining = 2**31 - 1
+    for item in archive.infolist() if zipped else archive:
+        if zipped:
+            name, size = item.filename, item.file_size
+            regular = stat.S_IFMT(item.external_attr >> 16) in (0, stat.S_IFREG)
+        else:
+            name, size = item.name, item.size
+            regular = item.isfile()
+        require(regular and (name in metadata or file_allowed(name, "windows" in target)),
+                "unsafe compiler archive members")
+        require(len(seen) < 1024 and name not in seen and 0 <= size <= remaining,
+                "invalid compiler bundle size or duplicate file")
+        seen.add(name)
+        remaining -= size
         path = directory / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        with zipped.open(item) as source, path.open("xb") as dest:
+        with (archive.open(item) if zipped else archive.extractfile(item)) as source, path.open("xb") as dest:
             shutil.copyfileobj(source, dest)
+            require(dest.tell() == size, "compiler archive member size mismatch")
         if name.startswith(("bin/", "libexec/")):
             path.chmod(0o755)
+    require(seen.issuperset(metadata), "missing compiler archive metadata")
