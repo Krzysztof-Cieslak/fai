@@ -1,0 +1,325 @@
+module IndexQuery
+
+internal type Answer = { ok : Bool, output : Json.Value }
+
+let record ok fields = {
+  ok = ok,
+  output = ToolWire.object (("schemaVersion", ToolWire.number 1) :: fields)
+}
+
+internal failure : String -> Answer
+let failure message = record false [("error", Json.String message)]
+
+let visible binding = not (IndexView.contract binding.item.key)
+
+let unique entries =
+  match entries with
+  | [entry] -> Some entry
+  | _ -> None
+
+let component text =
+  match CliParse.integer text with
+  | Some n -> if n >= 0 && n <= 4294967295 && String.take 1 text <> "-" then Some n else None
+  | _ -> None
+
+// Split from the right so drive letters and other colons in paths survive.
+let coordinate name =
+  match List.reverse (String.split ":" name) with
+  | column :: line :: first :: rest ->
+    match (component line, component column) with
+    | (Some row, Some col) -> Some (String.join ":" (List.reverse (first :: rest)), row, col)
+    | _ -> None
+  | _ -> None
+
+let innermost file offset =
+  let consider best item =
+    let choose answer range =
+      if not (IndexDocument.contains offset range) then
+        answer
+      else
+        let width = IndexDocument.width range
+        match answer with
+        | Some (old, _) -> if old <= width then answer else Some (width, item)
+        | None -> Some (width, item)
+    if IndexView.contract item.key then best else choose (choose best item.span) item.signature
+  Option.map (fun (_, item) -> {
+    file = file,
+    item = item
+  }) (List.foldl consider None file.doc.definitions)
+
+internal resolve : IndexView.View -> String -> Option IndexView.Binding
+let resolve view name =
+  match coordinate name with
+  | Some (label, row, column) ->
+    match IndexView.byPath view label with
+    | None -> None
+    | Some file ->
+      Option.andThen (innermost file) (SourceLines.offset {
+        column = column,
+        line = row
+      } file.doc.lines)
+  | None ->
+    let entries = Dict.values view.definitions
+    let exact binding = visible binding && IndexView.display binding.item.key = name
+    match List.filter exact entries with
+    | [] ->
+      unique (List.filter (fun binding -> visible binding && IndexView.name binding = name) entries)
+    | hits -> unique hits
+
+let pathOrder a b = compare (IndexView.display a.item.key) (IndexView.display b.item.key)
+
+let symbol editor binding =
+  let entry = IndexView.symbol binding
+  if editor then
+    ToolData.replace "span" (IndexView.editorSpan binding.file binding.item.span) entry
+  else
+    entry
+
+internal symbols : IndexView.View -> Bool -> Option String -> String -> List Json.Value
+let symbols view editor moduleName search =
+  let needle = String.toLower search
+  let include entry =
+    let inModule = moduleName = None || Some (IndexView.display entry.file.doc.root) = moduleName
+    entry.file.meta.selected && visible entry && inModule && String.contains (String.toLower (IndexView.name entry)) needle
+  List.map (symbol editor) (List.sortBy pathOrder (List.filter include (Dict.values view.definitions)))
+
+let node editor label item children =
+  let nested = ToolWire.array identity children
+  let output =
+    if editor then
+      ToolData.replace "children" nested item
+    else
+      ToolWire.object [("symbol", item), ("children", nested)]
+  (label, output)
+
+let outlineAt editor file scope =
+  let definition item =
+    let (parent, _) = IndexView.split item.key
+    if item.native || parent <> scope || IndexView.contract item.key then
+      []
+    else
+      let binding = { file = file, item = item }
+      [node editor (IndexView.name binding) (symbol editor binding) []]
+  let nested (child, range) =
+    let (parent, name) = IndexView.split child
+    if parent <> scope then
+      []
+    else
+      let span = if editor then IndexView.editorSpan file range else IndexView.span file range
+      let item = ToolWire.object [
+        ("path", Json.String (IndexView.display child)),
+        ("name", Json.String name),
+        ("kind", Json.String "module"),
+        ("module", Json.String (IndexView.display file.doc.root)),
+        ("visibility", Json.String "private"),
+        ("span", span)
+      ]
+      [node editor name item (outlineAt editor file child)]
+  let nodes =
+    List.append (List.concatMap definition file.doc.definitions) (List.concatMap nested file.doc.nested)
+  List.map (fun (_, item) -> item) (List.sortBy (fun (a, _) (b, _) -> compare a b) nodes)
+
+internal outline : Bool -> IndexView.File -> List Json.Value
+let outline editor file = outlineAt editor file file.doc.root
+
+let api view name =
+  let expose file =
+    let exported item = item.visibility <> "private" && not (IndexView.contract item.key)
+    let entries =
+      List.map (fun item -> {
+        file = file,
+        item = item
+      }) (List.filter exported file.doc.definitions)
+    let row binding =
+      ToolWire.object (("symbol", IndexView.symbol binding) :: IndexView.documentation binding)
+    let alias (name, target) =
+      match IndexView.provider view target with
+      | None -> []
+      | Some source -> [
+        ToolWire.object [
+          ("name", Json.String name),
+          ("target", Json.String (IndexView.display target)),
+          ("span", IndexView.span source source.doc.header)
+        ]
+      ]
+    (List.map row (List.sortBy pathOrder entries), List.concatMap alias (Dict.toList file.doc.exports))
+  let (exports, aliases) =
+    Option.withDefault ([], []) (Option.map expose (IndexView.selected view name))
+  let modules = if List.isEmpty aliases then [] else [("modules", ToolWire.array identity aliases)]
+  record true (("module", Json.String name) :: ("exports", ToolWire.array identity exports) :: modules)
+
+let edges view key inbound =
+  let collect _ binding groups =
+    let add acc use =
+      let other = if inbound then binding.item.key else use.key
+      if (inbound && use.key <> key) || not (Dict.member other view.definitions) then
+        acc
+      else
+        let site = { file = binding.file, range = use.full }
+        Dict.insert other (site :: Dict.getOr [] other acc) acc
+    if (if inbound then binding.file.meta.selected else binding.item.key = key) then
+      List.foldl add groups binding.item.references
+    else
+      groups
+  let groups = Dict.foldl collect Dict.empty view.definitions
+  let group (other, reversed) =
+    match Dict.get other view.definitions with
+    | None -> []
+    | Some binding ->
+      if not (visible binding) then
+        []
+      else
+        let sites =
+          List.sortBy (fun a b -> compare a.range.start b.range.start) (List.reverse reversed)
+        [
+          (binding, ToolWire.object [
+            ("symbol", IndexView.symbol binding),
+            ("sites", ToolWire.array IndexView.location sites)
+          ])
+        ]
+  let order (a, _) (b, _) = pathOrder a b
+  List.map (fun (_, row) -> row) (List.sortBy order (List.concatMap group (Dict.toList groups)))
+
+let reachable reverse transitive seen pending =
+  match pending with
+  | [] -> seen
+  | key :: rest ->
+    let callers = Dict.getOr Set.empty key reverse
+    let fresh = Set.difference callers seen
+    let more = if transitive then List.append (Set.toList fresh) rest else rest
+    reachable reverse transitive (Set.union seen fresh) more
+
+let dependents view key transitive =
+  let collect caller binding results =
+    let add acc reference =
+      let sites = Dict.getOr Set.empty reference.key acc
+      Dict.insert reference.key (Set.insert caller sites) acc
+    if binding.file.meta.selected then List.foldl add results binding.item.references else results
+  let reverse = Dict.foldl collect Dict.empty view.definitions
+  let found = Set.remove key (reachable reverse transitive (Set.singleton key) [key])
+  let selected =
+    Dict.filter (fun name binding -> Set.member name found && visible binding) view.definitions
+  List.map IndexView.symbol (List.sortBy pathOrder (Dict.values selected))
+
+let walkCaps view target seen found remaining =
+  match remaining with
+  | [] -> found
+  | key :: rest ->
+    match Dict.get key view.definitions with
+    | None -> walkCaps view target seen found rest
+    | Some binding ->
+      if Set.member key seen then
+        walkCaps view target seen found rest
+      else
+        let add acc (name, ty) =
+          let label = (ty, name)
+          let (direct, via) = Dict.getOr (key = target, []) label acc
+          let item = IndexView.name binding
+          let next = if direct || List.member item via then via else item :: via
+          Dict.insert label (direct, next) acc
+        let next = List.foldl add found binding.item.capabilities
+        let todo = List.foldl (fun stack id -> id :: stack) rest binding.item.dependencies
+        walkCaps view target (Set.insert key seen) next todo
+
+let capabilities view key =
+  let item ((ty, name), (direct, via)) = ToolWire.object [
+    ("name", Json.String name),
+    ("type", Json.String ty),
+    ("origin", Json.String (if direct then "parameter" else "transitive")),
+    ("via", ToolWire.array Json.String (List.reverse via))
+  ]
+  ToolWire.array item (Dict.toList (walkCaps view key Set.empty Dict.empty [key]))
+
+let limited count field items =
+  let shown = if count < 0 then items else List.take count items
+  [
+    (field, ToolWire.array identity shown),
+    ("truncated", Json.Boolean (count >= 0 && List.length items > count))
+  ]
+
+let search view pattern limit matches =
+  let score n =
+    let value = Int.toString (n / 10) ++ "." ++ Int.toString (n % 10)
+    Json.Number (Result.withDefault (JsonNumber.fromInt 0) (JsonNumber.fromString value))
+  let hit (name, rank) =
+    match Dict.get name view.definitions with
+    | None -> []
+    | Some binding ->
+      let row = ToolWire.object [
+        ("symbol", IndexView.symbol binding),
+        ("type", ToolWire.tagged "display" (Json.String (IndexView.ty binding))),
+        ("score", score rank)
+      ]
+      [((0 - rank, IndexView.display name), row)]
+  let results = List.sortBy (fun (a, _) (b, _) -> compare a b) (List.concatMap hit matches)
+  let rows = List.map (fun (_, row) -> row) results
+  if List.length rows <> List.length matches then
+    failure "unknown type search result"
+  else
+    record true (("query", Json.String pattern) :: limited limit "results" rows)
+
+let single view kind target limit transitive =
+  let key = Option.withDefault "" (Option.map (fun binding -> binding.item.key) target)
+  let locate binding = IndexView.location { file = binding.file, range = binding.item.span }
+  let fields =
+    match kind with
+    | "Def" ->
+      let locations = Option.withDefault [] (Option.map (fun binding -> [locate binding]) target)
+      [("definitions", ToolWire.array identity locations)]
+    | "Type" ->
+      let ty = Option.withDefault "{unknown}" (Option.map IndexView.ty target)
+      [("type", ToolWire.tagged "display" (Json.String ty))]
+    | "Docs" ->
+      Option.withDefault [
+        ("contracts", Json.Array [||])
+      ] (Option.map IndexView.documentation target)
+    | "Refs" ->
+      let sites = if target = None then [] else IndexView.uses view key false false
+      limited limit "references" (List.map IndexView.location sites)
+    | "Callers" | "Callees" ->
+      let calls = if target = None then [] else edges view key (kind = "Callers")
+      [("edges", ToolWire.array identity calls)]
+    | "Caps" -> [("capabilities", capabilities view key)]
+    | "Dependents" ->
+      let rows = if target = None then [] else dependents view key transitive
+      let truncated = limit >= 0 && List.length rows > limit
+      [
+        ("dependents", ToolWire.array identity (if limit < 0 then rows else List.take limit rows)),
+        ("transitive", Json.Boolean transitive),
+        ("truncated", Json.Boolean truncated)
+      ]
+    | _ -> [("error", Json.String "unknown query")]
+  match target with
+  | None -> record false fields
+  | Some binding -> record true (("target", IndexView.symbol binding) :: fields)
+
+internal run : IndexView.View -> String -> Json.Value -> List (String * Int) -> Answer
+let run view kind params matches =
+  let limit =
+    match ToolData.get "limit" params with
+    | Json.Number n -> Result.withDefault (-1) (JsonNumber.toInt n)
+    | _ -> -1
+  let target = ToolData.text "target" params
+  match kind with
+  | "Symbols" ->
+    let filter =
+      match ToolData.get "module" params with
+      | Json.String name -> Some name
+      | _ -> None
+    record true (limited limit "symbols" (symbols view false filter ""))
+  | "Api" -> api view (ToolData.text "module" params)
+  | "Outline" ->
+    let file =
+      match IndexView.selected view target with
+      | Some found -> Some found
+      | None -> IndexView.byPath view target
+    let nodes =
+      match file with
+      | Some found -> if found.meta.selected then outline false found else []
+      | None -> []
+    record true [("outline", ToolWire.array identity nodes)]
+  | "Search" -> search view (ToolData.text "pattern" params) limit matches
+  | "Unsupported" ->
+    failure ("`fai query " ++ ToolData.text "name" params ++ "` is not implemented yet")
+  | _ ->
+    single view kind (resolve view target) limit (ToolData.get "transitive" params = Json.Boolean true)

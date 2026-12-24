@@ -48,7 +48,13 @@ type Run = {
   render : List ScalarReport.Artifact -> Option String -> ScalarReport.Times -> String
 }
 
-type SessionState = { db : Database, paths : Set String, request : Int, saved : Saved }
+type SessionState = {
+  db : Database,
+  index : Option ProjectInspection.Cache,
+  paths : Set String,
+  request : Int,
+  saved : Saved
+}
 
 let control language mode =
   match language with
@@ -236,7 +242,13 @@ let initial fs language selection sdk =
     | Functional -> Ok (Functions (functionalDb language selection))
     | Data -> library fs sdk Library.modules [] (functionalDb language selection)
     | Program -> library fs sdk Library.standard [] (functionalDb language selection)
-  Result.map (fun db -> { db = db, paths = Set.empty, request = 0, saved = Dict.empty }) result
+  Result.map (fun db -> {
+    db = db,
+    index = None,
+    paths = Set.empty,
+    request = 0,
+    saved = Dict.empty
+  }) result
 
 let put path bytes db =
   match db with
@@ -533,7 +545,10 @@ let applyProject host tools state keys loaded =
     | ProjectInput.Build | ProjectInput.Image -> ScalarWorkspace.Executable req.entry
     | ProjectInput.Objects -> ScalarWorkspace.Objects
     | _ -> ScalarWorkspace.Check
-  if req.action = ProjectInput.Format then
+  if req.action = ProjectInput.Inspect then
+    let (db, index, reply) = ProjectInspection.run paths req.arguments loaded.db current.index
+    ({ current with db = WithLibrary keys db, index = index, request = state.request + 1 }, reply)
+  else if req.action = ProjectInput.Format then
     let (next, text) = ProjectReply.format req.selected loaded.db
     complete next text
   else
@@ -812,7 +827,13 @@ let run host language action =
       match directory host.fs tools.work with
       | Err error -> host.console.writeLine (SourceDriver.failure error)
       | Ok _ ->
-        session host tools { db = db, paths = Set.empty, request = 0, saved = Dict.empty } None
+        session host tools {
+          db = db,
+          index = None,
+          paths = Set.empty,
+          request = 0,
+          saved = Dict.empty
+        } None
   | Build tools _ | Session tools ->
     match initial host.fs language tools.control tools.sdk with
     | Err error -> host.console.writeLine (SourceDriver.failure error)

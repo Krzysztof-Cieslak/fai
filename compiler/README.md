@@ -50,6 +50,15 @@ Concurrent snapshot reads, raw program streams and worker supervision run
 outside the control lock. A request remains active through its terminal frame;
 a tap releases that guard as soon as its subscription is acknowledged.
 
+`ProjectInspection` assembles `IndexView` from per-file `Navigation` queries.
+An inspection carries a registry of source ids, paths, package origins,
+visibility and selection. The workspace reuses a view only at the same
+database revision and with an identical registry. A document depends on its
+source bytes as well as its rendered symbol data, so an edit inside an
+unchanged span can update the text returned by `fai query docs`.
+`IndexQuery` resolves names and one-based Unicode-scalar coordinates, walks
+call and dependency graphs and renders the public CLI results.
+
 The bootstrap builds use the checked-in source files in `src/vendor`, with
 release commits and checksums in `vendor.json`. They are ordinary compiler
 sources without standard-library privileges. No package checkout, Git access

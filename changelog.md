@@ -44,6 +44,9 @@
 - The daemon runs its handshake, request admission, statistics and idle
   lifetime in Fai. A connection must complete the documented initialization
   handshake before requesting workspace operations.
+- `fai query` now reads the Fai compiler's revisioned document index
+  directly. Repeated requests share a workspace view while edits refresh
+  affected locations, types, references and contract text.
 
 ## [0.3.0-alpha] - 2026-12-23
 

@@ -7,6 +7,7 @@ internal type Key =
   | Index
   | Scope String
   | Document String Bool
+  | Navigation String Bool
   | DisplayType Global.Name
   | File String
   | Module String
@@ -45,6 +46,7 @@ internal type Value =
   | DirectoryOf PackageScope.Directory
   | Scoped PackageScope.Scope
   | Indexed String String
+  | Navigated (Result IndexDocument.Document String)
   | Displayed Poly.Ty
   | SourceValue ScalarQueries.Value
   | Invalid (List Syntax.Issue)
@@ -1151,6 +1153,18 @@ let harness id original result =
       Query.Demand Catalog (synthesize id original sig Dict.empty None)
   | _ -> Query.Done result
 
+// Ranges and literal contract text refer to the same source revision. Even
+// when the rendered ranges happen to stay equal, editing the text underneath
+// a range must invalidate the editor's view.
+let navigation path detailed bytes =
+  match bytes with
+  | Some (ScalarQueries.Content source) ->
+    Query.Demand (Document path detailed) (fun answer ->
+      match answer with
+      | Indexed _ json -> Query.Done (Navigated (IndexDocument.decode source json))
+      | _ -> Query.Done Absent)
+  | _ -> Query.Done Absent
+
 internal evaluate : Key -> Step
 let evaluate key =
   match key with
@@ -1160,6 +1174,7 @@ let evaluate key =
   | Index -> Query.Demand Directory index
   | Scope path -> Query.Demand Directory (scope path)
   | DisplayType id -> Query.Demand (Written id) (displayType id)
+  | Navigation path detailed -> Query.Input (ScalarQueries.Source path) (navigation path detailed)
   | Document path detailed ->
     Query.Input (ScalarQueries.Source path) (fun bytes ->
       Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path))) (fun parsed ->

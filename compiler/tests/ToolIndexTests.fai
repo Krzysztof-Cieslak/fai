@@ -1,0 +1,131 @@
+module ToolIndexTests
+
+let fresh = FunctionalBackend.empty 2048
+
+let put text db =
+  FunctionalBackend.members [
+    "a"
+  ] (FunctionalBackend.put "a" (Bytes.fromString ("module A\n" ++ text)) db)
+
+let metadata = {
+  id = 4,
+  label = "src/A.fai",
+  origin = "",
+  path = "a",
+  readOnly = false,
+  selected = true,
+  standard = false
+}
+
+let descriptor =
+  "[{\"path\":\"a\",\"label\":\"src/A.fai\",\"origin\":\"\",\"id\":4,\"readOnly\":false,\"selected\":true,\"standard\":false}]"
+
+let sample =
+  "/// Add λ.\npublic inc : Int -> Int\nlet inc n = n + 1\nexample: inc 1 = 2\nlet x = inc 3"
+
+let navigation text db =
+  let query = FunctionalBackend.Frontend (FunctionalQueries.Navigation "a" true)
+  let (next, observed) = Query.get query (put text db)
+  match observed.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Navigated (Ok doc))) ->
+    (next, observed.trace.runs, IndexView.assemble [{ doc = doc, meta = metadata }])
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Navigated (Err message))) ->
+    (next, observed.trace.runs, Err message)
+  | _ -> (next, observed.trace.runs, Err "no indexed document")
+
+let indexed text check =
+  match navigation text fresh with
+  | (_, _, Err message) -> Expect.fail message
+  | (_, _, Ok view) -> check view
+
+let target view method name = IndexQuery.run view method (ToolWire.tagged "target" (Json.String name)) []
+
+let revision _ =
+  let (first, _, original) = navigation sample fresh
+  let (warm, hits, repeated) = navigation sample first
+  let moved = "// displaced λ\n" ++ sample
+  let (edited, work, incremental) = navigation moved warm
+  let (_, _, cold) = navigation moved fresh
+  let (_, _, restored) = navigation sample edited
+  let typeWork key =
+    match key with
+    | FunctionalBackend.Frontend (FunctionalQueries.Infer _) | FunctionalBackend.Object _ -> true
+    | _ -> false
+  Expect.isTrue "retain typed work and refresh source coordinates" (Result.isOk original && original = repeated && List.isEmpty hits && incremental <> original && incremental = cold && restored = original && not (List.any typeWork work))
+
+let literal _ =
+  let body value = "let value = 1\nexample: value = " ++ value
+  let (first, _, _) = navigation (body "1") fresh
+  let (_, _, changed) = navigation (body "2") first
+  match changed with
+  | Err reason -> Expect.fail reason
+  | Ok view ->
+    let result = target view "Docs" "A.value"
+    let contracts = ToolData.list (ToolData.get "contracts" result.output)
+    Expect.isTrue "same-width edit changes the returned contract" (List.map (ToolData.text "source") contracts = [
+      "example: value = 2"
+    ])
+
+let warm _ =
+  let query = "{\"Type\":{\"target\":\"A.inc\"}}"
+  let run descriptor db prior = ProjectInspection.run ["a"] [query, descriptor] db prior
+  let (first, prior, expected) = run descriptor (put sample fresh) None
+  let (warm, kept, again) = run descriptor first prior
+  let renamed = String.join "src/B.fai" (String.split "src/A.fai" descriptor)
+  let (_, _, moved) = run renamed warm kept
+  Expect.isTrue moved (Option.isSome kept && expected = again && String.contains expected "src/A.fai" && String.contains moved "src/B.fai")
+
+let point view =
+  let at = target view "Type" "src/A.fai:4:6"
+  let unknown = target view "Type" "src/A.fai:4:999"
+  Expect.isTrue (Json.toString at.output) (at.ok && not unknown.ok && ToolData.at [
+    "target",
+    "path"
+  ] at.output = Json.String "A.inc")
+
+let calls view =
+  let result = target view "Callers" "A.inc"
+  let names =
+    List.map (ToolData.at ["symbol", "path"]) (ToolData.list (ToolData.get "edges" result.output))
+  Expect.isTrue "exclude contract callers" (names = [Json.String "A.x"])
+
+let references view =
+  let result = target view "Refs" "A.inc"
+  Expect.isTrue "uses in contracts and ordinary definitions" (List.length (ToolData.list (ToolData.get "references" result.output)) = 2)
+
+let outline view =
+  let result = target view "Outline" "A"
+  let rows = ToolData.list (ToolData.get "outline" result.output)
+  Expect.isTrue "one nested module" (List.length rows = 1 && List.length (ToolData.list (ToolData.get "children" (Option.withDefault Json.Null (List.head rows)))) = 1)
+
+let rejected header modules =
+  let data =
+    "{\"path\":\"a\",\"root\":\"A\",\"header\":" ++ header ++ ",\"definitions\":[],\"constructors\":[],\"imports\":[],\"tokens\":[],\"nested\":[],\"modules\":" ++ modules ++ ",\"exports\":[]}"
+  Expect.isTrue "invalid index must fail" (Result.isErr (IndexDocument.decode (Bytes.fromString "α") data))
+
+let coordinates text =
+  let data = Bytes.fromString text
+  let lines = SourceLines.index data
+  let valid i =
+    let byte = Option.withDefault 0 (Bytes.get i data)
+    (byte >= 128 && byte < 192) || SourceLines.offset (SourceLines.at i lines) lines = Some i
+  Expect.isTrue "one-based Unicode source positions" (List.all valid (List.range 0 (Bytes.length data + 1)))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Code intelligence" [
+  Test.test "a moved declaration refreshes navigation without type work" revision,
+  Test.test "same-width replacement refreshes contract text" literal,
+  Test.test "a repeated request distinguishes source registries" warm,
+  Test.test "position queries use the innermost declaration" (fun _ -> indexed sample point),
+  Test.test "incoming calls preserve distinct definitions" (fun _ -> indexed sample calls),
+  Test.test "references include attached contracts" (fun _ -> indexed sample references),
+  Test.test "outline preserves module nesting" (fun _ ->
+    indexed "module Child =\n  let answer = 42" outline),
+  Test.test "reject duplicate module aliases" (fun _ ->
+    rejected "[0,2]" "[[\"x\",\"a\"],[\"x\",\"b\"]]"),
+  Test.test "reject endpoints inside a multibyte scalar" (fun _ -> rejected "[0,1]" "[]"),
+  Test.test "reject reversed endpoints" (fun _ -> rejected "[2,0]" "[]"),
+  Test.test "reject negative endpoints" (fun _ -> rejected "[-1,2]" "[]"),
+  Test.test "reject oversized endpoints" (fun _ -> rejected "[0,3]" "[]"),
+  Test.property "positions round trip on every UTF-8 boundary" Test.string coordinates
+]
