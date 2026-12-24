@@ -5,6 +5,8 @@ module ProjectInspection
 // source registry includes caller-assigned ids, labels, ownership and selection.
 internal opaque type Cache = {
   detail : Option Int,
+  diagnostics : String,
+  issues : List IndexCompletion.Issue,
   registry : String,
   revision : Int,
   view : IndexView.View
@@ -27,6 +29,14 @@ let operation text =
     | [item] -> Ok item
     | _ -> Err "expected one inspection operation"
   | _ -> Err "invalid inspection operation"
+
+issue : ScalarWorkspace.Diagnostic -> IndexCompletion.Issue
+let issue row = {
+  code = row.issue.code,
+  path = row.path,
+  range = { end = row.issue.span.finish, start = row.issue.span.start },
+  signature = row.issue.signature
+}
 
 collect : Option Int -> Run -> List IndexView.File -> List IndexView.Metadata -> Run * Result IndexView.View String
 let collect detail run files pending =
@@ -56,6 +66,8 @@ let assemble paths descriptor detail db =
       let (next, result) = collect detail checked [] metadata
       let store view = {
         detail = detail,
+        diagnostics = ProjectReply.checked checked,
+        issues = List.map issue checked.output.diagnostics,
         registry = descriptor,
         revision = Query.revision next.db,
         view = view
@@ -106,6 +118,71 @@ let cli paths descriptor db cache kind params =
     else
       rendered next ready (IndexQuery.run ready.view kind params [])
 
+// Only the speculative snapshot sees these edits. Preserve the original
+// database, including when the new source is syntactically invalid.
+let rename paths db cache file offset name =
+  match IndexRename.edits cache.view file offset name with
+  | Err reason -> Err reason
+  | Ok None -> Ok (Json.Array [||])
+  | Ok (Some change) ->
+    let edited = Dict.foldl FunctionalBackend.put db change.edits
+    let checked = FunctionalWorkspace.diagnostics paths paths edited
+    let entries = List.map (fun row -> row.meta) (Dict.values cache.view.files)
+    let (_, result) = collect None checked [] entries
+    match result with
+    | Err _ -> Err IndexRename.changed
+    | Ok after ->
+      IndexRename.verify cache.view after change (List.isEmpty checked.output.diagnostics)
+
+let number key row =
+  match ToolData.get key row with
+  | Json.Number n -> Result.withDefault (-1) (JsonNumber.toInt n)
+  | _ -> -1
+
+inspect : List String -> Database -> Cache -> Int -> Json.Value -> Result Json.Value String
+let inspect paths db cache id params =
+  let view = cache.view
+  let offset = number "offset" params
+  let start = number "start" params
+  let end = number "end" params
+  let action = ToolData.text "kind" params
+  if action = "Symbols" then
+    Ok (ToolWire.array identity (IndexQuery.symbols view true None (ToolData.text "search" params)))
+  else if action = "CompletionDocs" then
+    let data = ToolData.get "data" params
+    Ok (IndexCompletion.docs view (number "file" data) (ToolData.text "name" data))
+  else
+    match Dict.get id view.files with
+    | None -> Ok Json.Null
+    | Some file ->
+      match action with
+      | "Outline" -> Ok (ToolWire.array identity (IndexQuery.outline true file))
+      | "Hover" -> Ok (IndexEditor.hover view file offset)
+      | "Definition" -> Ok (IndexEditor.definition view file offset)
+      | "References" ->
+        Ok (IndexEditor.references view file offset (ToolData.get "declaration" params = Json.Boolean true))
+      | "Hints" -> Ok (IndexEditor.hints file start end)
+      | "Signature" -> Ok (IndexEditor.signature view file offset)
+      | "Complete" -> Ok (IndexCompletion.items view file offset)
+      | "Tokens" -> Ok (IndexTokens.tokens view file)
+      | "Prepare" -> Ok (IndexRename.prepare view file offset)
+      | "Rename" -> rename paths db cache file offset (ToolData.text "name" params)
+      | "Actions" -> Ok (IndexCompletion.actions view file start end cache.issues)
+      | _ -> Err "unknown editor inspection"
+
+let editor paths db cache params =
+  let result = inspect paths db cache (number "source" params) (ToolData.get "query" params)
+  let field =
+    match result with
+    | Ok value -> ("value", Json.toString value)
+    | Err reason -> ("problem", JsonText.string reason)
+  let reply = JsonText.object [
+    ("schemaVersion", "1"),
+    ("ok", JsonText.boolean (Result.isOk result)),
+    field
+  ]
+  (db, Some cache, reply)
+
 internal run : List String -> List String -> FunctionalBackend.Database -> Option Cache -> FunctionalBackend.Database * Option Cache * String
 let run paths arguments db prior =
   match arguments with
@@ -114,8 +191,17 @@ let run paths arguments db prior =
     | Err reason -> failed db reason
     | Ok (kind, params) ->
       let current = FunctionalBackend.members paths db
-      let (next, result) = prepare paths descriptor None current prior
+      let detail =
+        if kind = "Editor" && ToolData.get "standard" params = Json.Boolean true then
+          Some (number "source" params)
+        else
+          None
+      let (next, result) = prepare paths descriptor detail current prior
       match result with
       | Err reason -> failed next reason
-      | Ok cache -> cli paths descriptor next cache kind params
+      | Ok cache ->
+        match kind with
+        | "Diagnostics" -> (next, Some cache, cache.diagnostics)
+        | "Editor" -> editor paths next cache params
+        | _ -> cli paths descriptor next cache kind params
   | _ -> failed db "expected one inspection and a source registry"

@@ -6304,5 +6304,14 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   require an explicit compiler requirement. Do not reinterpret published source
   requirements when qualifying repository packages against a new compiler.
 
+- **D177 Code intelligence in the compiler workspace.** The Fai compiler
+  projects resolved names, scopes and display types for both `fai query` and
+  the language server. Each navigation result includes its source revision's
+  bytes. A workspace view can be reused only with the corresponding source
+  registry, including package identity, source ids and read-only flags. Rename
+  is speculative: recheck edited snapshots and compare bindings in source
+  order before returning changes. The historical `fai-ide` crate stays outside
+  the installed graph. CLI and LSP coordinates retain their respective units.
+
 To change a locked decision: update this log **and** the table in `AGENTS.md`,
 and note the migration in the affected decisions.

@@ -26,7 +26,7 @@ RELEASE = f"https://github.com/Krzysztof-Cieslak/fai/releases/download/v{PRODUCE
 RELEASE_FILES = ("metadata.json", "LICENSE")
 REFERENCE = frozenset({
     "fai-syntax", "fai-fmt", "fai-resolve", "fai-types", "fai-core", "fai-rc",
-    "fai-codegen", "fai-contracts", "fai-tests", "fai-test-cases",
+    "fai-codegen", "fai-contracts", "fai-ide", "fai-tests", "fai-test-cases",
 })
 
 

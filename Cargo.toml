@@ -39,7 +39,6 @@ default-members = [
     "crates/fai-package",
     "crates/fai-package-store",
     "crates/fai-db",
-    "crates/fai-ide",
     "crates/fai-clif-adapter",
     "crates/fai-runtime",
     "crates/fai-driver",

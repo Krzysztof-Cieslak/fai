@@ -1,18 +1,18 @@
-//! Native workspace reads. Fai supplies byte offsets and
-//! receives the compiler's values with a source table for cross-file spans.
+//! Resolve source ids from a Fai editor answer to native document URIs.
+//! Send each referenced snapshot once, even for many occurrences in one file.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use fai_db::SourceFile;
 use fai_driver::candidate;
-use fai_ide::repr::{SpanJson, SymbolRef};
+use fai_span::SourceId;
 use lsp_types::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::host::Host;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "kind")]
 pub(super) enum Query {
     Hover { offset: u32 },
@@ -27,130 +27,73 @@ pub(super) enum Query {
     Format { hunks: bool },
     Tokens,
     Outline,
+    Symbols { search: String },
 }
 
-struct Sources<'a> {
-    host: &'a Host,
-    files: BTreeMap<u32, Value>,
-}
-
-impl Sources<'_> {
-    fn span(&mut self, span: &SpanJson) -> Value {
-        let id = span.source.raw();
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.files.entry(id) {
-            let db = self.host.session.db();
-            if let Some(file) = db.source_file(span.source) {
-                let uri = if file.is_std(db) {
-                    self.host.standard.uri(file.path(db)).cloned()
-                } else {
-                    Url::from_file_path(self.host.root.join(file.path(db))).ok()
-                };
-                if let Some(uri) = uri {
-                    entry.insert(json!({
-                        "source":id, "uri":uri, "text":file.text(db),
-                        "readOnly":self.host.session.is_read_only(file),
-                    }));
-                }
+fn source_ids(value: &Value, ids: &mut BTreeSet<u32>) {
+    match value {
+        Value::Object(row) => {
+            if row.contains_key("byteStart")
+                && let Some(raw) = row.get("source").and_then(Value::as_u64)
+                && let Ok(id) = u32::try_from(raw)
+            {
+                ids.insert(id);
+            }
+            for child in row.values() {
+                source_ids(child, ids);
             }
         }
-        json!({"source":id, "byteStart":span.byte_start, "byteEnd":span.byte_end})
-    }
-
-    fn symbol(&mut self, value: &SymbolRef) -> Value {
-        json!({"span": self.span(&value.span), "name":value.name, "kind":value.kind,
-            "module":value.module,"signature":value.signature})
-    }
-
-    fn outline(&mut self, node: &fai_ide::OutlineNode) -> Value {
-        let mut result = self.symbol(&node.symbol);
-        result["children"] = Value::Array(node.children.iter().map(|n| self.outline(n)).collect());
-        result
-    }
-
-    fn finish(self, value: Value) -> Value {
-        let files = Value::Array(self.files.into_values().collect());
-        let mut fields = serde_json::Map::new();
-        fields.insert("files".into(), files);
-        fields.insert("value".into(), value);
-        Value::Object(fields)
+        Value::Array(items) => {
+            for child in items {
+                source_ids(child, ids);
+            }
+        }
+        _ => {}
     }
 }
 
 impl Host {
-    pub(super) fn symbols(&self, search: &str) -> Value {
-        let Ok(index) = candidate::analysis(&self.session) else { return Value::Null };
-        let mut sources = Sources { host: self, files: BTreeMap::new() };
-        let symbols = index.symbols(None, search, None).symbols;
-        let entries = symbols.iter().map(|symbol| sources.symbol(symbol)).collect();
-        sources.finish(Value::Array(entries))
+    fn snapshot(&self, id: u32) -> Option<Value> {
+        let db = self.session.db();
+        let file = db.source_file(SourceId::new(id))?;
+        let uri = if file.is_std(db) {
+            self.standard.uri(file.path(db)).cloned()?
+        } else {
+            Url::from_file_path(self.root.join(file.path(db))).ok()?
+        };
+        Some(json!({
+            "source":id, "uri":uri, "text":file.text(db),
+            "readOnly":self.session.is_read_only(file),
+        }))
     }
 
-    pub(super) fn inspect(&self, file: SourceFile, query: Query) -> Result<Value, String> {
-        let mut sources = Sources { host: self, files: BTreeMap::new() };
-        if let Query::Format { hunks } = query {
-            if self.session.is_read_only(file) {
+    pub(super) fn inspect(&self, file: Option<SourceFile>, query: Query) -> Result<Value, String> {
+        let value = if let Query::Format { hunks } = query {
+            let Some(file) = file.filter(|&f| !self.session.is_read_only(f)) else {
                 return Ok(Value::Null);
-            }
+            };
             let formatted = self.session.format(&[file]);
             let Some(output) = formatted.files.first() else { return Ok(Value::Null) };
-            let value = if hunks {
+            if hunks {
                 line_changes(file.text(self.session.db()), &output.formatted)
             } else {
                 json!(output.formatted)
-            };
-            return Ok(sources.finish(value));
-        }
-        let index = if matches!(query, Query::Outline) {
-            candidate::analysis(&self.session)?
+            }
         } else {
-            candidate::document(&self.session, file)?
+            candidate::editor_read(&self.session, file, &json!(query))?
         };
-        let value = match query {
-            Query::Hover { offset } => json!(index.hover(file, offset)),
-            Query::Signature { offset } => json!(index.signature_help(file, offset)),
-            Query::Complete { offset } => json!(index.completions(file, offset)),
-            Query::Hints { start, end } => json!(index.inlay_hints(file, start, end)),
-            Query::Definition { offset } => {
-                let Some(target) = index.definition(file, offset) else { return Ok(Value::Null) };
-                Value::Array(target.definitions.iter().map(|row| sources.span(&row.span)).collect())
-            }
-            Query::References { offset, declaration } => {
-                let locations = index.references(file, offset, declaration);
-                Value::Array(locations.iter().map(|row| sources.span(&row.span)).collect())
-            }
-            Query::Prepare { offset } => {
-                let Some(target) = index.prepare_rename(file, offset) else { return Ok(Value::Null) };
-                json!({"name":target.name,"span":sources.span(&target.span)})
-            }
-            Query::Rename { offset, name } => {
-                let locations = index.rename(file, offset, &name).map_err(|e| e.to_string())?;
-                Value::Array(locations.iter().map(|row| sources.span(&row.span)).collect())
-            }
-            Query::Actions { start, end } => {
-                let rows = index.code_actions(file, start, end);
-                Value::Array(rows.into_iter().map(|action| {
-                    let edits = action.edits.into_iter().map(|edit| {
-                        json!({"span":sources.span(&edit.span), "text":edit.new_text})
-                    }).collect::<Vec<_>>();
-                    json!({"title":action.title, "edits":edits})
-                }).collect())
-            }
-            Query::Outline => {
-                let rows = index.outline(file).outline;
-                Value::Array(rows.iter().map(|row| sources.outline(row)).collect())
-            }
-            Query::Tokens => Value::Array(index.tokens(file).iter().map(|token| {
-                json!({"offset":token.offset, "length":token.length, "kind":token.kind.index()})
-            }).collect()),
-            Query::Format { .. } => unreachable!("format does not query the index"),
-        };
-        Ok(sources.finish(value))
+        let mut ids = BTreeSet::new();
+        source_ids(&value, &mut ids);
+        let files = ids.into_iter().filter_map(|id| self.snapshot(id)).collect();
+        let mut packet = serde_json::Map::new();
+        packet.insert("files".into(), Value::Array(files));
+        packet.insert("value".into(), value);
+        Ok(Value::Object(packet))
     }
 }
 
 fn line_changes(original: &str, formatted: &str) -> Value {
     use similar::{DiffTag, TextDiff};
-
     let diff = TextDiff::from_lines(original, formatted);
     let lines = diff.new_slices();
     let changes = diff.ops().iter().filter_map(|op| {
@@ -162,4 +105,38 @@ fn line_changes(original: &str, formatted: &str) -> Value {
         })
     });
     Value::Array(changes.collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_nested_answer_requests_each_source_once() {
+        let value = json!([
+            {"span":{"source":9,"byteStart":0,"byteEnd":2},
+             "children":[{"span":{"source":4,"byteStart":1,"byteEnd":3}}]},
+            {"span":{"source":9,"byteStart":21,"byteEnd":23}}
+        ]);
+        let mut ids = BTreeSet::new();
+        source_ids(&value, &mut ids);
+        assert_eq!(ids, BTreeSet::from([4, 9]));
+    }
+
+    #[test]
+    fn a_contract_source_is_text_not_a_snapshot_reference() {
+        let mut ids = BTreeSet::new();
+        source_ids(
+            &json!({"source":"example: n = 3","span":{"file":"A.fai","byteStart":10}}),
+            &mut ids,
+        );
+        assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn a_large_source_id_cannot_wrap_to_a_different_file() {
+        let mut ids = BTreeSet::new();
+        source_ids(&json!({"source":4294967296_u64, "byteStart":0, "byteEnd":1}), &mut ids);
+        assert!(ids.is_empty());
+    }
 }

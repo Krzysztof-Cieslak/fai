@@ -141,7 +141,7 @@ fn type_at(tokens: &[(u32, u32, u32, u32)], text: &str, needle: &str) -> Option<
     tokens.iter().find(|t| t.0 == line && t.1 == ch).map(|t| t.3)
 }
 
-// Legend indices (see fai_ide::SEMANTIC_TOKEN_TYPES).
+// Legend indices (see IndexTokens.legend in the Fai language server).
 const KEYWORD: u32 = 0;
 const FUNCTION: u32 = 1;
 const TYPE: u32 = 3;

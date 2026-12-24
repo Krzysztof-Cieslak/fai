@@ -1,0 +1,82 @@
+module IndexTokens
+
+internal legend : List String
+let legend = [
+  "keyword",
+  "function",
+  "variable",
+  "type",
+  "typeParameter",
+  "enumMember",
+  "namespace",
+  "number",
+  "string",
+  "operator",
+  "comment"
+]
+
+// Index direct module receivers once in token order. Intervening comments
+// do not count; a longer qualifier has no single bare module receiver.
+let qualifiers tokens =
+  let step (previous, pending, pairs) (range, kind) =
+    if kind = "Comment" then
+      (previous, pending, pairs)
+    else
+      let marked =
+        match pending with
+        | Some start -> Dict.insert start range.start pairs
+        | None -> pairs
+      let next = if kind = "Dot" then previous else None
+      (if kind = "UpperIdent" then Some range.start else None, next, marked)
+  let (_, _, pairs) = List.foldl step (None, None, Dict.empty) tokens
+  pairs
+
+let classes view doc =
+  let namespace acc span = Dict.insert span.start 6 acc
+  let imports =
+    List.foldl (fun acc entry -> List.foldl namespace acc entry.pieces) Dict.empty doc.imports
+  let pairs = qualifiers doc.tokens
+  let mark acc site =
+    let kind =
+      if Dict.member site.key view.constructors then
+        Some 5
+      else
+        Option.map (fun binding ->
+          if binding.item.function then 1 else 2) (Dict.get site.key view.definitions)
+    match kind with
+    | None -> acc
+    | Some tag ->
+      let direct = Dict.get site.full.start pairs = Some site.range.start
+      let next = if direct then namespace acc site.full else acc
+      Dict.insert site.range.start tag next
+  List.foldl (fun acc entry -> List.foldl mark acc entry.references) imports doc.definitions
+
+let classify table start kind =
+  match kind with
+  | "Module" | "Import" | "Let" | "Type" | "Interface" | "Match" | "With" | "If" | "Then" | "Else" | "Fun" | "Public" | "Example" | "Forall" | "As" ->
+    0
+  | "Int" | "Float" -> 7
+  | "String" | "Char" -> 8
+  | "Operator" | "Arrow" | "Equals" | "Pipe" | "ColonColon" -> 9
+  | "TypeVar" -> 4
+  | "Comment" -> 10
+  | "LowerIdent" -> Dict.getOr 2 start table
+  | "UpperIdent" -> Dict.getOr 3 start table
+  | _ -> -1
+
+internal tokens : IndexView.View -> IndexView.File -> Json.Value
+let tokens view file =
+  let table = classes view file.doc
+  let piece (range, kind) =
+    let token = classify table range.start kind
+    if token < 0 then
+      []
+    else
+      [
+        ToolWire.object [
+          ("offset", ToolWire.number range.start),
+          ("length", ToolWire.number (IndexDocument.width range)),
+          ("kind", ToolWire.number token)
+        ]
+      ]
+  ToolWire.array identity (List.concatMap piece file.doc.tokens)

@@ -205,6 +205,19 @@ let tests = Test.describe "workspace requests" [
       ""
     ])),
   Test.test "reject search without a pattern" (fun _ -> rejected "search" source),
+  Test.test "reject inspection without a source registry" (fun _ ->
+    rejected "inspect" (List.append source ["argument", "{\"Symbols\":{}}"])),
+  Test.test "reject inspection with a third argument" (fun _ ->
+    rejected "inspect" (List.append source [
+      "argument",
+      "{\"Symbols\":{}}",
+      "argument",
+      "[]",
+      "argument",
+      "surplus"
+    ])),
+  Test.test "inspection cannot stream separate documents" (fun _ ->
+    rejected "inspect" (List.append source ["argument", "{}", "argument", "[]", "events"])),
   Test.test "reject a malformed retained document identity" (fun _ ->
     rejected "describe" (List.append source ["known", "bad"])),
   Test.test "reject unknown embedded document requests" (fun _ ->

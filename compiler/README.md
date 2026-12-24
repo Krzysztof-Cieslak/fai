@@ -58,6 +58,12 @@ source bytes as well as its rendered symbol data, so an edit inside an
 unchanged span can update the text returned by `fai query docs`.
 `IndexQuery` resolves names and one-based Unicode-scalar coordinates, walks
 call and dependency graphs and renders the public CLI results.
+`IndexEditor` uses the same bindings for hover, definitions, references,
+signature help and inlay hints. `IndexTokens` classifies resolved occurrences.
+`IndexCompletion` applies package visibility and lexical scope to completions
+and fixes. `IndexRename` edits a separate database snapshot, then compares
+binding identities in source order. The active snapshot remains available
+after successful and rejected renames.
 
 The bootstrap builds use the checked-in source files in `src/vendor`, with
 release commits and checksums in `vendor.json`. They are ordinary compiler
@@ -672,12 +678,10 @@ first-use order. The capability query follows these edges transitively,
 including through standard modules, and retains nested interface names.
 `TypeSearch` parses a type pattern and
 compares its shape against the visible schemes, including repeated variables
-and open records. The host projects these observations into the existing
-query and LSP response types. A rename is rechecked on a speculative source
-selection before any edits are returned.
+and open records. CLI and editor projections run in the compiler workspace.
+The host attaches native URIs and source text to the requested locations.
 
-Identical requests share an immutable client index. After an edit, the
-service returns full documents only for changed views. A changed callee
+Identical requests share an immutable workspace view. A changed callee
 can therefore update its caller's inferred types even when that caller's
 source bytes stayed identical. Comments can move positions independently of
 type and native work. A library build starts at the selected public and

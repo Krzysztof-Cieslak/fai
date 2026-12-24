@@ -346,8 +346,10 @@ The native Cargo graph has explicit default members. `check-graph` rejects
 the old language phases and `rust-reference`, including test dependencies.
 The [host](../crates/fai-driver/src/candidate.rs) reads the diagnostic
 catalogue, verifies the installed SDK and translates Fai responses to native
-CLI, daemon and editor protocols. `fai-db` stores workspace inputs and the
-authenticated standard sources. `fai-ide` supplies shared result types.
+CLI, daemon and editor transports. `fai-db` stores workspace inputs and the
+authenticated standard sources. Fai CLI and editor requests share the
+compiler's navigation queries. The historical `fai-ide` crate is excluded
+from the native graph and compiler build inputs.
 The Fai compiler owns language queries, inference, lowering, optimization,
 ownership, native instructions and test synthesis. It compares exported
 declarations for package publication as well.

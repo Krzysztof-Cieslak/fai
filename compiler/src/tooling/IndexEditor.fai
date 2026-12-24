@@ -1,0 +1,214 @@
+module IndexEditor
+
+internal type Occurrence = {
+  key : String,
+  name : String,
+  range : IndexDocument.Range,
+  ty : Option String
+}
+
+let occurrence range key name ty = { key = key, name = name, range = range, ty = ty }
+
+let inItem offset item =
+  let contains = IndexDocument.contains offset
+  if not (contains item.span || contains item.signature) then
+    None
+  else
+    match List.find (fun local -> contains local.range) item.locals with
+    | Some local -> Some (occurrence local.range local.key local.name local.ty)
+    | None ->
+      match List.find (fun site -> contains site.full) item.references with
+      | Some site ->
+        let expression = List.find (fun row -> row.range = site.full) item.expressions
+        let ty = Option.map (fun row -> row.ty) expression
+        Some (occurrence site.range site.key site.name ty)
+      | None ->
+        if IndexView.contract item.key then
+          None
+        else
+          let selected = List.find contains [item.name, item.annotation]
+          Option.map (fun range ->
+            occurrence range item.key (IndexView.bare item.key) item.ty) selected
+
+let first offset pending =
+  match pending with
+  | [] -> None
+  | item :: rest ->
+    match inItem offset item with
+    | None -> first offset rest
+    | found -> found
+
+internal find : IndexView.File -> Int -> Option Occurrence
+let find file offset =
+  match first offset file.doc.definitions with
+  | Some found -> Some found
+  | None ->
+    let variant =
+      List.find (fun row -> IndexDocument.contains offset row.name) file.doc.constructors
+    Option.map (fun row -> occurrence row.name row.key (IndexView.bare row.key) row.ty) variant
+
+let expressionAt doc offset =
+  let consider best expr =
+    if not (IndexDocument.contains offset expr.range) then
+      best
+    else
+      match best with
+      | None -> Some expr
+      | Some old ->
+        if IndexDocument.width old.range <= IndexDocument.width expr.range then best else Some expr
+  List.foldl (fun best item -> List.foldl consider best item.expressions) None doc.definitions
+
+let hoverResult file range ty extra =
+  ToolWire.object (("span", IndexView.editorSpan file range) :: ("type", ToolWire.tagged "display" (Json.String (IndexView.display ty))) :: extra)
+
+internal hover : IndexView.View -> IndexView.File -> Int -> Json.Value
+let hover view file offset =
+  let expression = expressionAt file.doc offset
+  match find file offset with
+  | None ->
+    match expression with
+    | None -> Json.Null
+    | Some expr -> hoverResult file expr.range expr.ty []
+  | Some hit ->
+    let binding = Dict.get hit.key view.definitions
+    let name = Option.withDefault hit.name (Option.map IndexView.name binding)
+    let docs = Option.withDefault [] (Option.map IndexView.documentation binding)
+    let range =
+      match expression with
+      | Some expr ->
+        if expr.range.end = hit.range.end && expr.range.start <= hit.range.start && expr.ty = Option.withDefault "" hit.ty then
+          expr.range
+        else
+          hit.range
+      | None -> hit.range
+    let inferred =
+      match hit.ty with
+      | Some _ -> hit.ty
+      | None -> Option.andThen (fun target -> target.item.ty) binding
+    match inferred with
+    | Some ty -> hoverResult file range ty (("name", Json.String name) :: docs)
+    | None -> Json.Null
+
+let localSite file key =
+  let choose best binder =
+    if binder.key <> key then
+      best
+    else
+      match best with
+      | None -> Some binder.range
+      | Some old -> if IndexDocument.order old binder.range < 0 then best else Some binder.range
+  let found =
+    List.foldl (fun best item -> List.foldl choose best item.locals) None file.doc.definitions
+  Option.map (IndexView.editorSpan file) found
+
+let site view file key =
+  match Dict.get key view.definitions with
+  | Some target -> Some (IndexView.editorSpan target.file target.item.span)
+  | None ->
+    match Dict.get key view.constructors with
+    | Some variant -> Some (IndexView.editorSpan variant.file variant.item.span)
+    | None -> localSite file key
+
+internal definition : IndexView.View -> IndexView.File -> Int -> Json.Value
+let definition view file offset =
+  let imported = List.find (fun entry -> IndexDocument.contains offset entry.range) file.doc.imports
+  let target =
+    match imported with
+    | Some entry ->
+      Option.map (fun source ->
+        IndexView.editorSpan source source.doc.header) (IndexView.provider view entry.target)
+    | None -> Option.andThen (fun hit -> site view file hit.key) (find file offset)
+  match target with
+  | Some value -> Json.Array [| value |]
+  | None -> Json.Null
+
+internal locations : List IndexView.Site -> Json.Value
+let locations sites = ToolWire.array (fun row -> IndexView.editorSpan row.file row.range) sites
+
+internal references : IndexView.View -> IndexView.File -> Int -> Bool -> Json.Value
+let references view file offset declarations =
+  match find file offset with
+  | None -> Json.Array [||]
+  | Some hit -> locations (IndexView.uses view hit.key declarations true)
+
+internal hints : IndexView.File -> Int -> Int -> Json.Value
+let hints file first after =
+  let add result binder =
+    let offset = binder.range.end
+    match binder.ty with
+    | Some ty ->
+      if first <= offset && offset <= after then
+        Set.insert (offset, ": " ++ IndexView.display ty) result
+      else
+        result
+    | None -> result
+  let items =
+    List.foldl (fun result item -> List.foldl add result item.locals) Set.empty file.doc.definitions
+  let row (offset, label) = ToolWire.object [
+    ("offset", ToolWire.number offset),
+    ("label", Json.String label)
+  ]
+  ToolWire.array row (Set.toList items)
+
+// Parameter label spans use UTF-16 offsets even with UTF-8 document positions.
+let utf16 bytes i count =
+  if i = Bytes.length bytes then
+    count
+  else
+    let byte = Bytes.unsafeGet i bytes
+    let units = if byte >= 240 then 2 else if byte < 128 || byte >= 192 then 1 else 0
+    utf16 bytes (i + 1) (count + units)
+
+let length text = utf16 (Bytes.fromString text) 0 0
+
+let words bytes i =
+  if i = Bytes.length bytes then
+    true
+  else
+    let b = Bytes.unsafeGet i bytes
+    let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+    letter && words bytes (i + 1)
+
+let callee view doc call =
+  match Dict.get call.key view.definitions with
+  | Some binding -> IndexView.name binding ++ " : "
+  | None ->
+    if call.name <> "" then
+      call.name ++ " : "
+    else
+      let head = IndexDocument.text doc call.head
+      if words (Bytes.fromString head) 0 then head ++ " : " else ""
+
+let signatureResult view doc offset call =
+  let prefix = callee view doc call
+  let add (text, start, parameters) param =
+    let piece = IndexView.display param
+    let end = start + length piece
+    let range = ToolWire.object [("start", ToolWire.number start), ("end", ToolWire.number end)]
+    (text ++ piece ++ " -> ", end + 4, range :: parameters)
+  let (label, _, reversed) = List.foldl add (prefix, length prefix, []) call.parameters
+  let prior = List.length (List.filter (fun arg -> arg.end < offset) call.arguments)
+  let count = List.length call.parameters
+  ToolWire.object [
+    ("label", Json.String (label ++ IndexView.display call.ty)),
+    ("parameters", ToolWire.array identity (List.reverse reversed)),
+    ("active_parameter", ToolWire.number (if prior < count then prior else count - 1))
+  ]
+
+internal signature : IndexView.View -> IndexView.File -> Int -> Json.Value
+let signature view file offset =
+  let choose best call =
+    let site = call.range
+    let possible =
+      site.start <= offset && not (List.isEmpty call.parameters) && (not (List.isEmpty call.arguments) || offset > site.end)
+    if possible && (offset <= site.end || String.trim (IndexDocument.slice file.doc.bytes site.end offset) = "") then
+      match best with
+      | None -> Some call
+      | Some old ->
+        if IndexDocument.width old.range > IndexDocument.width site then best else Some call
+    else
+      best
+  let call =
+    List.foldl (fun current entry ->
+      List.foldl choose current entry.calls) None file.doc.definitions
+  ToolWire.option (signatureResult view file.doc offset) call

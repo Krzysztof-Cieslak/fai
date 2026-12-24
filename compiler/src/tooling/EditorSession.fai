@@ -245,7 +245,7 @@ let loop console state =
 internal serve : Console -> Json.Value -> Unit / { Console }
 let serve console input =
   let settings = EditorInitialize.settings (EditorJson.get "params" input)
-  let capabilities = EditorInitialize.capabilities settings (EditorJson.get "legend" input)
+  let capabilities = EditorInitialize.capabilities settings
   let _ = ToolWire.reply console (Ok capabilities)
   loop console {
     examples = Dict.empty,

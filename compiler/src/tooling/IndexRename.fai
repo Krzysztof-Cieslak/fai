@@ -1,0 +1,158 @@
+module IndexRename
+
+internal type Change = {
+  edits : Dict String Bytes,
+  key : String,
+  name : String,
+  replacement : String,
+  sites : List IndexView.Site
+}
+
+let unsupported =
+  "select a user-defined identifier; operators, record puns, and as-pattern binders cannot be renamed by token replacement"
+
+let invalid =
+  "the new name must be a non-keyword identifier in the same value or constructor namespace"
+
+internal changed : String
+let changed =
+  "rename would change name resolution or duplicate a declaration; all affected references must keep their binding"
+
+let identifier kind = kind = "LowerIdent" || kind = "UpperIdent"
+
+let editable view file hit =
+  let writable meta = not meta.standard && not meta.readOnly
+  match Dict.get hit.key view.definitions with
+  | Some entry -> writable entry.file.meta
+  | None ->
+    match Dict.get hit.key view.constructors with
+    | Some variant -> writable variant.file.meta
+    | None ->
+      let matching row = List.filter (fun binder -> binder.key = hit.key) row.locals
+      let locals = List.concatMap matching file.doc.definitions
+      not (List.isEmpty locals) && List.all (fun binder -> binder.editable) locals
+
+let target view file offset =
+  match IndexEditor.find file offset with
+  | None -> None
+  | Some hit ->
+    let token (range, kind) = range = hit.range && identifier kind
+    if editable view file hit && List.any token file.doc.tokens then Some hit else None
+
+internal prepare : IndexView.View -> IndexView.File -> Int -> Json.Value
+let prepare view file offset =
+  match target view file offset with
+  | None -> Json.Null
+  | Some hit -> ToolWire.object [
+    ("name", Json.String hit.name),
+    ("span", IndexView.editorSpan file hit.range)
+  ]
+
+let upper b = b >= 65 && b <= 90
+
+let validBytes bytes i =
+  if i >= Bytes.length bytes then
+    true
+  else
+    let byte = Bytes.unsafeGet i bytes
+    let digit = i > 0 && byte >= 48 && byte <= 57
+    let word = upper byte || (byte >= 97 && byte <= 122) || byte = 95 || digit
+    word && validBytes bytes (i + 1)
+
+let validName constructor name =
+  let bytes = Bytes.fromString name
+  not (List.member name [
+    "",
+    "_",
+    "true",
+    "false"
+  ]) && validBytes bytes 0 && upper (Bytes.unsafeGet 0 bytes) = constructor
+
+// Retain the unedited spans for the LSP reply. Construct each speculative
+// file in a single join, with all offsets measured in the original source.
+let edit old replacement source ranges =
+  let step (i, pieces, valid) range =
+    let matches = i <= range.start && IndexDocument.slice source range.start range.end = old
+    (range.end, replacement :: Bytes.slice i range.start source :: pieces, valid && matches)
+  let (after, pieces, valid) = List.foldl step (0, [], true) ranges
+  if valid then
+    Some (Bytes.concatMany (List.reverse (Bytes.slice after (Bytes.length source) source :: pieces)))
+  else
+    None
+
+let replacements sites old name =
+  let add acc site =
+    let path = site.file.doc.path
+    let (_, items) = Dict.getOr (site.file.doc.bytes, []) path acc
+    Dict.insert path (site.file.doc.bytes, site.range :: items) acc
+  let byFile = List.foldl add Dict.empty (List.reverse sites)
+  let replacement = Bytes.fromString name
+  let update path (bytes, ranges) result =
+    match (result, edit old replacement bytes ranges) with
+    | (Some prior, Some text) -> Some (Dict.insert path text prior)
+    | _ -> None
+  Dict.foldl update (Some Dict.empty) byFile
+
+internal edits : IndexView.View -> IndexView.File -> Int -> String -> Result (Option Change) String
+let edits view file offset name =
+  match target view file offset with
+  | None -> Err unsupported
+  | Some hit ->
+    if not (validName (Dict.member hit.key view.constructors) name) then
+      Err invalid
+    else if hit.name = name then
+      Ok None
+    else
+      let sites = IndexView.uses view hit.key true true
+      let (parent, _) = IndexView.split hit.key
+      let replacement = if String.contains hit.key "$local$" then hit.key else parent ++ "." ++ name
+      match replacements sites hit.name name with
+      | None -> Err unsupported
+      | Some copies ->
+        Ok (Some {
+          edits = copies,
+          key = hit.key,
+          name = name,
+          replacement = replacement,
+          sites = sites
+        })
+
+let renamed old new key =
+  let count = String.length old
+  if key = old then
+    new
+  else if String.take (count + 7) key = old ++ "$local$" then new ++ String.drop count key else key
+
+// Compare in source order. Sorting by symbol name would pair different
+// definitions when the new name sorts across a sibling.
+internal sameBindings : IndexDocument.Document -> IndexDocument.Document -> String -> String -> Bool
+let sameBindings before after old new =
+  let actual row = row.key
+  let expected row = renamed old new row.key
+  let same (left, right) =
+    expected left = right.key && List.map expected left.locals = List.map actual right.locals && List.map expected left.references = List.map actual right.references
+  before.root = after.root && List.length before.definitions = List.length after.definitions && List.map expected before.constructors = List.map actual after.constructors && List.all same (List.zip before.definitions after.definitions)
+
+internal verify : IndexView.View -> IndexView.View -> Change -> Bool -> Result Json.Value String
+let verify before after change valid =
+  let check file =
+    if file.meta.standard then
+      true
+    else
+      match Dict.get file.meta.id after.files with
+      | None -> false
+      | Some updated -> sameBindings file.doc updated.doc change.key change.replacement
+  match change.sites with
+  | [] -> Err unsupported
+  | first :: _ ->
+    match Dict.get first.file.meta.id after.files with
+    | None -> Err changed
+    | Some file ->
+      let token (range, kind) =
+        range.start = first.range.start && IndexDocument.width range = String.length change.name && identifier kind
+      if not (List.any token file.doc.tokens) then
+        Err invalid
+      else if not valid || not (List.all check (Dict.values before.files)) then
+        Err changed
+      else
+        Ok (IndexEditor.locations change.sites)

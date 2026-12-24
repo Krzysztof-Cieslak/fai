@@ -1920,7 +1920,8 @@ type or function definition.
 | `fai-resolve` / `fai-types` | Scoped module/alias lookup, visibility, identity-preserving re-exports, public-signature resolution |
 | `fai-core` / `fai-codegen` / wire formats | Context-correct definition IDs, symbols, ABI/cache boundaries |
 | `fai-cli` | Consistent root/target/context selection, commands, transactions, structured results |
-| `fai-server` / `fai-lsp` / `fai-ide` | Snapshot publication, async restore, context-aware navigation/completion/diagnostics |
+| `fai-server` / `fai-lsp` | Native snapshot publication, asynchronous restoration and editor transport |
+| `compiler/src/tooling` | Package-aware navigation, completion, diagnostics and editor restore generations |
 | CI/package scripts | Read manifests for dependency-aware selection; keep CI-only settings separate |
 
 The self-built Fai solver receives immutable, target-specific candidate

@@ -7,7 +7,7 @@ publish = false
 license.workspace = true
 
 [features]
-rust-reference = ["fai-driver/rust-reference", "fai-ide/rust-reference"]
+rust-reference = ["fai-driver/rust-reference"]
 
 [dependencies]
 fai-db.workspace = true
@@ -15,7 +15,6 @@ fai-driver.workspace = true
 fai-package.workspace = true
 fai-span.workspace = true
 crossbeam-channel.workspace = true
-fai-ide.workspace = true
 fai-diagnostics.workspace = true
 camino.workspace = true
 serde.workspace = true

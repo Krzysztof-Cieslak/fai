@@ -26,7 +26,7 @@ fai-syntax = { workspace = true, optional = true }
 fai-fmt = { workspace = true, optional = true }
 fai-resolve = { workspace = true, optional = true }
 fai-types = { workspace = true, optional = true }
-fai-ide.workspace = true
+fai-ide = { workspace = true, optional = true }
 fai-core = { workspace = true, optional = true }
 fai-rc = { workspace = true, optional = true }
 fai-codegen = { workspace = true, optional = true }

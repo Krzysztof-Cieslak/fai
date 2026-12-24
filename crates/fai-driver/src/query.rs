@@ -1,9 +1,5 @@
-//! The `fai query` command: dispatch to the `fai-ide` code-intelligence engine.
-//!
-//! The driver owns a thin [`QueryRequest`] so clients (the CLI, later the daemon)
-//! map their own argument types onto it without `fai-ide` depending on clap. Each
-//! command produces a typed `fai-ide` result, serialized here into a
-//! [`QueryResult`] (JSON plus a human rendering).
+//! CLI and daemon request types for read-only compiler workspace queries.
+//! The installed Fai compiler resolves targets and renders the result.
 
 #[cfg(feature = "rust-reference")]
 use fai_ide::ListOpts;

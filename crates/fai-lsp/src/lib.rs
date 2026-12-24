@@ -76,9 +76,7 @@ pub fn serve_with_options(
 ) -> Result<(), Box<dyn Error>> {
     let (id, params) = connection.initialize_start()?;
     let mut tool = Tool::start("lsp")?;
-    let init: Value = tool.exchange(&json!({
-        "params": params, "legend": fai_ide::SEMANTIC_TOKEN_TYPES,
-    }))?;
+    let init: Value = tool.exchange(&json!({ "params": params }))?;
     connection.initialize_finish(id, init)?;
     let mut host = Host::new(root, options)?;
     let start = host.ready();

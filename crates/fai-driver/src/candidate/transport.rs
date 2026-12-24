@@ -18,13 +18,7 @@ use super::installation::Installation;
 use crate::{NativeDeps, Session};
 
 #[derive(Clone)]
-pub(crate) struct Connection(Option<Arc<Channel>>);
-
-#[derive(Default)]
-struct Channel {
-    worker: Mutex<Option<Worker>>,
-    index: super::index::Cache,
-}
+pub(crate) struct Connection(Option<Arc<Mutex<Option<Worker>>>>);
 
 impl Connection {
     pub(crate) fn open() -> Self {
@@ -32,11 +26,7 @@ impl Connection {
     }
 
     fn worker(&self) -> Result<&Mutex<Option<Worker>>, String> {
-        self.0.as_ref().map(|c| &c.worker).ok_or_else(|| "no compiler workspace".into())
-    }
-
-    pub(super) fn index(&self) -> Result<&super::index::Cache, String> {
-        self.0.as_ref().map(|c| &c.index).ok_or_else(|| "no compiler workspace".into())
+        self.0.as_deref().ok_or_else(|| "no compiler workspace".into())
     }
 }
 
@@ -56,13 +46,12 @@ pub(crate) struct Request<'a> {
     pub entry: Option<SourceFile>,
     pub args: &'a [String],
     pub native: Option<&'a NativeDeps>,
-    pub known: Vec<&'a str>,
     pub events: bool,
 }
 
 impl<'a> Request<'a> {
     pub fn new(kind: &'static str, selection: &'a [SourceFile]) -> Self {
-        Self { kind, selection, entry: None, args: &[], native: None, known: vec![], events: false }
+        Self { kind, selection, entry: None, args: &[], native: None, events: false }
     }
 }
 
@@ -169,6 +158,7 @@ fn standard_inputs(db: &dyn Db) -> impl Iterator<Item = (String, SourceFile)> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn fingerprint(
     session: &Session,
     request: &Request<'_>,
@@ -468,10 +458,6 @@ impl Worker {
         if request.events {
             field(&mut frame, "events")?;
         }
-        for digest in &request.known {
-            field(&mut frame, "known")?;
-            field(&mut frame, digest)?;
-        }
         for arg in request.args {
             field(&mut frame, "argument")?;
             field(&mut frame, arg)?;
@@ -555,7 +541,9 @@ impl Detached {
 }
 
 pub(super) fn request(session: &Session, request: Request<'_>) -> Result<Response, String> {
-    with_overlays(session, request, &BTreeMap::new(), None)
+    // Snapshot collection can be cancelled. Finish it before locking the process.
+    let inputs = sources(session, &request)?;
+    send_request(session, request, inputs)
 }
 
 /// Attach client-local source ids and display paths to the compiler's stable
@@ -563,7 +551,7 @@ pub(super) fn request(session: &Session, request: Request<'_>) -> Result<Respons
 pub(super) fn inspect(
     session: &Session,
     operation: &impl serde::Serialize,
-) -> Result<Value, String> {
+) -> Result<Response, String> {
     let files = session.user_files();
     let mut job = Request::new("inspect", &files);
     let inputs = sources(session, &job)?;
@@ -589,31 +577,13 @@ pub(super) fn inspect(
         serde_json::to_string(&registry).map_err(|error| error.to_string())?,
     ];
     job.args = &args;
-    send_request(session, job, inputs, None).map(|response| response.data)
-}
-
-pub(super) fn with_overlays(
-    session: &Session,
-    request: Request<'_>,
-    overlays: &BTreeMap<SourceId, String>,
-    progress: Option<Progress<'_>>,
-) -> Result<Response, String> {
-    // Read every overlay before taking the process lock. Cancellation during
-    // snapshot collection cannot publish half a request or poison the channel.
-    let mut inputs = sources(session, &request)?;
-    for input in &mut inputs {
-        if let Some(text) = overlays.get(&input.file.source(session.db())) {
-            input.text = text;
-        }
-    }
-    send_request(session, request, inputs, progress)
+    send_request(session, job, inputs)
 }
 
 fn send_request(
     session: &Session,
     request: Request<'_>,
     inputs: Vec<Input<'_>>,
-    progress: Option<Progress<'_>>,
 ) -> Result<Response, String> {
     let kit = super::current().ok_or("no active Fai compiler")?;
     let slot = session.candidate.worker()?;
@@ -622,7 +592,7 @@ fn send_request(
         *slot = Some(Worker::spawn(kit, session).map_err(|e| e.to_string())?);
     }
     let worker = slot.as_mut().ok_or("compiler failed to start")?;
-    let result = worker.stage(&request, inputs).and_then(|job| worker.perform(job, progress));
+    let result = worker.stage(&request, inputs).and_then(|job| worker.perform(job, None));
     if result.is_err() {
         // Never retry a request that could already have executed user code.
         // Reconstructing the next revision from its full snapshot is safe.
