@@ -1,0 +1,66 @@
+module ObjectStoreTests
+
+publish : Bytes -> Bool -> Test.Context -> Test.Check / { Clock, FileSystem }
+let publish prior same ctx =
+  let fs = ctx.runtime.fs
+  let path = Path.join ctx.tempRoot (Result.withDefault Path.empty (Path.fromString "object"))
+  let bytes = ObjectStore.pack "one" (Bytes.fromString "payload")
+  let first = fs.writeBytes path prior
+  let original = fs.metadata path
+  let written = ObjectStore.publish fs ctx.runtime.clock ctx.tempRoot path bytes
+  let updated = fs.metadata path
+  let current = fs.readBytes path 4096
+  match (first, original, written, updated, current) with
+  | (Ok _, Ok a, Ok _, Ok b, Ok value) ->
+    Expect.isTrue "preserve the winning file; replace only damaged cache contents" (value = bytes && (a.identity = b.identity) = same)
+  | (_, _, Err reason, _, _) -> Expect.fail reason
+  | _ -> Expect.fail "missing cache artifact"
+
+let failure kind code =
+  let problem = FileSystem.error kind "persistTemporary" None "cache collision"
+  { problem with nativeCode = Some code }
+
+let denied = failure FileSystem.PermissionDenied 5
+
+let sharing = failure FileSystem.IoFailure 32
+
+let missing = Err (failure FileSystem.NotFound 2)
+
+let exists = failure FileSystem.AlreadyExists 183
+
+let entry = Bytes.fromString "packed"
+
+let expect windows replacing delay cause current expected =
+  let result = ObjectStore.collision windows replacing delay cause entry current
+  Expect.isTrue "cache collision must be resolved without replaying compilation" (result = expected)
+
+tests : Test.Suite Test.Context { Clock, FileSystem }
+let tests = Test.describe "Object cache publication" [
+  Test.test "a concurrent writer installed the exact entry first" (fun ctx ->
+    publish (ObjectStore.pack "one" (Bytes.fromString "payload")) true ctx),
+  Test.test "repair a truncated entry" (fun ctx -> publish (Bytes.fromString "partial") false ctx),
+  Test.test "repair an entry for another key" (fun ctx ->
+    publish (ObjectStore.pack "two" (Bytes.fromString "payload")) false ctx),
+  Test.test "accept identical data after Windows access denial" (fun _ ->
+    expect true false 1 denied (Ok entry) ObjectStore.Installed),
+  Test.test "retry the same transfer while the temporary is busy" (fun _ ->
+    expect true false 1 denied missing (ObjectStore.Wait 1)),
+  Test.test "the last sharing violation wait is bounded" (fun _ ->
+    expect true true 32 sharing missing (ObjectStore.Wait 32)),
+  Test.test "return a persistent denial" (fun _ ->
+    expect true false 64 denied missing ObjectStore.Stop),
+  Test.test "a locked winner may still be closing" (fun _ ->
+    expect true false 2 exists (Err sharing) (ObjectStore.Wait 2)),
+  Test.test "a repair race can finish while a reader is active" (fun _ ->
+    expect true true 4 sharing (Ok entry) ObjectStore.Installed),
+  Test.test "Unix error codes do not imply Windows contention" (fun _ ->
+    expect false false 1 denied (Ok entry) ObjectStore.Stop),
+  Test.test "check cancellation even when another process published" (fun _ ->
+    expect true false 1 (failure FileSystem.Cancelled 5) (Ok entry) ObjectStore.Stop),
+  Test.test "do not retry a cancelled verification" (fun _ ->
+    expect true true 1 sharing (Err (failure FileSystem.Cancelled 0)) ObjectStore.Stop),
+  Test.test "replace an oversized entry once" (fun _ ->
+    expect true false 1 exists (Err (failure FileSystem.TooLarge 0)) ObjectStore.Repair),
+  Test.test "reject unrelated filesystem errors" (fun _ ->
+    expect true false 1 (failure FileSystem.IoFailure 1117) (Ok entry) ObjectStore.Stop)
+]

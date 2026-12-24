@@ -7,8 +7,8 @@ internal type Request = {
   tools : ObjectStore.Tools
 }
 
-internal run : FileSystem -> ProcessHost.Process -> Request -> String / { FileSystem, ProcessHost.Process }
-let run fs process request =
+internal run : FileSystem -> Clock -> ProcessHost.Process -> Request -> String / { Clock, FileSystem, ProcessHost.Process }
+let run fs clock process request =
   match SourceDriver.load fs request.input with
   | Err error -> SourceDriver.failure error
   | Ok bytes ->
@@ -18,7 +18,7 @@ let run fs process request =
       match KernelQueries.prepare request.reuse text with
       | Err error -> SourceDriver.failure error
       | Ok (batch, owned) ->
-        match ObjectStore.compile fs process request.tools request.directory batch with
+        match ObjectStore.compile fs clock process request.tools request.directory batch with
         | Err error -> SourceDriver.failure error
         | Ok artifact ->
           JsonText.object (("schemaVersion", "1") :: ("owned", owned) :: ObjectStore.fields artifact)
