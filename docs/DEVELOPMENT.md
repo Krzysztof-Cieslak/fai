@@ -490,17 +490,22 @@ separately with `--release` to check the fully optimized runtime.
 Compiler jobs exclude `packages/` from their checkout. The platform matrix
 activates the verified CLI on PATH and exports
 `FAI_BOOTSTRAP_TEST_CLIENT` for native host tests. `scripts/ci_tests.py` runs
-three independent groups on each runner and reports elapsed time per group.
+four independent groups on each runner and reports elapsed time per group.
 
 | Group | Work |
 |---|---|
-| Native | nextest, Linux doctests and test inventory checks, optimized task migration, launcher and relocation |
-| Compiler | Fai compiler, ownership, standard library, samples, incremental checks and Linux optimization controls |
-| Integrations | Filesystem, release archive and relocated compiler fixtures |
+| Native | nextest, Linux doctests and test inventory checks, launcher and relocation |
+| Compiler | The complete named compiler suite with source-site checks |
+| Execution | Ownership, standard library, samples, incremental checks and Linux optimization controls |
+| Integrations | Filesystem, release archive, relocated compiler fixtures and optimized task migration |
 
 Commands within each group run in order. A failure stops its group and fails
 the job. Other groups finish and keep their reports. Separate Fai runtime
-directories isolate the groups' daemon state.
+directories isolate the groups' daemon state. The launcher smoke test uses the
+executable Cargo already builds for the launcher's integration tests. The
+release-mode runtime regression uses its own profile while native tests run.
+`scripts/compiler_tests.py` runs both Fai groups by default. For targeted runs
+use `--group compiler` or `--group execution` (add `--controls` on Linux x64).
 
 Cross-platform Rust builds derive Cargo package and target selectors from the
 existing `cross-os` filter in `.config/nextest.toml` and `cargo metadata`.

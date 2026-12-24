@@ -2421,8 +2421,10 @@ and reactor tests have bounded CI timeouts so a stalled wait fails promptly.
 Rust CI tests use the optimized Cargo `ci` profile without debug symbols,
 retaining debug assertions, overflow checks, runtime counters and leak guards.
 The compiler matrix prepares a verified compiler on each host. `scripts/ci_tests.py`
-runs independent native, compiler and integration groups in parallel
-on that runner. Each group keeps its command order and failures. The exact
+runs native tests, the compiler suite, execution checks and integration fixtures
+in parallel. The launcher smoke test uses Cargo's integration-test executable,
+and the optimized runtime regression runs alongside the native suite.
+Each group keeps its command order and failures. The exact
 compiler, pinned producer and native build tools have separate cache keys.
 `package-dev` remains a distinct, explicitly selectable local-development bundle.
 macOS/Windows derive narrower Cargo build targets from the same `cross-os`

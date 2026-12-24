@@ -20,9 +20,7 @@ def native_tests(linux, client):
         yield [sys.executable, "scripts/cross_os.py", "verify"]
     else:
         yield [sys.executable, "scripts/cross_os.py", "run"]
-    yield ["cargo", "test", "--locked", "--release", "-p", "fai-runtime", "--lib",
-           "migrated_task_reads_the_resuming_threads_context"]
-    yield ["cargo", "build", "--locked", "--profile", "ci", "-p", "fai-installer", "--bin", "fai-installer"]
+    # The launcher integration tests already require this executable from Cargo.
     yield [sys.executable, "scripts/tests/smoke_compiler.py", "--fai", client, "--launcher", "target/ci/fai-installer"]
 
 
@@ -31,6 +29,8 @@ def integrations(client, full, tooling):
         yield [sys.executable, "scripts/tests/tooling_packaging.py", "--fai", client]
     if full:
         yield [sys.executable, "scripts/tests/filesystem_toolchain.py", "--fai", client]
+        yield ["cargo", "test", "--locked", "--release", "-p", "fai-runtime", "--lib",
+               "migrated_task_reads_the_resuming_threads_context"]
 
 
 def suites(env, linux):
@@ -43,8 +43,9 @@ def suites(env, linux):
     groups = {}
     if full:
         groups["native"] = list(native_tests(linux, client))
-        groups["compiler"] = [[sys.executable, "-u", "scripts/compiler_tests.py",
-                               *(["--controls"] if linux else [])]]
+        command = [sys.executable, "-u", "scripts/compiler_tests.py", "--group"]
+        groups["compiler"] = [[*command, "compiler"]]
+        groups["execution"] = [[*command, "execution", *(["--controls"] if linux else [])]]
     groups["integrations"] = list(integrations(client, full, tooling))
     return groups
 
@@ -55,9 +56,9 @@ def run_group(name, commands, output):
     if name == "native":
         env.update(CARGO_BUILD_JOBS="2", NEXTEST_TEST_THREADS="2")
     else:
-        env.update(RAYON_NUM_THREADS="2", FAI_WORKERS="2")
+        env.update(RAYON_NUM_THREADS="2", FAI_WORKERS="2", CARGO_BUILD_JOBS="1")
         env["FAI_RUNTIME_DIR"] = str(output.parent / name)
-    if name == "compiler":
+    if name in ("compiler", "execution"):
         env["FAI_TEST_DISCOVERY_TIMEOUT_MS"] = "300000"
     start = time.monotonic()
     with output.open("wb") as log:
@@ -66,7 +67,9 @@ def run_group(name, commands, output):
             log.write(("\n$ " + " ".join(cmd) + "\n").encode())
             log.flush()
             timeout = 600 if cmd[1].endswith("_toolchain.py") else None
+            started = time.monotonic()
             subprocess.run(cmd, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=timeout)
+            print(f"[{name}] {cmd[1]} completed in {time.monotonic() - started:.1f}s", flush=True)
     return time.monotonic() - start
 
 
