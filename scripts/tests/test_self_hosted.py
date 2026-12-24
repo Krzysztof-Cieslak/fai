@@ -1,6 +1,7 @@
 """The compiler producer, native dependencies and every installed component are checked."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import shutil
 import stat
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -30,9 +32,10 @@ class ProducerTests(unittest.TestCase):
         pin = compiler.ROOT / "bootstrap/producer.json"
         self.assertEqual(compiler.file_digest(pin), self_hosted.PRODUCER)
         release_info = json.loads(pin.read_bytes())
-        self.assertEqual(release_info["commit"], "0917a19969d170b8a7b9fdc8ed890148e24b3d56")
+        release.validate_manifest(release_info)
+        self.assertEqual(release_info["commit"], "d5b5cbf67953dac979282a72106dc29959e0a558")
         self.assertEqual(release_info["targets"].keys(), targets)
-        self.assertEqual(self_hosted.pinned(compiler.ROOT, HOST)["buildInfo"]["version"], "0.2.0")
+        self.assertEqual(self_hosted.pinned(compiler.ROOT, HOST)["buildInfo"]["version"], "0.3.0-alpha")
 
     def test_changed_manifest_cannot_authorize_a_different_executable(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -68,22 +71,10 @@ class ProducerTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         archive = root / "compiler"
         archive.write_bytes(b"unexpected")
-        asset = self_hosted.pinned(compiler.ROOT, HOST)["compiler"]
+        entry = self_hosted.pinned(compiler.ROOT, HOST)
         with self.assertRaisesRegex(compiler.BundleError, "archive checksum"):
-            self_hosted.producer_binary(archive, root / "fai", asset)
-        self.assertFalse((root / "fai").exists())
-
-    def test_verified_windows_archive_only_yields_the_named_program(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        archive, binary = root / "compiler.zip", root / "fai.exe"
-        with zipfile.ZipFile(archive, "w") as zipped:
-            zipped.writestr("bin/fai.exe", b"program")
-            zipped.writestr("../wrong", b"unrelated")
-        asset = {"name": archive.name, "size": archive.stat().st_size, "sha256": compiler.file_digest(archive),
-                 "executableSha256": hashlib.sha256(b"program").hexdigest()}
-        self_hosted.producer_binary(archive, binary, asset)
-        self.assertEqual(binary.read_bytes(), b"program")
-        self.assertEqual(set(root.iterdir()), {archive, binary})
+            self_hosted.unpack_producer(archive, root / "kit", entry)
+        self.assertFalse((root / "kit").exists())
 
 
 class NativeTests(unittest.TestCase):
@@ -146,23 +137,25 @@ class NativeTests(unittest.TestCase):
         self.assertNotEqual(before["key"], after["key"])
 
 
-class KitTests(unittest.TestCase):
-    def setUp(self):
+class KitFixture(unittest.TestCase):
+    def make_kit(self, target=HOST, profile="ci"):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.kit = self.root / "original"
-        self.identity = {"implementation": "fai", "key": "b" * 64, "target": HOST,
-                         "sourceId": "a" * 64, "profile": "ci"}
-        self.host = {"target": HOST, "sourceId": "c" * 64, "toolBuildId": "d" * 64,
-                     "version": "0.3.0-alpha", "profile": "ci", "debugAssertions": True,
-                     "nativeLibraries": ["libexternal.a"]}
+        suffix = ".exe" if "windows" in target else ""
+        runtime, library = ("fai_runtime.lib", "external.lib") if suffix else ("libfai_runtime.a", "libexternal.a")
+        self.identity = {"implementation": "fai", "key": "b" * 64, "target": target,
+                         "sourceId": "a" * 64, "profile": profile}
+        self.host = {"target": target, "sourceId": "c" * 64, "toolBuildId": "d" * 64,
+                     "version": "0.3.0-alpha", "profile": profile, "debugAssertions": profile == "ci",
+                     "nativeLibraries": [library]}
         self.sdk = {"schemaVersion": 1, "runtimeAbiVersion": 1, "compiler": self.host,
-                    "archive": "libfai_runtime.a", "allocationCounters": True, "files": {}}
-        for name in ("lib/libexternal.a", "lib/libfai_runtime.a", "std/core/Prelude.fai", "runtime-abi.json"):
+                    "archive": runtime, "allocationCounters": profile == "ci", "files": {}}
+        for name in ("lib/" + library, "lib/" + runtime, "std/core/Prelude.fai", "runtime-abi.json"):
             self.sdk["files"][name] = self.write("sdk/" + name, name.encode())
-        self.manifest = {"schemaVersion": 1, "target": HOST, "hostToolBuildId": self.host["toolBuildId"],
-                         "sources": self.identity["sourceId"], "client": self.write("bin/fai", b"client"),
-                         "compiler": self.write("libexec/fai-compiler", b"compiler"),
-                         "adapter": self.write("libexec/fai-clif-adapter", b"adapter")}
+        self.manifest = {"schemaVersion": 1, "target": target, "hostToolBuildId": self.host["toolBuildId"],
+                         "sources": self.identity["sourceId"], "client": self.write("bin/fai" + suffix, b"client"),
+                         "compiler": self.write("libexec/fai-compiler" + suffix, b"compiler"),
+                         "adapter": self.write("libexec/fai-clif-adapter" + suffix, b"adapter")}
         self.seal()
 
     def write(self, path, data):
@@ -178,9 +171,181 @@ class KitTests(unittest.TestCase):
         key = self.write("candidate.json", json.dumps(self.manifest).encode())
         self.info = {**self.host, "sourceId": self.identity["sourceId"], "toolBuildId": key, "backendBuildId": key,
                      "selfHosted": {name + "Sha256": self.manifest[name] for name in ("compiler", "adapter", "sdk")}}
+
+
+class ProducerKitTests(KitFixture):
+    def prepare(self, target=HOST):
+        self.make_kit(target, "release")
+        self.write("metadata.json", json.dumps(self.info).encode())
+        self.write("LICENSE", b"license")
+        self.cache = self.root / "compiler cache"
+        self.target = target
+        self.client = Path("bin") / compiler.executable_name(self.info)
+        extension = "zip" if "windows" in target else "tar.gz"
+        self.archive = self.root / f"fai-0.3.0-alpha-{target}.{extension}"
+        self.payload = {p.relative_to(self.kit).as_posix(): p.read_bytes()
+                        for p in self.kit.rglob("*") if p.is_file()}
+        self.enterContext(patch.dict(os.environ, {}, clear=True))
+        self.download = self.enterContext(patch("urllib.request.urlopen"))
+        self.invoke = self.enterContext(patch("subprocess.check_output", return_value=json.dumps(self.info)))
+
+    def pin_archive(self):
+        release.make_archive(self.archive, self.payload)
+        self.pin_bytes()
+
+    def pin_bytes(self):
+        asset = {"name": self.archive.name, "size": self.archive.stat().st_size,
+                 "sha256": compiler.file_digest(self.archive), "executableSha256": self.manifest["client"]}
+        entry = {"compiler": asset, "buildInfo": self.info}
+        self.enterContext(patch.object(self_hosted, "pinned", return_value=entry))
+        self.download.return_value = io.BytesIO(self.archive.read_bytes())
+
+    def fetch(self, online=True):
+        return self_hosted.producer(compiler.ROOT, self.target, self.cache, fetch=online)
+
+    def test_cold_fetch_and_offline_hit_use_the_complete_release(self):
+        self.prepare()
+        self.pin_archive()
+        binary = self.fetch()
+        self.assertEqual(binary, self.fetch(online=False))
+        self.download.assert_called_once_with(
+            "https://github.com/Krzysztof-Cieslak/fai/releases/download/v0.3.0-alpha/" + self.archive.name,
+            timeout=180)
+        self.assertEqual(binary.parent.parent.name, self.info["toolBuildId"])
+        self.assertEqual(binary, binary.parent.parent / self.client)
+        self_hosted.verify_identity(binary.parent.parent, self.info)
+
+    def test_windows_zip_preserves_the_worker_adapter_and_native_libraries(self):
+        self.prepare("aarch64-pc-windows-msvc")
+        self.pin_archive()
+        binary = self.fetch()
+        self.assertEqual(binary.name, "fai.exe")
+        self_hosted.verify_identity(binary.parent.parent, self.info)
+
+    def test_installer_receipt_does_not_prevent_using_an_existing_release(self):
+        self.prepare()
+        self.pin_archive()
+        self.write("receipt.json", b"{}")
+        os.environ["FAI_BOOTSTRAP_COMPILER"] = str(self.kit / self.client)
+        self.assertEqual(self.fetch(), self.kit / self.client)
+        self.download.assert_not_called()
+
+    def test_altered_worker_in_an_explicit_kit_is_rejected_before_execution(self):
+        self.prepare()
+        self.pin_archive()
+        self.write("libexec/fai-compiler", b"changed")
+        os.environ["FAI_BOOTSTRAP_COMPILER"] = str(self.kit / self.client)
+        with self.assertRaisesRegex(compiler.BundleError, "checksum mismatch"):
+            self.fetch()
+        self.invoke.assert_not_called()
+        self.download.assert_not_called()
+
+    def test_unlisted_sdk_input_on_cache_hit_is_rejected_before_execution(self):
+        self.prepare()
+        self.pin_archive()
+        kit = self.fetch().parent.parent
+        self.invoke.reset_mock()
+        (kit / "sdk/std/core/Extra.fai").write_bytes(b"module Extra")
+        with self.assertRaisesRegex(compiler.BundleError, "unexpected"):
+            self.fetch(online=False)
+        self.invoke.assert_not_called()
+
+    def test_rewritten_sdk_and_matching_local_checksums_cannot_change_the_pin(self):
+        self.prepare()
+        self.pin_archive()
+        self.sdk["files"]["lib/libfai_runtime.a"] = self.write("sdk/lib/libfai_runtime.a", b"other runtime")
+        self.seal()
+        os.environ["FAI_BOOTSTRAP_COMPILER"] = str(self.kit / self.client)
+        with self.assertRaisesRegex(compiler.BundleError, "checksum mismatch: candidate.json"):
+            self.fetch()
+        self.invoke.assert_not_called()
+
+    def test_an_incomplete_download_is_never_extracted_or_cached(self):
+        self.prepare()
+        self.pin_archive()
+        self.download.return_value = io.BytesIO(self.archive.read_bytes()[:-1])
+        with self.assertRaisesRegex(compiler.BundleError, "archive checksum"):
+            self.fetch()
+        self.invoke.assert_not_called()
+        self.assertFalse(list(self.cache.rglob("candidate.json")))
+
+    def test_archive_metadata_must_describe_the_selected_kit(self):
+        self.prepare()
+        self.payload["metadata.json"] = b"{}"
+        self.pin_archive()
+        with self.assertRaisesRegex(compiler.BundleError, "archive metadata"):
+            self.fetch()
+        self.invoke.assert_not_called()
+
+    def test_wrong_build_info_is_never_published_to_cache(self):
+        self.prepare()
+        self.pin_archive()
+        self.invoke.return_value = json.dumps({**self.info, "toolBuildId": "b" * 64})
+        with self.assertRaisesRegex(compiler.BundleError, "identity mismatch"):
+            self.fetch()
+        self.assertFalse(list(self.cache.rglob("candidate.json")))
+
+    def test_missing_adapter_is_rejected_before_use(self):
+        self.prepare()
+        del self.payload["libexec/fai-clif-adapter"]
+        self.pin_archive()
+        with self.assertRaisesRegex(compiler.BundleError, "fai-clif-adapter"):
+            self.fetch()
+        self.invoke.assert_not_called()
+        self.assertFalse(list(self.cache.rglob("candidate.json")))
+
+    def test_windows_archive_cannot_write_outside_the_kit(self):
+        self.prepare("x86_64-pc-windows-msvc")
+        self.payload["../wrong"] = b"unrelated"
+        self.pin_archive()
+        with self.assertRaisesRegex(compiler.BundleError, "unsafe"):
+            self.fetch()
+        self.invoke.assert_not_called()
+
+    def test_tar_link_is_not_an_archive_file(self):
+        self.prepare()
+        link = tarfile.TarInfo("sdk/std/Other.fai")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "core/Prelude.fai"
+        with tarfile.open(self.archive, "w:gz") as tar:
+            tar.addfile(link)
+        self.pin_bytes()
+        with self.assertRaisesRegex(compiler.BundleError, "unsafe"):
+            self.fetch()
+        self.invoke.assert_not_called()
+
+    def test_duplicate_tar_member_is_rejected(self):
+        self.prepare()
+        with tarfile.open(self.archive, "w:gz") as tar:
+            tar.addfile(tarfile.TarInfo("bin/fai"))
+            tar.addfile(tarfile.TarInfo("bin/fai"))
+        self.pin_bytes()
+        with self.assertRaisesRegex(compiler.BundleError, "duplicate"):
+            self.fetch()
+        self.invoke.assert_not_called()
+
+    def test_isolated_build_rechecks_the_kit_after_native_tool_preparation(self):
+        self.prepare()
+        self.pin_archive()
+        binary = self.fetch()
+        (binary.parent.parent / "sdk/std/core/Prelude.fai").write_bytes(b"changed")
+        with patch.object(qualify_compiler, "OUT", self.root), \
+                patch.object(self_hosted, "export_sdk", return_value=(self.root, {})), \
+                patch.object(qualify_compiler.rebuild, "create") as build:
+            with self.assertRaisesRegex(compiler.BundleError, "checksum mismatch: sdk/std/core/Prelude.fai"):
+                qualify_compiler.isolated_build(HOST, "revision", binary, [], {})
+        build.assert_not_called()
+
+
+class KitTests(KitFixture):
+    def setUp(self):
+        self.make_kit()
+
+    def seal(self):
+        super().seal()
         contents = {name: compiler.file_digest(p) for name, p in self_hosted.files(self.kit, HOST).items()}
         semantics = dict.fromkeys(("signatures", "locals", "reachable", "typed", "owned", "representations"), "d" * 64)
-        self.proof = {"producer": self_hosted.pinned(compiler.ROOT, HOST)["compiler"]["executableSha256"],
+        self.proof = {"producer": self_hosted.pinned(compiler.ROOT, HOST)["buildInfo"]["toolBuildId"],
                       "first": "e" * 64, "second": self.manifest["compiler"], "objectDigest": "f" * 64,
                       "snapshot": "a" * 64, "semantics": {**semantics, "definitions": 2, "blocks": 4}, "objects": 3}
         self.write("manifest.json", json.dumps({"identity": self.identity, "files": contents,
@@ -213,6 +378,11 @@ class KitTests(unittest.TestCase):
     def test_two_matching_builds_from_an_untrusted_producer_are_rejected(self):
         with self.assertRaisesRegex(release.ReleaseError, "self-build"):
             release.verify_self_build(self.report(producer="b" * 64))
+
+    def test_the_client_alone_cannot_identify_a_self_hosted_producer(self):
+        client = self_hosted.pinned(compiler.ROOT, HOST)["compiler"]["executableSha256"]
+        with self.assertRaisesRegex(release.ReleaseError, "self-build"):
+            release.verify_self_build(self.report(producer=client))
 
     def test_cold_restore_preserves_every_file_and_worker_mode_without_invoking_cargo(self):
         archive = self.root / "bundle.zip"
@@ -356,7 +526,7 @@ class ReleaseAssemblyTests(unittest.TestCase):
                               "debugAssertions": False, "sourceId": "a" * 64,
                               "toolBuildId": digest, "backendBuildId": digest,
                               "selfHosted": {"compilerSha256": digest, "adapterSha256": digest, "sdkSha256": digest}},
-                "selfBuild": {"producer": pin["compiler"]["executableSha256"], "first": "d" * 64,
+                "selfBuild": {"producer": pin["buildInfo"]["toolBuildId"], "first": "d" * 64,
                               "second": digest, "third": digest, "snapshot": digest, "objects": 5,
                               "objectDigest": digest, "semantics": {**observations, "definitions": 4, "blocks": 16}},
             }

@@ -13,6 +13,11 @@ kit=$(dirname "$(dirname "$client")")
 python3 scripts/compiler_tests.py --fai "$client"
 ```
 
+`fetch-producer` verifies and caches the complete [Fai 0.3.0-alpha
+installation](producer.json) for the host. It leaves the user's default
+toolchain untouched. Use `fetch-producer --offline` to check a cached copy
+or a complete release selected through `FAI_BOOTSTRAP_COMPILER`.
+
 On Linux x86-64, add `--controls` to exercise the native instruction and
 allocation checks. `scripts/qualify_compiler.py isolated` compares Linux
 rebuilds with restricted filesystem access. `native --target TARGET` also

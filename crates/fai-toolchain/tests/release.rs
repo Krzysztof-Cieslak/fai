@@ -26,9 +26,17 @@ fn release_describes_actual_host_identity() {
 #[test]
 fn published_rust_compiler_is_still_installable() {
     let previous: Release =
-        serde_json::from_str(include_str!("../../../bootstrap/producer.json")).unwrap();
+        serde_json::from_str(include_str!("../../../bootstrap/releases/0.2.0.json")).unwrap();
     assert_eq!(previous.version, "0.2.0");
     previous.validate().unwrap();
+}
+
+#[test]
+fn bootstrap_release_contains_self_hosted_compilers() {
+    let producer: Release =
+        serde_json::from_str(include_str!("../../../bootstrap/producer.json")).unwrap();
+    producer.validate().unwrap();
+    assert!(producer.targets.values().all(|host| host.build_info["selfHosted"].is_object()));
 }
 
 #[test]

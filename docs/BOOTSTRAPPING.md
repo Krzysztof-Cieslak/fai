@@ -6,10 +6,13 @@ The alpha keeps native tooling around the compiler. Stable 0.3.0 is reserved
 for the migration of that tooling to Fai.
 
 Start with [the build instructions](DEVELOPMENT.md#building-the-self-hosted-compiler).
-The immutable [0.2.0 manifest](../bootstrap/producer.json) identifies the
-bootstrap executable on each of six hosts. The first build uses that release;
-the second uses the new Fai compiler and current SDK. The release workflow
+The [pinned 0.3.0-alpha manifest](../bootstrap/producer.json) identifies the
+complete bootstrap installation on each of six hosts. Its compiler and SDK
+build the first generation from the checkout. That executable builds the
+second generation using the current adapter and SDK. The release workflow
 also compares a third build, the object files, typed IR, ownership and layouts.
+The [0.2.0 manifest](../bootstrap/releases/0.2.0.json) remains available for
+rollback tests and for reproducing the original alpha from its release tag.
 The [original feasibility study](SELF_HOSTING.md) and the comparisons below
 document how the compiler was qualified.
 
@@ -40,11 +43,11 @@ implement its semantics, efficient representation, relevant optimizations and
 invalidation rules together. A cold build evaluates the same queries against an
 empty database. A control that disables an optimization is a test input.
 
-The numbered sections correspond to the changes in
-[stack #995](https://github.com/Krzysztof-Cieslak/fai/stack/995). Its first
-four PRs form the original base at `3a5e16df`. The repository owner approved
-landing the remaining stack after qualification and preparing the opt-in alpha.
-Publication and promotion of a stable release are separate decisions.
+The numbered sections describe the work in
+[stack #995](https://github.com/Krzysztof-Cieslak/fai/stack/995). The first
+four PRs form the original base at `3a5e16df`. The
+[published alpha](https://github.com/Krzysztof-Cieslak/fai/releases/tag/v0.3.0-alpha)
+was built at `d5b5cbf6` using Fai 0.2.0.
 
 ### Architecture
 
@@ -253,15 +256,16 @@ required optimization and incremental behavior for each supported construct.
 
 | Generation | Producer | Inputs |
 |---|---|---|
-| 0 | Pinned Rust toolchain | Rust seed sources and locked dependencies |
-| 1 | Rust seed | Fai compiler and its standard-library sources |
-| 2 | Generation 1 | Same Fai sources, SDK and build settings |
-| 3 | Generation 2 | Same Fai sources, SDK and build settings |
+| 0 | Published Fai 0.3.0-alpha | Verified host installation from the release |
+| 1 | Generation 0 | Current compiler package, published adapter and SDK |
+| 2 | Generation 1 | Current compiler sources, current adapter and SDK |
+| 3 | Generation 2 | Same sources, adapter, SDK and build settings as generation 2 |
 
-**Why compare 2 and 3?** Generation 1 is the Fai compiler compiled by
-the Rust compiler. Generation 2 is the first copy compiled by Fai. Can
-that copy compile its own source and produce exactly itself? Generation 3
-is the answer. A mismatch can reveal a miscompilation of the compiler or
+**Why compare 2 and 3?** Generation 1 uses the previous release's optimizer
+and runtime. Generation 2 is the first copy built by the current compiler
+with the current native components. Generation 3 tests whether that copy
+can compile its own source and produce exactly itself.
+A mismatch can reveal a miscompilation of the compiler or
 a nondeterministic build. For example, a mistake compiling an optimizer
 in generation 2 can cause it to emit different code for generation 3.
 
@@ -283,14 +287,13 @@ executables. Preserve raw artifacts and document any normalization of paths,
 timestamps or linker identifiers. Unexplained differences block qualification.
 Run independent tests against the seed and each candidate.
 
-Separately replay warm edits to the compiler itself. Measure generation 2:
-generation 1's executable was optimized by Rust. Rebuild the same compiler
-sources with one mechanism disabled at a time (reuse, borrowing, fusion,
+Separately replay warm edits to the compiler itself. Measure generation 2,
+the installed executable. Rebuild the same compiler sources with one
+mechanism disabled at a time (reuse, borrowing, fusion,
 scalar replacement, inlining), then run the same workload and compare with
 the enabled build. Compare incremental work against fresh evaluation. Require
 equal answers and record costs as well as savings, including the cost of the
-analyses. Retain the seed and source history for recovery. Once a release can
-serve as seed, keep the compiler buildable with a pinned previous release.
+analyses. Retain the seed and source history for recovery.
 
 ## 7. Production migration
 
@@ -331,9 +334,9 @@ previous verified compiler, SDK and release manifest for rollback.
 
 ### Retiring the Rust compiler
 
-The intended steady state is that the previous **Fai-built release** builds
-the next one. Pin an exact, verified producer and SDK for each host. Keep
-the compiler source buildable by that producer. When adopting new language
+The previous **Fai-built release** builds the next one. Pin an exact,
+verified producer and SDK for each host. Keep the compiler source
+buildable by that producer. When adopting new language
 features in the compiler, first ship a producer that accepts them. Retain
 the old binaries, source revisions and build instructions for recovery and
 for bringing up a new host. An empty machine still needs a first compiler.
@@ -349,7 +352,7 @@ ownership, native instructions and test synthesis. It compares exported
 declarations for package publication as well.
 
 The original compiler crates remain available for historical comparisons.
-CI uses the released executable only when bootstrapping. Building the
+CI bootstraps with the published Fai installation. Building the
 [runtime](../crates/fai-runtime/Cargo.toml), platform services and
 [Cranelift adapter](../crates/fai-clif-adapter/Cargo.toml) from source
 continues to require Rust. Installed kits support an offline Fai-only

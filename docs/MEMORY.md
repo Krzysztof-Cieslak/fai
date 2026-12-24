@@ -6289,12 +6289,14 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   type implicitly.
 
 - **D175 Self-hosted compiler distribution.** Fai 0.2.0 is the final Rust
-  compiler. Pin its published manifest and executable hashes for each host.
-  The first compiler built with those bytes compiles the installed Fai
-  executable. For releases that executable must reproduce itself, including
-  its typed and owned IR, instructions and object files. Keep the client's
-  identity tied to the exact Fai executable, native adapter and SDK so a
-  different implementation cannot reuse a warm session. The native host
+  compiler and bootstrapped the original 0.3.0-alpha release. Subsequent
+  builds pin that published alpha's full installation per host. Its
+  `toolBuildId` identifies the client, Fai compiler, adapter and SDK together.
+  The published kit builds the first generation, which builds the installed
+  compiler with the current SDK. For releases that executable must reproduce
+  itself, including its typed and owned IR, instructions and object files.
+  Use the whole installation identity to prevent a different implementation
+  from reusing a warm session. The native host
   retains CLI, daemon, editor and package operations in 0.3.0-alpha. Reserve
   stable 0.3.0 for their migration to Fai. The runtime, platform bindings
   and Cranelift adapter have independent native implementation requirements.

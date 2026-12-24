@@ -1,40 +1,45 @@
 {
-  "commit": "0917a19969d170b8a7b9fdc8ed890148e24b3d56",
+  "commit": "d5b5cbf67953dac979282a72106dc29959e0a558",
   "kind": "fai-compiler",
-  "minimumInstaller": "0.0.1",
+  "minimumInstaller": "0.3.0-alpha",
   "schemaVersion": 1,
-  "tag": "v0.2.0",
+  "tag": "v0.3.0-alpha",
   "targets": {
     "aarch64-apple-darwin": {
       "buildInfo": {
-        "backendBuildId": "888c6ab270c57f27e58bd1ca151e5035ac67d150d347a5fc2e4bda0efae5f65f",
+        "backendBuildId": "4343b2bbd2a7dd19fb46599bdf55f5bdedd8b46edfac0288a85f7fc6b16d8f49",
         "debugAssertions": false,
         "nativeLibraries": [],
         "profile": "release",
         "rustcVersion": "rustc 1.96.0 (ac68faa20 2026-05-25)",
         "schemaVersion": 1,
-        "sourceId": "fe07dc8ea235439253ab83c7f66254f68ed5c05b9ef43819250dcd07d4add002",
+        "selfHosted": {
+          "adapterSha256": "a614b35ab693796943c5244679721a5151a19c51989a7bb92d7a8abcfd233d92",
+          "compilerSha256": "61123a7099c401fa25a9a75a49276c677566d1b34915524c30573107da8bfdd2",
+          "sdkSha256": "fcd60f477f671bf2914e0a51c6a163734559d3db8ecdfe69060d53b4e68b7bfe"
+        },
+        "sourceId": "918ae5a40188a079e9e6c1a50910203fc1a617966d90d3e35161bcc87dcf514d",
         "target": "aarch64-apple-darwin",
-        "toolBuildId": "d35e9a3c7e3a22df70e4178f460622b131fa7c0eb38b4b5b5f05bde79d5d6a77",
-        "version": "0.2.0"
+        "toolBuildId": "4343b2bbd2a7dd19fb46599bdf55f5bdedd8b46edfac0288a85f7fc6b16d8f49",
+        "version": "0.3.0-alpha"
       },
       "compiler": {
-        "executableSha256": "5388114f8db72da271d936bb183e7f83faab8cf213483fabc7cc053b253558f9",
-        "name": "fai-0.2.0-aarch64-apple-darwin.tar.gz",
-        "sha256": "a3388bf75c635a59af4dc516d8f288c7bb09a45d7f352341805dfccf8de6db24",
-        "size": 22035918
+        "executableSha256": "18d9feeda372e82a56a5b68d6e311b5010f2fa58b270fcfcc99983c2bca342e8",
+        "name": "fai-0.3.0-alpha-aarch64-apple-darwin.tar.gz",
+        "sha256": "0c5e9ea73cf946a8316356088dc3b9d4322249ebb0d160f211a80882415f349e",
+        "size": 23465250
       },
       "installer": {
-        "executableSha256": "e32dfbeb19b64dc99a61a024a2aba40f110802550b6c7c22c09929d5596bcfa6",
-        "name": "fai-installer-0.2.0-aarch64-apple-darwin.tar.gz",
-        "sha256": "1329c32f1fa084a6c8f458dca355f286717d8b6072ca974bc0e4b05308fa4edf",
-        "size": 1899969
+        "executableSha256": "7e1eba16e1c4838161157ea5d568fe94de8bbd782d3f60036d419038105e7c75",
+        "name": "fai-installer-0.3.0-alpha-aarch64-apple-darwin.tar.gz",
+        "sha256": "6331dfbe8ea5ae4303e92272d187a7bb6bf6e07c165b68ae20a14b384d2dff62",
+        "size": 1931467
       },
       "minimumSystem": "macOS 15"
     },
     "aarch64-pc-windows-msvc": {
       "buildInfo": {
-        "backendBuildId": "3d6d02d42ade8c0c15a9a72c7bfc8471536eb789ea87d975279f9c80df2a5f98",
+        "backendBuildId": "c6b124d6975a86ae7a18021a04f9ce7fbccc8df4c681eb1161d5030c8eccbe57",
         "debugAssertions": false,
         "nativeLibraries": [
           "windows.0.52.0.lib"
@@ -42,133 +47,158 @@
         "profile": "release",
         "rustcVersion": "rustc 1.96.0 (ac68faa20 2026-05-25)",
         "schemaVersion": 1,
-        "sourceId": "fe07dc8ea235439253ab83c7f66254f68ed5c05b9ef43819250dcd07d4add002",
+        "selfHosted": {
+          "adapterSha256": "af4d362f09f77701d864c122e2a47ee88ce209d9612a080679e789a9f9ea4dd5",
+          "compilerSha256": "03cbe60ec8509bc81c59d930b33ba61fba3a3d2b09250377214886983ff64bbc",
+          "sdkSha256": "4bbd64884ee815bd0d1598817391888eb9c66c6b7bd032f006705803742c81ea"
+        },
+        "sourceId": "918ae5a40188a079e9e6c1a50910203fc1a617966d90d3e35161bcc87dcf514d",
         "target": "aarch64-pc-windows-msvc",
-        "toolBuildId": "9b8507de42b2448e37200f35376f3df817ebc05da66928500f6e423b183a7df6",
-        "version": "0.2.0"
+        "toolBuildId": "c6b124d6975a86ae7a18021a04f9ce7fbccc8df4c681eb1161d5030c8eccbe57",
+        "version": "0.3.0-alpha"
       },
       "compiler": {
-        "executableSha256": "3985b971fa4b4d1e5ab7ec71475862efd4a99d6b47068a02710604bf325d5830",
-        "name": "fai-0.2.0-aarch64-pc-windows-msvc.zip",
-        "sha256": "c6556467c36b0c8a5e7a6ed403f2f47c8bb6c1d048819ada6c44cd145bde1c7f",
-        "size": 21494778
+        "executableSha256": "63d37e07e68571e5715c5d1cd0ad1eaa6867bf132c6568194ba1db0c0ba16e06",
+        "name": "fai-0.3.0-alpha-aarch64-pc-windows-msvc.zip",
+        "sha256": "7a87a530036557f2aa3bee71959f33ce8b4421c01311b6bbda138e513ef8e7f3",
+        "size": 22798144
       },
       "installer": {
-        "executableSha256": "84cf08e281a568f7679f2c416ef8844d2e8aa5118d516873ffd2a2fe41a501af",
-        "name": "fai-installer-0.2.0-aarch64-pc-windows-msvc.zip",
-        "sha256": "fa2d709ce09f24f5fb224e5b08edaa784ceb78a2500d01637d5e69b48a111b1c",
-        "size": 1694845
+        "executableSha256": "63ecf1e6858b3836bf0bcf2cf2cfbde073a92792a1ab2fa7643ba7bb9365e894",
+        "name": "fai-installer-0.3.0-alpha-aarch64-pc-windows-msvc.zip",
+        "sha256": "5fa51975778edf2566699a06f1c6ec63727e492ead8687d3bbe9e726f3bbee36",
+        "size": 1728089
       },
       "minimumSystem": "Windows build 22000"
     },
     "aarch64-unknown-linux-gnu": {
       "buildInfo": {
-        "backendBuildId": "b333188a65ff0bd89ca8e3c77d5a2bf2c3a0799c87bceebf30b1c254113f8664",
+        "backendBuildId": "91a79a16e287340ef5bc944760989f21a90737ceb2f81c0a75264d47c1f15dd8",
         "debugAssertions": false,
         "nativeLibraries": [],
         "profile": "release",
         "rustcVersion": "rustc 1.96.0 (ac68faa20 2026-05-25)",
         "schemaVersion": 1,
-        "sourceId": "fe07dc8ea235439253ab83c7f66254f68ed5c05b9ef43819250dcd07d4add002",
+        "selfHosted": {
+          "adapterSha256": "2d6249050da58bb59d2f6b094e4582bbc0cd6b55606522886038b5a879b2f575",
+          "compilerSha256": "43f22ef945c98d83a39aabde363939e9b2a71d868029e5b2bc16b937ec659431",
+          "sdkSha256": "5a9b67e7b1d1587eb542b43288d57bc26670686f8abfcaa6f7813dfe3f1e4ea9"
+        },
+        "sourceId": "918ae5a40188a079e9e6c1a50910203fc1a617966d90d3e35161bcc87dcf514d",
         "target": "aarch64-unknown-linux-gnu",
-        "toolBuildId": "05596a50ef22b3712bf34e8faf994cdd81091aa0a8dc26d3121043beabe8b347",
-        "version": "0.2.0"
+        "toolBuildId": "91a79a16e287340ef5bc944760989f21a90737ceb2f81c0a75264d47c1f15dd8",
+        "version": "0.3.0-alpha"
       },
       "compiler": {
-        "executableSha256": "48cc2d72cf3d5d3fe2c7f7d8a66c6240b0f86f097882619b40d6d02a92b9adec",
-        "name": "fai-0.2.0-aarch64-unknown-linux-gnu.tar.gz",
-        "sha256": "56a2b9ea3998146076746d34cad6ff78935784fd594edeb40a7adf4dd55e909f",
-        "size": 23617062
+        "executableSha256": "73ce1182c7c21d4c734dbc01197750040c6daa1814830fc3e9cb6402437369c2",
+        "name": "fai-0.3.0-alpha-aarch64-unknown-linux-gnu.tar.gz",
+        "sha256": "b19ebfee5876e4e6844fd9a634d7411f9d6ae0d75b6f133c97f137c27f3dee87",
+        "size": 26545405
       },
       "installer": {
-        "executableSha256": "7201d6a1916aefde64631eeee7917fe4e4347c05394adeabbcdfbabcb522d3c7",
-        "name": "fai-installer-0.2.0-aarch64-unknown-linux-gnu.tar.gz",
-        "sha256": "bae4f4fa59e22f66b37c89760753cd19c99c1154aa360ebed4a901994e4c69e5",
-        "size": 2040973
+        "executableSha256": "20e887b1f9dceb3a933ad2646a37d0031e5a2123c3cc1b764622ebbd7ec86601",
+        "name": "fai-installer-0.3.0-alpha-aarch64-unknown-linux-gnu.tar.gz",
+        "sha256": "d0676a73cd93138a1a5965df2a8e2dfc23d1f17306d26336ca9a955725e3319a",
+        "size": 2073411
       },
       "minimumSystem": "glibc 2.35"
     },
     "x86_64-apple-darwin": {
       "buildInfo": {
-        "backendBuildId": "ac3b42368b6c88c501b32ab3198351a184ae3b0dce1cc864acc48eae09120175",
+        "backendBuildId": "d7f30b2d5c44d7029c4dea9440be116c5ca450ed8c66dc95f4a6f3fbe958f1a3",
         "debugAssertions": false,
         "nativeLibraries": [],
         "profile": "release",
         "rustcVersion": "rustc 1.96.0 (ac68faa20 2026-05-25)",
         "schemaVersion": 1,
-        "sourceId": "fe07dc8ea235439253ab83c7f66254f68ed5c05b9ef43819250dcd07d4add002",
+        "selfHosted": {
+          "adapterSha256": "500bc5c0b2a56c8292d641a50c422d1766d4d894dac3bad1ab7261ec94cf40fa",
+          "compilerSha256": "f769ef24dead46804e069beb6cf64e74588936e6daa00e82673532fd1e92c25f",
+          "sdkSha256": "8e57711accfdf8cb75a78417d13172d33d9e0ce7229635aa9646a9d9026cd407"
+        },
+        "sourceId": "918ae5a40188a079e9e6c1a50910203fc1a617966d90d3e35161bcc87dcf514d",
         "target": "x86_64-apple-darwin",
-        "toolBuildId": "9f426b820829809ab00b9f5b004d9f9363b1368c881b7707c33e1db6e09fb4c6",
-        "version": "0.2.0"
+        "toolBuildId": "d7f30b2d5c44d7029c4dea9440be116c5ca450ed8c66dc95f4a6f3fbe958f1a3",
+        "version": "0.3.0-alpha"
       },
       "compiler": {
-        "executableSha256": "25a44225d2a7f7934c4b1cd619438b37ab2cc7a80701b2750bc30991baf02b4e",
-        "name": "fai-0.2.0-x86_64-apple-darwin.tar.gz",
-        "sha256": "a4ad8a5ad5d941c5870c44af61d61a03271e41cdbd35255b4b84303b030aabfb",
-        "size": 22911552
+        "executableSha256": "8571f486dd8f29e73d99e8a48549ce60b128cab14302fb3b84c8afa5ae6d2462",
+        "name": "fai-0.3.0-alpha-x86_64-apple-darwin.tar.gz",
+        "sha256": "755834ea8c3f93d4c00cbf30c5e3d6e5c2ae6047fea17f651715156444ed9dac",
+        "size": 24994231
       },
       "installer": {
-        "executableSha256": "352bc5063469312ee806a624076841925e08b9fa76d16281238745ce847aa929",
-        "name": "fai-installer-0.2.0-x86_64-apple-darwin.tar.gz",
-        "sha256": "18f37dd9cdedfdef40ba12df567ae2f02fbfad10fc5f7fb03c9ca219a6841d53",
-        "size": 2008239
+        "executableSha256": "7f9f2bb96630b331734c5e31b7923aa1dcc3c11487dc6942982de99382b5f96e",
+        "name": "fai-installer-0.3.0-alpha-x86_64-apple-darwin.tar.gz",
+        "sha256": "42861f34713d3a795e4d1dfc0d77fc65e92dd33d5e06679af89c05ae3f6c2ed4",
+        "size": 2043723
       },
       "minimumSystem": "macOS 15"
     },
     "x86_64-pc-windows-msvc": {
       "buildInfo": {
-        "backendBuildId": "10bb2addadf3d64bb5263bccec5cdb4505cb1be4f16ed965ccad0038c4717880",
+        "backendBuildId": "d37063588d8750ea9e4a7fca6307f4422d11e21c7a618e5b662203d835ff5cf4",
         "debugAssertions": false,
         "nativeLibraries": [],
         "profile": "release",
         "rustcVersion": "rustc 1.96.0 (ac68faa20 2026-05-25)",
         "schemaVersion": 1,
-        "sourceId": "fe07dc8ea235439253ab83c7f66254f68ed5c05b9ef43819250dcd07d4add002",
+        "selfHosted": {
+          "adapterSha256": "1b11a3fe15e5516daa477370f7e98384da74a1e7a599c6f54a4f359792b481a3",
+          "compilerSha256": "f20e3621b622ec5c45d4c9b6ce6a639569fc6661c365bd24ef293dbd9c758ad6",
+          "sdkSha256": "cf97f8e4eaf50ff793887960f2a298f5209c01debc17294414eca2f5e4894979"
+        },
+        "sourceId": "918ae5a40188a079e9e6c1a50910203fc1a617966d90d3e35161bcc87dcf514d",
         "target": "x86_64-pc-windows-msvc",
-        "toolBuildId": "8dae67b46b0ddbef43cb755744af3bb4c155a3c8bcf1d6192e73e939a8ac4983",
-        "version": "0.2.0"
+        "toolBuildId": "d37063588d8750ea9e4a7fca6307f4422d11e21c7a618e5b662203d835ff5cf4",
+        "version": "0.3.0-alpha"
       },
       "compiler": {
-        "executableSha256": "7ac3cd508efb15ae6aeca345baeaf2283d8112aaf20c9607919333770f2792cd",
-        "name": "fai-0.2.0-x86_64-pc-windows-msvc.zip",
-        "sha256": "ce67da1fc682381a5fc1fd61894040ef1bf997401cf21c90d51047a86704c044",
-        "size": 22179219
+        "executableSha256": "85bd5991c9adf47afb4a5bc46e8f4b86a7df50b02c86fe59055233ffc47dc0b7",
+        "name": "fai-0.3.0-alpha-x86_64-pc-windows-msvc.zip",
+        "sha256": "1d95a223c822e27bdd75f085b3c060b732564d6ab28891e9acef005b2ae82025",
+        "size": 24119087
       },
       "installer": {
-        "executableSha256": "2eb0f5fddeb7ab5ca284ce41078a7223bafd30e2d6b9d99cb96bc8ca868a5157",
-        "name": "fai-installer-0.2.0-x86_64-pc-windows-msvc.zip",
-        "sha256": "13924b57e747b0881bfae5e6eb3ef8f3d6203774e90d22a6ca2ffe70b8fd5ea0",
-        "size": 1804996
+        "executableSha256": "0860d678fef12f9766f5bf3ed0966cc5d9f80b94901b26b668b0134a286e976c",
+        "name": "fai-installer-0.3.0-alpha-x86_64-pc-windows-msvc.zip",
+        "sha256": "2e4bfc007018ef526a2e76b3813fd9868e4d068e86fce7b62c1a60c9b7dc7567",
+        "size": 1837481
       },
       "minimumSystem": "Windows build 20348"
     },
     "x86_64-unknown-linux-gnu": {
       "buildInfo": {
-        "backendBuildId": "667cf17d45b127c030f217637d2af45722b637707963580f26d48e6c8791f85d",
+        "backendBuildId": "8210928fc38f97f3e5292a9e0290843fc1e28ff36626ad1e93c26058c0699fea",
         "debugAssertions": false,
         "nativeLibraries": [],
         "profile": "release",
         "rustcVersion": "rustc 1.96.0 (ac68faa20 2026-05-25)",
         "schemaVersion": 1,
-        "sourceId": "fe07dc8ea235439253ab83c7f66254f68ed5c05b9ef43819250dcd07d4add002",
+        "selfHosted": {
+          "adapterSha256": "db591a47ca624b25b45c884f8150508ec0fdfcff9a876aa4b81c85f97485e9d3",
+          "compilerSha256": "35107e0e450be7383e9cd712192b3d14b903c6a752c418afe5861c75743619e9",
+          "sdkSha256": "00b185ae487f1651aaff6167fdaaea52a826ea3e98e19fcd2f0cde33023b1275"
+        },
+        "sourceId": "918ae5a40188a079e9e6c1a50910203fc1a617966d90d3e35161bcc87dcf514d",
         "target": "x86_64-unknown-linux-gnu",
-        "toolBuildId": "0ab94001387b1e76b292878efa4d7c930a12a8a8a644caff7de36562f84b317c",
-        "version": "0.2.0"
+        "toolBuildId": "8210928fc38f97f3e5292a9e0290843fc1e28ff36626ad1e93c26058c0699fea",
+        "version": "0.3.0-alpha"
       },
       "compiler": {
-        "executableSha256": "0872acf136071bacf4e42998b29f22b48232e8bd0f01560b8431b344b89e3470",
-        "name": "fai-0.2.0-x86_64-unknown-linux-gnu.tar.gz",
-        "sha256": "ae4433d39f032744b572e2aeb0a8748d7cd12be6c22a2cfaad98fee05c70e5f3",
-        "size": 24674817
+        "executableSha256": "69a754162abc88570d61dd3ff9d39709c2d5e2f9f2aacb0e8bb3ffcba43e82d8",
+        "name": "fai-0.3.0-alpha-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "67f4cdecc59af90865c2d5edaf09ebe2a102bbcb545353b8e9e69b594f1d7078",
+        "size": 28187071
       },
       "installer": {
-        "executableSha256": "34c4c1a660fd13972b0021fdda78d01c89f99b3bc2580bb9f09ccacb25468c1b",
-        "name": "fai-installer-0.2.0-x86_64-unknown-linux-gnu.tar.gz",
-        "sha256": "3a9ca78907f1b1083ee072bea46a040c7bd169d5fdf391411de1d4123f06a45d",
-        "size": 2123377
+        "executableSha256": "704f4820b2d2bdebadcd65a28b43047b7389a0ebbdb12e62fbf2186df2dab699",
+        "name": "fai-installer-0.3.0-alpha-x86_64-unknown-linux-gnu.tar.gz",
+        "sha256": "f5a5a73da520ed3d34e0e3f642d175656cb7ac40bc0a4458f3982e527b154105",
+        "size": 2157911
       },
       "minimumSystem": "glibc 2.35"
     }
   },
-  "version": "0.2.0"
+  "version": "0.3.0-alpha"
 }
