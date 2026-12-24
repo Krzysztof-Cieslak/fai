@@ -156,6 +156,14 @@ let shortValue bytes start =
   let i = if Bytes.get start bytes = Some 61 then start + 1 else start
   Bytes.toString (Bytes.slice i (Bytes.length bytes) bytes)
 
+// Reject a surplus word as soon as it appears. Help can precede required
+// operands, but cannot turn an earlier argument error into a success.
+let accepts state =
+  match state.command.argument with
+  | CliGrammar.Empty -> false
+  | CliGrammar.Many _ -> true
+  | CliGrammar.Required _ | CliGrammar.Optional _ -> List.isEmpty state.args.values
+
 // Keep short bundles and arbitrarily long program argument lists off the
 // call stack. Once `run` sees `--`, the tail belongs entirely to the program.
 scan : State -> Cursor -> Outcome
@@ -177,7 +185,10 @@ let scan state cursor =
     else
       let args = state.args
       if List.isEmpty (CliGrammar.children state.command.name) then
-        scan { state with args = { args with values = word :: args.values } } (Words rest)
+        if accepts state then
+          scan { state with args = { args with values = word :: args.values } } (Words rest)
+        else
+          extra state word
       else
         match CliGrammar.child state.command.name word with
         | None -> problem state ("unrecognized subcommand '" ++ word ++ "'")

@@ -14,6 +14,12 @@ let parsed words check =
   | CliParse.Usage reason -> Expect.fail reason
   | CliParse.Display _ -> Expect.fail "unexpected help"
 
+let surplus word words =
+  match parse words with
+  | CliParse.Usage message ->
+    Expect.isTrue message (String.contains message ("unexpected argument '" ++ word ++ "'"))
+  | _ -> Expect.fail ("expected a usage error for " ++ word)
+
 let selected words path decoder expected =
   let locate args = Ok { arguments = args, root = ".", standalone = false }
   match CliActions.dispatch locate "1.2.3" false words with
@@ -51,6 +57,39 @@ let allHelp _ =
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "Fai command-line client" [
   Test.test "all public commands provide contextual help" allHelp,
+  Test.test "an extra operand before help is still an error" (fun _ -> surplus "B.fai" [
+    "test",
+    "A.fai",
+    "B.fai",
+    "--help"
+  ]),
+  Test.test "report a surplus query argument before a short help flag" (fun _ -> surplus "unexpected" [
+    "query",
+    "symbols",
+    "unexpected",
+    "-h"
+  ]),
+  Test.test "deps why rejects a second selector before help" (fun _ -> surplus "two" [
+    "deps",
+    "why",
+    "one",
+    "two",
+    "--help"
+  ]),
+  Test.test "help terminates parsing before a later extra operand" (fun _ ->
+    Expect.isTrue "earlier help" (parse [
+      "check",
+      "A.fai",
+      "--help",
+      "B.fai"
+    ] = parse ["check", "--help"])),
+  Test.test "commands with many operands still accept help at the end" (fun _ ->
+    Expect.isTrue "variable arity" (parse [
+      "update",
+      "first",
+      "second",
+      "--help"
+    ] = parse ["update", "--help"])),
   Test.test "private daemon entry stays out of help" (fun _ ->
     Expect.isTrue "hidden command" (Option.isNone (String.splitOnce "__daemon-serve" (CliGrammar.help [] CliGrammar.root)))),
   Test.test "the version belongs to the host installation" (fun _ ->

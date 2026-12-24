@@ -83,6 +83,11 @@ fai <command> [subcommand] [arguments] [flags]
 | `--protocol-log <file>` | (debug) Append a JSON decode of all daemon traffic for this invocation. |
 | `--version` / `--help` | Print version / usage and exit. |
 
+`--help` stops argument parsing where it appears. For example,
+`fai check --help` prints usage, and `fai check A.fai B.fai --help`
+reports the unexpected second file with exit code `2`. After `fai run --`,
+`--help` is an application argument.
+
 ### Exit codes
 
 | Code | Meaning |
