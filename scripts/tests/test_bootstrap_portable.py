@@ -115,28 +115,20 @@ class QueryMeasurements(unittest.TestCase):
 
 
 class NativeObjects(unittest.TestCase):
-    def test_both_manual_checks_start_from_a_verified_release_on_the_requested_revision(self):
-        workflows = portable.ROOT / ".github/workflows"
-        isolated = (workflows / "bootstrap.yml").read_text()
-        native = (workflows / "bootstrap-native.yml").read_text()
-        self.assertIn("uses: ./.github/actions/producer", isolated)
-        self.assertIn("uses: ./.github/actions/producer", native)
-        producer = (portable.ROOT / ".github/actions/producer/action.yml").read_text()
-        self.assertIn("scripts/compiler.py fetch-producer", producer)
-        self.assertIn("scripts/qualify_compiler.py isolated", isolated)
-        self.assertIn("scripts/qualify_compiler.py native", native)
-        self.assertNotIn("scripts/bootstrap.py self-build", isolated)
-        self.assertNotIn("scripts/bootstrap_portable.py --target", native)
-        self.assertIn("ref: ${{ github.sha }}", isolated)
-        self.assertIn("BOOTSTRAP_REVISION: ${{ github.sha }}", native)
+    def test_release_hosts_build_the_validated_commit_with_a_verified_producer(self):
+        workflow = (portable.ROOT / ".github/workflows/release.yml").read_text()
+        build = workflow.split("\n  build:\n", 1)[1].split("\n  qualify:\n", 1)[0]
+        self.assertIn("matrix: ${{ fromJSON(needs.validate.outputs.matrix) }}", build)
+        self.assertIn("ref: ${{ needs.validate.outputs.commit }}", build)
+        self.assertLess(build.index("uses: ./.github/actions/producer"),
+                        build.index('"scripts/release.py", "pack"'))
 
-    def test_evidence_upload_cannot_include_a_restored_run(self):
-        workflow = (portable.ROOT / ".github/workflows/bootstrap-native.yml").read_text()
-        native = workflow.split("  native:\n", 1)[1].split("  comparison:\n", 1)[0]
-        prepared, outputs = native.split("python -Bu scripts/qualify_compiler.py native --target", 1)
-        self.assertLess(prepared.index("Swatinem/rust-cache"), prepared.index("shutil.rmtree(output)"))
-        self.assertIn('output = Path("target/bootstrap")', prepared)
-        self.assertLess(outputs.rindex("actions/upload-artifact"), outputs.index('shutil.rmtree("target/bootstrap")'))
+    def test_build_only_qualification_requires_the_complete_packaged_matrix(self):
+        workflow = (portable.ROOT / ".github/workflows/release.yml").read_text()
+        qualify = workflow.split("\n  qualify:\n", 1)[1].split("\n  publish:\n", 1)[0]
+        self.assertIn("needs: [validate, build]", qualify)
+        self.assertIn("pattern: release-*", qualify)
+        self.assertLess(qualify.index("scripts/release.py assemble"), qualify.index("name: verified-matrix"))
 
     def test_revision_requires_all_changes_to_be_committed(self):
         with (patch.object(rebuild, "history", return_value="a" * 40),

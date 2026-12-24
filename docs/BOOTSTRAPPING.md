@@ -299,9 +299,10 @@ analyses. Retain the seed and source history for recovery.
 
 Qualify package graphs, locks, native inputs, CLI and JSON compatibility,
 daemon transport, editor overlays, LSP, test reporting, distribution and
-recovery. Run [native CI](../.github/workflows/bootstrap-native.yml) on Linux
-and Windows (x86-64 and ARM64) and macOS (ARM64). Manual compiler releases
-retain the full [release target list](../scripts/release-targets.json).
+recovery. Use the [build-only Release workflow](RELEASING.md) to exercise
+all six [native release targets](../scripts/release-targets.json) without
+publication. The [local compiler checks](../bootstrap/README.md) include
+isolated Linux rebuilds and assertion-enabled native comparisons.
 Keep a single semantic implementation across clients. Switch the production
 channel only after compatibility, performance and reproducibility review.
 

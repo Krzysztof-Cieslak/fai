@@ -339,24 +339,19 @@ function or changing the argument to `n + 1` keeps it live. Forwarding `n`
 directly lets the primitive replace the call. The comparison builds and runs
 both versions across edits and reversion.
 
-The **Private compiler compatibility** workflow uses five native CI hosts:
-Linux and Windows on x86-64 and ARM64, plus macOS on Apple Silicon.
-The [CI selection](../scripts/bootstrap_portable.py) takes runner and deployment
-settings from the [release catalog](../scripts/release-targets.json).
-Intel macOS remains available for explicit local builds and manual compiler
-releases. While the workflow is outside the default branch, push a reviewed
-revision on `bootstrap/production-compatibility` with `Fai-Qualification=native`
-in the head commit message to request the native runs. The comparison job checks
-the exact source revision, assertion settings and each installed tool identity.
-All five hosts must agree on compiler signatures, local types, reachable
-definitions, typed IR, representations and ownership, down to the block count.
-Instruction encodings, object bytes and linked executables are compared between
-the two builds on each host. The summary includes the digest of each private
-archive as well as the matching native executable digest. To repeat that
-check, download the five `compiler-report-*` artifacts into an empty directory and
-run `python3 -B scripts/bootstrap_portable.py --verify-reports DIRECTORY` at
-the recorded commit. The workflow has read-only repository permissions. It
-does not install a default compiler, create release tags or publish a release.
+For a hosted check of all six [release targets](../scripts/release-targets.json),
+use the [build-only Release workflow](../docs/RELEASING.md). It builds and
+checks the actual release archives without creating a tag or publishing them.
+
+For a local assertion-enabled comparison, run `python3 scripts/qualify_compiler.py
+native --target TARGET` on each host at the same commit. Collect the resulting
+`target/bootstrap/reports/native-*.json` files from Linux and Windows on x86-64
+and ARM64 and macOS on Apple Silicon in an empty directory. Run `python3
+scripts/qualify_compiler.py reports DIRECTORY` at that commit. The five reports
+must agree on compiler signatures, local types, reachable definitions, typed IR,
+representations and ownership, down to the block count. Object bytes and linked
+executables are compared between builds on each host. Intel macOS also supports
+an individual `native` run.
 
 The [Fai 0.2.0 comparison](RELEASE_COMPARISON.md) covers changes since the
 pinned Rust seed. It authenticates the published compiler, checks a separate
@@ -584,20 +579,12 @@ for the checks inside a compiler profile.
 
 `reports/self-build-ci.json` selects the verified run under `rebuilds/`.
 `reports/qualification-ci.json` is published only for a complete comparison.
-The manual **Compiler qualification** workflow runs the same commands and
-keeps raw artifacts for 14 days. While the workflow is outside the default
-branch, a push to `bootstrap/self-build-qualification` or
-`bootstrap/production-compatibility` requests this run only when the head
-commit includes `Fai-Qualification=isolated` in its message. On the client
-branch, include `Fai-Qualification=native` as a separate line in the same
-commit to run both independent comparisons on the exact same source.
-The job builds a checksum-pinned
-Bubblewrap on Ubuntu 22.04 and checks that nested user namespaces are disabled
-inside the isolated build. The compiler and SDK in an archive are
-executable native code; only execute trusted artifacts. To recover from a
-failed comparison, keep the failed run, verify the original seed and build
-in a new directory. Neither installation nor the public release channel is
-changed by this workflow.
+Use `python3 scripts/qualify_compiler.py isolated` on Linux x86-64 to compare
+restricted rebuilds and check the effects of deliberate compiler source edits.
+Keep the raw evidence locally under `target/bootstrap/`. The compiler and SDK
+in an archive are executable native code; only execute trusted artifacts. To
+recover from a failed comparison, keep the failed run, verify the original
+seed and build in a new directory.
 
 ## Timing implementation edits
 
