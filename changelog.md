@@ -37,6 +37,9 @@
 - The language server now handles LSP requests, document edits, diagnostic
   publication, background restore generations and UTF-8/UTF-16 positions in
   Fai. Editors continue to use `fai lsp` over standard I/O.
+- The daemon runs its handshake, request admission, statistics and idle
+  lifetime in Fai. A connection must complete the documented initialization
+  handshake before requesting workspace operations.
 
 ## [0.3.0-alpha] - 2026-12-23
 

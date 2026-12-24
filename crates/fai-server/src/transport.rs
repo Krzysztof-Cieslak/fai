@@ -213,6 +213,7 @@ mod tests {
 
     #[test]
     fn a_matching_version_does_not_admit_a_different_compiler_build() {
+        crate::control::activate_test_compiler();
         assert!(!crate::protocol::compatible(
             crate::protocol::PROTOCOL_VERSION,
             VERSION,
@@ -221,7 +222,7 @@ mod tests {
         assert!(crate::protocol::compatible(
             crate::protocol::PROTOCOL_VERSION,
             VERSION,
-            fai_driver::TOOL_BUILD_ID
+            fai_driver::running_tool_id()
         ));
     }
 }

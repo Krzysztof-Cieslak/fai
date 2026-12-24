@@ -33,11 +33,10 @@ use interprocess::TryClone;
 use interprocess::local_socket::Stream;
 use wait_timeout::ChildExt;
 
-use crate::idle::{IdleTimer, RequestActivity};
+use crate::control::{Action, Activity, Control};
 use crate::protocol::{
-    CommandRequest, InitResult, OutputStream, PROTOCOL_VERSION, Request, Response, RunRequest,
-    ServerMessage, StatusInfo, TapDirection, TapFrame, TestRequest, frame_to_json, read_frame,
-    write_frame,
+    CommandRequest, OutputStream, Request, Response, RunRequest, ServerMessage, TapDirection,
+    TapFrame, TestRequest, frame_to_json, read_frame, write_frame,
 };
 use crate::tap::TapRegistry;
 use crate::transport::{self, BindError};
@@ -50,9 +49,6 @@ const CRASH_EXIT: i32 = 134;
 const COMPILE_ERROR_EXIT: i32 = 4;
 /// Default wall-clock limit for a supervised run.
 const DEFAULT_RUN_TIMEOUT_MS: u64 = 300_000;
-
-/// The compiler version this daemon serves.
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default idle lifetime before the daemon shuts itself down.
 const DEFAULT_IDLE_SECS: u64 = 600;
@@ -82,18 +78,9 @@ struct Daemon {
     /// from shared borrows.)
     session: Mutex<std::collections::BTreeMap<bool, Session>>,
     root: Utf8PathBuf,
-    start: Instant,
-    /// Full request lifetimes, including workers and final response streaming.
-    activity: IdleTimer,
+    /// Fai manages admission, protocol compatibility, command statistics and idle expiration.
+    control: Control,
     socket_path: Option<PathBuf>,
-    idle: Duration,
-    /// Latency profiling for served `Command` requests (the compile path:
-    /// check/query/fmt/build): how many, their total processing time, and the
-    /// slowest single one. `run` is excluded (it is dominated by the user
-    /// program's own execution in the worker, not daemon work).
-    commands: AtomicU64,
-    command_micros_total: AtomicU64,
-    command_micros_max: AtomicU64,
     /// Read commands executing off-lock right now, and the peak ever observed.
     /// The peak is reported in `daemon status` as evidence that reads run
     /// concurrently (a peak > 1 means two requests overlapped).
@@ -105,14 +92,6 @@ struct Daemon {
 }
 
 impl Daemon {
-    /// Records that a `Command` was processed in `elapsed`.
-    fn record_command(&self, elapsed: Duration) {
-        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-        self.commands.fetch_add(1, Ordering::Relaxed);
-        self.command_micros_total.fetch_add(micros, Ordering::Relaxed);
-        self.command_micros_max.fetch_max(micros, Ordering::Relaxed);
-    }
-
     /// Runs an off-lock read `f`, accounting it in the concurrency gauge and
     /// catching a salsa cancellation (returns `None` so the caller retries on a
     /// fresh snapshot). The gauge is balanced even if `f` propagates a non-cancel
@@ -236,13 +215,8 @@ pub fn serve(root: Utf8PathBuf) -> std::io::Result<()> {
     let daemon = Arc::new(Daemon {
         session: Mutex::new(std::collections::BTreeMap::new()),
         root: root.clone(),
-        start: Instant::now(),
-        activity: IdleTimer::new(Instant::now()),
+        control: Control::new(idle)?,
         socket_path: transport::socket_path(&root),
-        idle,
-        commands: AtomicU64::new(0),
-        command_micros_total: AtomicU64::new(0),
-        command_micros_max: AtomicU64::new(0),
         in_flight: AtomicU64::new(0),
         max_in_flight: AtomicU64::new(0),
         taps: TapRegistry::default(),
@@ -287,7 +261,7 @@ fn spawn_idle_watchdog(daemon: Arc<Daemon>) {
     std::thread::spawn(move || {
         loop {
             std::thread::sleep(Duration::from_secs(5));
-            daemon.activity.expire_if_idle(daemon.idle, || shutdown(&daemon));
+            daemon.control.expire_if_idle(|| shutdown(&daemon));
         }
     });
 }
@@ -376,6 +350,7 @@ impl<'a> Conn<'a> {
 impl Drop for Conn<'_> {
     fn drop(&mut self) {
         self.disconnected.store(true, Ordering::Release);
+        self.daemon.control.disconnect(self.id);
     }
 }
 
@@ -391,84 +366,35 @@ fn handle_connection(stream: Stream, daemon: &Daemon, id: u64) {
             // EOF or a malformed frame ends the connection.
             Err(_) => return,
         };
-        let activity = daemon.activity.begin();
-
-        // `run` streams `$/output` frames before its terminal result.
-        if let Request::Run(request) = request {
-            if handle_run(&mut conn, &request).is_err() {
-                return;
-            }
-            continue;
-        }
-
-        // `test` streams `$/testEvent` frames before its terminal result.
-        if let Request::Test(request) = request {
-            if handle_test(&mut conn, &request).is_err() {
-                return;
-            }
-            continue;
-        }
-
-        // `tap` turns this connection into a passive subscriber and never returns
-        // to the request loop.
-        if matches!(request, Request::Tap) {
-            subscribe_and_stream(&mut conn, activity);
+        let peak = daemon.max_in_flight.load(Ordering::Relaxed);
+        let Ok((action, activity)) = daemon.control.begin(id, peak, &request) else {
             return;
-        }
-
-        let response = match request {
-            Request::Initialize(params) => {
-                if crate::protocol::compatible(
-                    params.protocol_version,
-                    &params.compiler_version,
-                    &params.compiler_build_id,
-                ) {
-                    Response::Initialized(InitResult {
-                        protocol_version: PROTOCOL_VERSION,
-                        compiler_version: VERSION.to_owned(),
-                        compiler_build_id: fai_driver::running_tool_id().to_owned(),
-                    })
-                } else {
-                    Response::Error(format!(
-                        "compiler mismatch: daemon {VERSION}/{PROTOCOL_VERSION}/{}, client {}/{}/{}",
-                        fai_driver::running_tool_id(),
-                        params.compiler_version,
-                        params.protocol_version,
-                        params.compiler_build_id
-                    ))
-                }
-            }
-            Request::Command(command) => {
+        };
+        let result = match (action, request) {
+            (Action::Reply(reply), _) => conn.send(&ServerMessage::Result(reply)),
+            (Action::Compile, Request::Command(command)) => {
                 let started = Instant::now();
                 let rendered = run(daemon, command);
-                daemon.record_command(started.elapsed());
-                Response::Command(rendered)
+                daemon.control.record(started.elapsed());
+                conn.send(&ServerMessage::Result(Response::Command(rendered)))
             }
-            Request::Status => Response::Status(StatusInfo {
-                pid: std::process::id(),
-                compiler_version: VERSION.to_owned(),
-                compiler_build_id: fai_driver::running_tool_id().to_owned(),
-                protocol_version: PROTOCOL_VERSION,
-                uptime_secs: daemon.start.elapsed().as_secs(),
-                commands_served: daemon.commands.load(Ordering::Relaxed),
-                command_micros_total: daemon.command_micros_total.load(Ordering::Relaxed),
-                command_micros_max: daemon.command_micros_max.load(Ordering::Relaxed),
-                max_concurrency: daemon.max_in_flight.load(Ordering::Relaxed),
-            }),
-            Request::Run(_) | Request::Test(_) | Request::Tap => {
-                unreachable!("handled above")
+            (Action::Run, Request::Run(request)) => handle_run(&mut conn, &request),
+            (Action::Test, Request::Test(request)) => handle_test(&mut conn, &request),
+            (Action::Subscribe, Request::Tap) => {
+                subscribe_and_stream(&mut conn, activity);
+                return;
             }
-            // A credited read can finish just after its worker exits. Discard
-            // that late input rather than contaminating the next response.
-            Request::Input(_) | Request::InputEof => continue,
-            Request::Shutdown => {
+            (Action::Discard, Request::Input(_) | Request::InputEof) => continue,
+            (Action::Shutdown, Request::Shutdown) => {
                 let _ = conn.send(&ServerMessage::Result(Response::Ok));
+                drop(activity);
+                daemon.control.close();
                 shutdown(daemon);
             }
-            Request::Exit => return,
+            (Action::Close, _) => return,
+            _ => return,
         };
-
-        if conn.send(&ServerMessage::Result(response)).is_err() {
+        if result.is_err() {
             return;
         }
     }
@@ -485,7 +411,7 @@ fn handle_connection(stream: Stream, daemon: &Daemon, id: u64) {
 ///
 /// An idle tap whose client has vanished is reaped on the next broadcast (its
 /// send fails) or when the daemon shuts down.
-fn subscribe_and_stream(conn: &mut Conn, activity: RequestActivity<'_>) {
+fn subscribe_and_stream(conn: &mut Conn, activity: Activity<'_>) {
     let frames = conn.daemon.taps.subscribe();
     if write_frame(&mut conn.stream, &ServerMessage::Result(Response::Ok)).is_err() {
         return;

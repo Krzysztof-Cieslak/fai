@@ -1,0 +1,189 @@
+module DaemonControl
+
+// Worker output and program input stay on the native byte streams.
+internal type Identity = { build : String, protocol : Int, version : String }
+
+internal type Settings = { host : Identity, idleMicros : Int, pid : Int }
+
+internal type Request =
+  | Initialize Identity
+  | Command
+  | Run
+  | Test
+  | Tap
+  | Status
+  | Input
+  | Shutdown
+  | Exit
+
+internal type Event =
+  | Begin Int Int Int Request
+  | End Int Int
+  | Record Int
+  | Disconnect Int
+  | Tick Int
+
+internal opaque type State = {
+  active : Set Int,
+  commands : Int,
+  idleSince : Int,
+  longest : Int,
+  ready : Set Int,
+  settings : Settings,
+  total : Int
+}
+
+internal initial : Settings -> State
+let initial settings = {
+  active = Set.empty,
+  commands = 0,
+  idleSince = 0,
+  longest = 0,
+  ready = Set.empty,
+  settings = settings,
+  total = 0
+}
+
+let identityFields host = [
+  ("protocol_version", ToolWire.number host.protocol),
+  ("compiler_version", Json.String host.version),
+  ("compiler_build_id", Json.String host.build)
+]
+
+let describe host = host.version ++ "/" ++ Int.toString host.protocol ++ "/" ++ host.build
+
+let reply name value = ToolWire.tagged "Reply" (ToolWire.tagged name value)
+
+let status state time peak =
+  reply "Status" (ToolWire.object (List.append (identityFields state.settings.host) [
+    ("pid", ToolWire.number state.settings.pid),
+    ("uptime_secs", ToolWire.number (time / 1000000)),
+    ("commands_served", ToolWire.number state.commands),
+    ("command_micros_total", ToolWire.number state.total),
+    ("command_micros_max", ToolWire.number state.longest),
+    ("max_concurrency", ToolWire.number peak)
+  ]))
+
+let admit state connection time peak request =
+  let host = state.settings.host
+  let ready = Set.member connection state.ready
+  let action name = (state, Json.String name)
+  match request with
+  | Initialize client ->
+    if client = host then
+      ({ state with
+        ready = Set.insert connection state.ready
+      }, reply "Initialized" (ToolWire.object (identityFields host)))
+    else
+      let reason = "compiler mismatch: daemon " ++ describe host ++ ", client " ++ describe client
+      ({ state with ready = Set.remove connection state.ready }, reply "Error" (Json.String reason))
+  | Exit -> action "Close"
+  | Input -> action "Discard"
+  | _ ->
+    if not ready then
+      (state, reply "Error" (Json.String "initialize the connection before submitting requests"))
+    else
+      match request with
+      | Status -> (state, status state time peak)
+      | Command -> action "Compile"
+      | Run -> action "Run"
+      | Test -> action "Test"
+      | Tap -> action "Subscribe"
+      | Shutdown -> action "Shutdown"
+      | _ -> action "Close"
+
+// A connection processes one request at a time. Admission covers the
+// entire transfer, including worker supervision and the terminal frame.
+// A tap relinquishes its active request as soon as the handshake completes.
+internal step : State -> Event -> Result (State * Json.Value) String
+let step state event =
+  match event with
+  | Begin connection time peak request ->
+    if Set.member connection state.active then
+      Err "overlapping requests on one connection"
+    else
+      let next = { state with active = Set.insert connection state.active }
+      Ok (admit next connection time peak request)
+  | End connection time ->
+    if not (Set.member connection state.active) then
+      Err "missing active daemon request"
+    else
+      let active = Set.remove connection state.active
+      let since = if Set.isEmpty active then time else state.idleSince
+      Ok ({ state with active = active, idleSince = since }, Json.Null)
+  | Disconnect connection ->
+    Ok ({ state with ready = Set.remove connection state.ready }, Json.Null)
+  | Record elapsed ->
+    let longest = if elapsed > state.longest then elapsed else state.longest
+    let total =
+      if elapsed > 9223372036854775807 - state.total then
+        9223372036854775807
+      else
+        state.total + elapsed
+    Ok ({ state with commands = state.commands + 1, longest = longest, total = total }, Json.Null)
+  | Tick now ->
+    let expired = Set.isEmpty state.active && now - state.idleSince >= state.settings.idleMicros
+    Ok (state, Json.Boolean expired)
+
+let info =
+  JsonDecode.succeed (fun version build protocol -> {
+    build = build,
+    protocol = protocol,
+    version = version
+  }) |> JsonDecode.andMap (JsonDecode.field "compiler_version" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "compiler_build_id" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "protocol_version" JsonDecode.int)
+
+let settings =
+  JsonDecode.succeed (fun pid host idle -> {
+    host = host,
+    idleMicros = idle,
+    pid = pid
+  }) |> JsonDecode.andMap (JsonDecode.field "pid" JsonDecode.int) |> JsonDecode.andMap (JsonDecode.field "host" info) |> JsonDecode.andMap (JsonDecode.field "idle" JsonDecode.int)
+
+let request name =
+  match name with
+  | "Initialize" -> JsonDecode.map Initialize (JsonDecode.field "client" info)
+  | "Command" -> JsonDecode.succeed Command
+  | "Run" -> JsonDecode.succeed Run
+  | "Test" -> JsonDecode.succeed Test
+  | "Status" -> JsonDecode.succeed Status
+  | "Tap" -> JsonDecode.succeed Tap
+  | "Input" -> JsonDecode.succeed Input
+  | "Shutdown" -> JsonDecode.succeed Shutdown
+  | "Exit" -> JsonDecode.succeed Exit
+  | _ -> JsonDecode.fail "unknown request kind"
+
+let decode name =
+  let connection = JsonDecode.field "connection" JsonDecode.int
+  let time = JsonDecode.field "time" JsonDecode.int
+  match name with
+  | "begin" ->
+    JsonDecode.succeed Begin |> JsonDecode.andMap connection |> JsonDecode.andMap time |> JsonDecode.andMap (JsonDecode.field "peak" JsonDecode.int) |> JsonDecode.andMap (JsonDecode.andThen request (JsonDecode.field "kind" JsonDecode.string))
+  | "end" -> JsonDecode.map2 End connection time
+  | "record" -> JsonDecode.map Record time
+  | "disconnect" -> JsonDecode.map Disconnect connection
+  | "tick" -> JsonDecode.map Tick time
+  | _ -> JsonDecode.fail "unknown daemon event"
+
+let event = JsonDecode.andThen decode (JsonDecode.field "event" JsonDecode.string)
+
+let loop console state =
+  match ToolWire.read console with
+  | Err reason -> ToolWire.reply console (Err reason)
+  | Ok None -> ()
+  | Ok (Some row) ->
+    match ToolWire.decode event row with
+    | Err reason -> ToolWire.reply console (Err reason)
+    | Ok input ->
+      match step state input with
+      | Err reason -> ToolWire.reply console (Err reason)
+      | Ok (next, value) ->
+        let _ = ToolWire.reply console (Ok value)
+        loop console next
+
+internal serve : Console -> Json.Value -> Unit / { Console }
+let serve console message =
+  match ToolWire.decode settings message with
+  | Err reason -> ToolWire.reply console (Err reason)
+  | Ok config ->
+    let _ = ToolWire.reply console (Ok Json.Null)
+    loop console (initial config)
