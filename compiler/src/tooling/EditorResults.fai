@@ -1,0 +1,248 @@
+module EditorResults
+
+// Source identity comes from the compiler, including for dependencies and
+// embedded modules whose display names may also occur in user code.
+type Source = { doc : EditorText.Document, readOnly : Bool, uri : String }
+
+internal opaque type Files = Dict Int Source
+
+internal files : EditorText.Encoding -> Dict String EditorText.Document -> Json.Value -> Files
+let files encoding openDocs packet =
+  let add table source =
+    let uri = EditorJson.text "uri" source
+    let text = EditorJson.text "text" source
+    let doc =
+      match Dict.get uri openDocs with
+      | Some known ->
+        if EditorText.text known = text then known else EditorText.document encoding text
+      | None -> EditorText.document encoding text
+    Dict.insert (EditorJson.number "source" source) {
+      doc = doc,
+      readOnly = EditorJson.enabled "readOnly" source,
+      uri = uri
+    } table
+  List.foldl add Dict.empty (EditorJson.list (EditorJson.get "files" packet))
+
+let source files span = Dict.get (EditorJson.number "source" span) files
+
+let location files span =
+  match source files span with
+  | None -> Json.Null
+  | Some found -> ToolWire.object [
+    ("uri", Json.String found.uri),
+    ("range", EditorJson.span found.doc span)
+  ]
+
+let array render entries =
+  let values = List.map render (EditorJson.list entries)
+  ToolWire.array identity (List.filter (fun value -> value <> Json.Null) values)
+
+internal locations : Files -> Json.Value -> Json.Value
+let locations files spans = array (location files) spans
+
+let bare name = Option.withDefault name (List.head (List.reverse (String.split "." name)))
+
+let kind symbol =
+  ToolWire.number (match EditorJson.text "kind" symbol with
+  | "function" -> 12
+  | "module" -> 2
+  | _ -> 13)
+
+let symbol files node =
+  let place = location files (EditorJson.get "span" node)
+  if place = Json.Null then
+    Json.Null
+  else
+    EditorJson.fields [
+      ("name", EditorJson.get "name" node),
+      ("kind", kind node),
+      ("containerName", EditorJson.get "module" node),
+      ("location", place)
+    ]
+
+internal symbols : Files -> Json.Value -> Json.Value
+let symbols files entries = array (symbol files) entries
+
+let nested files node =
+  let span = EditorJson.get "span" node
+  match source files span with
+  | None -> Json.Null
+  | Some found ->
+    let range = EditorJson.span found.doc span
+    let children = array (nested files) (EditorJson.get "children" node)
+    EditorJson.fields [
+      ("name", Json.String (bare (EditorJson.text "name" node))),
+      ("kind", kind node),
+      ("detail", EditorJson.get "signature" node),
+      ("range", range),
+      ("selectionRange", range),
+      ("children", if children = Json.Array [||] then Json.Null else children)
+    ]
+
+internal outline : Files -> Json.Value -> Json.Value
+let outline files entries = array (nested files) entries
+
+let block text = "```fai\n" ++ text ++ "\n```"
+
+let markdown signature result =
+  let doc = EditorJson.string (EditorJson.at ["doc", "markdown"] result)
+  let contracts = EditorJson.list (EditorJson.get "contracts" result)
+  let sources = List.map (fun row -> String.trim (EditorJson.text "source" row)) contracts
+  let code = if List.isEmpty sources then "" else block (String.join "\n" sources)
+  let parts = List.filter (fun text -> text <> "") [signature, doc, code]
+  if List.isEmpty parts then
+    Json.Null
+  else
+    ToolWire.object [
+      ("kind", Json.String "markdown"),
+      ("value", Json.String (String.join "\n\n" parts))
+    ]
+
+internal hover : EditorText.Document -> Json.Value -> Json.Value
+let hover doc result =
+  match EditorJson.at ["type", "display"] result with
+  | Json.String ty ->
+    let prefix =
+      match EditorJson.get "name" result with
+      | Json.String name -> name ++ " : "
+      | _ -> ""
+    let span = EditorJson.get "span" result
+    EditorJson.fields [
+      ("contents", markdown (block (prefix ++ ty)) result),
+      ("range", if span = Json.Null then Json.Null else EditorJson.span doc span)
+    ]
+  | _ -> Json.Null
+
+let completionKind item =
+  match EditorJson.text "kind" item with
+  | "function" -> 3
+  | "constructor" -> 4
+  | "field" -> 5
+  | "module" -> 9
+  | _ -> 6
+
+internal completions : Json.Value -> Json.Value
+let completions result =
+  let item row = EditorJson.fields [
+    ("label", EditorJson.get "label" row),
+    ("kind", ToolWire.number (completionKind row)),
+    ("detail", EditorJson.get "detail" row),
+    ("data", EditorJson.get "data" row)
+  ]
+  array item (EditorJson.get "items" result)
+
+internal resolve : Json.Value -> Json.Value -> Json.Value
+let resolve item docs =
+  let signature =
+    match EditorJson.get "detail" item with
+    | Json.String detail -> block (EditorJson.text "label" item ++ " : " ++ detail)
+    | _ -> ""
+  let detail = markdown signature docs
+  if docs = Json.Null || detail = Json.Null then
+    item
+  else
+    EditorJson.replace "documentation" detail item
+
+internal signature : Json.Value -> Json.Value
+let signature result =
+  let active = EditorJson.get "active_parameter" result
+  let parameter item =
+    ToolWire.tagged "label" (Json.Array [|
+      EditorJson.get "start" item,
+      EditorJson.get "end" item
+    |])
+  let info = ToolWire.object [
+    ("label", EditorJson.get "label" result),
+    ("parameters", array parameter (EditorJson.get "parameters" result)),
+    ("activeParameter", active)
+  ]
+  ToolWire.object [
+    ("signatures", Json.Array [| info |]),
+    ("activeSignature", ToolWire.number 0),
+    ("activeParameter", active)
+  ]
+
+internal prepare : Files -> Json.Value -> Json.Value
+let prepare files target =
+  let span = EditorJson.get "span" target
+  match source files span with
+  | None -> Json.Null
+  | Some found ->
+    if found.readOnly then
+      Json.Null
+    else
+      ToolWire.object [
+        ("range", EditorJson.span found.doc span),
+        ("placeholder", EditorJson.get "name" target)
+      ]
+
+let edit range text = ToolWire.object [("range", range), ("newText", Json.String text)]
+
+let group files changes (span, text) =
+  match source files span with
+  | None -> changes
+  | Some file ->
+    let replacement = edit (EditorJson.span file.doc span) text
+    Dict.insert file.uri (replacement :: Dict.getOr [] file.uri changes) changes
+
+let workspaceEdit files edits =
+  let changes = Dict.toList (List.foldl (group files) Dict.empty edits)
+  let entry (uri, reversed) = (uri, ToolWire.array identity (List.reverse reversed))
+  ToolWire.tagged "changes" (ToolWire.object (List.map entry changes))
+
+internal rename : Files -> String -> Json.Value -> Result Json.Value String
+let rename files name result =
+  let spans = EditorJson.list result
+  let readOnly span = Option.map (fun file -> file.readOnly) (source files span) = Some true
+  if List.any readOnly spans then
+    Err "immutable dependency sources require a local override before renaming"
+  else if List.any (fun span -> Option.isNone (source files span)) spans then
+    Err "cannot locate a rename occurrence"
+  else
+    Ok (workspaceEdit files (List.map (fun span -> (span, name)) spans))
+
+internal actions : Files -> Json.Value -> Json.Value
+let actions files result =
+  let pair item = (EditorJson.get "span" item, EditorJson.text "text" item)
+  let action row = ToolWire.object [
+    ("title", EditorJson.get "title" row),
+    ("kind", Json.String "quickfix"),
+    ("edit", workspaceEdit files (List.map pair (EditorJson.list (EditorJson.get "edits" row))))
+  ]
+  array action result
+
+internal hints : EditorText.Document -> Json.Value -> Json.Value
+let hints doc result =
+  let hint row = ToolWire.object [
+    ("position", EditorJson.encodePoint (EditorText.position doc (EditorJson.number "offset" row))),
+    ("label", EditorJson.get "label" row),
+    ("kind", ToolWire.number 1),
+    ("paddingLeft", Json.Boolean true)
+  ]
+  array hint result
+
+internal tokens : EditorText.Document -> Json.Value -> Json.Value
+let tokens doc result =
+  let triple row =
+    (EditorJson.number "offset" row, EditorJson.number "length" row, EditorJson.number "kind" row)
+  let data = EditorText.tokens doc (List.map triple (EditorJson.list result))
+  ToolWire.tagged "data" (ToolWire.array ToolWire.number data)
+
+internal format : EditorText.Document -> Option EditorText.Range -> Json.Value -> Json.Value
+let format doc selection result =
+  let point line = { character = 0, line = line }
+  let hunk range row =
+    let start = EditorJson.number "start" row
+    let end = EditorJson.number "end" row
+    if EditorText.overlaps range start end then
+      edit (EditorJson.encodeRange {
+        end = point end,
+        start = point start
+      }) (EditorJson.text "text" row)
+    else
+      Json.Null
+  match selection with
+  | None ->
+    let range = EditorJson.encodeRange (EditorText.span doc 0 (EditorText.size doc))
+    Json.Array [| edit range (EditorJson.string result) |]
+  | Some range -> array (hunk range) result

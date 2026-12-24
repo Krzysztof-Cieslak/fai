@@ -34,6 +34,9 @@
 - Dependency resolution and lock checks now run in Fai. The solver shares
   version and source rules between fresh selections and frozen builds, and
   keeps each root's candidate cache separate.
+- The language server now handles LSP requests, document edits, diagnostic
+  publication, background restore generations and UTF-8/UTF-16 positions in
+  Fai. Editors continue to use `fai lsp` over standard I/O.
 
 ## [0.3.0-alpha] - 2026-12-23
 

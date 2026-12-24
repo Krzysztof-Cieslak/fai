@@ -1,0 +1,108 @@
+module ToolEditorTests
+
+let point line character = { character = character, line = line }
+
+let range start end = { end = end, start = start }
+
+let utf16 text = EditorText.document EditorText.Utf16 text
+
+let sample = "α😀x\r\nç\n"
+
+let position encoding byte expected =
+  let doc = EditorText.document encoding sample
+  Expect.isTrue "position and byte agree" (EditorText.position doc byte = expected && EditorText.offset doc expected = byte)
+
+let change start end text = { range = Some (range start end), text = text }
+
+let sequential _ =
+  let edits = [change (point 0 1) (point 0 3) "Q\n", change (point 1 0) (point 2 1) "abc"]
+  let result = List.foldl EditorText.change (utf16 sample) edits
+  Expect.equal identity "αQ\nabc\n" (EditorText.text result)
+
+let roundTrip input =
+  let text = String.join "\r\n" (String.split "\r" input)
+  let bytes = Bytes.fromString text
+  let end = Bytes.length bytes
+  let check encoding =
+    let doc = EditorText.document encoding text
+    let test i =
+      let byte = Option.withDefault 0 (Bytes.get i bytes)
+      (byte >= 128 && byte < 192) || byte = 10 || byte = 13 || EditorText.offset doc (EditorText.position doc i) = i
+    List.all test (List.range 0 (end + 1))
+  Expect.isTrue "both position encodings" (check EditorText.Utf8 && check EditorText.Utf16)
+
+let settings params = EditorInitialize.settings (Result.withDefault Json.Null (Json.parse params))
+
+let registration _ =
+  let options =
+    settings "{\"initializationOptions\":{\"examples\":false},\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\",\"utf-8\"]},\"workspace\":{\"didChangeWatchedFiles\":{\"dynamicRegistration\":true}}}}"
+  Expect.isTrue "honor client settings" (options.encoding = EditorText.Utf8 && options.watch && not options.examples)
+
+let offset text value expected =
+  Expect.isTrue "clamped byte offset" (EditorText.offset (utf16 text) value = expected)
+
+let hover _ =
+  let input =
+    Result.withDefault Json.Null (Json.parse "{\"name\":\"item\",\"type\":{\"display\":\"Int\"},\"doc\":{\"markdown\":\"Number.\"},\"contracts\":[{\"source\":\"example: item = 1\\n\"}],\"span\":{\"byteStart\":6,\"byteEnd\":7}}")
+  let result = EditorResults.hover (utf16 sample) input
+  Expect.isTrue "signature, docs and contracts" (EditorJson.at [
+    "contents",
+    "value"
+  ] result = Json.String "```fai\nitem : Int\n```\n\nNumber.\n\n```fai\nexample: item = 1\n```" && EditorJson.at [
+    "range",
+    "start",
+    "character"
+  ] result = ToolWire.number 3)
+
+let readonly _ =
+  let packet =
+    Result.withDefault Json.Null (Json.parse "{\"files\":[{\"source\":3,\"readOnly\":true,\"text\":\"let lib = 2\",\"uri\":\"file:///lib.fai\"}]}")
+  let files = EditorResults.files EditorText.Utf16 Dict.empty packet
+  let locations = Json.Array [| ToolWire.object [("source", ToolWire.number 3)] |]
+  Expect.isTrue "rename must reject immutable dependencies" (Result.isErr (EditorResults.rename files "new" locations))
+
+let malformed _ =
+  let input =
+    Result.withDefault Json.Null (Json.parse "[{\"range\":{\"start\":{\"line\":-1,\"character\":0},\"end\":{\"line\":1,\"character\":0}},\"text\":\"ignored\"}]")
+  Expect.isTrue "reject the entire change batch" (Result.isErr (ToolWire.decode EditorJson.changes (ToolWire.tagged "contentChanges" input)))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Fai language server" [
+  Test.test "default UTF-16 and saved examples" (fun _ ->
+    Expect.isTrue "default capabilities" (settings "{}" = {
+      encoding = EditorText.Utf16,
+      examples = true,
+      watch = false
+    })),
+  Test.test "negotiate UTF-8, watched files and example opt-out" registration,
+  Test.test "UTF-8 uses byte columns" (fun _ -> position EditorText.Utf8 6 (point 0 6)),
+  Test.test "UTF-16 counts surrogate pairs" (fun _ -> position EditorText.Utf16 6 (point 0 3)),
+  Test.test "UTF-16 columns restart after CRLF" (fun _ -> position EditorText.Utf16 11 (point 1 1)),
+  Test.test "a final newline opens an empty line" (fun _ ->
+    position EditorText.Utf8 12 (point 2 0)),
+  Test.test "empty documents start at the origin" (fun _ -> offset "" (point 0 0) 0),
+  Test.test "incomplete surrogate requests advance to a boundary" (fun _ ->
+    offset sample (point 0 2) 6),
+  Test.test "oversized columns stop before CRLF" (fun _ -> offset sample (point 0 99) 7),
+  Test.test "oversized lines stop at end of input" (fun _ -> offset sample (point 4294967295 2) 12),
+  Test.test "apply incremental edits in the supplied order" sequential,
+  Test.test "full replacements discard prior text" (fun _ ->
+    Expect.equal identity "new" (EditorText.text (EditorText.change (utf16 sample) {
+      range = None,
+      text = "new"
+    }))),
+  Test.test "invalid ranges leave earlier text intact" malformed,
+  Test.test "split tokens at line breaks and delta encode UTF-16" (fun _ ->
+    Expect.isTrue "two pieces" (EditorText.tokens (utf16 sample) [
+      (2, 9, 8)
+    ] = [0, 1, 3, 8, 0, 1, 0, 1, 8, 0])),
+  Test.test "empty line breaks emit no semantic tokens" (fun _ ->
+    Expect.isTrue "skip terminators" (EditorText.tokens (utf16 "\r\n\n") [(0, 3, 10)] = [])),
+  Test.test "formatting excludes a final line starting at column zero" (fun _ ->
+    Expect.isTrue "selection end" (not (EditorText.overlaps (range (point 0 0) (point 2 0)) 2 3))),
+  Test.test "formatting includes an insertion at the end of a selection" (fun _ ->
+    Expect.isTrue "insertion" (EditorText.overlaps (range (point 0 0) (point 2 0)) 2 2)),
+  Test.test "hover includes docs with a negotiated range" hover,
+  Test.test "rename respects immutable files across sources" readonly,
+  Test.property "Unicode scalar boundaries round trip" Test.string roundTrip
+]

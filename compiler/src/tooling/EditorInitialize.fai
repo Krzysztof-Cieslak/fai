@@ -1,0 +1,66 @@
+module EditorInitialize
+
+// Negotiate once, before accepting any document positions.
+internal type Settings = { encoding : EditorText.Encoding, examples : Bool, watch : Bool }
+
+internal settings : Json.Value -> Settings
+let settings params =
+  let capabilities = EditorJson.get "capabilities" params
+  let encodings = EditorJson.list (EditorJson.at ["general", "positionEncodings"] capabilities)
+  let utf8 = List.member (Json.String "utf-8") encodings
+  let examples = EditorJson.at ["initializationOptions", "examples"] params
+  let watch =
+    EditorJson.at ["workspace", "didChangeWatchedFiles", "dynamicRegistration"] capabilities
+  {
+    encoding = if utf8 then EditorText.Utf8 else EditorText.Utf16,
+    examples = examples <> Json.Boolean false,
+    watch = watch = Json.Boolean true
+  }
+
+internal capabilities : Settings -> Json.Value -> Json.Value
+let capabilities config legend =
+  let encoding = if config.encoding = EditorText.Utf8 then "utf-8" else "utf-16"
+  let flag = Json.Boolean true
+  let triggers text = ("triggerCharacters", Json.Array [| Json.String text |])
+  let tokens = ToolWire.object [
+    ("legend", ToolWire.object [("tokenTypes", legend), ("tokenModifiers", Json.Array [||])]),
+    ("full", flag)
+  ]
+  ToolWire.tagged "capabilities" (ToolWire.object [
+    ("positionEncoding", Json.String encoding),
+    ("textDocumentSync", ToolWire.number 2),
+    ("hoverProvider", flag),
+    ("definitionProvider", flag),
+    ("documentFormattingProvider", flag),
+    ("documentRangeFormattingProvider", flag),
+    ("documentOnTypeFormattingProvider", ToolWire.tagged "firstTriggerCharacter" (Json.String "\n")),
+    ("documentSymbolProvider", flag),
+    ("workspaceSymbolProvider", flag),
+    ("referencesProvider", flag),
+    ("renameProvider", ToolWire.tagged "prepareProvider" flag),
+    ("completionProvider", ToolWire.object [triggers ".", ("resolveProvider", flag)]),
+    ("signatureHelpProvider", ToolWire.object [triggers " "]),
+    ("codeActionProvider", flag),
+    ("inlayHintProvider", flag),
+    ("semanticTokensProvider", tokens)
+  ])
+
+internal registration : Json.Value
+let registration =
+  let watcher name = ToolWire.object [
+    ("globPattern", Json.String ("**/" ++ name)),
+    ("kind", ToolWire.number 7)
+  ]
+  let watchers = ToolWire.array watcher [
+    "*.fai",
+    "fai.toml",
+    "fai.local.toml",
+    "fai.lock",
+    "fai.local.lock"
+  ]
+  let files = ToolWire.object [
+    ("id", Json.String "fai/source-files"),
+    ("method", Json.String "workspace/didChangeWatchedFiles"),
+    ("registerOptions", ToolWire.tagged "watchers" watchers)
+  ]
+  ToolWire.tagged "registrations" (Json.Array [| files |])

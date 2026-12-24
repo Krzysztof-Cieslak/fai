@@ -1,0 +1,125 @@
+module EditorJson
+
+// Optional client capabilities and data returned by the typed host. Required
+// request fields are checked by the request-specific decoders.
+internal get : String -> Json.Value -> Json.Value
+let get name value =
+  match value with
+  | Json.Object fields ->
+    match Array.find (fun (key, _) -> key = name) fields with
+    | Some (_, item) -> item
+    | None -> Json.Null
+  | _ -> Json.Null
+
+internal at : List String -> Json.Value -> Json.Value
+let at path input = List.foldl (fun value key -> get key value) input path
+
+internal list : Json.Value -> List Json.Value
+let list value =
+  match value with
+  | Json.Array items -> Array.toList items
+  | _ -> []
+
+internal string : Json.Value -> String
+let string value =
+  match value with
+  | Json.String text -> text
+  | _ -> ""
+
+internal text : String -> Json.Value -> String
+let text name value = string (get name value)
+
+internal int : Json.Value -> Int
+let int value =
+  match value with
+  | Json.Number n -> Result.withDefault 0 (JsonNumber.toInt n)
+  | _ -> 0
+
+internal number : String -> Json.Value -> Int
+let number name value = int (get name value)
+
+internal enabled : String -> Json.Value -> Bool
+let enabled name value = get name value = Json.Boolean true
+
+internal fields : List (String * Json.Value) -> Json.Value
+let fields values = ToolWire.object (List.filter (fun (_, v) -> v <> Json.Null) values)
+
+internal replace : String -> Json.Value -> Json.Value -> Json.Value
+let replace name item value =
+  match value with
+  | Json.Object pairs ->
+    ToolWire.object ((name, item) :: List.filter (fun (key, _) -> key <> name) (Array.toList pairs))
+  | _ -> value
+
+internal encodePoint : EditorText.Position -> Json.Value
+let encodePoint pos = ToolWire.object [
+  ("line", ToolWire.number pos.line),
+  ("character", ToolWire.number pos.character)
+]
+
+internal encodeRange : EditorText.Range -> Json.Value
+let encodeRange range = ToolWire.object [
+  ("start", encodePoint range.start),
+  ("end", encodePoint range.end)
+]
+
+internal span : EditorText.Document -> Json.Value -> Json.Value
+let span doc value =
+  encodeRange (EditorText.span doc (number "byteStart" value) (number "byteEnd" value))
+
+internal unsigned : JsonDecode.Decoder Int
+let unsigned =
+  JsonDecode.andThen (fun n ->
+    if n >= 0 && n <= 4294967295 then
+      JsonDecode.succeed n
+    else
+      JsonDecode.fail "expected an unsigned 32-bit integer") JsonDecode.int
+
+internal point : JsonDecode.Decoder EditorText.Position
+let point =
+  JsonDecode.map2 (fun line character -> {
+    character = character,
+    line = line
+  }) (JsonDecode.field "line" unsigned) (JsonDecode.field "character" unsigned)
+
+internal range : JsonDecode.Decoder EditorText.Range
+let range =
+  JsonDecode.map2 (fun start end -> {
+    end = end,
+    start = start
+  }) (JsonDecode.field "start" point) (JsonDecode.field "end" point)
+
+internal uri : JsonDecode.Decoder String
+let uri = JsonDecode.at ["textDocument", "uri"] JsonDecode.string
+
+internal changes : JsonDecode.Decoder (List EditorText.Change)
+let changes =
+  let change =
+    JsonDecode.map2 (fun range text -> {
+      range = range,
+      text = text
+    }) (JsonDecode.optionalField "range" range) (JsonDecode.field "text" JsonDecode.string)
+  JsonDecode.field "contentChanges" (JsonDecode.list change)
+
+internal answer : Json.Value -> Json.Value
+let answer value = ToolWire.tagged "Answer" value
+
+internal reject : Int -> String -> Json.Value
+let reject code message =
+  ToolWire.tagged "Reject" (ToolWire.object [
+    ("code", ToolWire.number code),
+    ("message", Json.String message)
+  ])
+
+internal call : Console -> String -> List (String * Json.Value) -> Json.Value / { Console }
+let call console name fields =
+  let request = ToolWire.object (("op", Json.String name) :: fields)
+  let _ = ToolWire.reply console (Ok (ToolWire.tagged "Call" request))
+  match ToolWire.read console with
+  | Ok (Some value) -> value
+  | _ -> Json.Null
+
+internal notify : Console -> String -> Json.Value -> Unit / { Console }
+let notify console method parameters =
+  let _ = call console "Notify" [("method", Json.String method), ("params", parameters)]
+  ()
