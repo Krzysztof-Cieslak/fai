@@ -2,6 +2,7 @@ module CompilerCommand
 
 internal type Request =
   | Identify
+  | Tool (List String)
   | Observe (List String)
   | Render String
   | PublicApi String
@@ -14,6 +15,7 @@ internal parse : List String -> Result Request String
 let parse arguments =
   match arguments with
   | ["identify"] -> Ok Identify
+  | "tool" :: name :: rest -> Ok (Tool (name :: rest))
   | "syntax" :: first :: rest -> Ok (Observe (first :: rest))
   | ["format", path] -> Ok (Render path)
   | ["public-api", path] -> Ok (PublicApi path)

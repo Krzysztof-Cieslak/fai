@@ -845,7 +845,6 @@ name = "fai-cli"
 version = "0.3.0-alpha"
 dependencies = [
  "camino",
- "clap",
  "divan",
  "fai-corpus",
  "fai-driver",
@@ -858,6 +857,7 @@ dependencies = [
  "lsp-server",
  "lsp-types",
  "roxmltree",
+ "serde",
  "serde_json",
  "tempfile",
  "tracing",

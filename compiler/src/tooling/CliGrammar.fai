@@ -1,0 +1,213 @@
+module CliGrammar
+
+// Help and option lookup share this grammar. Subcommands inherit only the
+// global arguments. The command passed to the daemon itself stays private.
+internal type Flag = { alias : String, help : String, name : String, value : String }
+
+let flag name alias value help = { alias = alias, help = help, name = name, value = value }
+
+let switch name help = flag name "" "" help
+
+let argument name value help = flag name "" value help
+
+internal type Position =
+  | Empty
+  | Optional String
+  | Required String
+  | Many String
+
+internal type Command = {
+  argument : Position,
+  description : String,
+  name : String,
+  options : List Flag,
+  summary : String
+}
+
+let command name summary argument description options = {
+  argument = argument,
+  description = description,
+  name = name,
+  options = options,
+  summary = summary
+}
+
+let simple name summary = command name summary Empty "" []
+
+let global = [
+  argument "message-format" "FORMAT" "Output format. Defaults to `human` for build/dev commands and `json` for `query` (human, json)",
+  flag "project" "C" "DIR" "Workspace root. Defaults to the current directory",
+  flag "package" "p" "PACKAGE" "Select one member of a manifest workspace",
+  switch "no-local" "Ignore personal root overrides and use the shared project context",
+  switch "locked" "Require a valid selected lock graph without changing selections",
+  switch "offline" "Use only cached source content and metadata",
+  switch "frozen" "Combine locked and offline operation",
+  switch "no-vendor" "Bypass the configured vendor tree",
+  argument "target" "TRIPLE" "Metadata target matrix; compilation supports the host target only",
+  switch "no-daemon" "Use a fresh session without spawning or connecting to a daemon",
+  argument "color" "WHEN" "Colorize human output (auto, always, never; default: auto)",
+  flag "verbose" "v" "" "Increase log verbosity (repeatable)",
+  flag "quiet" "q" "" "Decrease log verbosity to errors only",
+  argument "protocol-log" "FILE" "Append a JSON decode of daemon traffic to this file (debug)"
+]
+
+let path = "A file or directory; defaults to the whole workspace"
+
+let entry = "The entry file, or the manifest's default executable when omitted"
+
+let bin = argument "bin" "NAME" "Select a named executable declared by the package"
+
+internal root : Command
+let root = simple "fai" "The Fai compiler and toolchain"
+
+let commands = [
+  simple "toolchain" "Register or list compilers already installed on this host",
+  command "publish" "Validate and publish explicitly versioned package releases through Git" (Many "INTENTS") "Bump/exact version, or package=intent entries for a selected batch" [
+    switch "plan" "Validate and report without changing working-tree files or refs",
+    switch "resume" "Resume the prepared release without another version bump",
+    argument "remote" "REMOTE" "Configured Git remote name",
+    argument "branch" "BRANCH" "Destination branch"
+  ],
+  command "init" "Create an application or library package" (Optional "PATH") "New or existing directory relative to the selected project directory (default: .)" [
+    argument "name" "NAME" "Package name; otherwise use the directory name",
+    switch "lib" "Create a library instead of an application"
+  ],
+  command "add" "Add a Git or local dependency and repair the active lock" (Optional "SOURCE") "Git URL or github:owner/repository shorthand" [
+    argument "path" "PATH" "Local package directory",
+    argument "subdir" "SUBDIR" "Package path within the Git repository",
+    argument "version" "VERSION" "Authored version requirement; omitted Git versions default to a selected caret range",
+    argument "branch" "BRANCH" "Literal branch to pin in the active lock",
+    argument "rev" "REV" "Full commit ID",
+    argument "as" "ALIAS" "Dependency import alias",
+    switch "dev" "Add to development dependencies"
+  ],
+  command "remove" "Remove a declared dependency and repair the active lock" (Required "ALIAS") "Declared import alias to remove" [
+    switch "dev" "Remove the development entry instead of the normal one"
+  ],
+  simple "resolve" "Conservatively prepare selected lock graphs",
+  simple "fetch" "Prepare selected graphs and materialize their sources",
+  command "vendor" "Snapshot locked Git dependencies for cache-independent offline builds" Empty "" [
+    argument "dir" "DIRECTORY" "Project-relative source snapshot directory"
+  ],
+  command "update" "Update all dependencies or the specified aliases/logical keys" (Many "PACKAGES") "Packages to update" [],
+  simple "deps" "Inspect recorded dependency graphs without updating them",
+  simple "build-info" "Print compiler identity and build provenance as JSON",
+  command "build" "Compile to a native executable (AOT)" (Optional "PATH") entry [
+    bin,
+    argument "out" "FILE" "Output executable path (defaults to the entry file's stem)",
+    switch "release" "Optimize the build (accepted; no effect yet)"
+  ],
+  command "run" "Build and run via the JIT" (Optional "PATH") entry [bin],
+  command "check" "Typecheck only (fast inner loop)" (Optional "PATH") path [
+    switch "no-examples" "Type-check only: skip evaluating closed `example` contracts"
+  ],
+  command "test" "Run example/forall contracts" (Optional "PATH") path [
+    switch "list" "Discover and list cases without executing bodies or fixtures",
+    switch "deny-focused" "Reject focus markers anywhere in the requested test sources",
+    argument "junit" "PATH" "Also write a JUnit XML report (path relative to the selected project root)",
+    argument "match" "PAT" "Run only contracts whose symbol matches this pattern",
+    argument "seed" "N" "The initial PRNG seed (runs are deterministic for a given seed)",
+    argument "count" "N" "The number of random trials per property",
+    argument "max-size" "N" "The maximum generation size"
+  ],
+  command "fmt" "Canonically format sources" (Optional "PATH") path [
+    switch "check" "Do not write; exit non-zero if any file would change"
+  ],
+  simple "lsp" "Start the language server on stdio",
+  simple "query" "Read-only code intelligence",
+  simple "daemon" "Manage the per-workspace daemon"
+]
+
+let query name summary = command name summary (Required "TARGET") "Symbol or `file:line:col`" []
+
+let symbol name summary = command name summary (Required "SYMBOL") "The symbol" []
+
+internal children : String -> List Command
+let children name =
+  match name with
+  | "fai" -> commands
+  | "toolchain" -> [
+    simple "list" "List registered compiler executables",
+    command "register" "Verify and register an existing compiler executable" (Required "EXECUTABLE") "Path to the executable" []
+  ]
+  | "deps" -> [
+    command "why" "Show recorded incoming dependency chains for an alias" (Required "SELECTOR") "Dependency alias" []
+  ]
+  | "daemon" -> [
+    simple "status" "Print daemon status",
+    simple "start" "Start the daemon (idempotent)",
+    simple "stop" "Gracefully shut down the daemon",
+    simple "restart" "Restart the daemon",
+    simple "tap" "Stream a JSON decode of daemon traffic"
+  ]
+  | "query" -> [
+    simple "symbols" "List/search symbols",
+    query "def" "Resolve to definition site(s)",
+    query "refs" "Find all use sites",
+    query "type" "The type at a symbol or position",
+    query "docs" "Docs and attached contracts",
+    command "outline" "Nested symbol outline" (Required "TARGET") "A file or module" [],
+    command "api" "A module's public interface" (Required "MODULE") "The module" [],
+    command "dependents" "Reverse dependencies (blast radius)" (Required "TARGET") "Symbol or module" [
+      switch "transitive" "Follow the reverse graph to its transitive closure"
+    ],
+    symbol "callers" "Inbound call edges",
+    symbol "callees" "Outbound call edges",
+    command "search" "Hoogle-style search by type" (Required "PATTERN") "A type pattern" [],
+    symbol "caps" "Capability footprint of a function"
+  ]
+  | _ -> []
+
+internal child : String -> String -> Option Command
+let child parent name =
+  if parent = "fai" && name = "__daemon-serve" then
+    Some (simple name "Serve this workspace")
+  else
+    List.find (fun item -> item.name = name) (children parent)
+
+internal flags : Command -> List Flag
+let flags item =
+  let controls = if item.name = "fai" then [flag "version" "V" "" "Print version"] else []
+  List.concat [item.options, global, [flag "help" "h" "" "Print help"], controls]
+
+let positional arg =
+  match arg with
+  | Empty -> ""
+  | Required name -> "<" ++ name ++ ">"
+  | Optional name -> "[" ++ name ++ "]"
+  | Many name -> "[" ++ name ++ "]..."
+
+internal usage : List String -> Command -> String
+let usage path item =
+  let suffix =
+    if item.name = "deps" then
+      " [COMMAND]"
+    else if not (List.isEmpty (children item.name)) then
+      " <COMMAND>"
+    else if item.name = "run" then
+      " [PATH] [-- <ARGS>...]"
+    else if item.argument = Empty then "" else " " ++ positional item.argument
+  "Usage: " ++ String.join " " ("fai" :: path) ++ " [OPTIONS]" ++ suffix
+
+let describe name detail = "  " ++ name ++ "\n          " ++ detail
+
+let describeFlag spec =
+  let short = if spec.alias = "" then "    " else "-" ++ spec.alias ++ ", "
+  let value = if spec.value = "" then "" else " <" ++ spec.value ++ ">"
+  describe (short ++ "--" ++ spec.name ++ value) spec.help
+
+let section title lines =
+  if List.isEmpty lines then "" else "\n\n" ++ title ++ ":\n" ++ String.join "\n\n" lines
+
+internal help : List String -> Command -> String
+let help path item =
+  let subs = children item.name
+  let args =
+    if item.argument = Empty then [] else [describe (positional item.argument) item.description]
+  let tail =
+    if item.name = "run" then
+      [describe "[ARGS]..." "Arguments passed to the program after `--`"]
+    else
+      []
+  item.summary ++ "\n\n" ++ usage path item ++ section "Commands" (List.map (fun sub ->
+    "  " ++ sub.name ++ "  " ++ sub.summary) subs) ++ section "Arguments" (List.append args tail) ++ section "Options" (List.map describeFlag (flags item)) ++ "\n"

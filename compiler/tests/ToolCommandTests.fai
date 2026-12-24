@@ -1,0 +1,154 @@
+module ToolCommandTests
+
+let parse words = CliParse.parse "1.2.3" words
+
+let usage words =
+  match parse words with
+  | CliParse.Usage message ->
+    Expect.isTrue "usage must help the caller recover" (String.length message > 0)
+  | _ -> Expect.fail "expected an argument error"
+
+let parsed words check =
+  match parse words with
+  | CliParse.Parsed args -> Expect.isTrue "preserve command and operands" (check args)
+  | CliParse.Usage reason -> Expect.fail reason
+  | CliParse.Display _ -> Expect.fail "unexpected help"
+
+let selected words path decoder expected =
+  match CliActions.dispatch "1.2.3" false words with
+  | Err reason -> Expect.fail reason
+  | Ok reply ->
+    match ToolWire.decode (JsonDecode.at ("Execute" :: path) decoder) reply with
+    | Ok value -> Expect.isTrue "incorrect native operation" (value = expected)
+    | Err reason -> Expect.fail reason
+
+let forwarded words =
+  selected ("run" :: "--" :: words) [
+    "command",
+    "Run",
+    "args"
+  ] (JsonDecode.list JsonDecode.string) words
+
+let numeric n =
+  selected ["test", "--seed=" ++ Int.toString n] ["command", "Test", "seed"] JsonDecode.int n
+
+let options name words expected =
+  selected words ["global", "options", name] JsonDecode.bool expected
+
+let allHelp _ =
+  let covers path =
+    match parse (List.append path ["--help"]) with
+    | CliParse.Display text ->
+      Option.isSome (String.splitOnce ("Usage: fai " ++ String.join " " path) text)
+    | _ -> false
+  let covered item =
+    covers [
+      item.name
+    ] && List.all (fun child -> covers [item.name, child.name]) (CliGrammar.children item.name)
+  Expect.isTrue "each public command supplies its own usage" (List.all covered (CliGrammar.children "fai"))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Fai command-line client" [
+  Test.test "all public commands provide contextual help" allHelp,
+  Test.test "private daemon entry stays out of help" (fun _ ->
+    Expect.isTrue "hidden command" (Option.isNone (String.splitOnce "__daemon-serve" (CliGrammar.help [] CliGrammar.root)))),
+  Test.test "the version belongs to the host installation" (fun _ ->
+    Expect.isTrue "version" (parse ["-V"] = CliParse.Display "fai 1.2.3\n")),
+  Test.test "the add version is a requirement" (fun _ ->
+    selected [
+      "add",
+      "github:a/b",
+      "--version",
+      "^2.0.0"
+    ] ["command", "Add", "version"] JsonDecode.string "^2.0.0"),
+  Test.test "workspace short options accept attached Unicode paths" (fun _ ->
+    selected ["-vvC=é😀", "check"] ["global", "project"] JsonDecode.string "é😀"),
+  Test.test "short option bundles preserve counts" (fun _ ->
+    selected ["check", "-vvvq"] ["global", "verbose"] JsonDecode.int 3),
+  Test.test "nested commands accept global flags at each level" (fun _ ->
+    selected [
+      "--locked",
+      "query",
+      "-p",
+      "app",
+      "dependents",
+      "A",
+      "--transitive",
+      "-C.",
+      "--offline"
+    ] ["command", "Query", "Dependents", "transitive"] JsonDecode.bool true),
+  Test.test "frozen selects offline transport" (fun _ ->
+    options "offline" ["--frozen", "resolve"] true),
+  Test.test "frozen prevents lock edits" (fun _ -> options "locked" ["fetch", "--frozen"] true),
+  Test.test "shared context is explicit" (fun _ -> options "no_local" ["test"] false),
+  Test.test "metadata target repetitions preserve order" (fun _ -> selected [
+    "resolve",
+    "--target=a",
+    "--target",
+    "b"
+  ] ["global", "targets"] (JsonDecode.list JsonDecode.string) ["a", "b"]),
+  Test.test "query defaults to JSON" (fun _ ->
+    selected ["query", "symbols"] ["global", "message_format"] JsonDecode.string "Json"),
+  Test.test "query output can be explicitly human" (fun _ ->
+    selected [
+      "query",
+      "api",
+      "M",
+      "--message-format=human"
+    ] ["global", "message_format"] JsonDecode.string "Human"),
+  Test.test "do not redirect daemon control through a project pin" (fun _ ->
+    selected ["daemon", "stop"] ["global", "select_compiler"] JsonDecode.bool false),
+  Test.test "honor project compiler pins for the editor" (fun _ ->
+    selected ["lsp"] ["global", "select_compiler"] JsonDecode.bool true),
+  Test.test "check explicitly skips closed examples" (fun _ ->
+    selected ["check", "--no-examples"] ["command", "Check", "examples"] JsonDecode.bool false),
+  Test.test "explicit color overrides a redirected stream" (fun _ ->
+    selected ["--color=always", "build"] ["global", "color"] JsonDecode.bool true),
+  Test.test "absent dependency selector lists everything" (fun _ ->
+    selected ["deps"] ["command", "Deps", "why"] (JsonDecode.nullable JsonDecode.string) None),
+  Test.test "the executable default is independent of the first program word" (fun _ ->
+    parsed ["run", "--", "file.fai"] (fun args -> args.values = [] && args.program = ["file.fai"])),
+  Test.test "the terminator permits a flag-shaped selection" (fun _ ->
+    parsed ["fmt", "--", "-a.fai"] (fun args -> args.values = ["-a.fai"])),
+  Test.test "the application receives literal control arguments" (fun _ -> forwarded [
+    "--help",
+    "--",
+    "-C",
+    "",
+    "a\nb",
+    "hé😀"
+  ]),
+  Test.test "minimum signed seed" (fun _ -> numeric (-9223372036854775808)),
+  Test.test "maximum signed seed" (fun _ -> numeric 9223372036854775807),
+  Test.test "reject positive overflow" (fun _ -> usage ["test", "--count=9223372036854775808"]),
+  Test.test "reject negative overflow" (fun _ -> usage ["test", "--seed=-9223372036854775809"]),
+  Test.test "reject a bare sign" (fun _ -> usage ["test", "--max-size=+"]),
+  Test.test "require a command" (fun _ -> usage []),
+  Test.test "require a nested daemon action" (fun _ -> usage ["daemon"]),
+  Test.test "reject misspelled query names" (fun _ -> usage ["query", "definitions"]),
+  Test.test "reject missing query targets" (fun _ -> usage ["query", "type"]),
+  Test.test "reject extra positional values" (fun _ -> usage ["check", "a", "b"]),
+  Test.test "reject unseparated program arguments" (fun _ -> usage ["run", "a", "b"]),
+  Test.test "reject duplicate scalar options" (fun _ -> usage [
+    "test",
+    "--count",
+    "1",
+    "--count=2"
+  ]),
+  Test.test "reject a value for a switch" (fun _ -> usage ["fmt", "--check=true"]),
+  Test.test "reject unknown color modes" (fun _ -> usage ["--color=sometimes", "check"]),
+  Test.test "reject a flag in place of a value" (fun _ -> usage ["check", "--package", "--locked"]),
+  Test.test "reject list with junit" (fun _ -> usage ["test", "--junit=a", "--list"]),
+  Test.test "reject binary with a file" (fun _ -> usage ["build", "a", "--bin", "x"]),
+  Test.test "reject add without a source" (fun _ -> usage ["add"]),
+  Test.test "reject a Git branch on local paths" (fun _ -> usage ["add", "--path=a", "--branch=x"]),
+  Test.test "reject conflicting Git selectors" (fun _ -> usage [
+    "add",
+    "a",
+    "--version=*",
+    "--rev=abc"
+  ]),
+  Test.test "reject publication intent on resume" (fun _ -> usage ["publish", "--resume", "minor"]),
+  Test.property "all program words survive the private transport" (Test.list Test.string) forwarded,
+  Test.property "signed seeds round trip without wrapping" Test.int numeric
+]

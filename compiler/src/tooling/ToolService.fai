@@ -1,0 +1,11 @@
+module ToolService
+
+internal run : Console -> List String -> Unit / { Console }
+let run console args =
+  match ToolWire.read console with
+  | Err reason -> ToolWire.reply console (Err reason)
+  | Ok None -> ()
+  | Ok (Some input) ->
+    match args with
+    | ["cli"] -> ToolWire.reply console (CliActions.handle input)
+    | _ -> ToolWire.reply console (Err "unknown tooling operation")

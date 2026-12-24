@@ -1,9 +1,8 @@
-//! The `fai` command-line client.
+//! Native services for the Fai command-line client.
 //!
-//! [`run`] is the in-process entry point: it parses arguments, dispatches to the
-//! driver (directly, or through the per-workspace daemon), and writes output to
-//! the provided streams, returning a process exit code. `main` is a thin wrapper
-//! around it; tests call it directly with captured buffers.
+//! The verified Fai image owns the command grammar, validation, output policy
+//! and operation selection. [`run`] uses the selected operation in the current
+//! process; [`run_process`] also honors exact project compiler pins.
 //!
 //! Build/dev/query commands route through the warm daemon by default; `--no-daemon`
 //! (and the hidden worker/daemon subcommands) run in-process. The daemon and the
@@ -17,16 +16,11 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
 use camino::{Utf8Path, Utf8PathBuf};
-use clap::Parser;
-use clap::error::ErrorKind;
 use fai_driver::{
-    CommandSpec, DriverError, OutputFormat, QueryRequest, RenderOpts, Rendered, Session,
+    CommandSpec, DriverError, OutputFormat as MessageFormat, RenderOpts, Rendered, Session,
 };
 
-use crate::cli::{
-    BuildArgs, Cli, ColorChoice, Command, DaemonCommand, GlobalArgs, MessageFormat, QueryCommand,
-    RunArgs,
-};
+use crate::cli::{Action, BuildArgs, Cli, Command, DaemonCommand, GlobalArgs, RunArgs};
 
 /// Success: no errors.
 const EXIT_OK: i32 = 0;
@@ -52,19 +46,8 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    match Cli::try_parse_from(args) {
-        Ok(parsed) => dispatch(parsed, out, err),
-        Err(error) => match error.kind() {
-            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
-                let _ = write!(out, "{error}");
-                EXIT_OK
-            }
-            _ => {
-                let _ = write!(err, "{error}");
-                EXIT_USAGE
-            }
-        },
-    }
+    let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
+    execute(&args, false, out, err)
 }
 
 /// Binary entry with exact installed-toolchain dispatch before opening a daemon.
@@ -86,77 +69,87 @@ where
             }
         }
     };
-    if let Ok(parsed) = Cli::try_parse_from(args.clone()) {
-        let skip = matches!(
-            parsed.command,
-            Command::BuildInfo
-                | Command::Init(_)
-                | Command::Toolchain { .. }
-                | Command::DaemonServe
-                | Command::Daemon { .. }
-        );
-        #[cfg(feature = "rust-reference")]
-        let skip = skip
-            || matches!(
-                parsed.command,
-                Command::RunWorker(_) | Command::TestWorker(_) | Command::SuiteWorker { .. }
-            );
-        if !skip {
-            let format =
-                parsed.global.message_format.unwrap_or_else(|| default_format(&parsed.command));
-            let selected = (|| -> Result<Option<fai_driver::InstalledCompiler>, DriverError> {
-                let root = command_root(&parsed)?;
-                let Some(required) = fai_driver::required_project_compiler(&root)? else {
-                    return Ok(None);
-                };
-                if required.to_string() == env!("CARGO_PKG_VERSION") {
-                    return Ok(None);
-                }
-                if std::env::var_os("FAI_TOOLCHAIN_DISPATCHED").is_some() {
-                    return Err(fai_package::ProviderFailure {
-                        code: fai_package::COMPILER_MISMATCH,
-                        message:
-                            "selected executable did not activate the required compiler release"
-                                .into(),
-                    }
-                    .into());
-                }
-                fai_driver::select_compiler(&required).map(Some)
-            })();
-            match selected {
-                Ok(Some(compiler)) => {
-                    #[cfg(windows)]
-                    fai_toolchain::prevent_stdio_inheritance();
-                    return match std::process::Command::new(&compiler.executable)
-                        .args(args.iter().skip(1))
-                        .env("FAI_TOOLCHAIN_DISPATCHED", compiler.version.to_string())
-                        .status()
-                    {
-                        Ok(status) => status.code().unwrap_or(EXIT_CRASH),
-                        Err(error) => {
-                            emit_error(&metadata_error(error.to_string()), format, false, out, err)
-                        }
-                    };
-                }
-                Ok(None) => {}
-                Err(error) => return emit_error(&error, format, false, out, err),
+    execute(&args, true, out, err)
+}
+
+fn execute(args: &[OsString], select: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let Some(words) = args.iter().skip(1).map(|a| a.to_str()).collect::<Option<Vec<_>>>() else {
+        let _ = writeln!(err, "error: invalid UTF-8 in command arguments");
+        return EXIT_USAGE;
+    };
+    let request = serde_json::json!({
+        "args": words,
+        "version": env!("CARGO_PKG_VERSION"),
+        "color": std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal(),
+    });
+    let parsed = match fai_driver::candidate::Tool::once("cli", &request) {
+        Ok(Action::Display(text)) => {
+            let _ = write!(out, "{text}");
+            return EXIT_OK;
+        }
+        Ok(Action::Usage(text)) => {
+            let _ = write!(err, "{text}");
+            return EXIT_USAGE;
+        }
+        Ok(Action::Execute(cli)) => *cli,
+        Err(error) => {
+            let _ = writeln!(err, "fai: cannot read command: {error}");
+            return EXIT_INTERNAL;
+        }
+    };
+    if select && parsed.global.select_compiler {
+        let format = parsed.global.message_format;
+        let selected = (|| -> Result<Option<fai_driver::InstalledCompiler>, DriverError> {
+            let root = command_root(&parsed)?;
+            let Some(required) = fai_driver::required_project_compiler(&root)? else {
+                return Ok(None);
+            };
+            if required.to_string() == env!("CARGO_PKG_VERSION") {
+                return Ok(None);
             }
+            if std::env::var_os("FAI_TOOLCHAIN_DISPATCHED").is_some() {
+                return Err(fai_package::ProviderFailure {
+                    code: fai_package::COMPILER_MISMATCH,
+                    message: "selected executable did not activate the required compiler release"
+                        .into(),
+                }
+                .into());
+            }
+            fai_driver::select_compiler(&required).map(Some)
+        })();
+        match selected {
+            Ok(Some(compiler)) => {
+                #[cfg(windows)]
+                fai_toolchain::prevent_stdio_inheritance();
+                return match std::process::Command::new(&compiler.executable)
+                    .args(args.iter().skip(1))
+                    .env("FAI_TOOLCHAIN_DISPATCHED", compiler.version.to_string())
+                    .status()
+                {
+                    Ok(status) => status.code().unwrap_or(EXIT_CRASH),
+                    Err(error) => {
+                        emit_error(&metadata_error(error.to_string()), format, false, out, err)
+                    }
+                };
+            }
+            Ok(None) => {}
+            Err(error) => return emit_error(&error, format, false, out, err),
         }
     }
-    run(args, out, err)
+    dispatch(parsed, out, err)
 }
 
 /// Runs a successfully parsed command.
 fn dispatch(mut parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     init_tracing(parsed.global.verbose, parsed.global.quiet);
 
-    let format = parsed.global.message_format.unwrap_or_else(|| default_format(&parsed.command));
-    let color = use_color(parsed.global.color);
+    let format = parsed.global.message_format;
+    let color = parsed.global.color;
     let log = parsed.global.protocol_log.clone().map(Utf8PathBuf::into_std_path_buf);
 
     // Subcommands that always run in this process, never through the daemon.
     match &parsed.command {
-        Command::Toolchain { sub } => {
+        Command::Toolchain(sub) => {
             let result = match sub {
                 cli::ToolchainCommand::List => fai_driver::installed_compilers(),
                 cli::ToolchainCommand::Register { executable } => {
@@ -185,16 +178,15 @@ fn dispatch(mut parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 Err(error) => emit_error(&error, format, color, out, err),
             };
         }
-        Command::Init(args) => {
+        Command::Init { path, name, library } => {
             let root = match workspace_root(Some(
                 parsed.global.project.clone().unwrap_or_else(|| Utf8PathBuf::from(".")),
             )) {
                 Ok(root) => root,
                 Err(error) => return emit_error(&error, format, color, out, err),
             };
-            let path = root.join(&args.path);
-            if let Err(error) = fai_driver::init_package(&path, args.name.as_deref(), args.library)
-            {
+            let path = root.join(path);
+            if let Err(error) = fai_driver::init_package(&path, name.as_deref(), *library) {
                 return emit_error(&error, format, color, out, err);
             }
             if matches!(format, MessageFormat::Json) {
@@ -223,14 +215,6 @@ fn dispatch(mut parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 }
             };
         }
-        #[cfg(feature = "rust-reference")]
-        Command::RunWorker(args) => return run_worker(&args.bundle, &args.args, err),
-        #[cfg(feature = "rust-reference")]
-        Command::TestWorker(args) => return run_test_worker(&args.bundle, args.start, err),
-        #[cfg(feature = "rust-reference")]
-        Command::SuiteWorker { request, output } => {
-            return fai_driver::named_suite_worker(request.as_std_path(), output.as_std_path());
-        }
         Command::DaemonServe => return run_daemon_serve(&parsed.global, err),
         _ => {}
     }
@@ -250,7 +234,7 @@ fn dispatch(mut parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         && !root.join("fai.toml").is_file()
         && matches!(
             parsed.command,
-            Command::Check(_) | Command::Test(_) | Command::Build(_) | Command::Run(_)
+            Command::Check { .. } | Command::Test(_) | Command::Build(_) | Command::Run(_)
         )
         && selected_file(&parsed.command).is_none_or(|path| !path.is_file())
     {
@@ -268,7 +252,7 @@ fn dispatch(mut parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         root = match fai_driver::project_package_root_with_options(
             &root,
             package,
-            &parsed.global.options(),
+            &parsed.global.options,
         ) {
             Ok(root) => root,
             Err(error) => return emit_error(&error, format, color, out, err),
@@ -296,7 +280,7 @@ fn dispatch(mut parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             branch: args.branch.clone(),
             targets,
         };
-        return match fai_driver::publish(&root, &options, &parsed.global.options()) {
+        return match fai_driver::publish(&root, &options, &parsed.global.options) {
             Ok(result) => {
                 if matches!(format, MessageFormat::Json) {
                     match serde_json::to_string_pretty(&result) {
@@ -355,7 +339,7 @@ fn dispatch(mut parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         return match fai_driver::run_package_command(
             &root,
             &command,
-            &parsed.global.options(),
+            &parsed.global.options,
             &targets,
         ) {
             Ok(output) => {
@@ -419,47 +403,43 @@ fn dispatch(mut parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     }
 
     match &parsed.command {
-        Command::Check(args) => {
-            let spec = CommandSpec::Check { path: args.path.clone(), examples: !args.no_examples };
+        Command::Check { path, examples } => {
+            let spec = CommandSpec::Check { path: path.clone(), examples: *examples };
             route(&parsed.global, &root, spec, format, color, log, out, err)
         }
-        Command::Fmt(args) => {
-            let spec = CommandSpec::Fmt { path: args.path.clone(), check: args.check };
+        Command::Fmt { path, check } => {
+            let spec = CommandSpec::Fmt { path: path.clone(), check: *check };
             route(&parsed.global, &root, spec, format, color, log, out, err)
         }
         Command::Build(args) => {
-            let spec = match build_spec(args, &root, &parsed.global.options()) {
+            let spec = match build_spec(args, &root, &parsed.global.options) {
                 Ok(spec) => spec,
                 Err(error) => return emit_error(&error, format, color, out, err),
             };
             route(&parsed.global, &root, spec, format, color, log, out, err)
         }
-        Command::Query { sub } => {
-            let spec = CommandSpec::Query(to_request(sub));
+        Command::Query(request) => {
+            let spec = CommandSpec::Query(request.clone());
             route(&parsed.global, &root, spec, format, color, log, out, err)
         }
         Command::Run(args) => run_program(&parsed.global, &root, args, log, out, err),
         Command::Test(args) => run_test(&parsed.global, &root, args, format, color, log, out, err),
         // The language server owns the stdio loop directly (it speaks LSP, not the
         // CLI's command envelopes), so it bypasses the usual command routing.
-        Command::Lsp => fai_lsp::run_stdio_with_options(root, parsed.global.options()),
-        Command::Daemon { sub } => run_daemon_command(&root, sub, log, out, err),
+        Command::Lsp => fai_lsp::run_stdio_with_options(root, parsed.global.options),
+        Command::Daemon(sub) => run_daemon_command(&root, sub, log, out, err),
         Command::BuildInfo
-        | Command::Toolchain { .. }
+        | Command::Toolchain(_)
         | Command::Publish(_)
-        | Command::Init(_)
+        | Command::Init { .. }
         | Command::Add(_)
-        | Command::Remove(_)
+        | Command::Remove { .. }
         | Command::Resolve
         | Command::Fetch
         | Command::Vendor { .. }
         | Command::Update { .. }
         | Command::Deps { .. }
         | Command::DaemonServe => {
-            unreachable!("handled above")
-        }
-        #[cfg(feature = "rust-reference")]
-        Command::RunWorker(_) | Command::TestWorker(_) | Command::SuiteWorker { .. } => {
             unreachable!("handled above")
         }
     }
@@ -477,11 +457,9 @@ fn package_command(command: &Command) -> Option<Result<fai_driver::PackageComman
             .map(|directory| Package::Vendor { directory })
             .map_err(|error| metadata_error(error.to_string())),
         Command::Update { packages } => Ok(Package::Update(packages.clone())),
-        Command::Deps { sub } => Ok(Package::Deps {
-            why: sub.as_ref().map(|cli::DepsCommand::Why { selector }| selector.clone()),
-        }),
-        Command::Remove(args) => fai_package::DependencyAlias::parse(&args.alias)
-            .map(|alias| Package::Remove { alias, development: args.dev })
+        Command::Deps { why } => Ok(Package::Deps { why: why.clone() }),
+        Command::Remove { alias, dev } => fai_package::DependencyAlias::parse(alias)
+            .map(|alias| Package::Remove { alias, development: *dev })
             .map_err(|error| metadata_error(error.to_string())),
         Command::Add(args) => (|| {
             let version = args
@@ -555,7 +533,7 @@ fn route(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let opts = RenderOpts { format: to_output_format(format), color };
+    let opts = RenderOpts { format, color };
     let path = match &spec {
         CommandSpec::Check { path, .. } | CommandSpec::Fmt { path, .. } => path.as_deref(),
         CommandSpec::Build { path, .. } => Some(path.as_path()),
@@ -567,7 +545,7 @@ fn route(
             Err(error) => return emit_error(&error, format, color, out, err),
         }
     } else if global.no_daemon {
-        match run_in_process(root, &spec, opts, global.options()) {
+        match run_in_process(root, &spec, opts, global.options.clone()) {
             Ok(rendered) => rendered,
             Err(error) => return emit_error(&error, format, color, out, err),
         }
@@ -578,7 +556,7 @@ fn route(
             opts,
             Vec::new(),
             log,
-            global.options(),
+            global.options.clone(),
         ) {
             Ok(rendered) => rendered,
             Err(error) if error.may_have_executed() => {
@@ -596,7 +574,7 @@ fn route(
                     "warning [{}]: daemon unavailable ({daemon_error}); running in-process",
                     fai_driver::DAEMON_UNAVAILABLE
                 );
-                match run_in_process(root, &spec, opts, global.options()) {
+                match run_in_process(root, &spec, opts, global.options.clone()) {
                     Ok(rendered) => rendered,
                     Err(error) => return emit_error(&error, format, color, out, err),
                 }
@@ -683,12 +661,12 @@ fn run_test_inner(
             color,
             out,
             err,
-            global.options(),
+            global.options.clone(),
             single,
             junit,
         );
     }
-    let opts = RenderOpts { format: to_output_format(format), color };
+    let opts = RenderOpts { format, color };
     match fai_server::test_in_context(
         root,
         args.path.as_deref(),
@@ -700,7 +678,7 @@ fn run_test_inner(
         log,
         out,
         err,
-        global.options(),
+        global.options.clone(),
         args.junit.as_ref().map(|_| &mut *junit),
         fai_driver::TestOptions { list: args.list, deny_focused: args.deny_focused },
     ) {
@@ -719,7 +697,7 @@ fn run_test_inner(
                 color,
                 out,
                 err,
-                global.options(),
+                global.options.clone(),
                 None,
                 junit,
             )
@@ -750,10 +728,8 @@ fn run_test_in_process(
         Ok(session) => session,
         Err(error) => {
             if args.junit.is_some() {
-                *junit = Some(crate::junit::preparation_error(
-                    &error,
-                    RenderOpts { format: to_output_format(format), color },
-                ));
+                *junit =
+                    Some(crate::junit::preparation_error(&error, RenderOpts { format, color }));
             }
             return emit_error(&error, format, color, out, err);
         }
@@ -768,10 +744,8 @@ fn run_test_in_process(
         Ok(files) => files,
         Err(error) => {
             if args.junit.is_some() {
-                *junit = Some(crate::junit::preparation_error(
-                    &error,
-                    RenderOpts { format: to_output_format(format), color },
-                ));
+                *junit =
+                    Some(crate::junit::preparation_error(&error, RenderOpts { format, color }));
             }
             return emit_error(&error, format, color, out, err);
         }
@@ -819,7 +793,7 @@ fn run_test_in_process(
     if args.junit.is_some() {
         *junit = Some(run.junit());
     }
-    let rendered = run.render(RenderOpts { format: to_output_format(format), color });
+    let rendered = run.render(RenderOpts { format, color });
     let _ = out.write_all(rendered.stdout.as_bytes());
     let _ = err.write_all(rendered.stderr.as_bytes());
     rendered.exit
@@ -1042,7 +1016,7 @@ fn run_program(
 ) -> i32 {
     let path = match &args.bin {
         Some(name) => {
-            match fai_driver::project_entry_path_with_options(root, Some(name), &global.options()) {
+            match fai_driver::project_entry_path_with_options(root, Some(name), &global.options) {
                 Ok(path) => path,
                 Err(error) => {
                     let _ = writeln!(err, "error: {error}");
@@ -1054,7 +1028,7 @@ fn run_program(
     };
     let single = standalone(global, root, Some(&path)).is_some();
     if global.no_daemon || single {
-        return run_in_process_worker(root, &path, &args.args, err, global.options(), single);
+        return run_in_process_worker(root, &path, &args.args, err, global.options.clone(), single);
     }
     match fai_server::run_in_context(
         root,
@@ -1063,7 +1037,7 @@ fn run_program(
         log,
         out,
         err,
-        global.options(),
+        global.options.clone(),
     ) {
         Ok(exit) => exit,
         Err(error) if error.may_have_executed() => submitted_error(err, &error),
@@ -1073,7 +1047,7 @@ fn run_program(
                 "warning [{}]: daemon unavailable ({daemon_error}); running in-process",
                 fai_driver::DAEMON_UNAVAILABLE
             );
-            run_in_process_worker(root, &path, &args.args, err, global.options(), false)
+            run_in_process_worker(root, &path, &args.args, err, global.options.clone(), false)
         }
     }
 }
@@ -1230,31 +1204,6 @@ fn run_worker(bundle_path: &Utf8Path, program_args: &[String], err: &mut dyn Wri
     fai_driver::jit_run_bundle_with_args(&bundle, program_args)
 }
 
-/// Maps a clap `QueryCommand` to the driver's `QueryRequest`. Commands outside
-/// M2's scope map to `Unsupported`.
-fn to_request(sub: &QueryCommand) -> QueryRequest {
-    match sub {
-        QueryCommand::Symbols => QueryRequest::Symbols { module: None, limit: None },
-        QueryCommand::Def { target } => QueryRequest::Def { target: target.clone() },
-        QueryCommand::Refs { target } => QueryRequest::Refs { target: target.clone(), limit: None },
-        QueryCommand::Type { target } => QueryRequest::Type { target: target.clone() },
-        QueryCommand::Docs { target } => QueryRequest::Docs { target: target.clone() },
-        QueryCommand::Outline { target } => QueryRequest::Outline { target: target.clone() },
-        QueryCommand::Api { module } => QueryRequest::Api { module: module.clone() },
-        QueryCommand::Dependents { target, transitive } => QueryRequest::Dependents {
-            target: target.clone(),
-            transitive: *transitive,
-            limit: None,
-        },
-        QueryCommand::Callers { symbol } => QueryRequest::Callers { target: symbol.clone() },
-        QueryCommand::Callees { symbol } => QueryRequest::Callees { target: symbol.clone() },
-        QueryCommand::Caps { symbol } => QueryRequest::Caps { target: symbol.clone() },
-        QueryCommand::Search { pattern } => {
-            QueryRequest::Search { pattern: pattern.clone(), limit: None }
-        }
-    }
-}
-
 /// Renders a hard driver error and returns the workspace exit code.
 fn emit_error(
     error: &DriverError,
@@ -1263,29 +1212,10 @@ fn emit_error(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    let rendered = fai_driver::render_workspace_error(
-        error,
-        RenderOpts { format: to_output_format(format), color },
-    );
+    let rendered = fai_driver::render_workspace_error(error, RenderOpts { format, color });
     let _ = out.write_all(rendered.stdout.as_bytes());
     let _ = err.write_all(rendered.stderr.as_bytes());
     rendered.exit
-}
-
-/// The default output format for a command (`json` for `query`, else `human`).
-fn default_format(command: &Command) -> MessageFormat {
-    match command {
-        Command::Query { .. } => MessageFormat::Json,
-        _ => MessageFormat::Human,
-    }
-}
-
-/// Maps the CLI message format onto the driver's output format.
-fn to_output_format(format: MessageFormat) -> OutputFormat {
-    match format {
-        MessageFormat::Json => OutputFormat::Json,
-        MessageFormat::Human => OutputFormat::Human,
-    }
 }
 
 /// Resolves the workspace root from `--project`, defaulting to the current dir,
@@ -1309,8 +1239,7 @@ fn current_directory() -> Result<Utf8PathBuf, DriverError> {
 
 fn selected_file(command: &Command) -> Option<&Utf8Path> {
     match command {
-        Command::Check(args) => args.path.as_deref(),
-        Command::Fmt(args) => args.path.as_deref(),
+        Command::Check { path, .. } | Command::Fmt { path, .. } => path.as_deref(),
         Command::Test(args) => args.path.as_deref(),
         Command::Build(args) if !args.path.as_str().is_empty() => Some(&args.path),
         Command::Run(args) if !args.path.as_str().is_empty() => Some(&args.path),
@@ -1351,15 +1280,8 @@ fn absolute_selections(command: &mut Command, cwd: &Utf8Path) {
         }
     };
     match command {
-        Command::Check(args) => {
-            if let Some(path) = &mut args.path {
-                absolute(path);
-            }
-        }
-        Command::Fmt(args) => {
-            if let Some(path) = &mut args.path {
-                absolute(path);
-            }
+        Command::Check { path: Some(path), .. } | Command::Fmt { path: Some(path), .. } => {
+            absolute(path)
         }
         Command::Test(args) => {
             if let Some(path) = &mut args.path {
@@ -1369,17 +1291,6 @@ fn absolute_selections(command: &mut Command, cwd: &Utf8Path) {
         Command::Build(args) => absolute(&mut args.path),
         Command::Run(args) => absolute(&mut args.path),
         _ => {}
-    }
-}
-
-/// Decides whether to colorize, honoring `--color`, `NO_COLOR`, and the tty.
-fn use_color(choice: ColorChoice) -> bool {
-    match choice {
-        ColorChoice::Always => true,
-        ColorChoice::Never => false,
-        ColorChoice::Auto => {
-            std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
-        }
     }
 }
 
@@ -1424,6 +1335,7 @@ mod tests {
     }
 
     fn run_capture(args: &[&str]) -> (i32, String, String) {
+        activate();
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run(args.iter().copied(), &mut out, &mut err);
@@ -1471,7 +1383,7 @@ mod tests {
         assert!(err.contains("Usage"));
     }
 
-    fn workspace_with(name: &str, file: &str, contents: &str) -> String {
+    fn activate() {
         #[cfg(not(feature = "rust-reference"))]
         {
             static COMPILER: std::sync::Once = std::sync::Once::new();
@@ -1483,6 +1395,9 @@ mod tests {
                 fai_driver::candidate::activate_at(root).expect("matching Fai installation");
             });
         }
+    }
+
+    fn workspace_with(name: &str, file: &str, contents: &str) -> String {
         let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(file), contents).unwrap();

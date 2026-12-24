@@ -7,8 +7,9 @@
 > Rust language-phase crate names in historical implementation notes below refer
 > to that implementation. Do not rebuild it in CI or change it to match Fai.
 > Read `docs/BOOTSTRAPPING.md` and `docs/DEVELOPMENT.md` before compiler work.
-> The native host retains the command line, package loader, daemon and editor
-> transport until these tools migrate to Fai. The runtime and Cranelift adapter
+> `compiler/src/tooling` owns the client grammar, help, validation and command
+> selection. The native host supplies process, package, daemon and editor
+> services. The runtime and Cranelift adapter
 > remain native. Stable 0.3.0 is reserved for the tooling migration.
 >
 > The Fai compiler owns parsing, formatting, name resolution, types, incremental
@@ -2118,7 +2119,7 @@ it was dropped).
 | Runtime values / builtins / capabilities | `fai-runtime` |
 | Contracts / generators | `compiler/src/contracts` |
 | A new diagnostic | `fai-diagnostics` (allocate a code, document it) |
-| CLI subcommands / flags | `fai-cli` + `fai-driver` |
+| CLI subcommands / flags | `compiler/src/tooling/CliGrammar.fai`, `CliParse.fai`, `CliActions.fai` and `compiler/tests/ToolCommandTests.fai`; native requests in `fai-cli` |
 
 Outgoing HTTP heads validate method/header tokens, request targets, status/reason
 lines, and control characters before any bytes are sent. `Http.multipartBody`

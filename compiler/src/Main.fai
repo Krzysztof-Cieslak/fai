@@ -22,6 +22,7 @@ let main host =
   | Err message -> host.console.writeLine (SourceDriver.failure message)
   | Ok CompilerCommand.Identify ->
     host.console.writeLine "{\"schemaVersion\":1,\"compiler\":\"fai-boot\"}"
+  | Ok (CompilerCommand.Tool args) -> ToolService.run host.console args
   | Ok (CompilerCommand.Observe paths) -> SourceDriver.syntax host.fs host.console paths
   | Ok (CompilerCommand.Render path) -> host.console.writeLine (SourceDriver.format host.fs path)
   | Ok (CompilerCommand.PublicApi path) -> host.console.writeLine (Publication.inspect host.fs path)

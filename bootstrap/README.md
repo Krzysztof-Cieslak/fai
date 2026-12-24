@@ -1,7 +1,8 @@
 # Compiler development tools
 
 The [implementation guide](../docs/BOOTSTRAPPING.md) defines what to verify.
-The `compiler` package uses the standard library only. An existing
+The `compiler` package includes its [pinned tooling sources](../compiler/vendor.json)
+for offline builds. An existing
 installation and native linker suffice for editing, building and testing it.
 For a first build, see [the host prerequisites](../docs/DEVELOPMENT.md#building-the-self-hosted-compiler).
 From the repository root:
