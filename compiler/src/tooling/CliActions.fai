@@ -21,6 +21,32 @@ let field name value = ToolWire.tagged name value
 
 let request name fields = field name (ToolWire.object fields)
 
+let package selected = field "Package" selected
+
+let add args source =
+  let (dependency, infer) =
+    match value args "path" with
+    | Some path ->
+      (request "Path" [("path", Json.String path), ("version", optional args "version")], false)
+    | None ->
+      let location = ToolWire.object [
+        ("repository", source),
+        ("subdir", Json.String (Option.withDefault "." (value args "subdir")))
+      ]
+      let (selector, infer) =
+        match (value args "branch", value args "rev", value args "version") with
+        | (Some branch, _, _) -> (field "Branch" (Json.String branch), false)
+        | (_, Some rev, _) -> (field "Revision" (Json.String rev), false)
+        | (_, _, Some requirement) -> (field "Version" (Json.String requirement), false)
+        | _ -> (field "Version" (Json.String "*"), true)
+      (request "Git" [("package", location), ("selector", selector)], infer)
+  package (request "Add" [
+    ("dependency", dependency),
+    ("alias", optional args "as"),
+    ("development", switch args "dev"),
+    ("default_version", Json.Boolean infer)
+  ])
+
 let query args name target =
   let fields =
     match name with
@@ -37,7 +63,6 @@ let action args =
   let source = ToolWire.option Json.String first
   let entry = Json.String (Option.withDefault "" first)
   let bin = ("bin", optional args "bin")
-  let dev = ("dev", switch args "dev")
   match args.path with
   | ["query", name] -> Ok (query args name source)
   | ["daemon", name] -> Ok (field "Daemon" (Json.String (named name)))
@@ -60,23 +85,14 @@ let action args =
       ("remote", optional args "remote"),
       ("branch", optional args "branch")
     ])
-  | ["add"] ->
-    Ok (request "Add" [
-      ("source", source),
-      ("path", optional args "path"),
-      ("subdir", optional args "subdir"),
-      ("version", optional args "version"),
-      ("branch", optional args "branch"),
-      ("rev", optional args "rev"),
-      ("alias", optional args "as"),
-      dev
-    ])
-  | ["remove"] -> Ok (request "Remove" [("alias", source), dev])
-  | ["deps"] | ["deps", "why"] -> Ok (request "Deps" [("why", source)])
-  | ["vendor"] -> Ok (request "Vendor" [("directory", optional args "dir")])
-  | ["update"] -> Ok (request "Update" [("packages", ToolWire.array Json.String args.values)])
-  | ["resolve"] -> Ok (Json.String "Resolve")
-  | ["fetch"] -> Ok (Json.String "Fetch")
+  | ["add"] -> Ok (add args source)
+  | ["remove"] ->
+    Ok (package (request "Remove" [("alias", source), ("development", switch args "dev")]))
+  | ["deps"] | ["deps", "why"] -> Ok (package (request "Deps" [("why", source)]))
+  | ["vendor"] -> Ok (package (request "Vendor" [("directory", optional args "dir")]))
+  | ["update"] -> Ok (package (field "Update" (ToolWire.array Json.String args.values)))
+  | ["resolve"] -> Ok (package (Json.String "Resolve"))
+  | ["fetch"] -> Ok (package (Json.String "Fetch"))
   | ["lsp"] -> Ok (Json.String "Lsp")
   | ["build"] ->
     Ok (request "Build" [
@@ -153,11 +169,10 @@ let global automatic selection =
     ("protocol_log", optional args "protocol-log")
   ]
 
-internal dispatch : (CliParse.Arguments -> Result CliWorkspace.Selection String / 'e) -> String -> Bool -> List String -> Result Json.Value String / 'e
-let dispatch locate version automatic words =
+let choose locate version automatic words =
   match CliParse.parse version words with
-  | CliParse.Display text -> Ok (field "Display" (Json.String text))
-  | CliParse.Usage text -> Ok (field "Usage" (Json.String text))
+  | CliParse.Display text -> Ok (field "Display" (Json.String text), None)
+  | CliParse.Usage text -> Ok (field "Usage" (Json.String text), None)
   | CliParse.Parsed args ->
     match locate args with
     | Err reason ->
@@ -165,18 +180,35 @@ let dispatch locate version automatic words =
         ("message", Json.String reason),
         ("format", Json.String (format args)),
         ("color", Json.Boolean (color automatic args))
-      ])
+      ], None)
     | Ok selection ->
-      Result.map (fun command -> request "Execute" [
-        ("global", global automatic selection),
-        ("command", command)
-      ]) (action selection.arguments)
+      let report =
+        Option.map (fun kind -> (kind, format args = "Json")) (CliOutput.select args.path)
+      let execute command =
+        let operation = request "Execute" [
+          ("global", global automatic selection),
+          ("command", command),
+          ("report", Json.Boolean (Option.isSome report))
+        ]
+        (operation, report)
+      Result.map execute (action selection.arguments)
 
-internal handle : FileSystem -> Json.Value -> Result Json.Value String / { FileSystem }
-let handle fs input =
+internal dispatch : (CliParse.Arguments -> Result CliWorkspace.Selection String / 'e) -> String -> Bool -> List String -> Result Json.Value String / 'e
+let dispatch locate version automatic words =
+  Result.map (fun (command, _) -> command) (choose locate version automatic words)
+
+internal serve : FileSystem -> Console -> Json.Value -> Unit / { Console, FileSystem }
+let serve fs console input =
   let decoder =
     JsonDecode.succeed (fun version automatic words ->
       (version, automatic, words)) |> JsonDecode.andMap (JsonDecode.field "version" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "color" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "args" (JsonDecode.list JsonDecode.string))
   match ToolWire.decode decoder input with
-  | Ok (version, automatic, words) -> dispatch (CliWorkspace.locate fs) version automatic words
-  | Err error -> Err error
+  | Err error -> ToolWire.reply console (Err error)
+  | Ok (version, automatic, words) ->
+    match choose (CliWorkspace.locate fs) version automatic words with
+    | Err reason -> ToolWire.reply console (Err reason)
+    | Ok (command, report) ->
+      let _ = ToolWire.reply console (Ok command)
+      match report with
+      | None -> ()
+      | Some (kind, json) -> CliOutput.receive console kind json

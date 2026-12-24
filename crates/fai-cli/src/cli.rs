@@ -23,6 +23,7 @@ pub(crate) enum Delivery {
 pub(crate) struct Cli {
     pub global: GlobalArgs,
     pub command: Command,
+    pub report: bool,
 }
 
 #[derive(Deserialize)]
@@ -45,13 +46,9 @@ pub(crate) enum Command {
     Toolchain(ToolchainCommand),
     Publish(PublishArgs),
     Init { path: Utf8PathBuf, name: Option<String>, library: bool },
-    Add(AddArgs),
-    Remove { alias: String, dev: bool },
-    Resolve,
-    Fetch,
-    Vendor { directory: Option<String> },
-    Update { packages: Vec<String> },
-    Deps { why: Option<String> },
+    // Decode checked metadata after project selection so malformed source
+    // identities use the same located error envelope as the manifest loader.
+    Package(serde_json::Value),
     BuildInfo,
     Build(BuildArgs),
     Run(RunArgs),
@@ -77,18 +74,6 @@ pub(crate) struct PublishArgs {
     pub resume: bool,
     pub remote: Option<String>,
     pub branch: Option<String>,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct AddArgs {
-    pub source: Option<String>,
-    pub path: Option<Utf8PathBuf>,
-    pub subdir: Option<String>,
-    pub version: Option<String>,
-    pub branch: Option<String>,
-    pub rev: Option<String>,
-    pub alias: Option<String>,
-    pub dev: bool,
 }
 
 #[derive(Deserialize)]

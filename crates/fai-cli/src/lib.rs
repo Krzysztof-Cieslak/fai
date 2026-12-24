@@ -16,6 +16,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
 use camino::{Utf8Path, Utf8PathBuf};
+use fai_driver::candidate::Tool;
 use fai_driver::{
     CommandSpec, DriverError, OutputFormat as MessageFormat, RenderOpts, Rendered, Session,
 };
@@ -72,6 +73,55 @@ where
     execute(&args, true, out, err)
 }
 
+fn parse(request: &serde_json::Value) -> std::io::Result<(Action, Option<Tool>)> {
+    let mut tool = Tool::start("cli")?;
+    let action = tool.exchange(request)?;
+    if matches!(&action, Action::Execute(cli) if cli.report) {
+        Ok((action, Some(tool)))
+    } else {
+        tool.finish()?;
+        Ok((action, None))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    stdout: String,
+    stderr: String,
+}
+
+// The command's controller owns the report format. It receives only the
+// selected operation's result, never a new request to replay that operation.
+fn report(
+    controller: Option<Tool>,
+    value: &impl serde::Serialize,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let answer = (|| -> std::io::Result<Report> {
+        let mut tool =
+            controller.ok_or_else(|| std::io::Error::other("missing command controller"))?;
+        let result = tool.exchange(value)?;
+        tool.finish()?;
+        Ok(result)
+    })();
+    match answer {
+        Ok(output) => {
+            if out.write_all(output.stdout.as_bytes()).is_err()
+                || err.write_all(output.stderr.as_bytes()).is_err()
+            {
+                return EXIT_INTERNAL;
+            }
+            EXIT_OK
+        }
+        Err(error) => {
+            let _ = writeln!(err, "fai: the command completed, but its report failed: {error}");
+            EXIT_INTERNAL
+        }
+    }
+}
+
 fn execute(args: &[OsString], select: bool, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let Some(words) = args.iter().skip(1).map(|a| a.to_str()).collect::<Option<Vec<_>>>() else {
         let _ = writeln!(err, "error: invalid UTF-8 in command arguments");
@@ -82,17 +132,17 @@ fn execute(args: &[OsString], select: bool, out: &mut dyn Write, err: &mut dyn W
         "version": env!("CARGO_PKG_VERSION"),
         "color": std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal(),
     });
-    let parsed = match fai_driver::candidate::Tool::once("cli", &request) {
-        Ok(Action::Display(text)) => {
+    let (parsed, controller) = match parse(&request) {
+        Ok((Action::Display(text), _)) => {
             let _ = write!(out, "{text}");
             return EXIT_OK;
         }
-        Ok(Action::Usage(text)) => {
+        Ok((Action::Usage(text), _)) => {
             let _ = write!(err, "{text}");
             return EXIT_USAGE;
         }
-        Ok(Action::Execute(cli)) => *cli,
-        Ok(Action::Workspace { message, format, color }) => {
+        Ok((Action::Execute(cli), controller)) => (*cli, controller),
+        Ok((Action::Workspace { message, format, color }, _)) => {
             return emit_error(&metadata_error(message), format, color, out, err);
         }
         Err(error) => {
@@ -121,6 +171,7 @@ fn execute(args: &[OsString], select: bool, out: &mut dyn Write, err: &mut dyn W
         })();
         match selected {
             Ok(Some(compiler)) => {
+                drop(controller);
                 #[cfg(windows)]
                 fai_toolchain::prevent_stdio_inheritance();
                 return match std::process::Command::new(&compiler.executable)
@@ -138,11 +189,16 @@ fn execute(args: &[OsString], select: bool, out: &mut dyn Write, err: &mut dyn W
             Err(error) => return emit_error(&error, format, false, out, err),
         }
     }
-    dispatch(parsed, out, err)
+    dispatch(parsed, controller, out, err)
 }
 
 /// Runs a successfully parsed command.
-fn dispatch(parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+fn dispatch(
+    parsed: Cli,
+    controller: Option<Tool>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
     init_tracing(parsed.global.verbose, parsed.global.quiet);
 
     let format = parsed.global.message_format;
@@ -159,24 +215,7 @@ fn dispatch(parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 }
             };
             return match result {
-                Ok(compilers) => {
-                    if matches!(format, MessageFormat::Json) {
-                        let _ = writeln!(
-                            out,
-                            "{}",
-                            serde_json::json!({"schemaVersion": 1, "toolchains": compilers})
-                        );
-                    } else {
-                        for compiler in compilers {
-                            let _ = writeln!(
-                                out,
-                                "{} {} {}",
-                                compiler.version, compiler.target, compiler.executable
-                            );
-                        }
-                    }
-                    EXIT_OK
-                }
+                Ok(compilers) => report(controller, &compilers, out, err),
                 Err(error) => emit_error(&error, format, color, out, err),
             };
         }
@@ -185,16 +224,7 @@ fn dispatch(parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             if let Err(error) = fai_driver::init_package(&path, name.as_deref(), *library) {
                 return emit_error(&error, format, color, out, err);
             }
-            if matches!(format, MessageFormat::Json) {
-                let _ = writeln!(
-                    out,
-                    "{}",
-                    serde_json::json!({"schemaVersion": 1, "command": "init", "ok": true, "path": path})
-                );
-            } else {
-                let _ = writeln!(out, "created package at {path}");
-            }
-            return EXIT_OK;
+            return report(controller, &path, out, err);
         }
         Command::BuildInfo => {
             return match serde_json::to_writer(&mut *out, &fai_driver::build_info()) {
@@ -249,48 +279,16 @@ fn dispatch(parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             targets,
         };
         return match fai_driver::publish(&root, &options, &parsed.global.options) {
-            Ok(result) => {
-                if matches!(format, MessageFormat::Json) {
-                    match serde_json::to_string_pretty(&result) {
-                        Ok(json) => {
-                            let _ = writeln!(out, "{json}");
-                        }
-                        Err(error) => {
-                            let _ = writeln!(err, "{error}");
-                            return EXIT_INTERNAL;
-                        }
-                    }
-                } else {
-                    let _ = writeln!(out, "{} release {}", result.status, result.commit);
-                    for package in &result.packages {
-                        let _ = writeln!(
-                            out,
-                            "{}: {} -> {} ({})",
-                            package.name, package.before, package.version, package.tag
-                        );
-                    }
-                    for change in &result.api_changes {
-                        let _ = writeln!(out, "API {}: {}", change.kind, change.name);
-                    }
-                    if !result.api_complete {
-                        let _ = writeln!(
-                            out,
-                            "API comparison is partial; public re-export expansion or baseline data is incomplete"
-                        );
-                    }
-                }
-                for notice in &result.notices {
-                    let _ = writeln!(err, "{notice}");
-                }
-                EXIT_OK
-            }
+            Ok(result) => report(controller, &result, out, err),
             Err(error) => emit_error(&error, format, color, out, err),
         };
     }
-    if let Some(command) = package_command(&parsed.command) {
-        let command = match command {
+    if let Command::Package(raw) = &parsed.command {
+        let command: fai_driver::PackageCommand = match serde_json::from_value(raw.clone()) {
             Ok(command) => command,
-            Err(error) => return emit_error(&error, format, color, out, err),
+            Err(error) => {
+                return emit_error(&metadata_error(error.to_string()), format, color, out, err);
+            }
         };
         let targets = match parsed
             .global
@@ -310,59 +308,7 @@ fn dispatch(parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             &parsed.global.options,
             &targets,
         ) {
-            Ok(output) => {
-                if matches!(format, MessageFormat::Json) {
-                    match serde_json::to_string_pretty(&output) {
-                        Ok(json) => {
-                            let _ = writeln!(out, "{json}");
-                        }
-                        Err(error) => {
-                            let _ = writeln!(err, "{error}");
-                            return EXIT_INTERNAL;
-                        }
-                    }
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{}: {} graph target(s), {:?} context",
-                        output.command,
-                        output.targets.len(),
-                        output.context
-                    );
-                    for change in &output.changes {
-                        let _ = writeln!(
-                            out,
-                            "{} {:?}: {:?} -> {:?}",
-                            change.kind,
-                            change.package,
-                            change.before.as_ref().map(|selection| &selection.version),
-                            change.after.as_ref().map(|selection| &selection.version)
-                        );
-                    }
-                    if let Some(graph) = &output.graph {
-                        for package in &graph.packages {
-                            let _ = writeln!(
-                                out,
-                                "{:?} {} ({:?})",
-                                package.logical, package.version, package.source
-                            );
-                        }
-                    }
-                    if let Some(why) = &output.why {
-                        let _ = writeln!(out, "{why}");
-                    }
-                }
-                for notice in &output.notices {
-                    let _ = writeln!(err, "{notice}");
-                }
-                for graph in &output.stale_graphs {
-                    let _ = writeln!(err, "stale graph: {graph}");
-                }
-                if output.context == fai_package::LockContext::Local {
-                    let _ = err.write_all(fai_driver::LOCAL_CONTEXT_NOTICE.as_bytes());
-                }
-                EXIT_OK
-            }
+            Ok(output) => report(controller, &output, out, err),
             Err(error) => emit_error(&error, format, color, out, err),
         };
     }
@@ -395,93 +341,16 @@ fn dispatch(parsed: Cli, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         // The language server owns the stdio loop directly (it speaks LSP, not the
         // CLI's command envelopes), so it bypasses the usual command routing.
         Command::Lsp => fai_lsp::run_stdio_with_options(root, parsed.global.options),
-        Command::Daemon(sub) => run_daemon_command(&root, sub, log, out, err),
+        Command::Daemon(sub) => run_daemon_command(&root, sub, log, controller, out, err),
         Command::BuildInfo
         | Command::Toolchain(_)
         | Command::Publish(_)
         | Command::Init { .. }
-        | Command::Add(_)
-        | Command::Remove { .. }
-        | Command::Resolve
-        | Command::Fetch
-        | Command::Vendor { .. }
-        | Command::Update { .. }
-        | Command::Deps { .. }
+        | Command::Package(_)
         | Command::DaemonServe => {
             unreachable!("handled above")
         }
     }
-}
-
-fn package_command(command: &Command) -> Option<Result<fai_driver::PackageCommand, DriverError>> {
-    use fai_driver::PackageCommand as Package;
-    let result = match command {
-        Command::Resolve => Ok(Package::Resolve),
-        Command::Fetch => Ok(Package::Fetch),
-        Command::Vendor { directory } => directory
-            .as_deref()
-            .map(fai_package::PackagePath::parse)
-            .transpose()
-            .map(|directory| Package::Vendor { directory })
-            .map_err(|error| metadata_error(error.to_string())),
-        Command::Update { packages } => Ok(Package::Update(packages.clone())),
-        Command::Deps { why } => Ok(Package::Deps { why: why.clone() }),
-        Command::Remove { alias, dev } => fai_package::DependencyAlias::parse(alias)
-            .map(|alias| Package::Remove { alias, development: *dev })
-            .map_err(|error| metadata_error(error.to_string())),
-        Command::Add(args) => (|| {
-            let version = args
-                .version
-                .as_deref()
-                .map(fai_package::VersionRequirement::parse)
-                .transpose()
-                .map_err(|error| metadata_error(error.to_string()))?;
-            let default_version = args.version.is_none()
-                && args.rev.is_none()
-                && args.branch.is_none()
-                && args.path.is_none();
-            let dependency = if let Some(path) = &args.path {
-                fai_package::Dependency::Path { path: path.to_string(), version }
-            } else {
-                let repository =
-                    fai_package::GitRepository::parse(args.source.as_deref().unwrap_or_default())
-                        .map_err(|error| metadata_error(error.to_string()))?;
-                let subdir = args
-                    .subdir
-                    .as_deref()
-                    .map(fai_package::PackagePath::parse)
-                    .transpose()
-                    .map_err(|error| metadata_error(error.to_string()))?
-                    .unwrap_or_else(fai_package::PackagePath::root);
-                let selector = if let Some(branch) = &args.branch {
-                    fai_package::GitSelector::Branch(
-                        fai_package::GitBranch::parse(branch)
-                            .map_err(|error| metadata_error(error.to_string()))?,
-                    )
-                } else if let Some(revision) = &args.rev {
-                    fai_package::GitSelector::Revision(
-                        fai_package::GitRevision::parse(revision)
-                            .map_err(|error| metadata_error(error.to_string()))?,
-                    )
-                } else {
-                    fai_package::GitSelector::Version(version.unwrap_or_default())
-                };
-                fai_package::Dependency::Git {
-                    package: fai_package::GitPackage { repository, subdir },
-                    selector,
-                }
-            };
-            let alias = args
-                .alias
-                .as_deref()
-                .map(fai_package::DependencyAlias::parse)
-                .transpose()
-                .map_err(|error| metadata_error(error.to_string()))?;
-            Ok(Package::Add { dependency, alias, development: args.dev, default_version })
-        })(),
-        _ => return None,
-    };
-    Some(result)
 }
 
 fn metadata_error(message: String) -> DriverError {
@@ -880,62 +749,25 @@ fn run_daemon_command(
     root: &Utf8Path,
     sub: &DaemonCommand,
     log: Option<PathBuf>,
+    controller: Option<Tool>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
     match sub {
         DaemonCommand::Status => match fai_server::status(root, log) {
-            Ok(Some(info)) => {
-                let _ = writeln!(
-                    out,
-                    "daemon running: pid {}, version {}, protocol {}, uptime {}s",
-                    info.pid, info.compiler_version, info.protocol_version, info.uptime_secs
-                );
-                let avg_ms = if info.commands_served == 0 {
-                    0.0
-                } else {
-                    info.command_micros_total as f64 / info.commands_served as f64 / 1000.0
-                };
-                let _ = writeln!(
-                    out,
-                    "  commands served: {} (avg {:.1}ms, max {:.1}ms)",
-                    info.commands_served,
-                    avg_ms,
-                    info.command_micros_max as f64 / 1000.0
-                );
-                let _ = writeln!(out, "  peak concurrency: {}", info.max_concurrency);
-                let _ = writeln!(out, "  compiler build: {}", info.compiler_build_id);
-                EXIT_OK
-            }
-            Ok(None) => {
-                let _ = writeln!(out, "no daemon running for this workspace");
-                EXIT_OK
-            }
+            Ok(info) => report(controller, &info, out, err),
             Err(error) => daemon_error(err, &error),
         },
         DaemonCommand::Start => match fai_server::start(root, log) {
-            Ok(()) => {
-                let _ = writeln!(out, "daemon running");
-                EXIT_OK
-            }
+            Ok(()) => report(controller, &(), out, err),
             Err(error) => daemon_error(err, &error),
         },
         DaemonCommand::Stop => match fai_server::stop(root, log) {
-            Ok(true) => {
-                let _ = writeln!(out, "daemon stopped");
-                EXIT_OK
-            }
-            Ok(false) => {
-                let _ = writeln!(out, "no daemon running for this workspace");
-                EXIT_OK
-            }
+            Ok(stopped) => report(controller, &stopped, out, err),
             Err(error) => daemon_error(err, &error),
         },
         DaemonCommand::Restart => match fai_server::restart(root, log) {
-            Ok(()) => {
-                let _ = writeln!(out, "daemon restarted");
-                EXIT_OK
-            }
+            Ok(()) => report(controller, &(), out, err),
             Err(error) => daemon_error(err, &error),
         },
         DaemonCommand::Tap => match fai_server::tap(root, log, out, err) {
