@@ -54,7 +54,7 @@ def read_pty(fd):
         return b""  # A revoked/hung-up PTY is EOF on macOS and Linux.
 
 
-def exercise(command, title, keys, finish=None, expected=None, timeout=180, finish_when=None):
+def exercise(command, title, keys, finish=None, expected=None, timeout=180):
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     supervised = [sys.executable, str(Path(__file__).resolve()), "--supervise", *command]
@@ -77,8 +77,12 @@ def exercise(command, title, keys, finish=None, expected=None, timeout=180, fini
                 os.write(master, keys)
                 entered = time.monotonic()
                 deadline = min(deadline, entered + 30)
-            ready_to_finish = finish_when in plain if finish_when else entered is not None and time.monotonic() - entered >= 1
-            if entered is not None and finish and not sent_finish and ready_to_finish:
+            if entered is not None and finish and not sent_finish:
+                # A loaded host can take longer than a second to start the child.
+                if expected and expected not in plain:
+                    continue
+                if not expected and time.monotonic() - entered < 1:
+                    continue
                 os.write(master, finish)
                 sent_finish = True
         if process.poll() is None:

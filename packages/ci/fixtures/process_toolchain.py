@@ -105,7 +105,7 @@ def main():
                       "args", "process-ui-output"], b"Process task runner", b"\r",
                      b"\x03", expected=b"completed")
             exercise([str(directory / "TaskRunner.exe"), sys.executable, fixture,
-                      "hold"], b"Process task runner", b"\r", b"\x03")
+                      "hold"], b"Process task runner", b"\r", b"\x03", expected=b"ready")
     print("Process named suites, AOT, byte-pipe, lifecycle and effect checks passed")
 
 
