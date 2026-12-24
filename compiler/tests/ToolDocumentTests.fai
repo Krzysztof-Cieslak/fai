@@ -1,0 +1,79 @@
+module ToolDocumentTests
+
+// Read both projections of the same snapshot through independent queries.
+// The wire reader validates the bytes just as an external consumer would.
+let source text db =
+  let bytes = Bytes.fromString ("module A\n" ++ text)
+  let tree = FunctionalBackend.members ["a"] (FunctionalBackend.put "a" bytes db)
+  (bytes, tree)
+
+let initial = FunctionalBackend.packages Dict.empty (FunctionalBackend.empty 8192)
+
+let direct full text db =
+  let (_, snapshot) = source text db
+  let key = FunctionalBackend.Frontend (FunctionalQueries.Navigation "a" full)
+  let (next, reply) = Query.get key snapshot
+  match reply.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Navigated result)) ->
+    (next, reply.trace.runs, result)
+  | _ -> (next, reply.trace.runs, Err "no navigation result")
+
+let encoded full text =
+  let (bytes, db) = source text initial
+  let key = FunctionalBackend.Frontend (FunctionalQueries.Document "a" full)
+  let (_, reply) = Query.get key db
+  match reply.result with
+  | Ok (FunctionalBackend.Semantic (FunctionalQueries.Indexed digest json)) ->
+    if digest <> SourceDriver.digest (Bytes.fromString json) then
+      Err "unexpected digest"
+    else
+      DocumentWireTests.decode bytes json
+  | _ -> Err "no document"
+
+let compareViews full text =
+  let (_, runs, result) = direct full text initial
+  let wire = FunctionalBackend.Frontend (FunctionalQueries.Document "a" full)
+  match (result, encoded full text) with
+  | (Ok native, Ok external) ->
+    Expect.isTrue "typed view matches wire bytes without computing the wire query" (native = external && not (List.member wire runs))
+  | (Err reason, _) | (_, Err reason) -> Expect.fail reason
+
+let examples =
+  "/// Identity: λ😀\npublic f : Int -> Int\nlet f n = n\nexample: f 1 = 1\nforall x: f x = x\nlet test = f (* comment *) 2"
+
+let nested =
+  "module M =\n  public type T = | A Int | B\n  let get v =\n    match v with\n    | A n -> n\n    | B -> 0\nlet n = M.get (M.A 2)"
+
+let changed _ =
+  let (first, _, old) = direct true examples initial
+  let replacement = "// displaced\n" ++ examples
+  let (next, _, edited) = direct true replacement first
+  let (warm, runs, repeated) = direct true replacement next
+  let (_, _, reverted) = direct true examples warm
+  Expect.isTrue "positions follow the edit independently of serialized views" (List.isEmpty runs && old <> edited && edited = repeated && edited = encoded true replacement && reverted = old && old = encoded true examples)
+
+let boundaries _ =
+  match direct true "// λ\nlet n = 1" initial with
+  | (_, _, Err why) -> Expect.fail why
+  | (_, _, Ok doc) ->
+    let token = ({ end = 13, start = 12 }, "Comment")
+    Expect.isTrue "a token cannot end inside a Unicode scalar" (Result.isErr (IndexDocument.prepare { doc with
+      tokens = [token]
+    }))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "Typed navigation documents" [
+  Test.test "documentation and contracts" (fun _ -> compareViews true examples),
+  Test.test "compact declaration summaries" (fun _ -> compareViews false examples),
+  Test.test "nested constructor calls and patterns" (fun _ -> compareViews true nested),
+  Test.test "fields and a local scope" (fun _ ->
+    compareViews true "let f recd =\n  let field = recd.count\n  field + 1\nlet x = f { count = 0 }"),
+  Test.test "a provisional type near a syntax error" (fun _ ->
+    compareViews true "let f n = n + 1\nlet broken = ("),
+  Test.test "a provisional type near a type mismatch" (fun _ ->
+    compareViews true "let f n = if true then n + 1 else 'λ'"),
+  Test.test "an interface in a capability row" (fun _ ->
+    compareViews true "interface Log =\n  write : String -> Unit\npublic emit : Log -> Unit\nlet emit log = log.write \"\""),
+  Test.test "contract and position updates compare with clean reads" changed,
+  Test.test "validate typed token boundaries" boundaries
+]

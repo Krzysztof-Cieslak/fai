@@ -28,7 +28,7 @@ let index bytes i extra starts points =
     (starts, points)
   else
     let byte = Bytes.unsafeGet i bytes
-    if byte = 10 then
+    if byte = 10 || (byte = 13 && Bytes.get (i + 1) bytes <> Some 10) then
       index bytes (i + 1) extra (Array.push (i + 1) starts) points
     else if byte < 128 then
       index bytes (i + 1) extra starts points

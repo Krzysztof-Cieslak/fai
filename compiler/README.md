@@ -39,7 +39,9 @@ results and project restoration generation. `EditorRequest` decodes requests,
 asks the host for workspace reads and produces one terminal reply. `EditorText`
 indexes line starts and non-ASCII boundaries for the negotiated encoding.
 `EditorResults` converts byte spans against their own source identity and
-assembles editor responses. The native host multiplexes the LSP transport and
+assembles editor responses. `EditorFormat` aligns complete lines with the
+pinned `Diff` algorithm, groups adjacent edits, and clips the requested
+selection using the document's position encoding. The native host multiplexes the LSP transport and
 background project updates. Neither source storage nor a pending update grants
 permission to publish diagnostics for an older generation.
 
@@ -54,7 +56,7 @@ a tap releases that guard as soon as its subscription is acknowledged.
 An inspection carries a registry of source ids, paths, package origins,
 visibility and selection. The workspace reuses a view only at the same
 database revision and with an identical registry. A document depends on its
-source bytes as well as its rendered symbol data, so an edit inside an
+source bytes as well as its typed symbol data, so an edit inside an
 unchanged span can update the text returned by `fai query docs`.
 `IndexQuery` resolves names and one-based Unicode-scalar coordinates, walks
 call and dependency graphs and renders the public CLI results.
@@ -661,7 +663,11 @@ separate from every user key. `Prim` calls and host-ABI declarations are
 available only to these trusted modules. The caller cannot assign a module
 name, visibility, type or code-generation rule to supplied text.
 
-`FunctionalQueries.Document` joins the current positions with typed bodies.
+`DocumentIndex` joins the current positions with typed bodies.
+`FunctionalQueries.Navigation` validates and orders those records for direct
+workspace reads. Only `FunctionalQueries.Document` renders JSON and computes
+the digest used by the external `describe` protocol. Tests decode the wire
+representation independently and compare both views across edits.
 The Fai index contains lexical binding identities and ranges, qualified
 uses, calls, constructors, inferred types, fields, documentation, contracts,
 and module aliases. It keeps display types separate from physical types so a

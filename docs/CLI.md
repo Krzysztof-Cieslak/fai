@@ -725,6 +725,12 @@ negotiated at initialization (UTF-8 when the client offers it, else UTF-16). Ope
 buffers are analyzed as unsaved overlays, so every answer tracks the in-editor
 text.
 
+Range and on-type formatting align complete lines, preserving line endings
+in the comparison. A replacement at the end of an unterminated file uses
+the actual last character position. If an exact line diff exceeds its work
+or storage limits, the server reports an error without sending partial edits.
+Whole-document formatting can still return the complete formatted text.
+
 Standard-library definitions use real, read-only `file:` documents extracted
 from the running compiler's embedded sources. They are content-versioned under
 `$FAI_CACHE_DIR/.lsp-std-sources` (or a `fai` directory in the system temporary

@@ -2,19 +2,13 @@ module DocumentIndex
 
 // The editor and query command consume the same declaration and occurrence
 // identities as code generation. Coordinates stay in this presentation query.
-let text = JsonText.string
-
-let array = JsonText.array
-
-let object = JsonText.object
-
-let span = TreeReport.span
+let span site = { end = site.finish, start = site.start }
 
 let number = Int.toString
 
 internal type Context = {
   bytes : Bytes,
-  contracts : Dict Int (List String),
+  contracts : Dict Int (List IndexDocument.Contract),
   detailed : Bool,
   docs : Dict Int (List String),
   interfaces : Dict String Algebra.Interface,
@@ -91,17 +85,17 @@ let spellings tree = Array.foldl (signatureNames tree) Dict.empty tree.items
 // authenticated standard modules. Every nested scope has its own subject.
 let contractBinder tree id =
   match (Ast.pattern tree id).kind with
-  | Ast.Bind name -> [text name]
+  | Ast.Bind name -> [name]
   | _ -> []
 
 let attach subject kind names site found =
   match subject with
   | None -> found
   | Some start ->
-    let entry = array [text kind, array names, span site]
+    let entry = { binders = names, kind = kind, range = span site }
     Dict.insert start (entry :: Dict.getOr [] start found) found
 
-contracts : Ast.Module -> List Ast.ItemId -> Option Int -> Dict Int (List String) -> Dict Int (List String)
+contracts : Ast.Module -> List Ast.ItemId -> Option Int -> Dict Int (List IndexDocument.Contract) -> Dict Int (List IndexDocument.Contract)
 let contracts tree pending subject found =
   match pending with
   | [] -> found
@@ -139,11 +133,9 @@ let prose ctx site =
 
 let visibility value =
   match value with
-  | Ast.Private -> text "private"
-  | Ast.Public -> text "public"
-  | Ast.Internal -> text "internal"
-
-let display value = text (TypeDisplay.show value)
+  | Ast.Private -> "private"
+  | Ast.Public -> "public"
+  | Ast.Internal -> "internal"
 
 let local owner index = Global.text owner ++ "$local$" ++ number index
 
@@ -152,7 +144,7 @@ let namedSpan bytes range name =
   let suffix = Syntax.span (range.finish - size) range.finish
   if suffix.start >= range.start && Syntax.spelling bytes suffix = name then suffix else range
 
-type Patterns = { bindings : List String, references : List String }
+type Patterns = { bindings : List IndexDocument.Local, references : List IndexDocument.Use }
 
 type Scope = {
   ctx : Context,
@@ -164,14 +156,14 @@ type Scope = {
 binder : Scope -> Syntax.Span -> Syntax.Span -> Bool -> Int -> Patterns -> Patterns
 let binder scope range window editable slot found =
   let name = Dict.getOr "" slot scope.sites.locals
-  let entry = array [
-    span (namedSpan scope.ctx.bytes range name),
-    text (local scope.owner slot),
-    text name,
-    JsonText.option display (Dict.get slot scope.types),
-    span window,
-    JsonText.boolean (editable && not (Set.member range.start scope.ctx.puns))
-  ]
+  let entry = {
+    editable = editable && not (Set.member range.start scope.ctx.puns),
+    key = local scope.owner slot,
+    name = name,
+    range = span (namedSpan scope.ctx.bytes range name),
+    scope = span window,
+    ty = Option.map TypeDisplay.show (Dict.get slot scope.types)
+  }
   if name = "" then found else { found with bindings = entry :: found.bindings }
 
 area : Scope -> Int -> Syntax.Span
@@ -195,7 +187,7 @@ let pattern scope window found value =
         after
       else
         let name = findName scope.ctx key.binding range (at scope.ctx.tokens range.start) 514
-        let reference = array [span name, span name, text (Global.text key), text key.binding]
+        let reference = useSite name name (Global.text key) key.binding
         { after with references = reference :: after.references }
     | _ -> found
 
@@ -227,12 +219,22 @@ let parameters ty reversed =
   | Poly.Apply "->" [input, _, result] ->
     let name = TypeDisplay.show input
     let label = if arrow input then "(" ++ name ++ ")" else name
-    parameters result (text label :: reversed)
-  | _ -> (List.reverse reversed, display ty)
+    parameters result (label :: reversed)
+  | _ -> (List.reverse reversed, TypeDisplay.show ty)
+
+let useSite full range key name = { full = span full, key = key, name = name, range = span range }
 
 let call site head key name ty args =
   let (inputs, output) = parameters ty []
-  array [span site, span head, text key, text name, output, array inputs, array args]
+  {
+    arguments = args,
+    head = span head,
+    key = key,
+    name = name,
+    parameters = inputs,
+    range = span site,
+    ty = output
+  }
 
 let recordFields value =
   match Poly.fields value with
@@ -247,7 +249,11 @@ let target body names id =
   | Some (Functional.Alias inner) -> target body names inner
   | _ -> ("", "")
 
-type Details = { calls : List String, references : List String, types : List String }
+type Details = {
+  calls : List IndexDocument.Call,
+  references : List IndexDocument.Use,
+  types : List IndexDocument.Expression
+}
 
 term : Context -> Functional.Body -> Functional.Locations -> Dict Int Poly.Ty -> Int -> Functional.Op -> Details -> Details
 let term ctx body sites types index op acc =
@@ -259,25 +265,17 @@ let term ctx body sites types index op acc =
       match observed with
       | None -> acc.types
       | Some ty ->
-        let parts = recordFields ty
-        let fields = List.map namedPair parts
-        array [span location, display ty, array fields] :: acc.types
+        { fields = recordFields ty, range = span location, ty = TypeDisplay.show ty } :: acc.types
     match op with
     | Functional.Binary "++" _ _ ->
       let references =
         match Dict.get index sites.related with
         | None -> acc.references
-        | Some token ->
-          array [span token, span token, text "Prelude.++", text "++"] :: acc.references
+        | Some token -> useSite token token "Prelude.++" "++" :: acc.references
       { acc with references = references, types = rows }
     | Functional.Reference _ | Functional.Local _ ->
       let (key, name) = target body sites.locals index
-      let record = array [
-        span location,
-        span (namedSpan ctx.bytes location name),
-        text key,
-        text name
-      ]
+      let record = useSite location (namedSpan ctx.bytes location name) key name
       let calls =
         match observed with
         | Some (Poly.Apply "->" _ as ty) -> call location location key name ty [] :: acc.calls
@@ -296,10 +294,6 @@ let term ctx body sites types index op acc =
       | _ -> { acc with types = rows }
     | _ -> { acc with types = rows }
 
-let namedPair entry =
-  match entry with
-  | (key, name) -> array [text key, text name]
-
 let emptyDetails = { calls = [], references = [], types = [] }
 
 // The capability walk needs one edge per referenced value, in resolution
@@ -309,14 +303,14 @@ let dependency _ op acc =
   match op with
   | Functional.Reference id ->
     let (seen, reversed) = acc
-    if Set.member id seen then acc else (Set.insert id seen, text (Global.text id) :: reversed)
+    if Set.member id seen then acc else (Set.insert id seen, Global.text id :: reversed)
   | _ -> acc
 
 let dependencies nodes =
   let (_, reversed) = Dict.foldl dependency (Set.empty, []) nodes
-  array (List.reverse reversed)
+  List.reverse reversed
 
-symbol : Context -> Functional.Module -> Dict Global.Name FunctionInfo.Display -> Global.Name -> Functional.Header -> List String -> List String
+symbol : Context -> Functional.Module -> Dict Global.Name FunctionInfo.Display -> Global.Name -> Functional.Header -> List IndexDocument.Definition -> List IndexDocument.Definition
 let symbol ctx file checked id header acc =
   match (Dict.get id file.locations, Dict.get id file.bodies) with
   | (Some sites, Some body) ->
@@ -336,26 +330,25 @@ let symbol ctx file checked id header acc =
     let site = identifier ctx id.binding sites.binding
     let signature = identifier ctx id.binding sites.signature
     let names = Dict.getOr Dict.empty sites.signature.start ctx.signatures
-    let presented ty = text (TypeDisplay.render ctx.kinds names ty)
-    let row = object [
-      ("key", text (Global.text id)),
-      ("visibility", visibility header.visibility),
-      ("foreign", JsonText.boolean (Option.isSome header.native)),
-      ("function", JsonText.boolean (header.arity > 0 || Option.withDefault false (Option.map arrow scheme))),
-      ("span", span sites.binding),
-      ("name", span site),
-      ("signature", span sites.signature),
-      ("annotation", span signature),
-      ("type", JsonText.option presented scheme),
-      ("doc", text (prose ctx sites)),
-      ("locals", array lexical.bindings),
-      ("dependencies", dependencies body.nodes),
-      ("references", array (List.append lexical.references details.references)),
-      ("calls", array details.calls),
-      ("expressions", array details.types),
-      ("contracts", array (List.reverse (Dict.getOr [] sites.binding.start ctx.contracts))),
-      ("capabilities", array (Option.withDefault [] (Option.map (fun ty -> capabilities ctx.interfaces ty []) scheme)))
-    ]
+    let row = {
+      annotation = span signature,
+      calls = details.calls,
+      capabilities = Option.withDefault [] (Option.map (fun ty -> capabilities ctx.interfaces ty []) scheme),
+      contracts = List.reverse (Dict.getOr [] sites.binding.start ctx.contracts),
+      dependencies = dependencies body.nodes,
+      doc = prose ctx sites,
+      expressions = details.types,
+      function = header.arity > 0 || Option.withDefault false (Option.map arrow scheme),
+      key = Global.text id,
+      locals = lexical.bindings,
+      name = span site,
+      native = Option.isSome header.native,
+      references = List.append lexical.references details.references,
+      signature = span sites.signature,
+      span = span sites.binding,
+      ty = Option.map (TypeDisplay.render ctx.kinds names) scheme,
+      visibility = visibility header.visibility
+    }
     row :: acc
   | _ -> acc
 
@@ -373,7 +366,7 @@ let host interfaces value =
 let capability interfaces name value found =
   match host interfaces value with
   | None -> found
-  | Some kind -> array [text name, text kind] :: found
+  | Some kind -> (name, kind) :: found
 
 let capabilities interfaces scheme acc =
   match scheme with
@@ -383,7 +376,7 @@ let capabilities interfaces scheme acc =
       | Some fields -> Dict.foldl (capability interfaces) acc fields.fields
       | None ->
         match host interfaces input with
-        | Some kind -> array [text kind, text kind] :: acc
+        | Some kind -> (kind, kind) :: acc
         | None -> acc
     capabilities interfaces rest more
   | _ -> acc
@@ -393,21 +386,21 @@ let modules tree prefix acc id =
   match item.kind with
   | Ast.Nested name children ->
     let scope = prefix ++ "." ++ name
-    let row = array [text scope, span item.span]
+    let row = (scope, span item.span)
     List.foldl (modules tree scope) (row :: acc) children
   | _ -> acc
 
-token : Syntax.Token -> String
-let token tok = array [span tok.span, text (Syntax.name tok.kind)]
+token : Syntax.Token -> IndexDocument.Range * String
+let token tok = (span tok.span, Syntax.name tok.kind)
 
-commentToken : Syntax.Comment -> String
-let commentToken item = array [span item.span, text "Comment"]
+commentToken : Syntax.Comment -> IndexDocument.Range * String
+let commentToken item = (span item.span, "Comment")
 
 let exported root pair value acc =
   match pair with
-  | (scope, name) -> if scope = root then array [text name, text value] :: acc else acc
+  | (scope, name) -> if scope = root then Dict.insert name value acc else acc
 
-importSite : ModuleSpace.Names -> Ast.Import -> String
+importSite : ModuleSpace.Names -> Ast.Import -> IndexDocument.Import
 let importSite names entry =
   let alias =
     Option.withDefault (Option.withDefault "" (List.head (List.reverse entry.path))) entry.alias
@@ -415,14 +408,14 @@ let importSite names entry =
     match entry.aliasSpan with
     | None -> entry.pathSpans
     | Some site -> site :: entry.pathSpans
-  array [
-    span entry.span,
-    text alias,
-    text (Dict.getOr "" alias names.modules),
-    array (List.map span parts)
-  ]
+  {
+    name = alias,
+    pieces = List.map span parts,
+    range = span entry.span,
+    target = Dict.getOr "" alias names.modules
+  }
 
-constructor : Context -> Functional.Module -> String -> String -> Ast.Visibility -> Bool -> List String -> Ast.Variant -> List String
+constructor : Context -> Functional.Module -> String -> String -> Ast.Visibility -> Bool -> List IndexDocument.Constructor -> Ast.Variant -> List IndexDocument.Constructor
 let constructor ctx file scope ty access hidden found variant =
   let id = Global.name scope variant.name
   let member = Global.text id
@@ -437,13 +430,13 @@ let constructor ctx file scope ty access hidden found variant =
           Poly.function item.fields Poly.pure value) (List.find (fun item -> item.name = id) cases)
       | _ -> None
     | _ -> None
-  let entry = array [
-    text member,
-    span variant.span,
-    span (identifier ctx variant.name variant.span),
-    visibility (if hidden then Ast.Private else access),
-    JsonText.option display detail
-  ]
+  let entry = {
+    key = member,
+    name = span (identifier ctx variant.name variant.span),
+    span = span variant.span,
+    ty = Option.map TypeDisplay.show detail,
+    visibility = visibility (if hidden then Ast.Private else access)
+  }
   entry :: found
 
 let constructors ctx file tree scope acc id =
@@ -454,8 +447,8 @@ let constructors ctx file tree scope acc id =
     List.foldl (constructor ctx file scope ty access hidden) acc cases
   | _ -> acc
 
-internal render : String -> Context -> Ast.Module -> Syntax.Lexed -> ModuleSpace.Names -> Option Functional.Module -> Dict Global.Name FunctionInfo.Display -> String
-let render path ctx tree lexed names collected checked =
+internal collect : String -> Context -> Ast.Module -> Syntax.Lexed -> ModuleSpace.Names -> Option Functional.Module -> Dict Global.Name FunctionInfo.Display -> IndexDocument.Document
+let collect path ctx tree lexed names collected checked =
   let root =
     match collected with
     | Some file -> file.name
@@ -473,15 +466,17 @@ let render path ctx tree lexed names collected checked =
       List.append (List.map token (Array.toList lexed.tokens)) (List.map commentToken lexed.comments)
     else
       []
-  object [
-    ("path", text path),
-    ("root", text root),
-    ("header", span tree.header),
-    ("definitions", array definitions),
-    ("constructors", array variants),
-    ("imports", array (List.map (importSite names) tree.imports)),
-    ("tokens", array tokens),
-    ("nested", array (List.foldl (modules tree root) [] tree.roots)),
-    ("modules", array (List.map namedPair (Dict.toList names.modules))),
-    ("exports", array (Dict.foldl (exported root) [] names.publicAliases))
-  ]
+  {
+    bytes = ctx.bytes,
+    constructors = variants,
+    definitions = definitions,
+    exports = Dict.foldl (exported root) Dict.empty names.publicAliases,
+    header = span tree.header,
+    imports = List.map (importSite names) tree.imports,
+    lines = SourceLines.index ctx.bytes,
+    modules = names.modules,
+    nested = List.foldl (modules tree root) [] tree.roots,
+    path = path,
+    root = root,
+    tokens = tokens
+  }

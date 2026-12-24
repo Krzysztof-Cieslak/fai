@@ -195,13 +195,33 @@ let signatureResult view doc offset call =
     ("active_parameter", ToolWire.number (if prior < count then prior else count - 1))
   ]
 
+// Every call ending before the cursor must be followed by whitespace only.
+// Scan that suffix once, avoiding a growing substring for each earlier call.
+let scalarStart bytes i =
+  let byte = Bytes.unsafeGet i bytes
+  if byte >= 128 && byte < 192 && i > 0 then scalarStart bytes (i - 1) else i
+
+let gap bytes offset =
+  if offset <= 0 || offset > Bytes.length bytes then
+    offset
+  else
+    let last = Bytes.unsafeGet (offset - 1) bytes
+    if last = 32 || (last >= 9 && last <= 13) then
+      gap bytes (offset - 1)
+    else if last < 128 then
+      offset
+    else
+      let start = scalarStart bytes (offset - 1)
+      if String.trim (IndexDocument.slice bytes start offset) = "" then gap bytes start else offset
+
 internal signature : IndexView.View -> IndexView.File -> Int -> Json.Value
 let signature view file offset =
+  let first = gap file.doc.bytes offset
   let choose best call =
     let site = call.range
     let possible =
       site.start <= offset && not (List.isEmpty call.parameters) && (not (List.isEmpty call.arguments) || offset > site.end)
-    if possible && (offset <= site.end || String.trim (IndexDocument.slice file.doc.bytes site.end offset) = "") then
+    if possible && first <= site.end then
       match best with
       | None -> Some call
       | Some old ->

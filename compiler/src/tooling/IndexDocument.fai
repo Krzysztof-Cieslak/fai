@@ -97,126 +97,32 @@ let boundary bytes offset =
     | None -> false
     | Some byte -> byte < 128 || byte >= 192
 
-let tuple a b = JsonDecode.map2 (fun x y -> (x, y)) (JsonDecode.index 0 a) (JsonDecode.index 1 b)
+let valid bytes range =
+  range.start >= 0 && range.start <= range.end && boundary bytes range.start && boundary bytes range.end
 
-let pair = tuple JsonDecode.string JsonDecode.string
+let definitionRanges check row =
+  let local entry = check entry.range && check entry.scope
+  let reference entry = check entry.full && check entry.range
+  let call entry = check entry.range && check entry.head && List.all check entry.arguments
+  let located entry = check entry.range
+  let names = check row.span && check row.name && check row.signature && check row.annotation
+  let uses = List.all local row.locals && List.all reference row.references
+  names && uses && List.all call row.calls && List.all located row.expressions && List.all located row.contracts
 
-let unique entries =
-  let indexed = Dict.fromList entries
-  if Dict.size indexed <> List.length entries then
-    JsonDecode.fail "duplicate document alias"
+internal prepare : Document -> Result Document String
+let prepare doc =
+  let check = valid doc.bytes
+  let constructor item = check item.name && check item.span
+  let imported item = check item.range && List.all check item.pieces
+  let names =
+    check doc.header && List.all constructor doc.constructors && List.all imported doc.imports
+  let spans =
+    List.all (fun (_, site) ->
+      check site) doc.nested && List.all (fun (site, _) -> check site) doc.tokens
+  if names && spans && List.all (definitionRanges check) doc.definitions then
+    Ok { doc with
+      definitions = List.sortBy (fun a b -> order a.span b.span) doc.definitions,
+      tokens = List.sortBy (fun (a, _) (b, _) -> order a b) doc.tokens
+    }
   else
-    JsonDecode.succeed indexed
-
-let aliases = JsonDecode.andThen unique (JsonDecode.list pair)
-
-let checked bytes (start, end) =
-  if start < 0 || start > end || not (boundary bytes start && boundary bytes end) then
-    JsonDecode.fail "invalid document byte range"
-  else
-    JsonDecode.succeed { end = end, start = start }
-
-let local range =
-  JsonDecode.succeed (fun site key name ty scope editable -> {
-    editable = editable,
-    key = key,
-    name = name,
-    range = site,
-    scope = scope,
-    ty = ty
-  }) |> JsonDecode.andMap (JsonDecode.index 0 range) |> JsonDecode.andMap (JsonDecode.index 1 JsonDecode.string) |> JsonDecode.andMap (JsonDecode.index 2 JsonDecode.string) |> JsonDecode.andMap (JsonDecode.index 3 (JsonDecode.nullable JsonDecode.string)) |> JsonDecode.andMap (JsonDecode.index 4 range) |> JsonDecode.andMap (JsonDecode.index 5 JsonDecode.bool)
-
-let reference range =
-  JsonDecode.succeed (fun full site key name -> {
-    full = full,
-    key = key,
-    name = name,
-    range = site
-  }) |> JsonDecode.andMap (JsonDecode.index 0 range) |> JsonDecode.andMap (JsonDecode.index 1 range) |> JsonDecode.andMap (JsonDecode.index 2 JsonDecode.string) |> JsonDecode.andMap (JsonDecode.index 3 JsonDecode.string)
-
-let call range =
-  JsonDecode.succeed (fun site head key name ty parameters arguments -> {
-    arguments = arguments,
-    head = head,
-    key = key,
-    name = name,
-    parameters = parameters,
-    range = site,
-    ty = ty
-  }) |> JsonDecode.andMap (JsonDecode.index 0 range) |> JsonDecode.andMap (JsonDecode.index 1 range) |> JsonDecode.andMap (JsonDecode.index 2 JsonDecode.string) |> JsonDecode.andMap (JsonDecode.index 3 JsonDecode.string) |> JsonDecode.andMap (JsonDecode.index 4 JsonDecode.string) |> JsonDecode.andMap (JsonDecode.index 5 (JsonDecode.list JsonDecode.string)) |> JsonDecode.andMap (JsonDecode.index 6 (JsonDecode.list range))
-
-let expression range =
-  JsonDecode.succeed (fun site ty fields -> {
-    fields = fields,
-    range = site,
-    ty = ty
-  }) |> JsonDecode.andMap (JsonDecode.index 0 range) |> JsonDecode.andMap (JsonDecode.index 1 JsonDecode.string) |> JsonDecode.andMap (JsonDecode.index 2 (JsonDecode.list pair))
-
-let contract range =
-  JsonDecode.succeed (fun kind binders site -> {
-    binders = binders,
-    kind = kind,
-    range = site
-  }) |> JsonDecode.andMap (JsonDecode.index 0 JsonDecode.string) |> JsonDecode.andMap (JsonDecode.index 1 (JsonDecode.list JsonDecode.string)) |> JsonDecode.andMap (JsonDecode.index 2 range)
-
-let definition key name span signature annotation native function visibility ty doc locals dependencies references calls expressions contracts capabilities = {
-  annotation = annotation,
-  calls = calls,
-  capabilities = capabilities,
-  contracts = contracts,
-  dependencies = dependencies,
-  doc = doc,
-  expressions = expressions,
-  function = function,
-  key = key,
-  locals = locals,
-  name = name,
-  native = native,
-  references = references,
-  signature = signature,
-  span = span,
-  ty = ty,
-  visibility = visibility
-}
-
-let item range =
-  JsonDecode.succeed definition |> JsonDecode.andMap (JsonDecode.field "key" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "name" range) |> JsonDecode.andMap (JsonDecode.field "span" range) |> JsonDecode.andMap (JsonDecode.field "signature" range) |> JsonDecode.andMap (JsonDecode.field "annotation" range) |> JsonDecode.andMap (JsonDecode.field "foreign" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "function" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "visibility" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "type" (JsonDecode.nullable JsonDecode.string)) |> JsonDecode.andMap (JsonDecode.field "doc" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "locals" (JsonDecode.list (local range))) |> JsonDecode.andMap (JsonDecode.field "dependencies" (JsonDecode.list JsonDecode.string)) |> JsonDecode.andMap (JsonDecode.field "references" (JsonDecode.list (reference range))) |> JsonDecode.andMap (JsonDecode.field "calls" (JsonDecode.list (call range))) |> JsonDecode.andMap (JsonDecode.field "expressions" (JsonDecode.list (expression range))) |> JsonDecode.andMap (JsonDecode.field "contracts" (JsonDecode.list (contract range))) |> JsonDecode.andMap (JsonDecode.field "capabilities" (JsonDecode.list pair))
-
-let constructor range =
-  JsonDecode.succeed (fun key span name visibility ty -> {
-    key = key,
-    name = name,
-    span = span,
-    ty = ty,
-    visibility = visibility
-  }) |> JsonDecode.andMap (JsonDecode.index 0 JsonDecode.string) |> JsonDecode.andMap (JsonDecode.index 1 range) |> JsonDecode.andMap (JsonDecode.index 2 range) |> JsonDecode.andMap (JsonDecode.index 3 JsonDecode.string) |> JsonDecode.andMap (JsonDecode.index 4 (JsonDecode.nullable JsonDecode.string))
-
-let imported range =
-  JsonDecode.succeed (fun span name target pieces -> {
-    name = name,
-    pieces = pieces,
-    range = span,
-    target = target
-  }) |> JsonDecode.andMap (JsonDecode.index 0 range) |> JsonDecode.andMap (JsonDecode.index 1 JsonDecode.string) |> JsonDecode.andMap (JsonDecode.index 2 JsonDecode.string) |> JsonDecode.andMap (JsonDecode.index 3 (JsonDecode.list range))
-
-let document bytes path root header definitions constructors imports tokens nested modules exports = {
-  bytes = bytes,
-  constructors = constructors,
-  definitions = List.sortBy (fun a b -> order a.span b.span) definitions,
-  exports = exports,
-  header = header,
-  imports = imports,
-  lines = SourceLines.index bytes,
-  modules = modules,
-  nested = nested,
-  path = path,
-  root = root,
-  tokens = List.sortBy (fun (a, _) (b, _) -> order a b) tokens
-}
-
-internal decode : Bytes -> String -> Result Document String
-let decode bytes encoded =
-  let range = JsonDecode.andThen (checked bytes) (tuple JsonDecode.int JsonDecode.int)
-  let decoder =
-    JsonDecode.succeed (document bytes) |> JsonDecode.andMap (JsonDecode.field "path" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "root" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "header" range) |> JsonDecode.andMap (JsonDecode.field "definitions" (JsonDecode.list (item range))) |> JsonDecode.andMap (JsonDecode.field "constructors" (JsonDecode.list (constructor range))) |> JsonDecode.andMap (JsonDecode.field "imports" (JsonDecode.list (imported range))) |> JsonDecode.andMap (JsonDecode.field "tokens" (JsonDecode.list (tuple range JsonDecode.string))) |> JsonDecode.andMap (JsonDecode.field "nested" (JsonDecode.list (tuple JsonDecode.string range))) |> JsonDecode.andMap (JsonDecode.field "modules" aliases) |> JsonDecode.andMap (JsonDecode.field "exports" aliases)
-  Result.mapError JsonDecode.readErrorToString (JsonDecode.fromString decoder encoded)
+    Err ("invalid document byte range in " ++ doc.path)

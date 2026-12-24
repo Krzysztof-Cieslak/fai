@@ -100,7 +100,7 @@ let query doc action =
   | Locate position kind ->
     let (name, args) = atPosition kind
     (name, ("offset", ToolWire.number (EditorText.offset doc position)) :: args)
-  | Format selection -> ("Format", [("hunks", Json.Boolean (Option.isSome selection))])
+  | Format _ -> ("Format", [])
   | Outline -> ("Outline", [])
   | Actions range -> ("Actions", bounds range)
   | Hints range -> ("Hints", bounds range)
@@ -120,7 +120,7 @@ let convert doc files action result =
   | Outline -> EditorResults.outline files result
   | Actions _ -> EditorResults.actions files result
   | Hints _ -> EditorResults.hints doc result
-  | Format range -> EditorResults.format doc range result
+  | Format _ -> Json.Null
   | Tokens -> EditorResults.tokens doc result
 
 let noTarget action =
@@ -142,6 +142,10 @@ let respond encoding opened doc action packet =
         match EditorResults.rename files name result with
         | Ok edit -> EditorJson.answer edit
         | Err reason -> EditorJson.reject (-32602) reason
+      | Format selection ->
+        match EditorResults.format doc selection (EditorJson.string result) with
+        | Ok edits -> EditorJson.answer edits
+        | Err reason -> EditorJson.reject (-32603) ("cannot compute formatting edits: " ++ reason)
       | _ -> EditorJson.answer (convert doc files action result)
 
 let lookup console encoding opened uri action =

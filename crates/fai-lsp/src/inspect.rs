@@ -24,7 +24,7 @@ pub(super) enum Query {
     Signature { offset: u32 },
     Actions { start: u32, end: u32 },
     Hints { start: u32, end: u32 },
-    Format { hunks: bool },
+    Format,
     Tokens,
     Outline,
     Symbols { search: String },
@@ -68,17 +68,13 @@ impl Host {
     }
 
     pub(super) fn inspect(&self, file: Option<SourceFile>, query: Query) -> Result<Value, String> {
-        let value = if let Query::Format { hunks } = query {
+        let value = if let Query::Format = query {
             let Some(file) = file.filter(|&f| !self.session.is_read_only(f)) else {
                 return Ok(Value::Null);
             };
             let formatted = self.session.format(&[file]);
             let Some(output) = formatted.files.first() else { return Ok(Value::Null) };
-            if hunks {
-                line_changes(file.text(self.session.db()), &output.formatted)
-            } else {
-                json!(output.formatted)
-            }
+            json!(output.formatted)
         } else {
             candidate::editor_read(&self.session, file, &json!(query))?
         };
@@ -90,21 +86,6 @@ impl Host {
         packet.insert("value".into(), value);
         Ok(Value::Object(packet))
     }
-}
-
-fn line_changes(original: &str, formatted: &str) -> Value {
-    use similar::{DiffTag, TextDiff};
-    let diff = TextDiff::from_lines(original, formatted);
-    let lines = diff.new_slices();
-    let changes = diff.ops().iter().filter_map(|op| {
-        let (tag, old, new) = op.as_tag_tuple();
-        (tag != DiffTag::Equal).then(|| {
-            json!({
-                "start":old.start, "end":old.end,"text":lines[new].concat(),
-            })
-        })
-    });
-    Value::Array(changes.collect())
 }
 
 #[cfg(test)]

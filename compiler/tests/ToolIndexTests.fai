@@ -98,11 +98,6 @@ let outline view =
   let rows = ToolData.list (ToolData.get "outline" result.output)
   Expect.isTrue "one nested module" (List.length rows = 1 && List.length (ToolData.list (ToolData.get "children" (Option.withDefault Json.Null (List.head rows)))) = 1)
 
-let rejected header modules =
-  let data =
-    "{\"path\":\"a\",\"root\":\"A\",\"header\":" ++ header ++ ",\"definitions\":[],\"constructors\":[],\"imports\":[],\"tokens\":[],\"nested\":[],\"modules\":" ++ modules ++ ",\"exports\":[]}"
-  Expect.isTrue "invalid index must fail" (Result.isErr (IndexDocument.decode (Bytes.fromString "α") data))
-
 let coordinates text =
   let data = Bytes.fromString text
   let lines = SourceLines.index data
@@ -121,11 +116,5 @@ let tests = Test.describe "Code intelligence" [
   Test.test "references include attached contracts" (fun _ -> indexed sample references),
   Test.test "outline preserves module nesting" (fun _ ->
     indexed "module Child =\n  let answer = 42" outline),
-  Test.test "reject duplicate module aliases" (fun _ ->
-    rejected "[0,2]" "[[\"x\",\"a\"],[\"x\",\"b\"]]"),
-  Test.test "reject endpoints inside a multibyte scalar" (fun _ -> rejected "[0,1]" "[]"),
-  Test.test "reject reversed endpoints" (fun _ -> rejected "[2,0]" "[]"),
-  Test.test "reject negative endpoints" (fun _ -> rejected "[-1,2]" "[]"),
-  Test.test "reject oversized endpoints" (fun _ -> rejected "[0,3]" "[]"),
   Test.property "positions round trip on every UTF-8 boundary" Test.string coordinates
 ]
