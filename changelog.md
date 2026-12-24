@@ -11,7 +11,8 @@
   symbols and keeps assertions and leak checks.
 - Package changes run in a separate workflow using the published Fai
   0.3.0-alpha release pinned in `packages/ci/compiler.json`. Compiler-only
-  edits skip the package matrix. Run package integrations locally with
+  edits skip the package matrix. Package jobs check out only `packages/` and
+  require all selected JUnit reports. Run package integrations locally with
   `python3 packages/ci/integrations.py PACKAGE`.
 - Compiler builds now start from the published Fai 0.3.0-alpha installation
   on all six hosts. Run `python3 scripts/compiler.py fetch-producer` once, or

@@ -55,9 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: |
-            /packages/
-            /scripts/junit-summary.py
+          sparse-checkout: /packages/
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -80,7 +78,7 @@ jobs:
         timeout-minutes: 10
       - name: Package test summary
         if: always()
-        run: python scripts/junit-summary.py "${{ runner.temp }}/fai-junit"
+        run: python packages/ci/reports.py "${{ runner.temp }}/fai-junit"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

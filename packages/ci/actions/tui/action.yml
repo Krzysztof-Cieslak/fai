@@ -5,20 +5,21 @@ runs:
   steps:
     - name: Attribute and callback compiler checks
       shell: bash
-      run: python packages/ci/fixtures/tui_types.py
+      run: python "$GITHUB_ACTION_PATH/../../fixtures/tui_types.py"
     - name: JIT and AOT runtime checks
       shell: bash
       run: |
         set -euo pipefail
-        fai run --no-daemon -C packages tui/examples/RuntimeChecks.fai | tee "$RUNNER_TEMP/tui-jit.log"
+        cd "$GITHUB_ACTION_PATH/../../.."
+        fai run --no-daemon tui/examples/RuntimeChecks.fai | tee "$RUNNER_TEMP/tui-jit.log"
         grep -Fx 'TUI runtime checks passed' "$RUNNER_TEMP/tui-jit.log"
-        fai build -C packages tui/examples/RuntimeChecks.fai --out "$RUNNER_TEMP/tui-runtime.exe"
+        fai build tui/examples/RuntimeChecks.fai --out "$RUNNER_TEMP/tui-runtime.exe"
         "$RUNNER_TEMP/tui-runtime.exe" | tee "$RUNNER_TEMP/tui-aot.log"
         grep -Fx 'TUI runtime checks passed' "$RUNNER_TEMP/tui-aot.log"
         for example in FormDemo AgentDemo DataBrowser; do
-          fai build -C packages "tui/examples/$example.fai" --out "$RUNNER_TEMP/tui-$example.exe"
+          fai build "tui/examples/$example.fai" --out "$RUNNER_TEMP/tui-$example.exe"
         done
     - name: Unix terminal input and restoration
       if: runner.os != 'Windows'
       shell: bash
-      run: python packages/ci/fixtures/tui_terminal.py --directory "$RUNNER_TEMP"
+      run: python "$GITHUB_ACTION_PATH/../../fixtures/tui_terminal.py" --directory "$RUNNER_TEMP"
