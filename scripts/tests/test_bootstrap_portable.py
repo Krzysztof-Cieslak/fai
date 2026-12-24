@@ -119,8 +119,10 @@ class NativeObjects(unittest.TestCase):
         workflows = portable.ROOT / ".github/workflows"
         isolated = (workflows / "bootstrap.yml").read_text()
         native = (workflows / "bootstrap-native.yml").read_text()
-        self.assertIn("scripts/compiler.py fetch-producer", isolated)
-        self.assertIn("scripts/compiler.py fetch-producer", native)
+        self.assertIn("uses: ./.github/actions/producer", isolated)
+        self.assertIn("uses: ./.github/actions/producer", native)
+        producer = (portable.ROOT / ".github/actions/producer/action.yml").read_text()
+        self.assertIn("scripts/compiler.py fetch-producer", producer)
         self.assertIn("scripts/qualify_compiler.py isolated", isolated)
         self.assertIn("scripts/qualify_compiler.py native", native)
         self.assertNotIn("scripts/bootstrap.py self-build", isolated)

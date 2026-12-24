@@ -126,6 +126,24 @@ def identity(root=ROOT, environ=None, host_info=None, profile=PROFILE):
     return result
 
 
+def native_key(expected, root=ROOT):
+    """Identify the client, SDK exporter and adapter independently of the Fai sources."""
+    inputs = ["native-v1", source_id(root), expected["target"], expected["compatibility"],
+              expected["profile"], expected["environment"]]
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def cache_paths(cache, expected, root=ROOT):
+    import self_hosted
+    producer = self_hosted.pinned(root, expected["target"])["buildInfo"]["toolBuildId"]
+    native = native_key(expected, root)
+    directory = cache / expected["key"]
+    return {"key": expected["key"], "cacheDir": str(directory), "binary": str(client_path(directory, expected)),
+            "artifactName": f"fai-compiler-{expected['key']}",
+            "producerKey": producer, "producerDir": str(cache / "producers" / producer),
+            "nativeKey": native, "nativeDir": str(cache / "native" / native)}
+
+
 def cache_root():
     if "FAI_COMPILER_CACHE" in os.environ:
         return Path(os.environ["FAI_COMPILER_CACHE"]).expanduser().resolve()
@@ -262,13 +280,16 @@ def built_binary(root, expected, environment):
     return target / expected["profile"] / executable_name(expected)
 
 
-def store_built(cache, expected, environment, root=ROOT):
+def store_built(cache, expected, environment, root=ROOT, *, cache_native=False):
     if identity(root, profile=expected["profile"]) != expected:
         raise BundleError("compiler inputs changed during the build; retry with the new inputs")
     if expected.get("implementation") == "fai":
         import self_hosted
         seed = self_hosted.producer(root, expected["target"], cache)
-        tools = self_hosted.native_tools(root, environment, expected["profile"], expected["target"])
+        if cache_native:
+            tools = self_hosted.cached_tools(root, environment, expected, cache)
+        else:
+            tools = self_hosted.native_tools(root, environment, expected["profile"], expected["target"])
         with tempfile.TemporaryDirectory(prefix=".build-", dir=cache) as temporary:
             directory = Path(temporary) / "bundle"
             info, proof = self_hosted.build_kit(root, directory, tools, seed, expected["target"], environment)
@@ -290,16 +311,16 @@ def store_built(cache, expected, environment, root=ROOT):
         return install(directory, cache, expected)
 
 
-def build(cache, expected, root=ROOT):
+def build(cache, expected, root=ROOT, *, cache_native=False):
     environment = build_environment_for(expected)
     print(f"Building Fai compiler {expected['key'][:12]} ({expected['profile']})", file=sys.stderr)
     if expected.get("implementation") != "fai":
         subprocess.run(["cargo", "build", "--locked", "--profile", expected["profile"], "-p", "fai-cli"],
                        cwd=root, env=environment, stdout=sys.stderr, check=True)
-    else:
+    elif not cache_native:
         import self_hosted
         self_hosted.native_graph(root, environment)
-    return store_built(cache, expected, environment, root)
+    return store_built(cache, expected, environment, root, cache_native=cache_native)
 
 
 def build_tests(nextest_profile, root=ROOT, cache=None):
@@ -376,7 +397,7 @@ def download(cache, expected, root=ROOT):
     return None
 
 
-def ensure(root=ROOT, cache=None, offline=False, no_build=False, profile=PROFILE):
+def ensure(root=ROOT, cache=None, offline=False, no_build=False, profile=PROFILE, *, cache_native=False):
     cache = cache_root() if cache is None else cache
     expected = identity(root, profile=profile)
     try:
@@ -394,7 +415,7 @@ def ensure(root=ROOT, cache=None, offline=False, no_build=False, profile=PROFILE
                 return binary
         if no_build:
             raise BundleError(f"no compiler bundle for {expected['key']}")
-        return build(cache, expected, root)
+        return build(cache, expected, root, cache_native=cache_native)
 
 
 def pack(binary, output):
@@ -424,6 +445,8 @@ def main():
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--no-build", action="store_true")
+    parser.add_argument("--cache-native", action="store_true",
+                        help="cache the native build tools separately when assembling a compiler")
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--github-output", action="store_true")
@@ -443,15 +466,13 @@ def main():
             print(json.dumps(self_hosted.native_graph(ROOT, os.environ)))
             return
         if args.action == "key":
-            values = {**expected, "cacheDir": str(cache / expected["key"]),
-                      "binary": str(client_path(cache / expected["key"], expected)),
-                      "artifactName": f"fai-compiler-{expected['key']}"}
+            paths = cache_paths(cache, expected)
             if args.github_output:
                 with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
-                    for name in ("key", "cacheDir", "binary", "artifactName"):
-                        print(f"{name}={values[name]}", file=stream)
+                    for name, value in paths.items():
+                        print(f"{name}={value}", file=stream)
             else:
-                print(json.dumps(values, sort_keys=True))
+                print(json.dumps({**expected, **paths}, sort_keys=True))
             return
         if args.action == "build-tests":
             binary = build_tests(args.test_profile, cache=cache)
@@ -461,7 +482,8 @@ def main():
             with bundle_lock(cache, expected["key"]):
                 binary = restore(args.archive, cache, expected)
         else:
-            binary = ensure(cache=cache, offline=args.offline, no_build=args.no_build, profile=profile)
+            binary = ensure(cache=cache, offline=args.offline, no_build=args.no_build, profile=profile,
+                            cache_native=args.cache_native)
             if args.action == "pack":
                 if not args.output:
                     parser.error("pack requires --output")
