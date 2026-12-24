@@ -103,10 +103,44 @@ let summary color data =
       "\nFOCUSED RUN: unfocused tests and contracts were filtered out\n"
     else
       ""
-  let diagnostics = ToolData.text "diagnostics" data
+  let diagnostics =
+    CliDiagnostics.diagnostics color (ToolData.list (ToolData.get "diagnostics" data))
   let issues = if diagnostics = "" then "" else "\nfailures:\n\n" ++ diagnostics
   let events = ToolData.list (ToolData.get "events" data)
   focus ++ issues ++ failures color events (ToolData.get "config" data) ++ counts color (enabled "ok" data) (ToolData.get "summary" data)
+
+// Keep the original counters at the top level for clients of the first
+// schema. Both copies come from the same checked totals and configuration.
+internal machine : Json.Value -> Result Json.Value String
+let machine data =
+  let get field = ToolData.get field data
+  let total field = ToolData.get field (get "summary")
+  let seed = ToolData.get "seed" (get "config")
+  let encode events =
+    let n field = TestText.number field (get "summary")
+    if n "blocked" < 0 || n "total" < n "blocked" || n "total" - n "blocked" <> Array.length events then
+      Err "incomplete machine test report"
+    else
+      let output = ToolWire.object [
+        ("focused", get "focused"),
+        ("schemaVersion", ToolWire.number 2),
+        ("total", total "total"),
+        ("passed", total "passed"),
+        ("notRun", total "notRun"),
+        ("seed", seed),
+        ("config", get "config"),
+        ("summary", get "summary"),
+        ("events", get "events"),
+        ("diagnostics", get "diagnostics"),
+        ("ok", get "ok")
+      ]
+      Ok (Json.String (Json.toPrettyString output ++ "\n"))
+  match (get "focused", get "ok", get "events", get "diagnostics", seed) with
+  | (Json.Boolean _, Json.Boolean _, Json.Array events, Json.Array _, Json.Number _) ->
+    match (total "total", total "passed", total "notRun", total "blocked") with
+    | (Json.Number _, Json.Number _, Json.Number _, Json.Number _) -> encode events
+    | _ -> Err "invalid machine test totals"
+  | _ -> Err "invalid machine test report"
 
 internal serve : Console -> Json.Value -> Unit / { Console }
 let serve console input =

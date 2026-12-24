@@ -1,9 +1,8 @@
-//! Command orchestration for the Fai CLI and daemon.
+//! Native workspace, process, and storage services for the Fai tools.
 //!
-//! This crate is the seam between the thin clients (the CLI and the daemon) and
-//! the query database. It defines the result envelopes (the stable JSON schemas),
-//! the workspace [`Session`], and one entry point per command. Entry points take
-//! `&dyn Db` so the warm-database daemon and the one-shot CLI share them.
+//! The CLI, daemon and language server share [`Session`] and its source
+//! registry. The host verifies the installation, resolves native coordinates
+//! and transfers command facts to the Fai compiler and its report renderers.
 
 #[cfg(feature = "rust-reference")]
 #[allow(unsafe_code)]
@@ -32,6 +31,7 @@ mod tool;
 #[path = "../tool_identity.rs"]
 mod tool_identity;
 
+#[cfg(feature = "rust-reference")]
 use std::fmt::Write as _;
 
 use camino::Utf8PathBuf;
@@ -59,11 +59,11 @@ pub use command::{
 pub use contracts::{
     CandidateProgress, CandidateRun, CandidateTests, ContractEvent, ContractLocation, ContractMeta,
     ContractSource, ContractSourceOrigin, ContractStatus, TestConfig, TestDisplay, TestFailure,
-    TestOptions, TestOutcome, TestOutput, TestSummary, junit_error_report, prepare_candidate_tests,
+    TestOptions, TestOutcome, TestSummary, junit_error_report, prepare_candidate_tests,
 };
 #[cfg(feature = "rust-reference")]
 pub use contracts::{
-    ContractResult, TestExecution, TestPlan, assemble_execution, assemble_outcome,
+    ContractResult, TestExecution, TestOutput, TestPlan, assemble_execution, assemble_outcome,
     build_example_plan, build_test_plan, build_test_plan_with_options, check_examples,
     check_examples_in_process, configure_test_plan, example_failures, execute_tests,
     jit_test_bundle, named_suite_worker, render_junit, render_test_event_line, run_test_workers,
@@ -241,15 +241,11 @@ impl CommandResult {
     /// Renders the diagnostics for human consumption.
     #[must_use]
     pub fn render_human(&self, resolver: &dyn SpanResolver, color: bool) -> String {
-        render_human(&self.diagnostics, resolver, color)
+        display_diagnostics(&self.diagnostics, resolver, color)
     }
 }
 
-/// The JSON envelope shared by command results (`docs/CLI.md` §5).
-///
-/// This is the stable shape `fai check --message-format=json` emits; the same
-/// type is reused by the not-yet-implemented commands until they gain richer
-/// envelopes of their own.
+/// The JSON envelope for `fai check` and workspace failures (`docs/CLI.md` §5).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandOutput {
@@ -286,7 +282,28 @@ pub fn catch_cancellation<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> 
 /// outside the normal result envelope (e.g. a failed `run` bundle).
 #[must_use]
 pub fn render_diagnostics(diagnostics: &[Diagnostic], resolver: &dyn SpanResolver) -> String {
-    render_human(diagnostics, resolver, false)
+    display_diagnostics(diagnostics, resolver, false)
+}
+
+// These failures may precede workspace creation or concern the renderer
+// itself. Keep a local diagnostic available when no tool can respond.
+fn display_diagnostics(
+    diagnostics: &[Diagnostic],
+    resolver: &dyn SpanResolver,
+    color: bool,
+) -> String {
+    if candidate::active()
+        && !diagnostics.is_empty()
+        && let Ok(text) = candidate::Tool::once(
+            "diagnostics",
+            &serde_json::json!({
+                "color":color, "diagnostics":to_wire(diagnostics, resolver)
+            }),
+        )
+    {
+        return text;
+    }
+    render_human(diagnostics, resolver, color)
 }
 
 /// Builds a result describing a hard driver or interrupted-command error.
@@ -481,6 +498,7 @@ impl FmtResult {
     }
 
     /// Renders the outcome for humans. `check` selects "would reformat" wording.
+    #[cfg(feature = "rust-reference")]
     #[must_use]
     pub fn render_human(&self, resolver: &dyn SpanResolver, color: bool, check: bool) -> String {
         let mut out = render_human(&self.diagnostics, resolver, color);

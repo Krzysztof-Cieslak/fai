@@ -827,7 +827,7 @@ fn located_validation_error(
     DriverError::Project(Box::new(crate::ProjectError {
         human: format!(
             "release candidate {name} failed validation\n{}",
-            fai_diagnostics::render_human(diagnostics, resolver, false)
+            crate::render_diagnostics(diagnostics, resolver)
         ),
         diagnostics: fai_diagnostics::wire::to_wire(&all, resolver),
     }))
@@ -1015,7 +1015,7 @@ fn parse_manifest(path: &Utf8Path, text: &str) -> Result<ManifestDocument, Drive
         let mut sources = fai_span::SourceMap::new();
         sources.add(path.to_owned(), text.into());
         DriverError::Project(Box::new(crate::ProjectError {
-            human: fai_diagnostics::render_human(&diagnostics, &sources, false),
+            human: crate::render_diagnostics(&diagnostics, &sources),
             diagnostics: fai_diagnostics::wire::to_wire(&diagnostics, &sources),
         }))
     })

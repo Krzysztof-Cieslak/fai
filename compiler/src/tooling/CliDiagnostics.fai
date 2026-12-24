@@ -1,0 +1,120 @@
+module CliDiagnostics
+
+// The snapshot resolves spans before handing the ordered diagnostics to the
+// client. Both display formats use those same locations and suggestions.
+let text = ToolData.text
+
+let get = ToolData.get
+
+let items name object = ToolData.list (get name object)
+
+let style color codes value =
+  if color then "\u{1b}[" ++ codes ++ "m" ++ value ++ "\u{1b}[0m" else value
+
+let location span =
+  let file = text "file" span
+  let start = get "start" span
+  if TestText.number "line" start = 0 then "<unknown>" else file ++ ":" ++ TestText.position start
+
+let severity name =
+  match name with
+  | "error" -> "1;31"
+  | "warning" -> "1;33"
+  | _ -> "1;36"
+
+internal diagnostic : Bool -> Json.Value -> String
+let diagnostic color row =
+  let kind = text "severity" row
+  let code = style color (severity kind) (kind ++ "[" ++ text "code" row ++ "]")
+  let primary =
+    code ++ ": " ++ text "message" row ++ "\n  --> " ++ location (get "primary" row) ++ "\n"
+  let related note =
+    "  note: " ++ text "label" note ++ "\n   --> " ++ location (get "span" note) ++ "\n"
+  let notes = String.join "" (List.map related (items "secondary" row))
+  let help =
+    match get "help" row with
+    | Json.String tip -> "  = " ++ style color "1;32" "help:" ++ " " ++ tip ++ "\n"
+    | _ -> ""
+  let edit item = "  = suggestion: replace with `" ++ text "replacement" item ++ "`\n"
+  primary ++ notes ++ help ++ String.join "" (List.map edit (items "suggestions" row))
+
+internal diagnostics : Bool -> List Json.Value -> String
+let diagnostics color rows = String.join "\n" (List.map (diagnostic color) rows)
+
+internal standalone : Json.Value -> Result Json.Value String
+let standalone input =
+  match (get "color" input, get "diagnostics" input) with
+  | (Json.Boolean color, Json.Array rows) ->
+    Ok (Json.String (diagnostics color (Array.toList rows)))
+  | _ -> Err "invalid diagnostic batch"
+
+let extra command output =
+  let entry verb file = verb ++ " " ++ ToolData.string file ++ "\n"
+  let lines verb name = String.join "" (List.map (entry verb) (items name output))
+  match command with
+  | "format" -> lines "reformatted" "changed"
+  | "format-check" -> lines "would reformat" "changed"
+  | "build" ->
+    match get "artifact" output with
+    | Json.Null -> ""
+    | path -> entry "built" path
+  | "project" -> lines "built" "artifacts"
+  | _ -> ""
+
+let success command output issues =
+  let failed = List.any (fun item -> text "severity" item = "error") issues
+  match command with
+  | "format" | "format-check" ->
+    match get "changed" output with
+    | Json.Array paths -> Ok (not failed && (command = "format" || Array.length paths = 0))
+    | _ -> Err "missing changed paths"
+  | "check" | "build" | "project" ->
+    match get "ok" output with
+    | Json.Boolean ok -> Ok ok
+    | _ -> Err "missing command status"
+  | _ -> Err "unknown command"
+
+internal render : String -> Bool -> Bool -> Json.Value -> Result Json.Value String
+let render command json color output =
+  let issues = items "diagnostics" output
+  let display ok =
+    let body =
+      if json then
+        (if command = "project" then Json.toString output else Json.toPrettyString output) ++ "\n"
+      else
+        diagnostics color issues ++ extra command output
+    ToolWire.object [
+      ("stdout", Json.String body),
+      ("stderr", Json.String ""),
+      ("exit", ToolWire.number (if ok then 0 else 1))
+    ]
+  match get "diagnostics" output with
+  | Json.Array _ ->
+    if get "schemaVersion" output <> ToolWire.number 1 then
+      Err "invalid command report"
+    else
+      Result.map display (success command output issues)
+  | _ -> Err "missing diagnostics"
+
+internal handle : Json.Value -> Result Json.Value String
+let handle request =
+  let format = get "opts" request
+  match (text "format" format, get "color" format) with
+  | ("Json", Json.Boolean _) -> render (text "command" request) true false (get "output" request)
+  | ("Human", Json.Boolean color) ->
+    render (text "command" request) false color (get "output" request)
+  | _ -> Err "invalid display settings"
+
+internal reply : String -> String
+let reply text =
+  let result =
+    match Json.parse text with
+    | Err problem -> Err (Json.errorToString problem)
+    | Ok request -> handle request
+  match result with
+  | Err why -> SourceDriver.failure why
+  | Ok value -> JsonText.object [
+    ("schemaVersion", "1"),
+    ("ok", "true"),
+    ("display", Json.toString value)
+  ]

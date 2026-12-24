@@ -611,7 +611,7 @@ impl Loader<'_> {
 
     fn failure(&self, diagnostics: Vec<Diagnostic>) -> DriverError {
         DriverError::Project(Box::new(ProjectError {
-            human: fai_diagnostics::render_human(&diagnostics, &self.sources, false),
+            human: crate::render_diagnostics(&diagnostics, &self.sources),
             diagnostics: fai_diagnostics::wire::to_wire(&diagnostics, &self.sources),
         }))
     }

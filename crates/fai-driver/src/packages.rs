@@ -490,7 +490,7 @@ fn manifest_failure(
     let mut sources = fai_span::SourceMap::new();
     sources.add(path.to_owned(), text.into());
     DriverError::Project(Box::new(ProjectError {
-        human: fai_diagnostics::render_human(&diagnostics, &sources, false),
+        human: crate::render_diagnostics(&diagnostics, &sources),
         diagnostics: fai_diagnostics::wire::to_wire(&diagnostics, &sources),
     }))
 }

@@ -20,7 +20,7 @@ let declaration = ToolData.replace "span" (Json.String "a") exampleEvent
 let failed = ToolData.replace "status" (Json.String "failed") exampleEvent
 
 let issue =
-  parse "{\"span\":\"a\",\"code\":\"FAI6001\",\"error\":true,\"message\":\"failed <&>\",\"display\":\"diagnostic\\n\"}"
+  parse "{\"span\":\"a\",\"code\":\"FAI6001\",\"error\":true,\"message\":\"failed <&>\",\"diagnostic\":{\"code\":\"FAI6001\",\"severity\":\"error\",\"message\":\"failed <&>\",\"primary\":{\"file\":\"A.fai\",\"start\":{\"line\":3,\"column\":5}}}}"
 
 let report ok events metadata diagnostics = ToolWire.object [
   ("ok", Json.Boolean ok),
@@ -57,9 +57,27 @@ let setup _ =
   xml data "failed λ\\u{0}\\u{fffe}\\u{ffff}&#13;&#10;"
 
 let replay _ =
-  let data = ToolData.replace "diagnostics" (Json.String "") (report false [propertyEvent] [] [])
+  let data = report false [propertyEvent] [] []
   let result = TestConsole.summary false data
   Expect.isTrue result (String.contains result "--seed -9 --count 23 --max-size 7" && String.contains result "2 filtered out; finished in 1.09s")
+
+let machineData events =
+  let summary = ToolData.replace "notRun" (ToolWire.number 0) stats
+  ToolData.replace "summary" summary (report true events [] [])
+
+let machine _ =
+  match TestConsole.machine (machineData [exampleEvent]) with
+  | Ok (Json.String body) ->
+    let value = parse body
+    let count field = ToolData.get field value = ToolData.at ["summary", field] value
+    Expect.isTrue body (ToolData.get "schemaVersion" value = ToolWire.number 2 && ToolData.get "seed" value = ToolWire.number (-9) && ToolData.get "config" value = config && List.all count [
+      "total",
+      "passed",
+      "notRun"
+    ] && ToolData.get "events" value = Json.Array [|
+      exampleEvent
+    |] && ToolData.get "ok" value = Json.Boolean true && String.drop (String.length body - 1) body = "\n")
+  | _ -> Expect.fail "missing machine report"
 
 let escape text =
   let value = TestText.xml text
@@ -80,6 +98,13 @@ let escape text =
 
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "Test presentation" [
+  Test.test "machine totals and settings match the nested report" machine,
+  Test.test "a partial event stream cannot produce JSON success" (fun _ ->
+    Expect.isTrue "missing result" (Result.isErr (TestConsole.machine (machineData [])))),
+  Test.test "require every public compatibility count" (fun _ ->
+    Expect.isTrue "missing notRun" (Result.isErr (TestConsole.machine (report true [
+      exampleEvent
+    ] [] [])))),
   Test.test "one named suite" (fun _ ->
     Expect.equal identity "discovering 1 named suite; 4 contracts selected\n\n" (TestConsole.header 1 4 3 0 false false 1 2 3)),
   Test.test "listing a property includes generator options" (fun _ ->
@@ -112,7 +137,7 @@ let tests = Test.describe "Test presentation" [
       declaration
     ] [
       issue
-    ]) "<failure type=\"FAI6001\" message=\"failed &lt;&amp;&gt;\">diagnostic&#10;</failure>"),
+    ]) "<failure type=\"FAI6001\" message=\"failed &lt;&amp;&gt;\">error[FAI6001]: failed &lt;&amp;&gt;&#10;  --&gt; A.fai:3:5&#10;</failure>"),
   Test.test "a runtime error can invalidate a passing contract" (fun _ ->
     xml (report false [exampleEvent] [declaration] [issue]) "<error type=\"FAI6001\""),
   Test.test "an unattached failure keeps the report unsuccessful" (fun _ ->

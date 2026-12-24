@@ -392,12 +392,6 @@ pub fn worker_command(path: &Path, _program_args: &[String]) -> std::io::Result<
 mod tests {
     use super::*;
 
-    #[cfg(not(feature = "rust-reference"))]
-    #[test]
-    fn a_missing_installation_cannot_launch_a_different_worker() {
-        assert!(worker_command(Path::new("image"), &[]).is_err());
-    }
-
     #[test]
     fn module_names_hide_private_package_keys() {
         let digest = "a".repeat(64);

@@ -6317,5 +6317,14 @@ Concurrency (tasks, channels, the M:N scheduler, biased reference counting):
   order before returning changes. The historical `fai-ide` crate stays outside
   the installed graph. CLI and LSP coordinates retain their respective units.
 
+- **D178 Installed command reports.** The Fai tools format command results
+  from the revision that ran. The native host resolves byte and line
+  coordinates before releasing that revision. Both local and daemon paths
+  use the same Fai rendering functions. Preserve program streams separately
+  and use a native fallback diagnostic if the renderer cannot start. A lost
+  daemon response after submitting a test run is an uncertain outcome:
+  return `FAI0008` and record an unsuccessful JUnit result when requested.
+  A named test may already have performed external effects.
+
 To change a locked decision: update this log **and** the table in `AGENTS.md`,
 and note the migration in the affected decisions.

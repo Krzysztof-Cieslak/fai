@@ -516,33 +516,22 @@ impl CandidateRun {
     /// Render the public test schema or human report with stable coordinates.
     #[must_use]
     pub fn render(&self, options: RenderOpts) -> Rendered {
-        let stdout = match options.format {
-            OutputFormat::Json => {
-                match serde_json::to_string_pretty(&self.outcome.to_output(&self.map)) {
-                    Ok(json) => json + "\n",
-                    Err(e) => {
-                        return Rendered {
-                            stdout: String::new(),
-                            stderr: e.to_string(),
-                            exit: crate::EXIT_INTERNAL,
-                        };
-                    }
-                }
-            }
-            OutputFormat::Human => {
-                match super::report::summary(&self.outcome, &self.map, options.color) {
-                    Ok(text) => text,
-                    Err(error) => {
-                        return Rendered {
-                            stdout: String::new(),
-                            stderr: format!("cannot render completed test run: {error}\n"),
-                            exit: crate::EXIT_INTERNAL,
-                        };
-                    }
-                }
-            }
+        let output = match options.format {
+            OutputFormat::Json => super::report::machine(&self.outcome, &self.map),
+            OutputFormat::Human => super::report::summary(&self.outcome, &self.map, options.color),
         };
-        Rendered { stdout, stderr: String::new(), exit: if self.outcome.ok { 0 } else { 1 } }
+        match output {
+            Ok(stdout) => Rendered {
+                stdout,
+                stderr: String::new(),
+                exit: if self.outcome.ok { 0 } else { 1 },
+            },
+            Err(error) => Rendered {
+                stdout: String::new(),
+                stderr: format!("cannot render completed test run: {error}\n"),
+                exit: crate::EXIT_INTERNAL,
+            },
+        }
     }
 }
 

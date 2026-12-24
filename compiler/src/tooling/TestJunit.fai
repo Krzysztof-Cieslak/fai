@@ -102,7 +102,7 @@ let order row = (text "path" row, number "start" row, text "code" row)
 
 let details diagnostics =
   let sorted = List.sortBy (fun a b -> compare (order a) (order b)) diagnostics
-  String.join "\n" (List.map (text "display") sorted)
+  CliDiagnostics.diagnostics false (List.map (get "diagnostic") sorted)
 
 let identityKey row =
   let source = get "source" row

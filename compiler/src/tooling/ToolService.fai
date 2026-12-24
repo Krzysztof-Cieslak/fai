@@ -13,7 +13,10 @@ let run fs console args =
     | ["publication"] -> PackagePublication.serve console input
     | ["layout"] -> PackageLayout.serve console input
     | ["test-output"] -> TestConsole.serve console input
+    | ["test-json"] -> ToolWire.reply console (TestConsole.machine input)
     | ["junit"] -> ToolWire.reply console (Result.map Json.String (TestJunit.document input))
+    | ["display"] -> ToolWire.reply console (CliDiagnostics.handle input)
+    | ["diagnostics"] -> ToolWire.reply console (CliDiagnostics.standalone input)
     | ["lsp"] -> EditorSession.serve console input
     | ["daemon"] -> DaemonControl.serve console input
     | _ -> ToolWire.reply console (Err "unknown tooling operation")

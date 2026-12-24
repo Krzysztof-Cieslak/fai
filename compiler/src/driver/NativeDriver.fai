@@ -533,6 +533,20 @@ let project host tools state =
       | Ok loaded -> applyProject host tools state keys loaded
   | _ -> (state, SourceDriver.failure "workspace requests require program mode")
 
+// Staged bytes, membership and the assembled view commit together.
+// A rejected registry or operation leaves the prior snapshot usable.
+inspection : SessionState -> List String -> Set String -> FunctionalBackend.Database * Option ProjectInspection.Cache * String -> SessionState * String
+let inspection state keys paths (db, index, reply) =
+  match index with
+  | None -> (state, reply)
+  | Some _ ->
+    ({ state with
+      db = WithLibrary keys db,
+      index = index,
+      paths = paths,
+      request = state.request + 1
+    }, reply)
+
 applyProject : Host -> Tools -> SessionState -> List String -> ProjectInput.Loaded -> SessionState * String / { Clock, Console, FileSystem, ProcessHost.Process }
 let applyProject host tools state keys loaded =
   let req = loaded.request
@@ -546,8 +560,7 @@ let applyProject host tools state keys loaded =
     | ProjectInput.Objects -> ScalarWorkspace.Objects
     | _ -> ScalarWorkspace.Check
   if req.action = ProjectInput.Inspect then
-    let (db, index, reply) = ProjectInspection.run paths req.arguments loaded.db state.index
-    ({ current with db = WithLibrary keys db, index = index, request = state.request + 1 }, reply)
+    inspection state keys loaded.paths (ProjectInspection.run paths req.arguments loaded.db state.index)
   else if req.action = ProjectInput.Format then
     let (next, text) = ProjectReply.format req.selected loaded.db
     complete next text
@@ -714,17 +727,15 @@ let revisit host tools state encoded changed =
       match ProjectInput.revise host.fs tools.work state.paths changed db with
       | Err reason -> rejected None state reason
       | Ok edited ->
-        let (next, index, reply) = ProjectInspection.repeat cache encoded edited
-        (None, { state with
-          db = WithLibrary keys next,
-          index = index,
-          request = state.request + 1
-        }, reply)
+        let (next, reply) =
+          inspection state keys state.paths (ProjectInspection.repeat cache encoded edited)
+        (None, next, reply)
   | _ -> rejected None state "no navigation snapshot"
 
 scheduled : Host -> Tools -> SessionState -> Reading -> List String -> SessionReply / { Clock, Console, FileSystem, ProcessHost.Process }
 let scheduled host tools state pending command =
   match command with
+  | ["display", encoded] -> (pending, state, CliDiagnostics.reply encoded)
   | "navigate" :: encoded :: changed -> revisit host tools state encoded changed
   | ["request"] ->
     let (next, response) = project host tools state

@@ -601,6 +601,28 @@ pub(super) fn request(session: &Session, request: Request<'_>) -> Result<Respons
     send_request(session, request, inputs)
 }
 
+// A completed command owns its resolved source coordinates. Formatting
+// those facts cannot access a later revision or execute user code. Reuse an
+// idle workspace image when available, keeping concurrent reads independent.
+pub(crate) fn display(
+    session: &Session,
+    facts: &impl serde::Serialize,
+) -> io::Result<crate::Rendered> {
+    if let Ok(channel) = session.candidate.worker()
+        && let Ok(mut slot) = channel.try_lock()
+        && let Some(worker) = slot.as_mut()
+    {
+        let command = format!("display\t{}", serde_json::to_string(facts)?);
+        let result = worker.exchange(&command, Duration::from_secs(60), None);
+        if result.is_err() {
+            *slot = None;
+        }
+        let mut reply = result?;
+        return Ok(serde_json::from_value(reply["display"].take())?);
+    }
+    super::Tool::once("display", facts)
+}
+
 /// Attach client-local source ids and display paths to the compiler's stable
 /// input keys. This registry is specific to the same snapshot as the bytes.
 pub(super) fn inspect(
@@ -712,6 +734,74 @@ mod tests {
             .unwrap();
         assert_eq!(read(&session), "Bool");
         assert!(frame.exists());
+    }
+
+    #[test]
+    fn concurrent_reporting_uses_the_completed_commands_own_locations() {
+        crate::candidate::activate_for_tests();
+        let (_dir, mut session) = setup();
+        let source = Utf8Path::new("Main.fai");
+        session.set_overlay(source, "module Main\nlet n = missing\n".into()).unwrap();
+        let checked = session.check(&session.user_files(), false).to_output(&session.resolver());
+        assert!(!checked.ok);
+        let facts = serde_json::json!({"opts":{"format":"Human","color":false},"command":"check","output":checked});
+        session.set_overlay(source, "module Main\n\nlet n = 1\n".into()).unwrap();
+        let connection = session.candidate.clone();
+        let (ready, held) = mpsc::channel();
+        let (release, done) = mpsc::channel();
+        let busy = std::thread::spawn(move || {
+            let _guard = connection.worker().unwrap().lock().unwrap();
+            ready.send(()).unwrap();
+            done.recv_timeout(Duration::from_secs(15))
+        });
+        held.recv_timeout(Duration::from_secs(15)).unwrap();
+        let result = display(&session, &facts);
+        release.send(()).unwrap();
+        busy.join().unwrap().unwrap();
+        let report = result.unwrap();
+        assert_eq!(report.exit, crate::EXIT_FAILURES);
+        assert!(report.stdout.contains("Main.fai:2:9"), "{report:?}");
+        assert!(report.stdout.contains("missing"), "{report:?}");
+        assert!(report.stderr.is_empty());
+    }
+
+    #[test]
+    fn a_rejected_navigation_operation_cannot_publish_staged_bytes() {
+        crate::candidate::activate_for_tests();
+        let (_dir, session) = setup();
+        let query = serde_json::json!({"Type":{"target":"Main.n"}});
+        let before = inspect(&session, &query).unwrap();
+        let mut slot = session.candidate.worker().unwrap().lock().unwrap();
+        let worker = slot.as_mut().unwrap();
+        let key = worker.retained.keys().next().unwrap().clone();
+        fs::write(worker.work.join(format!("{key}.fai")), "module Main\nlet n = true\n").unwrap();
+        let send =
+            |worker: &mut Worker, line: &str| worker.exchange(line, Duration::from_secs(10), None);
+        let rejected = send(worker, &format!("navigate\t{{\t{key}")).unwrap_err();
+        assert!(rejected.to_string().contains("invalid inspection operation"), "{rejected}");
+        let retained = send(worker, &format!("navigate\t{query}")).unwrap();
+        assert_eq!(retained["rendered"], before.data["rendered"]);
+        let updated = send(worker, &format!("navigate\t{query}\t{key}")).unwrap();
+        let result: Value = serde_json::from_str(updated["rendered"].as_str().unwrap()).unwrap();
+        assert_eq!(result["type"]["display"], "Bool");
+    }
+
+    #[test]
+    fn rejecting_a_replacement_registry_retains_the_registered_sources() {
+        crate::candidate::activate_for_tests();
+        let (_dir, session) = setup();
+        let query = serde_json::json!({"Symbols":{}});
+        let before = inspect(&session, &query).unwrap();
+        let mut slot = session.candidate.worker().unwrap().lock().unwrap();
+        let worker = slot.as_mut().unwrap();
+        // This frame proposes dropping the user files and omits the SDK entries.
+        let frame = format!("fai-workspace-1\0inspect\0\0argument\0{query}\0argument\0[]\0end");
+        fs::write(worker.work.join("request"), frame).unwrap();
+        let error = worker.exchange("request", Duration::from_secs(10), None).unwrap_err();
+        assert!(error.to_string().contains("source registry disagrees"), "{error}");
+        let retained =
+            worker.exchange(&format!("navigate\t{query}"), Duration::from_secs(10), None).unwrap();
+        assert_eq!(retained["rendered"], before.data["rendered"]);
     }
 
     #[test]

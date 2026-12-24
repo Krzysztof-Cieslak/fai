@@ -26,7 +26,12 @@ reports the same Fai client reads one result and `CliOutput` formats both
 streams. Program I/O, subscriptions and workspace responses have their
 own transports and do not send this final report.
 
-`TestConsole` formats the selection header, live test events and summary.
+`CliDiagnostics` renders the resolved diagnostics and command results for
+`check`, `fmt` and `build`. The native host can send a completed result to
+an idle workspace or a separate Fai process. Neither path reads the project
+again. A minimal native diagnostic is still available if a tool cannot start.
+`TestConsole` formats the selection header, live test events, summary and
+versioned JSON envelope.
 `TestJunit` associates inline contracts by source and ordinal, matches named
 failures to their assertion sites and escapes XML output. The native host
 freezes source coordinates before execution, checks that streamed results
@@ -91,6 +96,8 @@ those keys and reads all new bytes before replacing the snapshot. A
 different source set, role, binding or intervening compilation requires a
 complete request. When documents change, the view removes their old names
 before adding any new ones, so simultaneous renames can exchange names.
+The workspace publishes new source bytes, membership and navigation data
+together. A rejected operation or registry retains the last accepted view.
 `IndexQuery` resolves names and one-based Unicode-scalar coordinates, walks
 call and dependency graphs and renders the public CLI results.
 `IndexEditor` uses the same bindings for hover, definitions, references,

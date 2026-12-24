@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 use std::io;
 
+#[cfg(feature = "rust-reference")]
 use fai_diagnostics::render_human;
 use fai_span::SpanResolver;
 use serde::Serialize;
@@ -49,6 +50,29 @@ impl TestDisplay {
     }
 }
 
+pub(super) fn machine(outcome: &TestOutcome, resolver: &dyn SpanResolver) -> io::Result<String> {
+    #[derive(Serialize)]
+    struct Batch<'a> {
+        focused: bool,
+        config: super::TestConfig,
+        summary: &'a TestSummary,
+        events: &'a [ContractEvent],
+        diagnostics: Vec<fai_diagnostics::wire::DiagnosticWire>,
+        ok: bool,
+    }
+    Tool::once(
+        "test-json",
+        &Batch {
+            focused: outcome.focused,
+            config: outcome.config,
+            summary: &outcome.summary,
+            events: &outcome.events,
+            diagnostics: fai_diagnostics::wire::to_wire(&outcome.diagnostics, resolver),
+            ok: outcome.ok,
+        },
+    )
+}
+
 pub(super) fn summary(
     outcome: &TestOutcome,
     resolver: &dyn SpanResolver,
@@ -61,7 +85,7 @@ pub(super) fn summary(
             "color":color, "run":{
                 "config":outcome.config, "ok":outcome.ok, "focused":outcome.focused,
                 "events":events, "summary":outcome.summary,
-                "diagnostics":render_human(&outcome.diagnostics, resolver, color)
+                "diagnostics":fai_diagnostics::wire::to_wire(&outcome.diagnostics, resolver)
             }
         }),
     )
@@ -95,7 +119,7 @@ pub(super) fn junit(
             "error":issue.severity == fai_diagnostics::Severity::Error, "code":issue.code.as_str(), "message":issue.message,
             "span":span_key(issue.primary), "location":point, "path":path, "start":issue.primary.start().raw(),
             "file":path.replace(std::path::MAIN_SEPARATOR, "/"),
-            "display":render_human(std::slice::from_ref(issue), resolver, false),
+            "diagnostic":fai_diagnostics::wire::diagnostic_to_wire(issue, resolver),
         })
     }).collect();
     Tool::once(

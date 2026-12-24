@@ -23,8 +23,8 @@ Use `fai toolchain install VERSION` and `fai toolchain pin VERSION` for an exact
 project compiler, and `fai toolchain which` to explain selection. Missing compilers
 are installed explicitly; ordinary compilation never downloads a toolchain.
 
-Fai 0.2.0 is the final Rust compiler and remains stable. The self-hosted
-`0.3.0-alpha` compiler uses the existing native host tools. To admit that
+Fai 0.2.0 is the final Rust compiler and remains stable. The published
+`0.3.0-alpha` compiler is self-hosted and uses native host tools. To admit that
 exact prerelease alongside 0.2.x, write `fai-version = "^0.2.0 || 0.3.0-alpha"`.
 An explicit `*` excludes prereleases; an omitted `fai-version` lets a local
 project use the selected compiler. Published dependencies retain their own
@@ -181,9 +181,10 @@ fai build path/to/Main.fai     # produce a native executable (AOT)
 `fai build`/`fai run` need an entry file defining `public main : Runtime -> Unit`
 (optionally with an effect row, e.g. `/ { Console }`). Missing it is `FAI0004`.
 
-`FAI0008` means a submitted daemon command lost its result. `run`, `build`, and
-writing `fmt` requests are not automatically repeated after this failure, since
-their effects may already have occurred.
+`FAI0008` means a submitted daemon command lost its result. The current
+checkout never automatically repeats a submitted `run`, `test`, `build`, or
+writing `fmt` request after this failure. Inspect any effects before retrying.
+An interrupted `test --junit` records an error in the requested artifact.
 
 `fai run` forwards stdin bytes and EOF in both daemon and `--no-daemon` modes.
 Input and output progress independently, so interactive prompts and pipelines
@@ -2853,6 +2854,10 @@ fetch-producer` and the native build tools. The pinned producer is the complete
 0.3.0-alpha installation. Add `--cache-native` to `ensure` to reuse the
 client, adapter and SDK exporter across compiler source edits. CI uses that
 cache separately from the bootstrap release and the full compiler bundle.
+The checkout compiles its client grammar, package commands, navigation,
+language server, reports and daemon control from `compiler/src/tooling/`.
+Native services verify installations, own process and filesystem operations,
+and handle transport and storage. Rebuild the installation after host edits.
 See `docs/DEVELOPMENT.md`.
 Running the installation needs no Cargo directories; AOT needs the system linker/SDK.
 After activating that compiler on PATH, use `fai check`, `fai test`, and `fai fmt`
