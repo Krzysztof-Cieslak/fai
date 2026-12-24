@@ -105,25 +105,43 @@ let sharedRequest _ =
 
 let exampleImage count = { concurrent = true, count = count, units = "[{}]" }
 
+let requestPath _ =
+  let separator = if Path.nativeEncoding = "windows" then "\\" else "/"
+  let directory = "work λ" ++ separator
+  let expected = directory ++ "jit-23.json"
+  match JitWorker.requestFile (tools directory "default" []) 23 with
+  | Err why -> Expect.fail (Path.errorToString why)
+  | Ok (path, argument) -> Expect.all [
+    Expect.equal identity expected argument,
+    Expect.isTrue "the adapter receives the file written by the compiler" (Path.fromString argument = Ok path)
+  ]
+
 let stage ctx =
   let fs = ctx.runtime.fs
-  match Path.toString ctx.tempRoot with
-  | Err why -> Expect.fail (Path.errorToString why)
-  | Ok directory ->
+  match (Path.toString ctx.tempRoot, Path.fromString "jit-suite.json") with
+  | (Err why, _) | (_, Err why) -> Expect.fail (Path.errorToString why)
+  | (Ok directory, Ok name) ->
     let worker = tools directory "default" []
+    let path = Path.join ctx.tempRoot name
     let first = exampleImage 128
     let second = { first with units = "[{},{}]" }
     let contents program = Bytes.fromString (MachineJson.request program [] [])
     let expected program = JitWorker.Shared (SourceDriver.digest (contents program))
     let a = JitWorker.share fs worker first
     let b = JitWorker.share fs worker second
-    match Path.fromString (directory ++ "/jit-suite.json") with
-    | Err why -> Expect.fail (Path.errorToString why)
-    | Ok path ->
-      let staged = fs.readBytes path 4096
-      let closed = JitWorker.release fs worker
-      let removed = fs.readBytes path 4096
-      Expect.isTrue "replace the old input, then release the final one" (a = expected first && b = expected second && a <> b && staged = Ok (contents second) && closed = Ok () && Result.isErr removed)
+    let staged = fs.readBytes path 4096
+    let closed = JitWorker.release fs worker
+    let removed = fs.readBytes path 4096
+    Expect.all [
+      Expect.isTrue "share the first image" (a = expected first),
+      Expect.isTrue "replace the previous image" (b = expected second && a <> b),
+      Expect.ok FileSystem.errorToString (fun bytes ->
+        Expect.isTrue "read the replacement" (bytes = contents second)) staged,
+      Expect.ok identity (fun _ -> Test.pass) closed,
+      match removed with
+      | Err e -> Expect.isTrue (FileSystem.errorToString e) (e.kind = FileSystem.NotFound)
+      | Ok _ -> Expect.fail "the released worker image still exists"
+    ]
 
 let inlineImage count control libraries ctx =
   match Path.toString ctx.tempRoot with
@@ -142,6 +160,9 @@ let tests = Test.describe "private test worker cache" [
   Test.test "a checked error invalidates the old unit until repair" repair,
   Test.test "ready images never retain another case's arguments or libraries" request,
   Test.test "a shared worker takes new arguments and deadlines" sharedRequest,
+  Test.test "a worker request keeps a single native separator after the directory" requestPath,
+  Test.test "an invalid worker directory cannot produce a request file" (fun _ ->
+    Expect.isTrue "embedded NUL" (JitWorker.requestFile (tools "bad\0path" "default" []) 0 = Err Path.InvalidPath)),
   Test.test "one immutable test input is staged and removed" stage,
   Test.test "a small suite keeps its ordinary input" (fun ctx -> inlineImage 127 "default" [] ctx),
   Test.test "a native library always travels with the original image" (fun ctx ->
