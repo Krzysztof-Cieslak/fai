@@ -574,8 +574,9 @@ building, distinct from the cache service's key-hit status. An empty exact hit
 warns rather than blocking Cargo's normal rebuild. Dependency artifacts remain
 disposable acceleration, never evidence that tests passed.
 
-The repository workflow compares a PR with its actual base (the immediate
-predecessor for a stacked PR) or a push with the previous commit. It routes
+The repository workflow compares each PR with its immediate base and each
+push with the previous commit. [Stack tips and full reruns](#ci-for-stacked-pull-requests)
+also cover the cumulative changes since `main`. The workflow routes
 `packages/**` and `.github/workflows/packages.yml` to a separate
 [reusable workflow](../.github/workflows/packages.yml). This lets both
 matrices run independently on a mixed PR while preserving the four required
@@ -629,6 +630,57 @@ workflow reuses the same action rather than keeping a separate check sequence.
 For a VS Code-only, package-only or docs-only diff, the otherwise-idle compiler platform checks run on Ubuntu,
 retaining their required names without waiting for native macOS/Windows capacity.
 Mixed changes that need platform checks retain their usual native runners.
+
+### CI for stacked pull requests
+
+Every PR retains the four required checks. The CI summary and the
+`Validate … coverage` step in each test job show which work ran:
+
+| Coverage | When | What runs |
+|---|---|---|
+| `standard` | PR into `main`, including the lowest unmerged PR | The usual checks for the changed files on all applicable hosts |
+| `middle` | Confirmed intermediate PR in a native stack targeting `main` | Lint and the full selected Linux suites. The macOS and Windows jobs validate the selection on Ubuntu. The package matrix selects Linux only. |
+| `cumulative` | Top PR, full rerun of a higher PR, or uncertain position above `main` | All applicable hosts for the union of the immediate diff and the diff from `main` |
+
+A documentation-only tip therefore runs platform checks for compiler changes
+below it. An edit that undoes a lower change still gets its own checks. Package
+CI compares the two baselines independently, including their lock graphs and
+dependencies, and combines the selected packages in dependency order. It keeps
+the pinned release and its separate checkout. The changelog check always uses
+the immediate diff. Pushes to `main` and release verification are unchanged.
+
+GitHub supplies [stack metadata](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/optimizing-ci-for-stacked-pull-requests)
+in the PR event. `gh stack submit` can open the PRs before linking them.
+For a possible intermediate PR the selector checks the live head, base and
+position using a read-only API call. If the stack is still absent, it retries
+once after 15 seconds. An unavailable API, stale revision or non-linear
+history keeps platform coverage. The selector pins the stack base once for
+both workflows, using the fetched `origin/main` when GitHub omits its SHA.
+
+**Before merging a stack or a prefix**, check all four required results on
+every current PR head, then verify the highest PR you intend to merge:
+
+```sh
+python3 scripts/ci.py merge-point PR_NUMBER
+```
+
+If the selected PR has only `middle` coverage, use the run ID printed by
+the command. A rerun of **all jobs** executes the selector again and requests
+cumulative coverage on that revision. Retrying only failed jobs can reuse the
+earlier selection.
+
+```sh
+gh run rerun RUN_ID
+gh run watch RUN_ID --exit-status
+python3 scripts/ci.py merge-point PR_NUMBER
+```
+
+After successful verification, use `gh stack merge PR_NUMBER --yes --rebase`
+and `gh stack sync`. Recheck if the group or any head changes. GitHub's merge
+button checks the four required results but does not distinguish `middle`
+from `cumulative` coverage. The verifier is a separate read-only check.
+
+### Python tooling
 
 Python-tooling selection is an exact file allowlist in `scripts/ci_tooling.py`,
 not a blanket `scripts/` exemption:

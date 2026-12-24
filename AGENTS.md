@@ -1854,9 +1854,15 @@ or restore the stack with `gh stack rebase --abort`.
 
 Watch CI in the background. Before merging, require **all four checks in §12 to
 pass on the exact current head of every PR being merged**; preserve strict branch
-protection. Then merge a contiguous ready group through its highest PR:
+protection. Also verify the highest PR in the proposed group. Intermediate
+layers can have four green checks with Linux-only coverage. If the verifier
+requests a rerun, run **all jobs** using the printed `gh run rerun RUN_ID`
+command, wait for success and repeat verification before merging. Recheck
+after a push, rebase or change to the group.
 
 ```sh
+python3 scripts/ci.py merge-point <top-ready-pr-number>
+# Proceed only on success, including when merging a partial stack.
 gh stack merge <top-ready-pr-number> --yes --rebase
 gh stack sync
 ```
@@ -1864,7 +1870,8 @@ gh stack sync
 This lands that PR and every unmerged PR below it on `main` in one atomic stack
 operation. Prefer this workflow over hand-written serial rebase/merge loops.
 Keep affected worktrees clean for rebase/sync; the extension coordinates branches
-across linked worktrees. Stacks do not support ordinary PR auto-merge.
+across linked worktrees. Use the explicit merge above so the group ends at a
+[verified merge point](docs/DEVELOPMENT.md#ci-for-stacked-pull-requests).
 
 Reference: https://docs.github.com/en/pull-requests/get-started/stacked-prs-quickstart
 
@@ -2456,6 +2463,14 @@ workflows with manual-only triggers. The Editors workflow remains a manual entry
 point, while required CI runs the same VS Code checks automatically. Run affected
 property tests locally when changing their implementation or invariants.
 
+Native PR stacks targeting `main` run lint and the affected Linux suites on
+each layer. On confirmed intermediate layers, the two protected platform
+jobs validate selection on Ubuntu and the separate package workflow uses
+Linux. The lowest unmerged PR and the top run all selected platforms.
+The top and full reruns of higher PRs include the changes since `main` as
+well as the immediate layer. The changelog check always covers the layer.
+Push and release checks keep their ordinary coverage.
+
 Changes confined to `editors/vscode/` run Node-based type checking, grammar tests
 against `samples/`, and VSIX packaging under the required `fmt + clippy` check,
 without preparing the compiler or running Rust. Full compiler/infrastructure
@@ -2514,8 +2529,8 @@ Presentation-only diffs under `scripts/performance_report/` run Python syntax an
 the two renderer fixtures, with no compiler build. Mixed package/presentation
 diffs run both relevant lanes. Compiler/runtime/std/infrastructure or unknown
 changes retain the full checks;
-root documentation-only changes receive lightweight validation. The selector
-uses the actual PR base and both dependency catalogs, including renames/deletions.
+root documentation-only changes receive lightweight validation. Each comparison
+uses both dependency catalogs, including renames and deletions.
 Failed selection fails the required gates. `docs/DEVELOPMENT.md` documents the
 bundle cache, native local workflow, and CI rules.
 Required jobs honor workflow cancellation while still running after selection
