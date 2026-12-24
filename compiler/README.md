@@ -26,6 +26,13 @@ reports the same Fai client reads one result and `CliOutput` formats both
 streams. Program I/O, subscriptions and workspace responses have their
 own transports and do not send this final report.
 
+`TestConsole` formats the selection header, live test events and summary.
+`TestJunit` associates inline contracts by source and ordinal, matches named
+failures to their assertion sites and escapes XML output. The native host
+freezes source coordinates before execution, checks that streamed results
+agree with the final report, and publishes the artifact atomically. A lost
+reply after test submission produces `FAI0008` without repeating the suite.
+
 `PackageGraph` defines the dependency model and selector rules shared by
 `PackageSearch` and `PackageLocked`. The solver requests candidate batches
 as it encounters constraints and keeps a cache scoped to one solution.

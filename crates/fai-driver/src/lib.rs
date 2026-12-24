@@ -58,16 +58,15 @@ pub use command::{
 };
 pub use contracts::{
     CandidateProgress, CandidateRun, CandidateTests, ContractEvent, ContractLocation, ContractMeta,
-    ContractSource, ContractSourceOrigin, ContractStatus, TestConfig, TestFailure, TestOptions,
-    TestOutcome, TestOutput, TestSummary, junit_error_report, prepare_candidate_tests,
-    render_test_event_line,
+    ContractSource, ContractSourceOrigin, ContractStatus, TestConfig, TestDisplay, TestFailure,
+    TestOptions, TestOutcome, TestOutput, TestSummary, junit_error_report, prepare_candidate_tests,
 };
 #[cfg(feature = "rust-reference")]
 pub use contracts::{
     ContractResult, TestExecution, TestPlan, assemble_execution, assemble_outcome,
     build_example_plan, build_test_plan, build_test_plan_with_options, check_examples,
     check_examples_in_process, configure_test_plan, example_failures, execute_tests,
-    jit_test_bundle, named_suite_worker, render_junit, run_test_workers,
+    jit_test_bundle, named_suite_worker, render_junit, render_test_event_line, run_test_workers,
     run_test_workers_with_timeout, run_tests,
 };
 #[cfg(feature = "rust-reference")]

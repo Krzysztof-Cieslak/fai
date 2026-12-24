@@ -1,0 +1,123 @@
+module TestConsole
+
+let integer = Int.toString
+
+let count n singular plural = integer n ++ " " ++ (if n = 1 then singular else plural)
+
+internal header : Int -> Int -> Int -> Int -> Bool -> Bool -> Int -> Int -> Int -> String
+let header suites total examples filtered list blocked seed trials size =
+  if suites > 0 then
+    "discovering " ++ count suites "named suite" "named suites" ++ "; " ++ integer total ++ " contracts selected\n\n"
+  else
+    let start = if list then "listing" else if blocked then "selected" else "running"
+    let selected = count total "contract" "contracts"
+    let concrete = count examples "example" "examples"
+    let properties = count (total - examples) "property" "properties"
+    let settings =
+      if total > examples then
+        "seed: " ++ integer seed ++ "; trials per property: " ++ integer trials ++ "; max size: " ++ integer size ++ "\n"
+      else if total > 0 then
+        ""
+      else if filtered > 0 then
+        "no contracts matched the filter\n"
+      else
+        "no contracts found in the selected files\n"
+    start ++ " " ++ selected ++ " (" ++ concrete ++ ", " ++ properties ++ ")\n" ++ settings ++ "\n"
+
+let styled color code text = if color then "\u{1b}[" ++ code ++ "m" ++ text ++ "\u{1b}[0m" else text
+
+let label event =
+  let source = ToolData.get "source" event
+  let file = TestText.origin source ++ TestText.printable (ToolData.text "file" source)
+  let position =
+    match ToolData.get "location" event with
+    | Json.Null -> " #" ++ integer (TestText.number "ordinal" event + 1)
+    | at -> TestText.position at
+  let site = file ++ ":" ++ position
+  let kind = TestText.printable (ToolData.text "kind" event)
+  match ToolData.get "symbol" event with
+  | Json.String name -> TestText.printable name ++ " [" ++ kind ++ ", " ++ site ++ "]"
+  | _ -> kind ++ " [" ++ site ++ "]"
+
+let status color name =
+  let style = styled color
+  match name with
+  | "passed" -> style "32" "ok"
+  | "failed" -> style "1;31" "FAILED"
+  | "crashed" -> style "1;31" "CRASHED"
+  | "timedOut" -> style "1;31" "TIMED OUT"
+  | "notRun" -> style "33" "NOT RUN"
+  | "skipped" -> style "33" "SKIPPED"
+  | "listed" -> style "36" "listed"
+  | _ -> style "1;31" "ERROR"
+
+internal line : Bool -> Json.Value -> String
+let line color event =
+  let reason =
+    match ToolData.get "reason" event with
+    | Json.String text -> " (" ++ TestText.printable text ++ ")"
+    | _ -> ""
+  "test " ++ label event ++ " ... " ++ status color (ToolData.text "status" event) ++ reason ++ "\n"
+
+let enabled name input = ToolData.get name input = Json.Boolean true
+
+let replay config =
+  let field name = integer (TestText.number name config)
+  "\nrerun with the same path/filter and --seed " ++ field "seed" ++ " --count " ++ field "trials" ++ " --max-size " ++ field "maxSize" ++ "\n"
+
+let failures color events config =
+  let unsuccessful row =
+    not (List.member (ToolData.text "status" row) ["passed", "skipped", "listed"])
+  let property row =
+    ToolData.text "kind" row = "forall" && List.member (ToolData.text "status" row) [
+      "failed",
+      "crashed",
+      "timedOut"
+    ]
+  match List.filter unsuccessful events with
+  | [] -> ""
+  | rows ->
+    let lines = String.join "" (List.map (fun row -> "    " ++ line color row) rows)
+    "\nunsuccessful contracts:\n" ++ lines ++ (if List.any property rows then replay config else "")
+
+let counts color ok data =
+  let n name = TestText.number name data
+  let part key name = "; " ++ integer (n key) ++ " " ++ name
+  let extra key name = if n key > 0 then part key name else ""
+  let blocked =
+    if n "blocked" > 0 then
+      "\n" ++ integer (n "blocked") ++ " contracts blocked before execution\n"
+    else
+      ""
+  let result = status color (if ok then "passed" else "failed")
+  let primary =
+    integer (n "passed") ++ " passed" ++ part "failed" "failed" ++ part "crashed" "crashed" ++ part "timedOut" "timed out" ++ part "notRun" "not run"
+  let other =
+    extra "blocked" "blocked" ++ extra "errored" "errors" ++ extra "skipped" "skipped" ++ extra "listed" "listed"
+  blocked ++ "\ntest result: " ++ result ++ ". " ++ primary ++ other ++ part "filteredOut" "filtered out" ++ "; finished in " ++ TestText.seconds false (n "elapsedMs") ++ "s\n"
+
+internal summary : Bool -> Json.Value -> String
+let summary color data =
+  let focus =
+    if enabled "focused" data then
+      "\nFOCUSED RUN: unfocused tests and contracts were filtered out\n"
+    else
+      ""
+  let diagnostics = ToolData.text "diagnostics" data
+  let issues = if diagnostics = "" then "" else "\nfailures:\n\n" ++ diagnostics
+  let events = ToolData.list (ToolData.get "events" data)
+  focus ++ issues ++ failures color events (ToolData.get "config" data) ++ counts color (enabled "ok" data) (ToolData.get "summary" data)
+
+internal serve : Console -> Json.Value -> Unit / { Console }
+let serve console input =
+  let color = enabled "color" input
+  let result =
+    match (ToolData.get "event" input, ToolData.get "run" input) with
+    | (Json.Object _ as row, Json.Null) -> Ok (Json.String (line color row))
+    | (Json.Null, Json.Object _ as data) -> Ok (Json.String (summary color data))
+    | _ -> Err "invalid test display request"
+  let _ = ToolWire.reply console result
+  match ToolWire.read console with
+  | Ok None -> ()
+  | Ok (Some next) -> serve console next
+  | Err reason -> ToolWire.reply console (Err reason)

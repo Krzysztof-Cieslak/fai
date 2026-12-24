@@ -697,7 +697,20 @@ fn candidate_test(conn: &mut Conn, request: &TestRequest) -> std::io::Result<()>
         }
         Ok(run) => {
             if request.junit {
-                conn.send(&ServerMessage::JunitReport(run.junit()))?;
+                match run.junit() {
+                    Ok(xml) => conn.send(&ServerMessage::JunitReport(xml))?,
+                    Err(error) => {
+                        let reason = format!("cannot render completed test run as JUnit: {error}");
+                        conn.send(&ServerMessage::JunitReport(fai_driver::junit_error_report(
+                            &reason,
+                        )))?;
+                        return conn.send(&ServerMessage::Result(Response::Test(Rendered {
+                            stdout: String::new(),
+                            stderr: format!("{reason}\n"),
+                            exit: fai_driver::EXIT_INTERNAL,
+                        })));
+                    }
+                }
             }
             run.render(request.opts)
         }

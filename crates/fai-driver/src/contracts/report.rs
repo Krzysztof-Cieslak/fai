@@ -1,14 +1,131 @@
-//! Shared human reporting and machine-readable summary counts for contract runs.
+//! Stream validated test events and frozen locations to the installed Fai renderer.
 
+#[cfg(feature = "rust-reference")]
 use std::fmt::Write as _;
+use std::io;
 
 use fai_diagnostics::render_human;
 use fai_span::SpanResolver;
 use serde::Serialize;
 
 #[cfg(feature = "rust-reference")]
+use super::ContractSourceOrigin;
+#[cfg(feature = "rust-reference")]
 use super::TestPlan;
-use super::{ContractEvent, ContractSourceOrigin, ContractStatus, TestOutcome};
+use super::{ContractEvent, ContractMeta, ContractStatus, TestOutcome};
+use crate::candidate::Tool;
+
+/// A single Fai renderer for a live stream. It starts on the first printed
+/// result so a machine-readable invocation needs no display process.
+#[derive(Default)]
+pub struct TestDisplay(Option<Tool>);
+
+// Captured test output and assertion details travel with the final report.
+// They never have to be copied into an individual progress line.
+fn event_label(event: &ContractEvent) -> serde_json::Value {
+    serde_json::json!({
+        "source":event.source, "ordinal":event.ordinal, "location":event.location,
+        "symbol":event.symbol,"kind":event.kind,"status":event.status,"reason":event.reason
+    })
+}
+
+impl TestDisplay {
+    /// Format one completed test using its original source coordinates.
+    pub fn line(&mut self, event: &ContractEvent, color: bool) -> io::Result<String> {
+        if self.0.is_none() {
+            self.0 = Some(Tool::start("test-output")?);
+        }
+        self.0.as_mut().expect("started test display").exchange(&serde_json::json!({
+            "color":color, "event":event_label(event)
+        }))
+    }
+
+    /// Require a complete stream with no trailing reports.
+    pub fn finish(self) -> io::Result<()> {
+        if let Some(tool) = self.0 {
+            tool.finish()?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn summary(
+    outcome: &TestOutcome,
+    resolver: &dyn SpanResolver,
+    color: bool,
+) -> io::Result<String> {
+    let events = outcome.events.iter().map(event_label).collect::<Vec<_>>();
+    Tool::once(
+        "test-output",
+        &serde_json::json!({
+            "color":color, "run":{
+                "config":outcome.config, "ok":outcome.ok, "focused":outcome.focused,
+                "events":events, "summary":outcome.summary,
+                "diagnostics":render_human(&outcome.diagnostics, resolver, color)
+            }
+        }),
+    )
+}
+
+fn span_key(span: fai_span::Span) -> String {
+    format!("{}:{}:{}", span.source().raw(), span.start().raw(), span.end().raw())
+}
+
+pub(super) fn junit(
+    metadata: &[ContractMeta],
+    outcome: &TestOutcome,
+    resolver: &dyn SpanResolver,
+) -> io::Result<String> {
+    let declarations: Vec<_> = metadata
+        .iter()
+        .map(|meta| {
+            serde_json::json!({
+                "source":meta.source, "location":meta.location, "kind":meta.kind.keyword(),
+                "ordinal":meta.ordinal, "span":span_key(meta.span), "symbol":meta.symbol
+            })
+        })
+        .collect();
+    let issues: Vec<_> = outcome.diagnostics.iter().map(|issue| {
+        let resolved = resolver.resolve(issue.primary);
+        let path = resolved.as_ref().map_or("", |place| place.path.as_str());
+        let point = resolved.as_ref().map(|place| super::ContractLocation {
+            line: place.start.line, column: place.start.column,
+        });
+        serde_json::json!({
+            "error":issue.severity == fai_diagnostics::Severity::Error, "code":issue.code.as_str(), "message":issue.message,
+            "span":span_key(issue.primary), "location":point, "path":path, "start":issue.primary.start().raw(),
+            "file":path.replace(std::path::MAIN_SEPARATOR, "/"),
+            "display":render_human(std::slice::from_ref(issue), resolver, false),
+        })
+    }).collect();
+    Tool::once(
+        "junit",
+        &serde_json::json!({
+            "config":outcome.config,"ok":outcome.ok,"focused":outcome.contracts_suppressed,
+            "events":outcome.events,"metadata":declarations,"summary":outcome.summary,"diagnostics":issues
+        }),
+    )
+}
+
+/// A setup error must still produce an unsuccessful document if the
+/// installed renderer itself failed to start.
+#[must_use]
+pub fn junit_error_report(message: &str) -> String {
+    #[cfg(feature = "rust-reference")]
+    if !crate::candidate::active() {
+        return super::junit::junit_error_report(message);
+    }
+    Tool::once("junit", &serde_json::json!({"preparation":message})).unwrap_or_else(|_| {
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<testsuites tests=\"1\" errors=\"1\" failures=\"0\" skipped=\"0\" time=\"0.000\">",
+            "<testsuite name=\"fai test\" tests=\"1\" errors=\"1\" failures=\"0\" skipped=\"0\" time=\"0.000\">",
+            "<testcase name=\"test run\" classname=\"fai\"><error type=\"tooling\" ",
+            "message=\"test run could not complete\">The test renderer was unavailable; see compiler diagnostics.</error>",
+            "</testcase></testsuite></testsuites>\n",
+        ).to_owned()
+    })
+}
 
 /// Disjoint contract outcomes; their sum equals `total`. Filtered contracts are
 /// outside that total, and configured property trials are not execution counts.
@@ -105,7 +222,8 @@ impl TestPlan {
     }
 }
 
-pub(super) fn header(
+#[cfg(feature = "rust-reference")]
+fn header(
     suites: usize,
     total: usize,
     examples: usize,
@@ -155,11 +273,13 @@ pub(super) fn header(
     out
 }
 
+#[cfg(feature = "rust-reference")]
 fn styled(text: &str, codes: &str, color: bool) -> String {
     if color { format!("\x1b[{codes}m{text}\x1b[0m") } else { text.to_owned() }
 }
 
 /// Keep paths and labels on one line without stripping Unicode names.
+#[cfg(feature = "rust-reference")]
 fn printable(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
@@ -172,6 +292,7 @@ fn printable(text: &str) -> String {
     out
 }
 
+#[cfg(feature = "rust-reference")]
 fn label(event: &ContractEvent) -> String {
     let origin = match event.source.origin {
         ContractSourceOrigin::User => "",
@@ -191,6 +312,7 @@ fn label(event: &ContractEvent) -> String {
 /// Renders one completed contract without repeating its detailed diagnostics.
 /// The daemon and direct CLI paths share this live, line-oriented format.
 #[must_use]
+#[cfg(feature = "rust-reference")]
 pub fn render_test_event_line(event: &ContractEvent, color: bool) -> String {
     let (status, codes) = match event.status {
         ContractStatus::Passed => ("ok", "32"),
@@ -210,6 +332,7 @@ pub fn render_test_event_line(event: &ContractEvent, color: bool) -> String {
     format!("test {} ... {}{reason}\n", label(event), styled(status, codes, color))
 }
 
+#[cfg(feature = "rust-reference")]
 impl TestOutcome {
     /// Renders detailed failures followed by the authoritative run summary.
     #[must_use]

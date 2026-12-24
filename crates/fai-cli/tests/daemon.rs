@@ -1344,6 +1344,84 @@ fn a_mid_run_daemon_disconnect_does_not_repeat_side_effects() {
 }
 
 #[test]
+fn a_mid_test_daemon_disconnect_does_not_repeat_side_effects() {
+    use wait_timeout::ChildExt;
+
+    let daemon = Daemon::new("test-no-replay", &[]);
+    let count = daemon.workspace.join("count.txt");
+    let release = daemon.workspace.join("finish");
+    let literal = |path: &std::path::Path| serde_json::to_string(path.to_str().unwrap()).unwrap();
+    let code = indoc! {r#"
+        module Actions
+
+        let marker = Result.withDefault Path.empty (Path.fromString COUNTER)
+        let gate = Result.withDefault Path.empty (Path.fromString GATE)
+
+        record : Test.Context -> Test.Check / { FileSystem }
+        let record ctx =
+          let fs = ctx.runtime.fs
+          let old = Result.withDefault "" (fs.readFile marker)
+          match fs.writeFile marker (old ++ "x") with
+          | Err reason -> Expect.fail (FileSystem.errorToString reason)
+          | Ok _ -> Test.pass
+
+        hold : Test.Context -> Int -> Test.Check / { FileSystem, Clock }
+        let hold ctx remaining =
+          match ctx.runtime.fs.readFile gate with
+          | Ok _ -> Test.pass
+          | Err _ ->
+            if remaining = 0 then Expect.fail "missing release"
+            else
+              let _ = ctx.runtime.clock.sleep 20
+              hold ctx (remaining - 1)
+
+        tests : Test.Suite Test.Context { FileSystem, Clock }
+        let tests = Test.describe "Actions" [
+          Test.test "record" record,
+          Test.test "hold" (fun ctx -> hold ctx 1500)
+        ]
+    "#}
+    .replace("COUNTER", &literal(&count))
+    .replace("GATE", &literal(&release));
+    std::fs::write(daemon.workspace.join("Actions.fai"), code).unwrap();
+    let mut client = KillOnDrop(
+        daemon
+            .cmd()
+            .args(["test", "--color=never", "-C"])
+            .arg(&daemon.workspace)
+            .args(["Actions.fai", "--junit", "cases.xml"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let lines = read_lines(client.0.stdout.take().unwrap());
+    let first = loop {
+        let line = lines.recv_timeout(Duration::from_secs(30)).expect("first test result");
+        if is_contract_progress(&line) {
+            break line;
+        }
+    };
+    assert!(first.contains("Actions::record") && first.ends_with("... ok"), "{first}");
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+    let stopped = daemon.run(&["daemon", "stop"], &[]);
+    std::fs::write(&release, "finish").unwrap();
+    assert!(stopped.status.success());
+    let exit = client.0.wait_timeout(Duration::from_secs(20)).unwrap().expect("lost test response");
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "x");
+    assert_eq!(exit.code(), Some(3));
+    let mut body = String::new();
+    while let Ok(line) = lines.recv_timeout(Duration::from_secs(5)) {
+        body.push_str(&line);
+        body.push('\n');
+    }
+    assert!(body.contains("FAI0008") && body.contains("command was not restarted"), "{body}");
+    assert!(
+        std::fs::read_to_string(daemon.workspace.join("cases.xml")).unwrap().contains("FAI0008")
+    );
+}
+
+#[test]
 fn disconnecting_a_run_client_reaps_its_silent_worker() {
     let source = "module Main\npublic main : Runtime -> Unit / { Clock, Console, Net }\nlet main r =\n  match r.net.listen 0 with\n  | Err e -> r.console.writeLine e\n  | Ok listener ->\n    let printed = r.console.writeLine (Int.toString (r.net.localPort listener))\n    let waited = r.clock.sleep 60000\n    r.console.writeLine (Int.toString (r.net.localPort listener))\n";
     let daemon = Daemon::new("run-disconnect-reap", &[("Main.fai", source)]);

@@ -18,9 +18,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use camino::Utf8Path;
-use fai_driver::{
-    CommandSpec, DirtyFile, OutputFormat, RenderOpts, Rendered, render_test_event_line,
-};
+use fai_driver::{CommandSpec, DirtyFile, OutputFormat, RenderOpts, Rendered, TestDisplay};
 use interprocess::TryClone;
 use interprocess::local_socket::Stream;
 
@@ -282,10 +280,21 @@ impl Client {
         request: TestRequest,
         out: &mut dyn Write,
         err: &mut dyn Write,
+        junit: Option<&mut Option<String>>,
+    ) -> Result<i32, DaemonError> {
+        self.stream_test_submitted(request, out, err, junit).map_err(DaemonError::submitted)
+    }
+
+    fn stream_test_submitted(
+        &mut self,
+        request: TestRequest,
+        out: &mut dyn Write,
+        err: &mut dyn Write,
         mut junit: Option<&mut Option<String>>,
     ) -> Result<i32, DaemonError> {
         let human = matches!(request.opts.format, OutputFormat::Human);
         let color = request.opts.color;
+        let mut display = TestDisplay::default();
         self.send(&Request::Test(request))?;
         loop {
             match self.next_message()? {
@@ -296,8 +305,8 @@ impl Client {
                 }
                 ServerMessage::TestEvent(event) => {
                     if human {
-                        let _ = out.write_all(render_test_event_line(&event, color).as_bytes());
-                        let _ = out.flush();
+                        out.write_all(display.line(&event, color)?.as_bytes())?;
+                        out.flush()?;
                     }
                 }
                 // Selection headers and package notices precede contract events.
@@ -311,8 +320,9 @@ impl Client {
                 }
                 ServerMessage::InputReady | ServerMessage::TapFrame(_) => {}
                 ServerMessage::Result(Response::Test(rendered)) => {
-                    let _ = out.write_all(rendered.stdout.as_bytes());
-                    let _ = err.write_all(rendered.stderr.as_bytes());
+                    display.finish()?;
+                    out.write_all(rendered.stdout.as_bytes())?;
+                    err.write_all(rendered.stderr.as_bytes())?;
                     return Ok(rendered.exit);
                 }
                 ServerMessage::Result(Response::Error(message)) => {
@@ -559,6 +569,27 @@ mod tests {
     fn lost_run_response_is_not_replayable() {
         let error = lost_response(|client| {
             client.stream_run("Main.fai", &[], &mut Vec::new(), &mut Vec::new()).unwrap_err()
+        });
+        assert!(error.may_have_executed());
+    }
+
+    #[test]
+    fn lost_test_response_is_not_replayable_before_the_first_event() {
+        let error = lost_response(|client| {
+            let request = TestRequest {
+                path: None,
+                r#match: None,
+                seed: None,
+                count: None,
+                max_size: None,
+                list: false,
+                deny_focused: false,
+                opts: RenderOpts { format: OutputFormat::Json, color: false },
+                dirty: vec![],
+                project: fai_driver::ProjectOptions::default(),
+                junit: false,
+            };
+            client.stream_test(request, &mut Vec::new(), &mut Vec::new(), None).unwrap_err()
         });
         assert!(error.may_have_executed());
     }

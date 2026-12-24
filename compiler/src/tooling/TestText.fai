@@ -1,0 +1,102 @@
+module TestText
+
+let hex n =
+  let digit = String.substring (n % 16) 1 "0123456789abcdef"
+  if n < 16 then digit else hex (n / 16) ++ digit
+
+let escaped code = "\\u{" ++ hex code ++ "}"
+
+let slice bytes start end = Option.withDefault "" (Bytes.toString (Bytes.slice start end bytes))
+
+let control xml code =
+  if xml then
+    match code with
+    | 10 -> "&#10;"
+    | 13 -> "&#13;"
+    | 9 -> "&#9;"
+    | _ -> escaped code
+  else
+    match code with
+    | 10 -> "\\n"
+    | 13 -> "\\r"
+    | 9 -> "\\t"
+    | _ -> escaped code
+
+// Copy unchanged UTF-8 runs together. Numeric XML references retain whitespace
+// in attributes, while characters forbidden by XML 1.0 use visible escapes.
+let scan xml bytes first i output =
+  if i = Bytes.length bytes then
+    output ++ slice bytes first i
+  else
+    let b = Bytes.unsafeGet i bytes
+    let (step, replacement) =
+      if b < 32 then
+        (1, control xml b)
+      else if xml then
+        match b with
+        | 38 -> (1, "&amp;")
+        | 60 -> (1, "&lt;")
+        | 62 -> (1, "&gt;")
+        | 34 -> (1, "&quot;")
+        | 39 -> (1, "&apos;")
+        | 239 ->
+          match (Bytes.get (i + 1) bytes, Bytes.get (i + 2) bytes) with
+          | (Some 191, Some 190) -> (3, "\\u{fffe}")
+          | (Some 191, Some 191) -> (3, "\\u{ffff}")
+          | _ -> (1, "")
+        | _ -> (1, "")
+      else if b = 127 then
+        (1, escaped b)
+      else if b = 194 then
+        let next = Bytes.unsafeGet (i + 1) bytes
+        if next <= 159 then (2, escaped next) else (1, "")
+      else
+        (1, "")
+    let after = i + step
+    if replacement = "" then
+      scan xml bytes first after output
+    else
+      scan xml bytes after after (output ++ slice bytes first i ++ replacement)
+
+internal printable : String -> String
+let printable text = scan false (Bytes.fromString text) 0 0 ""
+
+internal xml : String -> String
+let xml text = scan true (Bytes.fromString text) 0 0 ""
+
+let sgr bytes i =
+  match Bytes.get i bytes with
+  | Some 109 -> Some (i + 1)
+  | Some byte -> if byte = 59 || (byte >= 48 && byte <= 57) then sgr bytes (i + 1) else None
+  | None -> None
+
+let plain bytes i first output =
+  if i >= Bytes.length bytes then
+    output ++ slice bytes first i
+  else if Bytes.unsafeGet i bytes = 27 && Bytes.get (i + 1) bytes = Some 91 then
+    match sgr bytes (i + 2) with
+    | Some next -> plain bytes next next (output ++ slice bytes first i)
+    | None -> plain bytes (i + 1) first output
+  else
+    plain bytes (i + 1) first output
+
+/// Preparation errors can contain SGR styling from the diagnostic renderer.
+internal unstyled : String -> String
+let unstyled message = plain (Bytes.fromString message) 0 0 ""
+
+internal number : String -> Json.Value -> Int
+let number name item =
+  match ToolData.get name item with
+  | Json.Number value -> Result.withDefault 0 (JsonNumber.toInt value)
+  | _ -> 0
+
+internal seconds : Bool -> Int -> String
+let seconds precise millis =
+  let decimal = String.padStart 3 "0" (Int.toString (millis % 1000))
+  Int.toString (millis / 1000) ++ "." ++ (if precise then decimal else String.take 2 decimal)
+
+internal origin : Json.Value -> String
+let origin source = if ToolData.text "origin" source = "standardLibrary" then "std:" else ""
+
+internal position : Json.Value -> String
+let position site = Int.toString (number "line" site) ++ ":" ++ Int.toString (number "column" site)
