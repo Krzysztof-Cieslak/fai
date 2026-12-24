@@ -17,6 +17,8 @@
   checks, and the launcher smoke test reuses the integration build. Unchanged
   native tests can run from cached nextest archives against each new compiler.
   The `ci` profile omits debug symbols and keeps assertions and leak checks.
+- The daemon disconnect test holds the running program at a stdin read,
+  so a slow CI runner cannot finish the program before shutdown.
 - Concurrent builds preserve an identical object already published to the
   shared cache. On Windows the compiler briefly retries a busy file transfer
   without replaying compilation. Damaged entries are still replaced atomically.
