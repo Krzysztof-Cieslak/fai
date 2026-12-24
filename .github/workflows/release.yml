@@ -108,8 +108,7 @@ jobs:
           shared-key: release-${{ matrix.target }}
       - name: Installer and native runtime tests
         run: cargo test --locked -p fai-toolchain -p fai-installer -p fai-runtime --lib --tests
-      - name: Verify the published bootstrap compiler
-        run: python scripts/compiler.py fetch-producer
+      - uses: ./.github/actions/producer
       - name: Build and package release executables
         env:
           RELEASE_TARGET: ${{ matrix.target }}

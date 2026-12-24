@@ -135,6 +135,79 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(compiler.source_id(root), host)
         self.assertNotEqual(before["sourceId"], after["sourceId"])
         self.assertNotEqual(before["key"], after["key"])
+        self.assertEqual(compiler.native_key(before, root), compiler.native_key(after, root))
+
+
+class NativeToolCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.cache = self.root / "cache"
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts/compiler-inputs.json").write_text(json.dumps({
+            "schemaVersion": 1, "files": ["driver.rs", "runtime.rs", "adapter.rs", "Cargo.lock"], "trees": [],
+        }))
+        for name in ("driver.rs", "runtime.rs", "adapter.rs", "Cargo.lock"):
+            (self.root / name).write_text(name)
+        self.expected = {"target": HOST, "compatibility": "glibc", "profile": "ci", "environment": {}}
+        self.paths = self_hosted.native_tools(self.root, {}, "ci", HOST, build=False)
+        for name, path in self.paths.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+            path.chmod(0o755)
+        self.graph = self.enterContext(patch.object(self_hosted, "native_graph"))
+        self.build = self.enterContext(patch("subprocess.run"))
+
+    def prepare(self):
+        return self_hosted.cached_tools(self.root, {}, self.expected, self.cache)
+
+    def test_cold_cache_is_independent_of_cargo_outputs(self):
+        tools = self.prepare()
+        shutil.rmtree(self.root / "target")
+        self.assertEqual(self.prepare(), tools)
+        self.assertEqual({k: v.read_text() for k, v in tools.items()}, {k: k for k in self.paths})
+        self.graph.assert_called_once()
+        self.build.assert_called_once()
+
+    def test_runtime_change_cannot_reuse_an_old_exporter(self):
+        old = self.prepare()
+        (self.root / "runtime.rs").write_text("other")
+        self.assertNotEqual(self.prepare(), old)
+        self.assertEqual(self.build.call_count, 2)
+
+    def test_adapter_change_invalidates_the_native_cache(self):
+        before = compiler.native_key(self.expected, self.root)
+        (self.root / "adapter.rs").write_text("other")
+        self.assertNotEqual(before, compiler.native_key(self.expected, self.root))
+
+    def test_build_settings_separate_native_tools(self):
+        def key(**options):
+            return compiler.native_key({**self.expected, **options}, self.root)
+        self.assertEqual(len({key(), key(environment={"RUSTFLAGS": "-C panic=abort"}),
+                              key(profile="package-dev"), key(target="aarch64-apple-darwin"),
+                              key(compatibility="other")}), 5)
+
+    def test_replaced_adapter_is_rejected_before_use(self):
+        self.prepare()["fai-clif-adapter"].write_bytes(b"wrong")
+        with self.assertRaisesRegex(compiler.BundleError, "checksums"):
+            self.prepare()
+
+    def test_incomplete_native_cache_cannot_be_reused(self):
+        self.prepare()["bootstrap_sdk"].unlink()
+        with self.assertRaisesRegex(compiler.BundleError, "inventory"):
+            self.prepare()
+
+    def test_late_native_edit_leaves_no_published_tools(self):
+        self.build.side_effect = lambda *a, **kw: (self.root / "driver.rs").write_text("changed")
+        with self.assertRaisesRegex(compiler.BundleError, "native inputs changed"):
+            self.prepare()
+        self.assertFalse(list(self.cache.rglob("manifest.json")))
+
+    def test_compiler_and_native_edits_leave_the_published_producer_independent(self):
+        before = compiler.identity(compiler.ROOT, {}, (HOST, "glibc"), "ci")
+        keys = compiler.cache_paths(self.cache, before)
+        self.assertEqual(Path(keys["producerDir"]).name, self_hosted.pinned(compiler.ROOT, HOST)["buildInfo"]["toolBuildId"])
+        self.assertEqual(Path(keys["nativeDir"]).name, compiler.native_key(before))
+        self.assertEqual(len({keys["nativeKey"], keys["producerKey"], keys["key"]}), 3)
 
 
 class KitFixture(unittest.TestCase):

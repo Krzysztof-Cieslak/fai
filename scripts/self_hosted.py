@@ -155,6 +155,40 @@ def native_tools(root, env, profile, target, *, release=False, build=True):
             "fai-clif-adapter": base / ("fai-clif-adapter" + suffix)}
 
 
+def cached_tools(root, env, expected, cache):
+    """Retain only the three executables. The SDK exporter embeds the runtime and std."""
+    import bootstrap_portable as portable
+
+    profile, target = expected["profile"], expected["target"]
+    key = compiler.native_key(expected, root)
+    directory = cache / "native" / key
+    paths = native_tools(root, env, profile, target, build=False)
+    tools = {name: directory / path.name for name, path in paths.items()}
+    with compiler.bundle_lock(cache, key):
+        if not directory.exists():
+            native_graph(root, env)
+            built = native_tools(root, env, profile, target)
+            directory.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=directory.parent) as tmp:
+                staging = Path(tmp) / "tools"
+                frozen = portable.freeze_tools(staging, built)
+                require(compiler.native_key(expected, root) == key, "native inputs changed during the build")
+                data = {"key": key, "files": {p.name: compiler.file_digest(p) for p in frozen.values()}}
+                (staging / "manifest.json").write_text(json.dumps(data, sort_keys=True) + "\n")
+                staging.rename(directory)
+        else:
+            print(f"Reusing native tools {key[:12]} ({profile})", file=sys.stderr)
+        manifest = directory / "manifest.json"
+        require(not directory.is_symlink() and directory.is_dir()
+                and set(directory.iterdir()) == {manifest, *tools.values()}
+                and all(p.is_file() and not p.is_symlink() for p in (manifest, *tools.values())),
+                "invalid native tool cache inventory")
+        require(json.loads(manifest.read_bytes()) == {
+            "key": key, "files": {p.name: compiler.file_digest(p) for p in tools.values()}
+        } and all(os.access(p, os.X_OK) for p in tools.values()), "invalid native tool cache checksums or mode")
+    return tools
+
+
 def sources(root):
     """Hash the exact files fed to the self-compiler, independently of its host."""
     from bootstrap_rebuild import digest, inventory

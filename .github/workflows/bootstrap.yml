@@ -50,8 +50,7 @@ jobs:
           /usr/bin/bwrap --unshare-all --unshare-user --disable-userns --new-session --cap-drop ALL \
             --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 /usr/bin/true
           strace --version
-      - name: Verify the published bootstrap compiler
-        run: python -B scripts/compiler.py fetch-producer
+      - uses: ./.github/actions/producer
       - name: Verify the harness
         run: python -B -m unittest discover -s scripts/tests -p 'test_bootstrap*.py'
       - name: Compare isolated rebuilds and check compiler edits
