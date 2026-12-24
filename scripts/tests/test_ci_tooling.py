@@ -146,15 +146,16 @@ class ToolingRunnerTests(unittest.TestCase):
 
     def test_docs_and_editor_wrappers_use_ubuntu(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertIn("(needs.changes.outputs.mode == 'vscode' || needs.changes.outputs.mode == 'docs')", workflow)
+        self.assertIn("needs.changes.outputs.mode == 'vscode' || needs.changes.outputs.mode == 'docs')", workflow)
         self.assertIn("&& 'ubuntu-latest' || matrix.os", workflow)
 
     def test_tooling_selection_reaches_all_required_jobs(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertEqual(workflow.count("CI_TOOLING: ${{ needs.changes.outputs.tooling }}"), 3)
+        self.assertIn("CI_TOOLING: ${{ needs.changes.outputs.tooling }}", workflow)
+        self.assertEqual(workflow.count("run: python scripts/ci.py require"), 2)
         self.assertIn("tooling: ${{ steps.scope.outputs.tooling }}", workflow)
 
-    def test_release_smoke_runs_on_linux_and_native_platforms(self):
+    def test_release_smoke_selects_the_compiler_for_the_platform_matrix(self):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertEqual(workflow.count("name: Release tooling packaging smoke"), 2)
-        self.assertIn("scripts/tests/tooling_packaging.py --fai", workflow)
+        self.assertIn("contains(fromJSON(env.CI_TOOLING), 'release')", workflow)
+        self.assertIn("run: python -u scripts/ci_tests.py", workflow)

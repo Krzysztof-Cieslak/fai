@@ -4,6 +4,10 @@
 
 ### Changed
 
+- CI prepares one verified compiler per host and runs native tests, Fai
+  compiler tests, package checks and integrations concurrently. Fai source
+  edits can reuse the cached native tools and pinned bootstrap installation.
+  The `ci` profile omits debug symbols and keeps assertions and leak checks.
 - Compiler builds now start from the published Fai 0.3.0-alpha installation
   on all six hosts. Run `python3 scripts/compiler.py fetch-producer` once, or
   point `FAI_BOOTSTRAP_COMPILER` at `bin/fai` in a complete alpha installation

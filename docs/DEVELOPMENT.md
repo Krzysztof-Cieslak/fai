@@ -138,14 +138,14 @@ engine changes additionally run the runtime regex tests and space/storage guards
 Logging contracts and named scenarios run with `fai test -C packages logging`:
 direct and queued logging, complete file records, scoped capture, cancellation
 and backpressure. `scripts/tests/logging_toolchain.py --fai /path/to/fai` retains
-AOT, console-wire and effect-negative checks. `.github/actions/logging` runs these
-checks with the cached compiler when logging or a dependency is selected.
+AOT, console-wire and effect-negative checks. `scripts/ci_tests.py` runs them
+with the cached compiler when logging or a dependency is selected.
 
 The LLM library runs pure contracts with `fai test -C packages llm`; its private
 example project runs replay, local-provider scenarios, and SQLite persistence
 with `fai test -C packages llm-examples`.
 `scripts/tests/llm_toolchain.py --fai /path/to/fai` retains AOT,
-effect-negative compiler fixtures and Unix terminal integration. `.github/actions/llm` uses the
+effect-negative compiler fixtures and Unix terminal integration. `scripts/ci_tests.py` uses the
 same exact compiler cache and dependency-aware package selection. Live provider
 smoke tests are opt-in through the Generate example and explicit environment keys.
 
@@ -153,7 +153,7 @@ Process package contracts run directly with `fai test -C packages process`.
 `scripts/tests/process_toolchain.py --fai /path/to/fai` supplies the independent
 Python child program to named binary-pipe, full-duplex, cancellation and pipeline
 tests. It retains AOT, inherited-stdin, callback-effect and terminal checks.
-`.github/actions/process` selects these checks for process
+`scripts/ci_tests.py` selects these checks for process
 changes and uses the exact cached compiler. The interactive task runner is
 `fai run -C packages process/examples/TaskRunner.fai -- git status --short`.
 
@@ -398,11 +398,26 @@ uses the verified 0.3.0-alpha producer and builds the current native components
 if necessary. `--offline` skips remote bundle lookup; `--no-build`
 reports a missing bundle instead of invoking Cargo.
 
-CI publishes the optimized, assertion-enabled `ci` toolchain assembled alongside
-the native tests. Full compiler jobs reuse it for the native host tests,
-Fai tests, package checks and relocation fixtures. Package-only jobs restore
-the exact `ci` bundle or bootstrap it on a miss. A full job missing its prepared bundle
-fails instead of silently rebuilding or substituting another artifact.
+CI prepares one optimized, assertion-enabled `ci` installation for each host.
+All selected suites use that installation. Release verification builds from
+source even when the same compiler is available in the cache.
+
+`python3 scripts/compiler.py ensure --profile ci --cache-native` enables the
+same native tool cache locally. The cache contains the Rust client, the
+Cranelift adapter and the SDK exporter, which embeds the runtime archive,
+native link inputs and standard sources. `key --profile ci` reports these
+locations and identities:
+
+| Cache | Identity | Reuse |
+|---|---|---|
+| `producers/<producerKey>` | Published installation ID from the pinned release | Verify again after every restore |
+| `native/<nativeKey>` | Native sources, build settings, target, host compatibility and profile | Fai compiler edits reuse the three checked executables |
+| `<key>` | Complete compiler inputs, including Fai sources and project metadata | Skip the bootstrap builds on an exact hit |
+
+An edit to `compiler/src` still builds two generations on a compiler cache
+miss. For quick trials with a working installation, use `bootstrap_dev.py`.
+Changing the runtime, adapter, standard sources or toolchain pin invalidates
+native reuse. CI checks the native dependency boundary on each full build.
 
 `--profile package-dev` retains the more highly optimized local-development
 profile and remains the script's default for compatibility. Both profiles keep
@@ -462,7 +477,7 @@ they are compiler/toolchain checks, separate from the direct package contracts.
 ## CI selection and compiler reuse
 
 Rust test jobs use Cargo's `ci` profile (`--cargo-profile ci` for nextest):
-optimization level 1 and reduced debug information, with debug assertions and
+optimization level 1 and no debug symbols, with debug assertions and
 overflow checks explicitly enabled. Runtime counters and native leak guards
 remain enabled. The nextest `unit` and optional `proptest` filters partition
 the native default members. Build and test execution are separate workflow steps so their
@@ -470,12 +485,23 @@ times remain visible; doctests, test-partition validation, and the relocation
 launcher reuse the same Cargo profile. The task-migration regression still runs
 separately with `--release` to check the fully optimized runtime.
 
-The build steps run `scripts/compiler.py build-tests --test-profile unit` (or
-`cross-os`), which builds the native tests, assembles the Fai toolchain and sets
-`FAI_BOOTSTRAP_TEST_CLIENT` for later steps. The source identity is checked before and after
-compilation; native target, profile and enabled assertions are verified before
-installation. Later nextest execution uses the same build environment, avoiding a
-profile/provenance change that would invalidate the compiler's Cargo artifacts.
+The shared platform matrix activates the verified CLI on PATH and exports
+`FAI_BOOTSTRAP_TEST_CLIENT` for native host tests. After locked workspace
+validation, `scripts/ci_tests.py` runs up to four independent groups on one
+runner. The job summary reports elapsed time per group.
+
+| Group | Work |
+|---|---|
+| Native | nextest, Linux doctests and test inventory checks, optimized task migration, launcher and relocation |
+| Compiler | Fai compiler, ownership, standard library, samples, incremental checks and Linux optimization controls |
+| Packages | `fmt`, `test` and `check` for every selected package, in dependency order |
+| Integrations | Compiler and release fixtures, selected native package fixtures, and `ci.json` programs |
+
+Commands within each group run in order. A failure stops its group and fails
+the job. Other groups finish and keep their reports. Separate Fai runtime
+directories isolate the groups' daemon state. PostgreSQL, terminal and HTTP
+checks retain their dedicated setup steps. The three platforms share the
+same commands and artifact names across full and package-only checks.
 
 Cross-platform Rust builds derive Cargo package and target selectors from the
 existing `cross-os` filter in `.config/nextest.toml` and `cargo metadata`.
@@ -494,7 +520,7 @@ the narrowed selectors, comparing exact binary/test identities, not just counts.
 Any missing or additional selected test fails the required Linux job. Platform
 jobs continue to compile and execute their own platform-specific test cases.
 
-Required Rust jobs and cold compiler builds share `.github/actions/rust-cache`.
+Required Rust jobs and cold native builds share `.github/actions/rust-cache`.
 Its `fai-rust-v1` namespace does not restore the historical empty dependency
 entries. Only jobs that actually run Rust invoke the action; its normal success
 hook saves dependency artifacts. Compiler bundle hits still need no Rust cache.

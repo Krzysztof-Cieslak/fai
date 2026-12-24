@@ -2418,12 +2418,14 @@ Successful scheduled TCP, vectored TCP and UDP sends share one permanent
 Concurrent operations cannot consume the notification in that interval. Network
 and reactor tests have bounded CI timeouts so a stalled wait fails promptly.
 
-Rust CI tests use the optimized Cargo `ci` profile while retaining debug
-assertions, overflow checks, runtime counters and leak guards. The native
-test build assembles the self-hosted `ci` installation for client tests,
-Fai compiler tests, package checks and relocation fixtures. Package-only
-jobs restore that exact profile; `package-dev`
-remains a distinct, explicitly selectable local-development bundle.
+Rust CI tests use the optimized Cargo `ci` profile without debug symbols,
+retaining debug assertions, overflow checks, runtime counters and leak guards.
+One test matrix prepares a verified compiler on each host. `scripts/ci_tests.py`
+runs independent native, compiler, package and integration groups in parallel
+on that runner. Each group keeps its command order and failures. The exact
+compiler, pinned producer and native build tools have separate cache keys.
+Package-only jobs restore the `ci` profile; `package-dev` remains a distinct,
+explicitly selectable local-development bundle.
 macOS/Windows derive narrower Cargo build targets from the same `cross-os`
 nextest policy and Cargo metadata. Linux builds the native default members and
 checks that full and narrowed selectors yield identical cross-platform test
