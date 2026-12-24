@@ -1312,9 +1312,18 @@ fn a_mid_run_daemon_disconnect_does_not_repeat_side_effects() {
     let daemon = Daemon::new("run-no-replay", &[]);
     let counter = daemon.workspace.join("count.txt");
     let path = serde_json::to_string(counter.to_str().unwrap()).unwrap();
-    let source = format!(
-        "module Main\npublic main : Runtime -> Unit / {{ Clock, Console, FileSystem }}\nlet main r =\n  let path = Result.withDefault Path.empty (Path.fromString {path})\n  let previous = Result.withDefault \"\" (r.fs.readFile path)\n  let written = r.fs.writeFile path (previous ++ \"x\")\n  let printed = r.console.writeLine \"READY\"\n  r.clock.sleep 500\n"
-    );
+    let source = indoc! {r#"
+        module Main
+        public main : Runtime -> Unit / { Console, FileSystem }
+        let main r =
+          let path = Result.withDefault Path.empty (Path.fromString COUNTER)
+          let previous = Result.withDefault "" (r.fs.readFile path)
+          let _ = r.fs.writeFile path (previous ++ "x")
+          let _ = r.console.writeLine "READY"
+          let _ = r.console.readLine ()
+          ()
+    "#}
+    .replace("COUNTER", &path);
     std::fs::write(daemon.workspace.join("Main.fai"), source).unwrap();
     let mut client = KillOnDrop(
         daemon
@@ -1322,20 +1331,28 @@ fn a_mid_run_daemon_disconnect_does_not_repeat_side_effects() {
             .args(["run", "-C"])
             .arg(&daemon.workspace)
             .arg("Main.fai")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
+    // Keep stdin open through client exit. The stop command can return as
+    // soon as the socket is unlinked, while the daemon is still cleaning up.
+    // Sending EOF then would let the program finish before the disconnect.
+    let _held_open = client.0.stdin.take().unwrap();
     let lines = read_lines(client.0.stdout.take().unwrap());
     assert_eq!(lines.recv_timeout(Duration::from_secs(15)).unwrap(), "READY");
-    assert!(daemon.run(&["daemon", "stop"], &[]).status.success());
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "x");
+    let stopped = daemon.run(&["daemon", "stop"], &[]);
+    assert!(stopped.status.success());
+    assert_eq!(stopped.stdout, b"daemon stopped\n");
     let status = client
         .0
         .wait_timeout(Duration::from_secs(10))
         .unwrap()
         .expect("disconnected run terminates");
-    assert!(!status.success());
+    assert_eq!(status.code(), Some(3));
     let mut error = String::new();
     client.0.stderr.take().unwrap().read_to_string(&mut error).unwrap();
     assert!(error.contains("command was not restarted"), "{error}");
