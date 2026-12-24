@@ -73,7 +73,11 @@ let check env directory executable arguments database listener nursery =
     workspace = directory
   }
   let initialized = LlmAssistantStore.initialize store "checks"
-  let native name = Result.withDefault Path.empty (Path.fromString (directory ++ "/" ++ name))
+  let root = Path.fromString directory
+  let native name =
+    match (root, Path.fromString name) with
+    | (Ok parent, Ok child) -> Path.join parent child
+    | _ -> Path.empty
   let a = env.fs.writeFile (native "a") "fixture-a"
   let b = env.fs.writeFile (native "b") "fixture-b"
   let result =
@@ -106,20 +110,21 @@ let check env directory executable arguments database listener nursery =
       ("directory", Json.Null)
     ]))
   let cancelled = env.concurrency.cancel server
+  let created result = Expect.ok FileSystem.errorToString (fun _ -> Test.pass) result
   Expect.all [
     Expect.isTrue "store initialized" (Result.isOk initialized),
-    Expect.isTrue "input files created" (Result.isOk a && Result.isOk b),
+    Expect.context "input files created" (Expect.all [created a, created b]),
     Expect.isTrue "assistant completes its tool loop" (Result.isOk result),
     Expect.isTrue "stored snapshot excludes credentials" saved,
     Expect.isTrue "history restores without interrupted state" (match loaded with
     | Ok value -> not value.interrupted && value.request.history <> []
     | Err _ -> false),
     Expect.isTrue "write tool succeeds" (Result.isOk wrote),
-    Expect.isTrue "write tool preserves content" (read = Ok "from-tool"),
+    Expect.context "write tool preserves content" (Expect.ok FileSystem.errorToString (Expect.equal identity "from-tool") read),
     Expect.isTrue "command tool returns subprocess output" (match ran with
     | Ok result -> String.contains (Json.toString result.value) "fixture-process"
     | Err _ -> false),
-    Expect.isTrue "ignore file created" (Result.isOk ignored),
+    Expect.context "ignore file created" (created ignored),
     Expect.isTrue "discovery respects ignore rules and reports completeness" (match discovered with
     | Ok result ->
       Option.map (List.map (LlmJson.text "path")) (LlmJson.list "paths" result.value) = Some [

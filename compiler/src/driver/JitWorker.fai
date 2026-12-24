@@ -30,7 +30,21 @@ internal type Image =
   | Inline MachineJson.Program
   | Shared String
 
-let suiteFile tools = Path.fromString (tools.work ++ "/jit-suite.json")
+// Windows temporary directories can have a verbatim prefix. Such paths
+// require native separators, including between the directory and filename.
+workFile : Tools -> String -> Result Path Path.Error
+let workFile tools name =
+  match Path.fromString tools.work with
+  | Err why -> Err why
+  | Ok directory -> Result.map (Path.join directory) (Path.fromString name)
+
+let suiteFile tools = workFile tools "jit-suite.json"
+
+internal requestFile : Tools -> Int -> Result (Path * String) Path.Error
+let requestFile tools ordinal =
+  match workFile tools ("jit-" ++ Int.toString ordinal ++ ".json") with
+  | Err why -> Err why
+  | Ok file -> Result.map (fun name -> (file, name)) (Path.toString file)
 
 // The work directory belongs to one serial stream of worker launches.
 // Keep the immutable input available if the next child loses its cache.
@@ -126,10 +140,9 @@ let invocation tools policy name image arguments =
 
 internal bounded : FileSystem -> ProcessHost.Process -> Tools -> Int -> Policy -> Image -> List String -> Result Completion String / { FileSystem, ProcessHost.Process }
 let bounded fs host tools ordinal policy program arguments =
-  let name = tools.work ++ "/jit-" ++ Int.toString ordinal ++ ".json"
-  match Path.fromString name with
+  match requestFile tools ordinal with
   | Err reason -> Err (Path.errorToString reason)
-  | Ok file ->
+  | Ok (file, name) ->
     let (text, timeout, args) = invocation tools policy name program arguments
     match fs.writeFile file text with
     | Err error -> Err (FileSystem.errorToString error)
