@@ -46,6 +46,7 @@ def integrations(client, full, tooling, linux):
     if full:
         yield [sys.executable, "scripts/tests/filesystem_toolchain.py", "--fai", client]
         yield [sys.executable, "scripts/host_tools.py", "client", "--fai", client, "--test"]
+        yield [sys.executable, "scripts/host_tools.py", "sdk", "--fai", client, "--test"]
         yield [sys.executable, "scripts/tests/client_packages.py", "--fai", client]
         yield [sys.executable, "scripts/tests/client_publish.py", "--fai", client]
         yield [sys.executable, "scripts/tests/client_editor.py", "--fai", client]

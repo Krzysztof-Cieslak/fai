@@ -17,6 +17,7 @@ import urllib.request
 import zipfile
 
 import compiler
+import native_archive
 
 
 # SHA-256 of the immutable release.json asset, checked in for offline builds.
@@ -151,27 +152,28 @@ def native_graph(root, env):
 
 
 def native_tools(root, env, profile, target, *, release=False, build=True):
-    """Compile the adapter and SDK exporter with one feature selection."""
+    """Build the JIT adapter and the separately linked runtime archive."""
     suffix = ".exe" if "windows" in target else ""
     base = Path(env.get("CARGO_TARGET_DIR", root / "target"))
     if not base.is_absolute():
         base = root / base
     args = ["cargo", "build", "--locked", "--profile", profile,
-            "-p", "fai-clif-adapter", "--bin", "fai-clif-adapter",
-            "-p", "fai-driver", "--example", "bootstrap_sdk"]
+            "-p", "fai-clif-adapter", "--bin", "fai-clif-adapter"]
+    runtime_dir = base / f"runtime-{profile}"
     if release:
         args.extend(["--target", target])
     if release or "CARGO_BUILD_TARGET" in env:
         base /= target
+    base /= profile
     if build:
         subprocess.run(args, cwd=root, env=env, stdout=sys.stderr, check=True)
-    base /= profile
-    return {"bootstrap_sdk": base / "examples" / ("bootstrap_sdk" + suffix),
+        native_archive.build(root, env, profile, target, runtime_dir, base / "runtime.zip")
+    return {"runtime": base / "runtime.zip",
             "fai-clif-adapter": base / ("fai-clif-adapter" + suffix)}
 
 
 def cached_tools(root, env, expected, cache):
-    """Retain the adapter and SDK exporter. The public client is built from Fai."""
+    """Retain the adapter and the raw linker inputs independently of the Fai programs."""
     import bootstrap_portable as portable
 
     profile, target = expected["profile"], expected["target"]
@@ -200,7 +202,7 @@ def cached_tools(root, env, expected, cache):
                 "invalid native tool cache inventory")
         require(json.loads(manifest.read_bytes()) == {
             "key": key, "files": {p.name: compiler.file_digest(p) for p in tools.values()}
-        } and all(os.access(p, os.X_OK) for p in tools.values()), "invalid native tool cache checksums or mode")
+        } and os.access(tools["fai-clif-adapter"], os.X_OK), "invalid native tool cache checksums or mode")
     return tools
 
 
@@ -289,23 +291,39 @@ def validate_layout(layout):
             "incompatible array or scalar field layout")
 
 
-def export_sdk(root, work, tools, target, profile):
-    """Prepare the runtime, native linker inputs and authenticated standard modules."""
+def export_sdk(root, work, tools, target, profile, producer, *, counters=False):
+    """Link a Fai probe with the actual archive, then verify its export independently."""
+    import bootstrap_portable as portable
+
     exported = work / "export"
-    metadata = json.loads(subprocess.check_output([tools["bootstrap_sdk"], exported], cwd=root))
+    with tempfile.TemporaryDirectory(dir=work) as directory:
+        stage = Path(directory)
+        raw = stage / compiler.file_digest(tools["runtime"])
+        native = native_archive.extract(tools["runtime"], raw, target, profile)
+        shutil.copytree(root / "std", raw / "std")
+        search = "/LIBPATH:" if target.endswith("-msvc") else "-L"
+        flags = [search + str(raw / name) for name in native["directories"]]
+        probe = portable.build_host(root, "sdk", producer, tools, raw,
+                                    {"nativeFlags": flags + native["nativeFlags"]}, target, stage / "probe")
+        request = stage / "request.json"
+        sources = [path.relative_to(root).as_posix() for path in compiler.source_files(root)]
+        write_json(request, {**native, "sources": sources})
+        metadata = json.loads(subprocess.check_output([probe, request, root, raw, exported], cwd=root, timeout=120))
     host = metadata["compiler"]
     require(host["sourceId"] == compiler.source_id(root) and host["target"] == target
             and host["profile"] == profile and host["debugAssertions"] is (profile != "release")
+            and metadata["allocationCounters"] is (profile != "release" or counters)
+            and metadata["nativeFlags"] == native["nativeFlags"] and metadata["files"] == sdk_contents(exported)
             and host["version"] == tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"],
-            "stale native host or SDK")
-    metadata["files"] = sdk_contents(exported)
+            "SDK source identity, runtime profile, files or link flags differ")
     write_json(exported / "manifest.json", metadata)
     sdk = work / compiler.file_digest(exported / "manifest.json")
     if not sdk.exists():
         exported.rename(sdk)
     else:
         shutil.rmtree(exported)
-    validate_sdk(sdk, sdk.name, target, profile)
+    if not counters:
+        validate_sdk(sdk, sdk.name, target, profile)
     validate_layout(json.loads((sdk / "runtime-abi.json").read_bytes()))
     return sdk, metadata
 
@@ -324,18 +342,18 @@ def build_kit(root, destination, tools, seed, target, env, *, reproduce=False, e
     with staging as tmp, link_environment(target, env), redirect_stdout(sys.stderr):
         work = Path(tmp).resolve()
         tools = portable.freeze_tools(work / "host-tools", tools)
-        sdk, metadata = export_sdk(root, work, tools, target, profile)
         project = work / "compiler"
         shutil.copytree(root / "compiler/src", project / "src")
         for path in ("fai.toml", "fai.lock", "bench/QueryWork.fai"):
             (project / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(root / "compiler" / path, project / path)
         inputs = rebuild.inventory(project / "src")
-        require(rebuild.digest([metadata["compiler"]["sourceId"], inputs]) == expected,
+        require(rebuild.digest([compiler.source_id(root), inputs]) == expected,
                 "compiler inputs changed before bootstrap")
         verify_producer(seed, entry)
         first = portable.compiler_one(seed, project, work)
         verify_producer(seed, entry)
+        sdk, metadata = export_sdk(root, work, tools, target, profile, first)
         second, output = portable.generation(first, tools, sdk, metadata, target, work, project / "src", "two")
         proof = {"producer": entry["buildInfo"]["toolBuildId"], "first": compiler.file_digest(first),
                  "second": output["executable"], "objects": len(output["objects"]),
@@ -346,7 +364,7 @@ def build_kit(root, destination, tools, seed, target, env, *, reproduce=False, e
             _, repeated = portable.generation(second, tools, sdk, metadata, target, work, project / "src", "three")
             portable.identical(output, repeated)
             proof["third"] = repeated["executable"]
-        public = portable.build_client(root, second, tools, sdk, metadata, target, work / "client")
+        public = portable.build_host(root, "client", second, tools, sdk, metadata, target, work / "client")
         tools = {**tools, "bootstrap_client": public}
         client, installed = portable.stage(second, destination, sdk, metadata, tools, inputs)
         info = json.loads(subprocess.check_output([client, "build-info"], cwd=root, timeout=60))

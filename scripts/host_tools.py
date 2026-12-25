@@ -25,6 +25,14 @@ CLIENT_MODULES = (
 def sources(root, name):
     compiler = root / "compiler"
     host = compiler / "host"
+    if name == "sdk":
+        yield from sorted((compiler / "sdk").glob("Sdk*.fai"))
+        yield from sorted((compiler / "src/vendor/json").glob("*.fai"))
+        yield host / "src/Host.fai"
+        yield host / "client/HostFiles.fai"
+        yield compiler / "src/tooling/ToolWire.fai"
+        yield compiler / "src/tooling/ToolData.fai"
+        return
     folders = [compiler / "src/vendor/json", compiler / "src/vendor/semver",
                host / "vendor", host / "src", host / name]
     yield from (path for folder in folders for path in sorted(folder.rglob("*.fai")))
@@ -57,13 +65,15 @@ def stage(root, name, project, *, tests=False, issuer=None):
         build += f'\ninternal issuer : String\nlet issuer = {json.dumps(issuer)}\n'
         build += f'\ninternal codes : List String\nlet codes = {json.dumps(codes)}\n'
     (src / "Build.fai").write_text(build, encoding="utf-8", newline="\n")
-    shutil.copyfile(host / f"bin/{name}.fai", src / "Main.fai")
+    main = root / "compiler/sdk/Main.fai" if name == "sdk" else host / f"bin/{name}.fai"
+    shutil.copyfile(main, src / "Main.fai")
     for path in sources(root, name):
         if (src / path.name).exists():
             raise ValueError(f"duplicate {name} source: {path.name}")
         shutil.copyfile(path, src / path.name)
     if tests:
-        shutil.copytree(host / "tests" / name, project / "tests")
+        suites = root / "compiler/sdk/tests" if name == "sdk" else host / "tests" / name
+        shutil.copytree(suites, project / "tests")
         for source in ("bootstrap/releases/0.2.0.json", "bootstrap/producer.json"):
             shutil.copyfile(root / source, project / Path(source).name)
         if name == "client":
@@ -110,7 +120,7 @@ def build(client, name, destination, *, root=ROOT, tests=False, env=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("name", choices=["installer", "client"])
+    parser.add_argument("name", choices=["installer", "client", "sdk"])
     parser.add_argument("--fai", type=Path, required=True)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--test", action="store_true")

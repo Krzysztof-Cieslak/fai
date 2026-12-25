@@ -1,0 +1,50 @@
+module SdkLayout
+
+// Read the actual archive linked into this probe, including the allocation
+// counters and the high descriptor bit. Those flags also separate build roles.
+foreign "fai_runtime_layout_v1" word : Int -> Int / { SystemHost.System }
+
+internal unsigned : Int -> Json.Value
+let unsigned value =
+  if value >= 0 then
+    ToolWire.number value
+  else
+    let tens = Int.shiftRightLogical value 1 / 5
+    let digits = Int.toString tens ++ Int.toString (value - tens * 10)
+    Result.withDefault Json.Null (Result.map Json.Number (JsonNumber.fromString digits))
+
+internal describe : Array Int -> Json.Value
+let describe words =
+  let get i = Array.unsafeGet i words
+  let field name i = (name, unsigned (get i))
+  let group name start keys =
+    let pairs = List.zip keys (List.range start (start + List.length keys))
+    (name, ToolWire.object (List.map (fun (key, i) -> field key i) pairs))
+  let layout = ToolWire.object [
+    field "wordBytes" 0,
+    field "unit" 1,
+    group "header" 2 ["rc", "descriptor", "size", "immortal", "shared", "stateMask"],
+    group "data" 8 ["tag", "fields"],
+    group "compact" 10 ["bit", "tagShift", "fields", "countShift", "scalarShift"],
+    group "string" 15 ["length", "bytes", "sliceBase", "sliceOffset"],
+    group "array" 19 ["length", "elements"],
+    group "closure" 21 ["code", "arity", "captures", "env"],
+    group "partial" 25 ["function", "count", "arguments"],
+    field "int" 28,
+    field "float" 29
+  ]
+  ToolWire.object [
+    ("layout", layout),
+    ("debugAssertions", Json.Boolean (get 30 = 1)),
+    ("allocationCounters", Json.Boolean (get 31 = 1))
+  ]
+
+internal observe : Json.Value -> Result Json.Value String / { SystemHost.System }
+let observe input =
+  let words = Array.init 32 word
+  if Array.any (fun n -> n = -1) words || word 32 <> -1 then
+    Err "incompatible native layout probe"
+  else
+    match (input, describe words) with
+    | (Json.Object fields, Json.Object actual) -> Ok (Json.Object (Array.append fields actual))
+    | _ -> Err "invalid native build inputs"

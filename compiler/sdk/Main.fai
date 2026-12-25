@@ -1,0 +1,28 @@
+module Main
+
+let runtime = Host.native
+
+let paths names = Host.traverse Host.path names
+
+run : Host.App -> Result Json.Value String / { FileSystem, SystemHost.System }
+let run app =
+  match app.system.arguments () |> Host.bind paths with
+  | Ok [config, source, raw, output] ->
+    let host = app.system.host ()
+    match Host.read app.fs config |> Host.bind SdkLayout.observe |> Host.bind (SdkInputs.decode host) with
+    | Err error -> Err error
+    | Ok build -> SdkExport.export app {
+      build = build,
+      output = output,
+      raw = raw,
+      source = source
+    }
+  | _ -> Err "expected SDK configuration, checkout, native inputs and destination"
+
+public main : Host.App -> Unit / { Console, FileSystem, SystemHost.System }
+let main app =
+  match run app with
+  | Err reason ->
+    let printed = app.console.writeError ("cannot export SDK: " ++ reason)
+    Host.setStatus app.system 1
+  | Ok report -> app.console.writeLine (Json.toString report)

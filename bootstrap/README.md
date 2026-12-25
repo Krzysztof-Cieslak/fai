@@ -139,6 +139,10 @@ each can change the emitted program without changing its allocation count.
 ordered linker flags, native libraries and embedded standard sources. The
 compiler and runtime have independent identities. `runtime-abi.json` describes
 machine word size, layout offsets and header masks from `fai-runtime`.
+The [Fai SDK exporter](../compiler/sdk/) reads these words directly through
+the archive's `fai_runtime_layout_v1` C ABI. It checks assertion and counter
+settings and preserves Cargo's native link order. Run its named tests with
+`python3 scripts/host_tools.py sdk --fai "$FAI_BOOTSTRAP_TEST_CLIENT" --test`.
 The build checks the ABI, host, profile, manifest digest and every SDK file
 before installing the compiler. Keep `bin/`, `libexec/`, `candidate.json`
 and `sdk/` together when moving the installation.

@@ -1,0 +1,103 @@
+module SdkExport
+
+internal type Request = { build : SdkInputs.Build, output : Path, raw : Path, source : Path }
+
+let schema = ("schemaVersion", ToolWire.number 1)
+
+let strings = ToolWire.array Json.String
+
+let compiler build sourceId buildId libraries =
+  let version = Option.withDefault "" (List.head (String.split "\n" build.rustc))
+  ToolWire.object [
+    schema,
+    ("sourceId", Json.String sourceId),
+    ("toolBuildId", Json.String buildId),
+    ("backendBuildId", Json.String buildId),
+    ("target", Json.String build.target),
+    ("version", Json.String Build.version),
+    ("profile", Json.String build.profile),
+    ("rustcVersion", Json.String (String.trim version)),
+    ("debugAssertions", Json.Boolean build.assertions),
+    ("nativeLibraries", strings libraries)
+  ]
+
+let manifest build host files =
+  let entry (name, checksum) = (name, Json.String checksum)
+  ToolWire.object [
+    schema,
+    ("runtimeAbiVersion", ToolWire.number 1),
+    ("compiler", host),
+    ("allocationCounters", Json.Boolean build.counters),
+    ("nativeFlags", strings build.flags),
+    ("archive", Json.String build.archive),
+    ("files", ToolWire.object (List.map entry (List.sort files)))
+  ]
+
+let regular fs path =
+  if HostFiles.kind fs path = Ok FileSystem.RegularFile then
+    Ok ()
+  else
+    Err ("missing SDK input " ++ HostFiles.spelling path)
+
+let source fs root name =
+  let file = Host.child root name
+  regular fs file |> Host.bind (fun _ ->
+    Host.file (fs.readBytes file 268435456)) |> Result.map (fun bytes -> (name, bytes))
+
+internal select : FileSystem -> List Path -> String -> Result (List (String * Path)) String / { FileSystem }
+let select fs directories name =
+  let paths = List.map (fun dir -> Host.child dir name) directories
+  match List.find (Host.isFile fs) paths with
+  | None -> Ok []
+  | Some path -> Result.map (fun _ -> [(name, path)]) (regular fs path)
+
+let copy app output (name, file) =
+  let path = Host.child output ("lib/" ++ name)
+  regular app.fs file |> Host.bind (fun _ ->
+    Host.file (app.fs.copy file path false)) |> Host.bind (fun _ ->
+    Host.hashFile app.system path) |> Result.map (fun checksum -> ("lib/" ++ name, checksum))
+
+write : FileSystem -> Path -> (String * Bytes) -> Result (String * String) String / { FileSystem }
+let write fs output (name, data) =
+  let path = Host.child output name
+  Host.file (fs.createDirectories (Host.parent path)) |> Host.bind (fun _ ->
+    Host.file (fs.writeBytes path data)) |> Result.map (fun _ -> (name, Host.digest data))
+
+let standard (name, _) = String.take 4 name = "std/" && HostFiles.suffix ".fai" name
+
+assemble : Host.App -> Request -> List (String * Bytes) -> List (String * Path) -> Result Json.Value String / { FileSystem, SystemHost.System }
+let assemble app request files libraries =
+  let build = request.build
+  let output = request.output
+  let layout = ("runtime-abi.json", Bytes.fromString (Json.toPrettyString build.layout))
+  let runtime = (build.archive, Host.child request.raw ("lib/" ++ build.archive))
+  match Host.file (app.fs.createDirectory output) |> Host.bind (fun _ ->
+    Host.file (app.fs.createDirectory (Host.child output "lib"))) with
+  | Err error -> Err error
+  | Ok _ ->
+    let shipped = Host.traverse (copy app output) (runtime :: libraries)
+    let sources = Host.traverse (write app.fs output) (layout :: List.filter standard files)
+    match (shipped, sources) with
+    | (Err error, _) | (_, Err error) -> Err error
+    | (Ok native, Ok modules) ->
+      let settings = List.concat [
+        build.settings,
+        native,
+        [("nativeFlags", Json.toString (strings build.flags))]
+      ]
+      let (sourceId, buildId) = SdkInputs.fingerprint files settings build.rustc
+      let info = compiler build sourceId buildId (List.map (fun (name, _) -> name) libraries)
+      Ok (manifest build info (List.append native modules))
+
+internal export : Host.App -> Request -> Result Json.Value String / { FileSystem, SystemHost.System }
+let export app request =
+  let build = request.build
+  let directories = List.map (Host.child request.raw) build.directories
+  let selected =
+    SdkInputs.libraries build.flags |> Host.bind (Host.traverse (select app.fs directories))
+  match selected with
+  | Err error -> Err error
+  | Ok groups ->
+    match Host.traverse (source app.fs request.source) build.sources with
+    | Err error -> Err error
+    | Ok inputs -> assemble app request inputs (List.concat groups)

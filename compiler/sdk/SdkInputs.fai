@@ -1,0 +1,112 @@
+module SdkInputs
+
+// The native build supplies untrusted path strings. Only checked relative
+// source names and library basenames can become SDK destinations.
+internal type Build = {
+  archive : String,
+  assertions : Bool,
+  counters : Bool,
+  directories : List String,
+  flags : List String,
+  layout : Json.Value,
+  profile : String,
+  rustc : String,
+  settings : List (String * String),
+  sources : List String,
+  target : String
+}
+
+let string = JsonDecode.string
+
+let strings name = JsonDecode.field name (JsonDecode.list string)
+
+let field = JsonDecode.field
+
+internal archive : String -> String
+let archive target =
+  if HostFiles.suffix "-windows-msvc" target then "fai_runtime.lib" else "libfai_runtime.a"
+
+let decoder =
+  JsonDecode.succeed (fun target profile rustc assertions counters flags dirs sources settings layout -> {
+    archive = archive target,
+    assertions = assertions,
+    counters = counters,
+    directories = dirs,
+    flags = flags,
+    layout = layout,
+    profile = profile,
+    rustc = rustc,
+    settings = settings,
+    sources = sources,
+    target = target
+  }) |> JsonDecode.andMap (field "target" string) |> JsonDecode.andMap (field "profile" string) |> JsonDecode.andMap (field "rustc" string) |> JsonDecode.andMap (field "debugAssertions" JsonDecode.bool) |> JsonDecode.andMap (field "allocationCounters" JsonDecode.bool) |> JsonDecode.andMap (strings "nativeFlags") |> JsonDecode.andMap (strings "directories") |> JsonDecode.andMap (strings "sources") |> JsonDecode.andMap (field "settings" (JsonDecode.keyValuePairs string)) |> JsonDecode.andMap (field "layout" JsonDecode.value)
+
+internal decode : String -> Json.Value -> Result Build String
+let decode host data =
+  match ToolWire.decode decoder data with
+  | Err reason -> Err reason
+  | Ok build ->
+    if build.target <> host || not (List.member build.profile ["ci", "package-dev", "release"]) then
+      Err "incompatible SDK target or profile"
+    else if build.assertions <> (build.profile <> "release") || (build.assertions && not build.counters) then
+      Err "inconsistent runtime build settings"
+    else if not (List.all HostFiles.safeRelative build.sources && List.all HostFiles.safeRelative build.directories) then
+      Err "invalid SDK input path"
+    else if List.length build.sources <> Set.size (Set.fromList build.sources) || not (List.member "std/core/Prelude.fai" build.sources) then
+      Err "incomplete or duplicate SDK source list"
+    else if build.rustc = "" || List.isEmpty build.flags || ToolData.get "wordBytes" build.layout <> ToolWire.number 8 then
+      Err "missing runtime layout, compiler or native link inputs"
+    else
+      Ok build
+
+let valid b =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b = 45 || b = 46 || b = 95
+
+internal library : String -> Result (Option String) String
+let library flag =
+  let name =
+    if String.take 3 flag = "-l:" then
+      Some (String.drop 3 flag)
+    else if String.take 2 flag = "-l" then
+      Some ("lib" ++ String.drop 2 flag ++ ".a")
+    else if HostFiles.suffix ".lib" flag then Some flag else None
+  match name with
+  | None -> Ok None
+  | Some file ->
+    if file = "" || String.take 1 file = "." || not (List.all valid (Bytes.toList (Bytes.fromString file))) then
+      Err ("invalid native library name " ++ file)
+    else
+      Ok name
+
+internal libraries : List String -> Result (List String) String
+let libraries flags =
+  let named item =
+    match item with
+    | None -> []
+    | Some name -> [name]
+  Host.traverse library flags |> Result.map (fun items ->
+    Set.toList (Set.fromList (List.concatMap named items)))
+
+let word value =
+  Bytes.fromList (List.map (fun index ->
+    Int.and 255 (Int.shiftRightLogical value (8 * index))) (List.range 0 8))
+
+let framed bytes = [word (Bytes.length bytes), bytes]
+
+let pair (name, bytes) = List.append (framed (Bytes.fromString name)) (framed bytes)
+
+let ordered files = List.sortBy (fun (a, _) (b, _) -> compare a b) files
+
+internal fingerprint : List (String * Bytes) -> List (String * String) -> String -> String * String
+let fingerprint files settings compiler =
+  let inputs = Bytes.concatMany (List.concatMap pair (ordered files))
+  let source = Host.digest (Bytes.concat (Bytes.fromString "fai-tool-sources-v1\0") inputs)
+  let setting (name, value) = pair (name, Bytes.fromString value)
+  let blocks = List.concat [
+    framed (Bytes.fromString "fai-compiler-build-v1"),
+    framed (Bytes.fromString compiler),
+    framed (word (List.length files)),
+    [inputs],
+    List.concatMap setting (List.sort settings)
+  ]
+  (source, Host.hex (Crypto.blake3 (Bytes.concatMany blocks)))

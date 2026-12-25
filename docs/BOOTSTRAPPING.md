@@ -32,6 +32,14 @@ installation identity, including the compiler, adapter and SDK.
 | 2 | Generation 1 | Current compiler sources, current adapter and SDK; this compiler ships in the kit |
 | 3 | Generation 2 | Same inputs and settings as generation 2; verifies reproducibility for releases |
 
+Generation 1 also compiles the [SDK exporter](../compiler/sdk/) with the
+current standard sources, runtime archive and native library search paths
+reported by Cargo. The linked probe reads the runtime layout, assertion mode
+and allocation counters from the archive. Fai selects the required import
+libraries in search order and fingerprints the tool sources, build settings
+and link inputs. The bootstrap checks every resulting file and verifies
+the layout before using the SDK for generation 2.
+
 Keep the sources readable by the pinned producer. Before using new language
 features in the compiler itself, publish and qualify a producer that accepts
 them. To change the pin, follow [Release qualification](RELEASING.md).

@@ -879,7 +879,7 @@ fai/
     ├── fai-package/         # package identities and source plans
     ├── fai-package-store/   # Git retrieval and metadata publication
     ├── fai-db/              # source registry, embedded std and package snapshots
-    ├── fai-driver/          # installed compiler bridge and SDK exporter
+    ├── fai-driver/          # native compatibility checks for the compiler bridge
     ├── fai-clif-adapter/    # low-level instruction batches, JIT and object emission
     ├── fai-runtime/         # storage, scheduler and host capabilities
     ├── fai-server/          # per-workspace daemon and MessagePack transport
@@ -890,6 +890,8 @@ fai/
 ```
 
 The installed client in `compiler/host/client` selects the verified installation.
+The Fai SDK exporter in `compiler/sdk` reads the linked runtime's layout,
+assertions and counter configuration and selects the native import libraries.
 `WorkspacePipe` owns the private compiler connection, `SourceView` retains source
 inputs, and `fai-clif-adapter` translates low-level instructions to machine code. CLI and language-server
 reads share `ProjectInspection` and the per-document `Navigation` query in
