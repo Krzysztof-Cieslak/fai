@@ -8,6 +8,8 @@
   package manager and publication commands are now built from Fai sources.
   The compiler verifies the complete SDK, preserves the existing lock formats
   and uses the same protocol for warm builds, streamed runs and test reports.
+  Argument tests check daemon reuse with a multibyte Unix socket path at
+  the macOS byte limit.
 - `SystemHost.arguments` checks native argument encoding and
   `SystemHost.permissions` reads file modes. `Env.args` now replaces invalid
   native text instead of aborting the program.
