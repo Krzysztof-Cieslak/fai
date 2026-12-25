@@ -16,6 +16,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Growing a `String` avoids a separate memory mapping when only its spare
+  capacity would take the allocation to 16 KiB or more.
 - On Unix, consecutive tasks can reuse up to 32 completed coroutine stacks.
   The scheduler releases all spare stacks when the last task finishes.
 - The network reactor batches worker notifications for ready sockets and

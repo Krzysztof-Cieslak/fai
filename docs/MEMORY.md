@@ -2837,10 +2837,10 @@ server:
     Allocating paths check the complete output size and copy both inputs directly
     into the final buffer, without an intermediate native vector.
     Aliases and binary content retain their existing semantics.
-    Spare Bytes growth stops below the independent-mapping boundary when the
-    required complete allocation still fits there. After that boundary stop,
-    growth resumes normal doubling sizes rather than propagating the truncated
-    capacity. Actual large allocations retain their final-drop unmapping.
+    String and Bytes growth stops below the independent-mapping boundary when
+    the header and required contents fit there. This includes decimal appends.
+    Subsequent growth resumes the normal doubling sequence. Actual large
+    allocations retain their final-drop unmapping.
   - Text HTTP responses construct their Content-Type field directly rather than
     creating an empty collection and replacing that field. Their body, status,
     reason and public header behavior are unchanged.

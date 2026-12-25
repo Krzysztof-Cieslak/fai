@@ -3614,6 +3614,23 @@ unsafe fn string_cap(v: Value) -> usize {
     size - STRING_BYTES_OFFSET
 }
 
+// Strings and Bytes have the same header and byte alignment. Do not
+// allocate an independent mapping just to reserve unused append space.
+fn grow_byte_capacity(capacity: usize, length: usize) -> usize {
+    const LAST_SMALL: usize = large_pages::THRESHOLD - ALIGN - STRING_BYTES_OFFSET;
+    const MAX: usize = MAX_ALLOCATION_SIZE - STRING_BYTES_OFFSET;
+    debug_assert!(length > capacity);
+    if length <= LAST_SMALL {
+        grow_cap(capacity, length, LAST_SMALL)
+    } else if capacity == LAST_SMALL {
+        // Resume the usual doubling sequence after the boundary stop.
+        // Doubling a truncated capacity would miss later powers of two.
+        grow_cap(large_pages::THRESHOLD * 2, length, MAX)
+    } else {
+        grow_cap(capacity, length, MAX)
+    }
+}
+
 /// Concatenates two `String`s (both operands consumed). When the left operand is
 /// uniquely owned this appends in place — into its spare capacity, or, when full,
 /// into a freshly grown (doubled) buffer whose old memory is then reclaimed — so
@@ -3758,13 +3775,8 @@ fn concat_strings(a: Value, digits: &[u8], b: Value) -> Value {
         }
 
         let q = if inline_unique {
-            // Unique inline but full: grow into a doubled buffer so further appends
-            // amortize. Expected growth, not a uniqueness-loss copy — uncounted.
-            alloc_string_with_ascii(
-                need,
-                grow_cap(string_cap(a), need, MAX_ALLOCATION_SIZE - STRING_BYTES_OFFSET),
-                ascii,
-            )
+            // Expected growth of an owned buffer does not count as a shared copy.
+            alloc_string_with_ascii(need, grow_byte_capacity(string_cap(a), need), ascii)
         } else {
             // Shared, or a slice (which never owns extensible capacity): fork a
             // fresh tight buffer. A uniqueness-loss copy (counted).
@@ -4633,27 +4645,9 @@ pub extern "C" fn fai_bytes_concat(a: Value, b: Value) -> Value {
             return a;
         }
         let size = if unique {
-            let small_size = large_pages::THRESHOLD - ALIGN;
-            let small_capacity = small_size - STRING_BYTES_OFFSET;
-            // Treat the boundary stop as the normal doubling rung it replaced.
-            // Otherwise its truncated capacity propagates and can force an extra
-            // doubling for a later power-of-two payload.
-            let (base, needed) = if capacity == small_capacity {
-                (large_pages::THRESHOLD, length.max(large_pages::THRESHOLD + 1))
-            } else {
-                (capacity, length)
-            };
-            let grown = grow_cap(base, needed, MAX_ALLOCATION_SIZE - STRING_BYTES_OFFSET);
-            let grown_size = checked_buffer_size(STRING_BYTES_OFFSET, grown, 1)
-                .unwrap_or_else(|| fai_allocation_size_panic());
-            if tight_size < large_pages::THRESHOLD && grown_size >= large_pages::THRESHOLD {
-                // Both layouts are aligned, so the last small size still fits
-                // the complete initialized payload without crossing the boundary.
-                debug_assert!(tight_size <= small_size);
-                small_size
-            } else {
-                grown_size
-            }
+            let grown = grow_byte_capacity(capacity, length);
+            checked_buffer_size(STRING_BYTES_OFFSET, grown, 1)
+                .unwrap_or_else(|| fai_allocation_size_panic())
         } else {
             tight_size
         };

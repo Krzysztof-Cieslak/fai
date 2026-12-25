@@ -79,6 +79,55 @@ fn concat_grows_with_doubled_capacity_when_unique_but_full() {
     assert_eq!(live_count(), base, "leak-free");
 }
 
+#[test]
+fn growth_keeps_spare_bytes_below_the_mapping_threshold() {
+    let _guard = lock();
+    let baseline = (live_count(), live_bytes(), allocation_stats::current());
+    let left = "å".repeat(4096);
+    let result = fai_string_concat(make_str(&left), make_str("中"));
+    assert_eq!(contents(result), left + "中");
+    assert_eq!(cap_of(result), large_pages::THRESHOLD - ALIGN - STRING_BYTES_OFFSET);
+    assert_eq!(allocation_stats::current().mapped_bytes, baseline.2.mapped_bytes);
+    fai_drop(result);
+    assert_eq!((live_count(), live_bytes()), (baseline.0, baseline.1));
+    assert_eq!(allocation_stats::current().system_bytes, baseline.2.system_bytes);
+}
+
+#[test]
+fn a_decimal_append_can_use_the_last_unmapped_byte() {
+    let _guard = lock();
+    let baseline = (live_count(), live_bytes(), allocation_stats::current());
+    let capacity = large_pages::THRESHOLD - ALIGN - STRING_BYTES_OFFSET;
+    let left = "a".repeat(8192);
+    let tail = "b".repeat(capacity - left.len() - 20);
+    let value = fai_string_append_int_raw(make_str(&left), i64::MIN, make_str(&tail));
+    assert_eq!(cap_of(value), capacity);
+    assert_eq!(contents(value), format!("{left}{}{tail}", i64::MIN));
+    assert_eq!(allocation_stats::current().mapped_bytes, baseline.2.mapped_bytes);
+    let grown = fai_string_concat(value, make_str("!"));
+    assert_eq!(len_of(grown), capacity + 1);
+    assert_eq!(cap_of(grown), 2 * large_pages::THRESHOLD);
+    assert!(allocation_stats::current().mapped_bytes > baseline.2.mapped_bytes);
+    assert_eq!(contents(grown), format!("{left}{}{tail}!", i64::MIN));
+    fai_drop(grown);
+    assert_eq!((live_count(), live_bytes()), (baseline.0, baseline.1));
+    assert_eq!(allocation_stats::current().mapped_bytes, baseline.2.mapped_bytes);
+}
+
+#[test]
+fn growth_that_requires_a_mapping_keeps_its_full_capacity() {
+    let _guard = lock();
+    let baseline = (live_count(), live_bytes(), allocation_stats::current());
+    let half = "x".repeat(large_pages::THRESHOLD / 2);
+    let result = fai_string_concat(make_str(&half), make_str(&half));
+    assert_eq!(cap_of(result), large_pages::THRESHOLD);
+    assert_eq!(contents(result), half.repeat(2));
+    assert!(allocation_stats::current().mapped_bytes > baseline.2.mapped_bytes);
+    fai_drop(result);
+    assert_eq!((live_count(), live_bytes()), (baseline.0, baseline.1));
+    assert_eq!(allocation_stats::current().mapped_bytes, baseline.2.mapped_bytes);
+}
+
 // ===========================================================================
 // Shared left operand: fork a fresh tight buffer, original unchanged.
 // ===========================================================================
