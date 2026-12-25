@@ -224,6 +224,54 @@ pub extern "C" fn fai_system_detach(spec: Value) -> Value {
     dispatch(spec, true)
 }
 
+// A foreground program must remain in the terminal's process group. A
+// supervised pipeline would receive SIGTTIN or SIGTTOU on terminal access.
+pub(super) fn foreground(spec: Spec) -> io::Result<Exit> {
+    if !spec.validate() || [spec.stdin, spec.stdout, spec.stderr] != [1; 3] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected inherited standard streams",
+        ));
+    }
+    #[cfg(windows)]
+    private_stdio();
+    let status = spec.command()?.status()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        match status.signal() {
+            Some(signal) => Ok(Exit::Signal(i64::from(signal), status.core_dumped())),
+            None => status
+                .code()
+                .map(|code| Exit::Code(i64::from(code)))
+                .ok_or_else(|| io::Error::other("missing child exit code")),
+        }
+    }
+    #[cfg(windows)]
+    {
+        status
+            .code()
+            .map(|code| Exit::Code(i64::from(code as u32)))
+            .ok_or_else(|| io::Error::other("missing child exit code"))
+    }
+}
+
+/// Run one command on the caller's terminal and wait for its native status.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_system_run_foreground(raw: Value) -> Value {
+    let spec = command(raw);
+    crate::fai_drop(raw);
+    let result = if crate::scheduler::in_task() {
+        crate::scheduler::run_blocking(Box::new(move || foreground(spec)))
+    } else {
+        foreground(spec)
+    };
+    match result {
+        Ok(value) => crate::ok_result(exit(&value)),
+        Err(error) => crate::err_result(&error.to_string()),
+    }
+}
+
 /// Start one command or a connected pipeline in a single supervised scope.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_process_start(specs: Value, config: Value) -> Value {

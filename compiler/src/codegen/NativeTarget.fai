@@ -30,6 +30,14 @@ let parse name =
 internal windows : Target -> Bool
 let windows target = target = WindowsArm64 || target = WindowsX64
 
+// Work and SDK roots may have a verbatim Windows prefix. Win32 performs
+// no slash conversion for those paths. Append just one generated component
+// and retain the exact spelling of the supplied root.
+internal child : Target -> String -> String -> String
+let child target root name =
+  let verbatim = windows target && String.take 4 root = "\\\\?\\"
+  root ++ (if verbatim then "\\" else "/") ++ name
+
 internal apple : Target -> Bool
 let apple target = target = MacArm64 || target = MacX64
 

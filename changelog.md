@@ -10,6 +10,11 @@
   and uses the same protocol for warm builds, streamed runs and test reports.
   Argument tests check daemon reuse with a multibyte Unix socket path at
   the macOS byte limit.
+- Windows JIT images, object caches, link responses and executables now
+  retain native separators under verbatim temporary and SDK paths.
+- Interactive `fai run --no-daemon` workers share the caller's terminal
+  process group. `SystemHost.System` implementations must provide
+  `runForeground`, which waits for a child with inherited standard streams.
 - `SystemHost.arguments` checks native argument encoding and
   `SystemHost.permissions` reads file modes. `Env.args` now replaces invalid
   native text instead of aborting the program.

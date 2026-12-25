@@ -64,7 +64,8 @@ internal type Config = {
 
 internal flags : Config -> String -> List String -> List String
 let flags config program objects =
-  let libraries = config.sdk ++ "/lib"
+  let child = NativeTarget.child config.target
+  let libraries = child config.sdk "lib"
   if NativeTarget.windows config.target then
     let options = [
       "/NOLOGO",
@@ -75,10 +76,10 @@ let flags config program objects =
       "/OUT:" ++ program,
       "/LIBPATH:" ++ libraries
     ]
-    List.concat [options, objects, [libraries ++ "/fai_runtime.lib"], config.flags]
+    List.concat [options, objects, [child libraries "fai_runtime.lib"], config.flags]
   else
     let strip = if NativeTarget.apple config.target then "-Wl,-dead_strip" else "-Wl,--gc-sections"
-    let options = [libraries ++ "/libfai_runtime.a", "-o", program, strip, "-L" ++ libraries]
+    let options = [child libraries "libfai_runtime.a", "-o", program, strip, "-L" ++ libraries]
     List.concat [objects, options, config.flags]
 
 prepare : FileSystem -> NativeTarget.Target -> String -> List String -> Result (List String) String / { FileSystem }
@@ -86,7 +87,7 @@ let prepare fs target root args =
   if not (NativeTarget.windows target) then
     Ok args
   else
-    let name = root ++ "/link.rsp"
+    let name = NativeTarget.child target root "link.rsp"
     match (Path.fromString name, msvcResponse args) with
     | (Err _, _) -> Err "invalid response file path"
     | (_, Err message) -> Err message
@@ -97,7 +98,11 @@ let prepare fs target root args =
 
 internal link : FileSystem -> ProcessHost.Process -> Config -> String -> List String -> Result String String / { FileSystem, ProcessHost.Process }
 let link fs process config root objects =
-  let program = root ++ (if NativeTarget.windows config.target then "/program.exe" else "/program")
+  let program =
+    NativeTarget.child config.target root (if NativeTarget.windows config.target then
+      "program.exe"
+    else
+      "program")
   match prepare fs config.target root (flags config program objects) with
   | Err message -> Err message
   | Ok args ->

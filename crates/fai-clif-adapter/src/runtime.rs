@@ -214,6 +214,7 @@ pub(crate) fn functions() -> Addresses {
         fai_system_unlock,
         fai_system_forward,
         fai_system_detach,
+        fai_system_run_foreground,
         fai_local_accept,
         fai_local_bind,
         fai_local_close,

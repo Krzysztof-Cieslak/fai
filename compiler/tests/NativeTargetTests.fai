@@ -108,8 +108,34 @@ let flags selected = NativeLink.flags {
   target = selected
 } "out" ["a", "b"]
 
+let verbatim _ =
+  let target = NativeTarget.WindowsArm64
+  let root = "\\\\?\\C:\\tree with spaces\\λ"
+  let options = NativeLink.flags {
+    cc = "link.exe",
+    flags = [],
+    sdk = root,
+    target = target
+  } "out" []
+  Expect.all [
+    Expect.isTrue "MSVC search path" (List.member ("/LIBPATH:" ++ root ++ "\\lib") options),
+    Expect.isTrue "runtime archive" (List.member (root ++ "\\lib\\fai_runtime.lib") options)
+  ]
+
+let objectPath _ =
+  let child = NativeTarget.child NativeTarget.WindowsX64
+  let work = "\\\\?\\UNC\\host\\share\\work"
+  let file = child (child (child work "0") "2") "result.obj"
+  Expect.equal identity (work ++ "\\0\\2\\result.obj") file
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "native targets" [
+  Test.test "verbatim SDK paths keep native separators for MSVC" verbatim,
+  Test.test "verbatim UNC object folders" objectPath,
+  Test.test "verbatim JIT image" (fun _ ->
+    Expect.equal identity "\\\\?\\C:\\work\\image.json" (NativeTarget.child NativeTarget.WindowsX64 "\\\\?\\C:\\work" "image.json")),
+  Test.test "a Unix backslash is a filename character" (fun _ ->
+    Expect.equal identity "\\\\?\\work/0" (NativeTarget.child NativeTarget.LinuxX64 "\\\\?\\work" "0")),
   Test.test "accept one target for a session" command,
   Test.test "reject unknown triples before compilation" (fun _ ->
     Expect.isTrue "unsupported" (Result.isErr (CompilerCommand.parse [

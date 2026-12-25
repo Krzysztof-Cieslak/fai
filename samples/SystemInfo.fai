@@ -5,6 +5,14 @@ example: Bytes.length (Crypto.blake3 (Bytes.fromString "Fai")) = 32
 
 let runtime = { console = stdConsole, system = SystemHost.native }
 
+/// Run an interactive child and return to the caller with its native status.
+public interactive : SystemHost.System -> ProcessHost.Command -> Result ProcessHost.Exit String / { SystemHost.System }
+let interactive system command = system.runForeground { command with
+  stderrMode = 1,
+  stdinMode = 1,
+  stdoutMode = 1
+}
+
 public main : App -> Unit / { Console, SystemHost.System }
 let main app =
   let started = app.system.monotonicNanos ()

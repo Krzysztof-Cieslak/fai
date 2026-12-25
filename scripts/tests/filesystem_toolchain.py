@@ -72,6 +72,9 @@ def main():
         result = subprocess.run([system, source], env=environment, capture_output=True, timeout=30)
         assert result.returncode == 0 and result.stdout == b"ok\n", result
         assert source.read_bytes() == "λ".encode()
+        assert invoke("run", "Main.fai", "--no-daemon", "--", "foreground", str(system)) == b"child\nreturned\n"
+        foreground = subprocess.run([system, "foreground", system], env=environment, capture_output=True, timeout=30)
+        assert foreground.returncode == 0 and foreground.stdout == b"child\nreturned\n", foreground
         forwarded = subprocess.run([system, "forward", system], env=environment, capture_output=True, timeout=30)
         assert forwarded.returncode == 19 and forwarded.stdout == b"child\n", forwarded
         if os.name != "nt":

@@ -149,10 +149,11 @@ let stage fs job request =
 internal prepare : FileSystem -> Tools -> String -> String -> Result Staged String / { FileSystem }
 let prepare fs tools directory request =
   let id = key tools.identity request
-  let input = directory ++ "/batch.json"
+  let child = NativeTarget.child tools.target
+  let input = child directory "batch.json"
   let output =
-    directory ++ (if NativeTarget.windows tools.target then "/result.obj" else "/result.o")
-  let entry = tools.cache ++ "/" ++ id
+    child directory (if NativeTarget.windows tools.target then "result.obj" else "result.o")
+  let entry = child tools.cache id
   match (Path.fromString directory, Path.fromString output, Path.fromString tools.cache, Path.fromString entry) with
   | (Ok work, Ok file, Ok cache, Ok cached) ->
     match fs.createDirectories cache with

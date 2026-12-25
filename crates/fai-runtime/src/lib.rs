@@ -6283,6 +6283,7 @@ mod terminal;
 pub use process::{
     fai_process_close, fai_process_end_input, fai_process_next, fai_process_start,
     fai_process_status, fai_process_stop, fai_process_write, fai_system_detach, fai_system_forward,
+    fai_system_run_foreground,
 };
 pub use scheduler::fai_cleanup;
 pub use terminal::{

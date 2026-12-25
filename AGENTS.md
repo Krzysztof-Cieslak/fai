@@ -1087,6 +1087,10 @@ Accept and read operations use bounded timeouts; pending and EOF are distinct.
 `SystemHost.arguments` rejects unrepresentable native application arguments;
 `Env.args` uses replacement characters for those units. `SystemHost.permissions`
 reads a regular file's permission bits without following symbolic links.
+`SystemHost.runForeground` waits for one child with inherited standard streams
+in the caller's process group. The local JIT uses it so interactive applications
+can read and restore a controlling terminal while the client retains its
+temporary image. The daemon still supervises a separate group with piped I/O.
 
 The optional `packages/process` package adds pure command/environment builders,
 concurrent finite-input capture, typed failures with partial output, explicit exit
