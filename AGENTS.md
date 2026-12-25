@@ -1171,8 +1171,9 @@ The optional `packages/compression` library supplies pure gzip, zlib and raw
 DEFLATE codecs over the embedded `CompressionEngine` bridge. Immutable native
 snapshots have content-based equality/hashing and copy-on-share transitions.
 Canonical 64 KiB compression blocks bound encoder state independently of input
-chunking. Each encoding thread may keep one resettable compressor outside
-the snapshots. A block appends emitted pieces into its drained pending buffer.
+chunking. Each encoding thread may keep one resettable zlib-rs compressor
+and a bounded output window outside the snapshots. Only the compressed
+prefix enters the drained pending buffer. The decoder uses miniz_oxide.
 Fresh compressor construction and shared snapshot copies run out of line.
 Their temporary buffers stay off the stack of ordinary codec steps.
 Decoders retain a fixed history window. Explicit limits cover total

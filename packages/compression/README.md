@@ -126,7 +126,8 @@ fai test -C packages compression
 python3 packages/ci/integrations.py compression --no-dependents --fai /path/to/fai
 ```
 
-Native engine tests cover independent zlib-rs interoperability, arbitrary binary
-inputs/chunking, shared snapshots, header/trailer failures and bounded storage.
+Native engine tests cover interoperability between zlib-rs and miniz_oxide,
+arbitrary binary inputs and chunking, shared snapshots, header and trailer
+failures, and bounded storage.
 Named package tests and JIT/AOT fixtures cover the public APIs and streamed effects.
 Archives, HTTP content negotiation, Brotli and Zstandard are separate future work.
