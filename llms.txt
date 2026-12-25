@@ -1198,7 +1198,8 @@ in URL/Host rendering and are removed for socket and TLS address handling.
 HTTPS adds the `Tls` capability. Its low-level `writePlaintext session bytes`
 returns the count accepted, not necessarily the full length: drain ciphertext
 with `takeOutgoing`, send it over `Net`, then retry only the remaining plaintext.
-`Http` drives this loop with bounded chunks for you.
+`Http` drives this loop with bounded chunks for you. Its 15 KiB ciphertext
+reads can split TLS records; callers receive the reassembled plaintext stream.
 `feedIncoming` similarly returns the consumed ciphertext count: drain plaintext
 before retrying an unconsumed suffix. Feed empty bytes only to report TCP EOF.
 `readPlaintext` returns `Result (Option Bytes) String`; `None` means pending,
@@ -2166,8 +2167,9 @@ Deferred: IANA time zones / `ZonedDateTime` with DST rules (this is offset-only)
   when records cross socket reads. A nonpositive read limit returns None
   without consuming input.
   Usually you don't call it directly — `Http` drives it for you.
-- **`Http`** — HTTP/1.1 over `Net`, with HTTPS over `Tls` (so every entry point is
-  `/ { Net, Tls }`; the URL scheme picks plain-vs-TLS at runtime). `Request 'e`/
+- **`Http`** — HTTP/1.1 over `Net`, with HTTPS over `Tls` (handshake and
+  application ciphertext use 15 KiB receive windows; client requests carry
+  `/ { Net, Tls }`; the URL scheme picks the transport at runtime). `Request 'e`/
   `Response 'e` carry a `Url`, `Headers`, and a `Stream Bytes` body. Client:
   `get`/`post`/`postForm`/`request` (verify https against the bundled roots) and
   `getWith`/`requestWith` (extra trusted roots — a private CA or self-signed server),

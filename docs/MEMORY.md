@@ -2844,6 +2844,10 @@ server:
     lowercase output and decimal integer formatting avoid native temporary
     Strings. Empty Bytes share immortal storage, and native drop plans retain
     the immortal-state guard for byte buffers.
+  - HTTPS handshake and record input use the same 15 KiB TCP receive budget
+    as buffered request bodies. This keeps the allocation including its header
+    below the independent mapping threshold. A partial record stays in the TLS
+    engine. The plaintext write limit and receive backpressure are unchanged.
   - Buffered Content-Length request bodies read at most 15 KiB per receive, bounded
     by their remaining length. Keeping transient buffers below the page-mapped
     allocation class reduces mapping churn while final large bodies retain their

@@ -1907,9 +1907,11 @@ trailers. A returned data piece owns its bytes; the server loop can retain the
 offset for another request. A pooled client receives just the unread surplus.
 Framing lines/trailers are bounded, large chunks are streamed in bounded pieces,
 and buffered surplus travels with the pooled connection.
-Buffered Content-Length request bodies use reads of at most 15 KiB, further
-bounded by their remaining length. Transient receive buffers stay below the
-page-mapped allocation class; final large bodies retain normal reclamation.
+HTTPS reads handshake and application ciphertext in 15 KiB windows. A TLS
+record can span several reads. Buffered Content-Length request bodies use the
+same limit, further bounded by their remaining length. Transient receive
+buffers stay below the page-mapped allocation class; final large bodies
+retain normal reclamation.
 No per-connection receive buffer is retained.
 Each thread can recycle up to 64 dead 15 KiB TCP receive buffers. They stay
 charged as system storage until thread exit. Other sizes, ordinary Bytes and

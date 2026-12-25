@@ -1013,6 +1013,12 @@ let flushOutgoing env conn session =
   | Err e -> Err e
   | Ok out -> if Bytes.length out = 0 then Ok () else env.net.send conn out
 
+// A full read of this size uses the recyclable TCP buffer and leaves room
+// for its header below the independent mapping threshold. A TLS record may
+// span reads; the session owns any partial record.
+receiveCapacity : Int
+let receiveCapacity = 15360
+
 // Drive the TLS handshake to completion: flush outgoing ciphertext, and while the
 // session is still handshaking (state bit 0), read ciphertext from the socket and
 // feed it in. Works for both a client (sends first) and a server (reads first).
@@ -1024,7 +1030,7 @@ let handshakeDrive env conn session =
     if Int.and (env.tls.state session) 1 = 0 then
       Ok ()
     else
-      match env.net.recv conn 16384 with
+      match env.net.recv conn receiveCapacity with
       | Err e -> Err e
       | Ok cipher ->
         if Bytes.length cipher = 0 then
@@ -1049,7 +1055,7 @@ let tlsRecv env conn session max =
     | Err e -> Err e
     | Ok (Some plain) -> Ok plain
     | Ok None ->
-      match env.net.recv conn 16384 with
+      match env.net.recv conn receiveCapacity with
       | Err e -> Err e
       | Ok cipher ->
         match env.tls.feedIncoming session cipher with
@@ -1949,7 +1955,7 @@ let readRequestSized t buf remaining chunks =
   else if Bytes.isEmpty buf then
     // Keep transient receive buffers below the page-mapped allocation class.
     // The final collected body still uses its ordinary checked allocation.
-    match t.recv (minInt remaining 15360) with
+    match t.recv (minInt remaining receiveCapacity) with
     | Err e -> Err e
     | Ok got ->
       if Bytes.isEmpty got then

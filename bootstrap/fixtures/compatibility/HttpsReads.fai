@@ -1,0 +1,45 @@
+module HttpsReads
+
+// Observe the socket read limit without depending on packet fragmentation.
+// Keep real loopback connections and TLS sessions, but end each exchange at
+// its first request for ciphertext.
+probe : Net -> Net
+let probe net = { Net with
+  accept = net.accept,
+  close = net.close,
+  connect = net.connect,
+  listen = net.listen,
+  localPort = net.localPort,
+  recv _ limit = Err (Int.toString limit),
+  send = net.send,
+  sendMany = net.sendMany,
+  udpBind = net.udpBind,
+  udpClose = net.udpClose,
+  udpLocalPort = net.udpLocalPort,
+  udpRecv = net.udpRecv,
+  udpSend = net.udpSend
+}
+
+let observed result =
+  match result with
+  | Err detail -> detail
+  | Ok _ -> "unexpected success"
+
+measure : Runtime -> Listener -> String / { Net, Tls }
+let measure runtime listener =
+  let port = runtime.net.localPort listener
+  let env = { runtime with net = probe runtime.net }
+  let handshake = observed (Http.get env ("https://127.0.0.1:" ++ Int.toString port ++ "/"))
+  match (env.net.connect "127.0.0.1" port, env.tls.client "localhost") with
+  | (Ok connection, Ok session) ->
+    let transport = Http.tlsTransport env connection session
+    let read = observed (transport.recv 4096)
+    let closed = transport.close ()
+    if env.net.localPort listener = port then handshake ++ ":" ++ read else "listener changed"
+  | (Err reason, _) | (_, Err reason) -> reason
+
+public main : Runtime -> Unit / { Console, Net, Tls }
+let main runtime =
+  match runtime.net.listen 0 with
+  | Err reason -> runtime.console.writeLine reason
+  | Ok listener -> runtime.console.writeLine (measure runtime listener)
