@@ -1,4 +1,4 @@
-"""Reconstruct ownership transfers from the Fai IR for the independent Rust interpreter."""
+"""Check ownership transfers while validating self-built compiler snapshots."""
 
 from collections import Counter
 

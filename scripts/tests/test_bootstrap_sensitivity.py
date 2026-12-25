@@ -10,6 +10,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bootstrap_sensitivity as sensitivity
 
 
+class InventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "inventory.tsv"
+        self.header = "Rust test\tResult\tObservations\n"
+        self.row = "fai-types::example\tobserved\tinference\n"
+
+    def test_a_changed_header_cannot_silently_drop_the_first_test(self):
+        self.path.write_text(self.row)
+        with self.assertRaisesRegex(ValueError, "invalid test inventory"):
+            sensitivity.inventory(self.path)
+
+    def test_the_inventory_cannot_count_one_test_twice(self):
+        self.path.write_text(self.header + self.row + self.row)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            sensitivity.inventory(self.path)
+
+    def test_inventory_order_stays_canonical(self):
+        self.path.write_text(self.header + self.row + self.row.replace("types", "core"))
+        with self.assertRaisesRegex(ValueError, "unordered"):
+            sensitivity.inventory(self.path)
+
+    def test_a_repeated_link_cannot_replace_a_missing_case(self):
+        link = "fai-types::example\tTypeTests\tvalid input\n"
+        self.path.write_text("Rust test\tFai module\tCase\n" + link + link)
+        with self.assertRaisesRegex(ValueError, "invalid counterpart"):
+            sensitivity.counterparts(self.path)
+
+    def test_original_properties_include_the_separate_property_binary(self):
+        self.assertTrue(sensitivity.is_property("fai-tests::properties::example"))
+
+
 class EditSiteTests(unittest.TestCase):
     def test_multibyte_source_is_retained(self):
         self.assertEqual(sensitivity.change("// λ\nold".encode(), "old", "new"), "// λ\nnew".encode())

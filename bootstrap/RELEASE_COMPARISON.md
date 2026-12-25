@@ -1,5 +1,9 @@
 # Checking the private compiler against Fai 0.2.0
 
+This is a historical audit. Run the commands below in the
+[comparison checkout](https://github.com/Krzysztof-Cieslak/fai/tree/0075b33b5725de679e6591b7d5aba711d0ebabf8).
+For current builds, see [Compiler development tools](README.md).
+
 The [pinned compiler](seed.toml) and [published Fai 0.2.0](https://github.com/Krzysztof-Cieslak/fai/releases/tag/v0.2.0)
 are independent Rust producers. The release is also a reference client. The
 private `bin/fai` installation includes a Fai compiler, its low-level adapter
@@ -44,7 +48,7 @@ host primitives. Runtime unit tests remain tests of that shared implementation.
 ## Reproduction
 
 Use a clean checkout with the seed and release commits in its history. First
-build the [native installation](README.md#native-client-qualification). Keep
+build the [native installation](https://github.com/Krzysztof-Cieslak/fai/blob/0075b33b5725de679e6591b7d5aba711d0ebabf8/bootstrap/README.md#native-client-qualification). Keep
 the same Rust toolchain, profile, SDK and linker. On Linux x86-64, with a
 GitHub CLI supporting `release verify`:
 
@@ -107,7 +111,7 @@ Eighteen symbol replies agree; the remaining one gives different provisional
 types for the invalid `let f x = f (x,x)`. These checks use the type rules
 as the authority. The private
 compiler additionally generalizes certain local functions, aliases and known
-partial applications. See [structural comparisons](README.md#comparing-the-compilers-own-types)
+partial applications. See [structural comparisons](https://github.com/Krzysztof-Cieslak/fai/blob/0075b33b5725de679e6591b7d5aba711d0ebabf8/bootstrap/README.md#comparing-the-compilers-own-types)
 for the exact limits of the compatibility claim.
 
 ## Writing code for both compilers
@@ -123,7 +127,7 @@ on Linux x86-64. The pinned seed and the published compiler agree on both.
   and preserves the output, including a single `once` line. While targeting
   both compilers, put the polymorphic callback at module scope or use a
   common layout.
-- The [driver comparison](../scripts/bootstrap_driver.py) uses the original
+- The [driver comparison](https://github.com/Krzysztof-Cieslak/fai/blob/0075b33b5725de679e6591b7d5aba711d0ebabf8/scripts/bootstrap_driver.py) uses the original
   `public lt : Int -> Int -> Bool` and `let lt = (<)` example. Both Rust
   producers accept `check` and then report `FAI7001` at `(<)` during `run`
   and `build`. The Fai compiler prints `lt` through JIT and AOT. Writing

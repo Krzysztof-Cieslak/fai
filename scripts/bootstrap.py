@@ -22,7 +22,6 @@ import bootstrap_functional
 import bootstrap_data
 import bootstrap_services
 import bootstrap_rebuild
-import bootstrap_qualification
 import bootstrap_sandbox
 import bootstrap_verify
 
@@ -368,22 +367,11 @@ def rebuild(profile, no_build):
     print(destination)
 
 
-def qualification(profile, no_build, part):
-    seed_exe, manifest, adapter, kit, metadata, linker = rebuild_inputs(profile, no_build)
-    report = bootstrap_qualification.read(OUT / "reports" / f"self-build-{profile}.json")
-    inputs, binaries, baseline = bootstrap_rebuild.restore(
-        ROOT, OUT, manifest, adapter, kit, metadata, linker, report)
-    oracle = rust_tools(profile)["bootstrap_oracle"]
-    bootstrap_qualification.run(ROOT, OUT, report, profile, part, seed_exe, inputs, binaries,
-                                baseline, oracle)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["seed", "check", "sdk", "reference", "compare",
                                             "inventory", "baseline", "syntax", "native", "queries",
-                                            "scalar", "functional", "data", "services", "self-build",
-                                            "qualify"])
+                                            "scalar", "functional", "data", "services", "self-build"])
     parser.add_argument("files", nargs="*", help="Fai sources for reference, two reports for compare")
     parser.add_argument("--profile", choices=compiler.PROFILES, default="ci")
     parser.add_argument("--no-build", action="store_true", help="require a cached seed")
@@ -391,13 +379,9 @@ def main():
     parser.add_argument("--test-with-candidate", action="store_true",
                         help="run compiler tests once using the newly built Fai compiler and current SDK")
     parser.add_argument("--candidate", type=Path, help="already checked fai-boot executable")
-    parser.add_argument("--part", choices=[*bootstrap_qualification.PARTS, "summary"],
-                        help="run one qualification check or revalidate all recorded evidence")
     args = parser.parse_args()
     if args.test_with_candidate and args.action != "check":
         parser.error("--test-with-candidate requires check")
-    if args.part and args.action != "qualify":
-        parser.error("--part requires qualify")
     if args.fai and args.action not in {"check", "queries", "scalar", "functional", "data", "services"}:
         parser.error("--fai requires check, queries, scalar, functional, data or services")
     if args.candidate and args.action not in {"syntax", "native", "scalar", "functional", "data", "services"}:
@@ -425,9 +409,6 @@ def main():
         parser.error("unexpected file arguments")
     if args.action == "self-build":
         rebuild(args.profile, args.no_build)
-        return
-    if args.action == "qualify":
-        qualification(args.profile, args.no_build, args.part)
         return
     if args.action == "sdk":
         print(sdk(args.profile))

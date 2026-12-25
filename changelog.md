@@ -4,6 +4,9 @@
 
 ### Changed
 
+- Retired the Rust compiler test replay and archive scripts. The Fai fault
+  checks read the reviewed case links directly. Historical reproductions
+  use the matching comparison checkout linked in `bootstrap/README.md`.
 - Intermediate pull requests in native GitHub stacks run lint and affected
   Linux suites. The lowest unmerged PR and the top retain macOS and Windows
   coverage. The top and full reruns include both the immediate diff and all
