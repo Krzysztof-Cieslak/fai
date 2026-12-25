@@ -55,8 +55,10 @@ surrogate pair becomes one Unicode scalar. Errors carry a zero-based byte
 
 `Json.parseWith` and `parseBytesWith` take `{ maxDepth : Int }` first. The
 default is 256 open containers. Zero allows scalar documents only; negative
-limits return an error. Parsing and rendering use explicit heap frames, so
-raising this limit does not consume a native stack frame per container.
+limits return an error. Parsing and pretty printing use explicit container
+stacks. Compact rendering walks siblings in an index loop and uses the
+explicit stack after 32 nested containers. The native stack stays bounded
+when the depth limit is raised.
 
 `Json.toString` renders compact JSON. `Json.toPrettyString` uses two-space
 indentation and no final newline. Both preserve object member order, duplicate
