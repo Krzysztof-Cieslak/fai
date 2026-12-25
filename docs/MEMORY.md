@@ -2478,6 +2478,10 @@ server:
   `Result _ String` (built by the runtime, the standard two-cell representation).
   TCP/UDP port arguments are decoded as full signed Ints and checked in 0..65535
   before narrowing or doing network work. Bind/listen retain ephemeral port zero.
+  On Linux, the bound TCP listener requests the kernel's configured maximum
+  backlog before registration. This accommodates bursts while a server
+  dispatches previously accepted connections. The process never changes
+  the network namespace's `somaxconn` setting.
   A successfully registered socket immediately has a lifetime owner, including
   while a non-blocking connection is still pending. Failure or cancellation drops
   that owner and removes the reactor's source-table entry; successful completion

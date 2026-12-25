@@ -793,6 +793,8 @@ between writes so large HTTPS payloads keep bounded TLS buffering.
 TCP and UDP port arguments must be in `0..65535`; invalid signed or full-width
 Ints return `Err` before network activity. Port zero still requests an ephemeral
 port for listen/bind operations.
+On Linux, `Net.listen` uses the network namespace's `somaxconn` limit for
+connections waiting to be accepted. Active connections remain independent.
 
 `Net.connect` retains all resolved addresses and tries them in resolver order,
 releasing each failed socket/registration before the next attempt. Cancellation

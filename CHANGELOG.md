@@ -16,6 +16,8 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- On Linux, TCP listeners now use the kernel's configured accept backlog so
+  larger connection bursts can queue while the server dispatches clients.
 - Completed `Clock.sleep` calls no longer scan pending timers. Cancellation
   removes one registration, and only a new earliest deadline wakes the poll.
 - The concurrency benchmark checks mixed HTTP/1.1 requests across 64

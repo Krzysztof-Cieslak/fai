@@ -543,6 +543,23 @@ fn take_port(port: Value) -> Result<u16, &'static str> {
     u16::try_from(value).map_err(|_| "port must be in 0..65535")
 }
 
+fn bind_listener(addr: SocketAddr) -> io::Result<TcpListener> {
+    let listener = TcpListener::bind(addr)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        // Linux allows listen to change an existing backlog. Ask the kernel
+        // to clamp it to this network namespace's somaxconn before publishing
+        // the socket. Mio's portable default queues only 128 pending accepts.
+        // SAFETY: the live listener owns a bound TCP socket throughout the call.
+        if unsafe { libc::listen(listener.as_raw_fd(), libc::c_int::MAX) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(listener)
+}
+
 /// `Net.listen`: bind and listen on `0.0.0.0:port` (port `0` picks a free one).
 /// Returns `Result Listener String`. The port is a checked uniform `Int`.
 #[unsafe(no_mangle)]
@@ -552,7 +569,7 @@ pub extern "C" fn fai_net_listen(port: Value) -> Value {
         Err(error) => return err_result(error),
     };
     let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, p));
-    match TcpListener::bind(addr) {
+    match bind_listener(addr) {
         Ok(mut sock) => match register(&mut sock) {
             Ok(src) => {
                 ok_result(net_handle_value(NetObject::Listener { sock: Mutex::new(sock), src }))
@@ -2663,6 +2680,46 @@ mod tests {
             crate::fai_drop(result);
             v
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn tcp_listener_honors_the_kernel_accept_backlog() {
+        use std::os::fd::AsRawFd;
+
+        let _guard = crate::tests::lock();
+        let limit: u32 = std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: Net.listen returns a boxed Result containing the listener.
+        let listener = unsafe { unwrap_ok(fai_net_listen(imm(0))) };
+        let backlog = {
+            let object = net_of(listener);
+            let NetObject::Listener { sock, .. } = &**object else { unreachable!() };
+            let socket = sock.lock().unwrap();
+            // Linux reports the actual maximum pending queue in tcpi_sacked
+            // on a listening socket. This avoids racing a burst of clients.
+            let mut info = MaybeUninit::<libc::tcp_info>::zeroed();
+            let mut len = size_of::<libc::tcp_info>() as libc::socklen_t;
+            // SAFETY: the live socket is locked. Both output pointers refer
+            // to writable storage of the supplied size for this call.
+            let result = unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    libc::TCP_INFO,
+                    info.as_mut_ptr().cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(result, 0, "{}", io::Error::last_os_error());
+            // SAFETY: tcp_info contains integer fields, initially zeroed.
+            unsafe { info.assume_init().tcpi_sacked }
+        };
+        fai_net_close(listener);
+        assert_eq!(backlog, limit);
     }
 
     #[test]
