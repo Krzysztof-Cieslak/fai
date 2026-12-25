@@ -27,7 +27,7 @@ files, creates a version-bump commit, pushes `main`, or force-moves a tag.
 4. Merge the preparation PR through the normal required checks. Record its exact
    merged commit. The workflow only accepts commits already on `main`.
 5. Publish the chosen compiler first using [RELEASING.md](RELEASING.md).
-   The examples below use the stable **0.2.0** compiler.
+   The examples below use the published **0.2.0** compiler for those package versions.
 
 Package requirements describe compatibility; `compiler_version` identifies the
 one exact published compiler used for qualification. The workflow verifies its

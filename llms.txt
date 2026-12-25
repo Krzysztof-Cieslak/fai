@@ -8,8 +8,8 @@ write a single line.
 
 > This file is for **using** the language (writing `.fai` programs). It is **not**
 > the guide for working on the Fai compiler itself — that is `AGENTS.md`. If you
-> were asked to modify the Fai compiler in `compiler/src/` or its native host
-> and runtime in `crates/`, start with `AGENTS.md`.
+> were asked to modify the Fai compiler in `compiler/src/`, its tools in
+> `compiler/host/`, or the native components in `crates/`, start with `AGENTS.md`.
 
 Fai source files end in `.fai`. There is exactly one canonical way to format a
 program (`fai fmt` enforces it), so prefer the shapes shown here verbatim.
@@ -23,17 +23,19 @@ Use `fai toolchain install VERSION` and `fai toolchain pin VERSION` for an exact
 project compiler, and `fai toolchain which` to explain selection. Missing compilers
 are installed explicitly; ordinary compilation never downloads a toolchain.
 
-Fai 0.2.0 is the final Rust compiler and remains stable. The published
-`0.3.0-alpha` compiler is self-hosted and uses native host tools. To admit that
-exact prerelease alongside 0.2.x, write `fai-version = "^0.2.0 || 0.3.0-alpha"`.
+Fai 0.3.0 is the first stable self-hosted compiler. When upgrading from 0.2.0
+or 0.3.0-alpha, run `fai installer upgrade` before `fai upgrade`. Check project
+pins with `fai toolchain which`. Use `fai-version = "^0.3.0"` for 0.3.x or
+`fai-version = "^0.2.0 || ^0.3.0"` for both stable lines. Add `|| 0.3.0-alpha`
+only if the project also supports that exact prerelease.
 An explicit `*` excludes prereleases; an omitted `fai-version` lets a local
 project use the selected compiler. Published dependencies retain their own
-requirements. Use the in-tree `packages/` workspace for alpha package work.
-In the alpha, local functions, aliases and known partial applications can
+requirements. Use the in-tree `packages/` workspace with Fai 0.3.0.
+In 0.3.0, local functions, aliases and known partial applications can
 generalize over record rows. See `samples/LocalRows.fai` for an example with
 two different record layouts. A computed local data value still has one type.
 
-For Fai 0.2.x use `web` 0.2.0 and the other maintained source packages at
+For Fai 0.2.x use `web` 0.2.x and the other maintained source packages at
 0.1.1. Those 0.1.1 releases also support Fai 0.1.x. Add one with, for example,
 `fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json
 --as json --version '^0.1.1'`, then `import json.Json`. Each package's README

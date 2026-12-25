@@ -22,16 +22,13 @@ straightforward to generate, quick to iterate on, and practical to run.
 
 ## Install
 
-The stable channel uses **0.2.0**, the final
-[Rust compiler](https://github.com/Krzysztof-Cieslak/fai-old). The published
-**0.3.0-alpha** compiler is self-hosted and builds this checkout. The
-checkout also implements the [launcher, CLI, package manager, language
-server and daemon](compiler/README.md#installed-tools), SDK exporter and
-[benchmark runner](benchmarks/) in Fai. Rust is confined to the
-[runtime](crates/fai-runtime/) and [Cranelift adapter](crates/fai-clif-adapter/).
-See [building from source](docs/DEVELOPMENT.md#building-the-self-hosted-compiler)
-to try these changes, or [installation](docs/INSTALLATION.md) for exact releases.
-The commands below follow the stable channel.
+**Fai 0.3.0** is the first stable release built with the self-hosted compiler.
+The [launcher, CLI, package manager, language server and daemon](compiler/README.md#installed-tools),
+SDK exporter and [benchmark runner](benchmarks/) are also written in Fai.
+Only the [runtime](crates/fai-runtime/) and
+[Cranelift adapter](crates/fai-clif-adapter/) use Rust.
+
+The commands below install the latest stable release.
 
 Linux and macOS:
 
@@ -52,8 +49,13 @@ new shell after installation so `fai` is on your PATH. See the
 building standalone native executables also requires the platform's linker and
 development tools.
 
-Use `fai upgrade` for the compiler, `fai installer upgrade` for the launcher,
-and `fai update` for project dependencies.
+**Upgrading from 0.2.0 or the alpha?** Run `fai installer upgrade` first,
+then `fai upgrade`. Existing project pins stay in effect. See
+[upgrading to 0.3.0](docs/INSTALLATION.md#upgrading-to-fai-030) for package
+compatibility and rollback. `fai update` updates project dependencies.
+The [original Rust compiler](https://github.com/Krzysztof-Cieslak/fai-old)
+is archived. To build the current compiler, follow the
+[source build guide](docs/DEVELOPMENT.md#building-the-self-hosted-compiler).
 
 ## Hello, Fai
 
@@ -102,17 +104,28 @@ Passing a property test is evidence, not a proof for every possible input.
 
 ### Use a published package
 
-From any working directory, create a project and add the JSON library. You do
-not need to clone the Fai repository:
+The published `json` 0.1.1 supports Fai 0.1.x and 0.2.x. Install 0.2.0
+alongside 0.3.0 and pin just this project to it. You need Git, and you can
+start from any directory outside a pinned project:
+
+```sh
+fai toolchain install 0.2.0
+fai +0.2.0 init hello-json
+cd hello-json
+fai toolchain pin 0.2.0
+fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json --as json --version '^0.1.1'
+```
+
+`--subdir packages/json` selects the JSON package inside the remote repository.
+
+To use the same example with **Fai 0.3.0**, start beside a checkout of
+this repository named `fai` and use its local JSON package instead:
 
 ```sh
 fai init hello-json
 cd hello-json
-fai add https://github.com/Krzysztof-Cieslak/fai.git --subdir packages/json --as json --version '^0.1.1'
+fai add --path ../fai/packages/json
 ```
-
-`--subdir packages/json` selects the JSON package inside the **remote repository**,
-not a local directory.
 
 Replace `src/Main.fai` with:
 
@@ -128,10 +141,9 @@ public main : Runtime -> Unit / { Console }
 let main runtime = runtime.console.writeLine (Json.toString greeting)
 ```
 
-Run `fai run` to print `{"message":"Hello, Fai!"}`. This fetches a
-published dependency from Git; no library source copying is needed. The
-[complete example](samples/published-json/) includes a lockfile and can also be
-checked, tested, and compiled to a native executable.
+Run `fai run` to print `{"message":"Hello, Fai!"}`. The
+[complete published-package example](samples/published-json/) includes
+a lockfile for `json` 0.1.1.
 
 Explore the [language examples](samples/) for unions, records, interfaces,
 concurrency, and more.
@@ -246,8 +258,10 @@ file I/O, networking, HTTP/TLS, and date/time types. Optional
 - [Command-line parsing](packages/cli/) and [terminal interfaces](packages/tui/).
 - [LLM clients and a coding-assistant example](packages/llm/README.md#coding-assistant).
 
-Packages are declared in `fai.toml` and imported explicitly. For Fai 0.2.x,
-use `web` 0.2.0 and the other libraries' 0.1.1 releases. Projects on Fai 0.1.x
+Packages are declared in `fai.toml` and imported explicitly. Fai 0.3.0
+supports the [in-tree package workspace](packages/README.md). Published
+packages keep their original compiler requirements. For Fai 0.2.x,
+use `web` 0.2.x and the other libraries' 0.1.1 releases. Projects on Fai 0.1.x
 can use `web` 0.1.0 and the other libraries at 0.1.1. See the
 [package guide](docs/PACKAGES.md) to add dependencies and each package's README
 for its installation command and changelog.

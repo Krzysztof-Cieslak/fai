@@ -11,12 +11,13 @@ changes are excluded. CI checks the actual PR/base diff, including deletions and
 renames. Use Added, Changed, Fixed, or Removed headings as appropriate, and include
 migration instructions for breaking changes.
 
-Prepare on a feature branch:
+Prepare on a feature branch. The examples use the 0.3.0 release; substitute
+the requested version for a new release.
 
 ```sh
 git fetch origin
-git switch -c prepare-v0.3.0-alpha origin/main
-python3 scripts/release.py prepare 0.3.0-alpha
+git switch -c release/0.3.0 origin/main
+python3 scripts/release.py prepare 0.3.0
 ```
 
 `prepare` also accepts `major`, `minor`, or `patch` from a stable workspace version.
@@ -36,7 +37,7 @@ releases still require all Unreleased entries to be promoted.
 Review and commit the edits, then validate:
 
 ```sh
-python3 scripts/release.py validate --version 0.3.0-alpha
+python3 scripts/release.py validate --version 0.3.0
 ```
 
 Validation requires a clean checkout, matching Cargo versions and lock records,
@@ -50,19 +51,19 @@ To qualify a prepared commit without publishing, dispatch a **build-only**
 run from a branch that contains the self-hosted release workflow:
 
 ```sh
-gh workflow run release.yml --ref BRANCH -f version=0.3.0-alpha -f source_ref=COMMIT -F build_only=true
+gh workflow run release.yml --ref BRANCH -f version=0.3.0 -f source_ref=COMMIT -F build_only=true
 ```
 
 This checks all six installations and compares their compiler semantics in
-`verified-matrix`. It creates no tag or release. Fai 0.2.0 stays stable;
-stable 0.3.0 is reserved for completion of the tooling migration to Fai.
+`verified-matrix`. It creates no tag or release and leaves the stable
+download channel unchanged.
 
 ## Dispatch and monitor publication
 
 Use a clean checkout of the exact merged release commit:
 
 ```sh
-python3 scripts/release.py dispatch --version 0.3.0-alpha --source-ref COMMIT
+python3 scripts/release.py dispatch --version 0.3.0 --source-ref COMMIT
 gh run watch RUN_ID --exit-status
 ```
 
@@ -74,7 +75,7 @@ that request ID before dispatching again.
 The equivalent direct operation is:
 
 ```sh
-gh workflow run release.yml --ref main -f version=0.3.0-alpha -f source_ref=COMMIT
+gh workflow run release.yml --ref main -f version=0.3.0 -f source_ref=COMMIT
 ```
 
 The Actions UI accepts the same `version` and `source_ref` inputs. The latter
@@ -106,7 +107,7 @@ To diagnose a candidate on one native host before merging, dispatch the workflow
 from that branch with `build_only=true` and an optional `qualification_target`:
 
 ```sh
-gh workflow run release.yml --ref BRANCH -f version=0.3.0-alpha -f source_ref=COMMIT -F build_only=true -f qualification_target=aarch64-pc-windows-msvc
+gh workflow run release.yml --ref BRANCH -f version=0.3.0 -f source_ref=COMMIT -F build_only=true -f qualification_target=aarch64-pc-windows-msvc
 ```
 
 Build-only runs retain artifacts and execute native qualification; tag creation,
@@ -195,7 +196,7 @@ Prereleases are opt-in. Stable Latest promotion is serialized and compares SemVe
 so publishing an older maintenance line does not replace a newer stable release.
 
 ```sh
-python3 scripts/release.py verify --version 0.3.0-alpha
+python3 scripts/release.py verify --version 0.3.0
 ```
 
 Verification checks source identity, asset completeness and digests, release
