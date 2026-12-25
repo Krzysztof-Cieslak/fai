@@ -13,6 +13,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
 
 from client_packages import Project, write
@@ -93,6 +94,22 @@ class Daemon(Project):
     def stop(self):
         return self.invoke("daemon", "stop").stdout
 
+    def cleanup(self):
+        self.stop()
+        if os.name == "nt":
+            # The daemon process itself can still be exiting after closing
+            # the listener. Windows holds its inherited current directory
+            # until exit, even once all idle compilers have been reaped.
+            deadline = time.monotonic() + 15
+            while True:
+                try:
+                    self.workspace.rename(self.root / "stopped")
+                    break
+                except PermissionError as error:
+                    if error.winerror not in (5, 32) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+
     def compare(self, *args, code=0):
         direct = self.invoke("--no-daemon", "--message-format=json", *args, code=code)
         warm = self.invoke("--message-format=json", *args, code=code)
@@ -145,6 +162,18 @@ class Daemon(Project):
             for result in commands:
                 assert result.result().stdout == expected.stdout
         assert int(re.search(r"peak concurrency: (\d+)", self.status())[1]) >= 2
+
+    def retire_workers(self):
+        temp = self.root / "compiler-temp"
+        temp.mkdir()
+        self.env.update(TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp))
+        write(self.source, HELLO)
+        self.invoke("check", "--no-examples")
+        self.invoke("--no-local", "check", "--no-examples")
+        folders = [path for path in temp.iterdir() if (path / "work").is_dir()]
+        assert len(folders) == 2, folders
+        assert b"stopped" in self.stop()
+        assert not any(path.exists() for path in folders), folders
 
     def large_report(self):
         write(self.source, HELLO)
@@ -337,7 +366,7 @@ let tests = Test.describe "effects" [Test.test "record" record, Test.test "hold"
             assert b"running in-process" in output.stderr and output.stdout == b"hello\n"
 
 
-CASES = ("revisions", "parallel", "large_report", "tap", "idle", "duplex", "timeout", "streamed_test", "disconnect",
+CASES = ("revisions", "parallel", "retire_workers", "large_report", "tap", "idle", "duplex", "timeout", "streamed_test", "disconnect",
          "lost_run", "lost_test", "fallback")
 
 
@@ -354,7 +383,7 @@ def main():
                 getattr(daemon, name)()
                 print("Daemon:", name, "passed", flush=True)
             finally:
-                daemon.stop()
+                daemon.cleanup()
 
 
 if __name__ == "__main__":

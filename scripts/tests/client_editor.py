@@ -284,12 +284,30 @@ def protocol(client, root):
         assert "String" in editor.hover(uri, 1, 4)
 
 
+def immediate_exit(client, root):
+    write(root / "fai.toml", package("shutdown"))
+    write(root / "src/Main.fai", "module Main\nexample: true\n")
+    project = Project(client, root)
+    project.run(root, "resolve", "--offline")
+    lock = (root / "fai.lock").read_bytes()
+    messages = [
+        {"id": 1, "method": "initialize", "params": {"rootUri": root.as_uri(), "capabilities": {}}},
+        {"method": "initialized", "params": {}},
+        {"id": 2, "method": "shutdown", "params": None},
+        {"method": "exit", "params": None},
+    ]
+    result = subprocess.run([client, "lsp", "-C", root], cwd=root, env=project.env,
+                            input=b"".join(map(frame, messages)), capture_output=True, timeout=45)
+    assert result.returncode == 0 and b'"capabilities"' in result.stdout and b'"id":2' in result.stdout, result
+    assert (root / "fai.lock").read_bytes() == lock
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fai", type=Path, required=True)
     parser.add_argument("--only")
     args = parser.parse_args()
-    for case in [workspace, protocol, restoration, pending]:
+    for case in [workspace, protocol, restoration, pending, immediate_exit]:
         if not args.only or case.__name__ == args.only:
             with tempfile.TemporaryDirectory(prefix="fai-editor-") as directory:
                 case(args.fai.resolve(), Path(directory).resolve())

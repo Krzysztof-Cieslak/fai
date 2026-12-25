@@ -133,6 +133,10 @@ let dispatch service stream started args action =
   | Json.String "Close" -> Ok false
   | Json.String "Discard" -> Ok true
   | Json.String "Shutdown" ->
+    // Idle compilers hold their workspace as the process working directory.
+    // Reap them before acknowledging shutdown. Active requests release their
+    // own workers when their connections finish.
+    let retired = WarmWorkspace.close service.call.app service.pool
     let sent = LocalFrames.terminal stream (Json.String "Ok")
     let stopped = HostCell.update service.state (fun state -> { state with stopping = true })
     Ok false
