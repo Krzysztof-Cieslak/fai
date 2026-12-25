@@ -614,6 +614,11 @@ Optimized runtime retry loops must not retain a worker's thread-local cell addre
 across a suspension: a resumed task may be on another worker. Cancellation and
 waiter registration therefore observe the resuming worker's task context.
 
+Unix workers share at most 32 spare coroutine stacks through the active-task
+lock. Only a returned coroutine can surrender its stack; a parked task keeps
+its own stack and a new task gets a fresh coroutine and yielder. The final
+task releases the spare mappings before signalling quiescence.
+
 Cancellation tracks children through weak references. Registration prunes in
 batches proportional to the number of surviving children; cancellation takes a
 fresh snapshot of all live children in registration order.

@@ -30,7 +30,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 #[cfg(not(windows))]
-use corosensei::{Coroutine, CoroutineResult, Yielder};
+use corosensei::{Coroutine, CoroutineResult, Yielder, stack::DefaultStack};
 #[cfg(windows)]
 #[path = "windows_coroutine.rs"]
 mod windows_coroutine;
@@ -355,6 +355,35 @@ fn register_child(child: &Arc<Task>) {
 // The global scheduler.
 // ---------------------------------------------------------------------------
 
+/// Finished stacks can move from any worker back to the task creator. Keep
+/// their guard pages and cap the number of idle mappings across the pool.
+#[cfg(not(windows))]
+const SPARE_STACKS: usize = 32;
+
+#[derive(Default)]
+struct Activity {
+    live: usize,
+    #[cfg(not(windows))]
+    spares: Vec<DefaultStack>,
+}
+
+impl Activity {
+    fn finish(&mut self, completed: SendCoro) {
+        #[cfg(not(windows))]
+        if self.live > 1 && self.spares.len() < SPARE_STACKS {
+            self.spares.push(completed.0.into_stack());
+        } else {
+            drop(completed);
+            if self.live == 1 {
+                self.spares.clear();
+            }
+        }
+        #[cfg(windows)]
+        drop(completed);
+        self.live -= 1;
+    }
+}
+
 struct Scheduler {
     injector: Injector<Arc<Task>>,
     stealers: Vec<Stealer<Arc<Task>>>,
@@ -368,7 +397,7 @@ struct Scheduler {
     /// the heap is quiescent before its caller (a program's exit-time leak check)
     /// observes it — a task's final drops run on its worker *after* the awaiter is
     /// woken, so waiting only for the root's completion would race that cleanup.
-    active: Mutex<usize>,
+    active: Mutex<Activity>,
     quiescent: Condvar,
 }
 
@@ -411,7 +440,7 @@ fn build_scheduler() -> Scheduler {
         idle: Mutex::new(0),
         signal: Condvar::new(),
         shutdown: AtomicBool::new(false),
-        active: Mutex::new(0),
+        active: Mutex::new(Activity::default()),
         quiescent: Condvar::new(),
     }
 }
@@ -620,14 +649,14 @@ fn run_task(task: &Arc<Task>) -> bool {
             // Keep the coroutine so the next resume continues it.
         }
         CoroutineResult::Return(()) => {
-            // Drop the coroutine (and its stack) now, while still on this worker, so
-            // all of the task's final cleanup happens before it is counted finished.
-            *guard = None;
+            // Only a returned coroutine has released all its stack frames.
+            // A stale wake must see None even if a new task takes the stack.
+            let completed = guard.take().expect("returned coroutine");
             drop(guard);
             let sched = scheduler();
             let mut active = sched.active.lock().expect("active lock");
-            *active -= 1;
-            if *active == 0 {
+            active.finish(completed);
+            if active.live == 0 {
                 sched.quiescent.notify_all();
             }
         }
@@ -640,7 +669,7 @@ fn make_task(
     body: Box<dyn FnOnce() -> Value + Send>,
     on_done: Box<dyn FnOnce(Value) + Send>,
 ) -> Arc<Task> {
-    let coro = Coroutine::new(move |yielder: &Yielder<(), Suspend>, ()| {
+    let entry = move |yielder: &Yielder<(), Suspend>, ()| {
         let y = std::ptr::from_ref(yielder);
         CURRENT_YIELDER.with(|c| c.set(y));
         // Publish the yielder so `run_task` can re-establish it on later resumes
@@ -653,7 +682,18 @@ fn make_task(
         unsafe { (*task).yielder.store(y.cast_mut(), Ordering::Relaxed) };
         let result = body();
         on_done(result);
-    });
+    };
+    // Count the task before publication. Only the spare lookup shares this
+    // lock; allocate a fresh stack and initialize the coroutine outside it.
+    let mut active = scheduler().active.lock().expect("active lock");
+    active.live += 1;
+    #[cfg(not(windows))]
+    let spare = active.spares.pop();
+    drop(active);
+    #[cfg(not(windows))]
+    let coro = Coroutine::with_stack(spare.unwrap_or_default(), entry);
+    #[cfg(windows)]
+    let coro = Coroutine::new(entry);
     Arc::new(Task {
         coro: Mutex::new(Some(SendCoro(coro))),
         yielder: AtomicPtr::new(std::ptr::null_mut()),
@@ -838,9 +878,6 @@ fn spawn_tracked(
         state: Mutex::new(HandleState { done: false, result: 0, awaiters: Vec::new() }),
         task: Mutex::new(Weak::new()),
     });
-    // Count the task live before it can run (a worker must not finish and
-    // decrement before this increment).
-    *scheduler().active.lock().expect("active lock") += 1;
     let done_handle = Arc::clone(&handle);
     let task = make_task(
         body,
@@ -936,7 +973,7 @@ pub fn block_on_cancellable(
     let sched = scheduler();
     {
         let mut active = sched.active.lock().expect("active lock");
-        while *active != 0 {
+        while active.live != 0 {
             active = sched.quiescent.wait(active).expect("quiescent wait");
         }
     }
@@ -1637,6 +1674,54 @@ mod tests {
         assert!(poll_due(64, false));
     }
 
+    #[cfg(not(windows))]
+    mod stacks {
+        use super::*;
+        use corosensei::stack::Stack;
+
+        fn returned(stack: DefaultStack) -> SendCoro {
+            let mut coro = Coroutine::with_stack(stack, |_, ()| ());
+            assert!(matches!(coro.resume(()), CoroutineResult::Return(())));
+            SendCoro(coro)
+        }
+
+        #[test]
+        fn a_completed_stack_can_run_a_new_suspending_body_on_another_thread() {
+            let mut activity = Activity { live: 2, ..Activity::default() };
+            let first = DefaultStack::default();
+            let base = first.base();
+            let completed = std::thread::spawn(move || returned(first)).join().unwrap();
+            activity.finish(completed);
+            let stack = activity.spares.pop().unwrap();
+            assert_eq!(stack.base(), base);
+            let mut second = Coroutine::with_stack(stack, |y, ()| {
+                y.suspend(21);
+                42
+            });
+            assert!(matches!(second.resume(()), CoroutineResult::Yield(21)));
+            assert!(matches!(second.resume(()), CoroutineResult::Return(42)));
+        }
+
+        #[test]
+        fn spare_capacity_is_bounded_across_a_burst() {
+            let mut activity = Activity { live: SPARE_STACKS + 3, ..Activity::default() };
+            while activity.live > 1 {
+                activity.finish(returned(DefaultStack::default()));
+            }
+            assert_eq!(activity.spares.len(), SPARE_STACKS);
+        }
+
+        #[test]
+        fn quiescence_releases_all_spares() {
+            let mut activity = Activity { live: 2, ..Activity::default() };
+            activity.finish(returned(DefaultStack::default()));
+            assert_eq!(activity.spares.len(), 1);
+            activity.finish(returned(DefaultStack::default()));
+            assert!(activity.spares.is_empty());
+            assert_eq!(activity.live, 0);
+        }
+    }
+
     #[test]
     fn migrated_task_reads_the_resuming_threads_context() {
         use std::sync::Barrier;
@@ -1653,7 +1738,6 @@ mod tests {
 
         let result = Arc::new(AtomicI64::new(0));
         let done = Arc::clone(&result);
-        *scheduler().active.lock().unwrap() += 1;
         let task = make_task(
             Box::new(body),
             Box::new(move |value| {
