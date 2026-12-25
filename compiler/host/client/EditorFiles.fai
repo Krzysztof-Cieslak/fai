@@ -1,0 +1,194 @@
+module EditorFiles
+
+internal type Documents = { byId : Dict Int String, byUri : Dict String SourceView.Source }
+
+internal fromUri : String -> Option Path
+let fromUri uri =
+  let prefix = String.toLower (String.take 7 uri)
+  let slash = String.drop 7 uri
+  if prefix <> "file://" || String.contains slash "?" || String.contains slash "#" then
+    None
+  else
+    let path =
+      if String.take 1 slash = "/" then
+        Some slash
+      else if String.toLower (String.take 10 slash) = "localhost/" then
+        Some (String.drop 9 slash)
+      else if Host.windows then Some ("//" ++ slash) else None
+    let native text =
+      let decoded = Url.decodeComponent text
+      let name =
+        if Host.windows && String.take 1 decoded = "/" && String.substring 2 1 decoded = ":" then
+          String.drop 1 decoded
+        else
+          decoded
+      match Host.path name with
+      | Ok file -> if Path.isAbsolute file then Some (Path.normalize file) else None
+      | Err _ -> None
+    Option.andThen native path
+
+internal toUri : Path -> String
+let toUri path = PublishGit.fileUrl path
+
+let pieces source =
+  let name = Bytes.fromString source.input.label
+  [
+    SourceView.little (Bytes.length name),
+    name,
+    SourceView.little (Bytes.length source.bytes),
+    source.bytes
+  ]
+
+let location standard =
+  let sorted = List.sortBy (fun a b -> compare a.input.label b.input.label) standard
+  Host.hex (Crypto.blake3 (Bytes.concatMany (List.concatMap pieces sorted)))
+
+materialize : Host.App -> Path -> SourceView.Source -> Result (String * SourceView.Source) String / { Concurrency, FileSystem, SystemHost.System }
+let materialize app folder source =
+  let name = String.drop 6 source.input.label
+  if not source.standard || not (HostFiles.safeRelative name) then
+    Err "invalid embedded source path"
+  else
+    let path = Host.child folder name
+    let existing = HostFiles.kind app.fs path = Ok FileSystem.RegularFile
+    let same u = app.fs.readBytes path 16777216 = Ok source.bytes
+    let saved =
+      if existing && same () then
+        Ok ()
+      else
+        let writable =
+          if Host.windows && existing then app.system.setPermissions path 0o644 else Ok ()
+        let write = writable |> Host.bind (fun _ -> HostFiles.publish app path source.bytes false)
+        if Result.isErr write && same () then Ok () else write
+    match saved |> Host.bind (fun _ -> app.system.setPermissions path 0o444) with
+    | Err error -> Err error
+    | Ok _ -> Result.map (fun file -> (toUri file, source)) (Host.file (app.fs.canonicalize path))
+
+internal standard : Host.App -> List SourceView.Source -> Result Documents String / { Concurrency, Env, FileSystem, SystemHost.System }
+let standard app sources =
+  let cache =
+    match app.env.get "FAI_CACHE_DIR" with
+    | Some path -> Host.path path
+    | None ->
+      Result.map (fun directory ->
+        Host.child directory "fai") (Host.file (app.fs.temporaryDirectory ()))
+  match cache with
+  | Err reason -> Err reason
+  | Ok base ->
+    let folder = Host.child (Host.child base ".lsp-std-sources") (location sources)
+    match Host.traverse (materialize app folder) sources with
+    | Err reason -> Err reason
+    | Ok entries ->
+      let byId = Dict.fromList (List.map (fun (uri, source) -> (source.id, uri)) entries)
+      Ok { byId = byId, byUri = Dict.fromList entries }
+
+internal path : FileSystem -> Path -> SourceView.Snapshot -> String -> Option Path / { FileSystem }
+let path fs root view uri =
+  match fromUri uri with
+  | None -> None
+  | Some file ->
+    if HostFiles.inside root file then
+      let relative = Result.withDefault file (Path.relativeTo root file)
+      Some (Path.normalize (Path.join view.plan.root relative))
+    else
+      let canonical = Result.withDefault file (fs.canonicalize file)
+      if HostFiles.inside view.plan.root canonical || List.member canonical view.plan.metadata || List.any (fun source ->
+        source.input.path = canonical) view.registry.files then
+        Some canonical
+      else
+        None
+
+internal source : FileSystem -> Path -> SourceView.Snapshot -> Documents -> String -> Option SourceView.Source / { FileSystem }
+let source fs root view docs uri =
+  match Dict.get uri docs.byUri with
+  | Some file -> Some file
+  | None ->
+    match path fs root view uri with
+    | None -> None
+    | Some file ->
+      let matching row = row.input.path = file
+      match List.find matching (SourceView.user view) with
+      | Some item -> Some item
+      | None -> List.find matching view.registry.files
+
+let ids set data =
+  match data with
+  | Json.Object fields ->
+    let next =
+      match (ToolData.get "source" data, ToolData.get "byteStart" data) with
+      | (Json.Number value, Json.Number _) ->
+        match JsonNumber.toInt value with
+        | Ok id -> if id >= 0 && id <= 4294967295 then Set.insert id set else set
+        | Err _ -> set
+      | _ -> set
+    Array.foldl (fun output (_, child) -> ids output child) next fields
+  | Json.Array items -> Array.foldl ids set items
+  | _ -> set
+
+internal snapshots : Path -> SourceView.Snapshot -> Documents -> Json.Value -> List Json.Value
+let snapshots root view docs data =
+  let wanted = ids Set.empty data
+  let files = List.append view.registry.standard view.registry.files
+  let selected = List.filter (fun file -> Set.member file.id wanted) files
+  let encode file =
+    let path = Host.child root file.input.label
+    let uri = Dict.getOr (toUri path) file.id docs.byId
+    ToolWire.object [
+      ("source", ToolWire.number file.id),
+      ("uri", Json.String uri),
+      ("text", Json.String (Option.withDefault "" (Bytes.toString file.bytes))),
+      ("readOnly", Json.Boolean file.input.readOnly)
+    ]
+  List.map encode (List.sortBy (fun a b -> compare a.id b.id) selected)
+
+internal diagnostic : Json.Value -> Json.Value
+let diagnostic row =
+  let primary = ToolData.get "primary" row
+  let field key = (key, ToolData.get key row)
+  ToolWire.object [
+    ("byteStart", ToolData.get "byteStart" primary),
+    ("byteEnd", ToolData.get "byteEnd" primary),
+    field "severity",
+    field "code",
+    field "message",
+    field "help"
+  ]
+
+let fallback point =
+  let zero n = ToolWire.number (if n > 0 then n - 1 else 0)
+  ToolWire.object [
+    ("line", zero (EditorJson.number "line" point)),
+    ("character", zero (EditorJson.number "column" point))
+  ]
+
+let group table item =
+  let site = ToolData.get "primary" item
+  let file = ToolData.text "file" site
+  let position key = (key, fallback (ToolData.get key site))
+  let details =
+    ToolData.replace "fallback" (ToolWire.object [
+      position "start",
+      position "end"
+    ]) (diagnostic item)
+  if String.take 1 file = "<" then
+    table
+  else
+    Dict.insert file (details :: Dict.getOr [] file table) table
+
+internal errors : FileSystem -> Path -> List Json.Value -> Json.Value / { FileSystem }
+let errors fs root issues =
+  let files = Dict.toList (List.foldl group Dict.empty issues)
+  let encode (file, rows) =
+    let path = Host.child root file
+    let contents = Result.toOption (fs.readFile path)
+    ToolWire.object [
+      ("uri", Json.String (toUri path)),
+      ("issues", ToolWire.array identity (List.reverse rows)),
+      ("text", ToolWire.option Json.String contents)
+    ]
+  let results = List.map encode files
+  ToolWire.object [
+    ("state", Json.String "failed"),
+    ("message", Json.String (CliDiagnostics.diagnostics false issues)),
+    ("files", ToolWire.array identity results)
+  ]

@@ -1,0 +1,32 @@
+module HostCell
+
+// A single-slot channel is a scoped owner. Keep the take/replace interval
+// cancellation-safe and pure; do slow I/O outside the update.
+internal opaque type Cell 'a = { channel : Channel 'a, concurrency : Concurrency }
+
+internal create : Concurrency -> 'a -> Cell 'a / { Concurrency }
+let create concurrency initial =
+  let channel = concurrency.channel 1
+  let sent = concurrency.send channel initial
+  { channel = channel, concurrency = concurrency }
+
+take : Cell 'a -> 'a / { Concurrency }
+let take cell =
+  match cell.concurrency.recv cell.channel with
+  | Some value -> value
+  | None -> take cell
+
+change : Cell 'a -> ('a -> 'a * 'b) -> Unit -> 'b / { Concurrency }
+let change cell update u =
+  let (next, output) = update (take cell)
+  let stored = cell.concurrency.send cell.channel next
+  output
+
+internal modify : Cell 'a -> ('a -> 'a * 'b) -> 'b / { Concurrency }
+let modify cell update = Wire.cleanup cell.concurrency (change cell update)
+
+internal update : Cell 'a -> ('a -> 'a) -> Unit / { Concurrency }
+let update cell f = modify cell (fun value -> (f value, ()))
+
+internal read : Cell 'a -> 'a / { Concurrency }
+let read cell = modify cell (fun value -> (value, value))

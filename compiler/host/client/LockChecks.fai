@@ -1,0 +1,120 @@
+module LockChecks
+
+let invalid path = path = "" || PackageNames.control path
+
+let checkDescriptor package =
+  match package.source.key with
+  | PackageGraph.Git _ _ ->
+    if package.checksum = None then
+      Err "Git package record is missing its immutable checksum"
+    else
+      Ok ()
+  | PackageGraph.Local path ->
+    if invalid path then
+      Err "invalid local package path"
+    else if Option.isSome package.checksum || package.released then
+      Err "a path source cannot claim immutable release bytes"
+    else
+      Ok ()
+
+let validatePackage package =
+  if package.id <> LockRecord.packageId package then
+    Err "package record identity does not match its descriptor"
+  else
+    checkDescriptor package
+
+let reach edges pending seen =
+  match pending with
+  | [] -> seen
+  | name :: rest ->
+    if Set.member name seen then
+      reach edges rest seen
+    else
+      reach edges (List.append (Dict.getOr [] name edges) rest) (Set.insert name seen)
+
+let prune edges pending degree =
+  match pending with
+  | [] -> Dict.isEmpty degree
+  | item :: rest ->
+    let subtract (todo, counts) target =
+      let left = Dict.getOr 0 target counts - 1
+      (if left = 0 then target :: todo else todo, Dict.insert target left counts)
+    let (more, counts) =
+      List.foldl subtract (rest, Dict.remove item degree) (Dict.getOr [] item edges)
+    prune edges more counts
+
+let branches packages members seen pending =
+  match pending with
+  | [] -> Ok ()
+  | item :: rest ->
+    let pair = (item.package, item.branch)
+    match Dict.get item.package packages with
+    | None -> Err "branch binding names an absent package"
+    | Some package ->
+      if not (Set.member item.package members) || Set.member pair seen || package.source.revision <> Some item.revision then
+        Err "branch binding conflicts with its selected source"
+      else
+        branches packages members (Set.insert pair seen) rest
+
+let edges root members seen outgoing degree roots pending =
+  match pending with
+  | [] ->
+    if Set.size (reach outgoing roots Set.empty) <> Set.size members then
+      Err "graph contains unreachable package records"
+    else
+      let ready = Dict.keys (Dict.filter (fun _ n -> n = 0) degree)
+      if prune outgoing ready degree then Ok () else Err "normal package dependency cycle"
+  | item :: rest ->
+    let source = if item.development then root else item.from
+    let name = (source, item.alias)
+    if not (Set.member item.to members) then
+      Err "dependency points outside its graph"
+    else if item.development && item.from <> "$root" then
+      Err "development edges must originate at the synthetic root"
+    else if not (Set.member source members) then
+      Err "dependency source is not a graph member"
+    else if Set.member name seen then
+      Err "duplicate active dependency alias"
+    else if item.development then
+      edges root members (Set.insert name seen) outgoing degree (item.to :: roots) rest
+    else
+      let next = Dict.insert source (item.to :: Dict.getOr [] source outgoing) outgoing
+      let counts = Dict.insert item.to (1 + Dict.getOr 0 item.to degree) degree
+      edges root members (Set.insert name seen) next counts roots rest
+
+internal validateGraph : LockRecord.File -> LockRecord.Graph -> Result Unit String
+let validateGraph lock graph =
+  let members = Set.fromList graph.packages
+  let selected = LockRecord.selected lock graph
+  let logical = Set.fromList (List.map (fun package -> package.logical) selected)
+  let baseline = Set.fromList (List.map (fun package -> package.logical) graph.baseline)
+  if invalid graph.root then
+    Err "invalid local package path"
+  else if graph.id <> LockRecord.graphId graph.root graph.target then
+    Err "duplicate or inconsistent graph identity"
+  else if lock.context = "shared" && (graph.baseHash <> None || not (List.isEmpty graph.baseline)) then
+    Err "shared graphs cannot carry a personal baseline"
+  else if Set.size members <> List.length graph.packages || not (Set.member graph.rootPackage members) then
+    Err "graph has duplicate members or a missing root"
+  else if List.length selected <> Set.size members then
+    Err "graph names an absent package"
+  else if Set.size logical <> Set.size members then
+    Err "one graph selects multiple instances of a logical package"
+  else if Set.size baseline <> List.length graph.baseline then
+    Err "duplicate shared baseline selection"
+  else
+    let degree = Dict.fromList (List.map (fun id -> (id, 0)) graph.packages)
+    match edges graph.rootPackage members Set.empty Dict.empty degree [
+      graph.rootPackage
+    ] graph.edges with
+    | Err error -> Err error
+    | Ok _ -> branches lock.packages members Set.empty graph.branches
+
+internal validate : LockRecord.File -> Result Unit String
+let validate lock =
+  if not (List.member lock.context ["shared", "local"]) then
+    Err "invalid lock context"
+  else
+    match Host.each validatePackage (Dict.values lock.packages) with
+    | Err error -> Err error
+    | Ok _ -> Host.each (validateGraph lock) (Dict.values lock.graphs)

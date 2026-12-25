@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Drive the installed client and its isolated workspace daemon over real OS pipes."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import socket
+import subprocess
+import tempfile
+import threading
+import xml.etree.ElementTree as ET
+
+from client_packages import Project, write
+
+
+ECHO = """module Main
+echo : Console -> Unit / { Console }
+let echo c =
+  match c.readLine () with
+  | Err e -> c.writeError e
+  | Ok None -> ()
+  | Ok (Some line) ->
+    let ignored = c.writeLine line
+    echo c
+public main : Runtime -> Unit / { Console }
+let main r = echo r.console
+"""
+HELLO = """module Main
+public main : Runtime -> Unit / { Console }
+let main r = r.console.writeLine "hello"
+"""
+
+
+def lines(pipe):
+    ready = queue.Queue()
+
+    def transfer():
+        for line in pipe:
+            ready.put(line.rstrip(b"\r\n"))
+        ready.put(None)
+
+    threading.Thread(target=transfer, daemon=True).start()
+    return lambda: ready.get(timeout=45)
+
+
+class Daemon(Project):
+    def __init__(self, client, root, endpoint):
+        super().__init__(client, root)
+        self.workspace = root / "workspace"
+        self.workspace.mkdir()
+        self.source = self.workspace / "Main.fai"
+        self.env.update(FAI_RUNTIME_DIR=str(endpoint), FAI_DAEMON_IDLE_TIMEOUT="90",
+                        FAI_RUN_TIMEOUT_MS="30000", RAYON_NUM_THREADS="2")
+
+    def command(self, *args):
+        return [self.client, "-C", self.workspace, "--color=never", *args]
+
+    def invoke(self, *args, code=0, data=b"", **settings):
+        process = subprocess.run(self.command(*args), cwd=self.workspace, env={**self.env, **settings},
+                                 input=data, capture_output=True, timeout=120)
+        assert process.returncode == code, (args, process.returncode, process.stdout[:1200], process.stderr[:1200])
+        assert b"running in-process" not in process.stderr or "FAI_RUNTIME_DIR" in settings
+        return process
+
+    @contextmanager
+    def spawn(self, *args):
+        child = subprocess.Popen(self.command(*args), cwd=self.workspace, env=self.env, stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            yield child
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait(timeout=20)
+            child.stdin.close()
+            child.stdout.close()
+            child.stderr.close()
+
+    def status(self):
+        return self.invoke("daemon", "status").stdout.decode()
+
+    def pid(self):
+        status = self.status()
+        match = re.search(r"pid (\d+), version .*, protocol 7,", status)
+        assert match and "compiler build:" in status, status
+        return int(match[1])
+
+    def stop(self):
+        return self.invoke("daemon", "stop").stdout
+
+    def compare(self, *args, code=0):
+        direct = self.invoke("--no-daemon", "--message-format=json", *args, code=code)
+        warm = self.invoke("--message-format=json", *args, code=code)
+        assert (direct.stdout, direct.stderr) == (warm.stdout, warm.stderr), (direct, warm)
+        return json.loads(warm.stdout)
+
+    def revisions(self):
+        assert "no daemon running" in self.status()
+        write(self.source, "module Main\nlet answer = Lib.value\n")
+        first = self.compare("check", "--no-examples", code=1)
+        assert first["diagnostics"][0]["code"] == "FAI2008"
+        pid = self.pid()
+        dependency = self.workspace / "Lib.fai"
+        write(dependency, "module Lib\npublic value : Int\nlet value = 7\n")
+        assert self.compare("check")["ok"]
+        self.compare("query", "type", "Main.answer")
+        self.compare("query", "symbols")
+        write(dependency, "module Lib\npublic value : Int\nlet value = true\n")
+        mismatch = self.compare("check", "--no-examples", code=1)
+        assert mismatch["diagnostics"][0]["primary"]["file"] == "Lib.fai"
+        dependency.unlink()
+        assert self.compare("check", "--no-examples", code=1) == first
+        write(self.source, "module Main\nlet x = " + "(" * 150 + "1" + ")" * 150 + "\n")
+        before = self.source.read_bytes()
+        assert self.compare("check", code=1)["diagnostics"][0]["code"] == "FAI1023"
+        self.invoke("fmt", code=1)
+        assert self.source.read_bytes() == before
+        write(self.source, "module Main\nlet x=1\n")
+        self.compare("fmt", "--check", code=1)
+        result = self.invoke("--message-format=json", "fmt")
+        assert json.loads(result.stdout)["changed"] == ["Main.fai"]
+        assert self.source.read_bytes() == b"module Main\n\nlet x = 1\n"
+        assert self.pid() == pid
+        assert re.search(r"commands served: [1-9]\d*", self.status())
+        for _ in range(3):
+            assert b"restarted" in self.invoke("daemon", "restart").stdout
+            previous, pid = pid, self.pid()
+            assert pid != previous
+        assert b"stopped" in self.stop()
+        assert b"no daemon running" in self.stop()
+
+    def parallel(self):
+        write(self.source, HELLO)
+        self.env["FAI_DAEMON_TEST_HOLD_MS"] = "400"
+        self.invoke("daemon", "start")
+        expected = self.invoke("check", "--no-examples", "--message-format=json", "--no-daemon")
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            commands = [workers.submit(self.invoke, "check", "--no-examples", "--message-format=json")
+                        for _ in range(4)]
+            for result in commands:
+                assert result.result().stdout == expected.stdout
+        assert int(re.search(r"peak concurrency: (\d+)", self.status())[1]) >= 2
+
+    def tap(self):
+        write(self.source, HELLO)
+        with self.spawn("daemon", "tap") as tap:
+            notice, frame = lines(tap.stderr), lines(tap.stdout)
+            assert b"tapping daemon traffic" in notice()
+            log = self.root / "protocol.log"
+            self.invoke("check", "--no-examples", "--protocol-log", log)
+            expected = [("->", "Initialize"), ("<-", "Result"), ("->", "Command"), ("<-", "Result")]
+            trace = log.read_text(encoding="utf-8").splitlines()
+            assert len(trace) == len(expected), trace
+            for logged, (direction, key) in zip(trace, expected, strict=True):
+                line = frame().decode()
+                connection, arrow, body = line.split(" ", 2)
+                assert connection.startswith("#") and arrow == direction and key in json.loads(body), line
+                assert logged.startswith(arrow + " ") and json.loads(logged[3:]) == json.loads(body)
+            self.stop()
+            assert tap.wait(timeout=20) == 0
+
+    def idle(self):
+        self.env.update(FAI_DAEMON_IDLE_TIMEOUT="1", FAI_DAEMON_TEST_HOLD_MS="1600")
+        write(self.source, HELLO)
+        self.invoke("check", "--no-examples")
+        self.pid()
+        with self.spawn("daemon", "tap") as tap:
+            assert b"tapping daemon traffic" in lines(tap.stderr)()
+            assert tap.wait(timeout=20) == 0
+            assert tap.stdout.read() == b""
+        assert "no daemon running" in self.status()
+
+    def duplex(self):
+        write(self.source, ECHO)
+        with self.spawn("run", "Main.fai") as process:
+            read = lines(process.stdout)
+            for line in ("hello", "second🌍", ""):
+                process.stdin.write((line + "\n").encode())
+                process.stdin.flush()
+                assert read() == line.encode()
+            process.stdin.close()
+            assert process.wait(timeout=20) == 0
+        data = (("x" * 8191 + "🌍\n") * 64 + "zażółć\nlast").encode()
+        direct = self.invoke("--no-daemon", "run", "Main.fai", data=data)
+        assert self.invoke("run", "Main.fai", data=data).stdout == direct.stdout == data + b"\n"
+        assert not self.invoke("run", "Main.fai").stdout
+        write(self.source, HELLO)
+        with self.spawn("run", "Main.fai") as process:
+            assert process.wait(timeout=20) == 0 and process.stdout.read() == b"hello\n"
+
+    def timeout(self):
+        self.env["FAI_RUN_TIMEOUT_MS"] = "500"
+        write(self.source, """module Main
+spin : Int -> Int
+let spin n = spin n
+public main : Runtime -> Unit / { Console }
+let main r = r.console.writeLine (Int.toString (spin 0))
+""")
+        with self.spawn("run", "Main.fai") as process:
+            assert process.wait(timeout=30) == 124
+        pid = self.pid()
+        write(self.source, HELLO.replace('"hello"', "1"))
+        assert b"FAI3" in self.invoke("run", "Main.fai", code=4).stderr
+        write(self.source, HELLO)
+        assert self.invoke("check", "--no-examples").returncode == 0
+        assert self.pid() == pid
+
+    def streamed_test(self):
+        info = json.loads(self.invoke("build-info").stdout)
+        if not info["debugAssertions"]:
+            return
+        gate = self.root / "continue"
+        self.env["FAI_TEST_EVENT_GATE"] = str(gate)
+        source = "module Main\nexample: true\nforall n: 1 / (n - n) = 0\nexample: true\n"
+        for mode in (["--no-daemon"], []):
+            write(self.source, source)
+            gate.unlink(missing_ok=True)
+            with self.spawn("test", *mode, "Main.fai") as process:
+                read = lines(process.stdout)
+                try:
+                    assert read().startswith(b"running 3 contracts")
+                    first = next(line for line in iter(read, None) if b" ... " in line)
+                    assert first.endswith(b"... ok") and process.poll() is None
+                    if not mode:
+                        write(self.source, "// 🌍 inserted\n\n\n" + source)
+                        self.invoke("check", "--no-examples", "Main.fai")
+                finally:
+                    write(gate, "release")
+                assert process.wait(timeout=40) == 1
+                rest = list(iter(read, None))
+                events = [line for line in rest if line.startswith(b"test ") and b" ... " in line]
+                assert len(events) == 2 and events[0].endswith(b"... CRASHED") and events[1].endswith(b"... ok"), rest
+                assert b"Main.fai:3:1" in b"\n".join(rest)
+                assert b"2 passed; 0 failed; 1 crashed" in b"\n".join(rest)
+
+    def disconnect(self):
+        write(self.source, """module Main
+public main : Runtime -> Unit / { Console, Clock, Net }
+let main r =
+  match r.net.listen 0 with
+  | Err error -> r.console.writeLine error
+  | Ok listener ->
+    let _ = r.console.writeLine (Int.toString (r.net.localPort listener))
+    let _ = r.clock.sleep 60000
+    r.console.writeLine (Int.toString (r.net.localPort listener))
+""")
+        with self.spawn("run", "Main.fai") as process:
+            port = int(lines(process.stdout)())
+            process.kill()
+        for _ in range(12):
+            self.pid()
+            with socket.socket() as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                    return
+                except OSError:
+                    pass
+        raise AssertionError("orphaned run worker still holds the port")
+
+    def lost_run(self):
+        counter = self.root / "marker"
+        write(self.source, """module Main
+public main : Runtime -> Unit / { Console, FileSystem }
+let main r =
+  let path = Result.withDefault Path.empty (Path.fromString COUNTER)
+  let previous = Result.withDefault "" (r.fs.readFile path)
+  let _ = r.fs.writeFile path (previous ++ "x")
+  let _ = r.console.writeLine "READY"
+  let _ = r.console.readLine ()
+  ()
+""".replace("COUNTER", json.dumps(str(counter), ensure_ascii=False)))
+        with self.spawn("run", "Main.fai") as process:
+            assert lines(process.stdout)() == b"READY" and counter.read_bytes() == b"x"
+            self.stop()
+            assert process.wait(timeout=30) == 3
+            message = process.stderr.read()
+            assert b"FAI0008" in message and b"command was not restarted" in message
+            assert counter.read_bytes() == b"x"
+
+    def lost_test(self):
+        counter = self.root / "count"
+        gate = self.root / "gate"
+        source = """module Main
+let marker = Result.withDefault Path.empty (Path.fromString COUNTER)
+let gate = Result.withDefault Path.empty (Path.fromString GATE)
+record : Test.Context -> Test.Check / { FileSystem }
+let record ctx =
+  let old = Result.withDefault "" (ctx.runtime.fs.readFile marker)
+  let _ = ctx.runtime.fs.writeFile marker (old ++ "x")
+  Test.pass
+hold : Test.Context -> Int -> Test.Check / { FileSystem, Clock }
+let hold ctx n =
+  if n = 0 then Expect.fail "missing gate"
+  else if Result.isOk (ctx.runtime.fs.readFile gate) then Test.pass
+  else
+    let _ = ctx.runtime.clock.sleep 20
+    hold ctx (n - 1)
+tests : Test.Suite Test.Context { FileSystem, Clock }
+let tests = Test.describe "effects" [Test.test "record" record, Test.test "hold" (fun ctx -> hold ctx 1500)]
+"""
+        write(self.source, source.replace("COUNTER", json.dumps(str(counter), ensure_ascii=False))
+              .replace("GATE", json.dumps(str(gate), ensure_ascii=False)))
+        report = self.workspace / "cases.xml"
+        with self.spawn("test", "Main.fai", "--junit", "cases.xml") as process:
+            read = lines(process.stdout)
+            first = next(line for line in iter(read, None) if b"effects::record" in line)
+            assert first.endswith(b"... ok") and counter.read_bytes() == b"x"
+            try:
+                self.stop()
+            finally:
+                write(gate, "finish")
+            assert process.wait(timeout=40) == 3
+            assert counter.read_bytes() == b"x" and b"FAI0008" in report.read_bytes()
+            assert int(ET.parse(report).getroot().attrib["errors"]) >= 1
+
+    def fallback(self):
+        if os.name != "nt":
+            write(self.source, HELLO)
+            blocked = self.root / "blocked"
+            write(blocked, "ordinary file")
+            output = self.invoke("run", "Main.fai", FAI_RUNTIME_DIR=str(blocked))
+            assert b"running in-process" in output.stderr and output.stdout == b"hello\n"
+
+
+CASES = ("revisions", "parallel", "tap", "idle", "duplex", "timeout", "streamed_test", "disconnect",
+         "lost_run", "lost_test", "fallback")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fai", type=Path, required=True)
+    parser.add_argument("--only", choices=CASES)
+    args = parser.parse_args()
+    for name in ([args.only] if args.only else CASES):
+        with tempfile.TemporaryDirectory(prefix="fai-daemon-") as root, \
+                tempfile.TemporaryDirectory(prefix="fai-rt-", dir="/tmp" if os.name != "nt" else None) as endpoint:
+            daemon = Daemon(args.fai.resolve(), Path(root).resolve(), Path(endpoint))
+            try:
+                getattr(daemon, name)()
+                print("Daemon:", name, "passed", flush=True)
+            finally:
+                daemon.stop()
+
+
+if __name__ == "__main__":
+    main()

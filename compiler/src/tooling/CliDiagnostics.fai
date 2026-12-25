@@ -112,7 +112,7 @@ let reply text =
     | Err problem -> Err (Json.errorToString problem)
     | Ok request -> handle request
   match result with
-  | Err why -> SourceDriver.failure why
+  | Err why -> JsonText.failure why
   | Ok value -> JsonText.object [
     ("schemaVersion", "1"),
     ("ok", "true"),

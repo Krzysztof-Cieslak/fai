@@ -151,12 +151,12 @@ def native_graph(root, env):
 
 
 def native_tools(root, env, profile, target, *, release=False, build=True):
-    """Compile the host, adapter and SDK exporter with one feature selection."""
+    """Compile the adapter and SDK exporter with one feature selection."""
     suffix = ".exe" if "windows" in target else ""
     base = Path(env.get("CARGO_TARGET_DIR", root / "target"))
     if not base.is_absolute():
         base = root / base
-    args = ["cargo", "build", "--locked", "--profile", profile, "-p", "fai-cli", "--bin", "fai",
+    args = ["cargo", "build", "--locked", "--profile", profile,
             "-p", "fai-clif-adapter", "--bin", "fai-clif-adapter",
             "-p", "fai-driver", "--example", "bootstrap_sdk"]
     if release:
@@ -166,13 +166,12 @@ def native_tools(root, env, profile, target, *, release=False, build=True):
     if build:
         subprocess.run(args, cwd=root, env=env, stdout=sys.stderr, check=True)
     base /= profile
-    return {"bootstrap_client": base / ("fai" + suffix),
-            "bootstrap_sdk": base / "examples" / ("bootstrap_sdk" + suffix),
+    return {"bootstrap_sdk": base / "examples" / ("bootstrap_sdk" + suffix),
             "fai-clif-adapter": base / ("fai-clif-adapter" + suffix)}
 
 
 def cached_tools(root, env, expected, cache):
-    """Retain only the three executables. The SDK exporter embeds the runtime and std."""
+    """Retain the adapter and SDK exporter. The public client is built from Fai."""
     import bootstrap_portable as portable
 
     profile, target = expected["profile"], expected["target"]
@@ -347,6 +346,8 @@ def build_kit(root, destination, tools, seed, target, env, *, reproduce=False, e
             _, repeated = portable.generation(second, tools, sdk, metadata, target, work, project / "src", "three")
             portable.identical(output, repeated)
             proof["third"] = repeated["executable"]
+        public = portable.build_client(root, second, tools, sdk, metadata, target, work / "client")
+        tools = {**tools, "bootstrap_client": public}
         client, installed = portable.stage(second, destination, sdk, metadata, tools, inputs)
         info = json.loads(subprocess.check_output([client, "build-info"], cwd=root, timeout=60))
         require(installed["compiler"] == proof["second"] and installed["adapter"] == output["adapter"]

@@ -121,6 +121,29 @@ fn digest(path: &Path, probe: &CancellationProbe) -> Result<ring::digest::Digest
     }
 }
 
+/// Inspect the permission bits of a regular file, without following links.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_system_mode(path: Value) -> Value {
+    let result = location(path).and_then(|path| {
+        run_io(move |_| {
+            let metadata = std::fs::symlink_metadata(path)?;
+            if !metadata.is_file() {
+                return Err(Error::new(Kind::InvalidArgument, "expected a regular file"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                Ok(i64::from(metadata.permissions().mode() & 0o777))
+            }
+            #[cfg(windows)]
+            {
+                Ok(if metadata.permissions().readonly() { 0o444 } else { 0o666 })
+            }
+        })
+    });
+    finish(result, crate::imm_int)
+}
+
 /// Stream a file through the same SHA-256 provider used by the Bytes operation.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_system_sha256_file(path: Value) -> Value {

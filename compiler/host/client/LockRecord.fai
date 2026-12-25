@@ -1,0 +1,236 @@
+module LockRecord
+
+// The descriptor hash, import namespace and TOML representation are separate
+// formats. In particular a Git revision has an algorithm prefix in a lock.
+internal type Package = {
+  checksum : Option String,
+  fingerprint : String,
+  id : String,
+  logical : PackageGraph.Key,
+  released : Bool,
+  source : PackageGraph.Pin
+}
+
+internal type Edge = { alias : String, development : Bool, from : String, to : String }
+
+internal type Branch = { branch : String, package : String, revision : String }
+
+internal type Baseline = { logical : PackageGraph.Key, source : PackageGraph.Pin }
+
+internal type Graph = {
+  baseHash : Option String,
+  baseline : List Baseline,
+  branches : List Branch,
+  compiler : String,
+  edges : List Edge,
+  fingerprint : String,
+  id : String,
+  packages : List String,
+  root : String,
+  rootPackage : String,
+  target : String
+}
+
+internal type File = {
+  context : String,
+  graphs : Dict String Graph,
+  packages : Dict String Package
+}
+
+internal empty : String -> File
+let empty context = { context = context, graphs = Dict.empty, packages = Dict.empty }
+
+internal hash : String -> Result String String
+let hash text =
+  if String.take 7 text = "blake3:" && String.length text = 71 && List.all (fun n ->
+    (n >= 48 && n <= 57) || (n >= 97 && n <= 102)) (Bytes.toList (Bytes.fromString (String.drop 7 text))) then
+    Ok text
+  else
+    Err "expected a canonical blake3 digest"
+
+internal revision : String -> String
+let revision text = (if String.length text = 40 then "sha1:" else "sha256:") ++ text
+
+internal readRevision : String -> Result String String
+let readRevision text =
+  if String.take 5 text = "sha1:" && String.length text = 45 then
+    PackageNames.revision (String.drop 5 text)
+  else if String.take 7 text = "sha256:" && String.length text = 71 then
+    PackageNames.revision (String.drop 7 text)
+  else
+    Err "expected a full sha1: or sha256: revision"
+
+internal locator : PackageGraph.Key -> Json.Value
+let locator key =
+  match key with
+  | PackageGraph.Local path -> ToolWire.tagged "path" (Json.String path)
+  | PackageGraph.Git git subdir -> ToolWire.object [
+    ("git", Json.String git),
+    ("subdir", Json.String subdir)
+  ]
+
+internal source : PackageGraph.Pin -> Json.Value
+let source pin =
+  match (pin.key, pin.revision) with
+  | (PackageGraph.Git git dir, Some rev) -> ToolWire.object [
+    ("git", Json.String git),
+    ("subdir", Json.String dir),
+    ("rev", Json.String (revision rev))
+  ]
+  | _ -> locator pin.key
+
+let array = ToolWire.array identity
+
+let string = Json.String
+
+let version pin = string (Semver.toString pin.version)
+
+internal packageId : Package -> String
+let packageId record =
+  let descriptor = array [
+    locator record.logical,
+    version record.source,
+    source record.source,
+    string record.fingerprint,
+    ToolWire.option string record.checksum,
+    Json.Boolean record.released
+  ]
+  "p-" ++ String.drop 7 (PackageModel.fingerprint "fai.package-record.v1" descriptor)
+
+internal package : PackageGraph.Key -> PackageGraph.Pin -> String -> Option String -> Bool -> Package
+let package logical pin fingerprint checksum released =
+  let initial = {
+    checksum = checksum,
+    fingerprint = fingerprint,
+    id = "",
+    logical = logical,
+    released = released,
+    source = pin
+  }
+  { initial with id = packageId initial }
+
+internal graphId : String -> String -> String
+let graphId root target =
+  "g-" ++ String.drop 7 (PackageModel.fingerprint "fai.graph-key.v1" (array [
+    string root,
+    string target
+  ]))
+
+internal edge : Edge -> Json.Value
+let edge row = ToolWire.object [
+  ("from", string row.from),
+  ("alias", string row.alias),
+  ("kind", string (if row.development then "development" else "normal")),
+  ("to", string row.to)
+]
+
+internal branch : Branch -> Json.Value
+let branch row = ToolWire.object [
+  ("logical-package", string row.package),
+  ("branch", string row.branch),
+  ("rev", string (revision row.revision))
+]
+
+internal sortEdges : List Edge -> List Edge
+let sortEdges edges =
+  let key item = (item.from, item.alias, item.development, item.to)
+  List.sortBy (fun a b -> compare (key a) (key b)) edges
+
+internal sortBranches : List Branch -> List Branch
+let sortBranches branches =
+  List.sortBy (fun a b -> compare (a.package, a.branch) (b.package, b.branch)) branches
+
+internal semantic : Graph -> String
+let semantic graph =
+  PackageModel.fingerprint "fai.graph-baseline.v1" (array [
+    string graph.root,
+    string graph.target,
+    string graph.rootPackage,
+    string graph.fingerprint,
+    ToolWire.array string (List.sort graph.packages),
+    ToolWire.array edge (sortEdges graph.edges),
+    ToolWire.array branch (sortBranches graph.branches)
+  ])
+
+internal inputs : PackageGraph.Request -> String -> String -> Set PackageGraph.Key -> String
+let inputs request target metadata selected =
+  let entry name requirement = array [
+    name,
+    PackageModel.key requirement.key,
+    PackageModel.selector requirement.selector
+  ]
+  let development requirement = entry (string requirement.alias) requirement
+  let active (key, requirement) = Set.member key selected || requirement.key = request.root
+  let rules = List.filter active (Dict.toList request.overrides)
+  let rule (key, requirement) = entry (PackageModel.key key) requirement
+  let ordered = List.sortBy (fun a b -> compare a.alias b.alias) request.development
+  PackageModel.fingerprint "fai.graph-inputs.v1" (array [
+    PackageModel.key request.root,
+    string target,
+    string metadata,
+    ToolWire.array development ordered,
+    ToolWire.array rule rules
+  ])
+
+internal descriptor : Package -> Json.Value
+let descriptor record = EditorJson.fields [
+  ("id", string record.id),
+  ("logical", locator record.logical),
+  ("version", version record.source),
+  ("source", source record.source),
+  ("manifest-fingerprint", string record.fingerprint),
+  ("checksum", ToolWire.option string record.checksum),
+  ("released", if record.released then Json.Boolean true else Json.Null)
+]
+
+let baseline record = ToolWire.object [
+  ("logical", locator record.logical),
+  ("version", version record.source),
+  ("source", source record.source)
+]
+
+internal graph : Graph -> Json.Value
+let graph record = EditorJson.fields [
+  ("id", string record.id),
+  ("root", string record.root),
+  ("target", string record.target),
+  ("root-package", string record.rootPackage),
+  ("input-fingerprint", string record.fingerprint),
+  ("packages", ToolWire.array string record.packages),
+  ("edges", ToolWire.array edge record.edges),
+  ("branches", ToolWire.array branch record.branches),
+  ("resolved-with", string record.compiler),
+  ("base-graph-hash", ToolWire.option string record.baseHash),
+  ("base-packages", if List.isEmpty record.baseline then
+    Json.Null
+  else
+    ToolWire.array baseline record.baseline)
+]
+
+internal ordered : File -> List Graph
+let ordered lock =
+  List.sortBy (fun a b -> compare (a.root, a.target) (b.root, b.target)) (Dict.values lock.graphs)
+
+internal encode : File -> Json.Value
+let encode lock = ToolWire.object [
+  ("lock-version", ToolWire.number 1),
+  ("resolver-version", ToolWire.number 1),
+  ("context", string lock.context),
+  ("packages", ToolWire.array descriptor (Dict.values lock.packages)),
+  ("graphs", ToolWire.array graph (ordered lock))
+]
+
+internal selected : File -> Graph -> List Package
+let selected lock graph =
+  let lookup key =
+    match Dict.get key lock.packages with
+    | None -> []
+    | Some record -> [record]
+  List.concatMap lookup graph.packages
+
+internal record : File -> Graph -> List Package -> File
+let record file graph records =
+  let graphs = Dict.insert graph.id graph file.graphs
+  let live = Set.fromList (List.concatMap (fun entry -> entry.packages) (Dict.values graphs))
+  let packages = List.foldl (fun items item -> Dict.insert item.id item items) file.packages records
+  { file with graphs = graphs, packages = Dict.filter (fun id _ -> Set.member id live) packages }

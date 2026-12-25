@@ -11,6 +11,15 @@ locked decisions.
 - The language by example: the `samples/` directory.
 - **Remaining and proposed work lives in the issue tracker**, not here.
 
+The public client is built by the current Fai compiler against the complete
+SDK. It authenticates the installed tools and the standard sources before
+starting a workspace. The daemon leases one retained worker per configuration
+and uses independent workers for overlapping snapshots. A later request owns
+the next retained revision. Editor restoration waits for the metadata lock
+off the request loop and commits only a current generation after validating
+its file observations. Open sources override disk text. Submitted commands
+that can write or execute code are never automatically replayed.
+
 Performance evidence distinguishes compiler mechanisms from deployment footprint.
 Cross-language kernels have explicit algorithm/representation contracts and use
 one compiler-independent peer executable per workload. Source-identical optimized
@@ -50,6 +59,11 @@ retired; IDs are not reused).
 ---
 
 ## Decision log
+
+- The compiler and launcher read checked application arguments. Both JIT
+  and AOT expose only program arguments. Invalid native units return an error
+  to checked readers and replacement characters to `Env.args`. Source snapshot
+  verification reads regular-file permissions before trusting executable modes.
 
 - `LocalHost.Local` exposes Unix-domain sockets and Windows named pipes as
   closeable capabilities. It owns byte transfers, with explicit partial writes,

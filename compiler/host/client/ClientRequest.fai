@@ -1,0 +1,63 @@
+module ClientRequest
+
+internal type Invocation = {
+  app : Host.App,
+  args : Json.Value,
+  command : Json.Value,
+  cwd : Path,
+  global : Json.Value,
+  kind : String,
+  kit : Kit.Installation,
+  local : LocalHost.Local,
+  options : ClientOutput.Settings,
+  report : Option (CliOutput.Report * Bool),
+  root : Path,
+  words : List String
+}
+
+internal mutating : String -> Json.Value -> Bool
+let mutating kind args =
+  match kind with
+  | "Build" | "Run" | "Test" -> true
+  | "Fmt" -> not (EditorJson.enabled "check" args)
+  | _ -> false
+
+let build call =
+  let args = call.args
+  let output = ToolData.text "out" args
+  let path = if output = "" then "" else HostFiles.spelling (Host.child call.root output)
+  EditorJson.fields [
+    ("path", ToolData.get "path" args),
+    ("out", Json.String path),
+    ("release", ToolData.get "release" args),
+    ("bin", ToolData.get "bin" args)
+  ]
+
+internal frame : Invocation -> Json.Value
+let frame call =
+  let project = ("project", ToolData.get "options" call.global)
+  let opts = ("opts", ClientOutput.opts call.options)
+  let dirty = ("dirty", Json.Array [||])
+  let field name = (name, ToolData.get name call.args)
+  match call.kind with
+  | "Run" ->
+    let fields = [project, field "path", field "args", dirty]
+    let extra = if ToolData.get "bin" call.args = Json.Null then [] else [field "bin"]
+    ToolWire.tagged "Run" (ToolWire.object (List.append fields extra))
+  | "Test" ->
+    ToolWire.tagged "Test" (ToolWire.object [
+      field "list",
+      field "deny_focused",
+      ("junit", Json.Boolean (ToolData.get "junit" call.args <> Json.Null)),
+      project,
+      field "path",
+      field "match",
+      field "seed",
+      field "count",
+      field "max_size",
+      opts,
+      dirty
+    ])
+  | _ ->
+    let command = if call.kind = "Build" then ToolWire.tagged "Build" (build call) else call.command
+    ToolWire.tagged "Command" (ToolWire.object [project, ("spec", command), opts, dirty])

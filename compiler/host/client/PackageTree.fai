@@ -1,0 +1,213 @@
+module PackageTree
+
+internal type Entry = { executable : Bool, path : String, symlink : Bool }
+
+internal type Tree = { checksum : String, directory : Path, entries : List Entry }
+
+internal type Files = List (Entry * Bytes)
+
+let integrity reason = ProjectIssue.fail "FAI0814" reason
+
+let layout reason = ProjectIssue.fail "FAI0827" reason
+
+let wrap result = ProjectIssue.wrap "FAI0811" result
+
+internal encode : Entry -> Json.Value
+let encode item = ToolWire.object [
+  ("path", Json.String item.path),
+  ("executable", Json.Boolean item.executable),
+  ("symlink", Json.Boolean item.symlink)
+]
+
+let canonical text =
+  if text <> "." && PackageNames.path text = Ok text then
+    Ok text
+  else
+    Err "invalid source tree name"
+
+internal decoder : JsonDecode.Decoder Entry
+let decoder =
+  JsonDecode.succeed (fun path executable symlink -> {
+    executable = executable,
+    path = path,
+    symlink = symlink
+  }) |> JsonDecode.andMap (JsonDecode.field "path" (HostJson.require canonical)) |> JsonDecode.andMap (JsonDecode.field "executable" JsonDecode.bool) |> JsonDecode.andMap (JsonDecode.field "symlink" JsonDecode.bool) |> HostJson.closed [
+    "path",
+    "executable",
+    "symlink"
+  ]
+
+let flag b = if b then 1 else 0
+
+let field bytes = [SourceView.little (Bytes.length bytes), bytes]
+
+let compareFiles (a, _) (b, _) = compare a.path b.path
+
+internal checksum : Files -> String
+let checksum files =
+  let record (entry, bytes) = List.concat [
+    field (Bytes.fromString entry.path),
+    [Bytes.fromList [flag entry.symlink, flag entry.executable]],
+    field bytes
+  ]
+  let pieces = List.concatMap record (List.sortBy compareFiles files)
+  let raw = Bytes.concatMany (Bytes.fromString "fai.package-tree.v1\0" :: pieces)
+  PackageModel.digest "fai.package-tree-root.v1" (Crypto.blake3 raw)
+
+let linkTarget data =
+  match Bytes.toString data with
+  | None -> layout "package symlink is not UTF-8"
+  | Some path ->
+    if path = "" || String.take 1 path = "/" || List.any (String.contains path) [
+      "\\",
+      ":",
+      "\0"
+    ] then
+      layout "absolute or nonportable package symlink"
+    else
+      Ok (String.split "/" path)
+
+// Expand an intermediate link before processing the next parent component.
+// Pure lexical normalization of the original link target would miss escapes.
+let walkLink links remaining reversed pending =
+  match pending with
+  | [] -> Ok ()
+  | ("" | ".") :: rest -> walkLink links remaining reversed rest
+  | ".." :: rest ->
+    match reversed with
+    | [] -> layout "package symlink escapes its source root"
+    | _ :: parents -> walkLink links remaining parents rest
+  | name :: rest ->
+    let prefix = name :: reversed
+    match Dict.get (String.join "/" (List.reverse prefix)) links with
+    | None -> walkLink links remaining prefix rest
+    | Some data ->
+      if remaining = 0 then
+        layout "package symlinks form a cycle or exceed the expansion limit"
+      else
+        match linkTarget data with
+        | Err problem -> Err problem
+        | Ok target -> walkLink links (remaining - 1) reversed (List.append target rest)
+
+internal validate : Files -> Result Unit ProjectIssue.Problems
+let validate files =
+  let links =
+    Dict.fromList (List.concatMap (fun (item, bytes) ->
+      if item.symlink then [(item.path, bytes)] else []) files)
+  let check (name, data) =
+    let parent = List.drop 1 (List.reverse (String.split "/" name))
+    linkTarget data |> Host.bind (walkLink links 128 parent)
+  let pointer = Bytes.fromString "version https://git-lfs.github.com/spec/v1\n"
+  if List.any (fun (entry, _) -> canonical entry.path <> Ok entry.path) files then
+    layout "a Git tree entry must name a canonical relative file"
+  else if List.any (fun (_, bytes) ->
+    Bytes.slice 0 (Bytes.length pointer) bytes = pointer) files then
+    layout "Git LFS content must be explicitly materialized before packaging"
+  else
+    Host.each check (Dict.toList links)
+
+readFile : Host.App -> Path -> Entry -> Result Bytes ProjectIssue.Problems / { FileSystem, SystemHost.System }
+let readFile app path entry =
+  if entry.symlink then
+    ProjectIssue.io (app.fs.readLink path) |> Host.bind (fun target ->
+      wrap (Host.text target)) |> Result.map Bytes.fromString
+  else
+    let permission = if Host.windows then Ok 0 else app.system.permissions path
+    match permission with
+    | Err problem -> integrity problem
+    | Ok mode ->
+      if not Host.windows && (Int.and mode 0o111 <> 0) <> entry.executable then
+        integrity "immutable source executable mode changed"
+      else
+        ProjectIssue.io (app.fs.readBytes path 2147483648)
+
+scan : Host.App -> Dict String Entry -> List (String * Path) -> Files -> Result Files ProjectIssue.Problems / { Concurrency, FileSystem, SystemHost.System }
+let scan app entries pending done =
+  match pending with
+  | [] -> Ok (List.sortBy compareFiles done)
+  | (name, path) :: rest ->
+    match HostFiles.kind app.fs path with
+    | Err message -> integrity message
+    | Ok FileSystem.Directory ->
+      match wrap (HostFiles.list app path) with
+      | Err errors -> Err errors
+      | Ok items ->
+        let prefix = if name = "" then "" else name ++ "/"
+        let paths = List.map (fun item -> (prefix ++ HostFiles.spelling item.name, item.path)) items
+        scan app entries (List.append paths rest) done
+    | Ok FileSystem.Other -> integrity "immutable source contains a non-file entry"
+    | Ok kind ->
+      match Dict.get name entries with
+      | None -> integrity "immutable source contains an unexpected file"
+      | Some entry ->
+        if (kind = FileSystem.SymbolicLink) <> entry.symlink then
+          integrity "immutable source entry type changed"
+        else
+          match readFile app path entry with
+          | Err errors -> Err errors
+          | Ok bytes -> scan app entries rest ((entry, bytes) :: done)
+
+internal read : Host.App -> Path -> List Entry -> Result Files ProjectIssue.Problems / { Concurrency, FileSystem, SystemHost.System }
+let read app directory entries =
+  let index = Dict.fromList (List.map (fun item -> (item.path, item)) entries)
+  if HostFiles.kind app.fs directory <> Ok FileSystem.Directory then
+    integrity "immutable source root is not a directory"
+  else if Dict.size index <> List.length entries then
+    integrity "duplicate immutable source entry"
+  else
+    match scan app index [("", directory)] [] with
+    | Err error -> Err error
+    | Ok files ->
+      if List.length files <> List.length entries then
+        integrity "immutable source is missing a file"
+      else
+        Result.map (fun _ -> files) (validate files)
+
+internal verify : Host.App -> Path -> List Entry -> String -> Result Tree ProjectIssue.Problems / { Concurrency, FileSystem, SystemHost.System }
+let verify app directory entries expected =
+  match read app directory entries with
+  | Err error -> Err error
+  | Ok files ->
+    let digest = checksum files
+    if digest <> expected then
+      integrity "immutable source checksum changed"
+    else
+      ProjectIssue.io (app.fs.canonicalize directory) |> Result.map (fun path -> {
+        checksum = digest,
+        directory = path,
+        entries = entries
+      })
+
+storeFile : Host.App -> Path -> (Entry * Bytes) -> Result Unit ProjectIssue.Problems / { Concurrency, FileSystem, SystemHost.System }
+let storeFile app directory (entry, data) =
+  let path = Host.child directory entry.path
+  match ProjectIssue.io (app.fs.createDirectories (Host.parent path)) with
+  | Err error -> Err error
+  | Ok _ ->
+    if entry.symlink then
+      match Bytes.toString data with
+      | None -> layout "package symlink is not UTF-8"
+      | Some text ->
+        wrap (Host.path text) |> Host.bind (fun target ->
+          ProjectIssue.io (app.fs.symlink target path false))
+    else
+      let options = { File.atomicOptions with durability = File.SyncFile, overwrite = false }
+      let written = File.writeBytesAtomic app options path data
+      match written.outcome with
+      | Err (File.FileError error) | Err (File.CallbackError error) -> ProjectIssue.io (Err error)
+      | Ok _ ->
+        if Host.windows then
+          Ok ()
+        else
+          wrap (app.system.setPermissions path (if entry.executable then 0o755 else 0o644))
+
+internal write : Host.App -> Path -> Files -> Result Unit ProjectIssue.Problems / { Concurrency, FileSystem, SystemHost.System }
+let write app directory files =
+  let links (entry, _) = entry.symlink
+  let regular pair = not (links pair)
+  match validate files with
+  | Err problems -> Err problems
+  | Ok _ ->
+    match Host.each (storeFile app directory) (List.filter regular files) with
+    | Err problems -> Err problems
+    | Ok _ -> Host.each (storeFile app directory) (List.filter links files)

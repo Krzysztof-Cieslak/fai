@@ -1,0 +1,237 @@
+module MessagePack
+
+// Daemon frames use named maps, arrays, UTF-8 strings, integral numbers,
+// booleans and null. The body uses big-endian MessagePack integers; only the
+// four-byte frame length is little endian. Byte vectors are arrays of u8.
+internal maximum : Int
+let maximum = 67108864
+
+let low value = Int.and value 255
+
+let octet value bits = low (Int.shiftRightLogical value bits)
+
+let word width value =
+  match width with
+  | 1 -> [low value]
+  | 2 -> [octet value 8, low value]
+  | 4 -> [octet value 24, octet value 16, octet value 8, low value]
+  | _ -> [
+    octet value 56,
+    octet value 48,
+    octet value 40,
+    octet value 32,
+    octet value 24,
+    octet value 16,
+    octet value 8,
+    low value
+  ]
+
+let integer value =
+  if value >= -32 && value <= 127 then
+    [low value]
+  else if value >= 0 then
+    if value < 256 then
+      [204, value]
+    else if value <= 65535 then
+      205 :: word 2 value
+    else if value <= 4294967295 then 206 :: word 4 value else 207 :: word 8 value
+  else if value >= -128 then
+    [208, low value]
+  else if value >= -32768 then
+    209 :: word 2 value
+  else if value >= -2147483648 then 210 :: word 4 value else 211 :: word 8 value
+
+let sized small marker count =
+  if count < 16 then
+    [small + count]
+  else if count < 65536 then marker :: word 2 count else (marker + 1) :: word 4 count
+
+let string text =
+  let bytes = Bytes.fromString text
+  let n = Bytes.length bytes
+  let prefix =
+    if n < 32 then
+      [160 + n]
+    else if n < 256 then [217, n] else if n < 65536 then 218 :: word 2 n else 219 :: word 4 n
+  Bytes.concat (Bytes.fromList prefix) bytes
+
+let encodeAt depth data =
+  if depth > 128 then
+    Err "daemon frame exceeds nesting limit"
+  else
+    match data with
+    | Json.Null -> Ok (Bytes.fromList [192])
+    | Json.Boolean b -> Ok (Bytes.fromList [if b then 195 else 194])
+    | Json.Number number ->
+      JsonNumber.toInt number |> Result.map (fun value -> Bytes.fromList (integer value))
+    | Json.String text -> Ok (string text)
+    | Json.Array items ->
+      let bytes = Bytes.fromList (sized 144 220 (Array.length items))
+      encodeMany (depth + 1) items 0 bytes
+    | Json.Object pairs ->
+      let bytes = Bytes.fromList (sized 128 222 (Array.length pairs))
+      encodeFields (depth + 1) pairs 0 bytes
+
+let encodeMany depth items index output =
+  if index = Array.length items then
+    Ok output
+  else if Bytes.length output > maximum then
+    Err "frame exceeds maximum size"
+  else
+    match encodeAt depth (Array.unsafeGet index items) with
+    | Err error -> Err error
+    | Ok bytes -> encodeMany depth items (index + 1) (Bytes.concat output bytes)
+
+let encodeFields depth pairs index output =
+  if index = Array.length pairs then
+    Ok output
+  else if Bytes.length output > maximum then
+    Err "frame exceeds maximum size"
+  else
+    let (key, value) = Array.unsafeGet index pairs
+    match encodeAt depth value with
+    | Err error -> Err error
+    | Ok bytes ->
+      encodeFields depth pairs (index + 1) (Bytes.concat (Bytes.concat output (string key)) bytes)
+
+internal frame : Json.Value -> Result Bytes String
+let frame data =
+  match encodeAt 0 data with
+  | Err reason -> Err reason
+  | Ok body ->
+    let size = Bytes.length body
+    if size > maximum then
+      Err "frame exceeds maximum size"
+    else
+      Ok (Bytes.concat (Bytes.fromList (List.reverse (word 4 size))) body)
+
+internal length : Bytes -> Result Int String
+let length prefix =
+  if Bytes.length prefix <> 4 then
+    Err "truncated frame prefix"
+  else
+    let n = List.foldl (fun value next -> value * 256 + next) 0 (List.reverse (Bytes.toList prefix))
+    if n = 0 || n > maximum then Err "invalid daemon frame size" else Ok n
+
+let truncated = "truncated daemon frame"
+
+let unsigned bytes index remaining value =
+  if remaining = 0 then
+    value
+  else
+    unsigned bytes (index + 1) (remaining - 1) (value * 256 + Bytes.unsafeGet index bytes)
+
+let readInt bytes index width signed =
+  if index + width > Bytes.length bytes then
+    Err truncated
+  else
+    let initial = if signed && Bytes.unsafeGet index bytes >= 128 then -1 else 0
+    let value = unsigned bytes index width initial
+    if not signed && value < 0 then Err "daemon integer out of range" else Ok (value, index + width)
+
+let readString bytes index size =
+  let end = index + size
+  if end > Bytes.length bytes then
+    Err truncated
+  else
+    match Bytes.toString (Bytes.slice index end bytes) with
+    | None -> Err "invalid UTF-8 in daemon message"
+    | Some text -> Ok (Json.String text, end)
+
+let arrayItems bytes depth index remaining values =
+  if remaining = 0 then
+    Ok (Json.Array values, index)
+  else if remaining > Bytes.length bytes - index then
+    Err truncated
+  else
+    match decodeAt bytes depth index with
+    | Err reason -> Err reason
+    | Ok (item, next) -> arrayItems bytes depth next (remaining - 1) (Array.push item values)
+
+let mapItems bytes depth index remaining names fields =
+  if remaining = 0 then
+    Ok (Json.Object fields, index)
+  else if remaining * 2 > Bytes.length bytes - index then
+    Err truncated
+  else
+    match decodeAt bytes depth index with
+    | Ok (Json.String name, next) ->
+      if Set.member name names then
+        Err "duplicate daemon field"
+      else
+        match decodeAt bytes depth next with
+        | Err reason -> Err reason
+        | Ok (item, end) ->
+          mapItems bytes depth end (remaining - 1) (Set.insert name names) (Array.push (name, item) fields)
+    | _ -> Err "expected daemon field name"
+
+let sizedItem bytes depth index tag width =
+  match readInt bytes index width false with
+  | Err error -> Err error
+  | Ok (size, start) ->
+    if tag < 220 then
+      readString bytes start size
+    else if tag < 222 then
+      arrayItems bytes depth start size Array.empty
+    else
+      mapItems bytes depth start size Set.empty Array.empty
+
+let decodeAt bytes depth index =
+  if index >= Bytes.length bytes then
+    Err truncated
+  else if depth > 128 then
+    Err "daemon frame exceeds nesting limit"
+  else
+    let tag = Bytes.unsafeGet index bytes
+    let next = index + 1
+    if tag < 128 then
+      Ok (ToolWire.number tag, next)
+    else if tag < 144 then
+      mapItems bytes (depth + 1) next (tag - 128) Set.empty Array.empty
+    else if tag < 160 then
+      arrayItems bytes (depth + 1) next (tag - 144) Array.empty
+    else if tag < 192 then
+      readString bytes next (tag - 160)
+    else if tag >= 224 then
+      Ok (ToolWire.number (tag - 256), next)
+    else if tag >= 204 && tag <= 211 then
+      let width = Int.shiftLeft 1 ((tag - 204) % 4)
+      Result.map (fun (number, end) ->
+        (ToolWire.number number, end)) (readInt bytes next width (tag >= 208))
+    else
+      match tag with
+      | 192 -> Ok (Json.Null, next)
+      | 194 -> Ok (Json.Boolean false, next)
+      | 195 -> Ok (Json.Boolean true, next)
+      | 217 -> sizedItem bytes (depth + 1) next tag 1
+      | 218 | 220 | 222 -> sizedItem bytes (depth + 1) next tag 2
+      | 219 | 221 | 223 -> sizedItem bytes (depth + 1) next tag 4
+      | _ -> Err "unsupported daemon field encoding"
+
+internal decode : Bytes -> Result Json.Value String
+let decode bytes =
+  if Bytes.length bytes > maximum then
+    Err "frame exceeds maximum size"
+  else
+    match decodeAt bytes 0 0 with
+    | Err error -> Err error
+    | Ok (value, end) ->
+      if end = Bytes.length bytes then Ok value else Err "trailing daemon frame data"
+
+internal bytes : Bytes -> Json.Value
+let bytes input =
+  Json.Array (Array.init (Bytes.length input) (fun i -> ToolWire.number (Bytes.unsafeGet i input)))
+
+internal buffer : Json.Value -> Result Bytes String
+let buffer value =
+  let octet item =
+    match item with
+    | Json.Number numeric ->
+      match JsonNumber.toInt numeric with
+      | Ok value ->
+        if value >= 0 && value < 256 then Ok value else Err "invalid byte in daemon frame"
+      | Err _ -> Err "invalid byte in daemon frame"
+    | _ -> Err "expected byte in daemon frame"
+  match value with
+  | Json.Array values -> Result.map Bytes.fromList (Host.traverse octet (Array.toList values))
+  | _ -> Err "missing bytes in daemon frame"

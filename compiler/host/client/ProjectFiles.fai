@@ -1,0 +1,378 @@
+module ProjectFiles
+
+internal type Options = { locked : Bool, noLocal : Bool, noVendor : Bool, offline : Bool }
+
+internal options : Json.Value -> Options
+let options data = {
+  locked = EditorJson.enabled "locked" data,
+  noLocal = EditorJson.enabled "no_local" data,
+  noVendor = EditorJson.enabled "no_vendor" data,
+  offline = EditorJson.enabled "offline" data
+}
+
+internal type Cache = {
+  documents : Dict Path PackageModel.Manifest,
+  observed : Metadata.Observed,
+  refs : Dict String (Dict String String),
+  trees : Dict GitSource.Key PackageTree.Tree
+}
+
+internal type Inputs = {
+  app : Host.App,
+  base : Path,
+  cache : HostCell.Cell Cache,
+  edits : Dict Path String,
+  options : Options,
+  store : Repository.Store
+}
+
+internal type Root = {
+  directory : Path,
+  manifest : PackageModel.Manifest,
+  member : String,
+  package : PackageModel.Package
+}
+
+internal type Scope = {
+  base : Path,
+  configuration : PackageModel.Manifest,
+  directory : Path,
+  inputs : Inputs,
+  personal : Option PackageModel.Manifest,
+  roots : List Root
+}
+
+internal start : Host.App -> Options -> Dict Path String -> Result Inputs ProjectIssue.Problems / { Concurrency, Env, FileSystem }
+let start app options edits =
+  let directory =
+    match HostFiles.cache app.env with
+    | Some path -> Ok path
+    | None ->
+      Result.map (fun temp ->
+        Host.child temp "fai-cache") (ProjectIssue.io (app.fs.temporaryDirectory ()))
+  match directory with
+  | Err error -> Err error
+  | Ok path ->
+    let state = {
+      documents = Dict.empty,
+      observed = Dict.empty,
+      refs = Dict.empty,
+      trees = Dict.empty
+    }
+    let store = {
+      app = app,
+      cache = Host.child path "packages",
+      offline = options.offline,
+      transports = Dict.empty
+    }
+    Ok {
+      app = app,
+      base = Path.empty,
+      cache = HostCell.create app.concurrency state,
+      edits = edits,
+      options = options,
+      store = store
+    }
+
+internal pathKey : Path -> Path -> String
+let pathKey root path =
+  if root = path then
+    "."
+  else if HostFiles.inside root path then
+    HostFiles.label (Result.withDefault path (Path.relativeTo root path))
+  else
+    HostFiles.spelling path
+
+let remember path prior current state =
+  let next = Dict.insert path (Option.map Metadata.digest prior) state.observed
+  let documents =
+    match current with
+    | Some doc -> Dict.insert path doc state.documents
+    | None -> state.documents
+  { state with documents = documents, observed = next }
+
+internal optional : Inputs -> Path -> Result (Option String) ProjectIssue.Problems / { Concurrency, FileSystem }
+let optional inputs path =
+  match Metadata.content inputs.app.fs path with
+  | Err error -> Err error
+  | Ok before ->
+    let observed = HostCell.update inputs.cache (remember path before None)
+    Ok before
+
+internal document : Inputs -> Bool -> Path -> Result PackageModel.Manifest ProjectIssue.Problems / { Concurrency, FileSystem }
+let document inputs personal path =
+  let cache = HostCell.read inputs.cache
+  match Dict.get path cache.documents with
+  | Some manifest -> Ok manifest
+  | None ->
+    match ProjectIssue.io (inputs.app.fs.readFile path) with
+    | Err errors -> Err errors
+    | Ok source ->
+      let label =
+        if HostFiles.inside inputs.base path then
+          Result.withDefault path (Path.relativeTo inputs.base path)
+        else
+          path
+      match Manifest.parse personal label (Dict.getOr source path inputs.edits) with
+      | Err errors -> Err errors
+      | Ok parsed ->
+        let manifest = { parsed with doc = { parsed.doc with path = path } }
+        let saved = HostCell.update inputs.cache (remember path (Some source) (Some manifest))
+        Ok manifest
+
+internal load : Inputs -> Path -> Result PackageModel.Manifest ProjectIssue.Problems / { Concurrency, FileSystem }
+let load inputs directory = document inputs false (Host.child directory "fai.toml")
+
+internal refs : Inputs -> String -> Result (Dict String String) ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let refs inputs repo =
+  match Dict.get repo (HostCell.read inputs.cache).refs with
+  | Some values -> Ok values
+  | None ->
+    match Repository.snapshot inputs.store repo with
+    | Err errors -> Err errors
+    | Ok entries ->
+      let saved =
+        HostCell.update inputs.cache (fun state -> { state with
+          refs = Dict.insert repo entries state.refs
+        })
+      Ok entries
+
+internal tree : Inputs -> GitSource.Key -> Option String -> Result PackageTree.Tree ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let tree inputs key expected =
+  match Dict.get key (HostCell.read inputs.cache).trees with
+  | Some tree ->
+    if expected = None || expected = Some tree.checksum then
+      Ok tree
+    else
+      ProjectIssue.fail "FAI0814" "inconsistent checksum for Git snapshot"
+  | None ->
+    match GitSource.materialize inputs.store key expected with
+    | Err errors -> Err errors
+    | Ok stored ->
+      let saved =
+        HostCell.update inputs.cache (fun state -> { state with
+          trees = Dict.insert key stored state.trees
+        })
+      Ok stored
+
+let visible name = not (List.member name ["target", "node_modules"]) && String.take 1 name <> "."
+
+let subdirectories fs items =
+  let include item = visible (HostFiles.spelling item.name) && Host.isDirectory fs item.path
+  List.map (fun entry -> entry.path) (List.filter include items)
+
+let contained root child = root = child || HostFiles.inside root child
+
+find : Inputs -> Path -> String -> List Path -> Set Path -> List Path -> Result (List Path) ProjectIssue.Problems / { Concurrency, FileSystem }
+let find inputs root pattern pending visited matches =
+  match pending with
+  | [] -> Ok matches
+  | directory :: rest ->
+    let path = pathKey root directory
+    let hit = ProjectFile.member path pattern
+    match (hit, ProjectIssue.io (inputs.app.fs.canonicalize directory)) with
+    | (Err error, _) -> ProjectIssue.fail "FAI0802" error
+    | (_, Err errors) -> Err errors
+    | (Ok matched, Ok real) ->
+      let next = if matched then real :: matches else matches
+      if not (contained root real) || Set.member real visited then
+        find inputs root pattern rest visited next
+      else
+        match HostFiles.list inputs.app directory with
+        | Err error -> ProjectIssue.fail "FAI0802" error
+        | Ok entries ->
+          let children = subdirectories inputs.app.fs entries
+          find inputs root pattern (List.append children rest) (Set.insert real visited) next
+
+let literal part = not (List.any (String.contains part) ["*", "?", "["])
+
+matches : Inputs -> Path -> ManifestField.Field -> String -> Result (List Path) ProjectIssue.Problems / { Concurrency, FileSystem }
+let matches inputs root field pattern =
+  let fs = inputs.app.fs
+  let initial = List.foldl Host.child root (List.takeWhile literal (String.split "/" pattern))
+  let result =
+    if not (Host.isDirectory fs initial) then
+      Ok []
+    else if literal pattern then
+      Result.map (fun real -> [real]) (ProjectIssue.io (fs.canonicalize initial))
+    else
+      find inputs root (ProjectFile.cleanPattern pattern) [initial] Set.empty []
+  let valid path = contained root path && Host.isFile fs (Host.child path "fai.toml")
+  match result with
+  | Err errors -> Err errors
+  | Ok [] ->
+    ProjectIssue.at field "FAI0802" "workspace member pattern matches no package directories"
+  | Ok paths ->
+    if List.all valid paths then
+      Ok paths
+    else
+      ProjectIssue.at field "FAI0802" "workspace members must be package directories inside the workspace"
+
+internal members : Inputs -> Path -> PackageModel.Manifest -> Result (List Path) ProjectIssue.Problems / { Concurrency, FileSystem }
+let members inputs base manifest =
+  match manifest.members with
+  | None -> Ok [base]
+  | Some patterns ->
+    let field = ManifestField.child (ManifestField.child manifest.field "workspace") "members"
+    let sites = (ManifestField.elements field "string").value
+    let select (site, pattern) = matches inputs base site pattern
+    match Host.traverse select (List.zip sites patterns) with
+    | Err errors -> Err errors
+    | Ok matched ->
+      let directories = Set.fromList (List.concat matched)
+      Ok (Set.toList (if Option.isSome manifest.package then
+        Set.insert base directories
+      else
+        directories))
+
+parent : Inputs -> Path -> Path -> PackageModel.Manifest -> Result (Path * PackageModel.Manifest) ProjectIssue.Problems / { Concurrency, FileSystem }
+let parent inputs base directory manifest =
+  match Path.parent directory with
+  | None -> Ok (base, manifest)
+  | Some above ->
+    if not (Host.isFile inputs.app.fs (Host.child above "fai.toml")) then
+      parent inputs base above manifest
+    else
+      match load inputs above with
+      | Err error -> Err error
+      | Ok candidate ->
+        if candidate.members = None then
+          parent inputs base above manifest
+        else
+          match members inputs above candidate with
+          | Err error -> Err error
+          | Ok paths -> Ok (if List.member base paths then (above, candidate) else (base, manifest))
+
+personal : Inputs -> Path -> Result (Option PackageModel.Manifest) ProjectIssue.Problems / { Concurrency, FileSystem }
+let personal inputs directory =
+  let file = Host.child directory "fai.local.toml"
+  if inputs.options.noLocal then
+    Ok None
+  else
+    match optional inputs file with
+    | Err error -> Err error
+    | Ok None -> Ok None
+    | Ok (Some _) -> Result.map Some (document inputs true file)
+
+let member inputs directory path =
+  match load inputs path with
+  | Err errors -> Err errors
+  | Ok manifest ->
+    match manifest.package with
+    | None ->
+      ProjectIssue.at (ManifestField.child manifest.field "package") "FAI0800" "workspace member has no package"
+    | Some pkg -> Ok {
+      directory = path,
+      manifest = manifest,
+      member = pathKey directory path,
+      package = pkg
+    }
+
+select : Inputs -> Path -> List Root -> Option String -> Result (List Root) ProjectIssue.Problems / { FileSystem }
+let select inputs base roots choice =
+  match choice with
+  | None -> Ok roots
+  | Some selector ->
+    let requested = Host.child base selector
+    let canonical =
+      Option.map HostFiles.spelling (Result.toOption (inputs.app.fs.canonicalize requested))
+    let describe item = (HostFiles.spelling item.directory, Some item.package.name)
+    match PackageRoots.member selector canonical (List.map describe roots) with
+    | Err problem -> ProjectIssue.fail "FAI0802" problem
+    | Ok index -> Ok (List.take 1 (List.drop index roots))
+
+internal scope : Inputs -> Path -> PackageModel.Manifest -> Option String -> Bool -> Result Scope ProjectIssue.Problems / { Concurrency, FileSystem }
+let scope inputs base manifest choice isolated =
+  let config =
+    if isolated || Option.isSome manifest.members then
+      Ok (base, manifest)
+    else
+      parent inputs base base manifest
+  match config with
+  | Err errors -> Err errors
+  | Ok (directory, configuration) ->
+    let pin = configuration.toolchain
+    if not isolated && pin <> None && pin <> Some Build.version then
+      let site = ManifestField.child (ManifestField.child configuration.field "toolchain") "version"
+      ProjectIssue.at site "FAI0809" ("project requires Fai " ++ Option.withDefault "" pin ++ "; the selected compiler is " ++ Build.version)
+    else
+      let dirs = if isolated then Ok [base] else members inputs base manifest
+      let selected =
+        dirs |> Host.bind (Host.traverse (member inputs directory)) |> Host.bind (fun rows ->
+          select inputs base rows choice)
+      let local = if isolated then Ok None else personal inputs directory
+      match (selected, local) with
+      | (Err error, _) | (_, Err error) -> Err error
+      | (Ok roots, Ok overrides) -> Ok {
+        base = base,
+        configuration = configuration,
+        directory = directory,
+        inputs = inputs,
+        personal = overrides,
+        roots = roots
+      }
+
+let inspect app root layout (folders, files) item =
+  let path = item.path
+  let label = pathKey root path
+  if not (visible (HostFiles.spelling item.name)) || not (PackageLayout.relevant layout label) then
+    Ok (folders, files)
+  else if Host.isDirectory app.fs path then
+    if Host.isFile app.fs (Host.child path "fai.toml") then
+      Ok (folders, (label ++ "/fai.toml") :: files)
+    else
+      Ok (path :: folders, files)
+  else if HostFiles.suffix ".fai" label then
+    match ProjectIssue.io (app.fs.canonicalize path) with
+    | Err errors -> Err errors
+    | Ok real ->
+      if HostFiles.inside root real then
+        Ok (folders, label :: files)
+      else
+        ProjectIssue.fail "FAI0802" ("source " ++ label ++ " escapes its package")
+  else
+    Ok (folders, files)
+
+scan : Host.App -> Path -> PackageLayout.Context -> List (Path * Set Path) -> List String -> Result (List String) ProjectIssue.Problems / { Concurrency, FileSystem }
+let scan app root layout pending files =
+  match pending with
+  | [] -> Ok files
+  | (path, ancestors) :: rest ->
+    match ProjectIssue.io (app.fs.canonicalize path) with
+    | Err error -> Err error
+    | Ok real ->
+      if not (contained root real) || Set.member real ancestors then
+        ProjectIssue.fail "FAI0802" ("source directory " ++ HostFiles.spelling path ++ " escapes the package or forms a symlink cycle")
+      else
+        match HostFiles.list app path with
+        | Err error -> ProjectIssue.fail "FAI0802" error
+        | Ok items ->
+          let add answer item =
+            answer |> Host.bind (fun soFar -> inspect app root layout soFar item)
+          match List.foldl add (Ok ([], files)) items with
+          | Err problem -> Err problem
+          | Ok (folders, more) ->
+            let seen = Set.insert real ancestors
+            let todo = List.map (fun folder -> (folder, seen)) folders
+            scan app root layout (List.append todo rest) more
+
+internal layout : Host.App -> PackageTarget.Target -> SourceView.Overlays -> Path -> PackageModel.Manifest -> Bool -> Result PackageLayout.Selection ProjectIssue.Problems / { Concurrency, FileSystem }
+let layout app target overlays directory manifest targets =
+  match manifest.package with
+  | None -> ProjectIssue.fail "FAI0800" "selected source has no package metadata"
+  | Some package ->
+    let context = PackageModel.layout target manifest package targets
+    match scan app directory context [(directory, Set.empty)] [] with
+    | Err errors -> Err errors
+    | Ok paths ->
+      let extra = List.filter (HostFiles.inside directory) (Dict.keys overlays)
+      match PackageLayout.select context (List.append paths (List.map (pathKey directory) extra)) with
+      | Ok layout -> Ok layout
+      | Err problems ->
+        let issue problem =
+          let binary = List.find (fun item -> item.site.path = problem.field) manifest.binaries
+          let site =
+            Option.withDefault (ManifestField.child manifest.field "package") (Option.map (fun item ->
+              item.site) binary)
+          ManifestField.error site "FAI0819" problem.message
+        Err (List.map issue problems)

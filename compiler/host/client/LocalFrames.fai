@@ -1,0 +1,176 @@
+module LocalFrames
+
+internal type Queue = { bytes : Int, pending : List Json.Value }
+
+internal type Taps = HostCell.Cell (Dict Int (HostCell.Cell Queue))
+
+internal type Trace =
+  | Disabled
+  | Log Path
+  | Broadcast Int Taps
+
+internal type Stream = {
+  app : Host.App,
+  gate : Channel Unit,
+  local : LocalHost.Local,
+  socket : LocalHost.Socket,
+  trace : Trace
+}
+
+internal protocol : Int
+let protocol = 7
+
+internal endpoint : Host.App -> Kit.Installation -> Path -> Result Path String / { Env, FileSystem }
+let endpoint app kit root =
+  let canonical = Result.withDefault root (app.fs.canonicalize root)
+  let workspace = String.take 16 (SourceView.hash (HostFiles.spelling canonical))
+  let stem = workspace ++ "-" ++ Build.version ++ "-" ++ String.take 16 kit.identity
+  if Host.windows then
+    Host.path ("fai-" ++ stem ++ ".sock")
+  else
+    let location =
+      match app.env.get "FAI_RUNTIME_DIR" with
+      | Some name -> name
+      | None ->
+        match app.env.get "XDG_RUNTIME_DIR" with
+        | Some name -> name
+        | None -> Option.withDefault "/tmp" (app.env.get "TMPDIR")
+    match Host.path location with
+    | Err problem -> Err problem
+    | Ok directory ->
+      let folder = Host.child directory "fai"
+      let path = Host.child folder (stem ++ ".sock")
+      let shortened =
+        if Bytes.length (Path.toNativeBytes path) < 104 then
+          path
+        else
+          Host.child folder (String.take 32 (SourceView.hash stem) ++ ".sock")
+      if Bytes.length (Path.toNativeBytes shortened) >= 104 then
+        Err "local socket path is too long"
+      else
+        Ok shortened
+
+internal open : Host.App -> LocalHost.Local -> LocalHost.Socket -> Trace -> Stream / { Concurrency }
+let open app local socket trace =
+  let gate = app.concurrency.channel 1
+  let sent = app.concurrency.send gate ()
+  { app = app, gate = gate, local = local, socket = socket, trace = trace }
+
+internal close : Stream -> Unit / { Concurrency, LocalHost.Local }
+let close stream =
+  let expired = stream.app.concurrency.close stream.gate
+  stream.local.close stream.socket
+
+internal empty : Queue
+let empty = { bytes = 0, pending = [] }
+
+let enqueue frame size queue =
+  if size + queue.bytes > 4194304 || List.length queue.pending >= 256 then
+    queue
+  else
+    { bytes = size + queue.bytes, pending = frame :: queue.pending }
+
+let broadcast id taps direction value =
+  let others = Dict.remove id (HostCell.read taps)
+  if Dict.isEmpty others then
+    ()
+  else
+    let text = Json.toString value
+    let item =
+      ToolWire.tagged "TapFrame" (ToolWire.object [
+        ("conn", ToolWire.number id),
+        ("direction", Json.String (if direction = "->" then "Inbound" else "Outbound")),
+        ("json", Json.String text)
+      ])
+    let size = Bytes.length (Bytes.fromString text)
+    let notify queue = HostCell.update queue (enqueue item size)
+    let sent = List.map notify (Dict.values others)
+    ()
+
+trace : Stream -> Bool -> Json.Value -> Unit / { Concurrency, FileSystem }
+let trace stream writing value =
+  match stream.trace with
+  | Disabled -> ()
+  | Broadcast id taps -> broadcast id taps (if writing then "<-" else "->") value
+  | Log file ->
+    let direction = if writing then "-> " else "<- "
+    let fs = stream.app.fs
+    match fs.openAppend file with
+    | Err _ -> ()
+    | Ok writer ->
+      let written =
+        fs.writeChunk writer (Bytes.fromString (direction ++ Json.toString value ++ "\n"))
+      let closed = fs.closeWriter writer
+      ()
+
+write : Stream -> Bytes -> Int -> Int -> Result Unit String / { Clock, LocalHost.Local }
+let write stream bytes index remaining =
+  if index = Bytes.length bytes then
+    Ok ()
+  else if remaining = 0 then
+    Err "daemon write timed out"
+  else
+    match stream.local.write stream.socket bytes index with
+    | Err error -> Err error
+    | Ok 0 ->
+      let paused = stream.app.clock.sleep 1
+      write stream bytes index (remaining - 1)
+    | Ok n ->
+      if n < 0 || n > Bytes.length bytes - index then
+        Err "invalid socket write"
+      else
+        write stream bytes (index + n) 30000
+
+internal send : Stream -> Json.Value -> Result Unit String / { Clock, Concurrency, FileSystem, LocalHost.Local }
+let send stream message =
+  match MessagePack.frame message with
+  | Err error -> Err error
+  | Ok bytes ->
+    let concurrency = stream.app.concurrency
+    match concurrency.recv stream.gate with
+    | None -> Err "closed daemon stream"
+    | Some _ ->
+      let recorded = trace stream true message
+      let result = write stream bytes 0 30000
+      let released = Wire.cleanup concurrency (fun _ -> concurrency.send stream.gate ())
+      result
+
+read : Stream -> Int -> List Bytes -> Result Bytes String / { LocalHost.Local }
+let read stream remaining chunks =
+  if remaining = 0 then
+    Ok (Bytes.concatMany (List.reverse chunks))
+  else
+    let size = if remaining > 65536 then 65536 else remaining
+    match stream.local.read stream.socket size 50 with
+    | Err error -> Err error
+    | Ok None -> read stream remaining chunks
+    | Ok (Some bytes) ->
+      if Bytes.isEmpty bytes then
+        Err (if List.isEmpty chunks then "disconnected" else "truncated daemon frame")
+      else
+        read stream (remaining - Bytes.length bytes) (bytes :: chunks)
+
+internal receive : Stream -> Result Json.Value String / { Concurrency, FileSystem, LocalHost.Local }
+let receive stream =
+  let length = read stream 4 [] |> Host.bind MessagePack.length
+  match length |> Host.bind (fun size -> read stream size []) |> Host.bind MessagePack.decode with
+  | Err error -> Err error
+  | Ok message ->
+    let recorded = trace stream false message
+    Ok message
+
+internal terminal : Stream -> Json.Value -> Result Unit String / { Clock, Concurrency, FileSystem, LocalHost.Local }
+let terminal stream value = send stream (ToolWire.tagged "Result" value)
+
+internal reply : Stream -> String -> Json.Value -> Result Unit String / { Clock, Concurrency, FileSystem, LocalHost.Local }
+let reply stream name result = terminal stream (ToolWire.tagged name result)
+
+internal output : Stream -> Bool -> Bytes -> Result Unit String / { Clock, Concurrency, FileSystem, LocalHost.Local }
+let output stream error bytes =
+  if Bytes.isEmpty bytes then
+    Ok ()
+  else
+    send stream (ToolWire.tagged "Output" (ToolWire.object [
+      ("stream", Json.String (if error then "Stderr" else "Stdout")),
+      ("chunk", MessagePack.bytes bytes)
+    ]))

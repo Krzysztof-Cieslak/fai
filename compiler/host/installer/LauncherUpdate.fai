@@ -154,7 +154,7 @@ let resume app change =
     | Err error -> Err error
     | Ok _ ->
       let notice =
-        app.console.writeError "Installer upgrade staged; close running launchers so replacement can complete.\n"
+        app.console.writeError "Installer upgrade staged; close running launchers so replacement can complete."
       Ok change.version
 
 let finish app registry release =
@@ -232,7 +232,7 @@ let setup app registry version configure =
     | Ok _ ->
       let bin = Result.withDefault "" (Host.text (Host.child registry.home "bin"))
       let notice =
-        app.console.writeError ("Installed Fai " ++ compiler.version ++ ". Add " ++ bin ++ " to PATH or start a new shell.\n")
+        app.console.writeError ("Installed Fai " ++ compiler.version ++ ". Add " ++ bin ++ " to PATH or start a new shell.")
       Ok compiler
 
 let checkStage app registry release artifact stage =

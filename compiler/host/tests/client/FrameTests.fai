@@ -1,0 +1,120 @@
+module FrameTests
+
+let roundTrip value =
+  match MessagePack.frame value with
+  | Err error -> Expect.fail error
+  | Ok bytes ->
+    let size = Bytes.length bytes
+    let length = MessagePack.length (Bytes.slice 0 4 bytes)
+    let decoded = MessagePack.decode (Bytes.slice 4 size bytes)
+    Expect.all [
+      Expect.ok identity (Expect.equal Int.toString (size - 4)) length,
+      Expect.ok identity (Expect.equal Json.toString value) decoded
+    ]
+
+let invalid bytes =
+  Expect.isTrue "invalid MessagePack" (Result.isErr (MessagePack.decode (Bytes.fromList bytes)))
+
+let badLength bytes =
+  Expect.isTrue "invalid length" (Result.isErr (MessagePack.length (Bytes.fromList bytes)))
+
+let nested n value = if n = 0 then value else nested (n - 1) (Json.Array [| value |])
+
+let payload values =
+  let bytes = Bytes.fromList (List.map (fun i -> Int.and i 255) values)
+  let input = MessagePack.bytes bytes
+  Expect.all [roundTrip input, Expect.isTrue "raw octets" (MessagePack.buffer input = Ok bytes)]
+
+let largeString length = roundTrip (Json.String (String.padStart length "a" ""))
+
+let table size =
+  roundTrip (Json.Object (Array.init size (fun i -> (Int.toString i, ToolWire.number i))))
+
+let known _ =
+  let value = ToolWire.tagged "RunExit" (ToolWire.number 256)
+  let expected = [12, 0, 0, 0, 129, 167, 82, 117, 110, 69, 120, 105, 116, 205, 1, 0]
+  Expect.isTrue "known bytes" (MessagePack.frame value = Ok (Bytes.fromList expected))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "daemon framing" [
+  Test.property "every signed word round trips" Test.int (fun i -> roundTrip (ToolWire.number i)),
+  Test.property "arbitrary strings round trip in reports" Test.string (fun s ->
+    roundTrip (ToolWire.tagged "Result" (ToolWire.tagged "Command" (ClientOutput.encode (ClientOutput.done 1 s s))))),
+  Test.property "binary output is a vector of unsigned bytes" (Test.list Test.int) payload,
+  Test.test "little endian frame and named object" known,
+  Test.test "signed minimum" (fun _ -> roundTrip (ToolWire.number (-9223372036854775808))),
+  Test.test "unsigned 32-bit maximum" (fun _ -> roundTrip (ToolWire.number 4294967295)),
+  Test.test "all integer marker boundaries" (fun _ ->
+    roundTrip (ToolWire.array ToolWire.number [
+      -2147483649,
+      -2147483648,
+      -32769,
+      -32768,
+      -129,
+      -128,
+      -33,
+      -32,
+      -1,
+      0,
+      127,
+      128,
+      255,
+      256,
+      65535,
+      65536,
+      4294967296,
+      9223372036854775807
+    ])),
+  Test.test "booleans null and Unicode" (fun _ ->
+    roundTrip (Json.Array [|
+      Json.Boolean false,
+      Json.Null,
+      Json.Boolean true,
+      Json.String "λ🌍\0"
+    |])),
+  Test.test "empty object" (fun _ -> table 0),
+  Test.test "sixteen fields" (fun _ -> table 16),
+  Test.test "largest short string" (fun _ -> largeString 31),
+  Test.test "first str8" (fun _ -> largeString 32),
+  Test.test "last str8" (fun _ -> largeString 255),
+  Test.test "first str16" (fun _ -> largeString 256),
+  Test.test "first str32" (fun _ -> largeString 65536),
+  Test.test "smallest frame" (fun _ ->
+    Expect.isTrue "single byte" (MessagePack.length (Bytes.fromList [1, 0, 0, 0]) = Ok 1)),
+  Test.test "largest frame prefix" (fun _ ->
+    Expect.isTrue "64 MiB" (MessagePack.length (Bytes.fromList [
+      0,
+      0,
+      0,
+      4
+    ]) = Ok MessagePack.maximum)),
+  Test.test "empty frame" (fun _ -> badLength [0, 0, 0, 0]),
+  Test.test "oversized frame" (fun _ -> badLength [1, 0, 0, 4]),
+  Test.test "short prefix" (fun _ -> badLength [1, 2, 3]),
+  Test.test "missing value" (fun _ -> invalid []),
+  Test.test "truncated int64" (fun _ -> invalid [211, 0, 0, 0, 0, 0, 0, 0]),
+  Test.test "unsigned overflow" (fun _ -> invalid [207, 128, 0, 0, 0, 0, 0, 0, 0]),
+  Test.test "unsupported marker" (fun _ -> invalid [193]),
+  Test.test "invalid UTF-8" (fun _ -> invalid [161, 255]),
+  Test.test "truncated string" (fun _ -> invalid [217, 2, 65]),
+  Test.test "unavailable array items" (fun _ -> invalid [221, 255, 255, 255, 255]),
+  Test.test "unavailable map entries" (fun _ -> invalid [223, 255, 255, 255, 255]),
+  Test.test "map key must be text" (fun _ -> invalid [129, 1, 2]),
+  Test.test "duplicate map key" (fun _ -> invalid [130, 161, 65, 1, 161, 65, 2]),
+  Test.test "trailing data" (fun _ -> invalid [192, 192]),
+  Test.test "deepest allowed nesting" (fun _ -> roundTrip (nested 128 Json.Null)),
+  Test.test "excessive nesting on encode" (fun _ ->
+    Expect.isTrue "bounded" (Result.isErr (MessagePack.frame (nested 129 Json.Null)))),
+  Test.test "excessive nesting on decode" (fun _ ->
+    invalid (List.append (Array.toList (Array.repeat 129 145)) [192])),
+  Test.test "byte overflow" (fun _ ->
+    Expect.isTrue "overflow" (Result.isErr (MessagePack.buffer (Json.Array [|
+      ToolWire.number 256
+    |])))),
+  Test.test "negative byte" (fun _ ->
+    Expect.isTrue "negative" (Result.isErr (MessagePack.buffer (Json.Array [|
+      ToolWire.number (-1)
+    |])))),
+  Test.test "wrong stream data type" (fun _ ->
+    Expect.isTrue "non-array" (Result.isErr (MessagePack.buffer Json.Null)))
+]

@@ -1,0 +1,39 @@
+module Main
+
+foreign "fai_ffi_increment" increment : Int -> Int / { Console }
+
+foreign "fai_ffi_add" add : Int -> Int -> Int / { Console }
+
+foreign "fai_ffi_scale" scale : Float -> Float / { Console }
+
+foreign "fai_ffi_not" invert : Bool -> Bool / { Console }
+
+foreign "fai_ffi_echo" echo : String -> String / { Console }
+
+foreign "fai_ffi_suffix" suffix : Int -> String -> String / { Console }
+
+foreign "fai_ffi_store" store : Int -> Unit / { Console }
+
+foreign "fai_ffi_load" load : Unit -> Int / { Console }
+
+foreign "fai_ffi_noop" noop : Unit -> Unit / { Console }
+
+type Unary = Int -> Int / { Console }
+
+foreign "fai_ffi_increment" aliased : Unary
+
+public main : Runtime -> Unit / { Console }
+let main r =
+  let line = r.console.writeLine
+  let _ = line (Int.toString (Helper.apply increment 41))
+  let _ = line (Int.toString (Helper.apply (add 7) 35))
+  let _ = line (Float.toString (Helper.apply scale 1.25))
+  let _ = line (if Helper.apply invert true then "wrong" else "false")
+  let _ = line (Helper.apply echo (String.join "" ["café", "\0", "😀"]))
+  let _ = line (Helper.apply (suffix 2) (String.join "" ["xx", "hello"]))
+  let _ = line (echo (String.join "" ["owned", " buffer"]))
+  let _ = line (Int.toString (Helper.apply load ()))
+  let _ = Helper.apply store 42
+  let _ = line (Int.toString (Helper.apply load ()))
+  let _ = line (if Helper.apply noop () = () then "unit" else "wrong")
+  line (Int.toString (Helper.apply aliased 41))

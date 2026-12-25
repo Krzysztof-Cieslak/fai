@@ -40,7 +40,7 @@ let status system code =
 
 public main : App -> Unit / { Console, Env, SystemHost.System }
 let main app =
-  match app.env.args () with
+  match Result.withDefault [] (app.system.arguments ()) with
   | ["child"] ->
     let printed = app.console.writeLine "child"
     status app.system 19
@@ -50,6 +50,13 @@ let main app =
     | Err message -> app.console.writeError message
   | [path] ->
     match Path.fromString path with
-    | Ok file -> if check app.system file then app.console.writeLine "ok" else status app.system 1
+    | Ok file ->
+      let mode = if Path.nativeEncoding = "windows" then 0o666 else 0o644
+      if app.env.args () = [
+        path
+      ] && check app.system file && app.system.permissions file = Ok mode then
+        app.console.writeLine "ok"
+      else
+        status app.system 1
     | Err _ -> status app.system 2
   | _ -> status app.system 3

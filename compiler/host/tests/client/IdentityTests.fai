@@ -1,0 +1,79 @@
+module IdentityTests
+
+let good parse text value = Expect.ok identity (Expect.equal identity value) (parse text)
+
+let bad parse text = Expect.isTrue "rejected" (Result.isErr (parse text))
+
+let github = "https://github.com/example/library.git"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "package identities" [
+  Test.test "GitHub HTTPS is canonical" (fun _ ->
+    good PackageNames.repository "https://github.com/Example/Library" github),
+  Test.test "GitHub SCP is canonical" (fun _ ->
+    good PackageNames.repository "git@github.com:example/library.git" github),
+  Test.test "GitHub SSH default port is canonical" (fun _ ->
+    good PackageNames.repository "ssh://git@github.com:22/Example/Library.git" github),
+  Test.test "CLI GitHub shorthand is explicit" (fun _ ->
+    good PackageNames.cli "github:Example/Library" github),
+  Test.test "generic SSH keeps remote user and home-relative path" (fun _ ->
+    good PackageNames.repository "alice@git.example:projects/lib.git" "alice@git.example:projects/lib.git"),
+  Test.test "generic HTTPS paths retain case" (fun _ ->
+    good PackageNames.repository "https://git.example/Project.git" "https://git.example/Project.git"),
+  Test.test "credentials cannot enter repository identities" (fun _ ->
+    bad PackageNames.repository "https://name:password@example.com/library"),
+  Test.test "queries cannot enter repository identities" (fun _ ->
+    bad PackageNames.repository "https://example.com/library?query"),
+  Test.test "external Git helper syntax is rejected" (fun _ ->
+    bad PackageNames.repository "ext::invalid"),
+  Test.test "a Windows drive prefix cannot identify an SSH host" (fun _ ->
+    bad PackageNames.repository "C:/work/repo"),
+  Test.test "local Git file URLs are supported" (fun _ ->
+    good PackageNames.repository "file:///work/repo.git" "file:///work/repo.git"),
+  Test.test "relative components normalize lexically" (fun _ ->
+    good PackageNames.path "./packages//old/../json/" "packages/json"),
+  Test.test "escaping a package is rejected" (fun _ -> bad PackageNames.path "src/../../other"),
+  Test.test "absolute Unix paths are invalid on every host" (fun _ ->
+    bad PackageNames.path "/src/Main.fai"),
+  Test.test "absolute Windows paths are invalid on every host" (fun _ ->
+    bad PackageNames.path "C:/src/Main.fai"),
+  Test.test "Git metadata paths are rejected" (fun _ -> bad PackageNames.path "src/.Git/config"),
+  Test.test "containment considers complete components" (fun _ ->
+    Expect.isTrue "component" (PackageNames.within "src" "src/Main.fai" && not (PackageNames.within "src" "src-other/Main.fai"))),
+  Test.test "a package display name accepts hyphens" (fun _ ->
+    good ProjectInit.name "http-client" "http-client"),
+  Test.test "an alias forbids hyphens" (fun _ -> bad PackageNames.alias "http-client"),
+  Test.test "an alias accepts underscores" (fun _ ->
+    good PackageNames.alias "http_client" "http_client"),
+  Test.test "reserved words cannot be aliases" (fun _ -> bad PackageNames.alias "import"),
+  Test.test "full SHA-256 object IDs normalize" (fun _ ->
+    good PackageNames.revision (String.padStart 64 "A" "") (String.padStart 64 "a" "")),
+  Test.test "short object IDs are rejected" (fun _ -> bad PackageNames.revision "abc123"),
+  Test.test "a literal branch may contain slashes" (fun _ ->
+    good PackageNames.branch "feature/name" "feature/name"),
+  Test.test "branch expressions are rejected" (fun _ -> bad PackageNames.branch "main~1"),
+  Test.test "ref components ending in .lock are rejected" (fun _ ->
+    bad PackageNames.branch "topic.lock/sub"),
+  Test.test "uppercase HEAD is reserved" (fun _ -> bad PackageNames.branch "HEAD"),
+  Test.test "monorepo version tags include only their package path" (fun _ ->
+    Expect.isTrue "tags" (PackageNames.tagged "packages/json" "packages/json/v1.4.0" = Some "1.4.0" && PackageNames.tagged "packages/web" "packages/json/v1.4.0" = None)),
+  Test.test "root release tags use a short prefix" (fun _ ->
+    good (PackageNames.tag ".") "1.0.0-rc.1" "v1.0.0-rc.1"),
+  Test.test "directories containing spaces cannot form release tags" (fun _ ->
+    bad (PackageNames.tag "my package") "1.0.0"),
+  Test.test "Apple targets normalize Darwin to macOS" (fun _ ->
+    Expect.ok identity (fun target ->
+      Expect.isTrue "target" (PackageTarget.matches target {
+        arch = Some "aarch64",
+        environment = Some "",
+        os = Some "macos"
+      })) (PackageTarget.parse "aarch64-apple-darwin")),
+  Test.test "independent axes overlap" (fun _ ->
+    Expect.isTrue "overlap" (PackageTarget.overlaps {
+      arch = None,
+      environment = None,
+      os = Some "windows"
+    } { arch = Some "x86_64", environment = None, os = None })),
+  Test.test "empty platform predicates are rejected" (fun _ ->
+    Expect.isTrue "empty" (Result.isErr (PackageTarget.predicate None None None)))
+]

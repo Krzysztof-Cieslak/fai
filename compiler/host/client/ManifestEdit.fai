@@ -1,0 +1,173 @@
+module ManifestEdit
+
+// Edits use the parsed value and key byte ranges. Reparse the whole result
+// before publication, retaining comments and spelling outside the edited area.
+let quote = LockFile.quote
+
+let newline = Bytes.fromList [10]
+
+let endLine bytes offset =
+  match Bytes.findIn offset (Bytes.length bytes) newline bytes with
+  | None -> Bytes.length bytes
+  | Some index -> index + 1
+
+let startLine bytes offset =
+  if offset <= 0 || Bytes.unsafeGet (offset - 1) bytes = 10 then
+    offset
+  else
+    startLine bytes (offset - 1)
+
+let lineEnding doc = if String.contains doc.source "\r\n" then "\r\n" else "\n"
+
+let append doc section key value =
+  let line = lineEnding doc
+  let start = if doc.source = "" || HostFiles.suffix "\n" doc.source then "" else line
+  Ok (doc.source ++ start ++ line ++ "[" ++ section ++ "]" ++ line ++ key ++ " = " ++ value ++ line)
+
+let inlineAdd doc node fields key value =
+  let span = TomlTypes.span node
+  let at = span.endByte - 1
+  let comma = if Dict.isEmpty fields then "" else ", "
+  ProjectFile.splice doc.source at at (comma ++ key ++ " = " ++ value)
+
+let statementEnd node = (TomlTypes.span node).endByte
+
+let merge doc section node key value =
+  let bytes = Bytes.fromString doc.source
+  let line = lineEnding doc
+  let declaration = key ++ " = " ++ value
+  match TomlTypes.body node with
+  | TomlTypes.Mapping TomlTypes.Inline fields -> inlineAdd doc node fields key value
+  | TomlTypes.Mapping TomlTypes.Header fields ->
+    let last prior field =
+      match TomlTypes.body field with
+      | TomlTypes.Mapping TomlTypes.Inline _ | TomlTypes.Scalar _ ->
+        let after = statementEnd field
+        if after > prior then after else prior
+      | _ -> prior
+    let ending = List.foldl last (statementEnd node) (Dict.values fields)
+    let at = endLine bytes ending
+    let prefix = if at > 0 && Bytes.unsafeGet (at - 1) bytes <> 10 then line else ""
+    ProjectFile.splice doc.source at at (prefix ++ declaration ++ line)
+  | TomlTypes.Mapping TomlTypes.Dotted _ ->
+    let at = startLine bytes (TomlTypes.span node).startByte
+    ProjectFile.splice doc.source at at (section ++ "." ++ declaration ++ line)
+  | TomlTypes.Mapping TomlTypes.Implicit _ -> append doc section key value
+  | _ -> Err "dependency section is not a table"
+
+let assigned bytes node =
+  let span = TomlTypes.span node
+  let key = Option.withDefault span (TomlTypes.keySpan node)
+  (startLine bytes key.startByte, endLine bytes span.endByte)
+
+let removeStatements doc entries =
+  let bytes = Bytes.fromString doc.source
+  let spans = List.reverse (Set.toList (Set.fromList (List.map (assigned bytes) entries)))
+  let cut input (start, end) =
+    input |> Host.bind (fun source -> ProjectFile.splice source start end "")
+  List.foldl cut (Ok doc.source) spans
+
+let replace doc key node value =
+  match TomlTypes.body node with
+  | TomlTypes.Mapping TomlTypes.Header fields ->
+    let bytes = Bytes.fromString doc.source
+    let (start, end) = assigned bytes node
+    let remaining = removeStatements doc (Dict.values fields)
+    let declaration =
+      if value = None then "" else key ++ " = " ++ Option.withDefault "" value ++ lineEnding doc
+    remaining |> Host.bind (fun source -> ProjectFile.splice source start end declaration)
+  | TomlTypes.Mapping TomlTypes.Dotted fields ->
+    let parts = Dict.values fields
+    let start = startLine (Bytes.fromString doc.source) (TomlTypes.span node).startByte
+    let removed = removeStatements doc parts
+    let declaration =
+      if value = None then "" else key ++ " = " ++ Option.withDefault "" value ++ lineEnding doc
+    removed |> Host.bind (fun source -> ProjectFile.splice source start start declaration)
+  | _ ->
+    match value with
+    | None -> removeStatements doc [node]
+    | Some replacement -> ProjectFile.substitute doc node replacement
+
+let inlineRemove doc fields name node =
+  let position item = (Option.withDefault (TomlTypes.span item) (TomlTypes.keySpan item)).startByte
+  let before item = position item < position node
+  let nodes = Dict.values (Dict.remove name fields)
+  let earlier = List.reverse (List.sort (List.map statementEnd (List.filter before nodes)))
+  let later = List.sort (List.map position (List.filter (fun item -> not (before item)) nodes))
+  match (earlier, later) with
+  | (_, next :: _) -> ProjectFile.splice doc.source (position node) next ""
+  | (last :: _, []) -> ProjectFile.splice doc.source last (statementEnd node) ""
+  | _ -> ProjectFile.splice doc.source (position node) (statementEnd node) ""
+
+let edit doc section name value =
+  match (ProjectFile.node [section] doc, ProjectFile.node [section, name] doc, value) with
+  | (_, None, None) -> Err ("dependency `" ++ name ++ "` is not declared in [" ++ section ++ "]")
+  | (None, None, Some text) -> append doc section name text
+  | (Some parent, None, Some text) -> merge doc section parent name text
+  | (Some parent, Some node, None) ->
+    match TomlTypes.body parent with
+    | TomlTypes.Mapping TomlTypes.Inline fields -> inlineRemove doc fields name node
+    | _ -> replace doc name node None
+  | (_, Some node, value) -> replace doc name node value
+
+let validate doc edited =
+  match edited with
+  | Err message -> ProjectIssue.fail "FAI0800" message
+  | Ok source -> Result.map (fun _ -> source) (Manifest.parse false doc.path source)
+
+internal version : ProjectFile.Document -> String -> Result String ProjectIssue.Problems
+let version doc value = validate doc (edit doc "package" "version" (Some (quote value)))
+
+internal vendor : ProjectFile.Document -> String -> Result String ProjectIssue.Problems
+let vendor doc value = validate doc (edit doc "vendor" "directory" (Some (quote value)))
+
+let depText fields =
+  let item (key, value) = key ++ " = " ++ quote value
+  "{ " ++ String.join ", " (List.map item fields) ++ " }"
+
+let gitSelection selector overrideVersion =
+  match (ClientOutput.branch selector, overrideVersion) with
+  | (_, Some version) | (("Version", Json.String version), _) ->
+    PackageModel.range version |> Result.map (fun range -> ("version", SemverRange.toString range))
+  | (("Revision", Json.String revision), _) ->
+    PackageNames.revision revision |> Result.map (fun hash -> ("rev", hash))
+  | (("Branch", Json.String name), _) ->
+    PackageNames.branch name |> Result.map (fun branch -> ("branch", branch))
+  | _ -> Err "invalid Git selector"
+
+let dependency spec version =
+  match ClientOutput.branch spec with
+  | ("Path", item) ->
+    let path = ("path", ToolData.text "path" item)
+    match ClientOutput.optional "version" item with
+    | None -> Ok (depText [path])
+    | Some text ->
+      PackageModel.range text |> Result.map (fun range -> depText [
+        path,
+        ("version", SemverRange.toString range)
+      ])
+  | ("Git", item) ->
+    let location = ToolData.get "package" item
+    let repository = PackageNames.cli (ToolData.text "repository" location)
+    let subdir = PackageNames.path (ToolData.text "subdir" location)
+    match (repository, subdir, gitSelection (ToolData.get "selector" item) version) with
+    | (Err reason, _, _) | (_, Err reason, _) | (_, _, Err reason) -> Err reason
+    | (Ok repo, Ok directory, Ok choice) ->
+      let fields = if directory = "." then [] else [("subdir", directory)]
+      Ok (depText (("git", repo) :: List.append fields [choice]))
+  | _ -> Err "invalid dependency"
+
+internal change : ProjectFile.Document -> Json.Value -> String -> Option String -> Result String ProjectIssue.Problems
+let change doc command alias version =
+  let (kind, args) = ClientOutput.branch command
+  let section = if EditorJson.enabled "development" args then "dev-dependencies" else "dependencies"
+  let value =
+    if kind = "Remove" then
+      Ok None
+    else
+      Result.map Some (dependency (ToolData.get "dependency" args) version)
+  match (PackageNames.alias alias, value) with
+  | (Err _, _) ->
+    ProjectIssue.fail "FAI0800" "package name is not an available import alias; supply --as"
+  | (_, Err message) -> ProjectIssue.fail "FAI0800" message
+  | (Ok name, Ok replacement) -> validate doc (edit doc section name replacement)

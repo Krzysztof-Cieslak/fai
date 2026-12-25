@@ -1,0 +1,220 @@
+module Client
+
+internal type Invocation = ClientRequest.Invocation
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let fail call code error = ClientOutput.problem call.options code error
+
+let report call code result =
+  match result with
+  | Err reason -> fail call code reason
+  | Ok value -> ClientOutput.report call.report value
+
+let inventory call =
+  let app = call.app
+  let action registry =
+    let (operation, args) = ClientOutput.branch call.args
+    if operation = "List" then
+      Inventory.list app.fs registry
+    else
+      Host.path (text "executable" args) |> Host.bind (Inventory.register app registry) |> Result.map (fun compiler -> [
+        compiler
+      ])
+  let entries = Inventory.registry app call.cwd |> Host.bind action
+  report call "FAI0809" (Result.map (ToolWire.array Inventory.encode) entries)
+
+let required call =
+  let root = call.root
+  let fs = call.app.fs
+  if not (EditorJson.enabled "select_compiler" call.global) || not (Host.isFile fs (Host.child root "fai.toml")) then
+    Ok None
+  else
+    match ProjectFile.discover fs root with
+    | Ok (Some doc) -> ProjectFile.version doc
+    | Ok None -> Ok None
+    | Err message -> Err message
+
+forward : Invocation -> String -> ClientOutput.Rendered / { Clock, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let forward call release =
+  let app = call.app
+  if Option.isSome (app.env.get "FAI_TOOLCHAIN_DISPATCHED") then
+    fail call "FAI0809" "selected executable did not activate the required compiler release"
+  else
+    let select registry = Inventory.select app registry release
+    match Inventory.registry app call.cwd |> Host.bind select with
+    | Err error -> fail call "FAI0809" error
+    | Ok compiler ->
+      let command = HostProcess.command (HostFiles.spelling compiler.executable) call.words 1
+      let edits = [{ name = "FAI_TOOLCHAIN_DISPATCHED", value = Some compiler.version }]
+      match app.system.forward { command with edits = edits } with
+      | Err error -> fail call "FAI0800" error
+      | Ok code -> ClientOutput.done code "" ""
+
+let project call = ProjectFiles.options (get "options" call.global)
+
+openWorkspace : Invocation -> Result SourceView.Snapshot ProjectIssue.Problems / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let openWorkspace call =
+  let app = call.app
+  let standalone = text "delivery" call.global = "Standalone"
+  let path = text "path" call.args
+  let location =
+    if standalone then
+      Host.path path |> Host.bind (fun selected ->
+        Host.file (app.fs.canonicalize selected)) |> Result.map (fun selected ->
+        (Host.parent selected, Some selected))
+    else
+      Ok (call.root, None)
+  match location with
+  | Err error -> ProjectIssue.fail "FAI0002" error
+  | Ok (root, single) ->
+    if not (Host.isDirectory app.fs root) then
+      ProjectIssue.fail "FAI0002" ("workspace root is not a directory: " ++ HostFiles.spelling root)
+    else
+      match ProjectLoad.plan app call.kit root single (project call) Dict.empty with
+      | Err error -> Err error
+      | Ok plan ->
+        SourceView.standard app.fs call.kit SourceView.empty |> Host.bind (fun registry ->
+          SourceView.load app.fs registry plan Dict.empty) |> ProjectIssue.wrap "FAI0002"
+
+let preparation call issues =
+  let reported = ClientOutput.errors call.options issues
+  if call.kind = "Test" then
+    TestRun.write call.app call.root call.args (TestRun.preparation reported)
+  else if call.kind = "Run" then
+    ClientOutput.done 3 "" ("error: " ++ CliDiagnostics.diagnostics false issues)
+  else
+    reported
+
+let local call =
+  let app = call.app
+  match openWorkspace call with
+  | Err issues -> preparation call issues
+  | Ok view ->
+    let context = { app = app, kit = call.kit, options = call.options, view = view }
+    match WorkspacePipe.open app call.kit view.plan.root with
+    | Err reason -> ClientOutput.workspace call.options reason
+    | Ok worker ->
+      let reply =
+        match call.kind with
+        | "Run" -> Commands.run context worker call.args
+        | "Test" -> TestRun.local context worker call.args
+        | _ -> Commands.execute context worker call.command
+      match reply with
+      | Err reason ->
+        let stopped = WorkspacePipe.discard app worker
+        ClientOutput.workspace call.options reason
+      | Ok (next, output) ->
+        let closed = WorkspacePipe.close app next
+        output
+
+let route call =
+  let targets = ToolData.list (get "targets" call.global)
+  if call.kind = "Publish" then
+    match Publish.execute call.app call.kit call.root (project call) (List.map ToolData.string targets) call.args with
+    | Err issues -> preparation call issues
+    | Ok data -> ClientOutput.report call.report data
+  else if call.kind = "Package" then
+    match PackageManager.execute call.app call.root (project call) call.kit.target (List.map ToolData.string targets) call.args with
+    | Err issues -> preparation call issues
+    | Ok data -> ClientOutput.report call.report data
+  else if List.any (fun target -> ToolData.string target <> call.kit.target) targets then
+    fail call "FAI0800" "compilation supports only the host target; use resolve/update for other metadata targets"
+  else if call.kind = "Daemon" then
+    DaemonClient.manage call
+  else if call.kind = "Lsp" then
+    LanguageServer.run call
+  else if text "delivery" call.global = "Daemon" then
+    match DaemonClient.dispatch call with
+    | DaemonClient.Finished output -> output
+    | DaemonClient.Unavailable why ->
+      let warning = "warning [FAI0005]: daemon unavailable (" ++ why ++ "); running in-process"
+      let logged = call.app.console.writeError warning
+      local call
+  else
+    local call
+
+let selected call =
+  match ClientOutput.optional "package" call.global with
+  | None -> route call
+  | Some selector ->
+    match ProjectLoad.start call.app (project call) Dict.empty call.root (Some selector) with
+    | Err issues -> preparation call issues
+    | Ok scope ->
+      match scope.roots with
+      | [member] -> route { call with root = member.directory }
+      | _ -> fail call "FAI0802" "no selected package"
+
+let dispatch call =
+  match call.kind with
+  | "DaemonServe" -> DaemonServer.run call
+  | "Toolchain" -> inventory call
+  | "BuildInfo" -> ClientOutput.done 0 (Json.toString call.kit.info ++ "\n") ""
+  | "Init" -> report call "FAI0800" (ProjectInit.init call.app call.root call.args)
+  | _ ->
+    match required call with
+    | Err reason -> fail call "FAI0802" reason
+    | Ok (Some version) -> if version = Build.version then selected call else forward call version
+    | Ok None -> selected call
+
+let execute app local kit cwd words report value =
+  let global = get "global" value
+  let command = get "command" value
+  let (kind, args) = ClientOutput.branch command
+  let options = ClientOutput.settings global
+  match Host.path (text "root" global) with
+  | Err reason -> ClientOutput.workspace options reason
+  | Ok root -> dispatch {
+    app = app,
+    args = args,
+    command = command,
+    cwd = cwd,
+    global = global,
+    kind = kind,
+    kit = kit,
+    local = local,
+    options = options,
+    report = report,
+    root = root,
+    words = words
+  }
+
+select : Host.App -> LocalHost.Local -> Kit.Installation -> Path -> List String -> ClientOutput.Rendered / { Clock, Concurrency, Console, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let select app local kit cwd words =
+  let color = Option.isNone (app.env.get "NO_COLOR") && app.system.stdoutIsTerminal ()
+  match CliActions.choose (CliWorkspace.locate app.fs) Build.version color words with
+  | Err message -> ClientOutput.internalError ("cannot read command: " ++ message)
+  | Ok (action, report) ->
+    match ClientOutput.branch action with
+    | ("Display", Json.String output) -> ClientOutput.done 0 output ""
+    | ("Usage", Json.String error) -> ClientOutput.done 2 "" error
+    | ("Workspace", details) ->
+      ClientOutput.problem (ClientOutput.settings details) "FAI0800" (text "message" details)
+    | ("Execute", value) -> execute app local kit cwd words report value
+    | _ -> ClientOutput.internalError "invalid compiler command"
+
+let invoke app local kit cwd words =
+  let acquired = if words = ["build-info"] then Ok None else Kit.lease app kit cwd
+  match acquired with
+  | Err error -> ClientOutput.done 3 "" ("fai: " ++ error ++ "\n")
+  | Ok lease ->
+    let output = select app local kit cwd words
+    let released = Option.map app.system.unlock lease
+    output
+
+internal main : Host.App -> LocalHost.Local -> Unit / { Clock, Concurrency, Console, Env, FileSystem, LocalHost.Local, ProcessHost.Process, SystemHost.System }
+let main app local =
+  let result =
+    match Kit.open app with
+    | Err reason ->
+      ClientOutput.done 3 "" ("fai: invalid compiler installation: " ++ reason ++ "\n")
+    | Ok kit ->
+      match Host.file (app.fs.currentDirectory ()) with
+      | Err reason -> ClientOutput.done 3 "" ("fai: " ++ reason ++ "\n")
+      | Ok cwd ->
+        match app.system.arguments () with
+        | Err error -> ClientOutput.done 2 "" ("error: " ++ error ++ "\n")
+        | Ok words -> invoke app local kit cwd words
+  Host.setStatus app.system (ClientOutput.emit local result)

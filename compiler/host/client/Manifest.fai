@@ -1,0 +1,419 @@
+module Manifest
+
+let child = ManifestField.child
+
+let has = ManifestField.has
+
+let checked = ManifestField.checked
+
+let allowed = ManifestField.allowed
+
+let table = ManifestField.table
+
+let string = ManifestField.string
+
+let optional = ManifestField.optional
+
+let error = ManifestField.error
+
+let pure = ManifestField.pure
+
+let requirement text = Result.map SemverRange.toString (PackageModel.range text)
+
+let predicate site =
+  let os = optional (child site "os") "FAI0810" Ok
+  let arch = optional (child site "arch") "FAI0810" Ok
+  let env = optional (child site "env") "FAI0810" Ok
+  let issues = List.concat [allowed site ["os", "arch", "env"], os.issues, arch.issues, env.issues]
+  match PackageTarget.predicate os.value arch.value env.value with
+  | Ok result -> checked result issues
+  | Err reason ->
+    checked { arch = None, environment = None, os = None } (error site "FAI0810" reason :: issues)
+
+let packageFields = [
+  "name",
+  "version",
+  "publish",
+  "fai-version",
+  "source-dir",
+  "test-dir",
+  "auto-main",
+  "default-run",
+  "supported-platforms",
+  "description",
+  "license",
+  "repository"
+]
+
+let package site =
+  let shape = table site false
+  if not (ManifestField.present site) || not (List.isEmpty shape) then
+    checked None shape
+  else
+    let name = string (child site "name") true "FAI0800" ProjectInit.name ""
+    let version = string (child site "version") true "FAI0803" HostJson.version ""
+    let compiler = optional (child site "fai-version") "FAI0803" requirement
+    let source = string (child site "source-dir") false "FAI0802" PackageNames.path "src"
+    let tests = string (child site "test-dir") false "FAI0802" PackageNames.path "tests"
+    let auto = ManifestField.boolean site "auto-main" true
+    let publish = ManifestField.boolean site "publish" true
+    let defaultRun = optional (child site "default-run") "FAI0819" ProjectInit.name
+    let platforms = child site "supported-platforms"
+    let supported = ManifestField.array platforms "table" predicate
+    let missing =
+      if ManifestField.present platforms && List.isEmpty supported.value then
+        [error platforms "FAI0810" "supported-platforms must contain at least one predicate"]
+      else
+        []
+    let description = ManifestField.collect (ManifestField.text site) [
+      "description",
+      "license",
+      "repository"
+    ]
+    let result = {
+      auto = auto.value,
+      compiler = compiler.value,
+      defaultRun = defaultRun.value,
+      name = name.value,
+      publish = publish.value,
+      source = source.value,
+      supported = supported.value,
+      tests = tests.value,
+      version = version.value
+    }
+    checked (Some result) (List.concat [
+      allowed site packageFields,
+      name.issues,
+      version.issues,
+      compiler.issues,
+      source.issues,
+      tests.issues,
+      auto.issues,
+      publish.issues,
+      defaultRun.issues,
+      supported.issues,
+      missing,
+      description.issues
+    ])
+
+let gitPackage site =
+  let repo = string (child site "git") true "FAI0802" PackageNames.repository ""
+  let subdir = string (child site "subdir") false "FAI0802" PackageNames.path "."
+  checked (PackageGraph.Git repo.value subdir.value) (List.append repo.issues subdir.issues)
+
+let localPath name =
+  if name = "" || PackageNames.control name then
+    Err "a local package path must be nonempty and contain no control characters"
+  else
+    Ok name
+
+let gitSource site version =
+  let location = gitPackage site
+  let chosen = List.filter (has site) ["version", "branch", "rev"]
+  let invalid =
+    if List.length chosen = 1 then
+      []
+    else
+      [error site "FAI0802" "a Git dependency must choose exactly one of version, branch, or rev"]
+  let branch = optional (child site "branch") "FAI0802" PackageNames.branch
+  let revision = optional (child site "rev") "FAI0802" PackageNames.revision
+  let selection =
+    match (version, branch.value, revision.value) with
+    | (Some range, _, _) -> PackageGraph.Version range
+    | (_, Some name, _) -> PackageGraph.Branch name
+    | (_, _, Some rev) -> PackageGraph.Revision rev
+    | _ -> PackageGraph.Branch ""
+  checked (location.value, selection) (List.concat [
+    location.issues,
+    invalid,
+    branch.issues,
+    revision.issues
+  ])
+
+let pathSource site version =
+  let wrong key =
+    error (child site key) "FAI0802" ("`" ++ key ++ "` cannot be combined with a path dependency")
+  let issues = List.map wrong (List.filter (has site) ["git", "subdir", "branch", "rev"])
+  let path = string (child site "path") true "FAI0802" localPath ""
+  checked (PackageGraph.Local path.value, PackageGraph.Path version) (List.append issues path.issues)
+
+let dependency alias site =
+  let shape = table site true
+  let known = allowed site ["git", "subdir", "version", "branch", "rev", "path"]
+  let bound = optional (child site "version") "FAI0803" requirement
+  let selection = Option.andThen (fun text -> Result.toOption (PackageModel.range text)) bound.value
+  let parsed = if has site "path" then pathSource site selection else gitSource site selection
+  let (key, selector) = parsed.value
+  let problems =
+    if List.isEmpty shape then List.concat [known, bound.issues, parsed.issues] else shape
+  checked { alias = alias, field = site, key = key, selector = selector } problems
+
+let namedDependency field =
+  let alias = ManifestField.convert field "FAI0800" PackageNames.alias field.name ""
+  let entry = dependency alias.value field
+  checked entry.value (List.append alias.issues entry.issues)
+
+let dependencies section =
+  let parsed = ManifestField.collect namedDependency (ManifestField.fields section)
+  checked parsed.value (List.append (table section false) parsed.issues)
+
+let nativeName name =
+  if name = "" || PackageNames.control name then
+    Err "native requirements must be nonempty strings without control characters"
+  else
+    Ok name
+
+let native field =
+  let names key = ManifestField.strings (child field key) "FAI0800" nativeName
+  let dirs = names "library-dirs"
+  let libs = names "libraries"
+  let objects = names "objects"
+  let frameworks = names "frameworks"
+  let known = allowed field ["library-dirs", "libraries", "objects", "frameworks"]
+  checked {
+    directories = dirs.value,
+    frameworks = frameworks.value,
+    libraries = libs.value,
+    objects = objects.value
+  } (List.concat [
+    table field false,
+    known,
+    dirs.issues,
+    libs.issues,
+    objects.issues,
+    frameworks.issues
+  ])
+
+let configuration field roots =
+  let production = dependencies (child field "dependencies")
+  let development = dependencies (child field "dev-dependencies")
+  let libraries = native (child field "native")
+  checked {
+    dependencies = production.value,
+    development = development.value,
+    native = libraries.value,
+    roots = roots
+  } (List.concat [production.issues, development.issues, libraries.issues])
+
+let directory tests site =
+  let name = string site true "FAI0802" PackageNames.path ""
+  checked { path = name.value, site = site, tests = tests } name.issues
+
+let platform field =
+  let when = child field "when"
+  let guard = predicate when
+  let sources = ManifestField.array (child field "source-dirs") "string" (directory false)
+  let tests = ManifestField.array (child field "test-source-dirs") "string" (directory true)
+  let config = configuration field (List.append sources.value tests.value)
+  let shape = table when true
+  let known = allowed field [
+    "when",
+    "source-dirs",
+    "test-source-dirs",
+    "dependencies",
+    "dev-dependencies",
+    "native"
+  ]
+  checked {
+    config = config.value,
+    predicate = guard.value
+  } (List.concat [
+    known,
+    if List.isEmpty shape then guard.issues else shape,
+    sources.issues,
+    tests.issues,
+    config.issues
+  ])
+
+let binary field =
+  let site = child field "name"
+  let name = string site true "FAI0819" ProjectInit.name ""
+  let path = child field "path"
+  let entry = string path true "FAI0802" PackageNames.path ""
+  let suffix =
+    if entry.value <> "" && not (HostFiles.suffix ".fai" entry.value) then
+      [error path "FAI0819" "an executable entry must be a .fai file"]
+    else
+      []
+  checked {
+    name = name.value,
+    path = entry.value,
+    site = site
+  } (List.concat [allowed field ["name", "path"], name.issues, entry.issues, suffix])
+
+let overrideEntry field =
+  let site = child field "replace"
+  let replacement = child field "with"
+  let target = gitPackage site
+  let actual = dependency "" replacement
+  let scope = child field "members"
+  let entries = ManifestField.strings scope "FAI0802" PackageNames.path
+  let members = if has field "members" then Some (Set.fromList entries.value) else None
+  let empty =
+    if has field "members" && List.isEmpty entries.value then
+      [error scope "FAI0816" "an explicit override member scope must not be empty"]
+    else
+      []
+  let shape = table site true
+  checked {
+    members = members,
+    replace = target.value,
+    replacement = actual.value,
+    site = site
+  } (List.concat [
+    allowed field ["replace", "with", "members"],
+    allowed site ["git", "subdir"],
+    if List.isEmpty shape then target.issues else shape,
+    actual.issues,
+    entries.issues,
+    empty
+  ])
+
+let member pattern =
+  if pattern = "" || String.take 1 pattern = "/" || String.contains pattern "\\" || String.contains pattern ":" || PackageNames.control pattern || List.member ".." (String.split "/" pattern) then
+    Err "workspace members must be non-escaping relative paths or globs"
+  else
+    Ok pattern
+
+let workspace field =
+  if not (ManifestField.present field) then
+    pure None
+  else
+    let members = ManifestField.strings (child field "members") "FAI0802" member
+    checked (Some members.value) (List.concat [
+      table field false,
+      allowed field ["members"],
+      members.issues
+    ])
+
+let single field name code parse =
+  if ManifestField.present field then
+    let shape = table field true
+    let value = string (child field name) true code parse ""
+    checked (Some value.value) (if List.isEmpty shape then
+      List.append (allowed field [name]) value.issues
+    else
+      shape)
+  else
+    pure None
+
+let target text = Result.map (fun value -> value.name) (PackageTarget.parse text)
+
+let roots field pkg =
+  match pkg with
+  | None -> []
+  | Some item -> [
+    { path = item.source, site = child field "source-dir", tests = false },
+    { path = item.tests, site = child field "test-dir", tests = true }
+  ]
+
+let allowedProject = [
+  "manifest-version",
+  "package",
+  "workspace",
+  "dependencies",
+  "dev-dependencies",
+  "bin",
+  "native",
+  "platform",
+  "toolchain",
+  "lock-targets",
+  "overrides",
+  "vendor",
+  "metadata"
+]
+
+let required field =
+  if has field "package" then
+    []
+  else
+    let missing =
+      if has field "workspace" then
+        []
+      else
+        [error field "FAI0800" "a project must declare [package], [workspace], or both"]
+    let fields = List.filter (has field) [
+      "dependencies",
+      "dev-dependencies",
+      "bin",
+      "native",
+      "platform"
+    ]
+    List.append missing (List.map (fun key ->
+      error (child field key) "FAI0800" ("`" ++ key ++ "` requires a [package] table")) fields)
+
+let decode local legacy doc field =
+  let pkgField = child field "package"
+  let pkg = package pkgField
+  let ws = workspace (child field "workspace")
+  let config = configuration field (roots pkgField pkg.value)
+  let binaries = ManifestField.array (child field "bin") "table" binary
+  let platforms = ManifestField.array (child field "platform") "table" platform
+  let overrides = ManifestField.array (child field "overrides") "table" overrideEntry
+  let targets = ManifestField.strings (child field "lock-targets") "FAI0810" target
+  let vendor = single (child field "vendor") "directory" "FAI0802" PackageNames.path
+  let toolchain = single (child field "toolchain") "version" "FAI0803" HostJson.version
+  let result = {
+    binaries = binaries.value,
+    common = config.value,
+    doc = doc,
+    field = field,
+    legacy = legacy,
+    members = ws.value,
+    overrides = overrides.value,
+    package = pkg.value,
+    platforms = platforms.value,
+    targets = targets.value,
+    toolchain = toolchain.value,
+    vendor = vendor.value
+  }
+  let kind =
+    if legacy then
+      [config.issues]
+    else if local then
+      [allowed field ["manifest-version", "overrides"]]
+    else
+      [
+        allowed field allowedProject,
+        required field,
+        pkg.issues,
+        ws.issues,
+        config.issues,
+        binaries.issues,
+        platforms.issues,
+        targets.issues,
+        vendor.issues,
+        toolchain.issues,
+        table (child field "metadata") false
+      ]
+  let format =
+    if legacy || ManifestField.value (child field "manifest-version") = Some (TomlTypes.Integer 1) then
+      []
+    else
+      [error (child field "manifest-version") "FAI0800" "manifest-version = 1 is required"]
+  let issues = List.concat [
+    format,
+    List.concat kind,
+    overrides.issues,
+    ManifestChecks.validate result
+  ]
+  if List.isEmpty issues then Ok result else Err (Issues.sorted issues)
+
+internal check : Bool -> ProjectFile.Document -> Result PackageModel.Manifest (List Json.Value)
+let check local doc =
+  let field = ManifestField.root doc
+  let version = child field "manifest-version"
+  let legacy = not local && ProjectFile.onlyNative doc
+  match ManifestField.value version with
+  | Some (TomlTypes.Integer 1) -> decode local false doc field
+  | Some (TomlTypes.Integer _) -> Err [error version "FAI0801" "supported manifest version is 1"]
+  | _ -> decode local legacy doc field
+
+internal parse : Bool -> Path -> String -> Result PackageModel.Manifest (List Json.Value)
+let parse local path source = ManifestField.parse path source |> Host.bind (check local)
+
+internal read : FileSystem -> Bool -> Path -> Result PackageModel.Manifest (List Json.Value) / { FileSystem }
+let read fs local path =
+  match Host.file (fs.readFile path) with
+  | Err reason -> Err [Issues.failure "FAI0800" reason]
+  | Ok source -> parse local path source

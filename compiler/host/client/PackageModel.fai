@@ -1,0 +1,246 @@
+module PackageModel
+
+internal type Package = {
+  auto : Bool,
+  compiler : Option String,
+  defaultRun : Option String,
+  name : String,
+  publish : Bool,
+  source : String,
+  supported : List PackageTarget.Predicate,
+  tests : String,
+  version : String
+}
+
+internal type Native = {
+  directories : List String,
+  frameworks : List String,
+  libraries : List String,
+  objects : List String
+}
+
+internal type Dependency = {
+  alias : String,
+  field : ManifestField.Field,
+  key : PackageGraph.Key,
+  selector : PackageGraph.Selector
+}
+
+internal type Override = {
+  members : Option (Set String),
+  replace : PackageGraph.Key,
+  replacement : Dependency,
+  site : ManifestField.Field
+}
+
+internal type Root = { path : String, site : ManifestField.Field, tests : Bool }
+
+internal type Binary = { name : String, path : String, site : ManifestField.Field }
+
+internal type Configuration = {
+  dependencies : List Dependency,
+  development : List Dependency,
+  native : Native,
+  roots : List Root
+}
+
+internal type Platform = { config : Configuration, predicate : PackageTarget.Predicate }
+
+internal type Manifest = {
+  binaries : List Binary,
+  common : Configuration,
+  doc : ProjectFile.Document,
+  field : ManifestField.Field,
+  legacy : Bool,
+  members : Option (List String),
+  overrides : List Override,
+  package : Option Package,
+  platforms : List Platform,
+  targets : List String,
+  toolchain : Option String,
+  vendor : Option String
+}
+
+internal range : String -> Result SemverRange.Requirement String
+let range text =
+  let size = Bytes.length (Bytes.fromString text)
+  let limits = {
+    maxAlternatives = size + 1,
+    maxBytes = size,
+    maxComparators = size + 1,
+    version = { maxBytes = size, maxIdentifiers = size + 1 }
+  }
+  Result.mapError Semver.errorToString (SemverFai.parseRequirementWith limits text)
+
+internal version : String -> Result Semver.Version String
+let version text = Result.mapError Semver.errorToString (SemverFai.parseVersion text)
+
+internal compilerRange : Package -> Result SemverRange.Requirement String
+let compilerRange package =
+  let implicit = if String.contains Build.version "-" then Build.version else "*"
+  range (Option.withDefault implicit package.compiler)
+
+let extend base other =
+  let native = base.native
+  let more = other.native
+  {
+    dependencies = List.append base.dependencies other.dependencies,
+    development = List.append base.development other.development,
+    native = {
+      directories = List.append native.directories more.directories,
+      frameworks = List.append native.frameworks more.frameworks,
+      libraries = List.append native.libraries more.libraries,
+      objects = List.append native.objects more.objects
+    },
+    roots = List.append base.roots other.roots
+  }
+
+internal active : PackageTarget.Target -> Manifest -> Configuration
+let active target manifest =
+  let add result platform =
+    if PackageTarget.matches target platform.predicate then
+      extend result platform.config
+    else
+      result
+  List.foldl add manifest.common manifest.platforms
+
+internal supports : PackageTarget.Target -> Package -> Bool
+let supports target package =
+  List.isEmpty package.supported || List.any (PackageTarget.matches target) package.supported
+
+internal layout : PackageTarget.Target -> Manifest -> Package -> Bool -> PackageLayout.Context
+let layout target manifest package targets =
+  let roots platform =
+    let active = PackageTarget.matches target platform.predicate
+    List.map (fun root -> {
+      active = active,
+      path = root.path,
+      tests = root.tests
+    }) platform.config.roots
+  PackageLayout.configure {
+    auto = package.auto,
+    binaries = List.map (fun entry -> { name = entry.name, path = entry.path }) manifest.binaries,
+    defaultRun = package.defaultRun,
+    name = package.name,
+    platform = List.concatMap roots manifest.platforms,
+    source = package.source,
+    targets = targets,
+    tests = package.tests,
+    vendor = manifest.vendor
+  }
+
+internal native : Path -> Native -> NativeDeps.Inputs
+let native root item = {
+  directories = List.map (Host.child root) item.directories,
+  frameworks = item.frameworks,
+  libraries = item.libraries,
+  objects = List.map (Host.child root) item.objects
+}
+
+internal digest : String -> Bytes -> String
+let digest domain content =
+  let label = Bytes.fromString domain
+  let bytes = Bytes.concatMany [SourceView.little (Bytes.length label), label, content]
+  "blake3:" ++ Host.hex (Crypto.blake3 bytes)
+
+internal fingerprint : String -> Json.Value -> String
+let fingerprint domain value = digest domain (Bytes.fromString (Json.toString value))
+
+internal git : String -> String -> Json.Value
+let git repository subdir = ToolWire.object [
+  ("repository", Json.String repository),
+  ("subdir", Json.String subdir)
+]
+
+internal key : PackageGraph.Key -> Json.Value
+let key name =
+  match name with
+  | PackageGraph.Git repository directory -> ToolWire.tagged "Git" (git repository directory)
+  | PackageGraph.Local path -> ToolWire.tagged "Path" (Json.String path)
+
+let optionalVersion requirement =
+  ToolWire.option (fun value -> Json.String (SemverRange.toString value)) requirement
+
+internal selector : PackageGraph.Selector -> Json.Value
+let selector choice =
+  match choice with
+  | PackageGraph.Path range -> ToolWire.tagged "Path" (optionalVersion range)
+  | PackageGraph.Version range ->
+    ToolWire.tagged "Version" (Json.String (SemverRange.toString range))
+  | PackageGraph.Branch name -> ToolWire.tagged "Branch" (Json.String name)
+  | PackageGraph.Revision rev -> ToolWire.tagged "Revision" (Json.String rev)
+
+internal source : PackageGraph.Pin -> Json.Value
+let source pin =
+  match pin.key with
+  | PackageGraph.Local _ -> key pin.key
+  | PackageGraph.Git repo path ->
+    ToolWire.tagged "Git" (ToolWire.object [
+      ("package", git repo path),
+      ("revision", ToolWire.option Json.String pin.revision)
+    ])
+
+internal dependency : Dependency -> Json.Value
+let dependency item =
+  match (item.key, item.selector) with
+  | (PackageGraph.Local path, PackageGraph.Path range) ->
+    ToolWire.tagged "Path" (ToolWire.object [
+      ("path", Json.String path),
+      ("version", optionalVersion range)
+    ])
+  | (PackageGraph.Git repo subdir, selection) ->
+    ToolWire.tagged "Git" (ToolWire.object [
+      ("package", git repo subdir),
+      ("selector", selector selection)
+    ])
+  | _ -> Json.Null
+
+let predicate value = ToolWire.object [
+  ("os", ToolWire.option Json.String value.os),
+  ("arch", ToolWire.option Json.String value.arch),
+  ("environment", ToolWire.option Json.String value.environment)
+]
+
+let strings items = ToolWire.array Json.String items
+
+let libs native = ToolWire.object [
+  ("library_dirs", strings native.directories),
+  ("libraries", strings native.libraries),
+  ("objects", strings native.objects),
+  ("frameworks", strings native.frameworks)
+]
+
+internal metadata : Package -> List Binary -> Configuration -> String
+let metadata package binaries config =
+  let binary item = ToolWire.object [
+    ("name", Json.String item.name),
+    ("path", Json.String item.path)
+  ]
+  let paths tests =
+    strings (List.map (fun root ->
+      root.path) (List.filter (fun root -> root.tests = tests) config.roots))
+  let deps = List.sortBy (fun a b -> compare a.alias b.alias) config.dependencies
+  fingerprint "fai.package-metadata.v1" (ToolWire.array identity [
+    Json.String package.version,
+    Json.String (Option.withDefault "*" package.compiler),
+    ToolWire.array predicate package.supported,
+    paths false,
+    paths true,
+    Json.Boolean package.auto,
+    ToolWire.array binary binaries,
+    ToolWire.object (List.map (fun dep -> (dep.alias, dependency dep)) deps),
+    libs config.native
+  ])
+
+internal instance : PackageGraph.Key -> PackageGraph.Pin -> String -> Dict String String -> String
+let instance logical pin platform bindings =
+  let edges =
+    ToolWire.object (List.map (fun (alias, target) ->
+      (alias, Json.String target)) (Dict.toList bindings))
+  "package:" ++ fingerprint "fai.package-instance.v1" (ToolWire.array identity [
+    key logical,
+    source pin,
+    Json.String (Semver.toString pin.version),
+    Json.String platform,
+    edges
+  ])

@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Verify the system linker, native library loading, application arguments and published reports."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+from client_packages import Project, package, write
+
+
+FIXTURES = Path(__file__).parent / "fixtures"
+SUFFIX = ".exe" if os.name == "nt" else ""
+
+
+def checked(args, cwd, env):
+    result = subprocess.run(args, cwd=cwd, env=env, capture_output=True, timeout=120)
+    assert result.returncode == 0, (args, result.returncode, result.stdout[:1500], result.stderr[:1500])
+    return result.stdout
+
+
+def foreign(test):
+    location = test.root / "foreign calls"
+    location.mkdir()
+    shutil.copyfile(FIXTURES / "ForeignCalls.fai", location / "Main.fai")
+    shutil.copyfile(FIXTURES / "ForeignCalls.c", location / "fixture.c")
+    write(location / "Helper.fai", "module Helper\npublic apply : ('a -> 'b / 'e) -> 'a -> 'b / 'e\nlet apply f x = f x\n")
+    cc = os.environ.get("CC", "cl" if os.name == "nt" else "cc")
+    obj = "fixture.obj" if os.name == "nt" else "fixture.o"
+    if os.name == "nt":
+        shared = [cc, "/nologo", "/LD", "fixture.c", "/link", "/OUT:fixture.dll"]
+        static = [cc, "/nologo", "/c", "fixture.c", f"/Fo{obj}"]
+    else:
+        darwin = sys.platform == "darwin"
+        library = "libfixture.dylib" if darwin else "libfixture.so"
+        shared = [cc, "-dynamiclib" if darwin else "-shared", "-fPIC", "fixture.c", "-o", library]
+        static = [cc, "-c", "-fPIC", "fixture.c", "-o", obj]
+    checked(shared, location, test.env)
+    write(location / "fai.toml", '[native]\nlibrary-dirs=["."]\nlibraries=["fixture"]\n')
+    expected = "42\n42\n2.5\nfalse\ncafé\0😀\nhello\nowned buffer\n17\n42\nunit\n42\n".encode()
+    assert checked([test.client, "--no-daemon", "-C", location, "run", "Main.fai"], location, test.env) == expected
+    checked(static, location, test.env)
+    write(location / "fai.toml", f'[native]\nobjects=["{obj}"]\n')
+    binary = location / ("foreign program" + SUFFIX)
+    test.run(location, "build", "Main.fai", "--out", binary)
+    assert checked([binary], location, test.env) == expected
+
+
+def arguments(test):
+    location = test.root / "args"
+    source = "module Main\npublic main : Runtime -> Unit / { Console, Env }\nlet main r =\n" \
+             "  let args = r.env.args ()\n  r.console.writeLine (Int.toString (List.length args) ++ \":\" ++ String.join \"|\" args)\n"
+    write(location / "Main.fai", source)
+    mixed = ["hello world", "", "café😀", "--help", "--", '"quoted"', "line\nbreak"]
+    binary = location / ("args" + SUFFIX)
+    test.run(location, "build", "Main.fai", "--out", binary)
+    root = [test.client, "-C", location]
+    try:
+        for args in [mixed, []]:
+            expected = f"{len(args)}:{'|'.join(args)}\n".encode()
+            assert checked([binary, *args], location, test.env) == expected
+            for mode in ([], ["--no-daemon"]):
+                assert checked([*root, *mode, "run", "Main.fai", "--", *args], location, test.env) == expected
+        write(location / "Main.fai", source.replace("Console, Env", "Console, Concurrency, Env").replace(
+            "r.env.args ()", "r.concurrency.scope (fun n -> r.concurrency.await (r.concurrency.spawn n (fun _ -> r.env.args ())))"))
+        assert checked([*root, "run", "Main.fai", "--", *mixed], location, test.env) == \
+            f"{len(mixed)}:{'|'.join(mixed)}\n".encode()
+    finally:
+        checked([*root, "daemon", "stop"], location, test.env)
+    if os.name != "nt":
+        result = subprocess.run([test.client, b"\xff"], env=test.env, capture_output=True, timeout=30)
+        assert result.returncode == 2 and b"UTF-8" in result.stderr, result
+        assert checked([binary, b"\xff"], location, test.env) == "1:�\n".encode()
+
+
+def projects(test):
+    location = test.root / "projects"
+    write(location / "fai.toml", package("library"))
+    write(location / "src/Library.fai", "module Library\npublic value : Int\nlet value = 42\n")
+    assert test.run(location, "build")["artifacts"] == []
+    text = package("demo", extra="# λ\nfai-version = '^9.9.9'\n")
+    write(location / "fai.toml", text)
+    before = (location / "fai.lock").read_bytes()
+    issue = test.issue(location, "FAI0809", "check", "--offline")[0]
+    start = text.encode().index(b"'^9.9.9'")
+    assert issue["primary"]["file"] == "fai.toml"
+    assert (issue["primary"]["byteStart"], issue["primary"]["byteEnd"]) == (start, start + len("'^9.9.9'"))
+    assert (location / "fai.lock").read_bytes() == before
+    entries = ("first", "second")
+    write(location / "fai.toml", package("app", extra="".join(
+        f"[[bin]]\nname = '{name}'\npath = 'bin/{name}.fai'\n" for name in entries)))
+    for name in entries:
+        write(location / f"bin/{name}.fai", "module Main\npublic main : Runtime -> Unit / { Console }\n"
+              f'let main r = r.console.writeLine "{name}"\n')
+    artifacts = test.run(location, "build")["artifacts"]
+    assert len(artifacts) == len(set(artifacts)) == 2
+    assert sorted(checked([path], location, test.env).decode().strip() for path in artifacts) == list(entries)
+    assert test.run(location, "run", "--bin", "second", machine=False) == "second"
+
+
+def reports(test):
+    folder = test.root / "reports"
+    file = folder / "Main.fai"
+    xml = folder / "out/report.xml"
+
+    def collect(source, args, exit_code, counts):
+        write(file, "module Main\n" + source)
+        result = test.run(folder, "test", "--junit", xml, *args, code=exit_code)
+        assert b"\x1b" not in xml.read_bytes()
+        root = ET.parse(xml).getroot()
+        assert tuple(int(root.attrib[name]) for name in ["tests", "failures", "errors"]) == counts, root.attrib
+        assert len(root.findall(".//testcase")) == counts[0]
+        return result, root
+
+    report, doc = collect("forall n: n = n\n", ["--seed=-7", "--count=12", "--max-size=8"], 0, (1, 0, 0))
+    assert report["passed"] == 1
+    properties = {item.attrib["name"]: item.attrib["value"] for item in doc.findall(".//property")}
+    assert dict(seed="-7", trials="12", maxSize="8").items() <= properties.items()
+    collect("forall n: n = n + 1\nforall n: 1 / (n - n) = 0\nexample: true\n", [], 1, (3, 1, 1))
+    assert "counterexample: n = 0" in xml.read_text(encoding="utf-8")
+    collect("example: true\n", ["missing.fai"], 3, (1, 0, 1))
+    assert "missing.fai" in xml.read_text(encoding="utf-8")
+    collect("forall f: call f\ncall : (Int -> Int) -> Bool\nlet call f = f 0 = 0\n", [], 1, (1, 0, 1))
+    collect("example: true\n", ["--match=absent"], 0, (0, 0, 0))
+    xml.unlink()
+    write(xml / "keep", "keep")
+    assert test.run(folder, "test", "--junit", xml, code=3)["ok"]
+    assert (xml / "keep").read_bytes() == b"keep"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fai", type=Path, required=True)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="fai-native-") as root:
+        test = Project(args.fai.resolve(), Path(root).resolve())
+        for case in (foreign, arguments, projects, reports):
+            case(test)
+            print("Native integration:", case.__name__, "passed", flush=True)
+
+
+if __name__ == "__main__":
+    main()

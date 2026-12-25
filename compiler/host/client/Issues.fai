@@ -1,0 +1,193 @@
+module Issues
+
+// Convert checked, byte-addressed observations against their own immutable
+// source registry. A stale source key or a split scalar invalidates the reply.
+internal type Registry = Dict String SourceView.Source
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let array = ToolWire.array identity
+
+let number = ToolWire.number
+
+internal position : SourceLines.Position -> Json.Value
+let position point = ToolWire.object [("line", number point.line), ("column", number point.column)]
+
+internal site : String -> SourceLines.Position -> SourceLines.Position -> Int -> Int -> Json.Value
+let site name start end first last = ToolWire.object [
+  ("file", Json.String name),
+  ("start", position start),
+  ("end", position end),
+  ("byteStart", number first),
+  ("byteEnd", number last)
+]
+
+let zero = { column = 0, line = 0 }
+
+internal unknown : Json.Value
+let unknown = site "<unknown>" zero zero 0 0
+
+let boundary bytes index =
+  index >= 0 && index <= Bytes.length bytes && (index = Bytes.length bytes || Int.and (Bytes.unsafeGet index bytes) 192 <> 128)
+
+internal range : String -> SourceLines.Index -> Int -> Int -> Result Json.Value String
+let range name lines start end =
+  let (bytes, _) = SourceLines.contents lines
+  if start > end || not (boundary bytes start && boundary bytes end) then
+    Err ("invalid compiler span " ++ Int.toString start ++ ".." ++ Int.toString end ++ " in " ++ name)
+  else
+    Ok (site name (SourceLines.at start lines) (SourceLines.at end lines) start end)
+
+internal offsets : Json.Value -> Result (Int * Int) String
+let offsets value =
+  match ToolData.list value with
+  | [Json.Number start, Json.Number end] ->
+    match (JsonNumber.toInt start, JsonNumber.toInt end) with
+    | (Ok low, Ok high) -> Ok (low, high)
+    | _ -> Err "invalid compiler offsets"
+  | _ -> Err "missing compiler offsets"
+
+internal span : Registry -> String -> Json.Value -> Result Json.Value String
+let span files key raw =
+  match (Dict.get key files, offsets raw) with
+  | (None, _) -> Err ("unknown compiler input " ++ Json.toString (Json.String key))
+  | (_, Err problem) -> Err problem
+  | (Some source, Ok (start, end)) -> range source.input.label source.lines start end
+
+internal create : String -> String -> String -> Json.Value -> List Json.Value -> Option String -> List Json.Value -> Json.Value
+let create severity code message primary labels help suggestions = EditorJson.fields [
+  ("code", Json.String code),
+  ("severity", Json.String severity),
+  ("message", Json.String message),
+  ("primary", primary),
+  ("secondary", array labels),
+  ("help", ToolWire.option Json.String help),
+  ("suggestions", array suggestions)
+]
+
+internal error : String -> String -> Json.Value -> Json.Value
+let error code message primary = create "error" code message primary [] None []
+
+internal failure : String -> String -> Json.Value
+let failure code message = error code message unknown
+
+let label files source raw =
+  let related path spanValue message =
+    Result.map (fun resolved -> ToolWire.object [
+      ("span", resolved),
+      ("label", Json.String message)
+    ]) (span files path spanValue)
+  match ToolData.list raw with
+  | [site, Json.String message] -> related source site message
+  | [Json.String path, site, Json.String message] -> related path site message
+  | _ -> Err "invalid related compiler span"
+
+let indent bytes index =
+  if index = 0 || Bytes.unsafeGet (index - 1) bytes = 10 then index else indent bytes (index - 1)
+
+let suggestions files key primary signature =
+  match signature with
+  | Json.Null -> Ok []
+  | Json.String value ->
+    match Dict.get key files with
+    | None -> Err "missing source for a signature suggestion"
+    | Some source ->
+      let low = EditorJson.number "byteStart" primary
+      let high = EditorJson.number "byteEnd" primary
+      match Bytes.findIn low high (Bytes.fromString "let") source.bytes with
+      | None -> Err "missing binding in signature suggestion"
+      | Some at ->
+        let prefix = IndexDocument.slice source.bytes (indent source.bytes low) low
+        let replacement = IndexView.display value ++ "\n" ++ prefix
+        Result.map (fun resolved -> [
+          ToolWire.object [("span", resolved), ("replacement", Json.String replacement)]
+        ]) (range source.input.label source.lines low at)
+  | _ -> Err "invalid signature suggestion"
+
+let mainSpan files key code raw =
+  let unlocated =
+    (code = "FAI0004" && key = "") || (String.take 4 code = "FAI7" && not (Dict.member key files))
+  if unlocated && offsets raw = Ok (0, 0) then Ok unknown else span files key raw
+
+internal decode : Registry -> Bool -> Json.Value -> Result Json.Value String
+let decode files warning raw =
+  let key = text "path" raw
+  let code = text "code" raw
+  let message = IndexView.display (text "message" raw)
+  if not (List.member code Build.codes) then
+    Err ("unknown compiler diagnostic " ++ code)
+  else if warning && not (List.member code ["FAI2010", "FAI6011"]) then
+    Err ("unexpected compiler warning " ++ code)
+  else
+    match mainSpan files key code (get "span" raw) with
+    | Err reason -> Err reason
+    | Ok primary ->
+      if warning then
+        Ok (create "warning" code message primary [] None [])
+      else
+        let tip =
+          match get "help" raw with
+          | Json.String value -> Some (IndexView.display value)
+          | _ -> None
+        let labels = Host.traverse (label files key) (ToolData.list (get "related" raw))
+        match (labels, suggestions files key primary (get "signature" raw)) with
+        | (Err reason, _) | (_, Err reason) -> Err reason
+        | (Ok details, Ok edits) -> Ok (create "error" code message primary details tip edits)
+
+let order issue =
+  let primary = get "primary" issue
+  let path = text "file" primary
+  (if path = "<unknown>" then
+    ""
+  else
+    path, EditorJson.number "byteStart" primary, text "code" issue)
+
+internal sorted : List Json.Value -> List Json.Value
+let sorted issues = List.sortBy (fun a b -> compare (order a) (order b)) issues
+
+internal failed : List Json.Value -> Bool
+let failed issues = List.any (fun item -> text "severity" item = "error") issues
+
+internal compilation : Registry -> Json.Value -> Result (List Json.Value) String
+let compilation files response =
+  let data = if get "compilation" response = Json.Null then response else get "compilation" response
+  match get "diagnostics" data with
+  | Json.Array rows ->
+    if get "ok" data <> Json.Boolean (Array.isEmpty rows) then
+      Err "inconsistent compiler status"
+    else
+      let errors = Host.traverse (decode files false) (Array.toList rows)
+      let warnings = Host.traverse (decode files true) (ToolData.list (get "warnings" data))
+      match (errors, warnings) with
+      | (Err reason, _) | (_, Err reason) -> Err reason
+      | (Ok problems, Ok notes) -> Ok (sorted (List.append problems notes))
+  | _ -> Err "missing compiler diagnostics"
+
+let exampleIssue files row =
+  if text "status" row = "failed" && text "code" row = "FAI6001" then
+    Result.map (fun primary -> [
+      error "FAI6001" "this example does not hold" primary
+    ]) (span files (text "path" row) (get "span" row))
+  else
+    Ok []
+
+internal check : Registry -> Bool -> Json.Value -> Result (List Json.Value) String
+let check files examples data =
+  match compilation files data with
+  | Err error -> Err error
+  | Ok issues ->
+    if not examples then
+      Ok issues
+    else
+      match get "results" data with
+      | Json.Array results ->
+        let succeeded =
+          not (failed issues || Array.any (fun row -> text "status" row = "failed") results)
+        if get "ok" data <> Json.Boolean succeeded then
+          Err "inconsistent example results"
+        else
+          Result.map (fun extras ->
+            sorted (List.append issues (List.concat extras))) (Host.traverse (exampleIssue files) (Array.toList results))
+      | _ -> Err "missing example results"

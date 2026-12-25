@@ -1,0 +1,267 @@
+module PublishChecks
+
+// Validate twice: as a normal downstream consumer, then as the development
+// root with its tests and executables. Both use the same staged Git objects.
+type Context = {
+  candidate : PublishGit.Candidate,
+  directory : Path,
+  inputs : ProjectFiles.Inputs,
+  kit : Kit.Installation,
+  target : PackageTarget.Target,
+  targets : List String
+}
+
+internal type Changes = { complete : Bool, entries : List Json.Value, notices : List String }
+
+let fail message = ProjectIssue.fail "FAI0822" message
+
+let wrap answer = ProjectIssue.wrap "FAI0822" answer
+
+let checked name issues =
+  if Issues.failed issues then
+    Err (Issues.failure "FAI0822" ("release candidate " ++ name ++ " failed validation") :: issues)
+  else
+    Ok ()
+
+let compile context worker selection =
+  let job = WorkspacePipe.job "objects" selection
+  match wrap (WorkspacePipe.perform context.app worker context.view job) with
+  | Err error -> Err error
+  | Ok result ->
+    let issues = Issues.compilation (SourceView.registry context.view) result.data
+    Result.map (fun entries -> (result.worker, entries)) (wrap issues)
+
+let executables context worker files =
+  match files with
+  | [] -> Ok worker
+  | file :: rest ->
+    match file.input.role with
+    | SourceView.Executable _ ->
+      let args = ToolWire.tagged "path" (Json.String file.input.label)
+      match wrap (Commands.image context worker args) with
+      | Err errors -> Err errors
+      | Ok (_, Err report) -> fail (report.stdout ++ report.stderr)
+      | Ok (next, Ok _) -> executables context next rest
+    | _ -> executables context worker rest
+
+let tests context worker name =
+  let args = ToolWire.tagged "deny_focused" (Json.Boolean true)
+  match wrap (TestRun.execute context worker args false (fun _ -> Ok ())) with
+  | Err errors -> Err errors
+  | Ok (next, result) ->
+    if result.output.exit = 0 then
+      Ok next
+    else
+      match Host.json result.output.stdout with
+      | Err reason -> fail reason
+      | Ok value ->
+        let issues = ToolData.list (ToolData.get "diagnostics" value)
+        if Issues.failed issues then
+          Result.map (fun _ -> next) (checked name issues)
+        else
+          fail "release tests failed"
+
+let validateSources context name development worker =
+  let files = if development then SourceView.user context.view else context.view.registry.files
+  match compile context worker files with
+  | Err errors -> Err errors
+  | Ok (next, issues) ->
+    match checked name issues with
+    | Err errors -> Err errors
+    | Ok _ ->
+      if development then
+        executables context next files |> Host.bind (fun loaded -> tests context loaded name)
+      else
+        Ok next
+
+let verify context name development project =
+  let app = context.inputs.app
+  let standard = SourceView.standard app.fs context.kit SourceView.empty
+  let view =
+    standard |> Host.bind (fun initial -> SourceView.load app.fs initial project.plan Dict.empty)
+  match wrap view with
+  | Err problems -> Err problems
+  | Ok snapshot ->
+    let run = {
+      app = app,
+      kit = context.kit,
+      options = { color = false, json = true },
+      view = snapshot
+    }
+    match wrap (WorkspacePipe.open app context.kit project.plan.root) with
+    | Err errors -> Err errors
+    | Ok worker ->
+      match validateSources run name development worker with
+      | Err errors ->
+        let stopped = WorkspacePipe.discard app worker
+        Err errors
+      | Ok last ->
+        let closed = WorkspacePipe.close app last
+        Ok ()
+
+let checkProject context package folder alias targets =
+  let inputs = { context.inputs with base = folder }
+  match ProjectFiles.load inputs folder with
+  | Err errors -> Err errors
+  | Ok manifest ->
+    let independent = { manifest with overrides = [], vendor = None }
+    match ProjectFiles.scope inputs folder independent None true with
+    | Err errors -> Err errors
+    | Ok scope ->
+      let mode = { ProjectLoad.normal with
+        alias = alias,
+        isolated = true,
+        metadata = not (List.isEmpty targets),
+        operation = PackagePolicy.Update [],
+        targets = targets,
+        write = false
+      }
+      match ProjectLoad.prepare scope context.kit.target mode with
+      | Err problems -> Err problems
+      | Ok project ->
+        if mode.metadata then Ok () else verify context package.name (Option.isSome alias) project
+
+consumer : Context -> PublishGit.Package -> Result Unit ProjectIssue.Problems / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let consumer context package =
+  let plan = context.candidate.plan
+  let folder = Host.child plan.scratch ("consumer-" ++ SourceView.hash package.path)
+  let manifest =
+    "manifest-version = 1\n[package]\nname = 'release-consumer'\nversion = '0.1.0'\n[dependencies]\ncandidate = {git = " ++ LockFile.quote plan.destination ++ ", subdir = " ++ LockFile.quote package.path ++ ", version = " ++ LockFile.quote package.version ++ "}\n"
+  let path = Host.child folder "fai.toml"
+  match ProjectIssue.io (plan.app.fs.createDirectory folder) |> Host.bind (fun _ ->
+    ProjectIssue.io (plan.app.fs.writeFile path manifest)) with
+  | Err error -> Err error
+  | Ok _ -> checkProject context package folder None []
+
+let metadata context package folder name =
+  let check platform =
+    match ProjectFiles.load context.inputs folder with
+    | Err errors -> Err errors
+    | Ok manifest ->
+      match manifest.package with
+      | Some item ->
+        if PackageModel.supports platform item then
+          checkProject context package folder (Some name) [platform.name]
+        else
+          Ok ()
+      | None -> fail "release manifest has no package"
+  let visit text = wrap (PackageTarget.parse text) |> Host.bind check
+  Host.each visit context.targets
+
+let surface context directory path =
+  let command = { (HostProcess.capture context.kit.compiler ["public-api", path]) with
+    directory = HostFiles.spelling directory
+  }
+  match HostProcess.collect context.inputs.app 16777216 command with
+  | Ok { status = ProcessHost.Exited 0, stderr, stdout } ->
+    if not (Bytes.isEmpty stderr) then
+      fail ("could not inspect public declarations in " ++ path)
+    else
+      let entries = JsonDecode.field "entries" (JsonDecode.keyValuePairs JsonDecode.string)
+      let complete = JsonDecode.field "complete" JsonDecode.bool
+      let decoder =
+        JsonDecode.map2 (fun pairs ok ->
+          (pairs, ok)) entries complete |> HostJson.schema "schemaVersion"
+      wrap (Result.mapError JsonDecode.readErrorToString (JsonDecode.fromBytes decoder stdout))
+  | _ -> fail ("could not inspect public declarations in " ++ path)
+
+let api context directory =
+  match ProjectFiles.load context.inputs directory with
+  | Err error -> Err error
+  | Ok manifest ->
+    match ProjectFiles.layout context.inputs.app context.target Dict.empty directory manifest false with
+    | Err error -> Err error
+    | Ok layout ->
+      let add (before, known) (pairs, complete) =
+        (Dict.union (Dict.fromList pairs) before, known && complete)
+      Result.map (List.foldl add (Dict.empty, true)) (Host.traverse (surface context directory) layout.library)
+
+let changes context package directory =
+  let plan = context.candidate.plan
+  let tags = PublishGit.read plan.app plan.root ["tag", "--merged", plan.base]
+  match (api context directory, tags, PackageModel.version package.before, PackageModel.version package.version) with
+  | (Err error, _, _, _) | (_, Err error, _, _) -> Err error
+  | (_, _, Err error, _) | (_, _, _, Err error) -> fail error
+  | (Ok (after, complete), Ok names, Ok current, Ok next) ->
+    let version tag =
+      match PackageNames.tagged package.path tag with
+      | None -> []
+      | Some name ->
+        Option.withDefault [] (Option.map (fun parsed -> [
+          parsed
+        ]) (Result.toOption (PackageModel.version name)))
+    let selected =
+      PackagePublication.baseline current next (List.concatMap version (PublishGit.lines names))
+    let before =
+      match selected with
+      | None -> Ok (Dict.empty, true)
+      | Some release ->
+        let tag = PackageNames.join package.path ("v" ++ Semver.toString release)
+        let revision = PublishGit.revision plan.app plan.root ("refs/tags/" ++ tag ++ "^{commit}")
+        let prior hash =
+          ProjectFiles.tree context.inputs {
+            repository = plan.destination,
+            revision = hash,
+            subdir = package.path
+          } None
+        revision |> Host.bind prior |> Host.bind (fun tree -> api context tree.directory)
+    let (entries, known, notices) =
+      match before with
+      | Ok (original, known) -> (original, known, [])
+      | Err issues ->
+        (Dict.empty, false, [
+          package.name ++ " API baseline is incomplete: " ++ String.trim (CliDiagnostics.diagnostics false issues)
+        ])
+    let encode (name, kind) = ToolWire.object [
+      ("name", Json.String name),
+      ("kind", Json.String kind)
+    ]
+    Ok {
+      complete = complete && known,
+      entries = List.map encode (PackagePublication.changes package.name entries after),
+      notices = notices
+    }
+
+let check context package =
+  let key = PackageGraph.Git context.candidate.plan.destination package.path
+  let root =
+    if package.path = "." then context.directory else Host.child context.directory package.path
+  consumer context package |> Host.bind (fun _ -> checkProject context package root (Some key) []) |> Host.bind (fun _ ->
+    metadata context package root key) |> Host.bind (fun _ -> changes context package root)
+
+internal validate : Kit.Installation -> PublishGit.Candidate -> List String -> Bool -> Result Changes ProjectIssue.Problems / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let validate kit candidate targets offline =
+  let plan = candidate.plan
+  let options = { locked = false, noLocal = true, noVendor = true, offline = offline }
+  match (ProjectFiles.start plan.app options Dict.empty, PackageTarget.parse kit.target) with
+  | (Err errors, _) -> Err errors
+  | (_, Err reason) -> fail reason
+  | (Ok initial, Ok target) ->
+    let store = { initial.store with
+      cache = Host.child plan.scratch "validation-cache",
+      offline = false,
+      transports = Dict.singleton plan.destination candidate.transport
+    }
+    let staging = { initial with store = store }
+    let key = { repository = plan.destination, revision = candidate.commit, subdir = "." }
+    let materialized =
+      ProjectFiles.refs staging plan.destination |> Host.bind (fun _ ->
+        ProjectFiles.tree staging key None)
+    match materialized with
+    | Err issues -> Err issues
+    | Ok snapshot ->
+      let inputs = { staging with store = { store with offline = offline } }
+      let context = {
+        candidate = candidate,
+        directory = snapshot.directory,
+        inputs = inputs,
+        kit = kit,
+        target = target,
+        targets = targets
+      }
+      let combined results = {
+        complete = List.all (fun record -> record.complete) results,
+        entries = List.concatMap (fun record -> record.entries) results,
+        notices = List.concatMap (fun record -> record.notices) results
+      }
+      Result.map combined (Host.traverse (check context) plan.packages)

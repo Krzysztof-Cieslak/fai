@@ -1,0 +1,389 @@
+module PackageProvider
+
+// Candidate IDs are local to one solution. The solver sees immutable version
+// facts; the provider retains the corresponding documents and locations.
+internal type Node = {
+  candidate : PackageGraph.Candidate,
+  checksum : Option String,
+  configuration : PackageModel.Configuration,
+  development : List PackageGraph.Requirement,
+  directory : Option Path,
+  fingerprint : String,
+  manifest : PackageModel.Manifest,
+  package : PackageModel.Package
+}
+
+internal type State = {
+  documents : Dict GitSource.Key PackageModel.Manifest,
+  failure : ProjectIssue.Problems,
+  nodes : Dict Int Node,
+  notices : List String,
+  origins : Dict Int ManifestField.Field,
+  vendor : Option VendorStore.Store
+}
+
+internal type Environment = {
+  root : ProjectFiles.Root,
+  scope : ProjectFiles.Scope,
+  state : HostCell.Cell State,
+  target : PackageTarget.Target,
+  vendor : Option Path
+}
+
+internal type Pin = { branches : PackageGraph.Bindings, record : LockRecord.Package }
+
+internal create : ProjectFiles.Scope -> ProjectFiles.Root -> PackageTarget.Target -> Environment / { Concurrency }
+let create scope root target =
+  let vendor =
+    if scope.inputs.options.noVendor then
+      None
+    else
+      Option.map (Host.child scope.directory) scope.configuration.vendor
+  let state = HostCell.create scope.inputs.app.concurrency {
+    documents = Dict.empty,
+    failure = [],
+    nodes = Dict.empty,
+    notices = [],
+    origins = Dict.empty,
+    vendor = None
+  }
+  { root = root, scope = scope, state = state, target = target, vendor = vendor }
+
+let origin field state =
+  let index = Dict.size state.origins
+  ({ state with origins = Dict.insert index field state.origins }, index)
+
+let add node state =
+  let id = Dict.size state.nodes
+  let row = { node with candidate = { node.candidate with id = id } }
+  ({ state with nodes = Dict.insert id row state.nodes }, row)
+
+let notice env reason =
+  HostCell.update env.state (fun state -> { state with notices = reason :: state.notices })
+
+internal keyName : PackageGraph.Key -> String
+let keyName key =
+  match key with
+  | PackageGraph.Local path -> path
+  | PackageGraph.Git repo subdir -> repo ++ "#" ++ subdir
+
+let missing message = ProjectIssue.fail "FAI0811" message
+
+let invalid message = ProjectIssue.fail "FAI0808" message
+
+requirement : Environment -> Option Path -> Bool -> PackageModel.Dependency -> Result PackageGraph.Requirement ProjectIssue.Problems / { Concurrency, FileSystem }
+let requirement env directory replacement item =
+  let fs = env.scope.inputs.app.fs
+  let local root path =
+    let name = Host.child root path
+    match fs.canonicalize name with
+    | Ok absolute -> Ok (PackageGraph.Local (ProjectFiles.pathKey env.scope.directory absolute))
+    | Err error ->
+      if replacement && error.kind = FileSystem.NotFound then
+        Ok (PackageGraph.Local (ProjectFiles.pathKey env.scope.directory name))
+      else
+        ProjectIssue.at item.field "FAI0802" (FileSystem.errorToString error)
+  let key =
+    match (item.key, directory) with
+    | (PackageGraph.Git _ _, _) -> Ok item.key
+    | (PackageGraph.Local path, Some root) -> local root path
+    | (PackageGraph.Local _, None) ->
+      ProjectIssue.at item.field "FAI0800" "Git package dependencies must use portable Git declarations"
+  match key with
+  | Err problems -> Err problems
+  | Ok name ->
+    let index = HostCell.modify env.state (origin item.field)
+    Ok { alias = item.alias, key = name, origin = index, selector = item.selector }
+
+let eligible member rule =
+  match rule.members with
+  | None -> true
+  | Some members -> Set.member member members
+
+internal overrides : Environment -> Result (Dict PackageGraph.Key PackageGraph.Requirement) ProjectIssue.Problems / { Concurrency, FileSystem }
+let overrides env =
+  let scope = env.scope
+  let local = Option.withDefault [] (Option.map (fun doc -> doc.overrides) scope.personal)
+  let all = List.append scope.configuration.overrides local
+  let applicable = List.filter (eligible env.root.member) all
+  let byKey = Dict.fromList (List.map (fun rule -> (rule.replace, rule.replacement)) applicable)
+  let parse (key, item) =
+    Result.map (fun req -> (key, req)) (requirement env (Some scope.directory) true item)
+  Result.map Dict.fromList (Host.traverse parse (Dict.toList byKey))
+
+let dependencies env directory items =
+  let ordered = List.sortBy (fun a b -> compare a.alias b.alias) items
+  Host.traverse (requirement env directory false) ordered
+
+let describe env key revision directory doc package released checksum =
+  let config = PackageModel.active env.target doc
+  let source = if Option.isSome revision then None else directory
+  let production = dependencies env source config.dependencies
+  let development =
+    if directory = Some env.root.directory then
+      dependencies env source config.development
+    else
+      Ok []
+  match (production, development, PackageModel.version package.version, PackageModel.compilerRange package) with
+  | (Err issues, _, _, _) | (_, Err issues, _, _) -> Err issues
+  | (_, _, Err message, _) | (_, _, _, Err message) -> ProjectIssue.at doc.field "FAI0803" message
+  | (Ok deps, Ok dev, Ok version, Ok compiler) ->
+    let candidate = {
+      compiler = compiler,
+      dependencies = deps,
+      id = 0,
+      platform = PackageModel.supports env.target package,
+      released = released,
+      source = { key = key, revision = revision, version = version }
+    }
+    let node = {
+      candidate = candidate,
+      checksum = checksum,
+      configuration = config,
+      development = dev,
+      directory = directory,
+      fingerprint = PackageModel.metadata package doc.binaries config,
+      manifest = doc,
+      package = package
+    }
+    Ok (HostCell.modify env.state (add node))
+
+let fromDocument env key revision directory released checksum doc =
+  match doc.package with
+  | None -> ProjectIssue.at doc.field "FAI0800" "selected source has no package metadata"
+  | Some package ->
+    if PackageModel.supports env.target package then
+      describe env key revision directory doc package released checksum
+    else
+      let site = ManifestField.child (ManifestField.child doc.field "package") "supported-platforms"
+      ProjectIssue.at site "FAI0810" ("package " ++ package.name ++ " does not support " ++ env.target.name)
+
+internal local : Environment -> String -> Result Node ProjectIssue.Problems / { Concurrency, FileSystem }
+let local env path =
+  let directory = if path = "." then env.scope.directory else Host.child env.scope.directory path
+  ProjectFiles.load env.scope.inputs directory |> Host.bind (fromDocument env (PackageGraph.Local path) None (Some directory) false None)
+
+let gitDocument env key =
+  match Dict.get key (HostCell.read env.state).documents with
+  | Some doc -> Ok doc
+  | None ->
+    let label =
+      "<git:" ++ key.repository ++ "@" ++ key.revision ++ "/" ++ key.subdir ++ ">/fai.toml"
+    let path = Result.withDefault Path.empty (Host.path label)
+    let text = Repository.manifest env.scope.inputs.store key.repository key.subdir key.revision
+    match text |> Host.bind (Manifest.parse false path) with
+    | Err error -> Err error
+    | Ok doc ->
+      let saved =
+        HostCell.update env.state (fun state -> { state with
+          documents = Dict.insert key doc state.documents
+        })
+      Ok doc
+
+let vendor env path =
+  match (HostCell.read env.state).vendor with
+  | Some opened -> Ok opened
+  | None ->
+    match VendorStore.open env.scope.inputs.app.fs path with
+    | Err errors -> Err errors
+    | Ok store ->
+      let saved = HostCell.update env.state (fun state -> { state with vendor = Some store })
+      Ok store
+
+let materialized env key logical pin fingerprint expected released =
+  let inputs = env.scope.inputs
+  match env.vendor with
+  | None -> ProjectFiles.tree inputs key expected
+  | Some path ->
+    match vendor env path with
+    | Err error -> Err error
+    | Ok store ->
+      let matching entry = entry.logical = logical && entry.source = pin
+      let known =
+        match expected with
+        | Some _ -> expected
+        | None -> Option.map (fun entry -> entry.checksum) (List.find matching store.index.packages)
+      let record = LockRecord.package logical pin fingerprint known released
+      VendorStore.materialize inputs.app store record
+
+internal materialize : Environment -> PackageGraph.Key -> Node -> Result Node ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let materialize env logical node =
+  let pin = node.candidate.source
+  match (pin.key, pin.revision) with
+  | (PackageGraph.Git repo subdir, Some revision) ->
+    let key = { repository = repo, revision = revision, subdir = subdir }
+    match materialized env key logical pin node.fingerprint node.checksum node.candidate.released with
+    | Err errors -> Err errors
+    | Ok tree ->
+      match ProjectFiles.load env.scope.inputs tree.directory with
+      | Err errors -> Err errors
+      | Ok manifest -> Ok { node with
+        checksum = Some tree.checksum,
+        directory = Some tree.directory,
+        manifest = manifest
+      }
+  | _ -> Ok node
+
+internal restore : Environment -> LockRecord.Package -> Result Node ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let restore env record =
+  let pin = record.source
+  match (pin.key, pin.revision) with
+  | (PackageGraph.Local path, None) -> local env path
+  | (PackageGraph.Git repository subdir, Some revision) ->
+    let key = { repository = repository, revision = revision, subdir = subdir }
+    match materialized env key record.logical pin record.fingerprint record.checksum record.released with
+    | Err errors -> Err errors
+    | Ok tree ->
+      let doc = ProjectFiles.load env.scope.inputs tree.directory
+      doc |> Host.bind (fromDocument env pin.key pin.revision (Some tree.directory) record.released record.checksum)
+  | _ -> invalid "invalid source in package record"
+
+let selectBranches lookup previous inventory =
+  let named branch =
+    let prior = if lookup.refresh then None else Dict.get branch previous
+    let selected = if prior <> None then prior else Dict.get branch inventory.branches
+    match selected with
+    | None -> missing ("branch " ++ branch ++ " is unavailable in " ++ keyName lookup.actual)
+    | Some revision -> Ok (branch, revision)
+  let required item =
+    match item.selector with
+    | PackageGraph.Branch name -> [name]
+    | _ -> []
+  Result.map Dict.fromList (Host.traverse named (List.concatMap required lookup.selectors))
+
+let releases lookup previous inventory =
+  let changed pin =
+    let old = pin.record.source
+    let current = Dict.get (Semver.toString old.version) inventory.releases
+    pin.record.released && old.key = lookup.actual && current <> None && current <> old.revision
+  if Option.withDefault false (Option.map changed previous) then
+    ProjectIssue.fail "FAI0815" ("accepted release in " ++ keyName lookup.actual ++ " now identifies another commit")
+  else
+    let prior = Option.withDefault Dict.empty (Option.map (fun pin -> pin.branches) previous)
+    match selectBranches lookup prior inventory with
+    | Err errors -> Err errors
+    | Ok branches ->
+      let revision item =
+        match item.selector with
+        | PackageGraph.Revision hash -> [hash]
+        | _ -> []
+      let required = List.append (Dict.values branches) (List.concatMap revision lookup.selectors)
+      let candidates =
+        Dict.fromList (List.map (fun rev -> (rev, false)) (Dict.values inventory.releases))
+      let all = List.foldl (fun table rev -> Dict.insert rev true table) candidates required
+      Ok (branches, Dict.toList all)
+
+let loadInventory env lookup previous repository subdir =
+  let pins = Option.withDefault Dict.empty (Option.map (fun pin -> pin.branches) previous)
+  let needed requirement =
+    match requirement.selector with
+    | PackageGraph.Version _ -> true
+    | PackageGraph.Branch branch -> lookup.refresh || not (Dict.member branch pins)
+    | _ -> false
+  if List.any needed lookup.selectors then
+    Result.map (Repository.inventory subdir) (ProjectFiles.refs env.scope.inputs repository)
+  else
+    Ok Repository.empty
+
+let excluded env revision message =
+  let noted = notice env ("excluded " ++ message ++ " at " ++ revision)
+  Ok []
+
+let gitCandidate env lookup inventory repo subdir (revision, required) =
+  let key = { repository = repo, revision = revision, subdir = subdir }
+  let document = gitDocument env key
+  let candidate =
+    document |> Host.bind (fromDocument env lookup.actual (Some revision) None false None)
+  let offline = env.scope.inputs.options.offline
+  let optional issue =
+    let code = ToolData.text "code" issue
+    List.member code [
+      "FAI0800",
+      "FAI0801",
+      "FAI0802",
+      "FAI0803",
+      "FAI0810"
+    ] || (offline && List.member code ["FAI0811", "FAI0813"])
+  match candidate with
+  | Err problems ->
+    if not required && List.all optional problems then
+      excluded env revision "unavailable or invalid candidate"
+    else
+      Err problems
+  | Ok node ->
+    let released = Dict.get node.package.version inventory.releases = Some revision
+    let row = { node.candidate with released = released }
+    if not required && not released then
+      excluded env revision "version-mismatched release"
+    else if offline && env.vendor = None then
+      match ProjectFiles.tree env.scope.inputs key None with
+      | Ok _ -> Ok [row]
+      | Err errors ->
+        if not required && List.all (fun issue -> List.member (ToolData.text "code" issue) [
+          "FAI0811",
+          "FAI0813"
+        ]) errors then
+          excluded env revision "uncached candidate"
+        else
+          Err errors
+    else
+      Ok [row]
+
+let candidates env pins lookup =
+  match lookup.actual with
+  | PackageGraph.Local path ->
+    Result.map (fun node -> {
+      branches = Dict.empty,
+      candidates = [node.candidate]
+    }) (local env path)
+  | PackageGraph.Git repo subdir ->
+    let prior = if lookup.pin then Dict.get lookup.key pins else None
+    match loadInventory env lookup prior repo subdir with
+    | Err errors -> Err errors
+    | Ok inventory ->
+      match releases lookup prior inventory with
+      | Err errors -> Err errors
+      | Ok (branches, revisions) ->
+        let options = Host.traverse (gitCandidate env lookup inventory repo subdir) revisions
+        Result.map (fun rows -> { branches = branches, candidates = List.concat rows }) options
+
+internal provide : Environment -> Dict PackageGraph.Key Pin -> PackageGraph.Lookup -> Result PackageGraph.Catalog String / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let provide env pins lookup =
+  match candidates env pins lookup with
+  | Ok entries -> Ok entries
+  | Err problems ->
+    let saved = HostCell.update env.state (fun state -> { state with failure = problems })
+    Err "package source retrieval failed"
+
+internal reason : Environment -> PackageGraph.Failure -> ProjectIssue.Problems / { Concurrency }
+let reason env failure =
+  let state = HostCell.read env.state
+  match failure with
+  | PackageGraph.Provider message ->
+    if List.isEmpty state.failure then [Issues.failure "FAI0811" message] else state.failure
+  | PackageGraph.Conflict conflict requirements ->
+    let code = if conflict = PackageGraph.Cycle then "FAI0805" else "FAI0804"
+    let message =
+      match conflict with
+      | PackageGraph.Duplicate alias -> "duplicate active dependency alias `" ++ alias ++ "`"
+      | PackageGraph.RootAliases -> "multiple logical identities replace the selected root package"
+      | PackageGraph.UnsupportedRoot -> "the root does not support the selected compiler/platform"
+      | PackageGraph.Incompatible key id ->
+        let version =
+          Option.withDefault "" (Option.map (fun node ->
+            node.package.version) (Dict.get id state.nodes))
+        "requirements for " ++ keyName key ++ " cannot use version " ++ version
+      | PackageGraph.NoCandidate key ->
+        "no source for " ++ keyName key ++ " satisfies all required selectors on " ++ env.target.name ++ " with compiler " ++ Build.version
+      | PackageGraph.Cycle -> "normal package dependencies form a cycle"
+      | PackageGraph.Depth -> "dependency search exceeds 256 package decisions"
+      | PackageGraph.Unsatisfiable -> "no compatible dependency graph"
+    let describe req =
+      match Dict.get req.origin state.origins with
+      | None -> []
+      | Some site -> [
+        ManifestField.error site code (message ++ "; required " ++ Json.toString (PackageModel.selector req.selector))
+      ]
+    match List.concatMap describe requirements with
+    | [] -> [Issues.failure code message]
+    | errors -> Issues.sorted errors

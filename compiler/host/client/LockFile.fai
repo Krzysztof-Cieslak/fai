@@ -1,0 +1,262 @@
+module LockFile
+
+// Lock records have a closed TOML schema. Use the same typed decoders for
+// restored locks, dependency previews and the reports exposed to clients.
+let field = JsonDecode.field
+
+let str name = field name JsonDecode.string
+
+let checked name parser = field name (HostJson.require parser)
+
+let closed = HostJson.closed
+
+let list name decoder =
+  JsonDecode.map (Option.withDefault []) (JsonDecode.optionalField name (JsonDecode.list decoder))
+
+let add = JsonDecode.andMap
+
+let localPath text =
+  if text = "" || PackageNames.control text then Err "invalid local package path" else Ok text
+
+let local = closed ["path"] (JsonDecode.map PackageGraph.Local (checked "path" localPath))
+
+let git =
+  JsonDecode.map2 PackageGraph.Git (checked "git" PackageNames.repository) (checked "subdir" PackageNames.path)
+
+internal logical : JsonDecode.Decoder PackageGraph.Key
+let logical = JsonDecode.oneOf [local, closed ["git", "subdir"] git]
+
+let actual = JsonDecode.oneOf [
+  JsonDecode.map (fun key -> (key, None)) local,
+  closed [
+    "git",
+    "subdir",
+    "rev"
+  ] (JsonDecode.map2 (fun key rev -> (key, Some rev)) git (checked "rev" LockRecord.readRevision))
+]
+
+internal source : JsonDecode.Decoder PackageGraph.Pin
+let source =
+  JsonDecode.map2 (fun (key, revision) version -> {
+    key = key,
+    revision = revision,
+    version = version
+  }) (field "source" actual) (checked "version" PackageModel.version)
+
+let package =
+  JsonDecode.succeed (fun id logical source fingerprint checksum released -> {
+    checksum = checksum,
+    fingerprint = fingerprint,
+    id = id,
+    logical = logical,
+    released = Option.withDefault false released,
+    source = source
+  }) |> add (str "id") |> add (field "logical" logical) |> add source |> add (checked "manifest-fingerprint" LockRecord.hash) |> add (JsonDecode.optionalField "checksum" (HostJson.require LockRecord.hash)) |> add (JsonDecode.optionalField "released" JsonDecode.bool) |> closed [
+    "id",
+    "logical",
+    "version",
+    "source",
+    "manifest-fingerprint",
+    "checksum",
+    "released"
+  ]
+
+let edgeKind name =
+  match name with
+  | "development" -> Ok true
+  | "normal" -> Ok false
+  | _ -> Err "unknown dependency kind"
+
+let edge =
+  JsonDecode.succeed (fun from alias development to -> {
+    alias = alias,
+    development = development,
+    from = from,
+    to = to
+  }) |> add (str "from") |> add (checked "alias" PackageNames.alias) |> add (checked "kind" edgeKind) |> add (str "to") |> closed [
+    "from",
+    "alias",
+    "kind",
+    "to"
+  ]
+
+let branch =
+  JsonDecode.succeed (fun package branch revision -> {
+    branch = branch,
+    package = package,
+    revision = revision
+  }) |> add (str "logical-package") |> add (checked "branch" PackageNames.branch) |> add (checked "rev" LockRecord.readRevision) |> closed [
+    "logical-package",
+    "branch",
+    "rev"
+  ]
+
+let baseline =
+  JsonDecode.map2 (fun key pin -> {
+    logical = key,
+    source = pin
+  }) (field "logical" logical) source |> closed ["logical", "source", "version"]
+
+let platform name = Result.map (fun target -> target.name) (PackageTarget.parse name)
+
+let graph =
+  JsonDecode.succeed (fun id root target rootPackage fingerprint packages edges branches compiler baseHash baseline -> {
+    baseHash = baseHash,
+    baseline = baseline,
+    branches = branches,
+    compiler = compiler,
+    edges = edges,
+    fingerprint = fingerprint,
+    id = id,
+    packages = packages,
+    root = root,
+    rootPackage = rootPackage,
+    target = target
+  }) |> add (str "id") |> add (str "root") |> add (checked "target" platform) |> add (str "root-package") |> add (checked "input-fingerprint" LockRecord.hash) |> add (field "packages" (JsonDecode.list JsonDecode.string)) |> add (list "edges" edge) |> add (list "branches" branch) |> add (checked "resolved-with" HostJson.version) |> add (JsonDecode.optionalField "base-graph-hash" (HostJson.require LockRecord.hash)) |> add (list "base-packages" baseline) |> closed [
+    "id",
+    "root",
+    "target",
+    "root-package",
+    "input-fingerprint",
+    "packages",
+    "edges",
+    "branches",
+    "resolved-with",
+    "base-graph-hash",
+    "base-packages"
+  ]
+
+let file =
+  JsonDecode.succeed (fun context packages graphs ->
+    (context, packages, graphs)) |> add (str "context") |> add (list "packages" package) |> add (list "graphs" graph) |> closed [
+    "lock-version",
+    "resolver-version",
+    "context",
+    "packages",
+    "graphs"
+  ]
+
+internal json : Toml.Value -> Json.Value
+let json value =
+  match value with
+  | TomlTypes.String text -> Json.String text
+  | TomlTypes.Integer n -> ToolWire.number n
+  | TomlTypes.Boolean flag -> Json.Boolean flag
+  | TomlTypes.Array items -> Json.Array (Array.map json items)
+  | TomlTypes.Table entries ->
+    ToolWire.object (List.map (fun (key, item) -> (key, json item)) (Dict.toList entries))
+  | _ -> Json.Null
+
+let index entries = Dict.fromList (List.map (fun item -> (item.id, item)) entries)
+
+internal decode : Json.Value -> Result LockRecord.File String
+let decode value =
+  if ToolData.get "lock-version" value <> ToolWire.number 1 || ToolData.get "resolver-version" value <> ToolWire.number 1 then
+    Err "unsupported lock or resolver version"
+  else
+    match ToolWire.decode file value with
+    | Err error -> Err error
+    | Ok (context, packages, graphs) ->
+      let lock = { context = context, graphs = index graphs, packages = index packages }
+      if Dict.size lock.packages <> List.length packages then
+        Err "duplicate package record"
+      else if Dict.size lock.graphs <> List.length graphs then
+        Err "duplicate or inconsistent graph identity"
+      else
+        Result.map (fun _ -> lock) (LockChecks.validate lock)
+
+internal parse : String -> Result LockRecord.File String
+let parse text =
+  match Toml.parseWith { Toml.options with maxBytes = 67108864, maxNodes = 2000000 } text with
+  | Err problem -> Err problem.message
+  | Ok document -> decode (json (Toml.value document))
+
+internal read : String -> Option String -> Result LockRecord.File (List Json.Value)
+let read context input =
+  match input with
+  | None -> Ok (LockRecord.empty context)
+  | Some text ->
+    match parse text with
+    | Err message ->
+      let code = if message = "unsupported lock or resolver version" then "FAI0807" else "FAI0808"
+      Err [Issues.failure code message]
+    | Ok lock ->
+      if lock.context = context then
+        Ok lock
+      else
+        Err [Issues.failure "FAI0808" "lockfile context does not match its selected filename"]
+
+internal quote : String -> String
+let quote text = String.join "\\u007F" (String.split "\u{7f}" (Json.toString (Json.String text)))
+
+let line name text = name ++ " = " ++ quote text ++ "\n"
+
+let fieldIf name value = Option.withDefault "" (Option.map (line name) value)
+
+let table name = "\n[" ++ name ++ "]\n"
+
+let item name = "\n[[" ++ name ++ "]]\n"
+
+internal identityFields : PackageGraph.Key -> String
+let identityFields key =
+  match key with
+  | PackageGraph.Git git subdir -> line "git" git ++ line "subdir" subdir
+  | PackageGraph.Local path -> line "path" path
+
+let locations name record =
+  table (name ++ ".logical") ++ identityFields record.logical ++ table (name ++ ".source") ++ identityFields record.source.key ++ fieldIf "rev" (Option.map LockRecord.revision record.source.revision)
+
+let emitPackage record =
+  item "packages" ++ line "id" record.id ++ line "version" (Semver.toString record.source.version) ++ line "manifest-fingerprint" record.fingerprint ++ fieldIf "checksum" record.checksum ++ (if record.released then
+    "released = true\n"
+  else
+    "") ++ locations "packages" record
+
+let emitEdge row =
+  item "graphs.edges" ++ line "from" row.from ++ line "alias" row.alias ++ line "kind" (if row.development then
+    "development"
+  else
+    "normal") ++ line "to" row.to
+
+let emitBranch row =
+  item "graphs.branches" ++ line "logical-package" row.package ++ line "branch" row.branch ++ line "rev" (LockRecord.revision row.revision)
+
+let emitBase row =
+  item "graphs.base-packages" ++ line "version" (Semver.toString row.source.version) ++ locations "graphs.base-packages" row
+
+let ids entries =
+  match List.sort entries with
+  | [] -> "[]"
+  | [one] -> "[" ++ quote one ++ "]"
+  | many -> "[\n" ++ String.join "" (List.map (fun id -> "    " ++ quote id ++ ",\n") many) ++ "]"
+
+let emitGraph graph =
+  let edges = LockRecord.sortEdges graph.edges
+  let branches = LockRecord.sortBranches graph.branches
+  let base = List.sortBy (fun left right -> compare left.logical right.logical) graph.baseline
+  item "graphs" ++ line "id" graph.id ++ line "root" graph.root ++ line "target" graph.target ++ line "root-package" graph.rootPackage ++ line "input-fingerprint" graph.fingerprint ++ "packages = " ++ ids graph.packages ++ "\n" ++ (if List.isEmpty edges then
+    "edges = []\n"
+  else
+    "") ++ (if List.isEmpty branches then
+    "branches = []\n"
+  else
+    "") ++ line "resolved-with" graph.compiler ++ fieldIf "base-graph-hash" graph.baseHash ++ String.join "" (List.map emitEdge edges) ++ String.join "" (List.map emitBranch branches) ++ String.join "" (List.map emitBase base)
+
+internal render : LockRecord.File -> Result String String
+let render lock =
+  match LockChecks.validate lock with
+  | Err error -> Err error
+  | Ok _ ->
+    let header =
+      "# Generated by Fai.\nlock-version = 1\nresolver-version = 1\n" ++ line "context" lock.context
+    let packages =
+      if Dict.isEmpty lock.packages then
+        "packages = []\n"
+      else
+        String.join "" (List.map emitPackage (Dict.values lock.packages))
+    let graphs =
+      if Dict.isEmpty lock.graphs then
+        "graphs = []\n"
+      else
+        String.join "" (List.map emitGraph (LockRecord.ordered lock))
+    Ok (header ++ (if Dict.isEmpty lock.graphs then graphs ++ packages else packages ++ graphs))

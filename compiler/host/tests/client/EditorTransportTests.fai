@@ -1,0 +1,67 @@
+module EditorTransportTests
+
+let length text = LspTransport.length (Bytes.fromString text)
+
+let invalid text = Expect.isTrue "invalid header" (Result.isErr (length text))
+
+let frame text =
+  let bytes = LspTransport.frame [("result", Json.String text)]
+  match Bytes.find (Bytes.fromString "\r\n\r\n") bytes with
+  | None -> Expect.fail "missing frame delimiter"
+  | Some index ->
+    let header = LspTransport.length (Bytes.slice 0 index bytes)
+    let body = Bytes.slice (index + 4) (Bytes.length bytes) bytes
+    let object = ToolWire.object [("jsonrpc", Json.String "2.0"), ("result", Json.String text)]
+    Expect.all [
+      Expect.isTrue "UTF-8 length" (header = Ok (Bytes.length body)),
+      Expect.isTrue "JSON-RPC body" (Json.parseBytes body = Ok object)
+    ]
+
+let answer fields = EditorAnalysis.answer (ToolWire.object fields)
+
+let rejected fields = Expect.isTrue "invalid response" (Result.isErr (answer fields))
+
+let ok = ("ok", Json.Boolean true)
+
+let failed = ("ok", Json.Boolean false)
+
+let value = ("value", Json.Null)
+
+let problem = ("problem", Json.String "name capture")
+
+let path file =
+  let root = if Host.windows then "C:/workspace/" else "/workspace/"
+  let item = Host.child Path.empty (root ++ file)
+  Expect.isTrue "encoded and decoded file path" (EditorFiles.fromUri (EditorFiles.toUri item) = Some (Path.normalize item))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "editor protocol" [
+  Test.property "header byte counts include escaped and non-ASCII text" Test.string frame,
+  Test.test "other header fields may precede content length" (fun _ ->
+    Expect.isTrue "length" (length "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nCONTENT-length: 21" = Ok 21)),
+  Test.test "no content length" (fun _ -> invalid "Content-Type: application/json"),
+  Test.test "missing colon" (fun _ -> invalid "Content-Length 12"),
+  Test.test "zero" (fun _ -> invalid "Content-Length: 0"),
+  Test.test "negative" (fun _ -> invalid "Content-Length: -2"),
+  Test.test "duplicate length" (fun _ -> invalid "Content-Length: 4\r\ncontent-length: 4"),
+  Test.test "oversized" (fun _ -> invalid "Content-Length: 134217729"),
+  Test.test "wrapped input" (fun _ -> invalid "Content-Length: 18446744073709551619"),
+  Test.test "a null answer is a successful read" (fun _ ->
+    Expect.isTrue "null" (answer [ok, value] = Ok Json.Null)),
+  Test.test "a rejected rename keeps its explanation" (fun _ ->
+    Expect.isTrue "reason" (answer [failed, problem] = Err "name capture")),
+  Test.test "a missing answer is an error" (fun _ -> rejected [ok]),
+  Test.test "failed reads do not publish locations" (fun _ -> rejected [failed, problem, value]),
+  Test.test "successful reads cannot carry an error" (fun _ -> rejected [
+    ok,
+    value,
+    ("problem", Json.Null)
+  ]),
+  Test.test "Unicode spaces and escaped separators in file URIs" (fun _ -> path "file λ + %.fai"),
+  Test.test "file syntax excludes fragment delimiters" (fun _ ->
+    Expect.isTrue "fragment" (EditorFiles.fromUri "file:///doc#not-path" = None)),
+  Test.test "external schemes are ignored" (fun _ ->
+    Expect.isTrue "scheme" (EditorFiles.fromUri "https://example.com/Main.fai" = None)),
+  Test.test "a relative path is not a document URI" (fun _ ->
+    Expect.isTrue "relative" (EditorFiles.fromUri "src/Main.fai" = None))
+]

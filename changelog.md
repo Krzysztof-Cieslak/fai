@@ -4,6 +4,13 @@
 
 ### Added
 
+- The installed `fai` client, workspace daemon, language server transport,
+  package manager and publication commands are now built from Fai sources.
+  The compiler verifies the complete SDK, preserves the existing lock formats
+  and uses the same protocol for warm builds, streamed runs and test reports.
+- `SystemHost.arguments` checks native argument encoding and
+  `SystemHost.permissions` reads file modes. `Env.args` now replaces invalid
+  native text instead of aborting the program.
 - `LocalHost.Local` exposes local byte streams, including Unix-domain sockets,
   Windows named pipes and bounded stdin reads. Pending reads are distinct
   from EOF even on an empty nonblocking pipe. `SystemHost.monotonicNanos`

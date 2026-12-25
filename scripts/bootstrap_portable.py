@@ -83,15 +83,35 @@ def compiler_one(seed, sources, folder):
     return rebuild.regular(executable)
 
 
-def build_args(producer, tools, sdk, metadata, target, folder, files):
+def build_args(producer, tools, sdk, metadata, target, folder, files, *, mode="default"):
     _, identity = tool_identity(producer, tools["fai-clif-adapter"], sdk)
     linker = (os.environ.get("FAI_LINKER") if target.endswith("-msvc") else
               shutil.which(os.environ.get("CC", "cc")))
     check(linker and Path(linker).is_file(), "missing host linker")
-    args = [producer, "program", "--target", target, "build", "default", tools["fai-clif-adapter"],
+    args = [producer, "program", "--target", target, "build", mode, tools["fai-clif-adapter"],
             identity, folder / "cache", folder / "work", linker, sdk, *metadata["nativeFlags"],
             "--", *files]
     return args, identity, Path(linker)
+
+
+def build_client(root, producer, tools, sdk, metadata, target, folder):
+    """Compile the client against the current SDK, including the host capabilities."""
+    import host_tools
+    host_tools.stage(root, "client", folder, issuer=metadata["compiler"]["toolBuildId"])
+    sources = rebuild.inventory(folder / "src")
+    # Relative paths keep the entire command within the Windows argument budget.
+    files = [name.removeprefix("/") for name in rebuild.source_args(sources)]
+    args, identity, _ = build_args(producer, tools, sdk, metadata, target, folder, files, mode="complete-library")
+    result = command(args, cwd=folder)
+    row = json.loads(result.stdout)
+    check(row.get("ok") and not row["diagnostics"] and not result.stderr,
+          f"client build failed: {str(row.get('diagnostics'))[:1500]} {result.stderr[:500]!r}")
+    objects = compare_inputs(row, target, folder, identity)
+    output = rebuild.regular(Path(row["program"]))
+    check(output == folder / "work" / "0" / ("program" + SUFFIX)
+          and rebuild.inventory(folder / "src") == sources, "client inputs or output changed during the build")
+    print(f"client: {len(objects)} objects, {compiler.file_digest(output)}", flush=True)
+    return output
 
 
 def object_bytes(target, data):

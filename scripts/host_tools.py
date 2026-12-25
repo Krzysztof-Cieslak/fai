@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -12,6 +13,13 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 SUFFIX = ".exe" if os.name == "nt" else ""
+CLIENT_MODULES = (
+    "IndexDocument", "IndexView", "TestText", "TestJunit", "TestConsole", "DaemonControl",
+    "EditorText", "EditorJson", "CliGrammar", "CliParse", "CliWorkspace", "CliOutput",
+    "CliDiagnostics", "CliActions", "PackageRoots", "PackageLayout", "PackageGraph",
+    "PackageSearch", "PackageLocked", "PackagePolicy", "PackageProtocol", "PackageReport",
+    "PackageCommand", "PackageEdits", "PackagePublication",
+)
 
 
 def sources(root, name):
@@ -22,9 +30,14 @@ def sources(root, name):
     yield from (path for folder in folders for path in sorted(folder.rglob("*.fai")))
     for module in ("ToolWire", "ToolData"):
         yield compiler / f"src/tooling/{module}.fai"
+    if name == "client":
+        yield compiler / "src/foundation/SourceLines.fai"
+        yield compiler / "src/driver/JsonText.fai"
+        for module in CLIENT_MODULES:
+            yield compiler / f"src/tooling/{module}.fai"
 
 
-def stage(root, name, project, *, tests=False):
+def stage(root, name, project, *, tests=False, issuer=None):
     """Compose one private package, sharing the compiler's exact vendored modules."""
     host = root / "compiler/host"
     src = project / "src"
@@ -33,9 +46,17 @@ def stage(root, name, project, *, tests=False):
     (project / "fai.toml").write_text(
         f'manifest-version = 1\n[package]\nname = "fai-{name}"\nversion = "{version}"\npublish = false\n',
         encoding="utf-8", newline="\n")
-    (src / "Build.fai").write_text(
-        f'module Build\n\ninternal version : String\nlet version = {json.dumps(version)}\n',
-        encoding="utf-8", newline="\n")
+    build = f'module Build\n\ninternal version : String\nlet version = {json.dumps(version)}\n'
+    if name == "client":
+        if not issuer or not re.fullmatch("[a-f0-9]{64}", issuer):
+            raise ValueError("expected the native SDK build identity")
+        catalog = (root / "docs/ERROR_CODES.md").read_text(encoding="utf-8")
+        codes = re.findall(r"^### (FAI[0-9]{4}) ", catalog, re.MULTILINE)
+        if not codes or len(set(codes)) != len(codes):
+            raise ValueError("empty or duplicate compiler error code")
+        build += f'\ninternal issuer : String\nlet issuer = {json.dumps(issuer)}\n'
+        build += f'\ninternal codes : List String\nlet codes = {json.dumps(codes)}\n'
+    (src / "Build.fai").write_text(build, encoding="utf-8", newline="\n")
     shutil.copyfile(host / f"bin/{name}.fai", src / "Main.fai")
     for path in sources(root, name):
         if (src / path.name).exists():
@@ -45,6 +66,10 @@ def stage(root, name, project, *, tests=False):
         shutil.copytree(host / "tests" / name, project / "tests")
         for source in ("bootstrap/releases/0.2.0.json", "bootstrap/producer.json"):
             shutil.copyfile(root / source, project / Path(source).name)
+        if name == "client":
+            for source, label in (("compiler", "compiler"), ("samples/published-json", "published")):
+                for suffix in ("toml", "lock"):
+                    shutil.copyfile(root / source / f"fai.{suffix}", project / f"{label}.{suffix}")
         if name == "installer":
             import release
             for suffix, extension in ((".zip", ".exe"), (".tar.gz", "")):
@@ -56,13 +81,17 @@ def stage(root, name, project, *, tests=False):
 
 def build(client, name, destination, *, root=ROOT, tests=False, env=None):
     client = Path(client).resolve(strict=True)
-    destination = Path(destination).resolve()
-    if SUFFIX and destination.suffix != SUFFIX:
-        destination = destination.with_suffix(SUFFIX)
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination is not None:
+        destination = Path(destination).resolve()
+        if SUFFIX and destination.suffix != SUFFIX:
+            destination = destination.with_suffix(SUFFIX)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    issuer = None
+    if name == "client":
+        issuer = json.loads((client.parent.parent / "candidate.json").read_bytes())["hostToolBuildId"]
     with tempfile.TemporaryDirectory(prefix="fai-host-") as directory:
         project = Path(directory).resolve()
-        stage(root, name, project, tests=tests)
+        stage(root, name, project, tests=tests, issuer=issuer)
         command = [client, "--no-daemon", "--no-local", "--offline", "-C", project]
         environment = {**(os.environ if env is None else env), "FAI_CACHE_DIR": str(project / "cache")}
         for key in ("FAI_TOOLCHAIN", "FAI_TOOLCHAIN_DISPATCHED", "FAI_TOOLCHAIN_PROBE"):
@@ -70,6 +99,8 @@ def build(client, name, destination, *, root=ROOT, tests=False, env=None):
         if tests:
             subprocess.run([*command, "test", "tests", "--deny-focused", "--seed", "42"],
                            cwd=project, env=environment, timeout=600, check=True)
+            if destination is None:
+                return
         subprocess.run([*command, "build", "--out", destination], cwd=project, env=environment,
                        timeout=900, check=True)
     if not destination.is_file():
@@ -79,11 +110,13 @@ def build(client, name, destination, *, root=ROOT, tests=False, env=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("name", choices=["installer"])
+    parser.add_argument("name", choices=["installer", "client"])
     parser.add_argument("--fai", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--test", action="store_true")
     args = parser.parse_args()
+    if args.out is None and not args.test:
+        parser.error("provide --test or --out")
     build(args.fai, args.name, args.out, tests=args.test)
 
 

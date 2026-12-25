@@ -253,7 +253,7 @@ class NativeToolCacheTests(unittest.TestCase):
         env = {"CARGO_TARGET_DIR": "other"}
         paths = self_hosted.native_tools(self.root, env, "ci", HOST, build=False)
         self.assertEqual({p.relative_to(self.root).as_posix() for p in paths.values()},
-                         {"other/ci/fai", "other/ci/fai-clif-adapter", "other/ci/examples/bootstrap_sdk"})
+                          {"other/ci/fai-clif-adapter", "other/ci/examples/bootstrap_sdk"})
 
     def test_incomplete_native_cache_cannot_be_reused(self):
         self.prepare()["bootstrap_sdk"].unlink()

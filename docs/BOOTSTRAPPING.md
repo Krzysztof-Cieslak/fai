@@ -42,11 +42,11 @@ them. To change the pin, follow [Release qualification](RELEASING.md).
   inference, typed IR, optimization, ownership, calling conventions, instruction
   selection, contracts and the incremental query engine. The Fai tooling modules
   provide CLI selection, package policy, reporting and editor operations.
-- The [native driver](../crates/fai-driver/src/candidate.rs) verifies the
-  installation and supplies workspace snapshots. The native client, server,
-  language server and package store provide platform services and transport.
-  The [source registry](../crates/fai-db/) owns file identities and the embedded
-  standard sources. Project files cannot claim standard-library privileges.
+- Generation 2 builds the [public client](../compiler/host/client/) against
+  the current SDK. It verifies the installation, serves the daemon and LSP
+  protocols, prepares package graphs and supplies immutable workspace snapshots
+  to the private compiler. Its [source registry](../compiler/host/client/SourceView.fai)
+  assigns standard-library identities only to verified SDK inputs.
 - The [Cranelift adapter](../crates/fai-clif-adapter/) verifies low-level
   [instruction batches](../bootstrap/PROTOCOL.md), emits objects and runs
   isolated JIT workers. The [runtime](../crates/fai-runtime/) implements object

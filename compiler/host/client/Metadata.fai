@@ -1,0 +1,244 @@
+module Metadata
+
+// Metadata updates publish a journal only after checking the entire read set.
+// Recovery permits an edit's before or after image and preserves other changes.
+internal type Edit = { after : String, before : Option String, path : String }
+
+internal type Observed = Dict Path (Option String)
+
+internal type Transaction = { edits : List Edit, observed : Observed }
+
+let fail message = ProjectIssue.fail "FAI0811" message
+
+let wrap value = ProjectIssue.wrap "FAI0811" value
+
+internal digest : String -> String
+let digest text = PackageModel.digest "fai.metadata-bytes.v1" (Bytes.fromString text)
+
+internal edit : String -> Option String -> String -> Edit
+let edit name before after = { after = after, before = Option.map digest before, path = name }
+
+internal encodeEdit : Edit -> Json.Value
+let encodeEdit item = ToolWire.object [
+  ("path", Json.String item.path),
+  ("before", ToolWire.option Json.String item.before),
+  ("after", Json.String item.after)
+]
+
+let observation (path, value) = Json.Array [|
+  Json.String (HostFiles.spelling path),
+  ToolWire.option Json.String value
+|]
+
+internal encode : Transaction -> Json.Value
+let encode transaction = ToolWire.object [
+  ("version", ToolWire.number 1),
+  ("edits", ToolWire.array encodeEdit transaction.edits),
+  ("observed", ToolWire.array observation (Dict.toList transaction.observed))
+]
+
+let hash = JsonDecode.nullable (HostJson.require LockRecord.hash)
+
+internal decodeEdit : JsonDecode.Decoder Edit
+let decodeEdit =
+  JsonDecode.succeed (fun path before after -> {
+    after = after,
+    before = before,
+    path = path
+  }) |> JsonDecode.andMap (JsonDecode.field "path" JsonDecode.string) |> JsonDecode.andMap (JsonDecode.field "before" hash) |> JsonDecode.andMap (JsonDecode.field "after" JsonDecode.string) |> HostJson.closed [
+    "path",
+    "before",
+    "after"
+  ]
+
+let pair =
+  JsonDecode.map2 (fun path digest ->
+    (path, digest)) (JsonDecode.index 0 (HostJson.require Host.path)) (JsonDecode.index 1 hash)
+
+let decoder =
+  JsonDecode.map2 (fun edits observed ->
+    (edits, observed)) (JsonDecode.field "edits" (JsonDecode.list decodeEdit)) (JsonDecode.field "observed" (JsonDecode.list pair)) |> HostJson.schema "version" |> HostJson.closed [
+    "version",
+    "edits",
+    "observed"
+  ]
+
+internal decode : Json.Value -> Result Transaction String
+let decode data =
+  match ToolWire.decode decoder data with
+  | Err error -> Err error
+  | Ok (edits, rows) ->
+    let observed = Dict.fromList rows
+    if Dict.size observed <> List.length rows then
+      Err "duplicate metadata observation"
+    else
+      Ok { edits = edits, observed = observed }
+
+let state root = Host.child root ".fai"
+
+let journal root = Host.child (state root) "transaction.json"
+
+let guard root = Host.child (state root) "metadata.lock"
+
+let changed name =
+  ProjectIssue.fail "FAI0825" ("metadata " ++ name ++ " changed during preparation; retain the new contents and retry")
+
+internal content : FileSystem -> Path -> Result (Option String) ProjectIssue.Problems / { FileSystem }
+let content fs path = wrap (Host.optional (fs.readFile path))
+
+fingerprint : FileSystem -> Path -> Result (Option String) ProjectIssue.Problems / { FileSystem }
+let fingerprint fs path =
+  let read = Host.optional (fs.readBytes path 67108864)
+  wrap read |> Result.map (Option.map (PackageModel.digest "fai.metadata-bytes.v1"))
+
+let verify fs root (path, required) =
+  match fingerprint fs (Path.join root path) with
+  | Err issues -> Err issues
+  | Ok current -> if current = required then Ok () else changed (HostFiles.spelling path)
+
+internal check : FileSystem -> Path -> Observed -> Result Unit ProjectIssue.Problems / { FileSystem }
+let check fs root inputs = Host.each (verify fs root) (Dict.toList inputs)
+
+ancestor : FileSystem -> Path -> Result Path ProjectIssue.Problems / { FileSystem }
+let ancestor fs path =
+  match Host.optional (fs.linkMetadata path) with
+  | Err reason -> fail reason
+  | Ok (Some _) -> ProjectIssue.io (fs.canonicalize path)
+  | Ok None ->
+    match Path.parent path with
+    | Some parent -> ancestor fs parent
+    | None -> fail "invalid metadata destination"
+
+internal allowed : String -> Bool
+let allowed name =
+  let leaf = List.head (List.reverse (String.split "/" name))
+  PackageNames.path name = Ok name && List.member (Option.withDefault "" leaf) [
+    "fai.toml",
+    "fai.lock",
+    "fai.local.lock",
+    "fai-vendor.toml"
+  ]
+
+internal destination : FileSystem -> Path -> String -> Result Path ProjectIssue.Problems / { FileSystem }
+let destination fs root name =
+  if not (allowed name) then
+    fail "metadata transaction path must name a contained manifest, lock, or vendor index"
+  else
+    let path = Host.child root name
+    match (ProjectIssue.io (fs.canonicalize root), ancestor fs path) with
+    | (Err error, _) | (_, Err error) -> Err error
+    | (Ok canonical, Ok existing) ->
+      if canonical <> existing && not (HostFiles.inside canonical existing) then
+        fail "metadata destination escapes its project through a symlink"
+      else if HostFiles.kind fs path = Ok FileSystem.SymbolicLink then
+        fail "metadata destinations cannot be symbolic links"
+      else
+        Ok path
+
+let validate fs root replay edit =
+  match destination fs root edit.path |> Host.bind (fingerprint fs) with
+  | Err issues -> Err issues
+  | Ok value ->
+    if value = edit.before || (replay && value = Some (digest edit.after)) then
+      Ok ()
+    else
+      changed edit.path
+
+let install app root edit =
+  match destination app.fs root edit.path with
+  | Err errors -> Err errors
+  | Ok path ->
+    match fingerprint app.fs path with
+    | Err errors -> Err errors
+    | Ok current ->
+      if current = Some (digest edit.after) then
+        Ok ()
+      else if current <> edit.before then
+        changed edit.path
+      else
+        wrap (Host.atomic app path (Bytes.fromString edit.after))
+
+let checkEdits fs root replay transaction =
+  let names = Set.fromList (List.map (fun edit -> Host.child root edit.path) transaction.edits)
+  let relevant path expected = not replay || not (Set.member (Path.join root path) names)
+  if Set.size names <> List.length transaction.edits then
+    fail "duplicate metadata transaction destination"
+  else
+    let observed = Dict.filter relevant transaction.observed
+    match check fs root observed with
+    | Err errors -> Err errors
+    | Ok _ -> Host.each (validate fs root replay) transaction.edits
+
+let finish app root transaction =
+  match checkEdits app.fs root true transaction with
+  | Err errors -> Err errors
+  | Ok _ ->
+    match Host.each (install app root) transaction.edits with
+    | Err errors -> Err errors
+    | Ok _ -> ProjectIssue.io (app.fs.removeFile (journal root))
+
+let recoverLocked app root =
+  match content app.fs (journal root) with
+  | Err errors -> Err errors
+  | Ok None -> Ok ()
+  | Ok (Some wire) ->
+    let decoded = Host.json wire |> Host.bind decode
+    wrap decoded |> Host.bind (finish app root)
+
+let guarded app root work =
+  if HostFiles.kind app.fs (state root) = Ok FileSystem.SymbolicLink then
+    fail "the package metadata state directory cannot be a symbolic link"
+  else
+    ProjectIssue.lock app (guard root) work
+
+internal recover : Host.App -> Path -> Result Unit ProjectIssue.Problems / { Clock, Concurrency, FileSystem, SystemHost.System }
+let recover app root =
+  if Host.isFile app.fs (journal root) then
+    match guarded app root (fun _ -> recoverLocked app root) with
+    | Err errors -> Err errors
+    | Ok _ ->
+      ProjectIssue.fail "FAI0825" "recovered an interrupted metadata update; retry against the recovered manifests"
+  else
+    Ok ()
+
+let commitLocked app root transaction =
+  let recovered = recoverLocked app root
+  match recovered |> Host.bind (fun _ -> checkEdits app.fs root false transaction) with
+  | Err errors -> Err errors
+  | Ok _ ->
+    if List.isEmpty transaction.edits then
+      Ok ()
+    else
+      match wrap (Host.write app (journal root) (encode transaction)) with
+      | Err errors -> Err errors
+      | Ok _ -> finish app root transaction
+
+internal commit : Host.App -> Path -> Transaction -> Result Unit ProjectIssue.Problems / { Clock, Concurrency, FileSystem, SystemHost.System }
+let commit app root transaction = guarded app root (fun _ -> commitLocked app root transaction)
+
+// An editor can acquire the journal lock off the request loop, then decide
+// whether the prepared generation is still current. Dropping a superseded
+// reservation releases its lock without writing a journal.
+internal opaque type Reservation = {
+  lease : SystemHost.Lock,
+  root : Path,
+  transaction : Transaction
+}
+
+internal reserve : Host.App -> Path -> Transaction -> Result Reservation ProjectIssue.Problems / { Clock, FileSystem, SystemHost.System }
+let reserve app root transaction =
+  if HostFiles.kind app.fs (state root) = Ok FileSystem.SymbolicLink then
+    fail "the package metadata state directory cannot be a symbolic link"
+  else
+    wrap (Host.acquire app (guard root) false true) |> Result.map (fun lease -> {
+      lease = lease,
+      root = root,
+      transaction = transaction
+    })
+
+internal publish : Host.App -> Reservation -> Result Unit ProjectIssue.Problems / { Concurrency, FileSystem, SystemHost.System }
+let publish app reservation =
+  let result = commitLocked app reservation.root reservation.transaction
+  match (result, app.system.unlock reservation.lease) with
+  | (Ok _, Err error) -> fail error
+  | _ -> result

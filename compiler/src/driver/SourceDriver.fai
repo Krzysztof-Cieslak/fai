@@ -10,7 +10,7 @@ let digest bytes =
   Option.withDefault "" (Bytes.toString encoded)
 
 internal failure : String -> String
-let failure message = JsonText.object [("schemaVersion", "1"), ("error", JsonText.string message)]
+let failure message = JsonText.failure message
 
 read : FileSystem -> Path -> Result Bytes String / { FileSystem }
 let read fs file = Result.mapError FileSystem.errorToString (fs.readBytes file 16777216)

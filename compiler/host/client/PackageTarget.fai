@@ -1,0 +1,106 @@
+module PackageTarget
+
+internal type Target = { arch : String, environment : String, name : String, os : String }
+
+internal type Predicate = { arch : Option String, environment : Option String, os : Option String }
+
+let operatingSystems =
+  String.split " " "unknown aix amdhsa bitrig cloudabi cuda cygwin dragonfly emscripten freebsd fuchsia haiku hermit horizon hurd illumos l4re linux nebulet netbsd none openbsd psp redox solaris solid_asp3 uefi vxworks wasi wasip1 wasip2 windows espidf darwin ios macosx tvos visionos watchos xros"
+
+let environments =
+  String.split " " "unknown amdgiz android androideabi eabi eabihf gnu gnuabi64 gnueabi gnueabihf gnuspe gnux32 gnu_ilp32 gnullvm hermitkernel hurdkernel linuxkernel macabi musl musleabi musleabihf muslabi64 msvc newlib none kernel uclibc uclibceabi uclibceabihf sgx sim softfloat spe threads ohos"
+
+let architectures =
+  String.split " " "unknown amdgcn asmjs avr bpfeb bpfel hexagon loongarch64 m68k msp430 nvptx64 pulley32 pulley64 pulley32be pulley64be powerpc powerpc64 powerpc64le s390x sparc sparc64 sparcv9 wasm32 wasm64 x86_64 x86_64h xtensa i386 i586 i686 aarch64 aarch64_be arm64 arm64_32 arm64e arm armeb armv4 armv4t armv5t armv5te armv5tej armv6 armv6j armv6k armv6z armv6kz armv6t2 armv6m armv7 armv7a armv7ve armv7m armv7r armv7s armv7k armv8 avr thumbv4t thumbv5te thumbv6m thumbv7m thumbv7em thumbv7a thumbv8m.base thumbv8m.main mips mipsel mipsisa32r6 mipsisa32r6el mips64 mips64el mipsisa64r6 mipsisa64r6el riscv32 riscv32i riscv32imc riscv32imac riscv32imafc riscv32gc riscv64 riscv64gc riscv64imac"
+
+let normalizeOs name = if name = "darwin" || String.take 6 name = "macosx" then "macos" else name
+
+let normalizeEnvironment name = if name = "unknown" then "" else name
+
+let normalizeArch name = if name = "arm64" then "aarch64" else name
+
+let validOs name =
+  List.member name operatingSystems || List.any (fun prefix ->
+    String.take (String.length prefix) name = prefix && List.all (fun part ->
+      Option.isSome (Int.fromString part)) (String.split "." (String.drop (String.length prefix) name))) [
+    "darwin",
+    "macosx",
+    "ios",
+    "tvos",
+    "visionos",
+    "watchos",
+    "xros"
+  ]
+
+internal predicate : Option String -> Option String -> Option String -> Result Predicate String
+let predicate os arch environment =
+  if os = None && arch = None && environment = None then
+    Err "a platform predicate needs os, arch, or env"
+  else if not (Option.withDefault true (Option.map (fun name ->
+    name = "macos" || validOs name) os)) then
+    Err "unknown platform operating system"
+  else if not (Option.withDefault true (Option.map (fun name ->
+    List.member name architectures) arch)) then
+    Err "unknown platform architecture"
+  else if not (Option.withDefault true (Option.map (fun name ->
+    name = "" || List.member name environments) environment)) then
+    Err "unknown platform environment"
+  else
+    Ok {
+      arch = Option.map normalizeArch arch,
+      environment = Option.map normalizeEnvironment environment,
+      os = Option.map normalizeOs os
+    }
+
+internal matches : Target -> Predicate -> Bool
+let matches target when =
+  let matchPart actual requested = requested = None || requested = Some actual
+  matchPart target.os when.os && matchPart target.arch when.arch && matchPart target.environment when.environment
+
+internal overlaps : Predicate -> Predicate -> Bool
+let overlaps left right =
+  let equivalent a b = a = None || b = None || a = b
+  equivalent left.os right.os && equivalent left.arch right.arch && equivalent left.environment right.environment
+
+internal parse : String -> Result Target String
+let parse text =
+  let bad = Err ("invalid target triple `" ++ text ++ "`")
+  match String.split "-" text with
+  | [] -> bad
+  | architecture :: fields ->
+    if not (List.member architecture architectures) || List.member "" fields then
+      bad
+    else
+      let arch = normalizeArch architecture
+      let (vendor, remaining) =
+        match fields with
+        | first :: rest ->
+          if first = "unknown" || (not (validOs first) && not (List.member first environments)) then
+            (first, rest)
+          else
+            ("unknown", fields)
+        | [] -> ("unknown", [])
+      let (os, later) =
+        match remaining with
+        | name :: rest -> if validOs name then (name, rest) else ("unknown", remaining)
+        | [] -> ("unknown", [])
+      let (environment, tail) =
+        match later with
+        | name :: rest -> if List.member name environments then (name, rest) else ("unknown", later)
+        | [] -> ("unknown", [])
+      let binary =
+        match tail with
+        | [] -> true
+        | [value] -> List.member value ["elf", "coff", "macho", "wasm", "unknown", "xcoff"]
+        | _ -> false
+      let validVendor b = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b = 95 || b = 46
+      if not binary || not (List.all validVendor (Bytes.toList (Bytes.fromString vendor))) then
+        bad
+      else
+        let alias = if architecture = "arm64" then arch ++ String.drop 5 text else text
+        Ok {
+          arch = arch,
+          environment = normalizeEnvironment environment,
+          name = alias,
+          os = normalizeOs os
+        }

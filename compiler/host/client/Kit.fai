@@ -1,0 +1,194 @@
+module Kit
+
+// The public client authenticates a complete installation before using any
+// private tool. Standard modules have their own trusted source identities.
+internal type Installation = {
+  adapter : String,
+  compiler : String,
+  flags : List String,
+  identity : String,
+  info : Json.Value,
+  root : Path,
+  sdk : Path,
+  standard : List String,
+  target : String
+}
+
+let regular fs path =
+  if HostFiles.kind fs path = Ok FileSystem.RegularFile then
+    Ok ()
+  else
+    Err ("missing regular file " ++ HostFiles.spelling path)
+
+let directory fs path =
+  if HostFiles.kind fs path = Ok FileSystem.Directory then
+    Ok ()
+  else
+    Err ("expected a directory at " ++ HostFiles.spelling path)
+
+read : FileSystem -> Path -> Result (String * Json.Value) String / { FileSystem }
+let read fs path =
+  match regular fs path |> Host.bind (fun _ -> Host.file (fs.readBytes path 1048576)) with
+  | Err problem -> Err problem
+  | Ok bytes ->
+    match JsonDecode.fromBytes JsonDecode.value bytes with
+    | Err error -> Err (JsonDecode.readErrorToString error)
+    | Ok value -> Ok (Host.digest bytes, value)
+
+let isHash value =
+  let legal b = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+  String.length value = 64 && List.all legal (Bytes.toList (Bytes.fromString value))
+
+internal compatible : String -> String -> Json.Value -> Bool
+let compatible target issuer data =
+  let hashes = ["client", "sources", "compiler", "adapter", "sdk"]
+  let names = List.append ["schemaVersion", "target", "hostToolBuildId"] hashes
+  ToolData.get "schemaVersion" data = ToolWire.number 1 && ToolData.get "target" data = Json.String target && ToolData.get "hostToolBuildId" data = Json.String issuer && List.all (fun name ->
+    isHash (ToolData.text name data)) hashes && Result.isOk (ToolWire.decode (HostJson.closed names JsonDecode.value) data)
+
+let sdkDecoder =
+  JsonDecode.succeed (fun flags libraries files ->
+    (flags, libraries, Dict.fromList files)) |> JsonDecode.andMap (JsonDecode.field "nativeFlags" (JsonDecode.list JsonDecode.string)) |> JsonDecode.andMap (JsonDecode.at [
+    "compiler",
+    "nativeLibraries"
+  ] (JsonDecode.list JsonDecode.string)) |> JsonDecode.andMap (JsonDecode.field "files" (JsonDecode.keyValuePairs JsonDecode.string))
+
+let sdkInfo target data =
+  let archive = if Host.windows then "fai_runtime.lib" else "libfai_runtime.a"
+  let compiler = ToolData.get "compiler" data
+  let bad = Err "incompatible or incomplete runtime SDK"
+  if ToolData.get "schemaVersion" data <> ToolWire.number 1 || ToolData.get "runtimeAbiVersion" data <> ToolWire.number 1 || ToolData.text "target" compiler <> target || ToolData.text "version" compiler <> Build.version || ToolData.text "toolBuildId" compiler <> Build.issuer || ToolData.text "archive" data <> archive then
+    bad
+  else
+    match ToolWire.decode sdkDecoder data with
+    | Err reason -> Err reason
+    | Ok (flags, libraries, files) ->
+      let required =
+        "runtime-abi.json" :: "std/core/Prelude.fai" :: List.map (fun lib ->
+          "lib/" ++ lib) (archive :: libraries)
+      if List.all (fun name ->
+        Dict.member name files) required && List.all HostFiles.safeRelative (Dict.keys files) then
+        Ok (flags, files)
+      else
+        bad
+
+walk : Host.App -> Dict String String -> List (String * Path) -> Int -> Result Unit String / { Concurrency, FileSystem, SystemHost.System }
+let walk app expected pending found =
+  match pending with
+  | [] -> if found = Dict.size expected then Ok () else Err "missing SDK input"
+  | (relative, path) :: rest ->
+    match HostFiles.kind app.fs path with
+    | Ok FileSystem.Directory ->
+      match HostFiles.list app path with
+      | Err problem -> Err problem
+      | Ok entries ->
+        let prefix = if relative = "" then "" else relative ++ "/"
+        let children =
+          List.map (fun entry -> (prefix ++ HostFiles.spelling entry.name, entry.path)) entries
+        walk app expected (List.append children rest) found
+    | Ok FileSystem.RegularFile ->
+      if relative = "manifest.json" then
+        walk app expected rest found
+      else
+        match Dict.get relative expected with
+        | None -> Err ("undeclared SDK input " ++ relative)
+        | Some hash ->
+          match HostFiles.verify app path hash with
+          | Err error -> Err error
+          | Ok _ -> walk app expected rest (found + 1)
+    | _ -> Err ("unexpected SDK entry " ++ HostFiles.spelling path)
+
+let describe manifest identity metadata =
+  let hosted = ToolWire.object [
+    ("compilerSha256", ToolData.get "compiler" manifest),
+    ("adapterSha256", ToolData.get "adapter" manifest),
+    ("sdkSha256", ToolData.get "sdk" manifest)
+  ]
+  ToolData.get "compiler" metadata |> ToolData.replace "sourceId" (ToolData.get "sources" manifest) |> ToolData.replace "toolBuildId" (Json.String identity) |> ToolData.replace "backendBuildId" (Json.String identity) |> ToolData.replace "selfHosted" hosted
+
+let program directory name = Host.child directory (Host.binary name)
+
+let loadSdk app root tools manifest identity =
+  let path = Host.child root "sdk"
+  let target = ToolData.text "target" manifest
+  match directory app.fs path |> Host.bind (fun _ ->
+    read app.fs (Host.child path "manifest.json")) with
+  | Err error -> Err error
+  | Ok (digest, data) ->
+    if digest <> ToolData.text "sdk" manifest then
+      Err "runtime SDK identity mismatch"
+    else
+      match sdkInfo target data with
+      | Err error -> Err error
+      | Ok (flags, files) ->
+        let standard =
+          List.filter (fun name ->
+            String.take 4 name = "std/" && HostFiles.suffix ".fai" name) (Dict.keys files)
+        walk app files [
+          ("", path)
+        ] 0 |> Result.map (fun _ -> {
+          adapter = HostFiles.spelling (program tools "fai-clif-adapter"),
+          compiler = HostFiles.spelling (program tools "fai-compiler"),
+          flags = flags,
+          identity = identity,
+          info = describe manifest identity data,
+          root = root,
+          sdk = path,
+          standard = standard,
+          target = target
+        })
+
+let validate app root bin tools target (identity, manifest) =
+  if not (compatible target Build.issuer manifest) then
+    Err "incompatible compiler version, target or host"
+  else
+    let paths = [
+      ("client", program bin "fai"),
+      ("compiler", program tools "fai-compiler"),
+      ("adapter", program tools "fai-clif-adapter")
+    ]
+    Host.each (fun (name, path) ->
+      HostFiles.verify app path (ToolData.text name manifest)) paths |> Host.bind (fun _ ->
+      loadSdk app root tools manifest identity)
+
+internal open : Host.App -> Result Installation String / { Concurrency, FileSystem, SystemHost.System }
+let open app =
+  match app.system.executable () with
+  | Err error -> Err error
+  | Ok path ->
+    let bin = Host.parent path
+    let root = Host.parent bin
+    let tools = Host.child root "libexec"
+    match Host.text root with
+    | Err error -> Err error
+    | Ok _ ->
+      Host.each (directory app.fs) [
+        root,
+        bin,
+        tools
+      ] |> Host.bind (fun _ ->
+        read app.fs (Host.child root "candidate.json")) |> Host.bind (validate app root bin tools (app.system.host ()))
+
+let acquire app registry file metadata =
+  if ToolData.at ["compiler", "executable"] metadata <> Json.String (HostFiles.spelling file) then
+    Err "compiler installation moved while starting; retry with an installed version"
+  else
+    match Inventory.lease registry file |> Host.bind (fun path ->
+      Host.acquire app path true true) with
+    | Err error -> Err error
+    | Ok lease ->
+      if Host.isFile app.fs file then
+        Ok (Some lease)
+      else
+        Err "compiler was uninstalled while starting; retry with an installed version"
+
+internal lease : Host.App -> Installation -> Path -> Result (Option SystemHost.Lock) String / { Clock, Env, FileSystem, SystemHost.System }
+let lease app kit cwd =
+  let executable = program (Host.child kit.root "bin") "fai"
+  match Host.readOptional app.fs (Host.child kit.root "receipt.json") with
+  | Err error -> Err error
+  | Ok None -> Ok None
+  | Ok (Some data) ->
+    match (Inventory.registry app cwd, Host.file (app.fs.canonicalize executable)) with
+    | (Err error, _) | (_, Err error) -> Err error
+    | (Ok registry, Ok file) -> acquire app registry file data

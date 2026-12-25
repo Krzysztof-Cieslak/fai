@@ -1,0 +1,269 @@
+module PublishReceipt
+
+internal type Receipt = {
+  base : String,
+  edits : List Metadata.Edit,
+  local : String,
+  output : Json.Value
+}
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let packages output = ToolData.list (get "packages" output)
+
+let tags output = List.map (text "tag") (packages output)
+
+let pending message = ProjectIssue.fail "FAI0824" message
+
+let conflict message = ProjectIssue.fail "FAI0823" message
+
+let changed message = ProjectIssue.fail "FAI0825" message
+
+let wrap result = PublishGit.wrap result
+
+internal path : Path -> Path
+let path root = Host.child (Host.child root ".fai") "publish.json"
+
+let encode receipt = ToolWire.object [
+  ("version", ToolWire.number 1),
+  ("base", Json.String receipt.base),
+  ("local_branch", Json.String receipt.local),
+  ("edits", ToolWire.array Metadata.encodeEdit receipt.edits),
+  ("output", receipt.output)
+]
+
+let decoder =
+  JsonDecode.succeed (fun base local edits output -> {
+    base = base,
+    edits = edits,
+    local = local,
+    output = output
+  }) |> JsonDecode.andMap (JsonDecode.field "base" (HostJson.require PackageNames.revision)) |> JsonDecode.andMap (JsonDecode.field "local_branch" (HostJson.require PackageNames.branch)) |> JsonDecode.andMap (JsonDecode.field "edits" (JsonDecode.list Metadata.decodeEdit)) |> JsonDecode.andMap (JsonDecode.field "output" JsonDecode.value) |> HostJson.schema "version" |> HostJson.closed [
+    "version",
+    "base",
+    "local_branch",
+    "edits",
+    "output"
+  ]
+
+let validPackage output =
+  let name = text "path" output
+  let version = text "version" output
+  PackageNames.path name = Ok name && HostJson.version version = Ok version && PackageNames.tag name version = Ok (text "tag" output)
+
+internal decode : Json.Value -> Result Receipt String
+let decode data =
+  match ToolWire.decode decoder data with
+  | Err problem -> Err problem
+  | Ok receipt ->
+    let output = receipt.output
+    let validHash field = Result.isOk (PackageNames.revision (text field output))
+    let manifests =
+      List.map (fun item -> PackageNames.join (text "path" item) "fai.toml") (packages output)
+    if not (validHash "tree" && validHash "commit") || get "schemaVersion" output <> ToolWire.number 1 || not (List.member (text "status" output) [
+      "planned",
+      "prepared"
+    ]) || Result.isErr (PackageNames.branch (text "branch" output)) || String.take 1 (text "remote" output) = "-" || not (List.all validPackage (packages output)) || List.isEmpty manifests || List.sort manifests <> List.sort (List.map (fun edit ->
+      edit.path) receipt.edits) then
+      Err "invalid publication receipt"
+    else
+      Ok receipt
+
+let status receipt state = { receipt with
+  output = ToolData.replace "status" (Json.String state) receipt.output
+}
+
+updateIndex : FileSystem -> Writer -> Path -> Bytes -> Bytes -> Result Unit String / { FileSystem }
+let updateIndex fs lock index expected candidate =
+  match Host.file (fs.readBytes index 536870912) with
+  | Err error -> Err error
+  | Ok before ->
+    if before <> expected then
+      Err "Git index changed before publication"
+    else
+      match Host.file (fs.writeChunk lock candidate) with
+      | Err error -> Err error
+      | Ok _ -> Host.file (fs.syncWriter lock true)
+
+replaceIndex : Host.App -> Path -> Bytes -> Bytes -> Result Unit ProjectIssue.Problems / { FileSystem }
+let replaceIndex app index expected candidate =
+  let lock = Host.child Path.empty (HostFiles.spelling index ++ ".lock")
+  let writer = app.fs.openWriter lock FileSystem.CreateNew
+  match writer with
+  | Err error -> PublishGit.fail ("cannot lock Git index: " ++ FileSystem.errorToString error)
+  | Ok file ->
+    let wrote = updateIndex app.fs file index expected candidate
+    let closed = Host.file (app.fs.closeWriter file)
+    let result =
+      match (wrote, closed) with
+      | (Err reason, _) | (_, Err reason) -> Err reason
+      | _ -> Host.file (app.fs.replace lock index)
+    match result with
+    | Ok _ -> Ok ()
+    | Err reason ->
+      let removed = app.fs.removeFile lock
+      changed reason
+
+installIndex : Host.App -> Path -> Path -> Receipt -> Result Unit ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process }
+let installIndex app root scratch receipt =
+  let tree = text "tree" receipt.output
+  let copy = Host.child scratch "index.before"
+  let next = Host.child scratch "index.after"
+  let location = PublishGit.read app root ["rev-parse", "--git-path", "index"]
+  match location |> Host.bind (fun name -> wrap (HostFiles.byName root name)) with
+  | Err error -> Err error
+  | Ok index ->
+    match ProjectIssue.io (app.fs.readBytes index 536870912) with
+    | Err error -> Err error
+    | Ok before ->
+      let saved = ProjectIssue.io (app.fs.writeBytes copy before)
+      let observed =
+        saved |> Host.bind (fun _ -> PublishGit.git app root ["write-tree"] (Some copy) None)
+      match (observed, PublishGit.revision app root (receipt.base ++ "^{tree}")) with
+      | (Err error, _) | (_, Err error) -> Err error
+      | (Ok current, Ok base) ->
+        if String.trim current <> base && String.trim current <> tree then
+          changed "Git index changed during publication"
+        else
+          let prepare = PublishGit.git app root ["read-tree", tree] (Some next) None
+          let read =
+            prepare |> Host.bind (fun _ -> ProjectIssue.io (app.fs.readBytes next 536870912))
+          read |> Host.bind (replaceIndex app index before)
+
+let install app root scratch receipt =
+  let inputs edit =
+    let file = Host.child root edit.path
+    let current = Metadata.content app.fs file
+    Result.map (fun before -> if before = Some edit.after then [] else [edit]) current
+  let selected = Host.traverse inputs receipt.edits
+  let publish edits = Metadata.commit app root { edits = List.concat edits, observed = Dict.empty }
+  let update = [
+    "update-ref",
+    "-m",
+    "publish validated package release",
+    "refs/heads/" ++ receipt.local,
+    text "commit" receipt.output,
+    receipt.base
+  ]
+  selected |> Host.bind publish |> Host.bind (fun _ ->
+    installIndex app root scratch receipt) |> Host.bind (fun _ -> PublishGit.run app root [
+    "diff",
+    "--exit-code"
+  ]) |> Host.bind (fun _ -> PublishGit.run app root update)
+
+let checkout app root scratch receipt =
+  let commit = text "commit" receipt.output
+  let current = PublishGit.branch app root
+  let tree = text "tree" receipt.output
+  match (current, PublishGit.revision app root "HEAD", PublishGit.revision app root (commit ++ "^{tree}")) with
+  | (Err errors, _, _) | (_, Err errors, _) | (_, _, Err errors) -> Err errors
+  | (Ok branch, Ok head, Ok candidate) ->
+    if branch <> receipt.local then
+      pending "return to the prepared release branch before resuming"
+    else if head <> receipt.base && head <> commit then
+      pending "HEAD diverged from the prepared release; preserve the receipt and replan explicitly"
+    else if candidate <> tree then
+      pending "prepared release identity no longer matches the checkout"
+    else if head = commit then Ok () else install app root scratch receipt
+
+let refs output =
+  let tag name = "refs/tags/" ++ name
+  ("refs/heads/" ++ text "branch" output) :: List.map tag (tags output)
+
+let confirmed app root output =
+  let commit = text "commit" output
+  let read = PublishGit.read app root ["ls-remote", text "remote" output]
+  let record table line =
+    match String.splitOnce "\t" line with
+    | Some (value, name) -> Dict.insert name value table
+    | None -> table
+  match read with
+  | Err errors -> Err errors
+  | Ok data ->
+    let remote = List.foldl record Dict.empty (PublishGit.lines data)
+    let agrees name = Dict.getOr (Dict.getOr "" name remote) (name ++ "^{}") remote = commit
+    if List.all agrees (refs output) then
+      Ok ()
+    else
+      conflict "atomic publication failed; the prepared commit and tags are retained for publish --resume"
+
+let push app root receipt =
+  let output = receipt.output
+  let remote = text "remote" output
+  let branch = "refs/heads/" ++ receipt.local ++ ":refs/heads/" ++ text "branch" output
+  let refspec name = "refs/tags/" ++ name ++ ":refs/tags/" ++ name
+  let args = "push" :: "--atomic" :: remote :: branch :: List.map refspec (tags output)
+  match PublishGit.run app root args with
+  | Ok _ -> Ok ()
+  | Err _ -> confirmed app root output
+
+let record app root receipt =
+  let published = status receipt "published"
+  let file =
+    Host.child (Host.child (Host.child root ".fai") "releases") (text "commit" published.output ++ ".json")
+  match wrap (Host.write app file (encode published)) with
+  | Err error -> Err error
+  | Ok _ -> Result.map (fun _ -> published.output) (ProjectIssue.io (app.fs.removeFile (path root)))
+
+let complete app root receipt =
+  let commit = text "commit" receipt.output
+  let prepared = status receipt "prepared"
+  let clean =
+    PublishGit.run app root [
+      "diff",
+      "--exit-code"
+    ] |> Host.bind (fun _ -> PublishGit.run app root ["diff", "--cached", "--exit-code"])
+  let mark u = Host.each (PublishGit.tag app root true commit) (tags receipt.output)
+  let save u = wrap (Host.write app (path root) (encode prepared))
+  if PublishGit.revision app root "HEAD" <> Ok commit || PublishGit.revision app root "HEAD^{tree}" <> Ok (text "tree" receipt.output) then
+    pending "prepared release identity no longer matches the checkout"
+  else
+    clean |> Host.bind mark |> Host.bind save |> Host.bind (fun _ ->
+      push app root prepared) |> Host.bind (fun _ -> record app root prepared)
+
+let finish app root scratch receipt =
+  match PublishGit.read app root ["remote"] with
+  | Err problems -> Err problems
+  | Ok names ->
+    if not (List.member (text "remote" receipt.output) (PublishGit.lines names)) then
+      pending "publication remote is not configured in this repository"
+    else
+      checkout app root scratch receipt |> Host.bind (fun _ -> complete app root receipt)
+
+internal resume : Host.App -> Path -> Path -> Json.Value -> Result Json.Value ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let resume app root scratch args =
+  let conflicts field receipt =
+    match ClientOutput.optional field args with
+    | None -> false
+    | Some name -> name <> text field receipt.output
+  if EditorJson.enabled "plan" args || not (List.isEmpty (ToolData.list (get "intents" args))) then
+    PublishGit.fail "--resume cannot also choose new version intents or --plan"
+  else
+    match wrap (Host.read app.fs (path root) |> Host.bind decode) with
+    | Err error -> Err error
+    | Ok receipt ->
+      if conflicts "branch" receipt || conflicts "remote" receipt then
+        pending "resume retains the prepared release destination"
+      else
+        finish app root scratch receipt
+
+internal publish : PublishGit.Plan -> Json.Value -> Result Json.Value ProjectIssue.Problems / { Clock, Concurrency, FileSystem, ProcessHost.Process, SystemHost.System }
+let publish plan output =
+  let root = plan.root
+  let app = plan.app
+  let receipt = {
+    base = plan.base,
+    edits = List.map (fun item -> item.edit) plan.packages,
+    local = plan.local,
+    output = output
+  }
+  match PublishGit.clean app root (List.map (fun item -> item.path) plan.packages) with
+  | Err errors -> Err errors
+  | Ok _ ->
+    if PublishGit.revision app root "HEAD" <> Ok plan.base then
+      changed "HEAD changed during release validation"
+    else
+      wrap (Host.write app (path root) (encode receipt)) |> Host.bind (fun _ ->
+        finish app root plan.scratch receipt)

@@ -1,0 +1,293 @@
+module DaemonClient
+
+internal type Delivery =
+  | Unavailable String
+  | Finished ClientOutput.Rendered
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let branch = ClientOutput.branch
+
+let trace call =
+  match ClientOutput.optional "protocol_log" call.global with
+  | None -> LocalFrames.Disabled
+  | Some name ->
+    match Host.path name with
+    | Ok file -> LocalFrames.Log file
+    | Err _ -> LocalFrames.Disabled
+
+let identityFields kit = [
+  ("protocol_version", ToolWire.number LocalFrames.protocol),
+  ("compiler_version", Json.String Build.version),
+  ("compiler_build_id", Json.String kit.identity)
+]
+
+let exchange stream message =
+  match LocalFrames.send stream message with
+  | Err error -> Err error
+  | Ok _ ->
+    match LocalFrames.receive stream with
+    | Err error -> Err error
+    | Ok data ->
+      match branch data with
+      | ("Result", value) ->
+        match branch value with
+        | ("Error", Json.String message) -> Err message
+        | _ -> Ok value
+      | _ -> Err "unexpected response from daemon"
+
+let handshake call stream u =
+  let fields = identityFields call.kit
+  let init =
+    ToolWire.object (List.append fields [
+      ("workspace_root", Json.String (HostFiles.spelling call.root))
+    ])
+  match exchange stream (ToolWire.tagged "Initialize" init) with
+  | Err error -> Err error
+  | Ok data ->
+    let identity = get "Initialized" data
+    if List.all (fun (key, expected) -> get key identity = expected) fields then
+      Ok stream
+    else
+      Err "compiler mismatch"
+
+connect : ClientRequest.Invocation -> Path -> Option LocalFrames.Stream / { Clock, Concurrency, FileSystem, LocalHost.Local }
+let connect call path =
+  match call.local.connect path with
+  | Err _ -> None
+  | Ok socket ->
+    let stream = LocalFrames.open call.app call.local socket (trace call)
+    match CompilerPipe.timed call.app 5000 (handshake call stream) with
+    | Ok connected -> Some connected
+    | Err _ ->
+      let closed = LocalFrames.close stream
+      None
+
+awaitServer : ClientRequest.Invocation -> Path -> Int -> Result LocalFrames.Stream String / { Clock, Concurrency, FileSystem, LocalHost.Local, SystemHost.System }
+let awaitServer call path start =
+  match connect call path with
+  | Some stream -> Ok stream
+  | None ->
+    if call.app.system.monotonicNanos () - start >= 5000000000 then
+      Err "daemon did not start within the timeout"
+    else
+      let paused = call.app.clock.sleep 50
+      awaitServer call path start
+
+spawn : ClientRequest.Invocation -> Path -> Result LocalFrames.Stream String / { Clock, Concurrency, FileSystem, LocalHost.Local, SystemHost.System }
+let spawn call path =
+  let exe = Host.child (Host.child call.kit.root "bin") (Host.binary "fai")
+  let command =
+    HostProcess.command (HostFiles.spelling exe) [
+      "__daemon-serve",
+      "--project",
+      HostFiles.spelling call.root
+    ] 2
+  match call.app.system.detach command with
+  | Err error -> Err error
+  | Ok _ -> awaitServer call path (call.app.system.monotonicNanos ())
+
+let start call path =
+  match connect call path with
+  | Some stream -> Ok stream
+  | None -> spawn call path
+
+let withStream stream action =
+  let result = action stream
+  let closed = LocalFrames.close stream
+  result
+
+let status stream =
+  match exchange stream (Json.String "Status") with
+  | Err error -> Err error
+  | Ok data ->
+    match branch data with
+    | ("Status", value) -> Ok value
+    | _ -> Err "unexpected status response"
+
+waitStopped : ClientRequest.Invocation -> Path -> Int -> Result Json.Value String / { Clock, LocalHost.Local, SystemHost.System }
+let waitStopped call path start =
+  match call.local.connect path with
+  | Err _ -> Ok (Json.Boolean true)
+  | Ok socket ->
+    let closed = call.local.close socket
+    if call.app.system.monotonicNanos () - start >= 5000000000 then
+      Err "daemon did not shut down within the timeout"
+    else
+      let paused = call.app.clock.sleep 10
+      waitStopped call path start
+
+let shutdown stream = exchange stream (Json.String "Shutdown")
+
+let stop call path =
+  match connect call path with
+  | None -> Ok (Json.Boolean false)
+  | Some stream ->
+    match withStream stream shutdown with
+    | Ok (Json.String "Ok") -> waitStopped call path (call.app.system.monotonicNanos ())
+    | Err error -> Err error
+    | _ -> Err "unexpected shutdown response"
+
+let tapFrame row =
+  let direction = if text "direction" row = "Inbound" then "->" else "<-"
+  "#" ++ Json.toString (get "conn" row) ++ " " ++ direction ++ " " ++ text "json" row ++ "\n"
+
+listen : LocalFrames.Stream -> Result Json.Value String / { Concurrency, FileSystem, LocalHost.Local }
+let listen stream =
+  match LocalFrames.receive stream with
+  | Err "disconnected" -> Ok Json.Null
+  | Err error -> Err error
+  | Ok value ->
+    match branch value with
+    | ("TapFrame", row) ->
+      match stream.local.output false (Bytes.fromString (tapFrame row)) with
+      | Err reason -> Err reason
+      | Ok _ -> listen stream
+    | _ -> listen stream
+
+let tap stream =
+  match exchange stream (Json.String "Tap") with
+  | Ok (Json.String "Ok") ->
+    let notice = "tapping daemon traffic for this workspace (Ctrl-C to stop)\n"
+    match stream.local.output true (Bytes.fromString notice) with
+    | Err reason -> Err reason
+    | Ok _ -> listen stream
+  | Err error -> Err error
+  | _ -> Err "unexpected tap response"
+
+let started call path =
+  match start call path with
+  | Err reason -> Err reason
+  | Ok stream ->
+    let closed = LocalFrames.close stream
+    Ok Json.Null
+
+let control call path =
+  match ToolData.string call.args with
+  | "Start" -> started call path
+  | "Restart" -> stop call path |> Host.bind (fun _ -> started call path)
+  | "Stop" -> stop call path
+  | "Status" ->
+    match connect call path with
+    | None -> Ok Json.Null
+    | Some stream -> withStream stream status
+  | "Tap" ->
+    match start call path with
+    | Err reason -> Err reason
+    | Ok stream -> withStream stream tap
+  | _ -> Err "unknown daemon operation"
+
+internal manage : ClientRequest.Invocation -> ClientOutput.Rendered / { Clock, Concurrency, Env, FileSystem, LocalHost.Local, SystemHost.System }
+let manage call =
+  match LocalFrames.endpoint call.app call.kit call.root |> Host.bind (control call) with
+  | Err reason -> ClientOutput.done 3 "" ("error: " ++ reason ++ "\n")
+  | Ok data ->
+    if call.args = Json.String "Tap" then
+      ClientOutput.done 0 "" ""
+    else
+      ClientOutput.report call.report data
+
+readInput : LocalFrames.Stream -> Result Bytes String / { LocalHost.Local }
+let readInput stream =
+  match stream.local.input 8192 25 with
+  | Ok None -> readInput stream
+  | Ok (Some bytes) -> Ok bytes
+  | Err reason -> Err reason
+
+feed : LocalFrames.Stream -> Channel Unit -> Unit / { Clock, Concurrency, FileSystem, LocalHost.Local }
+let feed stream credits =
+  match stream.app.concurrency.recv credits with
+  | None -> ()
+  | Some _ ->
+    match readInput stream with
+    | Err _ ->
+      let closed = LocalFrames.send stream (Json.String "InputEof")
+      ()
+    | Ok bytes ->
+      let end = Bytes.isEmpty bytes
+      let message =
+        if end then Json.String "InputEof" else ToolWire.tagged "Input" (MessagePack.bytes bytes)
+      match LocalFrames.send stream message with
+      | Err _ -> ()
+      | Ok _ -> if end then () else feed stream credits
+
+let result call junit data =
+  match branch data with
+  | ("Command", output) -> ClientOutput.decode output
+  | ("Test", output) ->
+    Result.map (fun report -> TestRun.write call.app call.root call.args {
+      junit = junit,
+      output = report
+    }) (ClientOutput.decode output)
+  | ("RunExit", Json.Number n) ->
+    Result.map (fun code -> ClientOutput.done code "" "") (JsonNumber.toInt n)
+  | ("Error", Json.String error) -> Err error
+  | _ -> Err "invalid terminal daemon response"
+
+streamed : ClientRequest.Invocation -> LocalFrames.Stream -> Option (Channel Unit) -> Option String -> ClientOutput.Answer / { Concurrency, Console, FileSystem, LocalHost.Local }
+let streamed call stream credits junit =
+  match LocalFrames.receive stream with
+  | Err reason -> Err reason
+  | Ok message ->
+    match branch message with
+    | ("Output", data) ->
+      let chunk = MessagePack.buffer (get "chunk" data)
+      match chunk |> Host.bind (stream.local.output (text "stream" data = "Stderr")) with
+      | Err reason -> Err reason
+      | Ok _ -> streamed call stream credits junit
+    | ("InputReady", _) ->
+      match credits with
+      | None -> Err "unexpected input credit"
+      | Some ready ->
+        let sent = call.app.concurrency.send ready ()
+        streamed call stream credits junit
+    | ("JunitReport", Json.String xml) -> streamed call stream credits (Some xml)
+    | ("TestEvent", data) ->
+      let logged = TestRun.show call.app.console call.options (TestRun.Event data)
+      streamed call stream credits junit
+    | ("Result", data) -> result call junit data
+    | _ -> Err "invalid daemon message"
+
+duplex : ClientRequest.Invocation -> LocalFrames.Stream -> Nursery -> ClientOutput.Answer / { Clock, Concurrency, Console, FileSystem, LocalHost.Local }
+let duplex call stream nursery =
+  let concurrency = call.app.concurrency
+  let ready = concurrency.channel 1
+  let input = concurrency.spawn nursery (fun _ -> feed stream ready)
+  let answer = streamed call stream (Some ready) None
+  let ended = concurrency.close ready
+  let cancelled = concurrency.cancel input
+  let joined = concurrency.await input
+  answer
+
+let submit call stream =
+  match LocalFrames.send stream (ClientRequest.frame call) with
+  | Err reason -> Err reason
+  | Ok _ ->
+    if call.kind = "Run" then
+      call.app.concurrency.scope (duplex call stream)
+    else
+      streamed call stream None None
+
+let lost call reason =
+  let message =
+    "command outcome is unknown (daemon request failed after submission: " ++ reason ++ "); command was not restarted"
+  let issue = ClientOutput.problem call.options "FAI0008" message
+  match call.kind with
+  | "Run" -> ClientOutput.done 3 "" ("error [FAI0008]: " ++ message ++ "\n")
+  | "Test" -> TestRun.write call.app call.root call.args (TestRun.preparation issue)
+  | _ -> issue
+
+internal dispatch : ClientRequest.Invocation -> Delivery / { Clock, Concurrency, Console, Env, FileSystem, LocalHost.Local, SystemHost.System }
+let dispatch call =
+  match LocalFrames.endpoint call.app call.kit call.root |> Host.bind (start call) with
+  | Err reason -> Unavailable reason
+  | Ok stream ->
+    match withStream stream (submit call) with
+    | Ok output -> Finished output
+    | Err reason ->
+      if ClientRequest.mutating call.kind call.args then
+        Finished (lost call reason)
+      else
+        Unavailable reason

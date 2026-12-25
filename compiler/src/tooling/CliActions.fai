@@ -169,6 +169,7 @@ let global automatic selection =
     ("protocol_log", optional args "protocol-log")
   ]
 
+internal choose : (CliParse.Arguments -> Result CliWorkspace.Selection String / 'e) -> String -> Bool -> List String -> Result (Json.Value * Option (CliOutput.Report * Bool)) String / 'e
 let choose locate version automatic words =
   match CliParse.parse version words with
   | CliParse.Display text -> Ok (field "Display" (Json.String text), None)

@@ -1,0 +1,251 @@
+module PackageNames
+
+let letter byte = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+
+let digit byte = byte >= 48 && byte <= 57
+
+let alnum byte = letter byte || digit byte
+
+let bytes text = Bytes.toList (Bytes.fromString text)
+
+let starts prefix text = String.take (String.length prefix) text = prefix
+
+let keywords = [
+  "_",
+  "module",
+  "let",
+  "type",
+  "interface",
+  "match",
+  "with",
+  "if",
+  "then",
+  "else",
+  "fun",
+  "public",
+  "internal",
+  "opaque",
+  "example",
+  "forall",
+  "as",
+  "foreign",
+  "import",
+  "true",
+  "false"
+]
+
+internal alias : String -> Result String String
+let alias text =
+  let first n = letter n || n = 95
+  let valid =
+    match bytes text with
+    | [] -> false
+    | head :: tail -> first head && List.all (fun n -> first n || digit n) tail
+  if valid && not (List.member text keywords) then
+    Ok text
+  else
+    Err "expected a non-keyword Fai identifier for the dependency alias"
+
+internal control : String -> Bool
+let control text =
+  let values = Bytes.fromString text
+  let invalid i =
+    let n = Bytes.unsafeGet i values
+    n < 32 || n = 127 || (n = 194 && i + 1 < Bytes.length values && Bytes.unsafeGet (i + 1) values < 160)
+  List.any invalid (List.range 0 (Bytes.length values))
+
+let whitespace text = List.any (String.contains text) [
+  " ",
+  "\u{a0}",
+  "\u{1680}",
+  "\u{2000}",
+  "\u{2001}",
+  "\u{2002}",
+  "\u{2003}",
+  "\u{2004}",
+  "\u{2005}",
+  "\u{2006}",
+  "\u{2007}",
+  "\u{2008}",
+  "\u{2009}",
+  "\u{200a}",
+  "\u{2028}",
+  "\u{2029}",
+  "\u{202f}",
+  "\u{205f}",
+  "\u{3000}"
+]
+
+let parts reversed remaining =
+  match remaining with
+  | [] -> Ok (if List.isEmpty reversed then "." else String.join "/" (List.reverse reversed))
+  | ("" | ".") :: rest -> parts reversed rest
+  | ".." :: rest ->
+    match reversed with
+    | [] -> Err "path escapes its package directory"
+    | _ :: prior -> parts prior rest
+  | piece :: rest ->
+    if String.toLower piece = ".git" then
+      Err "package paths cannot enter Git metadata"
+    else
+      parts (piece :: reversed) rest
+
+internal path : String -> Result String String
+let path text =
+  if text = "" || starts "/" text || control text || String.contains text "\\" || String.contains text ":" then
+    Err "expected a nonempty package-relative path using / separators"
+  else
+    parts [] (String.split "/" text)
+
+internal join : String -> String -> String
+let join parent child =
+  if parent = "." then child else if child = "." then parent else parent ++ "/" ++ child
+
+internal within : String -> String -> Bool
+let within parent child = parent = "." || parent = child || starts (parent ++ "/") child
+
+internal revision : String -> Result String String
+let revision text =
+  let hex n = digit n || (n >= 65 && n <= 70) || (n >= 97 && n <= 102)
+  if List.member (String.length text) [40, 64] && List.all hex (bytes text) then
+    Ok (String.toLower text)
+  else
+    Err "expected a full 40- or 64-digit Git commit ID"
+
+let refPath text =
+  let component item = item <> "" && not (starts "." item) && not (HostFiles.suffix ".lock" item)
+  not (List.any (String.contains text) [
+    "..",
+    "@{",
+    "~",
+    "^",
+    ":",
+    "?",
+    "*",
+    "[",
+    "\\"
+  ]) && not (HostFiles.suffix "." text || control text || whitespace text) && List.all component (String.split "/" text)
+
+internal branch : String -> Result String String
+let branch text =
+  if text = "" || text = "@" || text = "HEAD" || starts "-" text || not (refPath text) then
+    Err "expected a literal Git branch name, not a revision expression"
+  else
+    Ok text
+
+let userChar n = alnum n || List.member n [45, 95, 46]
+
+let github name =
+  let trim = List.dropWhile (fun item -> item = "")
+  let pieces = trim (List.reverse (trim (String.split "/" (String.toLower name))))
+  let bad = Err "GitHub locators must identify owner/repository"
+  match pieces with
+  | [repo, owner] ->
+    let short =
+      if HostFiles.suffix ".git" repo then String.take (String.length repo - 4) repo else repo
+    if owner <> "" && not (List.member short [
+      "",
+      ".",
+      ".."
+    ]) && List.all (fun n ->
+      alnum n || n = 45) (bytes owner) && List.all userChar (bytes short) then
+      Ok ("https://github.com/" ++ owner ++ "/" ++ short ++ ".git")
+    else
+      bad
+  | _ -> bad
+
+let scp text =
+  let pair =
+    match String.splitOnce "]:" text with
+    | Some (first, tail) -> Some (first ++ "]", tail)
+    | None -> String.splitOnce ":" text
+  match pair with
+  | None -> Err "expected a Git repository URL"
+  | Some (authority, path) ->
+    let (user, name) =
+      match String.splitOnce "@" authority with
+      | None -> (None, authority)
+      | Some (user, name) -> (Some user, name)
+    let host = String.toLower name
+    let valid =
+      match user with
+      | Some login -> login <> "" && List.all userChar (bytes login)
+      | None -> not (String.length host = 1 && List.all letter (bytes host))
+    if not valid || path = "" || host = "" || starts "-" path || starts ":" path then
+      Err "invalid SSH repository locator"
+    else if List.any (String.contains host) [
+      "@",
+      "/",
+      "?",
+      "#"
+    ] || Result.isErr (Url.parse ("ssh://" ++ host ++ "/")) then
+      Err "invalid SSH repository host"
+    else if host = "github.com" && user = Some "git" then
+      github path
+    else
+      let prefix = Option.withDefault "" (Option.map (fun name -> name ++ "@") user)
+      Ok (prefix ++ host ++ ":" ++ path)
+
+let invalidAuthentication =
+  "use Git authentication configuration instead of URL credentials, queries, or fragments"
+
+let canonical url =
+  let scheme = Option.withDefault "" (Url.scheme url)
+  let user = Option.withDefault "" (Url.userinfo url)
+  let host = String.toLower (Option.withDefault "" (Url.host url))
+  let port = Url.port url
+  let path = Url.path url
+  if not (List.member scheme ["https", "ssh", "file"]) then
+    Err "Git repository URLs must use https, ssh, or file"
+  else if Option.isSome (Url.query url) || Option.isSome (Url.fragment url) || String.contains user ":" || (scheme <> "ssh" && user <> "") then
+    Err invalidAuthentication
+  else if path = "" || path = "/" then
+    Err "repository URL must identify a repository path"
+  else if scheme <> "file" && host = "" then
+    Err "repository URL must identify a host"
+  else
+    let defaultPort =
+      port = None || (scheme = "ssh" && port = Some 22) || (scheme = "https" && port = Some 443)
+    if host = "github.com" && defaultPort && (scheme = "https" || (scheme = "ssh" && user = "git")) then
+      github path
+    else
+      let login = if user = "" then "" else user ++ "@"
+      let extra = if defaultPort then "" else ":" ++ Int.toString (Option.withDefault 0 port)
+      Ok (scheme ++ "://" ++ login ++ host ++ extra ++ path)
+
+internal repository : String -> Result String String
+let repository text =
+  if text = "" || starts "-" text || String.contains text "\\" || control text || whitespace text then
+    Err "expected a Git HTTPS, SSH, or local file locator"
+  else if starts "file:///" text || (starts "file:" text && not (starts "file://" text)) then
+    let name = String.drop 5 text
+    let tail = String.join "/" (List.dropWhile (fun part -> part = "") (String.split "/" name))
+    if tail = "" then
+      Err "repository URL must identify a repository path"
+    else if String.contains tail "?" || String.contains tail "#" then
+      Err invalidAuthentication
+    else
+      Ok ("file:///" ++ tail)
+  else if not (String.contains text "://") then
+    scp text
+  else
+    match Url.parse text with
+    | Ok url -> canonical url
+    | Err _ -> Err "invalid Git repository URL"
+
+internal cli : String -> Result String String
+let cli name = if starts "github:" name then github (String.drop 7 name) else repository name
+
+internal tag : String -> String -> Result String String
+let tag subdir version =
+  let name = join subdir ("v" ++ version)
+  if refPath name then Ok name else Err "package directory cannot form a valid release tag"
+
+internal tagged : String -> String -> Option String
+let tagged subdir name =
+  let prefix = join subdir "v"
+  if starts prefix name then
+    let release = String.drop (String.length prefix) name
+    if tag subdir release = Ok name then Result.toOption (HostJson.version release) else None
+  else
+    None

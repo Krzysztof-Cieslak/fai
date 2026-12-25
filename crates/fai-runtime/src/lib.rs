@@ -5855,16 +5855,40 @@ mod argument_tests {
     }
 }
 
+fn application_arguments() -> Result<Vec<String>, std::ffi::OsString> {
+    let supplied = PROGRAM_ARGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    match supplied {
+        Some(args) => Ok(args),
+        None => std::env::args_os().skip(1).map(std::ffi::OsString::into_string).collect(),
+    }
+}
+
+fn string_arguments(args: &[String]) -> Value {
+    let args: Vec<Value> = args.iter().map(|a| make_string(a.as_bytes())).collect();
+    cons_list(&args)
+}
+
+/// Read only the application's arguments, reporting unrepresentable native
+/// text without including any argument contents in the error.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_system_arguments(unit: Value) -> Value {
+    fai_drop(unit);
+    match application_arguments() {
+        Ok(args) => ok_result(string_arguments(&args)),
+        Err(_) => err_result("invalid UTF-8 in command arguments"),
+    }
+}
+
 /// `Env.args`: explicit worker arguments, or native process arguments after the
 /// program name, as a `List String`.
 /// Consumes its `Unit` argument.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_env_args(unit: Value) -> Value {
     fai_drop(unit);
-    let supplied = PROGRAM_ARGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    let args = supplied.unwrap_or_else(|| std::env::args().skip(1).collect());
-    let args: Vec<Value> = args.iter().map(|a| make_string(a.as_bytes())).collect();
-    cons_list(&args)
+    let args = application_arguments().unwrap_or_else(|_| {
+        std::env::args_os().skip(1).map(|s| s.to_string_lossy().into_owned()).collect()
+    });
+    string_arguments(&args)
 }
 
 // ---------------------------------------------------------------------------
@@ -6311,9 +6335,9 @@ pub use io::{
     fai_fs_temp_close, fai_fs_temp_create, fai_fs_temp_path, fai_fs_temp_persist,
     fai_fs_temp_writer, fai_local_accept, fai_local_bind, fai_local_close, fai_local_connect,
     fai_local_input, fai_local_output, fai_local_read, fai_local_unlink, fai_local_write,
-    fai_system_executable, fai_system_exit_code, fai_system_host, fai_system_nanos,
-    fai_system_permissions, fai_system_pid, fai_system_sha256_file, fai_system_terminal,
-    fai_system_try_lock, fai_system_unlock,
+    fai_system_executable, fai_system_exit_code, fai_system_host, fai_system_mode,
+    fai_system_nanos, fai_system_permissions, fai_system_pid, fai_system_sha256_file,
+    fai_system_terminal, fai_system_try_lock, fai_system_unlock,
 };
 
 // The TLS engine's C-ABI entry points (the `Tls` capability), re-exported at the

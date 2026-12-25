@@ -1,0 +1,129 @@
+module ProjectPlan
+
+// Installation keys incorporate the exact providers of each production
+// alias. A development edge can point back to a selected root, so attach
+// development aliases only after the ordinary graph has been installed.
+internal type State = {
+  defaultEntry : Option Path,
+  files : Dict (String * SourceView.Role * Path) SourceView.Input,
+  owners : Dict String SourceView.Owner
+}
+
+internal empty : State
+let empty = { defaultEntry = None, files = Dict.empty, owners = Dict.empty }
+
+let bindings keys owner edges =
+  let selected = List.filter (fun edge -> edge.from = owner) edges
+  let entry edge =
+    match Dict.get edge.to keys with
+    | None -> ProjectIssue.fail "FAI0808" "dependency target is absent"
+    | Some id -> Ok (edge.alias, id)
+  Result.map Dict.fromList (Host.traverse entry selected)
+
+let identify solution target (installed, remaining) key =
+  let node = Dict.get key solution.nodes
+  match node with
+  | None -> (installed, remaining)
+  | Some record ->
+    match bindings installed (Some key) solution.graph.edges with
+    | Err _ -> (installed, key :: remaining)
+    | Ok dependencies ->
+      let instance = PackageModel.instance key record.candidate.source target dependencies
+      (Dict.insert key instance installed, remaining)
+
+let identities solution target keys pending =
+  let (installed, remaining) = List.foldl (identify solution target) (keys, []) pending
+  if List.isEmpty remaining then
+    Ok installed
+  else if Dict.size keys = Dict.size installed then
+    ProjectIssue.fail "FAI0805" "normal package dependencies form a cycle"
+  else
+    identities solution target installed (List.reverse remaining)
+
+let file base directory owner selected readOnly role name =
+  let path = Host.child directory name
+  let label =
+    if HostFiles.inside base path then
+      HostFiles.spelling (Result.withDefault path (Path.relativeTo base path))
+    else
+      HostFiles.spelling path
+  {
+    label = label,
+    owner = owner,
+    path = path,
+    readOnly = readOnly,
+    role = role,
+    selected = selected
+  }
+
+let addFile files input =
+  let key = (input.owner, input.role, input.path)
+  match Dict.get key files with
+  | Some prior -> if prior.selected then files else Dict.insert key input files
+  | None -> Dict.insert key input files
+
+let insert state scope directory owner plan selected readOnly =
+  let item = file scope.base directory owner.key selected readOnly
+  let binary executable = item (SourceView.Executable executable.name) executable.entry
+  let inputs = List.concat [
+    List.map (item SourceView.Library) plan.library,
+    List.map (item SourceView.Test) plan.tests,
+    List.map binary plan.executables
+  ]
+  let chosen =
+    if selected && List.length scope.roots = 1 then
+      let candidate = List.find (fun entry -> Some entry.name = plan.defaultRun) plan.executables
+      Option.map (fun entry -> Host.child directory entry.entry) candidate
+    else
+      state.defaultEntry
+  let known = Dict.member owner.key state.owners
+  let owners =
+    if known && not selected then state.owners else Dict.insert owner.key owner state.owners
+  { defaultEntry = chosen, files = List.foldl addFile state.files inputs, owners = owners }
+
+let load scope target overlays solution keys state (key, node) =
+  let selected = key = solution.root
+  let development = if selected then bindings keys None solution.graph.edges else Ok Dict.empty
+  let dependencies = bindings keys (Some key) solution.graph.edges
+  match (node.directory, Dict.get key keys, dependencies, development) with
+  | (Some directory, Some id, Ok normal, Ok dev) ->
+    if not selected && Dict.member id state.owners then
+      Ok state
+    else if not (List.isEmpty node.configuration.native.frameworks) && target.os <> "macos" then
+      ProjectIssue.fail "FAI0802" "Apple frameworks require an Apple target"
+    else
+      let owner = {
+        dependencies = normal,
+        development = dev,
+        key = id,
+        native = PackageModel.native directory node.configuration.native
+      }
+      let readOnly = node.candidate.source.revision <> None
+      let layout =
+        ProjectFiles.layout scope.inputs.app target overlays directory node.manifest selected
+      Result.map (fun plan -> insert state scope directory owner plan selected readOnly) layout
+  | _ -> ProjectIssue.fail "FAI0808" "selected package was not materialized"
+
+internal install : ProjectFiles.Scope -> PackageTarget.Target -> SourceView.Overlays -> PackageSolution.Solution -> State -> Result State ProjectIssue.Problems / { Concurrency, FileSystem }
+let install scope target overlays solution state =
+  let nodes = solution.nodes
+  match identities solution target.name Dict.empty (Dict.keys nodes) with
+  | Err problems -> Err problems
+  | Ok keys ->
+    let add result pair =
+      result |> Host.bind (fun current -> load scope target overlays solution keys current pair)
+    List.foldl add (Ok state) (Dict.toList nodes)
+
+internal finish : ProjectFiles.Scope -> State -> List String -> Metadata.Observed -> SourceView.Plan
+let finish scope state notices observed =
+  let extra =
+    if scope.personal = None then [] else ["using personal package overrides (local context)"]
+  {
+    defaultEntry = state.defaultEntry,
+    files = Dict.values state.files,
+    metadata = Dict.keys observed,
+    notices = List.append notices extra,
+    owners = state.owners,
+    package = true,
+    root = scope.base
+  }

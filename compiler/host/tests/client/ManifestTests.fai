@@ -1,0 +1,96 @@
+module ManifestTests
+
+let base = "manifest-version=1\n[package]\nname='sample'\nversion='1.0.0'\n"
+
+let parse text = Manifest.parse false Path.empty text
+
+let failure code expected text =
+  match parse text with
+  | Ok _ -> Expect.fail "accepted invalid manifest"
+  | Err issues ->
+    match List.find (fun row -> ToolData.text "code" row = code) issues with
+    | None -> Expect.fail (Json.toString (ToolWire.array identity issues))
+    | Some issue ->
+      let site = ToolData.get "primary" issue
+      let actual =
+        IndexDocument.slice (Bytes.fromString text) (EditorJson.number "byteStart" site) (EditorJson.number "byteEnd" site)
+      Expect.equal identity expected actual
+
+let issueCount code count text =
+  match parse text with
+  | Ok _ -> Expect.fail "expected manifest errors"
+  | Err issues ->
+    Expect.equal Int.toString count (List.length (List.filter (fun row ->
+      ToolData.text "code" row = code) issues))
+
+let compiler explicit accepted =
+  let field = if explicit then "fai-version='*'\n" else ""
+  match (parse (base ++ field), PackageModel.version Build.version) with
+  | (Ok { package = Some pkg | _ }, Ok version) ->
+    Expect.ok identity (fun requirement ->
+      Expect.isTrue "compiler selection" (SemverRange.matches requirement version = accepted)) (PackageModel.compilerRange pkg)
+  | _ -> Expect.fail "invalid compiler fixture"
+
+let duplicate _ =
+  let source =
+    base ++ "[[bin]]\nname='bad alias'\npath='a.fai'\n[[bin]]\nname='same'\npath='b.fai'\n[[bin]]\nname='same'\npath='c.fai'\n"
+  match parse source with
+  | Ok _ -> Expect.fail "accepted duplicate"
+  | Err issues ->
+    match List.find (fun row ->
+      String.contains (ToolData.text "message" row) "duplicate executable") issues with
+    | None -> Expect.fail "missing duplicate"
+    | Some issue ->
+      let primary = ToolData.get "primary" issue
+      let other = List.head (ToolData.list (ToolData.get "secondary" issue))
+      let earlier = ToolData.get "span" (Option.withDefault Json.Null other)
+      Expect.isTrue "exact names" (EditorJson.number "line" (ToolData.get "start" primary) = 12 && EditorJson.number "line" (ToolData.get "start" earlier) = 9)
+
+let defaults _ =
+  match parse base with
+  | Ok { package = Some item | _ } ->
+    Expect.isTrue "package defaults" (item.auto && item.publish && item.source = "src" && item.tests = "tests" && item.compiler = None)
+  | _ -> Expect.fail "missing package"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "manifest diagnostics" [
+  Test.test "package defaults are explicit" defaults,
+  Test.test "unspecified compiler admits the selected version" (fun _ -> compiler false true),
+  Test.test "authored wildcard retains prerelease exclusion" (fun _ ->
+    compiler true (not (String.contains Build.version "-"))),
+  Test.test "virtual workspaces are valid" (fun _ ->
+    Expect.isTrue "workspace" (Result.isOk (parse "manifest-version=1\n[workspace]\nmembers=['apps/*']\n"))),
+  Test.test "publication policy requires a boolean" (fun _ ->
+    failure "FAI0800" "'no'" (base ++ "publish='no'")),
+  Test.test "unknown field points to the key after Unicode" (fun _ ->
+    failure "FAI0800" "soruce-dir" (base ++ "# λ🌍\nsoruce-dir='bad'")),
+  Test.test "unsupported format fails before field interpretation" (fun _ ->
+    failure "FAI0801" "2" "manifest-version=2\nunknown=true"),
+  Test.test "unrelated field errors accumulate" (fun _ ->
+    issueCount "FAI0800" 3 (base ++ "extra=true\npublish=42\nauto-main='x'")),
+  Test.test "a package or workspace declaration is required" (fun _ ->
+    issueCount "FAI0800" 1 "manifest-version=1\n"),
+  Test.test "local dependencies can refer outside the package" (fun _ ->
+    Expect.isTrue "path" (Result.isOk (parse (base ++ "[dependencies]\nother={path='../other'}")))),
+  Test.test "source paths cannot escape" (fun _ ->
+    failure "FAI0802" "'../outside'" (base ++ "source-dir='../outside'")),
+  Test.test "Git sources need one selector" (fun _ ->
+    issueCount "FAI0802" 1 (base ++ "[dependencies]\nx={git='https://example.com/repo',version='*',branch='main'}")),
+  Test.test "a Git source cannot omit its selector" (fun _ ->
+    issueCount "FAI0802" 1 (base ++ "[dependencies]\nx={git='https://example.com/repo'}")),
+  Test.test "path and Git are mutually exclusive" (fun _ ->
+    failure "FAI0802" "'https://example.com/repo'" (base ++ "[dependencies]\nx={path='a',git='https://example.com/repo'}")),
+  Test.test "malformed requirements use their value span" (fun _ ->
+    failure "FAI0803" "'^1.2'" (base ++ "fai-version='^1.2'")),
+  Test.test "array element errors name the element" (fun _ ->
+    failure "FAI0800" "123" (base ++ "[native]\nlibraries=['c',123]")),
+  Test.test "normal and development alias conflict" (fun _ ->
+    failure "FAI0818" "{path='two'}" (base ++ "[dependencies]\nx={path='one'}\n[dev-dependencies]\nx={path='two'}")),
+  Test.test "disjoint platform aliases are valid" (fun _ ->
+    Expect.isTrue "disjoint" (Result.isOk (parse (base ++ "[[platform]]\nwhen={os='linux'}\ndependencies.x={path='one'}\n[[platform]]\nwhen={os='windows'}\ndependencies.x={path='two'}")))),
+  Test.test "a malformed binary cannot shift later source locations" duplicate,
+  Test.test "overlapping override members identify the later replacement" (fun _ ->
+    failure "FAI0816" "{git='git@github.com:example/json.git'}" (base ++ "[[overrides]]\nreplace={git='https://github.com/Example/json'}\nwith={path='a'}\n[[overrides]]\nreplace={git='git@github.com:example/json.git'}\nwith={path='b'}")),
+  Test.test "an active directory cannot have two owners" (fun _ ->
+    failure "FAI0819" "'extra'" (base ++ "[[platform]]\nwhen={os='linux'}\nsource-dirs=['../bad','extra','extra']"))
+]

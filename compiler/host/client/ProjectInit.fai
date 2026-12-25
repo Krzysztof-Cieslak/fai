@@ -1,0 +1,55 @@
+module ProjectInit
+
+internal name : String -> Result String String
+let name text =
+  let lower b = b >= 97 && b <= 122
+  let valid part =
+    part <> "" && List.all (fun b ->
+      lower b || (b >= 48 && b <= 57)) (Bytes.toList (Bytes.fromString part))
+  let bytes = Bytes.fromString text
+  if Bytes.length bytes > 0 && lower (Bytes.unsafeGet 0 bytes) && List.all valid (String.split "-" text) then
+    Ok text
+  else
+    Err "expected a lower-case package name with optional hyphen-separated components"
+
+create : Host.App -> Path -> String -> Result Unit String / { Concurrency, FileSystem }
+let create app path content =
+  match Host.file (app.fs.createDirectories (Host.parent path)) with
+  | Err error -> Err error
+  | Ok _ ->
+    let options = { File.atomicOptions with overwrite = false }
+    let written = File.writeTextAtomic app options path content
+    match written.outcome with
+    | Ok _ -> Ok ()
+    | Err (File.FileError error) | Err (File.CallbackError error) ->
+      Err (FileSystem.errorToString error)
+
+internal init : Host.App -> Path -> Json.Value -> Result Json.Value String / { Concurrency, FileSystem }
+let init app root options =
+  match HostFiles.byName root (ToolData.text "path" options) with
+  | Err error -> Err error
+  | Ok folder ->
+    let fallback = Option.withDefault "app" (Option.map HostFiles.spelling (Path.fileName folder))
+    let selected = name (Option.withDefault fallback (ClientOutput.optional "name" options))
+    let ignore = Host.child folder ".gitignore"
+    match (selected, Host.optional (app.fs.readFile ignore)) with
+    | (Err error, _) | (_, Err error) -> Err error
+    | (Ok package, Ok before) ->
+      let initial =
+        PackageEdits.create package Build.version (EditorJson.enabled "library" options) (Option.withDefault "" before)
+      let manifest = Host.child folder "fai.toml"
+      let entry = Host.child folder (ToolData.text "entry" initial)
+      if List.any (fun path ->
+        FileSystem.entryExists app.fs path <> Ok false) [manifest, entry] then
+        Err "package initialization would overwrite an existing manifest or source"
+      else
+        match create app manifest (ToolData.text "manifest" initial) with
+        | Err error -> Err error
+        | Ok _ ->
+          match create app entry (ToolData.text "source" initial) with
+          | Err error ->
+            let rollback = app.fs.removeFile manifest
+            Err error
+          | Ok _ ->
+            Host.atomic app ignore (Bytes.fromString (ToolData.text "ignore" initial)) |> Result.map (fun _ ->
+              Json.String (HostFiles.spelling folder))
