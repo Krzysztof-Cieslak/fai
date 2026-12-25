@@ -140,6 +140,7 @@ struct Reactor {
 struct WorkerPoll {
     poll: Poll,
     events: Events,
+    ready: Vec<Parked>,
 }
 
 static REACTOR: OnceLock<Reactor> = OnceLock::new();
@@ -152,7 +153,11 @@ fn reactor() -> &'static Reactor {
         let registry = poll.registry().try_clone().expect("clone the reactor registry");
         let waker = Waker::new(poll.registry(), WAKER_TOKEN).expect("create the reactor waker");
         let worker_poll = if scheduler::has_single_worker() {
-            Some(Mutex::new(WorkerPoll { poll, events: Events::with_capacity(256) }))
+            Some(Mutex::new(WorkerPoll {
+                poll,
+                events: Events::with_capacity(256),
+                ready: Vec::new(),
+            }))
         } else {
             std::thread::Builder::new()
                 .name("fai-reactor".to_owned())
@@ -200,10 +205,10 @@ fn poll_worker(block: bool) -> bool {
         return true;
     }
     let mut driver = driver.lock().expect("worker reactor poll");
-    let WorkerPoll { poll, events } = &mut *driver;
+    let WorkerPoll { poll, events, ready } = &mut *driver;
     let timeout = if block { next_timeout() } else { Some(Duration::ZERO) };
     let _ = poll.poll(events, timeout);
-    dispatch_events(events);
+    dispatch_events(events, ready);
     true
 }
 
@@ -212,15 +217,6 @@ fn poll_worker(block: bool) -> bool {
 fn next_timeout() -> Option<Duration> {
     let timers = reactor().timers.lock().expect("reactor timers");
     timers.first().map(|deadline| deadline.saturating_duration_since(Instant::now()))
-}
-
-/// Detach the expired tasks before taking any scheduler locks.
-fn fire_expired_timers() {
-    let mut due = Vec::new();
-    reactor().timers.lock().expect("reactor timers").expire(Instant::now(), &mut due);
-    for waiter in due {
-        scheduler::unpark(waiter);
-    }
 }
 
 struct TimerRegistration<'a> {
@@ -296,6 +292,7 @@ fn representable_interval(now: Instant, mut duration: Duration) -> (Duration, In
 /// each signalled socket.
 fn reactor_loop(mut poll: Poll) -> ! {
     let mut events = Events::with_capacity(256);
+    let mut ready = Vec::new();
     loop {
         // Poll until a socket is ready or the nearest timer is due (whichever first);
         // a sooner timer registered mid-poll wakes us early via the reactor's `Waker`.
@@ -304,12 +301,12 @@ fn reactor_loop(mut poll: Poll) -> ! {
         {
             // Not actionable here; loop to fire any due timers and poll again.
         }
-        dispatch_events(&events);
+        dispatch_events(&events, &mut ready);
     }
 }
 
-fn dispatch_events(events: &Events) {
-    fire_expired_timers();
+fn dispatch_events(events: &Events, ready: &mut Vec<Parked>) {
+    reactor().timers.lock().expect("reactor timers").expire(Instant::now(), ready);
     for event in events.iter() {
         let token = event.token().0;
         if token == WAKER_TOKEN.0 {
@@ -319,11 +316,18 @@ fn dispatch_events(events: &Events) {
         let source = reactor().sources.lock().expect("reactor sources").get(&token).cloned();
         let Some(source) = source else { continue };
         if event.is_readable() || event.is_read_closed() || event.is_error() {
-            wake_direction(&source.read);
+            ready.extend(take_ready(&source.read));
         }
         if event.is_writable() || event.is_write_closed() || event.is_error() {
-            wake_direction(&source.write);
+            ready.extend(take_ready(&source.write));
         }
+    }
+    // No readiness or timer locks are held across scheduler notification.
+    scheduler::unpark_many(ready.drain(..));
+    // A large timer wave or sockets with many waiters must not pin storage
+    // proportional to the historical peak on the reactor thread.
+    if ready.capacity() > 512 {
+        *ready = Vec::new();
     }
 }
 
@@ -331,14 +335,16 @@ fn dispatch_events(events: &Events) {
 /// its own syscall; another operation consuming the readiness simply makes it
 /// wait again with a fresh registration.
 fn wake_direction(dir: &Mutex<Readiness>) {
+    scheduler::unpark_many(take_ready(dir));
+}
+
+fn take_ready(dir: &Mutex<Readiness>) -> impl Iterator<Item = Parked> + use<> {
     let waiters = {
         let mut r = dir.lock().expect("reactor readiness");
         r.ready = true;
         std::mem::take(&mut r.waiters)
     };
-    for task in waiters.first.into_iter().chain(waiters.more) {
-        scheduler::unpark(task);
-    }
+    waiters.first.into_iter().chain(waiters.more)
 }
 
 /// Registers `source` with the reactor for readable+writable readiness, returning
@@ -1593,10 +1599,15 @@ mod tests {
 
     #[track_caller]
     fn run_worker_driver_case(case: &str) {
+        run_driver(case, 1);
+    }
+
+    #[track_caller]
+    fn run_driver(case: &str, workers: usize) {
         use wait_timeout::ChildExt;
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "reactor::tests::worker_driver_child", "--nocapture"])
-            .env("FAI_WORKERS", "1")
+            .env("FAI_WORKERS", workers.to_string())
             .env("FAI_WORKER_DRIVER_CASE", case)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1671,8 +1682,52 @@ mod tests {
     }
 
     #[test]
+    fn a_ready_batch_wakes_the_whole_idle_pool() {
+        run_driver("batch", 4);
+    }
+
+    #[test]
+    fn a_single_external_submission_wakes_a_fully_idle_pool() {
+        run_driver("one", 4);
+    }
+
+    fn idle_pool(count: usize) {
+        let (send, recv) = std::sync::mpsc::channel();
+        let barrier = Arc::new(std::sync::Barrier::new(count + 1));
+        let handles: Vec<_> = (0..count)
+            .map(|_| {
+                let sender = send.clone();
+                let started = Arc::clone(&barrier);
+                scheduler::spawn(Box::new(move || {
+                    sender.send(scheduler::current_parked()).unwrap();
+                    scheduler::park();
+                    // All selected tasks must resume on separate workers.
+                    started.wait();
+                    imm(1)
+                }))
+            })
+            .collect();
+        let tasks: Vec<_> = (0..count).map(|_| recv.recv().unwrap()).collect();
+        while !scheduler::all_workers_waiting() {
+            std::thread::yield_now();
+        }
+        scheduler::unpark_many(tasks.into_iter());
+        barrier.wait();
+        let total = block_on(Box::new(move || {
+            imm(handles.iter().map(|task| of_imm(scheduler::await_handle(task))).sum())
+        }));
+        assert_eq!(of_imm(total), count as i64);
+    }
+
+    #[test]
     fn worker_driver_child() {
         let Ok(case) = std::env::var("FAI_WORKER_DRIVER_CASE") else { return };
+        if case == "batch" {
+            return idle_pool(4);
+        }
+        if case == "one" {
+            return idle_pool(1);
+        }
         if case == "startup" {
             // Hold the sole worker between its last empty search and the
             // blocking poll. The external submission cannot signal a waker
