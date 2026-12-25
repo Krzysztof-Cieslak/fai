@@ -605,6 +605,9 @@ field, with minutes/seconds in 00..59 and the same overall ±18-hour bound.
 `Clock.sleep` returns `Unit` early on task cancellation, including subsequent
 teardown sleeps. Other wakes do not shorten its deadline; nonpositive delays
 return immediately and oversized delays use representable clock intervals.
+Only a new earliest deadline interrupts the reactor. Expired sleeps finish
+without a timer queue lookup. Cancellation removes the registration by its
+deadline and sequence, leaving other tasks with the same deadline intact.
 
 Task-context and yielder reads load their values through out-of-line accessors.
 Optimized runtime retry loops must not retain a worker's thread-local cell address
