@@ -92,7 +92,15 @@ let checked app peer args expected =
 internal reject : String -> BenchProgram.Entry -> List String -> String -> String -> Test.Context -> Test.Check / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process }
 let reject name form args input expected =
   let execute app peer =
-    match HostProcess.withInput app 65536 (command peer args) (Bytes.fromString input) with
+    // Invalid argv terminates before the worker opens its input protocol.
+    // Sending a preparation line can race that exit and hide the diagnostic.
+    let spec = command peer args
+    let result =
+      if input = "" then
+        HostProcess.collect app 65536 spec
+      else
+        HostProcess.withInput app 65536 spec (Bytes.fromString input)
+    match result with
     | Err error -> Err error
     | Ok result ->
       let output = Bytes.toString result.stdout
