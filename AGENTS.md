@@ -1449,12 +1449,14 @@ published libraries do not depend on them. The CLI rejects publication and
 planning for private projects independently of source-level visibility.
 
 **Every compiler, runtime, tooling, or embedded standard-library change must add
-or update an entry under `[Unreleased]` in `changelog.md`.** This includes internal
+or update an entry under `[Unreleased]` in `CHANGELOG.md`.** This includes internal
 improvements, CLI/daemon/LSP/editor changes, installers, and build/CI/release tools.
 Fai source packages under `packages/` have independent release histories and are
 excluded. Mixed changes still need an entry for the compiler/tooling/std portion.
 Describe the behavior concisely; include migration guidance for breaking changes.
-Related work can update one existing entry. CI enforces the changed-path policy.
+Related work can update one existing entry. Group changes under `Added`, `Changed`,
+`Deprecated`, `Removed`, `Fixed` or `Security`. Optional `Highlights` summarizes
+major changes and upgrade guidance. CI checks the changed paths and headings.
 
 The public entry point is `fai`: **`fai update` updates dependencies**, **`fai
 upgrade` installs/selects the stable compiler**, and **`fai installer upgrade`
@@ -1473,8 +1475,8 @@ include compiler/launcher archives, `release.json`, `SHA256SUMS`, `install.sh`, 
 1. Start with an explicit version or bump intent. Create a feature branch from
    current `origin/main`, then run `python3 scripts/release.py prepare VERSION`.
    This updates Cargo versions/lock entries and promotes Unreleased notes into a
-   dated release section. A single `### Deferred` subsection stays under
-   `[Unreleased]` until its entries move to an ordinary release category.
+   dated release section. A bullet beginning `- **Deferred:** ` stays under
+   its category in `[Unreleased]` until the marker is removed.
 2. Review and commit those edits. Run `python3 scripts/release.py validate
    --version VERSION`. Open the release-preparation PR and require the normal
    protected checks before merging. Never commit release preparation directly to main.
@@ -2150,7 +2152,7 @@ failure, so a superseded PR revision cannot hold the next run's concurrency slot
 A change is done when:
 
 - Compiler, runtime, tooling, and embedded standard-library changes include a
-  reviewed `changelog.md` entry. Source-package-only changes under `packages/`
+  reviewed `CHANGELOG.md` entry. Source-package-only changes under `packages/`
   are excluded; mixed changes still follow this rule.
 
 1. `cargo build` is clean and `cargo clippy --all-targets -- -D warnings` passes.

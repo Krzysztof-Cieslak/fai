@@ -8,5 +8,5 @@ List targeted checks and results.
 
 ## Changelog
 
-- [ ] Updated `changelog.md` for compiler, runtime, tooling, or embedded std changes.
+- [ ] Updated `CHANGELOG.md` under `[Unreleased]` for compiler, runtime, tooling, or embedded std changes.
       Source-package-only changes under `packages/` are excluded.

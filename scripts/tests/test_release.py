@@ -55,6 +55,71 @@ class ChangelogTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseError, "Deferred"):
             release.notes(text, "1.0.0")
 
+    def test_compiler_accepts_all_change_types_and_optional_highlights(self):
+        headings = ("Highlights", "Added", "Changed", "Deprecated", "Removed", "Fixed", "Security")
+        body = "\n\n".join(f"### {heading}\n\n- Entry for {heading}." for heading in headings)
+        text = "## [Unreleased]\n\n" + body + "\n\n## [1.0.0] - 2026-10-13\n\n### Changed\n\n- New default."
+        self.assertEqual(release.compiler_sections(text)["Unreleased"][0], body)
+
+    def test_compiler_rejects_topic_headings_in_dated_sections(self):
+        text = "## [Unreleased]\n\n## [1.0.0] - 2026-10-13\n\n### Performance\n\n- Faster builds."
+        with self.assertRaisesRegex(release.ReleaseError, "1.0.0.*Performance"):
+            release.compiler_sections(text)
+
+    def test_compiler_rejects_a_category_before_the_first_version(self):
+        with self.assertRaisesRegex(release.ReleaseError, "before Unreleased"):
+            release.compiler_sections("# Changelog\n\n### CI\n- Test.\n\n## [Unreleased]\n")
+
+    def test_compiler_rejects_nested_headings(self):
+        with self.assertRaisesRegex(release.ReleaseError, "Upgrading"):
+            release.compiler_sections("## [Unreleased]\n### Highlights\n- New CLI.\n#### Upgrading\n- Run setup.")
+
+    def test_compiler_rejects_uncategorized_changes(self):
+        with self.assertRaisesRegex(release.ReleaseError, "category"):
+            release.compiler_sections("## [Unreleased]\n- A change.\n")
+
+    def test_compiler_rejects_duplicate_categories_within_one_version(self):
+        with self.assertRaisesRegex(release.ReleaseError, "duplicate.*Added"):
+            release.compiler_sections("## [Unreleased]\n### Added\n- A.\n### Changed\n- B.\n### Added\n- C.")
+
+    def test_upgrade_commands_and_example_markdown_are_not_headings_or_entries(self):
+        example = "```sh\n# Install the release\nfai upgrade\n```\n\n~~~md\n## [Unreleased]\n### CI\n- **Deferred:** Example.\n~~~"
+        visible = f"### Highlights\n\n- Upgrade the launcher.\n\n{example}"
+        pending = "### Added\n\n- **Deferred:** Later."
+        body = f"{visible}\n\n{pending}"
+        self.assertEqual(release.compiler_sections(f"## [Unreleased]\n\n{body}")["Unreleased"][0], body)
+        self.assertEqual(release.split_unreleased(body), (visible, pending))
+        self.assertFalse(release.has_entries(example))
+
+    def test_an_unclosed_example_cannot_hide_the_next_release(self):
+        with self.assertRaisesRegex(release.ReleaseError, "unclosed code fence"):
+            release.compiler_sections("## [Unreleased]\n### Added\n- New.\n```sh\n## [0.1.0] - 2026-01-01")
+
+    def test_marked_entries_need_a_category_during_preparation(self):
+        with self.assertRaisesRegex(release.ReleaseError, "category"):
+            release.split_unreleased("- **Deferred:** Pending.")
+
+    def test_empty_deferred_marker_cannot_silently_hold_back_an_entry(self):
+        with self.assertRaisesRegex(release.ReleaseError, "description"):
+            release.compiler_sections("## [Unreleased]\n### Added\n- **Deferred:**\n- A feature.")
+
+    def test_marked_entries_cannot_appear_in_a_release(self):
+        text = "## [Unreleased]\n\n## [1.0.0] - 2026-10-13\n### Added\n- **Deferred:** Pending."
+        with self.assertRaisesRegex(release.ReleaseError, "Deferred"):
+            release.compiler_sections(text)
+
+    def test_deferred_entries_keep_their_categories_and_indented_details(self):
+        added = "- **Deferred:** Later.\n  - Detail.\n  - More detail."
+        fix = "* **Deferred:** Another fix."
+        text = f"### Added\n\n- Ready.\n{added}\n- Also ready.\n\n### Fixed\n\n{fix}\n\n### Security\n\n- Patch."
+        ready, held = release.split_unreleased(text)
+        self.assertEqual(ready, "### Added\n\n- Ready.\n- Also ready.\n\n### Security\n\n- Patch.")
+        self.assertEqual(held, f"### Added\n\n{added}\n\n### Fixed\n\n{fix}")
+
+    def test_deferred_evaluation_is_ordinary_prose(self):
+        text = "### Changed\n\n- Deferred evaluation of lazy sequences."
+        self.assertEqual(release.split_unreleased(text), (text, ""))
+
     def test_prerelease_versions_sort_by_semver(self):
         self.assertLess(release.version_key("1.0.0-rc.2"), release.version_key("1.0.0-rc.10"))
         self.assertLess(release.version_key("1.0.0-rc.10"), release.version_key("1.0.0"))
@@ -295,7 +360,7 @@ class RepositoryTests(unittest.TestCase):
         self.write("crates/fai-cli/Cargo.toml", '[package]\nname = "fai-cli"\nversion.workspace = true\n')
         self.write("Cargo.lock", 'version = 4\n\n[[package]]\nname = "fai-cli"\nversion = "0.1.0"\n\n[[package]]\nname = "third-party"\nversion = "0.1.0"\nsource = "registry+https://example.invalid"\n')
         self.write("rust-toolchain.toml", '[toolchain]\nchannel = "1.96.0"\n')
-        self.write("changelog.md", "# Changelog\n\n## [Unreleased]\n\n### Added\n- A compiler feature.\n")
+        self.write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n### Added\n\n- A compiler feature.\n")
         # This fixture prepares historical versions with the single-file layout.
         self.write("scripts/release-targets.json", json.dumps({**release.config(), "minimumInstaller": "0.0.1"}))
         self.git("init", "-b", "main")
@@ -319,7 +384,8 @@ class RepositoryTests(unittest.TestCase):
         lock = (self.root / "Cargo.lock").read_text()
         self.assertIn('name = "fai-cli"\nversion = "0.2.0"', lock)
         self.assertIn('name = "third-party"\nversion = "0.1.0"', lock)
-        sections = release.sections((self.root / "changelog.md").read_text())
+        self.assertEqual(result["files"], ["CHANGELOG.md", "Cargo.lock", "Cargo.toml"])
+        sections = release.sections((self.root / "CHANGELOG.md").read_text())
         self.assertFalse(release.has_entries(sections["Unreleased"][0]))
         self.assertIn("A compiler feature.", sections["0.2.0"][0])
 
@@ -329,57 +395,100 @@ class RepositoryTests(unittest.TestCase):
             release.prepare("0.2.0", self.root)
 
     def commit_changelog(self, body):
-        self.write("changelog.md", "# Changelog\n\n## [Unreleased]\n\n" + body)
+        self.write("CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n\n" + body)
         self.git("commit", "-am", "Record pending changes")
 
+    def test_prepare_updates_comparison_links_outside_release_notes(self):
+        url = "https://github.com/" + release.config(self.root)["repository"] + "/compare"
+        self.write("CHANGELOG.md", f"# Changelog\n\n[Unreleased]: {url}/v0.1.0...main\n"
+                   f"[0.1.0]: {url}/v0.0.1...v0.1.0\n\n## [Unreleased]\n\n### Added\n\n- New.\n\n"
+                   "## [0.1.0] - 2026-01-01\n\n### Added\n\n- Previous.\n")
+        self.git("commit", "-am", "Link version headings")
+        release.prepare("0.2.0-alpha", self.root)
+        text = (self.root / "CHANGELOG.md").read_text()
+        self.assertIn(f"[Unreleased]: {url}/v0.2.0-alpha...main\n[0.2.0-alpha]: {url}/v0.1.0...v0.2.0-alpha\n"
+                      f"[0.1.0]: {url}/v0.0.1...v0.1.0", text)
+        self.assertEqual(release.notes(text, "0.2.0-alpha"), "### Added\n\n- New.\n")
+        self.assertEqual(release.notes(text, "0.1.0"), "### Added\n\n- Previous.\n")
+
+    def test_prepare_leaves_files_unchanged_when_the_comparison_is_stale(self):
+        self.write("CHANGELOG.md", "# Changelog\n\n[Unreleased]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.0.1...main\n\n"
+                   "## [Unreleased]\n\n### Added\n\n- New.\n\n## [0.1.0] - 2026-01-01\n\n### Added\n\n- Previous.\n")
+        self.git("commit", "-am", "Add an outdated comparison")
+        with self.assertRaisesRegex(release.ReleaseError, "Unreleased comparison"):
+            release.prepare("0.2.0", self.root)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
     def test_deferred_notes_stay_unreleased_across_releases(self):
-        deferred = "### Deferred\n- Work in progress.\n  Additional detail.\n- Another item."
-        ready = "### Added\n- First feature.\n\n### Fixed\n- First fix."
-        self.commit_changelog("### Added\n- First feature.\n\n" + deferred + "\n\n### Fixed\n- First fix.\n")
+        deferred = "### Added\n\n- **Deferred:** Work in progress.\n  Additional detail.\n- **Deferred:** Another item."
+        ready = "### Added\n\n- First feature.\n\n### Fixed\n\n- First fix."
+        self.commit_changelog(deferred.replace("### Added\n\n", "### Added\n\n- First feature.\n")
+                              + "\n\n### Fixed\n\n- First fix.\n")
         release.prepare("0.2.0", self.root)
         self.git("commit", "-am", "Prepare compiler release")
         self.assertEqual(release.validate("0.2.0", root=self.root)["notes"], ready + "\n")
-        text = (self.root / "changelog.md").read_text()
+        text = (self.root / "CHANGELOG.md").read_text()
         self.assertEqual(release.sections(text)["Unreleased"][0], deferred)
-        self.write("changelog.md", text.replace(deferred, "### Changed\n- Another change.\n\n" + deferred))
+        self.write("CHANGELOG.md", text.replace(deferred, deferred + "\n\n### Changed\n\n- Another change."))
         self.git("commit", "-am", "Record the next change")
         release.prepare("patch", self.root)
         self.git("commit", "-am", "Prepare the next release")
-        self.assertEqual(release.validate("0.2.1", root=self.root)["notes"], "### Changed\n- Another change.\n")
-        text = (self.root / "changelog.md").read_text()
+        self.assertEqual(release.validate("0.2.1", root=self.root)["notes"], "### Changed\n\n- Another change.\n")
+        text = (self.root / "CHANGELOG.md").read_text()
         self.assertEqual(release.sections(text)["Unreleased"][0], deferred)
         self.assertEqual(release.notes(text, "0.2.0"), ready + "\n")
 
     def test_only_deferred_entries_cannot_make_a_release(self):
-        self.commit_changelog("### Deferred\n- Work in progress.\n")
+        self.commit_changelog("### Added\n\n- **Deferred:** Work in progress.\n")
         with self.assertRaisesRegex(release.ReleaseError, "needs new Unreleased entries"):
             release.prepare("0.2.0", self.root)
         self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_validation_still_blocks_an_ordinary_unreleased_entry_after_deferred_notes(self):
         release.prepare("0.2.0", self.root)
-        text = (self.root / "changelog.md").read_text()
-        entries = "## [Unreleased]\n\n### Deferred\n- Pending.\n\n### Fixed\n- Unpromoted."
-        self.write("changelog.md", text.replace("## [Unreleased]", entries))
+        text = (self.root / "CHANGELOG.md").read_text()
+        entries = "## [Unreleased]\n\n### Fixed\n\n- **Deferred:** Pending.\n- Unpromoted."
+        self.write("CHANGELOG.md", text.replace("## [Unreleased]", entries))
         self.git("commit", "-am", "Add unpromoted release notes")
         with self.assertRaisesRegex(release.ReleaseError, "Unreleased"):
             release.validate("0.2.0", root=self.root)
 
-    def test_duplicate_deferred_groups_are_rejected(self):
-        self.commit_changelog("### Deferred\n- A.\n### Added\n- B.\n### Deferred\n- C.\n")
-        with self.assertRaisesRegex(release.ReleaseError, "duplicate"):
+    def test_prepare_explains_how_to_migrate_the_old_deferred_heading(self):
+        self.commit_changelog("### Deferred\n- A.\n### Added\n- B.\n")
+        with self.assertRaisesRegex(release.ReleaseError, r"\*\*Deferred:\*\*"):
             release.prepare("0.2.0", self.root)
+        self.assertEqual(self.git("status", "--porcelain"), "")
 
-    def test_an_empty_deferred_heading_does_not_consume_the_next_group(self):
-        self.commit_changelog("### Deferred\n\n### Changed\n- Ready.\n")
-        with self.assertRaisesRegex(release.ReleaseError, "at least one"):
-            release.prepare("0.2.0", self.root)
+    def test_changelog_gate_rejects_unrecognized_headings_even_without_a_base(self):
+        self.commit_changelog("### CI\n\n- Update CI.\n")
+        with self.assertRaisesRegex(release.ReleaseError, "Unreleased.*CI"):
+            release.check_changelog(None, self.root)
 
-    def test_a_similar_heading_is_an_ordinary_release_section(self):
-        self.commit_changelog("### Deferred evaluation\n- Lazy sequences.\n")
+    def test_verification_reads_the_release_commit_even_after_editing_its_notes(self):
         release.prepare("0.2.0", self.root)
-        text = (self.root / "changelog.md").read_text()
-        self.assertEqual(release.notes(text, "0.2.0"), "### Deferred evaluation\n- Lazy sequences.\n")
+        self.git("commit", "-am", "Prepare compiler release")
+        commit = self.git("rev-parse", "HEAD")
+        self.commit_changelog("### Changed\n\n- Edited notes.\n")
+        parsed = release.committed_sections(commit, self.root)
+        self.assertEqual(release.section_notes(parsed, "0.2.0"), "### Added\n\n- A compiler feature.\n")
+
+    def test_verification_reads_historical_lowercase_changelogs_with_topic_headings(self):
+        self.git("mv", "CHANGELOG.md", "temporary.md")
+        self.git("mv", "temporary.md", "changelog.md")
+        self.write("changelog.md", "## [Unreleased]\n\n## [0.1.0] - 2026-01-01\n\n### Benchmarks\n\n- Faster.\n")
+        self.git("commit", "-am", "Record historical release")
+        commit = self.git("rev-parse", "HEAD")
+        self.git("switch", "main")
+        parsed = release.committed_sections(commit, self.root)
+        self.assertEqual(release.section_notes(parsed, "0.1.0"), "### Benchmarks\n\n- Faster.\n")
+
+    def test_a_release_commit_without_a_changelog_cannot_borrow_the_working_copy(self):
+        self.git("rm", "CHANGELOG.md")
+        self.git("commit", "-m", "Drop the release notes")
+        commit = self.git("rev-parse", "HEAD")
+        self.git("switch", "main")
+        with self.assertRaisesRegex(release.ReleaseError, "one compiler changelog"):
+            release.committed_sections(commit, self.root)
 
     def test_prepare_resumes_an_interrupted_multi_file_edit(self):
         original = release.atomic_write
@@ -434,8 +543,15 @@ class RepositoryTests(unittest.TestCase):
         self.write("crates/fai-cli/src/lib.rs", "// changed\n")
         self.git("add", ".")
         self.git("commit", "-m", "Change compiler")
-        with self.assertRaisesRegex(release.ReleaseError, "must update changelog"):
+        with self.assertRaisesRegex(release.ReleaseError, "must update CHANGELOG.md"):
             release.check_changelog(base, self.root)
+
+    def test_changelog_gate_accepts_a_compiler_change_with_an_uppercase_changelog(self):
+        base = self.git("rev-parse", "HEAD")
+        self.write("crates/fai-cli/src/lib.rs", "// changed\n")
+        self.git("add", ".")
+        self.commit_changelog("### Changed\n\n- A compiler change.\n")
+        self.assertEqual(release.check_changelog(base, self.root), {"ok": True, "base": base, "required": True})
 
     def test_a_different_origin_cannot_receive_release_tags(self):
         self.git("remote", "add", "origin", "https://github.com/other/project.git")

@@ -5,11 +5,16 @@ under `packages/` retain their own [publishing workflow and tags](RELEASING_PACK
 
 ## Development and preparation
 
-Every compiler, runtime, tooling, or embedded-standard-library change updates
-`changelog.md` under `[Unreleased]`, including internal improvements. Package-only
-changes are excluded. CI checks the actual PR/base diff, including deletions and
-renames. Use Added, Changed, Fixed, or Removed headings as appropriate, and include
-migration instructions for breaking changes.
+Record every compiler, runtime, tooling and embedded standard library change
+under `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md), including internal
+improvements. Source packages keep their own changelogs. CI checks the
+headings and the actual PR diff, including deletions and renames.
+
+Use the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) categories
+`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` and `Security` as
+level-three headings. Use each at most once per version and omit unused
+categories. An optional `### Highlights` can introduce major changes and
+upgrade steps. Include migration instructions for breaking changes.
 
 Prepare on a feature branch. The examples use the 0.3.0 release; substitute
 the requested version for a new release.
@@ -22,17 +27,26 @@ python3 scripts/release.py prepare 0.3.0
 
 `prepare` also accepts `major`, `minor`, or `patch` from a stable workspace version.
 Prerelease transitions require an exact version. Preparation updates the workspace
-version and internal Cargo.lock entries and moves release notes into a dated
-version section. Changes are journaled under the
+version and internal Cargo.lock entries, moves release notes into a dated
+version section and updates the comparison links. Changes are journaled under the
 Git directory; after interruption rerun the same exact version. Conflicting user
 edits are retained and reported.
 
-To keep work out of a compiler release, put its entries under a single
-`### Deferred` heading in `[Unreleased]`. This subsection ends at the next
-level-three heading or the end of `[Unreleased]`. Preparation leaves it in
-place across releases. Move an entry into Added, Changed, Fixed, or Removed
-when it is ready. Dated sections cannot contain `### Deferred`. Source-package
-releases still require all Unreleased entries to be promoted.
+To keep an entry out of a compiler release, mark its bullet under the
+appropriate category in `[Unreleased]`:
+
+```markdown
+### Changed
+
+- The compiler reuses cached queries across builds.
+- **Deferred:** The experimental formatter preserves additional comments.
+```
+
+Preparation leaves the marked bullet and its indented details under `Changed`
+in `[Unreleased]`. Remove `**Deferred:**` when the change is ready. For notes
+using the former `Deferred` heading, move each bullet to its category and
+mark it individually. Dated sections cannot contain deferred entries.
+Source-package releases still require all Unreleased entries to be promoted.
 
 Review and commit the edits, then validate:
 
@@ -200,8 +214,11 @@ python3 scripts/release.py verify --version 0.3.0
 ```
 
 Verification checks source identity, asset completeness and digests, release
-notes, and prerelease status. `--directory PATH` can use already-downloaded release
-files. Report its release URL and commit with the workflow outcome.
+notes, and prerelease status. It reads the changelog from the tagged commit,
+so later edits to the repository's release history do not affect verification.
+Fetch the tag first if the commit is missing from a shallow checkout.
+`--directory PATH` can use already-downloaded release files. Report the
+release URL and commit with the workflow outcome.
 
 A failed run leaves the existing stable release usable. Inspect logs and rerun
 that workflow with the same commit/version. Draft assets can be replaced by a

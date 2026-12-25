@@ -1,20 +1,33 @@
 # Changelog
 
+This file records notable changes to the Fai compiler, tools, runtime and
+standard library. It follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+with an optional **Highlights** section for major changes and upgrade guidance.
+Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+[Unreleased]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.0...main
+[0.3.0]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.3.0-alpha...v0.3.0
+[0.3.0-alpha]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.2.0...v0.3.0-alpha
+[0.2.0]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Krzysztof-Cieslak/fai/compare/v0.0.1...v0.1.0
+[0.0.1]: https://github.com/Krzysztof-Cieslak/fai/releases/tag/v0.0.1
+
 ## [Unreleased]
 
-### Performance
+### Changed
 
-- Alternating between package builds and focused tests now keeps both sets of
-  compiler queries warm in the same daemon.
+- The daemon keeps compiler queries for both package builds and focused tests
+  cached when you switch between them.
 - Adding a source or test file reuses unrelated name resolution and native
-  call analysis. New type declarations also preserve unrelated signatures,
-  inference results and layout decisions.
-
-### CI
-
-- In confirmed PR stacks targeting `main`, automatic macOS checks for the
-  compiler and packages run only on the top PR. The lowest unmerged PR
-  retains Windows checks. Rerun all jobs before merging through a lower PR.
+  call analysis. Adding a type also preserves unrelated signatures, inferred
+  types and layout decisions.
+- In confirmed PR stacks targeting `main`, only the top PR automatically runs
+  macOS checks for the compiler and packages. The lowest unmerged PR keeps
+  Windows checks. Rerun all jobs before merging through a lower PR.
+- The compiler changelog is now `CHANGELOG.md`. CI checks its categories.
+  To hold a change for a later release, start its bullet with `**Deferred:**`
+  under the appropriate category. Release verification reads the original
+  notes from the tagged commit.
 
 ## [0.3.0] - 2026-12-25
 
@@ -34,10 +47,9 @@ Only the runtime and the Cranelift adapter remain in Rust.
   different record layouts. The compiler also checks effect bounds through
   interface method values and nested callbacks.
 
-### Upgrading from 0.2.0 or 0.3.0-alpha
-
-Update the launcher first. The 0.2.0 launcher can update itself, but it
-cannot install the new multi-file compiler.
+**Upgrading from 0.2.0 or 0.3.0-alpha:** Update the launcher first. The
+0.2.0 launcher can update itself, but it cannot install the new multi-file
+compiler.
 
 ```sh
 fai installer upgrade
@@ -46,151 +58,96 @@ fai toolchain which
 ```
 
 - For a fresh installation, see the [installation guide](https://github.com/Krzysztof-Cieslak/fai/blob/v0.3.0/docs/INSTALLATION.md).
-  Keep `bin/`, `libexec/`, `candidate.json` and `sdk/` together when moving a compiler.
+  Keep `bin/`, `libexec/`, `candidate.json` and `sdk/` together when moving
+  a compiler.
 - `fai upgrade` preserves project pins. Check each dependency's compiler
   requirements before running `fai toolchain pin 0.3.0`. Neither `^0.2.0` nor
   an exact `0.3.0-alpha` admits 0.3.0. Use `fai-version = "^0.3.0"` for
   0.3.x, or `^0.2.0 || ^0.3.0` for projects tested on both stable lines.
 - The source packages in the [0.3.0 tree](https://github.com/Krzysztof-Cieslak/fai/tree/v0.3.0/packages)
   admit 0.3.x. Existing package releases keep their original requirements.
-  For projects using `json` 0.1.1, keep
-  0.2.0 installed alongside 0.3.0. Use `fai +0.2.0 check` in an unpinned
-  project or `fai toolchain default 0.2.0` to restore the earlier default.
+  For projects using `json` 0.1.1, keep 0.2.0 installed alongside 0.3.0.
+  Use `fai +0.2.0 check` in an unpinned project or `fai toolchain default 0.2.0`
+  to restore the earlier default.
 - If a program now reports `FAI3010` or `FAI4001`, assign each record field
   only once and use `match` for parameter patterns that can fail.
 
-### Native capabilities and execution
+### Added
 
 - Native programs can opt into `SystemHost.System` for process identity,
   normal exit status, forwarding, detached launch, nonblocking advisory
   locks, file permissions and streaming file digests.
-- `SystemHost.childIds` returns the child process IDs of an open supervised
-  session in pipeline order. Custom `SystemHost.System` instances must supply
-  the new method. Closed sessions return an empty list.
-- Windows JIT images, object caches, link responses and executables now
-  retain native separators under verbatim temporary and SDK paths.
-  Git receives drive or UNC paths, extensionless build outputs gain `.exe`,
-  and relative diagnostic labels use `/` across platforms. Windows daemon
-  connections reserve space for a complete write in each direction.
-- `fai daemon stop` reaps idle compiler workers before acknowledging shutdown,
-  releasing their project directories and temporary files. A worker finishing
-  an existing request cannot repopulate the closed pool.
-- Closing the language server during project restoration no longer risks
-  waiting on an uninitialized metadata cache after cancellation.
-- Interactive `fai run --no-daemon` workers share the caller's terminal
-  process group. `SystemHost.System` implementations must provide
-  `runForeground`, which waits for a child with inherited standard streams.
-- `SystemHost.arguments` checks native argument encoding and
-  `SystemHost.permissions` reads file modes. `Env.args` now replaces invalid
-  native text instead of aborting the program.
+- `SystemHost.System` includes `childIds` and `runForeground`. Custom
+  instances must supply both methods. `childIds` returns child process IDs
+  in pipeline order for an open supervised session and an empty list for a
+  closed session. `runForeground` waits for a child with inherited streams.
+- The `arguments` method checks native argument encoding, `permissions`
+  reads file modes and `monotonicNanos` measures elapsed time.
 - `LocalHost.Local` exposes local byte streams, including Unix-domain sockets,
-  Windows named pipes and bounded stdin reads. Pending reads are distinct
-  from EOF even on an empty nonblocking pipe. `SystemHost.monotonicNanos`
-  measures elapsed time. `Crypto.blake3` hashes binary data.
-- Large HTTPS downloads, including `fai toolchain install`, now handle a
-  socket read that completes multiple TLS records across the receiver's
-  plaintext buffer limit. Buffered bytes retain their order and EOF checks.
+  Windows named pipes and bounded stdin reads. It distinguishes pending reads
+  from EOF even on an empty nonblocking pipe.
+- `Crypto.blake3` hashes binary data.
+- `python3 scripts/benchmark.py --integration` checks installed JIT, AOT and
+  worker protocols on Linux. The JIT benchmark times a complete `fai run`
+  invocation separately from native execution.
+- `python3 scripts/benchmark.py --out performance-report` builds a standalone
+  exporter that validates snapshots and computes comparison statistics.
+  Keep the exporter to render historical measurements. `bench-summary`
+  emits Markdown and JSON.
+- `python3 scripts/ci.py merge-point PR_NUMBER` checks that the highest PR
+  in a proposed stack merge has the required platform coverage.
 
-### Packages and installation
+### Changed
 
-- The launcher and version manager read existing inventories, project pins
-  and installation receipts. Release downloads validate every redirect and
-  verify the complete archive before registration.
-- The Fai package manager preserves canonical target names across metadata
-  commands, platform predicates, lockfiles and vendor snapshots. Abbreviated
-  Linux targets and Apple architecture aliases reuse existing graphs.
-  Manifest syntax diagnostics retain the full range of unexpected Unicode
-  characters, including in unsaved editor documents.
-  Large lockfiles, vendor inventories and wide TOML arrays and tables can
-  be read without growing the native stack per entry.
-  Change reports follow requested target order while lockfiles retain their
-  canonical ordering.
-  `fai add` and `fai remove` handle dependency subtables, dotted assignments
-  and inline tables without changing unrelated fields or comments.
-- Dependency resolution and lock checks now run in Fai. The solver shares
-  version and source rules between fresh selections and frozen builds, and
-  keeps each root's candidate cache separate. Fai selects update targets
-  and reconciles personal pins when the shared graph changes.
-- Workspace member and executable selection, target choice and source
-  ownership now run in Fai. Consumed packages contribute only their
-  library sources. Native directory reads retain symlink containment checks.
-- Package templates, inferred dependency aliases and requirements, update
-  reports, dependency explanations and release version changes now use Fai.
-  Fai also selects publication batches and destinations, checks portability
+- The launcher reads existing inventories, project pins and installation
+  receipts. It validates every download redirect and verifies the complete
+  archive before registration. The client verifies the complete SDK.
+- Interactive `fai run --no-daemon` workers share the caller's terminal
+  process group.
+- A single Fai session handles each package command. The solver uses the
+  same version and source rules for fresh selections and frozen builds,
+  caches candidates per root and reconciles personal pins after shared
+  graph changes.
+- Fai selects workspace members, executables, targets and source files.
+  Dependencies contribute only library sources. Directory reads still
+  check that symlinks stay within the source tree.
+- The package manager reuses existing graphs for abbreviated Linux targets
+  and Apple architecture aliases. Reports follow the requested target
+  order. Lockfiles and vendor snapshots use canonical target names.
+- Fai generates package templates, infers dependency aliases and requirements,
+  selects update targets and explains dependency changes. For publication,
+  it updates versions, selects batches and destinations, checks portability
   and compares public APIs with the prior eligible release.
-  `fai add` previews the selected workspace member even when another
-  member has a lock graph for the same target.
-- A single Fai session now directs each package command from selection to
-  reporting. `fai add` and `fai vendor` detect changes to personal overrides
-  during preparation and report `FAI0825` before publishing stale metadata.
-  Retry after checking the active configuration. `--no-local` continues to
-  ignore personal overrides.
-
-### CLI, daemon and editor
-
-- The client verifies the complete SDK and preserves the existing lock
-  formats and protocol for warm builds, streamed runs and test reports.
-  The CLI reference documents concurrent snapshots and MessagePack framing.
-- Usage diagnostics and help have new wording. Global flags, exit codes,
-  JSON commands and application arguments after `run --` keep their
-  existing meanings. An unexpected positional argument still reports a
-  usage error before a later `--help`.
-- Human package reports show source paths and version numbers directly.
-  Machine output keeps its existing schema and notices stay on standard error.
-- Fai renders workspace diagnostics, `check`, `fmt` and `build` reports,
-  and `test` progress, summaries, JSON and JUnit XML. If the daemon disconnects
-  after test submission, the CLI reports `FAI0008` and exits with status 3
-  without running the tests again. A requested JUnit report records the lost
-  result as an error.
-- The language server now handles LSP requests, document edits, diagnostic
-  publication, background restore generations and UTF-8/UTF-16 positions in
-  Fai. Editors continue to use `fai lsp` over standard I/O.
-- The daemon runs its handshake, request admission, statistics and idle
-  lifetime in Fai. A connection must complete the documented initialization
-  handshake before requesting workspace operations.
-- `fai query` and the language server share the Fai compiler's document
-  index. Repeated requests reuse a workspace view while edits refresh
-  affected locations, types, references and contract text. Rename checks
-  a temporary copy of the affected sources before returning edits. Local
-  navigation reads typed documents directly, avoiding a JSON round trip.
-  Repeated editor reads now transfer only changed source files and reuse
-  unchanged declarations. A change to package imports refreshes the view
-  even if every source file has the same contents. Position lookups on
-  long lines use the document's existing Unicode index. Rejected requests
-  leave the previous editor snapshot available.
-- The language server computes range and on-type formatting edits in Fai.
-  Edits respect CR, LF and CRLF line endings and end at the actual document
-  boundary when the last line has no terminator.
-- Concurrent builds preserve an identical object already published to the
-  shared cache. On Windows the compiler briefly retries a busy file transfer
-  without replaying compilation. Damaged entries are still replaced atomically.
-
-### Benchmarks
-
-- Set `FAI_BENCH_COMPILER` to the `bin/fai` in a complete release installation
-  and run `python3 scripts/benchmark.py SUITE` for the former Cargo benchmarks.
+- CLI help and usage diagnostics have new wording. Human package reports
+  show paths and versions directly. Global flags, exit codes, JSON schemas,
+  notices on standard error and application arguments after `run --` keep
+  their existing behavior. An unexpected argument still takes precedence
+  over a later `--help`.
+- Fai renders diagnostics, `check`, `fmt` and `build` reports, and `test`
+  progress, summaries, JSON and JUnit XML. The daemon manages its handshake,
+  request admission, statistics and idle lifetime in Fai. The CLI reference
+  documents initialization, concurrent snapshots and MessagePack framing.
+  Warm builds, streamed runs and test reports retain the existing protocol
+  and lock formats.
+- The language server handles edits, diagnostics, background restore and
+  UTF-8/UTF-16 positions in Fai. Editors still use `fai lsp` over standard I/O.
+  Local navigation reads typed documents directly and reuses the Unicode
+  index for long lines. Rename checks edits against a temporary snapshot.
+- Repeated editor queries transfer only changed files and reuse unchanged
+  declarations. Edits refresh affected locations, types, references and
+  contract text. Import changes refresh the view even with unchanged source
+  files. Rejected requests leave the previous snapshot available.
+- The former Cargo benchmarks now run with `python3 scripts/benchmark.py SUITE`.
+  Set `FAI_BENCH_COMPILER` to `bin/fai` in a complete release installation.
   The Fai runner measures native and JIT programs, warm workers, process
-  memory, sorting, tree lookup and concurrency. The JIT benchmark times a
-  complete `fai run` invocation separately from native execution.
-- Cross-language runs verify a pinned independent Rust reference and use
-  the selected OCaml compiler when available. Linux CI prepares these sources
-  even with a sparse checkout. Sorting checksums preserve 64-bit sums on
-  large custom inputs. `python3 scripts/benchmark.py --integration` runs the
-  installed JIT, AOT and worker protocol checks on Linux.
-- `test_loop` supervises one daemon per workspace, so exiting Windows clients
-  cannot stop it. Cold samples include daemon startup. The runner checks
-  process identity and rejects local fallback, failures and empty selections.
+  memory, sorting, tree lookup and concurrency.
+- Cross-language benchmarks verify a pinned independent Rust reference and
+  use the selected OCaml compiler when available. Linux CI prepares the
+  sources even with a sparse checkout.
 - `scripts/performance.py run` verifies a pinned `main` revision, retains
-  complete compiler kits, and measures allocations with a separate
-  counter-enabled runtime. Named ownership tests and native storage tests
-  check allocator retention and task transfer.
-- The Fai runner validates snapshots, computes comparison statistics and
-  exports report data. Run `python3 scripts/benchmark.py --out performance-report`
-  for a standalone exporter. `bench-summary` emits Markdown and JSON.
-  Use the retained exporter to render a historical measurement.
-
-### Building and testing the compiler
-
+  complete compiler kits and measures allocations with a separate runtime
+  built with counters. Ownership and storage tests check allocator retention
+  and task transfer.
 - All six hosts bootstrap from the published 0.3.0-alpha installation.
   Run `python3 scripts/compiler.py fetch-producer` followed by
   `python3 scripts/compiler.py ensure --profile ci` for a development kit.
@@ -200,12 +157,6 @@ fai toolchain which
   `check-graph` checks target paths. The Fai SDK exporter checks source and
   library identities and reads the runtime layout, assertions and allocation
   counters from the linked archive.
-- The [Rust compiler archive](https://github.com/Krzysztof-Cieslak/fai-old)
-  retains the Rust compiler, bootstrap comparison and replay tools, test
-  mappings and list experiment. The old `scripts/compiler.py build-tests`
-  command and standalone Rust compiler cache are retired. Use `fai test`
-  for named suites, `compiler/tests/NativeListTests.fai` for list emission
-  and `scripts/qualify_compiler.py` for isolated rebuilds and benchmarks.
 - Installed command, editor and package regressions run as named Fai tests.
   They cover multibyte socket paths at the macOS byte limit and deterministic
   daemon disconnects. Host and benchmark tests check the formatting of
@@ -221,10 +172,57 @@ fai toolchain which
   all selected JUnit reports. Run `python3 packages/ci/integrations.py PACKAGE`
   for local package integrations.
 - Intermediate stacked PRs run lint and affected Linux suites. The lowest
-  unmerged PR and the top retain macOS and Windows coverage. Run
-  `python3 scripts/ci.py merge-point PR_NUMBER` to check cumulative coverage.
+  unmerged PR and the top retain macOS and Windows coverage in this release.
   The Release workflow's `build_only=true` option replaces the alpha
   qualification workflows for testing all six targets without publication.
+
+### Removed
+
+- The Rust compiler, bootstrap comparison and replay tools, test mappings
+  and list experiment moved to the [Rust compiler archive](https://github.com/Krzysztof-Cieslak/fai-old).
+- The `scripts/compiler.py build-tests` command and standalone Rust compiler
+  cache are retired. Use `fai test` for named suites,
+  `compiler/tests/NativeListTests.fai` for list emission and
+  `scripts/qualify_compiler.py` for isolated rebuilds and benchmarks.
+
+### Fixed
+
+- Large HTTPS downloads, including `fai toolchain install`, preserve byte order
+  and EOF checks when one socket read completes multiple TLS records across
+  the receiver's plaintext buffer limit.
+- `Env.args` replaces invalid native text instead of aborting the program.
+- On Windows, JIT images, object caches, link responses and executables keep
+  native separators in verbatim temporary and SDK paths. Git receives drive
+  or UNC paths, extensionless outputs gain `.exe` and relative diagnostic
+  labels use `/`. Daemon connections reserve space for a complete write in
+  each direction.
+- `fai daemon stop` reaps idle workers and releases their project directories
+  and temporary files before acknowledging shutdown. A worker finishing a
+  request cannot repopulate the closed pool.
+- If the daemon disconnects after test submission, the CLI reports `FAI0008`
+  and exits with status 3 without rerunning tests. A requested JUnit report
+  records the lost result as an error.
+- Closing the language server during project restoration no longer waits on
+  an uninitialized metadata cache after cancellation.
+- Range and on-type formatting preserve CR, LF and CRLF line endings and
+  stop at the actual document boundary when the last line has no terminator.
+- Concurrent builds preserve identical objects in the shared cache and replace
+  damaged entries atomically. Windows retries busy file transfers without
+  repeating compilation.
+- Manifest errors cover the full span of unexpected Unicode characters,
+  including in unsaved editor documents. Large lockfiles, vendor inventories
+  and wide TOML arrays and tables use bounded stack space.
+- `fai add` previews the selected workspace member even when another member
+  has a lock graph for the same target. `fai add` and `fai remove` preserve
+  unrelated fields and comments in dependency subtables, dotted assignments
+  and inline tables.
+- `fai add` and `fai vendor` report `FAI0825` if personal overrides change
+  during preparation, preventing stale metadata writes. Check the active
+  configuration and retry. `--no-local` still ignores personal overrides.
+- Sorting benchmarks preserve 64-bit checksums on large custom inputs.
+- `test_loop` supervises one daemon per workspace so exiting Windows clients
+  cannot stop it. Cold samples include startup. The runner checks process
+  identity and rejects local fallback, failures and empty selections.
 
 ## [0.3.0-alpha] - 2026-12-23
 
@@ -239,13 +237,10 @@ fai toolchain which
   Rust compiler. Stable 0.3.0 is reserved for the migration of the surrounding
   tools to Fai.
 
-### Upgrading from Fai 0.2
+**Upgrading from Fai 0.2:** Use the alpha's versioned installation script.
+The 0.2.0 installer only understands the earlier archive format. Keep the
+complete compiler directory together when moving it.
 
-- Use the alpha's own versioned installation script. The 0.2.0 installer
-  only understands the earlier archive format. Keep the complete compiler
-  directory together when moving it. `fai build-info` reports the hashes of
-  the Fai executable, native adapter and runtime SDK under `selfHosted`.
-  An invalid installation stops with an error.
 - Install both versions side by side. Use `fai +0.3.0-alpha check` in an
   unpinned project or pin the exact version. `fai toolchain default 0.2.0`
   restores the previous default. Upgrading the launcher preserves a newer
@@ -255,6 +250,12 @@ fai toolchain which
   requirement permits the selected local compiler. All repository packages
   now admit the alpha. Published tags retain their original constraints;
   use 0.2.0 for the published `json` 0.1.1 example.
+
+### Added
+
+- `fai build-info` reports the hashes of the Fai executable, native adapter
+  and runtime SDK under `selfHosted`. An invalid installation stops with
+  an error.
 
 ### Changed
 
@@ -320,12 +321,12 @@ fai toolchain which
   Fixes cover or-pattern bindings, captured local functions, mutual recursion
   and incorrect field reads in `Result` branches.
 
-### Upgrading from Fai 0.1
+**Upgrading from Fai 0.1:** Run `fai upgrade` to select the latest stable
+compiler. Update your project's `fai-version` requirement and any exact
+toolchain pin to permit `0.2.0`. For the separately released libraries, use
+`web` 0.2.0 and the other packages' 0.1.1 releases. Run `fai update` to refresh
+dependency pins.
 
-- Run `fai upgrade` to select the latest stable compiler. Update your project's
-  `fai-version` requirement and any exact toolchain pin to permit `0.2.0`.
-  For the separately released libraries, use `web` 0.2.0 and the other
-  packages' 0.1.1 releases. Run `fai update` to refresh dependency pins.
 - **Custom `Net` implementations** must provide `sendMany`. A simple fallback
   calls the existing send function with `Bytes.concatMany chunks`.
 - **HTTP servers** can send `Connection: close` to keep one request per
@@ -339,6 +340,12 @@ fai toolchain which
 <summary>Full list of changes</summary>
 
 ### Added
+
+- `Bytes.find` and `Bytes.findIn` search for byte patterns, optionally within
+  a bounded range. `Bytes.concatMany` collects chunks in one allocation.
+- `String.splitOnce` splits at the first matching separator.
+- `Net.sendMany` sends multiple buffers in bounded vectored writes. Custom
+  `Net` instances must implement it.
 - Allow release preparation to keep explicitly deferred changelog entries
   under `[Unreleased]` across compiler releases.
 - Add `Url.queryValue` for the first decoded value of a case-sensitive query
@@ -351,6 +358,7 @@ fai toolchain which
   executable serialization contract, and README walkthrough.
 
 ### Changed
+
 - Pass one argument directly to the runtime for scheduled calls through a
   function value. Captured functions keep their environments until return.
 - Reuse the checked runtime kind when comparing or hashing structural keys,
@@ -426,17 +434,6 @@ fai toolchain which
   field reads, including when a `Result` payload travels in a register.
 - Avoid a temporary reference-count increment and release when a nested
   pattern borrows a value solely to inspect its constructor tag.
-- Preserve constant stack use for tail calls returning several registers
-  when another branch uses a temporary callback. This fixes stack overflows
-  on long SemVer requirements. A closure or partial application carried
-  into the next iteration keeps its own storage.
-- Release temporary values borrowed by calls that return multiple values
-  in registers. This fixes a leak when passing a top-level value directly
-  to a function returning a `Result` or tuple. Preserve the original value
-  when the same argument is both borrowed and consumed by one call.
-- Fix incorrect field reads and crashes when the two arms of a `Result`
-  use different record header sizes or store `Float` fields differently,
-  including locally constructed values retained across a call.
 - Return `Result` values containing concrete unions without a wrapper when
   every variant is free of observable cleanup. Preserve the ordinary layout
   for opaque representations and resource-bearing variants.
@@ -444,16 +441,8 @@ fai toolchain which
   call or constructor and the next operation matches or returns the result.
 - Let a busy single worker serve other tasks before reading from a TCP
   connection it just wrote to. Poll readiness more often during these handoffs.
-- Fix crashes in mutually recursive functions whose parameters differ in
-  type or number. Preserve a caller's borrowed values across the shared loop.
 - Park a single socket reader or writer without allocating a registration or
   a waiter list. Concurrent operations still wake together on readiness.
-- Fix incorrect results from or-patterns that bind variables. Each alternative
-  must bind the same names exactly once (`FAI2025`) with compatible types
-  (`FAI3001`). Use `_` or separate arms for different names. Independent
-  choices now share their arm body and avoid eager expansion during checking.
-- Prevent exponential compiler memory use in `match` expressions with repeated
-  list and other nested patterns. Multiple failure paths now share later arms.
 - Decode buffered HTTP chunks and trailers by byte offset, avoiding repeated
   copies of following chunks and messages. Scan plain hex sizes in place
   and handle single decimal lengths without splitting a header list.
@@ -569,8 +558,7 @@ fai toolchain which
 - Inline cached allocation lookups while keeping slab refill outside the hot path.
 - Discard socket readiness that predates a locked `WouldBlock` probe before registering
   its waiter, avoiding a redundant retry while retaining lost-wakeup protection.
-- Search byte patterns natively with `Bytes.find` and bounded `Bytes.findIn`.
-  HTTP delimiter searches use the same borrowing search engine, and request
+- HTTP delimiter searches use the native byte search engine, and request
   metadata parsing rejects unrelated header names before lowercasing them.
 - Pass opted-in native `Result` outputs as a tag and owned payload, avoiding
   temporary wrappers during immediate inspection. Checked UTF-8 slicing uses
@@ -586,8 +574,8 @@ fai toolchain which
   eliminating temporary wrappers and small resource-free tuple payloads. Uniform
   first-class boundaries reconstruct ordinary values.
 - Parse decimal integers directly from bytes with the existing wrapping rules.
-- Add `String.splitOnce` and use first-separator searches in HTTP and URL parsing,
-  avoiding full split lists and reconstructed suffixes.
+- Use `String.splitOnce` in HTTP and URL parsing to avoid full split lists
+  and reconstructed suffixes.
 - Reuse unchanged lowercase/trimmed/split strings and one immortal empty Bytes
   buffer. Integer formatting writes directly from bounded stack storage.
 - Eliminate reference-count operations on proven permanent String literals and
@@ -598,9 +586,7 @@ fai toolchain which
   preserving shared ownership, raw Float slots and bounds diagnostics.
 - Receive large TCP payloads into their final byte allocation, compacting short
   reads and releasing private buffers on failure.
-- Add `Net.sendMany` for bounded vectored writes and use it for managed plain-HTTP
-  buffered responses. Custom `Net` instances must implement the new method; a
-  fallback may pass `Bytes.concatMany chunks` to their existing send operation.
+- Use `Net.sendMany` for managed plain-HTTP buffered responses.
   Bundle transport tests and benchmarks use the production deep-bundle decoder
   to cover the larger capability dictionary.
 - Transfer uniquely owned inline buffers between String and Bytes without
@@ -611,9 +597,9 @@ fai toolchain which
 - Read buffered HTTP request bodies in bounded 15 KiB batches, reducing transient
   page mappings while retaining normal large-body reclamation and streaming
   response chunk sizes.
-- Add `Bytes.concatMany` for one-allocation chunk collection and use it when
-  buffering HTTP bodies. Buffered sends join the head and body chunks once,
-  preserving stream failures, checked lengths and chunk order.
+- Use `Bytes.concatMany` to buffer HTTP bodies. Buffered sends join the head
+  and body chunks once, preserving stream failures, checked lengths and chunk
+  order.
 - Compile byte lengths and indexed reads to native loads, including concurrent
   code, while preserving bounds faults and full-width integer arguments.
 - Borrow byte buffers for length, indexing and UTF-8 validation, avoiding
@@ -650,6 +636,26 @@ fai toolchain which
   use `Http.bodyBytes` or `Http.bodyText` when a combined payload is required.
 
 ### Fixed
+
+- Preserve constant stack use for tail calls returning several registers
+  when another branch uses a temporary callback. This fixes stack overflows
+  on long SemVer requirements. A closure or partial application carried
+  into the next iteration keeps its own storage.
+- Release temporary values borrowed by calls that return multiple values
+  in registers. This fixes a leak when passing a top-level value directly
+  to a function returning a `Result` or tuple. Preserve the original value
+  when the same argument is both borrowed and consumed by one call.
+- Fix incorrect field reads and crashes when the two arms of a `Result`
+  use different record header sizes or store `Float` fields differently,
+  including locally constructed values retained across a call.
+- Fix crashes in mutually recursive functions whose parameters differ in
+  type or number. Preserve a caller's borrowed values across the shared loop.
+- Fix incorrect results from or-patterns that bind variables. Each alternative
+  must bind the same names exactly once (`FAI2025`) with compatible types
+  (`FAI3001`). Use `_` or separate arms for different names. Independent
+  choices now share their arm body and avoid eager expansion during checking.
+- Prevent exponential compiler memory use in `match` expressions with repeated
+  list and other nested patterns. Multiple failure paths now share later arms.
 - Let Windows release the relocated compiler after daemon shutdown when
   cleanup reports access denied. The packaging check still fails if the
   executable remains locked after 30 seconds.
@@ -674,6 +680,7 @@ fai toolchain which
 ## [0.1.0] - 2026-10-15
 
 ### Added
+
 - Add `[package] publish = false` for private workspace and example projects;
   both release planning and publication reject them. Keep example-specific tests
   outside published libraries and exclude private projects from release batches.
@@ -686,16 +693,6 @@ fai toolchain which
   ordinary runner-supplied contexts include them automatically.
 - Add the pure `CompressionEngine` native bridge for bounded gzip, zlib and raw
   DEFLATE snapshots, backing the optional `compression` source package.
-
-### Changed
-- Declare MIT licensing consistently across the compiler workspace and VS Code extension.
-- Migrate dedicated source-package tests to named cases and properties, keeping
-  inline examples and laws beside library implementations. Runtime scenarios now
-  run through package test discovery, and provisioned PostgreSQL suites publish
-  named JUnit results alongside their JIT/AOT checks.
-- Run logging, regex, JSON, web, LLM, filesystem and process runtime scenarios as
-  named Fai tests. Keep Python coverage for compiler diagnostics, independent
-  OS/oracle checks, executable backends, relocation and terminal behavior.
 - Add named `Test.Suite` scenarios, structured `Expect` checks, scoped fixtures,
   focus/skip metadata, `fai test --list`, and the `--deny-focused` CI guard. Cases
   run in fresh supervised workers with explicit capabilities and temporary roots.
@@ -709,39 +706,53 @@ fai toolchain which
 - Add `fai test --junit <path>` for atomic JUnit XML artifacts alongside human or
   JSON output, including diagnostics and preparation errors. Native package CI
   publishes these reports and summaries on success or failure.
+
+### Changed
+
+- Declare MIT licensing consistently across the compiler workspace and VS Code extension.
+- Migrate dedicated source-package tests to named cases and properties, keeping
+  inline examples and laws beside library implementations. Runtime scenarios now
+  run through package test discovery, and provisioned PostgreSQL suites publish
+  named JUnit results alongside their JIT/AOT checks.
+- Run logging, regex, JSON, web, LLM, filesystem and process runtime scenarios as
+  named Fai tests. Keep Python coverage for compiler diagnostics, independent
+  OS/oracle checks, executable backends, relocation and terminal behavior.
 - Give `fai test` Rust-style live results with source locations, grouped failure
   details, reproduction settings and timed summaries. Distinguish assertion
   failures, crashes, timeouts and blocked execution; add compatible JSON summary,
   configuration and location fields while preserving existing event identities.
-
-### Fixed
-- Allow bounded cold Windows PowerShell startup in installer archive tests while
-  keeping validation failures and process timeouts fatal.
 - Scope independent release, performance and JUnit tooling changes to their
   validation lanes, and avoid native-runner queues for documentation-only CI.
-- Keep malformed JUnit timings and invalid report roots from crashing the CI
-  summary renderer.
 - Validate isolated VS Code extension changes with TypeScript, grammar and VSIX
   checks instead of the Rust suite; retain editor checks for full compiler changes.
-- Reserve daemon-test fixture directories atomically so reused Windows process
-  IDs cannot reopen stale Git repositories from earlier tests.
 - Keep root and package documentation checks lightweight, and scope package
   test/integration edits without retesting unrelated production consumers.
 - Compile only the Rust packages and target names needed by cross-platform CI,
   preserving its test policy and checking exact coverage against the full build.
 - Reuse the compiler produced by CI's Rust test build for package and relocation
   checks, with profile-specific bundle identities instead of a second compiler build.
-- Keep socket readiness delivery atomic with failed I/O probes and waiter
-  registration, preventing concurrent operations from losing an edge and hanging.
-- Restore usable Rust dependency caches in CI instead of reusing empty legacy
-  entries, and report compiled cache contents separately from cache-key hits.
 - Optimize CI test builds while retaining debug assertions, overflow checks,
   runtime leak guards, and the existing test selections.
 - Limit package CI for workspace membership, overrides, and lock updates to affected
   packages and dependents while retaining whole-workspace locked validation.
+
+### Fixed
+
+- Allow bounded cold Windows PowerShell startup in installer archive tests while
+  keeping validation failures and process timeouts fatal.
+- Keep malformed JUnit timings and invalid report roots from crashing the CI
+  summary renderer.
+- Reserve daemon-test fixture directories atomically so reused Windows process
+  IDs cannot reopen stale Git repositories from earlier tests.
+- Keep socket readiness delivery atomic with failed I/O probes and waiter
+  registration, preventing concurrent operations from losing an edge and hanging.
+- Restore usable Rust dependency caches in CI instead of reusing empty legacy
+  entries, and report compiled cache contents separately from cache-key hits.
 - Discover authenticated draft releases before publication and resume a fully
   qualified release with its original tagged source and build artifacts.
 
 ## [0.0.1] - 2026-10-13
+
+### Added
 
 - Initial release.
