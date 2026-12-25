@@ -204,6 +204,25 @@ let capacity _ =
   let (_, edited) = Query.get 5 (Query.set 0 11 warm)
   Expect.isTrue "an insertion at capacity uses normal eviction and verification" (Query.retained warm = 3 && result.trace.evictions > 0 && result.result = Ok 7 && edited.result = Ok 15)
 
+let resumed _ =
+  let base = warm 0
+  let (prior, _) = Query.get Diamond (Query.set 1 4 base)
+  let (current, _) = Query.get Diamond (Query.set 1 8 base)
+  let (next, result) = Query.get Diamond (Query.syncInputs current prior)
+  let (_, unchanged) = Query.get Diamond (Query.syncInputs next current)
+  let (_, old) = Query.get Diamond prior
+  Expect.isTrue "independent histories can have identical edit stamps" (Query.revision current = Query.revision prior && Query.revision next > Query.revision current && result.result = Ok 24 && unchanged.result = result.result && unchanged.trace.edges = 0 && unchanged.trace.runs = [] && old.result = Ok 12 && old.trace.runs = [])
+
+let resumePending _ =
+  let base = warm 0
+  let (prior, _) = Query.get (Leaf 1) (Query.set 1 4 base)
+  let current = base |> Query.set 1 4 |> Query.set 0 2 |> Query.remove 2
+  let (next, result) = Query.get Diamond (Query.syncInputs current prior)
+  let (_, clean) = Query.get Diamond current
+  let (back, after) = Query.get Diamond (Query.syncInputs base next)
+  let (_, edited) = Query.get Diamond (Query.set 1 5 back)
+  Expect.isTrue "pending readers, a missing child and its reactivation follow the new inputs" (result.result = Ok 7 && result.result = clean.result && after.result = Ok 21 && edited.result = Ok 15)
+
 let retired _ =
   let (warm, _) = Query.get Choose (initial 0)
   let (changed, selected) = Query.get Choose (Query.set 0 2 warm)
@@ -283,6 +302,8 @@ let tests = Test.describe "indexed query revisions" [
   Test.test "a new dependency which calls the reader forms a cycle" (cycleInSlot 1),
   Test.test "a new dependency which calls itself forms a cycle" (cycleInSlot 2),
   Test.test "an insertion respects a full cache" capacity,
+  Test.test "restoring inputs compares values even at equal revisions" resumed,
+  Test.test "restoring inputs preserves pending updates and observes deletions" resumePending,
   Test.test "a replaced dependency no longer wakes the old reader" retired,
   Test.property "dynamic dependency order preserves each requested result" (Test.list Test.int) history,
   Test.test "introduce and repair a cycle" cycle,

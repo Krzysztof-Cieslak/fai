@@ -167,6 +167,15 @@ of 131,072 results with zero evictions across the front end, ownership
 and code generation. An unchanged request must execute zero queries,
 including when the native object cache is already warm.
 
+One package worker can retain two database snapshots, for selections with
+and without test sources. The first switch shares immutable data. On later
+switches `ProjectInput` first validates the request against the active
+snapshot, including every `keep` key. `Query.syncInputs` then compares all
+current input values with the resumed snapshot and applies differences
+through its own subscriptions. Input stamps from different histories are
+never compared. Rejected snapshots leave the previous selection usable.
+The native artifact list and the request counter stay with the worker.
+
 `QuerySession` runs readers on immutable snapshots, rechecks the current input
 revision at publication and between chunks of 128 engine transitions, and
 restarts obsolete reads. A single evaluator step, including a file parse, can

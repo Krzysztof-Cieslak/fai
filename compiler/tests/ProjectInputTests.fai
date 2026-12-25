@@ -86,6 +86,61 @@ let selected _ =
   Expect.isTrue "other sources stay visible without selecting their diagnostics" (one.output.diagnostics = [] && List.map (fun item ->
     item.path) all.output.diagnostics = ["b"])
 
+// Keep the source keys fixed while switching the client's role. A check
+// follows its selected source set independently of the command.
+let switch role value previous =
+  let rows = [
+    "source",
+    file,
+    "read",
+    owner,
+    "L",
+    "dependency",
+    "source",
+    other,
+    "read",
+    owner,
+    role,
+    "selected"
+  ]
+  match (ProjectInput.parse (frame "check" "" rows), previous) with
+  | (Ok request, Some (history, prior)) ->
+    let library = "module Lib\ninternal n : Int\nlet n = " ++ value
+    let text = "module Client\nlet answer = Lib.n + 1"
+    let a = FunctionalBackend.put file (Bytes.fromString library) prior.db
+    let b = FunctionalBackend.put other (Bytes.fromString text) a
+    let paths = Dict.keys request.owners
+    let loaded = {
+      db = FunctionalBackend.packages request.owners b,
+      paths = Set.fromList paths,
+      request = request
+    }
+    let (next, db) = ProjectInput.activate history prior.db paths loaded
+    Some (next, FunctionalWorkspace.run ScalarWorkspace.Objects paths db)
+  | _ -> None
+
+let initial =
+  Some (ProjectInput.Initial, FunctionalWorkspace.run ScalarWorkspace.Check [] (FunctionalBackend.empty 1024))
+
+let switching first second _ =
+  let a = switch first "1" initial
+  let b = switch second "1" a
+  let again = switch first "1" b
+  let bad = switch second "true" again
+  let invalid = switch first "true" bad
+  let repaired = switch first "2" invalid
+  let latest = switch second "2" repaired
+  let output = Option.map (fun (_, run) -> run.output)
+  let warm input =
+    match input with
+    | Some (_, run) ->
+      run.trace.runs = [] && run.trace.edges = 0 && not (Dict.isEmpty run.output.objects)
+    | _ -> false
+  match invalid with
+  | Some (_, { output = { diagnostics = [issue] | _ } | _ }) ->
+    Expect.isTrue "both histories observe failure, repair and the new role's symbols" (warm again && output again = output a && output a <> output b && issue.path = file && issue.issue.code = "FAI3004" && output invalid = output (switch first "true" initial) && output latest = output (switch second "2" initial) && output latest <> output b && warm (switch first "2" latest))
+  | _ -> Expect.fail "expected the edited library's signature failure"
+
 let checkFiles =
   let a = "module A\npublic k : Int\nlet k = 1\nlet compare a b = a - b"
   let b = "module B\nlet read x = x + A.k"
@@ -181,6 +236,8 @@ let tests = Test.describe "workspace requests" [
   Test.test "legacy files may contain named suites" legacy,
   Test.test "only exports and their reachable helpers warm the object cache" exported,
   Test.test "validation selection is separate from membership" selected,
+  Test.test "restore an executable check after a test check" (switching ("E" ++ owner) "T"),
+  Test.test "restore a test check after an executable check" (switching "T" ("E" ++ owner)),
   Test.test "diagnostic checks keep file memos for later inspection" compact,
   Test.test "diagnostic checks relocate signature labels and recover" relocated,
   Test.test "diagnostic checks retain the selected error order" selectedMessages,

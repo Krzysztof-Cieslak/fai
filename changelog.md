@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Performance
+
+- Alternating between package builds and focused tests now keeps both sets of
+  compiler queries warm in the same daemon.
+
 ## [0.3.0] - 2026-12-25
 
 ### Highlights

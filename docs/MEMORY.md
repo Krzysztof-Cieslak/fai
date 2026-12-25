@@ -927,6 +927,11 @@ Initial design decisions (summarized in the locked table in `AGENTS.md` §3):
 - **D57 Daemon concurrency.** Each request owns a synchronized snapshot and a
   compiler worker. Overlapping reads can complete independently. A generation
   check prevents an older completion from replacing a newer warm workspace.
+  Each worker retains at most one additional query database, separating
+  package selections with test sources from those without. Retained source
+  keys always refer to the last accepted snapshot. On a switch, reconcile
+  the complete validated inputs, including package bindings and removals,
+  with the other database. Only the active session owns native artifacts.
   Do not replay an effectful operation whose submission outcome is uncertain.
 
 - **D58 Transport.** `LocalHost` uses Unix-domain sockets with mode `0600` or
