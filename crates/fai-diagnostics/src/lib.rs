@@ -6,9 +6,8 @@
 //! resolved to file/line/column through [`fai_span::SpanResolver`], so this
 //! crate never depends on the query engine.
 //!
-//! Diagnostic codes are allocated by phase and owned by each phase crate as a
-//! `pub const CODES: &[CodeInfo]` slice; the `fai-tests` crate
-//! aggregates them to enforce format and uniqueness.
+//! Diagnostic codes are allocated by phase. `docs/ERROR_CODES.md` records
+//! all public codes, including reserved names from previous releases.
 
 mod code;
 mod diagnostic;
@@ -26,12 +25,7 @@ pub use severity::Severity;
 /// changes; additive fields stay within a major version.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// A contract (`example`/`forall`) body references a host capability and so is
-/// impure. Defined here, rather than in a phase crate, because it is *emitted*
-/// by the type checker (`fai-types`, while contract-typing a body) but belongs
-/// to the contracts code range and is *catalogued* by `fai-contracts` — and
-/// those two crates have no shared dependency other than this one. The
-/// `CodeInfo` entry lives in `fai_contracts::CODES`.
+/// A contract (`example`/`forall`) body uses a host capability.
 pub const CONTRACT_IMPURE: DiagnosticCode = DiagnosticCode::new("FAI6004");
 /// A structured test check was computed but not observed.
 pub const DISCARDED_TEST_CHECK: DiagnosticCode = DiagnosticCode::new("FAI6011");
@@ -64,9 +58,7 @@ impl ContractKind {
     }
 }
 
-/// Diagnostic codes owned by this crate. `fai-diagnostics` defines the code
-/// machinery and emits none of its own; shared contract/test constants are
-/// catalogued by `fai-contracts`.
+/// Shared diagnostic values are emitted by their respective callers.
 pub const CODES: &[CodeInfo] = &[];
 
 #[cfg(test)]
