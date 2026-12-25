@@ -1411,7 +1411,11 @@ server:
     snapshots were rejected to keep maintenance low.
 
 - **D104 Benchmark evidence.** The Fai suites check deterministic work and storage
-  invariants. `fai-bench` builds user programs with the selected installed compiler.
+  invariants. The [Fai runner](../benchmarks/) builds user programs with the
+  selected installed compiler. Its reference answers, protocols and evidence
+  checks are independent of the external comparison programs. Each Rust
+  comparison uses the reviewed source revision and checksums in
+  `benchmarks/peers/rust.json`, compiled in a separate temporary workspace.
   Record exact sources, tool and workload identities for warm AOT, end-to-end and
   process memory reports. An optimized instrumented runtime is reserved for the
   allocation controls. See [Benchmarking](BENCHMARK.md).
@@ -3489,8 +3493,10 @@ server:
   uses the same presence and absence checks. Personal metadata is outside
   the read set when `--no-local` is selected.
 
-- **D180 Compiler source boundary.** The active workspace contains the
-  self-hosted compiler, native services and independent measurement tools.
+- **D180 Compiler source boundary.** The compiler, installed tools, SDK
+  exporter, benchmark driver and report validator are implemented in Fai.
+  Only the runtime and Cranelift adapter contain Rust sources. The native
+  dependency check also covers their test targets and optional features.
   Build from the verified published producer. The public archive preserves
   the former compiler, comparison workflows and release sources for recovery.
   Release and package identities stay with the original repository.

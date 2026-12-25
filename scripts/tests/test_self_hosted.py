@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -143,6 +144,7 @@ class NativeGraphTests(unittest.TestCase):
         self.members = {
             name: {"name": name, "id": name, "source": None,
                    "manifest_path": str(root / "crates" / name / "Cargo.toml"),
+                   "targets": [{"name": name, "src_path": str(root / "crates" / name / "src/lib.rs")}],
                    "features": dict.fromkeys(self_hosted.NATIVE_FEATURES.get(name, set())),
                    "dependencies": []}
             for name in self_hosted.NATIVE_PACKAGES
@@ -152,7 +154,23 @@ class NativeGraphTests(unittest.TestCase):
 
     def test_native_runtime_and_adapter_are_permitted(self):
         self.graph["packages"].append({"name": "serde", "source": "registry"})
-        self.assertEqual(self_hosted.check_graph(self.graph), sorted(self.members))
+        self.assertEqual(self_hosted.check_graph(self.graph), ["fai-clif-adapter", "fai-runtime"])
+
+    def test_native_test_targets_cannot_point_into_the_compiler(self):
+        self.members["fai-runtime"]["targets"].append({
+            "name": "host", "src_path": "workspace/crates/fai-runtime/../../compiler/host.rs"})
+        with self.assertRaisesRegex(compiler.BundleError, "native target outside fai-runtime: host"):
+            self_hosted.check_graph(self.graph)
+
+    def test_only_the_runtime_and_adapter_have_tracked_rust_sources(self):
+        files = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "*.rs", "Cargo.toml", "*/Cargo.toml"], cwd=compiler.ROOT)
+        paths = {path for path in files.decode().split("\0") if path}
+        roots = ("crates/fai-runtime/", "crates/fai-clif-adapter/")
+        self.assertEqual({name for name in paths if not name.startswith(roots)}, {"Cargo.toml"})
+        # The runtime allocator's nightly libFuzzer target has its own manifest.
+        manifests = {prefix + "Cargo.toml" for prefix in roots} | {"crates/fai-runtime/fuzz/Cargo.toml"}
+        self.assertEqual({name for name in paths if name.endswith("/Cargo.toml")}, manifests)
 
     def test_a_workspace_member_cannot_be_hidden_from_default_builds(self):
         self.graph["workspace_default_members"].remove("fai-runtime")

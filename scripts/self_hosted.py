@@ -25,9 +25,7 @@ PRODUCER_VERSION = "0.3.0-alpha"
 PRODUCER = "0cccf59714dc5ca2726de2d79b7e5a8f1c1adc7fb509cbedfba58d395ae13af4"
 RELEASE = f"https://github.com/Krzysztof-Cieslak/fai/releases/download/v{PRODUCER_VERSION}/"
 RELEASE_FILES = ("metadata.json", "LICENSE")
-NATIVE_PACKAGES = frozenset({
-    "fai-clif-adapter", "fai-runtime", "fai-bench-workloads", "fai-bench",
-})
+NATIVE_PACKAGES = frozenset({"fai-clif-adapter", "fai-runtime"})
 NATIVE_FEATURES = {
     "fai-runtime": {"allocation-stats", "fuzzing", "native-libraries"},
 }
@@ -129,6 +127,10 @@ def check_graph(metadata):
                 and Path(package["manifest_path"]) == root / "crates" / name / "Cargo.toml",
                 f"unexpected native Cargo package: {name}")
         seen.add(name)
+        crate = (root / "crates" / name).resolve()
+        for target in package["targets"]:
+            require(Path(target["src_path"]).resolve().is_relative_to(crate),
+                    f"native target outside {name}: {target['name']}")
         require(package["features"].keys() == NATIVE_FEATURES.get(name, set()),
                 f"unexpected native feature set for {name}: {sorted(package['features'])}")
         # Cargo retains declarations for other platforms even in a host-filtered graph.

@@ -25,10 +25,10 @@ straightforward to generate, quick to iterate on, and practical to run.
 The stable channel uses **0.2.0**, the final
 [Rust compiler](https://github.com/Krzysztof-Cieslak/fai-old). The published
 **0.3.0-alpha** compiler is self-hosted and builds this checkout. The
-checkout also implements the CLI, package selection and resolution, language
-server, code intelligence and daemon control [in Fai](compiler/README.md#installed-tools).
-The native host verifies installations, manages processes and transports,
-and handles filesystem, manifest and Git transactions.
+checkout also implements the [launcher, CLI, package manager, language
+server and daemon](compiler/README.md#installed-tools), SDK exporter and
+[benchmark runner](benchmarks/) in Fai. Rust is confined to the
+[runtime](crates/fai-runtime/) and [Cranelift adapter](crates/fai-clif-adapter/).
 See [building from source](docs/DEVELOPMENT.md#building-the-self-hosted-compiler)
 to try these changes, or [installation](docs/INSTALLATION.md) for exact releases.
 The commands below follow the stable channel.

@@ -61,8 +61,13 @@ them. To change the pin, follow [Release qualification](RELEASING.md).
   storage, host capabilities and the scheduler. The SDK carries its archive,
   native link inputs, ABI description and authenticated standard sources.
 - [`scripts/self_hosted.py`](../scripts/self_hosted.py) assembles and checks
-  the installation. `check-graph` verifies the native workspace, including
-  development dependencies. No checkout of another repository is required.
+  the installation. `check-graph` accepts exactly those two native crates,
+  including their development dependencies and target paths. No checkout of
+  another repository is required.
+- The [benchmark runner and report validator](../benchmarks/) are ordinary
+  Fai programs. Native comparisons retrieve an independent, checksum-pinned
+  Rust reference from Git history into a temporary directory. Bootstrapping
+  and running the compiler are independent of that reference.
 
 ## Verify a change
 
