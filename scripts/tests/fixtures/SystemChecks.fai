@@ -1,8 +1,18 @@
 module SystemChecks
 
-public type App = { console : Console, env : Env, system : SystemHost.System }
+public type App = {
+  console : Console,
+  env : Env,
+  process : ProcessHost.Process,
+  system : SystemHost.System
+}
 
-let runtime = { console = stdConsole, env = stdEnv, system = SystemHost.native }
+let runtime = {
+  console = stdConsole,
+  env = stdEnv,
+  process = ProcessHost.native,
+  system = SystemHost.native
+}
 
 let command program mode = {
   arguments = ["child"],
@@ -38,9 +48,48 @@ let status system code =
   let result = system.setExitCode code
   ()
 
-public main : App -> Unit / { Console, Env, SystemHost.System }
+readOutput : ProcessHost.Process -> ProcessHost.Session -> Bytes -> Result Bytes String / { ProcessHost.Process }
+let readOutput process session output =
+  match process.next session with
+  | Err error -> Err error.message
+  | Ok None -> Ok output
+  | Ok (Some chunk) -> readOutput process session (Bytes.concat output chunk.bytes)
+
+children : App -> String -> Bool / { ProcessHost.Process, SystemHost.System }
+let children app program =
+  let spec = command program 0
+  let options = {
+    bufferBytes = 4096,
+    chunkBytes = 1024,
+    drainTimeoutMs = Some 5000,
+    graceMs = 250,
+    pollMs = 10,
+    timeoutMs = Some 15000
+  }
+  let stage = { spec with arguments = ["identify"] }
+  match app.process.start [stage, stage] options with
+  | Err _ -> false
+  | Ok session ->
+    let ids = app.system.childIds session
+    let ended = app.process.endInput session
+    let output = readOutput app.process session Bytes.empty
+    let report = app.process.close session
+    let expired = app.system.childIds session = []
+    match ids with
+    | [first, second] ->
+      let expected = Int.toString first ++ ":" ++ Int.toString second ++ "\n"
+      first > 0 && second > 0 && first <> second && output = Ok (Bytes.fromString expected) && expired
+    | _ -> false
+
+public main : App -> Unit / { Console, Env, ProcessHost.Process, SystemHost.System }
 let main app =
   match Result.withDefault [] (app.system.arguments ()) with
+  | ["identify"] ->
+    let before = Option.withDefault "" (Result.withDefault None (app.console.readLine ()))
+    let prefix = if before = "" then "" else before ++ ":"
+    app.console.writeLine (prefix ++ Int.toString (app.system.pid ()))
+  | ["pipeline", executable] ->
+    if children app executable then app.console.writeLine "ordered" else status app.system 4
   | ["child"] ->
     let printed = app.console.writeLine "child"
     status app.system 19

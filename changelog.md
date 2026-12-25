@@ -4,6 +4,9 @@
 
 ### Added
 
+- `SystemHost.childIds` returns the child process IDs of an open supervised
+  session in pipeline order. Custom `SystemHost.System` instances must supply
+  the new method. Closed sessions return an empty list.
 - Installed command, editor and package regression suites now run as named
   Fai tests. Run the edit-to-test benchmark with `python3 scripts/benchmark.py
   test_loop` and `FAI_BENCH_COMPILER` set to the installed `bin/fai`.

@@ -118,6 +118,7 @@ fn child_fixture() {
             let actual = unsafe { libc::getpgrp() };
             assert_eq!(std::env::var("FAI_EXPECT_GROUP").unwrap(), actual.to_string());
         }
+        "report-id" => println!("pid={}", std::process::id()),
         "exitwide" => std::process::exit(-1),
         "echo" => {
             std::io::copy(&mut std::io::stdin(), &mut std::io::stdout()).unwrap();
@@ -153,6 +154,32 @@ fn exchanges_more_than_pipe_capacity_in_both_directions() {
     assert_eq!(err, vec![b'e'; 131072]);
     assert!(out.windows(131072).any(|s| s == vec![b'o'; 131072]));
     assert_eq!(lock(&session.shared.state).exits, [Some(Exit::Code(0))]);
+}
+
+#[test]
+fn child_ids_are_distinct_and_stable_through_aliases() {
+    let session = Session::start(vec![fixture("hold"), fixture("hold")], options()).unwrap();
+    let alias = session.clone();
+    let ids = session.child_ids();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    assert!(ids.iter().all(|&id| id != 0 && id != std::process::id()));
+    assert_eq!(ids, alias.child_ids());
+    session.close();
+    assert!(alias.child_ids().is_empty());
+}
+
+#[test]
+fn observed_child_id_agrees_with_the_child() {
+    let session = Session::start(vec![fixture("report-id")], options()).unwrap();
+    let ids = session.child_ids();
+    let mut output = Vec::new();
+    while let Some(chunk) = session.next().unwrap() {
+        output.extend_from_slice(&chunk.bytes);
+    }
+    session.close();
+    assert_eq!(ids.len(), 1);
+    assert!(String::from_utf8(output).unwrap().contains(&format!("pid={}", ids[0])));
 }
 
 #[test]

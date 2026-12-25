@@ -1,0 +1,21 @@
+module ResidentTests
+
+let rejected status = Expect.isTrue "invalid RSS" (Result.isErr (Resident.parse status))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "external memory observation" [
+  Test.test "current and peak are distinct" (fun _ ->
+    Expect.isTrue "RSS" (Resident.parse "Name:\tworker\nVmHWM:\t4096 kB\nVmRSS:\t2048 kB\n" = Ok {
+      current = 2048,
+      peak = 4096
+    })),
+  Test.test "missing current RSS" (fun _ -> rejected "VmHWM: 4096 kB\n"),
+  Test.test "missing peak RSS" (fun _ -> rejected "VmRSS: 2048 kB\n"),
+  Test.test "wrong units" (fun _ -> rejected "VmHWM: 4096 bytes\nVmRSS: 2048 kB\n"),
+  Test.test "impossible peak" (fun _ -> rejected "VmHWM: 1024 kB\nVmRSS: 2048 kB\n"),
+  Test.test "zero is not an observation" (fun _ -> rejected "VmHWM: 4096 kB\nVmRSS: 0 kB\n"),
+  Test.test "repeated counts are ambiguous" (fun _ ->
+    rejected "VmHWM: 4096 kB\nVmRSS: 2048 kB\nVmRSS: 2048 kB\n"),
+  Test.test "wrapping decimal count" (fun _ ->
+    rejected "VmHWM: 4096 kB\nVmRSS: 18446744073709551617 kB\n")
+]

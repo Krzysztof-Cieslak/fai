@@ -338,6 +338,14 @@ pub extern "C" fn fai_process_status(value: Value) -> Value {
     values(state.exits.iter().map(|v| option(v.as_ref().map(exit))))
 }
 
+/// Return the open session's original OS process IDs in command order.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_system_child_ids(value: Value) -> Value {
+    let owned = session(value);
+    crate::fai_drop(value);
+    values(owned.child_ids().into_iter().map(|id| integer(i64::from(id))))
+}
+
 /// End the scope, join supervision, and return final exits and all failures.
 #[unsafe(no_mangle)]
 pub extern "C" fn fai_process_close(value: Value) -> Value {

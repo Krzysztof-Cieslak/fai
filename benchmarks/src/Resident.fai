@@ -1,0 +1,40 @@
+module Resident
+
+// Linux reports these fields in 1024-byte units. Read both values at the
+// same pause, without executing any observation code in the child process.
+internal type Rss = { current : Int, peak : Int }
+
+let field name lines =
+  let prefix = String.length name
+  let matches = List.filter (fun line -> String.take prefix line = name) lines
+  match matches with
+  | [line] ->
+    let words =
+      List.filter (fun word ->
+        word <> "") (String.split " " (String.trim (String.drop prefix line)))
+    match words with
+    | [number, "kB"] ->
+      match Int.fromString number with
+      | Some value -> if value > 0 && Int.toString value = number then Some value else None
+      | None -> None
+    | _ -> None
+  | _ -> None
+
+internal parse : String -> Result Rss String
+let parse text =
+  let lines = String.split "\n" text
+  match (field "VmRSS:" lines, field "VmHWM:" lines) with
+  | (Some current, Some peak) ->
+    if current <= peak then
+      Ok { current = current, peak = peak }
+    else
+      Err "current RSS exceeds peak"
+  | _ -> Err "missing or invalid child RSS"
+
+internal observe : Host.App -> ProcessHost.Session -> Result Rss String / { FileSystem, SystemHost.System }
+let observe app session =
+  match app.system.childIds session with
+  | [pid] ->
+    let path = Host.child Path.empty ("/proc/" ++ Int.toString pid ++ "/status")
+    Host.file (app.fs.readFile path) |> Host.bind parse
+  | _ -> Err "expected a single open process for the RSS measurement"

@@ -1072,6 +1072,8 @@ launch, file permissions, streaming file digests and advisory file locks.
 Forwarding replaces the Unix process or waits on Windows. Lock contention
 returns `Ok None`; explicit unlock expires all aliases and final drop releases
 an open lock.
+`SystemHost.childIds` reports the launched child IDs in pipeline order.
+Closing the session expires this view. Process IDs may be reused after exit.
 `SystemHost.monotonicNanos` reads process-relative elapsed time. `LocalHost.Local`
 provides local-domain sockets or named pipes and byte-oriented standard streams.
 Accept and read operations use bounded timeouts; pending and EOF are distinct.
