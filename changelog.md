@@ -15,6 +15,11 @@
   Git receives drive or UNC paths, extensionless build outputs gain `.exe`,
   and relative diagnostic labels use `/` across platforms. Windows daemon
   connections reserve space for a complete write in each direction.
+- `fai daemon stop` reaps idle compiler workers before acknowledging shutdown,
+  releasing their project directories and temporary files. A worker finishing
+  an existing request cannot repopulate the closed pool.
+- Closing the language server during project restoration no longer risks
+  waiting on an uninitialized metadata cache after cancellation.
 - Interactive `fai run --no-daemon` workers share the caller's terminal
   process group. `SystemHost.System` implementations must provide
   `runForeground`, which waits for a child with inherited standard streams.

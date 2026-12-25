@@ -7,7 +7,10 @@ internal opaque type Cell 'a = { channel : Channel 'a, concurrency : Concurrency
 internal create : Concurrency -> 'a -> Cell 'a / { Concurrency }
 let create concurrency initial =
   let channel = concurrency.channel 1
-  let sent = concurrency.send channel initial
+  let sent =
+    // A cancelled send discards the value. Initialize under the same mask
+    // as updates, or a later masked reader would wait forever on an empty cell.
+    Wire.cleanup concurrency (fun _ -> concurrency.send channel initial)
   { channel = channel, concurrency = concurrency }
 
 take : Cell 'a -> 'a / { Concurrency }

@@ -1,0 +1,26 @@
+module HostCellTests
+
+// A restoration can be cancelled between reading the project directory and
+// creating its metadata cache. The empty channel makes cancellation observable
+// before construction regardless of which task is scheduled first.
+restore : Channel Unit -> Unit -> Option Unit * Int * Option Unit / { Concurrency }
+let restore gate _ =
+  let interrupted = stdConcurrency.recv gate
+  let cache = HostCell.create stdConcurrency 41
+  let changed = HostCell.update cache (fun version -> version + 1)
+  (interrupted, HostCell.read cache, stdConcurrency.recv gate)
+
+let stop nursery =
+  let gate = stdConcurrency.channel 1
+  let task = stdConcurrency.spawn nursery (restore gate)
+  let cancelled = stdConcurrency.cancel task
+  stdConcurrency.await task
+
+let cancelled _ =
+  let actual = stdConcurrency.scope stop
+  Expect.isTrue "cache initialized and cancellation restored" (actual = (None, 42, None))
+
+tests : Test.Suite Test.Context { Concurrency }
+let tests = Test.describe "host state" [
+  Test.test "a cancelled restoration can initialize and release its cache" cancelled
+]
