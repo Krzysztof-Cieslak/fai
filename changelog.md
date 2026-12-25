@@ -7,6 +7,9 @@
 - Installed command, editor and package regression suites now run as named
   Fai tests. Run the edit-to-test benchmark with `python3 scripts/benchmark.py
   test_loop` and `FAI_BENCH_COMPILER` set to the installed `bin/fai`.
+  The benchmark supervises one daemon per workspace, so a Windows client
+  exiting cannot stop it. Cold samples include daemon startup. Each sample
+  checks the same process identity and rejects local fallback.
 - Fai prepares the runtime SDK and checks its source and library identities.
   A linked probe reads the archive's actual layout, assertions and allocation
   counters. Builds can reuse the raw runtime and adapter after Fai edits.

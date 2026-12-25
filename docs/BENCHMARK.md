@@ -63,6 +63,13 @@ same checks with pinned OCaml and no publication.
 | `concurrency` | Fai scheduler, task, channel, random contention and TCP/UDP loopback workloads. |
 | `test_loop` | A cold workspace or repeated edits to a synthetic package with one focused or whole-project test request per edit. |
 
+`test_loop` owns a separate daemon process for each workspace. This keeps the
+daemon alive when a measured client exits under Windows Job supervision.
+Cold timings include starting a fresh daemon and the first `fai test`. Warm
+timings include the edit and one client round trip after warm-up. The runner
+checks the daemon's build and process identity, rejects local fallback and
+checks the selected contract count. Verification and shutdown are untimed.
+
 Use `cargo bench --locked -p fai-bench --bench SUITE` with one of the first
 seven names. `python3 scripts/benchmark.py test_loop --test` runs one small
 sample of each edit scenario. The Fai runner emits JSON records with elapsed
