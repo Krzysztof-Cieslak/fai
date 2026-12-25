@@ -319,9 +319,10 @@ compiles the Fai SDK exporter against the freshly built archive and uses
 the resulting SDK to compile the compiler again. The second generation
 builds `compiler/host/client`. `ensure` installs both Fai programs, the
 adapter and the SDK. A bare Cargo build produces only the native components.
-`check-graph` checks the complete Cargo workspace. Its default selection must
-include every member. It resolves optional, build and test dependencies and
-checks local package identities, paths and declared features against
+`check-graph` requires exactly `fai-runtime` and `fai-clif-adapter` in the
+Cargo workspace and its default selection. It resolves optional, build and
+test dependencies and checks local package identities, target source paths
+and declared features against
 [`self_hosted.py`](../scripts/self_hosted.py). Review this inventory when
 introducing a new native library or feature. Keep the `allocation-stats` feature
 for the [measurement SDK](BENCHMARK.md#allocation-evidence).
@@ -348,6 +349,8 @@ python3 scripts/host_tools.py client --fai "$FAI_BOOTSTRAP_TEST_CLIENT" --test
 python3 scripts/host_tools.py client --fai "$FAI_BOOTSTRAP_TEST_CLIENT" --integration
 python3 scripts/host_tools.py installer --fai "$FAI_BOOTSTRAP_TEST_CLIENT" --test
 python3 scripts/host_tools.py sdk --fai "$FAI_BOOTSTRAP_TEST_CLIENT" --test
+python3 scripts/benchmark.py --fai "$FAI_BOOTSTRAP_TEST_CLIENT" --test
+python3 scripts/benchmark.py --fai "$FAI_BOOTSTRAP_TEST_CLIENT" --integration  # Linux
 ```
 
 The [installed tools](../compiler/README.md#installed-tools) are compiled
@@ -548,7 +551,7 @@ always builds fresh archives.
 Cross-platform Rust builds derive Cargo package and target selectors from the
 existing `cross-os` filter in `.config/nextest.toml` and `cargo metadata`.
 Selected packages retain their test targets; named integration binaries select
-their owning packages. Excluded property-test binaries need not be compiled.
+their owning packages. Native properties are identified by their module paths.
 Cargo's target-name selectors are shared across selected packages, so same-named
 targets and required support binaries may still build, but the unchanged nextest
 filter decides which tests run. Unknown selector syntax or missing targets fails

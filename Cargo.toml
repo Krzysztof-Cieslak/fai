@@ -3,8 +3,6 @@ resolver = "3"
 members = [
     "crates/fai-clif-adapter",
     "crates/fai-runtime",
-    "crates/fai-bench-workloads",
-    "crates/fai-bench",
 ]
 
 [workspace.package]
@@ -47,7 +45,7 @@ rcgen = "0.13"
 blake3 = "1"
 # Portable compiler-bundle source fingerprints (also computed by Python tooling).
 sha2 = "0.10"
-# Lossless compression for retained benchmark snapshots.
+# Independent compression test oracle and runtime codec support.
 flate2 = "1"
 miniz_oxide = { version = "0.9.1", features = ["serde"] }
 crc32fast = "1"
@@ -63,8 +61,6 @@ regex = "1.13.1"
 regex-automata = "0.4.16"
 regex-syntax = "0.8.11"
 memchr = "2.8"
-# UTF-8 paths (clean JSON, no lossy conversion). `serde1` for wire params.
-camino = { version = "1", features = ["serde1"] }
 # Cross-platform local IPC (unix sockets / Windows named pipes), safe API.
 interprocess = "2"
 # Unix process control: setsid (daemon detachment), kill, setrlimit.
@@ -80,9 +76,6 @@ wait-timeout = "0.2"
 tempfile = "3"
 # Property-based (generative) testing.
 proptest = "1"
-# Microbenchmark harness (lean; throughput counters). Wall-clock benches are for
-# local profiling — CI gates performance via the deterministic guard tests.
-divan = "0.1"
 # Native code generation backend: Cranelift, plus object emission and the
 # target triple. Pinned together; JIT and AOT share one codegen path.
 cranelift-codegen = "0.132"
@@ -97,7 +90,6 @@ libloading = "0.8"
 
 # Internal crates (path deps, versions inherited from the workspace).
 fai-runtime = { path = "crates/fai-runtime" }
-fai-bench-workloads = { path = "crates/fai-bench-workloads" }
 
 # Lints denied workspace-wide.
 # Inherited by each crate via `[lints] workspace = true`.

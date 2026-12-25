@@ -55,6 +55,9 @@
 
 ### Changed
 
+- The Cargo workspace now contains only `fai-runtime` and `fai-clif-adapter`.
+  `check-graph` rejects targets outside their owning crate. Use
+  `python3 scripts/benchmark.py SUITE` for the former Cargo benchmarks.
 - Native test selection now partitions property tests by module path.
   The cross-platform test planner flags exclusions for removed binaries.
 - The launcher and version manager are written in Fai. They read existing
