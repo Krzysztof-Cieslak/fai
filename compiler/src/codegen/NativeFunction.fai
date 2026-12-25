@@ -250,7 +250,7 @@ let permanent known binding =
   match binding.op with
   | Anf.Native (DataOp.TagInteger DataOp.Proven) _ | Anf.Native (DataOp.TagInteger DataOp.Shadow) _ ->
     Set.insert binding.id known
-  | Anf.Native (DataOp.ImmediateCompare _) _ -> Set.insert binding.id known
+  | Anf.Native (DataOp.ImmediateCompare _ | DataOp.TextClass) _ -> Set.insert binding.id known
   | Anf.Native (DataOp.Structural op _) _ ->
     if op = "compare" then known else Set.insert binding.id known
   | Anf.EmptyOption | Anf.Immediate _ | Anf.StringValue _ | Anf.GlobalValue _ | Anf.Closure _ [] | Anf.Compare _ _ _ ->

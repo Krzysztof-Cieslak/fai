@@ -1,0 +1,30 @@
+module TextValidation
+
+let scan bytes i =
+  if i = Bytes.length bytes then
+    i
+  else
+    let b = Bytes.unsafeGet i bytes
+    if b < 32 || b = 34 || b = 92 then i else scan bytes (i + 1)
+
+let inspect text =
+  let bytes = Bytes.fromString text
+  let end = scan bytes 0
+  if end = Bytes.length bytes then 1 else 0 - end
+
+let repeated text count total =
+  if count = 0 then total else repeated text (count - 1) (total + inspect text)
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let print value = rt.console.writeLine (Int.toString value)
+  let line = String.joinArray "" (Array.repeat 100 "λ")
+  let view = String.substring 1 100 ("\n" ++ line ++ "\\")
+  let _ = print (inspect "")
+  let _ = print (inspect "\u{0}ok")
+  let _ = print (inspect "a\nb")
+  let _ = print (inspect "λ😀\"")
+  let _ = print (inspect "a\\b")
+  let _ = print (inspect (view ++ "\t"))
+  let _ = print (repeated view 20000 0)
+  print (String.length view)

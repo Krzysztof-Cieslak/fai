@@ -1,0 +1,152 @@
+module ByteScan
+
+// A forward scan that returns the first excluded byte can also answer
+// whether a whole UTF-8 string belongs to the class. Keep the exact offset
+// and the owned Bytes conversion on the branch that needs them.
+internal type Mask = Int * Int * Int * Int
+
+internal type Use =
+  | Test
+  | Choose Int Int (List Functional.Arm)
+
+internal type Plan = { scan : Global.Name, source : Int, use : Use }
+
+let node body id = Dict.get (FunctionalOptimize.bare body id) body.nodes
+
+let local body slot id = node body id = Some (Functional.Local slot)
+
+let number body n id = node body id = Some (Functional.Constant (Functional.Number n))
+
+let length body bytes id =
+  match node body id with
+  | Some (Functional.Application head [base]) ->
+    FunctionalOptimize.direct body head = Some (Global.name "Bytes" "length") && local body bytes base
+  | _ -> false
+
+let finished body bytes index test =
+  match node body test with
+  | Some (Functional.Binary "=" at end) -> local body index at && length body bytes end
+  | _ -> false
+
+let bits base symbol n =
+  let below = if n <= base then 0 else if n >= base + 64 then -1 else Int.shiftLeft 1 (n - base) - 1
+  let equal = if n < base || n >= base + 64 then 0 else Int.shiftLeft 1 (n - base)
+  match symbol with
+  | "<" -> Some below
+  | "<=" -> Some (Int.or below equal)
+  | "=" -> Some equal
+  | "<>" -> Some (Int.complement equal)
+  | ">=" -> Some (Int.complement below)
+  | ">" -> Some (Int.complement (Int.or below equal))
+  | _ -> None
+
+// Only total comparisons on the current byte may be combined. In
+// particular a short-circuited call or arithmetic trap must stay in place.
+let predicate body slot base id =
+  match node body id with
+  | Some (Functional.Binary op x y) ->
+    if op = "&&" || op = "||" then
+      match (predicate body slot base x, predicate body slot base y) with
+      | (Some a, Some b) -> Some (if op = "&&" then Int.and a b else Int.or a b)
+      | _ -> None
+    else
+      match (node body x, node body y) with
+      | (Some (Functional.Local use), Some (Functional.Constant (Functional.Number n))) ->
+        if use = slot then bits base op n else None
+      | _ -> None
+  | _ -> None
+
+let advances body bytes index id =
+  match node body id with
+  | Some (Functional.Application head [base, step]) ->
+    match node body step with
+    | Some (Functional.Binary "+" i one) ->
+      FunctionalOptimize.direct body head = Some body.id && local body bytes base && local body index i && number body 1 one
+    | _ -> false
+  | _ -> false
+
+let scan body bytes index slot load test =
+  match (node body load, node body test) with
+  | (Some (Functional.Application head [i, base]), Some (Functional.Branch stop result step)) ->
+    if FunctionalOptimize.direct body head = Some (Global.name "Bytes" "unsafeGet") && local body bytes base && local body index i && local body index result && advances body bytes index step then
+      let word start = Option.map Int.complement (predicate body slot start stop)
+      match (word 0, word 64, word 128, word 192) with
+      | (Some a, Some b, Some c, Some d) -> Some (a, b, c, d)
+      | _ -> None
+    else
+      None
+  | _ -> None
+
+internal summary : FunctionInfo.Typed -> Option Mask
+let summary typed =
+  let body = typed.body
+  let scheme = Poly.function [Poly.atom "Bytes", Poly.int] Poly.pure Poly.int
+  if typed.signature.scheme <> scheme || Dict.size body.nodes > 64 then
+    None
+  else
+    match (body.parameters, node body body.root) with
+    | ([Functional.Pattern _ (Functional.Bind bytes), Functional.Pattern _ (Functional.Bind index)], Some (Functional.Branch test result more)) ->
+      if finished body bytes index test && local body index result then
+        match node body more with
+        | Some (Functional.Sequence [{ body = load, pattern = Functional.Pattern _ (Functional.Bind slot) }] tail) ->
+          scan body bytes index slot load tail
+        | _ -> None
+      else
+        None
+    | _ -> None
+
+let independent body bytes index fuel pending =
+  match pending with
+  | [] -> true
+  | id :: rest ->
+    if fuel <= 0 then
+      false
+    else
+      match Dict.get id body.nodes with
+      | Some (Functional.Local slot) ->
+        slot <> bytes && slot <> index && independent body bytes index (fuel - 1) rest
+      | Some (Functional.External _ _) | None -> false
+      | Some op ->
+        independent body bytes index (fuel - 1) (List.append (Functional.children op) rest)
+
+let call body bytes convert read use =
+  match (node body convert, node body read) with
+  | (Some (Functional.Application from [text]), Some (Functional.Application head [base, zero])) ->
+    match (node body text, FunctionalOptimize.direct body head) with
+    | (Some (Functional.Local _), Some id) ->
+      let conversion = FunctionalOptimize.direct body from = Some (Global.name "Bytes" "fromString")
+      if id.scope = body.id.scope && id <> body.id && conversion && local body bytes base && number body 0 zero then
+        Some { scan = id, source = text, use = use }
+      else
+        None
+    | _ -> None
+  | _ -> None
+
+// Starting at zero and advancing only below length makes every checked
+// byte read safe. Ordinary calls at arbitrary indices keep the original loop.
+internal candidate : FunctionalOptimize.Options -> FunctionInfo.Typed -> Option Plan
+let candidate controls typed =
+  let body = typed.body
+  if controls.native && controls.loops && controls.fusion && controls.inline && Dict.member (Global.name "Bytes" "fromString") typed.targets && Dict.size body.nodes <= 256 then
+    match node body body.root with
+    | Some (Functional.Sequence bindings last) ->
+      match bindings with
+      | [{ body = convert, pattern = Functional.Pattern _ (Functional.Bind bytes) }] ->
+        match node body last with
+        | Some (Functional.Binary "=" read end) ->
+          if length body bytes end then call body bytes convert read Test else None
+        | _ -> None
+      | [{ body = convert, pattern = Functional.Pattern _ (Functional.Bind bytes) }, { body = read, pattern = Functional.Pattern _ (Functional.Bind index) }] ->
+        match node body last with
+        | Some (Functional.Branch test yes no) ->
+          let unused site = independent body bytes index 256 [site]
+          if finished body bytes index test && unused yes then
+            let deferred = if unused no then [] else bindings
+            call body bytes convert read (Choose yes no deferred)
+          else
+            None
+        | _ -> if finished body bytes index last then call body bytes convert read Test else None
+      | _ -> None
+    | _ -> None
+  else
+    None

@@ -18,6 +18,9 @@ Fai uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Growing a `String` avoids a separate memory mapping when only its spare
   capacity would take the allocation to 16 KiB or more.
+- Native code can check a `String` against a byte class directly when a
+  forward scan of `Bytes.fromString` tests whether every byte matches.
+  A successful check avoids the temporary byte buffer.
 - On Unix, consecutive tasks can reuse up to 32 completed coroutine stacks.
   The scheduler releases all spare stacks when the last task finishes.
 - The network reactor batches worker notifications for ready sockets and

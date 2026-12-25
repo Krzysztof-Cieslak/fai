@@ -1896,6 +1896,10 @@ scalar bounds, and contains no HTTP-specific rules or cross-request state.
 Whole-string validation borrows UTF-8 bytes directly from text or a slice,
 with four raw mask words. HTTP defines the accepted sets for tokens, values
 and request targets; empty values are allowed, empty tokens and targets fail.
+An eligible same-file byte scan starts at zero, advances by one and stops
+at the first excluded byte or the end. Comparing that offset with the UTF-8
+length of a converted String can test the String directly. A branch that
+requires the rejected byte or its position retains the original operations.
 Incoming heads validate UTF-8 before interpreting the request line or fields.
 After byte parsing, a uniquely owned head transfers into its retained header
 text instead of being copied; shared inputs retain ordinary value semantics.

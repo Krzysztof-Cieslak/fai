@@ -1267,8 +1267,28 @@ let parameterCounts typed fn =
     let pairs = List.zip (List.drop offset fn.arguments) inputs
     { fn with counts = List.foldl remember Dict.empty pairs }
 
-lower : Context -> Int -> List Int -> List Functional.Pattern -> Int -> Result (Anf.Function * Dict Global.Name Anf.Function) String
-let lower ctx index captures params root =
+internal type TextCheck = Option (ByteScan.Plan * ByteScan.Mask)
+
+let checkText ctx locals dest site plan mask builder =
+  let (a, b, c, d) = mask
+  let (text, first) = value ctx locals plan.source builder
+  let literal n state = Anf.add site Anf.Raw (Anf.Literal n) state
+  let (x, second) = literal a first
+  let (y, third) = literal b second
+  let (z, fourth) = literal c third
+  let (w, fifth) = literal d fourth
+  let (test, checked) = NativeRule.emit site DataOp.TextClass [text, x, y, z, w] fifth
+  match plan.use with
+  | ByteScan.Test -> deliver ctx dest site test checked
+  | ByteScan.Choose success failure deferred ->
+    let (yes, t) = Anf.reserve [] checked
+    let (no, f) = Anf.reserve [] t
+    let good = into ctx locals dest success (Anf.enter yes (Anf.branch test yes no f))
+    let (more, fallback) = bindings ctx locals deferred (Anf.enter no good)
+    into ctx more dest failure fallback
+
+lower : Context -> Int -> List Int -> List Functional.Pattern -> Int -> TextCheck -> Result (Anf.Function * Dict Global.Name Anf.Function) String
+let lower ctx index captures params root scan =
   let count = List.length captures
   let builder = Anf.begin (List.append (Anf.words count) ctx.shape.inputs)
   let slots = builder.current.params
@@ -1285,7 +1305,10 @@ let lower ctx index captures params root =
   let outer = Dict.fromList (List.zip slots (List.append env (List.take prefix inputs)))
   let (locals, next) =
     MatchLower.parameters (matching active) outer params (List.drop prefix inputs) ready
-  let completed = into active locals result root next
+  let completed =
+    match scan with
+    | Some (plan, mask) -> checkText active locals result root plan mask next
+    | None -> into active locals result root next
   let final = Anf.finish Anf.Trap (Anf.enter failure completed)
   let complete fn =
     let known = if index < 0 then parameterCounts ctx.typed fn else fn
@@ -1322,7 +1345,7 @@ let lift ctx index info acc =
     Result.map (fun result ->
       match result with
       | (fn, _) ->
-        Dict.insert index fn functions) (lower nested index info.captures info.parameters info.body)
+        Dict.insert index fn functions) (lower nested index info.captures info.parameters info.body None)
 
 let merge _ helper targets = Dict.union helper.targets targets
 
@@ -1367,7 +1390,7 @@ let relocate ctx used index method previous =
 
 internal definition : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> FunctionInfo.Typed -> Result Anf.Definition String
 let definition options helpers typed =
-  specialize options helpers Dict.empty Dict.empty Dict.empty Set.empty typed
+  specialize options helpers Dict.empty Dict.empty Dict.empty Set.empty None typed
 
 // A scalar entry may call another generated level, or inline a leaf. Emit
 // only members still reachable from actual calls, including a call in
@@ -1384,7 +1407,7 @@ let members options family pending def =
       if Dict.member id def.generated then
         members options family rest def
       else
-        match specialize options family.leaves Dict.empty Dict.empty Dict.empty Set.empty typed with
+        match specialize options family.leaves Dict.empty Dict.empty Dict.empty Set.empty None typed with
         | Err reason -> Err reason
         | Ok variant ->
           let next = { def with
@@ -1393,10 +1416,10 @@ let members options family pending def =
           }
           members options family (List.append (CallFacts.calls variant) rest) next
 
-internal family : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> ScalarVariants.Family -> Result Anf.Definition String
-let family options helpers factories producers wrappers totals variants =
+internal family : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> TextCheck -> ScalarVariants.Family -> Result Anf.Definition String
+let family options helpers factories producers wrappers totals scan variants =
   let available = Dict.union variants.leaves helpers
-  match specialize options available factories producers wrappers totals variants.caller with
+  match specialize options available factories producers wrappers totals scan variants.caller with
   | Err reason -> Err reason
   | Ok def ->
     if Dict.isEmpty variants.members then
@@ -1451,12 +1474,12 @@ let repeated options typed loop helpers step =
     }
   Result.map definition (RepeatedMap.lower options typed loop transition)
 
-specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> FunctionInfo.Typed -> Result Anf.Definition String
-let specialize options helpers factories producers wrappers totals source =
+specialize : FunctionalOptimize.Options -> FunctionalOptimize.Helpers -> DictionaryChoice.Table -> FunctionalOptimize.Helpers -> NativeRule.Wrappers -> Set Global.Name -> TextCheck -> FunctionInfo.Typed -> Result Anf.Definition String
+let specialize options helpers factories producers wrappers totals scan source =
   let typed = FunctionAliases.expose (ChunkFold.expose options source)
   let ctx = context options helpers factories producers wrappers totals typed
   let lambdas = ctx.lambdas
-  match lower ctx (-1) [] typed.body.parameters typed.body.root with
+  match lower ctx (-1) [] typed.body.parameters typed.body.root scan with
   | Err message -> Err message
   | Ok (entry, generated) ->
     let own = Dict.foldl (lift ctx) (Ok Dict.empty) lambdas

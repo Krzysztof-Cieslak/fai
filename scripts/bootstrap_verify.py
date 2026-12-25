@@ -34,6 +34,7 @@ def scalar_answers():
 
 
 CASES = {
+    "TextValidation": ("1\n0\n-1\n-6\n-1\n-200\n20000\n100\n", "no-fusion"),
     "PermanentCalls": ("840000\n42\n43\n44\n", "no-static"),
     "TreeRotations": ("393984\n393984\n393984\n", "no-tokens"),
     "CursorOwners": ("-1\n-1\n9223372036854775807\n99999\n80000\n60000\n1\n2893\n2894\n"
@@ -164,7 +165,12 @@ def controls(name, enabled, disabled):
     check(enabled["signatures"] == disabled["signatures"] and enabled["locals"] == disabled["locals"],
           f"{name}: control changed inference")
     savings = disabled["counters"]["allocations"] - enabled["counters"]["allocations"]
-    if name == "PermanentCalls":
+    if name == "TextValidation":
+        on = enabled["native"]["TextValidation.inspect"]["imports"]
+        off = disabled["native"]["TextValidation.inspect"]["imports"]
+        check("fai_string_bytes_all_table" in on and "fai_string_bytes_all_table" not in off
+              and savings >= 20_000, "valid text must avoid allocating the UTF-8 buffer")
+    elif name == "PermanentCalls":
         partials = disabled["counters"]["partialAllocations"] - enabled["counters"]["partialAllocations"]
         check(partials >= 20_000 and savings >= 60_000, "permanent closures or their saved arguments allocated")
         for member in ("fixed", "eight", "nested"):
