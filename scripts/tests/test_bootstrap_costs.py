@@ -9,6 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bootstrap_costs as costs
+import bootstrap_verify as verify
 
 
 class CostControls(unittest.TestCase):
@@ -80,3 +81,107 @@ class CostControls(unittest.TestCase):
                                        "message": "the workload did not release all of its owners"})
         with self.assertRaisesRegex(ValueError, "unexpected failure"):
             self.detect()
+
+
+class NativeControls(unittest.TestCase):
+    def rotations(self, supplied, cost):
+        def entry(arity):
+            return {"entry": {"params": ["i64"] * (arity + int(supplied))}}
+        return {"native": {"Dict.balance": entry(4), "Set.balance": entry(3)},
+                "signatures": "t", "locals": "l", "counters": {"allocations": cost}}
+
+    def test_both_tree_shapes_recycle_the_rotated_children(self):
+        verify.controls("TreeRotations", self.rotations(True, 3148), self.rotations(False, 9706))
+
+    def test_receiving_a_token_without_recycling_the_children_fails(self):
+        with self.assertRaisesRegex(ValueError, "projected nodes"):
+            verify.controls("TreeRotations", self.rotations(True, 5654), self.rotations(False, 9706))
+
+    def test_tree_storage_must_cross_the_actual_call_boundary(self):
+        with self.assertRaisesRegex(ValueError, "caller-provided"):
+            verify.controls("TreeRotations", self.rotations(False, 3148), self.rotations(False, 9706))
+
+    def test_count_loop_survives_materializing_its_input(self):
+        enabled = {"native": {"Ranges.count$loop$10": {}, "Ranges.length$loop$12": {}},
+                   "counters": {"allocations": 400061}, "signatures": "t", "locals": "l"}
+        disabled = {**enabled, "native": {"List.map": {}, "List.filter": {}, "List.range": {},
+                                           "Ranges.length$loop$12": {}},
+                    "counters": {"allocations": 450069}}
+        verify.controls("Ranges", enabled, disabled)
+
+    def wide_fields(self):
+        def sample(reuse):
+            main = {"imports": ["fai_make_data_scalar", "fai_apply_n", "fai_box_float"]}
+            read = {"entry": {"params": ["i64"] * (2 if reuse else 1)},
+                    "imports": ["fai_marshal_float", "fai_reuse" if reuse else "fai_make_data"]}
+            return {"native": {"WideFields.main": main, "WideFields.read": read},
+                    "counters": {"allocations": 49}, "signatures": "t", "locals": "l"}
+        return sample(True), sample(False)
+
+    def test_wide_constructor_crosses_the_bitmap_boundary(self):
+        source = (Path(__file__).resolve().parents[2] / "bootstrap/fixtures/qualification/WideFields.fai").read_text()
+        declaration, = (line for line in source.splitlines() if line.startswith("  | Packet Float "))
+        self.assertEqual(declaration.split()[2:], ["Float", "'a", *(["Unit"] * 61), "Float", "Float", "'a"])
+        verify.controls("WideFields", *self.wide_fields())
+
+    def test_wide_first_class_call_must_reach_apply(self):
+        fast, slow = self.wide_fields()
+        fast["native"]["WideFields.main"]["imports"].remove("fai_apply_n")
+        with self.assertRaisesRegex(ValueError, "first-class"):
+            verify.controls("WideFields", fast, slow)
+
+    def test_wide_projection_cannot_box_the_raw_field(self):
+        fast, slow = self.wide_fields()
+        slow["native"]["WideFields.read"]["imports"].append("fai_box_float")
+        with self.assertRaisesRegex(ValueError, "reboxing"):
+            verify.controls("WideFields", fast, slow)
+
+    def test_wide_result_control_has_no_reuse_slot(self):
+        fast, slow = self.wide_fields()
+        slow["native"]["WideFields.read"]["entry"]["params"].append("i64")
+        with self.assertRaisesRegex(ValueError, "reuse control"):
+            verify.controls("WideFields", fast, slow)
+
+    def owned_results(self):
+        def entry(width):
+            return {"entry": {"returns": ["i64"] * width, "tail": width > 2}}
+        sizes = {"words": 8, "choose": 4, "both": 3, "pair": 2}
+        enabled = {"native": {f"OwnedReturns.{k}": entry(n) for k, n in sizes.items()},
+                   "counters": {"allocations": 30}, "signatures": "t", "locals": "l"}
+        disabled = {**enabled, "native": {key: entry(1) for key in enabled["native"]},
+                    "counters": {"allocations": 200030}}
+        return enabled, disabled
+
+    def test_direct_owned_group_and_boxed_control(self):
+        verify.controls("OwnedReturns", *self.owned_results())
+
+    def test_private_register_group_must_use_the_private_convention(self):
+        enabled, disabled = self.owned_results()
+        enabled["native"]["OwnedReturns.words"]["entry"]["tail"] = False
+        with self.assertRaisesRegex(ValueError, "OwnedReturns.words"):
+            verify.controls("OwnedReturns", enabled, disabled)
+
+    def test_unboxed_signature_alone_cannot_prove_payload_elimination(self):
+        enabled, disabled = self.owned_results()
+        disabled["counters"]["allocations"] = 100030
+        with self.assertRaisesRegex(ValueError, "allocation savings"):
+            verify.controls("OwnedReturns", enabled, disabled)
+
+    def test_private_edit_must_change_its_emitted_caller(self):
+        baseline = {"output": {"signatures": "t", "objects": {"M.f": {"object": "original"}},
+                               "executable": "before"}}
+        control = deepcopy(baseline)
+        control["output"]["executable"] = "after"
+        control["output"]["objects"]["M.f"]["object"] = "updated"
+        with self.assertRaisesRegex(ValueError, "unexpected changed objects"):
+            verify.changed_definition(baseline, control, "M.other")
+
+    def test_diagnostic_control_selects_the_written_module_name_once(self):
+        path = Path(__file__).resolve().parents[2] / "compiler/src/types/FunctionalQueries.fai"
+        source = path.read_bytes()
+        old, new = verify.MISSING_EDIT
+        self.assertEqual(source.count(old), 1)
+        self.assertNotIn(new, source)
+        edited = source.replace(old, new)
+        self.assertIn(b'missing "FAI2008" ("no module named `" ++ id.scope', edited)
+        self.assertIn(new, edited.split(b"let qualifiedIssue ", 1)[1].split(b"\nlocated :", 1)[0])

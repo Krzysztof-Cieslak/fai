@@ -442,9 +442,10 @@ therefore regenerate a loop without replacing the caller's machine code.
 
 Additional controls are `no-native`, `no-spread`, `no-bounds`,
 `shadow-bounds`, `no-collections`, `no-callbacks`, `no-fusion` and
-`no-map-reuse`. Run `python3 scripts/bootstrap.py data` from the repository
-root for the native comparisons. `data` keeps the restricted Prelude and
-Console entry for those comparisons.
+`no-map-reuse`. Run `fai --no-local --frozen -C compiler test
+tests/OptimizationControlTests.fai` for the individual settings. See
+[native controls](../bootstrap/README.md#choosing-an-optimization-test)
+for instruction and allocation checks.
 
 ## Compiler services
 
@@ -536,9 +537,9 @@ This extension is private to the experimental compiler.
 Computed local data and destructuring bindings stay monomorphic. A later
 constraint on the stored value can establish an earlier projection's layout
 even when the two uses are in different match arms.
-The [structural type comparison](../bootstrap/README.md#comparing-the-compilers-own-types)
-checks every compiler definition and local binding, including repeated names
-and pattern aliases. It records exactly where generalization changes a local
+The [historical type comparison](https://github.com/Krzysztof-Cieslak/fai/blob/0075b33b5725de679e6591b7d5aba711d0ebabf8/bootstrap/README.md#comparing-the-compilers-own-types)
+checked every compiler definition and local binding, including repeated names
+and pattern aliases. It recorded where generalization changed a local
 environment or private scheme.
 
 Direct options use the payload as the `Some` value. `None` is an immediate
@@ -690,8 +691,10 @@ the table occurs inside a collection. Tuple combinators support two through
 four elements. Expansion is bounded to 128 applied types, 64 alternatives
 per union, 32 fields per alternative or record, and 1,024 graph entries
 and edges. Unsupported generators, uninhabited types and ambiguous overrides
-fail individually. Run `python3 scripts/bootstrap.py services` to exercise
-the compiler, native controls, and successful and failing worker cases.
+fail individually. Run `fai --no-local --frozen -C compiler test
+tests/ContractTests.fai` for the compiler's contract handling. The
+[execution checks](../scripts/compiler_tests.py) also run library contracts,
+samples and native programs.
 
 ### Workspace service
 

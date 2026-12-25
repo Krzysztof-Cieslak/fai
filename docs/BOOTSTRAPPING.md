@@ -95,8 +95,8 @@ collection and linking order must remain deterministic.
 
 ## 0. Reference implementation and measurements
 
-See [Compiler development tools](../bootstrap/README.md) for the seed,
-private package checks, SDK and reference commands.
+See the [historical comparison guide](https://github.com/Krzysztof-Cieslak/fai/blob/0075b33b5725de679e6591b7d5aba711d0ebabf8/bootstrap/README.md)
+for the original Rust seed, private package checks, SDK and reference commands.
 
 1. Pin an exact Rust seed revision, compiler inputs, Rust toolchain, lockfile,
    target and profile. Rebuild or verify the seed using the existing
@@ -373,6 +373,11 @@ discrepancy.
 
 ### Comparing compiler design tests
 
+The Rust replay procedures below describe the original qualification.
+Use the [matching revision](https://github.com/Krzysztof-Cieslak/fai/tree/0075b33b5725de679e6591b7d5aba711d0ebabf8)
+for those commands. Current development uses the [Fai suites and independent
+controls](../bootstrap/README.md#choosing-an-optimization-test).
+
 Run every Rust library test, including properties, in `fai-db`, `fai-syntax`,
 `fai-fmt`, `fai-resolve`, `fai-types`, `fai-core`, `fai-rc`, `fai-codegen` and
 `fai-contracts`. Record the original input and the facts each test checks.
@@ -402,7 +407,7 @@ in disjoint inventories. The [comparison guide](../bootstrap/README.md#comparing
 describes which checks exercise the implementation directly and how to replay
 the evidence.
 
-Check [ownership coverage](../bootstrap/README.md#perceus-coverage) against
+Check [ownership coverage](https://github.com/Krzysztof-Cieslak/fai/blob/0075b33b5725de679e6591b7d5aba711d0ebabf8/bootstrap/README.md#perceus-coverage) against
 libtest discovery, including generated tests and child processes. Retain
 original allocation and object-reader differences alongside their controls.
 Check the [published Rust release](../bootstrap/RELEASE_COMPARISON.md) as a

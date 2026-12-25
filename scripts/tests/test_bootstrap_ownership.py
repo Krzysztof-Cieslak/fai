@@ -1,0 +1,485 @@
+"""Validate the ownership projection used to compare compiler generations."""
+
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bootstrap_ownership as ownership
+
+
+class InheritedWidthTests(unittest.TestCase):
+    def setUp(self):
+        self.read = ["eval", 3, 10, ["field", 1, 2], [1], None]
+        self.first = {"label": 0, "inherited": [], "steps": [self.read], "exit": ["branch", 4, 1, 4]}
+        self.middle = {"label": 1, "inherited": [1, 3], "steps": [], "exit": ["branch", 5, 2, 4]}
+        self.last = {"label": 2, "inherited": [1, 3], "steps": [["reset", 1]],
+                     "exit": ["link", [[6, 1]], [3]]}
+        self.blocks = {0: self.first, 1: self.middle, 2: self.last}
+
+    def width(self):
+        return ownership.inherited_width(self.blocks, self.last, 1)
+
+    def test_projection_in_a_dominating_branch_supplies_the_size(self):
+        self.assertEqual(self.width(), 2)
+        tokens = {}
+        operations = list(ownership.steps(self.last, {1: "word"}, {1}, {}, tokens, self.blocks))
+        self.assertEqual(operations, [{"reset": [1, ownership.RESET + 1]}])
+        self.assertEqual(tokens, {ownership.RESET + 1: 2})
+
+    def test_the_owner_must_be_live_across_every_intermediate_branch(self):
+        self.middle["inherited"] = [3]
+        with self.assertRaisesRegex(ValueError, "projected owner"):
+            self.width()
+
+    def test_an_unproven_join_cannot_reset_a_cell(self):
+        self.first["exit"][-1] = 2
+        with self.assertRaisesRegex(ValueError, "projected owner"):
+            self.width()
+
+    def test_both_sides_of_the_same_branch_are_still_a_join(self):
+        self.middle["exit"][-1] = 2
+        with self.assertRaisesRegex(ValueError, "projected owner"):
+            self.width()
+
+    def test_a_jump_is_not_an_inherited_branch_argument(self):
+        self.middle["exit"] = ["jump", 2, [1]]
+        with self.assertRaisesRegex(ValueError, "projected owner"):
+            self.width()
+
+    def test_a_projection_on_a_different_value_cannot_establish_the_width(self):
+        self.read[4] = [3]
+        with self.assertRaisesRegex(ValueError, "projected owner"):
+            self.width()
+
+    def test_width_conflicts_are_not_silently_resolved(self):
+        self.first["steps"].append(["eval", 7, 11, ["field", 0, 3], [1], None])
+        with self.assertRaisesRegex(ValueError, "inconsistent inherited"):
+            self.width()
+
+    def test_the_proof_walk_is_bounded_even_for_a_cycle(self):
+        self.first["exit"] = ["trap"]
+        self.last["exit"] = ["branch", 3, 1, 4]
+        with self.assertRaisesRegex(ValueError, "projected owner"):
+            self.width()
+
+
+class OwnerPredicateTests(unittest.TestCase):
+    def setUp(self):
+        self.first = ["eval", 3, 10, ["native", ["slice"]], [0, 1, 2], None]
+        self.last = ["eval", 4, 11, ["native", ["sliceOwned"]], [0, 1, 2], None]
+        self.registers = {0: "int", 1: "int", 2: "word", 3: "word", 4: "word"}
+
+    def test_slice_ownership_changes_only_the_buffer_loan(self):
+        for_op = ownership.access(self.first[3], self.first[4], {})
+        self.assertEqual(for_op, [False, False, True])
+        self.assertEqual(ownership.access(self.last[3], self.last[4], {}), [False] * 3)
+
+    def test_invalid_slice_bound_layout(self):
+        with self.assertRaisesRegex(ValueError, "raw bounds"):
+            ownership.group(self.last[3], [2, 1, 0], "word", self.registers)
+
+    def test_native_result_has_one_owner_and_a_separate_tag(self):
+        op = ["native", ["regexSliceParts"]]
+        ownership.group(op, [2, 3, 4], "result", self.registers)
+        self.assertEqual(ownership.access(op, [2, 3, 4], {}), [True, False, False])
+        with self.assertRaisesRegex(ValueError, "owned payload"):
+            ownership.group(op, [2, 3, 4], "word", self.registers)
+
+
+class PayloadGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.bit = ["eval", 2, 1, ["native", ["payloadBit"]], [1], None]
+        self.flag = ["eval", 4, 1, ["compare", "="], [3, 2], None]
+        self.blocks = {
+            0: {"steps": [self.bit, ["eval", 3, 1, ["literal", 0], [], None], self.flag],
+                "exit": ["branch", 4, 1, 2]},
+            1: {"steps": [["eval", 5, 2, ["native", ["payloadInt"]], [1], None]],
+                "inherited": [1], "exit": ["return", 5]},
+            2: {"steps": [], "exit": ["trap"]},
+        }
+
+    def test_success_only(self):
+        ownership.payload_guards(self.blocks)
+        self.assertEqual(ownership.access(self.bit[3], self.bit[4], {}), [True])
+
+    def test_no_other_way_into_a_load(self):
+        self.blocks[2]["exit"] = ["jump", 1, []]
+        with self.assertRaisesRegex(ValueError, "unguarded result payload"):
+            ownership.payload_guards(self.blocks)
+
+    def test_check_the_same_owner(self):
+        self.bit[4] = [0]
+        with self.assertRaisesRegex(ValueError, "payload discriminator"):
+            ownership.payload_guards(self.blocks)
+
+    def test_inverted_guard(self):
+        self.flag[3] = ["compare", "<>"]
+        with self.assertRaisesRegex(ValueError, "payload discriminator"):
+            ownership.payload_guards(self.blocks)
+
+
+class ReleaseEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.array = app("Array", app("Bool"))
+        self.view = {"signature": [1, app("->", self.array, app("!"), app("Unit")), app("!"), "public"],
+                     "boxed": []}
+        self.fn = {"parameters": [4], "registers": [[4, "word"]], "counts": [[4, "arrayLeaf"]]}
+
+    def test_an_immediate_buffer_needs_no_child_releases(self):
+        ownership.check_parameters(self.view, self.fn)
+
+    def test_a_full_width_element_needs_a_child_scan(self):
+        self.view["signature"][1][2][0] = app("Array", app("Int"))
+        with self.assertRaisesRegex(ValueError, "wrong release"):
+            ownership.check_parameters(self.view, self.fn)
+
+    def test_an_outer_buffer_owns_its_child_buffers(self):
+        self.view["signature"][1][2][0] = app("Array", self.array)
+        with self.assertRaisesRegex(ValueError, "wrong release"):
+            ownership.check_parameters(self.view, self.fn)
+
+    def test_slot_classes_use_canonical_label_order(self):
+        record = app("#=a,b,c", app("Int"), app("Bool"), var(4))
+        self.assertEqual(ownership.parameter_class(record, []), ["fixed", "int", "immediate", "dynamic"])
+
+    def test_option_markers_have_distinct_layouts(self):
+        ownership.group(["optionCast"], [0], "pointerOption", {0: "option"})
+        with self.assertRaisesRegex(ValueError, "option conversion"):
+            ownership.group(["optionCast"], [0], "pointerOption", {0: "word"})
+
+
+def var(n):
+    return ["parameter", n]
+
+
+def app(name, *args):
+    return ["apply", name, list(args)]
+
+
+class SlotTransferTests(unittest.TestCase):
+    def setUp(self):
+        self.take = ["eval", 4, 0, ["native", ["takeSlot", "uniform", "proven"]], [3, 0], None]
+        self.put = ["eval", 5, 0, ["native", ["putSlot", "uniform", "proven"]], [3, 0, 4], None]
+        self.block = {"label": 0, "steps": [self.take, self.put], "exit": ["recur", [0, 1, 2, 5]]}
+        self.fn = {"parameters": [0, 1, 2, 3], "blocks": [self.block], "id": -1, "captures": []}
+        self.types = {0: "int", 1: "int", 2: "int", 3: "word", 4: "word", 5: "word"}
+        self.source = ["eval", 7, 0, ["native", ["unique"]], [0], None]
+        self.invoke = ["eval", 8, 0, ["call", ["M", "f$loop$5"]], [1, 2, 1, 7], None]
+        self.caller = {"blocks": [{"steps": [self.source, self.invoke], "exit": ["return", 8]}]}
+
+    def verify(self):
+        ownership.moves(self.fn, self.types, {0: self.block}, set())
+
+    def test_transfer_reaches_the_back_edge_of_a_private_map(self):
+        self.verify()
+        self.assertEqual(ownership.exclusive_calls(self.caller), {"M.f$loop$5"})
+
+    def test_a_retained_reference_invalidates_exclusivity(self):
+        self.caller["blocks"][0]["steps"].insert(1, ["dup", 7])
+        self.assertFalse(ownership.exclusive_calls(self.caller))
+
+    def test_another_buffer_cannot_replace_the_unique_copy(self):
+        self.invoke[4][-1] = 0
+        self.assertFalse(ownership.exclusive_calls(self.caller))
+
+    def test_cannot_observe_an_open_array(self):
+        self.block["steps"].insert(1, ["eval", 6, 0, ["native", ["length"]], [3], None])
+        with self.assertRaisesRegex(ValueError, "exposed private array"):
+            self.verify()
+
+    def test_change_of_index_is_rejected(self):
+        self.put[4][1] = 1
+        with self.assertRaisesRegex(ValueError, "changed buffer or index"):
+            self.verify()
+
+    def test_missing_restoration_is_rejected(self):
+        self.block["steps"].pop()
+        with self.assertRaisesRegex(ValueError, "unrestored"):
+            self.verify()
+
+    def test_entry_mask_cannot_lend_the_array_to_a_moving_loop(self):
+        with self.assertRaisesRegex(ValueError, "owned buffer"):
+            ownership.moves(self.fn, self.types, {0: self.block}, {3})
+
+
+class BackendTests(unittest.TestCase):
+    def setUp(self):
+        self.block = {"label": 0, "params": [0], "inherited": [], "exit": ["return", 1],
+                      "storage": [], "free": [[], []],
+                      "steps": [["eval", 2, 41, ["field", 0, 1], [0], None],
+                                ["reset", 0], ["eval", 1, 42, ["make", 1], [2], 0]]}
+        self.entry = {"id": -1, "signature": {"arguments": ["word"], "borrowed": [False],
+                                              "result": "word", "reuse": None}, "blocks": [self.block],
+                      "captures": [], "parameters": [0], "loans": [], "cursors": [],
+                      "registers": [[0, "word"], [1, "word"], [2, "word"]]}
+
+    def test_compiled_owners_include_the_transferred_storage(self):
+        self.assertEqual(ownership.project(self.entry, {}), {
+            "id": -1, "borrowed": [False], "blocks": [{
+                "id": 0, "params": [0],
+                "steps": [{"eval": {"result": 2, "raw": False, "operands": [[0, True]], "reuse": None}},
+                          {"reset": [0, ownership.RESET]},
+                          {"eval": {"result": 1, "raw": False, "operands": [[2, False]], "reuse": ownership.RESET}}],
+                "paths": [{"drops": [], "transfers": [1]}]}]})
+
+    def split(self):
+        self.block["steps"].pop()
+        self.block.update(exit=["branch", 2, 1, 2], yes=[], no=[], free=[[], [0]])
+        keep = {"label": 1, "params": [], "inherited": [2], "exit": ["return", 1],
+                "storage": [[0, 1]], "free": [[], []],
+                "steps": [["eval", 1, 42, ["make", 1], [2], 0]]}
+        skip = {"label": 2, "params": [], "inherited": [2], "exit": ["return", 2],
+                "storage": [], "free": [[], []], "steps": []}
+        self.entry["blocks"].extend([keep, skip])
+        return keep
+
+    def test_an_edge_can_transfer_a_token_or_release_it(self):
+        self.split()
+        data = ownership.project(self.entry, {})
+        self.assertEqual(data["blocks"][0]["paths"],
+                         [{"transfers": [ownership.RESET, 2], "drops": []},
+                          {"transfers": [2], "drops": [ownership.RESET]}])
+
+    def test_missing_token_on_one_branch(self):
+        self.split()
+        self.block["free"] = [[], []]
+        with self.assertRaisesRegex(ValueError, "unbalanced token"):
+            ownership.project(self.entry, {})
+
+    def test_a_new_token_cannot_appear_at_a_join(self):
+        keep = self.split()
+        keep["storage"][0][0] = 8
+        with self.assertRaisesRegex(ValueError, "unbalanced token"):
+            ownership.project(self.entry, {})
+
+    def test_a_token_cannot_be_retyped_between_blocks(self):
+        keep = self.split()
+        keep["storage"][0][1] = 2
+        with self.assertRaisesRegex(ValueError, "mismatched width"):
+            ownership.project(self.entry, {})
+
+    def two_tokens(self):
+        keep = self.split()
+        self.entry["signature"]["reuse"] = 1
+        self.block["storage"] = [["incoming", 1]]
+        keep["storage"].append(["incoming", 1])
+        keep["free"][0] = ["incoming"]
+        self.block["free"][1].append("incoming")
+        return keep
+
+    def test_two_storage_slots_transfer_in_successor_order(self):
+        self.two_tokens()
+        result = ownership.project(self.entry, {})
+        self.assertEqual(result["blocks"][0]["paths"], [
+            {"transfers": [ownership.RESET, ownership.INCOMING, 2], "drops": []},
+            {"transfers": [2], "drops": [ownership.RESET, ownership.INCOMING]}])
+        self.assertEqual(result["blocks"][1]["params"], [ownership.RESET, ownership.INCOMING, 2])
+
+    def test_extra_storage_slot_must_be_consumed_on_every_edge(self):
+        self.two_tokens()
+        self.block["free"][1].pop()
+        with self.assertRaisesRegex(ValueError, "unbalanced token"):
+            ownership.project(self.entry, {})
+
+    def test_two_identical_token_arguments_are_not_one_owner(self):
+        keep = self.two_tokens()
+        keep["storage"].append(["incoming", 1])
+        with self.assertRaisesRegex(ValueError, "duplicate storage"):
+            ownership.project(self.entry, {})
+
+    def test_cleanup_cannot_free_the_same_storage_twice(self):
+        self.two_tokens()
+        self.block["free"][1].append("incoming")
+        with self.assertRaisesRegex(ValueError, "free of an unavailable"):
+            ownership.project(self.entry, {})
+
+    def test_a_fourth_storage_register_is_outside_the_budget(self):
+        with self.assertRaisesRegex(ValueError, "slot count"):
+            ownership.storage({"storage": [[i, 4] for i in range(4)]})
+
+    def scan(self):
+        self.entry["signature"]["borrowed"] = [True]
+        self.entry["loans"] = [0, 2]
+        self.entry["cursors"] = [0, 2]
+        self.block["steps"] = [["eval", 2, 41, ["field", 1, 2], [0], None]]
+        self.block["exit"] = ["recur", [2]]
+
+    def test_cursor_tail_is_lent_through_the_back_edge(self):
+        self.scan()
+        checked = ownership.project(self.entry, {})
+        self.assertEqual(checked["blocks"][0]["paths"], [{"transfers": [0, 2], "drops": []}])
+
+    def test_a_list_head_cannot_become_a_borrowed_tail(self):
+        self.scan()
+        self.block["steps"][0][3][1] = 0
+        with self.assertRaisesRegex(ValueError, "list tail"):
+            ownership.project(self.entry, {})
+
+    def test_a_cursor_needs_an_external_root(self):
+        self.scan()
+        self.entry["signature"]["borrowed"] = [False]
+        with self.assertRaisesRegex(ValueError, "borrowed root"):
+            ownership.project(self.entry, {})
+
+    def test_tree_edges_must_be_proven_uniform(self):
+        self.scan()
+        self.entry.update(tree=0, projections=[[2, False]])
+        self.block["steps"][0][3] = ["field", 3, 4]
+        self.assertEqual(ownership.project(self.entry, {})["blocks"][0]["paths"][0]["transfers"], [0, 2])
+        self.entry["projections"] = []
+        with self.assertRaisesRegex(ValueError, "unproved tree projection"):
+            ownership.project(self.entry, {})
+
+    def test_an_opaque_input_does_not_imply_tree_retention(self):
+        self.scan()
+        self.entry.update(tree=0, counts=[[0, "tag"]])
+        tree = ["apply", "M.Tree", []]
+        signature = ["apply", "->", [tree, None, ["apply", "Bool", []]]]
+        view = {"signature": [1, signature, None, None], "boxed": [], "plain": []}
+        with self.assertRaisesRegex(ValueError, "resource-free physical input"):
+            ownership.check_parameters(view, self.entry)
+        view["plain"].append(tree)
+        ownership.check_parameters(view, self.entry)
+
+    def lend(self):
+        self.entry.update(loans=[2, 3], peeks=[[2, 0], [3, 0]], projections=[[3, False]])
+        self.entry["registers"].extend([[3, "word"], [4, "int"]])
+        self.block["steps"] = [
+            ["eval", 4, 12, ["literal", 0], [], None],
+            ["eval", 2, 13, ["native", ["get", "uniform", "checked"]], [0, 4], None],
+            ["eval", 3, 14, ["field", 0, 1], [2], None],
+            ["eval", 1, 15, ["compare", "="], [3, 3], None],
+            ["drop", 0],
+        ]
+
+    def test_both_borrowed_descendants_reach_the_interpreter(self):
+        self.lend()
+        checked = ownership.project(self.entry, {})
+        self.assertEqual(checked["blocks"][0]["paths"], [{"transfers": [1, 2, 3], "drops": []}])
+
+    def test_a_field_inspection_requires_the_outer_array(self):
+        self.lend()
+        self.block["steps"].insert(3, self.block["steps"].pop())
+        with self.assertRaisesRegex(ValueError, "outlives its owner"):
+            ownership.project(self.entry, {})
+
+    def test_a_slot_cannot_be_returned_without_acquiring_ownership(self):
+        self.lend()
+        self.block["exit"] = ["return", 2]
+        with self.assertRaisesRegex(ValueError, "escaped its lifetime"):
+            ownership.project(self.entry, {})
+
+    def test_a_nested_field_needs_its_own_layout_evidence(self):
+        self.lend()
+        self.entry["projections"] = []
+        with self.assertRaisesRegex(ValueError, "missing uniform slot"):
+            ownership.project(self.entry, {})
+
+    def test_a_generic_float_slot_cannot_be_peeked(self):
+        self.lend()
+        self.block["steps"][1][3][1][1] = "dynamic"
+        with self.assertRaisesRegex(ValueError, "missing uniform slot"):
+            ownership.project(self.entry, {})
+
+    def test_the_root_must_survive_the_whole_borrowing_call(self):
+        self.lend()
+        self.block["steps"][3][3:5] = [["call", ["M", "f"]], [3, 0]]
+        with self.assertRaisesRegex(ValueError, "outlives its owner"):
+            ownership.project(self.entry, {("M", "f"): {"borrowed": [True, False]}})
+
+    def test_a_duplicate_cannot_mask_a_slot_transfer(self):
+        self.lend()
+        self.block["steps"].insert(3, ["dup", 3])
+        with self.assertRaisesRegex(ValueError, "count operation"):
+            ownership.project(self.entry, {})
+
+    def test_seven_words_and_a_raw_tag(self):
+        result = ["result", 7, 2]
+        self.assertEqual(ownership.owner_width(result), 7)
+        self.assertEqual(ownership.payload(result, 1), ["fields", 2])
+
+    def test_pair_of_uniform_owners(self):
+        self.assertEqual(ownership.owner_width(["fields", 2]), 2)
+
+    def test_an_oversized_result_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "unknown representation"):
+            ownership.owner_width(["result", 8, 0])
+
+    def test_zero_width_does_not_mean_one_split_field(self):
+        with self.assertRaisesRegex(ValueError, "unknown representation"):
+            ownership.owner_width(["result", 1, 2])
+
+    def test_result_with_one_intact_arm(self):
+        self.assertEqual(ownership.payload(["result", 0, 3], 0), "word")
+
+    def test_a_tag_cannot_change_owner_count(self):
+        types = {3: ["result", 2, 3]}
+        ownership.group(["unpack", 1], [3], ["fields", 3], types)
+        with self.assertRaisesRegex(ValueError, "extracted payload"):
+            ownership.group(["unpack", 0], [3], ["fields", 3], types)
+
+    def test_raw_int_does_not_fit_a_uniform_lane(self):
+        with self.assertRaisesRegex(ValueError, "uniform slots"):
+            ownership.group(["pack"], [0, 1], ["fields", 2], {0: "word", 1: "int"})
+
+    def linked(self):
+        block = {"steps": [["eval", 1, 0, ["immediate", 1], [], None],
+                           ["eval", 2, 0, ["make", 1], [0, 1], None],
+                           ["eval", 3, 0, ["make", 2], [1, 0], None]],
+                 "exit": ["link", [[3, 0], [2, 1]], [0]]}
+        return block, dict.fromkeys(range(4), "word")
+
+    def test_nested_destinations_are_ordered(self):
+        self.assertEqual(ownership.destinations(*self.linked()), [3, 2])
+
+    def test_a_scalar_sibling_can_share_a_recursive_cell(self):
+        block, types = self.linked()
+        types[4] = "float"
+        block["steps"][1][4][0] = 4
+        self.assertEqual(ownership.destinations(block, types), [3, 2])
+
+    def test_a_recursive_pointer_cannot_replace_raw_bits(self):
+        block, types = self.linked()
+        types[1] = "float"
+        with self.assertRaisesRegex(ValueError, "recursive field"):
+            ownership.destinations(block, types)
+
+    def test_a_raw_float_is_allowed_only_in_the_first_sixty_four_slots(self):
+        types = {0: "float", 1: "word"}
+        ownership.group(["make", 0], [0] * 64 + [1], "word", types)
+        with self.assertRaisesRegex(ValueError, "constructor slots"):
+            ownership.group(["make", 0], [0] * 65, "word", types)
+
+    def test_a_record_cannot_store_a_raw_integer_as_an_owner(self):
+        with self.assertRaisesRegex(ValueError, "constructor slots"):
+            ownership.group(["make", 0], [0], "word", {0: "int"})
+
+    def test_a_raw_result_still_borrows_a_boxed_parent(self):
+        ownership.group(["field", 0, 1], [0], "float", {0: "word"})
+        with self.assertRaisesRegex(ValueError, "boxed parent"):
+            ownership.group(["field", 0, 1], [0], "float", {0: "float"})
+
+    def test_cannot_link_through_an_owned_field(self):
+        block, types = self.linked()
+        block["exit"][1][0][1] = 1
+        with self.assertRaisesRegex(ValueError, "recursive field"):
+            ownership.destinations(block, types)
+
+    def test_a_link_cannot_publish_an_alias_first(self):
+        block, types = self.linked()
+        block["steps"].append(["dup", 2])
+        with self.assertRaisesRegex(ValueError, "second owner"):
+            ownership.destinations(block, types)
+
+    def test_an_extended_tag_cannot_use_a_compact_offset(self):
+        block, types = self.linked()
+        block["steps"][1][3][1] = 2048
+        with self.assertRaisesRegex(ValueError, "layout"):
+            ownership.destinations(block, types)
+
+    def test_duplicate_cell_in_the_same_link(self):
+        block, types = self.linked()
+        block["exit"][1].append([3, 0])
+        with self.assertRaisesRegex(ValueError, "distinct cells"):
+            ownership.destinations(block, types)

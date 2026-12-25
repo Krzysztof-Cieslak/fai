@@ -11,21 +11,68 @@ import re
 import shutil
 import tempfile
 
-import bootstrap_cases as cases
 import bootstrap_feedback as feedback
 from bootstrap_native import check
-import bootstrap_perceus as perceus
 import bootstrap_portable as portable
 import bootstrap_rebuild as rebuild
 import bootstrap_scalar as scalar
 import bootstrap_services as services
-import bootstrap_solver as solver
 import compiler
 
 
 STAGES = ("original", "changed", "repeated", "restored")
 OPTIONS = ["--deny-focused", "--seed", "42", "--trials", "128", "--size", "100",
            "--timeout-ms", "120000", "--discovery-ms", "300000"]
+
+# These original properties need an implementation fault even when the
+# compiler comparison recorded a matching public answer.
+TYPE_PROPERTIES = {
+    "prop_tests::unify_is_reflexive",
+    "prop_tests::unify_is_symmetric",
+    "prop_tests::unify_makes_sides_equal",
+    "prop_tests::fresh_var_unifies_with_anything",
+    "prop_tests::reify_is_stable",
+    "prop_tests::render_is_stable",
+    "prop_tests::record_reification_preserves_sharing_under_field_permutation",
+    "evidence::proptests::requirements_are_complete_deduped_and_ordered",
+}
+LITERAL_PROPERTIES = {
+    "proptests::decimal_literals_round_trip",
+    "proptests::hex_literals_round_trip",
+    "proptests::octal_and_binary_round_trip",
+    "proptests::underscores_are_ignored",
+    "proptests::string_literals_round_trip",
+    "proptests::string_decoding_never_panics",
+}
+
+
+def is_property(name):
+    return name.startswith("fai-tests::properties::") or "proptest" in name or "prop_test" in name
+
+
+def counterparts(path):
+    """Read the reviewed many-to-many links without loading either compiler."""
+    header, *lines = rebuild.regular(path).read_text(encoding="utf-8").splitlines()
+    check(header == "Rust test\tFai module\tCase" and lines, "invalid counterpart file")
+    groups = defaultdict(set)
+    for line in lines:
+        rust, module, case = line.split("\t")
+        check(rust.startswith("fai-") and "::" in rust and re.fullmatch("[A-Z][A-Za-z0-9]*", module)
+              and case and (module, case) not in groups[rust], f"invalid counterpart: {line}")
+        groups[rust].add((module, case))
+    return groups
+
+
+def inventory(path):
+    header, *lines = rebuild.regular(path).read_text(encoding="utf-8").splitlines()
+    check(header == "Rust test\tResult\tObservations" and lines, "invalid test inventory")
+    entries = {}
+    for line in lines:
+        name, state, detail = line.split("\t")
+        check(name not in entries and "::" in name, f"duplicate or invalid test: {name}")
+        entries[name] = (state, detail)
+    check(list(entries) == sorted(entries), "unordered test inventory")
+    return entries
 
 
 def sha(data):
@@ -39,11 +86,9 @@ def read(path):
 def required(root):
     """Include every link of a difference, private case or ownership integration."""
     folder = root / "bootstrap"
-    links = cases.counterparts(folder / "counterparts.tsv")
-    ownership = cases.counterparts(folder / perceus.LINKS)
-    lines = perceus.lines(folder / "test-coverage.tsv")
-    entries = {name: (state, detail) for name, state, detail in (line.split("\t") for line in lines[1:])}
-    cases.compare_inventory(folder / "test-coverage.tsv", entries)
+    links = counterparts(folder / "counterparts.tsv")
+    ownership = counterparts(folder / "perceus-counterparts.tsv")
+    entries = inventory(folder / "test-coverage.tsv")
     for name, tests in links.items():
         modules = ",".join(sorted({module for module, _ in tests}))
         check(name in entries and entries[name][1].partition("Fai:")[2] == modules,
@@ -52,8 +97,8 @@ def required(root):
     for name, (state, _) in entries.items():
         check(state in ("observed", "different", "counterpart", "worker"), f"incomplete comparison: {name}")
         binary, test = name.split("::", 1)
-        generated = ((binary == "fai-types" and (test in solver.TYPES or test.startswith("evidence::tests::")))
-                     or (binary == "fai-core" and test in solver.LITERALS))
+        generated = ((binary == "fai-types" and (test in TYPE_PROPERTIES or test.startswith("evidence::tests::")))
+                     or (binary == "fai-core" and test in LITERAL_PROPERTIES))
         if state in ("different", "counterpart") or generated:
             check(links.get(name), f"missing counterpart: {name}")
             for key in links[name]:
@@ -103,7 +148,7 @@ def probes(root, edits, targets, sites):
                 key = module, title
                 check(key in sites and key not in selected, f"missing or repeated probe: {key}")
                 check(key in targets, f"no matching Rust test: {key}")
-                if any(map(cases.is_property, targets[key])):
+                if any(map(is_property, targets[key])):
                     check(sites[key]["kind"] == "property", f"expected a generated probe: {key}")
                 selected[key] = {**sites[key], "module": module, "title": title,
                                  "edit": details, "rust": targets[key]}
