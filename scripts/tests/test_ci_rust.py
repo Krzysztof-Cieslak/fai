@@ -20,6 +20,26 @@ import ci_tests
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class ComparisonSourceTests(unittest.TestCase):
+    def test_only_the_pinned_peer_inputs_are_requested(self):
+        pin = json.loads((ROOT / "benchmarks/peers/rust.json").read_bytes())
+        with mock.patch.object(sys, "argv", ["ci_rust.py", "peer-sources"]), \
+                mock.patch.object(subprocess, "run") as invoke:
+            ci_rust.main()
+        invoke.assert_called_once_with(
+            ["git", "--no-replace-objects", "archive", pin["revision"], "--", *pin["files"]],
+            cwd=ROOT, stdout=subprocess.DEVNULL, check=True)
+
+    def test_branch_names_cannot_replace_the_pinned_revision(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        pin = root / "benchmarks/peers/rust.json"
+        pin.parent.mkdir(parents=True)
+        pin.write_text(json.dumps({"revision": "main", "files": {"name": "digest"}}))
+        with mock.patch.object(subprocess, "run") as invoke, self.assertRaisesRegex(ValueError, "revision"):
+            ci_rust.peer_sources(root)
+        invoke.assert_not_called()
+
+
 class CacheInventoryTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

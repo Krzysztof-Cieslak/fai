@@ -55,6 +55,7 @@ def integrations(client, full, tooling, linux):
         yield [sys.executable, "scripts/tests/client_native.py", "--fai", client]
         yield [sys.executable, "scripts/benchmark.py", "--fai", client, "--test", "test_loop", "--test"]
         if linux:
+            yield [sys.executable, "scripts/ci_rust.py", "peer-sources"]
             yield [sys.executable, "scripts/benchmark.py", "--fai", client, "--integration"]
         yield ["cargo", "test", "--locked", "--release", "-p", "fai-runtime", "--lib",
                "migrated_task_reads_the_resuming_threads_context"]

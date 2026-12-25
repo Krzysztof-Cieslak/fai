@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 import ci
@@ -33,6 +34,18 @@ def archive_key(root):
              for command in (["rustc", "-vV"], ["cargo", "--version"], ["cargo", "nextest", "--version"])]
     tools.append(str((root / os.environ.get("CARGO_TARGET_DIR", "target")).resolve()))
     return test_key(root, native, tools)
+
+
+def peer_sources(root):
+    """Materialize only the comparison blobs missing from a sparse CI clone."""
+    pin = json.loads((root / "benchmarks/peers/rust.json").read_bytes())
+    revision = pin["revision"]
+    if not re.fullmatch(r"[0-9a-f]{40}", revision) or not pin["files"]:
+        raise ValueError("invalid comparison source revision or inventory")
+    # Checkout can omit blobs even with full commit history. Reading the archive
+    # resolves them through the checkout's promisor remote before offline tests.
+    subprocess.run(["git", "--no-replace-objects", "archive", revision, "--", *pin["files"]],
+                   cwd=root, stdout=subprocess.DEVNULL, check=True)
 
 
 def inventory(target):
@@ -72,12 +85,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("test-key")
+    sub.add_parser("peer-sources")
     cache = sub.add_parser("cache")
     cache.add_argument("--target", type=Path, default=Path("target"))
     cache.add_argument("--stage", choices=("restored", "built"), required=True)
     cache.add_argument("--hit", choices=("true", "false", ""), default="false")
     args = parser.parse_args()
-    if args.action == "test-key":
+    if args.action == "peer-sources":
+        peer_sources(ci.ROOT)
+        return
+    elif args.action == "test-key":
         key = archive_key(ci.ROOT)
         print(f"Native test archives: {key}")
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:

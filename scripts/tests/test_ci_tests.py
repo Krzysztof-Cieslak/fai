@@ -79,7 +79,8 @@ class SuiteSelection(unittest.TestCase):
         env = self.selection("benchmarks/src/BenchProgram.fai")
         command = [sys.executable, "scripts/benchmark.py", "--fai", "/compiler kit/bin/fai", "--integration"]
         cached = ci_tests.suites({**env, "NATIVE_TESTS_RESTORED": "true"}, linux=True)
-        self.assertIn(command, cached["integrations"])
+        prepare = [sys.executable, "scripts/ci_rust.py", "peer-sources"]
+        self.assertLess(cached["integrations"].index(prepare), cached["integrations"].index(command))
         self.assertNotIn(command, ci_tests.suites(env, linux=False)["integrations"])
 
     def test_native_cache_changes_only_the_build_steps(self):
