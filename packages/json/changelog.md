@@ -6,7 +6,8 @@
 - Valid JSON documents use native UTF-8 validation for byte input and reuse
   the UTF-8 guarantee of text input. Invalid bytes retain exact locations.
 - Rendering reuses unescaped strings and keeps the next value outside the
-  container stack. Decoding saves traversal state only for nested containers.
+  container stack. Duplicate validation scans scalar siblings together and
+  builds a field path from saved parent positions only when it finds an error.
 - Duplicate checks compare names directly in objects with up to eight members.
   Larger objects use one set insertion per key. Both keep the same first error
   and field path.

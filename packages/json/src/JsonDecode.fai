@@ -251,20 +251,14 @@ public lazy : (Unit -> Decoder 'a) -> Decoder 'a
 let lazy build = MkDecoder (fun input -> apply (build ()) input)
 
 type Check =
-  | Done
-  | CheckArray (Array Json.Value) Int (List PathSegment)
-  | CheckSmallObject (Array (String * Json.Value)) Int (List PathSegment)
-  | CheckObject (Array (String * Json.Value)) Int (HashSet String) (List PathSegment)
+  | CheckArray (Array Json.Value) Int
+  | CheckSmallObject (Array (String * Json.Value)) Int
+  | CheckObject (Array (String * Json.Value)) Int (HashSet String)
 
-let cursor value path =
-  match value with
-  | Json.Array values -> CheckArray values 0 path
-  | Json.Object members ->
-    if Array.length members <= 8 then
-      CheckSmallObject members 0 path
-    else
-      CheckObject members 0 HashSet.empty path
-  | _ -> Done
+type Step =
+  | Done
+  | Nested Json.Value Check
+  | Duplicate String
 
 // At most seven earlier names are inspected. Check only the current member
 // so errors in a preceding subtree still win over a later duplicate.
@@ -275,58 +269,75 @@ let earlierName members name i =
     let (key, _) = Array.unsafeGet (i - 1) members
     key = name || earlierName members name (i - 1)
 
-let duplicate path name =
-  Err (Failure (List.reverse (Field name :: path)) "duplicate object member")
+// Only a child container suspends the sibling scan. Each saved cursor
+// points just past that child, so a failure can reconstruct its whole path.
+let duplicate parents path =
+  match parents with
+  | [] -> Err (Failure path "duplicate object member")
+  | CheckArray _ i :: more -> duplicate more (Index (i - 1) :: path)
+  | CheckSmallObject members i :: more | CheckObject members i _ :: more ->
+    let (name, _) = Array.unsafeGet (i - 1) members
+    duplicate more (Field name :: path)
+
+let checkArray values i =
+  if i = Array.length values then
+    Done
+  else
+    let value = Array.unsafeGet i values
+    match value with
+    | Json.Array _ | Json.Object _ -> Nested value (CheckArray values (i + 1))
+    | _ -> checkArray values (i + 1)
+
+let checkSmall members i =
+  if i = Array.length members then
+    Done
+  else
+    let (name, value) = Array.unsafeGet i members
+    if earlierName members name i then
+      Duplicate name
+    else
+      match value with
+      | Json.Array _ | Json.Object _ -> Nested value (CheckSmallObject members (i + 1))
+      | _ -> checkSmall members (i + 1)
+
+let checkObject members i seen =
+  if i = Array.length members then
+    Done
+  else
+    let (name, value) = Array.unsafeGet i members
+    let seen =
+      // Exactly i distinct keys preceded this one; a duplicate cannot grow the set.
+      HashSet.insert name seen
+    if HashSet.size seen = i then
+      Duplicate name
+    else
+      match value with
+      | Json.Array _ | Json.Object _ -> Nested value (CheckObject members (i + 1) seen)
+      | _ -> checkObject members (i + 1) seen
+
+let checkValue value =
+  match value with
+  | Json.Array values -> checkArray values 0
+  | Json.Object members ->
+    if Array.length members <= 8 then checkSmall members 0 else checkObject members 0 HashSet.empty
+  | _ -> Done
 
 // Validate the whole tree once at the public boundary, including unknown fields.
-// Only a nested container needs a saved cursor and a longer error path.
-let unique current rest =
-  match current with
+let unique step parents =
+  match step with
+  | Duplicate name -> duplicate parents [Field name]
+  | Nested value parent -> unique (checkValue value) (parent :: parents)
   | Done ->
-    match rest with
+    match parents with
     | [] -> Ok ()
-    | parent :: more -> unique parent more
-  | CheckArray values i path ->
-    if i = Array.length values then
-      unique Done rest
-    else
-      let value = Array.unsafeGet i values
-      let next = CheckArray values (i + 1) path
-      match value with
-      | Json.Array _ | Json.Object _ -> unique (cursor value (Index i :: path)) (next :: rest)
-      | _ -> unique next rest
-  | CheckSmallObject members i path ->
-    if i = Array.length members then
-      unique Done rest
-    else
-      let (name, value) = Array.unsafeGet i members
-      if earlierName members name i then
-        duplicate path name
-      else
-        let next = CheckSmallObject members (i + 1) path
-        match value with
-        | Json.Array _ | Json.Object _ -> unique (cursor value (Field name :: path)) (next :: rest)
-        | _ -> unique next rest
-  | CheckObject members i seen path ->
-    if i = Array.length members then
-      unique Done rest
-    else
-      let (name, value) = Array.unsafeGet i members
-      let seen =
-        // Exactly i distinct keys preceded this one; a duplicate cannot grow the set.
-        HashSet.insert name seen
-      if HashSet.size seen = i then
-        duplicate path name
-      else
-        let next = CheckObject members (i + 1) seen path
-        match value with
-        | Json.Array _ | Json.Object _ -> unique (cursor value (Field name :: path)) (next :: rest)
-        | _ -> unique next rest
+    | CheckArray values i :: rest -> unique (checkArray values i) rest
+    | CheckSmallObject members i :: rest -> unique (checkSmall members i) rest
+    | CheckObject members i seen :: rest -> unique (checkObject members i seen) rest
 
 /// Decode a value, rejecting duplicate object members anywhere in the tree.
 public decode : Decoder 'a -> Json.Value -> Result 'a Error
 let decode decoder input =
-  match unique (cursor input []) [] with
+  match unique (checkValue input) [] with
   | Err e -> Err e
   | Ok _ -> apply decoder input
 

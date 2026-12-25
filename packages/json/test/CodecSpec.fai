@@ -435,9 +435,38 @@ let deepValidation _ =
     let decoded = JsonDecode.decode (JsonDecode.succeed 42) tree
     Expect.isTrue "return through all saved array cursors" (decoded = Ok 42)
 
+let mixedDuplicatePath _ =
+  let input =
+    "{\"a\":{},\"b\":0,\"c\":1,\"d\":[],\"e\":false,\"f\":2,\"g\":true,\"h\":3,\"λ\":[null,[],{\"x\":0,\"y\":[{\"k\":1,\"k\":2}]}],\"a\":4}"
+  let expected = "$[\"λ\"][2][\"y\"][0][\"k\"]: duplicate object member"
+  Expect.equal (Test.string).show expected (decodeError (JsonDecode.succeed ()) input)
+
+let resumeSet _ =
+  let input =
+    "{\"first\":1,\"a\":2,\"b\":[],\"c\":{},\"d\":3,\"e\":4,\"f\":[{},[]],\"g\":5,\"first\":6}"
+  Expect.equal (Test.string).show "$[\"first\"]: duplicate object member" (decodeError JsonDecode.value input)
+
+let deepFailure _ =
+  let surround tree _ = Json.Array [| Json.Null, Json.Object [| ("child", tree) |] |]
+  let leaf = Json.Object [| ("", Json.Null), ("", Json.Null) |]
+  let tree = List.foldl surround leaf (List.range 0 2000)
+  let path = "$" ++ String.joinArray "" (Array.repeat 2000 "[1][\"child\"]")
+  match JsonDecode.decode (JsonDecode.succeed ()) tree with
+  | Ok _ -> Expect.fail "expected a duplicate at the leaf"
+  | Err e ->
+    Expect.isTrue "path starts at the root and includes every parent" (JsonDecode.errorToString e = path ++ "[\"\"]: duplicate object member")
+
+let wideValidation _ =
+  let input = Json.Array (Array.repeat 100000 (Json.Boolean true))
+  Expect.isTrue "a scalar run needs no sibling stack" (JsonDecode.decode (JsonDecode.succeed ()) input = Ok ())
+
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "CodecSpec" [
   Test.test "report duplicates in depth-first order before decoding" firstNestedDuplicate,
+  Test.test "reconstruct a duplicate path through all three kinds of parent" mixedDuplicatePath,
+  Test.test "resume the same key set after several nested containers" resumeSet,
+  Test.test "report a duplicate through thousands of suspended containers" deepFailure,
+  Test.test "validate wide scalar arrays in constant stack space" wideValidation,
   Test.test "check the first key again at the end of an eight-member object" (fun _ -> checkNames [
     "λ",
     "a",
