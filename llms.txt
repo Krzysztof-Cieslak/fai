@@ -8,8 +8,8 @@ write a single line.
 
 > This file is for **using** the language (writing `.fai` programs). It is **not**
 > the guide for working on the Fai compiler itself — that is `AGENTS.md`. If you
-> were asked to modify the compiler (the Rust crates under `crates/`), read
-> `AGENTS.md` instead.
+> were asked to modify the Fai compiler in `compiler/src/` or its native host
+> and runtime in `crates/`, start with `AGENTS.md`.
 
 Fai source files end in `.fai`. There is exactly one canonical way to format a
 program (`fai fmt` enforces it), so prefer the shapes shown here verbatim.

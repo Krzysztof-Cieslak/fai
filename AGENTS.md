@@ -1,290 +1,20 @@
 # Fai — Agent & Contributor Guide
 
-> **Compiler:** `0.3.0-alpha` uses the self-hosted implementation in `compiler/src/`.
-> Work on the Fai implementation and its named tests. The published
-> `0.3.0-alpha` installation bootstraps new compiler builds. Fai 0.2.0 is the
-> final Rust compiler and remains stable.
-> Rust language-phase crate names in historical implementation notes below refer
-> to that implementation. Do not rebuild it in CI or change it to match Fai.
-> Read `docs/BOOTSTRAPPING.md` and `docs/DEVELOPMENT.md` before compiler work.
-> `compiler/src/tooling` owns the client grammar, help, validation and command
-> selection, package source ownership, resolution, publication policy,
-> code intelligence, the language server and daemon control.
-> The native host supplies process, storage, transport and workspace services.
-> The runtime and Cranelift adapter
-> remain native. Stable 0.3.0 is reserved for the tooling migration.
+> **Compiler:** The self-hosted implementation lives in `compiler/src/`.
+> Work on the Fai implementation and its named tests. Start with
+> [Bootstrapping](docs/BOOTSTRAPPING.md) and [Development](docs/DEVELOPMENT.md).
+> The complete published Fai 0.3.0-alpha kit bootstraps new builds.
+> [fai-old](https://github.com/Krzysztof-Cieslak/fai-old) is the read-only
+> archive for the former Rust compiler and its comparison tools.
+> Fai 0.2.0 remains stable. Existing release tags, installation URLs and
+> package identities stay in this repository.
 >
-> The Fai compiler owns parsing, formatting, name resolution, types, incremental
-> queries, optimization, reference counting, instruction selection and test
-> synthesis. `fai build` produces a native executable and `fai run` executes
-> through a JIT worker. A per-workspace
-> `fai-server` holds the warm query database and serves a thin CLI client over
-> MessagePack JSON-RPC, backed by an on-disk content-addressed object cache;
-> `--no-daemon` opens a fresh workspace. Read commands are served **concurrently** on
-> cloned database snapshots (the lock is held only to sync inputs and clone a
-> snapshot, not to run the command), and an input change **cancels** in-flight
-> reads, which retry on the new revision. The data layer (M4) is built:
-> **discriminated
-> unions and transparent type aliases, `match` with exhaustiveness/redundancy
-> checking, structural records with row polymorphism, a native `Float`, and
-> structural ordering** — all compiling to native code (monomorphic records use
-> constant-offset projections; *row-polymorphic* field access and `{ r with … }`
-> update compile via **offset-evidence passing** — integer field offsets threaded
-> in as leading arguments, like dictionaries). **Opaque types** are built: a
-> **`public opaque type`** exports a type's name but not its definition (a union's
-> constructors, an alias's representation), **file-scoped** — transparent within
-> its declaring file, abstract elsewhere (named, held, passed, and compared
-> structurally, but not constructed, deconstructed, or seen through) — so `Dict`
-> and `Set` now hide their node constructors (declared `opaque` in their own
-> modules, with `Prelude` re-exporting the names via transparent aliases).
-> Interfaces & capabilities (M5) are
-> built: **`interface` declarations and `{ Name with … }` instances** compile to
-> dictionaries with type-directed method dispatch; the overloaded operators
-> (`+ - * / %`, `= <>`, `< <= > >=`) are **methods of the std interfaces**
-> `Num`/`Eq`/`Ord`, and programs may declare their own **symbolic operators**
-> (F#-style precedence); and the host effects — **`Console`, `Clock`, `Random`,
-> `FileSystem`, `Env`** — are **capabilities**: interface instances bundled in a
-> `Runtime` record that `main` receives, with **row-polymorphic least authority**
-> (a function requests `{ console : Console | _ }` and accepts any larger runtime),
-> realized by that same offset-evidence passing. The
-> standard library is a set of real compiled modules under **`std/`** (embedded
-> at build time): an auto-imported `Prelude` (the core types `Option`/`Result`/
-> `Dict`/`Set` with their constructors, the free functions
-> `identity`/`const`/`not`/`compare`, the `Num`/`Eq`/`Ord` operator interfaces,
-> and the capability interfaces with the `Runtime` bundle) and qualified operation
-> modules (`List`, `Array`, `Option`, `Result`, `Dict`, `Set`, `String`, `Int`,
-> `Float`, `Char` — e.g. `List.map`, `Array.map`, `Int.toString`). The few Rust
-> intrinsics are prelude-private, reached only as `Prim.*` inside `std/`; a
-> **saturated call to one of these clean re-exports is inlined to its primitive**
-> (the intrinsic inliner, run before reference counting), so the wrapper adds no
-> call of indirection at a use site. A
-> contiguous, growable **`Array 'a`** (Vector-style: O(1) index, in-place update
-> when uniquely owned via Perceus, an unstable in-place three-way introsort) complements the
-> linked `List`, built on a small set of array intrinsics with the rest pure Fai and written
-> with `[| 1, 2, 3 |]` literals. `Array.withCapacity` clamps negative capacities
-> to zero; construction and growth check the complete allocation size before
-> allocation or pool access, aborting beyond the platform's layout limit.
-> **`Array Float` stores its elements as raw, inline
-> `f64`s** (the buffer self-tags on the first float `push`, so generic construction
-> needs no evidence), so a concrete index loop reads and writes the raw slots with
- > no per-element box and drops in O(1) — a generic (type-variable element) access
-> re-boxes at the boundary (the no-monomorphization ceiling). A monomorphic,
-> **fixed-shape float aggregate** (a `(Float, Float)` tuple, or a closed record of
-> all-`Float` fields up to eight wide, e.g. `Vec2 = { x : Float, y : Float }`) that
-> does not escape is **scalar-replaced**: held as its `f64` components in registers
-> (a spread parameter occupies several argument registers, spilling to the stack
-> past them) and **returned via a multi-result signature when the result fits the
-> target's return-register budget** (no heap cell), reassembled into the in-cell
-> `f64`-slot layout only where it crosses a uniform/generic/first-class boundary —
-> so vector/matrix algebra and `(Float, Float)`-returning helpers compute
-> allocation-free, while an escaping or heap-resident aggregate keeps the boxed
-> cell. An exactly returned self-call in a spread-result entry can carry its
-> aggregate components through a native loop; broader boxed-result and nested
-> aggregate shapes remain deferred. The default float return-register budget is AArch64 eight, x86-64 System V
-> two, and Windows x64 one. On x86-64, entries already taking spread aggregate
-> parameters can use a private eight-Float return ABI; other wider results stay
-> boxed. This keeps existing loop eligibility and uniform boundaries intact.
-> Reuse & in-place update (M6) are built:
-> reference counting is **precise and ownership-based** (A-normal form, drop at
-> last use, borrowing projections), a dead data cell is **reset and reused** in
-> place for a same-size construction (so `map`/`filter` over a unique list
-> allocate zero fresh cells, falling back to copying when shared). The reset is
-> placed at the cell's death point — **before** a recursive call bound in a `let`
-> when the reconstruction lives in a following branch — so a "recurse, then
-> rebalance" function (a balanced-tree `insert`/`remove`) rebuilds a uniquely-owned
-> search path in place (an O(n) build, not O(n log n)); the reuse token is threaded
-> to each branch's construction and **freed** on a branch that builds nothing. So
-> that factored code reuses too, a **general helper inliner** (`helper_inlined`,
-> layered on the intrinsic prim inliner) folds **small, non-recursive, intra-file
-> helpers** into their callers before reference counting (transitively, binding each
-> argument so representation is coerced as at a call boundary; non-recursive callees
-> are found via a full intra-file reference-graph SCC analysis, so the inlined graph
-> stays a cycle-free DAG) — so `Dict`/`Set` `insert`/`remove`, written through a
-> `bin` smart constructor (and `singleton`/all-`bin` `balance`) rather than
-> hand-inlined nodes, still recycle a unique tree's cells in place, while the larger
-> rotating `balance` stays a shared call. **Inter-procedural reuse-token passing**
-> then lets a freed cell cross that call: a function records, per definition, the
-> size-classed reuse tokens it can consume (its `reuse_signature`, a monotone
-> fixpoint over the call graph with early cutoff, like borrow inference) and gets a
-> **token-taking specialized entry** `{base}__reuse`; a caller forwards a cell it
-> freed but could not recycle locally into such a call (passing the token in a
-> leading register, with a runtime null/wrong-size fallback). So `insert`/`remove`
-> hand the matched search-path node they free to `balance`, which recycles it — a
-> rotation-heavy unique build now allocates one cell per entry rather than ~3. The
-> specialized entry is a separate object linked only where a reachable caller
-> forwards to it, so the per-definition primary object (the cache firewall) is
-> unchanged. `{ r with … }`
- > updates a unique record in place, and **argument borrowing** lends
-> inspect-only parameters at direct calls (with an owned-ABI wrapper for the
-> first-class value form). Borrow inference is **inter-procedural**: a parameter
-> only forwarded to another function's borrowing parameter is itself borrowed
-> (a borrow fixpoint over the call graph, across modules). Direct calls use a
-> **register calling convention**: a direct-callable definition
-> (non-row-polymorphic, ≥1 parameter) has a register-passing entry
-> `fn(env, a0, …, aN)` (a scalar `Float` in an `f64` register), a saturated call
-> passes its arguments in registers, an over-application direct-calls the saturated
-> prefix and `apply_n`s the rest, and a `let g = f` function alias is
-> copy-propagated to a direct call; the first-class form keeps the uniform
-> spilled-array ABI via the wrapper, and row-polymorphic/nullary entries stay
-> uniform (proper tail calls are future work). **Combinator pipelines are
-> deforested**: a maximal chain of *directly-nested* standard combinators — a
-> producer (`range`/`Array.init`/`Array.repeat`/a list-or-array literal),
-> transformers (`map`/`filter`), and a consumer (`foldl`/`foldr`/`sum`/`length`/
-> `all`/`any`/`find`/`member` or a terminal `map`/`filter` builder), for `List`
-> and `Array` — is recognized **by resolved symbol identity** (just before
-> reference counting, so editing a combinator's body never changes what fuses) and
-> rewritten to **one synthesized self-tail-recursive loop** that materializes no
-> intermediate sequence (a small literal is **unrolled** to straight-line code
-> instead). The loop is reference-counted and tail-flattened by the ordinary back
-> end (so a unique producer is still recycled and it runs in constant stack), takes
-> the raw-scalar register ABI, and **inlines a literal element lambda** (so
-> `Array.sum (Array.map (fun x -> x*2) (Array.range 0 n))` becomes a zero-alloc,
-> zero-dispatch register loop); a non-literal element function (e.g. a composed
-> `transform`) is still applied via `apply_n` (the residual dispatch is separate
-> work). It is **behavior-preserving** — only directly-nested intermediates fuse
-> (a shared/`let`-bound sequence stays materialized, walked by the loop) and a
-> stage fuses only when its element function is **pure and provably total**
-> (effects, possible traps, and unproven termination are barriers). Literal
-> elements and producer arguments keep their strict evaluation, so cross-stage
-> reordering is unobservable. The synthesized loops are
-> emitted like the mutual-recursion combined loop (the driver gathers and
-> code-generates them across the AOT/JIT/bundle/contract paths); fusion is skipped
-> inside the standard library itself (so the combinators stay tested by their own
-> contracts). Fused numeric sources honor each producer's count and wraparound
-> rules; reverse cursors never step past the minimum signed integer.
-> **Composed and partially-applied closures are confined** by a local
-> reduction pass run just before reference counting: a point-free value built from
-> `>>`/`|>`/`identity`/`const` and partial application — including one bound at a
-> top-level value (a *constant applicative form* like
-> `transform = (fun x -> x + 1) >> shift 3`, which, being unmemoized, would
-> otherwise be *rebuilt* at every use) — is reduced by inlining the value, reducing
-> the compositions (`(f >> g) x → g (f x)`, recognized **by resolved identity**, so
-> a body edit or a shadowed operator never changes what reduces), flattening curried
-> partial applications into saturated direct calls, and beta-reducing applied
-> lambdas. The reordered operands of a composition must be **pure** (so an effectful
-> composition is left intact), CAF inlining is intra-file, and the pass is skipped
-> in the standard library — so the residual same-file helpers fold via the inliner
-> and a now-arithmetic pipeline deforests into a register loop (the
-> closure-construction-and-first-class-call workload becomes a zero-allocation
-> loop). Contracts (M7) are
-> built: **`fai test` runs the first-class `example`/`forall` declarations**, and
-> **`fai check` eagerly evaluates the closed `example`s** (reporting a failing one
-> as the located `FAI6001` without a separate `fai test`, in the same isolated
-> worker; `--no-examples` opts out, and the language server does it on save). The
-> property-testing framework is
-> **dogfooded in the standard library** (`std/testing/Test.fai`: a pure splitmix64 `Gen`,
-> an `Arbitrary 'a` bundle of generator/shrinker/renderer, type-directed
-> combinators, and the `checkExample`/`checkForall` driver with shrinking); the
- > compiler synthesizes, per contract, a harness that composes those combinators
-> for the binders' (monomorphized) types and **checks it in a supervised isolated
-> worker** — the same machinery as `fai run` — so a generated input that drives a
-> body into a runtime trap (e.g. division by zero) fails *that* contract as a
-> located **`FAI6003`** and the run resumes after it instead of aborting; the
-> **daemon serves `fai test`**, streaming per-contract `$/testEvent`s (warm output
-> matches `--no-daemon` apart from elapsed time). Human output identifies each
-> contract by kind and location, then summarizes passes, failures, crashes,
-> timeouts and contracts not run or blocked before execution. A failure is a located **`FAI6001`** with a shrunk
-> counterexample (an ungeneratable binder is **`FAI6002`**). User **records and
-> ADTs** (including
-> recursive ones like `Dict`/`Set`/`Tree`) generate too, via a synthesized
-> top-level `Arbitrary` definition per type (a recursive type is a self-reference;
-> every synthesized function is capture-free, closing over values by partial
-> application). The **size budget is consumed as node fuel** — split across a
-> constructor's recursive fields (a recursive list splits again across its
-> elements) — so **mutually-recursive types and recursion through a collection
-> field** (e.g. `Rose (List Rose)`) generate without blowing up, the base case is
-> the **minimal-rank** constructor, a type with no finite value is reported
-> **`FAI6005`**, and a user-supplied **`Arbitrary T`** in the contract's module
-> **overrides** the synthesized generator for a user record/ADT (an ambiguous
-> override is **`FAI6006`**). (Splitmix needs **bitwise `Int`
-> intrinsics** — `Int.and/or/xor/complement/shiftLeft/shiftRight/shiftRightLogical`
-> — and float bit-reinterpretation needs `Float.fromBits`/`toBits`, both added
-> as part of this work. The default `Float` generator is **finite and
-> size-bounded** (never NaN/inf); an opt-in `Test.floatAll` covers the full
-> IEEE-754 domain.) A standard **language server** (`fai lsp`, the `fai-lsp`
-> crate) is built: it reuses the warm Fai compiler workspace to serve
-> diagnostics, hover (type, `///` docs, and contracts), go-to-definition,
-> completion (whose chosen item resolves its `///` docs and contracts lazily via
-> `completionItem/resolve`), signature help, document & workspace symbols,
-> find-references,
-> rename, quick fixes (apply a diagnostic's suggested edit, add a missing public
-> signature, qualify an unbound name), inlay hints (inferred binder types),
-> semantic tokens, and document formatting over stdio, backed by offset-addressed
-> code-intelligence queries (`hover`/`definition`, context-aware `completion`,
-> signature help, the `references` reverse lookup that also drives rename, code
-> actions, inlay hints, semantic tokens, and the symbol outline). Editing is
-> incremental (range sync + `didSave`), with client position-encoding negotiation
-> (UTF-8/UTF-16), range and on-type formatting (a newline reformats the construct
-> just completed), and diagnostics re-published for every open file so a
-> cross-module edit refreshes its dependents. **Type-level effect rows** over the
-> capability model are built: every arrow carries an effect row of the
-> host-capability interfaces applying it *uses* (`a -> b / { Console | 'e }`; a
-> bare arrow is pure), inferred and **required on every public signature** (a
-> binding that performs an undeclared capability — or declares an unused one — is
-> **`FAI5001`**), so a function's reach is visible in its type. Effects close the
-> closure-laundering hole (a captured capability rides the closure's arrow),
-> propagate through the standard combinators (`List.map`, `>>`, …), and are erased
- > at runtime. Effect subsumption is **deep**: at a function application an
-> argument is related to its parameter by a directional `⊆` that recurses with
-> variance — **covariant** under arrow results, tuples, records, list elements,
-> and an interface's effect argument, and **contravariant** under arrow parameters
-> — so a less-effectful function is accepted where a more-effectful one is expected
-> at any depth, and arguments flowing into one shared effect variable **union**
-> their effects (point-free composition of differently-effecting functions,
-> `consoleFn >> clockFn : … / { Console, Clock }`). The non-effect structure still
-> unifies, and every *non-argument* position unifies strictly (mixed `if`/`match`
-> branches are not laundered; an effectful function is still rejected where a pure
-> one is required). **Effect-parameterized interfaces** are built: an interface
-> parameter used after `/` is an **effect** parameter (`interface Logger 'e = log :
-> String -> Unit / 'e`), inferred from use (a parameter used as both a type and an
-> effect is **`FAI3019`**); an instance forwards its body's effect into that
-> parameter (a console-backed logger has type `Logger { Console }`, written with
-> effect-row braces, the polymorphic form `Logger 'e` needing no new syntax),
-> dispatch incurs the value's effect argument, and an instance method that
-> performs an effect its declaration does not admit is rejected (closing the
-> dictionary-laundering hole). **Hash-based associative containers** are built:
-> alongside the ordered `Dict`/`Set` BSTs, an unordered **`HashDict`/`HashSet`**
-> give O(1)-average lookup/insert/membership over a **structural hash primitive**
-> (`Prim.hash` → the runtime's `fai_hash`, the peer of `Prim.compare`, agreeing
-> with structural equality so equal values hash equally). They are flat
-> **open-addressing** tables (a power-of-two `Array` of slots, linear probing,
-> backward-shift deletion) that keep value semantics like `Array` — copy-on-share
-> with in-place update when uniquely owned, so a threaded build mutates the backing
-> array in place and allocates only the per-entry cell — with unspecified (but
-> deterministic) iteration order; the ordered `Dict`/`Set` remain for sorted
-> iteration and range use. `Prelude` re-exports the names so signatures use them
-> unqualified, and the associative-container benchmarks (`fib_memo`,
-> `set_dedup`, `dict_histogram`, `graph_bfs`, `union_find`, `option_path`,
-> `game_of_life`) run on them. **Effect-carrying data types and a lazy `Stream`**
-> are built: an effect parameter may now ride a user `type`/alias parameter (not
-> just an interface's), so a plain data type can store an effectful suspension in
-> its type — kind inference is a per-file monotone fixpoint that classifies even
-> mutually-recursive types that thread an effect. On that, **`std/io/Stream.fai`** is a
-> lazy, pull-based, effect-carrying sequence `Stream 'a 'e` (the strict-ML `Seq`
-> shape with an effect row): an opaque sequence of available or deferred elements whose
-> transformers (`map`/`filter`/`take`/`flatMap`/`zip`/`scan`/…) are pure and
-> compose, while terminal consumers (`fold`/`toList`/`forEach`/…) drive the effects
-> and return `Result _ String` (an `Err` on a mid-stream `Fail`). It powers
-> **progressive file & stdio reading**: `FileSystem` gains chunked handle ops
-> (`openRead`/`openWrite`/`openAppend` → opaque `Reader`/`Writer`, `readChunk`/
-> `writeChunk`, `closeReader`/`closeWriter`) and `Console` gains `write`/
-> `writeError`/`readLine` (stdin), each blocking call parking on the blocking pool
-> under the scheduler (direct style, no awaitable type); lazy sources (`fileLines`/
-> `ofReader`/`stdinLines`, with `decodeUtf8Lines` buffering UTF-8 across chunks) and
-> sinks (`toFile`/`toStdout`/…) bridge the two, and a handle closes when its stream
-> is dropped (reference counting). A **NodaTime-style date & time library** is built
-> under **`std/datetime/`**: the opaque, validated, nanosecond-precision value types
-> `Instant`/`Duration`/`LocalDate`/`LocalTime`/`LocalDateTime`/`Offset`/
-> `OffsetDateTime`/`Period` (each stored as integer day/nanosecond counts, the
-> calendar via the standard civil↔days conversion) plus the `DayOfWeek`/`Month`
-> enums, with ISO-8601 `toString`/`parse` everywhere and a `DateTimeFormat`
-> custom-pattern engine. It is pure but for `Instant.now`/`OffsetDateTime.now`,
-> which take the `Clock` capability — now also offering `localOffset` (the system
-> UTC offset in seconds, a new `fai_clock_local_offset` runtime primitive) so local
-> wall-clock time is available; full IANA time zones / `ZonedDateTime` are deferred
-> (the library is offset-based). Later
-> milestones (performance tuning at scale, …) define the *intended* interface we
-> build toward. The design is locked (see the decision table below).
+> Fai owns language analysis, optimization, ownership, instruction selection,
+> the query engine and contract synthesis. `compiler/src/tooling` owns the
+> CLI grammar and reports, package policy, editor service and daemon control.
+> Native services provide the runtime, Cranelift adapter, installation, process,
+> storage, transport and workspace support. See §5 for source locations,
+> §7 for build commands and §12–13 for verification requirements.
 
 This document is the orientation guide for anyone — human or AI agent — working
 on the Fai compiler. Read it first. For the design rationale (locked decisions
@@ -350,10 +80,10 @@ table **and** the decision log in `docs/MEMORY.md`).
 | Recursion | Module-level bindings are **mutually recursive** (no `rec` keyword) |
 | Layout | **Indentation-significant** (offside rule); `fai fmt` pins exactly one canonical layout (2-space indent, no tabs) |
 | Type variables | F#-style leading tick: `'a`, `'k 'v` |
-| Equality | `=` (equal) / `<>` (not equal), structural; undefined on function-typed values (→ an `Eq` operator method at M5; see Operators). An operand that is or *may be* an immediate at runtime — an immediate/`Int` type, or a type variable / nullary-bearing union / `List` — compiles to an **inline** word compare guarding the runtime `fai_equal` fallback. A **monomorphic, fixed-shape tuple or closed record of immediate/`Int` fields** (no direct `Float` field) compiles to an **inline, short-circuiting field-wise** compare in layout order, rather than one `fai_equal` over the boxed aggregate (each `Int` field keeps the immediate guard; a boxed/nested field uses the borrowing structural call); only a `Float`-bearing or otherwise-not-fixed-shape always-boxed operand calls unconditionally |
-| Ordering | `< <= > >=` are **structural** over any non-function type (a runtime `compare`; constructor tags order by declaration, records by sorted label); undefined on functions. `Float` uses IEEE total order in every context, distinguishing signed zeros and NaN signs/payloads consistently with bitwise equality and hashing. Generalizes like equality (→ an `Ord` operator method at M5; see Operators). Same inline fast paths as equality — a polymorphic comparison whose runtime value is an immediate (e.g. an `Int` key in a generic `Dict`) is an inline compare, and a fixed-shape tuple/record of immediate/`Int` fields is an inline lexicographic field compare, not a call. The structural **hash** (`Prim.hash`, backing the hash containers) has the same inline fast path: an immediate/`Int`/`Float` (or possibly-immediate) operand hashes inline (the splitmix64 finalizer on the payload), so an `Int` key hashes without a call |
-| Arithmetic | `+ - * /` **overloaded over `Int`/`Float`** (F#-style); unconstrained numeric type **defaults to `Int`**; **no implicit `Int`/`Float` coercion** (use `Int.toFloat`/`Float.toInt`). Unary `Float` negation flips only the sign bit, preserving zero signs and NaN payloads (→ `Num` operator methods at M5; see Operators) |
-| Operators | **Symbolic identifiers** with **F#-style precedence** (derived from the operator's symbols; no fixity declarations); written infix, named as `(op)`. Built-in operators are **std interface methods** — `Num` (`+ - * / %`), `Eq` (`= <>`), `Ord` (`< <= > >=`) — defined in `Prelude`; **user-defined operators** resolve like names (module-local + `Prelude`). `&&`/`\|\|` stay short-circuit sugar; `::` is the built-in `List` constructor. *(Built at M5.)* |
+| Equality | `=` (equal) / `<>` (not equal), structural; undefined on function-typed values. An operand that is or *may be* an immediate at runtime — an immediate/`Int` type, or a type variable / nullary-bearing union / `List` — compiles to an **inline** word compare guarding the runtime `fai_equal` fallback. A **monomorphic, fixed-shape tuple or closed record of immediate/`Int` fields** (no direct `Float` field) compiles to an **inline, short-circuiting field-wise** compare in layout order, rather than one `fai_equal` over the boxed aggregate (each `Int` field keeps the immediate guard; a boxed/nested field uses the borrowing structural call); only a `Float`-bearing or otherwise-not-fixed-shape always-boxed operand calls unconditionally |
+| Ordering | `< <= > >=` are **structural** over any non-function type (a runtime `compare`; constructor tags order by declaration, records by sorted label); undefined on functions. `Float` uses IEEE total order in every context, distinguishing signed zeros and NaN signs/payloads consistently with bitwise equality and hashing. Generalizes like equality. Same inline fast paths as equality — a polymorphic comparison whose runtime value is an immediate (e.g. an `Int` key in a generic `Dict`) is an inline compare, and a fixed-shape tuple/record of immediate/`Int` fields is an inline lexicographic field compare, not a call. The structural **hash** (`Prim.hash`, backing the hash containers) has the same inline fast path: an immediate/`Int`/`Float` (or possibly-immediate) operand hashes inline (the splitmix64 finalizer on the payload), so an `Int` key hashes without a call |
+| Arithmetic | `+ - * /` **overloaded over `Int`/`Float`** (F#-style); unconstrained numeric type **defaults to `Int`**; **no implicit `Int`/`Float` coercion** (use `Int.toFloat`/`Float.toInt`). Unary `Float` negation flips only the sign bit, preserving zero signs and NaN payloads. |
+| Operators | **Symbolic identifiers** with **F#-style precedence** (derived from the operator's symbols; no fixity declarations); written infix, named as `(op)`. Built-in operators are **std interface methods** — `Num` (`+ - * / %`), `Eq` (`= <>`), `Ord` (`< <= > >=`) — defined in `Prelude`; **user-defined operators** resolve like names (module-local + `Prelude`). `&&`/`\|\|` stay short-circuit sugar; `::` is the built-in `List` constructor. |
 | Comments | `//` line, `(* ... *)` block, `///` doc |
 | Misc syntax | `[1, 2, 3]` lists, `::` cons, `List 'a`; `[\| 1, 2, 3 \|]` array literals (`Array 'a`; expression-only, no array patterns); `\|>`, `>>`, `++`; `true`/`false`; `if/then/else`; 64-bit `Int`/`Float` |
 | Sequences | Two sequence types: the linked **`List`** (head/tail recursion, pattern matching, `::`/`[…]`) and the contiguous, growable **`Array`** (`Array 'a`, O(1) index, in-place update when unique — Vector-style semantics, an array name per the ML family, contiguous + Perceus rather than Haskell's ST/freeze or Elm's RRB tree). `Array` is a built-in `Con` (global like `List`, no import); its API mirrors `List` (collection-last) with safe total `get`/`set : … -> Option` plus partial `unsafeGet`/`unsafeSet` (out-of-bounds aborts like `/`). Built on a small set of Rust intrinsics (`Prim.array{WithCapacity,Length,Get,Set,Push,Repeat}` and private ownership helpers), the rest pure Fai. A boxed element is one uniform slot word; **`Array Float` stores its elements as raw, inline `f64`s** (self-tagged at runtime, so generic construction needs no evidence) — concrete index loops read/write the raw slots with no per-element box, while a generic (type-variable element) access re-boxes at the boundary (the no-monomorphization ceiling). An unboxed `Array Int` is unnecessary (a small `Int` is already an inline immediate) |
@@ -378,7 +108,7 @@ table **and** the decision log in `docs/MEMORY.md`).
 | Data-cell headers | Common constructors, records, and tuples use an **8-byte combined RC/metadata header**: up to 15 fields, constructor tags 0..2047, and an eight-bit scalar-slot bitmap. Wider shapes retain the descriptor-based header. Values remain uniform 64-bit boxed/immediate words. Metadata occupies the high 24 header bits; count/state occupies the low 40, with overflow checked before exceeding 2^37 ordinary references. Metadata reads sharing the count word are atomic. Generic field access, structural operations, reuse, and row updates support both layouts; a header-size-changing update copies. |
 | Standard library | Real compiled `.fai` modules under **`std/`**, embedded at build time. One **auto-imported** module, `Prelude`, owns the core types `Option`/`Result` (with their constructors), re-exports the opaque `Dict`/`Set`/`HashDict`/`HashSet` type names, and provides the free functions `identity`/`const`/`not`/`compare`; all other operations are **qualified** under per-type modules (`List.map`, `Array.map`, `Option.withDefault`, `Int.toString`, …). `Prelude`/`List`/`Array`/`Option`/`Result`/`Dict`/`Set`/`HashDict`/`HashSet`/`String`/`Bytes`/`Int`/`Float`/`Char`/`Concurrency`/`Net`/`Async`/`Stream`/`Io`/`Headers`/`Url`/`Http`/`Tls` — plus the date & time modules `Instant`/`Duration`/`LocalDate`/`LocalTime`/`LocalDateTime`/`Offset`/`OffsetDateTime`/`Period`/`DayOfWeek`/`Month`/`DateTimeFormat` — are reserved module names. **`Bytes`** is a built-in `Con` (global like `String`/`Array`, no import): an immutable contiguous **binary byte buffer**, distinct from the UTF-8 `String`, whose elements are read/written as `Int`s (0–255). It shares the inline `String` buffer representation at runtime but carries a distinct kind (so a binary buffer never compares equal to a `String`); its `Bytes` module offers `fromList`/`toList`, `fromString`/`toString` (the latter `Option String`, guarded by a UTF-8 check), `length`/`get`/`unsafeGet`, `concat`, and `slice`, built on the `Prim.bytes*` intrinsics. It is the payload type for the network capability. **Concurrency** is a capability (in the default `Runtime`): `scope`/`spawn`/`await` for structured tasks (a `scope` opens a `Nursery` and joins every task spawned into it) and bounded `Channel`s (`channel`/`send`/`recv`/`close`); `scope`/`spawn` are effect-polymorphic, forwarding the spawned body's own effect. The opaque `Task`/`Channel`/`Nursery` handle types live in the `Concurrency` module and are re-exported by `Prelude`. **`Async`** is an ordinary library module (not a capability) of high-level combinators over those primitives — `parallel`/`parallel2`/`parallel3` (fan a set of thunks out and join their results), `mapConcurrent`/`iterConcurrent` (a concurrent `List.map`/iteration), and the channel helpers `collect`/`sendAll`/`produceList`/`pipe` — each taking the `Concurrency` capability and opening its own structured scope, so the common patterns are one call rather than a hand-written nursery with manual `spawn`/`await`. It is direct-style (a unit of deferred work is an ordinary thunk `Unit -> 'a`, and a blocking step parks transparently), so it needs no monadic `Async` value or block syntax. **`Net`** is a capability (also in the default `Runtime`): TCP `listen`/`localPort`/`accept`/`connect`/`send`/`recv`/`close` and connectionless UDP `udpBind`/`udpLocalPort`/`udpSend`/`udpRecv`/`udpClose` (each datagram addressed by host/port; `udpRecv` reports the sender) over an async I/O reactor (`mio`, readiness-driven epoll/kqueue/IOCP), with `Bytes` payloads and `Result _ String` results; the opaque `Listener`/`Connection`/`UdpSocket` handle types live in the `Net` module and are re-exported by `Prelude`. Each operation runs on its task and parks on the reactor while it would block (hostname resolution for `connect` runs on the blocking pool), so a server multiplexes many connections onto the worker pool. A program that uses `Net` runs on the scheduler exactly as a concurrent one does (the execution gate triggers on `Concurrency` **or** `Net`). The few Rust **intrinsics** are prelude-private, reached only as `Prim.*` from inside `std/` (`FAI2014` elsewhere) and re-exported under clean names; a **saturated call to such a re-export is inlined to its primitive** (the intrinsic inliner), so the wrapper adds no indirection at a use site. **Two associative-container families:** the ordered `Dict`/`Set` (weight-balanced BSTs, O(log n), sorted iteration/range use) and the unordered `HashDict`/`HashSet` (flat open-addressing hash tables over `Array`, O(1) average, unspecified-but-deterministic iteration), all **`opaque`** types declared in their own modules with their node constructors hidden and re-exported by `Prelude` via transparent aliases. The hash containers build on a structural-hash primitive (`Prim.hash`, the peer of `Prim.compare`) that agrees with structural equality; they keep value semantics like `Array` (copy-on-share, in-place update when uniquely owned). The collection and `Option`/`Result` lookups offer **fused get-or-default accessors** (`Dict.getOr`/`getOrElse`, `Dict.member`, `HashDict.getOr`/`getOrElse`/`member`, `Option.getOrElse`, `Result.withDefault`/`getOrElse`/`toOption`) that return the contained value (or a default) directly, never materializing the intermediate `Option`. **`std/io/Stream.fai`** is a lazy, pull-based, effect-carrying sequence `Stream 'a 'e` (an opaque effect-carrying ADT — see Inference): pure transformers (`map`/`filter`/`take`/`drop`/`flatMap`/`zip`/`scan`/`enumerate`/…) compose, a construction kit (`empty`/`cons`/`defer`/`failed`/`unfold`) and producers (`fromList`/`range`/`iterate`/…) build streams, and terminal consumers (`fold`/`toList`/`forEach`/`find`/…) return `Result _ String` (`Err` on a mid-stream `Fail`). Progressive **file/stdio I/O** layers on it: `FileSystem` grows chunked handle ops (`openRead`/`openWrite`/`openAppend` → the opaque `Reader`/`Writer` handle types in the dependency-free **`Io`** module, re-exported by `Prelude`; `readChunk`/`writeChunk`, an empty `Bytes` is EOF; `closeReader`/`closeWriter`), and `Console` grows `write`/`writeError`/`readLine` (stdin) — each blocking call parks on the blocking pool inside a task and runs inline otherwise (the `readFile` dispatch), so streaming I/O is transparently async with no awaitable type. Lazy sources (`fileLines`/`ofReader`/`fileBytes`/`stdinLines`, `decodeUtf8Lines` buffering UTF-8 across chunks) and sinks (`toWriter`/`toFile`/`appendToFile`/`toFileText`/`writeLinesToFile`/`toStdout`/`toStdoutLines`/`toStderr`) bridge streams and I/O; a handle closes when its stream is dropped (reference counting). A `KIND_FILE` runtime cell owns the `BufReader`/`BufWriter` like the `Net` handles. A **NodaTime-style date & time library** lives under **`std/datetime/`** (each type its own module, the names re-exported by `Prelude`): the **opaque, validated value types** `Instant` and `Duration` (a UTC timeline point and a fixed elapsed length, each nanosecond-precision and stored as a whole-day count plus a nanosecond-of-day, so the range is vast), `LocalDate` (an epoch-day count, with the civil↔days calendar conversion), `LocalTime` (a nanosecond-of-day), `LocalDateTime`, `Offset` (whole seconds from UTC, ±18h), `OffsetDateTime` (a local date-time plus an offset, compared by instant), and the calendar-aware `Period` (independent year…nanosecond components, applied with `addToDate`/`addToDateTime`), plus the `DayOfWeek`/`Month` enums (constructors reached qualified). Each type renders and reads ISO-8601 (`toString`/`parse`), and **`DateTimeFormat`** adds a custom pattern mini-language (`yyyy`/`MM`/`MMMM`/`dd`/`HH`/`hh`/`mm`/`ss`/`fff`/`tt`/`EEEE`, quoted literals). It is pure but for `Instant.now`/`OffsetDateTime.now`, which take the `Clock` capability — extended with `localOffset : Unit -> Int / { Clock }` (the system UTC offset in seconds, backed by the `fai_clock_local_offset` runtime primitive) so local wall-clock time is available. Full IANA time zones / `ZonedDateTime` (with daylight-saving rules) are deferred; the library is offset-based. The concurrency surface is rounded out with a **scheduler timer** and **task cancellation**: `Clock` gains `sleep` (parks a task on the reactor timer, or sleeps the thread when run inline), `Concurrency` gains `cancel` (cooperative, sticky cancellation that propagates down the task tree — a cancelled task's next blocking call returns a cancellation `Err` so it unwinds), and `Async` gains `timeout`/`race` built on them. A **`Tls`** capability (in the default `Runtime`) wraps a sans-I/O **rustls** engine (the `ring` provider): `client`/`clientWithRoots`/`server` start a session and `feedIncoming`/`takeOutgoing`/`readPlaintext`/`writePlaintext`/`state` step it over in-memory buffers, so Fai drives the handshake and shuttles ciphertext over the existing `Net` transport (the opaque `TlsSession` handle lives in the `Tls` module, re-exported by `Prelude`). On these, **`std/networking/Http.fai`** is a pure-Fai HTTP/1.1 client and server (over `Net`, with HTTPS over `Tls`): a `Request`/`Response` carry a parsed **`Url`** (opaque, `std/networking/Url.fai`: scheme/userinfo/host/port/path/query/fragment, parse/resolve/`toString`, percent-encoding), case-insensitive **`Headers`** (opaque, `std/networking/Headers.fai`, order- and duplicate-preserving), and a streaming `Stream Bytes` body; framing is written against an abstract `Transport` (recv/send/close), with a **`plainTransport`** over a TCP `Connection` and a **`tlsTransport`** that drives the TLS handshake and shuttles ciphertext over the same `Connection`. The client (`get`/`getWith`/`post`/`postForm`/`request`/`requestWith`/`requestOnce`, connection-per-request) picks plain-vs-TLS by the URL scheme at runtime, so its surface is uniformly `/ { Net, Tls }` (`plainTransport` over-declares the `Tls` effect it never performs so the two transports unify in the scheme branch); `getWith`/`requestWith` take extra trusted roots (a private CA or a self-signed server). It **follows redirects** automatically (up to a hop limit): a 301/302/303 becomes a `GET`, a 307/308 is followed only for a bodyless method (the consumed body cannot be replayed), a relative `Location` is resolved against the request URL, and `Authorization` is dropped on a cross-origin hop (along with the hop-specific `Host`/`Content-Length`/`Transfer-Encoding`); each redirect response is dropped (closing its connection) before re-requesting, and `requestOnce` is the single-shot, no-follow escape hatch. **Authorization and form helpers** round out the request side — `basicAuth`/`bearer` build an `Authorization` header value (over a `base64Encode`), `formBody`/`postForm` build an `application/x-www-form-urlencoded` body, and `field`/`filePart`/`multipartBody`/`postMultipart` build a `multipart/form-data` body (each `Part` carrying an optional filename and content type, framed with a `randomBoundary`). The server (`serve`/`serveListener` for HTTP, `serveTls`/`serveListenerTls` presenting a PEM cert+key for HTTPS) runs a task per connection with graceful shutdown via cancellation. A **received** body is a **lazy `Stream Bytes`** decoded on demand per its framing — **chunked** transfer-encoding, `Content-Length`, or read-to-EOF — so a client streams a large response without buffering it whole (the body owns the connection, which closes when the body is dropped); a server request body is read in full so the transport is free for the response. A **sent** body is framed with `Content-Length` (the stream is drained first) by default, or streamed **chunked** without buffering when its headers select `Transfer-Encoding: chunked` (`chunkedResponse`, or the header on a request) — driven a piece at a time by `Stream.uncons`, which unions the body's own effect with the transport's `{ Net, Tls }` (a `fold`/`forEach` consumer cannot, as it ties the element action and the stream to one effect). A **connection-pooling client** layers on the same machinery: `withClient` opens a structured scope holding a pool actor (a task that owns the idle keep-alive connections, reached over one command channel) and hands the callback an opaque `Client`; `getOn`/`requestOn`/`postOn` reuse an idle connection to the request's origin (scheme/host/port) when one is available and open a fresh one otherwise (a pooled request is sent keep-alive rather than `Connection: close`), and a pooled response body returns its connection to the pool when fully read — closing it instead on an early drop or a read error. A reused connection that fails before any response byte is retried once on a fresh connection, and every connection is closed when the scope exits. HTTP/2 and a cross-`withClient` shared pool are noted as follow-up work. |
 | Compilation model | **Demand-driven Fai query engine**; per-workspace **daemon** retains the compiler database; **content-addressed on-disk cache**; **JIT** for `run`/`test`, **AOT** for `build`; incremental at definition/SCC granularity |
-| Compiler distribution | Bootstrap from the complete, verified Fai 0.3.0-alpha release for the host, pinned by `bootstrap/producer.json`. Install the second generation and require a matching third generation for releases. Preserve `bin/`, `libexec/`, `candidate.json` and `sdk/` together. Native Cargo builds use only the default members and exclude `rust-reference`. |
+| Compiler distribution | Bootstrap from the complete, verified Fai 0.3.0-alpha release for the host, pinned by `bootstrap/producer.json`. Install the second generation and require a matching third generation for releases. Preserve `bin/`, `libexec/`, `candidate.json` and `sdk/` together. The native workspace contains host services, runtime, Cranelift adapter and independent benchmark tools. `scripts/compiler.py check-graph` verifies all members, dependencies and feature declarations. |
 | Prereleases | An absent `fai-version` permits a selected prerelease. Authored constraints, including `*`, follow SemVer prerelease rules. The repository packages explicitly admit `0.3.0-alpha`; published tags keep their original constraints. |
 | Tooling | `fai build/run/check/fmt/test/lsp` + read-only `fai query …`; CLI and editor code intelligence share a Fai workspace view tied to the database revision and source registry. Rename checks a speculative snapshot. Per-workspace daemon (MessagePack JSON-RPC); global `--message-format=json`; stable error codes `FAInnnn`. Full reference: **`docs/CLI.md`** |
 | Command reports | Fai renders workspace and test reports from resolved snapshot coordinates. The native host owns streams and atomic artifact publication. Lost replies after submission of `run`, `test`, `build` or writing `fmt` produce `FAI0008` without automatic replay. |
@@ -623,8 +353,8 @@ Bounds inference includes the generated loops in its file-local caller graph,
 including their first-class function references. A callback moved into a loop
 therefore cannot disappear from a private helper's bounds-check proof.
 Generated loops retain these entry and result facts in AOT objects and in run
-and contract worker bundles, matching direct JIT compilation. Their existing
-ownership signatures and release points remain the same.
+and contract worker images. Their ownership signatures and release points
+remain the same.
 Helpers referenced by contracts keep conservative entry assumptions: generated
 contract inputs are independent of the module's ordinary call sites.
 
@@ -687,7 +417,7 @@ the known uniform head/tail layout, including boxed Float heads.
 Allocation-free scalar-result scans over primitive-element lists, and searches
 returning scalars or niche scalar options over proven resource-free data, may
 retain one root owner and borrow descendant cursors. Full scans and early exits
-release that owner once. The wire form retains primitive list-element classes and
+release that owner once. The typed IR retains primitive list-element classes and
 the conservative resource-free type fact; opaque/native handles, unknown generic
 payloads, calls, construction and escaping cursors keep ordinary ownership.
 A bounded scalar-only tail scan over a primitive-element list can borrow its
@@ -984,8 +714,9 @@ replacement and nested loops keep ordinary layout reads; all reference-count
 operations and owner release positions remain in place.
 Known `Array Bool`, `Array Char`, `Array Unit` and raw `Array Float` values
 release their final buffer without scanning element slots. Their element class
-survives the worker wire form. Int arrays, unknown elements and nested arrays
-retain child release; shared buffers still wait for their final owner.
+guides emission for both native objects and worker images. Int arrays,
+unknown elements and nested arrays retain child release; shared buffers
+still wait for their final owner.
 Counted Array producers and fresh Array map/filter outputs can append directly
 within their proven reservation. The output buffer stays private to the builder;
 each completed element extends its initialized prefix. Debug/shadow execution
@@ -997,7 +728,7 @@ counts remain empty and never justify an element access.
 Typed Int field and array loads keep their full-width boxed fallback out of the
 immediate scan's hot path while supporting the same complete 64-bit value range.
 Typed locals carry conservative constructor-tag, field-count and scalar-slot
-bounds through the native cache and run bundles. Proven compact data uses direct
+bounds into object and worker emission. Proven compact data uses direct
 tag extraction and constant field offsets; unknown/open shapes decode at runtime.
 When a type has a single boxed constructor, that branch's tag is known without
 reading a header. A single immediate alternative as well makes the complete tag
@@ -1110,13 +841,12 @@ address to TCP connection and TLS server-name construction, including pooled req
 ## 5. Repository layout
 
 The Fai compiler package and the native Cargo workspace share a repository.
-The Rust compiler phase crates remain available for historical comparison.
 
 ```
 fai/
 ├── AGENTS.md            # this file
 ├── compiler/            # self-hosted compiler: src/, tests/, bench/ and native perceus/ tests
-├── bootstrap/           # producer manifest, fixtures and comparative evidence
+├── bootstrap/           # producer manifest, qualification fixtures and fault cases
 ├── samples/             # language by example (canonical, tested .fai tour)
 ├── std/                 # standard library: real .fai modules (grouped into subfolders), embedded at build time
 │   ├── core/            # auto-imported core: Prelude, Option, Result
@@ -1134,42 +864,36 @@ fai/
 │   ├── MEMORY.md        # design memory: standing risks + locked decisions
 │   ├── CLI.md           # CLI + daemon-protocol reference
 │   └── BENCHMARK.md     # benchmarking: perf guards, suites, Fai-vs-Rust-and-OCaml comparison
-├── Cargo.toml           # workspace manifest + shared deps/lints      (M0)
-├── Cargo.lock           # committed (reproducible builds)             (M0)
-├── rust-toolchain.toml  # pinned toolchain (edition 2024)            (M0)
-├── rustfmt.toml         # canonical Rust formatting                   (M0)
-├── scripts/check.sh     # local mirror of the CI gates               (M0)
-├── .github/workflows/   # CI: build, clippy -D, fmt --check, test     (M0)
-├── crates/
-│   ├── fai-cli/         # thin client binary `fai`: build/run/check/fmt/test/lsp + query (M0)
-│   ├── fai-toolchain/   # shared installed-compiler inventory, pins, and release metadata
-│   ├── fai-installer/   # native public `fai` launcher, installation, and upgrades
-│   ├── fai-span/        # source ids, byte spans, line index, span resolver (M0)
-│   ├── fai-diagnostics/ # diagnostic model + human & JSON renderers  (M0)
-│   ├── fai-package/     # pure package identities, requirements, manifests, and source plans
-│   ├── fai-db/          # salsa database: inputs, interning, queries, durability (M0)
-│   ├── fai-driver/      # command orchestration (cache + link land in M3) (M0)
-│   ├── fai-tests/       # end-to-end & golden/snapshot tests + incremental verifier (M0)
-│   ├── fai-corpus/      # synthetic workspace generator + real-world bench fixtures
-│   ├── fai-syntax/      # lexer, parser (recursive descent + Pratt), item tree + AST (M1)
-│   ├── fai-fmt/         # canonical formatter (AST → pretty)         (M1)
-│   ├── fai-resolve/     # module graph, name resolution, visibility  (M1/M2)
-│   ├── fai-types/       # HM inference, rows, dictionaries, exhaustiveness; embeds std/ (build.rs) (M2/M4)
-│   ├── fai-ide/         # historical Rust code-intelligence implementation
-│   ├── fai-core/        # typed, desugared Core IR                   (M3)
-│   ├── fai-rc/          # Perceus dup/drop + reuse analysis on Core  (M3/M6)
-│   ├── fai-codegen/     # Core IR → Cranelift IR → objects (AOT) + JIT (M3)
-│   ├── fai-runtime/     # Rust lib: RC (biased), allocator, builtins, capability hosts, M:N scheduler (M3). Cargo-built archive (has native deps)
-│   ├── fai-contracts/   # example/forall checking + generators       (M7)
-│   ├── fai-server/      # per-workspace daemon (MessagePack JSON-RPC) (M3+)
-│   └── fai-lsp/         # native editor transport, workspace and URI services
+├── Cargo.toml           # native workspace manifest, dependencies and lints
+├── Cargo.lock           # reproducible dependency selection
+├── rust-toolchain.toml  # pinned native toolchain
+├── rustfmt.toml         # canonical Rust formatting
+├── scripts/check.sh     # local CI checks
+├── .github/workflows/   # required checks and manual workflows
+└── crates/
+    ├── fai-cli/             # thin client and command transport
+    ├── fai-toolchain/       # installed compiler inventory, pins and metadata
+    ├── fai-installer/       # public launcher, installation and upgrades
+    ├── fai-span/            # byte spans, source ids and line indices
+    ├── fai-diagnostics/     # native diagnostic model and wire representation
+    ├── fai-package/         # package identities and source plans
+    ├── fai-package-store/   # Git retrieval and metadata publication
+    ├── fai-db/              # source registry, embedded std and package snapshots
+    ├── fai-driver/          # installed compiler bridge and SDK exporter
+    ├── fai-clif-adapter/    # low-level instruction batches, JIT and object emission
+    ├── fai-runtime/         # storage, scheduler and host capabilities
+    ├── fai-server/          # per-workspace daemon and MessagePack transport
+    ├── fai-lsp/             # native editor transport, workspace and URI services
+    ├── fai-corpus/          # generated edit-to-test workspaces
+    ├── fai-bench/           # installed compiler harness, peers and report validator
+    └── fai-bench-workloads/ # independent workload contracts and reference answers
 ```
 
 The native client in `fai-cli` selects the verified installation. `fai-driver`
 owns the bridge to Fai, `fai-db` retains source inputs, and `fai-clif-adapter`
 translates low-level instructions to machine code. CLI and language-server
 reads share `ProjectInspection` and the per-document `Navigation` query in
-Fai. `fai-ide` is available only for historical comparisons.
+Fai.
 
 `Http.withClientWith` fixes additional trusted PEM roots for one pool's lifetime.
 `Http.withResponseOn` consumes a single response in a callback: completion permits
@@ -1772,25 +1496,18 @@ needed beyond the platform toolchain. A bare Cargo client requires a complete ki
   `rustfmt.toml` (`use_small_heuristics = "Max"`). Lints are denied workspace-wide
   in `[workspace.lints]` (`warnings`, `unsafe_code`, `clippy::all`) and builds
   must also be clean under `clippy -D warnings`.
-- **No hand-written `unsafe`** outside `fai-runtime` and `fai-codegen` memory
-  primitives, and only with a `// SAFETY:` comment justifying each block. The sole
-  other hand-written `unsafe` is the **Windows process-control FFI**: the
-  shared launcher/daemon handle-inheritance fix in `fai-toolchain` and the worker's
-  shared Job-Object resource limits in `fai-runtime` call `windows-sys` directly (the peers of the
-  safe `nix` calls used on Unix, for which no safe wrapper exists), each in a
-  scoped `#[allow(unsafe_code)]` with a `// SAFETY:` comment. Crates
-  that define salsa queries (`fai-db` and the phase crates such as `fai-syntax`)
-  carry only salsa's macro-generated `unsafe` via a scoped `#![allow(unsafe_code)]`.
+- Restrict hand-written `unsafe` to the runtime, the Cranelift adapter's
+  low-level code and the documented native Windows process-control FFI.
+  Justify every operation with a `// SAFETY:` comment. The `fai-db` exception
+  covers only Salsa's generated code.
 - **Errors:** library crates return `Result` with typed errors; never `panic!`
   on user-reachable input. Reserve `panic!`/`unwrap` for compiler invariants
   that are genuinely impossible to violate, and prefer `debug_assert!`.
 - **No `unwrap`/`expect` on user input paths.** A malformed program must produce
   a `Diagnostic`, never a crash.
-- **IDs over pointers.** AST/IR nodes are stored in arenas (`Vec`) and referenced
-  by newtyped indices (`ExprId`, `TypeId`, `Symbol`, …), not `Box`/`Rc` graphs.
-- **Intern strings** (identifiers, labels) to `Symbol`; compare by id.
-- **Spans everywhere.** Every AST/IR node and diagnostic carries a `Span`. Never
-  discard source locations.
+- **Stable identities and spans.** Keep syntax and IR nodes in indexed
+  arenas and retain their source locations. Use the module and package of
+  each resolved symbol when checking identity.
 - **Determinism.** No `HashMap` iteration order in output; use `FxHashMap` for
   speed and `BTreeMap`/sorted vecs where ordering is observable.
 - Public items get doc comments; modules start with a `//!` summary.
@@ -1877,147 +1594,41 @@ Reference: https://docs.github.com/en/pull-requests/get-started/stacked-prs-quic
 
 ## 9. Performance & incremental compilation
 
-Compile throughput is *the* feature: the goal is sub-second edit→diagnostic and
-edit→test loops for AI agents. Incrementality is **foundational, not deferred** —
-the architecture is demand-driven from the front-end milestones. When in doubt,
-measure (`cargo bench`, golden timing tests, and the tracked `edit→diagnostic` /
-`edit→test` latency benchmarks).
+The Fai [query engine](compiler/src/foundation/Query.fai) records the
+dependencies each request uses. Its keys include definitions and recursive
+groups. A changed input reaches its readers; an equivalent answer stops
+further invalidation. Separate signature and optimization summaries keep
+private body edits local. Keep source positions out of semantic inputs.
+Resolve spans in the current revision before displaying results.
 
-**Query engine.** `compiler/src/foundation/Query.fai` memoizes pure queries.
-The native host uses Salsa for input snapshots. The Fai engine re-runs only
-what transitively changed.
-Two properties carry the wins:
+The native host synchronizes source membership and content with Salsa and
+takes snapshots for concurrent reads. The installed compiler retains its
+own query state in warm workspaces. A change can cancel outstanding reads;
+retry on a fresh snapshot. CLI and editor navigation share typed document
+facts. Preserve the previous valid revision when applying an update fails.
+Never replay an effectful command after an indeterminate outcome.
 
-- **Early cutoff / firewalling** — if a re-run query yields the same result, its
-  dependents don't re-run. A reformat or comment edit changes the file but not
-  the parsed item → zero downstream work.
-- **Definition/SCC granularity** — the cache unit is a definition (or an SCC of
-  mutually-recursive defs), effectively per-function.
+`ObjectStore` identifies native objects by the complete instruction batch
+and tool identity, including the target, adapter and SDK. Preserve emitted
+order when compiling independent misses in parallel. `run` and `test` use
+isolated JIT workers. `build` links a native executable.
 
-**Position independence (the enabler).** `parse` produces a stable **item tree**
-keyed by position-independent `ItemId`s, with **spans in a side-table**. Semantic
-queries depend on position-independent content; spans are resolved late, only for
-diagnostics. Keep semantic query inputs free of absolute offsets, or
-incrementality collapses (there's an edit-churn test that asserts "add a comment
-→ near-zero recompute").
+### Measuring a change
 
-**Firewalls our design already gives us.** Required public signatures make a
-module's `module_exports` cheap and stable, so editing a *private* body never
-invalidates other modules, and public bodies typecheck independently (needing
-only callees' signatures). Determinism makes content-addressing sound. The
-uniform (non-monomorphized) representation means each generic is compiled once,
-so a new call site elsewhere doesn't invalidate its code.
+Check work counts, retained storage and results after an edit against a
+fresh compilation. Verify malformed and repaired revisions. The named
+compiler tests and `scripts/compiler_tests.py` exercise these invariants.
+See `compiler/perceus/README.md` for the native ownership and resource checks.
+Use `scripts/qualify_compiler.py benchmark` to measure edit latencies.
 
-**Caching layers.** (1) in-memory salsa (hot, in the daemon); (2) on-disk
-**content-addressed artifact cache** — `object_code(Def)` keyed by
-`hash(rc_emit(Def)) + target + compiler-build-identity + instrumentation-flags`,
-so cold runs reuse compatible backend output. The build identity fingerprints
-compiler sources, embedded std, dependencies, toolchain, and build settings;
-(3) shared/remote cache later (portable by construction).
-
-**Runtime topology.** A per-workspace **daemon** (`fai-server`) holds the live DB
-and serves a thin CLI client over MessagePack JSON-RPC (see `docs/CLI.md`).
-Read commands run **concurrently** on cloned database snapshots (the lock is held
-only to sync inputs and clone a snapshot); an input change **cancels** in-flight
-reads, which retry on the new revision. With LRU eviction to bound memory.
-`IndexView` shares declarations and resolved uses between `fai query` and the
-LSP. Both the database revision and source registry must match for reuse.
-Repeated reads can supply only changed files if membership, source identities
-and dependency aliases agree. A failed update leaves the old snapshot intact.
-
-**Execution.** `fai check` runs front-end queries only (no codegen/link); JIT
-serves the `run`/`test` inner loop (no link); AOT (`fai build`) uses the object
-cache plus a fast linker (mold/lld).
-
-**Lower-level practices.**
-- Hand-written lexer and parser; avoid regex on the hot path.
-- Reuse allocations; prefer `&str`/`Symbol` over `String` clones; **intern**
-  identifiers/labels/paths.
-- `FxHashMap`/`FxHashSet` (rustc-hash) internally; deterministic ordering where
-  observable.
-- Parallelize across independent defs/modules with `rayon` (Cranelift codegen is
-  embarrassingly parallel per function). Per-definition AOT object emission and
-  the run-path lower/reference-count gathers already do this: each worker takes
-  its own database-handle clone (`Db::clone_box`; salsa databases are `Send` not
-  `Sync`, so handles are cloned, not shared), order-preserving so builds stay
-  deterministic. The JIT compile generates each function's machine code in
-  parallel too (`Context::compile` across the pool, needing only the shared ISA),
-  building the IR and linking the shared module serially.
-- Opt-in monomorphization for hot paths is an M9 optimization, never a
-  correctness requirement — and the one feature that *hurts* incrementality, so
-  it stays opt-in.
-- An **incremental verifier** (compare incremental vs from-scratch) runs in CI;
-  cache keys include compiler version + flags.
-
-**Benchmarking.** Performance is guarded two ways:
-
-- **Deterministic guards** (`crates/fai-tests/tests/perf_guards.rs`) assert
-  incrementality properties via the query-execution **event log** (a count of
-  which salsa queries re-ran), not wall-clock — so they gate in CI without
-  flakiness. The headline guard: a localized edit's recompute is **independent of
-  workspace size** (the cross-module firewall).
-- **Wall-clock benches** ([divan]) are for local profiling: `cargo bench`.
-  `inference.rs` covers cold check vs warm incremental edits over a synthetic
-  corpus; `contracts.rs` covers the `fai test` edit→test loop (synthesize → JIT →
-  run), and `fai-cli`'s `test_loop.rs` benches the same loop end-to-end through
-  the real binary and its daemon (client → daemon → worker subprocess);
-  `lsp.rs` covers each language-server request in isolation (hover,
-  go-to-definition, diagnostics, completion and its lazy `completionItem/resolve`,
-  signature help, references, rename and prepare-rename, document & workspace
-  symbols, semantic tokens, inlay hints, formatting — whole-document, range, and
-  on-type — and code actions) both as warm analysis and as full round trips
-  through the real server, while `lsp_scenarios.rs` covers multi-step editor
-  workflows (a keystroke-incremental typing session, the type-a-character →
-  diagnostics loop, cross-module change propagation across every open dependent,
-  a rename refactor, and a typo → quick-fix) — both over the synthetic corpus
-  *and* a hand-written multi-module store application (under `samples/store/`, via
-  [`fai-corpus`](crates/fai-corpus)'s `realworld` fixtures) whose rows link to the
-  exact source line each probes; the two benches share an in-memory `fai lsp`
-  client harness (`benches/harness/`). `micro.rs` covers the inference
-  primitives; `stress.rs` covers pathological scenarios. The deterministic
-  [`fai-corpus`](crates/fai-corpus) generator backs the corpus benches and the
-  guards.
-- These benches' **timings are not a CI gate** (shared runners are noisy). The
-  `CI` workflow still **compiles** them (`build --all-targets`) to prevent bitrot,
-  and a separate **`Benchmarks` workflow** (`.github/workflows/bench.yml`) is
-  **disabled by default and manual-only**. When explicitly enabled, it publishes
-  an **informational** report — a Markdown summary on the run page plus the raw and
-  parsed (`bench-results.json`) results as artifacts — rendered by the
-  `bench-summary` tool (`crates/fai-tests/src/bench_summary.rs`). An intentional
-  run **executes** every benchmark, failing only when a benchmark **crashes or its
-  Fai-vs-Rust result diverges from its oracle** (a bug, not a perf regression),
-  never on a timing. The manual run keeps the long settle time for steady
-  medians. It never fails the build on timings; the deterministic guards remain the
-   sole performance gate. Cross-language comparisons use **AOT on all three
-    sides**: `algorithms_aot_warm` measures checked batches in persistent native
-    workers, `algorithms_aot` includes process startup and shutdown, and
-    `algorithms_mem` records isolated process RSS across input sizes and repetition
-    counts, with matched floor executions. Rust peers use the compiler-independent
-    `fai-bench-workloads` crate; all three sides select one workload per executable.
-    Reviewed contracts and executable-set identities qualify comparisons before
-    results are summarized. `allocation_design`, built with `allocation-stats`,
-    measures source-identical optimization controls in optimized AOT code. Its
-    Fai object/backing counters retain their own accounting domain; RSS is a
-    deployment footprint rather than a compiler-win count. Inputs arrive at runtime. Warm
-    measurements report the harness floor without subtracting it; floor-limited
-    or incomplete comparisons cannot establish compute parity. The separate
-    `algorithms_jit` suite is **Fai regression coverage**, using Rust only for
-    untimed answer validation. The OCaml baseline uses **5.5.1 with upstream
-    Flambda and `-O3`** in the manual workflow; an absent default compiler remains
-    optional locally, while an explicit invalid selection fails. The
-   benchmarked algorithms (the `ALGORITHMS` registry in
-   `crates/fai-bench-workloads/src/algorithms.rs`, each a Rust oracle paired with a
-   `samples/algorithms/` module and an OCaml dispatch arm) deliberately span a wide
-   range of runtime shapes —
-   arithmetic/recursion, lists, persistent `Dict`/`Set` (including tuple keys),
-   strings and ADTs, records with `Float` fields, dynamic programming, closures,
-   bitwise intrinsics, and interface dispatch — so a performance change is measured
-   broadly rather than against a few cases; the `registry_is_fully_covered` test
-   keeps the benches, the OCaml baseline, and validation in sync with the registry.
-   The full
-   benchmarking guide — every suite, the CI report, and the comparison methodology
-   (including why the JIT and AOT benches' baselines are not comparable) — is
-   **`docs/BENCHMARK.md`**.
+For workload timings, run `cargo bench --locked -p fai-bench --bench SUITE`
+with `FAI_BENCH_COMPILER` pointing to a complete release kit. `fai-cli`'s
+`test_loop` drives focused and whole-package tests through the daemon.
+`algorithms_jit` measures a complete `fai run` command. The cross-language
+workloads compare native programs compiled with Fai, Rust and OCaml. The
+full comparison pins OCaml 5.5.1 with Flambda. The manual Benchmarks workflow
+can run the compiler edit suite or the native comparison. Timings are
+informational. See [Benchmarking](docs/BENCHMARK.md).
 
 Current performance tracking uses three generated reports: Perceus allocation
 and space evidence, cross-language process memory, and cross-language runtime.
@@ -2068,21 +1679,6 @@ untimed boundary-input answers are checked against the exact warm-worker hashes
 before publication. Contract changes require fresh measurements, never relabeling
 historical observations. See `docs/BENCHMARK.md` for the current workload matrix.
 
-The inference solver carries always-on thread-local **work counters** (variable
-resolution clones, occurs-check node visits, free-variable visits — see
-`fai-types/src/perf.rs`) so its asymptotic complexity is gated deterministically
-by `crates/fai-tests/tests/perf_guards.rs`, not just wall-clock benches. The
-super-linear hot spots the benches once surfaced have been addressed: solver
-types share their children via `Rc` (so `resolve_shallow` is O(1), not a deep
-clone) and the occurs/free-variable walks **borrow** and **memoize** shared
-representatives; **local-`let` generalization** uses rank/level-based
-quantification (no per-binding environment free-variable recomputation); and
-unification **path-compresses** variable chains. The remaining super-linear case
-is the occurs *walk* over a long ground application chain (O(n²) node visits, but
-microseconds in practice once the dominant clone cost is gone — a structural
-"variable-free" cache was measured to add per-node overhead for no real gain, so
-it was dropped).
-
 ## 10. Diagnostics & error codes
 
 - Every diagnostic has: a stable **code** (`FAInnnn`), a **severity**, a
@@ -2098,14 +1694,11 @@ it was dropped).
   error-code catalog **`docs/ERROR_CODES.md`**: `FAI0xxx` tooling/CLI/driver,
   `FAI1xxx` lex/parse, `FAI2xxx` resolve/visibility, `FAI3xxx` types/rows,
   `FAI4xxx` exhaustiveness/patterns, `FAI5xxx` capabilities, `FAI6xxx` contracts,
-  `FAI7xxx` backend (Core lowering / codegen / runtime). Each phase crate owns its
-  codes as a `pub const CODES: &[CodeInfo]` slice (code, title, default severity,
-  and a prose `explanation`). The `fai-tests` catalog test aggregates them to
-  enforce format, uniqueness, and that every code is documented; it also
-  **renders `docs/ERROR_CODES.md` from those tables** (regenerate with
-  `UPDATE_ERROR_CODES=1 cargo test -p fai-tests --test catalog`) and asserts every
-  code constant defined in the sources is catalogued. Never renumber a shipped
-  code.
+  `FAI7xxx` backend (Core lowering / codegen / runtime). Maintain this catalogue directly.
+  The installed driver embeds the headings. Keep native `CODES` entries in
+  sync with their descriptions and preserve all shipped identifiers. Run
+  `cargo test --locked --profile ci -p fai-driver --test catalog` and
+  `python3 -m unittest discover -s scripts/tests -p 'test_self_hosted.py'`.
 - Parsing **recovers** and reports multiple errors per run; one mistake should
   not hide the rest.
 - Trailing significant tokens after a declaration are **`FAI1020`**, never
@@ -2132,7 +1725,7 @@ it was dropped).
 | Native codegen | `compiler/src/codegen`; `fai-clif-adapter` for low-level Cranelift operations |
 | Runtime values / builtins / capabilities | `fai-runtime` |
 | Contracts / generators | `compiler/src/contracts` |
-| A new diagnostic | `fai-diagnostics` (allocate a code, document it) |
+| A new diagnostic | The emitting Fai module or native service, `docs/ERROR_CODES.md` and location tests |
 | CLI subcommands / flags | `compiler/src/tooling/CliGrammar.fai`, `CliParse.fai`, `CliActions.fai` and `compiler/tests/ToolCommandTests.fai`; native requests in `fai-cli` |
 
 Outgoing HTTP heads validate method/header tokens, request targets, status/reason
@@ -2448,7 +2041,7 @@ archives independently and repeats both coverage checks. Release verification
 rebuilds the tests.
 `package-dev` remains a distinct, explicitly selectable local-development bundle.
 macOS/Windows derive narrower Cargo build targets from the same `cross-os`
-nextest policy and Cargo metadata. Linux builds the native default members and
+nextest policy and Cargo metadata. Linux builds the entire native workspace and
 checks that full and narrowed selectors yield identical cross-platform test
 identities; unknown selector forms and missing targets fail closed.
 The separate release-mode task-migration regression
@@ -2579,17 +2172,15 @@ test; under-testing a phase is a defect, not a shortcut.
   strings, brackets that span block boundaries, multibyte text shifting offsets).
   Edge cases are where compiler bugs hide; hunting them down is part of the work,
   not an optional extra. A construct is not covered until its weird inputs are.
-- **Test every phase at its own level.** Each phase crate (`fai-syntax`,
-  `fai-resolve`, `fai-types`, `fai-core`, `fai-rc`, `fai-codegen`, …) carries
-  fast unit tests for its logic plus golden/snapshot tests (`insta`) for its
-  observable output (tokens, parse trees, diagnostics, formatted text, types,
-  lowered IR). Cross-cutting end-to-end and incremental tests live in
-  `fai-tests`.
+- **Test every phase at its own level.** Use `compiler/tests/` for source,
+  types, query invalidation, IR and instruction checks. Use `compiler/perceus/`
+  for native ownership scenarios and the affected Rust crate for host tests.
+  Retain end-to-end JIT and AOT checks when an execution boundary changes.
 - **One case per `#[test]`; avoid table-driven loops.** Don't iterate a literal
   table of cases inside a single test — the first failing case aborts the rest,
   and the panic doesn't say which case failed. Write one focused `#[test]` per
   case instead, factoring the shared assertion into a `#[track_caller]` helper
-  they each call (see `fai-rc/src/cases.rs`). This isolates and names failures
+  they each call. This isolates and names failures
   and lets the cases run in parallel. Two exceptions: generative **property
   tests** (`proptest`) are the right tool when a law holds across *all* inputs;
   and when the "cases" are really sub-parts of one logical fact (e.g. every field
@@ -2616,8 +2207,9 @@ test; under-testing a phase is a defect, not a shortcut.
   behavior on wrong programs; exercise the failure paths deliberately and pin the
   recovery behavior.
 - **Reach for property-based tests whenever an invariant exists.** Prefer
-  generative property tests (`proptest`) over hand-picked examples for any law
-  that should hold across *all* inputs, and add them as often as the property
+  generative properties (`Test.property` in Fai or `proptest` in Rust) over
+  hand-picked examples for any law that should hold across *all* inputs,
+  and add them as often as the property
   allows — generated, shrunk cases routinely find the edge cases examples miss.
   Typical invariants: the front end is **total** (never panics or hangs and
   always terminates) on arbitrary input; token/AST ranges stay in bounds and on
@@ -2625,7 +2217,7 @@ test; under-testing a phase is a defect, not a shortcut.
   blocks; `fmt` idempotence and the `parse → print → parse` / `lex → render`
   round-trips; reference-count balance. Also run the language's own
   `example`/`forall` contracts over `samples/`.
-- **Put property tests in a `proptest`-named home.** Property tests have
+- **Put Rust property tests in a `proptest`-named home.** Property tests have
   their own optional lane (currently disabled in automatic CI), selected purely
   by name: a property test must live in a module whose path contains `proptest`
   (e.g. `mod proptests`) or `prop_test` (e.g. `mod prop_tests`), or in a dedicated
@@ -2640,9 +2232,10 @@ test; under-testing a phase is a defect, not a shortcut.
   (early-cutoff) test.
 - **Preserve Perceus space behavior.** Ownership/reuse changes must keep bounded
   auxiliary memory for fixed-size state and fixed concurrency as iteration counts
-  increase. Run `perceus_space` and `perceus_storage` alongside affected reuse
-  tests: they check peak live objects and bytes, retained slabs and mappings,
-  allocation reuse, buffer copies, and complete release with debug counters.
+  increase. Run the Fai `compiler/perceus` suite and `fai-runtime`’s
+  `storage_retention` target alongside affected reuse tests. They check peak
+  live objects and bytes, retained slabs and mappings, allocation reuse,
+  buffer copies, and complete release with debug counters.
   Runtime-owned storage must remain bounded even after values die; large buffers
   keep prompt final-drop release. These counters exclude OS page rounding and the
   host allocator's own arenas, so measure process RSS separately too.
@@ -2651,9 +2244,8 @@ test; under-testing a phase is a defect, not a shortcut.
 - **Tests are deterministic and reviewed.** No reliance on `HashMap` iteration
   order, wall-clock, or environment; review every snapshot diff by hand — never
   blanket-accept generated snapshots.
-- **Keep the inner loop fast.** Prefer in-process tests (e.g. `fai_cli::run` with
-  captured buffers, pure-function phase entry points) over spawning processes, so
-  the suite stays quick enough to run constantly.
+- **Keep the inner loop fast.** Prefer focused named tests for compiler logic.
+  Use an installed client when exercising command, daemon and editor behavior.
 
 A change is not done until its tests make both the new behavior **and its failure
 modes** hard to break unknowingly.

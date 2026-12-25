@@ -19,8 +19,10 @@ The in-tree libraries use the same manifest and import model under
 portable Git dependencies with checkout paths, and CI reads those declarations
 directly for dependency-aware selection.
 
-The compiler integration test also checks formatting, type identity, and execution:
+The application prints `42`. Its `example` checks that the two imports share
+a type. The [compiler execution suite](../../scripts/compiler_tests.py) also
+formats and tests a fresh copy of this workspace. To check formatting locally:
 
 ```sh
-cargo test -p fai-tests --test package_imports package_import_sample
+fai fmt --check -C samples/package_imports
 ```

@@ -7,10 +7,9 @@ import { createRequire } from "node:module";
 import * as oniguruma from "vscode-oniguruma";
 import * as vsctm from "vscode-textmate";
 
-// Pin the TextMate grammar against the real `samples/` corpus so it cannot drift
-// from the lexer (`fai-syntax` stays the single source of truth): every sample
-// must tokenize with no `invalid` scope and no "unscoped" span (a non-whitespace
-// token carrying only the root `source.fai` scope means the grammar has a gap).
+// Exercise the TextMate grammar on the samples checked by the Fai compiler.
+// An `invalid` scope or a non-whitespace token carrying only the root
+// `source.fai` scope indicates a gap. The lexer lives in compiler/src/syntax.
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const packageRoot = path.resolve(here, "..");

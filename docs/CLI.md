@@ -196,7 +196,7 @@ the ambiguous `fai_<module>_<member>` encoding. Explicit symbol strings in
 Compiler inputs with package ownership include their stable package and target
 scope in generated symbol identity. Identically named modules in separate package
 instances or executable scopes therefore remain distinct in objects and worker
-bundles.
+images.
 
 Foreign functions can be passed to higher-order helpers or partially applied;
 their expanded declared signatures determine marshalling on each call path.
@@ -967,8 +967,9 @@ rather than throttling the connection producing them.
 
 ### 7.8 Execution model (`run` / `test`)
 
-The daemon builds a portable IR bundle warm (reusing cached function code), then
-ships it to an **isolated worker process** that JIT-compiles and runs it. For
+The installed Fai compiler prepares an image from the warm workspace. The
+daemon launches the verified Cranelift adapter as an **isolated worker**.
+The image contains low-level instructions and application arguments. For
 `run`, the worker carries the requested capabilities; its stdout/stderr stream
 back as `Output` frames and its exit code (including crash/timeout status) is the
 terminal `RunExit` response. Stdin uses byte pipes and credit-based forwarding,
