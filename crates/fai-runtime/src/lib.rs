@@ -6268,8 +6268,8 @@ pub use terminal::{
 /// The TLS engine (sans-I/O rustls) backing the `Tls` capability.
 mod tls;
 pub use crypto::{
-    fai_crypto_equal, fai_crypto_hmac_sha256, fai_crypto_pbkdf2_sha256, fai_crypto_random,
-    fai_crypto_scram_password, fai_crypto_sha256,
+    fai_crypto_blake3, fai_crypto_equal, fai_crypto_hmac_sha256, fai_crypto_pbkdf2_sha256,
+    fai_crypto_random, fai_crypto_scram_password, fai_crypto_sha256,
 };
 pub use reactor::fai_net_peer;
 pub use tls::fai_tls_server_endpoint;
@@ -6309,7 +6309,9 @@ pub use io::{
     fai_file_write_bytes, fai_file_write_chunk, fai_fs_close_directory, fai_fs_location,
     fai_fs_metadata, fai_fs_mutate, fai_fs_next_directory, fai_fs_open_directory, fai_fs_same_file,
     fai_fs_temp_close, fai_fs_temp_create, fai_fs_temp_path, fai_fs_temp_persist,
-    fai_fs_temp_writer, fai_system_executable, fai_system_exit_code, fai_system_host,
+    fai_fs_temp_writer, fai_local_accept, fai_local_bind, fai_local_close, fai_local_connect,
+    fai_local_input, fai_local_output, fai_local_read, fai_local_unlink, fai_local_write,
+    fai_system_executable, fai_system_exit_code, fai_system_host, fai_system_nanos,
     fai_system_permissions, fai_system_pid, fai_system_sha256_file, fai_system_terminal,
     fai_system_try_lock, fai_system_unlock,
 };

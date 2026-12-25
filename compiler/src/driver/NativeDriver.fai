@@ -61,6 +61,7 @@ let control language mode =
   | Scalar -> List.member mode ["default", "no-fold", "no-borrow", "no-loops"]
   | Functional | Data | Program ->
     (language = Program && List.member mode [
+      "complete-library",
       "no-aggregate-helpers",
       "no-int-state"
     ]) || List.member mode [
@@ -241,7 +242,9 @@ let initial fs language selection sdk =
     | Scalar -> Ok (scalarDb selection)
     | Functional -> Ok (Functions (functionalDb language selection))
     | Data -> library fs sdk Library.modules [] (functionalDb language selection)
-    | Program -> library fs sdk Library.standard [] (functionalDb language selection)
+    | Program ->
+      let modules = if selection = "complete-library" then Library.complete else Library.standard
+      library fs sdk modules [] (functionalDb language selection)
   Result.map (fun db -> {
     db = db,
     index = None,

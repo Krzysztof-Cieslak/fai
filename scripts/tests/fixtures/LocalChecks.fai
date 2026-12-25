@@ -1,0 +1,68 @@
+module LocalChecks
+
+public type App = { env : Env, local : LocalHost.Local, system : SystemHost.System }
+
+let runtime = { env = stdEnv, local = LocalHost.native, system = SystemHost.native }
+
+let payload = Bytes.fromList [0, 255, 10, 128]
+
+transfer : LocalHost.Local -> LocalHost.Socket -> LocalHost.Socket -> Bool / { LocalHost.Local }
+let transfer local peer child =
+  let pending = local.read child 4 0 = Ok None
+  let rejected = Result.isErr (local.write peer payload 9223372036854775807)
+  let sent = local.write peer payload 0
+  let first = local.read child 2 500
+  let last = local.read child 2 500
+  let reply = local.write child payload 1
+  let received = local.read peer 3 500
+  let closed = local.close peer
+  let repeated = local.close peer
+  let invalid = Result.isErr (local.read peer 1 0)
+  let eof = local.read child 1 500
+  let finished = local.close child
+  pending && rejected && sent = Ok 4 && reply = Ok 3 && first = Ok (Some (Bytes.slice 0 2 payload)) && last = Ok (Some (Bytes.slice 2 4 payload)) && received = Ok (Some (Bytes.slice 1 4 payload)) && invalid && eof = Ok (Some Bytes.empty)
+
+acceptOne : App -> LocalHost.Port -> LocalHost.Socket -> Int -> Bool / { LocalHost.Local }
+let acceptOne app port peer count =
+  match app.local.accept port 100 with
+  | Ok (Some child) -> transfer app.local peer child
+  | Ok None -> if count = 0 then false else acceptOne app port peer (count - 1)
+  | Err _ -> false
+
+listen : App -> Path -> Bool / { LocalHost.Local }
+let listen app path =
+  match app.local.bind path with
+  | Ok (Some port) ->
+    let pending = app.local.accept port 0 = Ok None
+    let invalid = Result.isErr (app.local.accept port 1001)
+    let passed =
+      match app.local.connect path with
+      | Ok peer -> acceptOne app port peer 9
+      | Err _ -> false
+    let stopped = app.local.stop port
+    let late = Result.isErr (app.local.accept port 0)
+    let removed = app.local.unlink path
+    pending && invalid && passed && late && removed = Ok ()
+  | _ -> false
+
+stdin : LocalHost.Local -> Bool / { LocalHost.Local }
+let stdin local =
+  let invalid = Result.isErr (local.input 0 0)
+  let bytes = local.input 4 1000
+  let eof = local.input 1 1000
+  invalid && bytes = Ok (Some payload) && eof = Ok (Some Bytes.empty)
+
+public main : App -> Unit / { Env, LocalHost.Local, SystemHost.System }
+let main app =
+  let start = app.system.monotonicNanos ()
+  let name = Option.withDefault "" (List.head (app.env.args ()))
+  let path = Result.withDefault Path.empty (Path.fromString name)
+  let connected = listen app path
+  let checked = if name = "" then false else connected && app.system.monotonicNanos () >= start
+  let native = List.member "native" (app.env.args ())
+  if checked && (not native || stdin app.local) then
+    let wrote = app.local.output false payload
+    ()
+  else
+    let failed = app.system.setExitCode 8
+    ()

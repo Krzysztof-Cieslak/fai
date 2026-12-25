@@ -74,6 +74,15 @@ def main():
         assert source.read_bytes() == "λ".encode()
         forwarded = subprocess.run([system, "forward", system], env=environment, capture_output=True, timeout=30)
         assert forwarded.returncode == 19 and forwarded.stdout == b"child\n", forwarded
+        shutil.copy2(Path(__file__).parent / "fixtures" / "LocalChecks.fai", root / "Main.fai")
+        address = f"fai-local-{os.getpid()}" if os.name == "nt" else str(root / "local.sock")
+        payload = bytes((0, 255, 10, 128))
+        assert invoke("run", "Main.fai", "--no-daemon", "--", address) == payload
+        local = root / "local.exe"
+        invoke("build", "Main.fai", "--out", str(local), "--no-daemon")
+        result = subprocess.run([local, address, "native"], input=payload, env=environment,
+                                capture_output=True, timeout=30)
+        assert result.returncode == 0 and result.stdout == payload, result
     print("Filesystem native paths, scopes, cancellation and relocated JIT/AOT passed")
 
 

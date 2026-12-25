@@ -914,6 +914,12 @@ separate decoder state for each pipe.
 `withPipelineOutput` streams tagged chunks. Only the first stage accepts preset
 stdin. `expectSuccess` checks every stage; `expectLastSuccess` checks the last.
 
+For local IPC add `local = LocalHost.native` and declare `{ LocalHost.Local }`.
+Use a Unix socket path or a single local Windows pipe name. A read yields
+`Ok None` on timeout, `Ok (Some Bytes.empty)` at EOF, and otherwise a nonempty
+chunk. A write can accept a prefix; advance its byte offset by the returned
+count. `Crypto.blake3` computes a 32-byte content digest without effects.
+
 To write a launcher, add `system = SystemHost.native` to a custom runtime
 record and declare `{ SystemHost.System }` on calls. `setExitCode` chooses the
 normal exit code (0..255) while allowing cleanup. `forward` requires inherited
@@ -1474,6 +1480,7 @@ to `Ui.transcript`, and reflow via `resize` when the viewport changes.
 
 `SystemHost.System` supplies `executable : Unit -> Result Path String`,
 `host : Unit -> String`, `pid : Unit -> Int`, `stdoutIsTerminal : Unit -> Bool`,
+`monotonicNanos : Unit -> Int` (process-relative elapsed nanoseconds),
 `setExitCode : Int -> Result Unit String`, `forward` and `detach` (both
 `ProcessHost.Command -> Result Int String`), `sha256File : Path -> Result Bytes
 String`, `setPermissions : Path -> Int -> Result Unit String` (0..0o777; Windows
@@ -1481,6 +1488,17 @@ uses the writable bits), `tryLock : Path -> Bool -> Result (Option
 SystemHost.Lock) String` (true for shared, false for exclusive, `Ok None` on
 contention) and `unlock : SystemHost.Lock -> Result Unit String`. Unlock is
 idempotent across aliases. Every operation carries `{ SystemHost.System }`.
+
+`LocalHost.Local` supplies `bind : Path -> Result (Option Port) String` (None
+for a busy name), `accept : Port -> Int -> Result (Option Socket) String`,
+`connect : Path -> Result Socket String`, `read : Socket -> Int -> Int ->
+Result (Option Bytes) String`, `write : Socket -> Bytes -> Int -> Result Int
+String`, `stop : Port -> Unit`, `close : Socket -> Unit`, `unlink : Path ->
+Result Unit String`, `input : Int -> Int -> Result (Option Bytes) String` and
+`output : Bool -> Bytes -> Result Unit String` (true selects stderr). Read
+and input take a 1..1048576 byte limit followed by a 0..1000 ms timeout.
+Accept uses the same timeout range. A timed-out stdin request remains pending
+until a later input call consumes it. Close and stop expire every alias.
 
 `ProcessHost.Process` supplies `start : List Command -> Options -> Result Session
 Error`, `next : Session -> Result (Option Chunk) Error`, `write : Session -> Bytes
@@ -2259,7 +2277,8 @@ capability (`native` is the standard instance). Its methods are `open`/`close`,
 Use the source-package driver for normal application code. SQLite is embedded;
 scheduled operations use the blocking pool and observe task cancellation.
 
-`Crypto.sha256`, `hmacSha256`, `pbkdf2Sha256`, `equal` and `scramPassword` are pure
+`Crypto.blake3 : Bytes -> Bytes` (unkeyed, 32-byte output), `Crypto.sha256`,
+`hmacSha256`, `pbkdf2Sha256`, `equal` and `scramPassword` are pure
 protocol primitives. `Crypto.systemEntropy : Crypto.Entropy` provides effectful
 OS random bytes. `Wire.peer net connection` reports the actual TCP peer;
 `Wire.serverEndPoint tls session` returns TLS channel binding. `Wire.cleanup

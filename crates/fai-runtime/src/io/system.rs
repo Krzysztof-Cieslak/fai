@@ -10,14 +10,14 @@ pub(crate) fn take_exit_code() -> i32 {
     EXIT_CODE.swap(0, Ordering::Relaxed)
 }
 
-fn finish<T>(answer: Result<T>, encode: impl FnOnce(T) -> Value) -> Value {
+pub(super) fn finish<T>(answer: Result<T>, encode: impl FnOnce(T) -> Value) -> Value {
     match answer {
         Ok(value) => crate::ok_result(encode(value)),
         Err(error) => crate::err_result(&error.message),
     }
 }
 
-fn location(value: Value) -> Result<PathBuf> {
+pub(super) fn location(value: Value) -> Result<PathBuf> {
     let path = decode_path(value);
     crate::fai_drop(value);
     path
@@ -44,6 +44,17 @@ pub extern "C" fn fai_system_host(unit: Value) -> Value {
 pub extern "C" fn fai_system_pid(unit: Value) -> Value {
     crate::fai_drop(unit);
     crate::imm_int(i64::from(std::process::id()))
+}
+
+/// Process-relative elapsed nanoseconds, unaffected by wall-clock adjustments.
+#[unsafe(no_mangle)]
+pub extern "C" fn fai_system_nanos(unit: Value) -> Value {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    crate::fai_drop(unit);
+    let nanos = ORIGIN.get_or_init(Instant::now).elapsed().as_nanos();
+    crate::fai_box_int(i64::try_from(nanos).unwrap_or(i64::MAX))
 }
 
 /// Whether the caller's standard output is attached to a terminal.

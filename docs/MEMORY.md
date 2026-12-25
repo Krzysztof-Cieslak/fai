@@ -51,6 +51,13 @@ retired; IDs are not reused).
 
 ## Decision log
 
+- `LocalHost.Local` exposes Unix-domain sockets and Windows named pipes as
+  closeable capabilities. It owns byte transfers, with explicit partial writes,
+  bounded reads and one outstanding stdin request. Applications choose framing,
+  endpoint names, peer handshakes, retries and shutdown. `SystemHost` measures
+  elapsed time relative to a process-local monotonic origin. The unkeyed BLAKE3
+  primitive preserves existing workspace and package content identities.
+
 - The public launcher is a standalone Fai executable built after the compiler
   kit. It can install, inspect and repair registrations with no selected
   compiler. The installed JSON inventory, project pins, transaction names and

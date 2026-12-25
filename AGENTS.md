@@ -1079,6 +1079,10 @@ launch, file permissions, streaming file digests and advisory file locks.
 Forwarding replaces the Unix process or waits on Windows. Lock contention
 returns `Ok None`; explicit unlock expires all aliases and final drop releases
 an open lock.
+`SystemHost.monotonicNanos` reads process-relative elapsed time. `LocalHost.Local`
+provides local-domain sockets or named pipes and byte-oriented standard streams.
+Accept and read operations use bounded timeouts; pending and EOF are distinct.
+`Crypto.blake3` uses the standard unkeyed 32-byte digest for content identities.
 
 The optional `packages/process` package adds pure command/environment builders,
 concurrent finite-input capture, typed failures with partial output, explicit exit

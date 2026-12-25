@@ -1,5 +1,43 @@
 module Crypto
 
+/// Unkeyed BLAKE3, with the standard 32-byte output.
+public blake3 : Bytes -> Bytes
+let blake3 value = Prim.cryptoBlake3 value
+example: blake3 Bytes.empty = Bytes.fromList [
+  175,
+  19,
+  73,
+  185,
+  245,
+  249,
+  161,
+  166,
+  160,
+  64,
+  77,
+  234,
+  54,
+  220,
+  201,
+  73,
+  155,
+  203,
+  37,
+  201,
+  173,
+  193,
+  18,
+  183,
+  204,
+  154,
+  147,
+  202,
+  228,
+  31,
+  50,
+  98
+]
+
 /// SHA-256 digest bytes.
 public sha256 : Bytes -> Bytes
 let sha256 value = Prim.cryptoSha256 value
