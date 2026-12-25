@@ -121,13 +121,15 @@ are pinned runner families: Ubuntu 22.04/glibc 2.35, macOS 15, Windows Server 20
 for x64, and Windows 11 for ARM64. Changing a baseline is a documented support
 policy change.
 
-The reusable CI workflow forces full verification on the selected commit. Native
-jobs also test runtime and installer code. The pinned Rust toolchain builds
-the client, launcher, low-level adapter and runtime SDK. Each host verifies
+Publication forces full source verification on the selected commit. Native
+jobs test the runtime and Cranelift adapter and run the launcher tests
+before packaging. The pinned Rust toolchain builds the adapter and the
+runtime archive. Fai builds the SDK exporter, client and launcher. Each host verifies
 its complete published 0.3.0-alpha installation against `bootstrap/producer.json`
 before building generation one. The `selfBuild.producer` field records that
-installation's `toolBuildId`. Generation one compiles generation two with
-the current SDK, then generation two builds generation three. Release
+installation's `toolBuildId`. Generation one builds the SDK exporter against
+the archive and compiles generation two with the resulting SDK. Generation
+two builds the client and generation three. Release
 packaging requires identical instructions, objects, typed and owned IR,
 and executable bytes for the last two builds. Each host installs the
 resulting archive through a local GitHub-shaped download server.
