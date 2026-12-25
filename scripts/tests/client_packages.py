@@ -119,9 +119,10 @@ class Project:
         result = self.run(folder, "resolve", "--target", "x86_64-linux-gnu", "--target", "arm64-apple-darwin")
         expected = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
         assert result["targets"] == expected, result
+        assert [change["graphs"] for change in result["changes"]] == [[".@" + name] for name in expected]
         lock = folder / "fai.lock"
         before = lock.read_bytes()
-        assert {row["target"] for row in tomllib.loads(before.decode())["graphs"]} == set(expected)
+        assert [row["target"] for row in tomllib.loads(before.decode())["graphs"]] == sorted(expected)
         self.run(folder, "resolve", "--target", expected[0], "--frozen")
         self.run(folder, "resolve", "--target", "arm64-apple-darwin", "--frozen")
         issue, = self.issue(folder, "FAI0800", "resolve", "--target", "x86_64-linux-invalid")
@@ -135,6 +136,25 @@ class Project:
         assert added["targets"] == [expected[1]] and "helper" in tomllib.loads(manifest.read_text())["dependencies"]
         self.run(folder, "resolve", "--target", expected[1], "--frozen")
         print("Canonical CLI and manifest targets, dependency preview and frozen reuse passed", flush=True)
+
+    def platform_selection(self):
+        folder = self.root / "platform-selection"
+        windows = "x86_64-pc-windows-msvc"
+        linux = "x86_64-unknown-linux-gnu"
+        write(folder / "fai.toml", f"manifest-version=1\nlock-targets=['{windows}','{linux}']\n"
+                                   "[workspace]\nmembers=['lib/*']\n")
+        write(folder / "lib/a/fai.toml", package("first", extra="supported-platforms=[{os='linux'}]\n"))
+        write(folder / "lib/b/fai.toml", package("second", extra="supported-platforms=[{os='windows'}]\n"))
+        write(folder / "lib/c/fai.toml", package("both"))
+        result = self.run(folder, "resolve")
+        assert result["roots"] == ["lib/b", "lib/c", "lib/a"], result
+        assert [row["graphs"] for row in result["changes"]] == [
+            ["lib/b@" + windows], ["lib/c@" + windows], ["lib/a@" + linux], ["lib/c@" + linux]]
+        assert self.run(folder, "deps")["roots"] == result["roots"]
+        write(folder / "lib/c/fai.toml", package("both", "1.0.1"))
+        updated = self.run(folder, "resolve")
+        assert [row["graphs"] for row in updated["changes"]] == [["lib/c@" + windows], ["lib/c@" + linux]]
+        assert not self.run(folder, "resolve", "--frozen")["changes"]
 
     def locations(self):
         folder = self.root / "unicode"
@@ -237,6 +257,7 @@ def main():
         if args.only != "git":
             project.local()
             project.targets()
+            project.platform_selection()
             project.locations()
             project.matrix()
         if args.only != "local":
