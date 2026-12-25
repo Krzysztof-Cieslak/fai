@@ -1,0 +1,12 @@
+
+public main : Runtime -> Unit / { Console }
+let main rt =
+  let tree = make 1000
+  let describe key =
+    match answer tree key with
+    | None -> "none"
+    | Some value -> Int.toString value
+  let _ = rt.console.writeLine (Int.toString (count tree) ++ "," ++ Int.toString (height tree))
+  let _ = rt.console.writeLine (String.join "," (List.map Int.toString (shape tree)))
+  let _ = rt.console.writeLine (String.join "," (List.map describe (List.range (-1) 2001)))
+  rt.console.writeLine (Int.toString (probe tree 2002))

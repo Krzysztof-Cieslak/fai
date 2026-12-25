@@ -1,0 +1,98 @@
+module BenchJson
+
+internal get : String -> Json.Value -> Json.Value
+let get = ToolData.get
+
+internal text : String -> Json.Value -> String
+let text = ToolData.text
+
+internal rows : String -> Json.Value -> List Json.Value
+let rows key data = ToolData.list (get key data)
+
+internal number : Int -> Json.Value
+let number = ToolWire.number
+
+internal ints : List Int -> Json.Value
+let ints = ToolWire.array number
+
+internal strings : List String -> Json.Value
+let strings = ToolWire.array Json.String
+
+internal enabled : String -> Json.Value -> Bool
+let enabled key data = get key data = Json.Boolean true
+
+internal integer : Json.Value -> Result Int String
+let integer data =
+  match data with
+  | Json.Number n ->
+    let spelling = JsonNumber.toString n
+    match Int.fromString spelling with
+    | Some value ->
+      if Int.toString value = spelling then Ok value else Err "invalid or oversized integer"
+    | None -> Err "expected integer"
+  | _ -> Err "expected integer"
+
+internal int : String -> Json.Value -> Int
+let int field data = Result.withDefault (-1) (integer (get field data))
+
+internal pairs : Json.Value -> List (String * Json.Value)
+let pairs data =
+  match data with
+  | Json.Object fields -> Array.toList fields
+  | _ -> []
+
+internal keys : Json.Value -> List String
+let keys data = List.map (fun (key, _) -> key) (pairs data)
+
+internal fields : List String -> Json.Value -> List (String * Json.Value)
+let fields names data = List.map (fun key -> (key, get key data)) names
+
+internal without : List String -> Json.Value -> Json.Value
+let without names data =
+  ToolWire.object (List.filter (fun (key, _) -> not (List.member key names)) (pairs data))
+
+internal canonical : Json.Value -> Json.Value
+let canonical value =
+  match value with
+  | Json.Object fields ->
+    let sorted = Array.sortBy (fun (a, _) (b, _) -> compare a b) fields
+    Json.Object (Array.map (fun (key, item) -> (key, canonical item)) sorted)
+  | Json.Array items -> Json.Array (Array.map canonical items)
+  | _ -> value
+
+internal same : Json.Value -> Json.Value -> Bool
+let same a b = canonical a = canonical b
+
+internal require : Bool -> String -> Result Unit String
+let require valid reason = if valid then Ok () else Err reason
+
+internal replace : String -> String -> String -> String
+let replace original value source = String.join value (String.split original source)
+
+internal substitute : List (String * String) -> String -> String
+let substitute pairs source =
+  List.foldl (fun text (name, value) -> replace name value text) source pairs
+
+internal prefix : String -> String -> Bool
+let prefix name value = String.take (String.length name) value = name
+
+internal nonempty : String -> Json.Value -> Bool
+let nonempty name obj = text name obj <> ""
+
+internal fromFile : FileSystem -> Path -> Result String String / { FileSystem }
+let fromFile fs file = Host.file (fs.readFile file)
+
+internal hash : String -> String
+let hash contents = Host.hex (Crypto.blake3 (Bytes.fromString contents))
+
+internal hashFile : FileSystem -> Path -> Result String String / { FileSystem }
+let hashFile fs file =
+  Host.file (fs.readBytes file 1073741824) |> Result.map (fun bytes ->
+    Host.hex (Crypto.blake3 bytes))
+
+internal save : FileSystem -> Path -> Json.Value -> Result Unit String / { FileSystem }
+let save fs path data = BenchHost.write fs path (Json.toPrettyString data ++ "\n")
+
+internal environment : Env -> List String -> Json.Value / { Env }
+let environment env names =
+  ToolWire.object (List.map (fun key -> (key, ToolWire.option Json.String (env.get key))) names)

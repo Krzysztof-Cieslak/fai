@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "fai-bench-workloads"
+version = "0.3.0-alpha"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+license = "MIT"
+
+[dependencies]
+wait-timeout = "=0.2.1"

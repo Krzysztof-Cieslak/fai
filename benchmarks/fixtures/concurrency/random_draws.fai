@@ -1,0 +1,8 @@
+module Prog
+draw : Random -> Int -> Int -> Int / { Random }
+let draw random n sum =
+  if n <= 0 then sum else draw random (n - 1) (sum + random.nextInt 1000003)
+public main : Runtime -> Unit / { Concurrency, Console, Random }
+let main runtime =
+  let work = fun u -> draw runtime.random 250000 0
+  runtime.console.writeLine (Int.toString (List.sum (Async.parallel runtime.concurrency [work, work, work, work])))

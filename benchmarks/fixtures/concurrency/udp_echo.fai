@@ -1,0 +1,39 @@
+module Prog
+
+serveUdp : { net : Net | _ } -> UdpSocket -> Int -> Unit / { Net }
+let serveUdp env socket n =
+  if n <= 0 then ()
+  else
+    match env.net.udpRecv socket 64 with
+    | Err e -> ()
+    | Ok (data, host, port) ->
+      match env.net.udpSend socket host port data with
+      | Err e -> ()
+      | Ok u -> serveUdp env socket (n - 1)
+
+ping : { net : Net | _ } -> UdpSocket -> Int -> Int -> Int / { Net }
+let ping env socket serverPort n =
+  if n <= 0 then 0
+  else
+    match env.net.udpSend socket "127.0.0.1" serverPort (Bytes.fromString "x") with
+    | Err e -> 0 - 1
+    | Ok u ->
+      match env.net.udpRecv socket 64 with
+      | Err e -> 0 - 2
+      | Ok (r, h, p) -> ping env socket serverPort (n - 1)
+
+session : { concurrency : Concurrency, net : Net | _ } -> UdpSocket -> UdpSocket -> Int -> Nursery -> Int / { Concurrency, Net }
+let session env server client serverPort nursery =
+  let s = env.concurrency.spawn nursery (fun u -> serveUdp env server 5000)
+  ping env client serverPort 5000
+
+public main : Runtime -> Unit / { Concurrency, Console, Net }
+let main runtime =
+  match runtime.net.udpBind 0 with
+  | Err e -> runtime.console.writeLine ("bind server: " ++ e)
+  | Ok server ->
+    let serverPort = runtime.net.udpLocalPort server
+    match runtime.net.udpBind 0 with
+    | Err e -> runtime.console.writeLine ("bind client: " ++ e)
+    | Ok client ->
+      runtime.console.writeLine (Int.toString (runtime.concurrency.scope (session runtime server client serverPort)))

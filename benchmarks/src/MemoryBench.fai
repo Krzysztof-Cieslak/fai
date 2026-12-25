@@ -1,0 +1,130 @@
+module MemoryBench
+
+type Pause = { after : Resident.Rss, before : Resident.Rss }
+
+type Pair = { floor : Pause, run : Pause }
+
+let number = ToolWire.number
+
+let json = Json.String
+
+let measure expected worker =
+  match Resident.observe worker.app worker.session with
+  | Err reason -> Err reason
+  | Ok before ->
+    match BenchWorker.sample worker "run" expected with
+    | Err reason -> Err reason
+    | Ok _ ->
+      Result.map (fun after -> {
+        after = after,
+        before = before
+      }) (Resident.observe worker.app worker.session)
+
+let launch app peer n count mode expected u =
+  let args = [Int.toString n, Int.toString count, mode]
+  BenchWorker.withWorker app peer args "prepare" (measure expected)
+
+let sample app peers size count expected floor index data =
+  let next table peer =
+    let value = launch app peer size count "run" expected
+    let base = launch app peer size count "floor" floor
+    match BenchWorker.pair (index % 2 = 0) value base with
+    | Err reason -> Err reason
+    | Ok (observed, control) ->
+      let prior = Dict.getOr [] peer.side table
+      Ok (Dict.insert peer.side ({ floor = control, run = observed } :: prior) table)
+  let step result peer = result |> Host.bind (fun table -> next table peer)
+  List.foldl step (Ok data) (BenchWorker.rotate index peers)
+
+let collect app peers size count expected floor total index state =
+  if index = total then
+    Ok state
+  else
+    match sample app peers size count expected floor index state with
+    | Err reason -> Err reason
+    | Ok samples -> collect app peers size count expected floor total (index + 1) samples
+
+let record item group size count data peer =
+  let values = List.reverse (Dict.getOr [] peer.side data)
+  let field name value = (name, BenchJson.ints (List.map value values))
+  let reclamation = ToolWire.object [
+    field "beforeKib" (fun pair -> pair.run.before.current),
+    field "afterKib" (fun pair -> pair.run.after.current),
+    field "floorBeforeKib" (fun pair -> pair.floor.before.current),
+    field "floorAfterKib" (fun pair -> pair.floor.after.current)
+  ]
+  ToolWire.object [
+    ("methodology", json Workloads.memoryMethod),
+    ("algorithm", json item.name),
+    ("workloadVersion", json item.version),
+    ("comparison", json item.comparison),
+    ("comparisonId", json group),
+    ("side", json peer.side),
+    ("executableHash", json peer.hash),
+    ("size", number size),
+    ("iterations", number count),
+    field "samplesKib" (fun pair -> pair.run.after.peak),
+    field "floorKib" (fun pair -> pair.floor.after.peak),
+    ("instrumented", Json.Boolean peer.instrumented),
+    ("reclamation", reclamation)
+  ]
+
+let observe app options item peers size value count =
+  let expected = BenchAnswer.checksum value count
+  let floor = BenchAnswer.checksum (BenchAnswer.floor item size) count
+  match collect app peers size count expected floor options.samples 0 Dict.empty with
+  | Err problem -> Err problem
+  | Ok data ->
+    let row = record item (BenchPeers.comparison peers) size count data
+    let printed = List.map (fun peer -> BenchPeers.record app.console "MEMSTAT3" (row peer)) peers
+    Ok ()
+
+let runSize app options item peers size =
+  match BenchAnswer.evaluate item size with
+  | Err reason -> Err reason
+  | Ok value -> Host.each (observe app options item peers size value) options.repeats
+
+let information setup item peers =
+  let app = setup.context.app
+  let describe peer = ToolWire.object [
+    ("side", json peer.side),
+    ("path", json (HostFiles.spelling peer.executable)),
+    ("hash", json peer.hash),
+    ("instrumented", Json.Boolean peer.instrumented)
+  ]
+  let environment = BenchJson.environment app.env [
+    "GLIBC_TUNABLES",
+    "MALLOC_ARENA_MAX",
+    "OCAMLRUNPARAM",
+    "OCAMLPARAM",
+    "RUSTFLAGS"
+  ]
+  let data = ToolWire.object [
+    ("methodology", json Workloads.memoryMethod),
+    ("algorithm", json item.name),
+    ("hashAlgorithm", json "blake3"),
+    ("faiCompiler", setup.context.compiler.info),
+    ("environment", environment),
+    ("workloadVersion", json item.version),
+    ("comparison", json item.comparison),
+    ("contract", json item.note),
+    ("memoryProfile", item.memory),
+    ("peers", ToolWire.array describe peers)
+  ]
+  let path = Host.child (Host.child setup.directory item.name) "identity.json"
+  Result.map (fun _ ->
+    BenchPeers.record app.console "AOTARTIFACT" data) (BenchJson.save app.fs path data)
+
+let benchmark setup options item =
+  match BenchPeers.build setup item BenchProgram.Footprint with
+  | Err error -> Err error
+  | Ok peers ->
+    information setup item peers |> Host.bind (fun _ ->
+      Host.each (runSize setup.context.app options item peers) (BenchOptions.sizes options true item))
+
+internal run : BenchOptions.Options -> List Workloads.Case -> BenchPeers.Setup -> Result Unit String / { Clock, Concurrency, Console, Env, FileSystem, ProcessHost.Process, SystemHost.System }
+let run options items setup =
+  if not (Host.isFile setup.context.app.fs (Host.child Path.empty "/proc/self/status")) then
+    Err "external RSS sampling requires Linux /proc"
+  else
+    Host.each (benchmark setup options) items

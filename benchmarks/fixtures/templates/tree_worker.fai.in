@@ -1,0 +1,18 @@
+
+serve : Console -> Tree -> Unit / { Console }
+let serve console tree =
+  match console.readLine () with
+  | Ok (Some line) ->
+    match Int.fromString line with
+    | None -> ()
+    | Some n ->
+      let result = HARNESS_QUERY
+      let _ = console.writeLine (Int.toString result)
+      serve console tree
+  | _ -> ()
+
+public main : Runtime -> Unit / { Console }
+let main r =
+  let tree = HARNESS_TREE
+  let _ = r.console.writeLine "ready"
+  serve r.console tree

@@ -1,0 +1,360 @@
+module BenchLog
+
+// Strict checkpoint ingestion and best-effort terminal summaries share the
+// same decoders. Only the terminal accepts the historical unversioned rows.
+internal type Timing = {
+  benchmark : String,
+  group : String,
+  label : String,
+  mean : String,
+  median : String,
+  samples : String
+}
+
+internal type Warm = {
+  algorithm : String,
+  batch : Int,
+  comparison : String,
+  comparisonId : String,
+  floor : List Int,
+  methodology : String,
+  pass : Int,
+  passes : Int,
+  samples : List Int,
+  side : String,
+  size : Int,
+  version : String
+}
+
+internal type Report = {
+  allocations : List Json.Value,
+  footprints : List Json.Value,
+  memory : List Json.Value,
+  times : List Timing,
+  warm : List Warm
+}
+
+type Cursor = { group : String, path : List String, report : Report }
+
+internal empty : Report
+let empty = { allocations = [], footprints = [], memory = [], times = [], warm = [] }
+
+internal sides : List String
+let sides = ["fai", "rust", "ocaml"]
+
+let get = BenchJson.get
+
+let text = BenchJson.text
+
+let int = BenchJson.int
+
+let number = ToolWire.number
+
+let string = Json.String
+
+let object = ToolWire.object
+
+let starts = BenchJson.prefix
+
+let side name = List.member name sides
+
+internal natural : String -> Int
+let natural value =
+  match Int.fromString value with
+  | Some n -> if n >= 0 && Int.toString n = value then n else -1
+  | None -> -1
+
+internal duration : String -> Option Float
+let duration raw =
+  let value = String.trim raw
+  let units = [
+    ("ps", 0.001),
+    ("ns", 1.0),
+    ("us", 1000.0),
+    ("µs", 1000.0),
+    ("μs", 1000.0),
+    ("ms", 1000000.0),
+    ("s", 1000000000.0)
+  ]
+  match List.find (fun (unit, _) -> HostFiles.suffix unit value) units with
+  | None -> None
+  | Some (unit, scale) ->
+    let prefix = String.trim (String.take (String.length value - String.length unit) value)
+    match JsonNumber.fromString prefix with
+    | Err _ -> None
+    | Ok n ->
+      match JsonNumber.toFloat n with
+      | Err _ -> None
+      | Ok seconds ->
+        let ns = seconds * scale
+        if ns > 0.0 && Int.and (Float.toBits ns) 0x7ff0000000000000 <> 0x7ff0000000000000 then
+          Some ns
+        else
+          None
+
+let positive ns = not (List.isEmpty ns) && List.all (fun n -> n > 0) ns
+
+let warm method version classification group fields =
+  match fields with
+  | [name, size, language, batch, pass, passes, samples, floor] ->
+    let times s = List.map natural (String.split "," s)
+    let record = {
+      algorithm = name,
+      batch = natural batch,
+      comparison = classification,
+      comparisonId = group,
+      floor = times floor,
+      methodology = method,
+      pass = natural pass,
+      passes = natural passes,
+      samples = times samples,
+      side = language,
+      size = natural size,
+      version = version
+    }
+    if List.member "" [
+      method,
+      version,
+      classification,
+      group,
+      name
+    ] || not (side language) || record.size < 0 || record.batch <= 0 || record.batch > BenchProgram.maximumBatch || record.pass <= 0 || record.pass > record.passes || record.passes > 4294967295 || not (positive record.samples && positive record.floor) || List.length record.samples <> List.length record.floor then
+      None
+    else
+      Some record
+  | _ -> None
+
+let serializeWarm row = object [
+  ("methodology", string row.methodology),
+  ("workloadVersion", string row.version),
+  ("comparison", string row.comparison),
+  ("comparisonId", string row.comparisonId),
+  ("algorithm", string row.algorithm),
+  ("side", string row.side),
+  ("size", number row.size),
+  ("batch", number row.batch),
+  ("pass", number row.pass),
+  ("passes", number row.passes),
+  ("samplesNs", BenchJson.ints row.samples),
+  ("floorNs", BenchJson.ints row.floor)
+]
+
+internal keys : List String -> Json.Value -> Bool
+let keys fields row = List.sort fields = List.sort (BenchJson.keys row)
+
+internal readings : String -> Json.Value -> List Int
+let readings name row =
+  List.map (fun value ->
+    Result.withDefault (-1) (BenchJson.integer value)) (BenchJson.rows name row)
+
+let residency row samples floors =
+  let r = get "reclamation" row
+  let valid peaks field =
+    let current = readings field r
+    List.length current = List.length peaks && List.all (fun (n, peak) ->
+      n > 0 && n <= peak) (List.zip current peaks)
+  text "methodology" row = Workloads.memoryMethod && keys [
+    "beforeKib",
+    "afterKib",
+    "floorBeforeKib",
+    "floorAfterKib"
+  ] r && List.all (valid samples) [
+    "beforeKib",
+    "afterKib"
+  ] && List.all (valid floors) ["floorBeforeKib", "floorAfterKib"]
+
+let common row =
+  let count = int "iterations" row
+  int "size" row >= 0 && count >= 0 && count <= BenchProgram.maximumBatch && List.all (fun key ->
+    BenchJson.nonempty key row) ["algorithm", "executableHash", "methodology"]
+
+let footprint current row =
+  let names = [
+    "algorithm",
+    "comparison",
+    "comparisonId",
+    "executableHash",
+    "floorKib",
+    "instrumented",
+    "iterations",
+    "methodology",
+    "samplesKib",
+    "side",
+    "size",
+    "workloadVersion"
+  ]
+  let samples = readings "samplesKib" row
+  let floors = readings "floorKib" row
+  let schema =
+    if current then
+      keys ("reclamation" :: names) row && residency row samples floors
+    else
+      keys names row
+  schema && common row && side (text "side" row) && List.all (fun key ->
+    BenchJson.nonempty key row) [
+    "comparisonId",
+    "workloadVersion",
+    "comparison"
+  ] && List.member (get "instrumented" row) [
+    Json.Boolean false,
+    Json.Boolean true
+  ] && positive samples && positive floors && List.length samples = List.length floors
+
+let allocation row =
+  let fields = [
+    "algorithm",
+    "compilerId",
+    "control",
+    "counters",
+    "executableHash",
+    "iterations",
+    "methodology",
+    "size",
+    "sourceHash"
+  ]
+  let counters = get "counters" row
+  let required = [
+    "allocations",
+    "allocatedBytes",
+    "baselineLiveBytes",
+    "peakLiveBytes",
+    "finalLiveBytes",
+    "peakBackingBytes",
+    "arrayCopies",
+    "stringCopies"
+  ]
+  keys fields row && common row && text "methodology" row = "allocation-ablation-v1" && BenchJson.nonempty "sourceHash" row && BenchJson.nonempty "compilerId" row && List.member (text "control" row) [
+    "enabled",
+    "no-fusion",
+    "no-reuse",
+    "no-spread",
+    "no-scalar-replacement"
+  ] && text "domain" counters = "fai-object-storage-v1" && List.all (fun key ->
+    int key counters >= 0) required
+
+let legacy row =
+  match List.map String.trim row with
+  | name :: language :: value :: _ ->
+    let kib = natural value
+    if side language && name <> "" && kib >= 0 then
+      Some (object [("algorithm", string name), ("side", string language), ("kib", number kib)])
+    else
+      None
+  | _ -> None
+
+let firstField line =
+  match String.splitOnce "  " line with
+  | Some (name, _) -> String.trim name
+  | None -> String.trim line
+
+let branch line =
+  match String.splitOnce "├─ " line with
+  | None -> String.splitOnce "╰─ " line
+  | result -> result
+
+let timing cursor line =
+  if String.contains line "fastest" && String.contains line "slowest" && String.contains line "median" then
+    { cursor with group = firstField line, path = [] }
+  else
+    match branch line with
+    | None -> cursor
+    | Some (prefix, columns) ->
+      let name = firstField columns
+      let path = List.append (List.take (String.length prefix / 3) cursor.path) [name]
+      let fields = String.splitArray "│" columns
+      let field n = String.trim (Option.withDefault "" (Array.get n fields))
+      let row = {
+        benchmark = Option.withDefault "" (List.head path),
+        group = cursor.group,
+        label = String.join " / " (List.tail path),
+        mean = field 3,
+        median = field 2,
+        samples = field 4
+      }
+      let report = cursor.report
+      if name = "" then
+        cursor
+      else if row.median = "" then
+        { cursor with path = path }
+      else
+        { cursor with path = path, report = { report with times = row :: report.times } }
+
+let stat strict row line =
+  let withWarm data = Option.map (fun item -> { row with warm = item :: row.warm }) data
+  let decoded check put source =
+    match Host.json source with
+    | Ok value -> if check value then Some (put value) else None
+    | Err _ -> None
+  match String.splitOnce "\t" line with
+  | Some ("WARMSTAT2", raw) ->
+    match String.split "\t" raw with
+    | method :: version :: kind :: id :: rest -> withWarm (warm method version kind id rest)
+    | _ -> None
+  | Some ("WARMSTAT", raw) ->
+    if strict then
+      None
+    else
+      withWarm (warm "legacy" "unversioned" "historical" "unidentified" (String.split "\t" raw))
+  | Some ("MEMSTAT", raw) ->
+    if strict then
+      None
+    else
+      Option.map (fun value -> { row with
+        memory = value :: row.memory
+      }) (legacy (String.split "\t" raw))
+  | Some ("ALLOCSTAT", raw) ->
+    decoded allocation (fun value -> { row with allocations = value :: row.allocations }) raw
+  | Some (tag, raw) ->
+    if tag = "MEMSTAT3" || tag = "MEMSTAT2" then
+      decoded (footprint (tag = "MEMSTAT3")) (fun value -> { row with
+        footprints = value :: row.footprints
+      }) raw
+    else
+      None
+  | _ -> None
+
+let parseLines strict position cursor pending =
+  match pending with
+  | [] ->
+    let report = cursor.report
+    Ok {
+      allocations = List.reverse report.allocations,
+      footprints = List.reverse report.footprints,
+      memory = List.reverse report.memory,
+      times = List.reverse report.times,
+      warm = List.reverse report.warm
+    }
+  | raw :: rest ->
+    let line = if HostFiles.suffix "\r" raw then String.take (String.length raw - 1) raw else raw
+    if starts "WARMSTAT" line || starts "MEMSTAT" line || starts "ALLOCSTAT" line then
+      match stat strict cursor.report line with
+      | Some report -> parseLines strict (position + 1) { cursor with report = report } rest
+      | None ->
+        if strict then
+          Err ("malformed or legacy record on line " ++ Int.toString position)
+        else
+          parseLines strict (position + 1) cursor rest
+    else
+      parseLines strict (position + 1) (timing cursor line) rest
+
+internal parse : Bool -> String -> Result Report String
+let parse strict body =
+  parseLines strict 1 { group = "", path = [], report = empty } (String.split "\n" body)
+
+let serializeTiming row = object [
+  ("benchmark", string row.benchmark),
+  ("case", string row.label),
+  ("group", string row.group),
+  ("median", string row.median),
+  ("mean", string row.mean),
+  ("samples", string row.samples)
+]
+
+internal serialize : Report -> Json.Value
+let serialize report = object [
+  ("benchmarks", ToolWire.array serializeTiming report.times),
+  ("memory", ToolWire.array identity report.memory),
+  ("warmAot", ToolWire.array serializeWarm report.warm),
+  ("processFootprints", ToolWire.array identity report.footprints),
+  ("allocationAttribution", ToolWire.array identity report.allocations)
+]

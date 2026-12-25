@@ -1,0 +1,139 @@
+module WorkloadTests
+
+let verify name n answer _ =
+  let value =
+    Workloads.load () |> Host.bind (fun all ->
+      Workloads.find all name) |> Host.bind (fun item -> BenchAnswer.evaluate item n)
+  match value with
+  | Ok actual ->
+    Expect.isTrue (BenchAnswer.render actual ++ " vs " ++ answer) (BenchAnswer.matches actual answer)
+  | Err reason -> Expect.fail reason
+
+let check name n answer = Test.test (name ++ " / n=" ++ Int.toString n) (verify name n answer)
+
+let programs _ =
+  let checkEntry item form =
+    let fai = BenchProgram.fai item form
+    let ocaml = BenchProgram.ocaml item form
+    let rust = BenchProgram.rust item form
+    match (fai, ocaml) with
+    | (Ok source, Ok selected) ->
+      let good =
+        not (String.contains source "HARNESS_" || String.contains selected "HARNESS_") && String.contains source "public main :" && String.contains rust ("::" ++ item.rust ++ ");") && not (String.contains rust "by_module" || String.contains selected "let workload = function")
+      BenchJson.require good item.name
+    | (Err reason, _) | (_, Err reason) -> Err reason
+  let visit entries form = Host.each (fun item -> checkEntry item form) entries
+  let all matrix =
+    visit matrix.memory BenchProgram.Footprint |> Host.bind (fun _ ->
+      visit matrix.algorithms BenchProgram.Once) |> Host.bind (fun _ ->
+      visit (List.append matrix.algorithms matrix.components) BenchProgram.Worker)
+  match Workloads.load () |> Host.bind all with
+  | Err reason -> Expect.fail reason
+  | Ok _ -> Test.pass
+
+let registry _ =
+  match Workloads.load () with
+  | Err reason -> Expect.fail reason
+  | Ok matrix ->
+    let names items = Set.fromList (List.map (fun item -> item.name) items)
+    let bounded item =
+      item.sizes = Set.toList (Set.fromList item.sizes) && List.all (fun n ->
+        n >= 0 && n <= BenchProgram.maximumSize) item.sizes
+    let valid item =
+      List.length item.validation <= BenchProgram.maximumInputs && List.all (fun n ->
+        n >= 0 && n <= BenchProgram.maximumSize) item.validation
+    Expect.all [
+      Expect.isTrue "algorithms" (Set.size (names matrix.algorithms) = 40),
+      Expect.isTrue "memory" (Set.size (names matrix.memory) = 50 && List.all bounded matrix.memory),
+      Expect.isTrue "distinct components" (Set.size (names (List.append matrix.memory matrix.components)) = 57),
+      Expect.isTrue "bounded preflight windows" (List.all valid (List.append matrix.components matrix.algorithms))
+    ]
+
+let integer n =
+  Expect.isTrue "decimal round trip" (BenchAnswer.matches (BenchAnswer.Integral n) (Int.toString n))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "reference answers and comparison inputs" [
+  Test.test "complete registry and bounded axes" registry,
+  Test.test "all compiled peers use a direct workload entry" programs,
+  Test.test "generated names cannot shadow user bindings" (fun _ ->
+    Expect.isTrue "collision" (Result.isErr (BenchProgram.faiSource "let benchmarkHarnessAdd = 1" "add" false BenchProgram.Worker))),
+  Test.test "missing source pin" (fun _ ->
+    Expect.isTrue "unknown" (Result.isErr (BenchAssets.read "absent.fai"))),
+  Test.test "unregistered workloads fail" (fun _ ->
+    Expect.isTrue "unknown" (Result.isErr (ReferenceInt.run "Test" 0))),
+  Test.test "negative inputs fail" (fun _ ->
+    Expect.isTrue "negative" (Result.isErr (ReferenceFloat.run "Pi" (-1)))),
+  Test.property "full width signed answers" Test.int integer,
+  Test.test "a second line invalidates an answer" (fun _ ->
+    Expect.isTrue "extra output" (not (BenchAnswer.matches (BenchAnswer.Integral 1) "1\n2\n"))),
+  Test.test "an overflowing integer cannot masquerade as a small answer" (fun _ ->
+    Expect.isTrue "overflow" (not (BenchAnswer.matches (BenchAnswer.Integral 1) "18446744073709551617"))),
+  Test.test "a non-finite answer fails" (fun _ ->
+    Expect.isTrue "infinity" (not (BenchAnswer.matches (BenchAnswer.Floating 1.0) "1e500"))),
+  Test.test "tolerance scales with the reference value" (fun _ ->
+    Expect.isTrue "relative tolerance" (BenchAnswer.matches (BenchAnswer.Floating 10000000.0) "10000001")),
+  Test.test "the tolerance boundary is exclusive" (fun _ ->
+    Expect.isTrue "boundary" (not (BenchAnswer.matches (BenchAnswer.Floating 0.0) "0.000001"))),
+  Test.test "negative modular values stay canonical" (fun _ ->
+    Expect.isTrue "negative" (BenchAnswer.checksum (BenchAnswer.Integral (-2)) 3 = BenchAnswer.Integral 1000000001)),
+  Test.test "floating checksums add sequentially" (fun _ ->
+    Expect.isTrue "rounding" (BenchAnswer.checksum (BenchAnswer.Floating 0.1) 10 = BenchAnswer.Floating 0.9999999999999999)),
+  check "Ackermann" 3 "61",
+  check "BinaryTrees" 3 "7",
+  check "CoinChange" 3 "2",
+  check "Collatz" 3 "8",
+  check "DictHistogram" 257 "32640",
+  check "ExprEval" 1024 "10874",
+  check "Fannkuch" 6 "10",
+  check "Fib" 28 "317811",
+  check "FibMemo" 93 "-6246583658587674878",
+  check "FloatMatrixMultiply" 3 "81.0",
+  check "FoldPipeline" 3 "21",
+  check "GameOfLife" 10 "11",
+  check "GraphBFS" 0 "1",
+  check "IntEval" 3 "5",
+  check "InterfaceDispatch" 32 "362",
+  check "JsonSerialize" 257 "1326",
+  check "Levenshtein" 3 "2",
+  check "ListSort" 33 "11440",
+  check "Mandelbrot" 3 "28.32115420126908",
+  check "MapSum" 3 "6",
+  check "MapSumShared" 3 "9",
+  check "MatrixMultiply" 3 "81",
+  check "MergeSort" 65 "89440",
+  check "NBody" 3 "23.00158134867521",
+  check "NQueens" 8 "92",
+  check "OptionEval" 3 "5",
+  check "OptionPath" 257 "797525",
+  check "OptionTreeFind" 2001 "1498500",
+  check "Particles" 3 "34.979001749965",
+  check "Pi" 3 "3.466666666666667",
+  check "PrngXorshift" 3 "8986205559600466683",
+  check "QuickSort" 257 "5625216",
+  check "SetDedup" 1001 "499500",
+  check "Sieve" 3 "1",
+  check "SpectralNorm" 3 "1.233644500988491",
+  check "StringBuild" 65 "131",
+  check "StringSlice" 257 "25600",
+  check "UnionFind" 257 "52",
+  check "VecMat" 3 "0.26318359375",
+  check "WordCount" 101 "193",
+  check "TailBuildAscii" 3 "3",
+  check "TailBuildUnicode" 3 "12",
+  check "TailLengthAscii" 3 "600",
+  check "TailLengthUnicode" 3 "2400",
+  check "TailQuickSort" 3 "5",
+  check "TailViewsAscii" 3 "399",
+  check "TailViewsUnicode" 3 "1399",
+  check "MemoryArrayInt" 16 "136",
+  check "MemoryArrayFloat" 16 "140.0",
+  check "MemorySharedArrays" 16 "288",
+  check "MemoryList" 16 "136",
+  check "MemoryTree" 4 "41",
+  check "MemoryUtf8" 16 "64",
+  check "MemoryHistogram" 16 "24",
+  check "MemorySet" 16 "18",
+  check "MemoryGraph" 16 "16",
+  check "MemoryBodies" 16 "168.0"
+]

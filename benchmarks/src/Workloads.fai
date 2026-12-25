@@ -1,0 +1,153 @@
+module Workloads
+
+internal type Case = {
+  comparison : String,
+  entry : String,
+  family : String,
+  floating : Bool,
+  large : Int,
+  memory : Json.Value,
+  name : String,
+  note : String,
+  ocaml : String,
+  peerNotes : Json.Value,
+  rust : String,
+  sizes : List Int,
+  small : Int,
+  source : String,
+  support : List String,
+  validation : List Int,
+  version : String
+}
+
+internal type Registry = { algorithms : List Case, components : List Case, memory : List Case }
+
+internal type Allocation = { control : String, file : String, inputs : List Int, name : String }
+
+internal methodology : String
+let methodology = "isolated-aot-v2"
+
+internal memoryMethod : String
+let memoryMethod = "isolated-memory-v3"
+
+internal componentVersion : String
+let componentVersion = "tail-components-v1"
+
+internal allocations : List Allocation
+let allocations = [
+  { control = "no-reuse", file = "unique_list", inputs = [8, 4096], name = "UniqueList" },
+  { control = "no-reuse", file = "shared_list", inputs = [8, 4096], name = "SharedList" },
+  { control = "no-fusion", file = "fusion", inputs = [4096, 100000], name = "Fusion" },
+  { control = "no-spread", file = "scalars", inputs = [8, 4096], name = "Scalars" }
+]
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let num = BenchJson.int
+
+let rows = BenchJson.rows
+
+let parse notes row =
+  let memory = get "memory" row
+  let peers = get (text "peers" row) notes
+  let sizes = Host.traverse BenchJson.integer (rows "sizes" memory)
+  let validation = Host.traverse BenchJson.integer (rows "validationInputs" row)
+  let required = ["name", "source", "entry", "rust", "ocaml", "note", "version", "peers"]
+  if not (List.all (fun key ->
+    BenchJson.nonempty key row) required && BenchJson.nonempty "rust" peers && BenchJson.nonempty "ocaml" peers) then
+    Err ("incomplete workload " ++ text "name" row)
+  else if not (List.member (text "comparison" row) ["application", "matched-kernel"]) then
+    Err "unknown comparison class"
+  else if not (List.member (text "family" row) ["algorithm", "component", "memory"]) then
+    Err "unknown workload family"
+  else
+    match (sizes, validation) with
+    | (Ok axis, Ok boundaries) ->
+      if num "small" row <= 0 || num "large" row < num "small" row || (text "family" row <> "memory" && List.isEmpty boundaries) || (text "family" row <> "component" && List.isEmpty axis) then
+        Err ("invalid workload size curve: " ++ text "name" row)
+      else
+        Ok {
+          comparison = text "comparison" row,
+          entry = text "entry" row,
+          family = text "family" row,
+          floating = BenchJson.enabled "floating" row,
+          large = num "large" row,
+          memory = memory,
+          name = text "name" row,
+          note = text "note" row,
+          ocaml = text "ocaml" row,
+          peerNotes = peers,
+          rust = text "rust" row,
+          sizes = axis,
+          small = num "small" row,
+          source = text "source" row,
+          support = List.map ToolData.string (rows "support" row),
+          validation = boundaries,
+          version = text "version" row
+        }
+    | (Err reason, _) | (_, Err reason) -> Err reason
+
+internal decode : Json.Value -> Result Registry String
+let decode data =
+  match Host.traverse (parse (get "peerNotes" data)) (rows "workloads" data) with
+  | Err reason -> Err reason
+  | Ok entries ->
+    let names = Set.fromList (List.map (fun item -> item.name) entries)
+    let algorithms = List.filter (fun item -> item.family = "algorithm") entries
+    let components = List.filter (fun item -> item.family = "component") entries
+    let memory = List.filter (fun item -> item.family <> "component") entries
+    if Set.size names <> List.length entries || List.length algorithms <> 40 || List.length components <> 7 || List.length memory <> 50 then
+      Err "incomplete or duplicate workload registry"
+    else
+      Ok { algorithms = algorithms, components = components, memory = memory }
+
+internal load : Unit -> Result Registry String
+let load u = BenchAssets.read "workloads.json" |> Host.bind Host.json |> Host.bind decode
+
+internal find : Registry -> String -> Result Case String
+let find registry name =
+  match List.find (fun item ->
+    item.name = name) (List.append registry.memory registry.components) with
+  | Some item -> Ok item
+  | None -> Err ("unknown workload: " ++ name)
+
+let base item = [
+  ("name", Json.String item.name),
+  ("version", Json.String item.version),
+  ("comparison", Json.String item.comparison),
+  ("note", Json.String item.note),
+  ("peerNotes", item.peerNotes)
+]
+
+let describe item =
+  ToolWire.object (List.append (base item) [
+    ("small", ToolWire.number item.small),
+    ("large", ToolWire.number item.large),
+    ("validationInputs", BenchJson.ints item.validation)
+  ])
+
+let storage item =
+  ToolWire.object (List.append (base item) (BenchJson.fields [
+    "sizes",
+    "unit",
+    "scale"
+  ] item.memory))
+
+let allocation item = ToolWire.object [
+  ("name", Json.String item.name),
+  ("control", Json.String item.control),
+  ("inputs", BenchJson.ints item.inputs)
+]
+
+internal catalog : Registry -> Json.Value
+let catalog registry = ToolWire.object [
+  ("schemaVersion", ToolWire.number 3),
+  ("methodology", Json.String methodology),
+  ("workloads", ToolWire.array describe registry.algorithms),
+  ("components", ToolWire.array describe registry.components),
+  ("memoryMethodology", Json.String memoryMethod),
+  ("memoryWorkloads", ToolWire.array storage registry.memory),
+  ("allocations", ToolWire.array allocation allocations)
+]

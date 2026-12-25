@@ -1,0 +1,42 @@
+
+public make : Int -> Tree
+let make n = buildBalanced 0 n Leaf
+
+public answer : Tree -> Int -> Option Int
+let answer tree key = find key tree
+
+public shape : Tree -> List Int
+let shape tree =
+  match tree with
+  | Leaf -> [-1]
+  | Node l k v r -> k :: v :: List.append (shape l) (shape r)
+
+public count : Tree -> Int
+let count tree =
+  match tree with
+  | Leaf -> 0
+  | Node l k v r -> 1 + count l + count r
+
+public height : Tree -> Int
+let height tree =
+  match tree with
+  | Leaf -> 0
+  | Node l k v r ->
+    let a = height l
+    let b = height r
+    1 + (if a > b then a else b)
+
+checkedFrom : Tree -> Int -> Int -> Int -> Int
+let checkedFrom tree i n acc =
+  if i >= n then
+    acc
+  else
+    match find (i % 2000) tree with
+    | None -> checkedFrom tree (i + 1) n (acc - (i + 1))
+    | Some value -> checkedFrom tree (i + 1) n (acc + (i + 1) * value)
+
+public probe : Tree -> Int -> Int
+let probe tree n = checkedFrom tree 0 n 0
+
+public buildProbe : Int -> Int
+let buildProbe n = probe (make 1000) n

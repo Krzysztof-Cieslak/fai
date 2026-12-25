@@ -1,0 +1,10 @@
+module Prog
+
+fan : { concurrency : Concurrency | _ } -> Nursery -> Int / { Concurrency }
+let fan env nursery =
+  let tasks = List.map (fun i -> env.concurrency.spawn nursery (fun u -> i)) (List.range 0 50000)
+  List.foldl (fun acc t -> acc + env.concurrency.await t) 0 tasks
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main runtime =
+  runtime.console.writeLine (Int.toString (runtime.concurrency.scope (fan runtime)))

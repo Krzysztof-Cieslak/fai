@@ -1,0 +1,183 @@
+module BenchFiles
+
+// SHA-256 identifies the bytes at rest. The executable and source identities
+// used by the benchmark refer to the uncompressed BLAKE3 digest.
+internal type Content = { blake3 : String, bytes : Int, gzip : Bool, sha256 : String }
+
+internal type Entry = { content : Content, name : String, stored : String }
+
+internal type Files = { fs : FileSystem, index : Dict String Entry, root : Path }
+
+let limit = 1073741824
+
+let textLimit = 16777216
+
+let text = BenchJson.text
+
+let int = BenchJson.int
+
+let require = BenchJson.require
+
+let hexByte c = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+
+internal hex : Int -> String -> Bool
+let hex length value =
+  let bytes = Bytes.fromString value
+  Bytes.length bytes = length && List.all hexByte (Bytes.toList bytes)
+
+internal describe : Content -> Json.Value
+let describe content = ToolWire.object [
+  ("sha256", Json.String content.sha256),
+  ("blake3", Json.String content.blake3),
+  ("bytes", ToolWire.number content.bytes),
+  ("gzip", Json.Boolean content.gzip)
+]
+
+let decode gzip maximum data =
+  if not gzip then
+    if Bytes.length data > maximum then Err "artifact exceeds logical size limit" else Ok data
+  else
+    let limits = { Compression.limits with
+      maxInputBytes = limit,
+      maxMembers = 1,
+      maxOutputBytes = maximum
+    }
+    Result.mapError Compression.errorToString (Compression.decompressWith Compression.Gzip {
+      limits = limits
+    } data)
+
+let content gzip stored bytes = {
+  blake3 = Host.hex (Crypto.blake3 bytes),
+  bytes = Bytes.length bytes,
+  gzip = gzip,
+  sha256 = Host.digest stored
+}
+
+internal fingerprint : FileSystem -> Path -> Bool -> Result Content String / { FileSystem }
+let fingerprint fs file gzip =
+  match Host.file (fs.readBytes file limit) with
+  | Err error -> Err error
+  | Ok raw -> Result.map (content gzip raw) (decode gzip limit raw)
+
+internal entry : Json.Value -> Result Entry String
+let entry row =
+  let name = text "path" row
+  let stored = text "storedPath" row
+  let digest = {
+    blake3 = text "blake3" row,
+    bytes = int "bytes" row,
+    gzip = BenchJson.enabled "gzip" row,
+    sha256 = text "sha256" row
+  }
+  if not (BenchLog.keys [
+    "path",
+    "storedPath",
+    "bytes",
+    "gzip",
+    "blake3",
+    "sha256"
+  ] row) || BenchJson.get "gzip" row <> Json.Boolean digest.gzip then
+    Err "invalid artifact record"
+  else if not (HostFiles.safeRelative name && HostFiles.safeRelative stored) then
+    Err ("unsafe artifact path: " ++ name)
+  else if not (hex 64 digest.blake3 && hex 64 digest.sha256) then
+    Err ("invalid artifact digest: " ++ name)
+  else if digest.bytes < 0 || digest.bytes > limit then
+    Err ("invalid artifact size: " ++ name)
+  else
+    Ok { content = digest, name = name, stored = stored }
+
+resolve : Files -> String -> Result Path String / { FileSystem }
+let resolve files name =
+  let path = Host.child files.root name
+  match Host.file (files.fs.canonicalize path) with
+  | Err reason -> Err reason
+  | Ok actual ->
+    if not (HostFiles.inside files.root actual) then
+      Err ("artifact escapes snapshot: " ++ name)
+    else if not (Host.isFile files.fs actual) then
+      Err ("not a regular artifact: " ++ name)
+    else
+      Ok actual
+
+let consistent record actual =
+  if actual.sha256 <> record.content.sha256 then
+    Err ("corrupt stored artifact: " ++ record.name)
+  else
+    require (actual = record.content) ("corrupt logical artifact: " ++ record.name)
+
+let check files record =
+  resolve files record.stored |> Host.bind (fun file ->
+    fingerprint files.fs file record.content.gzip) |> Host.bind (consistent record)
+
+internal index : FileSystem -> Path -> List Json.Value -> Result Files String / { FileSystem }
+let index fs root rows =
+  match Host.traverse entry rows with
+  | Err error -> Err error
+  | Ok records ->
+    let entries = Dict.fromList (List.map (fun r -> (r.name, r)) records)
+    let stored = Set.fromList (List.map (fun r -> r.stored) records)
+    let files = { fs = fs, index = entries, root = root }
+    if Dict.size entries <> List.length records then
+      Err "duplicate logical artifact"
+    else if Set.size stored <> List.length records then
+      Err "duplicate stored artifact"
+    else
+      Result.map (fun _ -> files) (Host.each (check files) records)
+
+internal find : Files -> String -> Result Entry String
+let find files name =
+  match Dict.get name files.index with
+  | Some record -> Ok record
+  | None -> Err ("missing artifact: " ++ name)
+
+internal hash : Files -> String -> String
+let hash files name =
+  match find files name with
+  | Ok record -> record.content.blake3
+  | Err _ -> ""
+
+internal tool : Files -> String -> Result String String
+let tool files name =
+  match find files name with
+  | Err error -> Err error
+  | Ok record ->
+    if record.content.gzip || record.content.bytes <= 0 then
+      Err ("invalid retained tool: " ++ name)
+    else
+      Ok record.content.sha256
+
+internal read : Files -> String -> Result String String / { FileSystem }
+let read files name =
+  match find files name with
+  | Err error -> Err error
+  | Ok record ->
+    if record.content.bytes > textLimit then
+      Err ("text artifact exceeds 16 MiB: " ++ name)
+    else
+      let open path =
+        Host.file (files.fs.readBytes path (if record.content.gzip then limit else textLimit))
+      let verify stored =
+        match decode record.content.gzip textLimit stored with
+        | Err error -> Err error
+        | Ok bytes ->
+          consistent record (content record.content.gzip stored bytes) |> Host.bind (fun _ ->
+            BenchHost.text bytes)
+      resolve files record.stored |> Host.bind open |> Host.bind verify
+
+internal json : Files -> String -> Result Json.Value String / { FileSystem }
+let json files name =
+  read files name |> Host.bind Host.json |> Result.mapError (fun error -> name ++ ": " ++ error)
+
+internal source : Files -> String -> String -> Result Unit String
+let source files name expected =
+  require (hash files name = BenchJson.hash expected) ("source mismatch: " ++ name)
+
+internal peers : Files -> String -> String -> Result String String
+let peers files root mode =
+  let get side = hash files (root ++ "/" ++ side ++ "-" ++ mode)
+  let hashes = List.map get BenchLog.sides
+  if List.member "" hashes then
+    Err ("missing comparison executable: " ++ root)
+  else
+    Ok (BenchJson.hash (String.join ":" hashes))

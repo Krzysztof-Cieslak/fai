@@ -1,0 +1,210 @@
+module ReferenceInt
+
+// Untimed reference calculations. Where the result has a closed form,
+// derive it without building the data structures exercised by the peers.
+let sumFrom n f i total = if i = n then total else sumFrom n f (i + 1) (total + f i)
+
+let sum n f = sumFrom n f 0 0
+
+let min a b = if a < b then a else b
+
+let max a b = if a > b then a else b
+
+let triangle n = n * (n - 1) / 2
+
+let fib n a b = if n <= 0 then a else fib (n - 1) b (a + b)
+
+let steps n count =
+  if n <= 1 then
+    count
+  else if n % 2 = 0 then steps (n / 2) (count + 1) else steps (n * 3 + 1) (count + 1)
+
+let generator n state result =
+  if n = 0 then
+    result
+  else
+    let a = Int.xor state (Int.shiftLeft state 13)
+    let b = Int.xor a (Int.shiftRightLogical a 7)
+    let c = Int.xor b (Int.shiftLeft b 17)
+    generator (n - 1) c (Int.xor result c)
+
+let expression n index total term =
+  if index >= n then
+    total + term
+  else
+    let x = index % 9 + 1
+    match index % 3 with
+    | 1 -> expression n (index + 1) (total + term) x
+    | 2 -> expression n (index + 1) total (term * x)
+    | _ -> expression n (index + 1) (total + term) (0 - x)
+
+let digits n place total = if n <= place then total else digits n (place * 10) (total + n - place)
+
+let json seed n =
+  if n <= 1 then
+    if seed % 3 = 2 then String.length (Int.toString seed) else 4
+  else
+    let overhead = if seed % 2 = 0 then 3 else 11
+    overhead + json (seed + 1) (n / 2) + json (seed + 2) (n - n / 2 - 1)
+
+let eval i =
+  if i % 3 = 0 || i % 4 = 0 || i % 5 = 0 then
+    None
+  else
+    let x = i * i / (i % 3)
+    Some ((x + x / (i % 4)) / (i % 5))
+
+let path fuel key total =
+  if fuel = 0 || key >= 100 then total else path (fuel - 1) ((key * 2 + 1) % 100) (total + key)
+
+let score i =
+  match i % 3 with
+  | 0 -> i * 2
+  | 1 -> i + 1
+  | _ -> 0 - i
+
+internal matrix : Int -> Int
+let matrix n =
+  let column k =
+    let a = sum n (fun i -> (i + k) % 7)
+    let b = sum n (fun j -> (k * j + 1) % 5)
+    a * b
+  sum n column
+
+let ways target coin pos table =
+  if pos > target then
+    table
+  else
+    let value = (Array.unsafeGet pos table + Array.unsafeGet (pos - coin) table) % 1000000007
+    ways target coin (pos + 1) (Array.unsafeSet pos value table)
+
+let coins n =
+  let initial = Array.unsafeSet 0 1 (Array.repeat (n + 1) 0)
+  let step a c = ways n c c a
+  Array.unsafeGet n (List.foldl step initial [1, 2, 5, 10, 25, 50])
+
+let strike n step pos table =
+  if pos >= n then table else strike n step (pos + step) (Array.unsafeSet pos true table)
+
+let sieve n p table =
+  if p * p >= n then
+    Array.foldl (fun count marked -> if marked then count else count + 1) (-2) table
+  else if Array.unsafeGet p table then
+    sieve n (p + 1) table
+  else
+    sieve n (p + 1) (strike n p (p * p) table)
+
+let distanceRow n i j above row =
+  if j > n then
+    row
+  else
+    let cost = if (i - 1) % 7 = ((j - 1) * 3) % 7 then 0 else 1
+    let diagonal = Array.unsafeGet (j - 1) above + cost
+    let neighbor = min (Array.unsafeGet j above) (Array.unsafeGet (j - 1) row)
+    distanceRow n i (j + 1) above (Array.unsafeSet j (min diagonal (1 + neighbor)) row)
+
+let distance n i above =
+  if i > n then
+    Array.unsafeGet n above
+  else
+    let row = distanceRow n i 1 above (Array.repeat (n + 1) i)
+    distance n (i + 1) row
+
+let queens mask columns left right =
+  if columns = mask then
+    1
+  else
+    let used = Int.or columns (Int.or left right)
+    let choices = Int.and mask (Int.xor (-1) used)
+    choose mask columns left right choices 0
+
+let choose mask columns left right choices total =
+  if choices = 0 then
+    total
+  else
+    let bit = Int.and choices (0 - choices)
+    let next =
+      queens mask (Int.or columns bit) (Int.shiftLeft (Int.or left bit) 1) (Int.shiftRightLogical (Int.or right bit) 1)
+    choose mask columns left right (Int.xor choices bit) (total + next)
+
+let flips xs count =
+  match xs with
+  | [] | 1 :: _ -> count
+  | n :: _ -> flips (List.append (List.reverse (List.take n xs)) (List.drop n xs)) (count + 1)
+
+let permutations selected rest =
+  match rest with
+  | [] -> flips selected 0
+  | _ ->
+    let place current x =
+      max current (permutations (x :: selected) (List.filter (fun item -> item <> x) rest))
+    List.foldl place 0 rest
+
+let neighbors = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+
+let generation live =
+  let count (x, y) table =
+    let add counts (dx, dy) =
+      Dict.update (x + dx, y + dy) (fun old -> Some (1 + Option.withDefault 0 old)) counts
+    List.foldl add table neighbors
+  let counts = Set.foldl count Dict.empty live
+  let alive cell total = total = 3 || (total = 2 && Set.member cell live)
+  Set.fromList (Dict.keys (Dict.filter alive counts))
+
+let life n cells = if n = 0 then Set.size cells else life (n - 1) (generation cells)
+
+let prefix n = sum 200 (fun i -> min n (n / 2 + i % 3))
+
+let quick n =
+  let values = Array.sort (Array.init n (fun i -> (i * 2654435761 + 12345) % n))
+  sum n (fun i -> i * Array.unsafeGet i values)
+
+internal run : String -> Int -> Result Int String
+let run name n =
+  if n < 0 then
+    Err "negative workload size"
+  else
+    match name with
+    | "Fib" | "FibMemo" -> Ok (fib n 0 1)
+    | "Collatz" -> Ok (sum n (fun i -> steps (i + 1) 0))
+    | "MapSum" -> Ok (n * (n - 1))
+    | "MapSumShared" -> Ok (3 * triangle n)
+    | "ListSort" | "MergeSort" -> Ok (n * (n - 1) * (2 * n - 1) / 6)
+    | "QuickSort" | "TailQuickSort" -> Ok (quick n)
+    | "BinaryTrees" -> Ok (Int.shiftLeft 1 n - 1)
+    | "DictHistogram" -> Ok ((n / 256) * triangle 256 + triangle (n % 256))
+    | "WordCount" -> Ok (digits n 10 n)
+    | "SetDedup" -> Ok (triangle (min n 1000))
+    | "FoldPipeline" -> Ok (n * (n + 4))
+    | "InterfaceDispatch" -> Ok (sum n score)
+    | "NQueens" -> Ok (queens (Int.shiftLeft 1 n - 1) 0 0 0)
+    | "MatrixMultiply" -> Ok (matrix n)
+    | "Levenshtein" -> Ok (distance n 1 (Array.range 0 (n + 1)))
+    | "GameOfLife" -> Ok (life n (Set.fromList [(1, 0), (2, 0), (0, 1), (1, 1), (1, 2)]))
+    | "Ackermann" -> Ok (Int.shiftLeft 8 n - 3)
+    | "PrngXorshift" -> Ok (generator n 88172645463325252 0)
+    | "ExprEval" -> Ok (if n = 0 then 0 else expression n 1 0 1)
+    | "GraphBFS" -> Ok (max 1 n)
+    | "CoinChange" -> Ok (coins n)
+    | "Sieve" -> Ok (if n < 2 then 0 else sieve n 2 (Array.repeat n false))
+    | "Fannkuch" -> Ok (permutations [] (List.range 1 (n + 1)))
+    | "UnionFind" -> Ok (if n = 0 then 0 else (n - 1) / 5 + 1)
+    | "JsonSerialize" -> Ok (json 0 n)
+    | "StringBuild" -> Ok (2 * n + 1)
+    | "StringSlice" -> Ok (200 * (n / 2))
+    | "OptionEval" | "IntEval" ->
+      Ok (sum n (fun i -> Option.withDefault (Option.withDefault 0 (eval (i + 1))) (eval i)))
+    | "OptionPath" -> Ok (sum n (fun i -> path 100 (i % 200) 0))
+    | "OptionTreeFind" -> Ok (3 * ((n / 2000) * triangle 1000 + triangle (min 1000 (n % 2000))))
+    | "TailBuildAscii" | "MemoryGraph" -> Ok n
+    | "TailBuildUnicode" | "MemoryUtf8" -> Ok (4 * n)
+    | "TailLengthAscii" -> Ok (200 * n)
+    | "TailLengthUnicode" -> Ok (800 * n)
+    | "TailViewsAscii" -> Ok (prefix n)
+    | "TailViewsUnicode" -> Ok (prefix (4 * n))
+    | "MemoryArrayInt" | "MemoryList" -> Ok (triangle (n + 1))
+    | "MemorySharedArrays" -> Ok (n * (n + 2))
+    | "MemoryTree" -> Ok (Int.shiftLeft 3 n - n - 3)
+    | "MemoryHistogram" -> Ok (if n = 0 then 0 else n + 8)
+    | "MemorySet" -> Ok (if n = 0 then 0 else n + 2)
+    | _ -> Err ("unknown integer workload: " ++ name)

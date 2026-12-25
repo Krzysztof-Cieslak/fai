@@ -1,0 +1,231 @@
+module RustPeer
+
+// Only comparisons need a Rust workload. Restore a reviewed, compiler-free
+// source snapshot into the measurement's temporary directory. Every blob is
+// authenticated before Cargo sees the manifest.
+internal type Library = {
+  archive : Path,
+  build : Json.Value,
+  compiler : String,
+  directory : Path,
+  hash : String,
+  revision : String,
+  version : String
+}
+
+let crateDirectory = "crates/fai-bench-workloads"
+
+let spelling = HostFiles.spelling
+
+let child = Host.child
+
+let get = ToolData.get
+
+let text = ToolData.text
+
+let line args = Json.toString (BenchJson.strings args)
+
+internal isolated : String -> Result Unit String
+let isolated symbols =
+  let invalid symbol =
+    let harness =
+      String.contains symbol "fai_bench" && not (String.contains symbol "fai_bench_workloads" || String.contains symbol "fai_bench_peer")
+    harness || List.any (String.contains symbol) [
+      "fai_db",
+      "fai_driver",
+      "fai_runtime",
+      "salsa",
+      "inventory"
+    ]
+  if String.trim symbols = "" then
+    Err "peer has no inspectable symbol table"
+  else
+    match List.find invalid (String.split "\n" symbols) with
+    | Some symbol -> Err ("compiler-linked native peer: " ++ symbol)
+    | None -> Ok ()
+
+let inspect app executable =
+  let symbols switches =
+    BenchHost.checked app (BenchHost.command Path.empty "nm" (List.append switches [
+      spelling executable
+    ])) |> Host.bind isolated
+  match symbols [] with
+  | Err reason -> Err reason
+  | Ok _ ->
+    if Host.isFile app.fs (child Path.empty "/proc/self/status") then symbols ["-D"] else Ok ()
+
+source : BenchHost.Context -> Option Path -> String -> String -> Result Bytes String / { Clock, FileSystem, ProcessHost.Process }
+let source context checkout revision name =
+  let app = context.app
+  match checkout with
+  | Some directory -> Host.file (app.fs.readBytes (child directory name) 16777216)
+  | None ->
+    let args = ["--no-replace-objects", "show", revision ++ ":" ++ name]
+    let normal = BenchHost.command context.root "git" args
+    let spec = { normal with
+      edits = { name = "GIT_NO_LAZY_FETCH", value = Some "1" } :: normal.edits
+    }
+    match HostProcess.collect app 16777216 spec with
+    | Ok { status = ProcessHost.Exited 0, stdout | _ } -> Ok stdout
+    | _ ->
+      Err ("missing comparison source " ++ revision ++ ":" ++ name ++ "; fetch the pinned commit or set FAI_BENCH_RUST_SOURCE")
+
+stage : BenchHost.Context -> Option Path -> String -> Path -> String * Json.Value -> Result Unit String / { Clock, FileSystem, ProcessHost.Process }
+let stage context checkout revision root (name, expected) =
+  let app = context.app
+  let allowed =
+    BenchJson.prefix (crateDirectory ++ "/src/") name || BenchJson.prefix "samples/algorithms/" name || List.member name [
+      "crates/fai-bench/src/bin/tree-baseline.rs",
+      "crates/fai-bench/src/bin/algo-baseline.rs"
+    ]
+  if not allowed || not (HostFiles.safeRelative name) then
+    Err ("invalid comparison source name: " ++ name)
+  else
+    match source context checkout revision name with
+    | Err reason -> Err reason
+    | Ok content ->
+      if Json.String (Host.digest content) <> expected then
+        Err ("comparison source checksum mismatch: " ++ name)
+      else
+        let path = child root name
+        Host.file (app.fs.createDirectories (Host.parent path)) |> Host.bind (fun _ ->
+          Host.file (app.fs.writeBytes path content))
+
+let artifact item =
+  text "reason" item = "compiler-artifact" && ToolData.at [
+    "target",
+    "name"
+  ] item = Json.String "fai_bench_workloads"
+
+internal release : Json.Value -> Bool
+let release item =
+  let profile = get "profile" item
+  text "opt_level" profile = "3" && get "debug_assertions" profile = Json.Boolean false && get "overflow_checks" profile = Json.Boolean false
+
+let archive output =
+  let lines = List.filter (fun row -> row <> "") (String.split "\n" output)
+  match Host.traverse Host.json lines with
+  | Err reason -> Err reason
+  | Ok records ->
+    match List.filter artifact records with
+    | [item] ->
+      let files = List.map ToolData.string (BenchJson.rows "filenames" item)
+      match List.filter (HostFiles.suffix ".rlib") files with
+      | [name] ->
+        if release item then
+          Result.map (fun file -> (file, item)) (Host.path name)
+        else
+          Err "reference library requires an optimized release profile"
+      | _ -> Err "expected exactly one reference rlib"
+    | _ -> Err "missing or duplicate Rust workload library build"
+
+options : Env -> List (String * Json.Value) / { Env }
+let options env =
+  let value name = ToolWire.option Json.String (env.get name)
+  [("rustflags", value "RUSTFLAGS"), ("encodedRustflags", value "CARGO_ENCODED_RUSTFLAGS")]
+
+build : BenchHost.Context -> Path -> String -> Result Library String / { Clock, Env, FileSystem, ProcessHost.Process }
+let build context directory revision =
+  let app = context.app
+  let cargo = Option.withDefault "cargo" (app.env.get "CARGO")
+  let compiler = Option.withDefault "rustc" (app.env.get "RUSTC")
+  let package = child directory crateDirectory
+  let args = [
+    "build",
+    "--release",
+    "--locked",
+    "--lib",
+    "--message-format=json",
+    "--manifest-path",
+    spelling (child package "Cargo.toml"),
+    "--target-dir",
+    spelling (child directory "target")
+  ]
+  let record =
+    HostProcess.output app 16777216 (BenchHost.command context.root cargo args) |> Host.bind archive
+  let rustc = BenchHost.checked app (BenchHost.command context.root compiler ["-vV"])
+  match (record, rustc) with
+  | (Err error, _) | (_, Err error) -> Err error
+  | (Ok (file, item), Ok version) ->
+    let metadata =
+      ToolWire.object (List.append [
+        ("command", Json.String (line (cargo :: args))),
+        ("compiler", Json.String version),
+        ("artifact", item),
+        ("sourceRevision", Json.String revision)
+      ] (options app.env))
+    Result.map (fun hash -> {
+      archive = file,
+      build = metadata,
+      compiler = compiler,
+      directory = package,
+      hash = hash,
+      revision = revision,
+      version = version
+    }) (BenchJson.hashFile app.fs file)
+
+internal prepare : BenchHost.Context -> Path -> Result Library String / { Clock, Env, FileSystem, ProcessHost.Process }
+let prepare context directory =
+  let raw = BenchAssets.read "peers/rust.json" |> Host.bind Host.json
+  let checkout =
+    match context.app.env.get "FAI_BENCH_RUST_SOURCE" with
+    | None -> Ok None
+    | Some name -> Result.map Some (Host.path name)
+  match (raw, checkout) with
+  | (Err error, _) | (_, Err error) -> Err error
+  | (Ok lock, Ok external) ->
+    let revision = text "revision" lock
+    let files = BenchJson.pairs (get "files" lock)
+    let manifest name =
+      let destination = child (child directory crateDirectory) name
+      BenchAssets.read ("peers/" ++ name) |> Host.bind (BenchHost.write context.app.fs destination)
+    if not (BenchFiles.hex 40 revision) || List.isEmpty files then
+      Err "invalid Rust comparison source pin"
+    else
+      Host.each (stage context external revision directory) files |> Host.bind (fun _ -> Host.each manifest [
+        "Cargo.toml",
+        "Cargo.lock"
+      ]) |> Host.bind (fun _ -> build context directory revision)
+
+internal compile : BenchHost.Context -> Library -> Path -> Path -> Result (List String) String / { Clock, FileSystem, ProcessHost.Process }
+let compile context library source executable =
+  let archive = library.archive
+  let parent = Host.parent archive
+  let dependencies =
+    if HostFiles.suffix "/deps" (HostFiles.label parent) then parent else child parent "deps"
+  let args = [
+    spelling source,
+    "--edition=2024",
+    "--crate-name=fai_bench_peer",
+    "-C",
+    "opt-level=3",
+    "-C",
+    "debug-assertions=no",
+    "-C",
+    "overflow-checks=no",
+    "--extern",
+    "fai_bench_workloads=" ++ spelling archive,
+    "-L",
+    "dependency=" ++ spelling dependencies,
+    "-o",
+    spelling executable
+  ]
+  match BenchHost.checked context.app (BenchHost.command context.root library.compiler args) with
+  | Err problem -> Err problem
+  | Ok _ -> Result.map (fun _ -> library.compiler :: args) (inspect context.app executable)
+
+internal metadata : Library -> Workloads.Case -> String -> List String -> String -> String -> Json.Value
+let metadata library item methodology command source executable = ToolWire.object [
+  ("methodology", Json.String methodology),
+  ("workload", Json.String item.name),
+  ("workloadVersion", Json.String item.version),
+  ("hashAlgorithm", Json.String "blake3"),
+  ("comparison", Json.String item.comparison),
+  ("contract", Json.String item.note),
+  ("compiler", Json.String library.version),
+  ("command", Json.String (line command)),
+  ("sourceHash", Json.String (BenchJson.hash source)),
+  ("executableHash", Json.String executable),
+  ("libraryHash", Json.String library.hash),
+  ("libraryBuild", library.build)
+]

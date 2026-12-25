@@ -1,0 +1,126 @@
+module BenchWorker
+
+internal type Worker = { app : Host.App, peer : BenchPeers.Peer, session : ProcessHost.Session }
+
+let newline = Bytes.fromList [10]
+
+read : Worker -> Bytes -> Result String String / { ProcessHost.Process }
+let read worker previous =
+  match worker.app.process.next worker.session with
+  | Err error -> Err error.message
+  | Ok None -> Err "worker closed its output before replying"
+  | Ok (Some chunk) ->
+    let bytes = Bytes.concat previous chunk.bytes
+    if chunk.stderr then
+      Err ("worker diagnostic: " ++ Result.withDefault "invalid UTF-8" (BenchHost.text bytes))
+    else if Bytes.length bytes > 65536 then
+      Err "oversized worker response"
+    else
+      match Bytes.find newline bytes with
+      | None -> read worker bytes
+      | Some index ->
+        if index + 1 <> Bytes.length bytes then
+          Err "unexpected extra worker output"
+        else
+          BenchHost.text (Bytes.slice 0 index bytes)
+
+let exchange worker bytes u =
+  match HostProcess.write worker.app.process worker.session bytes 0 with
+  | Err reason -> Err reason
+  | Ok _ -> read worker Bytes.empty
+
+bounded : Host.App -> Int -> (Unit -> Result 'a String / 'e) -> Result 'a String / { Clock, Concurrency | 'e }
+let bounded app ms action =
+  match Async.timeout app.concurrency app.clock ms action with
+  | None -> Err "native worker deadline exceeded"
+  | Some result -> result
+
+// The timeout and numeric verification are outside the measured round trip.
+internal request : Worker -> String -> Result (String * Int) String / { Clock, Concurrency, ProcessHost.Process, SystemHost.System }
+let request worker command =
+  let bytes = Bytes.fromString (command ++ "\n")
+  let timed u = BenchHost.elapsed worker.app.system (exchange worker bytes)
+  match bounded worker.app 30000 timed with
+  | Err reason -> Err (worker.peer.side ++ " worker: " ++ reason)
+  | Ok (answer, duration) ->
+    if BenchJson.prefix "error:" answer then
+      Err (worker.peer.side ++ ": " ++ answer)
+    else
+      Ok (answer, duration)
+
+internal sample : Worker -> String -> BenchAnswer.Value -> Result Int String / { Clock, Concurrency, ProcessHost.Process, SystemHost.System }
+let sample worker command expected =
+  match request worker command with
+  | Err reason -> Err reason
+  | Ok (answer, duration) ->
+    Result.map (fun _ -> duration) (BenchAnswer.verify worker.peer.side expected answer)
+
+endStream : Worker -> Unit -> Result Unit String / { ProcessHost.Process }
+let endStream worker u =
+  let process = worker.app.process
+  match process.endInput worker.session with
+  | Err error -> Err error.message
+  | Ok _ ->
+    match process.next worker.session with
+    | Ok None -> Ok ()
+    | Ok (Some _) -> Err "trailing worker output"
+    | Err error -> Err error.message
+
+finish : Worker -> Result 'a String -> Result 'a String / { Clock, Concurrency, ProcessHost.Process }
+let finish worker outcome =
+  let app = worker.app
+  let end = if Result.isOk outcome then bounded app 2000 (endStream worker) else Ok ()
+  let report = app.process.close worker.session
+  match (outcome, end, report.failure, report.cleanup, report.exits) with
+  | (Err reason, _, _, _, _) | (_, Err reason, _, _, _) -> Err reason
+  | (_, _, Some error, _, _) | (_, _, _, error :: _, _) -> Err error.message
+  | (Ok value, Ok _, None, [], [Some (ProcessHost.Exited 0)]) -> Ok value
+  | _ -> Err ("unsuccessful exit from " ++ worker.peer.side ++ " worker")
+
+internal withWorker : Host.App -> BenchPeers.Peer -> List String -> String -> (Worker -> Result 'a String / 'e) -> Result 'a String / { Clock, Concurrency, ProcessHost.Process, SystemHost.System | 'e }
+let withWorker app peer args configuration work =
+  let spec = { (BenchHost.command Path.empty (HostFiles.spelling peer.executable) args) with
+    stdinMode = 0
+  }
+  let options = { HostProcess.options with graceMs = 0, pollMs = 1 }
+  match HostProcess.start app 0 spec options with
+  | Err reason -> Err reason
+  | Ok session ->
+    let worker = { app = app, peer = peer, session = session }
+    let ready =
+      if configuration = "" then
+        bounded app 30000 (fun _ -> BenchHost.elapsed app.system (fun _ -> read worker Bytes.empty))
+      else
+        request worker configuration
+    let result =
+      match ready with
+      | Err reason -> Err reason
+      | Ok ("ready", _) -> work worker
+      | Ok (answer, _) -> Err (peer.side ++ " worker did not become ready: " ++ answer)
+    finish worker result
+
+let enter app pending configuration prior run =
+  match pending with
+  | [] -> run (List.reverse prior)
+  | peer :: rest ->
+    withWorker app peer [] configuration (fun worker ->
+      enter app rest configuration (worker :: prior) run)
+
+internal withWorkers : Host.App -> List BenchPeers.Peer -> String -> (List Worker -> Result 'a String / 'e) -> Result 'a String / { Clock, Concurrency, ProcessHost.Process, SystemHost.System | 'e }
+let withWorkers app peers configuration work = enter app peers configuration [] work
+
+internal rotate : Int -> List 'a -> List 'a
+let rotate index values =
+  if List.isEmpty values then
+    []
+  else
+    let split = index % List.length values
+    List.append (List.drop split values) (List.take split values)
+
+internal pair : Bool -> (Unit -> Result 'a String / 'e) -> (Unit -> Result 'a String / 'e) -> Result ('a * 'a) String / 'e
+let pair first run floor =
+  let before = if first then floor else run
+  let after = if first then run else floor
+  match before () with
+  | Err reason -> Err reason
+  | Ok a -> Result.map (fun b -> if first then (b, a) else (a, b)) (after ())

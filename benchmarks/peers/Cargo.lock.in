@@ -1,0 +1,24 @@
+# Locked external measurement peer, independent of the compiler workspace.
+version = 4
+
+[[package]]
+name = "fai-bench-workloads"
+version = "0.3.0-alpha"
+dependencies = [
+ "wait-timeout",
+]
+
+[[package]]
+name = "libc"
+version = "0.2.186"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
+
+[[package]]
+name = "wait-timeout"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11"
+dependencies = [
+ "libc",
+]

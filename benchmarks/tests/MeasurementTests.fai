@@ -1,0 +1,79 @@
+module MeasurementTests
+
+let select suite args =
+  Workloads.load () |> Host.bind (fun all -> BenchOptions.select all suite args)
+
+let invalid name suite args =
+  Test.test name (fun _ -> Expect.isTrue "invalid selection" (Result.isErr (select suite args)))
+
+let sizes suite args expected =
+  match select suite args with
+  | Ok (options, [item]) ->
+    Expect.isTrue "selected sizes" (BenchOptions.sizes options (suite = "algorithms_mem") item = expected)
+  | _ -> Expect.fail "expected one selected workload"
+
+let test name value = Test.test name (fun _ -> Expect.isTrue name (value ()))
+
+let disallowed name =
+  test ("excluded symbol: " ++ name) (fun _ ->
+    Result.isErr (RustPeer.isolated ("main\n0000 T " ++ name ++ "\n")))
+
+let warm = "algorithms_aot_warm"
+
+let memory = "algorithms_mem"
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "benchmark driver" [
+  Test.test "default warm curve" (fun _ -> sizes warm ["--module", "Fib"] [28, 33]),
+  Test.test "deduplicate explicit memory inputs" (fun _ -> sizes memory [
+    "--module",
+    "MemoryList",
+    "--input",
+    "8",
+    "--input",
+    "0",
+    "--input",
+    "8"
+  ] [0, 8]),
+  Test.test "module aliases preserve a single workload" (fun _ -> sizes "algorithms_aot" [
+    "binary_trees"
+  ] [21]),
+  invalid "unknown module" warm ["--module", "Missing"],
+  invalid "missing pass count" warm ["--passes"],
+  invalid "zero pass count" warm ["--passes", "0"],
+  invalid "wrapping sample count" warm ["--samples", "18446744073709551617"],
+  invalid "invalid size" memory ["--size", "enormous"],
+  invalid "negative input" memory ["--input", "-1"],
+  invalid "input beyond protocol" memory ["--input", "2147483648"],
+  invalid "excessive batch" memory ["--repeats", "1048577"],
+  invalid "empty repeat list" memory ["--repeats", ""],
+  invalid "components on memory" memory ["--components"],
+  invalid "repetition on a warm run" warm ["--repeats", "16"],
+  invalid "reversed time interval" "algorithms_aot" ["--min-time", "3", "--max-time", "2"],
+  test "Fai and Rust rotate across sample rounds" (fun _ ->
+    BenchWorker.rotate 4 [1, 2, 3] = [2, 3, 1]),
+  test "no workers" (fun _ -> BenchWorker.rotate 0 [] = []),
+  test "never run second half of pair after failure" (fun _ ->
+    BenchWorker.pair true (fun _ -> Err "unexpected") (fun _ -> Err "floor") = Err "floor"),
+  test "return workload then floor, whichever is first" (fun _ ->
+    BenchWorker.pair true (fun _ -> Ok 3) (fun _ -> Ok 2) = Ok (3, 2)),
+  test "one fast side doubles the common batch" (fun _ -> WarmBench.increase 1 [4999999, 99999999]),
+  test "slowest peer limits calibration" (fun _ -> not (WarmBench.increase 1 [1, 100000000])),
+  test "fastest peer reaches the target" (fun _ -> not (WarmBench.increase 1 [6000000, 5000000])),
+  test "batch limit is inclusive" (fun _ -> not (WarmBench.increase 1048576 [1, 2])),
+  test "worker support is independent" (fun _ ->
+    RustPeer.isolated "T fai_bench_workloads\nT fai_bench_peer" = Ok ()),
+  test "missing symbol table" (fun _ -> Result.isErr (RustPeer.isolated "")),
+  disallowed "fai_bench",
+  disallowed "fai_runtime",
+  disallowed "fai_driver",
+  disallowed "salsa",
+  test "empty tree" (fun _ -> ComparisonControls.shape 0 0 = [-1]),
+  test "midpoint-first shape" (fun _ -> ComparisonControls.shape 0 2 = [1, 3, 0, 0, -1, -1, -1]),
+  test "misses have a positional weight" (fun _ ->
+    ComparisonControls.expected 1001 = ComparisonControls.expected 1000 - 1001),
+  test "shuffled checksum" (fun _ -> ComparisonControls.sorted 2 5 = 30),
+  test "constant checksum" (fun _ -> ComparisonControls.sorted 3 5 = 70),
+  test "uneven equal-key buckets" (fun _ -> ComparisonControls.sorted 4 5 = 20),
+  test "partial final run" (fun _ -> ComparisonControls.sorted 5 33 = 11440)
+]

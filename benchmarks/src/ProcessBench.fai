@@ -1,0 +1,96 @@
+module ProcessBench
+
+// Native program setup and the first correctness check are untimed. Each
+// sample includes startup, complete output capture and checked process exit.
+let verify label expected text = BenchAnswer.verify label expected text
+
+let samples options app run validate i elapsed times =
+  if i >= options.samples && elapsed >= options.minimumNs then
+    Ok (Array.fromList (List.reverse times))
+  else if elapsed >= options.maximumNs then
+    Err "benchmark time limit reached before the requested sample count"
+  else
+    match BenchHost.elapsed app.system run with
+    | Err problem -> Err problem
+    | Ok (output, nanos) ->
+      match validate output with
+      | Err reason -> Err reason
+      | Ok _ -> samples options app run validate (i + 1) (elapsed + nanos) (nanos :: times)
+
+let display nums =
+  let values = Array.sort nums
+  let n = Array.length values
+  let at index = Int.toFloat (Array.unsafeGet index values)
+  let median = (at (n / 2) + at ((n - 1) / 2)) / 2.0
+  let total = Array.foldl (fun sum duration -> sum + Int.toFloat duration) 0.0 values
+  let duration t = Float.toString t ++ " ns"
+  String.join " │ " [
+    duration (at 0),
+    duration (at (n - 1)),
+    duration median,
+    duration (total / Int.toFloat n),
+    Int.toString n,
+    Int.toString n
+  ]
+
+internal time : Host.App -> BenchOptions.Options -> String -> (Unit -> Result String String / 'e) -> (String -> Result Unit String) -> Result Unit String / { Console, SystemHost.System | 'e }
+let time app options name run validate =
+  match run () |> Host.bind validate with
+  | Err problem -> Err problem
+  | Ok _ ->
+    match samples options app run validate 0 0 [] with
+    | Err reason -> Err reason
+    | Ok values -> Ok (app.console.writeLine ("│  ├─ " ++ name ++ "  " ++ display values))
+
+internal header : Console -> String -> Unit / { Console }
+let header console name =
+  console.writeLine (name ++ "  fastest │ slowest │ median │ mean │ samples │ iters")
+
+internal group : Console -> String -> Unit / { Console }
+let group console name = console.writeLine ("├─ " ++ name ++ "  │  │  │  │  │")
+
+let peer app options item size answer executable =
+  let command = BenchHost.command Path.empty (HostFiles.spelling executable.executable) [
+    Int.toString size
+  ]
+  let run _ = BenchHost.checked app command
+  time app options executable.side run (verify item.name answer)
+
+let nativeCase setup options item =
+  let app = setup.context.app
+  let title = group app.console item.name
+  match BenchPeers.build setup item BenchProgram.Once with
+  | Err reason -> Err reason
+  | Ok peers ->
+    let measure size =
+      match BenchAnswer.evaluate item size with
+      | Err reason -> Err reason
+      | Ok answer ->
+        let order = List.sortBy (fun a b -> compare a.side b.side) peers
+        Host.each (peer app options item size answer) (if options.reverse then
+          List.reverse order
+        else
+          order)
+    Host.each measure (BenchOptions.sizes options false item)
+
+internal native : BenchOptions.Options -> List Workloads.Case -> BenchPeers.Setup -> Result Unit String / { Clock, Concurrency, Console, FileSystem, ProcessHost.Process, SystemHost.System }
+let native options items setup =
+  let title = header setup.context.app.console "algorithms_aot"
+  Host.each (nativeCase setup options) items
+
+let jitCase context options item =
+  let app = context.app
+  let title = group app.console item.name
+  let measure directory size =
+    let run _ = BenchHost.request context directory ["run", "Main.fai", "--", Int.toString size]
+    match BenchAnswer.evaluate item size with
+    | Err reason -> Err reason
+    | Ok value -> time app options "fai" run (verify item.name value)
+  let all directory = Host.each (measure directory) (BenchOptions.sizes options false item)
+  BenchProgram.fai item BenchProgram.Once |> Host.bind (fun body ->
+    BenchHost.source context body all)
+
+internal jit : BenchOptions.Options -> List Workloads.Case -> BenchHost.Context -> Result Unit String / { Clock, Concurrency, Console, FileSystem, ProcessHost.Process, SystemHost.System }
+let jit options items context =
+  let title = header context.app.console "algorithms_jit"
+  Host.each (jitCase context options) items

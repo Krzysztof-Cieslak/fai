@@ -1,0 +1,15 @@
+module Prog
+
+// A pure, allocation-free, CPU-bound loop (self-tail-recursive, so it compiles to
+// a constant-stack loop): the sum of 1..n.
+work : Int -> Int -> Int
+let work n acc = if n <= 0 then acc else work (n - 1) (acc + n)
+
+body : { concurrency : Concurrency | _ } -> Nursery -> Int / { Concurrency }
+let body env nursery =
+  let tasks = List.map (fun i -> env.concurrency.spawn nursery (fun u -> work 4000000 0)) (List.range 0 32)
+  List.foldl (fun acc t -> acc + env.concurrency.await t) 0 tasks
+
+public main : Runtime -> Unit / { Concurrency, Console }
+let main runtime =
+  runtime.console.writeLine (Int.toString (runtime.concurrency.scope (body runtime)))

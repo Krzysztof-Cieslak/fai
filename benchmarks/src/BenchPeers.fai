@@ -1,0 +1,201 @@
+module BenchPeers
+
+internal type Ocaml = { compiler : String, info : String }
+
+internal type Setup = {
+  context : BenchHost.Context,
+  directory : Path,
+  ocaml : Option Ocaml,
+  rust : RustPeer.Library,
+  temporary : Path
+}
+
+internal type Peer = { executable : Path, hash : String, instrumented : Bool, side : String }
+
+let path = Host.child
+
+let spelling = HostFiles.spelling
+
+let save = BenchJson.save
+
+let write = BenchHost.write
+
+let compilerName root program =
+  if String.contains program "/" || (Host.windows && String.contains program "\\") then
+    spelling (path root program)
+  else
+    program
+
+ocaml : BenchHost.Context -> Result (Option Ocaml) String / { Clock, Env, FileSystem, ProcessHost.Process }
+let ocaml context =
+  let app = context.app
+  let selected = app.env.get "FAI_BENCH_OCAMLOPT"
+  let compiler = compilerName context.root (Option.withDefault "ocamlopt" selected)
+  let delimiter = if Host.windows then ";" else ":"
+  let directories = String.split delimiter (Option.withDefault "" (app.env.get "PATH"))
+  let implicit directory =
+    let base = path context.root directory
+    Host.isFile app.fs (path base (Host.binary "ocamlopt"))
+  if selected = None && not (List.any implicit directories) then
+    Ok None
+  else
+    match BenchHost.checked app (BenchHost.command context.root compiler ["-config"]) with
+    | Err reason -> Err ("OCaml compiler configuration: " ++ reason)
+    | Ok config ->
+      let setting name = Option.withDefault "" (app.env.get name)
+      let info = String.join "\n" [
+        "compiler: " ++ compiler,
+        "flags: -O3",
+        "OCAMLPARAM: " ++ setting "OCAMLPARAM",
+        "OCAMLRUNPARAM: " ++ setting "OCAMLRUNPARAM",
+        config
+      ]
+      Ok (Some { compiler = compiler, info = info })
+
+internal output : BenchHost.Context -> Path -> Result Path String / { Env, FileSystem }
+let output context temporary =
+  let selected =
+    match context.app.env.get "FAI_BENCH_ARTIFACT_DIR" with
+    | Some name -> HostFiles.byName context.root name
+    | None -> Ok (path temporary "artifacts")
+  let make dir = Result.map (fun _ -> dir) (Host.file (context.app.fs.createDirectories dir))
+  selected |> Host.bind make
+
+internal withSetup : BenchHost.Context -> (Setup -> Result 'a String / 'e) -> Result 'a String / { Clock, Concurrency, Env, FileSystem, ProcessHost.Process | 'e }
+let withSetup context work =
+  let prepare temporary =
+    match (output context temporary, ocaml context) with
+    | (Err reason, _) | (_, Err reason) -> Err reason
+    | (Ok directory, Ok optional) ->
+      match RustPeer.prepare context temporary with
+      | Err reason -> Err reason
+      | Ok rust -> work {
+        context = context,
+        directory = directory,
+        ocaml = optional,
+        rust = rust,
+        temporary = temporary
+      }
+  BenchHost.temporary context.app prepare
+
+internal buildOcaml : Setup -> Ocaml -> String -> Path -> Result Unit String / { Clock, Concurrency, FileSystem, ProcessHost.Process }
+let buildOcaml setup selected body destination =
+  let app = setup.context.app
+  let compile folder =
+    let command = BenchHost.command folder selected.compiler [
+      "-O3",
+      "baseline.ml",
+      "-o",
+      spelling destination
+    ]
+    match write app.fs (path folder "baseline.ml") body with
+    | Err error -> Err error
+    | Ok _ -> Result.map (fun _ -> ()) (HostProcess.output app 16777216 command)
+  Temp.withDirectory app setup.temporary (fun dir -> compile dir.path) |> Host.scope
+
+let name form =
+  match form with
+  | BenchProgram.Once -> "once"
+  | BenchProgram.Worker -> "worker"
+  | _ -> "memory"
+
+let methodology form =
+  if form = BenchProgram.Footprint then Workloads.memoryMethod else Workloads.methodology
+
+let program folder form side = path folder (Host.binary (side ++ "-" ++ name form))
+
+let source folder form extension =
+  let stem =
+    if form = BenchProgram.Once then
+      "workload"
+    else if extension = "rs" then "rust-" ++ name form else name form
+  path folder (stem ++ "." ++ extension)
+
+let information fs folder form item peer details =
+  if form = BenchProgram.Once then
+    let metadata = ToolWire.object [
+      ("methodology", Json.String Workloads.methodology),
+      ("algorithm", Json.String item.name),
+      ("workloadVersion", Json.String item.version),
+      ("comparison", Json.String item.comparison),
+      ("side", Json.String peer.side),
+      ("executableHash", Json.String peer.hash),
+      ("details", details)
+    ]
+    save fs (path folder (peer.side ++ "-once.json")) metadata
+  else if peer.side = "rust" then
+    save fs (path folder "rust-compiler-info.json") details
+  else if peer.side = "ocaml" then
+    write fs (path folder "ocaml-compiler-info.txt") (ToolData.text "compilerInfo" details)
+  else
+    Ok ()
+
+let identify setup item folder form side metadata =
+  let file = program folder form side
+  let fs = setup.context.app.fs
+  match BenchJson.hashFile fs file with
+  | Err error -> Err error
+  | Ok hash ->
+    let peer = {
+      executable = file,
+      hash = hash,
+      instrumented = side = "fai" && setup.context.compiler.counters,
+      side = side
+    }
+    Result.map (fun _ -> peer) (information fs folder form item peer (metadata hash))
+
+buildFai : Setup -> Workloads.Case -> Path -> BenchProgram.Entry -> Result Peer String / { Clock, Concurrency, FileSystem, ProcessHost.Process }
+let buildFai setup item folder form =
+  let context = setup.context
+  let compile body =
+    let saved = write context.app.fs (source folder form "fai") body
+    saved |> Host.bind (fun _ -> BenchHost.build context body (program folder form "fai"))
+  let info _ = ToolWire.tagged "compiler" context.compiler.info
+  BenchProgram.fai item form |> Host.bind compile |> Host.bind (fun _ ->
+    identify setup item folder form "fai" info)
+
+let buildRust setup item folder form =
+  let body = BenchProgram.rust item form
+  let file = source folder form "rs"
+  let compile _ = RustPeer.compile setup.context setup.rust file (program folder form "rust")
+  let report command =
+    let info = RustPeer.metadata setup.rust item (methodology form) command body
+    identify setup item folder form "rust" info
+  write setup.context.app.fs file body |> Host.bind compile |> Host.bind report
+
+let optional setup item folder form =
+  match setup.ocaml with
+  | None -> Ok []
+  | Some compiler ->
+    let compile body =
+      let saved = write setup.context.app.fs (source folder form "ml") body
+      saved |> Host.bind (fun _ -> buildOcaml setup compiler body (program folder form "ocaml"))
+    let info _ = ToolWire.tagged "compilerInfo" (Json.String compiler.info)
+    BenchProgram.ocaml item form |> Host.bind compile |> Host.bind (fun _ ->
+      identify setup item folder form "ocaml" info) |> Result.map (fun peer -> [peer])
+
+internal build : Setup -> Workloads.Case -> BenchProgram.Entry -> Result (List Peer) String / { Clock, Concurrency, FileSystem, ProcessHost.Process }
+let build setup item form =
+  let folder = path setup.directory item.name
+  match buildFai setup item folder form with
+  | Err error -> Err error
+  | Ok fai ->
+    match buildRust setup item folder form with
+    | Err error -> Err error
+    | Ok rust -> Result.map (fun others -> fai :: rust :: others) (optional setup item folder form)
+
+internal comparison : List Peer -> String
+let comparison peers = BenchJson.hash (String.join ":" (List.map (fun peer -> peer.hash) peers))
+
+// The original warm protocol reserves an empty third field for an absent
+// OCaml compiler. Memory measurements hash just the set of present peers.
+internal warmComparison : List Peer -> String
+let warmComparison peers =
+  let digest side =
+    match List.find (fun peer -> peer.side = side) peers with
+    | Some peer -> peer.hash
+    | None -> ""
+  BenchJson.hash (String.join ":" (List.map digest BenchLog.sides))
+
+internal record : Console -> String -> Json.Value -> Unit / { Console }
+let record console tag data = console.writeLine (tag ++ "\t" ++ Json.toString data)

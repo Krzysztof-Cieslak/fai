@@ -22,22 +22,24 @@ times are informational.
 
 ## Running native comparisons with the self-hosted compiler
 
-`fai-bench` drives the installed Fai compiler as a subprocess during setup.
+The [Fai runner](../benchmarks/bin/Bench.fai) drives the installed Fai
+compiler as a subprocess during setup. `scripts/benchmark.py` stages the
+runner with its fixtures. Use `--out PATH` to retain a standalone executable.
 Select the `bin/fai` inside a complete release installation. Its `build-info`
 and SDK must agree, and timing and process-memory measurements require
 debug assertions and allocation counters to be off.
 
 ```sh
 export FAI_BENCH_COMPILER=/absolute/path/to/kit/bin/fai
-cargo bench --locked -p fai-bench --bench algorithms_aot_warm -- --module Fib
-cargo bench --locked -p fai-bench --bench algorithms_aot -- fib
-cargo bench --locked -p fai-bench --bench algorithms_mem -- --module MemoryList --input 4096
-cargo bench --locked -p fai-bench --bench sort_patterns
-cargo bench --locked -p fai-bench --bench tree_lookup
+python3 scripts/benchmark.py algorithms_aot_warm --module Fib
+python3 scripts/benchmark.py algorithms_aot fib
+python3 scripts/benchmark.py algorithms_mem --module MemoryList --input 4096
+python3 scripts/benchmark.py sort_patterns
+python3 scripts/benchmark.py tree_lookup
 python3 scripts/benchmark.py test_loop --samples 5
 ```
 
-Use `--test` after `--` on the warm or memory suite for a correctness run.
+Use `--test` after the suite name for a correctness run.
 The native tests can also use `FAI_BOOTSTRAP_TEST_CLIENT` from CI. They compare
 the results of the installed JIT and AOT paths with independent reference
 answers, including the tree shape, individual lookups and sort distributions.
@@ -70,15 +72,22 @@ timings include the edit and one client round trip after warm-up. The runner
 checks the daemon's build and process identity, rejects local fallback and
 checks the selected contract count. Verification and shutdown are untimed.
 
-Use `cargo bench --locked -p fai-bench --bench SUITE` with one of the first
-seven names. `python3 scripts/benchmark.py test_loop --test` runs one small
-sample of each edit scenario. The Fai runner emits JSON records with elapsed
+Use `python3 scripts/benchmark.py SUITE` with a name from the table.
+`python3 scripts/benchmark.py test_loop --test` runs one small sample of
+each edit scenario. The edit benchmark emits JSON records with elapsed
 nanoseconds. The installed `FAI_BENCH_COMPILER` supplies the client, compiler
 and SDK. `FAI_BENCH_OCAMLOPT` selects an explicit OCaml toolchain. Local
 checks can omit OCaml if the default `ocamlopt` is absent; an explicit selection
 must work. Full checkpoints require **OCaml 5.5.1 with Flambda and `-O3`**.
 The Rust peers use the pinned toolchain with optimization level 3, debug
-assertions and overflow checks disabled.
+assertions and overflow checks disabled. The runner reads their sources
+from the Git revision in [`rust.json`](../benchmarks/peers/rust.json) and
+verifies every SHA-256 digest before compilation in a temporary directory.
+Use a full checkout, fetch that revision explicitly for a shallow clone, or
+set `FAI_BENCH_RUST_SOURCE` to a local extraction of the pinned tree. The
+runner never fetches a missing Git object. Cargo needs the dependencies
+in the [peer lock](../benchmarks/peers/Cargo.lock.in) and `nm` must be
+available to inspect the resulting programs.
 Process RSS needs Linux `/proc`. Use Linux or macOS for `algorithms_aot`,
 `sort_patterns`, `tree_lookup` and `concurrency`. The complete checkpoint
 targets Linux x86-64.
@@ -87,15 +96,16 @@ Use these commands to validate each peer on the larger inputs before
 collecting timings:
 
 ```sh
-cargo bench --locked -p fai-bench --bench algorithms_aot_warm -- --test --size large
-cargo bench --locked -p fai-bench --bench algorithms_aot_warm -- --test --components --size large
-cargo bench --locked -p fai-bench --bench algorithms_mem -- --test --size large --repeats 1
+python3 scripts/benchmark.py algorithms_aot_warm --test --size large
+python3 scripts/benchmark.py algorithms_aot_warm --test --components --size large
+python3 scripts/benchmark.py algorithms_mem --test --size large --repeats 1
 ```
 
 ### Validation and CI
 
-`cargo test --locked --profile ci -p fai-bench` uses an installed kit for
-the JIT and AOT cases. Tests verify generated source, the workload registry,
+`python3 scripts/benchmark.py --test` runs the named Fai tests. Use
+`algorithms_jit --test` and `algorithms_aot --test` with the same script
+to check execution. Tests verify generated source, the workload registry,
 negative controls, persistent worker protocols, memory observation boundaries,
 and rejection of incomplete, inconsistent or corrupt reports. The Rust and
 OCaml peers compile outside the timed region. Every timed executable must
@@ -110,7 +120,7 @@ executes either compiler edit checks or a complete native checkpoint.
 
 ### Allocation evidence
 
-The [allocation experiments](../crates/fai-bench/src/allocation_design.rs)
+The [allocation experiments](../benchmarks/fixtures/allocation/)
 use identical sources, argument lists, compiler, adapter and instrumented
 SDK on both sides. Each pair changes one private driver option:
 
@@ -132,11 +142,11 @@ out="$PWD/target/allocation-evidence"
 mkdir -p "$out"
 mkdir "$out/observations"
 export CARGO_TARGET_DIR="$out/build"
-cargo build --locked --release -p fai-bench --bin performance-report
 python3 scripts/performance_build.py "$out/tools" prepare timing
+python3 scripts/benchmark.py --fai "$out/tools/timing/kit/bin/fai" --out "$out/performance-report"
 python3 scripts/performance_build.py "$out/tools" prepare allocation
 FAI_BENCH_ARTIFACT_DIR="$out/observations" python3 scripts/performance_build.py \
-    "$out/tools" allocations "$out/build/release/performance-report" > "$out/results.tsv"
+    "$out/tools" allocations "$out/performance-report" > "$out/results.tsv"
 ```
 
 [`performance_build.py`](../scripts/performance_build.py) verifies the
@@ -165,7 +175,7 @@ the high-water mark. Do not force collection, trim allocator caches or
 subtract startup RSS. Footprint comparisons retain the exact-binary floors
 and allow pairs with high floor shares.
 
-The [workload library](../crates/fai-bench-workloads/src/) defines a
+The [workload library](../benchmarks/src/) defines a
 contract and independent reference answer for each case. The harness builds
 one statically selected native program per side. Comparisons check the
 actual executable hashes, workload versions, measured inputs and toolchains.
@@ -176,14 +186,15 @@ for the full measurement matrix, coverage rules and report publication.
 ## Attribution contract: `isolated-aot-v2`
 
 Every current cross-language peer contains one statically selected workload.
-Rust workloads and the worker protocol live in the compiler-independent
-`crates/fai-bench-workloads` crate. The builder links no compiler/test library,
+Rust workloads and their worker protocol come from an immutable
+[reference library](https://github.com/Krzysztof-Cieslak/fai/tree/e9a72822f041ba6303ea6e3c25dab95c304f58fe/crates/fai-bench-workloads).
+The builder links no compiler/test library,
 checks the resulting symbol table for compiler/Salsa registrations, and records
 the actual compiler command, configuration, source and executable hashes. OCaml
 peers contain only the selected fixture declarations and their explicit support
 dependencies. Fai retains one native executable per workload.
 
-`crates/fai-bench-workloads/src/contracts.rs` fixes each workload's source version,
+[`workloads.json`](../benchmarks/workloads.json) fixes each workload's source version,
 comparison eligibility and representation notes **before measurement**. Matched
 kernels use the same algorithm, logical data, construction phases and traversal
 order; compiler transformations may still eliminate allocations or choose
@@ -280,20 +291,19 @@ all required construction and the complete logical tree are still observed.
 ### Adding a workload
 
 1. Add the Fai module to [`samples/algorithms/`](../samples/algorithms/) and
-   a reference function and sizes in the [Rust registry](../crates/fai-bench-workloads/src/algorithms.rs).
-   The sample's `main` must use the registered `aot_size`. Keep it fast enough
+   a reference function in `ReferenceInt.fai` or `ReferenceFloat.fai`.
+   The sample's `main` must use the registered large input. Keep it fast enough
    for the sample test to run under the JIT.
-2. Add the [OCaml baseline](../crates/fai-bench/ocaml/baseline.ml), native
-   dispatch, source dependencies, and entries for the JIT and native suites.
+2. Add the [OCaml baseline](../benchmarks/fixtures/ocaml/baseline.ml),
+   source dependencies, and a reviewed independent Rust comparison.
+   Pin the new peer sources and all their inputs in `benchmarks/peers/`.
    Record the intended computation, boundary inputs, algorithm and
-   construction costs in [the contracts](../crates/fai-bench-workloads/src/contracts.rs).
-3. Define the size curve and input unit in
-   [`memory_workloads.rs`](../crates/fai-bench-workloads/src/memory_workloads.rs).
+   construction costs in [the registry](../benchmarks/workloads.json).
+3. Define the memory size curve and input unit in the same registry.
    Check scaling of the actual live data independently from execution time.
-4. Add [sample validation](../crates/fai-bench/tests/algorithms.rs) and
-   [AOT checks](../crates/fai-bench/tests/aot_benchmarks.rs). Use
-   `registry_is_fully_covered` and explicit OCaml selection to check that
-   all peers and their tests agree.
+4. Add [named tests](../benchmarks/tests/) and update the workload
+   counts in [Workloads](../benchmarks/src/Workloads.fai). Run all suites
+   with explicit OCaml selection to check that the peers agree.
 
 ## Earlier measurements
 
