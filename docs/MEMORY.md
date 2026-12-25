@@ -472,7 +472,11 @@ decision numbers. The compiler in this repository is maintained in Fai.
   bridge, not a new effectful foreign boundary. Snapshots compare/hash by content
   and update only under exclusive ownership. Canonical independent-history 64 KiB
   encoder blocks keep comparable state bounded without replaying prior input;
-  caller chunking does not alter encoded output. The decoder retains its fixed
+  caller chunking does not alter encoded output. Synchronous encoding can
+  borrow one compressor per thread, resetting its history and level before
+  reuse. Only emitted bytes enter the snapshot's pending buffer. Scratch
+  storage is independent of snapshot equality and accounting.
+  The decoder retains its fixed
   DEFLATE history and validates each gzip member. Limits are cumulative across
   members; streaming bytes are provisional until successful EOF validation.
   Typed source/callback failures and committed fold state remain separate.
