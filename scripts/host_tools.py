@@ -63,7 +63,7 @@ def stage(root, name, project, *, tests=False, issuer=None):
         if not codes or len(set(codes)) != len(codes):
             raise ValueError("empty or duplicate compiler error code")
         build += f'\ninternal issuer : String\nlet issuer = {json.dumps(issuer)}\n'
-        build += f'\ninternal codes : List String\nlet codes = {json.dumps(codes)}\n'
+        build += f'\ninternal codes : List String\nlet codes = {json.dumps(codes, indent=2)}\n'
     (src / "Build.fai").write_text(build, encoding="utf-8", newline="\n")
     main = root / "compiler/sdk/Main.fai" if name == "sdk" else host / f"bin/{name}.fai"
     shutil.copyfile(main, src / "Main.fai")
@@ -116,6 +116,7 @@ def build(client, name, destination, *, root=ROOT, tests=False, integration=Fals
                 shutil.copyfile(suite, project / "tests" / suite.name)
             environment["FAI_HOST_TEST_CLIENT"] = str(client)
         if tests or integration:
+            subprocess.run([*command, "fmt", "--check"], cwd=project, env=environment, timeout=180, check=True)
             extra = []
             reports = Path(environment.get("RUNNER_TEMP", project)) / "fai-junit"
             if reports.is_dir():

@@ -34,7 +34,7 @@ def embed(root, src):
         module.write("module BenchAssets\n\ninternal read : String -> Result String String\n"
                      "let read name =\n  match name with\n")
         for name, path in sorted(sources.items()):
-            module.write(f"  | {literal(name)} -> Ok {contents(path)}\n")
+            module.write(f"  | {literal(name)} ->\n    Ok {contents(path)}\n")
         module.write('  | _ -> Err ("missing benchmark input " ++ name)\n')
 
 
@@ -75,6 +75,8 @@ def build(client, output=None, *, tests=False, integration=False, root=ROOT, env
         project = Path(temporary).resolve()
         stage(project, root, tests=tests, integration=integration)
         cmd = [client, "--no-local", "--no-daemon", "--offline", "-C", project]
+        if tests or integration:
+            subprocess.run([*cmd, "fmt", "--check"], cwd=project, env=env, timeout=180, check=True)
         if integration:
             work = project / "comparison"
             work.mkdir()
