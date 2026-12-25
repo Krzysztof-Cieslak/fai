@@ -632,6 +632,11 @@ fn accept_loop(sock: &Mutex<TcpListener>, src: &Arc<IoSource>) -> Result<NetObje
         let accepted = try_io(&src.read, || sock.lock().expect("listener lock").accept());
         match accepted {
             Ok((mut stream, _)) => {
+                // A short reply can follow other unacknowledged bytes, for
+                // example a TLS session ticket. Avoid waiting for the peer's
+                // delayed ACK. An unavailable socket hint must still allow
+                // the accepted connection to proceed.
+                let _ = stream.set_nodelay(true);
                 let csrc = register(&mut stream).map_err(|e| e.to_string())?;
                 return Ok(NetObject::Conn { sock: Mutex::new(stream), src: csrc });
             }
@@ -2603,6 +2608,24 @@ mod tests {
         }));
         assert_eq!(result, imm(i64::from(b'a' + b'b')));
         deregister(&source, &mut *socket.lock().unwrap());
+    }
+
+    #[test]
+    fn accepted_tcp_streams_disable_nagle() {
+        let mut listener = mio::net::TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.local_addr().unwrap();
+        let source = register(&mut listener).unwrap();
+        let peer = std::net::TcpStream::connect(address).unwrap();
+        let enabled = block_on(Box::new(move || {
+            let mut listener = Mutex::new(listener);
+            let connection = accept_loop(&listener, &source).unwrap();
+            deregister(&source, listener.get_mut().unwrap());
+            let NetObject::Conn { sock, .. } = &connection else { unreachable!() };
+            let setting = sock.lock().unwrap().nodelay().unwrap();
+            imm(i64::from(setting))
+        }));
+        drop(peer);
+        assert_eq!(enabled, imm(1));
     }
 
     #[test]
