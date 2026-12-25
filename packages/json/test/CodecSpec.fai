@@ -392,6 +392,29 @@ let firstNestedDuplicate _ =
   let expected = "$[2][\"a\"][1][\"x\"]: duplicate object member"
   Expect.equal (Test.string).show expected (decodeError (JsonDecode.succeed 1) input)
 
+let firstRepeat previous names =
+  match names with
+  | [] -> None
+  | name :: rest ->
+    if List.member name previous then Some name else firstRepeat (name :: previous) rest
+
+let checkNames names =
+  let members = Array.fromList (List.map (fun key -> (key, Json.Null)) names)
+  let expected =
+    match firstRepeat [] names with
+    | None -> Ok ()
+    | Some name -> Err (JsonDecode.Failure [JsonDecode.Field name] "duplicate object member")
+  let actual = JsonDecode.decode (JsonDecode.succeed ()) (Json.Object members)
+  Expect.isTrue "report the first repeated name, or accept every distinct name" (actual = expected)
+
+let generatedNames numbers = checkNames (List.map (fun n -> Int.toString (n % 11)) numbers)
+
+let nestedBeforeRepeatedName _ =
+  let input =
+    "{\"a\":0,\"b\":{},\"c\":null,\"d\":[{\"x\":1,\"x\":2}],\"e\":4,\"f\":5,\"g\":6,\"a\":7}"
+  let expected = "$[\"d\"][0][\"x\"]: duplicate object member"
+  Expect.equal (Test.string).show expected (decodeError JsonDecode.value input)
+
 let duplicateAfterGrowth _ =
   let members = Array.init 64 (fun i -> (Int.toString i, Json.Null))
   let input = Json.Object (Array.push ("3", Json.Array Array.empty) members)
@@ -415,6 +438,37 @@ let deepValidation _ =
 tests : Test.Suite Test.Context { }
 let tests = Test.describe "CodecSpec" [
   Test.test "report duplicates in depth-first order before decoding" firstNestedDuplicate,
+  Test.test "check the first key again at the end of an eight-member object" (fun _ -> checkNames [
+    "λ",
+    "a",
+    "",
+    "b",
+    "c",
+    "d",
+    "e",
+    "λ"
+  ]),
+  Test.test "the first key remains visible in a nine-member object" (fun _ -> checkNames [
+    "λ",
+    "a",
+    "",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "λ"
+  ]),
+  Test.test "distinct Unicode names need no normalization" (fun _ -> checkNames [
+    "",
+    "a",
+    "A",
+    "é",
+    "e\u{301}",
+    "🚀"
+  ]),
+  Test.test "visit the prior subtree before checking later names" nestedBeforeRepeatedName,
+  Test.property "object decoding agrees with the first repeated name" (Test.list Test.int) generatedNames,
   Test.test "duplicate keys remain visible after set growth" duplicateAfterGrowth,
   Test.test "repeated keys in distinct containers remain valid" nestedKeysAreLocal,
   Test.test "deep validation uses an explicit traversal stack" deepValidation,

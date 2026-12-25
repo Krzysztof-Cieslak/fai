@@ -253,13 +253,30 @@ let lazy build = MkDecoder (fun input -> apply (build ()) input)
 type Check =
   | Done
   | CheckArray (Array Json.Value) Int (List PathSegment)
+  | CheckSmallObject (Array (String * Json.Value)) Int (List PathSegment)
   | CheckObject (Array (String * Json.Value)) Int (HashSet String) (List PathSegment)
 
 let cursor value path =
   match value with
   | Json.Array values -> CheckArray values 0 path
-  | Json.Object members -> CheckObject members 0 HashSet.empty path
+  | Json.Object members ->
+    if Array.length members <= 8 then
+      CheckSmallObject members 0 path
+    else
+      CheckObject members 0 HashSet.empty path
   | _ -> Done
+
+// At most seven earlier names are inspected. Check only the current member
+// so errors in a preceding subtree still win over a later duplicate.
+let earlierName members name i =
+  if i = 0 then
+    false
+  else
+    let (key, _) = Array.unsafeGet (i - 1) members
+    key = name || earlierName members name (i - 1)
+
+let duplicate path name =
+  Err (Failure (List.reverse (Field name :: path)) "duplicate object member")
 
 // Validate the whole tree once at the public boundary, including unknown fields.
 // Only a nested container needs a saved cursor and a longer error path.
@@ -278,6 +295,18 @@ let unique current rest =
       match value with
       | Json.Array _ | Json.Object _ -> unique (cursor value (Index i :: path)) (next :: rest)
       | _ -> unique next rest
+  | CheckSmallObject members i path ->
+    if i = Array.length members then
+      unique Done rest
+    else
+      let (name, value) = Array.unsafeGet i members
+      if earlierName members name i then
+        duplicate path name
+      else
+        let next = CheckSmallObject members (i + 1) path
+        match value with
+        | Json.Array _ | Json.Object _ -> unique (cursor value (Field name :: path)) (next :: rest)
+        | _ -> unique next rest
   | CheckObject members i seen path ->
     if i = Array.length members then
       unique Done rest
@@ -287,7 +316,7 @@ let unique current rest =
         // Exactly i distinct keys preceded this one; a duplicate cannot grow the set.
         HashSet.insert name seen
       if HashSet.size seen = i then
-        Err (Failure (List.reverse (Field name :: path)) "duplicate object member")
+        duplicate path name
       else
         let next = CheckObject members (i + 1) seen path
         match value with
