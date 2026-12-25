@@ -6,9 +6,9 @@ on:
       check_all:
         type: boolean
         default: false
-      linux_only:
-        type: boolean
-        default: false
+      coverage:
+        type: string
+        default: standard
       stack_base:
         type: string
         default: ''
@@ -51,7 +51,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.linux_only && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest","windows-latest"]') }}
+        os: >-
+          ${{ fromJSON(inputs.coverage == 'middle' && '["ubuntu-latest"]' ||
+                       inputs.coverage == 'bottom' && '["ubuntu-latest","windows-latest"]' ||
+                       '["ubuntu-latest","macos-latest","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:

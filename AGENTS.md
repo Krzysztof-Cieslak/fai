@@ -2074,9 +2074,9 @@ point, while required CI runs the same VS Code checks automatically. Run affecte
 property tests locally when changing their implementation or invariants.
 
 Native PR stacks targeting `main` run lint and the affected Linux suites on
-each layer. Only the top normally runs macOS compiler checks. The lowest
-unmerged PR also runs Windows checks. Deferred protected jobs validate the
-selection on Ubuntu. Intermediate layers use Linux alone for packages.
+each layer. For both compiler and package checks, only the top normally runs
+macOS. Windows runs on the lowest unmerged PR and the top. Deferred protected
+jobs validate selection on Ubuntu; the package matrix omits deferred hosts.
 The top and full reruns of higher PRs include the changes since `main` as
 well as the immediate layer. Rerun all jobs to qualify a lower PR as a merge
 point. The changelog check always covers the layer. Standalone PRs, pushes

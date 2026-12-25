@@ -67,7 +67,7 @@ jobs:
     uses: ./.github/workflows/packages.yml
     with:
       check_all: ${{ needs.changes.outputs.packages == 'all' }}
-      linux_only: ${{ needs.changes.outputs.coverage == 'middle' }}
+      coverage: ${{ needs.changes.outputs.coverage }}
       stack_base: ${{ needs.changes.outputs.stack_base }}
 
   # Run both workflows independently; one protected check requires both results.
