@@ -185,8 +185,17 @@ let numbers text =
 
 let minimumSystem minimum =
   if Host.windows && String.take 14 minimum = "Windows build " then
+    // Read the same numeric build as the PowerShell bootstrap. cmd's `ver`
+    // is a shell built-in and does not follow the native argv quoting rules.
+    let query =
+      "[Console]::WriteLine('10.0.' + (Get-ItemPropertyValue -LiteralPath 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion' -Name CurrentBuildNumber))"
     Result.map (fun required ->
-      ("cmd.exe", ["/d", "/c", "ver"], required)) (numbers ("10.0." ++ String.drop 14 minimum))
+      ("powershell.exe", [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        query
+      ], required)) (numbers ("10.0." ++ String.drop 14 minimum))
   else if not Host.windows && String.take 6 minimum = "macOS " then
     Result.map (fun required ->
       ("sw_vers", ["-productVersion"], required)) (numbers (String.drop 6 minimum))
