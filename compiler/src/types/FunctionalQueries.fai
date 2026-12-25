@@ -5,7 +5,10 @@ internal type Key =
   | Standard
   | Directory
   | Index
+  | Providers String
   | Scope String
+  | Identifiers String
+  | FileScope String
   | Document String Bool
   | Navigation String Bool
   | DisplayType Global.Name
@@ -44,6 +47,8 @@ internal type Value =
   | Absent
   | HostPrelude Bool
   | DirectoryOf PackageScope.Directory
+  | Paths (List String)
+  | Names (Set String)
   | Scoped PackageScope.Scope
   | Indexed String String
   | Navigated (Result IndexDocument.Document String)
@@ -114,12 +119,44 @@ let index value =
   | DirectoryOf book -> Query.Done (SourceValue (ScalarQueries.Modules book.index))
   | _ -> Query.Demand (Source ScalarQueries.Index) Query.Done
 
+// A lookup depends on the complete list for its own name, including
+// missing and ambiguous names, independently of every other module.
+let providers root value =
+  match unwrap value with
+  | ScalarQueries.Modules modules -> Query.Done (Paths (Dict.getOr [] root modules))
+  | _ -> Query.Done Absent
+
 let scope path value =
   match value with
   | DirectoryOf book ->
     match Dict.get path book.files with
     | Some view -> Query.Done (Scoped view)
     | None -> Query.Done Absent
+  | _ -> Query.Done Absent
+
+// Use a lexical superset: bare constructors, type/effect paths, patterns
+// and incomplete editor input can all depend on an upper-case name. Tokens
+// alone carry ranges, so read the source too for equal-length renames.
+let identifiers content value =
+  match (content, unwrap value) with
+  | (Some (ScalarQueries.Content bytes), ScalarQueries.SyntaxValue (SyntaxQueries.Lexed lexed)) ->
+    let collect found token =
+      if token.kind = Syntax.UpperIdent then
+        Set.insert (Syntax.spelling bytes token.span) found
+      else
+        found
+    Query.Done (Names (Array.foldl collect Set.empty lexed.tokens))
+  | _ -> Query.Done Absent
+
+// Navigation needs the full scope for completions. Ordinary resolution
+// observes only the bindings that can affect this file.
+let fileScope path value =
+  match value with
+  | Scoped view ->
+    Query.Demand (Identifiers path) (fun result ->
+      match result with
+      | Names written -> Query.Done (Scoped (PackageScope.referenced written view))
+      | _ -> Query.Done Absent)
   | _ -> Query.Done Absent
 
 // The directory depends on position-independent names. Only conflicting
@@ -185,12 +222,9 @@ let collect path editor standard selected result =
       Query.Done (Invalid parsed.diagnostics)
   | _ -> Query.Done Absent
 
-let resolve scope result =
-  match unwrap result with
-  | ScalarQueries.Modules modules ->
-    match Dict.get (Global.file scope) modules with
-    | Some [path] -> Query.Demand (File path) Query.Done
-    | _ -> Query.Done Absent
+let resolve result =
+  match result with
+  | Paths [path] -> Query.Demand (File path) Query.Done
   | _ -> Query.Done Absent
 
 let types result =
@@ -347,12 +381,10 @@ let inferred result =
 
 absent : Global.Name -> Value -> Step
 let absent id result =
-  match unwrap result with
-  | ScalarQueries.Modules modules ->
-    if not (Dict.member (Global.file id.scope) modules) then
-      missing "FAI2008" ("no module named `" ++ id.scope ++ "` in scope")
-    else
-      missing "FAI2001" ("module `" ++ id.scope ++ "` has no member `" ++ id.binding ++ "`")
+  match result with
+  | Paths [] -> missing "FAI2008" ("no module named `" ++ id.scope ++ "` in scope")
+  | Paths _ ->
+    missing "FAI2001" ("module `" ++ id.scope ++ "` has no member `" ++ id.binding ++ "`")
   | _ -> Query.Done Absent
 
 function : String -> Global.Name -> Value -> Step
@@ -398,7 +430,7 @@ let function caller id result =
     if caller = id.scope then
       missing "FAI2001" ("cannot find `" ++ id.binding ++ "` in scope")
     else
-      Query.Demand Index (absent id)
+      Query.Demand (Providers (Global.file id.scope)) (absent id)
 
 constructor : String -> Global.Name -> Value -> Step
 let constructor caller id result =
@@ -427,17 +459,14 @@ let constructor caller id result =
       if Global.sameFile caller id.scope then
         missing "FAI2012" ("cannot find constructor `" ++ id.binding ++ "` in scope")
       else
-        Query.Demand Index (absent id)
+        Query.Demand (Providers (Global.file id.scope)) (absent id)
   | _ -> Query.Done result
 
 let denied = "the intrinsics module `Prim` is only available inside standard-library modules"
 
 let provider scope value =
-  match unwrap value with
-  | ScalarQueries.Modules modules ->
-    match Dict.get scope modules with
-    | Some [path] -> Library.trusted scope path
-    | _ -> false
+  match value with
+  | Paths [path] -> Library.trusted scope path
   | _ -> false
 
 primitive : String -> Global.Name -> Value -> Step
@@ -453,14 +482,14 @@ lookup : String -> Global.Name -> Step
 let lookup caller id =
   let declaration = if Global.sameFile caller id.scope then Header id else Written id
   if id.scope = "Prim" then
-    Query.Demand Index (primitive caller id)
+    Query.Demand (Providers caller) (primitive caller id)
   else if Global.upper id.binding then
     Query.Demand Catalog (constructor caller id)
   else
     match FunctionInfo.primitive id with
     | Some builtin ->
       if id.scope = "Int" || id.scope = "Prelude" then
-        Query.Demand Index (fun index ->
+        Query.Demand (Providers id.scope) (fun index ->
           if provider id.scope index then
             Query.Demand declaration (function caller id)
           else
@@ -956,19 +985,16 @@ let represented result =
 
 unique : String -> Functional.Module -> Value -> Step
 let unique path file result =
-  match unwrap result with
-  | ScalarQueries.Modules modules ->
-    match Dict.get file.name modules with
-    | Some [_] -> Query.Demand Catalog (checkTypes file)
-    | Some peers ->
-      collision failed file.name file.header (List.sort (List.filter (fun other ->
-        other <> path) peers))
-    | None -> Query.Done Absent
+  match result with
+  | Paths [_] -> Query.Demand Catalog (checkTypes file)
+  | Paths (_ :: _ as peers) ->
+    collision failed file.name file.header (List.sort (List.filter (fun other ->
+      other <> path) peers))
   | _ -> Query.Done Absent
 
 let check path result =
   match result with
-  | Collected file -> Query.Demand Index (unique path file)
+  | Collected file -> Query.Demand (Providers file.name) (unique path file)
   | Invalid issues -> failed issues
   | _ -> Query.Done Absent
 
@@ -1100,7 +1126,7 @@ let documentQueries finish path detailed bytes syntax tokens space =
 
 let readFile path editor =
   Query.Demand Standard (fun standard ->
-    Query.Demand (Scope path) (fun selected ->
+    Query.Demand (FileScope path) (fun selected ->
       Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Parse path))) (collect path editor standard selected)))
 
 let subject result =
@@ -1177,7 +1203,12 @@ let evaluate key =
   | Standard -> Query.Input ScalarQueries.Members prelude
   | Directory -> Query.Input ScalarQueries.Packages workspace
   | Index -> Query.Demand Directory index
+  | Providers root -> Query.Demand Index (providers root)
   | Scope path -> Query.Demand Directory (scope path)
+  | Identifiers path ->
+    Query.Input (ScalarQueries.Source path) (fun source ->
+      Query.Demand (Source (ScalarQueries.SyntaxOf (SyntaxQueries.Tokens path))) (identifiers source))
+  | FileScope path -> Query.Demand (Scope path) (fileScope path)
   | DisplayType id -> Query.Demand (Written id) (displayType id)
   | Navigation path detailed -> readDocument navigation path detailed
   | Document path detailed -> readDocument wire path detailed
@@ -1189,7 +1220,7 @@ let evaluate key =
       | _ -> Query.Done Absent)
   | Preview path _ (File file) -> if file = path then readFile path true else Query.Done Absent
   | Preview path root request -> preview path root (evaluate request)
-  | Module scope -> Query.Demand Index (resolve scope)
+  | Module scope -> Query.Demand (Providers (Global.file scope)) resolve
   | Types path -> Query.Demand (File path) types
   | KindInputs path -> Query.Demand (Types path) kindInputs
   | Kinds -> Query.Input ScalarQueries.Members classification
@@ -1201,7 +1232,7 @@ let evaluate key =
     | Some root -> Query.Demand (Harness root) (project key id)
   | Subject id -> Query.Demand (Typed id) subject
   | Discovery id ->
-    Query.Demand Index (fun index ->
+    Query.Demand (Providers "Test") (fun index ->
       if provider "Test" index then
         Query.Demand (Typed id) projected
       else

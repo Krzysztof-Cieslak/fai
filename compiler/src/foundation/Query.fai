@@ -251,11 +251,11 @@ let step budget work stack active trace db =
       let action = if stamp = memo.changed then Validate parent old deps else Start parent
       drive budget action rest remaining trace db
 
-type Parent 'i 'q 'a 'v = { deps : List (Edge 'i 'q), key : 'q, resume : 'v -> Step 'i 'q 'a 'v }
+type Readers 'i 'q 'a 'v = { active : Set 'q, pivot : 'q, stack : List (Frame 'i 'q 'a 'v) }
 
 type Refresh 'i 'q 'a 'v =
   | Next
-  | Update 'q (Step 'i 'q 'a 'v) (List (Edge 'i 'q)) (Option (Parent 'i 'q 'a 'v))
+  | Update 'q (Step 'i 'q 'a 'v) (List (Edge 'i 'q)) (Readers 'i 'q 'a 'v)
 
 type Suspended 'i 'q 'a 'v = {
   active : Set 'q,
@@ -306,24 +306,19 @@ let reorder budget root task current index trace db =
       | None -> continueUpdate root task remaining stats db
       | Some (reader, next) -> reorder (budget - 1 - edges) root task reader next stats db
 
-// The provisional slot has no readers or subscriptions. If the new
-// query itself needs a later result, resume both computations on the
-// ordinary demand stack without repeating either prefix.
-suspend : Int -> 'q -> 'q -> Step 'i 'q 'a 'v -> List (Edge 'i 'q) -> Option (Parent 'i 'q 'a 'v) -> QueryIndex.Index 'i 'q -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
-let suspend budget root key action deps parent index trace db =
-  let (pivot, stack, remaining) =
-    match parent with
-    | None -> (key, [], index)
-    | Some reader ->
-      let (_, clean) = QueryIndex.detach key [] index
-      (reader.key, [Resume reader.key reader.resume reader.deps], clean)
+// Only completed children have subscriptions. Resume the unfinished
+// demands on the ordinary stack without repeating any prefix.
+suspend : Int -> 'q -> 'q -> Step 'i 'q 'a 'v -> List (Edge 'i 'q) -> Readers 'i 'q 'a 'v -> QueryIndex.Index 'i 'q -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
+let suspend budget root key action deps readers index trace db =
   let task = {
-    active = Set.insert key (Set.singleton pivot),
-    pivot = pivot,
-    stack = stack,
+    active = Set.insert readers.pivot readers.active,
+    pivot = readers.pivot,
+    stack = readers.stack,
     work = Compute key action deps
   }
-  reorder budget root task pivot remaining trace db
+  reorder budget root task readers.pivot index trace db
+
+let full db = db.capacity > 0 && Dict.size db.memos >= db.capacity
 
 refresh : Int -> 'q -> Refresh 'i 'q 'a 'v -> QueryIndex.Index 'i 'q -> Trace 'q -> Database 'i 'q 'a 'v -> Progress 'i 'q 'a 'v
 let refresh budget root work index trace db =
@@ -335,52 +330,59 @@ let refresh budget root work index trace db =
       match QueryIndex.next root index with
       | None -> drive budget (Fetch root) [] Set.empty trace { db with index = Some index }
       | Some (key, next) ->
-        let task = Update key (db.evaluate key) [] None
+        let task = Update key (db.evaluate key) [] { active = Set.empty, pivot = key, stack = [] }
         refresh (budget - 1) root task next { trace with runs = key :: trace.runs } db
-    | Update key action deps parent ->
+    | Update key action deps readers ->
       match action with
       | Input input resume ->
         let (stamp, value) = read input db
-        let task = Update key (resume value) (Source input stamp :: deps) parent
+        let task = Update key (resume value) (Source input stamp :: deps) readers
         refresh (budget - 1) root task index { trace with edges = trace.edges + 1 } db
       | Demand child resume ->
         match Dict.get child db.memos with
         | Some result ->
-          if QueryIndex.earlier child key index then
+          // The queue has already processed everything strictly before
+          // the original reader. Fresh children share that same limit.
+          if QueryIndex.earlier child readers.pivot index then
             let task =
-              Update key (resume result.value) (Derived child result.changed :: deps) parent
+              Update key (resume result.value) (Derived child result.changed :: deps) readers
             refresh (budget - 1) root task index { trace with edges = trace.edges + 1 } db
           else
-            suspend budget root key action deps parent index trace db
+            suspend budget root key action deps readers index trace db
         | None ->
+          if full db || Set.member child readers.active then
+            suspend budget root key action deps readers index trace db
+          else
+            let next = { readers with
+              active = Set.insert child readers.active,
+              stack = Resume key resume deps :: readers.stack
+            }
+            let task = Update child (db.evaluate child) [] next
+            let stats = { trace with edges = trace.edges + 1, runs = child :: trace.runs }
+            refresh (budget - 1) root task index stats db
+      | Done value ->
+        match (readers.stack, Dict.get key db.memos) with
+        | (Resume reader resume prior :: rest, None) ->
+          let reads = List.reverse deps
           let slot =
-            if Option.isSome parent || (db.capacity > 0 && Dict.size db.memos >= db.capacity) then
+            if full db then
               None
             else
-              QueryIndex.before key child index
+              QueryIndex.before readers.pivot key (List.map link reads) index
           match slot with
-          | None -> suspend budget root key action deps parent index trace db
+          | None -> suspend budget root key action deps readers index trace db
           | Some next ->
-            let reader = { deps = deps, key = key, resume = resume }
-            let task = Update child (db.evaluate child) [] (Some reader)
-            let stats = { trace with edges = trace.edges + 1, runs = child :: trace.runs }
-            refresh (budget - 1) root task next stats db
-      | Done value ->
-        match (parent, Dict.get key db.memos) with
-        | (Some reader, None) ->
-          let reads = List.reverse deps
-          let entry = {
-            changed = db.clock,
-            dependencies = reads,
-            value = value,
-            verified = db.clock
-          }
-          let (updated, _) = store key entry db
-          let next = QueryIndex.replace key [] (List.map link reads) index
-          let task =
-            Update reader.key (reader.resume value) (Derived key db.clock :: reader.deps) None
-          refresh (budget - 1) root task next trace updated
-        | (None, Some memo) ->
+            let entry = {
+              changed = db.clock,
+              dependencies = reads,
+              value = value,
+              verified = db.clock
+            }
+            let (updated, _) = store key entry db
+            let remaining = { readers with active = Set.remove key readers.active, stack = rest }
+            let task = Update reader (resume value) (Derived key db.clock :: prior) remaining
+            refresh (budget - 1) root task next trace updated
+        | ([], Some memo) ->
           let same = db.same memo.value value
           let reads = List.reverse deps
           let changed = if same then memo.changed else db.clock

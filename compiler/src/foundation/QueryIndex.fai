@@ -86,17 +86,30 @@ let remember key links index =
       readers = List.foldl (subscribe key) index.readers links
     }
 
-// A new read can introduce a leaf or a projection of an earlier result.
-// Give it the slot immediately before its reader. Independent siblings
-// may share a priority: every actual dependency must be strictly earlier.
-internal before : 'q -> 'q -> Index 'i 'q -> Option (Index 'i 'q)
-let before reader child index =
+// Insert fresh subtrees in completion order. A new file's parse can read
+// its tokens both directly and through layout. Assigning both children the
+// slot just before the parse would leave no order between them.
+internal before : 'q -> 'q -> List (Link 'i 'q) -> Index 'i 'q -> Option (Index 'i 'q)
+let before reader child links index =
   match Dict.get reader index.order with
-  | Some rank ->
-    if contains child index || rank - 1 >= rank then
+  | Some limit ->
+    let above priority edge =
+      match edge with
+      | Source _ -> priority
+      | Derived dependency ->
+        let rank = Dict.getOr limit dependency index.order
+        if rank >= limit then limit else if rank >= priority then rank + 1 else priority
+    let priority =
+      // An input-only query may precede every existing priority, including
+      // zero. Only increment a rank strictly below the reader's limit.
+      List.foldl above 0x8000000000000000 links
+    if priority >= limit || contains child index then
       None
     else
-      Some { index with order = Dict.insert child (rank - 1) index.order }
+      Some { index with
+        order = Dict.insert child priority index.order,
+        readers = List.foldl (subscribe child) index.readers links
+      }
   | None -> None
 
 internal replace : 'q -> List (Link 'i 'q) -> List (Link 'i 'q) -> Index 'i 'q -> Index 'i 'q

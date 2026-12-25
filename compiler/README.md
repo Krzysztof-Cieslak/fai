@@ -191,7 +191,10 @@ generated functions or lose calls through inlining.
 workspace. Completion order supplies a topological order. A changed input
 enqueues its immediate readers. A changed result enqueues its own readers;
 equivalent results stop propagation. A priority queue coalesces changes and
-stops at the requested key. If a new dependency breaks the established order,
+stops at the requested key. A fresh subtree can be evaluated on an explicit
+stack while updating an existing reader. Each completed query subscribes
+at a priority strictly after its dependencies and before that reader.
+If a new dependency breaks the established order,
 the index detaches the unfinished query, the pending queue and their transitive
 readers. All other subscriptions stay current. The ordinary demand stack
 resumes the unfinished query, detects cycles and revalidates detached results
@@ -199,6 +202,12 @@ as needed. They subscribe again after their dependencies. The trace counts
 both directions of the edges visited while detaching. Eviction and concurrent
 publication discard the affected index and retain ordinary memo validation.
 Standalone `Query.create` retains the pull-only behavior.
+
+Module lookup observes each name's list of providers, including absence
+and duplicates. Resolution uses the upper-case identifiers in the source
+to select possible bindings, while navigation retains the full scope.
+The backend first groups mutually dependent files, then finds precise
+recursive definitions within each group.
 
 ## Front end
 

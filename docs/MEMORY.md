@@ -687,6 +687,12 @@ Initial design decisions (summarized in the locked table in `AGENTS.md` §3):
   change to that answer. A changed input invalidates only its readers; an equivalent
   result cuts off propagation. Definition and recursive-group keys, plus
   position-independent summaries, keep private edits local.
+  When a new dependency needs other new queries, insert them in completion
+  order after their dependencies and before the existing reader. If that
+  order cannot be established, resume on the ordinary demand stack.
+  Resolve files against the module names they can use, retaining the full
+  directory for editor completion. Native recursive groups are computed
+  within strongly connected components of the resolved module graph.
 
 - **D15 Runtime topology.** Keep a warm compiler workspace behind the thin client.
   Native services provide local byte streams. The Fai tools handle length-prefixed

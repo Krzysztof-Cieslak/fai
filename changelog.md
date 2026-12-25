@@ -6,6 +6,8 @@
 
 - Alternating between package builds and focused tests now keeps both sets of
   compiler queries warm in the same daemon.
+- Adding a source or test file reuses unrelated name resolution and native
+  call analysis.
 
 ## [0.3.0] - 2026-12-25
 
