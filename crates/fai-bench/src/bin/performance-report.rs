@@ -5,11 +5,37 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use fai_bench::bench_summary::tracking::{Snapshot, catalog, fingerprint};
+use fai_bench::{allocation_design, benchmark_aot};
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.as_slice() == ["catalog"] {
         println!("{}", serde_json::to_string_pretty(&catalog())?);
+        return Ok(());
+    }
+    if args.as_slice() == ["allocation-programs"] {
+        let programs: Vec<_> = allocation_design::CASES
+            .iter()
+            .map(|case| {
+                let source = benchmark_aot::fai_program_from(
+                    case.source,
+                    "run",
+                    false,
+                    benchmark_aot::Entry::Memory,
+                );
+                let answers: Vec<_> = case
+                    .inputs
+                    .iter()
+                    .map(|&n| (case.expected)(n).rem_euclid(benchmark_aot::MODULUS))
+                    .collect();
+                serde_json::json!({
+                    "name": case.name, "source": source, "control": case.control_name,
+                    "sourceHash": blake3::hash(source.as_bytes()).to_hex().to_string(),
+                    "inputs": case.inputs, "answers": answers,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string(&programs)?);
         return Ok(());
     }
     if args.first().is_some_and(|arg| arg == "fingerprint") {
@@ -23,7 +49,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let [command, directory, output] = args.as_slice() else {
-        return Err("usage: performance-report catalog | export SNAPSHOT OUTPUT".into());
+        return Err(
+            "usage: performance-report catalog | allocation-programs | export SNAPSHOT OUTPUT"
+                .into(),
+        );
     };
     if command != "export" {
         return Err("expected export SNAPSHOT OUTPUT".into());

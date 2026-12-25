@@ -40,7 +40,7 @@ pub const CASES: &[Case] = &[
     Case {
         name: "Scalars",
         source: include_str!("../fixtures/allocation/scalars.fai"),
-        control_name: "no-scalar-replacement",
+        control_name: "no-spread",
         inputs: &[8, 4096],
         expected: |n| 3 * n,
     },

@@ -22,7 +22,7 @@ pub fn allocation_control(case: &allocation_design::Case) -> fai_db::AllocationC
     match case.control_name {
         "no-reuse" => AllocationControl::NoReuse,
         "no-fusion" => AllocationControl::NoFusion,
-        "no-scalar-replacement" => AllocationControl::NoScalarReplacement,
+        "no-spread" => AllocationControl::NoScalarReplacement,
         name => panic!("unsupported benchmark control {name}"),
     }
 }
