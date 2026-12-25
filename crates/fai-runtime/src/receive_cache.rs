@@ -1,4 +1,4 @@
-//! Recycle the fixed-size receive buffers used for buffered HTTP bodies.
+//! Recycle the fixed-size receive buffers used for HTTP bodies and HTTPS ciphertext.
 //! Only a dead, still byte-typed receive buffer can enter the current thread's
 //! cache. Its backing allocation stays charged while cached.
 
@@ -9,7 +9,7 @@ use super::{
     note_alloc, note_free, read_u64, system_dealloc, write_u64,
 };
 
-// Match the full read size in Http.readRequestSized. Other requests, including
+// Match the full read size in Http.receiveCapacity. Other requests, including
 // the final short batch, retain their exact layouts and allocation policy.
 pub(super) const CAPACITY: usize = 15 * 1024;
 const SIZE: usize = STRING_BYTES_OFFSET + CAPACITY;

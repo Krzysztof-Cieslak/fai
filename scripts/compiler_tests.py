@@ -140,6 +140,7 @@ def transfers(client, work):
     for name, args, expected in (
         ("HigherOrderNumbers", ["unary", "partial", "binary", "unknown"], "ok:ok:ok:wrong\n"),
         ("RuntimeTransfer", ["λ", "runtime"], "calls:suspension:buffers:fields:keys:tables\n"),
+        ("HttpsReads", [], "15360:15360\n"),
     ):
         project = work / name
         project.mkdir()
