@@ -17,6 +17,12 @@ used by these tools. The launcher has no runtime dependency on a compiler
 checkout, Cargo or an active default compiler. See [Development](../docs/DEVELOPMENT.md)
 for the build and named tests.
 
+`host/src/ProjectToml.fai` drives the pinned TOML lexer, scalar readers and
+table builder for both tools. One loop walks inline values using explicit
+container frames. Reading the resulting tree recurses only through the
+bounded nesting depth, so a large lockfile or vendor inventory can contain
+many sibling entries on a compiler task's stack.
+
 `host/bin/client.fai` starts the installed `fai` client. It shares modules
 under `src/tooling` with the self-built compiler. After checking the
 installation, `WorkspacePipe` sends immutable source revisions to private

@@ -1,0 +1,81 @@
+module ProjectTomlTests
+
+let parse text = Result.mapError (fun error -> error.message) (ProjectToml.parse text)
+
+let field text name =
+  match parse text with
+  | Err reason -> Err reason
+  | Ok root ->
+    match ProjectToml.find [name] root with
+    | None -> Err ("missing " ++ name)
+    | Some node -> Ok (ProjectToml.value node)
+
+let width = 6000
+
+let repeated text = String.joinArray "" (Array.repeat width text)
+
+let wideArray _ =
+  let source = "items = [" ++ repeated "'λ'," ++ "42]"
+  match field source "items" with
+  | Ok (TomlTypes.Array items) ->
+    Expect.isTrue "all elements" (Array.length items = width + 1 && Array.get 0 items = Some (TomlTypes.String "λ") && Array.get width items = Some (TomlTypes.Integer 42))
+  | _ -> Expect.fail "missing wide array"
+
+let wideTable _ =
+  let pair index = "p" ++ Int.toString index ++ "=" ++ Int.toString index
+  let text = "fields = {" ++ String.joinArray "," (Array.init width pair) ++ "}"
+  match field text "fields" with
+  | Ok (TomlTypes.Table fields) ->
+    Expect.isTrue "every field" (Dict.size fields = width && Dict.get "p5999" fields = Some (TomlTypes.Integer 5999))
+  | _ -> Expect.fail "missing inline table"
+
+let manyTables _ =
+  let input = repeated "[[packages]]\nname='sample'\n" ++ "[[packages]]\nname='final'\n"
+  match ProjectToml.metadata input with
+  | Err reason -> Expect.fail reason
+  | Ok root ->
+    let entries = ToolData.list (ToolData.get "packages" (LockFile.json root))
+    let last = List.head (List.reverse entries)
+    Expect.isTrue "source order" (List.length entries = width + 1 && Option.map (ToolData.text "name") last = Some "final")
+
+let malformed suffix message =
+  let prefix = "x=[" ++ repeated "1," ++ "2"
+  match ProjectToml.parse (prefix ++ suffix) with
+  | Ok _ -> Expect.fail "accepted incomplete array"
+  | Err error -> Expect.all [
+    Expect.equal identity message error.message,
+    Expect.equal Int.toString (String.length prefix) error.primary.startByte
+  ]
+
+let limit maximum depth source =
+  let options = { TomlTypes.options with maxDepth = depth, maxNodes = maximum }
+  match ProjectToml.parseWith options source with
+  | Ok _ -> Expect.fail "accepted an out-of-budget document"
+  | Err error -> Expect.isTrue "limit" (error.kind = TomlTypes.LimitExceeded)
+
+let nested _ =
+  let text = "records = [{a=[1, 2,], b={x='λ',}}, # first\r\n{a=[], b={}},]"
+  match parse text with
+  | Err reason -> Expect.fail reason
+  | Ok root ->
+    let expected = "[{\"a\":[1,2],\"b\":{\"x\":\"λ\"}},{\"a\":[],\"b\":{}}]"
+    Expect.equal identity expected (Json.toString (ToolData.get "records" (LockFile.json root)))
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "project TOML" [
+  Test.test "wide scalar arrays keep the final element" wideArray,
+  Test.test "wide inline tables keep all sibling fields" wideTable,
+  Test.test "many array-of-table declarations project in order" manyTables,
+  Test.test "nested arrays and inline tables resume the enclosing container" nested,
+  Test.test "a malformed final delimiter keeps its byte position" (fun _ ->
+    malformed "}" "expected comma or ]"),
+  Test.test "a truncated wide array reports EOF" (fun _ -> malformed "" "expected comma or ]"),
+  Test.test "an array element counts toward the node budget" (fun _ -> limit 2 128 "a=[1]"),
+  Test.test "an extra nested array exceeds the depth budget" (fun _ -> limit 100 2 "a=[[1]]"),
+  Test.test "a nested repeated table exceeds the depth budget" (fun _ ->
+    limit 100 2 "[[a.b]]\nx=1"),
+  Test.test "a previously defined inline key remains an error" (fun _ ->
+    Expect.isTrue "duplicate" (Result.isErr (parse "a={x=1,x=2}"))),
+  Test.test "a missing assignment in an inline table remains an error" (fun _ ->
+    Expect.isTrue "missing =" (Result.isErr (parse "a={x:1}")))
+]
