@@ -69,7 +69,13 @@ let projected text loan expected =
 let mixed _ =
   let source =
     "type Row = | Empty | Small Int String | Complete Int String Int\nf : Row -> String\nlet f value = match value with | Empty -> \"\" | Small n s -> if n > 0 then s else \"\" | Complete x s y -> if x + y < 0 then s else \"\""
-  projected source [true] (List.map (fun _ -> "fai_data_field") (List.range 0 5))
+  match load enabled source with
+  | Some (fn, entry, _) ->
+    let count name = List.length (List.filter (fun op -> op = name) (calls entry))
+    Expect.isTrue source (fn.signature.borrowed = [
+      true
+    ] && count "fai_data_field" = 3 && count "fai_dup" = 2 && count "fai_take_fields" = 0)
+  | _ -> Expect.fail source
 
 let append _ =
   let source =

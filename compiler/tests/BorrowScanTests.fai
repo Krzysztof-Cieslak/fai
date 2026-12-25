@@ -28,10 +28,24 @@ let peek def =
   | Ok batch -> List.any (fun sig -> sig.name = "fai_data_peek") batch.imports
   | _ -> false
 
+let directTail def =
+  let tail op =
+    match op with
+    | Machine.Load Machine.I64 _ 16 -> true
+    | _ -> false
+  let reads fn =
+    let calls = ScalarCodeTests.calls fn
+    List.any tail (ScalarCodeTests.operations fn) && not (List.member "fai_dup" calls) && not (List.member "fai_data_peek" calls)
+  match NativeBatch.emit def with
+  | Ok batch -> List.any reads batch.functions
+  | _ -> false
+
 let borrowed source mask =
-  match (checked source enabled, checked source { enabled with borrow = false }) with
-  | (Some def, Some owned) ->
-    Expect.isTrue source (def.entry.signature.borrowed = mask && Set.size def.entry.cursors > 1 && peek def && not (peek owned) && Set.isEmpty owned.entry.cursors)
+  match (checked source enabled, checked source { enabled with
+    borrow = false
+  }, checked source { enabled with native = false }) with
+  | (Some def, Some owned, Some control) ->
+    Expect.isTrue source (def.entry.signature.borrowed = mask && Set.size def.entry.cursors > 1 && directTail def && peek control && not (peek owned) && Set.isEmpty owned.entry.cursors)
   | _ -> Expect.fail ("cannot compile " ++ source)
 
 let ordinary source expected =

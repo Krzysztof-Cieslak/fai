@@ -740,6 +740,10 @@ immediate scan's hot path while supporting the same complete 64-bit value range.
 Typed locals carry conservative constructor-tag, field-count and scalar-slot
 bounds into object and worker emission. Proven compact data uses direct
 tag extraction and constant field offsets; unknown/open shapes decode at runtime.
+A uniform field in a compact constructor or closed product of up to eight
+slots loads directly, including next to a raw Float. Escaping loads acquire a
+reference; borrowed reads keep the original owner. General projections still
+decode the layout and rebox raw bits where required.
 When a type has a single boxed constructor, that branch's tag is known without
 reading a header. A single immediate alternative as well makes the complete tag
 a calculation on the value's immediate bit, independent of constructor order.

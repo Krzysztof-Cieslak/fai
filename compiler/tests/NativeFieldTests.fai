@@ -70,15 +70,19 @@ let earlier _ =
     | Ok (FunctionalBackend.Native { functions = fn :: _ | _ }) -> [
       count "fai_take_fields" fn,
       count "fai_data_field" fn,
-      count "fai_data_peek" fn
+      count "fai_data_peek" fn,
+      count "fai_dup" fn
     ]
     | _ -> []
   let enabled = FunctionalOptimize.enabled
-  Expect.isTrue "only the condition can borrow; the return and transfer need owners" (counts enabled = [
+  let loan = counts enabled
+  let owned = counts { enabled with borrow = false }
+  Expect.isTrue "only the condition can borrow; the return and transfer need owners" (loan = [
     1,
-    1,
+    0,
+    0,
     1
-  ] && counts { enabled with borrow = false } = [1, 2, 0])
+  ] && owned = [1, 0, 0, 2])
 
 let returned _ =
   let text =
@@ -143,13 +147,13 @@ let partial _ =
   let source =
     "type T = | End | A String String | B T T\nlet f v = match v with | End -> \"\" | A a _ -> a | B a b -> f a ++ f b"
   ScalarCodeTests.inspect source (fun fn ->
-    count "fai_take_fields" fn = 1 && count "fai_data_field" fn = 1)
+    count "fai_take_fields" fn = 1 && count "fai_data_field" fn = 0 && count "fai_dup" fn = 1)
 
 let borrowed _ =
   let source =
     "type T = | End | A String String | B String String\nlet f v = match v with | End -> \"\" | A a _ -> a | B a b -> a ++ b"
   ScalarCodeTests.inspect source (fun fn ->
-    count "fai_take_fields" fn = 0 && count "fai_data_field" fn = 3)
+    count "fai_take_fields" fn = 0 && count "fai_data_field" fn = 0 && count "fai_dup" fn = 3)
 
 let converted _ =
   let source =
@@ -161,6 +165,48 @@ let offset n op =
   match op with
   | Machine.Load Machine.I64 _ value -> n = value
   | _ -> false
+
+let mixedProduct _ =
+  let text = "f : Float * String -> String\nlet f (_, s) = s"
+  ScalarCodeTests.inspect text (fun fn ->
+    count "fai_data_field" fn = 0 && count "fai_dup" fn = 1 && List.any (offset 16) (ScalarCodeTests.operations fn))
+
+let recordSource width =
+  let keys = List.map (fun i -> "k" ++ Int.toString i ++ " : String") (List.range 0 width)
+  "f : { " ++ String.join ", " keys ++ " } -> String\nlet f r = r.k0"
+
+let closedRecord width =
+  ScalarCodeTests.inspect (recordSource width) (fun fn ->
+    if width = 8 then
+      count "fai_data_field" fn = 0 && count "fai_dup" fn = 1 && List.any (offset 8) (ScalarCodeTests.operations fn)
+    else
+      count "fai_data_field" fn = 1)
+
+let recordEdit _ =
+  let run width db =
+    let updated =
+      FunctionalBackend.put "M" (Bytes.fromString ("module M\n" ++ recordSource width)) db
+    FunctionalWorkspace.run ScalarWorkspace.Objects ["M"] updated
+  let empty = FunctionalBackend.empty 2048
+  let direct = run 8 empty
+  let larger = run 9 direct.db
+  let restored = run 8 larger.db
+  Expect.isTrue "a width edit invalidates the direct load even when its index stays zero" (List.isEmpty direct.output.diagnostics && List.isEmpty larger.output.diagnostics && direct.output.objects <> larger.output.objects && larger.output = (run 9 empty).output && restored.output = direct.output)
+
+let compactArms _ =
+  let source =
+    "type T = | A String | B String String | C String Float String\nlet f v = match v with | A a -> a | B _ b -> b | C _ _ c -> c"
+  let check fn =
+    let ops = ScalarCodeTests.operations fn
+    count "fai_dup" fn = 3 && count "fai_data_field" fn = 0 && List.all (fun i ->
+      List.any (offset i) ops) [8, 16, 24]
+  ScalarCodeTests.inspect source check
+
+let control _ =
+  let text = "f : String * String -> String\nlet f (_, s) = s"
+  ScalarCodeTests.configured { FunctionalOptimize.enabled with
+    native = false
+  } text (fun fn -> count "fai_data_field" fn = 1)
 
 let head _ =
   let text =
@@ -276,7 +322,13 @@ let tests = Test.describe "field transfers" [
   Test.test "generic projections retain descriptor checks" unknown,
   Test.test "each recursive tree branch transfers both dying children" tree,
   Test.test "an incomplete arm cannot transfer the full cell" partial,
-  Test.test "a borrowed union arm keeps ordinary child projections" borrowed,
+  Test.test "a borrowed union arm acquires each loaded child" borrowed,
+  Test.test "closed products can load a uniform slot beside a raw Float" mixedProduct,
+  Test.test "an eight-field closed record loads its first word" (fun _ -> closedRecord 8),
+  Test.test "a nine-field record retains the layout check" (fun _ -> closedRecord 9),
+  Test.test "editing a product across the direct-load limit matches a clean build" recordEdit,
+  Test.test "a compact union loads each selected offset" compactArms,
+  Test.test "the native optimization control retains the layout check" control,
   Test.test "a Float conversion keeps the field extraction boundary" converted,
   Test.test "a generic cons head is the uniform slot at offset eight" head,
   Test.test "an escaping list tail acquires its own reference at offset sixteen" tail,

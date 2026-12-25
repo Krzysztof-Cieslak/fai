@@ -2263,6 +2263,12 @@ server:
   structural type-variable fields may be supplied in raw-Float slots. Unknown
   shapes retain runtime decoding, and cross-file function bodies remain behind
   the signature firewall.
+  For a closed product of at most eight fields, the zero tag and every possible
+  scalar bitmap fit the compact header. A compact constructor match supplies
+  the corresponding tag bound for a union. Separate per-projection evidence
+  permits a constant offset only for a uniform field. Borrowed reads load the
+  word; owned reads acquire it through the normal reference-count operation.
+  Complete field transfers retain priority over individual loads.
   A bounded multi-array tail loop reuses entry layout predicates when every
   back-edge preserves its origin through aliases, set/put or unique-copy
   operations. Growth and unknown replacements retain per-iteration reads, and

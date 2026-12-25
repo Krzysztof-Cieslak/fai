@@ -437,14 +437,15 @@ def controls(name, enabled, disabled):
               "literal producer survived its single immediate fold")
     elif name == "TreeReaders":
         find = "TreeReaders.find"
-        check("fai_data_peek" in enabled["native"][find]["imports"]
-              and "fai_data_peek" not in disabled["native"][find]["imports"],
+        on, off = (set(result["native"][find]["imports"]) for result in (enabled, disabled))
+        check("fai_data_peek" not in on | off and "fai_dup" not in on and "fai_dup" in off,
               "a scalar search must borrow its descendants only with the proof enabled")
         for result in (enabled, disabled):
             for member in (find, "TreeReaders.subtree"):
                 body = result["native"][member]
                 check(body["entry"]["name"] not in body["imports"], "recursive tree search left a call")
-            check("fai_data_peek" not in result["native"]["TreeReaders.subtree"]["imports"],
+            escaping = result["native"]["TreeReaders.subtree"]["imports"]
+            check("fai_data_peek" not in escaping and "fai_dup" in escaping,
                   "an escaping subtree must keep its own reference")
     elif name == "Ranges":
         materialized = {"List.range", "List.filter", "List.map"}
