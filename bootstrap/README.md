@@ -262,5 +262,5 @@ To test the build helpers and their handling of malformed or incomplete
 reports, use Python's test runner:
 
 ```sh
-python3 -m unittest discover -s scripts/tests -p 'test_bootstrap*.py'
+python3 -m unittest discover -s scripts/tests
 ```

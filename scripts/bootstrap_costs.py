@@ -12,7 +12,7 @@ import tomllib
 import bootstrap_feedback as feedback
 from bootstrap_native import check
 import bootstrap_rebuild as rebuild
-import bootstrap_scalar as scalar
+import bootstrap_services as services
 import bootstrap_verify as verify
 from bootstrap_workspace import identity
 import compiler
@@ -71,8 +71,8 @@ def sources(project):
 def build(tools, mode, folder, files):
     """Use one fresh workspace with a complete standard library for each build."""
     work = folder / "work"
-    with scalar.session(lambda _action, _default, path: tools("workspace", mode, path), work) as process:
-        ready, _ = scalar.exchange(process, "cancel", [])
+    with services.session(lambda _action, _default, path: tools("workspace", mode, path), work) as process:
+        ready, _ = services.exchange(process, "cancel", [])
         check(ready["ok"] and not ready["cancelled"], f"{mode}: workspace did not start")
         frame = ["fai-workspace-1", "build", files[0][0]]
         for key, owner, role, name, data in files:
@@ -80,7 +80,7 @@ def build(tools, mode, folder, files):
             frame.extend(["source", key, "read", owner, role, "selected", "name", key, name,
                           f"package:{owner}:"])
         (work / "request").write_bytes("\0".join([*frame, "end"]).encode())
-        row, _ = scalar.exchange(process, "request", [], timeout=300)
+        row, _ = services.exchange(process, "request", [], timeout=300)
         check(row.get("ok") and not row["diagnostics"] and row["objects"]
               and not any(item["hit"] for item in row["objects"]),
               f"{mode}: isolated build failed: {row.get('diagnostics', [])[:3]}")

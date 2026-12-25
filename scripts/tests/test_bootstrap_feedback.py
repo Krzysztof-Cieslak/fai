@@ -3,7 +3,6 @@
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bootstrap_feedback as feedback
@@ -13,7 +12,7 @@ def samples(task):
     file = feedback.FAI_COMMAND if task == "command" else feedback.FAI_BACKEND
     original = (feedback.ROOT / "compiler" / file).read_text(encoding="utf-8")
     return [{"case": kind, "input": text, "ns": index + 1}
-            for index, (kind, text, _) in enumerate(feedback.changes("fai", task, original))]
+            for index, (kind, text, _) in enumerate(feedback.changes(task, original))]
 
 
 def diagnostics():
@@ -76,22 +75,16 @@ class Edits(unittest.TestCase):
             feedback.diagnostic_work(work)
 
     def test_compiler_edit_sites_and_repairs_exist(self):
-        original = (feedback.ROOT / feedback.RUST_BACKEND).read_text(encoding="utf-8")
-        candidate = (feedback.ROOT / "compiler" / feedback.FAI_BACKEND).read_text(encoding="utf-8")
-        rust = list(feedback.changes("rust", "diagnostics", original))
-        fai = list(feedback.changes("fai", "diagnostics", candidate))
-        self.assertEqual([(kind, answer) for kind, _, answer in rust],
-                         [(kind, answer) for kind, _, answer in fai])
-        self.assertEqual([answer for kind, _, answer in rust if kind == "edit"], [6, 16, 32, 2, 2])
-        self.assertEqual(rust[-1], ("repair", original, 10))
-        self.assertEqual(fai[-1], ("repair", candidate, 10))
+        original = (feedback.ROOT / "compiler" / feedback.FAI_BACKEND).read_text(encoding="utf-8")
+        edits = list(feedback.changes("diagnostics", original))
+        self.assertEqual([answer for kind, _, answer in edits if kind == "edit"], [6, 16, 32, 2, 2])
+        self.assertEqual(edits[-1], ("repair", original, 10))
 
-    def test_command_spelling_changes_target_the_original_commands(self):
-        source = (feedback.ROOT / feedback.RUST_COMMAND).read_text(encoding="utf-8")
-        edits = list(feedback.changes("rust", "command", source))
-        self.assertIn('#[command(name = "build-info-0")]', edits[2][1])
-        self.assertEqual(edits[-1], ("repair", source, "build-info"))
-        self.assertIn('["identify-0"] -> Ok Identify', samples("command")[2]["input"])
+    def test_command_spelling_changes_target_the_original_command(self):
+        source = (feedback.ROOT / "compiler" / feedback.FAI_COMMAND).read_text(encoding="utf-8")
+        edits = list(feedback.changes("command", source))
+        self.assertIn('["identify-0"] -> Ok Identify', edits[2][1])
+        self.assertEqual(edits[-1], ("repair", source, "identify"))
 
     def test_ambiguous_edit_anchor_fails(self):
         with self.assertRaisesRegex(ValueError, "one edit site"):
@@ -139,22 +132,6 @@ class Edits(unittest.TestCase):
         rows[-1]["input"] = rows[-2]["input"]
         with self.assertRaisesRegex(ValueError, "repair"):
             feedback.metrics(rows, diagnostics=True)
-
-    def test_cargo_does_not_share_the_working_checkout_target_or_assertions(self):
-        with patch.dict(feedback.os.environ, {"CARGO_TARGET_DIR": "/tmp/build", "CARGO_INCREMENTAL": "0",
-                                              "FAI_BOOTSTRAP_REPLAY": "/replay", "RUSTFLAGS": "-g"}):
-            env = feedback.rust_environment(4)
-        self.assertFalse({"CARGO_TARGET_DIR", "FAI_BOOTSTRAP_REPLAY", "RUSTFLAGS"} & env.keys())
-        self.assertEqual(env["CARGO_INCREMENTAL"], "1")
-        self.assertEqual(env["CARGO_BUILD_JOBS"], "4")
-
-    def test_backend_checks_select_only_the_named_crate(self):
-        self.assertEqual(feedback.rust_action("check", "backend"),
-                         ["cargo", "check", "--locked", "--offline", "-p", "fai-codegen", "--lib"])
-
-    def test_backend_test_selects_the_original_assertion(self):
-        self.assertEqual(feedback.rust_action("test", "backend")[-3:],
-                         ["tests::integer_add_is_a_bare_native_op_on_raw_operands", "--", "--exact"])
 
     def test_project_includes_every_executable_and_test_source(self):
         project = feedback.ROOT / "compiler"

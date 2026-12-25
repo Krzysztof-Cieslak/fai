@@ -84,6 +84,15 @@ class CostControls(unittest.TestCase):
 
 
 class NativeControls(unittest.TestCase):
+    def test_every_qualification_fixture_has_an_answer_and_a_control(self):
+        fixtures = Path(__file__).resolve().parents[2] / "bootstrap/fixtures/qualification"
+        self.assertEqual({path.stem for path in fixtures.glob("*.fai")}, verify.CASES.keys())
+
+    def test_an_unknown_fixture_cannot_reuse_another_control(self):
+        result = {"signatures": "t", "locals": "l", "counters": {"allocations": 1}}
+        with self.assertRaisesRegex(ValueError, "missing native control"):
+            verify.controls("Unclassified", result, result)
+
     def rotations(self, supplied, cost):
         def entry(arity):
             return {"entry": {"params": ["i64"] * (arity + int(supplied))}}

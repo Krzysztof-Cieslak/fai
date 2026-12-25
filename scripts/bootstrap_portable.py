@@ -1,7 +1,5 @@
-#!/usr/bin/env python3
-"""Build and exercise the private candidate on a native release host."""
+"""Build, compare and relocate self-hosted Fai compiler generations."""
 
-import argparse
 from functools import cache
 import hashlib
 import json
@@ -10,24 +8,17 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
-import sys
 import time
-import tomllib
 import zipfile
 
-import bootstrap
-import bootstrap_compatibility as compatibility
-import bootstrap_data
 from bootstrap_native import check, tool_identity
 import bootstrap_rebuild as rebuild
-import bootstrap_verify as verify
-import bootstrap_workspace as workspace
 import compiler
 import release
 
 
 ROOT = compiler.ROOT
-OUT = bootstrap.OUT
+OUT = ROOT / "target/bootstrap"
 SUFFIX = ".exe" if os.name == "nt" else ""
 CI_HOSTS = frozenset({
     "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
@@ -71,20 +62,6 @@ def command(args, *, cwd=ROOT, timeout=900, status=0, env=None):
     return response
 
 
-def native_tools():
-    names = {"fai", "fai-clif-adapter", "bootstrap_sdk", "bootstrap_client"}
-    args = ["cargo", "build", "--locked", "--profile", "ci", "--message-format",
-            "json-render-diagnostics", "-p", "fai-cli", "--bin", "fai", "--example",
-            "bootstrap_client", "-p", "fai-driver", "--example", "bootstrap_sdk",
-            "-p", "fai-clif-adapter", "--bin", "fai-clif-adapter"]
-    env = {**os.environ, "CARGO_PROFILE_CI_DEBUG": "0"}
-    raw = subprocess.check_output(args, cwd=ROOT, timeout=3600, env=env)
-    tools = {row["target"]["name"]: Path(row["executable"]) for row in map(json.loads, raw.splitlines())
-             if row.get("reason") == "compiler-artifact" and row.get("executable")}
-    check(tools.keys() >= names, "missing private host tools")
-    return {name: rebuild.regular(tools[name]) for name in names}
-
-
 def freeze_tools(directory, tools):
     """Give the entire comparison its own copies of Cargo's replaceable executable paths."""
     directory.mkdir()
@@ -96,22 +73,6 @@ def freeze_tools(directory, tools):
         check(compiler.file_digest(path) == expected[name] == compiler.file_digest(frozen[name]),
               f"{name} changed during tool selection")
     return frozen
-
-
-def export(directory, tools, target):
-    stage = directory / "kit"
-    data = json.loads(command([tools["bootstrap_sdk"], stage]).stdout)
-    current = json.loads(command([tools["fai"], "build-info"]).stdout)
-    check(data["compiler"] == current and current["sourceId"] == compiler.source_id(),
-          "different compiler and SDK inputs")
-    data["files"] = bootstrap.contents(stage)
-    bootstrap.write_json(stage / "manifest.json", data)
-    digest = compiler.file_digest(stage / "manifest.json")
-    kit = directory / digest
-    stage.rename(kit)
-    verified = bootstrap.validate_sdk(kit, digest, target, "ci")
-    bootstrap_data.validate_layout(json.loads((kit / "runtime-abi.json").read_bytes()))
-    return kit, verified
 
 
 def compiler_one(seed, sources, folder):
@@ -226,9 +187,6 @@ def identical(second, third):
         check(second[key] == third[key], f"native generations differ: {key}")
 
 
-SEMANTIC_DIGESTS = {"signatures", "locals", "reachable", "typed", "owned", "representations"}
-
-
 def semantics(generation):
     """Preserve the target-independent portion of every linked definition."""
     entries = generation["snapshot"]["definitions"]
@@ -243,20 +201,6 @@ def semantics(generation):
         **{name: rebuild.digest({key: value[name] for key, value in entries.items()})
            for name in ("typed", "owned", "representations")},
     }
-
-
-def package_results(folder, observations, generation):
-    """The packaged producer must infer the same program as the direct rebuild."""
-    products = json.loads(rebuild.regular(folder / "package-products.json").read_bytes())
-    check(set(products) == {"rust", "fai"}, "missing compiler package products")
-    checks = json.loads(rebuild.regular(folder / "compiler-package-self-check.json").read_bytes())
-    comparison = observations["compiler-package-self-check"]
-    check(checks["reference"] == checks["candidate"] and rebuild.digest(checks["candidate"]) == comparison,
-          "different compiler package results")
-    for key in ("signatures", "locals"):
-        check(rebuild.digest(checks["candidate"][key]) == generation["observations"][key],
-              f"package and direct compiler {key} differ")
-    return products
 
 
 def pack(root, inventory, archive):
@@ -291,36 +235,10 @@ def stage(executable, root, sdk, metadata, tools, inputs):
     return root / "bin" / ("fai" + SUFFIX), manifest
 
 
-def assemble(executable, directory, sdk, metadata, tools, inputs):
-    """A private candidate never becomes the installed default or an available release."""
-    root = directory / "bundle"
-    _, manifest = stage(executable, root, sdk, metadata, tools, inputs)
-    check(manifest["sdk"] == sdk.name, "SDK identity changed during packaging")
-    inventory = rebuild.inventory(root)
-    archive = directory / "candidate.zip"
-    pack(root, inventory, archive)
-    shutil.rmtree(root)
-    installed = directory / "relocated candidate"
-    with zipfile.ZipFile(archive) as zipped:
-        check(len(zipped.namelist()) == len(inventory) and set(zipped.namelist()) == inventory.keys(),
-              "candidate archive inventory mismatch")
-        zipped.extractall(installed)
-    check(rebuild.inventory(installed) == inventory, "candidate archive contents differ")
-    for sub in ("bin", "libexec"):
-        for file in (installed / sub).iterdir():
-            file.chmod(0o755)
-    repacked = directory / "repacked.zip"
-    pack(installed, inventory, repacked)
-    check(compiler.file_digest(repacked) == compiler.file_digest(archive),
-          "repacking the relocated candidate changed its archive")
-    repacked.unlink()
-    return installed / "bin" / ("fai" + SUFFIX), manifest
-
-
 def recovery(cli, reference):
     info = json.loads(command([cli, "build-info"]).stdout)
-    rust = json.loads(command([reference, "build-info"]).stdout)
-    check(info["toolBuildId"] != rust["toolBuildId"] and info["target"] == rust["target"],
+    producer = json.loads(command([reference, "build-info"]).stdout)
+    check(info["toolBuildId"] != producer["toolBuildId"] and info["target"] == producer["target"],
           "candidate and reference daemon identities are not isolated")
     source = cli.parent.parent / "sdk/std/core/Prelude.fai"
     original = source.read_bytes()
@@ -328,7 +246,7 @@ def recovery(cli, reference):
         source.write_bytes(original + b"// drift\n")
         invalid = command([cli, "build-info"], status=3)
         check(b"checksum mismatch" in invalid.stderr, "candidate accepted an altered SDK")
-        check(json.loads(command([reference, "build-info"]).stdout) == rust,
+        check(json.loads(command([reference, "build-info"]).stdout) == producer,
               "candidate failure affected the reference")
     finally:
         source.write_bytes(original)
@@ -359,172 +277,3 @@ def source_revision(root):
     if os.environ.get("GITHUB_ACTIONS") == "true":
         check(commit == os.environ.get("BOOTSTRAP_REVISION"), "checkout differs from requested source")
     return commit
-
-
-def run(target, no_build):
-    host = configure(target)
-    commit = source_revision(ROOT)
-    folder = rebuild.new_run(OUT, "native")
-    print(f"Native artifacts: {folder}", flush=True)
-    seed = bootstrap.seed("ci", no_build, native=True)
-    pin = json.loads((OUT / "seed/ci/manifest.json").read_bytes())
-    tools = freeze_tools(folder / "host-tools", native_tools())
-    selected = {name: compiler.file_digest(path) for name, path in tools.items()}
-    kit, metadata = export(folder, tools, host)
-    group = folder / "compiler"
-    files = rebuild.copy_sources(ROOT, group / "src")
-    for name in ("fai.toml", "fai.lock", "bench/QueryWork.fai"):
-        (group / name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / "compiler" / name, group / name)
-    first = compiler_one(seed, group, folder)
-    second, a = generation(first, tools, kit, metadata, host, folder, group / "src", "two")
-    check(a["producer"] == compiler.file_digest(first), "generation two had a different producer")
-    third, b = generation(second, tools, kit, metadata, host, folder, group / "src", "three")
-    identical(a, b)
-    check(rebuild.inventory(group / "src") == files, "compiler source changed while building")
-    check(bootstrap.validate_sdk(kit, kit.name, host, "ci") == metadata, "runtime SDK changed")
-    cli, manifest = assemble(third, folder, kit, metadata, tools, files)
-    info = recovery(cli, tools["fai"])
-    for name, (expected, _) in verify.CASES.items():
-        fixture = ROOT / f"bootstrap/fixtures/qualification/{name}.fai"
-        verify.seed_run(seed, fixture, expected)
-        verify.seed_run(cli, fixture, expected)
-        output = folder / (name + SUFFIX)
-        command([cli, "--offline", "--no-daemon", "build", fixture, "--out", output])
-        check(command([output]).stdout == expected.encode(), f"incorrect {name} output on {target}")
-    linker = os.environ.get("FAI_LINKER") if host.endswith("-msvc") else shutil.which(os.environ.get("CC", "cc"))
-    check(linker and compiler.file_digest(Path(linker)) == a["linker"], "linker changed before edit replay")
-    failures = []
-    try:
-        incremental = workspace.qualify(cli, folder / "workspace", linker, info)
-    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
-        failures.append(f"workspace: {error}")
-        print(failures[-1], file=sys.stderr, flush=True)
-    try:
-        observations = compatibility.qualify(tools["fai"], cli, folder)
-    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
-        failures.append(f"clients: {error}")
-    check(not failures, "\n".join(failures))
-    check(source_revision(ROOT) == commit and compiler.source_id() == metadata["compiler"]["sourceId"]
-          and compiler.file_digest(seed) == pin["sha256"] and rebuild.inventory(ROOT / "compiler/src") == files
-          and all(compiler.file_digest(tools[name]) == digest for name, digest in selected.items())
-          and selected["fai-clif-adapter"] == a["adapter"] == manifest["adapter"]
-          and selected["bootstrap_client"] == manifest["client"],
-          "tool or source changed during qualification")
-    summary = {
-        "schemaVersion": 1, "target": host, "commit": commit, "directory": folder.name,
-        "inputs": files, "seed": pin, "first": compiler.file_digest(first), "second": a["executable"],
-        "third": b["executable"], "snapshot": b["snapshot"]["sha256"], "objects": len(b["objects"]),
-        "semantics": semantics(b), "manifest": manifest, "client": info,
-        "packageProducts": package_results(folder / "compatibility", observations, b),
-        "numericCallbacks": json.loads((folder / "compatibility/numeric-callbacks.json").read_bytes()),
-        "catalog": rebuild.digest(json.loads((folder / "compatibility/catalog-inputs.json").read_bytes())),
-        "archive": compiler.file_digest(folder / "candidate.zip"),
-        "compatibility": observations, "host": metadata["compiler"], "linker": a["linker"],
-        "workspace": incremental,
-        "reports": {label: compiler.file_digest(folder / label / "generation.json")
-                    for label in ("two", "three")},
-    }
-    rebuild.write(folder / "native.json", summary)
-    bootstrap.write_json(OUT / "reports" / f"native-{host}.json", summary)
-    print(f"Native qualification passed for {host}: {cli}")
-
-
-def matrix():
-    config = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())
-    jobs = list(targets().values())
-    print("rust=" + config["toolchain"]["channel"])
-    print("matrix=" + json.dumps({"include": jobs}, separators=(",", ":")))
-
-
-def verify_reports(folder, commit):
-    """Require exactly the scheduled native reports from the same source revision."""
-    names = targets()
-    paths = {path.name: path for path in folder.glob("*.json")}
-    expected_paths = {f"native-{host}.json" for host in names}
-    check(set(paths) == expected_paths,
-          f"native reports are incomplete or unexpected: missing {sorted(expected_paths - paths.keys())}, "
-          f"unexpected {sorted(paths.keys() - expected_paths)}")
-    seed = tomllib.loads((ROOT / "bootstrap/seed.toml").read_text())
-    expected = rebuild.inventory(ROOT / "compiler/src")
-    sources = compiler.source_id()
-    catalog = rebuild.digest(compatibility.catalog_inputs())
-    print("## Native compiler qualification\n")
-    print(f"Source `{commit}` · Rust seed `{seed['revision']}`\n")
-    print("| Native host | Objects | Client comparisons | Identical executable SHA-256 | Archive SHA-256 |")
-    print("|---|---:|---:|---|---|")
-    shared = None
-    for host in names:
-        row = json.loads(paths[f"native-{host}.json"].read_bytes())
-        check(row["schemaVersion"] == 1 and row["commit"] == commit and row["target"] == host
-              and row["inputs"] == expected and row["catalog"] == catalog
-              and row["seed"]["pin"] == {**seed, "target": host}
-              and row["seed"]["buildInfo"]["sourceId"] == seed["source-id"]
-              and row["seed"]["buildInfo"]["target"] == host and row["host"]["sourceId"] == sources
-              and row["host"]["target"] == row["client"]["target"] == row["manifest"]["target"] == host,
-              f"{host}: inconsistent native qualification inputs")
-        check(all(tool["schemaVersion"] == 1 and tool["profile"] == "ci"
-                  and tool["debugAssertions"] is True
-                  for tool in (row["host"], row["client"], row["seed"]["buildInfo"])),
-              f"{host}: unverified build settings")
-        check(row["manifest"]["schemaVersion"] == 1 and row["objects"] > len(expected)
-              and row["second"] == row["third"] == row["manifest"]["compiler"]
-              and row["manifest"]["hostToolBuildId"] == row["host"]["toolBuildId"]
-              and row["client"]["toolBuildId"] == row["client"]["backendBuildId"] == hashlib.sha256(
-                  rebuild.canonical(row["manifest"]) + b"\n").hexdigest()
-              and row["client"]["sourceId"] == row["manifest"]["sources"] == rebuild.digest([sources, expected]),
-              f"{host}: native generation or installed identity differs")
-        observed = row["semantics"]
-        check(observed.keys() == SEMANTIC_DIGESTS | {"definitions", "blocks"}
-              and observed["definitions"] + 1 == row["objects"] and observed["blocks"] >= observed["definitions"],
-              f"{host}: incomplete semantic inventory")
-        if shared is None:
-            shared = observed
-        else:
-            for field in sorted(shared):
-                check(shared[field] == observed[field], f"{host}: different compiler semantics: {field}")
-        check(compatibility.required() == set(row["compatibility"]), f"{host}: incomplete client comparisons")
-        check(row.get("numericCallbacks") == compatibility.numeric_expected(),
-              f"{host}: incorrect higher-order integer results")
-        work = row["workspace"]
-        check(work["check"]["cold"] > work["check"]["warm"] == work["retained"]["recomputed"] == 0
-              and work["initial"]["index"] == work["retained"]["index"]
-              and work["initial"]["transferred"] == len(workspace.standard_keys()) + 2
-              and work["retained"]["transferred"] == 0 and work["moved"]["transferred"] == 1
-              and work["type"]["transferred"] == 2 and work["changed"] == ["Provider.add"]
-              and work["objects"] == work["warm"] == work["disk"] > 1,
-              f"{host}: incremental evidence differs")
-        for digest in (row["first"], row["second"], row["archive"], row["snapshot"], row["linker"],
-                       row["seed"]["sha256"], row["manifest"]["adapter"], row["manifest"]["sdk"],
-                       row["manifest"]["client"], row["host"]["toolBuildId"],
-                       row["packageProducts"]["rust"], row["packageProducts"]["fai"],
-                       *(observed[key] for key in SEMANTIC_DIGESTS),
-                       row["reports"]["two"], row["reports"]["three"], work["executable"],
-                       work["initial"]["index"], *row["compatibility"].values()):
-            check(isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest),
-                  f"{host}: missing evidence digest")
-        print(f"| `{host}` | {row['objects']:,} | {len(row['compatibility'])} | `{row['third']}` | `{row['archive']}` |")
-    print(f"\nAll hosts agree on signatures, local binder types, {shared['definitions']:,} reachable "
-          f"definitions, layouts and {shared['blocks']:,} ownership blocks.")
-    print(f"\nSemantic inventory SHA-256: `{rebuild.digest(shared)}`")
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--target", choices=release_targets(), default=compiler.host()[0])
-    modes.add_argument("--matrix", action="store_true", help="emit native workflow settings")
-    modes.add_argument("--verify-reports", type=Path, help="check all native reports against this checkout")
-    parser.add_argument("--no-build", action="store_true", help="require a cached seed")
-    options = parser.parse_args()
-    try:
-        if options.matrix:
-            matrix()
-        elif options.verify_reports:
-            verify_reports(options.verify_reports, rebuild.history(ROOT))
-        else:
-            run(options.target, options.no_build)
-    except (ValueError, OSError, KeyError, bootstrap.BootstrapError, subprocess.SubprocessError,
-            release.ReleaseError, compiler.BundleError) as error:
-        print(f"native qualification: {error}", file=sys.stderr)
-        sys.exit(1)

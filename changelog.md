@@ -4,9 +4,11 @@
 
 ### Changed
 
-- Retired the Rust compiler test replay and archive scripts. The Fai fault
-  checks read the reviewed case links directly. Historical reproductions
-  use the matching comparison checkout linked in `bootstrap/README.md`.
+- Retired the Rust seed, compiler comparison and replay scripts. Use
+  `scripts/compiler.py ensure` to build from the published Fai installation,
+  `fai test` for named suites and `scripts/qualify_compiler.py` for rebuilds
+  and benchmarks. Fai fault checks read the reviewed case links directly.
+  `bootstrap/README.md` links to the historical comparison checkout.
 - Intermediate pull requests in native GitHub stacks run lint and affected
   Linux suites. The lowest unmerged PR and the top retain macOS and Windows
   coverage. The top and full reruns include both the immediate diff and all

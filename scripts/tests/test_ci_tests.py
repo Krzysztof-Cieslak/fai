@@ -178,3 +178,36 @@ class CompilerGroups(unittest.TestCase):
         expected = self.observed(False)
         self.assertCountEqual(expected, ["compiler tests", "execution checks"])
         self.assertCountEqual(self.observed(False, "compiler") + self.observed(False, "execution"), expected)
+
+
+class LanguageSamples(unittest.TestCase):
+    def sample_report(self):
+        events = [{"kind": "example", "status": "passed"} for _ in range(159)]
+        events.extend({"kind": "forall", "status": "passed"} for _ in range(22))
+        events.extend({"kind": "test", "status": "passed"} for _ in range(3))
+        events.append({"kind": "test", "status": "skipped", "reason": "demonstrates an intentional skip"})
+        summary = {"total": 185, "passed": 184, "examples": 159, "properties": 22, "named": 4,
+                   "skipped": 1, "filteredOut": 0}
+        return {"ok": True, "events": events, "summary": summary}
+
+    def test_preserve_the_documented_sample_skip(self):
+        compiler_tests.check_sample_tests(self.sample_report())
+
+    def test_reject_a_filtered_sample_run(self):
+        report = self.sample_report()
+        report["summary"]["filteredOut"] = 1
+        with self.assertRaisesRegex(ValueError, "incomplete language sample"):
+            compiler_tests.check_sample_tests(report)
+
+    def test_reject_a_missing_sample_property_despite_a_consistent_summary(self):
+        report = self.sample_report()
+        del report["events"][159]
+        report["summary"].update(total=184, passed=183, properties=21)
+        with self.assertRaisesRegex(ValueError, "incomplete language sample"):
+            compiler_tests.check_sample_tests(report)
+
+    def test_a_skipped_sample_must_be_the_intentional_skip(self):
+        report = self.sample_report()
+        report["events"][-1]["reason"] = "unavailable"
+        with self.assertRaisesRegex(ValueError, "incomplete language sample"):
+            compiler_tests.check_sample_tests(report)

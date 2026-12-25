@@ -15,7 +15,8 @@ The seed is `41a02ceef724e5aa2db37b5e93b4e4281dd235dc`. The annotated tag
 `v0.2.0` resolves to `0917a19969d170b8a7b9fdc8ed890148e24b3d56`.
 The range contains **54 commits touching 287 distinct paths**, including
 the old name of a renamed driver. The net diff contains 286 paths.
-`bootstrap_release.py` records the paths for every commit, with renames
+The [source audit](https://github.com/Krzysztof-Cieslak/fai/blob/0075b33b5725de679e6591b7d5aba711d0ebabf8/scripts/bootstrap_release.py)
+recorded the paths for every commit, with renames
 expanded, and checks their combined SHA-256 before accepting the result.
 
 ```sh
@@ -47,27 +48,11 @@ host primitives. Runtime unit tests remain tests of that shared implementation.
 
 ## Reproduction
 
-Use a clean checkout with the seed and release commits in its history. First
-build the [native installation](https://github.com/Krzysztof-Cieslak/fai/blob/0075b33b5725de679e6591b7d5aba711d0ebabf8/bootstrap/README.md#native-client-qualification). Keep
-the same Rust toolchain, profile, SDK and linker. On Linux x86-64, with a
-GitHub CLI supporting `release verify`:
-
-```sh
-mkdir -p target/released-0.2.0
-gh release verify v0.2.0
-gh release download v0.2.0 -D target/released-0.2.0 \
-  -p release.json -p fai-0.2.0-x86_64-unknown-linux-gnu.tar.gz
-gh release verify-asset v0.2.0 target/released-0.2.0/release.json
-gh release verify-asset v0.2.0 target/released-0.2.0/fai-0.2.0-x86_64-unknown-linux-gnu.tar.gz
-tar -xzf target/released-0.2.0/fai-0.2.0-x86_64-unknown-linux-gnu.tar.gz \
-  -C target/released-0.2.0 bin/fai
-python3 -B scripts/bootstrap_release.py target/released-0.2.0/release.json \
-  target/released-0.2.0/bin/fai "target/bootstrap/native/RUN/relocated candidate"
-```
-
-Replace `RUN` with the directory printed by `bootstrap_portable.py`. The
-comparison verifies the release manifest and the executable digest before
-running the binary. The Linux artifacts used for the audit have these SHA-256s:
+Follow the [original reproduction instructions](https://github.com/Krzysztof-Cieslak/fai/blob/0075b33b5725de679e6591b7d5aba711d0ebabf8/bootstrap/RELEASE_COMPARISON.md#reproduction)
+with the seed and release commits in the checkout's history. Keep the same
+Rust toolchain, profile, SDK and linker. The comparison verifies the release
+manifest and executable digest before running the binary. The Linux artifacts
+used for the audit have these SHA-256s:
 
 | File | SHA-256 |
 |---|---|
