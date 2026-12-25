@@ -1,6 +1,5 @@
 """Compiler cache invariants; these tests need neither Rust nor a Fai binary."""
 
-import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -28,8 +27,10 @@ class CompilerTests(unittest.TestCase):
         self.write("crates/tool/src/lib.rs", "compiler")
         self.write("packages/json/Json.fai", "module Json")
         self.write("scripts/compiler.py", "bootstrap")
+        for name in ("fai.toml", "fai.lock", "bench/QueryWork.fai", "src/Main.fai"):
+            self.write(f"compiler/{name}", "input")
         self.write("scripts/compiler-inputs.json", json.dumps({
-            "schemaVersion": 1,
+            "schemaVersion": 1, "selfHosted": True,
             "files": ["Cargo.toml", "scripts/compiler-inputs.json", "scripts/compiler.py"],
             "trees": ["crates", "std", ".cargo"],
             "ignoredDirectories": ["target", "__pycache__"],
@@ -45,21 +46,12 @@ class CompilerTests(unittest.TestCase):
     def identity(self, environment=None, profile=compiler.PROFILE):
         return compiler.identity(self.root, {} if environment is None else environment, HOST, profile)
 
-    def fake_bundle(self, expected=None):
-        expected = expected or self.identity()
-        directory = self.cache / expected["key"]
-        directory.mkdir(parents=True)
-        binary = directory / "fai"
-        binary.write_bytes(b"fake compiler executable")
-        manifest = {
-            "identity": expected,
-            "buildInfo": {"sourceId": expected["sourceId"], "target": HOST[0],
-                          "profile": expected["profile"], "debugAssertions": True},
-            "files": {"fai": {"size": binary.stat().st_size,
-                              "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}},
-        }
-        (directory / "manifest.json").write_text(json.dumps(manifest))
-        return binary
+    def test_old_manifest_cannot_start_a_rust_compiler_build(self):
+        self.write("scripts/compiler-inputs.json", '{"schemaVersion":1,"files":[],"trees":[]}')
+        with patch.object(compiler, "host", return_value=HOST), patch.object(subprocess, "run") as run:
+            with self.assertRaisesRegex(compiler.BundleError, "self-hosted"):
+                compiler.ensure(self.root, self.cache, offline=True)
+        run.assert_not_called()
 
     def test_package_edits_do_not_change_compiler_key(self):
         before = self.identity()
@@ -155,153 +147,28 @@ class CompilerTests(unittest.TestCase):
         shutil.copytree(self.root, destination)
         self.assertEqual(self.identity(), compiler.identity(destination, {}, HOST))
 
-    def test_cache_hit_never_invokes_cargo_or_any_subprocess(self):
-        binary = self.fake_bundle()
-        with patch.dict("os.environ", {}, clear=True), patch.object(compiler, "host", return_value=HOST), patch.object(subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
-            self.assertEqual(binary, compiler.ensure(self.root, self.cache, offline=True, no_build=True))
-
-    def test_ci_cache_hit_never_invokes_cargo(self):
-        binary = self.fake_bundle(self.identity(profile="ci"))
-        with patch.dict("os.environ", {}, clear=True), patch.object(compiler, "host", return_value=HOST), \
-                patch.object(subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
-            self.assertEqual(binary, compiler.ensure(self.root, self.cache, offline=True, no_build=True, profile="ci"))
-
-    def test_ci_binary_cannot_be_relabelled_as_package_dev(self):
-        binary = self.fake_bundle()
-        manifest = json.loads((binary.parent / "manifest.json").read_text())
-        manifest["buildInfo"]["profile"] = "ci"
-        (binary.parent / "manifest.json").write_text(json.dumps(manifest))
-        with self.assertRaisesRegex(compiler.BundleError, "provenance"):
-            compiler.validate(binary.parent, self.identity())
-
-    def test_unasserted_ci_binary_is_rejected(self):
+    def test_changed_inputs_prevent_a_build_with_stale_identity(self):
         expected = self.identity(profile="ci")
-        binary = self.fake_bundle(expected)
-        manifest = json.loads((binary.parent / "manifest.json").read_text())
-        manifest["buildInfo"]["debugAssertions"] = False
-        (binary.parent / "manifest.json").write_text(json.dumps(manifest))
-        with self.assertRaisesRegex(compiler.BundleError, "provenance"):
-            compiler.validate(binary.parent, expected)
-
-    def build_fixture(self, environment=None):
-        environment = environment or {}
-        expected = self.identity(environment, profile="ci")
-        binary = compiler.built_binary(self.root, expected, environment)
-        binary.parent.mkdir(parents=True)
-        binary.write_bytes(b"compiler from the test build")
-        info = {"sourceId": expected["sourceId"], "target": HOST[0], "profile": "ci", "debugAssertions": True}
-        return expected, binary, info
-
-    def test_unit_build_selects_only_the_native_default_members(self):
-        expected, built, info = self.build_fixture()
-        with patch.dict("os.environ", {}, clear=True), patch.object(compiler, "host", return_value=HOST), \
-                patch.object(subprocess, "run") as run, \
-                patch.object(subprocess, "check_output", return_value=json.dumps(info)):
-            binary = compiler.build_tests("unit", self.root, self.cache)
-            reused = compiler.ensure(self.root, self.cache, offline=True, no_build=True, profile="ci")
-        run.assert_called_once()
-        self.assertEqual(run.call_args.args[0], ["cargo", "nextest", "run", "--locked",
-                                               "--cargo-profile", "ci", "--profile", "unit", "--no-run"])
-        self.assertEqual(run.call_args.kwargs["env"]["FAI_BUILD_PROFILE"], "ci")
-        self.assertNotIn("FAI_TOOL_INPUT_ID", run.call_args.kwargs["env"])
-        self.assertEqual(binary.read_bytes(), built.read_bytes())
-        self.assertEqual(reused, binary)
-        self.assertEqual(compiler.validate(binary.parent, expected), binary)
-
-    def test_platform_build_uses_the_existing_cross_os_selection(self):
-        _, _, info = self.build_fixture()
-        with patch.dict("os.environ", {}, clear=True), patch.object(compiler, "host", return_value=HOST), \
-                patch("cross_os.cargo_args", return_value=["--package", "fai-cli", "--lib"]) as selection, \
-                patch.object(subprocess, "run") as run, \
-                patch.object(subprocess, "check_output", return_value=json.dumps(info)):
-            compiler.build_tests("cross-os", self.root, self.cache)
-        selection.assert_called_once()
-        self.assertEqual(run.call_args.args[0][3:6], ["--package", "fai-cli", "--lib"])
-        self.assertNotIn("--workspace", run.call_args.args[0])
-        self.assertEqual(run.call_args.args[0][-3:], ["--profile", "cross-os", "--no-run"])
-
-    def test_invalid_platform_selection_cannot_fall_back_to_skipped_tests(self):
-        import cross_os
-        self.build_fixture()
-        with patch.dict("os.environ", {}, clear=True), patch.object(compiler, "host", return_value=HOST), \
-                patch("cross_os.cargo_args", side_effect=cross_os.SelectionError("unknown target")), \
-                patch.object(subprocess, "run", side_effect=AssertionError("unexpected build")):
-            with self.assertRaisesRegex(compiler.BundleError, "invalid cross-os build selection"):
-                compiler.build_tests("cross-os", self.root, self.cache)
-
-    def test_historical_checkout_builds_its_standalone_cli_in_the_requested_profile(self):
-        expected, _, info = self.build_fixture()
-        with patch.dict("os.environ", {}, clear=True), patch.object(compiler, "host", return_value=HOST), \
-                patch.object(subprocess, "run") as run, \
-                patch.object(subprocess, "check_output", return_value=json.dumps(info)):
-            binary = compiler.ensure(self.root, self.cache, offline=True, profile="ci")
-        self.assertEqual(run.call_args.args[0], ["cargo", "build", "--locked", "--profile", "ci", "-p", "fai-cli"])
-        self.assertEqual(compiler.validate(binary.parent, expected), binary)
-
-    def test_test_build_rejects_unknown_selection_before_running_cargo(self):
-        with patch.object(subprocess, "run", side_effect=AssertionError("unexpected build")):
-            with self.assertRaisesRegex(compiler.BundleError, "test-build selection"):
-                compiler.build_tests("unknown", self.root, self.cache)
-
-    def test_test_build_rejects_changed_inputs_before_packaging(self):
-        self.build_fixture()
-        with patch.dict("os.environ", {}, clear=True), patch.object(compiler, "host", return_value=HOST), \
-                patch.object(subprocess, "run", side_effect=lambda *args, **kwargs: self.write("crates/tool/src/lib.rs", "changed")), \
-                patch.object(subprocess, "check_output", side_effect=AssertionError("stale binary queried")):
+        self.write("compiler/src/Main.fai", "changed compiler")
+        with (patch.dict("os.environ", {}, clear=True), patch.object(compiler, "host", return_value=HOST),
+              patch("self_hosted.native_graph"), patch("self_hosted.producer") as producer):
             with self.assertRaisesRegex(compiler.BundleError, "inputs changed"):
-                compiler.build_tests("unit", self.root, self.cache)
+                compiler.build(self.cache, expected, self.root)
+        producer.assert_not_called()
 
-    def test_test_build_rejects_binary_from_another_profile(self):
-        _, _, info = self.build_fixture()
-        info["profile"] = "package-dev"
-        with patch.dict("os.environ", {}, clear=True), patch.object(compiler, "host", return_value=HOST), \
-                patch.object(subprocess, "run"), patch.object(subprocess, "check_output", return_value=json.dumps(info)):
-            with self.assertRaisesRegex(compiler.BundleError, "provenance"):
-                compiler.build_tests("unit", self.root, self.cache)
-
-    def test_test_build_honors_custom_target_directory(self):
-        environment = {"CARGO_TARGET_DIR": str(self.root / "custom-target")}
-        expected, built, info = self.build_fixture(environment)
-        with patch.dict("os.environ", environment, clear=True), patch.object(compiler, "host", return_value=HOST), \
-                patch.object(subprocess, "run"), patch.object(subprocess, "check_output", return_value=json.dumps(info)) as query:
-            binary = compiler.build_tests("unit", self.root, self.cache)
-        self.assertEqual(query.call_args.args[0], [str(built), "build-info"])
-        self.assertEqual(compiler.validate(binary.parent, expected), binary)
-
-    def test_test_build_rejects_a_cross_compilation_target(self):
-        with patch.dict("os.environ", {"CARGO_BUILD_TARGET": "aarch64-apple-darwin"}, clear=True), \
-                patch.object(compiler, "host", return_value=HOST), \
-                patch.object(subprocess, "run", side_effect=AssertionError("unexpected build")):
+    def test_cross_compilation_fails_before_cargo(self):
+        with (patch.dict("os.environ", {"CARGO_BUILD_TARGET": "aarch64-apple-darwin"}, clear=True),
+              patch.object(subprocess, "run", side_effect=AssertionError("unexpected build"))):
             with self.assertRaisesRegex(compiler.BundleError, "native target"):
-                compiler.build_tests("unit", self.root, self.cache)
+                compiler.build(self.cache, self.identity(), self.root)
 
-    def test_corrupt_executable_is_rejected(self):
-        binary = self.fake_bundle()
-        binary.write_bytes(b"x" * binary.stat().st_size)
-        with self.assertRaisesRegex(compiler.BundleError, "checksum"):
-            compiler.validate(binary.parent, self.identity())
-
-    def test_missing_executable_is_rejected(self):
-        binary = self.fake_bundle()
-        binary.unlink()
-        with self.assertRaises(compiler.BundleError):
-            compiler.validate(binary.parent, self.identity())
-
-    def test_archive_round_trip_is_relocatable(self):
-        binary = self.fake_bundle()
-        archive = Path(self.temporary.name) / "compiler.zip"
-        compiler.pack(binary, archive)
-        destination = Path(self.temporary.name) / "other-cache"
-        restored = compiler.restore(archive, destination, self.identity())
-        self.assertEqual(binary.read_bytes(), restored.read_bytes())
-        self.assertEqual(restored, compiler.validate(restored.parent, self.identity()))
-
-    def test_archive_cannot_cross_profile_boundaries(self):
-        binary = self.fake_bundle(self.identity(profile="ci"))
-        archive = Path(self.temporary.name) / "compiler.zip"
-        compiler.pack(binary, archive)
-        with self.assertRaisesRegex(compiler.BundleError, "identity"):
-            compiler.restore(archive, Path(self.temporary.name) / "other-cache", self.identity())
+    def test_pack_rejects_a_standalone_executable(self):
+        binary = self.root / "fai"
+        binary.write_bytes(b"standalone")
+        archive = self.root / "compiler.zip"
+        with self.assertRaisesRegex(compiler.BundleError, "complete self-hosted"):
+            compiler.pack(binary, archive)
+        self.assertFalse(archive.exists())
 
     def test_archive_path_traversal_is_rejected(self):
         archive = Path(self.temporary.name) / "bad.zip"
@@ -310,12 +177,6 @@ class CompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(compiler.BundleError, "unsafe"):
             compiler.restore(archive, self.cache, self.identity())
         self.assertFalse((self.cache.parent / "escaped").exists())
-
-    def test_wrong_build_identity_is_rejected(self):
-        binary = self.fake_bundle()
-        self.write("crates/tool/src/lib.rs", "changed compiler")
-        with self.assertRaisesRegex(compiler.BundleError, "identity"):
-            compiler.validate(binary.parent, self.identity())
 
     def producer(self, **changes):
         return {"conclusion": "success", "path": ".github/workflows/ci.yml", "event": "push",
