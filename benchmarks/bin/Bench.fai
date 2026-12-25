@@ -108,6 +108,23 @@ let run app =
   | (Ok ("test_loop" :: args), Ok root, Ok _) ->
     BenchHost.installed app |> Host.bind (fun compiler ->
       loops { app = app, compiler = compiler, root = root } args)
+  | (Ok ("bench-summary" :: args), Ok root, Ok registry) -> BenchSummary.run app registry root args
+  | (Ok ["fingerprints"], Ok root, Ok _) ->
+    match app.console.readLine () with
+    | Ok (Some line) ->
+      Host.json line |> Host.bind (BenchFiles.inventory app.fs root) |> Result.map (ToolWire.send app.console)
+    | _ -> Err "expected inventory requests on stdin"
+  | (Ok ["restore-comparison", folder], Ok root, Ok _) ->
+    let restore compiler directory =
+      let context = { app = app, compiler = compiler, root = root }
+      Host.file (app.fs.createDirectory directory) |> Host.bind (fun _ ->
+        RustPeer.restore context directory) |> Result.map app.console.writeLine
+    BenchHost.installed app |> Host.bind (fun compiler ->
+      HostFiles.byName root folder |> Host.bind (restore compiler))
+  | (Ok ["export", directory, output], Ok root, Ok registry) ->
+    match (HostFiles.byName root directory, HostFiles.byName root output) with
+    | (Ok source, Ok destination) -> BenchExport.run app registry source destination
+    | (Err reason, _) | (_, Err reason) -> Err reason
   | (Ok ("fingerprint" :: file :: flags), Ok root, Ok _) ->
     if flags = [] || flags = ["--gzip"] then
       HostFiles.byName root file |> Host.bind (fun path ->

@@ -181,3 +181,24 @@ let peers files root mode =
     Err ("missing comparison executable: " ++ root)
   else
     Ok (BenchJson.hash (String.join ":" hashes))
+
+// Batch an inventory in one process; each file is released before opening
+// the next, even when the snapshot spans several gigabytes.
+internal inventory : FileSystem -> Path -> Json.Value -> Result Json.Value String / { FileSystem }
+let inventory fs root requests =
+  let files = { fs = fs, index = Dict.empty, root = root }
+  let item row =
+    let name = text "path" row
+    let stored = text "storedPath" row
+    let gzip = BenchJson.enabled "gzip" row
+    let record content =
+      let names = [("path", Json.String name), ("storedPath", Json.String stored)]
+      ToolWire.object (List.append names (BenchJson.pairs (describe content)))
+    if not (HostFiles.safeRelative name && HostFiles.safeRelative stored && BenchJson.get "gzip" row = Json.Boolean gzip) then
+      Err "invalid inventory request"
+    else
+      resolve files stored |> Host.bind (fun file -> fingerprint fs file gzip) |> Result.map record
+  match requests with
+  | Json.Array values ->
+    Result.map (ToolWire.array identity) (Host.traverse item (Array.toList values))
+  | _ -> Err "expected inventory requests"

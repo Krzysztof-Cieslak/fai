@@ -1,0 +1,176 @@
+module ArtifactTests
+
+let object = ToolWire.object
+
+let string = Json.String
+
+let payload = Bytes.fromList [0, 1, 2, 255, 0]
+
+let file = "payload"
+
+let child = Host.child
+
+let check result =
+  match result with
+  | Err reason -> Expect.fail reason
+  | Ok _ -> Test.pass
+
+let rejected result = BenchJson.require (Result.isErr result) "expected verification to fail"
+
+let request logical stored gzip = object [
+  ("path", string logical),
+  ("storedPath", string stored),
+  ("gzip", Json.Boolean gzip)
+]
+
+let record name data =
+  object (List.append [("path", string name), ("storedPath", string name)] (BenchJson.pairs data))
+
+artifact : Bool -> (FileSystem -> Path -> Path -> Json.Value -> Result Unit String / { FileSystem }) -> Test.Context -> Test.Check / { FileSystem }
+let artifact compressed f ctx =
+  let fs = ctx.runtime.fs
+  let bytes =
+    if compressed then
+      Result.mapError Compression.errorToString (Compression.compress Compression.Gzip payload)
+    else
+      Ok payload
+  let prepare root raw =
+    let name = if compressed then "payload.gz" else file
+    let query = Json.Array [| request file name compressed |]
+    let path = child root name
+    match Host.file (fs.writeBytes path raw) |> Host.bind (fun _ ->
+      BenchFiles.inventory fs root query) with
+    | Err reason -> Err reason
+    | Ok values ->
+      match ToolData.list values with
+      | [row] -> f fs root path row
+      | _ -> Err "missing inventory"
+  match (Host.file (fs.canonicalize ctx.tempRoot), bytes) with
+  | (Ok root, Ok raw) -> check (prepare root raw)
+  | (Err reason, _) | (_, Err reason) -> Expect.fail reason
+
+let accepts fs root _ row =
+  let valid files = BenchFiles.hash files file = Host.hex (Crypto.blake3 payload)
+  BenchFiles.index fs root [
+    row
+  ] |> Host.bind (fun files -> BenchJson.require (valid files) "wrong logical bytes")
+
+let altered fs root _ row =
+  let changed = ToolData.replace "blake3" (string (BenchJson.hash "other")) row
+  rejected (BenchFiles.index fs root [changed])
+
+let duplicate fs root _ row =
+  let second = ToolData.replace "path" (string "other") row
+  rejected (BenchFiles.index fs root [row, second])
+
+corrupt : FileSystem -> Path -> Path -> Json.Value -> Result Unit String / { FileSystem }
+let corrupt fs root path row =
+  Host.file (fs.writeBytes path Bytes.empty) |> Host.bind (fun _ ->
+    rejected (BenchFiles.index fs root [row]))
+
+stale : FileSystem -> Path -> Path -> Json.Value -> Result Unit String / { FileSystem }
+let stale fs root path row =
+  match BenchFiles.index fs root [row] with
+  | Err error -> Err error
+  | Ok files ->
+    Host.file (fs.writeFile path "different") |> Host.bind (fun _ ->
+      rejected (BenchFiles.read files file))
+
+let kitFile fs root (name, contents) =
+  let path = child root name
+  let describe data = record name (BenchFiles.describe data)
+  BenchHost.write fs path contents |> Host.bind (fun _ ->
+    BenchFiles.fingerprint fs path false) |> Result.map describe
+
+let digest value = string (Host.digest (Bytes.fromString value))
+
+installation : String -> String -> Test.Context -> Test.Check / { FileSystem }
+let installation compilerImage runtimeImage ctx =
+  let fs = ctx.runtime.fs
+  let base = "tools/timing/kit/"
+  let target = string "x86_64-unknown-linux-gnu"
+  let compiler = object [
+    ("target", target),
+    ("profile", string "release"),
+    ("version", string "1.0.0"),
+    ("debugAssertions", Json.Boolean false),
+    ("toolBuildId", string "issuer")
+  ]
+  let files = object [
+    ("lib/libfai_runtime.a", digest "runtime"),
+    ("std/core/Prelude.fai", digest "prelude"),
+    ("runtime-abi.json", digest "abi")
+  ]
+  let sdk =
+    Json.toString (object [
+      ("schemaVersion", ToolWire.number 1),
+      ("runtimeAbiVersion", ToolWire.number 1),
+      ("compiler", compiler),
+      ("allocationCounters", Json.Boolean false),
+      ("files", files)
+    ])
+  let source = digest "sources"
+  let candidate =
+    Json.toString (object [
+      ("schemaVersion", ToolWire.number 1),
+      ("target", target),
+      ("sources", source),
+      ("hostToolBuildId", string "issuer"),
+      ("sdk", digest sdk),
+      ("client", digest "client"),
+      ("adapter", digest "adapter"),
+      ("compiler", digest "compiler")
+    ])
+  let selfHosted = object [
+    ("sdkSha256", digest sdk),
+    ("compilerSha256", digest "compiler"),
+    ("adapterSha256", digest "adapter")
+  ]
+  let info =
+    object (List.append (BenchJson.fields [
+      "target",
+      "profile",
+      "version",
+      "debugAssertions"
+    ] compiler) [
+      ("schemaVersion", ToolWire.number 1),
+      ("toolBuildId", digest candidate),
+      ("backendBuildId", digest candidate),
+      ("sourceId", source),
+      ("selfHosted", selfHosted)
+    ])
+  let proof = object [("second", digest "compiler"), ("third", digest "compiler")]
+  let receipt = Json.toString (object [("compiler", info), ("proof", proof)])
+  let inputs = [
+    ("tools/timing/build.json", receipt),
+    (base ++ "candidate.json", candidate),
+    (base ++ "bin/fai", "client"),
+    (base ++ "libexec/fai-compiler", compilerImage),
+    (base ++ "libexec/fai-clif-adapter", "adapter"),
+    (base ++ "sdk/manifest.json", sdk),
+    (base ++ "sdk/lib/libfai_runtime.a", runtimeImage),
+    (base ++ "sdk/std/core/Prelude.fai", "prelude"),
+    (base ++ "sdk/runtime-abi.json", "abi")
+  ]
+  let open root = Host.traverse (kitFile fs root) inputs |> Host.bind (BenchFiles.index fs root)
+  match Host.file (fs.canonicalize ctx.tempRoot) |> Host.bind open with
+  | Err reason -> Expect.fail reason
+  | Ok inventory ->
+    let result = BenchInstallation.kit inventory "timing"
+    if compilerImage = "compiler" && runtimeImage = "runtime" then
+      check result
+    else
+      Expect.isTrue "retained program was replaced" (Result.isErr result)
+
+tests : Test.Suite Test.Context { FileSystem }
+let tests = Test.describe "retained measurement files" [
+  Test.test "raw binary" (artifact false accepts),
+  Test.test "gzip logical identity" (artifact true accepts),
+  Test.test "checksum mismatch" (artifact false altered),
+  Test.test "one stored path cannot represent two logical files" (artifact true duplicate),
+  Test.test "truncated gzip" (artifact true corrupt),
+  Test.test "replacement after indexing" (artifact false stale),
+  Test.test "complete linked installation" (installation "compiler" "runtime"),
+  Test.test "replaced compiler with refreshed file digests" (installation "other" "runtime"),
+  Test.test "replaced runtime with refreshed file digests" (installation "compiler" "other")
+]

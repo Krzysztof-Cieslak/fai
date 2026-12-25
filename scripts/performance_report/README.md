@@ -2,7 +2,7 @@
 
 This package turns versioned, validated `report-data.json` into the three tracker
 bodies. It owns names, wording, units, overview selection and Markdown layout.
-Rust owns evidence validation, ratios, omission reasons and statistics.
+Fai owns evidence validation, ratios, omission reasons and statistics.
 
 ```sh
 # Fast presentation preview: Python only.
@@ -26,7 +26,7 @@ with explicit omission reasons. The renderer displays these values rather than
 recomputing their scientific meaning. A schema change must be deliberate on both
 sides of this boundary.
 
-The Rust exporter is invoked as `performance-report export SNAPSHOT OUTPUT`.
+The retained Fai exporter is invoked as `performance-report export SNAPSHOT OUTPUT`.
 For a snapshot whose original executable predates that command, select a newer
 exporter once:
 

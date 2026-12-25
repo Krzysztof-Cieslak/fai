@@ -179,13 +179,16 @@ def finish(doc, meta, key, evidence, method):
 
 def sources(doc, meta, names):
     doc.line()
+    current = meta.get("toolchains", {}).get("benchmarkRunner") == "fai"
+    storage = "benchmarks/fixtures/memory" if current else "crates/fai-bench-workloads/src/memory_workloads"
+    components = "benchmarks/fixtures/components" if current else "crates/fai-bench-workloads/src/tail_components"
     for name in sorted(set(names)):
         if name in MEMORY_FILES:
-            path = f"crates/fai-bench-workloads/src/memory_workloads/{MEMORY_FILES[name]}.fai"
+            path = f"{storage}/{MEMORY_FILES[name]}.fai"
         elif name == "TailQuickSort":
             path = "samples/algorithms/QuickSort.fai"
         elif name.startswith("Tail"):
-            path = "crates/fai-bench-workloads/src/tail_components/strings.fai"
+            path = f"{components}/strings.fai"
         else:
             path = f"samples/algorithms/{name}.fai"
         doc.line(f"[{name}]: https://github.com/{meta['repository']}/blob/{meta['measuredRevision']}/{path} \"{name}\"")

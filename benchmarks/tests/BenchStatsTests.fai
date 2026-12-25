@@ -1,0 +1,181 @@
+module BenchStatsTests
+
+let test name f = Test.test name (fun _ -> Expect.isTrue name (f ()))
+
+let value key data =
+  match ToolData.get key data with
+  | Json.Number number -> Result.withDefault (-1.0) (JsonNumber.toFloat number)
+  | _ -> -1.0
+
+let close a b = a - b < 0.000000000001 && b - a < 0.000000000001
+
+let summary _ =
+  let data = BenchStats.summary [Ok 0.5, Ok 1.0, Ok 2.0, Err "missing", Ok 4.0]
+  Expect.all [
+    Expect.isTrue "counts" (BenchJson.int "used" data = 4 && BenchJson.int "total" data = 5),
+    Expect.isTrue "arithmetic" (value "arithmeticMean" data = 1.875),
+    Expect.isTrue "geometric" (close (value "geometricMean" data) (Float.sqrt 2.0)),
+    Expect.isTrue "nearest rank" (value "p90" data = 4.0)
+  ]
+
+let sample name duration floor = {
+  algorithm = "Fib",
+  batch = 4,
+  comparison = "matched-kernel",
+  comparisonId = "peers",
+  floor = [floor, floor],
+  methodology = Workloads.methodology,
+  pass = 1,
+  passes = 1,
+  samples = [duration, duration],
+  side = name,
+  size = 28,
+  version = "reviewed-source-v1"
+}
+
+let fai = sample "fai" 200 1
+
+let rust = sample "rust" 100 1
+
+let ocaml = sample "ocaml" 400 1
+
+let timing name records check =
+  Test.test name (fun _ ->
+    match Workloads.load () with
+    | Err reason -> Expect.fail reason
+    | Ok registry -> Expect.isTrue name (check (BenchStats.warm registry records)))
+
+let ratio expected records =
+  match records with
+  | [entry] -> BenchStats.warmRatio entry "rust" = expected
+  | _ -> false
+
+let memory name peak floor = ToolWire.object [
+  ("side", Json.String name),
+  ("algorithm", Json.String "Fib"),
+  ("size", ToolWire.number 28),
+  ("iterations", ToolWire.number 1),
+  ("workloadVersion", Json.String "reviewed-source-v1"),
+  ("methodology", Json.String Workloads.memoryMethod),
+  ("comparison", Json.String "matched-kernel"),
+  ("instrumented", Json.Boolean false),
+  ("comparisonId", Json.String "set"),
+  ("samplesKib", BenchJson.ints [100, 100, peak, 100, 100]),
+  ("floorKib", BenchJson.ints [floor, floor, floor, floor, floor])
+]
+
+let left = memory "fai" 4000 3900
+
+let right = memory "rust" 5000 4900
+
+let third = memory "ocaml" 8000 7700
+
+let inspect name records check =
+  Test.test name (fun _ ->
+    match Workloads.load () with
+    | Err reason -> Expect.fail reason
+    | Ok registry -> Expect.isTrue name (check (BenchStats.memory registry records)))
+
+let rss expected records =
+  match records with
+  | [entry] -> BenchStats.memoryRatio entry "rust" = expected
+  | _ -> false
+
+let results body =
+  match (Workloads.load (), BenchLog.parse false body) with
+  | (Ok registry, Ok report) ->
+    BenchSummary.markdown registry "https://example.org/repo/blob/rev" report
+  | _ -> ""
+
+let group =
+  "algorithms_aot  fastest │ slowest │ median │ mean │ samples │ iters\n├─ fib  │ │ │ │ │\n"
+
+let row name median = "│  ├─ " ++ name ++ "  1 ns │ 1 s │ " ++ median ++ " │ 1 ms │ 100 │ 100\n"
+
+let rendered name source expected = test name (fun _ -> String.contains (results source) expected)
+
+let empty _ =
+  let data = BenchStats.summary [Err "unqualified"]
+  ToolData.get "geometricMean" data = Json.Null && ToolData.get "p90" data = Json.Null && BenchJson.int "used" data = 0
+
+let nearest _ =
+  let inputs = List.reverse (List.map (fun i -> Ok (Int.toFloat i)) (List.range 1 21))
+  value "p90" (BenchStats.summary inputs) = 18.0
+
+let balanced _ =
+  let inputs =
+    List.map (fun i ->
+      if i % 2 = 0 then Ok 1000000000000000000.0 else Ok 0.000000000000000001) (List.range 0 256)
+  close (value "geometricMean" (BenchStats.summary inputs)) 1.0
+
+tests : Test.Suite Test.Context { }
+let tests = Test.describe "benchmark aggregation" [
+  Test.test "omissions retain equal weights and paired coverage" summary,
+  test "empty summary has no inferred mean" empty,
+  test "nearest rank without interpolation" nearest,
+  test "geometric mean avoids product overflow" balanced,
+  test "even median averages the center pair" (fun _ ->
+    BenchStats.median [4.0, 1.0, 7.0, 3.0] = 3.5),
+  timing "an optional language can be absent" [fai, rust] (ratio (Ok 2.0)),
+  timing "a missing comparison suppresses its own ratio" [fai, ocaml] (ratio (Err "missing-peer")),
+  timing "floor threshold is inclusive" [
+    fai,
+    { rust with floor = [10, 10] }
+  ] (ratio (Err "overhead")),
+  timing "an expensive third floor leaves the other pair usable" [
+    fai,
+    rust,
+    { ocaml with floor = [40, 40] }
+  ] (ratio (Ok 2.0)),
+  timing "mismatched batch sizes" [fai, { rust with batch = 8 }] (ratio (Err "incomplete")),
+  timing "duplicate passes" [fai, rust, rust] (ratio (Err "incomplete")),
+  timing "application measurements retain times" [
+    { fai with comparison = "application" },
+    rust
+  ] (ratio (Err "different-algorithm")),
+  timing "executable sets never mix" [
+    fai,
+    { rust with comparisonId = "other" }
+  ] (fun all -> List.length all = 2),
+  timing "workload versions never mix" [
+    fai,
+    { rust with version = "other" }
+  ] (fun all -> List.length all = 2),
+  timing "pass medians are divided by the batch" [
+    fai,
+    rust
+  ] (fun entries ->
+    match entries with
+    | [entry] -> Dict.get "fai" entry.sides = Some { floor = 0.25, time = 50.0 }
+    | _ -> false),
+  inspect "maximum total footprint includes the process floor" [left, right] (rss (Ok 0.8)),
+  inspect "memory duplicates exclude that side" [
+    left,
+    right,
+    right
+  ] (rss (Err "incomplete/incompatible")),
+  inspect "memory repetitions separate groups" [
+    left,
+    ToolData.replace "iterations" (ToolWire.number 16) right
+  ] (fun rows -> List.length rows = 2),
+  inspect "a missing peer stays missing" [left, third] (rss (Err "missing peer")),
+  inspect "an instrumented peer cannot contribute" [
+    left,
+    ToolData.replace "instrumented" (Json.Boolean true) right
+  ] (rss (Err "instrumented diagnostic")),
+  inspect "instrumented third peer is independent" [
+    left,
+    right,
+    ToolData.replace "instrumented" (Json.Boolean true) third
+  ] (rss (Ok 0.8)),
+  inspect "four observations do not suffice" [
+    left,
+    ToolData.replace "samplesKib" (BenchJson.ints [1, 2, 3, 4]) right
+  ] (rss (Err "insufficient observations")),
+  rendered "missing data is explicit" "noise" "No benchmark results",
+  rendered "links use the measured revision" (group ++ row "Main.fai" "1 ms") "[Main.fai](https://example.org/repo/blob/rev/Main.fai)",
+  rendered "table delimiters in labels are escaped" (group ++ row "a|b" "1 ms") "a\\|b",
+  rendered "end-to-end ratios convert to a shared unit" (group ++ row "fai" "40 ms" ++ row "rust" "10000 us" ++ row "ocaml" "12 ms") "4.00× | 3.33×",
+  rendered "legacy RSS remains separate" "MEMSTAT\tfib\tfai\t4096" "| fib | — | 4096 | — |",
+  rendered "historical rows are unqualified" "WARMSTAT\tFib\t28\tfai\t2\t1\t1\t2,3\t1,1" "historical/unqualified"
+]

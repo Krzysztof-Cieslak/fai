@@ -56,13 +56,17 @@ The complete run includes:
 
 Builds and measurements run serially. `scripts/performance_build.py` builds a
 counter-free, self-hosted release compiler from the pinned producer and checks
-generation 3 against generation 2. The [benchmark harness](../crates/fai-bench/)
+generation 3 against generation 2. The [benchmark harness](../benchmarks/)
 calls its `bin/fai` to build the Fai peers before sampling. Allocation experiments
 use the same compiler and adapter, with a separate `allocation-stats` runtime
 archive. Their SDK must have identical standard sources, ABI and ordered linker
 flags. This private SDK never enters a release or the installation cache.
 The assertion-enabled `ci` kit builds and tests the ownership programs.
 The three build receipts and their exact tools remain under `tools/`.
+The Fai runner also saves the [pinned reference sources](../benchmarks/peers/rust.json)
+under `tools/comparison`. Use a checkout with that commit available. Each
+comparison checks the source digests before compiling the Rust peer. The
+runner records the source revision and Cargo profile in its compiler metadata.
 Measured executables are copied into the snapshot and losslessly compressed
 after use. Identical compressed images share disk storage through hard links when
 available. The runner removes only its own disposable build directory and can
@@ -87,8 +91,9 @@ and measurement settings. Completed steps are retained; failed step output is
 archived before that step is repeated. A failure cannot turn an absent result
 into zero. Fully completed snapshots are immutable once published.
 
-`performance-report` is the strict Rust validator and data exporter in `fai-bench`. It
-reuses `bench-summary` parsing and comparison eligibility. It verifies:
+The retained `bin/performance-report` is the same Fai program that runs
+the comparisons. Its [validator](../benchmarks/src/BenchEvidence.fai) and
+`bench-summary` share parsing and comparison eligibility. It verifies:
 
 - Stored SHA-256 and logical BLAKE3 identities, including compressed artifacts.
 - The complete source-reviewed workload matrix and all three peers.
@@ -114,10 +119,12 @@ tools, compiler sources and build instructions.
 After validation, `performance-report export SNAPSHOT OUTPUT` writes versioned
 `report-data.json` and normalized `results.json`. The standalone Python package
 `scripts/performance_report/` formats the three Markdown files from that data.
-Ratios, omission reasons and statistics are computed in Rust; names, units,
+Ratios, omission reasons and statistics are computed in Fai; names, units,
 wording and layout are Python presentation. Rendering the same data and evidence
-URL is deterministic. The legacy `bench-summary` command remains a best-effort
-console summary; it does not authorize publication.
+URL is deterministic. `python3 scripts/benchmark.py bench-summary [INPUT] [JSON_OUT]`
+reads captured output or stdin. It appends a best-effort Markdown summary
+to `$GITHUB_STEP_SUMMARY` when set and otherwise prints to stdout. Only
+the strict `export` command validates a complete snapshot.
 
 Each workload's `validation.json` retains raw answers for its predeclared input
 window; these run in separate processes before timed workers start. The catalog
@@ -222,8 +229,8 @@ win count. Perceus evidence uses its own Fai object/backing accounting domain.
 All allocation controls retain reference counting; disabling reuse does not
 disable RC or the runtime's ordinary uniqueness rules.
 
-The memory matrix comes from `fai-bench-workloads/src/memory_workloads.rs`, rather
-than the compute benchmark sizes. It includes the application workloads and ten
+The memory matrix has separate size curves in
+[`workloads.json`](../benchmarks/workloads.json). It includes the application workloads and ten
 storage fixtures: Int/Float arrays, shared array snapshots, a linked list, a
 complete binary tree, UTF-8 construction, distinct-key maps/sets, materialized
 array-adjacency BFS and variable-count Float bodies. Whole-structure consumers
@@ -240,5 +247,5 @@ at each repetition count; every size's paired observations remain in the archive
 
 The two presentation fixtures live under `scripts/performance_report/tests/`.
 Evidence and calculation tests live under
-`crates/fai-bench/src/bench_summary/tracking/`; publisher/retention tests are in
+[`benchmarks/tests`](../benchmarks/tests); publisher/retention tests are in
 `scripts/tests/test_performance.py` and run without GitHub credentials.

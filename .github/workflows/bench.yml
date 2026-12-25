@@ -65,6 +65,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Restore the checksum-pinned reference peers from repository history.
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
