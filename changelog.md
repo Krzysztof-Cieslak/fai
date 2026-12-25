@@ -4,6 +4,8 @@
 
 ### Changed
 
+- `docs/ERROR_CODES.md` is now maintained directly. Tests check the catalogue
+  against compiler emissions and native tooling definitions.
 - Compiler fault checks use a reviewed list of named Fai tests and properties.
   A missing implementation edit, changed case kind or duplicate selection fails
   verification before any worker runs.

@@ -1,13 +1,12 @@
 //! Stable diagnostic codes (`FAInnnn`).
 //!
 //! Codes are an API: never renumbered, allocated by phase (`AGENTS.md` §10).
-//! The representation is a thin `&'static str` newtype; each phase crate owns
-//! its codes as a `pub const CODES: &[CodeInfo]` slice, and the
-//! `fai-tests` crate aggregates them to assert format and global uniqueness.
+//! The representation is a thin `&'static str` newtype. The host embeds the
+//! public catalogue in `docs/ERROR_CODES.md` to recognize compiler results.
 //!
 //! Phase ranges: `FAI0xxx` tooling/CLI, `FAI1xxx` lex/parse, `FAI2xxx`
 //! resolve/visibility, `FAI3xxx` types/rows, `FAI4xxx` exhaustiveness/patterns,
-//! `FAI5xxx` capabilities, `FAI6xxx` contracts.
+//! `FAI5xxx` capabilities, `FAI6xxx` contracts, `FAI7xxx` native backend.
 
 use std::fmt;
 
@@ -50,9 +49,8 @@ impl fmt::Display for DiagnosticCode {
 
 /// Catalog metadata for one diagnostic code.
 ///
-/// Phase crates expose `pub const CODES: &[CodeInfo]`; the catalog test checks
-/// that every code is well-formed, unique across the workspace, and documented,
-/// and renders the error-code catalog (`docs/ERROR_CODES.md`) from these entries.
+/// Native tools expose `CODES` tables. The driver tests check that these
+/// entries agree with the public catalogue, including severity and help text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeInfo {
     /// The stable code.

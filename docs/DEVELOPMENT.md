@@ -407,6 +407,19 @@ Once a kit is available, compiler development needs no Rust tools. Use
 to build edited compiler sources and run a sample without replacing the
 working installation. See [the compiler development guide](../bootstrap/README.md).
 
+### Diagnostic catalogue
+
+Edit [the catalogue](ERROR_CODES.md) together with the code that emits a
+diagnostic. Keep `### FAInnnn — title` headings in numerical order, followed
+by the severity and explanation. The client embeds these headings and rejects
+an unknown diagnostic. Keep retired codes reserved. The native tooling entries
+also match the `CODES` tables in the driver and package crates.
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p test_self_hosted.py
+cargo test --locked --profile ci -p fai-driver --test catalog
+```
+
 ## Cached compiler development builds
 
 Public compiler distribution uses the native launcher and optimized `release`

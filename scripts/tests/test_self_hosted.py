@@ -105,6 +105,20 @@ class NativeTests(unittest.TestCase):
         self.assertIn("FAI3001", emitted)
         self.assertEqual(emitted - set(headings), set())
 
+    def test_native_diagnostic_constants_are_in_the_embedded_catalogue(self):
+        text = (compiler.ROOT / "docs/ERROR_CODES.md").read_text(encoding="utf-8")
+        headings = set(re.findall(r"^### (FAI[0-9]{4}) — ", text, re.M))
+        pattern = re.compile(r'pub const \w+: DiagnosticCode\s*=\s*DiagnosticCode::new\("([^"]+)"\)')
+        native = {code for path in (compiler.ROOT / "crates").glob("*/src/**/*.rs")
+                  for code in pattern.findall(path.read_text(encoding="utf-8"))}
+        self.assertTrue({"FAI0001", "FAI0800", "FAI6011"} <= native)
+        self.assertEqual(native - headings, set())
+
+    def test_reserved_diagnostic_codes_remain_addressable(self):
+        text = (compiler.ROOT / "docs/ERROR_CODES.md").read_text(encoding="utf-8")
+        headings = set(re.findall(r"^### (FAI[0-9]{4}) — ", text, re.M))
+        self.assertTrue({"FAI1030", "FAI2013", "FAI3005", "FAI3009", "FAI7002"} <= headings)
+
     def test_native_runtime_and_adapter_are_permitted(self):
         self.assertEqual(self_hosted.check_graph(NATIVE), ["fai-cli", "fai-clif-adapter", "fai-driver", "fai-runtime"])
 

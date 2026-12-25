@@ -1,6 +1,7 @@
 # Fai error-code catalog
 
-<!-- Generated from each crate's `CODES` table by `crates/fai-tests/tests/catalog.rs`. Do not edit by hand; regenerate with `UPDATE_ERROR_CODES=1 cargo test -p fai-tests --test catalog`. -->
+<!-- The native client embeds these headings. Maintain this catalogue alongside the compiler.
+     Run the diagnostic catalogue tests described in docs/DEVELOPMENT.md. -->
 
 Every diagnostic Fai emits carries a stable `FAInnnn` code. Codes are a public, versioned API: they are never renumbered, and are allocated by compiler phase. Each entry below lists the code, its default severity, and what triggers it.
 
